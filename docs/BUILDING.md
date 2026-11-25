@@ -345,8 +345,9 @@ should be treated as an experiment, not as a supported configuration.
   AHCI, NVMe or enumerated USB mass storage). The boot stick is not treated
   specially: `/disk` is whichever FFS2 volume the block layer finds.
 * **Network:** the polled e1000 driver matches the Intel 8254x/82574L/I21x
-  device IDs in `kernel/src/pci.rs`; modern virtio-net is the fallback. There
-  is no WiFi, Realtek Ethernet or VLAN support.
+  device IDs in `kernel/src/pci.rs`; modern virtio-net and RTL8139 are
+  fallbacks. Up to two NICs and eight software 802.1Q VLANs are supported;
+  there is no WiFi, hardware VLAN offload, bridging or bonding.
 * **Power and display:** `shutdown` uses ACPI S5 when a usable `_S5` package
   exists; `reboot` tries the FADT reset register, port `0xCF9`, the keyboard
   controller, then a triple fault. After boot there is no modesetting or GPU

@@ -45,6 +45,7 @@ mod msi;
 mod mouse;
 mod net;
 mod netdev;
+mod netif;
 mod nvme;
 mod ahci;
 mod pci;

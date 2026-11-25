@@ -904,8 +904,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    only creates regular files (no device/FIFO/socket inodes).
 8. **Networking.** IPv4 is the primary external family; IPv6 has loopback,
    link-local NDP/SLAAC and a bounded external slirp path, but no DHCPv6/MLD/AAAA/dual-stack.
-   There are no VLANs or link-state events, 64 sockets and backlog 4, no raw/packet sockets,
-   and netlink is read-only `NETLINK_ROUTE`. `recvmmsg` ignores its timeout. See `NETWORKING.md`.
+   There is no Linux netlink VLAN configuration or link-state event group, 64 sockets and
+   backlog 4, no raw/packet sockets, and netlink is read-only `NETLINK_ROUTE`.
+   Kernel-shell `vlan add|del|list` is not exposed as a Linux ABI. `recvmmsg` ignores its timeout. See `NETWORKING.md`.
 9. **Security posture.** No KPTI. Linux ASLR M1 randomizes stack/mmap/PIE/`ld.so`
    within bounded ranges; native images stay fixed and static `ET_EXEC` stays at `0x400000`.
    No stack canaries, KASLR, vDSO randomization or full `mmap_rnd_bits` parity. No file

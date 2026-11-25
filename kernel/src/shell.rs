@@ -586,6 +586,7 @@ fn execute(text: &str) {
         }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
+        "vlan" => vlan_cmd(n, &args),
         "pci" => pci_cmd(),
         "sockstat" => sockstat_cmd(),
         "tcpselftest" => {
@@ -596,7 +597,7 @@ fn execute(text: &str) {
             let failures = crate::net::ipv4_frag_selftest();
             crate::kprintln!("IPV4-FRAG-SELFTEST-RC failures={}", failures);
         }
-        "dhcp" => dhcp_cmd(n, &args),
+        "dhcp" => dhcp_cmd(&args[1..n]),
         "ntp" => {
             if n > 1 {
                 match crate::net::ntp_sync(args[1], 5000) {
@@ -1868,16 +1869,39 @@ fn pci_cmd() {
     }
 }
 
+fn iface_arg(name: &str) -> Option<usize> {
+    crate::net::iface_index(name)
+}
+
 fn net_cmd(n: usize, args: &[&str; 16]) {
     if n >= 2 && args[1] == "arp" {
-        if n >= 3 && args[2] == "flush" {
-            crate::net::arp_flush();
+        let mut flush = false;
+        let mut idx = 0usize;
+        for arg in args[2..n].iter() {
+            if *arg == "flush" {
+                flush = true;
+            } else if let Some(i) = iface_arg(arg) {
+                idx = i;
+            } else {
+                crate::kprintln!("net arp: unknown interface '{}'", arg);
+                return;
+            }
+        }
+        if flush {
+            crate::net::arp_flush_if(idx);
             crate::kprintln!("net: ARP cache cleared");
             return;
         }
         let mut entries = [(0u32, [0u8; 6]); crate::net::ARP_ENTRIES];
-        let count = crate::net::arp_snapshot(&mut entries);
-        crate::kprintln!("net: ARP cache ({} entries)", count);
+        let count = crate::net::arp_snapshot_if(idx, &mut entries);
+        let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+        let found = crate::net::iface_snapshot(&mut rows);
+        let name = rows[..found]
+            .iter()
+            .find(|r| crate::net::iface_index(r.name_str()) == Some(idx))
+            .map(|r| r.name_str())
+            .unwrap_or("?");
+        crate::kprintln!("net: ARP cache {} ({} entries)", name, count);
         for (ip, mac) in entries[..count].iter() {
             let mut buf = [0u8; 16];
             let len = crate::net::ip_to_string(*ip, &mut buf);
@@ -1965,32 +1989,87 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
         }
         return;
     }
-    if n >= 5 && args[1] == "set" {
+    if n >= 2 && args[1] == "ifaces" {
+        iface_table();
+        return;
+    }
+    if n >= 3 && args[1] == "route" {
         let Some(ip) = crate::net::parse_ipv4(args[2]) else {
-            crate::kprintln!("net set: bad ip '{}'", args[2]);
+            crate::kprintln!("net route: bad ip '{}'", args[2]);
             return;
         };
-        let Some(mask) = crate::net::parse_ipv4(args[3]) else {
-            crate::kprintln!("net set: bad mask '{}'", args[3]);
+        match crate::net::route_lookup(ip) {
+            Some(r) => {
+                let mut ib = [0u8; 16];
+                let il = crate::net::ip_to_string(ip, &mut ib);
+                let iptext = core::str::from_utf8(&ib[..il]).unwrap_or("?");
+                let mut sb = [0u8; 16];
+                let sl = crate::net::ip_to_string(r.src, &mut sb);
+                let srctext = core::str::from_utf8(&sb[..sl]).unwrap_or("?");
+                let mut nb = [0u8; 16];
+                let nl = crate::net::ip_to_string(r.next_hop, &mut nb);
+                let nhtext = core::str::from_utf8(&nb[..nl]).unwrap_or("?");
+                let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+                let count = crate::net::iface_snapshot(&mut rows);
+                let name = rows[..count]
+                    .iter()
+                    .find(|x| crate::net::iface_index(x.name_str()) == Some(r.iface as usize))
+                    .map(|x| x.name_str())
+                    .unwrap_or("?");
+                crate::kprintln!(
+                    "route: {} via {} src {} next-hop {} on-link={} local={}",
+                    iptext,
+                    name,
+                    srctext,
+                    nhtext,
+                    r.on_link as u8,
+                    r.local as u8
+                );
+            }
+            None => crate::kprintln!("route: no route to {}", args[2]),
+        }
+        return;
+    }
+    if n >= 2 && args[1] == "route" {
+        crate::kprintln!("usage: net route <ipv4-address>");
+        return;
+    }
+    if n >= 2 && args[1] == "set" {
+        // `net set <ifname> <ip> <mask> <gw> [dns]` extends the historical
+        // `net set <ip> <mask> <gw> [dns]` without changing its argument
+        // positions for the primary interface.
+        let named = n >= 3 && iface_arg(args[2]).is_some();
+        let start = if named { 3usize } else { 2usize };
+        let idx = if named { iface_arg(args[2]).unwrap_or(0) } else { 0 };
+        if n < start + 3 {
+            crate::kprintln!("usage: net set [ifname] <ip> <mask> <gw> [dns]");
+            return;
+        }
+        let Some(ip) = crate::net::parse_ipv4(args[start]) else {
+            crate::kprintln!("net set: bad ip '{}'", args[start]);
             return;
         };
-        let Some(gw) = crate::net::parse_ipv4(args[4]) else {
-            crate::kprintln!("net set: bad gateway '{}'", args[4]);
+        let Some(mask) = crate::net::parse_ipv4(args[start + 1]) else {
+            crate::kprintln!("net set: bad mask '{}'", args[start + 1]);
             return;
         };
-        let dns = if n >= 6 {
-            match crate::net::parse_ipv4(args[5]) {
+        let Some(gw) = crate::net::parse_ipv4(args[start + 2]) else {
+            crate::kprintln!("net set: bad gateway '{}'", args[start + 2]);
+            return;
+        };
+        let dns = if n > start + 3 {
+            match crate::net::parse_ipv4(args[start + 3]) {
                 Some(d) => d,
                 None => {
-                    crate::kprintln!("net set: bad dns '{}'", args[5]);
+                    crate::kprintln!("net set: bad dns '{}'", args[start + 3]);
                     return;
                 }
             }
         } else {
             0
         };
-        if !crate::net::set_static(ip, mask, gw, dns) {
-            crate::kprintln!("net set: networking disabled (no supported NIC)");
+        if !crate::net::set_static_if(idx, ip, mask, gw, dns) {
+            crate::kprintln!("net set: interface is not present");
             return;
         }
         crate::kprintln!("net: static configuration applied");
@@ -2001,14 +2080,169 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
         return;
     }
     if n >= 2 && args[1] == "dhcp" {
-        dhcp_cmd(n, &args);
+        dhcp_cmd(&args[2..n]);
+        return;
+    }
+    if n >= 3 && args[1] == "show" {
+        if let Some(idx) = iface_arg(args[2]) {
+            iface_detail(idx);
+        } else {
+            crate::kprintln!("net show: unknown interface '{}'", args[2]);
+        }
         return;
     }
     if n >= 2 && args[1] != "show" {
-        crate::kprintln!("usage: net [show] | net dhcp | net set <ip> <mask> <gw> [dns] | net arp [flush]");
+        crate::kprintln!(
+            "usage: net [show] | net ifaces | net route <ip> | net dhcp [ifname] | net set [ifname] <ip> <mask> <gw> [dns] | net arp [ifname] [flush]"
+        );
         return;
     }
     net_info();
+}
+
+
+fn print_iface_row(r: &crate::net::IfaceInfo) {
+    let mut ib = [0u8; 16];
+    let il = crate::net::ip_to_string(r.ip, &mut ib);
+    let iptext = core::str::from_utf8(&ib[..il]).unwrap_or("?");
+    let mut gb = [0u8; 16];
+    let gl = crate::net::ip_to_string(r.gw, &mut gb);
+    let gwtext = core::str::from_utf8(&gb[..gl]).unwrap_or("?");
+    if r.is_vlan() {
+        crate::kprintln!(
+            "  {:<9} {:<4} vlan {:<4} parent eth{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip {}/{} gw {} rx {} tx {} arp {} tagdrops {} txe {}",
+            r.name_str(),
+            if r.link != 0 { "up" } else { "down" },
+            r.vlan,
+            r.parent,
+            r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5],
+            iptext,
+            crate::net::ipv4_prefix_len(r.mask),
+            gwtext,
+            r.rx_packets,
+            r.tx_packets,
+            r.arp_count,
+            r.rx_tagged_drops,
+            r.tx_errors
+        );
+    } else {
+        crate::kprintln!(
+            "  {:<9} {:<4} nic {}         mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip {}/{} gw {} rx {} tx {} arp {} tagdrops {} txe {}",
+            r.name_str(),
+            if r.link != 0 { "up" } else { "down" },
+            r.parent,
+            r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5],
+            iptext,
+            crate::net::ipv4_prefix_len(r.mask),
+            gwtext,
+            r.rx_packets,
+            r.tx_packets,
+            r.arp_count,
+            r.rx_tagged_drops,
+            r.tx_errors
+        );
+    }
+}
+
+fn iface_table() {
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let count = crate::net::iface_snapshot(&mut rows);
+    crate::kprintln!("  interfaces ({}):", count);
+    for r in rows[..count].iter() {
+        print_iface_row(r);
+    }
+}
+
+fn iface_detail(idx: usize) {
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let count = crate::net::iface_snapshot(&mut rows);
+    let Some(r) = rows[..count]
+        .iter()
+        .find(|r| crate::net::iface_index(r.name_str()) == Some(idx))
+    else {
+        crate::kprintln!("net show: interface not found");
+        return;
+    };
+    crate::kprintln!(
+        "net: {} link {} vlan {} parent eth{}",
+        r.name_str(),
+        if r.link != 0 { "up" } else { "down" },
+        r.vlan,
+        r.parent
+    );
+    crate::kprintln!(
+        "  mac  {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5]
+    );
+    print_ip("ip", r.ip);
+    print_ip("mask", r.mask);
+    print_ip("gw", r.gw);
+    print_ip("dns", r.dns);
+    crate::kprintln!(
+        "  rx {} packets, {} bytes; tx {} packets, {} bytes",
+        r.rx_packets, r.rx_bytes, r.tx_packets, r.tx_bytes
+    );
+    crate::kprintln!(
+        "  arp {} ndp {} tag_drops {} tx_errors {}",
+        r.arp_count, r.ndp_count, r.rx_tagged_drops, r.tx_errors
+    );
+    if r.dhcp_lease != 0 {
+        crate::kprintln!(
+            "  lease dhcp {}s remaining of {}s, server {}.{}.{}.{}",
+            r.lease_left,
+            r.lease_secs,
+            (r.dhcp_server >> 24) & 0xff,
+            (r.dhcp_server >> 16) & 0xff,
+            (r.dhcp_server >> 8) & 0xff,
+            r.dhcp_server & 0xff
+        );
+    }
+}
+
+fn vlan_cmd(n: usize, args: &[&str; 16]) {
+    if n >= 2 && args[1] == "list" {
+        let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+        let count = crate::net::iface_snapshot(&mut rows);
+        let vlans: usize = rows[..count].iter().filter(|r| r.is_vlan()).count();
+        crate::kprintln!("vlan: {} VLAN interfaces", vlans);
+        for r in rows[..count].iter().filter(|r| r.is_vlan()) {
+            print_iface_row(r);
+        }
+        return;
+    }
+    if n >= 4 && args[1] == "add" {
+        let Ok(vid) = args[3].parse::<u16>() else {
+            crate::kprintln!("vlan add: invalid VLAN id '{}'", args[3]);
+            return;
+        };
+        match crate::net::vlan_add(args[2], vid) {
+            Ok(idx) => {
+                let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+                let count = crate::net::iface_snapshot(&mut rows);
+                let name = rows[..count]
+                    .iter()
+                    .find(|r| crate::net::iface_index(r.name_str()) == Some(idx))
+                    .map(|r| r.name_str())
+                    .unwrap_or("?");
+                crate::kprintln!(
+                    "vlan: {} created over {} (802.1Q id {})",
+                    name,
+                    args[2],
+                    vid
+                );
+            }
+            Err(e) => crate::kprintln!("vlan add: {}", e),
+        }
+        return;
+    }
+    if n >= 3 && args[1] == "del" {
+        match crate::net::vlan_del(args[2]) {
+            Ok(()) => crate::kprintln!("vlan: {} deleted", args[2]),
+            Err(e) => crate::kprintln!("vlan del: {}", e),
+        }
+        return;
+    }
+    crate::kprintln!("usage: vlan add <parent> <1..4094> | vlan del <ifname> | vlan list");
 }
 
 fn net_info() {
@@ -2151,6 +2385,7 @@ fn net_info() {
         f.drop_foreign,
         f.drop_proto
     );
+    iface_table();
 }
 
 /// `sockstat`: the kernel's TCP table, including RFC 7323 scale factors and
@@ -2237,21 +2472,34 @@ fn print_offload() {
     );
 }
 
-fn dhcp_cmd(n: usize, args: &[&str; 16]) {
+fn dhcp_cmd(args: &[&str]) {
     if !crate::net::present() {
         crate::kprintln!("dhcp: networking disabled (no supported NIC)");
         return;
     }
-    let renew = n > 1 && args[1] == "renew";
+    // `dhcp [ifname] [renew]` keeps `dhcp` and `dhcp renew` unchanged for the
+    // primary interface and lets a VLAN or second NIC run its own exchange.
+    let mut idx = 0usize;
+    let mut renew = false;
+    for arg in args.iter() {
+        if *arg == "renew" {
+            renew = true;
+        } else if let Some(i) = iface_arg(arg) {
+            idx = i;
+        } else {
+            crate::kprintln!("dhcp: unknown interface '{}'", arg);
+            return;
+        }
+    }
     if renew {
         crate::kprintln!("dhcp: renewing lease");
     } else {
         crate::kprintln!("dhcp: sending DISCOVER");
     }
     let result = if renew {
-        crate::net::dhcp_renew(5000)
+        crate::net::dhcp_renew_if(idx, 5000)
     } else {
-        crate::net::dhcp(8000)
+        crate::net::dhcp_iface(idx, 8000)
     };
     match result {
         Ok((ip, mask, gw, dns)) => {

@@ -177,9 +177,12 @@ prototypes and recommended this order:
 - Netlink: read-only route dumps; no configuration, wireless or link-state
   events.
 - AR9271/ath9k_htc is a hardware-blocked M0 (USB/firmware/HTC/WMI, no scan,
-  association, WPA2 key install or netdev registration).  VLAN/multi-NIC are
-  pending; a single e1000e MSI-X notification vector and IPv4 checksum offload
-  are present.  No physical-NIC/IOMMU/offload-parity claim.
+  association, WPA2 key install or netdev registration).  Bounded two-NIC and
+  software 802.1Q M1 are implemented (`make test-net-vlan`); bridging/bonding,
+  QinQ, hardware VLAN offload and general router/firewall support are open.
+  IPv6 SLAAC remains primary-interface only.  A single e1000e MSI-X
+  notification vector and IPv4 checksum offload are present.  No
+  physical-NIC/IOMMU/offload-parity claim.
 - Socket scale: fixed 16 server sockets, backlog 4, polled `netd` plus the
   optional one-vector MSI-X notification; no `SO_REUSEPORT` groups.
 
