@@ -25,7 +25,8 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no window/network | `make test-firefox` (`headless`, `page`) |
+| Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
+| Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -33,7 +34,7 @@ claimed.
 | QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
 | Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |
 | Blitz headless renderer | Prototype, test-gated reference path | `make test-blitz` / `test-blitz-uefi` |
-| Firefox window (X11/Wayland), X11 or Broadway server | Not present | none |
+| X11, XWayland or Broadway server | Not present; the blank Firefox Wayland window M1 is the only window proof | none |
 | EGL/GBM/GLES/Vulkan for Firefox or WebKit | Not present | none |
 | Firefox, Zen, WebKitGTK as supported browsers | Not supported | — |
 
@@ -171,8 +172,9 @@ The harness does not treat a blocked startup as a pass:
 Consequently, on the recorded evidence, `make test-firefox` cannot be a green
 gate: version passes on the tested BIOS paths but not every backend, and the
 headless blank/page stages are blocked in FFS2 commit metadata.
-There is no Firefox window, X11/Wayland surface, tabs, cookies, certificates
-from a rendered page, Zen run or site compatibility claim.
+The blank Firefox Wayland `xdg_toplevel` M1 is proven on BIOS/QEMU TCG. There
+is no X11 surface, page content, tabs, cookies, certificates from a rendered
+page, Zen run or site compatibility claim.
 
 Evidence: `tests/firefox/firefox_test.py` (`headless`, `page`, `all`),
 `tests/firefox/README.md`, `tests/firefox/evidence-2026-11-23.txt`,

@@ -123,15 +123,23 @@ mapped a blank `xdg_toplevel`; QMP scanout pixels exist inside the mapped
 rectangle.  This is **not** a page-render, network, input, NSS-trust, Zen,
 GTK-desktop or GPU claim.
 
-**Merged-main status (2026-11-24):** this PASS was captured on the isolated
-`firefox-window` branch. After merging it onto current main with the
-XSAVE/exec-string changes, a TCG retry connected Firefox and bound the
-compositor globals but then timed out waiting for the `xdg_toplevel` map.
-A fresh baseline worktree at branch commit `e412a2f4` also timed out under
-the same concurrent TCG load, so this is environmental rather than a
-merge-induced regression. Treat the window gate as **pending on merged main**
-until it is rerun; the committed QMP evidence remains branch evidence, not a
-merged-main claim.
+**Merged-main status (2026-11-25): PASS.** `make test-firefox-window` on the
+merged auth/browser/network/fork main (kernel 13,716,064 B) mapped the real
+Firefox toplevel: 1280x800 scanout, `title="Mozilla Firefox"`,
+`app_id="firefox"`, surface 41 at (16,48) 1128x861; lower 60% near-white
+95.38%, top chrome non-white 21.98%, outside-rectangle non-white 100%, no
+headless banner, X11 fallback, `WAYLAND-ERROR` or shm failure. This is still
+a blank `about:blank` window: no page content, network/TLS, NSS trust, input,
+Zen, GTK-desktop, GPU or physical-hardware claim.
+
+Fresh merged-main evidence is committed under
+`tests/firefox/evidence-2026-11-25/`:
+
+| File | sha256 |
+|---|---|
+| `window-map.png` (1280x800) | `2ce58979f65e289064e8764e4c4c6094460414366612cedf0a5ab72dd22060ff` |
+| `window-map.log` | `82a17d05e2296ea5fe777ee05134d02e6c3dafa9c16f2825d72a64e9a94557d8` |
+| `window-map.json` | `f7e4e27c7f30dddd29707d1271f1e2f8b11a23878bf1b1383be5485e8bae5bbc` |
 
 Exact evidence command (BIOS-only; `QEMU_SLOTS=1`, private work dirs):
 

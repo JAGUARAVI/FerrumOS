@@ -238,10 +238,12 @@ The user's explicit steering for this repository:
   PTY/job-control are implemented; seccomp strict and classic-BPF filter
   modes, `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4
   toolkit windows and a bounded file-backed page cache are implemented; X11
-  and Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version`
+  remains absent, while the Firefox 160.0.1 Wayland window M1 now maps a
+  blank `about:blank` xdg_toplevel on the merged BIOS/QEMU TCG image
+  (q35/virtio-gpu, 1280x800 QMP pixels). Firefox 160.0.1 `firefox-bin --version`
   passes on the tested BIOS + virtio-blk + FFS2 and BIOS + ATA paths and
   Firefox gets a writable profile; the NSS SQL DB is staged and
-  host-queryable, but guest NSS-open assertions, windows and Zen are absent.
+  host-queryable, but guest NSS-open assertions and Zen remain absent.
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
   read ok); the old PIO stall is gone. Current main (native dynamic + shell UX
   + epoll refs) passes the headless about:blank stage on BIOS with a 1200 s
@@ -249,10 +251,10 @@ The user's explicit steering for this repository:
   combined page-cache+FFS2 build passed the local three-colour page stage:
   1366x768, 8.6% non-background, exit 0, shell returned. The AF_UNIX peer-close
   fix reduces the old warnings to one non-fatal EPIPE line; no Chromium pipe
-  error remains. That is real page pixels, not a window or network/render-parity
-  claim. A 1200 s pre-page-cache page command still timed out in FFS2
-  commit/refcount work; a 180 s run never reached userspace. No
-  window/network-page or render-parity claim. See `docs/COMPAT.md`,
+  error remains. That is real page pixels plus the blank Wayland window M1,
+  not a page/network or Firefox render-parity claim. A 1200 s pre-page-cache
+  page command still timed out in FFS2 commit/refcount work; a 180 s run never
+  reached userspace. No page/network-page or render-parity claim. See `docs/COMPAT.md`,
   `tests/firefox/README.md` and `tests/firefox/evidence-2026-11-24/`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
