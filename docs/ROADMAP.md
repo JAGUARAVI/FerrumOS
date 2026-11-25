@@ -209,6 +209,12 @@ prototypes and recommended this order:
   builder, v2 metadata sidecars and a canonical unsigned `index.json`; guest
   index/sidecar consumption, remote repositories, signatures, version
   constraints and dependency solving are absent.
+- Native C/C++/Rust SDK (post-alpha): host cross-toolchain and bounded guest
+  wrappers that emit native-ABI ELFs linked with the FerrumOS sysroot, plus a
+  syscall-backed minimal libc/C++ runtime and a `ferrum` Rust crate. The
+  generated program must use native syscalls, not the Linux ABI; full libc/
+  libc++/Rust std, exceptions, in-guest self-hosting and dynamic linking are
+  later milestones and not claimed.
 - cgroups/resource control, per-user process limits and OOM policy.
 - Browser/JS/shell sandboxing and resource limits.
 - Installer, update path, recovery environment and a stable on-disk ABI.
