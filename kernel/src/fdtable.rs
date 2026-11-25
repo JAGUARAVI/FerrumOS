@@ -130,8 +130,11 @@ pub struct OpenFile {
     pub gen: u32,
     pub refs: AtomicU32,
     pub kind: u8,
-    pub pipe: u8,
-    pub _pad: u16,
+    pub _pad0: u8,
+    /// Kernel object id (pipe/eventfd/timerfd/epoll/socket/...) as `u16`.
+    /// It was `u8`, which made 256 a hard ceiling shared by every object
+    /// table at once; see docs/LINUX_ABI.md "Object ids are u16".
+    pub pipe: u16,
     pub node: u16,
     pub _pad2: u16,
     /// Generation of the VFS node at open time; stale fds fail after reuse.
@@ -227,7 +230,7 @@ fn next_generation() -> u32 {
 
 /// Allocate a new open file description with one reference.  `kind` is one of
 /// the `pipe::FD_*` constants, `net::FD_SOCKET`, or a console kind above.
-pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut OpenFile {
+pub unsafe fn open_new(kind: u8, pipe_id: u16, node: u16, flags: u32) -> *mut OpenFile {
     let p = heap::kzalloc(core::mem::size_of::<OpenFile>()) as *mut OpenFile;
     if p.is_null() {
         return ptr::null_mut();
@@ -245,8 +248,8 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
             gen: next_generation(),
             refs: AtomicU32::new(1),
             kind,
+            _pad0: 0,
             pipe: pipe_id,
-            _pad: 0,
             node,
             _pad2: 0,
             node_gen: if kind == pipe::FD_FILE {
@@ -286,7 +289,7 @@ pub unsafe fn open_ref(open: *mut OpenFile) {
 
 /// Release one object reference of a given descriptor kind.  Shared by
 /// `open_put` and by IPC setup paths that fail before an `OpenFile` exists.
-pub unsafe fn release_kind(kind: u8, id: u8) {
+pub unsafe fn release_kind(kind: u8, id: u16) {
     match kind {
         pipe::FD_PIPE_READ => pipe::close_read(id),
         pipe::FD_PIPE_WRITE => pipe::close_write(id),
@@ -296,7 +299,8 @@ pub unsafe fn release_kind(kind: u8, id: u8) {
         pipe::FD_PTY_SLAVE => crate::pty::release(id, false),
         net::FD_SOCKET => net::socket_close(id),
         pipe::FD_INOTIFY => crate::inotify::release(id),
-        pipe::FD_PIDFD => crate::pidfd::release(id),
+        // The pidfd table still indexes with a u8 at exactly 256 slots.
+        pipe::FD_PIDFD => crate::pidfd::release(id as u8),
         pipe::FD_SIGNALFD => crate::linux::signalfd_release(id),
         crate::linux::FD_EVENTFD => crate::linux::eventfd_release(id),
         crate::linux::FD_TIMERFD => crate::linux::timerfd_release(id),
