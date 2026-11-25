@@ -37,6 +37,7 @@ int main(int argc, char **argv)
     int argi = 1;
     int singleprocess = 0;
     int nosandbox = 0;
+    int gfxlog = 0;
     /* Diagnostic-only render fallback.  The about:blank and local-page gates
      * both use the default multi-process, sandboxed path; the page gate fails
      * if this flag is present because it must prove the live content-process
@@ -47,6 +48,12 @@ int main(int argc, char **argv)
     }
     if (argi < argc && strcmp(argv[argi], "--ferrum-no-content-sandbox") == 0) {
         nosandbox = 1;
+        argi++;
+    }
+    /* Diagnostic only: turn on Gecko's graphics logging so a content process
+     * that never starts a renderer says why. */
+    if (argi < argc && strcmp(argv[argi], "--ferrum-gfxlog") == 0) {
+        gfxlog = 1;
         argi++;
     }
     if (argi >= argc) {
@@ -109,6 +116,12 @@ int main(int argc, char **argv)
     put("MOZ_DISABLE_GPU_PROCESS", "1");
     put("MOZ_CRASHREPORTER_DISABLE", "1");
     put("MOZ_SANDBOX_LOGGING", "1");
+    if (gfxlog) {
+        put("MOZ_LOG", "WebRender:5,gfxConfig:5,Compositor:5,GFX:4");
+        /* The content sandbox only permits writes under /tmp/cache/, so the
+         * log destination must live there or every process fails to create it. */
+        put("MOZ_LOG_FILE", "/tmp/cache/gfx.log");
+    }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");
     drop("MOZ_FORCE_DISABLE_E10S");
     if (singleprocess) {

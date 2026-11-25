@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FerrumOS no-text window page</title>
+<style>
+  /* Diagnostic fixture: the same three saturated blocks as window-page.html
+     but with no text at all.  If this paints in the multi-process content
+     process while window-page.html does not, the blocker is content-process
+     font lookup, not frame transport.  It is never used by a gate. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ffffff;
+  }
+  #blocks { display: flex; width: 100%; height: 100%; }
+  #blocks div { flex: 1 1 0; }
+  #red   { background: #d00000; }
+  #green { background: #00a000; }
+  #blue  { background: #0000d0; }
+</style>
+</head>
+<body>
+<div id="blocks">
+  <div id="red"></div>
+  <div id="green"></div>
+  <div id="blue"></div>
+</div>
+</body>
+</html>

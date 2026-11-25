@@ -66,6 +66,10 @@ HDR_OFF = 0x1F00
 PROFILE = "/disk/firefox-profile/default"
 PAGE_URL = "file:///disk/firefox-test.html"
 WINDOW_PAGE_URL = "file:///disk/window-page.html"
+# Diagnostic only: the same three colour blocks with no text, to separate
+# "the content process cannot load fonts" from "frames never arrive".
+if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
+    WINDOW_PAGE_URL = "file:///disk/window-page-notext.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -817,12 +821,14 @@ WINDOW_SANDBOX_LOG_MARKERS = (
 
 
 def window_launch_cmd(url: str, singleprocess: bool = False,
-                      nosandbox: bool = False) -> str:
+                      nosandbox: bool = False, gfxlog: bool = False) -> str:
     mode = ""
     if singleprocess:
         mode = "--ferrum-singleprocess "
     elif nosandbox:
         mode = "--ferrum-no-content-sandbox "
+    if gfxlog:
+        mode += "--ferrum-gfxlog "
     return ("linux-spawn /disk/bin/moz-launch " + mode
             + "/disk/firefox/firefox-bin "
             "--no-remote --width 1024 --height 720 "
@@ -845,6 +851,11 @@ elif os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1":
     # Diagnostic A/B: e10s stays on (a separate content process), the sandbox
     # does not.  Never a gate pass.
     WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, nosandbox=True)
+elif os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
+    # Diagnostic: normal multi-process sandboxed launch plus Gecko graphics
+    # logging.  Produces a failing run, but its serial log explains why the
+    # content process never renders.
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, gfxlog=True)
 else:
     WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL)
 WINDOW_COMPOSITOR_CMD = (
@@ -1164,6 +1175,42 @@ def window_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
         "outside_nonwhite_pct": round(100.0 * outside_frac, 2),
         "ppm": ppm,
     }
+
+
+def window_page_blocks_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Diagnostic-only proof for the no-text fixture.
+
+    Counts the three saturated blocks inside the visible toplevel without
+    requiring the white text band, so a run can answer "do colour blocks in a
+    content process reach the screen?" independently of fonts.
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    if (sw, sh) != (1280, 800):
+        raise Fail(f"window-page: QMP scanout is {sw}x{sh}, expected 1280x800")
+    x, y, ww, hh = rect
+    vx0, vy0 = max(0, x), max(0, y)
+    vx1, vy1 = min(sw, x + ww), min(sh, y + hh)
+    wants = {"red": WINDOW_PAGE_RED, "green": WINDOW_PAGE_GREEN,
+             "blue": WINDOW_PAGE_BLUE}
+    counts = {n: 0 for n in wants}
+    area = 0
+    for yy in range(vy0, vy1):
+        base = yy * sw
+        for xx in range(vx0, vx1):
+            o = (base + xx) * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            area += 1
+            for n, want in wants.items():
+                if (abs(r - want[0]) <= WINDOW_PAGE_TOL
+                        and abs(g - want[1]) <= WINDOW_PAGE_TOL
+                        and abs(b - want[2]) <= WINDOW_PAGE_TOL):
+                    counts[n] += 1
+    need = max(1, int(area * 0.01))
+    short = {n: c for n, c in counts.items() if c < need}
+    if short:
+        raise Fail("window-page: no-text blocks missing inside the visible "
+                   f"toplevel: got {counts}, need >= {need} px each")
+    return {"blocks": counts, "visible_px": area}
 
 
 def window_page_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
@@ -1506,7 +1553,8 @@ def run_window_stage(image: str, timeout: float,
         # broker denial of its only document read.
         diag_single = os.environ.get("FERRUM_FIREFOX_PAGE_SINGLEPROCESS") == "1"
         diag_nosandbox = os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1"
-        if (diag_single or diag_nosandbox) and page:
+        diag_gfxlog = os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1"
+        if (diag_single or diag_nosandbox or diag_gfxlog) and page:
             # Diagnostic-only: the pre-e10s fallback has no content process,
             # so it cannot carry the sandbox proof.  Never a gate pass.
             report["sandbox"] = {"claim": False,
@@ -1574,7 +1622,11 @@ def run_window_stage(image: str, timeout: float,
                                "before the page pixels appeared")
             try:
                 if page:
-                    proof = window_page_pixel_proof(ppm_path, top["rect"])
+                    if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
+                        # Diagnostic-only fixture: colour blocks, no text.
+                        proof = window_page_blocks_proof(ppm_path, top["rect"])
+                    else:
+                        proof = window_page_pixel_proof(ppm_path, top["rect"])
                 else:
                     proof = window_pixel_proof(ppm_path, top["rect"])
             except Fail as e:
@@ -1587,6 +1639,18 @@ def run_window_stage(image: str, timeout: float,
                                f"within {WINDOW_PAGE_SETTLE:.0f}s: {last_error}")
                 continue
             break
+        if os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
+            # Diagnostic-only: pull Gecko's graphics log out of the guest so a
+            # failing run explains itself instead of just reporting blank
+            # pixels.
+            for path in ("/tmp/cache/gfx.log", "/tmp/gfx.log"):
+                q.send(f"cat {path}")
+                gfx = q.read_until(SHELL_PROMPT, 120)
+                serial += gfx
+                text = gfx.decode("utf-8", "replace")
+                if "does not exist" not in text and len(text) > 200:
+                    report["gfx_log"] = text[-200000:]
+                    break
         report.pop("page_last_error", None)
         report["pixels"] = proof
         report["png"] = png_path
