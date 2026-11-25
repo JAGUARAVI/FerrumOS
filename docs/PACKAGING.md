@@ -433,6 +433,8 @@ Base images:
 ```sh
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 make
+make build/diskbin/wayland build/diskbin/wayland-native \
+     build/diskbin/wlclient-native build/diskbin/ferrum-desktop
 make test
 make verify
 make test-pkg-host          # host builder/index tests, no QEMU
