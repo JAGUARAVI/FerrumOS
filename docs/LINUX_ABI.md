@@ -439,8 +439,11 @@ reports one event per readiness transition, `EPOLLONESHOT` disarms until `EPOLL_
 and accepts but ignores the signal mask. `eventfd` supports the semaphore mode. `timerfd` supports
 one-shot and interval timers with absolute/relative time; expiration counts are readable. `signalfd`
 is described in §3.3. All of these are pollable, and a closed descriptor is `EBADF` in `epoll_ctl`.
-The fixed eventfd/timerfd/epoll tables (8/8/32) release their slots on the
-last close.  Epoll entries now own an open-file-description reference and poll
+The eventfd/timerfd/epoll tables release their slots on the last close.
+`eventfd` and `timerfd` are bounded by their `u8` id space (256 objects each);
+`epoll` allows 256 objects of 128 watched descriptors each.  Those bounds are
+machine-wide, not per-process, so they are a shared resource — see §13.1.
+Epoll entries now own an open-file-description reference and poll
 that reference, so closing the original descriptor (and reusing its fd number
 or eventfd slot) cannot retarget a watch.  `fileabi_probe.c` creates/closes
 24 eventfds, 24 timerfds and 48 epoll objects and checks that a closed watched
@@ -890,10 +893,12 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    `sigaltstack` is stored but only partially used. `PR_SET_PDEATHSIG` is a no-op.
 5. **Scheduling.** Ring-3 tasks are BSP-pinned to CPU 0; no RT/deadline scheduler, no full CFS
    weight, no cross-CPU balancing or Linux-task SMP. `nice` maps to a coarse bucket.
-6. **IPC bounds.** Fixed tables (128 AF_UNIX endpoints, 64 SysV objects of each kind, 64
-   mqueues, 16 POSIX timers, 32 epoll instances, 8 eventfd/timerfd, 32 signalfd/pidfd, 8
-   inotify instances). eventfd/timerfd/epoll slots are not reclaimed on close. No SysV
-   `IPC_INFO`/`*_INFO`; no mqueue filesystem or `SIGEV_THREAD`. io_uring lacks
+6. **IPC bounds.** Every IPC object table is a fixed machine-wide array rather than a
+   per-process, RAM-derived limit (§13.1). Current sizes: 128 AF_UNIX endpoints, 64 SysV
+   objects of each kind, 64 mqueues, 16 POSIX timers, 32 signalfd, 32 pidfd, 8 inotify
+   instances, 256 epoll instances of 128 watches, 256 eventfd and 256 timerfd. eventfd,
+   timerfd and epoll slots are reclaimed on last close. No SysV `IPC_INFO`/`*_INFO`; no
+   mqueue filesystem or `SIGEV_THREAD`. io_uring lacks
    SQPOLL/IOPOLL, chains, cancellation, provided buffers and worker offload. AF_UNIX has no
    `SCM_PIDFD` or credential namespace mapping.
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
@@ -918,6 +923,59 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
     and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
     semantic completeness. The partial arms are in §12; `ioctl` is a driver-specific subset
     (console, PTY, evdev, DRM/KMS, audio), not a generic Linux ioctl range.
+
+### 13.1 Machine-wide fixed tables
+
+These tables are **global to the kernel**, not per-process. Linux scales the equivalent
+limits from RAM or makes them per-user/per-process; here one application can therefore
+starve every other one, and the caller sees a `clone(2)`/`open(2)`-class `errno` that most
+programs treat as fatal. The Firefox e10s work found three that a normal browser window
+exhausts, which is why they are listed with the measured evidence.
+
+| Table (`file:constant`) | Size | Exhausted call → errno |
+| --- | --- | --- |
+| `sched.rs:MAX_TASKS` (`vmm.rs` follows) | 320 | `clone`/`clone3` → `ENOMEM` |
+| `linux.rs:EVENTFD_MAX` | 256 | `eventfd2` → `EMFILE` |
+| `linux.rs:TIMERFD_MAX` | 256 | `timerfd_create` → `EMFILE` |
+| `linux.rs:EPOLL_MAX` | 256 | `epoll_create1` → `EMFILE` |
+| `linux.rs:EPOLL_ENTRIES` (per object) | 128 | `epoll_ctl(ADD)` → `ENOSPC` |
+| `pipe.rs:MAX_PIPES` | 128 | `pipe2` → `ENFILE` |
+| `unix_socket.rs:MAX_ENDPOINTS` | 128 | `socket(AF_UNIX)`/`socketpair` → `ENOMEM` |
+| `net.rs:MAX_SOCKETS` | 64 | `socket(AF_INET)` → `ENOMEM` |
+| `inotify.rs:MAX_INSTANCES` | 8 | `inotify_init1` → `EMFILE` |
+| `linux.rs:POSIX_TIMER_MAX` | 16 | `timer_create` → `EAGAIN` |
+| `linux.rs:SIGNALFD_MAX` | 32 | `signalfd4` → `EMFILE` |
+| `pidfd.rs:MAX_PIDFDS` | 32 | `pidfd_open` → `EMFILE` |
+| `locks.rs:MAX_RECORD_LOCKS` / `MAX_FLOCK` | 128 / 64 | `fcntl(F_SETLK)` → `ENOLCK` |
+| `linux.rs:AIO_MAX_CONTEXTS` | 4 | `io_setup` → `EAGAIN` |
+| `io_uring.rs:MAX_RINGS` | 16 | `io_uring_setup` → `ENOMEM` |
+| `sysv_ipc.rs:MAX_SHM`/`MAX_SEM`/`MAX_MSG`/`MAX_ATTACH` | 64/64/64/128 | `shmget`/`semget`/`msgget` → `ENOSPC` |
+| `mqueue.rs:MAX_QUEUES` | 64 | `mq_open` → `ENOSPC` |
+| `memfd.rs:MAX_MEMFDS` | 256 | `memfd_create` → `ENOMEM` |
+| `pty.rs:MAX_PTYS` | 8 | `open("/dev/ptmx")` → `ENXIO` |
+| `mount.rs:MAX_MOUNTS` | 8 | `mount` → `ENOSPC` |
+| `drm.rs:MAX_DRM_CLIENTS` | 16 | DRM master/auth → `ENOSPC` |
+| `audio.rs:MAX_CLIENTS` | 8 | `open("/dev/audio")` → `EBUSY` |
+| `vfs.rs:MAX_NODES` | 1024 | create/mkdir → `ENOSPC` |
+
+Measured evidence for the three fixed here (Firefox 160.0.1, q35/TCG, 2 GiB guest):
+
+* `MAX_TASKS`: 124 of 128 slots live (UI + socket + RDD + forkserver), so the content
+  process's `clone` failed with `linux: fork create_user_frame failed free=1600364 KiB` —
+  1.5 GiB still free, so not memory. Gecko dereferenced the failed thread's null result and
+  the content process died as a zombie (`ps` `state=5`), which is why the multi-process page
+  never painted. Raising the table to 320 made `make test-firefox-window` report 60 sandboxed
+  tasks (was 58) with a live `Web Content` process; see `COMPAT.md`.
+* `EVENTFD_MAX`: `eventfd2` returned `EMFILE` (`nr=290 errno=24`) during content startup.
+* `EPOLL_MAX`/`EPOLL_ENTRIES`: one epoll instance per Gecko IPC/event-loop thread, each
+  watching its transport pair plus every worker signal pipe.
+
+The `Epoll.hot` bitmap widened to `u128` with `EPOLL_ENTRIES`: `1u16 << i` silently aliased
+every slot past 15, so the entry count and the bitmap width must move together.
+
+Remaining risk is concentrated in `MAX_PIPES`, `MAX_ENDPOINTS`, `MAX_SOCKETS`,
+`inotify::MAX_INSTANCES` and the small PTY/mount tables; they are not yet per-process or
+RAM-derived, and `vfs::MAX_NODES` is an architectural 1024-node tree rather than a tunable.
 
 ## 14. Reproduce
 
