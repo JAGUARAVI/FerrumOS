@@ -112,6 +112,10 @@ The user's explicit steering for this repository:
   because QEMU 8.2 HMP has no `input-send-event`; PS/2
   `mouse_move`/`mouse_button` is only the fallback when `info mice` has no
   tablet. See `docs/DRIVERS.md`.
+- Alpha release assets are assembled by `tools/alpha_release.py`
+  (base/desktop/Firefox images, optional `.fpkg` repo, `SHA256SUMS`,
+  opt-in GitHub pre-release) and the final suites by
+  `tools/release_gate.py`; `docs/PACKAGING.md` is the asset manifest.
 - Serial expectations live in `tests/cases.txt`; the harness itself is
   `tools/test_qemu.py` (supports `--selftest`, `--commands`, `--screenshot`).
   For one focused case use `--commands FILE` from the repo root; keep
