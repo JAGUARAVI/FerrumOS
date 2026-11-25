@@ -60,7 +60,7 @@ static mut MEMFDS: [Option<Box<MemFd>>; MAX_MEMFDS] = [const { None }; MAX_MEMFD
 /// address space is destroyed.
 struct MapRef {
     pml4: u64,
-    id: u8,
+    id: u16,
     pages: u32,
     /// Virtual range of the mapping; 0 when only whole-space accounting is
     /// known (legacy `add_mapping` callers pass 0).  `munmap` uses it to
@@ -71,7 +71,7 @@ struct MapRef {
 
 static mut MAPREFS: [Option<Box<MapRef>>; 4096] = [const { None }; 4096];
 
-pub fn create(_flags: u32, allow_sealing: bool) -> Option<u8> {
+pub fn create(_flags: u32, allow_sealing: bool) -> Option<u16> {
     let _g = MEMFD_LOCK.lock();
     for i in 0..MAX_MEMFDS {
         let free = match unsafe { &MEMFDS[i] } {
@@ -89,13 +89,13 @@ pub fn create(_flags: u32, allow_sealing: bool) -> Option<u8> {
                     pages: Vec::new(),
                 }));
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub fn retain(id: u8) {
+pub fn retain(id: u16) {
     let _g = MEMFD_LOCK.lock();
     if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
         if m.used {
@@ -104,7 +104,7 @@ pub fn retain(id: u8) {
     }
 }
 
-pub fn release(id: u8) {
+pub fn release(id: u16) {
     let mut pages: Vec<u64> = Vec::new();
     let mut free_slot = false;
     {
@@ -135,12 +135,12 @@ pub fn release(id: u8) {
 /// `mmap` registered a shared view.  The count is released when the address
 /// space dies (`unmap_space`), not on `munmap` (there is no page-level unmap
 /// accounting yet).
-pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
+pub fn add_mapping(pml4: u64, id: u16, pages: u32) {
     add_mapping_range(pml4, id, pages, 0, 0)
 }
 
 /// Register a shared memfd view together with its virtual range.
-pub fn add_mapping_range(pml4: u64, id: u8, pages: u32, start: u64, end: u64) {
+pub fn add_mapping_range(pml4: u64, id: u16, pages: u32, start: u64, end: u64) {
     let _g = MEMFD_LOCK.lock();
     if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
         if m.used {
@@ -167,7 +167,7 @@ pub unsafe fn unmap_range(pml4: u64, start: u64, end: u64) {
     if end <= start {
         return;
     }
-    let mut released: Vec<(u8, u32)> = Vec::new();
+    let mut released: Vec<(u16, u32)> = Vec::new();
     {
         let _g = MEMFD_LOCK.lock();
         for slot in MAPREFS.iter_mut() {
@@ -212,7 +212,7 @@ pub unsafe fn unmap_range(pml4: u64, start: u64, end: u64) {
 /// memfd object's mapping count correct so neither address space frees pages
 /// that the other still maps.
 pub fn clone_space_refs(src: u64, dst: u64) -> bool {
-    let mut refs: Vec<(u8, u32, u64, u64)> = Vec::new();
+    let mut refs: Vec<(u16, u32, u64, u64)> = Vec::new();
     {
         let _g = MEMFD_LOCK.lock();
         unsafe {
@@ -254,7 +254,7 @@ pub fn clone_space_refs(src: u64, dst: u64) -> bool {
 
 /// Drop mapping references owned by a dying Linux address space.
 pub unsafe fn unmap_space(pml4: u64) {
-    let mut released: Vec<(u8, u32)> = Vec::new();
+    let mut released: Vec<(u16, u32)> = Vec::new();
     {
         let _g = MEMFD_LOCK.lock();
         for slot in MAPREFS.iter_mut() {
@@ -289,7 +289,7 @@ pub unsafe fn unmap_space(pml4: u64) {
     }
 }
 
-fn release_zero(id: u8) {
+fn release_zero(id: u16) {
     let mut pages: Vec<u64> = Vec::new();
     {
         let _g = MEMFD_LOCK.lock();
@@ -318,7 +318,7 @@ fn release_zero(id: u8) {
 /// The caller must already hold `MEMFD_LOCK`: `IrqSpinLock` is not reentrant,
 /// so taking it here would deadlock `add_seals`.  The scan walks `MAPREFS`
 /// in place (no allocation) for the same reason.
-fn has_writable_mapping_locked(id: u8) -> bool {
+fn has_writable_mapping_locked(id: u16) -> bool {
     unsafe {
         for slot in MAPREFS.iter() {
             let Some(m) = slot else { continue };
@@ -339,7 +339,7 @@ fn has_writable_mapping_locked(id: u8) -> bool {
     false
 }
 
-pub fn size(id: u8) -> u64 {
+pub fn size(id: u16) -> u64 {
     let _g = MEMFD_LOCK.lock();
     match unsafe { MEMFDS.get(id as usize) } {
         Some(Some(m)) if m.used => m.size,
@@ -347,7 +347,7 @@ pub fn size(id: u8) -> u64 {
     }
 }
 
-pub fn get_seals(id: u8) -> Option<u32> {
+pub fn get_seals(id: u16) -> Option<u32> {
     let _g = MEMFD_LOCK.lock();
     match unsafe { MEMFDS.get(id as usize) } {
         Some(Some(m)) if m.used => Some(m.seals),
@@ -355,7 +355,7 @@ pub fn get_seals(id: u8) -> Option<u32> {
     }
 }
 
-pub fn add_seals(id: u8, seals: u32) -> Result<(), i32> {
+pub fn add_seals(id: u16, seals: u32) -> Result<(), i32> {
     const EPERM: i32 = -1;
     const EINVAL: i32 = -22;
     if seals & !F_SEAL_ALL != 0 {
@@ -385,7 +385,7 @@ pub fn add_seals(id: u8, seals: u32) -> Result<(), i32> {
 
 /// Resize.  `ftruncate` on a memfd grows with zero pages and shrinks by
 /// freeing the pages beyond the new end.
-pub fn truncate(id: u8, len: u64) -> Result<(), i32> {
+pub fn truncate(id: u16, len: u64) -> Result<(), i32> {
     const EINVAL: i32 = -22;
     const EPERM: i32 = -1;
     const EFBIG: i32 = -27;
@@ -433,7 +433,7 @@ fn page_for_locked(m: &mut MemFd, index: usize) -> Option<u64> {
     Some(m.pages[index])
 }
 
-pub fn page_for(id: u8, index: usize) -> Option<u64> {
+pub fn page_for(id: u16, index: usize) -> Option<u64> {
     let _g = MEMFD_LOCK.lock();
     let m = match unsafe { MEMFDS.get_mut(id as usize) } {
         Some(Some(m)) if m.used => m,
@@ -442,7 +442,7 @@ pub fn page_for(id: u8, index: usize) -> Option<u64> {
     page_for_locked(m, index)
 }
 
-pub fn read(id: u8, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+pub fn read(id: u16, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
     const EINVAL: i32 = -22;
     let _g = MEMFD_LOCK.lock();
     let m = match unsafe { MEMFDS.get_mut(id as usize) } {
@@ -473,7 +473,7 @@ pub fn read(id: u8, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
     Ok(n)
 }
 
-pub fn write(id: u8, offset: u64, data: &[u8]) -> Result<usize, i32> {
+pub fn write(id: u16, offset: u64, data: &[u8]) -> Result<usize, i32> {
     const EINVAL: i32 = -22;
     const EPERM: i32 = -1;
     const ENOSPC: i32 = -28;
@@ -518,7 +518,7 @@ pub fn write(id: u8, offset: u64, data: &[u8]) -> Result<usize, i32> {
 
 /// Seal check done before taking the lock in `write` (which then repeats the
 /// mutable checks).  Kept separate so `add_seals` and `write` cannot deadlock.
-fn checks_seals(id: u8, _offset: u64, _len: usize) -> Result<(), i32> {
+fn checks_seals(id: u16, _offset: u64, _len: usize) -> Result<(), i32> {
     let _g = MEMFD_LOCK.lock();
     match unsafe { MEMFDS.get(id as usize) } {
         Some(Some(m)) if m.used => {

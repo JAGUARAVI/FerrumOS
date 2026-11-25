@@ -240,7 +240,7 @@ pub fn queue_pgrp(pgid: u32, sig: u64) -> usize {
 /// stops a background writer only with TOSTOP.  A caught signal makes the
 /// current call fail with EINTR; a blocked/ignored SIGTTIN fails the read with
 /// EIO and a blocked/ignored SIGTTOU lets the write proceed.
-pub fn background_gate(id: u8, is_write: bool) -> i64 {
+pub fn background_gate(id: u16, is_write: bool) -> i64 {
     let pid = sched::current_pid();
     let my_pgrp = unsafe { sched::get_pgid(pid) };
     loop {

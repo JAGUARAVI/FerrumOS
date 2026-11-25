@@ -24,7 +24,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 const NAME_MAX: usize = 64;
-const MAX_QUEUES: usize = 64;
+const MAX_QUEUES: usize = 256;
 const MAX_MSG: usize = 16;
 const MAX_MSGSIZE: usize = 8192;
 const DEFAULT_MAXMSG: usize = 10;
@@ -173,7 +173,7 @@ fn header(qid: u16, seq: u32) -> [u8; 16] {
 
 /// Read and validate the queue header stored in a memfd.  Returns `None` when
 /// the descriptor is not an mqueue handle (closed/reused/truncated memfd).
-fn probe_fd(id: u8) -> Option<(u16, u32)> {
+fn probe_fd(id: u16) -> Option<(u16, u32)> {
     let mut b = [0u8; 16];
     let n = memfd::read(id, 0, &mut b).ok()?;
     if n != 16 {
@@ -195,7 +195,7 @@ fn probe_fd(id: u8) -> Option<(u16, u32)> {
 unsafe fn gc_locked() {
     for i in 0..FDS.len() {
         let Some(e) = FDS[i] else { continue };
-        let ok = match probe_fd(i as u8) {
+        let ok = match probe_fd(i as u16) {
             Some((qid, seq)) => {
                 qid == e.qid
                     && seq == e.qseq
@@ -227,7 +227,7 @@ fn queue_has_fd_locked(qid: u16, seq: u32) -> bool {
     }
 }
 
-unsafe fn lookup_fd_locked(id: u8) -> Result<MqFd, i32> {
+unsafe fn lookup_fd_locked(id: u16) -> Result<MqFd, i32> {
     let Some(e) = FDS.get(id as usize).and_then(|x| *x) else {
         return Err(EBADF);
     };
@@ -437,7 +437,7 @@ pub fn unlink(name: &[u8]) -> Result<i32, i32> {
 /// empty queue non-empty and `mq_notify` is armed.
 pub fn send(
     pml4: u64,
-    fd: u8,
+    fd: u16,
     msgp: u64,
     len: usize,
     prio: u32,
@@ -519,7 +519,7 @@ pub fn send(
 /// Receive the highest-priority message.  `buflen` must cover `mq_msgsize`.
 pub fn receive(
     pml4: u64,
-    fd: u8,
+    fd: u16,
     buf: u64,
     buflen: usize,
     prio_ptr: u64,
@@ -578,7 +578,7 @@ pub fn receive(
 }
 
 /// Register (`Some`) or clear (`None`) the queue's one-shot notification.
-pub fn notify(fd: u8, ev: Option<(u32, u32)>) -> Result<i32, i32> {
+pub fn notify(fd: u16, ev: Option<(u32, u32)>) -> Result<i32, i32> {
     unsafe {
         let _g = MQ_LOCK.lock();
         gc_locked();
@@ -617,7 +617,7 @@ pub fn reap() {
 /// Combined `mq_getsetattr` data path.  The descriptor's `O_NONBLOCK` flag
 /// lives in the shared open-file description, so the caller passes the
 /// current value and receives the updated value to store.
-pub fn getsetattr(fd: u8, newflags: Option<i64>, oldflags: i32) -> Result<([u8; 64], i32), i32> {
+pub fn getsetattr(fd: u16, newflags: Option<i64>, oldflags: i32) -> Result<([u8; 64], i32), i32> {
     unsafe {
         let _g = MQ_LOCK.lock();
         gc_locked();

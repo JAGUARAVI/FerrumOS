@@ -83,7 +83,7 @@ const _: () = assert!(
     FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 + 1 == DEVICES.len()
 );
 
-pub fn info(id: u8) -> Option<&'static DevInfo> {
+pub fn info(id: u16) -> Option<&'static DevInfo> {
     DEVICES.get(id as usize)
 }
 
@@ -93,7 +93,7 @@ pub fn info(id: u8) -> Option<&'static DevInfo> {
 /// `OpenFile::offset` and shared by dup/fork.  Returns `None` when the
 /// bounded DRM client table is full so the open fails instead of silently
 /// sharing another client's master/auth identity.
-pub fn open_desc(kind: u8, id: u8) -> Option<u64> {
+pub fn open_desc(kind: u8, id: u16) -> Option<u64> {
     if kind != crate::pipe::FD_DEV {
         return Some(0);
     }
@@ -105,7 +105,7 @@ pub fn open_desc(kind: u8, id: u8) -> Option<u64> {
 
 /// Release per-open driver state when the last reference to an `FD_DEV`
 /// description goes away (close, `close_range`, or process teardown).
-pub fn release_desc(kind: u8, id: u8, token: u64) {
+pub fn release_desc(kind: u8, id: u16, token: u64) {
     if kind != crate::pipe::FD_DEV {
         return;
     }
@@ -131,7 +131,7 @@ pub fn stat_node(idx: u16) -> Option<(u32, u32, u64)> {
     if node.is_dir {
         return Some((0o040755, 0, 0x1000 + idx as u64));
     }
-    let id = (node.dev - 1) as u8;
+    let id = node.dev - 1;
     let d = info(id)?;
     Some((d.mode, encode_rdev(d.major, d.minor), 0x2000 + id as u64))
 }
@@ -143,7 +143,7 @@ pub fn stat_path(path: &str) -> Option<(u32, u32, u64)> {
         return Some((0o20666, encode_rdev(5, 2), 0x3001));
     }
     if let Some(rest) = path.strip_prefix("/dev/pts/") {
-        if let Ok(n) = rest.parse::<u8>() {
+        if let Ok(n) = rest.parse::<u16>() {
             if crate::pty::exists(n) {
                 return Some((0o20666, encode_rdev(136, n as u16), 0x4000 + n as u64));
             }
@@ -203,7 +203,7 @@ pub fn populate() -> Result<(), &'static str> {
 
 /// Read readiness for `poll`/`select`/`epoll`.  `offset` is the open
 /// description's evdev sequence cursor.
-pub fn readiness(id: u8, offset: u64) -> Option<(bool, bool, bool)> {
+pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
     let d = info(id)?;
     Some(match d.role {
         ROLE_NULL | ROLE_ZERO | ROLE_FULL => (true, true, false),
@@ -221,7 +221,7 @@ pub fn readiness(id: u8, offset: u64) -> Option<(bool, bool, bool)> {
 }
 
 /// Whole bytes available to `FIONREAD`.
-pub fn fionread(id: u8, offset: u64) -> usize {
+pub fn fionread(id: u16, offset: u64) -> usize {
     match info(id).map(|d| d.role) {
         Some(ROLE_EVDEV) => {
             let d = &DEVICES[id as usize];
@@ -255,7 +255,7 @@ const EINTR: i64 = -4;
 /// `O_ACCMODE`, `offset` is its mutable object offset (the evdev sequence
 /// cursor) and `nonblock` selects `O_NONBLOCK` behaviour.
 pub unsafe fn read(
-    id: u8,
+    id: u16,
     acc: u32,
     offset: &mut u64,
     nonblock: bool,
@@ -388,7 +388,7 @@ pub unsafe fn read(
 }
 
 /// `write(2)` on a character device.
-pub unsafe fn write(id: u8, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
+pub unsafe fn write(id: u16, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
     let Some(d) = info(id) else {
         return EBADF;
     };
@@ -418,7 +418,7 @@ pub unsafe fn write(id: u8, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
 /// `ioctl(2)` on a character device.  `offset` is the open description's
 /// evdev sequence cursor.  Covers FIONREAD, evdev, DRM and the console
 /// window-size queries; everything else is `ENOTTY`.
-pub unsafe fn ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
+pub unsafe fn ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     let Some(d) = info(id) else {
         return -19; // ENODEV
     };
@@ -436,8 +436,8 @@ pub unsafe fn ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     }
     match d.role {
         ROLE_EVDEV => crate::evdev::ioctl(d.evdev, cmd, arg, pml4),
-        ROLE_DRM => crate::drm::ioctl_dev(id, offset, cmd, arg, pml4),
-        ROLE_DRM_RENDER => crate::drm::ioctl_dev(id, offset, cmd, arg, pml4),
+        ROLE_DRM => crate::drm::ioctl_dev(id as u8, offset, cmd, arg, pml4),
+        ROLE_DRM_RENDER => crate::drm::ioctl_dev(id as u8, offset, cmd, arg, pml4),
         ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
         ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
         ROLE_CONSOLE => {

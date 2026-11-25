@@ -91,10 +91,10 @@ const EIDRM: i32 = -43;
 const EFBIG: i32 = -27;
 
 /// Number of segment/queue/set slots per IPC kind.
-const MAX_SHM: usize = 64;
-const MAX_SEM: usize = 64;
-const MAX_MSG: usize = 64;
-const MAX_ATTACH: usize = 128;
+const MAX_SHM: usize = 256;
+const MAX_SEM: usize = 256;
+const MAX_MSG: usize = 256;
+const MAX_ATTACH: usize = 1024;
 
 /// Segment bytes, per-segment and system-wide.
 const SHM_MAX_SEG_BYTES: u64 = 16 * 1024 * 1024;

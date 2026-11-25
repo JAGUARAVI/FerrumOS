@@ -34,7 +34,7 @@ use crate::sched::fdtable;
 use crate::sync::IrqSpinLock;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
-pub const MAX_RINGS: usize = 16;
+pub const MAX_RINGS: usize = 64;
 pub const MAX_FILES: usize = 64;
 pub const MAX_BUFFERS: usize = 16;
 pub const MAX_POLLS: usize = 64;
@@ -77,7 +77,7 @@ const EBADF: i32 = -9;
 /// absolute), which is the layout `liburing` expects with SINGLE_MMAP.
 #[derive(Clone, Copy)]
 pub struct Setup {
-    pub id: u8,
+    pub id: u16,
     pub sq_entries: u32,
     pub cq_entries: u32,
     pub features: u32,
@@ -324,7 +324,7 @@ pub fn setup(entries: u32, cq_req: u32, flags: u32) -> Result<Setup, i32> {
     }
 
     Ok(Setup {
-        id: slot as u8,
+        id: slot as u16,
         sq_entries,
         cq_entries,
         features: IORING_FEAT_SINGLE_MMAP
@@ -350,7 +350,7 @@ pub fn setup(entries: u32, cq_req: u32, flags: u32) -> Result<Setup, i32> {
 
 /// Drop the last descriptor reference.  Pages stay alive while a user mapping
 /// still exists; the final `unmap_pages` then returns them to the PMM.
-pub unsafe fn release_fd(id: u8) {
+pub unsafe fn release_fd(id: u16) {
     if id as usize >= MAX_RINGS {
         return;
     }
@@ -406,12 +406,12 @@ unsafe fn free_pages_locked(r: &mut Ring) {
 
 /// True while the slot exists (including a dead ring whose pages are still
 /// mapped).  Used by the lifetime hooks and tests.
-pub fn alive(id: u8) -> bool {
+pub fn alive(id: u16) -> bool {
     let _g = RING_LOCK.lock();
     (id as usize) < MAX_RINGS && unsafe { RINGS[id as usize].used }
 }
 
-pub fn dead(id: u8) -> bool {
+pub fn dead(id: u16) -> bool {
     let _g = RING_LOCK.lock();
     (id as usize) < MAX_RINGS
         && unsafe { RINGS[id as usize].used && RINGS[id as usize].dead }
@@ -420,7 +420,7 @@ pub fn dead(id: u8) -> bool {
 /// Map one part of the ring into a Linux address space.  `off` is
 /// `IORING_OFF_SQ_RING`/`IORING_OFF_CQ_RING`/`IORING_OFF_SQES`; `len` has
 /// already been rounded up to a page by the mmap syscall.
-pub unsafe fn map_pages(pml4: u64, id: u8, base: u64, len: u64, off: u64) -> Result<(), i32> {
+pub unsafe fn map_pages(pml4: u64, id: u16, base: u64, len: u64, off: u64) -> Result<(), i32> {
     if id as usize >= MAX_RINGS || len == 0 || len & 0xfff != 0 {
         return Err(EINVAL);
     }
@@ -462,7 +462,7 @@ pub unsafe fn map_pages(pml4: u64, id: u8, base: u64, len: u64, off: u64) -> Res
 }
 
 /// Take one reference per page for a fork-cloned VMA.
-pub unsafe fn map_hold(id: u8, pages: u32) {
+pub unsafe fn map_hold(id: u16, pages: u32) {
     if id as usize >= MAX_RINGS || pages == 0 {
         return;
     }
@@ -475,7 +475,7 @@ pub unsafe fn map_hold(id: u8, pages: u32) {
 
 /// Drop `pages` mapping references.  The caller must have removed the PTEs
 /// first.  A dead ring is freed when its last mapping disappears.
-pub unsafe fn unmap_pages(id: u8, pages: u32) {
+pub unsafe fn unmap_pages(id: u16, pages: u32) {
     if id as usize >= MAX_RINGS || pages == 0 {
         return;
     }
@@ -491,7 +491,7 @@ pub unsafe fn unmap_pages(id: u8, pages: u32) {
 }
 
 /// Number of SQEs the user has published but the kernel has not consumed.
-pub unsafe fn sq_ready(id: u8) -> u32 {
+pub unsafe fn sq_ready(id: u16) -> u32 {
     let r = &RINGS[id as usize];
     if !r.used {
         return 0;
@@ -507,7 +507,7 @@ pub unsafe fn sq_ready(id: u8) -> u32 {
 
 /// Read the next SQE without advancing the SQ head.  An invalid SQ array
 /// index yields `valid = false` so the caller can post -EINVAL and consume it.
-pub unsafe fn peek_sqe(id: u8) -> Option<Sqe> {
+pub unsafe fn peek_sqe(id: u16) -> Option<Sqe> {
     let r = &RINGS[id as usize];
     if !r.used {
         return None;
@@ -553,7 +553,7 @@ pub unsafe fn peek_sqe(id: u8) -> Option<Sqe> {
 }
 
 /// Consume the SQE returned by `peek_sqe` and publish the new SQ head.
-pub unsafe fn sq_advance(id: u8) {
+pub unsafe fn sq_advance(id: u16) {
     let r = &mut RINGS[id as usize];
     if !r.used {
         return;
@@ -563,7 +563,7 @@ pub unsafe fn sq_advance(id: u8) {
 }
 
 /// Number of CQEs available to the user.
-pub unsafe fn cq_ready(id: u8) -> u32 {
+pub unsafe fn cq_ready(id: u16) -> u32 {
     let r = &RINGS[id as usize];
     if !r.used {
         return 0;
@@ -580,7 +580,7 @@ pub unsafe fn cq_ready(id: u8) -> u32 {
 
 /// Publish one CQE.  Returns false when the CQ ring is full; callers use this
 /// as back-pressure and leave the SQE unconsumed rather than dropping a CQE.
-pub unsafe fn push_cqe(id: u8, user_data: u64, result: i32, flags: u32) -> bool {
+pub unsafe fn push_cqe(id: u16, user_data: u64, result: i32, flags: u32) -> bool {
     let r = &mut RINGS[id as usize];
     if !r.used {
         return false;
@@ -599,7 +599,7 @@ pub unsafe fn push_cqe(id: u8, user_data: u64, result: i32, flags: u32) -> bool 
     true
 }
 
-pub unsafe fn poll_add(id: u8, req: PollReq) -> bool {
+pub unsafe fn poll_add(id: u16, req: PollReq) -> bool {
     if id as usize >= MAX_RINGS {
         return false;
     }
@@ -617,7 +617,7 @@ pub unsafe fn poll_add(id: u8, req: PollReq) -> bool {
     false
 }
 
-pub unsafe fn poll_get(id: u8, i: usize) -> Option<PollReq> {
+pub unsafe fn poll_get(id: u16, i: usize) -> Option<PollReq> {
     if id as usize >= MAX_RINGS {
         return None;
     }
@@ -628,7 +628,7 @@ pub unsafe fn poll_get(id: u8, i: usize) -> Option<PollReq> {
     Some(r.polls[i])
 }
 
-pub unsafe fn poll_clear(id: u8, i: usize) {
+pub unsafe fn poll_clear(id: u16, i: usize) {
     if id as usize >= MAX_RINGS || i >= MAX_POLLS {
         return;
     }
@@ -648,7 +648,7 @@ pub unsafe fn poll_clear(id: u8, i: usize) {
 
 /// Take a temporary reference on a registered file.  The caller must
 /// `open_put` it after the operation.
-pub unsafe fn acquire_file(id: u8, index: u32) -> *mut fdtable::OpenFile {
+pub unsafe fn acquire_file(id: u16, index: u32) -> *mut fdtable::OpenFile {
     if id as usize >= MAX_RINGS || index as usize >= MAX_FILES {
         return core::ptr::null_mut();
     }
@@ -664,7 +664,7 @@ pub unsafe fn acquire_file(id: u8, index: u32) -> *mut fdtable::OpenFile {
     p
 }
 
-pub unsafe fn files_count(id: u8) -> usize {
+pub unsafe fn files_count(id: u16) -> usize {
     if id as usize >= MAX_RINGS {
         return 0;
     }
@@ -678,7 +678,7 @@ pub unsafe fn files_count(id: u8) -> usize {
 
 /// Transfer ownership of one reference per entry in `files` to the ring.
 /// Existing registered files are released after the new table is installed.
-pub unsafe fn set_files(id: u8, files: &[*mut fdtable::OpenFile]) -> Result<(), i32> {
+pub unsafe fn set_files(id: u16, files: &[*mut fdtable::OpenFile]) -> Result<(), i32> {
     if id as usize >= MAX_RINGS || files.len() > MAX_FILES {
         return Err(EINVAL);
     }
@@ -708,7 +708,7 @@ pub unsafe fn set_files(id: u8, files: &[*mut fdtable::OpenFile]) -> Result<(), 
     Ok(())
 }
 
-pub unsafe fn set_buffers(id: u8, bufs: &[(u64, u64)]) -> Result<(), i32> {
+pub unsafe fn set_buffers(id: u16, bufs: &[(u64, u64)]) -> Result<(), i32> {
     if id as usize >= MAX_RINGS || bufs.len() > MAX_BUFFERS {
         return Err(EINVAL);
     }
@@ -724,7 +724,7 @@ pub unsafe fn set_buffers(id: u8, bufs: &[(u64, u64)]) -> Result<(), i32> {
     Ok(())
 }
 
-pub unsafe fn clear_buffers(id: u8) {
+pub unsafe fn clear_buffers(id: u16) {
     if id as usize >= MAX_RINGS {
         return;
     }
@@ -734,7 +734,7 @@ pub unsafe fn clear_buffers(id: u8) {
     }
 }
 
-pub unsafe fn buffer(id: u8, index: u32) -> Option<(u64, u64)> {
+pub unsafe fn buffer(id: u16, index: u32) -> Option<(u64, u64)> {
     if id as usize >= MAX_RINGS || index as usize >= MAX_BUFFERS {
         return None;
     }
@@ -981,7 +981,7 @@ unsafe fn write_open_at(
 }
 
 unsafe fn uring_readv(
-    id: u8,
+    id: u16,
     fixed: bool,
     fd: i32,
     sqe: &Sqe,
@@ -1048,7 +1048,7 @@ unsafe fn uring_readv(
 }
 
 unsafe fn uring_writev(
-    id: u8,
+    id: u16,
     fixed: bool,
     fd: i32,
     sqe: &Sqe,
@@ -1157,7 +1157,7 @@ unsafe fn poll_open(open: *mut fdtable::OpenFile, events: u16) -> Option<u16> {
         }
         super::FD_TIMERFD => Some((super::timerfd_poll(id) > 0, false, false)),
         crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
-        crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
+        crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id as u8), false, false)),
         crate::pipe::FD_SIGNALFD => Some((super::signalfd_ready(id), false, false)),
         _ => fdtable::open_readiness(open),
     };
@@ -1177,7 +1177,7 @@ unsafe fn poll_open(open: *mut fdtable::OpenFile, events: u16) -> Option<u16> {
 
 /// Execute one SQE.  `Some(result)` means publish a CQE now; `None` means the
 /// request is queued and will publish a CQE later (POLL_ADD).
-unsafe fn submit_sqe(id: u8, sqe: &Sqe, pml4: u64) -> Option<i64> {
+unsafe fn submit_sqe(id: u16, sqe: &Sqe, pml4: u64) -> Option<i64> {
     if !sqe.valid {
         return Some(super::EINVAL as i64);
     }
@@ -1302,7 +1302,7 @@ unsafe fn submit_sqe(id: u8, sqe: &Sqe, pml4: u64) -> Option<i64> {
     }
 }
 
-unsafe fn process_polls(id: u8) -> u32 {
+unsafe fn process_polls(id: u16) -> u32 {
     let mut done = 0u32;
     for i in 0..MAX_POLLS {
         let Some(req) = poll_get(id, i) else { continue };

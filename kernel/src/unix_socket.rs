@@ -20,7 +20,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-pub const MAX_ENDPOINTS: usize = 128;
+pub const MAX_ENDPOINTS: usize = 2048;
 pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
 pub const MAX_SEGMENTS: usize = 64;
 pub const MAX_FDS_PER_MSG: usize = 200;
@@ -97,7 +97,7 @@ fn valid_type(t: u8) -> bool {
 }
 
 /// Create an endpoint with one reference owned by the caller.
-pub fn create(sock_type: u8) -> Option<u8> {
+pub fn create(sock_type: u8) -> Option<u16> {
     if !valid_type(sock_type) {
         return None;
     }
@@ -132,13 +132,13 @@ pub fn create(sock_type: u8) -> Option<u8> {
                     wwait: 0,
                 }));
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub fn retain(id: u8) {
+pub fn retain(id: u16) {
     let _g = SOCK_LOCK.lock();
     if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
         if e.used {
@@ -149,7 +149,7 @@ pub fn retain(id: u8) {
 
 /// Drop one reference.  Queued descriptors and pending server endpoints are
 /// released after the table lock is dropped.
-pub fn release(id: u8) {
+pub fn release(id: u16) {
     let mut fds: Vec<*mut OpenFile> = Vec::new();
     let mut pending: Vec<u16> = Vec::new();
     let mut wake_r = 0u32;
@@ -209,13 +209,13 @@ pub fn release(id: u8) {
         }
     }
     for p in pending {
-        release(p as u8);
+        release(p);
     }
     wake_pid(wake_r);
     wake_pid(wake_w);
 }
 
-pub fn getsock_type(id: u8) -> Option<u8> {
+pub fn getsock_type(id: u16) -> Option<u8> {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => Some(e.sock_type),
@@ -227,13 +227,13 @@ fn name_matches(e: &Endpoint, name: &[u8]) -> bool {
     e.namelen as usize == name.len() && e.name[..name.len()] == *name
 }
 
-pub fn bind(id: u8, name: &[u8]) -> Result<(), i32> {
+pub fn bind(id: u16, name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
     }
     let _g = SOCK_LOCK.lock();
     for i in 0..MAX_ENDPOINTS {
-        if i as u8 == id {
+        if i == id as usize {
             continue;
         }
         if let Some(Some(o)) = unsafe { ENDPOINTS.get(i) } {
@@ -256,7 +256,7 @@ pub fn bind(id: u8, name: &[u8]) -> Result<(), i32> {
 }
 
 /// `socketpair(2)`: connect two freshly created endpoints.
-pub fn pair(a: u8, b: u8) -> Result<(), i32> {
+pub fn pair(a: u16, b: u16) -> Result<(), i32> {
     let _g = SOCK_LOCK.lock();
     let ta = match unsafe { ENDPOINTS.get(a as usize) } {
         Some(Some(e)) if e.used => e.sock_type,
@@ -282,7 +282,7 @@ pub fn pair(a: u8, b: u8) -> Result<(), i32> {
     Ok(())
 }
 
-pub fn peer_name(id: u8) -> Option<([u8; NAME_MAX], u8)> {
+pub fn peer_name(id: u16) -> Option<([u8; NAME_MAX], u8)> {
     let _g = SOCK_LOCK.lock();
     let e = match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => e,
@@ -298,7 +298,7 @@ pub fn peer_name(id: u8) -> Option<([u8; NAME_MAX], u8)> {
     }
 }
 
-pub fn listen(id: u8, backlog: u32) -> Result<(), i32> {
+pub fn listen(id: u16, backlog: u32) -> Result<(), i32> {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get_mut(id as usize) } {
         Some(Some(e)) if e.used => {
@@ -330,7 +330,7 @@ fn find_bound(name: &[u8], listening_only: bool) -> u16 {
 
 /// `connect(2)`.  Stream/seqpacket create a new server-side endpoint on the
 /// listener; datagram sockets just remember the destination.
-pub fn connect(id: u8, name: &[u8]) -> Result<(), i32> {
+pub fn connect(id: u16, name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
     }
@@ -395,7 +395,7 @@ pub fn connect(id: u8, name: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-fn alloc_locked() -> Option<u8> {
+fn alloc_locked() -> Option<u16> {
     for i in 0..MAX_ENDPOINTS {
         if unsafe { ENDPOINTS[i].is_none() } {
             unsafe {
@@ -424,7 +424,7 @@ fn alloc_locked() -> Option<u8> {
                     wwait: 0,
                 }));
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
@@ -432,7 +432,7 @@ fn alloc_locked() -> Option<u8> {
 
 /// Accept a pending connection.  Returns the new endpoint id (one reference
 /// transferred to the caller) or `None` when the queue is empty.
-pub fn accept(id: u8) -> Result<Option<u8>, i32> {
+pub fn accept(id: u16) -> Result<Option<u16>, i32> {
     let mut server = None;
     {
         let _g = SOCK_LOCK.lock();
@@ -442,7 +442,7 @@ pub fn accept(id: u8) -> Result<Option<u8>, i32> {
                     return Err(EINVAL);
                 }
                 if let Some(s) = e.pending.pop_front() {
-                    server = Some(s as u8);
+                    server = Some(s);
                 }
             }
             _ => return Err(EBADF),
@@ -451,7 +451,7 @@ pub fn accept(id: u8) -> Result<Option<u8>, i32> {
     Ok(server)
 }
 
-pub fn accept_wait(id: u8, timeout_ticks: u64) -> Result<Option<u8>, i32> {
+pub fn accept_wait(id: u16, timeout_ticks: u64) -> Result<Option<u16>, i32> {
     let deadline = crate::pit::ticks().saturating_add(timeout_ticks);
     loop {
         match accept(id)? {
@@ -474,7 +474,7 @@ pub fn accept_wait(id: u8, timeout_ticks: u64) -> Result<Option<u8>, i32> {
     }
 }
 
-pub fn shutdown(id: u8, how: i32) -> Result<(), i32> {
+pub fn shutdown(id: u16, how: i32) -> Result<(), i32> {
     let mut wake_r = 0u32;
     let mut wake_w = 0u32;
     {
@@ -509,7 +509,7 @@ pub fn shutdown(id: u8, how: i32) -> Result<(), i32> {
 }
 
 /// Copy of an endpoint's bound name (raw `sun_path` bytes).
-pub fn get_name(id: u8) -> Option<([u8; NAME_MAX], u8)> {
+pub fn get_name(id: u16) -> Option<([u8; NAME_MAX], u8)> {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => Some((e.name, e.namelen)),
@@ -518,7 +518,7 @@ pub fn get_name(id: u8) -> Option<([u8; NAME_MAX], u8)> {
 }
 
 /// Peer credentials: (pid, uid, gid).
-pub fn peer_cred(id: u8) -> Option<(u32, u32, u32)> {
+pub fn peer_cred(id: u16) -> Option<(u32, u32, u32)> {
     let _g = SOCK_LOCK.lock();
     let e = match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => e,
@@ -536,7 +536,7 @@ pub fn peer_cred(id: u8) -> Option<(u32, u32, u32)> {
     Some(peer)
 }
 
-pub fn set_passcred(id: u8, on: bool) {
+pub fn set_passcred(id: u16, on: bool) {
     let _g = SOCK_LOCK.lock();
     if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
         if e.used {
@@ -545,7 +545,7 @@ pub fn set_passcred(id: u8, on: bool) {
     }
 }
 
-pub fn get_passcred(id: u8) -> bool {
+pub fn get_passcred(id: u16) -> bool {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => e.passcred,
@@ -572,7 +572,7 @@ fn target_of(e: &Endpoint, dest: Option<&[u8]>) -> u16 {
 /// Queue `data` and pre-retained descriptors.  On error the caller still owns
 /// the descriptors and must release them.
 pub fn send(
-    id: u8,
+    id: u16,
     dest: Option<&[u8]>,
     data: &[u8],
     fds: &mut Vec<*mut OpenFile>,
@@ -662,7 +662,7 @@ pub fn send(
 
 /// Receive at most `max` bytes.  Returns `Ok(None)` only if the socket would
 /// block (never for a non-blocking fd).
-pub fn recv(id: u8, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> {
+pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> {
     let deadline = crate::pit::ticks().saturating_add(60_000);
     loop {
         let mut wake = 0u32;
@@ -775,7 +775,7 @@ pub struct Readiness {
     pub hup: bool,
 }
 
-pub fn readiness(id: u8) -> Option<Readiness> {
+pub fn readiness(id: u16) -> Option<Readiness> {
     let _g = SOCK_LOCK.lock();
     let e = match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => e,
@@ -822,7 +822,7 @@ pub fn readiness(id: u8) -> Option<Readiness> {
     })
 }
 
-pub fn readable_count(id: u8) -> usize {
+pub fn readable_count(id: u16) -> usize {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {
         Some(Some(e)) if e.used => e.rq.iter().map(|s| s.data.len()).sum(),

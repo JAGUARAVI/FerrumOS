@@ -24,6 +24,7 @@ use crate::netdev::{LinkTracker, Nic};
 use crate::netif::{self, ArpEntry, Iface, NdpEntry};
 use crate::rtl8139::Rtl8139;
 use crate::sync::IrqSpinLock;
+use alloc::boxed::Box;
 
 /// ARP/NDP cache sizes are part of the interface model; re-exported here so
 /// existing shell and test callers keep using `net::ARP_ENTRIES`.
@@ -108,9 +109,14 @@ pub const FD_SOCKET: u8 = 4;
 // keeps the static Socket table (64 x (96 KiB RX + 24 KiB TX) ~= 7.5 MiB)
 // inside the 64 MiB kernel image bound and leaves room for a server plus
 // client sockets.
-const MAX_SOCKETS: usize = 64;
-/// Public bound for fixed-size snapshot arrays (`sockstat`, self-tests).
-pub const SOCKET_TABLE_MAX: usize = MAX_SOCKETS;
+const MAX_SOCKETS: usize = 1024;
+/// Bound for fixed-size *snapshot* arrays (`sockstat` in the shell, self-tests).
+///
+/// This is deliberately NOT `MAX_SOCKETS`: the shell builds this array on a
+/// 64 KiB kernel stack, so a 1024-entry `TcpSockInfo` array would overflow it.
+/// Diagnostics report at most this many rows per call; the live table itself
+/// admits `MAX_SOCKETS` sockets.
+pub const SOCKET_TABLE_MAX: usize = 64;
 /// Per-listener accept queue bound.  `listen(backlog)` is clamped to this
 /// range; additional SYNs are dropped (the peer retransmits) rather than
 /// growing kernel memory without limit.
@@ -198,7 +204,7 @@ const TCP_ORPHAN_MS: u32 = 15_000;
 const TCP_SEND_WAIT_MS: u32 = 10_000;
 const HTTP_BUF: usize = 4096;
 /// Sentinel for `Socket::parent` meaning "not owned by a listener".
-const NO_PARENT: u8 = 0xff;
+const NO_PARENT: u16 = u16::MAX;
 /// 127.0.0.0/8 source used for guest-internal loopback traffic.
 const LOOPBACK_IP: u32 = 0x7f00_0001;
 
@@ -399,11 +405,11 @@ struct Socket {
     rx_head: u32,
     rx_tail: u32,
     rx_count: u32,
-    parent: u8,
+    parent: u16,
     backlog: u8,
     q_head: u8,
     q_count: u8,
-    queue: [u8; MAX_BACKLOG],
+    queue: [u16; MAX_BACKLOG],
     last_src_ip: u32,
     last_src_ip6: [u8; 16],
     last_src_port: u16,
@@ -426,8 +432,8 @@ struct Socket {
     fin_time: u32,
     fin_retries: u8,
     fin_valid: bool,
-    rx: [u8; SOCK_RX],
-    snd_buf: [u8; TCP_SNDBUF],
+    rx: Option<Box<[u8; SOCK_RX]>>,
+    snd_buf: Option<Box<[u8; TCP_SNDBUF]>>,
 }
 
 impl Socket {
@@ -501,8 +507,8 @@ impl Socket {
             fin_time: 0,
             fin_retries: 0,
             fin_valid: false,
-            rx: [0; SOCK_RX],
-            snd_buf: [0; TCP_SNDBUF],
+            rx: None,
+            snd_buf: None,
         }
     }
 
@@ -4833,9 +4839,27 @@ fn listener_enqueue(n: &mut NetState, listener: usize, child: usize) -> bool {
         return false;
     }
     let slot = (l.q_head as usize + l.q_count as usize) % MAX_BACKLOG;
-    l.queue[slot] = child as u8;
+    l.queue[slot] = child as u16;
     l.q_count += 1;
     true
+}
+
+/// Borrow a socket's receive ring, boxing it on first use.  `Socket::empty()`
+/// must stay a `const fn` for the static table, so the 96 KiB ring is created
+/// lazily the first time a slot is actually used.
+fn rx_ring(s: &mut Socket) -> &mut [u8; SOCK_RX] {
+    if s.rx.is_none() {
+        s.rx = Some(Box::new([0u8; SOCK_RX]));
+    }
+    s.rx.as_mut().unwrap()
+}
+
+/// Borrow a socket's send ring, boxing it on first use.
+fn snd_ring(s: &mut Socket) -> &mut [u8; TCP_SNDBUF] {
+    if s.snd_buf.is_none() {
+        s.snd_buf = Some(Box::new([0u8; TCP_SNDBUF]));
+    }
+    s.snd_buf.as_mut().unwrap()
 }
 
 fn push_rx(s: &mut Socket, data: &[u8]) -> usize {
@@ -4846,9 +4870,10 @@ fn push_rx(s: &mut Socket, data: &[u8]) -> usize {
     }
     let head = s.rx_head as usize;
     let first = take.min(SOCK_RX - head);
-    s.rx[head..head + first].copy_from_slice(&data[..first]);
+    let rx = rx_ring(s);
+    rx[head..head + first].copy_from_slice(&data[..first]);
     if first < take {
-        s.rx[..take - first].copy_from_slice(&data[first..take]);
+        rx[..take - first].copy_from_slice(&data[first..take]);
     }
     s.rx_head = ((head + take) % SOCK_RX) as u32;
     s.rx_count += take as u32;
@@ -4862,9 +4887,10 @@ fn pop_rx(s: &mut Socket, out: &mut [u8]) -> usize {
     }
     let tail = s.rx_tail as usize;
     let first = take.min(SOCK_RX - tail);
-    out[..first].copy_from_slice(&s.rx[tail..tail + first]);
+    let rx = rx_ring(s);
+    out[..first].copy_from_slice(&rx[tail..tail + first]);
     if first < take {
-        out[first..take].copy_from_slice(&s.rx[..take - first]);
+        out[first..take].copy_from_slice(&rx[..take - first]);
     }
     s.rx_tail = ((tail + take) % SOCK_RX) as u32;
     s.rx_count -= take as u32;
@@ -5266,9 +5292,10 @@ fn tcp_output_pass(n: &mut NetState, i: usize) -> usize {
         let mut payload = [0u8; TCP_MSS];
         {
             let s = &n.sockets[i];
-            payload[..first].copy_from_slice(&s.snd_buf[start..start + first]);
+            let Some(sb) = s.snd_buf.as_ref() else { break };
+            payload[..first].copy_from_slice(&sb[start..start + first]);
             if first < chunk {
-                payload[first..chunk].copy_from_slice(&s.snd_buf[..chunk - first]);
+                payload[first..chunk].copy_from_slice(&sb[..chunk - first]);
             }
         }
         let now = now_ms();
@@ -5524,9 +5551,10 @@ fn tcp_queue_send(n: &mut NetState, i: usize, data: &[u8]) -> usize {
         let first = take.min(TCP_SNDBUF - start);
         {
             let s = &mut n.sockets[i];
-            s.snd_buf[start..start + first].copy_from_slice(&data[off..off + first]);
+            let sb = snd_ring(s);
+            sb[start..start + first].copy_from_slice(&data[off..off + first]);
             if first < take {
-                s.snd_buf[..take - first].copy_from_slice(&data[off + first..off + take]);
+                sb[..take - first].copy_from_slice(&data[off + first..off + take]);
             }
             s.snd_end = s.snd_end.wrapping_add(take as u32);
         }
@@ -5939,7 +5967,7 @@ fn tcp_no_conn(
             if n.sockets[l].q_count as usize >= capacity {
                 return; // bounded accept queue: drop, peer retries
             }
-            let (local_port, parent) = (n.sockets[l].local_port, l as u8);
+            let (local_port, parent) = (n.sockets[l].local_port, l as u16);
             let (local_ip, local_ip6) = match (family, dst) {
                 (AF_INET, TcpAddr::V4(ip)) => {
                     let ls = &n.sockets[l];
@@ -7205,14 +7233,14 @@ fn alloc_socket(n: &mut NetState, proto: u8, family: u8) -> Option<usize> {
 
 /// Create an AF_INET socket.  Existing callers (native sockets, NTP, HTTP and
 /// DNS) keep using this entry point and therefore keep their IPv4 behaviour.
-pub fn socket_open(proto: u8) -> Option<u8> {
+pub fn socket_open(proto: u8) -> Option<u16> {
     socket_open_family(AF_INET, proto)
 }
 
 /// True when the socket slot is a live UDP socket.  Datagram writes must not be
 /// split into multiple `send` chunks by the syscall layer: each write is one
 /// UDP datagram, even when IP fragments it on the wire.
-pub fn socket_is_udp(id: u8) -> bool {
+pub fn socket_is_udp(id: u16) -> bool {
     if (id as usize) >= MAX_SOCKETS {
         return false;
     }
@@ -7223,18 +7251,18 @@ pub fn socket_is_udp(id: u8) -> bool {
 }
 
 /// Create a socket in `family` (`AF_INET` or `AF_INET6`).
-pub fn socket_open_family(family: u8, proto: u8) -> Option<u8> {
+pub fn socket_open_family(family: u8, proto: u8) -> Option<u16> {
     if !ready()
         || (proto != SOCK_TCP && proto != SOCK_UDP)
         || (family != AF_INET && family != AF_INET6)
     {
         return None;
     }
-    with_net(|n| alloc_socket(n, proto, family).map(|i| i as u8))
+    with_net(|n| alloc_socket(n, proto, family).map(|i| i as u16))
 }
 
 /// Address family of an allocated socket.
-pub fn socket_family(id: u8) -> Option<u8> {
+pub fn socket_family(id: u16) -> Option<u8> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -7247,7 +7275,7 @@ pub fn socket_family(id: u8) -> Option<u8> {
 /// Bind a socket to a local address/port.  `ip` may be `0.0.0.0` (any), the
 /// interface address, or a 127.0.0.0/8 loopback address; `port` may be 0 to
 /// request an ephemeral port.  Returns a negative Linux errno on failure.
-pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
+pub fn socket_bind(id: u16, ip: u32, port: u16) -> i32 {
     const EINVAL: i32 = -22;
     const EADDRINUSE: i32 = -98;
     const EADDRNOTAVAIL: i32 = -99;
@@ -7301,7 +7329,7 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
 /// Bind an AF_INET6 socket.  Only `::` (any) and `::1` are local in M1;
 /// anything else is `EADDRNOTAVAIL` rather than being silently accepted for an
 /// address the interface does not own.
-pub fn socket_bind_v6(id: u8, addr: &[u8; 16], port: u16) -> i32 {
+pub fn socket_bind_v6(id: u16, addr: &[u8; 16], port: u16) -> i32 {
     const EINVAL: i32 = -22;
     const EADDRINUSE: i32 = -98;
     const EADDRNOTAVAIL: i32 = -99;
@@ -7380,7 +7408,7 @@ fn port_in_use_proto(
 /// Start listening.  The backlog is clamped to the fixed accept queue bound;
 /// a backlog of 0 still admits one connection (matching Linux's effective
 /// behaviour and the usual `listen(fd, 0)` idiom).
-pub fn socket_listen(id: u8, backlog: u32) -> i32 {
+pub fn socket_listen(id: u16, backlog: u32) -> i32 {
     const EINVAL: i32 = -22;
     const EOPNOTSUPP: i32 = -95;
     const ENOTSOCK: i32 = -88;
@@ -7420,7 +7448,7 @@ pub fn socket_listen(id: u8, backlog: u32) -> i32 {
 }
 
 /// True when the socket has been marked listening.
-pub fn socket_is_listening(id: u8) -> bool {
+pub fn socket_is_listening(id: u16) -> bool {
     (id as usize) < MAX_SOCKETS
         && with_net(|n| {
             let s = &n.sockets[id as usize];
@@ -7430,7 +7458,7 @@ pub fn socket_is_listening(id: u8) -> bool {
 
 /// Pop one established child from a listener's accept queue.  Closed/reset
 /// children left in the queue are discarded.  Caller polls before retrying.
-pub fn socket_accept_now(id: u8) -> Option<u8> {
+pub fn socket_accept_now(id: u16) -> Option<u16> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -7470,12 +7498,12 @@ pub fn socket_accept_now(id: u8) -> Option<u8> {
                 continue;
             }
             s.parent = NO_PARENT;
-            return Some(child as u8);
+            return Some(child as u16);
         }
     })
 }
 
-pub fn socket_set_reuseaddr(id: u8, on: bool) -> bool {
+pub fn socket_set_reuseaddr(id: u16, on: bool) -> bool {
     if (id as usize) >= MAX_SOCKETS {
         return false;
     }
@@ -7488,7 +7516,7 @@ pub fn socket_set_reuseaddr(id: u8, on: bool) -> bool {
     })
 }
 
-pub fn socket_set_reuseport(id: u8, on: bool) -> bool {
+pub fn socket_set_reuseport(id: u16, on: bool) -> bool {
     if (id as usize) >= MAX_SOCKETS {
         return false;
     }
@@ -7502,7 +7530,7 @@ pub fn socket_set_reuseport(id: u8, on: bool) -> bool {
 }
 
 /// `(reuseaddr, reuseport)`; used by getsockopt.
-pub fn socket_reuse_flags(id: u8) -> Option<(bool, bool)> {
+pub fn socket_reuse_flags(id: u16) -> Option<(bool, bool)> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -7516,7 +7544,7 @@ pub fn socket_reuse_flags(id: u8) -> Option<(bool, bool)> {
     })
 }
 
-pub fn socket_close(id: u8) {
+pub fn socket_close(id: u16) {
     if (id as usize) >= MAX_SOCKETS {
         return;
     }
@@ -7612,7 +7640,7 @@ pub fn socket_close(id: u8) {
     });
 }
 
-pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
+pub fn socket_connect(id: u16, ip: u32, port: u16, timeout_ms: u32) -> bool {
     if !ready() || (id as usize) >= MAX_SOCKETS || ip == 0 || port == 0 {
         return false;
     }
@@ -7740,7 +7768,7 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
 /// Connect an AF_INET6 socket.  Only `::1` has a route in M1; every other
 /// destination is `ENETUNREACH` (no NDP/SLAAC/default route), which is an
 /// honest failure rather than a fabricated link-local address.
-pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) -> i32 {
+pub fn socket_connect_v6(id: u16, addr: &[u8; 16], port: u16, timeout_ms: u32) -> i32 {
     const EINVAL: i32 = -22;
     const ENOTSOCK: i32 = -88;
     const EAFNOSUPPORT: i32 = -97;
@@ -7882,7 +7910,7 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
 
 /// Send bytes. Returns the number accepted (0 if the socket is not ready or
 /// the link/ARP failed). UDP datagrams are split at 1400-byte boundaries.
-pub fn socket_send(id: u8, data: &[u8]) -> usize {
+pub fn socket_send(id: u16, data: &[u8]) -> usize {
     if (id as usize) >= MAX_SOCKETS || data.is_empty() {
         return 0;
     }
@@ -7964,7 +7992,7 @@ pub fn socket_send(id: u8, data: &[u8]) -> usize {
     sent
 }
 
-fn socket_send6(id: u8, data: &[u8]) -> usize {
+fn socket_send6(id: u16, data: &[u8]) -> usize {
     let (used, proto, remote_ip6, remote_port, local_port, shut_wr, src_ip6) = with_net(|n| {
         let s = &n.sockets[id as usize];
         (
@@ -8038,7 +8066,7 @@ fn socket_send6(id: u8, data: &[u8]) -> usize {
 /// `sendto` for a datagram socket: send one datagram to an explicit
 /// destination without changing the socket's connected peer (so a bound UDP
 /// echo server can reply to many clients).  Returns bytes or a negative errno.
-pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
+pub fn socket_send_to(id: u16, ip: u32, port: u16, data: &[u8]) -> i64 {
     const EDESTADDRREQ: i32 = -89;
     const EINVAL: i32 = -22;
     const EOPNOTSUPP: i32 = -95;
@@ -8105,7 +8133,7 @@ pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
 
 /// `sendto` for an AF_INET6 datagram socket.  The peer is not changed; a bound
 /// echo server can answer many senders.  Only `::1` is reachable.
-pub fn socket_send_to_v6(id: u8, addr: &[u8; 16], port: u16, data: &[u8]) -> i64 {
+pub fn socket_send_to_v6(id: u16, addr: &[u8; 16], port: u16, data: &[u8]) -> i64 {
     const EDESTADDRREQ: i32 = -89;
     const EINVAL: i32 = -22;
     const EOPNOTSUPP: i32 = -95;
@@ -8173,7 +8201,7 @@ pub fn socket_send_to_v6(id: u8, addr: &[u8; 16], port: u16, data: &[u8]) -> i64
 }
 
 /// Last datagram sender for `recvfrom` on an unconnected UDP socket.
-pub fn socket_last_sender(id: u8) -> Option<(u32, u16)> {
+pub fn socket_last_sender(id: u16) -> Option<(u32, u16)> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -8192,7 +8220,7 @@ pub fn socket_last_sender(id: u8) -> Option<(u32, u16)> {
 }
 
 /// IPv6 `recvfrom` source address.
-pub fn socket_last_sender_v6(id: u8) -> Option<([u8; 16], u16)> {
+pub fn socket_last_sender_v6(id: u16) -> Option<([u8; 16], u16)> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -8214,7 +8242,7 @@ pub fn socket_last_sender_v6(id: u8) -> Option<([u8; 16], u16)> {
 /// timeout. The caller normally uses a generous timeout for blocking reads.
 /// UDP sockets never report EOF from connection state; only a real reset /
 /// listener misuse does.
-pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
+pub fn socket_recv(id: u16, out: &mut [u8], timeout_ms: u32) -> i64 {
     if (id as usize) >= MAX_SOCKETS || out.is_empty() {
         return -1;
     }
@@ -8280,7 +8308,7 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
 }
 
 /// Readiness for poll/select/epoll.  Returns `(readable, writable, hup)`.
-pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
+pub fn socket_poll(id: u16) -> Option<(bool, bool, bool)> {
     // Linux poll/select do not otherwise drive the polled NIC; drain RX (and
     // service retransmits) before inspecting the socket state.
     poll();
@@ -8328,7 +8356,7 @@ pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
 
 /// `shutdown(2)` for an inet socket.  Only the basic FIN/read-close paths are
 /// modelled; this is not a full half-close state machine.
-pub fn socket_shutdown(id: u8, how: i32) -> i32 {
+pub fn socket_shutdown(id: u16, how: i32) -> i32 {
     const EINVAL: i32 = -22;
     const ENOTCONN: i32 = -107;
     const ENOTSOCK: i32 = -88;
@@ -8377,7 +8405,7 @@ pub fn socket_shutdown(id: u8, how: i32) -> i32 {
 }
 
 /// Protocol of an allocated socket: `SOCK_TCP` or `SOCK_UDP`.
-pub fn socket_proto(id: u8) -> Option<u8> {
+pub fn socket_proto(id: u16) -> Option<u8> {
     if id as usize >= MAX_SOCKETS {
         return None;
     }
@@ -8391,7 +8419,7 @@ pub fn socket_proto(id: u8) -> Option<u8> {
 /// The local address stays the bound wildcard (`0.0.0.0`) until the socket is
 /// connected or accepted; ports of never-bound sockets are reported as 0 like
 /// Linux, even though the stack has already reserved an ephemeral number.
-pub fn socket_names(id: u8) -> Option<(u32, u16, u32, u16)> {
+pub fn socket_names(id: u16) -> Option<(u32, u16, u32, u16)> {
     if id as usize >= MAX_SOCKETS {
         return None;
     }
@@ -8412,7 +8440,7 @@ pub fn socket_names(id: u8) -> Option<(u32, u16, u32, u16)> {
 /// IPv6 `(local, local_port, remote, remote_port)` for
 /// getsockname/getpeername.  The wildcard `::` is reported until a bind or
 /// connect selects a concrete address, matching the IPv4 helper.
-pub fn socket_names_v6(id: u8) -> Option<([u8; 16], u16, [u8; 16], u16)> {
+pub fn socket_names_v6(id: u16) -> Option<([u8; 16], u16, [u8; 16], u16)> {
     if id as usize >= MAX_SOCKETS {
         return None;
     }
@@ -8433,7 +8461,7 @@ pub fn socket_names_v6(id: u8) -> Option<([u8; 16], u16, [u8; 16], u16)> {
 /// One row of TCP socket state for `sockstat` and the kernel self-test.
 #[derive(Clone, Copy)]
 pub struct TcpSockInfo {
-    pub slot: u8,
+    pub slot: u16,
     pub state: u8,
     pub family: u8,
     pub local_ip: u32,
@@ -8520,7 +8548,7 @@ pub fn tcp_sock_snapshot(out: &mut [TcpSockInfo]) -> usize {
                 continue;
             }
             out[count] = TcpSockInfo {
-                slot: i as u8,
+                slot: i as u16,
                 state: s.state,
                 family: s.family,
                 local_ip: s.local_ip,
@@ -8549,7 +8577,7 @@ pub fn tcp_sock_snapshot(out: &mut [TcpSockInfo]) -> usize {
     })
 }
 
-pub fn socket_is_eof(id: u8) -> bool {
+pub fn socket_is_eof(id: u16) -> bool {
     with_net(|n| {
         (id as usize) < MAX_SOCKETS
             && n.sockets[id as usize].used
@@ -9231,7 +9259,7 @@ fn nl_build_replies(n: &NetState, req: &[u8], out: &mut [u8], sock_pid: u32) -> 
 
 /// Create an `AF_NETLINK`/`NETLINK_ROUTE` socket.  `proto` is `SOCK_RAW` or
 /// `SOCK_DGRAM`; both behave as datagram request/reply sockets here.
-pub fn netlink_open(proto: u8) -> Option<u8> {
+pub fn netlink_open(proto: u8) -> Option<u16> {
     if proto != SOCK_RAW && proto != SOCK_UDP {
         return None;
     }
@@ -9245,7 +9273,7 @@ pub fn netlink_open(proto: u8) -> Option<u8> {
                 s.proto = proto;
                 s.state = SOCK_ESTABLISHED;
                 s.nl_pid = NETLINK_PID_BASE | (i as u32 + 1);
-                return Some(i as u8);
+                return Some(i as u16);
             }
         }
         None
@@ -9255,7 +9283,7 @@ pub fn netlink_open(proto: u8) -> Option<u8> {
 /// Bind a netlink socket.  A zero `pid` keeps the kernel-assigned port ID;
 /// a requested PID must be unique.  Multicast groups are not implemented, so
 /// only `groups == 0` is accepted.
-pub fn netlink_bind(id: u8, pid: u32, groups: u32) -> i32 {
+pub fn netlink_bind(id: u16, pid: u32, groups: u32) -> i32 {
     if (id as usize) >= MAX_SOCKETS {
         return -88; // ENOTSOCK
     }
@@ -9285,7 +9313,7 @@ pub fn netlink_bind(id: u8, pid: u32, groups: u32) -> i32 {
 }
 
 /// `(pid, groups)` reported by getsockname.
-pub fn netlink_names(id: u8) -> Option<(u32, u32)> {
+pub fn netlink_names(id: u16) -> Option<(u32, u32)> {
     if (id as usize) >= MAX_SOCKETS {
         return None;
     }
@@ -9301,7 +9329,7 @@ pub fn netlink_names(id: u8) -> Option<(u32, u32)> {
 
 /// Process one netlink request datagram and queue the bounded reply on the
 /// socket.  Returns bytes consumed or a negative errno.
-pub fn netlink_send(id: u8, data: &[u8]) -> i32 {
+pub fn netlink_send(id: u16, data: &[u8]) -> i32 {
     if (id as usize) >= MAX_SOCKETS || data.is_empty() {
         return -22;
     }
@@ -9811,7 +9839,7 @@ fn tcp_selftest_report(name: &str, ok: bool, fails: &mut u32) {
 }
 
 /// `(ws_ok, snd_scale, rcv_scale, snd_wnd, rcv_wnd, state, local_port)`.
-fn tcp_selftest_peer(slot: u8) -> (bool, u8, u8, u32, u32, u8, u16) {
+fn tcp_selftest_peer(slot: u16) -> (bool, u8, u8, u32, u32, u8, u16) {
     with_net(|n| {
         let s = &n.sockets[slot as usize];
         (

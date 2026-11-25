@@ -217,7 +217,7 @@ stale `waitid(P_PIDFD)` returns `ECHILD`.
 ### 3.3 Signals
 
 The per-process `SigState` carries 64 `sigaction` entries (signals 1..64), a pending mask, a blocked
-mask, an alternate-stack record and a fixed 64-entry `siginfo` queue (`SIGQ_MAX`). Standard signals
+mask, an alternate-stack record and a fixed 256-entry `siginfo` queue (`SIGQ_MAX`). Standard signals
 coalesce (the newest record replaces the old one and one pending bit is kept); real-time signals
 32..64 queue separately and return `EAGAIN` when the queue is full. `kill`/`tgkill` queue
 `SI_USER`/`SI_TKILL` sender records; `rt_sigqueueinfo`/`rt_tgsigqueueinfo` validate the 128-byte
@@ -723,7 +723,7 @@ Evidence: `kernel/src/cred.rs`, `kernel/src/linux_abi/caps.rs`,
 
 `SECCOMP_SET_MODE_FILTER` installs a classic-BPF program after a bounded verifier: at most 4096
 instructions, forward jumps only, 4-byte-aligned absolute loads inside the 64-byte `seccomp_data`,
-and 16 words of scratch memory. A maximum of 32 programs and a chain depth of 8 are enforced.
+and 16 words of scratch memory. A maximum of 32 programs and a chain depth of 32 are enforced.
 `ALLOW`, `ERRNO`, `KILL_PROCESS`, `KILL_THREAD`, `TRAP`, `TRACE` (`ENOSYS` without a tracer), `LOG`
 (allow, no audit backend) and `USER_NOTIF` (`ENOSYS`) are decoded; the most restrictive action wins.
 An install requires `PR_SET_NO_NEW_PRIVS` or `CAP_SYS_ADMIN` in the effective set, otherwise
@@ -939,23 +939,23 @@ exhausts, which is why they are listed with the measured evidence.
 | `linux.rs:TIMERFD_MAX` | 256 | `timerfd_create` → `EMFILE` |
 | `linux.rs:EPOLL_MAX` | 256 | `epoll_create1` → `EMFILE` |
 | `linux.rs:EPOLL_ENTRIES` (per object) | 128 | `epoll_ctl(ADD)` → `ENOSPC` |
-| `pipe.rs:MAX_PIPES` | 128 | `pipe2` → `ENFILE` |
-| `unix_socket.rs:MAX_ENDPOINTS` | 128 | `socket(AF_UNIX)`/`socketpair` → `ENOMEM` |
-| `net.rs:MAX_SOCKETS` | 64 | `socket(AF_INET)` → `ENOMEM` |
-| `inotify.rs:MAX_INSTANCES` | 8 | `inotify_init1` → `EMFILE` |
-| `linux.rs:POSIX_TIMER_MAX` | 16 | `timer_create` → `EAGAIN` |
-| `linux.rs:SIGNALFD_MAX` | 32 | `signalfd4` → `EMFILE` |
-| `pidfd.rs:MAX_PIDFDS` | 32 | `pidfd_open` → `EMFILE` |
+| `pipe.rs:MAX_PIPES` | 4096 | `pipe2` → `ENFILE` |
+| `unix_socket.rs:MAX_ENDPOINTS` | 2048 | `socket(AF_UNIX)`/`socketpair` → `ENOMEM` |
+| `net.rs:MAX_SOCKETS` | 1024 | `socket(AF_INET)` → `ENOMEM` |
+| `inotify.rs:MAX_INSTANCES` | 64 | `inotify_init1` → `EMFILE` |
+| `linux.rs:POSIX_TIMER_MAX` | 256 | `timer_create` → `EAGAIN` |
+| `linux.rs:SIGNALFD_MAX` | 256 | `signalfd4` → `EMFILE` |
+| `pidfd.rs:MAX_PIDFDS` | 256 | `pidfd_open` → `EMFILE` |
 | `locks.rs:MAX_RECORD_LOCKS` / `MAX_FLOCK` | 128 / 64 | `fcntl(F_SETLK)` → `ENOLCK` |
-| `linux.rs:AIO_MAX_CONTEXTS` | 4 | `io_setup` → `EAGAIN` |
-| `io_uring.rs:MAX_RINGS` | 16 | `io_uring_setup` → `ENOMEM` |
-| `sysv_ipc.rs:MAX_SHM`/`MAX_SEM`/`MAX_MSG`/`MAX_ATTACH` | 64/64/64/128 | `shmget`/`semget`/`msgget` → `ENOSPC` |
-| `mqueue.rs:MAX_QUEUES` | 64 | `mq_open` → `ENOSPC` |
+| `linux.rs:AIO_MAX_CONTEXTS` | 64 | `io_setup` → `EAGAIN` |
+| `io_uring.rs:MAX_RINGS` | 64 | `io_uring_setup` → `ENOMEM` |
+| `sysv_ipc.rs:MAX_SHM`/`MAX_SEM`/`MAX_MSG`/`MAX_ATTACH` | 256/256/256/1024 | `shmget`/`semget`/`msgget` → `ENOSPC` |
+| `mqueue.rs:MAX_QUEUES` | 256 | `mq_open` → `ENOSPC` |
 | `memfd.rs:MAX_MEMFDS` | 256 | `memfd_create` → `ENOMEM` |
-| `pty.rs:MAX_PTYS` | 8 | `open("/dev/ptmx")` → `ENXIO` |
+| `pty.rs:MAX_PTYS` | 256 | `open("/dev/ptmx")` → `ENXIO` |
 | `mount.rs:MAX_MOUNTS` | 8 | `mount` → `ENOSPC` |
-| `drm.rs:MAX_DRM_CLIENTS` | 16 | DRM master/auth → `ENOSPC` |
-| `audio.rs:MAX_CLIENTS` | 8 | `open("/dev/audio")` → `EBUSY` |
+| `drm.rs:MAX_DRM_CLIENTS` | 64 | DRM master/auth → `ENOSPC` |
+| `audio.rs:MAX_CLIENTS` | 32 | `open("/dev/audio")` → `EBUSY` |
 | `vfs.rs:MAX_NODES` | 1024 | create/mkdir → `ENOSPC` |
 
 Measured evidence for the three fixed here (Firefox 160.0.1, q35/TCG, 2 GiB guest):
@@ -973,8 +973,30 @@ Measured evidence for the three fixed here (Firefox 160.0.1, q35/TCG, 2 GiB gues
 The `Epoll.hot` bitmap widened to `u128` with `EPOLL_ENTRIES`: `1u16 << i` silently aliased
 every slot past 15, so the entry count and the bitmap width must move together.
 
-Remaining risk is concentrated in `MAX_PIPES`, `MAX_ENDPOINTS`, `MAX_SOCKETS`,
-`inotify::MAX_INSTANCES` and the small PTY/mount tables; they are not yet per-process or
+#### Object ids are `u16`, not `u8`
+
+Every table above returns a slot index that is stored in `fdtable::OpenFile::pipe` and
+handed to `install_kind(kind, id, ...)`/`release_kind(kind, id)`. That id used to be a
+`u8`, which made **256 a hard ceiling for every one of these tables at once** — independent
+of the nominal per-table constant. `EVENTFD_MAX = 256` therefore sat exactly on the edge
+(valid indices 0..=255) and could not be raised further, and `MAX_PIPES`,
+`MAX_ENDPOINTS`, `MAX_SOCKETS` and the rest were pinned well below their listed values by
+the same width. The id (and `OpenFile::pipe`) is now `u16`; the `kind` discriminator stays
+a `u8` because it is a small enum, not an index. That is what lets the caps above exceed
+255. Two consequences worth recording:
+
+* `pipe::Watch.id`, `unix_socket::Endpoint::{peer,dgram_peer,pending}`,
+  `net::Socket::{parent,queue}`, `io_uring::Setup.id` and `drm` dmabuf ids were widened
+  with the id they carry. `net::Socket`'s 96 KiB + 24 KiB rings moved to lazily allocated
+  boxes so `MAX_SOCKETS = 1024` does not cost 120 MiB of `.bss`.
+* `pidfd::MAX_PIDFDS` is exactly 256, which still fits the `u8` slot index that file keeps;
+  the Linux ABI narrows with `pidfd_slot()` at the boundary instead of widening a table that
+  another stream owns.
+* `net::SOCKET_TABLE_MAX` stays 64: it bounds the *diagnostic snapshot* arrays the shell
+  builds on a 64 KiB kernel stack, not the live socket table. Scaling it with `MAX_SOCKETS`
+  overflowed the stack on the `net` command.
+
+Remaining risk is concentrated in the same global tables: they are not yet per-process or
 RAM-derived, and `vfs::MAX_NODES` is an architectural 1024-node tree rather than a tunable.
 
 ## 14. Reproduce

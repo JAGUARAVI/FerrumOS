@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::hda;
 
 /// Maximum simultaneously open playback clients.
-pub const MAX_CLIENTS: usize = 8;
+pub const MAX_CLIENTS: usize = 32;
 /// Canonical (48 kHz S16LE stereo) frames buffered per client.
 pub const CLIENT_FRAMES: usize = 16384;
 const CLIENT_BYTES: usize = CLIENT_FRAMES * 4;

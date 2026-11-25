@@ -39,7 +39,7 @@ pub const ENOSPC: i64 = -28;
 pub const EEXIST: i64 = -17;
 pub const EAGAIN: i64 = -11;
 
-const MAX_INSTANCES: usize = 8;
+const MAX_INSTANCES: usize = 64;
 const MAX_WATCHES: usize = 64;
 const EVENT_RING: usize = 32;
 const NAME_MAX: usize = 64;
@@ -47,7 +47,7 @@ const NAME_MAX: usize = 64;
 #[derive(Clone, Copy)]
 struct Watch {
     used: bool,
-    instance: u8,
+    instance: u16,
     node: u16,
     wd: i32,
     mask: u32,
@@ -104,21 +104,21 @@ static mut INSTANCES: [Instance; MAX_INSTANCES] = [EMPTY_INSTANCE; MAX_INSTANCES
 static mut WATCHES: [Watch; MAX_WATCHES] = [EMPTY_WATCH; MAX_WATCHES];
 static mut COOKIE: u32 = 1;
 
-pub fn init() -> Option<u8> {
+pub fn init() -> Option<u16> {
     let _g = LOCK.lock();
     unsafe {
         for (i, inst) in INSTANCES.iter_mut().enumerate() {
             if !inst.used {
                 *inst = EMPTY_INSTANCE;
                 inst.used = true;
-                return Some(i as u8);
+                return Some(i as u16);
             }
         }
     }
     None
 }
 
-pub fn release(id: u8) {
+pub fn release(id: u16) {
     let _g = LOCK.lock();
     unsafe {
         let i = id as usize;
@@ -145,7 +145,7 @@ fn valid_event_mask(mask: u32) -> bool {
         | IN_ONESHOT) == 0
 }
 
-pub fn add_watch(id: u8, node: u16, mask: u32) -> i64 {
+pub fn add_watch(id: u16, node: u16, mask: u32) -> i64 {
     if !valid_event_mask(mask) || mask & IN_ALL_EVENTS == 0 {
         return EINVAL;
     }
@@ -209,7 +209,7 @@ unsafe fn push(inst: &mut Instance, ev: Event) {
     inst.count += 1;
 }
 
-pub fn rm_watch(id: u8, wd: i32) -> i64 {
+pub fn rm_watch(id: u16, wd: i32) -> i64 {
     let _g = LOCK.lock();
     unsafe {
         let ii = id as usize;
@@ -331,7 +331,7 @@ pub fn delete_node(node: u16) {
     }
 }
 
-pub fn pending(id: u8) -> bool {
+pub fn pending(id: u16) -> bool {
     let _g = LOCK.lock();
     unsafe {
         let i = id as usize;
@@ -342,7 +342,7 @@ pub fn pending(id: u8) -> bool {
 /// Pop one event into the Linux `struct inotify_event` wire format.  Returns
 /// bytes written (16 + aligned name), 0 if empty, or EINVAL if the buffer is
 /// too small for the next event.
-pub fn read(id: u8, out: &mut [u8]) -> i64 {
+pub fn read(id: u16, out: &mut [u8]) -> i64 {
     let _g = LOCK.lock();
 
     unsafe {

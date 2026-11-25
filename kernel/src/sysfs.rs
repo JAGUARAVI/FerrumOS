@@ -178,7 +178,7 @@ fn iface_count() -> u16 {
 /// audio nodes exist only when their driver is present.  Static nodes such as
 /// `null` and `console` are always part of the devtmpfs table.
 fn char_visible(id: u8) -> bool {
-    let Some(d) = devfs::info(id) else {
+    let Some(d) = devfs::info(id as u16) else {
         return false;
     };
     match d.role {
@@ -192,14 +192,14 @@ fn char_visible(id: u8) -> bool {
 /// `/dev/ptmx` and `/dev/pts/ptmx` share 5:2.  sysfs has one `5:2` entry, so a
 /// visible node is skipped when an earlier visible node has the same rdev.
 fn char_duplicate(id: u8) -> bool {
-    let Some(d) = devfs::info(id) else {
+    let Some(d) = devfs::info(id as u16) else {
         return true;
     };
     for j in 0..id {
         if !char_visible(j) {
             continue;
         }
-        if let Some(o) = devfs::info(j) {
+        if let Some(o) = devfs::info(j as u16) {
             if o.major == d.major && o.minor == d.minor {
                 return true;
             }
@@ -217,7 +217,7 @@ fn char_by_name(name: &str) -> Option<u8> {
         if !char_visible_unique(id) {
             continue;
         }
-        if let Some(d) = devfs::info(id) {
+        if let Some(d) = devfs::info(id as u16) {
             if d.name == name {
                 return Some(id);
             }
@@ -231,7 +231,7 @@ fn char_by_rdev(major: u16, minor: u16) -> Option<u8> {
         if !char_visible_unique(id) {
             continue;
         }
-        if let Some(d) = devfs::info(id) {
+        if let Some(d) = devfs::info(id as u16) {
             if d.major == major && d.minor == minor {
                 return Some(id);
             }
@@ -626,7 +626,7 @@ pub fn link_target(e: Entry, out: &mut [u8]) -> Option<usize> {
             link_target_into(out, format_args!("../../devices/virtual/drm/card0"))
         }
         K_DEV_CHAR_LINK => {
-            let d = devfs::info(e.arg as u8)?;
+            let d = devfs::info(e.arg)?;
             link_target_into(out, format_args!("../../devices/virtual/char/{}", d.name))
         }
         K_DEV_BLOCK_LINK => {
@@ -840,7 +840,7 @@ fn emit_char(e: Entry, out: &mut Sink) -> Result<(), i64> {
     if !char_visible_unique(id) {
         return Err(ENOENT);
     }
-    let d = devfs::info(id).ok_or(ENOENT)?;
+    let d = devfs::info(id as u16).ok_or(ENOENT)?;
     match e.kind {
         K_CHAR_DEV => out.line(format_args!("{}:{}\n", d.major, d.minor)),
         K_CHAR_UEVENT => {
@@ -988,7 +988,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 if !char_visible_unique(id) {
                     continue;
                 }
-                let Some(d) = devfs::info(id) else {
+                let Some(d) = devfs::info(id as u16) else {
                     continue;
                 };
                 let n = format_into(&mut nb, format_args!("{}:{}", d.major, d.minor));
@@ -1048,7 +1048,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 if !char_visible_unique(id) {
                     continue;
                 }
-                let Some(d) = devfs::info(id) else {
+                let Some(d) = devfs::info(id as u16) else {
                     continue;
                 };
                 emit!(

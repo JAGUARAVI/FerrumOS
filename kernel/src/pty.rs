@@ -30,7 +30,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-pub const MAX_PTYS: usize = 8;
+pub const MAX_PTYS: usize = 256;
 pub const QUEUE: usize = 4096;
 pub const LINE_MAX: usize = 1024;
 
@@ -204,7 +204,7 @@ fn new_pty() -> Box<Pty> {
     })
 }
 
-pub fn create_master() -> Option<u8> {
+pub fn create_master() -> Option<u16> {
     let _g = PTY_LOCK.lock();
     for i in 0..MAX_PTYS {
         let free = match unsafe { &PTYS[i] } {
@@ -218,7 +218,7 @@ pub fn create_master() -> Option<u8> {
                     HANGUP_COUNT.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     // Reuse a slot whose master and slave are both closed.
@@ -234,13 +234,13 @@ pub fn create_master() -> Option<u8> {
                     HANGUP_COUNT.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub fn exists(id: u8) -> bool {
+pub fn exists(id: u16) -> bool {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get(id as usize) } {
         Some(Some(p)) => p.used,
@@ -248,7 +248,7 @@ pub fn exists(id: u8) -> bool {
     }
 }
 
-pub fn open_slave(id: u8) -> bool {
+pub fn open_slave(id: u16) -> bool {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get_mut(id as usize) } {
         Some(Some(p)) if p.used && p.master_refs > 0 && !p.locked && !p.hung_up => {
@@ -259,7 +259,7 @@ pub fn open_slave(id: u8) -> bool {
     }
 }
 
-pub fn retain_master(id: u8) {
+pub fn retain_master(id: u16) {
     let _g = PTY_LOCK.lock();
     if let Some(Some(p)) = unsafe { PTYS.get_mut(id as usize) } {
         if p.used {
@@ -268,7 +268,7 @@ pub fn retain_master(id: u8) {
     }
 }
 
-pub fn retain_slave(id: u8) {
+pub fn retain_slave(id: u16) {
     let _g = PTY_LOCK.lock();
     if let Some(Some(p)) = unsafe { PTYS.get_mut(id as usize) } {
         if p.used {
@@ -279,7 +279,7 @@ pub fn retain_slave(id: u8) {
 
 /// Queue a hangup for a PTY that lost its master / session leader.  Must be
 /// called with `PTY_LOCK` held.
-fn queue_hangup_locked(id: u8, pgrp: u32, sid: u32) {
+fn queue_hangup_locked(id: u16, pgrp: u32, sid: u32) {
     if (id as usize) < MAX_PTYS {
         unsafe {
             if HANGUPS[id as usize].is_none() {
@@ -325,7 +325,7 @@ pub fn drain_hangup() -> Option<(u32, u32)> {
 
 /// `(master pid, slave pid)` wake work is deferred because `release` can be
 /// reached from descriptor teardown while `SCHED_LOCK` is held.
-pub fn release(id: u8, master: bool) {
+pub fn release(id: u16, master: bool) {
     let mut wake_pid = 0u32;
     {
         let _g = PTY_LOCK.lock();
@@ -393,7 +393,7 @@ pub fn hangup_for_session(sid: u32) -> bool {
                 p.rwait_master = 0;
                 p.rwait_slave = 0;
             }
-            queue_hangup_locked(i as u8, old_fg, old_sid);
+            queue_hangup_locked(i as u16, old_fg, old_sid);
             found = true;
         }
     }
@@ -408,7 +408,7 @@ pub fn hangup_for_session(sid: u32) -> bool {
 
 /// Find the controlling terminal of a session.  `None` when the session has
 /// none (or the slave side has gone away).
-pub fn session_ctty(sid: u32) -> Option<(u8, u32)> {
+pub fn session_ctty(sid: u32) -> Option<(u16, u32)> {
     if sid == 0 {
         return None;
     }
@@ -416,7 +416,7 @@ pub fn session_ctty(sid: u32) -> Option<(u8, u32)> {
     for i in 0..MAX_PTYS {
         if let Some(Some(p)) = unsafe { PTYS.get(i) } {
             if p.used && p.sid == sid && p.master_refs > 0 && !p.hung_up {
-                return Some((i as u8, p.fg_pgrp));
+                return Some((i as u16, p.fg_pgrp));
             }
         }
     }
@@ -425,7 +425,7 @@ pub fn session_ctty(sid: u32) -> Option<(u8, u32)> {
 
 /// Make `id` the controlling terminal of `sid`, with `pgrp` in the
 /// foreground.  Fails when another session already owns it.
-pub fn set_ctty(id: u8, sid: u32, pgrp: u32) -> bool {
+pub fn set_ctty(id: u16, sid: u32, pgrp: u32) -> bool {
     if sid == 0 {
         return false;
     }
@@ -453,7 +453,7 @@ pub fn set_ctty(id: u8, sid: u32, pgrp: u32) -> bool {
 
 /// Release a session's controlling terminal (TIOCNOTTY).  Returns the former
 /// foreground group and session, or `None` if this PTY was not its terminal.
-pub fn release_ctty(id: u8, sid: u32) -> Option<(u32, u32)> {
+pub fn release_ctty(id: u16, sid: u32) -> Option<(u32, u32)> {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get_mut(id as usize) } {
         Some(Some(p)) if p.used && sid != 0 && p.sid == sid => {
@@ -466,7 +466,7 @@ pub fn release_ctty(id: u8, sid: u32) -> Option<(u32, u32)> {
 }
 
 /// Foreground job information for the background-I/O gate.
-pub fn job_info(id: u8) -> Option<(u32, u32)> {
+pub fn job_info(id: u16) -> Option<(u32, u32)> {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get(id as usize) } {
         Some(Some(p)) if p.used => Some((p.sid, p.fg_pgrp)),
@@ -474,7 +474,7 @@ pub fn job_info(id: u8) -> Option<(u32, u32)> {
     }
 }
 
-pub fn tostop(id: u8) -> bool {
+pub fn tostop(id: u16) -> bool {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get(id as usize) } {
         Some(Some(p)) if p.used => {
@@ -685,7 +685,7 @@ pub struct Readiness {
     pub hup: bool,
 }
 
-pub fn readiness(id: u8, master: bool) -> Option<Readiness> {
+pub fn readiness(id: u16, master: bool) -> Option<Readiness> {
     let _g = PTY_LOCK.lock();
     let p = match unsafe { PTYS.get(id as usize) } {
         Some(Some(p)) if p.used => p,
@@ -721,7 +721,7 @@ fn take_ready(p: &mut Pty, out: &mut [u8]) -> Option<usize> {
 }
 
 pub unsafe fn read(
-    id: u8,
+    id: u16,
     master: bool,
     out: &mut [u8],
     pml4: u64,
@@ -794,7 +794,7 @@ pub unsafe fn read(
     }
 }
 
-pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
+pub unsafe fn write(id: u16, master: bool, data: &[u8], nonblock: bool) -> i64 {
     let deadline = crate::pit::ticks() + 60_000;
     loop {
         let mut wake = 0u32;
@@ -856,7 +856,7 @@ pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
     }
 }
 
-pub unsafe fn readable_count(id: u8, master: bool) -> usize {
+pub unsafe fn readable_count(id: u16, master: bool) -> usize {
     let _g = PTY_LOCK.lock();
     match PTYS.get(id as usize) {
         Some(Some(p)) if p.used => {
@@ -873,7 +873,7 @@ pub unsafe fn readable_count(id: u8, master: bool) -> usize {
 /// ioctl on a PTY.  `pml4` is the caller's address space for user copies.
 /// `caller` carries session/process-group identity for job-control ioctls.
 pub unsafe fn ioctl(
-    id: u8,
+    id: u16,
     master: bool,
     cmd: u32,
     arg: u64,

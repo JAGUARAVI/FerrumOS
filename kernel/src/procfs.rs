@@ -80,9 +80,11 @@ impl Entry {
 
 /// Reconstruct the entry behind an already-open proc file.  Only pid-bearing
 /// files are ever opened, so `node` is the pid.
-pub fn entry_of_open(kind: u8, node: u16) -> Entry {
+pub fn entry_of_open(kind: u16, node: u16) -> Entry {
+    // The file class is a compact enum; `OpenFile.pipe` widened to u16 but no
+    // /proc class is ever above K_PAGECACHE, so this narrowing is lossless.
     Entry {
-        kind,
+        kind: kind as u8,
         pid: node as u32,
         arg: 0,
     }

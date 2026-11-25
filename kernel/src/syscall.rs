@@ -769,7 +769,7 @@ unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
     done as i64
 }
 
-unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn pipe_write(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let mut done = 0usize;
     while done < len {
@@ -797,7 +797,7 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
 /// One UDP write is one datagram.  Copy the whole payload in a single bounded
 /// buffer and let the IPv4 layer fragment it; chunking here would silently turn
 /// one 4000-byte datagram into several smaller ones.
-unsafe fn udp_write_one(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn udp_write_one(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     const EMSGSIZE: i64 = -90;
     if len == 0 {
         return 0;
@@ -817,7 +817,7 @@ unsafe fn udp_write_one(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     }
 }
 
-unsafe fn socket_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn socket_write(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     if crate::net::socket_is_udp(id) {
         return udp_write_one(id, pml4, ptr, len);
     }
@@ -919,7 +919,7 @@ unsafe fn console_read(pml4: u64, ptr: u64, len: usize) -> i64 {
     n as i64
 }
 
-unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn pipe_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let want = len.min(buf.len());
     loop {
@@ -936,7 +936,7 @@ unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     }
 }
 
-unsafe fn socket_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn socket_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; 4096];
     let want = len.min(buf.len());
     let n = crate::net::socket_recv(id, &mut buf[..want], 60_000);
@@ -1056,7 +1056,7 @@ fn native_err(e: i64) -> i64 {
     }
 }
 
-unsafe fn unix_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+unsafe fn unix_read(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -1081,7 +1081,7 @@ unsafe fn unix_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> 
     }
 }
 
-unsafe fn unix_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+unsafe fn unix_write(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     // One segment per 64 KiB (the AF_UNIX stream limit) also keeps a 1 MiB
     // write inside the 64-segment queue bound instead of producing 512
     // two-kilobyte segments.
@@ -1349,7 +1349,7 @@ unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, third: u64) -> i64 {
     }
 }
 
-unsafe fn native_install_kind(kind: u8, id: u8, node: u16, status: u32, cloexec: u32) -> i64 {
+unsafe fn native_install_kind(kind: u8, id: u16, node: u16, status: u32, cloexec: u32) -> i64 {
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
         sched::fdtable::release_kind(kind, id);
@@ -1371,7 +1371,7 @@ unsafe fn native_install_kind(kind: u8, id: u8, node: u16, status: u32, cloexec:
 
 /// Install a PTY/device description as a native descriptor.  The caller
 /// already owns one PTY reference (master or slave); it is consumed here.
-unsafe fn install_pty_fd(kind: u8, id: u8, flags: usize) -> i64 {
+unsafe fn install_pty_fd(kind: u8, id: u16, flags: usize) -> i64 {
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
         sched::fdtable::release_kind(kind, id);
@@ -1406,7 +1406,7 @@ unsafe fn install_pty_fd(kind: u8, id: u8, flags: usize) -> i64 {
 
 /// POSIX controlling-terminal acquisition for a native session leader that
 /// opens a tty without O_NOCTTY.  Mirrors `linux::maybe_acquire_ctty`.
-unsafe fn maybe_acquire_ctty_native(id: u8, flags: usize) {
+unsafe fn maybe_acquire_ctty_native(id: u16, flags: usize) {
     if flags & O_NOCTTY != 0 {
         return;
     }
@@ -1428,7 +1428,7 @@ unsafe fn native_open_pty(path: &str, flags: usize) -> Option<i64> {
     let static_ptmx = path == "/dev/ptmx" || path == "/dev/pts/ptmx";
     let slave_num = path
         .strip_prefix("/dev/pts/")
-        .and_then(|rest| rest.parse::<u8>().ok());
+        .and_then(|rest| rest.parse::<u16>().ok());
     let dev_tty = path == "/dev/tty";
     if !static_ptmx && slave_num.is_none() && !dev_tty {
         return None;
@@ -1541,7 +1541,7 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         let Some(id) = vfs::node_dev_id(idx) else {
             return ENODEV;
         };
-        let Some(d) = crate::devfs::info(id) else {
+        let Some(d) = crate::devfs::info(id as u16) else {
             return ENODEV;
         };
         if d.role == crate::devfs::ROLE_TTY {
@@ -1572,7 +1572,7 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         if flags & O_NONBLOCK != 0 {
             oflags |= sched::fdtable::O_NONBLOCK;
         }
-        let open = sched::fdtable::open_new(crate::pipe::FD_DEV, id, idx, oflags);
+        let open = sched::fdtable::open_new(crate::pipe::FD_DEV, id as u16, idx, oflags);
         if open.is_null() {
             return ENOMEM;
         }
@@ -4322,7 +4322,7 @@ unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
     }
 }
 
-unsafe fn do_connect(sid: u8, ptr: u64, len: usize) -> i64 {
+unsafe fn do_connect(sid: u16, ptr: u64, len: usize) -> i64 {
     if len < 16 {
         return EINVAL;
     }
@@ -4372,7 +4372,7 @@ unsafe fn sys_connect(fd: i32, ptr: u64, len: usize) -> i64 {
     ret
 }
 
-unsafe fn do_send(sid: u8, ptr: u64, len: usize) -> i64 {
+unsafe fn do_send(sid: u16, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -4416,7 +4416,7 @@ unsafe fn sys_send(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
     ret
 }
 
-unsafe fn do_recv(sid: u8, ptr: u64, len: usize) -> i64 {
+unsafe fn do_recv(sid: u16, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -5309,7 +5309,7 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
 
     // DRM dumb-buffer mappings own their pages and offset token.
     if kind == crate::pipe::FD_DEV {
-        let Some(d) = crate::devfs::info(id) else {
+        let Some(d) = crate::devfs::info(id as u16) else {
             return ENODEV;
         };
         if d.role != crate::devfs::ROLE_DRM {
@@ -5318,7 +5318,7 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
         if !shared {
             return EINVAL;
         }
-        let r = crate::drm::mmap(pml4, id, base, len as u64, offset, writable);
+        let r = crate::drm::mmap(pml4, id as u8, base, len as u64, offset, writable);
         if r >= 0 {
             (*t).mmap_next = end;
         }

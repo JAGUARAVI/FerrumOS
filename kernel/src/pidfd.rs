@@ -15,7 +15,10 @@
 use crate::linux::ABI_LINUX;
 use crate::sched;
 
-pub const MAX_PIDFDS: usize = 32;
+// 256 slots fit the existing `u8` slot index (0..=255) exactly.  Only the
+// numeric cap changes here: another stream owns this file for task-capacity
+// reasons, so the index type is deliberately untouched beyond this bound.
+pub const MAX_PIDFDS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct PidFd {

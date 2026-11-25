@@ -474,7 +474,7 @@ TCP listeners and bound UDP sockets are exposed through the Linux ABI. Native
 
 | Property | Value |
 |---|---|
-| Sockets | 64 entries shared by TCP, UDP and netlink (`MAX_SOCKETS`) |
+| Sockets | 1024 entries shared by TCP, UDP and netlink (`MAX_SOCKETS`); the per-socket 96 KiB RX and 24 KiB TX rings are boxed on first use, so idle slots cost only their descriptor |
 | Listen/accept | backlog 1..4 (backlog 0 admits one); blocking accept waits 60 s then `EAGAIN` |
 | Half-open / close | SYN-ACK once per second up to four, 30 s expiry; orphan close retransmits for 15 s; no SYN cookies |
 | Ephemeral ports | monotonic 49152..65535 scan, skipping used ports; wraps after the range |

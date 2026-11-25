@@ -280,7 +280,7 @@ unsafe fn fd_table_peek() -> *mut fdtable::FdTable {
 /// success and failure (a failed allocation releases the object).
 unsafe fn install_kind(
     kind: u8,
-    id: u8,
+    id: u16,
     node: u16,
     status: u32,
     cloexec: bool,
@@ -303,6 +303,15 @@ unsafe fn install_kind(
             fd_err(e)
         }
     }
+}
+
+/// Narrow an `OpenFile.pipe` object id back to a pidfd slot index.  The pidfd
+/// table is capped at `pidfd::MAX_PIDFDS = 256`, so every live slot fits `u8`
+/// exactly (0..=255) and the narrowing cannot truncate a real id.
+#[inline]
+fn pidfd_slot(id: u16) -> u8 {
+    debug_assert!((id as usize) < crate::pidfd::MAX_PIDFDS);
+    id as u8
 }
 
 /// Acquire a temporary reference on the description behind `fd`.
@@ -357,7 +366,7 @@ pub fn set_pipe_waitq(on: bool) {
 /// already marked sleeping when `prepare_wait` returns, so a waker can never
 /// run between "registered" and "asleep".  Returns the `pipe::WAIT_*`
 /// outcome: `WAIT_READY` means the caller must simply retry.
-fn pipe_block(id: u8, read: bool, slot: u32, deadline: u64) -> u8 {
+fn pipe_block(id: u16, read: bool, slot: u32, deadline: u64) -> u8 {
     unsafe {
         let flags = cpu::save_and_disable();
         let r = crate::pipe::prepare_wait(id, read, slot, deadline);
@@ -1802,7 +1811,7 @@ unsafe fn sigpipe_and_epipe() -> i64 {
     EPIPE as i64
 }
 
-unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+unsafe fn pipe_write(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     if len > 1024 * 1024 {
         return EINVAL as i64;
     }
@@ -2042,7 +2051,7 @@ fn sys_write(r: &LinuxRegs) -> i64 {
     unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
 }
 
-unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+unsafe fn pipe_read(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     let deadline = crate::pit::ticks().saturating_add(60_000);
     let slot = sched::current_pid();
     let mut buf = [0u8; 4096];
@@ -2079,7 +2088,7 @@ unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> 
     }
 }
 
-unsafe fn net_send_fd(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+unsafe fn net_send_fd(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     if len > 64 * 1024 {
         return EMSGSIZE as i64;
     }
@@ -2101,7 +2110,7 @@ unsafe fn net_send_fd(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
 /// `sendto` for an unconnected UDP socket, preserving the bound local port and
 /// leaving the socket unconnected so a server can reply to many clients.
 unsafe fn net_sendto_fd(
-    id: u8,
+    id: u16,
     pml4: u64,
     ptr: u64,
     len: usize,
@@ -2119,7 +2128,7 @@ unsafe fn net_sendto_fd(
 }
 
 unsafe fn net_sendto6_fd(
-    id: u8,
+    id: u16,
     pml4: u64,
     ptr: u64,
     len: usize,
@@ -2136,7 +2145,7 @@ unsafe fn net_sendto6_fd(
     crate::net::socket_send_to_v6(id, addr, port, &data)
 }
 
-unsafe fn net_recv_fd(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+unsafe fn net_recv_fd(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     let want = len.min(64 * 1024);
     let mut data = alloc::vec![0u8; want];
     let n = crate::net::socket_recv(id, &mut data, if nonblock { 0 } else { 60_000 });
@@ -2166,7 +2175,7 @@ unsafe fn net_recv_fd(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -
 /// the content process is still alive.  Non-blocking callers still observe
 /// EAGAIN immediately, and a closed peer still returns EOF.
 unsafe fn unix_recv(
-    id: u8,
+    id: u16,
     max: usize,
     nonblock: bool,
 ) -> Result<Option<crate::unix_socket::Segment>, i32> {
@@ -2317,7 +2326,7 @@ unsafe fn read_sysfs_open(
     let want = len.min(crate::sysfs::read_limit());
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
     let off = explicit_offset.unwrap_or((*open).offset);
-    let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+    let entry = crate::sysfs::entry_of_open((*open).pipe as u8, (*open).node);
     let buf = stack_buf(&mut raw, want);
     let n = match crate::sysfs::read(entry, off, buf) {
         Ok(n) => n,
@@ -2414,15 +2423,15 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 if len < 8 {
                     EINVAL as i64
                 } else {
-                    let id = (*open).pipe as usize;
-                    if id >= TIMERFD_MAX || !TIMERFDS[id].used {
+                    let id = (*open).pipe;
+                    if (id as usize) >= TIMERFD_MAX || !TIMERFDS[id as usize].used {
                         EBADF as i64
                     } else {
                         let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
                         loop {
-                            let v = timerfd_poll(id as u8);
+                            let v = timerfd_poll(id);
                             if v > 0 {
-                                TIMERFDS[id].expirations = 0;
+                                TIMERFDS[id as usize].expirations = 0;
                                 if write_user(pml4, ptr, &v.to_le_bytes()).is_err() {
                                     break EFAULT as i64;
                                 }
@@ -2795,7 +2804,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
     // reference per page so either process can unmap/exit independently.
     for v in nv.iter() {
         if v.kind == VMA_URING && v.end > v.start {
-            io_uring::map_hold(v.node as u8, ((v.end - v.start) / 4096) as u32);
+            io_uring::map_hold(v.node, ((v.end - v.start) / 4096) as u32);
         }
     }
     VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv, mmap_miss: 0, last_fault_page: u64::MAX });
@@ -2819,7 +2828,7 @@ unsafe fn vma_uring_release_range(pml4: u64, start: u64, end: u64) {
         let s = v.start.max(start);
         let e = v.end.min(end);
         if e > s {
-            io_uring::unmap_pages(v.node as u8, ((e - s) / 4096) as u32);
+            io_uring::unmap_pages(v.node, ((e - s) / 4096) as u32);
         }
     }
 }
@@ -2829,7 +2838,7 @@ unsafe fn vma_uring_release_all(pml4: u64) {
     let Some(si) = vma_space_pos(pml4) else { return };
     for v in VMA_SPACES[si].vmas.iter() {
         if v.kind == VMA_URING && v.end > v.start {
-            io_uring::unmap_pages(v.node as u8, ((v.end - v.start) / 4096) as u32);
+            io_uring::unmap_pages(v.node, ((v.end - v.start) / 4096) as u32);
         }
     }
 }
@@ -2947,7 +2956,7 @@ unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
     let n = ((v.size - off) as usize).min(4096);
     let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, n);
     if v.kind == VMA_MEMFD {
-        crate::memfd::read(v.node as u8, off, dst).is_ok()
+        crate::memfd::read(v.node, off, dst).is_ok()
     } else {
         crate::vfs::read_at(v.node, off, dst).is_ok()
     }
@@ -3517,7 +3526,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     if flags & MAP_SHARED == 0 {
                         return EINVAL as i64;
                     }
-                    drm_dev = Some(id);
+                    drm_dev = Some(id as u8);
                 }
                 FD_IO_URING => {
                     if flags & MAP_SHARED == 0 {
@@ -4517,7 +4526,7 @@ unsafe fn current_session_id() -> u32 {
 /// POSIX controlling-terminal acquisition on open(2): a session leader that
 /// has no controlling terminal acquires one when it opens a tty without
 /// O_NOCTTY.  A tty owned by another session is never stolen this way.
-unsafe fn maybe_acquire_ctty(id: u8, flags: u64) {
+unsafe fn maybe_acquire_ctty(id: u16, flags: u64) {
     if flags & O_NOCTTY != 0 {
         return;
     }
@@ -4589,7 +4598,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         return fd;
     }
     if let Some(rest) = path.strip_prefix("/dev/pts/") {
-        if let Ok(num) = rest.parse::<u8>() {
+        if let Ok(num) = rest.parse::<u16>() {
             if crate::pty::open_slave(num) {
                 let fd = install_kind(crate::pipe::FD_PTY_SLAVE, num, 0, status, ce);
                 if fd >= 0 {
@@ -4643,7 +4652,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             let Some(id) = crate::vfs::node_dev_id(idx) else {
                 return ENODEV as i64;
             };
-            let Some(d) = crate::devfs::info(id) else {
+            let Some(d) = crate::devfs::info(id as u16) else {
                 return ENODEV as i64;
             };
             if d.role == crate::devfs::ROLE_TTY {
@@ -4674,7 +4683,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             if table.is_null() {
                 return ENOMEM as i64;
             }
-            let open = fdtable::open_new(crate::pipe::FD_DEV, id, idx, status);
+            let open = fdtable::open_new(crate::pipe::FD_DEV, id as u16, idx, status);
             if open.is_null() {
                 return ENOMEM as i64;
             }
@@ -5214,7 +5223,7 @@ fn sys_close_range(r: &LinuxRegs) -> i64 {
     }
 }
 
-fn read_inotify(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+fn read_inotify(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     if len < 16 {
         return EINVAL as i64;
     }
@@ -5336,7 +5345,7 @@ const URING_SCAN_MAX: usize = 32;
 #[derive(Clone, Copy)]
 struct UringHold {
     open: *mut fdtable::OpenFile,
-    id: u8,
+    id: u16,
     in_range: u32,
     outside: u32,
     temps: u32,
@@ -5687,7 +5696,7 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
     let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
     let open = fdtable::open_new(
         crate::procfs::FD_PROCFS,
-        entry.kind,
+        entry.kind as u16,
         entry.pid as u16,
         status,
     );
@@ -5739,7 +5748,7 @@ unsafe fn open_sysfs_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
     let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
     let open = fdtable::open_new(
         crate::sysfs::FD_SYSFS,
-        entry.kind,
+        entry.kind as u16,
         entry.arg,
         status,
     );
@@ -6281,7 +6290,7 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                     fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
                 }
                 crate::sysfs::FD_SYSFS => {
-                    let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+                    let entry = crate::sysfs::entry_of_open((*open).pipe as u8, (*open).node);
                     let s = crate::sysfs::stat(entry, false);
                     fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
                 }
@@ -6359,7 +6368,7 @@ unsafe fn path_is_pty(path: &str) -> bool {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/dev/pts/") {
-        if let Ok(n) = rest.parse::<u8>() {
+        if let Ok(n) = rest.parse::<u16>() {
             return crate::pty::exists(n);
         }
     }
@@ -7727,7 +7736,7 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
     if kind == crate::sysfs::FD_SYSFS {
         // sysfs attributes advertise a page-sized st_size; directories are
         // zero-sized but still accept the directory stream offset.
-        let entry = unsafe { crate::sysfs::entry_of_open((*open).pipe, (*open).node) };
+        let entry = unsafe { crate::sysfs::entry_of_open((*open).pipe as u8, (*open).node) };
         let size = crate::sysfs::seek_size(entry);
         let cur = unsafe { (*open).offset };
         if cur > i64::MAX as u64 || size > i64::MAX as u64 {
@@ -7926,7 +7935,7 @@ unsafe fn open_readiness(open: *mut fdtable::OpenFile) -> Option<(bool, bool, bo
         }
         FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
         crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
-        crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
+        crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(pidfd_slot(id)), false, false)),
         crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
         crate::procfs::FD_PROCFS => Some((true, false, false)),
         crate::sysfs::FD_SYSFS => Some((true, false, false)),
@@ -8607,7 +8616,7 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
 /// restored prefix stays ahead of them, preserving the exact byte order.  The
 /// combined length cannot exceed one pipe buffer because the chunk and the
 /// remainder were both in the pipe before the read.
-unsafe fn pipe_restore_short(id: u8, chunk: &[u8], written: usize) {
+unsafe fn pipe_restore_short(id: u16, chunk: &[u8], written: usize) {
     if written >= chunk.len() {
         return;
     }
@@ -9457,7 +9466,7 @@ fn socket_type(t: u64) -> Result<(u8, bool, bool), i32> {
     Ok((base, t & SOCK_NONBLOCK != 0, t & SOCK_CLOEXEC != 0))
 }
 
-unsafe fn install_sock(id: u8, nonblock: bool, cloexec: bool) -> i64 {
+unsafe fn install_sock(id: u16, nonblock: bool, cloexec: bool) -> i64 {
     let status = if nonblock {
         fdtable::O_NONBLOCK
     } else {
@@ -11703,17 +11712,17 @@ static mut EVENTFDS: [EventFd; EVENTFD_MAX] = [EventFd {
     count: 0,
 }; EVENTFD_MAX];
 
-unsafe fn eventfd_create(init: u32, sema: bool) -> Option<u8> {
+unsafe fn eventfd_create(init: u32, sema: bool) -> Option<u16> {
     for i in 0..EVENTFD_MAX {
         if !EVENTFDS[i].used {
             EVENTFDS[i] = EventFd { used: true, sema, count: init as u64 };
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub(crate) unsafe fn eventfd_release(id: u8) {
+pub(crate) unsafe fn eventfd_release(id: u16) {
     let i = id as usize;
     if i < EVENTFD_MAX {
         EVENTFDS[i] = EventFd { used: false, sema: false, count: 0 };
@@ -11740,24 +11749,24 @@ static mut TIMERFDS: [TimerFd; TIMERFD_MAX] = [TimerFd {
     expirations: 0,
 }; TIMERFD_MAX];
 
-unsafe fn timerfd_create() -> Option<u8> {
+unsafe fn timerfd_create() -> Option<u16> {
     for i in 0..TIMERFD_MAX {
         if !TIMERFDS[i].used {
             TIMERFDS[i] = TimerFd { used: true, next: 0, interval: 0, expirations: 0 };
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub(crate) unsafe fn timerfd_release(id: u8) {
+pub(crate) unsafe fn timerfd_release(id: u16) {
     let i = id as usize;
     if i < TIMERFD_MAX {
         TIMERFDS[i] = TimerFd { used: false, next: 0, interval: 0, expirations: 0 };
     }
 }
 
-unsafe fn timerfd_poll(id: u8) -> u64 {
+unsafe fn timerfd_poll(id: u16) -> u64 {
     if (id as usize) >= TIMERFD_MAX || !TIMERFDS[id as usize].used {
         return 0;
     }
@@ -11839,7 +11848,7 @@ impl Epoll {
 
 static mut EPOLLS: [Epoll; EPOLL_MAX] = [const { Epoll::new() }; EPOLL_MAX];
 
-unsafe fn epoll_create_obj() -> Option<u8> {
+unsafe fn epoll_create_obj() -> Option<u16> {
     for i in 0..EPOLL_MAX {
         if !EPOLLS[i].used {
             for e in EPOLLS[i].entries.iter_mut() {
@@ -11847,7 +11856,7 @@ unsafe fn epoll_create_obj() -> Option<u8> {
             }
             EPOLLS[i].hot = 0;
             EPOLLS[i].used = true;
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
@@ -11855,7 +11864,7 @@ unsafe fn epoll_create_obj() -> Option<u8> {
 
 /// Drop every open-file reference held by an epoll object.  Called from
 /// `fdtable::release_kind` when the last epoll descriptor is closed.
-pub(crate) unsafe fn epoll_release(id: u8) {
+pub(crate) unsafe fn epoll_release(id: u16) {
     let i = id as usize;
     if i >= EPOLL_MAX {
         return;
@@ -12029,7 +12038,7 @@ fn sys_timerfd_gettime(r: &LinuxRegs) -> i64 {
 // POSIX timers (timer_create/settime/gettime/getoverrun/delete)
 // ---------------------------------------------------------------------------
 
-const POSIX_TIMER_MAX: usize = 16;
+const POSIX_TIMER_MAX: usize = 256;
 const TIMER_ABSTIME: u32 = 1;
 const SIGEV_SIGNAL: u32 = 0;
 const SIGEV_NONE: u32 = 1;
@@ -15301,7 +15310,7 @@ const SECCOMP_MAX_INSNS: usize = 4096;
 const SECCOMP_MAX_PROGRAMS: u32 = 32;
 /// A task may stack this many filter programs.  Linux has no such limit;
 /// returning ENOMEM past it is honest and keeps the eval path bounded.
-const SECCOMP_MAX_CHAIN: usize = 8;
+const SECCOMP_MAX_CHAIN: usize = 32;
 
 static SECCOMP_PROGRAM_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -16738,7 +16747,7 @@ unsafe fn getdents_common(r: &LinuxRegs, legacy: bool) -> i64 {
         return o as i64;
     }
     if (*open).kind == crate::sysfs::FD_SYSFS {
-        let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+        let entry = crate::sysfs::entry_of_open((*open).pipe as u8, (*open).node);
         let mut raw = [0u8; 4096];
         let limit = cap.min(raw.len());
         let (used, next) = match crate::sysfs::getdents(entry, (*open).offset, &mut raw[..limit]) {
@@ -16892,7 +16901,7 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
             return used as i64;
         }
         if (*open).kind == crate::sysfs::FD_SYSFS {
-            let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+            let entry = crate::sysfs::entry_of_open((*open).pipe as u8, (*open).node);
             let mut out = [0u8; 4096];
             let limit = cap.min(out.len());
             let (used, next) = match crate::sysfs::getdents(entry, (*open).offset, &mut out[..limit]) {
@@ -17145,7 +17154,7 @@ fn sys_clock_getres(r: &LinuxRegs) -> i64 {
     0
 }
 
-fn dev_ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
+fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     unsafe { crate::devfs::ioctl(id, offset, cmd, arg, pml4) }
 }
 
@@ -17489,7 +17498,7 @@ impl KSigAction {
 /// Standard (non-real-time) signals coalesce: a second instance replaces the
 /// stored `siginfo` and keeps a single pending bit, exactly like Linux's
 /// `legacy_queue`.
-pub const SIGQ_MAX: usize = 64;
+pub const SIGQ_MAX: usize = 256;
 
 /// Kernel-side subset of `siginfo_t`.  `encode_siginfo` expands it into the
 /// 128-byte x86_64 user layout.
@@ -17894,7 +17903,7 @@ pub fn signal_pgrp(pgid: u32, sig: u64) -> usize {
 /// TOSTOP).  With the default action it stops here; after SIGCONT the check is
 /// retried.  A blocked or ignored SIGTTIN makes the read fail with EIO; a
 /// blocked/ignored SIGTTOU lets the write proceed (POSIX).
-fn pty_background_gate(id: u8, is_write: bool) -> i64 {
+fn pty_background_gate(id: u16, is_write: bool) -> i64 {
     unsafe {
         let tgid = sched::current_tgid();
         let my_pgrp = sched::get_pgid(tgid);
@@ -19350,7 +19359,7 @@ fn sys_rt_tgsigqueueinfo(r: &LinuxRegs) -> i64 {
 /// Upper bound on concurrently open signalfds.  Each entry is just a mask; the
 /// bound keeps the table in `.bss` without a heap allocation in the signal/fd
 /// teardown path.
-const SIGNALFD_MAX: usize = 32;
+const SIGNALFD_MAX: usize = 256;
 
 #[derive(Clone, Copy)]
 struct SignalFd {
@@ -19363,11 +19372,11 @@ static mut SIGNALFDS: [SignalFd; SIGNALFD_MAX] = [SignalFd {
     mask: 0,
 }; SIGNALFD_MAX];
 
-unsafe fn signalfd_create(mask: u64) -> Option<u8> {
+unsafe fn signalfd_create(mask: u64) -> Option<u16> {
     for i in 0..SIGNALFD_MAX {
         if !SIGNALFDS[i].used {
             SIGNALFDS[i] = SignalFd { used: true, mask };
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
@@ -19375,7 +19384,7 @@ unsafe fn signalfd_create(mask: u64) -> Option<u8> {
 
 /// Called by `fdtable::release_kind` when the last description reference goes
 /// away (close/dup/fork teardown all funnel through it).
-pub(crate) unsafe fn signalfd_release(id: u8) {
+pub(crate) unsafe fn signalfd_release(id: u16) {
     let i = id as usize;
     if i < SIGNALFD_MAX {
         SIGNALFDS[i].used = false;
@@ -19383,7 +19392,7 @@ pub(crate) unsafe fn signalfd_release(id: u8) {
     }
 }
 
-unsafe fn signalfd_mask(id: u8) -> Option<u64> {
+unsafe fn signalfd_mask(id: u16) -> Option<u64> {
     let i = id as usize;
     if i < SIGNALFD_MAX && SIGNALFDS[i].used {
         Some(SIGNALFDS[i].mask)
@@ -19396,7 +19405,7 @@ unsafe fn signalfd_mask(id: u8) -> Option<u64> {
 /// signalfd.  Signals that are pending but not in the fd mask are ignored;
 /// signals that are not blocked are normally consumed by `deliver_pending`
 /// before user space runs.
-unsafe fn signalfd_ready(id: u8) -> bool {
+unsafe fn signalfd_ready(id: u16) -> bool {
     let Some(mask) = signalfd_mask(id) else { return false };
     match current_sig() {
         Some(st) => st.pending & mask != 0,
@@ -19410,7 +19419,7 @@ const SIGNALFD_SIGINFO_BYTES: usize = 128;
 /// per-process pending bitmask (no siginfo queue), so `ssi_signo` is exact
 /// while `ssi_code=SI_USER`, `ssi_pid=0` and the payload fields are zero.
 unsafe fn read_signalfd(
-    id: u8,
+    id: u16,
     open: *mut fdtable::OpenFile,
     pml4: u64,
     ptr: u64,
@@ -19700,7 +19709,7 @@ fn sys_pidfd_open(r: &LinuxRegs) -> i64 {
     }
     let Some(raw) = (unsafe { ns_local_to_raw_pid(pid as u32) }) else { return ESRCH as i64 };
     match crate::pidfd::create(raw) {
-        Ok(id) => unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) },
+        Ok(id) => unsafe { install_kind(crate::pipe::FD_PIDFD, id as u16, 0, 0, true) },
         Err(crate::pidfd::CreateError::NoTask) => ESRCH as i64,
         Err(crate::pidfd::CreateError::TableFull) => ENFILE as i64,
     }
@@ -19737,7 +19746,7 @@ fn sys_pidfd_send_signal(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     unsafe {
-        let Some(target) = crate::pidfd::task(id) else { return ESRCH as i64 };
+        let Some(target) = crate::pidfd::task(pidfd_slot(id)) else { return ESRCH as i64 };
         if !may_signal(target, sig) {
             return EPERM as i64;
         }
@@ -19772,7 +19781,7 @@ fn sys_pidfd_getfd(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     unsafe {
-        let Some(target) = crate::pidfd::task(id) else { return ESRCH as i64 };
+        let Some(target) = crate::pidfd::task(pidfd_slot(id)) else { return ESRCH as i64 };
         if (*target).state == sched::TASK_ZOMBIE {
             return ESRCH as i64;
         }
@@ -20195,7 +20204,7 @@ unsafe fn publish_clone_pidfd(
             return Err(ENFILE as i64);
         }
     };
-    let fd = install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true);
+    let fd = install_kind(crate::pipe::FD_PIDFD, id as u16, 0, 0, true);
     if fd < 0 {
         // install_kind consumes the pidfd object on this path.
         abort_clone_child(pid);
@@ -20942,7 +20951,7 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
             if open.is_null() { return EBADF as i64; }
             let kind = (*open).kind;
             let p = if kind == crate::pipe::FD_PIDFD {
-                crate::pidfd::pid((*open).pipe)
+                crate::pidfd::pid(pidfd_slot((*open).pipe))
             } else { None };
             fdtable::open_put(open);
             if kind != crate::pipe::FD_PIDFD { return EINVAL as i64; }
@@ -22892,7 +22901,7 @@ unsafe fn ns_open_file(path: &[u8], flags: u64) -> Option<i64> {
     }
     let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
     let ce = flags & O_CLOEXEC != 0;
-    Some(install_kind(FD_NS, nsabi::encode_fd(kind, id as u8), 0, status, ce))
+    Some(install_kind(FD_NS, nsabi::encode_fd(kind, id as u8) as u16, 0, status, ce))
 }
 
 unsafe fn ns_readlink(path: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -23122,7 +23131,7 @@ pub(crate) fn ipc_namespace() -> u16 {
 
 /// Install a memfd-backed mqueue descriptor.  `install_kind` already drops
 /// the memfd reference if descriptor allocation fails.
-pub(crate) unsafe fn ipc_install_memfd_fd(id: u8, nonblock: bool, cloexec: bool) -> i64 {
+pub(crate) unsafe fn ipc_install_memfd_fd(id: u16, nonblock: bool, cloexec: bool) -> i64 {
     let status = if nonblock { fdtable::O_NONBLOCK } else { 0 };
     install_kind(crate::pipe::FD_MEMFD, id, 0, status, cloexec)
 }
@@ -23281,7 +23290,7 @@ fn sys_mq_unlink(r: &LinuxRegs) -> i64 {
 /// across a blocking receive/send.
 unsafe fn with_mq_fd<F>(fd: i32, f: F) -> i64
 where
-    F: FnOnce(u8, bool) -> i64,
+    F: FnOnce(u16, bool) -> i64,
 {
     let open = fd_open(fd);
     if open.is_null() {
@@ -25590,7 +25599,7 @@ unsafe fn pidfd_task(pidfd: i32, allow_zombie: bool) -> Result<*mut sched::Task,
     let ret = if (*open).kind != crate::pipe::FD_PIDFD {
         Err(EBADF as i64)
     } else {
-        match crate::pidfd::task((*open).pipe) {
+        match crate::pidfd::task(pidfd_slot((*open).pipe)) {
             Some(t) if (*t).state != sched::TASK_ZOMBIE || allow_zombie => Ok(t),
             _ => Err(ESRCH as i64),
         }
@@ -26755,7 +26764,7 @@ fn sys_futex_requeue2(r: &LinuxRegs) -> i64 {
 // exactly like Linux's mm-owned ioctx.
 // ---------------------------------------------------------------------------
 
-const AIO_MAX_CONTEXTS: usize = 4;
+const AIO_MAX_CONTEXTS: usize = 64;
 const AIO_MAX_EVENTS: usize = 256;
 const AIO_CMD_PREAD: u16 = 0;
 const AIO_CMD_PWRITE: u16 = 1;

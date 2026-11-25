@@ -309,7 +309,7 @@ const CONNECTOR_ID: u32 = 0x30;
 const PLANE_ID: u32 = 0x3000_0001;
 const PROP_PLANE_TYPE_ID: u32 = 0x3000_0002;
 
-const MAX_DRM_CLIENTS: usize = 16;
+const MAX_DRM_CLIENTS: usize = 64;
 const NO_MASTER: u32 = 0;
 
 const ENOENT: i32 = -2;
@@ -2374,7 +2374,7 @@ unsafe fn install_dmabuf_fd(slot: usize, cloexec: bool) -> i64 {
     }
     let open = crate::sched::fdtable::open_new(
         crate::pipe::FD_DMABUF,
-        slot as u8,
+        slot as u16,
         0,
         DMABUF_ACC_RDWR,
     );
@@ -2398,7 +2398,7 @@ unsafe fn install_dmabuf_fd(slot: usize, cloexec: bool) -> i64 {
 }
 
 /// Drop the GEM reference owned by a closing dma-buf descriptor.
-pub unsafe fn dmabuf_release(id: u8) -> bool {
+pub unsafe fn dmabuf_release(id: u16) -> bool {
     if !present() {
         return false;
     }
@@ -2406,7 +2406,7 @@ pub unsafe fn dmabuf_release(id: u8) -> bool {
     gem_release_ref(id as usize)
 }
 
-unsafe fn dmabuf_object(id: u8) -> Option<Gem> {
+unsafe fn dmabuf_object(id: u16) -> Option<Gem> {
     let gems = &*ptr::addr_of!(GEMS);
     gems
         .get(id as usize)
@@ -2414,7 +2414,7 @@ unsafe fn dmabuf_object(id: u8) -> Option<Gem> {
         .filter(|g| g.used && g.refs != 0)
 }
 
-pub unsafe fn dmabuf_size(id: u8) -> u64 {
+pub unsafe fn dmabuf_size(id: u16) -> u64 {
     let _g = DRM_LOCK.lock();
     dmabuf_object(id).map(|g| g.size).unwrap_or(0)
 }
@@ -2422,7 +2422,7 @@ pub unsafe fn dmabuf_size(id: u8) -> u64 {
 /// `read(2)` on a PRIME/dma-buf descriptor.  Copies from the shared GEM
 /// allocation at the description's offset; the bound keeps one syscall small.
 pub unsafe fn dmabuf_read(
-    id: u8,
+    id: u16,
     offset: &mut u64,
     pml4: u64,
     ptr: u64,
@@ -2454,7 +2454,7 @@ pub unsafe fn dmabuf_read(
 
 /// `write(2)` on a PRIME/dma-buf descriptor.
 pub unsafe fn dmabuf_write(
-    id: u8,
+    id: u16,
     offset: &mut u64,
     pml4: u64,
     ptr: u64,
@@ -2489,7 +2489,7 @@ pub unsafe fn dmabuf_write(
 /// object reference, so closing the descriptor does not invalidate the map.
 pub unsafe fn mmap_dmabuf(
     pml4: u64,
-    id: u8,
+    id: u16,
     va: u64,
     len: u64,
     off: u64,
@@ -2545,7 +2545,7 @@ pub unsafe fn mmap_dmabuf(
         pml4,
         va,
         len,
-        slot: id,
+        slot: id as u8,
         kind: MAP_KIND_GEM,
     };
     va as i64
@@ -4104,7 +4104,7 @@ pub fn ioctl_dev(dev_id: u8, token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     if !present() {
         return ENODEV as i64;
     }
-    let node = match crate::devfs::info(dev_id).map(|d| d.role) {
+    let node = match crate::devfs::info(dev_id as u16).map(|d| d.role) {
         Some(crate::devfs::ROLE_DRM_RENDER) => DRM_NODE_RENDER,
         _ => DRM_NODE_CARD,
     };
@@ -4139,7 +4139,7 @@ pub unsafe fn mmap(pml4: u64, dev_id: u8, va: u64, len: u64, off: u64, writable:
     if len == 0 || len & 0xfff != 0 || va & 0xfff != 0 {
         return EINVAL as i64;
     }
-    let render = crate::devfs::info(dev_id)
+    let render = crate::devfs::info(dev_id as u16)
         .map(|d| d.role == crate::devfs::ROLE_DRM_RENDER)
         .unwrap_or(false);
     let _g = DRM_LOCK.lock();

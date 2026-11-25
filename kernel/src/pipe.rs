@@ -8,7 +8,7 @@ use crate::sched;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 
-pub const MAX_PIPES: usize = 128;
+pub const MAX_PIPES: usize = 4096;
 pub const PIPE_SIZE: usize = 4096;
 /// Bounded number of blocked readers and of blocked writers per pipe.  The
 /// arrays live inside the heap-allocated `Pipe`, so a user cannot grow kernel
@@ -158,7 +158,7 @@ fn take_waiters(waiters: &mut [u32; MAX_WAITERS], out: &mut WakeList) {
 static PIPE_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut PIPES: [Option<Box<Pipe>>; MAX_PIPES] = [const { None }; MAX_PIPES];
 
-fn get_mut(id: u8) -> Option<&'static mut Pipe> {
+fn get_mut(id: u16) -> Option<&'static mut Pipe> {
     unsafe {
         PIPES
             .get_mut(id as usize)
@@ -167,34 +167,34 @@ fn get_mut(id: u8) -> Option<&'static mut Pipe> {
     }
 }
 
-pub fn create() -> Option<u8> {
+pub fn create() -> Option<u16> {
     let _g = PIPE_LOCK.lock();
     for i in 0..MAX_PIPES {
         if unsafe { PIPES[i].is_none() } {
             unsafe {
                 PIPES[i] = Some(Pipe::new());
             }
-            return Some(i as u8);
+            return Some(i as u16);
         }
     }
     None
 }
 
-pub fn open_read(id: u8) {
+pub fn open_read(id: u16) {
     let _g = PIPE_LOCK.lock();
     if let Some(p) = get_mut(id) {
         p.readers = p.readers.saturating_add(1);
     }
 }
 
-pub fn open_write(id: u8) {
+pub fn open_write(id: u16) {
     let _g = PIPE_LOCK.lock();
     if let Some(p) = get_mut(id) {
         p.writers = p.writers.saturating_add(1);
     }
 }
 
-fn close_common(id: u8, read: bool) {
+fn close_common(id: u16, read: bool) {
     let mut wakes = WakeList::new();
     {
         let _g = PIPE_LOCK.lock();
@@ -228,11 +228,11 @@ fn close_common(id: u8, read: bool) {
     wakes.wake_deferred();
 }
 
-pub fn close_read(id: u8) {
+pub fn close_read(id: u16) {
     close_common(id, true);
 }
 
-pub fn close_write(id: u8) {
+pub fn close_write(id: u16) {
     close_common(id, false);
 }
 
@@ -275,7 +275,7 @@ fn ring_read(p: &mut Pipe, out: &mut [u8]) -> usize {
     n
 }
 
-pub fn write(id: u8, data: &[u8]) -> usize {
+pub fn write(id: u16, data: &[u8]) -> usize {
     let mut wakes = WakeList::new();
     let n;
     {
@@ -291,7 +291,7 @@ pub fn write(id: u8, data: &[u8]) -> usize {
 }
 
 /// Some(n) with n bytes, or Some(0) at EOF; None means "would block".
-pub fn read(id: u8, out: &mut [u8]) -> Option<usize> {
+pub fn read(id: u16, out: &mut [u8]) -> Option<usize> {
     let mut wakes = WakeList::new();
     let ret;
     {
@@ -310,14 +310,14 @@ pub fn read(id: u8, out: &mut [u8]) -> Option<usize> {
     ret
 }
 
-pub fn writable(id: u8) -> bool {
+pub fn writable(id: u16) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id).map(|p| (p.count as usize) < PIPE_SIZE).unwrap_or(false)
 }
 
 /// Readable now or at EOF (no writers).  Used by poll and by the blocking
 /// read loop.
-pub fn readable(id: u8) -> bool {
+pub fn readable(id: u16) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id)
         .map(|p| p.count > 0 || p.writers == 0)
@@ -325,19 +325,19 @@ pub fn readable(id: u8) -> bool {
 }
 
 /// True when the read end is at EOF (empty and every writer gone).
-pub fn is_eof(id: u8) -> bool {
+pub fn is_eof(id: u16) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id)
         .map(|p| p.count == 0 && p.writers == 0)
         .unwrap_or(true)
 }
 
-pub fn has_writers(id: u8) -> bool {
+pub fn has_writers(id: u16) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id).map(|p| p.writers > 0).unwrap_or(false)
 }
 
-pub fn has_readers(id: u8) -> bool {
+pub fn has_readers(id: u16) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id).map(|p| p.readers > 0).unwrap_or(false)
 }
@@ -353,7 +353,7 @@ pub fn has_readers(id: u8) -> bool {
 /// EPIPE) and the caller must retry without sleeping.  `WAIT_NOROOM` means the
 /// bounded queue is full; the caller must use a timed retry, never sleep
 /// untracked.
-pub fn prepare_wait(id: u8, read: bool, slot: u32, deadline: u64) -> u8 {
+pub fn prepare_wait(id: u16, read: bool, slot: u32, deadline: u64) -> u8 {
     let _g = PIPE_LOCK.lock();
     let Some(p) = get_mut(id) else {
         // Missing pipe: read sees EOF, write sees EPIPE.
@@ -384,7 +384,7 @@ pub fn prepare_wait(id: u8, read: bool, slot: u32, deadline: u64) -> u8 {
 
 /// Remove a waiter that timed out or was woken by a signal.  A normal data
 /// wake already removed the entry; this is a no-op then.
-pub fn cancel_wait(id: u8, read: bool, slot: u32) {
+pub fn cancel_wait(id: u16, read: bool, slot: u32) {
     let _g = PIPE_LOCK.lock();
     if let Some(p) = get_mut(id) {
         if read {
@@ -401,7 +401,7 @@ pub fn cancel_wait(id: u8, read: bool, slot: u32) {
 /// wakes.
 #[derive(Clone, Copy)]
 pub struct Watch {
-    pub id: u8,
+    pub id: u16,
     pub read: bool,
     pub want: bool,
 }
@@ -471,7 +471,7 @@ pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
 pub fn forget_task(slot: u32) {
     let _g = PIPE_LOCK.lock();
     for i in 0..MAX_PIPES {
-        if let Some(p) = get_mut(i as u8) {
+        if let Some(p) = get_mut(i as u16) {
             waiter_remove(&mut p.read_waiters, slot);
             waiter_remove(&mut p.write_waiters, slot);
         }
@@ -484,7 +484,7 @@ pub fn waiter_stats() -> (usize, usize) {
     let mut r = 0;
     let mut w = 0;
     for i in 0..MAX_PIPES {
-        if let Some(p) = get_mut(i as u8) {
+        if let Some(p) = get_mut(i as u16) {
             r += p.read_waiters.iter().filter(|&&x| x != 0).count();
             w += p.write_waiters.iter().filter(|&&x| x != 0).count();
         }
@@ -492,7 +492,7 @@ pub fn waiter_stats() -> (usize, usize) {
     (r, w)
 }
 
-pub fn pending(id: u8) -> usize {
+pub fn pending(id: u16) -> usize {
     let _g = PIPE_LOCK.lock();
     get_mut(id).map(|p| p.count as usize).unwrap_or(0)
 }
