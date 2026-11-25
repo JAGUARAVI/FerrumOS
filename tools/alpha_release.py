@@ -8,18 +8,21 @@ packages images that already exist or that it can build with `make`.
 
 Default output (build/release/<tag>/):
 
-  ferrum-alpha1-bios.img.xz
-  ferrum-alpha1-uefi.img.xz
-  ferrum-alpha1-firefox-bios.img.xz
-  ferrum-alpha1-packages.tar.xz        (when --packages is supplied)
-  ferrum-alpha1-host-tools.tar.xz
+  ferrum-0.1.0-alpha.1-bios.img.xz
+  ferrum-0.1.0-alpha.1-uefi.img.xz
+  ferrum-0.1.0-alpha.1-test-desktop.img.xz
+  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
+  ferrum-0.1.0-alpha.1-packages.tar.xz        (when --packages is supplied)
+  ferrum-0.1.0-alpha.1-host-tools.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
 
-The Firefox image is the disposable 2 GiB non-headless window image built by
-tests/firefox/window_image.py.  It contains the pinned Firefox 160.0.1 bundle
-and the host library closure; it is a test image, not the lean base image.
+The desktop image is the base FFS2 image plus `/bin/wayland-native` and
+`/bin/ferrum-desktop`; it is the test-desktop payload, not a separate desktop
+product.  The Firefox image is the disposable 2 GiB non-headless window image
+built by tests/firefox/window_image.py.  It contains the pinned Firefox 160.0.1
+bundle and the host library closure; it is a test image, not the lean base.
 """
 from __future__ import annotations
 
@@ -41,8 +44,19 @@ DEFAULT_DIST = os.path.join(BUILD, "release")
 GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024 - (8 * 1024 * 1024)
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
-FIREFOX = os.path.join(BUILD, "firefox-window-bios.img")
+FFS2 = os.path.join(BUILD, "ffs2.img")
+DESKTOP_FFS2 = os.path.join(BUILD, "desktop-ffs2.img")
+DESKTOP_IMG = os.path.join(BUILD, "ferrum-desktop-test.img")
+FIREFOX = os.path.join(BUILD, "ferrum-firefox-alpha.img")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+WAYLAND_NATIVE = os.path.join(BUILD, "diskbin", "wayland-native")
+FERRIUM_DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+KERNEL_BIN = os.path.join(BUILD, "kernel.bin")
+EFI_FAT = os.path.join(BUILD, "efi-fat.img")
+MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
+FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
 
 
 def log(msg: str) -> None:
@@ -148,9 +162,47 @@ def compress_xz(src: str, dst: str, level: int, dry_run: bool) -> None:
 def build_base(dry_run: bool, jobs: int | None) -> None:
     j = str(jobs or os.cpu_count() or 1)
     run(["make", "-j" + j], dry_run=dry_run)
+    run(["make", "build/diskbin/wayland-native",
+         "build/diskbin/ferrum-desktop"], dry_run=dry_run)
     run(["make", "hostfs", "ffs2-tools"], dry_run=dry_run)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
+
+
+def build_desktop(dry_run: bool) -> str:
+    """Build the test-desktop image from the base FFS2 image.
+
+    This is the same injection the desktop QMP tests use: the base system plus
+    `/bin/wayland-native` and `/bin/ferrum-desktop`.  It is not covered by
+    `make verify` and is not a separate product image.
+    """
+    for p, why in (
+        (FFS2, "base FFS2 image"),
+        (WAYLAND_NATIVE, "run make build/diskbin/wayland-native"),
+        (FERRIUM_DESKTOP, "run make build/diskbin/ferrum-desktop"),
+        (HOSTFS, "run make hostfs"),
+        (STAGE1, "BIOS stage1"),
+        (STAGE2, "BIOS stage2"),
+        (KERNEL_BIN, "kernel binary"),
+        (EFI_FAT, "FAT32 ESP image"),
+    ):
+        require_file(p, why)
+    if dry_run:
+        log(f"would build {DESKTOP_IMG} from {FFS2} + desktop binaries")
+        return DESKTOP_IMG
+    shutil.copyfile(FFS2, DESKTOP_FFS2)
+    run([HOSTFS, "--image", DESKTOP_FFS2,
+         "--put", WAYLAND_NATIVE, "/bin/wayland-native",
+         "--put", FERRIUM_DESKTOP, "/bin/ferrum-desktop"])
+    run([sys.executable, MKDISK,
+         "--stage1", STAGE1, "--stage2", STAGE2,
+         "--kernel", KERNEL_BIN, "--efi", EFI_FAT,
+         "--fs", DESKTOP_FFS2, "--out", DESKTOP_IMG, "--size-mb", "512"])
+    run([sys.executable, FIX_LAYOUT,
+         "--image", DESKTOP_IMG, "--kernel", KERNEL_BIN,
+         "--esp", EFI_FAT, "--size-mb", "512"])
+    require_file(DESKTOP_IMG, "desktop test image")
+    return DESKTOP_IMG
 
 
 def build_firefox(dry_run: bool) -> str:
@@ -160,14 +212,17 @@ def build_firefox(dry_run: bool) -> str:
         die("no pinned Firefox bundle at compat/firefox/cache/firefox; "
             "run compat/firefox/fetch.sh and stage-libs.py, or pass "
             "--skip-firefox")
-    out = os.path.join(BUILD, "ferrum-alpha1-firefox-bios.img")
+    out = FIREFOX
     code = (
         "import sys;"
         f"sys.path.insert(0, {os.path.join(ROOT, 'tests', 'firefox')!r});"
         "import window_image;"
         f"print(window_image.ensure_image(out={out!r}, rebuild=True))"
     )
-    run([sys.executable, "-c", code], dry_run=dry_run)
+    if dry_run:
+        log(f"would build {out} from the Firefox bundle + host closure")
+        return out
+    run([sys.executable, "-c", code])
     require_file(out, "Firefox window test image")
     return out
 
@@ -266,7 +321,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "```",
         "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
-        "  -drive file=ferrum-alpha1-bios.img,format=raw,if=ide",
+        "  -drive file=ferrum-0.1.0-alpha.1-bios.img,format=raw,if=ide",
         "```",
         "",
         "UEFI needs OVMF (`OVMF_CODE.4m.fd`/`OVMF_VARS.4m.fd`) and the UEFI image.",
@@ -314,12 +369,13 @@ def publish(tag: str, title: str, notes: str, dist: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tag", default="v0.1.0-alpha1")
-    ap.add_argument("--title", default="FerrumOS 0.1.0-alpha1 — QEMU testing release")
+    ap.add_argument("--tag", default="v0.1.0-alpha.1")
+    ap.add_argument("--title", default="FerrumOS 0.1.0-alpha.1 — QEMU testing release")
     ap.add_argument("--dist", default=None)
     ap.add_argument("--jobs", type=int, default=None)
     ap.add_argument("--xz-level", type=int, default=6)
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--skip-desktop", action="store_true")
     ap.add_argument("--skip-firefox", action="store_true")
     ap.add_argument("--skip-host-tools", action="store_true")
     ap.add_argument("--packages", default=None,
@@ -344,6 +400,10 @@ def main() -> int:
         build_base(a.dry_run, a.jobs)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
+    if not a.skip_desktop:
+        desktop = build_desktop(a.dry_run)
+    else:
+        desktop = None
     if not a.skip_firefox:
         firefox = build_firefox(a.dry_run)
     else:
@@ -357,21 +417,24 @@ def main() -> int:
         assets.append((name, desc))
         return dst
 
-    add_image(BIOS, "ferrum-alpha1-bios.img.xz",
+    add_image(BIOS, "ferrum-0.1.0-alpha.1-bios.img.xz",
               "base system, BIOS boot (q35, TCG)")
-    add_image(UEFI, "ferrum-alpha1-uefi.img.xz",
+    add_image(UEFI, "ferrum-0.1.0-alpha.1-uefi.img.xz",
               "base system, UEFI boot (OVMF)")
+    if desktop:
+        add_image(desktop, "ferrum-0.1.0-alpha.1-test-desktop.img.xz",
+                  "base + Wayland compositor/desktop (test image)")
     if firefox:
-        add_image(firefox, "ferrum-alpha1-firefox-bios.img.xz",
+        add_image(firefox, "ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz",
                   "non-headless Firefox 160.0.1 Wayland test image (BIOS)")
 
     if a.packages:
         pdir = os.path.abspath(a.packages)
         if not os.path.isdir(pdir):
             die(f"packages directory missing: {pdir}")
-        pkg_dst = os.path.join(dist, "ferrum-alpha1-packages.tar.xz")
+        pkg_dst = os.path.join(dist, "ferrum-0.1.0-alpha.1-packages.tar.xz")
         write_tar_xz(pkg_dst, [(pdir, "packages")], a.dry_run)
-        assets.append(("ferrum-alpha1-packages.tar.xz",
+        assets.append(("ferrum-0.1.0-alpha.1-packages.tar.xz",
                        "optional .fpkg packages and index"))
 
     if not a.skip_host_tools:
@@ -393,9 +456,9 @@ def main() -> int:
                 f.write("FerrumOS host tools (Linux x86_64).\n"
                         "hostfs: inspect/edit raw FFS2 images.\n"
                         "ffs2-read/ffs2-write/fsck.ffs2: host FFS2 core.\n")
-            tools_dst = os.path.join(dist, "ferrum-alpha1-host-tools.tar.xz")
+            tools_dst = os.path.join(dist, "ferrum-0.1.0-alpha.1-host-tools.tar.xz")
             write_tar_xz(tools_dst, [(stage, "ferrum-host-tools")], a.dry_run)
-            assets.append(("ferrum-alpha1-host-tools.tar.xz",
+            assets.append(("ferrum-0.1.0-alpha.1-host-tools.tar.xz",
                            "hostfs + FFS2 host tools"))
             shutil.rmtree(tmp, ignore_errors=True)
         else:
