@@ -804,6 +804,10 @@ WINDOW_PAGE_FALLBACK_MARKER = (b"MOZ-LAUNCH-SANDBOX content=disabled "
                                b"e10s=disabled gpu=disabled "
                                b"reason=page-render-fallback")
 WINDOW_SANDBOX_STATUS_CMD = "linux /disk/bin/sandbox-status 90"
+# Any broker denial naming the local page fixture is a hard FAIL: the page
+# gate must prove that the sandbox permits its only document read, not merely
+# that a content process exists.
+WINDOW_PAGE_DENIAL = b"window-page.html"
 # Firefox refuses to use a content sandbox at all unless this probe returns
 # EFAULT (Linux's "seccomp-bpf exists" answer); the kernel implements it.
 WINDOW_SANDBOX_LOG_MARKERS = (
@@ -812,22 +816,37 @@ WINDOW_SANDBOX_LOG_MARKERS = (
 )
 
 
-def window_launch_cmd(url: str, singleprocess: bool = False) -> str:
-    mode = "--ferrum-singleprocess " if singleprocess else ""
+def window_launch_cmd(url: str, singleprocess: bool = False,
+                      nosandbox: bool = False) -> str:
+    mode = ""
+    if singleprocess:
+        mode = "--ferrum-singleprocess "
+    elif nosandbox:
+        mode = "--ferrum-no-content-sandbox "
     return ("linux-spawn /disk/bin/moz-launch " + mode
             + "/disk/firefox/firefox-bin "
             "--no-remote --width 1024 --height 720 "
             f"--profile /disk/firefox-profile/default {url}")
 
 
-# about:blank is the content-sandbox proof: default moz-launch enables e10s,
-# the content sandbox and MOZ_SANDBOX_LOGGING, and the stage asserts the live
-# content process's /proc status.  The local-page gate keeps its proven
-# single-process renderer until e10s content paint works; it explicitly does
-# not claim a sandbox.
+# Both window stages use the default multi-process launcher.  about:blank
+# proves the content sandbox solo; the local-page gate must prove the same
+# live content process while the fixture's red/green/blue/white/text pixels
+# are present.  `--ferrum-singleprocess` remains a diagnostic fallback in
+# moz_launch.c but is not reachable from either gate.
 WINDOW_LAUNCH_CMD = window_launch_cmd("about:blank")
-WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL,
-                                           singleprocess=True)
+# Diagnostic A/B only: FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1 reproduces the
+# pre-e10s fallback on the same image.  The gate itself is always the default
+# multi-process launcher, so a single-process paint is never a gate pass.
+if os.environ.get("FERRUM_FIREFOX_PAGE_SINGLEPROCESS") == "1":
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL,
+                                               singleprocess=True)
+elif os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1":
+    # Diagnostic A/B: e10s stays on (a separate content process), the sandbox
+    # does not.  Never a gate pass.
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, nosandbox=True)
+else:
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL)
 WINDOW_COMPOSITOR_CMD = (
     "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0")
 
@@ -876,9 +895,16 @@ def window_sandbox_proof(blob: bytes, status_out: bytes) -> dict:
     if WINDOW_SANDBOX_MARKER not in blob:
         raise Fail("sandbox: launcher did not report a content/e10s-enabled "
                    "environment:\n" + blob.decode("utf-8", "replace")[-6000:])
-    if b"MOZ_DISABLE_CONTENT_SANDBOX=1" in blob:
+    # The serial transcript includes the staged user.js, whose explanatory
+    # comments may name the old environment variable.  Only an actual
+    # non-comment occurrence is a leak into the launched process; the enabled
+    # launcher marker above already asserts the live environment.
+    leaked = [ln for ln in blob.splitlines()
+              if b"MOZ_DISABLE_CONTENT_SANDBOX=1" in ln
+              and not ln.lstrip().startswith(b"//")]
+    if leaked:
         raise Fail("sandbox: MOZ_DISABLE_CONTENT_SANDBOX=1 reached the "
-                   "launched process")
+                   "launched process: " + leaked[0].decode("utf-8", "replace"))
     for marker in WINDOW_SANDBOX_LOG_MARKERS:
         if marker not in blob:
             raise Fail(f"sandbox: missing MOZ_SANDBOX_LOGGING marker "
@@ -931,11 +957,17 @@ def window_sandbox_proof(blob: bytes, status_out: bytes) -> dict:
              re.findall(rb"(?m)^[^\r\n]*Sandbox: [^\r\n]*", blob)]
     if len(lines) > 80:
         lines = lines[:80]
+    denials = [ln.decode("utf-8", "replace") for ln in
+               re.findall(rb"(?m)^[^\r\n]*SandboxBroker: denied[^\r\n]*",
+                          blob)]
+    if len(denials) > 40:
+        denials = denials[:40]
     if any("Killing process" in ln for ln in lines):
         raise Fail("sandbox: a seccomp violation killed a thread:\n"
                    + "\n".join(lines[-20:]))
     return {"content_processes": procs,
             "sandboxed_tasks": task_count, "log_lines": lines,
+            "broker_denials": denials,
             "env_marker": WINDOW_SANDBOX_MARKER.decode(),
             "logging": "MOZ_SANDBOX_LOGGING=1"}
 
@@ -1401,8 +1433,11 @@ def run_window_stage(image: str, timeout: float,
                        "sandbox level:\n"
                        + prefs_out.decode("utf-8", "replace")[-6000:])
         report["content_sandbox_level"] = int(level_m.group(1))
-        report["expected"]["content_sandbox_level"] = 3
-        if report["content_sandbox_level"] != 3:
+        # Diagnostic A/B only: FERRUM_FIREFOX_CONTENT_LEVEL lets a local run
+        # try a lower real Linux level without weakening the shipped gate.
+        want_level = int(os.environ.get("FERRUM_FIREFOX_CONTENT_LEVEL", "3"))
+        report["expected"]["content_sandbox_level"] = want_level
+        if report["content_sandbox_level"] != want_level:
             raise Fail("window: expected the proven Linux content sandbox "
                        f"level 3, profile asks for "
                        f"{report['content_sandbox_level']}")
@@ -1463,37 +1498,53 @@ def run_window_stage(image: str, timeout: float,
             raise Fail(f"window: Firefox (pid {pid}) exited before the "
                        "screenshot")
 
-        if page:
-            # This gate is a page-render regression only.  Its launcher asks
-            # for the single-process fallback because the e10s content
-            # process is alive but never paints the document on this kernel.
-            # Never report that path as sandbox evidence.
-            if WINDOW_PAGE_FALLBACK_MARKER not in blob:
-                raise Fail("window-page: launcher did not report the explicit "
-                           "single-process page fallback:\n"
-                           + blob.decode("utf-8", "replace")[-6000:])
-            report["sandbox"] = {
-                "content": "disabled-for-page-render-fallback",
-                "reason": "e10s content process alive but no painted document",
-                "claim": False,
-            }
-        else:
-            # Prove the content process is actually sandboxed: the helper
-            # scans the kernel's /proc/<pid>/status for Seccomp: 2 and the
-            # launcher already asserted that the old
-            # MOZ_DISABLE_CONTENT_SANDBOX=1 / MOZ_FORCE_DISABLE_E10S=1
-            # concessions are absent.
+        # Prove the content process is actually sandboxed: the helper scans
+        # the kernel's /proc/<pid>/status for Seccomp: 2 and the launcher
+        # already asserted that the old MOZ_DISABLE_CONTENT_SANDBOX=1 /
+        # MOZ_FORCE_DISABLE_E10S=1 concessions are absent.  Both window
+        # stages require this proof; the page gate additionally rejects a
+        # broker denial of its only document read.
+        diag_single = os.environ.get("FERRUM_FIREFOX_PAGE_SINGLEPROCESS") == "1"
+        diag_nosandbox = os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1"
+        if (diag_single or diag_nosandbox) and page:
+            # Diagnostic-only: the pre-e10s fallback has no content process,
+            # so it cannot carry the sandbox proof.  Never a gate pass.
+            report["sandbox"] = {"claim": False,
+                                 "reason": "diagnostic single-process run"}
             q.send(WINDOW_SANDBOX_STATUS_CMD)
-            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 150)
-            sandbox_out += q.read_until(SHELL_PROMPT, 30)
+            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 60)
+            sandbox_out += q.read_until(SHELL_PROMPT, 20)
             serial += sandbox_out
             blob += sandbox_out
-            report["sandbox_status"] = sandbox_out[-8000:].decode(
-                "utf-8", "replace")
-            proof = window_sandbox_proof(bytes(blob), sandbox_out)
-            report["sandbox"] = proof
-            report["sandbox_content_pids"] = [p["pid"] for p in
-                                              proof["content_processes"]]
+        else:
+            q.send(WINDOW_SANDBOX_STATUS_CMD)
+            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 150)
+        sandbox_out += q.read_until(SHELL_PROMPT, 30)
+        serial += sandbox_out
+        blob += sandbox_out
+        report["sandbox_status"] = sandbox_out[-8000:].decode(
+            "utf-8", "replace")
+        if diag_single and page:
+            sandbox = report["sandbox"]
+        else:
+            sandbox = window_sandbox_proof(bytes(blob), sandbox_out)
+            report["sandbox"] = sandbox
+        report["sandbox_content_pids"] = [p["pid"] for p in
+                                          sandbox.get("content_processes", [])]
+        if page:
+            denied = [ln for ln in sandbox.get("broker_denials", [])
+                      if WINDOW_PAGE_DENIAL.decode() in ln]
+            if denied:
+                raise Fail("window-page: the sandbox broker denied the local "
+                           "page read:\n" + "\n".join(denied[-8:]))
+            if WINDOW_PAGE_FALLBACK_MARKER in blob and not diag_single:
+                raise Fail("window-page: the launcher used the single-process "
+                           "fallback; this gate requires the multi-process "
+                           "sandboxed path")
+            if WINDOW_PAGE_FALLBACK_MARKER in blob:
+                report["result"] = "DIAGNOSTIC"
+                report["sandbox"] = {"claim": False,
+                                     "reason": "single-process diagnostic"}
 
         # The compositor composites a new toplevel before it logs
         # WAYLAND-MAP; a short settle also lets Firefox finish its first
@@ -1649,22 +1700,18 @@ def window_main(a) -> int:
               f"app_id=\"{top['app_id']}\" surface={top['surface']} "
               f"rect={top['rect']}")
         sb = report.get("sandbox", {})
-        if page:
-            print("  NOTE page render uses the explicit single-process "
-                  "fallback; this stage makes no content-sandbox claim")
-        else:
-            procs = sb.get("content_processes", [])
-            print(f"  PASS content sandbox: level "
-                  f"{report['content_sandbox_level']}"
-                  f" (seccomp-bpf + broker), {len(procs)} content process"
-                  f"{'es' if len(procs) != 1 else ''} with Seccomp: 2, "
-                  f"NoNewPrivs: 1 "
-                  f"({sb.get('sandboxed_tasks', 0)} sandboxed tasks)")
-            for p in procs:
-                print(f"        pid {p['pid']} name={p['name']!r} "
-                      f"NSpid={p['nspid']}")
-            print("  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; "
-                  "MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1")
+        procs = sb.get("content_processes", [])
+        print(f"  PASS content sandbox: level "
+              f"{report['content_sandbox_level']}"
+              f" (seccomp-bpf + broker), {len(procs)} content process"
+              f"{'es' if len(procs) != 1 else ''} with Seccomp: 2, "
+              f"NoNewPrivs: 1 "
+              f"({sb.get('sandboxed_tasks', 0)} sandboxed tasks)")
+        for p in procs:
+            print(f"        pid {p['pid']} name={p['name']!r} "
+                  f"NSpid={p['nspid']}")
+        print("  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; "
+              "MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1")
         if page:
             blocks = px["blocks"]
             print(f"  PASS page: {WINDOW_PAGE_URL} inside the mapped toplevel")

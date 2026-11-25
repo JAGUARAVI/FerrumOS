@@ -90,6 +90,8 @@ enum Kind {
     Notes,
     Settings,
     Browser,
+    /// Real Firefox through the Linux ABI; only offered when installed.
+    Firefox,
 }
 
 impl Kind {
@@ -103,6 +105,7 @@ impl Kind {
             Kind::Notes => "notes",
             Kind::Settings => "settings",
             Kind::Browser => "browser",
+            Kind::Firefox => "firefox",
         }
     }
 
@@ -116,6 +119,7 @@ impl Kind {
             Kind::Notes => "Clipboard Notes",
             Kind::Settings => settings::TITLE,
             Kind::Browser => "Ferrum Browser",
+            Kind::Firefox => "Firefox 160 (Linux ABI)",
         }
     }
 
@@ -129,6 +133,7 @@ impl Kind {
             Kind::Notes => "NOTES",
             Kind::Settings => "SET",
             Kind::Browser => "WEB",
+            Kind::Firefox => "FF",
         }
     }
 
@@ -142,6 +147,7 @@ impl Kind {
             Kind::Notes => "ferrum.notes",
             Kind::Settings => settings::APP_ID,
             Kind::Browser => "ferrum.browser",
+            Kind::Firefox => "firefox",
         }
     }
 
@@ -156,6 +162,7 @@ impl Kind {
             Kind::Settings => (settings::BODY_W, settings::BODY_H),
             // The browser is an external xdg toplevel on the same compositor.
             Kind::Browser => (960, 640),
+            Kind::Firefox => (1100, 800),
         }
     }
 
@@ -169,6 +176,7 @@ impl Kind {
             Kind::Notes => Icon::Info,
             Kind::Settings => Icon::Settings,
             Kind::Browser => Icon::Browser,
+            Kind::Firefox => Icon::Browser,
         }
     }
 
@@ -182,6 +190,7 @@ impl Kind {
             Kind::Notes => "Super N",
             Kind::Settings => "Super ,",
             Kind::Browser => "Super B",
+            Kind::Firefox => "Super F",
         }
     }
 
@@ -195,6 +204,7 @@ impl Kind {
             Kind::Notes => "Notes",
             Kind::Settings => "Settings",
             Kind::Browser => "Browser",
+            Kind::Firefox => "Firefox",
         }
     }
 
@@ -213,6 +223,16 @@ const MENU_APPS: [Kind; 8] = [
     Kind::Settings,
     Kind::Browser,
 ];
+
+/// Launcher tiles in draw order.  Firefox is appended only when the bundle is
+/// installed, so the base desktop keeps its exact eight-tile pixel contract.
+fn menu_apps() -> Vec<Kind> {
+    let mut apps = MENU_APPS.to_vec();
+    if Shell::firefox_installed() {
+        apps.push(Kind::Firefox);
+    }
+    apps
+}
 const DOCK_APPS: [Kind; 7] = [
     Kind::Text,
     Kind::Clock,
@@ -258,6 +278,7 @@ pub struct Shell {
     socket: Vec<u8>,
     /// External `/bin/browser` child (not a shell-owned Model).
     browser_pid: Option<u32>,
+    firefox_pid: Option<u32>,
     /// Stateful Settings application; at most one Settings window exists.
     settings: Option<settings::SettingsApp>,
     /// Theme value read from the shared store at startup (for the log).
@@ -531,6 +552,7 @@ impl Shell {
             self_test,
             socket: path.to_vec(),
             browser_pid: None,
+            firefox_pid: None,
             settings: None,
             stored_theme,
             theme_mapped: mapped.is_some(),
@@ -626,6 +648,10 @@ impl Shell {
             self.launch_browser();
             return;
         }
+        if kind == Kind::Firefox {
+            self.launch_firefox();
+            return;
+        }
         if let Some(existing) = self.model_for_kind(kind) {
             let (id, ws) = (existing.id, existing.workspace);
             if ws != self.workspace {
@@ -711,6 +737,59 @@ impl Shell {
             );
         } else {
             crate::dlog!("DESKTOP-FAIL browser-spawn errno={}", pid);
+        }
+    }
+
+    /// True when the real Firefox bundle is staged at `/disk/firefox`.
+    fn firefox_installed() -> bool {
+        let mut meta = crate::FsMeta::zeroed();
+        crate::stat_meta(b"/disk/firefox/firefox-bin", &mut meta) >= 0 && meta.kind == 1
+    }
+
+    /// Launch the real Firefox as an external Linux-ABI xdg toplevel.
+    ///
+    /// `moz-launch` sets the Wayland environment and execs `firefox-bin`; it
+    /// deliberately does not contain "firefox" in its own path so the kernel's
+    /// `firefox_env()` headless override does not match it.  Only offered on
+    /// images that actually carry the bundle (the combined desktop image).
+    fn launch_firefox(&mut self) {
+        if let Some(pid) = self.firefox_pid {
+            crate::dlog!("DESKTOP-FIREFOX-FOCUS pid={} already-running=1", pid);
+            return;
+        }
+        let sock = self.socket.clone();
+        let mut env: Vec<u8> = Vec::new();
+        env.extend_from_slice(b"XDG_RUNTIME_DIR=");
+        env.extend_from_slice(&sock);
+        let args: [&[u8]; 9] = [
+            b"moz-launch",
+            b"/disk/firefox/firefox-bin",
+            b"--no-remote",
+            b"--width",
+            b"1024",
+            b"--height",
+            b"720",
+            b"--profile",
+            b"/disk/firefox-profile/default",
+        ];
+        let argv: Vec<crate::ExecString> = args
+            .iter()
+            .map(|a| crate::ExecString { ptr: a.as_ptr() as usize, len: a.len() })
+            .collect();
+        let envs: [crate::ExecString; 1] = [crate::ExecString {
+            ptr: env.as_ptr() as usize,
+            len: env.len(),
+        }];
+        let pid = crate::spawn_linux(b"/bin/moz-launch", &argv, &envs, -1, -1, -1);
+        if pid > 0 {
+            self.firefox_pid = Some(pid as u32);
+            crate::dlog!(
+                "DESKTOP-FIREFOX-SPAWN pid={} path=/bin/moz-launch socket={} app_id=firefox",
+                pid,
+                core::str::from_utf8(&sock).unwrap_or("")
+            );
+        } else {
+            crate::dlog!("DESKTOP-FAIL firefox-spawn errno={}", pid);
         }
     }
 
@@ -1150,6 +1229,9 @@ impl Shell {
                     // Never a shell-owned window: the browser is an external
                     // xdg toplevel.  This arm only keeps the enum total.
                 }
+                Kind::Firefox => {
+                    // External Linux-ABI toplevel; never shell-owned.
+                }
                 Kind::Settings => {
                     if let Some(app) = self.settings.as_mut() {
                         app.render(c);
@@ -1510,7 +1592,7 @@ impl Shell {
             self.menu_rect = rect;
             let width = self.desktop.width;
             let height = self.desktop.height;
-            let apps = MENU_APPS;
+            let apps = menu_apps();
             self.desktop.render_menu(|c| {
                 c.clear(0);
                 // Dim the desktop behind the launcher; the input region is
@@ -1615,7 +1697,7 @@ impl Shell {
         if !self.menu_rect.contains(x, y) {
             return None;
         }
-        for (i, kind) in MENU_APPS.iter().enumerate() {
+        for (i, kind) in menu_apps().iter().enumerate() {
             if menu_item_rect(self.menu_rect, i).contains(x, y) {
                 return Some(*kind);
             }
@@ -2397,6 +2479,19 @@ impl Shell {
                 );
             }
         }
+        if let Some(pid) = self.firefox_pid {
+            let mut st = 0u32;
+            let r = crate::wait_status(pid as usize, crate::WNOHANG, &mut st);
+            if r == pid as isize {
+                self.firefox_pid = None;
+                crate::dlog!(
+                    "DESKTOP-FIREFOX-EXIT pid={} status={} exited={}",
+                    pid,
+                    st,
+                    crate::wifexited(st) as u8
+                );
+            }
+        }
         let now = (crate::uptime() / 1000) as u64;
         let (clock, _) = clock_parts();
         if force || clock != self.last_clock {
@@ -2503,6 +2598,11 @@ impl Shell {
             let _ = crate::kill(pid, 15);
             crate::dlog!("DESKTOP-BROWSER-TERM pid={} reason=desktop-quit", pid);
             self.browser_pid = None;
+        }
+        if let Some(pid) = self.firefox_pid {
+            let _ = crate::kill(pid, 15);
+            crate::dlog!("DESKTOP-FIREFOX-TERM pid={} reason=desktop-quit", pid);
+            self.firefox_pid = None;
         }
         self.desktop.quit();
         crate::dlog!("DESKTOP-QUIT reason={} windows=0", self.quit_reason);

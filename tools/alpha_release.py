@@ -49,6 +49,7 @@ FFS2 = os.path.join(BUILD, "ffs2.img")
 DESKTOP_FFS2 = os.path.join(BUILD, "desktop-ffs2.img")
 DESKTOP_IMG = os.path.join(BUILD, "ferrum-desktop-test.img")
 FIREFOX = os.path.join(BUILD, "ferrum-firefox-alpha.img")
+COMBINED_IMG = os.path.join(BUILD, "ferrum-desktop-firefox.img")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 WAYLAND_NATIVE = os.path.join(BUILD, "diskbin", "wayland-native")
 FERRIUM_DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
@@ -209,6 +210,109 @@ def build_desktop(dry_run: bool) -> str:
          "--esp", EFI_FAT, "--size-mb", "512"])
     require_file(DESKTOP_IMG, "desktop test image")
     return DESKTOP_IMG
+
+
+# Directories the Firefox window image needs in addition to make_image.py's
+# bundle, host closure, NSS profile, fonts and page fixture.
+XKB_TREE = "/usr/share/X11/xkb"
+MIME_TREE = "/usr/share/mime"
+GCONV_DIR = "/usr/lib/x86_64-linux-gnu/gconv"
+SCHEMAS = "/usr/share/glib-2.0/schemas/gschemas.compiled"
+XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
+MOZ_LAUNCH_SRC = os.path.join(ROOT, "tests", "firefox", "moz_launch.c")
+MOZ_LAUNCH = os.path.join(BUILD, "diskbin", "moz-launch")
+SANDBOX_STATUS_SRC = os.path.join(ROOT, "tests", "firefox", "sandbox_status.c")
+SANDBOX_STATUS = os.path.join(BUILD, "diskbin", "sandbox-status")
+
+
+def firefox_extras(dry_run: bool) -> list[tuple[str, str]]:
+    """Return (host, guest) pairs that make Firefox work on the desktop image.
+
+    This is the same set tests/firefox/window_image.py injects, minus the
+    compositor: the combined image ships the native desktop's own
+    `/bin/wayland-native` instead of duplicating the Linux-ABI
+    `/bin/wayland-shipped`.
+    """
+    for p, why in ((MOZ_LAUNCH_SRC, "Firefox launcher source"),
+                   (SANDBOX_STATUS_SRC, "sandbox-status source"),
+                   (XKB_KEYMAP, "tests/gtk/fixtures/us.xkb")):
+        if not os.path.exists(p):
+            die(f"missing {p} ({why})")
+    for root in (XKB_TREE, MIME_TREE, GCONV_DIR):
+        if not os.path.isdir(root):
+            die(f"missing {root}; install xkb-data, shared-mime-info and "
+                "libglib2.0-0 to build the combined image")
+    if not os.path.isfile(SCHEMAS):
+        die(f"missing {SCHEMAS}; install libglib2.0-0")
+    if dry_run:
+        return []
+    os.makedirs(os.path.dirname(MOZ_LAUNCH), exist_ok=True)
+    for src, out in ((MOZ_LAUNCH_SRC, MOZ_LAUNCH),
+                     (SANDBOX_STATUS_SRC, SANDBOX_STATUS)):
+        if (os.path.exists(out)
+                and os.path.getmtime(out) >= os.path.getmtime(src)):
+            continue
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             src, "-o", out])
+    files: list[tuple[str, str]] = [
+        (MOZ_LAUNCH, "/bin/moz-launch"),
+        (SANDBOX_STATUS, "/bin/sandbox-status"),
+        (os.path.join(ROOT, "tests", "firefox", "window-page.html"),
+         "/window-page.html"),
+        (XKB_KEYMAP, "/share/xkb/us.xkb"),
+        (SCHEMAS, "/share/glib-2.0/schemas/gschemas.compiled"),
+    ]
+    for root, guest_root in ((XKB_TREE, "/share/X11/xkb"),
+                             (MIME_TREE, "/share/mime")):
+        for dirpath, _dirs, names in os.walk(root):
+            for name in names:
+                src = os.path.join(dirpath, name)
+                rel = os.path.relpath(src, root)
+                files.append((src, guest_root + "/" + rel.replace(os.sep, "/")))
+    for name in sorted(os.listdir(GCONV_DIR)):
+        src = os.path.join(GCONV_DIR, name)
+        if os.path.isfile(src):
+            files.append((src, "/lib/gconv/" + name))
+    return files
+
+
+def build_combined(dry_run: bool) -> str:
+    """Build the combined desktop + Firefox image.
+
+    Firefox needs a ~490 MiB bundle plus its host closure, so it does not fit
+    the 512 MiB base image.  This variant uses the same 2 GiB sparse FFS2
+    builder as the window image and injects the native desktop binaries too
+    (`wayland-native`, `ferrum-desktop`) alongside Firefox; the desktop then
+    launches the real browser from its Firefox entry.  It replaces the two
+    separate test images in the release asset set.
+    """
+    bundle = os.path.join(ROOT, "compat", "firefox", "cache", "firefox",
+                          "firefox-bin")
+    if not os.path.isfile(bundle):
+        die("no pinned Firefox bundle at compat/firefox/cache/firefox; "
+            "run compat/firefox/fetch.sh and stage-libs.py, or pass "
+            "--skip-firefox")
+    for p, why in (
+        (os.path.join(BUILD, "diskbin", "wayland-native"),
+         "run make build/diskbin/wayland-native"),
+        (os.path.join(BUILD, "diskbin", "ferrum-desktop"),
+         "run make build/diskbin/ferrum-desktop"),
+    ):
+        require_file(p, why)
+    out = COMBINED_IMG
+    if dry_run:
+        log(f"would build {out} from the 2 GiB FFS2 builder + desktop + Firefox")
+        return out
+    code = (
+        "import sys;"
+        f"sys.path.insert(0, {os.path.join(ROOT, 'tests', 'firefox')!r});"
+        "import window_image;"
+        f"print(window_image.ensure_image(out={out!r}, rebuild=True, "
+        "with_desktop=True, with_firefox_compositor=False))"
+    )
+    run([sys.executable, "-c", code])
+    require_file(out, "combined desktop+Firefox image")
+    return out
 
 
 def build_firefox(dry_run: bool) -> str:
@@ -570,14 +674,15 @@ def main() -> int:
         build_base(a.dry_run, a.jobs)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
-    if not a.skip_desktop:
-        desktop = build_desktop(a.dry_run)
-    else:
-        desktop = None
+    desktop = None
+    firefox = None
     if not a.skip_firefox:
-        firefox = build_firefox(a.dry_run)
-    else:
-        firefox = None
+        # One 2 GiB test image carries both the native desktop and Firefox, so
+        # the desktop's Firefox entry launches the real browser.  The lean
+        # 512 MiB desktop image is only built when Firefox is skipped.
+        firefox = build_combined(a.dry_run)
+    elif not a.skip_desktop:
+        desktop = build_desktop(a.dry_run)
 
     assets: list[tuple[str, str]] = []
 
@@ -591,12 +696,12 @@ def main() -> int:
               "base system, BIOS boot (q35, TCG)")
     add_image(UEFI, "ferrum-0.1.0-alpha.1-uefi.img.xz",
               "base system, UEFI boot (OVMF)")
-    if desktop:
+    if firefox:
+        add_image(firefox, "ferrum-0.1.0-alpha.1-test-desktop-firefox.img.xz",
+                  "2 GiB desktop + real Firefox 160.0.1 (test image)")
+    elif desktop:
         add_image(desktop, "ferrum-0.1.0-alpha.1-test-desktop.img.xz",
                   "base + Wayland compositor/desktop (test image)")
-    if firefox:
-        add_image(firefox, "ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz",
-                  "non-headless Firefox 160.0.1 Wayland test image (BIOS)")
 
     if a.packages:
         pdir = os.path.abspath(a.packages)

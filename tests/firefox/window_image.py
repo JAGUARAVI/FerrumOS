@@ -42,6 +42,8 @@ STAGE = os.path.join(ROOT, "compat", "firefox", "stage")
 BUNDLE = os.path.join(ROOT, "compat", "firefox", "cache", "firefox")
 MAKE_IMAGE = os.path.join(ROOT, "compat", "firefox", "make_image.py")
 WAYLAND = os.path.join(BUILD, "diskbin", "wayland")
+WAYLAND_NATIVE = os.path.join(BUILD, "diskbin", "wayland-native")
+FERRUM_DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "firefox", "moz_launch.c")
 LAUNCHER = os.path.join(BUILD, "diskbin", "moz-launch")
 SANDBOX_STATUS_SRC = os.path.join(ROOT, "tests", "firefox", "sandbox_status.c")
@@ -129,8 +131,20 @@ def build_sandbox_status(force: bool = False) -> str:
     return SANDBOX_STATUS
 
 
-def extra_files() -> list[tuple[str, str]]:
-    """Return (host, guest) pairs the window image needs beyond make_image."""
+def extra_files(with_desktop: bool = False,
+                with_firefox_compositor: bool = True) -> list[tuple[str, str]]:
+    """Return (host, guest) pairs the window image needs beyond make_image.
+
+    ``with_desktop`` adds the native desktop (``wayland-native`` +
+    ``ferrum-desktop``) so one image can run the desktop and Firefox.
+    ``with_firefox_compositor`` injects the Linux-ABI ``wayland-shipped`` the
+    Firefox window harness drives; the combined image uses the desktop's own
+    compositor instead, so it disables this.
+    """
+    if with_desktop:
+        for need, why in ((WAYLAND_NATIVE, "run make build/diskbin/wayland-native"),
+                          (FERRUM_DESKTOP, "run make build/diskbin/ferrum-desktop")):
+            require(need, why)
     for need, why in (
         (WAYLAND, "run make (builds build/diskbin/wayland)"),
         (PAGE, "tests/firefox/window-page.html"),
@@ -141,8 +155,13 @@ def extra_files() -> list[tuple[str, str]]:
         (GCONV_DIR, "host glibc gconv modules"),
     ):
         require(need, why)
-    files: list[tuple[str, str]] = [
-        (WAYLAND, "/bin/wayland-shipped"),
+    files: list[tuple[str, str]] = []
+    if with_firefox_compositor:
+        files.append((WAYLAND, "/bin/wayland-shipped"))
+    if with_desktop:
+        files += [(WAYLAND_NATIVE, "/bin/wayland-native"),
+                  (FERRUM_DESKTOP, "/bin/ferrum-desktop")]
+    files += [
         (build_launcher(), "/bin/moz-launch"),
         (build_sandbox_status(), "/bin/sandbox-status"),
         (PAGE, "/window-page.html"),
@@ -227,12 +246,16 @@ def build_profile_copy() -> str:
     return PROFILE_COPY
 
 
-def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False) -> str:
+def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False,
+                 with_desktop: bool = False,
+                 with_firefox_compositor: bool = True) -> str:
     require(os.path.join(BUNDLE, "firefox-bin"),
             "compat/firefox/fetch.sh downloads the pinned 87 MiB bundle")
     require(os.path.join(STAGE, "lib64", "ld-linux-x86-64.so.2"),
             "python3 compat/firefox/stage-libs.py")
     sig = signature()
+    sig["with_desktop"] = with_desktop
+    sig["with_firefox_compositor"] = with_firefox_compositor
     stamp_path = out + ".stamp.json"
     stamp = None
     try:
@@ -244,7 +267,8 @@ def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False) -> str:
         print(f"window-image: reusing {out} ({os.path.getsize(out) // 1048576} MiB)")
         return out
 
-    files = extra_files()
+    files = extra_files(with_desktop=with_desktop,
+                        with_firefox_compositor=with_firefox_compositor)
     profile = build_profile_copy()
     cmd = [sys.executable, MAKE_IMAGE, "--out", out,
            "--profile", profile]

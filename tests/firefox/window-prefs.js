@@ -15,8 +15,17 @@ user_pref("media.cubeb.sandbox", true);
 // The image stages its fonts under /disk/fonts and fontconfig under
 // /disk/etc/fonts, which are not part of Firefox's generic read policy for
 // this non-/usr prefix.  Allow reads only; writes stay denied.
+//
+// `/disk/window-page.html` is the local-page gate fixture.  A top-level
+// `file://` load normally runs in a `file` content process, and Firefox
+// already gives that remote type a global read policy
+// (SandboxBrokerPolicyFactory::GetContentPolicy's aFileProcess branch adds
+// AddTree(rdonly, "/")).  The explicit entry is therefore a no-op on that
+// path, but it is the actual allowance when the page is loaded in a normal
+// `web` content process (`browser.tabs.remote.separateFileUriProcess=false`
+// control run) and it makes a broker denial unambiguous in either case.
 user_pref("security.sandbox.content.read_path_whitelist",
-          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/");
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html");
 user_pref("security.sandbox.content.write_path_whitelist",
           "/tmp/fc-cache/,/tmp/cache/");
 user_pref("gfx.webrender.software", true);

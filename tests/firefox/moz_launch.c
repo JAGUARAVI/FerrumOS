@@ -36,16 +36,22 @@ int main(int argc, char **argv)
 {
     int argi = 1;
     int singleprocess = 0;
-    /* Page-render fallback: e10s content processes start and stay sandboxed,
-     * but the local document is never painted on this kernel yet.  The page
-     * gate therefore uses the pre-e10s single-process path; the about:blank
-     * window gate uses the default multi-process, sandboxed path. */
+    int nosandbox = 0;
+    /* Diagnostic-only render fallback.  The about:blank and local-page gates
+     * both use the default multi-process, sandboxed path; the page gate fails
+     * if this flag is present because it must prove the live content-process
+     * sandbox, not the parent's pre-e10s renderer. */
     if (argi < argc && strcmp(argv[argi], "--ferrum-singleprocess") == 0) {
         singleprocess = 1;
         argi++;
     }
+    if (argi < argc && strcmp(argv[argi], "--ferrum-no-content-sandbox") == 0) {
+        nosandbox = 1;
+        argi++;
+    }
     if (argi >= argc) {
         fprintf(stderr, "usage: %s [--ferrum-singleprocess] "
+                "[--ferrum-no-content-sandbox] "
                 "/disk/firefox/firefox-bin [args...]\n", argv[0]);
         return 2;
     }
@@ -110,6 +116,13 @@ int main(int argc, char **argv)
         put("MOZ_DISABLE_CONTENT_SANDBOX", "1");
         put("MOZ_FORCE_DISABLE_E10S", "1");
     }
+    /* Diagnostic A/B only: keep e10s (a separate content process, so the frame
+     * still crosses the process boundary) but drop the content sandbox.  This
+     * separates "the sandbox blocks the paint path" from "the e10s frame
+     * handoff itself is broken".  Never used by a gate. */
+    if (nosandbox) {
+        put("MOZ_DISABLE_CONTENT_SANDBOX", "1");
+    }
 
     /* These must not re-enable headless or X11 behind our back. */
     drop("MOZ_HEADLESS");
@@ -119,7 +132,7 @@ int main(int argc, char **argv)
     drop("MOZ_HEADLESS_WIDTH");
     drop("MOZ_HEADLESS_HEIGHT");
 
-    if (!singleprocess &&
+    if (!singleprocess && !nosandbox &&
         (getenv("MOZ_DISABLE_CONTENT_SANDBOX") != NULL ||
          getenv("MOZ_FORCE_DISABLE_E10S") != NULL)) {
         fprintf(stderr, "MOZ-LAUNCH-SANDBOX-FAIL content/e10s disable "
@@ -137,9 +150,10 @@ int main(int argc, char **argv)
                 "gpu=disabled reason=page-render-fallback\n");
     } else {
         fprintf(stderr,
-                "MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled "
+                "MOZ-LAUNCH-SANDBOX content=%s e10s=enabled gpu=disabled "
                 "MOZ_DISABLE_CONTENT_SANDBOX=unset "
-                "MOZ_FORCE_DISABLE_E10S=unset\n");
+                "MOZ_FORCE_DISABLE_E10S=unset\n",
+                nosandbox ? "diagnostic-disabled" : "enabled");
     }
     fflush(stderr);
 

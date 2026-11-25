@@ -120,10 +120,10 @@ USER_JS = """\
 // Deterministic overrides for the disposable FerrumOS test profile.
 // The about:blank Wayland window enables Firefox's Linux content sandbox at
 // level 3 (seccomp-bpf + broker) and the harness proves Seccomp: 2 in the live
-// content process.  The local-page gate currently passes explicitly
-// --ferrum-singleprocess because e10s content paint is not working yet; that
-// path is documented as a render fallback, never as sandbox evidence.  The
-// NSS database is seeded by stage-profile.py, never by hand.
+// content process.  The local-page gate uses the same multi-process path;
+// moz_launch's --ferrum-singleprocess remains a diagnostic fallback and is
+// never used by a gate.  The NSS database is seeded by stage-profile.py, never
+// by hand.
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.page", 0);
 user_pref("browser.cache.disk.enable", false);
