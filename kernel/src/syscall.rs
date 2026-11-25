@@ -134,6 +134,13 @@ const SYS_NETCTL: u64 = 102;
 const SYS_HOSTNAME: u64 = 103;
 /// Extended native metadata.  `104` stays reserved for networking.
 const SYS_STAT_META: u64 = 105;
+/// Per-task working directory (native ABI, not the Linux table).
+/// `106` = `chdir(path, len)`; `107` = `getcwd(buf, len)`.  Native paths were
+/// absolute-only until these existed, so every tool had to re-join a logical
+/// `PWD` string; the kernel now owns the cwd and `vfs::resolve_walk` accepts
+/// relative paths.  108-127 remain reserved.
+const SYS_CHDIR: u64 = 106;
+const SYS_GETCWD: u64 = 107;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -201,6 +208,8 @@ const ENODEV: i64 = -19;
 const EACCES: i64 = -13;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
+/// Buffer too small (`SYS_GETCWD`); matches the Linux ERANGE value.
+const ERANGE: i64 = -34;
 const ENOTTY: i64 = -25;
 const ESPIPE: i64 = -29;
 const ELOOP: i64 = -40;
@@ -652,6 +661,8 @@ unsafe fn dispatch_raw(
             SYS_READDIR => sys_readdir(a, b as usize, c, d as usize),
             SYS_STAT => sys_stat(a, b as usize, c),
             SYS_STAT_META => sys_stat_meta(a, b as usize, c),
+            SYS_CHDIR => sys_chdir(a, b as usize),
+            SYS_GETCWD => sys_getcwd(a, b as usize),
             SYS_TIME => sys_time(a, b as usize),
             SYS_INFO => sys_info(a),
             SYS_FB_INFO => sys_fb_info(a),
@@ -1928,8 +1939,7 @@ unsafe fn sys_uname(ptr: u64, len: usize) -> i64 {
     n as i64
 }
 
-unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
-    let pml4 = (*sched::current()).pml4;
+unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {    let pml4 = (*sched::current()).pml4;
     let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
         Ok(p) => p,
         Err(e) => return e as i64,
@@ -1946,6 +1956,14 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
     unsafe {
         let parent_task = sched::current();
         if let Some(child) = sched::task_mut(pid) {
+            // POSIX-style cwd inheritance: a spawned native child starts in
+            // the directory its parent is in, so a shell can `cd /disk` and
+            // run `cat hello.txt` as a new process.  `create_user` leaves
+            // both fields zero, which `vfs` reads as `/`.
+            if !parent_task.is_null() {
+                (*child).cwd = (*parent_task).cwd;
+                (*child).cwd_gen = (*parent_task).cwd_gen;
+            }
             // POSIX-style inheritance: non-CLOEXEC descriptors are copied into
             // a fresh table, then the explicit stdout redirection (a FerrumOS
             // native extension) overrides fd 1 and 2.
@@ -2184,6 +2202,11 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         let parent_task = sched::current();
         if let Some(child) = sched::task_mut(pid) {
             sched::inherit_fd_table(parent_task, child);
+            // A spawned child inherits the parent's working directory.
+            if !parent_task.is_null() {
+                (*child).cwd = (*parent_task).cwd;
+                (*child).cwd_gen = (*parent_task).cwd_gen;
+            }
         }
     }
     for (src, dst) in [
@@ -2539,9 +2562,87 @@ unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
     0
 }
 
+/// Native `chdir` (`SYS_CHDIR`, 106): `chdir(path_ptr, path_len)`.
+///
+/// Records the resolved directory node and its generation on the calling
+/// task, exactly like the Linux `sys_chdir`.  The generation is what keeps a
+/// recycled node slot from aliasing a stale cwd after the directory is
+/// removed.  Relative operands resolve against the current cwd, so
+/// `chdir("..")` means what a user expects.  Children inherit both fields
+/// (`sched::create_native_fork`), which is why no per-fork fixup is needed.
+unsafe fn sys_chdir(path_ptr: u64, path_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let idx = match vfs::lookup_result(path) {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    if !vfs::is_dir(idx) {
+        // POSIX reports ENOTDIR for a non-directory target; the Linux layer
+        // maps the same case to ENOTDIR.
+        return ENOTDIR;
+    }
+    let gen = vfs::node_generation(idx).unwrap_or(0);
+    let t = sched::current();
+    if t.is_null() {
+        return EINVAL;
+    }
+    (*t).cwd = idx;
+    (*t).cwd_gen = gen;
+    0
+}
+
+/// Native `getcwd` (`SYS_GETCWD`, 107): `getcwd(buf_ptr, buf_len)`.
+///
+/// Writes the canonical absolute path of the calling task's cwd and returns
+/// the byte count (no NUL, matching `SYS_READLINK` and the native string
+/// convention).  A task with no cwd reports `/`.  `buf_len` must hold the
+/// whole path plus a NUL terminator for callers that treat the result as a C
+/// string: the NUL is written but not counted in the return value, and a
+/// short buffer fails with ERANGE (-34) rather than returning a truncated
+/// path.
+unsafe fn sys_getcwd(buf_ptr: u64, buf_len: usize) -> i64 {
+    let t = sched::current();
+    if t.is_null() {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::PATH_MAX];
+    let idx = (*t).cwd;
+    let n = if idx == 0 {
+        path[0] = b'/';
+        1
+    } else {
+        if !vfs::node_used(idx) || vfs::node_generation(idx) != Some((*t).cwd_gen) {
+            return ENOENT;
+        }
+        let n = vfs::path_string(idx, &mut path);
+        if n == 0 {
+            path[0] = b'/';
+            1
+        } else {
+            n
+        }
+    };
+    if buf_len < n + 1 {
+        return ERANGE;
+    }
+    path[n] = 0;
+    let pml4 = (*t).pml4;
+    if user::copy_to_user(pml4, buf_ptr, &path[..n + 1]).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
 /// Copy one fixed-size native ABI struct out of user memory.
-unsafe fn read_user_struct<T: Copy>(ptr: u64) -> Result<T, i64> {
-    if ptr == 0 {
+unsafe fn read_user_struct<T: Copy>(ptr: u64) -> Result<T, i64> {    if ptr == 0 {
         return Err(EFAULT);
     }
     let pml4 = (*sched::current()).pml4;

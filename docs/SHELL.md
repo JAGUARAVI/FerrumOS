@@ -257,9 +257,14 @@ background `&` + `wait`, `dup2`, `SYS_SPAWN_EX` argv/envp; `tests/shell/*.sh`.
 
 `find_in_path` resolves a name through `PATH` (`.` for an empty component),
 caches the result, and returns absolute paths for names containing `/`.
-The shell has no native `chdir`/`getcwd`; it resolves the paths it interprets
-(command lookup, redirections, scripts) against its logical cwd, passes other
-relative operands unchanged, and exports `PWD` to children.
+The kernel now has a native per-task cwd (`SYS_CHDIR` 106 / `SYS_GETCWD` 107)
+and the VFS resolves relative paths, and a spawned child inherits the cwd.
+The shell itself still keeps a logical cwd string for prompt expansion and
+`CDPATH`, resolves the paths it interprets (command lookup, redirections,
+scripts) against that logical cwd, passes other relative operands unchanged,
+and exports `PWD` to children; its `cd` builtin does not yet call the kernel
+`chdir`, so a spawned tool that overrides the inherited cwd with `PWD` still
+depends on the exported variable.
 
 For each external command the shell first calls `SYS_SPAWN_EX`. The native
 loader accepts only a static native `ET_EXEC` at the user window. If that call
