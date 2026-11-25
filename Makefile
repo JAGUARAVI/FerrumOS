@@ -125,7 +125,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-audio \
@@ -1018,7 +1018,11 @@ test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
 
-test-pkg: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) hostfs
+test-pkg-host:
+	@echo "== .fpkg v1 builder + v2 metadata/index host tests (no QEMU)"
+	@set -eu; python3 tests/pkg/pkg_host_test.py
+
+test-pkg: test-pkg-host $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) hostfs
 	@echo "== native pkg manager: .fpkg format, install/list/info/remove (BIOS+UEFI)"
 	@set -eu; python3 tests/pkg/pkg_test.py
 
@@ -1171,6 +1175,7 @@ help:
 	@echo "  make test-ffs2-perf FFS2 1.5 GiB commit-latency benchmark (opt-in)"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
+	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
