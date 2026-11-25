@@ -314,32 +314,26 @@ fn release_zero(id: u8) {
 /// `maps` alone cannot answer this: it counts pages, not permissions, and is
 /// only released at address-space teardown.  Walking the registered address
 /// spaces gives the correct `F_SEAL_WRITE` answer after a plain `munmap`.
-fn has_writable_mapping(id: u8) -> bool {
-    let mut spaces: Vec<(u64, u64, u64)> = Vec::new();
-    {
-        let _g = MEMFD_LOCK.lock();
-        unsafe {
-            for slot in MAPREFS.iter() {
-                let Some(m) = slot else { continue };
-                if m.id == id && m.end > m.start {
-                    spaces.push((m.pml4, m.start, m.end));
+///
+/// The caller must already hold `MEMFD_LOCK`: `IrqSpinLock` is not reentrant,
+/// so taking it here would deadlock `add_seals`.  The scan walks `MAPREFS`
+/// in place (no allocation) for the same reason.
+fn has_writable_mapping_locked(id: u8) -> bool {
+    unsafe {
+        for slot in MAPREFS.iter() {
+            let Some(m) = slot else { continue };
+            if m.id != id || m.end <= m.start {
+                continue;
+            }
+            let mut va = m.start;
+            while va < m.end {
+                if let Some(pte) = crate::vmm::walk(m.pml4, va) {
+                    if pte & crate::vmm::PRESENT != 0 && pte & crate::vmm::WRITE != 0 {
+                        return true;
+                    }
                 }
+                va += 4096;
             }
-        }
-    }
-    for (pml4, start, end) in spaces {
-        let mut va = start;
-        while va < end {
-            let mut found = false;
-            if let Some(pte) = unsafe { crate::vmm::walk(pml4, va) } {
-                if pte & crate::vmm::PRESENT != 0 && pte & crate::vmm::WRITE != 0 {
-                    found = true;
-                }
-            }
-            if found {
-                return true;
-            }
-            va += 4096;
         }
     }
     false
@@ -378,7 +372,7 @@ pub fn add_seals(id: u8, seals: u32) -> Result<(), i32> {
                 // `maps` is advisory accounting; the authoritative test is the
                 // live page tables.  Treat the counter as a fast path and fall
                 // back to scanning mapped PTEs for write permission.
-                if has_writable_mapping(id) {
+                if has_writable_mapping_locked(id) {
                     return Err(-16);
                 }
             }

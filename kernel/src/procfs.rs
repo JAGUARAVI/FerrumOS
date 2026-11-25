@@ -1075,6 +1075,39 @@ fn emit_pagecache(out: &mut Sink) {
         s.invalidations, s.writebacks, s.write_errors));
 }
 
+/// CPUID.(EAX=1):EDX feature bits that `/proc/cpuinfo` reports after the
+/// always-present baseline.  Names match Linux so engines that parse the file
+/// see the same strings.
+const CPUID_LEAF1_EDX_FLAGS: [(u32, &str); 9] = [
+    (2, "de"), (3, "pse"), (4, "tsc"), (5, "msr"), (6, "pae"),
+    (8, "cx8"), (9, "apic"), (11, "sep"), (19, "clflush"),
+];
+
+/// CPUID.(EAX=1):ECX feature bits.
+const CPUID_LEAF1_ECX_FLAGS: [(u32, &str); 17] = [
+    (0, "sse3"), (1, "pclmulqdq"), (2, "dtes64"), (4, "tm2"), (5, "est"),
+    (6, "smx"), (7, "ssse3"), (9, "cx16"), (13, "cx16"), (19, "sse4_1"),
+    (20, "sse4_2"), (21, "x2apic"), (22, "movbe"), (23, "popcnt"),
+    (26, "xsave"), (27, "osxsave"), (28, "avx"),
+];
+
+/// CPUID.(EAX=7,ECX=0):EBX feature bits.
+const CPUID_LEAF7_EBX_FLAGS: [(u32, &str); 6] = [
+    (3, "bmi1"), (5, "avx2"), (8, "bmi2"), (16, "avx512f"),
+    (19, "avx512dq"), (29, "sha_ni"),
+];
+
+/// CPUID.(EAX=7,ECX=0):ECX feature bits.
+const CPUID_LEAF7_ECX_FLAGS: [(u32, &str); 4] = [
+    (1, "avx512vbmi"), (6, "avx512_vbmi2"), (8, "gfni"), (24, "avx512_prefetchwt1"),
+];
+
+/// CPUID.(EAX=8000_0001):EDX feature bits.
+const CPUID_EXT_EDX_FLAGS: [(u32, &str); 6] = [
+    (11, "syscall"), (20, "nx"), (26, "pdpe1gb"), (27, "rdtscp"),
+    (29, "lm"), (31, "3dnowprefetch"),
+];
+
 fn emit_cpuinfo(out: &mut Sink) {
     let online = crate::smp::online_count().max(1);
     let vendor = crate::cpu::cpu_vendor();
@@ -1107,13 +1140,45 @@ fn emit_cpuinfo(out: &mut Sink) {
         out.line(format_args!("siblings\t: {}\n", online));
         out.line(format_args!("core id\t\t: {}\n", cpu));
         out.line(format_args!("cpu cores\t: {}\n", online));
-        out.line(format_args!("flags\t\t: fpu fxsr sse sse2 syscall lm"));
-        if f.apic {
-            out.line(format_args!(" apic"));
+        // Real CPUID-derived flags, using Linux's names.  A modern JS engine
+        // (SpiderMonkey) and WebRender probe these at runtime to pick their
+        // code paths; a hardcoded "fpu fxsr sse sse2" list makes every guest
+        // look like an early Pentium 4.
+        out.line(format_args!("flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm"));
+        for (bit, name) in CPUID_LEAF1_EDX_FLAGS {
+            if r1.edx & (1 << bit) != 0 {
+                out.line(format_args!(" {}", name));
+            }
         }
-        if f.nx {
-            out.line(format_args!(" nx"));
+        for (bit, name) in CPUID_LEAF1_ECX_FLAGS {
+            if r1.ecx & (1 << bit) != 0 {
+                out.line(format_args!(" {}", name));
+            }
         }
+        let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+        if max_leaf >= 7 {
+            let r7 = unsafe { core::arch::x86_64::__cpuid(7) };
+            for (bit, name) in CPUID_LEAF7_EBX_FLAGS {
+                if r7.ebx & (1 << bit) != 0 {
+                    out.line(format_args!(" {}", name));
+                }
+            }
+            for (bit, name) in CPUID_LEAF7_ECX_FLAGS {
+                if r7.ecx & (1 << bit) != 0 {
+                    out.line(format_args!(" {}", name));
+                }
+            }
+        }
+        let ext_max = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+        if ext_max >= 0x8000_0001 {
+            let e1 = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+            for (bit, name) in CPUID_EXT_EDX_FLAGS {
+                if e1.edx & (1 << bit) != 0 {
+                    out.line(format_args!(" {}", name));
+                }
+            }
+        }
+        let _ = &f;
         out.line(format_args!("\n"));
     }
 }
