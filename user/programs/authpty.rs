@@ -229,6 +229,16 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     send_bytes(master, b"test \"$(hostname)\" = ferrum && echo HOSTOK\n");
     all &= marker("HOSTNAME", wait_contains(master, from, b"HOSTOK\r\n", 30000));
 
+    // Linux exec transition: the 04755 /disk/bin/credexec probe is launched
+    // as uid 1000 and then execve()s itself.  It checks euid 0 + AT_SECURE 1,
+    // and euid 1000 + AT_SECURE 0 under no_new_privs.
+    from = tlen();
+    send_bytes(master, b"/disk/bin/credexec parent\n");
+    let setid_ok = wait_contains(master, from, b"CREDEXEC-SETID-OK\r\n", 60000);
+    send_bytes(master, b"/disk/bin/credexec parent-nnp\n");
+    let nnp_ok = wait_contains(master, from, b"CREDEXEC-NNP-OK\r\n", 60000);
+    all &= marker("LINUX-SETID-EXEC", setid_ok && nnp_ok);
+
     // POSIX dash: /etc/profile sets \u@\h:\w\$ only for interactive shells.
     // Drop this probe to the authenticated user and give dash its own real
     // PTY.  Running `dash -i` as a native-shell pipeline child stalls in the

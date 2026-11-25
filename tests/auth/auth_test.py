@@ -51,6 +51,7 @@ REQUIRED = [
     ("AUTHPTY-OK NATIVE-IDENTITY", "USER/HOSTNAME did not spoof the prompt"),
     ("AUTHPTY-OK PS1-OVERRIDE", "an explicit PS1 still wins"),
     ("AUTHPTY-OK HOSTNAME", "hostname command and prompt agree"),
+    ("AUTHPTY-OK LINUX-SETID-EXEC", "Linux AT_SECURE/setuid and nnp suppression"),
     ("AUTHPTY-OK DASH-PROFILE-PROMPT", "dash expands /etc/profile PS1"),
     ("AUTHPTY-OK PASSWD", "passwd verified old hash and updated shadow"),
     ("AUTHPTY-OK SU-ROOT", "setuid su authenticated and reached uid 0"),
@@ -58,18 +59,30 @@ REQUIRED = [
 ]
 
 
-def host_components() -> list[tuple[str, str]]:
+def host_components(work: str) -> list[tuple[str, str]]:
     dash = shutil.which("dash") or "/usr/bin/dash"
     ld_so = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
     libc = "/lib/x86_64-linux-gnu/libc.so.6"
     for p in (dash, ld_so, libc):
         if not os.path.exists(p):
             raise RuntimeError(f"missing POSIX prompt component {p}")
-    # hostfs edits the raw FFS2 partition, whose root is guest `/disk`.
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        raise RuntimeError("gcc is required for the Linux setuid exec probe")
+    exe = os.path.join(work, "credexec")
+    src = os.path.join(ROOT, "tests", "auth", "cred_exec_probe.c")
+    subprocess.run(
+        [gcc, "-static", "-O2", "-no-pie", src, "-o", exe],
+        check=True,
+    )
+    os.chmod(exe, 0o4755)
+    # hostfs edits the raw FFS2 partition, whose root is guest `/disk`, and
+    # preserves host permission bits (this is how 04755 reaches the image).
     return [
         (dash, "/bin/dash"),
         (ld_so, "/lib64/ld-linux-x86-64.so.2"),
         (libc, "/lib/libc.so.6"),
+        (exe, "/bin/credexec"),
     ]
 
 
@@ -83,6 +96,7 @@ class Guest:
         self.proc: subprocess.Popen | None = None
         self.ser: socket.socket | None = None
         self.buf = bytearray()
+        self.scan = 0
 
     def start(self) -> None:
         cmd = [
@@ -116,22 +130,29 @@ class Guest:
                 time.sleep(0.05)
         raise RuntimeError(f"{self.mode}: serial socket did not appear")
 
-    def read_until(self, pattern: bytes, timeout: float) -> bool:
+    def read_next(self, pattern: bytes, timeout: float) -> bool:
+        """Wait for the next match after the previous successful one."""
         assert self.ser is not None
         deadline = time.time() + timeout
         rx = re.compile(pattern)
+        data = None
         while time.time() < deadline:
             try:
                 data = self.ser.recv(65536)
                 if data:
                     self.buf += data
-                    if rx.search(bytes(self.buf)):
-                        return True
-                else:
-                    return False
             except socket.timeout:
-                continue
-        return bool(rx.search(bytes(self.buf)))
+                pass
+            m = rx.search(bytes(self.buf), self.scan)
+            if m:
+                self.scan = m.end()
+                return True
+            if data == b"":
+                return False
+        return False
+
+    def read_until(self, pattern: bytes, timeout: float) -> bool:
+        return self.read_next(pattern, timeout)
 
     def send(self, line: str) -> None:
         assert self.ser is not None
@@ -170,8 +191,13 @@ def run_one(mode: str, image: str, work: str, files: list[tuple[str, str]]) -> t
             # as uid 1000, shadowprobe writes only a scratch tmp file).
             q.send("run /bin/credprobe")
             cred_ok = q.read_until(rb"CREDPROBE-OK", 300)
+            # Wait for the kernel shell prompt before typing the next line;
+            # sending during the child's exit/prompt transition can lose
+            # serial characters ("un /bin/shadowprobe" was observed).
+            q.read_until(rb"ferrum:/# ", 60)
             q.send("run /bin/shadowprobe")
             shadow_ok = q.read_until(rb"SHADOWPROBE-OK", 600)
+            q.read_until(rb"ferrum:/# ", 60)
             if not cred_ok or not shadow_ok:
                 text = bytes(q.buf).decode("utf-8", "replace")
                 tail = "\n".join(text.splitlines()[-40:])
@@ -207,8 +233,8 @@ def run_one(mode: str, image: str, work: str, files: list[tuple[str, str]]) -> t
 
 
 def main() -> int:
-    files = host_components()
     work = tempfile.mkdtemp(prefix="ferrum-auth-")
+    files = host_components(work)
     failures = 0
     try:
         for mode, image in (
