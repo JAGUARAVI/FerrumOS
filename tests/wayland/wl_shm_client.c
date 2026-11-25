@@ -2976,6 +2976,84 @@ static int probe_mode(struct client *c, const char *mode) {
             obj_add(c, bpop, OT_XDG_POPUP);
             out_init(&o, apop, 0); /* xdg_popup.destroy A */
             send_out(c, &o);
+        } else if (strcmp(mode, "popup-cycle") == 0) {
+            /* Two popups whose parent surfaces form a cycle:
+                 P1 lives on surface A, parent is xdg_surface B
+                 P2 lives on surface B, parent is xdg_surface A
+               Both A and B are mapped role-less wl_surfaces, which is what
+               makes the cycle reachable: a popup parent only has to be a
+               mapped xdg role.  Before the fix the second edge sent
+               dismiss_popup_tree() into unbounded recursion and aborted the
+               compositor with a stack overflow on the next surface destroy. */
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t buf = solid_buffer(c, 64, 64, 0xFF00FF00u);
+            uint32_t sa = create_plain_surface(c);
+            out_init(&o, sa, 1); /* A: map it so it can be a popup parent */
+            put32(&o, buf);
+            put32(&o, 0);
+            put32(&o, 0);
+            send_out(c, &o);
+            out_init(&o, sa, 6);
+            send_out(c, &o);
+            uint32_t sb = create_plain_surface(c);
+            out_init(&o, sb, 1); /* B: mapped too */
+            put32(&o, buf);
+            put32(&o, 0);
+            put32(&o, 0);
+            send_out(c, &o);
+            out_init(&o, sb, 6);
+            send_out(c, &o);
+            for (int spin = 0; spin < 100; spin++) {
+                if (pump(c, 20) < 0) break;
+            }
+
+            uint32_t xa = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, xa);
+            put32(&o, sa);
+            send_out(c, &o);
+            obj_add(c, xa, OT_XDG_SURFACE);
+            uint32_t xb = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, xb);
+            put32(&o, sb);
+            send_out(c, &o);
+            obj_add(c, xb, OT_XDG_SURFACE);
+
+            /* Temporary toplevel on B makes it a legal parent for P1. */
+            uint32_t tb = alloc_id(c);
+            out_init(&o, xb, 1);
+            put32(&o, tb);
+            send_out(c, &o);
+            obj_add(c, tb, OT_XDG_TOPLEVEL);
+
+            uint32_t pid = make_positioner(c, &rule);
+            uint32_t p1 = alloc_id(c);
+            out_init(&o, xa, 2); /* A: popup P1, parent B */
+            put32(&o, p1);
+            put32(&o, xb);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, p1, OT_XDG_POPUP);
+
+            /* Drop B's toplevel role: A is now the only role left, and P2
+               tries to make B's surface a popup parented to it. */
+            out_init(&o, tb, 0);
+            send_out(c, &o);
+
+            uint32_t p2 = alloc_id(c);
+            out_init(&o, xb, 2); /* B: popup P2, parent A -> cycle */
+            put32(&o, p2);
+            put32(&o, xa);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, p2, OT_XDG_POPUP);
+
+            /* Destroying A dismisses every popup parented to its surface.
+               With the cycle in place that walk recurses P2 -> P1 -> P2 ... */
+            out_init(&o, sa, 0);
+            send_out(c, &o);
         } else if (strcmp(mode, "popup-grab-late") == 0) {
             initial_registry(c);
             bind_core(c, 0);
@@ -3196,6 +3274,7 @@ static int probe_mode(struct client *c, const char *mode) {
     else if (strcmp(mode, "fractional-exists") == 0) want = 0;
     else if (strcmp(mode, "touch-request") == 0) want = 1;
     else if (strcmp(mode, "xdg-ack") == 0) want = 4;
+    else if (strcmp(mode, "popup-cycle") == 0) want = 3;
     if (c->err_code != want) {
         printf("WL-PROBE-FAIL mode=%s code=%u want=%u\n", mode, c->err_code, want);
         return 4;

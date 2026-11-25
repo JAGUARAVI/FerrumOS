@@ -5178,6 +5178,19 @@ impl Server {
                 "popup parent surface has no mapped xdg role",
             ));
         }
+        // The parent chain is a tree, never a cycle.  Without this check a
+        // client can create popup A on surface S1 parented to S2 and popup B
+        // on S2 parented to S1; every recursive popup walk (dismiss, focus,
+        // position) then loops forever and takes the compositor down with a
+        // stack overflow.  Reject the second edge here, at the only place
+        // that can add one.
+        if self.popup_parent_cycle(ci, xs.surface, parent_surface) {
+            return Err(ProtoError::new(
+                fail_obj,
+                XDG_WM_INVALID_POPUP_PARENT,
+                "popup parent chain would form a cycle",
+            ));
+        }
         // Snapshot a complete positioner.
         let rules = match self
             .clients
@@ -5297,6 +5310,44 @@ impl Server {
         out
     }
 
+    /// Would parenting a popup on `child_surface` to `parent_surface` create a
+    /// cycle in the popup-surface relation?  Walk the parent chain from the
+    /// prospective parent: reaching the child again means the new edge closes
+    /// a loop.  A visited list keeps the walk finite even if a malformed
+    /// pre-existing chain is present, and legitimately deep nesting is still
+    /// accepted (the object table is the real bound).
+    fn popup_parent_cycle(&self, ci: usize, child_surface: u32, parent_surface: u32) -> bool {
+        let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+            return false;
+        };
+        let mut seen: Vec<u32> = Vec::new();
+        let mut cur = parent_surface;
+        loop {
+            if cur == child_surface {
+                return true;
+            }
+            if seen.contains(&cur) {
+                // The existing chain already loops without reaching the new
+                // child; it cannot be extended into a tree.
+                return true;
+            }
+            seen.push(cur);
+            let Some(Obj::Surface(s)) = client.objects.get(&cur) else {
+                return false;
+            };
+            let Some(pid) = s.popup else {
+                return false;
+            };
+            let Some(Obj::XdgPopup(p)) = client.objects.get(&pid) else {
+                return false;
+            };
+            if p.parent_surface == cur {
+                return false;
+            }
+            cur = p.parent_surface;
+        }
+    }
+
     /// Whether a pointer/touch focus is inside the popup or one of its
     /// descendant popups/subsurfaces.
     fn focus_inside_popup(&self, ci: usize, popup: u32, f: Focus) -> bool {
@@ -5361,45 +5412,70 @@ impl Server {
     }
 
     fn dismiss_popup_tree(&mut self, ci: usize, popup: u32, notify: bool) {
-        let Some((surface, _, _)) = self.popup_info(ci, popup) else {
-            return;
-        };
-        for child in self.popup_children(ci, popup) {
-            self.dismiss_popup_tree(ci, child, notify);
-        }
-        if notify {
-            let mut w = Writer::new(popup, 1); // xdg_popup.popup_done
-            self.emit(ci, &mut w);
-        }
-        if let Some(Obj::XdgPopup(p)) = self
-            .clients
-            .get_mut(ci)
-            .and_then(|c| c.as_mut())
-            .and_then(|c| c.objects.get_mut(&popup))
-        {
-            p.mapped = false;
-            p.grab = false;
-            p.done = true;
-        }
-        let mut unmap = false;
-        if let Some(Obj::Surface(s)) = self
-            .clients
-            .get_mut(ci)
-            .and_then(|c| c.as_mut())
-            .and_then(|c| c.objects.get_mut(&surface))
-        {
-            if s.mapped {
-                s.mapped = false;
-                unmap = true;
+        // Iterative walk with a visited set.  The popup parent graph is a
+        // tree because `get_popup` rejects cycles, but dismissal is driven by
+        // client-controlled ids and must terminate and stay within a bounded
+        // stack even if that invariant is ever violated.
+        let mut order: Vec<u32> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        let mut stack: Vec<u32> = alloc::vec![popup];
+        while let Some(cur) = stack.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            order.push(cur);
+            for child in self.popup_children(ci, cur) {
+                if !seen.contains(&child) {
+                    stack.push(child);
+                }
             }
         }
-        if self.popup_grab == Some((ci, popup)) {
-            self.popup_grab = None;
+        // Children are dismissed before their parent: reverse discovery order.
+        for cur in order.into_iter().rev() {
+            let Some((surface, _, _)) = self.popup_info(ci, cur) else {
+                continue;
+            };
+            if notify {
+                let mut w = Writer::new(cur, 1); // xdg_popup.popup_done
+                self.emit(ci, &mut w);
+            }
+            if let Some(Obj::XdgPopup(p)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&cur))
+            {
+                p.mapped = false;
+                p.grab = false;
+                p.done = true;
+            }
+            let mut unmap = false;
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&surface))
+            {
+                if s.mapped {
+                    s.mapped = false;
+                    unmap = true;
+                }
+            }
+            if self.popup_grab == Some((ci, cur)) {
+                self.popup_grab = None;
+            }
+            if unmap {
+                self.redraw_full();
+            }
+            logline!(
+                "WAYLAND-POPUP-DONE client={} popup={} surface={} notify={}",
+                ci,
+                cur,
+                surface,
+                notify as u8
+            );
         }
-        if unmap {
-            self.redraw_full();
-        }
-        logline!("WAYLAND-POPUP-DONE client={} popup={} surface={} notify={}", ci, popup, surface, notify as u8);
     }
 
     /// Dismiss the topmost grabbing popup, return the grab to a previously

@@ -276,6 +276,15 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         print("  PASS native compositor wl_subcompositor/wl_subsurface stacks")
         w.run_popup(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
         print("  PASS native compositor xdg_popup/xdg_positioner grab/dismiss (QMP)")
+
+        # A popup parent cycle must be a logged protocol error, not a
+        # stack-overflow abort: the native core shares dismiss_popup_tree()
+        # with the Linux-ABI build.
+        out = w.run_probe(s, "popup-cycle", transcript, "/disk/bin/wl_shm_client")
+        code = re.search(rb"WL-ERROR-OK mode=popup-cycle object=(\d+) code=(\d+)", out)
+        if not code or code.group(2) != b"3":
+            fail(f"native compositor popup-cycle error mismatch: {out[-1200:]!r}")
+        print("  PASS native compositor rejects a popup parent cycle and survives")
         w.run_region(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
         print("  PASS native compositor subsurface input-region inheritance")
         w.run_viewport(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")

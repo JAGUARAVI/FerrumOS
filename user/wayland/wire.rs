@@ -258,11 +258,15 @@ impl<'a> Reader<'a> {
     }
 
     pub fn u32(&mut self) -> PResult<u32> {
-        if self.off + 4 > self.data.len() {
+        let end = match self.off.checked_add(4) {
+            Some(v) => v,
+            None => return Err(ProtoError::new(0, 3, "truncated uint")),
+        };
+        if end > self.data.len() {
             return Err(ProtoError::new(0, 3, "truncated uint"));
         }
-        let v = u32::from_le_bytes(self.data[self.off..self.off + 4].try_into().unwrap());
-        self.off += 4;
+        let v = u32::from_le_bytes(self.data[self.off..end].try_into().unwrap());
+        self.off = end;
         Ok(v)
     }
 
@@ -283,16 +287,26 @@ impl<'a> Reader<'a> {
         if len == 0 {
             return Ok(None);
         }
-        if len > MAX_STRING || self.off + len > self.data.len() {
+        if len > MAX_STRING {
             return Err(ProtoError::new(object, 3, "invalid string length"));
         }
-        let raw = &self.data[self.off..self.off + len];
+        let end = match self.off.checked_add(len) {
+            Some(v) => v,
+            None => return Err(ProtoError::new(object, 3, "invalid string length")),
+        };
+        if end > self.data.len() {
+            return Err(ProtoError::new(object, 3, "invalid string length"));
+        }
+        let raw = &self.data[self.off..end];
         if raw[len - 1] != 0 {
             return Err(ProtoError::new(object, 3, "unterminated string"));
         }
         let s = core::str::from_utf8(&raw[..len - 1])
             .map_err(|_| ProtoError::new(object, 3, "string is not UTF-8"))?;
-        self.off += (len + 3) & !3;
+        self.off = match end.checked_add(((len + 3) & !3) - len) {
+            Some(v) => v,
+            None => return Err(ProtoError::new(object, 3, "truncated string padding")),
+        };
         if self.off > self.data.len() {
             return Err(ProtoError::new(object, 3, "truncated string padding"));
         }
@@ -302,11 +316,21 @@ impl<'a> Reader<'a> {
     /// Read one Wayland array and return its bytes (padding excluded).
     pub fn array(&mut self, object: u32) -> PResult<&'a [u8]> {
         let len = self.u32()? as usize;
-        if len > MAX_STRING || self.off + len > self.data.len() {
+        if len > MAX_STRING {
             return Err(ProtoError::new(object, 3, "invalid array length"));
         }
-        let raw = &self.data[self.off..self.off + len];
-        self.off += (len + 3) & !3;
+        let end = match self.off.checked_add(len) {
+            Some(v) => v,
+            None => return Err(ProtoError::new(object, 3, "invalid array length")),
+        };
+        if end > self.data.len() {
+            return Err(ProtoError::new(object, 3, "invalid array length"));
+        }
+        let raw = &self.data[self.off..end];
+        self.off = match end.checked_add(((len + 3) & !3) - len) {
+            Some(v) => v,
+            None => return Err(ProtoError::new(object, 3, "truncated array padding")),
+        };
         if self.off > self.data.len() {
             return Err(ProtoError::new(object, 3, "truncated array padding"));
         }

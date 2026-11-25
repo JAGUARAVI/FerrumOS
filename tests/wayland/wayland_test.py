@@ -24,6 +24,8 @@ injects the static Linux-ABI `wayland` compositor and the hand-written
   * evdev pointer/keyboard events and xdg_toplevel.close;
   * protocol errors for an unknown object, unknown opcode, bad message size,
     bad shm stride, out-of-bounds shm buffer and unsupported format;
+  * a popup parent cycle is rejected with a logged reason instead of
+    recursing until the compositor aborts, and the compositor keeps serving;
   * abrupt client disconnect plus a later client on the same server;
   * a second boot without /dev/dri/card0 (headless fallback).
 
@@ -962,8 +964,9 @@ def run_touch(s: Session, transcript: list,
     print("  PASS wl_touch: no fake device, caps without TOUCH, no events (QEMU tablet)")
 
 
-def run_probe(s: Session, mode: str, transcript: list) -> bytes:
-    s.serial.send(f"linux /disk/bin/wlclient --socket /run/wayland-0 --probe {mode}")
+def run_probe(s: Session, mode: str, transcript: list,
+              client: str = "/disk/bin/wlclient") -> bytes:
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --probe {mode}")
     out = wait_prompt(s, 90)
     transcript.append(out)
     if b"WL-ERROR-OK mode=" + mode.encode() not in out:
@@ -974,6 +977,8 @@ def run_probe(s: Session, mode: str, transcript: list) -> bytes:
         raise Fail(f"probe {mode}: client reported failure")
     if b"kernel panic" in out.lower():
         raise Fail(f"probe {mode}: kernel panic")
+    if b"stack overflow" in out.lower() or b"CLIENT-GONE" not in out:
+        raise Fail(f"probe {mode}: compositor did not disconnect cleanly")
     return out
 
 
@@ -1027,7 +1032,7 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
                      "data-actions", "sub-role", "sub-self", "sub-sibling",
                      "popup-size", "popup-anchor", "positioner-v3",
                      "popup-incomplete", "popup-parent", "popup-role",
-                     "popup-topmost", "popup-grab-late",
+                     "popup-topmost", "popup-grab-late", "popup-cycle",
                      "viewport-exists", "viewport-bad", "fractional-exists",
                      "touch-request", "xdg-ack"):
             out = run_probe(s, mode, transcript)
@@ -1287,7 +1292,7 @@ def main() -> int:
     print("  PASS subsurface input-region inheritance and hit-test fall-through")
     print("  PASS wp_viewporter crop/scale + wp_fractional_scale_v1 120/120")
     print("  PASS wl_touch no-device honesty (QEMU tablet has no MT node)")
-    print("  PASS 23 protocol/shm/data/subsurface/popup/viewport/touch error probes")
+    print("  PASS 24 protocol/shm/data/subsurface/popup/viewport/touch error probes")
     print("  PASS two clients, scale/attach, pointer/button/key, xdg close")
     print("  PASS headless no-DRM fallback")
     print(f"  log: {LOG}")
