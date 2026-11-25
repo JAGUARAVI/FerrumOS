@@ -9,6 +9,8 @@
 //   movement: arrows, Home/End, PgUp/PgDn, Ctrl-A/E/P/N/F/B/V/Y, M-\ M-/
 //   editing:  insert, Enter, Backspace, Delete, Tab, Ctrl-D, word delete
 //   mark:     Ctrl-^ or M-A, selection highlight, Esc cancels
+//   mouse:    click places the caret, drag selects, release keeps the
+//             selection (SGR 1006 reports plus the x10 fallback)
 //   kill:     Ctrl-K cut line/selection, M-6 copy line/selection, M-T cut to
 //             end, Ctrl-U paste (uncut), 256 KiB clipboard
 //   undo:     M-U undo, M-E redo (bounded 1 MiB edit journal, grouped typing)
@@ -28,7 +30,9 @@
 //
 // Honest limits versus GNU nano: one buffer (no tabs/multiple file buffers),
 // no nanorc, syntax highlighting, file browser, spell checker, external
-// command execution, mouse, soft wrap, position history or locking.  Search
+// command execution, soft wrap, position history or locking.  Mouse support
+// is bounded to caret placement and left-button selection; there is no wheel,
+// right-click menu, double-click word selection or system clipboard.  Search
 // supports literals plus ., *, +, ?, [], ^, $, and backslash escapes; there
 // are no groups, alternation or backreferences.  Long lines scroll
 // horizontally instead of wrapping.
@@ -106,6 +110,8 @@ static mut HELP_TOP: usize = 0;
 static mut DUMB: bool = false;
 static mut CUR_ROW: usize = 0;
 static mut CUR_COL: usize = 0;
+static mut MOUSE_ON: bool = false;
+static mut MOUSE_DRAG: bool = false;
 
 fn buf() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(BUF) as *mut u8, EDIT_MAX) }
@@ -157,6 +163,12 @@ fn set_mark(on: bool, at: usize) {
 }
 fn autoindent() -> bool {
     unsafe { AUTOINDENT }
+}
+fn mouse_drag() -> bool {
+    unsafe { MOUSE_DRAG }
+}
+fn set_mouse_drag(on: bool) {
+    unsafe { MOUSE_DRAG = on };
 }
 fn case_insensitive() -> bool {
     unsafe { CASE_INSENSITIVE }
@@ -789,6 +801,81 @@ fn toggle_mark() {
 }
 
 // ---------------------------------------------------------------------------
+// Mouse: click places the caret, drag extends the mark, release finalises.
+// ---------------------------------------------------------------------------
+
+/// Map a 1-based screen cell to a buffer offset.  Coordinates outside the
+/// text grid are clamped, so a drag past any edge extends to the nearest
+/// character instead of wrapping into the gutter or the status bars.
+fn mouse_pos(m: &Mouse) -> usize {
+    let total = total_lines();
+    let visible = content_rows();
+    let top = unsafe { TOP };
+    let row = m.y.saturating_sub(2).min(visible.saturating_sub(1));
+    let line = (top + row).min(total.saturating_sub(1));
+    let gutter = gutter_width();
+    let left = unsafe { LEFT };
+    let vcol = if m.x > gutter {
+        left + (m.x - gutter - 1)
+    } else {
+        0
+    };
+    let start = line_start_index(line);
+    pos_at_visual(start, vcol).min(line_end(start))
+}
+
+fn handle_mouse(m: Mouse) {
+    match m.kind {
+        M_KIND_PRESS => {
+            // Only the left button edits; the wheel, right and middle
+            // buttons are reported but deliberately unbound.
+            if m.button != M_BTN_LEFT {
+                return;
+            }
+            // A press outside the text grid (title/status/shortcut bars) is
+            // ignored rather than teleporting the caret to an edge row.
+            if m.y < 2 || m.y >= 2 + content_rows() {
+                return;
+            }
+            let p = mouse_pos(&m);
+            set_cursor(p);
+            set_mark(true, p);
+            set_mouse_drag(true);
+            clear_msg();
+        }
+        M_KIND_DRAG => {
+            if !mouse_drag() {
+                return;
+            }
+            if m.button != M_BTN_LEFT {
+                return;
+            }
+            set_cursor(mouse_pos(&m));
+        }
+        M_KIND_RELEASE => {
+            if !mouse_drag() {
+                return;
+            }
+            set_mouse_drag(false);
+            set_cursor(mouse_pos(&m));
+            match selection() {
+                Some((s, e)) => {
+                    let mut msg = [0u8; 64];
+                    let mut n = 0usize;
+                    sb_push(&mut msg, &mut n, b"Selected ");
+                    sb_num(&mut msg, &mut n, e - s);
+                    sb_push(&mut msg, &mut n, b" bytes (^K cut, M-6 copy)");
+                    set_msg(&msg[..n], false);
+                }
+                // A plain click is a caret move, not a one-character mark.
+                None => set_mark(false, 0),
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Movement
 // ---------------------------------------------------------------------------
 
@@ -1322,7 +1409,84 @@ enum Key {
     PgUp,
     PgDn,
     Esc,
+    Mouse(Mouse),
     Unknown,
+}
+
+/// A decoded mouse report.  Coordinates are 1-based screen cells, matching
+/// the SGR (`ESC [ < b ; x ; y M|m`) and x10 (`ESC [ M b x y`) wire forms.
+#[derive(Clone, Copy)]
+struct Mouse {
+    /// 0 press, 1 release, 2 drag (button still held), 3 wheel.
+    kind: u8,
+    /// 0 left, 1 middle, 2 right, 3 wheel up, 4 wheel down.
+    button: u8,
+    x: usize,
+    y: usize,
+}
+
+const M_KIND_PRESS: u8 = 0;
+const M_KIND_RELEASE: u8 = 1;
+const M_KIND_DRAG: u8 = 2;
+const M_KIND_WHEEL: u8 = 3;
+const M_BTN_LEFT: u8 = 0;
+
+fn mouse_from_bits(bits: u32, x: usize, y: usize, release: bool) -> Mouse {
+    let wheel = bits & 64 != 0;
+    let motion = bits & 32 != 0;
+    let code = (bits & 3) as u8;
+    let button = if wheel {
+        if code == 0 { 3 } else { 4 }
+    } else {
+        code
+    };
+    // Code 3 means "no button": in x10 that is a release, and in SGR a
+    // motion report with nothing held.  Never treat it as a drag anchor.
+    let no_button = code == 3;
+    let kind = if wheel {
+        M_KIND_WHEEL
+    } else if no_button || release {
+        M_KIND_RELEASE
+    } else if motion {
+        M_KIND_DRAG
+    } else {
+        M_KIND_PRESS
+    };
+    Mouse { kind, button, x, y }
+}
+
+/// Parse the `b;x;y` body of an SGR mouse report (the final byte is separate).
+fn parse_sgr_mouse(body: &[u8], release: bool) -> Option<Mouse> {
+    let mut nums = [0u32; 3];
+    let mut count = 0usize;
+    let mut cur = 0u32;
+    let mut digits = false;
+    for &b in body {
+        if b.is_ascii_digit() {
+            cur = cur.saturating_mul(10).saturating_add((b - b'0') as u32);
+            digits = true;
+        } else if b == b';' {
+            if count >= 2 || !digits {
+                return None;
+            }
+            nums[count] = cur;
+            count += 1;
+            cur = 0;
+            digits = false;
+        } else {
+            return None;
+        }
+    }
+    if count != 2 || !digits {
+        return None;
+    }
+    nums[2] = cur;
+    Some(mouse_from_bits(
+        nums[0],
+        (nums[1].max(1)) as usize,
+        (nums[2].max(1)) as usize,
+        release,
+    ))
 }
 
 fn pending_input() -> usize {
@@ -1388,9 +1552,66 @@ fn read_key() -> Key {
                 None => return Key::Esc,
             };
             if b1 == b'[' {
+                let first = match read_byte_timeout(50) {
+                    Some(b) => b,
+                    None => return Key::Esc,
+                };
+                // SGR mouse report: ESC [ < b ; x ; y M (press/motion) or m
+                // (release).  Coordinates routinely exceed the 8-byte key
+                // buffer, so this form has its own bounded parser.
+                if first == b'<' {
+                    let mut body = [0u8; 24];
+                    let mut bn = 0usize;
+                    let mut term = 0u8;
+                    while bn < body.len() {
+                        match read_byte_timeout(50) {
+                            Some(b) => {
+                                if b == b'M' || b == b'm' {
+                                    term = b;
+                                    break;
+                                }
+                                body[bn] = b;
+                                bn += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if term != 0 {
+                        if let Some(m) = parse_sgr_mouse(&body[..bn], term == b'm') {
+                            return Key::Mouse(m);
+                        }
+                    }
+                    return Key::Unknown;
+                }
+                // x10 mouse report: ESC [ M b x y (three raw bytes, each
+                // coordinate biased by 32).
+                if first == b'M' {
+                    let b = match read_byte_timeout(50) {
+                        Some(b) => b,
+                        None => return Key::Unknown,
+                    };
+                    let x = match read_byte_timeout(50) {
+                        Some(b) => b,
+                        None => return Key::Unknown,
+                    };
+                    let y = match read_byte_timeout(50) {
+                        Some(b) => b,
+                        None => return Key::Unknown,
+                    };
+                    let bits = b.saturating_sub(32) as u32;
+                    let m = mouse_from_bits(
+                        bits,
+                        (x.saturating_sub(32)).max(1) as usize,
+                        (y.saturating_sub(32)).max(1) as usize,
+                        false,
+                    );
+                    return Key::Mouse(m);
+                }
                 let mut seq = [0u8; 8];
-                let mut n = 0usize;
-                while n < seq.len() {
+                seq[0] = first;
+                let mut n = 1usize;
+                let done = first == b'~' || first.is_ascii_alphabetic();
+                while !done && n < seq.len() {
                     match read_byte_timeout(50) {
                         Some(b) => {
                             seq[n] = b;
@@ -1401,9 +1622,6 @@ fn read_key() -> Key {
                         }
                         None => break,
                     }
-                }
-                if n == 0 {
-                    return Key::Esc;
                 }
                 let first = seq[0];
                 let last = seq[n - 1];
@@ -2415,6 +2633,7 @@ const HELP_LINES: &[&[u8]] = &[
     b"  ^F / ^B character        ^Space / M-Space word",
     b"  ^^ / M-A / ^T / Ins mark   Esc cancel the mark",
     b"  Selection is highlighted and is used by ^K, M-6 and typing.",
+    b"  Left-click places the caret; drag selects the span.",
     b"",
     b"[ Editing ]",
     b"  Enter newline            Backspace / Delete",
@@ -2626,6 +2845,7 @@ fn handle_edit_key(key: Key) -> bool {
         Key::End => end_of_line(),
         Key::PgUp => move_vertical(-(content_rows() as isize)),
         Key::PgDn => move_vertical(content_rows() as isize),
+        Key::Mouse(m) => handle_mouse(m),
         Key::Esc => {
             set_mark(false, 0);
             clear_msg();
@@ -2678,7 +2898,28 @@ fn restore_termios() {
     }
 }
 
+/// Enable press/release (1000), button-drag (1002) and the SGR coordinate
+/// encoding (1006).  Terminals that do not implement a mode ignore it; the
+/// editor's own selection still works with the keyboard mark in that case.
+fn enable_mouse() {
+    out(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+    unsafe { MOUSE_ON = true };
+}
+
+/// Always disable on the way out, including the fatal-signal path, so the
+/// shell never inherits a terminal that still reports pointer motion.
+fn disable_mouse() {
+    unsafe {
+        if !MOUSE_ON {
+            return;
+        }
+        MOUSE_ON = false;
+    }
+    out(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+}
+
 fn leave_screen() {
+    disable_mouse();
     if dumb() {
         // No alternate screen in the in-tree terminal: clear our grid so the
         // returning shell prompt starts on a clean page.
@@ -2707,6 +2948,11 @@ fn editor_loop() {
     loop {
         draw();
         let key = read_key();
+        // A keyboard key ends any in-flight mouse drag, so a lost release
+        // (window focus change, dropped report) cannot latch drag mode on.
+        if !matches!(key, Key::Mouse(_)) {
+            set_mouse_drag(false);
+        }
         if !handle_edit_key(key) {
             return;
         }
@@ -2822,6 +3068,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     if !dumb() {
         out(b"\x1b[?1049h");
     }
+    // Request pointer reporting only after the saved termios is known good
+    // and the screen is ours; `leave_screen` always turns it back off.
+    enable_mouse();
     out(b"\x1b[0m\x1b[2J");
     screen_home();
     editor_loop();

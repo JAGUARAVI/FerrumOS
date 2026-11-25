@@ -13,10 +13,12 @@
 //! scroll (S/T), DECSTBM scroll region (`r`), SGR (reset/bold/faint/italic/
 //! underline/inverse/30-37/39/40-47/49/90-97/100-107), `?25h/l` cursor
 //! visibility, ESC 7/8 save/restore, ESC D/M/E index/reverse-index/NEL, ESC c
-//! reset, OSC title sequences (consumed, reported), charset selection (ignored).
+//! reset, OSC title sequences (consumed, reported), charset selection (ignored),
+//! and DEC 1000/1002/1006 pointer reporting (forwarded to the PTY as SGR or
+//! x10 reports when the application enables it).
 //!
 //! Not implemented (reported honestly, never faked): alternate screen buffer
-//! (`?1049`), mouse reporting, bracketed paste, sixel/graphics, 256-color and
+//! (`?1049`), bracketed paste, sixel/graphics, 256-color and
 //! truecolor SGR (mapped to the nearest 16-color entry), and `?1` application
 //! cursor keys (we always send normal cursor sequences).
 
@@ -131,6 +133,12 @@ pub struct Term {
     read_err_logged: bool,
     /// Count of parsed printable characters, for the input-delivery test.
     echo_log: usize,
+    /// DEC private mouse modes requested by the application: 1000 (press/
+    /// release), 1002 (button-drag motion) and 1006 (SGR encoding).  The
+    /// parser consumes them; `shell` turns pointer events into reports.
+    pub mouse_1000: bool,
+    pub mouse_1002: bool,
+    pub mouse_1006: bool,
 }
 
 /// Map an ANSI palette index to a Nocturne-ish RGB value.  `bold` brightens
@@ -163,6 +171,29 @@ pub fn bg_color(cell: &Cell) -> Option<u32> {
 
 fn blank_row(cols: usize) -> Vec<Cell> {
     alloc::vec![Cell::BLANK; cols]
+}
+
+fn push_bytes(buf: &mut [u8], n: &mut usize, data: &[u8]) {
+    for &b in data {
+        if *n < buf.len() {
+            buf[*n] = b;
+            *n += 1;
+        }
+    }
+}
+
+fn push_num(buf: &mut [u8], n: &mut usize, mut v: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    push_bytes(buf, n, &tmp[i..]);
 }
 
 impl Term {
@@ -284,6 +315,9 @@ impl Term {
             probed: false,
             read_err_logged: false,
             echo_log: 0,
+            mouse_1000: false,
+            mouse_1002: false,
+            mouse_1006: false,
         })
     }
 
@@ -354,6 +388,83 @@ impl Term {
         }
         let n = crate::write_all(self.master, bytes);
         n == bytes.len()
+    }
+
+    /// True when the application asked the terminal for pointer reports.
+    pub fn mouse_wanted(&self) -> bool {
+        self.mouse_1000 || self.mouse_1002
+    }
+
+    /// True when drag motion (button held) should be reported.
+    pub fn mouse_motion_wanted(&self) -> bool {
+        self.mouse_1002
+    }
+
+    /// Map a content-local pixel position (relative to the cell grid origin)
+    /// to a 1-based cell, clamped to the visible grid.
+    pub fn cell_at(&self, px: i32, py: i32) -> (usize, usize) {
+        let cx = (px.max(0) as usize / CELL_W as usize) + 1;
+        let cy = (py.max(0) as usize / CELL_H as usize) + 1;
+        (cx.min(self.cols), cy.min(self.rows))
+    }
+
+    /// Send one pointer report to the application.  `button` is 0 left,
+    /// 1 middle, 2 right; `wheel` selects the 64-biased wheel codes.  The
+    /// SGR encoding is used when 1006 was enabled, otherwise the classic
+    /// x10 form (which caps at 223 columns).  Bytes go through the real PTY
+    /// master, so the kernel line discipline and the app's own parser are
+    /// exercised, not bypassed.
+    pub fn send_mouse(
+        &mut self,
+        button: u8,
+        pressed: bool,
+        motion: bool,
+        wheel: bool,
+        cx: usize,
+        cy: usize,
+    ) -> bool {
+        if self.exited.is_some() || !self.mouse_wanted() {
+            return false;
+        }
+        if motion && !self.mouse_motion_wanted() {
+            return false;
+        }
+        let mut code = u32::from(button);
+        if wheel {
+            code = 64 + u32::from(button);
+        }
+        if motion {
+            code |= 32;
+        }
+        let mut buf = [0u8; 32];
+        let n = if self.mouse_1006 {
+            let mut n = 0usize;
+            push_bytes(&mut buf, &mut n, b"\x1b[<");
+            push_num(&mut buf, &mut n, code as usize);
+            push_bytes(&mut buf, &mut n, b";");
+            push_num(&mut buf, &mut n, cx);
+            push_bytes(&mut buf, &mut n, b";");
+            push_num(&mut buf, &mut n, cy);
+            push_bytes(&mut buf, &mut n, if pressed { b"M" } else { b"m" });
+            n
+        } else {
+            // x10: ESC [ M b x y, all three bytes biased by 32.
+            let b = if pressed {
+                code as usize
+            } else {
+                3
+            };
+            let x = cx.min(222);
+            let y = cy.min(222);
+            buf[0] = 0x1b;
+            buf[1] = b'[';
+            buf[2] = b'M';
+            buf[3] = (32 + b).min(255) as u8;
+            buf[4] = (32 + x).min(255) as u8;
+            buf[5] = (32 + y).min(255) as u8;
+            6
+        };
+        crate::write_all(self.master, &buf[..n]) == n
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -808,8 +919,13 @@ impl Term {
                     for i in 0..self.nparams.max(1) {
                         match self.params[i] {
                             25 => self.cursor_visible = on,
-                            // Alternate screen / mouse / bracketed paste are
-                            // not implemented; consume them without faking.
+                            // Pointer reporting is forwarded to the shell's
+                            // PTY as SGR reports; 1000/1002 set the trigger
+                            // and 1006 the encoding.  Bracketed paste stays
+                            // unimplemented and is consumed silently.
+                            1000 => self.mouse_1000 = on,
+                            1002 => self.mouse_1002 = on,
+                            1006 => self.mouse_1006 = on,
                             _ => {}
                         }
                     }

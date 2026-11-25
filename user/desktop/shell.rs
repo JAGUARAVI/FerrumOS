@@ -279,6 +279,9 @@ pub struct Shell {
     /// External `/bin/browser` child (not a shell-owned Model).
     browser_pid: Option<u32>,
     firefox_pid: Option<u32>,
+    /// Text window that received a mouse press for an app that enabled
+    /// pointer reporting; drag motion is forwarded only while it is set.
+    term_mouse_down: Option<usize>,
     /// Stateful Settings application; at most one Settings window exists.
     settings: Option<settings::SettingsApp>,
     /// Theme value read from the shared store at startup (for the log).
@@ -553,6 +556,7 @@ impl Shell {
             socket: path.to_vec(),
             browser_pid: None,
             firefox_pid: None,
+            term_mouse_down: None,
             settings: None,
             stored_theme,
             theme_mapped: mapped.is_some(),
@@ -2126,7 +2130,7 @@ impl Shell {
                     self.close_menu();
                 }
             }
-            Event::Button { window, x, y, pressed, .. } => {
+            Event::Button { window, x, y, pressed, button } => {
                 if pressed {
                     if self.desktop.menu_open() {
                         self.close_menu();
@@ -2145,6 +2149,17 @@ impl Shell {
                                 let outcome = app.handle_click(x, y);
                                 self.after_settings(outcome, id);
                             }
+                        } else if self.model(id).map(|m| m.kind) == Some(Kind::Text) {
+                            if self.term_pointer(id, x, y, button, true) {
+                                self.term_mouse_down = Some(id);
+                            }
+                        }
+                    }
+                } else if let Some(id) = window {
+                    if self.model(id).map(|m| m.kind) == Some(Kind::Text) {
+                        self.term_pointer(id, x, y, button, false);
+                        if self.term_mouse_down == Some(id) {
+                            self.term_mouse_down = None;
                         }
                     }
                 }
@@ -2361,7 +2376,35 @@ impl Shell {
                     crate::dlog!("DESKTOP-DRAG name={} id={} phase=end", m.kind.name(), window);
                 }
             }
-            Event::Motion { .. } => {}
+            Event::Motion { window, x, y } => {
+                // Report drag motion only while the left button is held and
+                // the terminal's application enabled 1002.  Hover motion is
+                // not forwarded, so a plain shell does not receive bytes.
+                let Some(mut id) = window else { return };
+                if self.model(id).map(|m| m.kind) != Some(Kind::Text) {
+                    match self.term_mouse_down {
+                        Some(held) => id = held,
+                        None => return,
+                    }
+                }
+                if self.term_mouse_down != Some(id) {
+                    return;
+                }
+                let Some(content) = self.desktop.window(id).map(|w| w.content_rect()) else {
+                    return;
+                };
+                let Some(model) = self.models.iter_mut().find(|m| m.id == id) else {
+                    return;
+                };
+                let Some(t) = model.term.as_mut() else { return };
+                if !t.mouse_motion_wanted() {
+                    return;
+                }
+                let (cx, cy) = t.cell_at(x - content.x - 8, y - content.y - 8);
+                if t.send_mouse(0, true, true, false, cx, cy) {
+                    self.render_window(id);
+                }
+            }
             Event::Error => {
                 self.quit = true;
                 self.quit_reason = "protocol-error";
@@ -2463,6 +2506,46 @@ impl Shell {
                 t.resize(cols, rows);
             }
         }
+    }
+
+    /// Forward a left-button press/release into the PTY-backed terminal's
+    /// application when that application enabled mouse reporting.  Screen
+    /// coordinates are surface-local; `content_rect` converts them to cells
+    /// in the grid the parser paints.  No bytes are invented when the app
+    /// has not asked for reports (a plain shell sees a silent click).
+    fn term_pointer(&mut self, id: usize, x: i32, y: i32, button: u32, pressed: bool) -> bool {
+        let Some(content) = self.desktop.window(id).map(|w| w.content_rect()) else {
+            return false;
+        };
+        let Some(model) = self.models.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        let Some(t) = model.term.as_mut() else {
+            return false;
+        };
+        if !t.mouse_wanted() {
+            return false;
+        }
+        let (cx, cy) = t.cell_at(x - content.x - 8, y - content.y - 8);
+        let code = match button {
+            0x110 => 0u8, // BTN_LEFT
+            0x111 => 1u8, // BTN_MIDDLE
+            0x112 => 2u8, // BTN_RIGHT
+            _ => return false,
+        };
+        let sent = t.send_mouse(code, pressed, false, false, cx, cy);
+        if sent {
+            crate::dlog!(
+                "DESKTOP-TERM-MOUSE id={} button={} pressed={} cell={},{}",
+                id,
+                code,
+                pressed as u8,
+                cx,
+                cy
+            );
+            self.render_window(id);
+        }
+        sent
     }
 
     fn tick(&mut self, force: bool) {
