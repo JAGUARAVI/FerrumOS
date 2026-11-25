@@ -88,7 +88,7 @@ HOSTFS_BIN  := hostfs/target/release/hostfs
 FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
 # Writable auth seed (/disk/etc).  Generated on the host with the same
 # Argon2id/PHC code the guest uses; the test password is documented in
-# tests/auth/README (fixture only, fixed salts for reproducibility).
+# tests/auth/seed.rs (fixture only, fixed salts for reproducibility).
 AUTH_SEED_BIN := $(BUILD)/auth-seed
 AUTH_ETC      := $(BUILD)/auth-etc
 AUTH_ETC_STAMP := $(AUTH_ETC)/.stamp

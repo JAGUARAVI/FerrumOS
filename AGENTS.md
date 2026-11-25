@@ -76,7 +76,8 @@ The user's explicit steering for this repository:
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
   `make test-browser-native-abi`, `make test-net-e1000e`,
-  `make test-browser-img`.
+  `make test-browser-img`, `make test-auth` (host auth primitives +
+  credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI).
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - In a fresh worktree, run `tools/worktree-seed.sh /tmp/ferrum-<stream>` to
@@ -134,7 +135,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x2016000` and `__kernel_end` `0x1f96000` (12,790,304 bytes); the stack
+  `0x2017000` and `__kernel_end` `0x1f97000` (12,794,400 bytes); the stack
   now crosses the old 32 MiB PMM metadata preference, so `pmm::init` floors
   its bitmap search at `__stack_top`. Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
@@ -371,7 +372,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~12.2 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x2016000 in this worktree). Check `nm` after drivers and keep large
+  0x2017000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`

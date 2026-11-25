@@ -199,6 +199,35 @@ static void cap_reset_full(void) {
     check(cap_set(CAP_FULL_SET, CAP_FULL_SET, 0) == 0, "capset restore full sets");
 }
 
+/* /proc/<pid>/status exposes the numeric Linux projection (never native
+ * Authority handles) and the seccomp/nnp state. */
+static void test_proc_status(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    check(f != NULL, "open /proc/self/status");
+    if (!f) return;
+    unsigned long long eff = 0, prm = 0, bnd = 0;
+    int seen_inh = 0, seen_amb = 0, seen_nnp = 0, seen_seccomp = 0;
+    int seen_nspid = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long v;
+        if (sscanf(line, "CapEff:\t%llx", &v) == 1) eff = v;
+        else if (sscanf(line, "CapPrm:\t%llx", &v) == 1) prm = v;
+        else if (sscanf(line, "CapBnd:\t%llx", &v) == 1) bnd = v;
+        else if (strncmp(line, "CapInh:", 7) == 0) seen_inh = 1;
+        else if (strncmp(line, "CapAmb:", 7) == 0) seen_amb = 1;
+        else if (strncmp(line, "NoNewPrivs:", 11) == 0) seen_nnp = 1;
+        else if (strncmp(line, "Seccomp:", 8) == 0) seen_seccomp = 1;
+        else if (strncmp(line, "NSpid:", 6) == 0) seen_nspid = 1;
+    }
+    fclose(f);
+    check(eff == CAP_FULL_SET && prm == CAP_FULL_SET && bnd == CAP_FULL_SET,
+          "procfs CapEff/Prm/Bnd match the live full root sets");
+    check(seen_inh && seen_amb, "procfs exposes CapInh and CapAmb");
+    check(seen_nnp && seen_seccomp, "procfs exposes NoNewPrivs and Seccomp");
+    check(seen_nspid, "procfs exposes NSpid");
+}
+
 /* ------------------------------------------------------------------ */
 /* fsuid/fsgid: the VFS must honour the per-thread fsuid.             */
 /* ------------------------------------------------------------------ */
@@ -875,6 +904,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
+    test_proc_status();
     test_fsuid();
     test_caps();
     test_keys();
