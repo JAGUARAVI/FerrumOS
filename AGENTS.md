@@ -24,8 +24,10 @@ The user's explicit steering for this repository:
   focus/raise/resize/maximize), gated by `make test-desktop`.
   `user/wayland/` is a bounded **minimal `wl_shm`/xdg-shell compositor core**
   with native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev, a native Rust client and a
-  real `libwayland-client` proof (`make test-wayland-native`).  It is still
-  not Weston/Sway/GNOME/KDE/Hyprland/GTK-desktop parity and has no GBM/EGL,
+  real `libwayland-client` proof (`make test-wayland-native`).  An opt-in
+  tiling mode (`--tiling`, master/stack, four workspaces, gaps/borders and
+  keybinds) is gated by `make test-wayland-tiling`; it is still not
+  Weston/Sway/GNOME/KDE/Hyprland/GTK-desktop parity and has no GBM/EGL,
   dmabuf, layer-shell/xdg-decoration, IME/accessibility, multi-output or
   toolkit-desktop integration; bounded popups/subsurfaces and a text
   clipboard exist. See `docs/DESKTOP.md`.
