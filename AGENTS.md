@@ -258,7 +258,7 @@ The user's explicit steering for this repository:
   QMP pixels.  The about:blank window runs the real Linux content sandbox at
   level 3 (seccomp-bpf + broker): the live `Web Content` leader reports
   `Seccomp: 2` and `NoNewPrivs: 1`, `MOZ_DISABLE_CONTENT_SANDBOX`/
-  `MOZ_FORCE_DISABLE_E10S` are unset, and the recorded frame has 52 sandboxed
+  `MOZ_FORCE_DISABLE_E10S` are unset, and the recorded frame has 56 sandboxed
   tasks.  The local-page stage keeps its explicit single-process render
   fallback because e10s content paint is not working; that path makes no
   sandbox claim.  GPU sandbox/process remain disabled.  The disposable window

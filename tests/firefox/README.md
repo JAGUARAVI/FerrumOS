@@ -131,7 +131,7 @@ The non-headless `about:blank` window now runs e10s with
 `MOZ_DISABLE_CONTENT_SANDBOX` or `MOZ_FORCE_DISABLE_E10S`; the harness reads the
 live content process's `/proc/<pid>/status` and requires `Seccomp: 2` plus
 `NoNewPrivs: 1`, and records the `MOZ_SANDBOX_LOGGING` policy/tsync lines.  The
-committed frame has 52 sandboxed tasks and a QMP 1280x800 toplevel.  The local
+committed frame has 56 sandboxed tasks and a QMP 1280x800 toplevel.  The local
 `file:///disk/window-page.html` stage still launches
 `moz-launch --ferrum-singleprocess` because e10s content paint is not working;
 that stage explicitly makes no sandbox claim.  GPU sandbox/process remain
