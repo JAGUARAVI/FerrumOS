@@ -215,6 +215,12 @@ prototypes and recommended this order:
 
 ## P6 — kernel and hardware
 
+- Driver M1: multi-vector MSI/MSI-X allocation + per-entry dispatch, proven by
+  two NVMe I/O queues with distinct completion vectors (keep the polled
+  fallback).  Then virtio MSI-X, xHCI event MSI-X, AHCI MSI/NCQ and e1000e
+  per-queue vectors; DRM vblank timestamps/page-flip/ADDFB2 is the next
+  compositor-facing driver step.  No per-CPU queues, IOMMU/interrupt
+  remapping, hotplug or physical-hardware claim.
 - Physical-hardware validation beyond the BIOS/UEFI boot paths.
 - IOMMU, x2APIC, MSI steering, interrupt coalescing, and broader ATA DMA
   coverage on physical hardware.
