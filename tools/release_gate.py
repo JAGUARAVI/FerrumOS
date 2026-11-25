@@ -66,6 +66,7 @@ TARGETS = [
     ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
     ("pkg", "test-pkg", True, 1800, ".fpkg install/list/remove"),
     ("settings", "test-settings", True, 1800, "settings CLI/store/network apply"),
+    ("settings-gui", "test-settings-gui", True, 2400, "native Settings GUI + QMP apply/theme"),
     ("vfs-tools", "test-vfs-tools", True, 1800, "chmod/chown/ln/stat + FFS2 metadata"),
     ("browser", "test-browser", True, 2400, "native browser HTML/CSS/HTTP"),
     ("browser-native", "test-browser-native", True, 2400, "native browser ABI/JS"),

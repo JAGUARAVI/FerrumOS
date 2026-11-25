@@ -70,7 +70,7 @@ The user's explicit steering for this repository:
   `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `tests/wifi/run.sh`,
   `make test-net-sockets`,
-  `make test-settings`, `make test-vfs-tools`, `make test-irq`, `make test-nativejs`,
+  `make test-settings`, `make test-settings-gui`, `make test-vfs-tools`, `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
