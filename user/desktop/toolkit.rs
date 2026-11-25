@@ -76,6 +76,26 @@ const CLIPBOARD_TIMEOUT_MS: u32 = 15000;
 
 pub const TITLE_H: i32 = theme::chrome::TITLE_H;
 
+/// Emit one `DESKTOP-ARENA` line with the native arena occupancy of this
+/// process.  `tag` identifies the allocation edge so the launcher-cycle
+/// regression can prove the counter returns to its baseline after a
+/// close instead of growing without bound.
+pub(crate) fn log_arena(tag: &str) {
+    let mut a = crate::MmapArenaInfo::zeroed();
+    if crate::mmap_info(&mut a) != 0 {
+        crate::dlog!("DESKTOP-ARENA tag={} error=1", tag);
+        return;
+    }
+    crate::dlog!(
+        "DESKTOP-ARENA tag={} used={} free={} total={} granule={}",
+        tag,
+        a.used,
+        a.free,
+        a.total,
+        a.granule_size
+    );
+}
+
 fn now_ms() -> u32 {
     (crate::uptime() & 0xffff_ffff) as u32
 }
@@ -1142,6 +1162,42 @@ impl SurfaceBuffer {
         unsafe { core::slice::from_raw_parts_mut(self.map, n) }
     }
 
+    /// Re-point this buffer at a smaller rectangle of the same pool.  A new
+    /// `wl_shm_pool.create_buffer` object is cheap (no new memfd, no new
+    /// mapping, no new arena granule): the compositor sizes a surface from the
+    /// `wl_buffer`, so a plain canvas shrink would keep presenting the old
+    /// dimensions.  Returns the superseded buffer id, which the caller must
+    /// destroy only after the new buffer has been committed (destroying a
+    /// buffer that is still attached to a surface is a protocol error).
+    /// Returns `None` when the requested geometry does not fit the mapping.
+    fn rebind(&mut self, conn: &mut Conn, width: i32, height: i32) -> Option<u32> {
+        if width <= 0 || height <= 0 || width > MAX_DIM || height > MAX_DIM {
+            return None;
+        }
+        let stride = width * 4;
+        let need = (stride as i64 * height as i64) as usize;
+        if need == 0 || need > self.map_len {
+            return None;
+        }
+        let buffer = conn.alloc_id()?;
+        let mut w = Writer::new(self.pool, 0); // wl_shm_pool.create_buffer
+        w.u32(buffer)
+            .u32(0)
+            .u32(width as u32)
+            .u32(height as u32)
+            .u32(stride as u32)
+            .u32(self.format);
+        if !conn.send(&mut w) || conn.add_object(buffer, OT_BUFFER).is_none() {
+            return None;
+        }
+        let old = self.buffer;
+        self.buffer = buffer;
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        Some(old)
+    }
+
     fn px_stride(&self) -> i32 {
         self.stride / 4
     }
@@ -1170,7 +1226,11 @@ pub struct Window {
     pub xdg_surface: u32,
     pub toplevel: u32,
     pub buf: Option<SurfaceBuffer>,
-    pub retired: Vec<SurfaceBuffer>,
+    /// Buffer objects superseded by an in-place `wl_shm_pool` rebind.  Their
+    /// storage is the same pool mapping, so only the object must be destroyed,
+    /// and only after the replacement buffer has been committed (a buffer that
+    /// is still attached to a surface must not be destroyed).
+    pub retired_ids: Vec<u32>,
     pub w: i32,
     pub h: i32,
     pub base_w: i32,
@@ -1457,7 +1517,15 @@ pub struct Desktop {
     pub background: Option<Layer>,
     pub panel: Option<Layer>,
     pub dock: Option<Layer>,
+    /// The launcher overlay layer.  It is allocated once (full-screen ARGB)
+    /// and reused for every open/close cycle: opening re-renders and commits
+    /// it, closing attaches NULL and commits.  Allocating a fresh 4 MiB shm
+    /// buffer per toggle is what exhausted the native arena before the kernel
+    /// returned `munmap` ranges to it.
     pub menu: Option<Layer>,
+    /// Whether the launcher is currently mapped.  The layer itself outlives
+    /// the toggle, so `menu.is_some()` no longer means "open".
+    pub menu_shown: bool,
     pub menu_rect: Rect,
     pub windows: Vec<Window>,
     pub events: Vec<Event>,
@@ -1481,7 +1549,7 @@ impl Desktop {
         let width = if conn.output_w >= 64 { conn.output_w } else { 1024 };
         let height = if conn.output_h >= 64 { conn.output_h } else { 768 };
         crate::dlog!("DESKTOP-OUTPUT {}x{}", width, height);
-        Some(Desktop {
+        let desktop = Desktop {
             conn,
             width,
             height,
@@ -1489,6 +1557,7 @@ impl Desktop {
             panel: None,
             dock: None,
             menu: None,
+            menu_shown: false,
             menu_rect: Rect::empty(),
             windows: Vec::new(),
             events: Vec::new(),
@@ -1504,7 +1573,9 @@ impl Desktop {
             last_serial: 0,
             failed: false,
             closed: false,
-        })
+        };
+        log_arena("startup");
+        Some(desktop)
     }
 
     pub fn window(&self, id: usize) -> Option<&Window> {
@@ -1703,7 +1774,7 @@ impl Desktop {
             xdg_surface,
             toplevel,
             buf: None,
-            retired: Vec::new(),
+            retired_ids: Vec::new(),
             w: total_w,
             h: total_h,
             base_w: total_w,
@@ -1806,10 +1877,13 @@ impl Desktop {
             };
             win.released = false;
             win.mapped = true;
-            core::mem::take(&mut win.retired)
+            core::mem::take(&mut win.retired_ids)
         };
-        for mut old in retired {
-            old.destroy(&mut self.conn);
+        // The new buffer is attached and committed, so the superseded objects
+        // are no longer any surface's current buffer.
+        for old in retired {
+            self.conn.request(old, 0, &[]);
+            self.conn.remove_object(old);
         }
     }
 
@@ -1835,21 +1909,55 @@ impl Desktop {
         if self.windows[idx].w == bw && self.windows[idx].h == bh {
             return true;
         }
+        // Reuse the live pool mapping when the new geometry fits inside it.
+        // A shrink is the common case (unmaximize, snap) and used to allocate
+        // a second full-size buffer before the old one was dropped, doubling
+        // the peak arena footprint on every configure.
+        let rebind_old = {
+            let win = &mut self.windows[idx];
+            let fits = match win.buf.as_ref() {
+                Some(buf) => {
+                    let need = (bw as i64 * 4 * bh as i64) as usize;
+                    need > 0 && need <= buf.map_len
+                }
+                None => false,
+            };
+            if fits {
+                let conn = &mut self.conn;
+                win.buf.as_mut().and_then(|buf| buf.rebind(conn, bw, bh))
+            } else {
+                None
+            }
+        };
+        if let Some(old) = rebind_old {
+            let win = &mut self.windows[idx];
+            win.retired_ids.push(old);
+            win.w = bw;
+            win.h = bh;
+            return true;
+        }
+        // A grow cannot reuse the pool, so the old buffer must leave the arena
+        // before the replacement is allocated: taking it out of `buf` and
+        // destroying it returns the shm mapping immediately, which halves the
+        // peak footprint compared with the old "allocate new, then retire old"
+        // order.  If the allocation fails the untouched old buffer is put
+        // back, so a rejected configure does not blank the window.
+        let old = {
+            let win = &mut self.windows[idx];
+            win.buf.take()
+        };
         let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, bw, bh, FORMAT_ARGB8888) else {
+            self.windows[idx].buf = old;
             crate::dlog!("DESKTOP-FAIL resize-buffer id={} {}x{}", id, bw, bh);
             return false;
         };
         let win = &mut self.windows[idx];
-        let old = win.buf.replace(buf);
+        if let Some(mut old) = old {
+            old.destroy(&mut self.conn);
+        }
+        win.buf = Some(buf);
         win.w = bw;
         win.h = bh;
-        if let Some(mut old) = old {
-            if win.retired.len() < 2 {
-                win.retired.push(old);
-            } else {
-                old.destroy(&mut self.conn);
-            }
-        }
         true
     }
 
@@ -1956,8 +2064,9 @@ impl Desktop {
         if let Some(mut buf) = win.buf.take() {
             buf.destroy(&mut self.conn);
         }
-        while let Some(mut old) = win.retired.pop() {
-            old.destroy(&mut self.conn);
+        for old in win.retired_ids.drain(..) {
+            self.conn.request(old, 0, &[]);
+            self.conn.remove_object(old);
         }
         if self.pointer_window == Some(id) {
             self.pointer_window = None;
@@ -1968,14 +2077,35 @@ impl Desktop {
         true
     }
 
-    pub fn open_menu(&mut self, rect: Rect) -> bool {
+    /// Ensure the launcher overlay layer exists.  The full-screen ARGB buffer
+    /// is allocated once per desktop session; open/close only re-render and
+    /// attach/unmap it, so the toggle costs no arena VA after the first open.
+    fn ensure_menu_layer(&mut self) -> bool {
         if self.menu.is_some() {
-            self.close_menu();
+            return true;
         }
         let Some(layer) = self.create_layer(self.width, self.height, FORMAT_ARGB8888) else {
             return false;
         };
-        let mut layer = layer;
+        self.menu = Some(layer);
+        true
+    }
+
+    /// Open (or re-open) the launcher: render the caller's frame into the
+    /// persistent layer, map it with the launcher panel as the input region
+    /// and commit.
+    pub fn open_menu(&mut self, rect: Rect) -> bool {
+        if !self.ensure_menu_layer() {
+            return false;
+        }
+        let Some(layer) = self.menu.as_mut() else { return false };
+        // The input region changes with the launcher rect.  Replace the old
+        // region object rather than accumulating one per cycle.
+        if layer.region != 0 {
+            self.conn.request(layer.region, 0, &[]);
+            self.conn.remove_object(layer.region);
+            layer.region = 0;
+        }
         let Some(region) = self.conn.alloc_id() else { return false };
         let mut wr = Writer::new(self.conn.compositor, 1); // create_region
         wr.u32(region);
@@ -1989,8 +2119,9 @@ impl Desktop {
         }
         self.conn.request(layer.surface, 5, &[region]); // set_input_region
         layer.region = region;
-        self.menu = Some(layer);
         self.menu_rect = rect;
+        self.menu_shown = true;
+        log_arena("menu-open");
         true
     }
 
@@ -2007,23 +2138,19 @@ impl Desktop {
         true
     }
 
+    /// Hide the launcher without destroying its layer: the next open reuses
+    /// the same surface, buffer and mapping.
     pub fn close_menu(&mut self) {
-        let Some(mut layer) = self.menu.take() else { return };
-        self.conn.request(layer.surface, 1, &[0, 0, 0]);
-        self.conn.request(layer.surface, 6, &[]);
-        let _ = self.conn.sync_wait(2000);
-        if layer.region != 0 {
-            self.conn.request(layer.region, 0, &[]);
-            self.conn.remove_object(layer.region);
-        }
-        layer.buf.destroy(&mut self.conn);
-        self.conn.request(layer.surface, 0, &[]);
-        self.conn.remove_object(layer.surface);
+        let Some(layer) = self.menu.as_ref() else { return };
+        self.conn.request(layer.surface, 1, &[0, 0, 0]); // attach NULL
+        self.conn.request(layer.surface, 6, &[]); // commit (unmap)
         self.menu_rect = Rect::empty();
+        self.menu_shown = false;
+        log_arena("menu-close");
     }
 
     pub fn menu_open(&self) -> bool {
-        self.menu.is_some()
+        self.menu_shown
     }
 
     pub fn pump(&mut self, timeout_ms: i32) -> bool {
@@ -2233,11 +2360,16 @@ impl Desktop {
             self.background.take(),
         ] {
             if let Some(mut l) = layer {
+                if l.region != 0 {
+                    self.conn.request(l.region, 0, &[]);
+                    self.conn.remove_object(l.region);
+                }
                 l.buf.destroy(&mut self.conn);
                 self.conn.request(l.surface, 0, &[]);
                 self.conn.remove_object(l.surface);
             }
         }
+        log_arena("quit");
         self.conn.close();
         self.closed = true;
     }

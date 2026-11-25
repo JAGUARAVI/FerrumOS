@@ -205,6 +205,18 @@ pub struct Task {
     pub fb_mapped: bool,
     pub _pad3: [u8; 3],
     pub mmap_next: u64,
+    /// Occupancy bitmap for the native anonymous `mmap` arena
+    /// `[USER_MMAP_BASE, USER_MMAP_LIMIT)`, one bit per 4 KiB granule
+    /// (`user::MMAP_GRANULE_SIZE`), 8191 usable bits in 128 words (512 B of
+    /// the array are unused slack).  `1` means the page belongs to a live
+    /// mapping.  This is what makes `munmap` return virtual address space to
+    /// the arena instead of leaving `mmap_next` a one-way bump pointer:
+    /// `sys_mmap_inner`/`sys_mmap_fd` run a first-fit search over these bits
+    /// (starting at `mmap_next` as a hint) and `sys_munmap` clears them.
+    /// Native tasks only; the Linux ABI keeps its own VMA tree in `linux.rs`.
+    /// Threads share the leader's copy (`mm_task`), and a `fork` child gets a
+    /// snapshot because its COW mappings are private to it.
+    pub mmap_used: [u64; 128],
     /// Physical page backing this native task's read-only vDSO mapping (0
     /// until `user::publish_vdso` records it).  Cached here so the
     /// context-switch time refresh does not walk the page tables.
@@ -332,6 +344,7 @@ impl Task {
             fb_mapped: false,
             _pad3: [0; 3],
             mmap_next: crate::user::USER_MMAP_BASE,
+            mmap_used: [0u64; 128],
             vdso_pa: 0,
             vdso_mono_ms: 0,
             vdso_real_ms: 0,
@@ -1318,6 +1331,7 @@ unsafe fn init_task(
     (*t).exit_code = 0;
     (*t).fb_mapped = false;
     (*t).mmap_next = crate::user::USER_MMAP_BASE;
+    (*t).mmap_used = [0u64; 128];
     (*t).vdso_pa = 0;
     (*t).vdso_mono_ms = 0;
     (*t).vdso_real_ms = 0;
@@ -1974,6 +1988,10 @@ pub unsafe fn create_native_fork(
         (*t).brk = (*proc).brk;
         (*t).brk_limit = (*proc).brk_limit;
         (*t).mmap_next = (*proc).mmap_next;
+        // The child's address space is a COW copy, so it owns its own arena
+        // occupancy.  Copy the bitmap: a child that later munmaps must clear
+        // its own bits, never the parent's (and vice versa).
+        (*t).mmap_used = (*proc).mmap_used;
         (*t).fb_mapped = (*proc).fb_mapped;
         (*t).cred = (*proc).cred;
         (*t).pgid = (*proc).pgid;
@@ -2071,6 +2089,11 @@ pub unsafe fn create_native_thread(
         (*t).brk = (*proc).brk;
         (*t).brk_limit = (*proc).brk_limit;
         (*t).mmap_next = (*proc).mmap_next;
+        // A thread shares the leader's address space, so it shares the arena
+        // bitmap too.  `mm_task()` routes every native mmap/munmap to the
+        // leader, so this copy is only a consistent snapshot; the leader's
+        // word array stays authoritative.
+        (*t).mmap_used = (*proc).mmap_used;
         (*t).fb_mapped = (*proc).fb_mapped;
         (*t).cred = (*proc).cred;
         (*t).pgid = (*proc).pgid;
