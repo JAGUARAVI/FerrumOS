@@ -93,6 +93,12 @@ validation.
 
 ## P2 — Linux ABI completion
 
+The 47 no-arm `ENOSYS` rows exclude the 14 named stub arms and subcommand-level
+gaps; the matrix is a dispatch contract, not semantic completeness.  The next
+correctness batch is `readv`/`writev` IOV_MAX (currently 16 in M1), real
+`getrusage`/`wait4` rusage and `statx` `AT_EMPTY_PATH`/`STATX_MNT_ID`, then
+mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
+
 The 47 remaining `ENOSYS` entries are the short list. Highest-value families:
 
 - BPF, perf events, userfaultfd, protection keys, Landlock, fanotify, ptrace;

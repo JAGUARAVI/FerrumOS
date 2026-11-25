@@ -60,8 +60,8 @@ Conventions:
   1 MiB (`LINUX_ARG_TOTAL_MAX`). Allocations are fallible, and an overlong string or exhausted
   budget returns `E2BIG`; a longer pointer array is still silently truncated at 64. This bound
   is what lets Firefox's `MOZ_DEFAULT_PREFS` environment value arrive intact rather than being
-  rejected by the old 512-byte path cap. `readv`/`writev` accept up to 1024 iovecs (`IOV_MAX`);
-  `sendmsg`/`recvmsg` cap at 64. One `read`/`write` is capped at `0x7fff_f000` bytes.
+  rejected by the old 512-byte path cap. `readv`/`writev` accept up to 16 iovecs in M1 (Linux
+  `IOV_MAX` 1024 is a documented gap); `sendmsg`/`recvmsg` cap at 64. One `read`/`write` is capped at `0x7fff_f000` bytes.
 * Linux tasks have **no vDSO**: `AT_SYSINFO_EHDR` is 0, so `clock_gettime`, `gettimeofday` and
   `time` are real syscalls. (Native tasks have a separate read-only vDSO; the native ABI is
   described in `SYSCALL_ABI.md`.)
@@ -910,11 +910,14 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 9. **Security posture.** No KPTI. Linux ASLR M1 randomizes stack/mmap/PIE/`ld.so`
    within bounded ranges; native images stay fixed and static `ET_EXEC` stays at `0x400000`.
    No stack canaries, KASLR, vDSO randomization or full `mmap_rnd_bits` parity. No file
-   capabilities, no set-ID exec transition, no securebits, no LSM, no login/PAM/shadow, no user
-   namespaces. Keyrings are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 47 `ENOSYS` numbers above and the partial arms in §12; `ioctl` is a
-    driver-specific subset (console, PTY, evdev, DRM/KMS, audio), not a generic Linux ioctl
-    range.
+   capabilities, no LSM, no libpam ABI/dlopen and no user namespaces. Set-ID exec,
+   securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
+   implemented; the serial console still starts as an unauthenticated root shell. Keyrings
+   are a subset. See `SECURITY.md`.
+10. **ABI surface.** The 47 no-arm `ENOSYS` numbers above exclude the 14 named stub arms
+    and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
+    semantic completeness. The partial arms are in §12; `ioctl` is a driver-specific subset
+    (console, PTY, evdev, DRM/KMS, audio), not a generic Linux ioctl range.
 
 ## 14. Reproduce
 
