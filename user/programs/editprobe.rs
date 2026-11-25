@@ -548,8 +548,81 @@ fn selection_test() -> bool {
     ok && wrote && status == 0 && restored && content
 }
 
-fn undo_redo_test() -> bool {
-    if !write_text(b"/tmp/ut/edit8.txt", b"") {
+/// Mouse reporting: edit must emit 1000/1002/1006 on entry, accept an SGR
+/// press/drag/release, show the span in reverse video, cut it with ^K and
+/// disable the modes on exit.  The exact escape sequences are injected
+/// through the real PTY, so this covers edit's parser, not just its state.
+fn mouse_selection_test() -> bool {
+    if !write_text(b"/tmp/ut/editm.txt", b"alpha\nbravo\ncharlie\n") {
+        return false;
+    }
+    let e = match spawn_edit(&[b"edit", b"/tmp/ut/editm.txt"]) {
+        Some(e) => e,
+        None => return false,
+    };
+    let mut ok = wait_ready(&e);
+    let enabled = contains_from(e.base, b"\x1b[?1000h")
+        && contains_from(e.base, b"\x1b[?1002h")
+        && contains_from(e.base, b"\x1b[?1006h");
+
+    // Row 2 (screen row 2 = "alpha"), column 6..10 select "lpha".  The title
+    // occupies screen row 1, the text grid starts at row 2 with a gutter.
+    // With 3 lines the gutter is 4 cells ("  1 "), so column 6 is the second
+    // text cell.  Press at (6,2), drag to (10,2), release there.
+    let from = tlen();
+    send_bytes(e.master, b"\x1b[<0;6;2M\x1b[<32;10;2M\x1b[<0;10;2m");
+    let highlighted = wait_needle(e.master, from, b"\x1b[7mlph", 20000).is_some();
+    let selected = wait_needle(e.master, from, b"Selected 4 bytes", 20000).is_some();
+
+    // A drag far outside the grid must clamp to the nearest text cell, not
+    // wrap into the gutter or an unrelated row.  The buffer has a trailing
+    // newline, so its last line is the empty 4th line; a drag to cell
+    // (300,999) therefore clamps to end-of-buffer: offsets 1..20, i.e. the
+    // remaining 19 bytes.
+    let far = tlen();
+    send_bytes(e.master, b"\x1b[<0;6;2M\x1b[<32;300;999M\x1b[<0;300;999m");
+    let clamped = wait_needle(e.master, far, b"Selected 19 bytes", 20000).is_some();
+
+    // ^K cuts the mouse selection exactly like a keyboard mark.
+    let cut = tlen();
+    send_bytes(e.master, b"\x0b\x0f");
+    let wrote = wait_needle(e.master, cut, b"Wrote", 20000).is_some();
+    send_bytes(e.master, b"\x18");
+    let status = wait_exit(&e, 20000);
+    // `wait_exit` returns the moment the child is reaped; drain the last
+    // queued bytes (the mouse-disable sequences) before checking them.
+    pump(e.master);
+    let restored = termios_restored(&e);
+    let disabled = contains_from(e.base, b"\x1b[?1006l")
+        && contains_from(e.base, b"\x1b[?1002l")
+        && contains_from(e.base, b"\x1b[?1000l");
+    let _ = close(e.master);
+    // "alpha\nbravo\ncharlie\n" minus offsets 1..20 leaves "a".
+    let content = file_eq(b"/tmp/ut/editm.txt", b"a");
+    detail(
+        b"MOUSE-SELECT",
+        &[
+            (b"ready", ok),
+            (b"enabled", enabled),
+            (b"highlight", highlighted),
+            (b"selected", selected),
+            (b"clamped", clamped),
+            (b"Wrote", wrote),
+            (b"restored", restored),
+            (b"disabled", disabled),
+            (b"file", content),
+        ],
+        &[(b"status", status)],
+    );
+    ok &= marker(b"MOUSE-ENABLE", enabled);
+    ok &= marker(b"MOUSE-SELECT-HIGHLIGHT", highlighted);
+    ok &= marker(b"MOUSE-SELECT-REPORT", selected);
+    ok &= marker(b"MOUSE-SELECT-CLAMP", clamped);
+    ok &= marker(b"MOUSE-DISABLE", disabled);
+    ok && wrote && status == 0 && restored && content
+}
+
+fn undo_redo_test() -> bool {    if !write_text(b"/tmp/ut/edit8.txt", b"") {
         return false;
     }
     let e = match spawn_edit(&[b"edit", b"/tmp/ut/edit8.txt"]) {
@@ -930,6 +1003,7 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     all &= marker(b"SCROLL", scroll_test());
     all &= marker(b"HELP", help_test());
     all &= marker(b"SELECTION", selection_test());
+    all &= marker(b"MOUSE-SELECTION", mouse_selection_test());
     all &= marker(b"UNDO-REDO", undo_redo_test());
     all &= marker(b"REGEX-SEARCH", regex_search_test());
     all &= marker(b"REPLACE", replace_test());

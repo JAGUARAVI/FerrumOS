@@ -222,6 +222,7 @@ ignored rather than leaving a stopped process owning a raw terminal.
 | `Ctrl-K` | cut line or selection; `M-6` copy line or selection; `M-T` cut to end |
 | `Ctrl-U` | paste the 256 KiB cut buffer |
 | `Ctrl-^` / `M-A` / `Ctrl-T` / `Insert` | set/clear the mark; Esc also clears it.  `Ctrl-T` and `Insert` exist because the in-tree Ferrum Terminal drops Alt/Meta keys before the PTY. |
+| mouse (left button) | click places the caret; press-drag-release selects the spanned bytes, which `Ctrl-K`/`M-6` then cut or copy.  The editor asks for 1000/1002/1006 reporting on entry and disables it on every exit path. |
 | `M-U` / `M-E` | undo / redo |
 | `Ctrl-J` | justify the current paragraph |
 | `M-}` / `M-{` | indent / unindent the current line or selected lines |
@@ -249,7 +250,11 @@ horizontally rather than soft-wrapping.  Search supports literals plus
 `. * + ? [ ] ^ $` and backslash escapes, without groups, alternation or
 backreferences.  This alpha has one buffer (no tabs/multiple open files), no
 `nanorc`, syntax highlighting, file browser, spell checker, external command
-execution, mouse, position history, backup files or file locking.  Saving
+execution, soft wrap, position history, backup files or file locking.  Mouse
+support is bounded: left-click caret placement, button-drag selection and the
+status-line byte report; there is no wheel scroll, right/middle-button
+action, double-click word selection or system clipboard (the cut buffer is
+editor-local).  Saving
 truncates in place and refuses to follow a symlink (`O_NOFOLLOW`) rather than
 being an atomic replace.  These are limits, not claims of GNU nano parity.
 

@@ -280,7 +280,11 @@ VT100/xterm subset: cursor motion, erase, insert/delete, scroll regions, SGR
 consumption and UTF-8 to CP437 glyph mapping.
 
 Limits: 200 columns, 64 rows, 200 rows of scrollback, 64 KiB parsed per poll.
-Not implemented: alternate screen buffer, mouse reporting, bracketed paste,
+Pointer reporting is forwarded to the PTY when the application enables DEC
+1000/1002 (1006 selects SGR encoding, otherwise the x10 form is used), so a
+TUI such as `/bin/edit` receives real press/drag/release reports; the
+terminal still has no mouse-aware widget of its own.
+Not implemented: alternate screen buffer, bracketed paste,
 sixel/graphics, 256-colour and truecolour SGR (mapped to 16), and application
 cursor-key mode. Shift+PageUp/PageDown browse scrollback. The gate types
 `echo termok` and verifies both the parsed output and a device pixel; it is
