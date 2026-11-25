@@ -478,7 +478,7 @@ The user's explicit steering for this repository:
   owning documents are: `ARCHITECTURE`, `BUILDING`, `SYSCALL_ABI`,
   `LINUX_ABI`, `FILESYSTEM`, `MEMORY`, `SMP`, `IRQ`, `NETWORKING`, `DRIVERS`,
   `GRAPHICS`, `DESKTOP`, `BROWSER`, `COMPAT`, `SHELL`, `USERLAND`, `SECURITY`,
-  `PERFORMANCE` and `ROADMAP`. Do not add per-milestone or per-agent
+  `PERFORMANCE`, `PACKAGING` and `ROADMAP`. Do not add per-milestone or per-agent
   documents. `docs/AGENT_LEDGER.md` is the preserved historical ledger and
   `docs/ABI_PERFORMANCE.md` the preserved A17/A13 measurement log; keep both,
   but do not treat them as current feature documentation.
