@@ -71,6 +71,11 @@ fn errno() -> c_int {
 
 fn usage() -> ! {
     eprintln!("usage: wayland [--socket PATH] [--width N] [--height N]");
+    eprintln!("  --tiling             opt-in master/stack tiling (default off)");
+    eprintln!("  --tiling-gap N       background gap (default 8)");
+    eprintln!("  --tiling-border N    compositor border (default 2)");
+    eprintln!("  --tiling-top N       reserved top strip (default 48)");
+    eprintln!("  --tiling-master N    master column percent (default 50)");
     std::process::exit(2);
 }
 
@@ -82,6 +87,7 @@ fn main() {
         .unwrap_or_else(|| "/run/wayland-0".to_string());
     let mut width = 1024i32;
     let mut height = 768i32;
+    let mut tiling = compositor::TilingConfig::default();
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
@@ -100,6 +106,24 @@ fn main() {
             "--height" => {
                 i += 1;
                 height = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+            "--tiling" => {
+                tiling.enabled = true;
+            }
+            "--tiling-gap" | "--tiling-border" | "--tiling-top" | "--tiling-master" => {
+                let flag = args[i].clone();
+                i += 1;
+                let n = args.get(i).and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1);
+                if n < 0 {
+                    eprintln!("wayland: invalid tiling value");
+                    std::process::exit(2);
+                }
+                match flag.as_str() {
+                    "--tiling-gap" => tiling.gap = n,
+                    "--tiling-border" => tiling.border = n,
+                    "--tiling-top" => tiling.top = n,
+                    _ => tiling.master = n,
+                }
             }
             "-h" | "--help" => usage(),
             other => {
@@ -150,6 +174,7 @@ fn main() {
     let (inputs, has_keyboard, has_pointer, has_touch) = input::probe();
     let mut server =
         compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, has_touch);
+    server.set_tiling(tiling);
 
     let fd = unsafe {
         socket(

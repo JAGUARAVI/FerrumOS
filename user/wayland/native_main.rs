@@ -52,6 +52,11 @@ const MAX_SOCKET: usize = 107;
 
 fn usage() -> ! {
     println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
+    println!("  --tiling             opt-in master/stack tiling (default off)");
+    println!("  --tiling-gap N       background gap (default 8)");
+    println!("  --tiling-border N    compositor border (default 2)");
+    println!("  --tiling-top N       reserved top strip (default 48)");
+    println!("  --tiling-master N    master column percent (default 50)");
     crate::exit(2);
 }
 
@@ -99,6 +104,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     path[..path_len].copy_from_slice(DEFAULT_SOCKET);
     let mut width = 1024i32;
     let mut height = 768i32;
+    let mut tiling = compositor::TilingConfig::default();
 
     let mut i = 1usize;
     while i < argc {
@@ -131,6 +137,27 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     usage();
                 };
                 height = parse_i32(v).unwrap_or(0);
+            }
+            b"--tiling" => {
+                tiling.enabled = true;
+            }
+            b"--tiling-gap" | b"--tiling-border" | b"--tiling-top" | b"--tiling-master" => {
+                let flag = a;
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                let n = parse_i32(v).unwrap_or(-1);
+                if n < 0 {
+                    println!("wayland-native: invalid tiling value");
+                    return 2;
+                }
+                match flag {
+                    b"--tiling-gap" => tiling.gap = n,
+                    b"--tiling-border" => tiling.border = n,
+                    b"--tiling-top" => tiling.top = n,
+                    _ => tiling.master = n,
+                }
             }
             b"-h" | b"--help" => usage(),
             _ => {
@@ -184,6 +211,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         has_pointer,
         has_touch,
     );
+    server.set_tiling(tiling);
 
     let listener = crate::socket(
         crate::AF_UNIX,

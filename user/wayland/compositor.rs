@@ -11,8 +11,9 @@
 use crate::drm::{Kms, FORMAT_XRGB8888};
 use crate::input::{
     self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
-    BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_DOWN, KEY_ESC, KEY_LEFT,
-    KEY_RIGHT, KEY_UP, SYN_REPORT, ABS_X, ABS_Y, REL_WHEEL, REL_X, REL_Y,
+    BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_1, KEY_2, KEY_3, KEY_4,
+    KEY_DOWN, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_UP, KEY_V, SYN_REPORT,
+    ABS_X, ABS_Y, REL_WHEEL, REL_X, REL_Y,
 };
 use crate::logline;
 use crate::wire::{self, ProtoError, PResult, Reader, Writer};
@@ -96,6 +97,10 @@ const FRACTIONAL_SCALE_EXISTS: u32 = 0;
 
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+// Compositor-drawn tiling borders (XRGB, stored as 0x00RRGGBB).
+const TILING_BORDER_FOCUS: u32 = 0x00ff_a020;
+const TILING_BORDER_IDLE: u32 = 0x0050_6078;
 
 // wl_seat capability bits
 const SEAT_POINTER: u32 = 1;
@@ -321,6 +326,58 @@ struct SavedGeometry {
     h: i32,
 }
 
+/// Opt-in tiling policy.  The floating compositor is the default; `--tiling`
+/// enables a bounded master/stack layout for xdg_toplevels on four
+/// server-side workspaces.  `gap` is the background gap between cells and
+/// around the work area, `border` is the compositor-drawn frame inside each
+/// cell, `top` reserves the shell panel strip, and `master` is the master
+/// column width in percent.
+#[derive(Clone, Copy)]
+pub struct TilingConfig {
+    pub enabled: bool,
+    pub gap: i32,
+    pub border: i32,
+    pub top: i32,
+    pub master: i32,
+}
+
+impl Default for TilingConfig {
+    fn default() -> Self {
+        TilingConfig {
+            enabled: false,
+            gap: 8,
+            border: 2,
+            top: 48,
+            master: 50,
+        }
+    }
+}
+
+pub const TILING_WORKSPACES: u8 = 4;
+
+/// Client rectangle (inside the compositor border) chosen by the layout.
+/// `XdgToplevel.tile` keeps the last configured rectangle so a refresh only
+/// emits a new configure when the layout really changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TileRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Clone, Copy)]
+struct TileCell {
+    client: usize,
+    toplevel: u32,
+    surface: u32,
+    /// Outer cell including the compositor border.
+    cell: (i32, i32, i32, i32),
+    /// Inner client rectangle the toplevel is configured to.
+    inner: TileRect,
+    seq: u64,
+}
+
 struct XdgToplevel {
     surface: u32,
     title: String,
@@ -329,6 +386,13 @@ struct XdgToplevel {
     fullscreen: bool,
     snap: SnapState,
     snap_saved: Option<SavedGeometry>,
+    /// Tiling M1 state.  `tile_seq == 0` means the toplevel has not joined
+    /// the tiling model yet (the default floating path leaves it zero).
+    workspace: u8,
+    tiled: bool,
+    tile_seq: u64,
+    tile: Option<TileRect>,
+    float_saved: Option<SavedGeometry>,
 }
 
 /// Copied `xdg_positioner` rules.  `create_positioner` copies nothing; the
@@ -740,6 +804,9 @@ pub struct Server {
     touch_slots: [TouchSlot; MAX_TOUCH_SLOTS],
     touch_points: Vec<TouchPoint>,
     last_user_serial: u32,
+    tiling: TilingConfig,
+    tiling_workspace: u8,
+    tiling_seq: u64,
 }
 
 use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
@@ -820,6 +887,31 @@ impl Server {
             touch_slots: [TouchSlot::default(); MAX_TOUCH_SLOTS],
             touch_points: Vec::new(),
             last_user_serial: 0,
+            tiling: TilingConfig::default(),
+            tiling_workspace: 1,
+            tiling_seq: 1,
+        }
+    }
+
+    /// Enable the opt-in tiling M1 policy.  Call once after construction and
+    /// before serving clients; the default `TilingConfig` leaves the
+    /// historical floating/maximize/snap behavior untouched.
+    pub fn set_tiling(&mut self, mut cfg: TilingConfig) {
+        cfg.gap = cfg.gap.clamp(0, 64);
+        cfg.border = cfg.border.clamp(0, 32);
+        cfg.top = cfg.top.clamp(0, self.height.saturating_sub(8));
+        cfg.master = cfg.master.clamp(20, 80);
+        self.tiling = cfg;
+        self.tiling_workspace = 1;
+        if cfg.enabled {
+            logline!(
+                "WAYLAND-TILING enabled gap={} border={} top={} master={} workspaces={}",
+                cfg.gap,
+                cfg.border,
+                cfg.top,
+                cfg.master,
+                TILING_WORKSPACES
+            );
         }
     }
 
@@ -989,6 +1081,14 @@ impl Server {
         }
         self.touch_points.retain(|p| p.client != ci);
         logline!("WAYLAND-CLIENT-GONE id={} reason={}", ci, reason);
+        if self.tiling.enabled {
+            // The removed client may have owned the focused tiled window and
+            // its workspace slot.  Recompute the layout and move focus to the
+            // topmost visible toplevel, not to a role-less shell layer.
+            self.tiling_refresh("client-gone");
+            self.tiling_focus_top();
+            self.redraw_full();
+        }
     }
 
     fn read_client(&mut self, ci: usize) {
@@ -3068,6 +3168,47 @@ impl Server {
         }
     }
 
+    /// Resolve the server-side workspace of a surface root.  Popups and
+    /// subsurfaces inherit the workspace of the toplevel they belong to;
+    /// role-less shell layers have no workspace and are always visible.
+    fn surface_workspace(&self, ci: usize, sid: u32) -> Option<u8> {
+        let mut cur = sid;
+        for _ in 0..=MAX_SUBSURFACE_DEPTH {
+            let client = self.clients.get(ci).and_then(|c| c.as_ref())?;
+            let s = match client.objects.get(&cur) {
+                Some(Obj::Surface(s)) => s,
+                _ => return None,
+            };
+            if let Some(tid) = s.toplevel {
+                if let Some(Obj::XdgToplevel(t)) = client.objects.get(&tid) {
+                    return Some(t.workspace);
+                }
+            }
+            if let Some(pid) = s.popup {
+                if let Some(Obj::XdgPopup(p)) = client.objects.get(&pid) {
+                    cur = p.parent_surface;
+                    continue;
+                }
+            }
+            if let Some(sub) = s.subsurface.as_ref() {
+                cur = sub.parent;
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn surface_visible_workspace(&self, ci: usize, sid: u32) -> bool {
+        if !self.tiling.enabled {
+            return true;
+        }
+        match self.surface_workspace(ci, sid) {
+            Some(ws) => ws == self.tiling_workspace,
+            None => true,
+        }
+    }
+
     /// Bottom-to-top visual order of mapped surfaces, following the
     /// subsurface stack of every compound window.
     fn render_order(&self) -> Vec<(usize, u32)> {
@@ -3076,7 +3217,10 @@ impl Server {
             let Some(client) = slot.as_ref() else { continue };
             for (sid, obj) in client.objects.iter() {
                 if let Obj::Surface(s) = obj {
-                    if s.mapped && s.subsurface.is_none() {
+                    if s.mapped
+                        && s.subsurface.is_none()
+                        && self.surface_visible_workspace(ci, *sid)
+                    {
                         roots.push((s.z, ci, *sid));
                     }
                 }
@@ -3089,7 +3233,6 @@ impl Server {
         }
         out
     }
-
     fn push_render_subtree(&self, ci: usize, sid: u32, depth: u32, out: &mut Vec<(usize, u32)>) {
         if depth > MAX_SUBSURFACE_DEPTH {
             return;
@@ -4518,6 +4661,11 @@ impl Server {
                         fullscreen: false,
                         snap: SnapState::None,
                         snap_saved: None,
+                        workspace: 0,
+                        tiled: false,
+                        tile_seq: 0,
+                        tile: None,
+                        float_saved: None,
                     }),
                 )?;
                 if let Some(Obj::Surface(s)) = self
@@ -4666,6 +4814,14 @@ impl Server {
                     logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=pointer", ci, id);
                     return Ok(true);
                 }
+                if self.tiling.enabled && top.tiled {
+                    // A managed tiled window is positioned by the layout.
+                    // There is no drag-to-float state machine in this M1;
+                    // rejecting the grab is preferable to letting pointer
+                    // motion desynchronise the tile rectangle.
+                    logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=tiled", ci, id);
+                    return Ok(true);
+                }
                 self.pointer.grab = Some(MoveGrab {
                     client: ci,
                     surface: top.surface,
@@ -4745,25 +4901,35 @@ impl Server {
                 match opcode {
                     9 => {
                         if !top.maximized {
-                            self.save_and_place(top.surface, 0, 0);
+                            self.save_and_place(ci, top.surface, 0, 0);
                         }
                         top.maximized = true;
+                        if self.tiling.enabled && top.tiled {
+                            // A tiled window leaves the layout while
+                            // maximized.  Refresh will re-tile it after
+                            // unmaximize; the browser's 0,0 path is never
+                            // used for a managed tiled toplevel.
+                            top.tile = None;
+                        }
                     }
                     10 => {
                         if top.maximized && !top.fullscreen {
-                            self.restore_position(top.surface);
+                            self.restore_position(ci, top.surface);
                         }
                         top.maximized = false;
                     }
                     11 => {
                         if !top.fullscreen {
-                            self.save_and_place(top.surface, 0, 0);
+                            self.save_and_place(ci, top.surface, 0, 0);
                         }
                         top.fullscreen = true;
+                        if self.tiling.enabled && top.tiled {
+                            top.tile = None;
+                        }
                     }
                     12 => {
                         if top.fullscreen && !top.maximized {
-                            self.restore_position(top.surface);
+                            self.restore_position(ci, top.surface);
                         }
                         top.fullscreen = false;
                     }
@@ -4779,9 +4945,14 @@ impl Server {
                     }
                     (self.width, self.height, st)
                 } else {
+                    // A managed tiled toplevel is retiled by
+                    // tiling_refresh after this request returns; a floating
+                    // toplevel keeps the historical 0,0 configure.
                     (0, 0, Vec::new())
                 };
-                self.send_configure_for_toplevel(ci, id, w, h, &states);
+                if top.fullscreen || top.maximized || !(self.tiling.enabled && top.tiled) {
+                    self.send_configure_for_toplevel(ci, id, w, h, &states);
+                }
                 self.redraw_full();
                 Ok(true)
             }
@@ -5688,6 +5859,10 @@ impl Server {
         for (ci, sid) in pending {
             self.commit_surface(ci, sid);
         }
+        // Tiling is recomputed after the whole commit batch.  A no-op refresh
+        // returns without a configure or redraw, so the floating path and
+        // steady-state tiling commits pay nothing.
+        self.tiling_refresh("commits");
         // One composite per poll iteration, limited to the union of the
         // committed surface rectangles.  Coalescing repeated commits of the
         // same surface is already done at request time.
@@ -5828,6 +6003,10 @@ impl Server {
             // A newly mapped toplevel receives keyboard focus.  The shell
             // uses wl_keyboard.enter for its active-window highlight.
             self.set_keyboard_focus(Focus { client: ci, surface: sid });
+            // Opt-in tiling joins the new toplevel to the active workspace.
+            // The actual configure is emitted by tiling_refresh after the
+            // commit batch, so a burst of maps lays out once.
+            self.tiling_adopt(ci, sid);
         }
         if !was_mapped {
             if let Some(pid) = surface.popup {
@@ -5993,6 +6172,18 @@ impl Server {
         if let Some(item) = cursor_item {
             items.push(item);
         }
+        // Tiling borders are computed before the mutable scanout borrow.
+        let tile_cells = if self.tiling.enabled {
+            self.tiling_cells()
+        } else {
+            Vec::new()
+        };
+        let tile_focus = self.keyboard.focus.map(|f| {
+            (
+                f.client,
+                self.root_surface(f.client, f.surface),
+            )
+        });
         let Some(kms) = self.kms.as_mut() else {
             if !self.headless_reported {
                 self.headless_reported = true;
@@ -6029,6 +6220,18 @@ impl Server {
                 }
                 x = end;
             }
+        }
+        for cell in tile_cells {
+            let focused = tile_focus == Some((cell.client, cell.surface));
+            draw_tile_border(
+                pixels,
+                pitch,
+                width,
+                height,
+                cell,
+                focused,
+                (dx0, dy0, dx1, dy1),
+            );
         }
         for d in items {
             Self::draw_item(pixels, pitch, width, height, &d, (dx0, dy0, dx1, dy1));
@@ -6836,21 +7039,22 @@ impl Server {
         }
     }
 
-    fn save_and_place(&mut self, sid: u32, x: i32, y: i32) {
+    fn save_and_place(&mut self, ci: usize, sid: u32, x: i32, y: i32) {
         let mut moved = false;
-        for slot in self.clients.iter_mut() {
-            let Some(client) = slot.as_mut() else { continue };
-            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
-                if !s.saved_valid {
-                    s.saved_x = s.pos_x;
-                    s.saved_y = s.pos_y;
-                    s.saved_valid = true;
-                }
-                moved = s.pos_x != x || s.pos_y != y;
-                s.pos_x = x;
-                s.pos_y = y;
-                break;
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            if !s.saved_valid {
+                s.saved_x = s.pos_x;
+                s.saved_y = s.pos_y;
+                s.saved_valid = true;
             }
+            moved = s.pos_x != x || s.pos_y != y;
+            s.pos_x = x;
+            s.pos_y = y;
         }
         // Maximize/fullscreen placement moves the surface without a commit;
         // the whole output must be recomposited because the old floating
@@ -6860,18 +7064,19 @@ impl Server {
         }
     }
 
-    fn restore_position(&mut self, sid: u32) {
+    fn restore_position(&mut self, ci: usize, sid: u32) {
         let mut moved = false;
-        for slot in self.clients.iter_mut() {
-            let Some(client) = slot.as_mut() else { continue };
-            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
-                if s.saved_valid {
-                    moved = s.pos_x != s.saved_x || s.pos_y != s.saved_y;
-                    s.pos_x = s.saved_x;
-                    s.pos_y = s.saved_y;
-                    s.saved_valid = false;
-                }
-                break;
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            if s.saved_valid {
+                moved = s.pos_x != s.saved_x || s.pos_y != s.saved_y;
+                s.pos_x = s.saved_x;
+                s.pos_y = s.saved_y;
+                s.saved_valid = false;
             }
         }
         if moved {
@@ -6889,6 +7094,9 @@ impl Server {
             for (sid, obj) in client.objects.iter() {
                 let Obj::Surface(s) = obj else { continue };
                 if !s.mapped || s.subsurface.is_some() {
+                    continue;
+                }
+                if !self.surface_visible_workspace(ci, *sid) {
                     continue;
                 }
                 if best.map(|(z, _)| s.z > z).unwrap_or(true) {
@@ -7008,6 +7216,12 @@ impl Server {
             f.client,
             f.surface
         );
+        // Tiling draws a compositor border whose colour follows keyboard
+        // focus.  The floating path has no server decoration, so it keeps the
+        // historical no-redraw behaviour.
+        if self.tiling.enabled {
+            self.redraw_full();
+        }
     }
 
     fn keyboard_event(&mut self, code: u16, value: i32) {
@@ -7033,7 +7247,19 @@ impl Server {
             }
             return;
         }
-        if pressed && new_mods & 64 != 0 && matches!(code, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN) {
+        if pressed && new_mods & 64 != 0 && self.tiling.enabled {
+            if self.tiling_key(code, new_mods) {
+                if self.keyboard.consumed.len() < 8 {
+                    self.keyboard.consumed.push(code);
+                }
+                return;
+            }
+        }
+        if pressed
+            && new_mods & 64 != 0
+            && !self.tiling.enabled
+            && matches!(code, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN)
+        {
             if self.super_arrow(code) {
                 if self.keyboard.consumed.len() < 8 {
                     self.keyboard.consumed.push(code);
@@ -7237,7 +7463,7 @@ impl Server {
         if saved.is_none() {
             // Keep the historical maximize/unmaximize position restore.  The
             // saved size is unknown, so the client returns to its base size.
-            self.restore_position(sid);
+            self.restore_position(ci, sid);
         } else if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
             if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
                 s.pos_x = x;
@@ -7263,6 +7489,830 @@ impl Server {
             h
         );
         true
+    }
+
+    // ---- opt-in tiling M1 -------------------------------------------------
+    //
+    // This is a bounded master/stack policy on top of the existing xdg-shell
+    // and wl_shm paths.  It never changes the protocol: a tiled toplevel
+    // receives ordinary xdg_toplevel.configure/ack cycles and keeps its own
+    // wl_shm buffers.  Tiling is off unless the compositor was started with
+    // `--tiling`, so the historical floating/maximize/snap path is untouched.
+
+    fn tiling_work_area(&self) -> (i32, i32, i32, i32) {
+        let gap = self.tiling.gap.max(0);
+        let top = self.tiling.top.max(0);
+        let x = gap.min(self.width.saturating_sub(1).max(0));
+        let y = (top + gap).min(self.height.saturating_sub(1).max(0));
+        let w = (self.width - x - gap).max(1);
+        let h = (self.height - y - gap).max(1);
+        (x, y, w, h)
+    }
+
+    /// Tiled toplevels on the active workspace, in stable layout order.
+    fn tiling_candidates(&self) -> Vec<(usize, u32, u32, u64)> {
+        let mut list = Vec::new();
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (tid, obj) in client.objects.iter() {
+                let Obj::XdgToplevel(t) = obj else { continue };
+                if !t.tiled
+                    || t.tile_seq == 0
+                    || t.workspace != self.tiling_workspace
+                    || t.maximized
+                    || t.fullscreen
+                {
+                    continue;
+                }
+                let mapped = matches!(
+                    client.objects.get(&t.surface),
+                    Some(Obj::Surface(s))
+                        if s.mapped
+                            && s.subsurface.is_none()
+                            && s.toplevel == Some(*tid)
+                );
+                if mapped {
+                    list.push((ci, *tid, t.surface, t.tile_seq));
+                }
+            }
+        }
+        list.sort_by_key(|(ci, tid, _, seq)| (*seq, *ci, *tid));
+        list
+    }
+
+    fn tiling_cells(&self) -> Vec<TileCell> {
+        let candidates = self.tiling_candidates();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let (wx, wy, ww, wh) = self.tiling_work_area();
+        let gap = self.tiling.gap.max(0);
+        let border = self.tiling.border.max(0);
+        let mut cells = Vec::with_capacity(candidates.len());
+        let inner = |cx: i32, cy: i32, cw: i32, ch: i32| {
+            let bx = border.min((cw.saturating_sub(1)) / 2).max(0);
+            let by = border.min((ch.saturating_sub(1)) / 2).max(0);
+            TileRect {
+                x: cx.saturating_add(bx),
+                y: cy.saturating_add(by),
+                w: cw.saturating_sub(bx * 2).max(1),
+                h: ch.saturating_sub(by * 2).max(1),
+            }
+        };
+        let n = candidates.len();
+        if n == 1 {
+            let (ci, tid, sid, seq) = candidates[0];
+            cells.push(TileCell {
+                client: ci,
+                toplevel: tid,
+                surface: sid,
+                cell: (wx, wy, ww, wh),
+                inner: inner(wx, wy, ww, wh),
+                seq,
+            });
+            return cells;
+        }
+        let usable = (ww - gap).max(2);
+        let master_w = ((usable as i64 * self.tiling.master as i64) / 100) as i32;
+        let master_w = master_w.clamp(1, (usable - 1).max(1));
+        let stack_w = (usable - master_w).max(1);
+        let master = candidates[0];
+        cells.push(TileCell {
+            client: master.0,
+            toplevel: master.1,
+            surface: master.2,
+            cell: (wx, wy, master_w, wh),
+            inner: inner(wx, wy, master_w, wh),
+            seq: master.3,
+        });
+        let count = n - 1;
+        let gap_total = gap.saturating_mul((count as i32 - 1).max(0));
+        let avail_h = (wh - gap_total).max(count as i32);
+        let each = avail_h / count as i32;
+        let sx = wx.saturating_add(master_w).saturating_add(gap);
+        let mut y = wy;
+        for (idx, &(ci, tid, sid, seq)) in candidates.iter().skip(1).enumerate() {
+            let h = if idx + 1 == count {
+                (wy.saturating_add(wh)).saturating_sub(y).max(1)
+            } else {
+                each.max(1)
+            };
+            cells.push(TileCell {
+                client: ci,
+                toplevel: tid,
+                surface: sid,
+                cell: (sx, y, stack_w, h),
+                inner: inner(sx, y, stack_w, h),
+                seq,
+            });
+            y = y.saturating_add(h).saturating_add(gap);
+        }
+        cells
+    }
+
+    fn tiling_adopt(&mut self, ci: usize, sid: u32) {
+        if !self.tiling.enabled {
+            return;
+        }
+        let (top_id, geom) = {
+            let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                return;
+            };
+            let Some(Obj::Surface(s)) = client.objects.get(&sid) else { return };
+            let Some(tid) = s.toplevel else { return };
+            let Some(Obj::XdgToplevel(t)) = client.objects.get(&tid) else { return };
+            if t.tile_seq != 0 {
+                return;
+            }
+            let geom = SavedGeometry {
+                x: s.pos_x,
+                y: s.pos_y,
+                w: s.width.max(1),
+                h: s.height.max(1),
+            };
+            (tid, geom)
+        };
+        let (seq, ws) = (self.tiling_seq, self.tiling_workspace);
+        self.tiling_seq = self.tiling_seq.wrapping_add(1).max(1);
+        let mut title = String::new();
+        if let Some(Obj::XdgToplevel(t)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&top_id))
+        {
+            t.workspace = ws;
+            t.tiled = true;
+            t.tile_seq = seq;
+            t.tile = None;
+            t.float_saved = Some(geom);
+            title = t.title.clone();
+        }
+        logline!(
+            "WAYLAND-TILING adopt client={} toplevel={} surface={} title=\"{}\" ws={} seq={} float={}x{}+{}+{}",
+            ci,
+            top_id,
+            sid,
+            title,
+            ws,
+            seq,
+            geom.w,
+            geom.h,
+            geom.x,
+            geom.y
+        );
+    }
+
+    /// Recompute the active workspace layout.  A configure is only emitted
+    /// when a toplevel's assigned rectangle actually changes, so an ordinary
+    /// client commit does not produce a configure ping-pong.
+    fn tiling_refresh(&mut self, reason: &str) {
+        if !self.tiling.enabled {
+            return;
+        }
+        let cells = self.tiling_cells();
+        let mut changed = 0usize;
+        for cell in &cells {
+            let current = self
+                .clients
+                .get(cell.client)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&cell.toplevel))
+                .and_then(|o| match o {
+                    Obj::XdgToplevel(t) => Some(t.tile),
+                    _ => None,
+                })
+                .unwrap_or(None);
+            if current == Some(cell.inner) {
+                continue;
+            }
+            let mut title = String::new();
+            {
+                let Some(client) = self.clients.get_mut(cell.client).and_then(|c| c.as_mut())
+                else {
+                    continue;
+                };
+                if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&cell.toplevel) {
+                    t.tile = Some(cell.inner);
+                    title = t.title.clone();
+                }
+                if let Some(Obj::Surface(s)) = client.objects.get_mut(&cell.surface) {
+                    s.pos_x = cell.inner.x;
+                    s.pos_y = cell.inner.y;
+                }
+            }
+            self.send_configure_for_toplevel(
+                cell.client,
+                cell.toplevel,
+                cell.inner.w,
+                cell.inner.h,
+                &[],
+            );
+            logline!(
+                "WAYLAND-TILE client={} toplevel={} surface={} title=\"{}\" ws={} seq={} x={} y={} w={} h={} cell={}x{}+{}+{}",
+                cell.client,
+                cell.toplevel,
+                cell.surface,
+                title,
+                self.tiling_workspace,
+                cell.seq,
+                cell.inner.x,
+                cell.inner.y,
+                cell.inner.w,
+                cell.inner.h,
+                cell.cell.2,
+                cell.cell.3,
+                cell.cell.0,
+                cell.cell.1
+            );
+            changed += 1;
+        }
+        if changed > 0 {
+            self.redraw_full();
+            logline!(
+                "WAYLAND-TILING layout reason={} ws={} n={} changed={} gap={} border={} master={}",
+                reason,
+                self.tiling_workspace,
+                cells.len(),
+                changed,
+                self.tiling.gap,
+                self.tiling.border,
+                self.tiling.master
+            );
+        }
+    }
+
+    fn tiling_visible_toplevels(&self) -> Vec<(usize, u32, u32, u64)> {
+        let mut list = Vec::new();
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (tid, obj) in client.objects.iter() {
+                let Obj::XdgToplevel(t) = obj else { continue };
+                if t.tile_seq == 0
+                    || t.workspace != self.tiling_workspace
+                    || t.maximized
+                    || t.fullscreen
+                {
+                    continue;
+                }
+                let mapped = matches!(
+                    client.objects.get(&t.surface),
+                    Some(Obj::Surface(s)) if s.mapped && s.subsurface.is_none()
+                );
+                if mapped {
+                    list.push((ci, *tid, t.surface, t.tile_seq));
+                }
+            }
+        }
+        list.sort_by_key(|(ci, tid, _, seq)| (*seq, *ci, *tid));
+        list
+    }
+
+    fn clear_keyboard_focus(&mut self) {
+        let Some(old) = self.keyboard.focus else {
+            if self.tiling.enabled {
+                logline!("WAYLAND-INPUT keyboard-focus none");
+            }
+            return;
+        };
+        if let Some(kb) = self.keyboard_id(old.client) {
+            let serial = self.next_serial();
+            let mut w = Writer::new(kb, 2); // wl_keyboard.leave
+            w.u32(serial).u32(old.surface);
+            self.emit(old.client, &mut w);
+        }
+        self.invalidate_selection_for_client(old.client);
+        self.keyboard.focus = None;
+        logline!("WAYLAND-INPUT keyboard-focus none");
+        if self.tiling.enabled {
+            self.redraw_full();
+        }
+    }
+
+    fn tiling_focus_top(&mut self) -> bool {
+        let list = self.tiling_visible_toplevels();
+        let mut best: Option<(u64, usize, u32, u32)> = None;
+        for (ci, tid, sid, _) in list {
+            let z = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+                .and_then(|o| match o {
+                    Obj::Surface(s) => Some(s.z),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if best.map(|(bz, _, _, _)| z > bz).unwrap_or(true) {
+                best = Some((z, ci, tid, sid));
+            }
+        }
+        match best {
+            Some((_, ci, tid, sid)) => {
+                self.set_keyboard_focus(Focus { client: ci, surface: sid });
+                self.raise_surface(ci, sid);
+                logline!(
+                    "WAYLAND-TILING action=focus client={} toplevel={} surface={} ws={}",
+                    ci,
+                    tid,
+                    sid,
+                    self.tiling_workspace
+                );
+                true
+            }
+            None => {
+                self.clear_keyboard_focus();
+                false
+            }
+        }
+    }
+
+    fn tiling_focus_step(&mut self, dir: i32) -> bool {
+        let list = self.tiling_visible_toplevels();
+        if list.is_empty() {
+            self.clear_keyboard_focus();
+            return true;
+        }
+        let current = self.keyboard.focus.map(|f| {
+            let root = self.root_surface(f.client, f.surface);
+            (f.client, root)
+        });
+        let idx = current
+            .and_then(|(ci, sid)| {
+                list.iter()
+                    .position(|(lci, _, lsid, _)| *lci == ci && *lsid == sid)
+            })
+            .unwrap_or(0);
+        let n = list.len() as i32;
+        let next = ((idx as i32 + if dir < 0 { -1 } else { 1 }) % n + n) % n;
+        let (ci, tid, sid, _) = list[next as usize];
+        self.set_keyboard_focus(Focus { client: ci, surface: sid });
+        self.raise_surface(ci, sid);
+        logline!(
+            "WAYLAND-TILING action=focus client={} toplevel={} surface={} ws={} index={}/{}",
+            ci,
+            tid,
+            sid,
+            self.tiling_workspace,
+            next,
+            n
+        );
+        true
+    }
+
+    fn tiling_switch_workspace(&mut self, ws: u8) {
+        if ws < 1 || ws > TILING_WORKSPACES {
+            return;
+        }
+        if ws == self.tiling_workspace {
+            logline!(
+                "WAYLAND-TILING action=workspace ws={} previous={} unchanged=1",
+                ws,
+                ws
+            );
+            return;
+        }
+        let previous = self.tiling_workspace;
+        self.tiling_workspace = ws;
+        if let Some(f) = self.keyboard.focus {
+            if !self.surface_visible_workspace(f.client, f.surface) {
+                self.clear_keyboard_focus();
+            }
+        }
+        logline!(
+            "WAYLAND-TILING action=workspace ws={} previous={}",
+            ws,
+            previous
+        );
+        self.tiling_refresh("workspace");
+        self.tiling_focus_top();
+        self.redraw_full();
+    }
+
+    fn tiling_move_workspace(&mut self, ws: u8) -> bool {
+        if ws < 1 || ws > TILING_WORKSPACES {
+            return false;
+        }
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        let from = {
+            let Some(client) = self.clients.get_mut(f.client).and_then(|c| c.as_mut()) else {
+                return false;
+            };
+            let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) else {
+                return false;
+            };
+            let from = t.workspace;
+            t.workspace = ws;
+            t.tile = None;
+            from
+        };
+        logline!(
+            "WAYLAND-TILING action=move-workspace client={} toplevel={} surface={} from={} to={} active={}",
+            f.client,
+            top_id,
+            sid,
+            from,
+            ws,
+            self.tiling_workspace
+        );
+        if ws != self.tiling_workspace {
+            self.clear_keyboard_focus();
+        }
+        self.tiling_refresh("move-workspace");
+        self.tiling_focus_top();
+        self.redraw_full();
+        true
+    }
+
+    fn tiling_toggle_float(&mut self) -> bool {
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        let (tiled, maximized, fullscreen, saved) = match self
+            .clients
+            .get(f.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&top_id))
+        {
+            Some(Obj::XdgToplevel(t)) => (t.tiled, t.maximized, t.fullscreen, t.float_saved),
+            _ => return false,
+        };
+        if maximized || fullscreen {
+            logline!(
+                "WAYLAND-TILING action=float-rejected client={} toplevel={} reason=fullscreen-or-maximized",
+                f.client,
+                top_id
+            );
+            return true;
+        }
+        if tiled {
+            let geom = {
+                let s = self
+                    .clients
+                    .get(f.client)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&sid));
+                match s {
+                    Some(Obj::Surface(s)) => saved.unwrap_or(SavedGeometry {
+                        x: s.pos_x,
+                        y: s.pos_y,
+                        w: s.width.max(1),
+                        h: s.height.max(1),
+                    }),
+                    _ => return false,
+                }
+            };
+            let w = geom.w.clamp(160, self.width.max(160));
+            let h = geom.h.clamp(120, self.height.max(120));
+            let x = geom.x.clamp(0, (self.width - w).max(0));
+            let y = geom.y.clamp(0, (self.height - h).max(0));
+            {
+                let Some(client) = self.clients.get_mut(f.client).and_then(|c| c.as_mut())
+                else {
+                    return false;
+                };
+                if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) {
+                    t.tiled = false;
+                    t.tile = None;
+                }
+                if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
+                    s.pos_x = x;
+                    s.pos_y = y;
+                }
+            }
+            self.send_configure_for_toplevel(f.client, top_id, w, h, &[]);
+            self.redraw_full();
+            logline!(
+                "WAYLAND-TILING action=float client={} toplevel={} surface={} x={} y={} w={} h={}",
+                f.client,
+                top_id,
+                sid,
+                x,
+                y,
+                w,
+                h
+            );
+        } else {
+            let geom = {
+                let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get(f.client)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&sid))
+                else {
+                    return false;
+                };
+                SavedGeometry {
+                    x: s.pos_x,
+                    y: s.pos_y,
+                    w: s.width.max(1),
+                    h: s.height.max(1),
+                }
+            };
+            {
+                let Some(client) = self.clients.get_mut(f.client).and_then(|c| c.as_mut())
+                else {
+                    return false;
+                };
+                if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) {
+                    t.tiled = true;
+                    t.tile = None;
+                    t.float_saved = Some(geom);
+                }
+            }
+            self.tiling_refresh("float-toggle");
+            self.redraw_full();
+            logline!(
+                "WAYLAND-TILING action=tile client={} toplevel={} surface={} ws={}",
+                f.client,
+                top_id,
+                sid,
+                self.tiling_workspace
+            );
+        }
+        true
+    }
+
+    fn tiling_order_swap(&mut self, dir: i32) -> bool {
+        let list = self.tiling_candidates();
+        if list.len() < 2 {
+            return false;
+        }
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        let Some(idx) = list
+            .iter()
+            .position(|(ci, tid, _, _)| *ci == f.client && *tid == top_id)
+        else {
+            return false;
+        };
+        let n = list.len() as i32;
+        let other_idx = ((idx as i32 + if dir < 0 { -1 } else { 1 }) % n + n) % n;
+        if other_idx as usize == idx {
+            return false;
+        }
+        let a = list[idx];
+        let b = list[other_idx as usize];
+        for (ci, tid, seq) in [(a.0, a.1, b.3), (b.0, b.1, a.3)] {
+            if let Some(Obj::XdgToplevel(t)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&tid))
+            {
+                t.tile_seq = seq;
+            }
+        }
+        logline!(
+            "WAYLAND-TILING action=move client={} toplevel={} surface={} ws={} from={} to={}",
+            f.client,
+            top_id,
+            sid,
+            self.tiling_workspace,
+            idx,
+            other_idx
+        );
+        self.tiling_refresh("move");
+        true
+    }
+
+    fn tiling_float_move(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        let (tiled, maximized, fullscreen, w, h, x, y) = match self
+            .clients
+            .get(f.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&top_id))
+        {
+            Some(Obj::XdgToplevel(t)) => {
+                let s = match self
+                    .clients
+                    .get(f.client)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&sid))
+                {
+                    Some(Obj::Surface(s)) => s,
+                    _ => return false,
+                };
+                (t.tiled, t.maximized, t.fullscreen, s.width, s.height, s.pos_x, s.pos_y)
+            }
+            _ => return false,
+        };
+        if tiled || maximized || fullscreen {
+            return false;
+        }
+        let nx = x
+            .saturating_add(dx.saturating_mul(32))
+            .clamp(0, (self.width - w.max(64)).max(0));
+        let ny = y
+            .saturating_add(dy.saturating_mul(32))
+            .clamp(0, (self.height - h.max(32)).max(0));
+        self.set_surface_pos(f.client, sid, nx, ny);
+        if let Some(client) = self.clients.get_mut(f.client).and_then(|c| c.as_mut()) {
+            if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) {
+                t.float_saved = Some(SavedGeometry { x: nx, y: ny, w: w.max(1), h: h.max(1) });
+            }
+        }
+        logline!(
+            "WAYLAND-TILING action=move-float client={} toplevel={} surface={} x={} y={}",
+            f.client,
+            top_id,
+            sid,
+            nx,
+            ny
+        );
+        true
+    }
+
+    fn tiling_float_resize(&mut self, dw: i32, dh: i32) -> bool {
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        let (tiled, maximized, fullscreen, w, h) = match self
+            .clients
+            .get(f.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&top_id))
+        {
+            Some(Obj::XdgToplevel(t)) => {
+                let s = match self
+                    .clients
+                    .get(f.client)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&sid))
+                {
+                    Some(Obj::Surface(s)) => s,
+                    _ => return false,
+                };
+                (t.tiled, t.maximized, t.fullscreen, s.width, s.height)
+            }
+            _ => return false,
+        };
+        if tiled || maximized || fullscreen {
+            return false;
+        }
+        let nw = w
+            .saturating_add(dw.saturating_mul(32))
+            .clamp(160, self.width.max(160));
+        let nh = h
+            .saturating_add(dh.saturating_mul(32))
+            .clamp(120, self.height.max(120));
+        let (px, py) = self
+            .clients
+            .get(f.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+            .and_then(|o| match o {
+                Obj::Surface(s) => Some((s.pos_x, s.pos_y)),
+                _ => None,
+            })
+            .unwrap_or((0, 0));
+        self.send_configure_for_toplevel(f.client, top_id, nw, nh, &[]);
+        if let Some(Obj::XdgToplevel(t)) = self
+            .clients
+            .get_mut(f.client)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&top_id))
+        {
+            t.float_saved = Some(SavedGeometry { x: px, y: py, w: nw, h: nh });
+        }
+        logline!(
+            "WAYLAND-TILING action=resize-float client={} toplevel={} surface={} w={} h={}",
+            f.client,
+            top_id,
+            sid,
+            nw,
+            nh
+        );
+        true
+    }
+
+    fn tiling_resize_master(&mut self, dir: i32) -> bool {
+        let new = (self.tiling.master + if dir < 0 { -5 } else { 5 }).clamp(20, 80);
+        if new == self.tiling.master {
+            return false;
+        }
+        self.tiling.master = new;
+        self.tiling_refresh("master-ratio");
+        logline!(
+            "WAYLAND-TILING action=resize-master pct={} ws={}",
+            new,
+            self.tiling_workspace
+        );
+        true
+    }
+
+    fn tiling_focused_is_tiled(&self) -> bool {
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, _)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        matches!(
+            self.clients
+                .get(f.client)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&top_id)),
+            Some(Obj::XdgToplevel(t)) if t.tiled
+        )
+    }
+
+    /// Tiling key policy.  Modifier semantics:
+    ///   Super+Arrow           focus previous/next
+    ///   Super+Shift+Arrow     move window in layout (floating: move position)
+    ///   Super+Ctrl+Left/Right resize layout master (floating: resize)
+    ///   Super+1..4            switch workspace
+    ///   Super+Shift+1..4      move focused window to workspace
+    ///   Super+V               toggle focused window floating/tiled
+    fn tiling_key(&mut self, code: u16, mods: u32) -> bool {
+        let shift = mods & 1 != 0;
+        let ctrl = mods & 4 != 0;
+        let alt = mods & 8 != 0;
+        if alt {
+            return false;
+        }
+        let arrow = matches!(code, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN);
+        let workspace = match code {
+            KEY_1 => Some(1u8),
+            KEY_2 => Some(2),
+            KEY_3 => Some(3),
+            KEY_4 => Some(4),
+            _ => None,
+        };
+        if shift && !ctrl {
+            if let Some(n) = workspace {
+                self.tiling_move_workspace(n);
+                return true;
+            }
+            if arrow {
+                let dir = if matches!(code, KEY_LEFT | KEY_UP) { -1 } else { 1 };
+                let (dx, dy) = match code {
+                    KEY_LEFT => (-1, 0),
+                    KEY_RIGHT => (1, 0),
+                    KEY_UP => (0, -1),
+                    _ => (0, 1),
+                };
+                if self.tiling_focused_is_tiled() {
+                    return self.tiling_order_swap(dir);
+                }
+                return self.tiling_float_move(dx, dy);
+            }
+            return false;
+        }
+        if ctrl && !shift {
+            if arrow {
+                let horizontal = matches!(code, KEY_LEFT | KEY_RIGHT);
+                if self.tiling_focused_is_tiled() {
+                    if horizontal {
+                        self.tiling_resize_master(if code == KEY_LEFT { -1 } else { 1 });
+                    }
+                    return true;
+                }
+                let (dw, dh) = match code {
+                    KEY_LEFT => (-1, 0),
+                    KEY_RIGHT => (1, 0),
+                    KEY_UP => (0, -1),
+                    _ => (0, 1),
+                };
+                return self.tiling_float_resize(dw, dh);
+            }
+            return false;
+        }
+        if !shift && !ctrl {
+            if let Some(n) = workspace {
+                self.tiling_switch_workspace(n);
+                return true;
+            }
+            if arrow || code == KEY_TAB {
+                let dir = if matches!(code, KEY_LEFT | KEY_UP) { -1 } else { 1 };
+                return self.tiling_focus_step(dir);
+            }
+            if code == KEY_V {
+                return self.tiling_toggle_float();
+            }
+        }
+        false
     }
 
     fn super_arrow(&mut self, code: u16) -> bool {
@@ -7475,6 +8525,95 @@ fn surface_logical_size(surface: &Surface, buf: &Buffer) -> (i32, i32) {
 /// pixels for one surface.  Without a viewport this is the whole buffer scaled
 /// by `wl_surface.set_buffer_scale`; with wp_viewport it is the cropped source
 /// scaled to the destination size.
+/// Fill one clipped XRGB rectangle into the CPU scanout.
+fn fill_xrgb_rect(
+    pixels: &mut [u8],
+    pitch: usize,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    clip: (i32, i32, i32, i32),
+) {
+    let x0 = x.max(clip.0).max(0);
+    let y0 = y.max(clip.1).max(0);
+    let x1 = x.saturating_add(w).min(clip.2).min(width);
+    let y1 = y.saturating_add(h).min(clip.3).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let bytes = color.to_le_bytes();
+    for gy in y0..y1 {
+        let row = gy as usize * pitch;
+        let start = row + x0 as usize * 4;
+        let end = row + x1 as usize * 4;
+        if end > pixels.len() {
+            break;
+        }
+        for px in pixels[start..end].chunks_exact_mut(4) {
+            px.copy_from_slice(&bytes);
+        }
+    }
+}
+
+/// Draw the compositor border bands around one tiled client rectangle.  The
+/// inner rectangle is left untouched so a transparent rounded client surface
+/// still blends with the desktop behind it, not with the border colour.
+fn draw_tile_border(
+    pixels: &mut [u8],
+    pitch: usize,
+    width: i32,
+    height: i32,
+    cell: TileCell,
+    focused: bool,
+    clip: (i32, i32, i32, i32),
+) {
+    let (cx, cy, cw, ch) = cell.cell;
+    let inner = cell.inner;
+    let color = if focused { TILING_BORDER_FOCUS } else { TILING_BORDER_IDLE };
+    let ix1 = inner.x.saturating_add(inner.w);
+    let iy1 = inner.y.saturating_add(inner.h);
+    let cx1 = cx.saturating_add(cw);
+    let cy1 = cy.saturating_add(ch);
+    if inner.y > cy {
+        fill_xrgb_rect(pixels, pitch, width, height, cx, cy, cw, inner.y - cy, color, clip);
+    }
+    if cy1 > iy1 {
+        fill_xrgb_rect(pixels, pitch, width, height, cx, iy1, cw, cy1 - iy1, color, clip);
+    }
+    if inner.x > cx {
+        fill_xrgb_rect(
+            pixels,
+            pitch,
+            width,
+            height,
+            cx,
+            inner.y,
+            inner.x - cx,
+            inner.h,
+            color,
+            clip,
+        );
+    }
+    if cx1 > ix1 {
+        fill_xrgb_rect(
+            pixels,
+            pitch,
+            width,
+            height,
+            ix1,
+            inner.y,
+            cx1 - ix1,
+            inner.h,
+            color,
+            clip,
+        );
+    }
+}
+
 /// Software cursor fallback.  The compositor is CPU-composited, so a small
 /// black/white arrow is drawn directly into the scanout when the client has
 /// not supplied a cursor surface (or before its first commit).

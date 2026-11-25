@@ -10,6 +10,7 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | Framebuffer desktop `/bin/desktop` | **Implemented** | Direct `SYS_FB_MAP`/`SYS_INPUT` window manager with four applications. BIOS and UEFI gates; timing-sensitive under TCG. |
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
+| Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
@@ -339,7 +340,10 @@ The compositor owns a small policy layer; no private protocol was added.
   button is down and pointer focus is the requesting toplevel. Motion is
   clamped to `x in [0, width-64]` and `y in [0, height-32]`, keeping a 64x32
   titlebar area reachable. Left release ends the grab. `xdg_toplevel.resize`
-  is parsed but not implemented: no edge resize grab, tiling or snapping.
+  is parsed but not implemented: no edge resize grab. In opt-in tiling mode a
+  managed tiled window rejects the interactive move grab instead of letting
+  pointer motion desynchronise its tile rectangle; floating windows use the
+  normal grab.
 * **Maximize/fullscreen**: `set_maximized`/`set_fullscreen` save the floating
   position, move to `(0,0)`, and send `xdg_toplevel.configure(width, height,
   [state])` plus `xdg_surface.configure(serial)`. Unset restores the saved
@@ -356,6 +360,71 @@ The compositor owns a small policy layer; no private protocol was added.
   unmap transitions, popup placement and complex moves use a full redraw.
   There is no vsync or frame pacing; frame callbacks are delivered after
   composite.
+
+### Opt-in tiling M1
+
+`wayland-native` and the Linux-ABI `wayland` accept `--tiling`, which turns on
+a bounded master/stack policy for normal `xdg_toplevel`s. The default remains
+the floating compositor above; without the flag no tiling rectangle, border,
+workspace filter or key chord is active. The protocol is unchanged: tiled
+clients receive ordinary `xdg_toplevel.configure` plus
+`xdg_surface.configure(serial)` and keep their own `wl_shm` buffers.
+
+```sh
+spawn /disk/bin/wayland-native --tiling --tiling-gap 8 \
+    --tiling-border 2 --tiling-top 48 --tiling-master 50
+```
+
+`--tiling-gap` (default 8), `--tiling-border` (2), `--tiling-top` (48, the
+shell-panel strip reserved by the floating placement policy) and
+`--tiling-master` (50 percent) are clamped to bounded ranges. The work area is
+`x=gap`, `y=top+gap`, `width=output_width-2*gap`,
+`height=output_height-top-2*gap`. With one tiled window the cell is the whole
+work area. With two or more, one master occupies `master%` of
+`work_width-gap`, the remaining windows stack vertically on the right with
+`gap` between cells, and the last stack cell absorbs integer rounding. Each
+cell is separated by `gap`; `border` is drawn inside the cell around the
+client rectangle, so the client is configured to the inner rectangle, not the
+cell. Borders use `#ffa020` for keyboard focus and `#506078` otherwise.
+
+Tiling state is per `xdg_toplevel`: `workspace` (1..4), stable layout order
+(new windows append), the last configured tile rectangle, and the floating
+rectangle captured before the first tile. New windows join the active
+workspace. Workspace hiding is a compositor filter over rendering and hit
+testing; clients stay mapped, and popups/subsurfaces inherit their toplevel's
+workspace. There is no workspace protocol.
+
+| Chord | Action |
+|---|---|
+| `Super+Left/Right/Up/Down` | focus previous/next visible toplevel and raise it |
+| `Super+Tab` | focus next visible toplevel |
+| `Super+Shift+Left/Right/Up/Down` | tiled: swap order with the previous/next window; floating: move by 32 px |
+| `Super+Ctrl+Left/Right` | tiled: master column -/+5% (clamped 20..80); floating: width -/+32 px |
+| `Super+Ctrl+Up/Down` | floating: height -/+32 px |
+| `Super+1..4` | switch workspace |
+| `Super+Shift+1..4` | move the focused window to a workspace without following it |
+| `Super+V` | toggle the focused window between tiled and floating |
+
+`Super+V` restores the captured floating rectangle (position and size, clamped
+to the output) and sends a normal configure. Toggling back appends the window
+to the layout and re-tiles it. Floating move/resize is key-driven only:
+`xdg_toplevel.resize` remains unsupported and a tiled window rejects the
+interactive move grab, so pointer motion cannot desynchronise a tile.
+
+`set_maximized`/`set_fullscreen` on a tiled window remove it from the layout
+and configure the full output with the corresponding state bit; the other
+windows expand. Unsetting the state does **not** use the floating `0,0`
+restore: the compositor emits the window's tile configure again. Floating
+windows keep the existing maximize/fullscreen position/size restore. This is
+the path the browser uses for F11; the gate boots `/bin/browser` under
+`--tiling`, verifies tile resize, full-output maximize, tile restore and close.
+F10 is the test client's fullscreen request, not a compositor binding.
+
+The implementation is still one BSP-pinned output and one `wl_shm`/CPU
+composition path. There is no GBM/EGL/GLES, DRM atomic modesetting, vblank/frame
+pacing, layer-shell, dmabuf, IME, accessibility, multi-output, animation,
+drag-to-float, per-workspace configuration or Hyprland/Sway config/layout
+parity. This is a tiling M1, not Hyprland.
 
 ### Rendering and DRM
 
@@ -442,6 +511,7 @@ FFS2 image; the default image does not contain `wayland`, `wayland-native` or
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 make test-desktop          # native shell + native compositor, BIOS q35
 make test-wayland-native   # native compositor + native/libwayland clients
+make test-wayland-tiling   # opt-in tiling mode + three clients + browser
 make test-gui              # framebuffer desktop, BIOS
 ```
 
@@ -459,6 +529,7 @@ and exits 0. The no-DRM boot uses this mode.
 | `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
 | `make test-wayland-native` | BIOS, native compositor + native Rust client + real libwayland client | Native ABI compositor serves both client kinds, plus data-device, subsurface, popup, input-region, viewporter and touch probes. |
+| `make test-wayland-tiling` | BIOS q35, virtio-gpu + virtio-tablet, native compositor `--tiling`, three Linux-ABI `wl_shm` clients + initrd browser | Master/stack rectangles, 8 px gaps, 2 px focus/idle borders, focus/raise, layout move and master resize, two workspaces, floating toggle/move/resize, F11/F10 maximize/fullscreen restore and browser tile/maximize/restore/close. QMP pixels at every stage. |
 | `make test-libwayland` | BIOS, host `libwayland-client.so.0` | A 640x480 `wl_shm` surface maps and paints; QMP pixels. |
 | `make test-wayland-clipboard` | BIOS, native compositor + desktop + C client | Selection set/read/handoff/cancel/NULL; Notes Ctrl+A/C/V; exact buffer; QMP Notes pixel. |
 | `make test-gtk` | BIOS and UEFI, host GTK3/GTK4 ELFs | 480x240 windows, XKB_V1 keymap, `wl_data_device_manager` v3, `wl_shm_pool.resize`; no fixture compositor. Host baseline may be skipped. |

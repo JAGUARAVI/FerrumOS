@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
@@ -561,6 +561,15 @@ test-libwayland: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 test-wayland-native: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/native_test.py
+
+# Opt-in tiling M1: --tiling master/stack layout, gaps/borders, focus/raise,
+# layout and floating move/resize, two workspaces, floating toggle and
+# maximize/fullscreen configure/ack, including the initrd browser toplevel.
+# The default compositor mode remains floating and is covered by the gates
+# above.  BIOS only (q35, virtio-gpu, virtio-tablet, QMP).
+test-wayland-tiling: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_ELF) $(USER_STAMP) $(HOSTFS_BIN)
+	@echo "== opt-in Wayland tiling M1 (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/wayland/tiling_test.py
 
 # Native desktop theme: the same compositor plus the freestanding
 # toolkit/shell client and the default Ferrum Nocturne theme.  QMP pixels
@@ -1185,6 +1194,7 @@ help:
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
+	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"

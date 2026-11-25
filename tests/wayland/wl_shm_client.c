@@ -183,6 +183,20 @@ struct client {
     uint32_t touch;
     int seat_caps;
     int touch_seen;
+
+    /* Tiling M1 client state: service post-map configure/ack/resize cycles
+       and drive maximize/fullscreen from F11/F10. */
+    int tiling_test;
+    int tile_served;
+    int tile_served_xdg;
+    int xdg_configure_count;
+    int tile_maximized;
+    int tile_fullscreen;
+    uint32_t tile_pool, tile_buffer;
+    int tile_fd;
+    void *tile_pix;
+    size_t tile_pool_bytes;
+    int out_w, out_h;
 };
 
 struct out {
@@ -514,6 +528,8 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             uint32_t flags, refresh;
             if (rd_u32(&r, &flags) == 0 && rd_i32(&r, &ia) == 0 &&
                 rd_i32(&r, &ib) == 0 && rd_u32(&r, &refresh) == 0) {
+                c->out_w = ia;
+                c->out_h = ib;
                 printf("WL-OUTPUT-MODE %dx%d refresh=%u flags=%u\n", ia, ib, refresh, flags);
             }
         } else if (op == 2) {
@@ -619,6 +635,26 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                 printf("WL-KEY serial=%u time=%u key=%u state=%u\n",
                        serial, time, key, state);
                 fflush(stdout);
+                if (c->tiling_test && state == 1 && c->toplevel) {
+                    struct out ko;
+                    if (key == 87) { /* F11: xdg_toplevel set/unset_maximized */
+                        c->tile_maximized = !c->tile_maximized;
+                        out_init(&ko, c->toplevel, c->tile_maximized ? 9 : 10);
+                        send_out(c, &ko);
+                        printf("WL-TILE-MAXIMIZE name=%s state=%d\n",
+                               c->name, c->tile_maximized);
+                    } else if (key == 68) { /* F10: set/unset_fullscreen */
+                        c->tile_fullscreen = !c->tile_fullscreen;
+                        out_init(&ko, c->toplevel, c->tile_fullscreen ? 11 : 12);
+                        if (c->tile_fullscreen) {
+                            put32(&ko, 0); /* NULL output */
+                        }
+                        send_out(c, &ko);
+                        printf("WL-TILE-FULLSCREEN name=%s state=%d\n",
+                               c->name, c->tile_fullscreen);
+                    }
+                    fflush(stdout);
+                }
             }
         } else if (op == 4) {
             uint32_t serial, dep, lat, lock, group;
@@ -648,6 +684,7 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
         if (op == 0 && rd_u32(&r, &a) == 0) {
             c->configure_serial = a;
             c->configured = 1;
+            c->xdg_configure_count++;
             if (obj == c->popup_xdg) {
                 c->popup_xdg_seen = 1;
             }
@@ -1134,7 +1171,7 @@ static void create_toplevel(struct client *c, int width, int height) {
     obj_add(c, c->toplevel, OT_XDG_TOPLEVEL);
 
     out_init(&o, c->toplevel, 2); /* xdg_toplevel.set_title */
-    out_str(&o, "wl-shm-client");
+    out_str(&o, c->tiling_test ? c->name : "wl-shm-client");
     send_out(c, &o);
     out_init(&o, c->toplevel, 3); /* xdg_toplevel.set_app_id */
     out_str(&o, "ferrum.test.wlshm");
@@ -1177,17 +1214,57 @@ static void commit_buffer(struct client *c, int width, int height, int variant,
                           int scale, int atx, int aty, int xrgb) {
     uint32_t format = xrgb ? 1u : 0u; /* XRGB8888 : ARGB8888 */
     size_t stride = (size_t)width * 4;
-    size_t size = stride * (size_t)height;
-    int mfd = (int)syscall(SYS_memfd_create, "wl-shm", MFD_CLOEXEC);
-    if (mfd < 0) {
-        die("memfd_create");
+    int reuse = c->tiling_test && c->tile_pool != 0;
+    uint32_t *pix = NULL;
+    if (reuse) {
+        /* Tiling changes size repeatedly.  Reuse one full-output pool instead
+           of importing a fresh 2-4 MiB pool per configure; the native
+           compositor's shared-mapping window is 32 MiB. */
+        if (width > c->out_w || height > c->out_h) {
+            reuse = 0;
+        } else {
+            c->pool = c->tile_pool;
+            pix = (uint32_t *)c->tile_pix;
+        }
     }
-    if (ftruncate(mfd, (off_t)size) != 0) {
-        die("ftruncate");
-    }
-    uint32_t *pix = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-    if (pix == MAP_FAILED) {
-        die("mmap shm");
+    if (!reuse) {
+        size_t pool_w = (size_t)width;
+        size_t pool_h = (size_t)height;
+        if (c->tiling_test) {
+            if (c->out_w > 0 && (size_t)c->out_w > pool_w) {
+                pool_w = (size_t)c->out_w;
+            }
+            if (c->out_h > 0 && (size_t)c->out_h > pool_h) {
+                pool_h = (size_t)c->out_h;
+            }
+        }
+        size_t pool_bytes = pool_w * 4 * pool_h;
+        int mfd = (int)syscall(SYS_memfd_create, "wl-shm", MFD_CLOEXEC);
+        if (mfd < 0) {
+            die("memfd_create");
+        }
+        if (ftruncate(mfd, (off_t)pool_bytes) != 0) {
+            die("ftruncate");
+        }
+        pix = mmap(NULL, pool_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        if (pix == MAP_FAILED) {
+            die("mmap shm");
+        }
+        if (c->tiling_test) {
+            c->tile_fd = mfd;
+            c->tile_pix = pix;
+            c->tile_pool_bytes = pool_bytes;
+        }
+        c->pool = alloc_id(c);
+        struct out o;
+        out_init(&o, c->shm, 0); /* wl_shm.create_pool */
+        put32(&o, c->pool);
+        put32(&o, (uint32_t)pool_bytes);
+        o.fds[o.nfds++] = mfd;
+        if (send_out(c, &o) < 0) {
+            die("create_pool send");
+        }
+        obj_add(c, c->pool, OT_POOL);
     }
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
@@ -1196,16 +1273,6 @@ static void commit_buffer(struct client *c, int width, int height, int variant,
     }
 
     struct out o;
-    c->pool = alloc_id(c);
-    out_init(&o, c->shm, 0); /* wl_shm.create_pool */
-    put32(&o, c->pool);
-    put32(&o, (uint32_t)size);
-    o.fds[o.nfds++] = mfd;
-    if (send_out(c, &o) < 0) {
-        die("create_pool send");
-    }
-    obj_add(c, c->pool, OT_POOL);
-
     c->buffer = alloc_id(c);
     out_init(&o, c->pool, 0); /* wl_shm_pool.create_buffer */
     put32(&o, c->buffer);
@@ -3169,6 +3236,7 @@ int main(int argc, char **argv) {
     int region_test = 0;
     int viewport_test = 0;
     int touch_test = 0;
+    int tiling_test = 0;
     int exit_after_ms = 300000;
 
     for (int i = 1; i < argc; i++) {
@@ -3213,6 +3281,8 @@ int main(int argc, char **argv) {
             viewport_test = 1;
         } else if (strcmp(argv[i], "--touch-test") == 0) {
             touch_test = 1;
+        } else if (strcmp(argv[i], "--tiling-test") == 0) {
+            tiling_test = 1;
         } else if (strcmp(argv[i], "--exit-after-ms") == 0 && i + 1 < argc) {
             exit_after_ms = atoi(argv[++i]);
         } else {
@@ -3233,6 +3303,7 @@ int main(int argc, char **argv) {
     struct client c;
     memset(&c, 0, sizeof(c));
     c.transfer_fd = -1;
+    c.tiling_test = tiling_test;
     snprintf(c.name, sizeof(c.name), "%s", name);
     c.next_id = 2;
     c.fd = make_socket(path);
@@ -3330,6 +3401,10 @@ int main(int argc, char **argv) {
         create_toplevel(&c, width, height);
         printf("WL-CLIENT-CONFIGURED name=%s serial=%u\n", c.name, c.configure_serial);
         commit_buffer(&c, width, height, variant, scale, atx, aty, xrgb);
+        c.tile_pool = c.pool;
+        c.tile_buffer = c.buffer;
+        c.tile_served = c.configure_count;
+        c.tile_served_xdg = c.xdg_configure_count;
         printf("WL-CLIENT-READY name=%s w=%d h=%d scale=%d attach=%d,%d variant=%d format=%s\n",
                c.name, width, height, scale, atx, aty, variant, xrgb ? "xrgb8888" : "argb8888");
         fflush(stdout);
@@ -3361,6 +3436,35 @@ int main(int argc, char **argv) {
             fflush(stdout);
             close(c.fd);
             return 5;
+        }
+        if (c.tiling_test && c.configure_count > c.tile_served &&
+            c.xdg_configure_count > c.tile_served_xdg) {
+            c.tile_served = c.configure_count;
+            c.tile_served_xdg = c.xdg_configure_count;
+            int tw = c.cfg_w > 0 ? c.cfg_w : width;
+            int th = c.cfg_h > 0 ? c.cfg_h : height;
+            struct out ack;
+            out_init(&ack, c.xdg_surface, 4); /* xdg_surface.ack_configure */
+            put32(&ack, c.configure_serial);
+            send_out(&c, &ack);
+            printf("WL-TILE-CONFIGURE name=%s w=%d h=%d states=%u\n",
+                   c.name, tw, th, c.cfg_state_bits);
+            fflush(stdout);
+            uint32_t old_pool = c.tile_pool;
+            uint32_t old_buffer = c.tile_buffer;
+            commit_buffer(&c, tw, th, variant, scale, atx, aty, xrgb);
+            if (old_pool && old_buffer && old_buffer != c.buffer) {
+                /* Retire only the buffer: the pool is a persistent
+                   full-output mapping reused across tile resizes. */
+                struct out d;
+                out_init(&d, old_buffer, 0); /* wl_buffer.destroy */
+                send_out(&c, &d);
+            }
+            c.tile_pool = c.pool;
+            c.tile_buffer = c.buffer;
+            printf("WL-TILE-COMMIT name=%s w=%d h=%d serial=%u\n",
+                   c.name, tw, th, c.configure_serial);
+            fflush(stdout);
         }
     }
     if (c.popup_finished) {
