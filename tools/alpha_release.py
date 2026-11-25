@@ -167,8 +167,9 @@ def compress_xz(src: str, dst: str, level: int, dry_run: bool) -> None:
 def build_base(dry_run: bool, jobs: int | None) -> None:
     j = str(jobs or os.cpu_count() or 1)
     run(["make", "-j" + j], dry_run=dry_run)
-    run(["make", "build/diskbin/wayland-native",
-         "build/diskbin/ferrum-desktop"], dry_run=dry_run)
+    run(["make", "build/diskbin/wayland", "build/diskbin/wayland-native",
+         "build/diskbin/wlclient-native", "build/diskbin/ferrum-desktop"],
+        dry_run=dry_run)
     run(["make", "hostfs", "ffs2-tools"], dry_run=dry_run)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
