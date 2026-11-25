@@ -1349,7 +1349,7 @@ unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, third: u64) -> i64 {
     }
 }
 
-unsafe fn native_install_kind(kind: u8, id: u8, node: u16, status: u32, cloexec: u32) -> i64 {
+unsafe fn native_install_kind(kind: u8, id: u8, node: u32, status: u32, cloexec: u32) -> i64 {
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
         sched::fdtable::release_kind(kind, id);
@@ -2436,7 +2436,7 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
     }; 32];
     let mut n = 0usize;
     let mut cur = vfs::first_child(dir);
-    while cur != u16::MAX && n < max {
+    while cur != vfs::NO_NODE && n < max {
         let name = vfs::node_name(cur);
         let len = name.len().min(63);
         entries[n].name[..len].copy_from_slice(&name[..len]);

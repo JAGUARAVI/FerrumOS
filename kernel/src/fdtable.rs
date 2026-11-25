@@ -132,8 +132,8 @@ pub struct OpenFile {
     pub kind: u8,
     pub pipe: u8,
     pub _pad: u16,
-    pub node: u16,
-    pub _pad2: u16,
+    /// VFS node index (or pipe/proc/sysfs object id, which also fits `u32`).
+    pub node: u32,
     /// Generation of the VFS node at open time; stale fds fail after reuse.
     pub node_gen: u32,
     /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
@@ -227,7 +227,9 @@ fn next_generation() -> u32 {
 
 /// Allocate a new open file description with one reference.  `kind` is one of
 /// the `pipe::FD_*` constants, `net::FD_SOCKET`, or a console kind above.
-pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut OpenFile {
+/// `node` is a VFS node index for `FD_FILE`, and an opaque small object id
+/// (pipe id, proc/sysfs entry argument, device id) for the other kinds.
+pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u32, flags: u32) -> *mut OpenFile {
     let p = heap::kzalloc(core::mem::size_of::<OpenFile>()) as *mut OpenFile;
     if p.is_null() {
         return ptr::null_mut();
@@ -248,7 +250,6 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
             pipe: pipe_id,
             _pad: 0,
             node,
-            _pad2: 0,
             node_gen: if kind == pipe::FD_FILE {
                 let gen = crate::vfs::node_generation(node).unwrap_or(0);
                 if gen != 0 {

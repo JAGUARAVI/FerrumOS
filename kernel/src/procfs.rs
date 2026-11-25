@@ -1,8 +1,8 @@
 //! Bounded, read-only Linux `/proc` compatibility layer.
 //!
-//! The native FerrumOS VFS is a fixed 1024-node tree.  Materializing Linux
-//! `/proc` files there would consume nodes, leave stale content behind and
-//! expose data that no longer matches the live task.  This module instead
+//! The native FerrumOS VFS is a dynamically grown node cache.  Materializing
+//! Linux `/proc` files there would consume nodes, leave stale content behind
+//! and expose data that no longer matches the live task.  This module instead
 //! resolves a small, explicit path set to a [`Entry`] and generates its
 //! contents on every read from live scheduler, credential, fd-table, PMM,
 //! mount and CPU state.
@@ -79,11 +79,12 @@ impl Entry {
 }
 
 /// Reconstruct the entry behind an already-open proc file.  Only pid-bearing
-/// files are ever opened, so `node` is the pid.
-pub fn entry_of_open(kind: u8, node: u16) -> Entry {
+/// files are ever opened, so `node` (the `OpenFile::node` word, now `u32`) is
+/// the pid.
+pub fn entry_of_open(kind: u8, node: u32) -> Entry {
     Entry {
         kind,
-        pid: node as u32,
+        pid: node,
         arg: 0,
     }
 }

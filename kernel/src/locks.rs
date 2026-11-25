@@ -22,7 +22,8 @@ pub const ENOLCK: i64 = -37;
 #[derive(Clone, Copy)]
 struct Record {
     used: bool,
-    node: u16,
+    /// VFS node index (widened with the node table).
+    node: u32,
     pid: u32,
     typ: u8,
     start: u64,
@@ -67,7 +68,7 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-unsafe fn add_record(node: u16, pid: u32, typ: u8, start: u64, end: u64) -> bool {
+unsafe fn add_record(node: u32, pid: u32, typ: u8, start: u64, end: u64) -> bool {
     for r in RECORDS.iter_mut() {
         if !r.used {
             *r = Record {
@@ -87,7 +88,7 @@ unsafe fn add_record(node: u16, pid: u32, typ: u8, start: u64, end: u64) -> bool
 /// Remove this owner's locks overlapping `[start, end)`, splitting ranges
 /// around an unlock/lock request.  Returns false only if a split needs a slot
 /// and the table is full.
-unsafe fn trim_owner(node: u16, pid: u32, start: u64, end: u64) -> bool {
+unsafe fn trim_owner(node: u32, pid: u32, start: u64, end: u64) -> bool {
     let mut i = 0;
     while i < MAX_RECORD_LOCKS {
         let r = RECORDS[i];
@@ -118,7 +119,7 @@ unsafe fn trim_owner(node: u16, pid: u32, start: u64, end: u64) -> bool {
 /// Try to install a record lock.  `typ` is `LCK_READ`, `LCK_WRITE` or
 /// `LCK_UNLOCK`; `len == 0` means "to EOF".  Returns 0, `EAGAIN` on a
 /// conflicting lock, or `ENOLCK` when the table is full.
-pub fn set(node: u16, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
+pub fn set(node: u32, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
     let end = range_end(start, len);
     let _g = LOCKS.lock();
     unsafe {
@@ -147,7 +148,7 @@ pub fn set(node: u16, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
 }
 
 /// First conflicting lock for `F_GETLK`, as `(typ, start, len, pid)`.
-pub fn get(node: u16, pid: u32, start: u64, len: u64) -> Option<(u8, u64, u64, u32)> {
+pub fn get(node: u32, pid: u32, start: u64, len: u64) -> Option<(u8, u64, u64, u32)> {
     let end = range_end(start, len);
     let _g = LOCKS.lock();
     unsafe {
@@ -180,7 +181,7 @@ pub fn release_task(pid: u32) {
     }
 }
 
-pub fn release_node(pid: u32, node: u16) {
+pub fn release_node(pid: u32, node: u32) {
     let _g = LOCKS.lock();
     unsafe {
         for r in RECORDS.iter_mut() {

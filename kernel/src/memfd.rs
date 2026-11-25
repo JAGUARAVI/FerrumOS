@@ -537,7 +537,7 @@ fn checks_seals(id: u8, _offset: u64, _len: usize) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 
 struct FilePage {
-    node: u16,
+    node: u32,
     pidx: u32,
     pa: u64,
 }
@@ -546,7 +546,7 @@ static mut FILEMAP: [Option<Box<FilePage>>; MAX_FILEMAP] = [const { None }; MAX_
 
 /// Return the shared physical page for `node` page `pidx`, reading it from the
 /// VFS on first use.  The VFS is called without the cache lock held.
-pub unsafe fn file_page(node: u16, pidx: u32) -> Option<u64> {
+pub unsafe fn file_page(node: u32, pidx: u32) -> Option<u64> {
     {
         let _g = MEMFD_LOCK.lock();
         for slot in FILEMAP.iter() {
@@ -585,7 +585,7 @@ pub unsafe fn file_page(node: u16, pidx: u32) -> Option<u64> {
 }
 
 /// Look up a cached file page by physical address (used by `msync`).
-fn file_page_by_pa(pa: u64) -> Option<(u16, u32)> {
+fn file_page_by_pa(pa: u64) -> Option<(u32, u32)> {
     let _g = MEMFD_LOCK.lock();
     for slot in unsafe { FILEMAP.iter() } {
         if let Some(fp) = slot {
@@ -600,7 +600,7 @@ fn file_page_by_pa(pa: u64) -> Option<(u16, u32)> {
 /// Write one cached page back through the whole-file VFS API.  Called without
 /// the cache lock held.  Files above `MAX_SYNC_FILE` are skipped: the shared
 /// mapping remains coherent between processes, only the on-disk copy is stale.
-unsafe fn writeback_page(node: u16, pidx: u32, page: &[u8]) -> Result<(), i32> {
+unsafe fn writeback_page(node: u32, pidx: u32, page: &[u8]) -> Result<(), i32> {
     const EIO: i32 = -5;
     let size = crate::vfs::size(node);
     if size > MAX_SYNC_FILE as u64 {
@@ -646,7 +646,7 @@ pub unsafe fn sync_range(pml4: u64, addr: u64, len: usize) -> Result<(), i32> {
     if end <= start || end - start > MAX_SIZE * 4 {
         return Err(EINVAL);
     }
-    let mut items: Vec<(u16, u32, [u8; 4096])> = Vec::new();
+    let mut items: Vec<(u32, u32, [u8; 4096])> = Vec::new();
     let mut va = start;
     while va < end {
         if let Some(pa) = vmm::translate(pml4, va) {

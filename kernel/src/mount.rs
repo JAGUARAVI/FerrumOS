@@ -14,10 +14,20 @@ use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 use ffs2_core::snapshot::SnapshotRecord;
 
-pub const MAX_MOUNTS: usize = 8;
+pub const MAX_MOUNTS: usize = 64;
 pub const MOUNT_PATH_MAX: usize = 96;
 pub const MOUNT_SOURCE_MAX: usize = 24;
 pub const NAME_BUF: usize = 255;
+/// Sentinel for "this mount slot has no cached VFS root node yet".  Matches
+/// [`crate::vfs::NO_NODE`]; kept local so `mount` does not depend on the VFS
+/// module's constant at const-eval time.
+const NO_ROOT_NODE: u32 = u32::MAX;
+
+/// Mount ids flow through `u8` in the VFS, the page-cache key and the syscall
+/// ABI, so the table cannot outgrow that width.  64 leaves `u8::MAX` free and
+/// keeps `Mount` small; a future widening must change every one of those
+/// carriers at once.
+const _: () = assert!(MAX_MOUNTS < u8::MAX as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsKind {
@@ -284,7 +294,7 @@ struct Mount {
     refs: u32,
     host_mount: u8,
     host_file: u64,
-    root_node: u16,
+    root_node: u32,
     root_id: u64,
     /// Monotonic identity for this mount-table slot use.  The file page cache
     /// keys pages by `(mount_id, generation, file_id, page)`, so an unmounted
@@ -313,7 +323,7 @@ impl Mount {
             refs: 0,
             host_mount: 0,
             host_file: 0,
-            root_node: u16::MAX,
+            root_node: NO_ROOT_NODE,
             root_id: 0,
             generation: 0,
             fs: FsImpl::None,
@@ -663,7 +673,7 @@ pub fn create_flagged(
         m.sectors = vol.sectors;
         m.host_mount = host_mount;
         m.host_file = host_file;
-        m.root_node = u16::MAX;
+        m.root_node = NO_ROOT_NODE;
         m.root_id = root_id;
         m.generation = next_generation();
         m.fs = fs;
@@ -680,7 +690,7 @@ pub fn add_synthetic(
     point: &str,
     source: &str,
     kind: FsKind,
-    root_node: u16,
+    root_node: u32,
 ) -> Result<u8, &'static str> {
     if !point.starts_with('/') || point.len() > MOUNT_PATH_MAX - 1 {
         return Err("bad mount point");
@@ -727,7 +737,7 @@ impl Mount {
 }
 
 /// Attach the cached VFS node that represents a mount point.
-pub fn set_root_node(mount: u8, node: u16) {
+pub fn set_root_node(mount: u8, node: u32) {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         if let Some(m) = mnt_get(mount as usize) {
@@ -738,7 +748,7 @@ pub fn set_root_node(mount: u8, node: u16) {
     }
 }
 
-pub fn root_node(mount: u8) -> Option<u16> {
+pub fn root_node(mount: u8) -> Option<u32> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         mnt_get(mount as usize)
@@ -1038,15 +1048,18 @@ pub fn mem_statfs() -> StatFs {
     let mut used = 0u64;
     // The root tree is bounded; report 4 KiB blocks without scanning large
     // structures.  `df /` only needs a plausible nonzero capacity.
+    let cap = crate::vfs::node_capacity();
     unsafe {
-        for i in 0..crate::vfs::MAX_NODES {
-            if crate::vfs::node_used(i as u16) {
+        for i in 0..cap {
+            if crate::vfs::node_used(i as u32) {
                 used += 1;
             }
         }
     }
-    // The VFS node table is the effective capacity of the in-memory tree.
-    let total = crate::vfs::MAX_NODES as u64;
+    // The live VFS node table is the effective capacity of the in-memory tree;
+    // it reports the current allocation, not the growth ceiling, so `df /`
+    // never advertises space the cache has not reserved.
+    let total = cap as u64;
     let free = total.saturating_sub(used);
     StatFs {
         kind: FsKind::Mem,

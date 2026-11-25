@@ -86,7 +86,7 @@ pub fn list<F: FnMut(&str, u32, bool)>(path: &str, mut callback: F) -> Result<()
         return Err(Error::NotDirectory);
     }
     let mut cur = vfs::first_child(dir);
-    while cur != u16::MAX {
+    while cur != crate::vfs::NO_NODE {
         let name = vfs::node_name(cur);
         if let Ok(s) = core::str::from_utf8(name) {
             callback(s, cur as u32, vfs::is_dir(cur));

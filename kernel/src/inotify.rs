@@ -48,7 +48,7 @@ const NAME_MAX: usize = 64;
 struct Watch {
     used: bool,
     instance: u8,
-    node: u16,
+    node: u32,
     wd: i32,
     mask: u32,
 }
@@ -145,7 +145,7 @@ fn valid_event_mask(mask: u32) -> bool {
         | IN_ONESHOT) == 0
 }
 
-pub fn add_watch(id: u8, node: u16, mask: u32) -> i64 {
+pub fn add_watch(id: u8, node: u32, mask: u32) -> i64 {
     if !valid_event_mask(mask) || mask & IN_ALL_EVENTS == 0 {
         return EINVAL;
     }
@@ -249,7 +249,7 @@ pub fn next_cookie() -> u32 {
 
 /// Enqueue `mask` for watches on `node`.  `name` is the directory-entry name
 /// for child events (empty for events on the watched object itself).
-pub fn notify(node: u16, mask: u32, cookie: u32, name: &[u8]) {
+pub fn notify(node: u32, mask: u32, cookie: u32, name: &[u8]) {
     if mask & IN_ALL_EVENTS == 0 || ACTIVE.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -300,7 +300,7 @@ pub fn notify(node: u16, mask: u32, cookie: u32, name: &[u8]) {
 
 /// A watched object is going away: report DELETE_SELF/IGNORED and drop its
 /// watches.
-pub fn delete_node(node: u16) {
+pub fn delete_node(node: u32) {
     if ACTIVE.load(Ordering::Relaxed) == 0 {
         return;
     }

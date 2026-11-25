@@ -18,10 +18,18 @@ use ffs2_core::acl::{PosixAcl, ACL_XATTR_MAX_SIZE};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-pub const MAX_NODES: usize = 1024;
+/// Hard ceiling on the node cache (2^18 entries).  The cache starts at
+/// [`NODE_CAPACITY_INITIAL`] and doubles on demand up to this bound; at
+/// 440 bytes per `Node` the ceiling costs 110 MiB, and only when that many
+/// nodes are actually live.  `NO_NODE` is `u32::MAX`, so every index below
+/// the ceiling is addressable and distinguishable from the sentinel.
+pub const MAX_NODES: usize = 1 << 18;
+/// Capacity of the first node allocation.  This is also the capacity a
+/// default boot observes: growth only happens when the tree really needs it.
+pub const NODE_CAPACITY_INITIAL: usize = 1024;
 pub const NAME_MAX: usize = 64;
 pub const PATH_MAX: usize = 512;
-const NO_NODE: u16 = u16::MAX;
+pub const NO_NODE: u32 = u32::MAX;
 const INITRD_MAGIC: u64 = 0x54494E4952524546;
 
 #[repr(C)]
@@ -32,10 +40,10 @@ pub struct Node {
     /// Symbolic link (target bytes are `data[..size]` for memfs, or the
     /// filesystem's symlink payload for mounted nodes).
     pub is_symlink: bool,
-    pub parent: u16,
-    pub first_child: u16,
-    pub next_sibling: u16,
-    pub open_refs: u16,
+    pub parent: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub open_refs: u32,
     pub name: [u8; NAME_MAX],
     pub data: *mut u8,
     /// File size in bytes (u64: FFS2 supports files beyond 4 GiB).
@@ -59,7 +67,7 @@ pub struct Node {
     pub nlink: u16,
     /// Next VFS node used by another name for the same memfs inode; NO_NODE
     /// for a single-link memfs node and for mounted nodes.
-    pub link_next: u16,
+    pub link_next: u32,
     /// 0 = in-memory/initrd node, otherwise a mount-table index (1-based).
     pub mount_id: u8,
     pub _pad: u8,
@@ -126,17 +134,141 @@ impl Node {
     }
 }
 
-/// The node cache lives on the heap: 1024 `Node`s would otherwise consume
-/// ~160 KiB of the kernel's tightly limited `.bss` below the 4 MiB ceiling.
-/// `nodes_at!` is a place expression, so `nodes_at![i].field = ...` and
-/// `&mut nodes_at![i]` keep working like the old array.
+/// The node cache lives on the heap and grows geometrically.  A fixed
+/// 1024-entry array was the machine-wide limit on the whole VFS tree; the
+/// backing allocation now starts at [`NODE_CAPACITY_INITIAL`] and doubles when
+/// full, up to [`MAX_NODES`].  `nodes_at!` is a place expression, so
+/// `nodes_at![i].field = ...` and `&mut nodes_at![i]` keep working like the
+/// old array.
+///
+/// All mutation of `NODES_PTR`/`NODES_CAP` happens under [`NODE_GROW_LOCK`].
+/// The VFS is not otherwise serialized by a single global lock: the existing
+/// design relies on the single-BSP execution model (ring-3 tasks are pinned to
+/// the BSP and the syscall path is not cross-CPU reentrant).  Growth still
+/// publishes the new array with one store and never returns the old one to
+/// the heap, so a reader that already loaded the pointer observes either a
+/// complete old array or the complete new one; it can never observe a freed
+/// or half-copied table.  The stale allocation is retained rather than freed
+/// exactly because a bare `NODES_PTR` read has no generation to validate.
 static mut NODES_PTR: *mut Node = core::ptr::null_mut();
+/// Live capacity of `NODES_PTR`, in `Node` entries.  Never exceeds [`MAX_NODES`].
+static mut NODES_CAP: usize = 0;
+/// Number of live (`used`) slots in `NODES_PTR`.  Kept exact by [`alloc_node`]
+/// and [`free_slot`]; a growth copy preserves it unchanged.
+static mut NODES_USED: usize = 0;
+static NODE_GROW_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut INITIALIZED: bool = false;
 
 macro_rules! nodes_at {
     ($i:expr) => {
         (*NODES_PTR.add($i))
     };
+}
+
+/// Capacity of the live node cache.  Callers that scan the table use this
+/// instead of the hard ceiling so a boot that never grew does not walk a
+/// million never-written entries.
+pub fn node_capacity() -> usize {
+    unsafe { NODES_CAP }
+}
+
+/// Allocate and hand-initialise a node array of `cap` entries.  Returns null
+/// when the heap cannot provide it.
+unsafe fn alloc_node_table(cap: usize) -> *mut Node {
+    let bytes = match cap.checked_mul(core::mem::size_of::<Node>()) {
+        Some(b) => b,
+        None => return core::ptr::null_mut(),
+    };
+    let p = heap::kmalloc(bytes) as *mut Node;
+    if p.is_null() {
+        return core::ptr::null_mut();
+    }
+    for i in 0..cap {
+        p.add(i).write(Node::new());
+    }
+    p
+}
+
+/// Grow the node cache to at least `need` entries.
+///
+/// Capacity doubles from the live value (or from [`NODE_CAPACITY_INITIAL`] for
+/// the first allocation) until it covers `need`, clamped to [`MAX_NODES`].
+/// The new table is fully built and copied before publication; a failed
+/// allocation leaves `NODES_PTR`, `NODES_CAP` and every live node untouched,
+/// so a caller reporting `ENOSPC` never exposes partial state.  Indices,
+/// `used` flags and generations are preserved byte-for-byte by the copy.
+///
+/// Returns `false` when the request cannot be satisfied.
+unsafe fn node_table_grow(need: usize) -> bool {
+    if need <= NODES_CAP {
+        return true;
+    }
+    if need > MAX_NODES {
+        return false;
+    }
+    let _g = NODE_GROW_LOCK.lock();
+    // Another CPU/async path may have grown the table while we waited.
+    if need <= NODES_CAP {
+        return true;
+    }
+    let mut cap = if NODES_CAP == 0 {
+        NODE_CAPACITY_INITIAL
+    } else {
+        NODES_CAP
+    };
+    while cap < need {
+        cap = match cap.checked_mul(2) {
+            Some(c) => c,
+            None => MAX_NODES,
+        };
+        if cap >= MAX_NODES {
+            cap = MAX_NODES;
+            break;
+        }
+    }
+    let old = NODES_PTR;
+    let p = alloc_node_table(cap);
+    if p.is_null() {
+        return false;
+    }
+    if !old.is_null() && NODES_CAP != 0 {
+        // Preserve indices, used flags and generations exactly.
+        core::ptr::copy_nonoverlapping(old, p, NODES_CAP);
+        // The superseded array is intentionally not freed: an unlocked reader
+        // could still hold its pointer.  Growth is rare (1024 -> 2048 -> ...)
+        // and capped, so the retained total is bounded by the ceiling.
+    }
+    NODES_PTR = p;
+    NODES_CAP = cap;
+    true
+}
+
+/// Reserve capacity for one more node.  Called before a creation path does any
+/// work, so a full heap reports `ENOSPC` without leaving a half-created entry.
+///
+/// `NODES_USED` is maintained by [`alloc_node`] and [`free_slot`], so
+/// `used < cap` proves a free slot exists and the reserve is O(1).  Only a
+/// genuinely full table grows, and a failed allocation leaves every field of
+/// the table untouched.
+unsafe fn node_table_reserve() -> bool {
+    if NODES_USED < NODES_CAP {
+        return true;
+    }
+    if NODES_CAP >= MAX_NODES {
+        return false;
+    }
+    node_table_grow(NODES_CAP.saturating_mul(2).min(MAX_NODES))
+}
+
+/// Publish a slot as free again: reset it and account for it.  Every recycle
+/// path in this module ends here so `NODES_USED` cannot drift from reality.
+#[inline]
+unsafe fn free_slot(idx: u32) {
+    let i = idx as usize;
+    if i < NODES_CAP && nodes_at![i].used {
+        *NODES_PTR.add(i) = Node::new();
+        NODES_USED = NODES_USED.saturating_sub(1);
+    }
 }
 
 pub unsafe fn init() -> Result<(), &'static str> {
@@ -147,24 +279,21 @@ pub unsafe fn init() -> Result<(), &'static str> {
     if !mount::initialized() {
         return Err("mount table allocation failed");
     }
-    if NODES_PTR.is_null() {
-        let bytes = MAX_NODES
-            .checked_mul(core::mem::size_of::<Node>())
-            .ok_or("node cache too large")?;
-        let p = heap::kmalloc(bytes) as *mut Node;
-        if p.is_null() {
-            return Err("out of memory for node cache");
-        }
-        for i in 0..MAX_NODES {
-            p.add(i).write(Node::new());
-        }
-        NODES_PTR = p;
-    } else {
-        for i in 0..MAX_NODES {
+    if !node_table_grow(NODE_CAPACITY_INITIAL) {
+        return Err("out of memory for node cache");
+    }
+    {
+        // Re-running init (tests, reset) starts from a clean table at the
+        // current capacity; growth state itself is preserved.
+        let _g = NODE_GROW_LOCK.lock();
+        for i in 0..NODES_CAP {
             *NODES_PTR.add(i) = Node::new();
         }
+        NODES_USED = 0;
     }
+
     nodes_at![0].used = true;
+    NODES_USED = 1;
     nodes_at![0].is_dir = true;
     nodes_at![0].mode = 0o755;
     nodes_at![0].uid = 0;
@@ -269,8 +398,16 @@ fn name_of(n: &Node) -> &[u8] {
 
 static NODE_GENERATION: AtomicU32 = AtomicU32::new(1);
 
-unsafe fn alloc_node() -> Option<u16> {
-    for i in 0..MAX_NODES {
+/// Allocate a free node slot, growing the cache first when `need` exceeds the
+/// live capacity.  `need` is the index the caller must be able to address
+/// (creation paths pass `NODES_CAP` so the table grows before any entry is
+/// written).
+unsafe fn alloc_node() -> Option<u32> {
+    if !node_table_reserve() {
+        // Genuinely full: `used == cap == MAX_NODES`, or growth failed.
+        return None;
+    }
+    for i in 0..NODES_CAP {
         if !nodes_at![i].used {
             nodes_at![i] = Node::new();
             nodes_at![i].used = true;
@@ -279,14 +416,18 @@ unsafe fn alloc_node() -> Option<u16> {
                 gen = NODE_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
             nodes_at![i].generation = gen;
-            return Some(i as u16);
+            NODES_USED += 1;
+            return Some(i as u32);
         }
     }
+    // The counter claimed a slot was free but the scan found none.  Repair the
+    // accounting rather than returning a bogus "full" to the caller.
+    NODES_USED = NODES_CAP;
     None
 }
 
 /// Generation of a live VFS node, or `None` after unlink/teardown.
-pub fn node_generation(idx: u16) -> Option<u32> {
+pub fn node_generation(idx: u32) -> Option<u32> {
     unsafe {
         let n = node(idx)?;
         if n.used { Some(n.generation) } else { None }
@@ -313,9 +454,9 @@ const ACL_BAD: u8 = 3;
 ///
 /// The mount lock is held only inside `mount::xattr_get` (a bounded xattr
 /// lookup); no VFS/user-copy operation runs while it is held.
-fn node_acl(idx: u16) -> Result<Option<PosixAcl>, ()> {
+fn node_acl(idx: u32) -> Result<Option<PosixAcl>, ()> {
     unsafe {
-        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
             return Err(());
         }
         match nodes_at![idx as usize].acl_state {
@@ -369,7 +510,7 @@ fn node_acl(idx: u16) -> Result<Option<PosixAcl>, ()> {
 }
 
 unsafe fn invalidate_acl_for(mount_id: u8, file_id: u64) {
-    for i in 0..MAX_NODES {
+    for i in 0..NODES_CAP {
         if nodes_at![i].used
             && nodes_at![i].mount_id == mount_id
             && nodes_at![i].file_id == file_id
@@ -382,7 +523,7 @@ unsafe fn invalidate_acl_for(mount_id: u8, file_id: u64) {
 /// Refresh cached mode/uid/gid and invalidate the ACL after an xattr mutation.
 /// The ACL is always invalidated: a successful `chmod`/`setxattr` changes it,
 /// and a stale cached grant/deny must never survive the mutation.
-unsafe fn refresh_node_meta(idx: u16) {
+unsafe fn refresh_node_meta(idx: u32) {
     let Some(n) = node(idx) else { return };
     if n.mount_id == 0 {
         return;
@@ -520,7 +661,7 @@ fn class_bits(n: &Node, auth: &AuthView) -> u16 {
 /// ACL-or-mode engine; capability bypass is applied before the ACL, except
 /// that a regular-file exec still needs at least one x bit (Linux
 /// `generic_permission`).
-fn may_access_view(idx: u16, auth: &AuthView, want: u8) -> bool {
+fn may_access_view(idx: u32, auth: &AuthView, want: u8) -> bool {
     use crate::linux_abi::caps;
     let Some(n) = node(idx) else { return false };
     if want & !(MAY_READ | MAY_WRITE | MAY_EXEC) != 0 {
@@ -562,13 +703,13 @@ fn may_access_view(idx: u16, auth: &AuthView, want: u8) -> bool {
 /// Backwards-compatible `Cred` entry point (the Linux ABI's `access(2)` path
 /// builds a real/effective-id view here).  The projection lives in
 /// [`AuthView`], so new callers should use the `AuthView` helpers below.
-pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
+pub fn may_access_node(idx: u32, c: &crate::cred::Cred, want: u8) -> bool {
     may_access_view(idx, &AuthView::from_cred(c), want)
 }
 
 /// Mount-policy gate shared by every mutation: a mounted read-only object
 /// reports EROFS before ownership/DAC checks.
-fn mount_writable(idx: u16) -> Result<(), Error> {
+fn mount_writable(idx: u32) -> Result<(), Error> {
     if let Some(n) = node(idx) {
         if n.mount_id != 0 && mount::is_read_only(n.mount_id) {
             return Err(Error::ReadOnly);
@@ -578,7 +719,7 @@ fn mount_writable(idx: u16) -> Result<(), Error> {
 }
 
 /// Central authorization path: mount policy first, then DAC/ACL.
-fn authorize_node_view(idx: u16, auth: &AuthView, want: u8) -> Result<(), Error> {
+fn authorize_node_view(idx: u32, auth: &AuthView, want: u8) -> Result<(), Error> {
     if want & MAY_WRITE != 0 {
         mount_writable(idx)?;
     }
@@ -589,13 +730,13 @@ fn authorize_node_view(idx: u16, auth: &AuthView, want: u8) -> Result<(), Error>
     }
 }
 
-pub fn check_node_access(idx: u16, want: u8) -> Result<(), Error> {
+pub fn check_node_access(idx: u32, want: u8) -> Result<(), Error> {
     authorize_node_view(idx, &AuthView::current(), want)
 }
 
 /// Final `execve` check: `noexec` mounts are refused before DAC, followed by
 /// the usual execute-permission check.
-pub fn check_exec(idx: u16) -> Result<(), Error> {
+pub fn check_exec(idx: u32) -> Result<(), Error> {
     if is_dir(idx) {
         return Err(Error::Access);
     }
@@ -609,14 +750,14 @@ pub fn check_exec(idx: u16) -> Result<(), Error> {
 
 /// `nosuid` policy for the exec transition (the transition itself belongs to
 /// the Linux/native exec paths, not to path lookup).
-pub fn node_nosuid(idx: u16) -> bool {
+pub fn node_nosuid(idx: u32) -> bool {
     node(idx)
         .filter(|n| n.mount_id != 0)
         .map(|n| mount::is_nosuid(n.mount_id))
         .unwrap_or(false)
 }
 
-fn check_search(idx: u16, auth: &AuthView) -> Result<(), Error> {
+fn check_search(idx: u32, auth: &AuthView) -> Result<(), Error> {
     if may_access_view(idx, auth, MAY_EXEC) {
         Ok(())
     } else {
@@ -626,17 +767,17 @@ fn check_search(idx: u16, auth: &AuthView) -> Result<(), Error> {
 
 /// Creating/removing an entry needs W+X on its parent directory; the mount
 /// read-only policy is reported as EROFS before the DAC result.
-fn check_dir_mutate(idx: u16, auth: &AuthView) -> Result<(), Error> {
+fn check_dir_mutate(idx: u32, auth: &AuthView) -> Result<(), Error> {
     authorize_node_view(idx, auth, MAY_WRITE | MAY_EXEC)
 }
 
-fn is_sticky(idx: u16) -> bool {
+fn is_sticky(idx: u32) -> bool {
     node(idx).map(|n| n.mode & S_ISVTX != 0).unwrap_or(false)
 }
 
 /// Sticky directory rule: the directory owner, the victim owner, or a caller
 /// with `CAP_FOWNER` may remove or rename the entry.  Linux reports EPERM.
-fn sticky_allows(dir: u16, victim: u16, auth: &AuthView) -> bool {
+fn sticky_allows(dir: u32, victim: u32, auth: &AuthView) -> bool {
     use crate::linux_abi::caps;
     if !is_sticky(dir) {
         return true;
@@ -666,7 +807,7 @@ pub fn check_path_access(path: &str, want: u8) -> Result<(), Error> {
 /// for mutation; `trusted`/`security` and non-ACL `system` names need
 /// `CAP_SYS_ADMIN`; `user` names follow the owner rule used by
 /// `perm::check_setxattr`.
-fn xattr_policy(idx: u16, full_name: &[u8], write: bool) -> Result<(), Error> {
+fn xattr_policy(idx: u32, full_name: &[u8], write: bool) -> Result<(), Error> {
     use crate::linux_abi::caps;
     use ffs2_core::key::{XATTR_NS_SECURITY, XATTR_NS_SYSTEM, XATTR_NS_TRUSTED, XATTR_NS_USER};
     let (namespace, name) = ffs2_core::xattr::split_full_name(full_name)
@@ -701,7 +842,7 @@ fn xattr_policy(idx: u16, full_name: &[u8], write: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn xattr_mount(idx: u16) -> Result<u8, Error> {
+fn xattr_mount(idx: u32) -> Result<u8, Error> {
     match node(idx) {
         Some(n) if n.mount_id != 0 && n.dev == 0 => Ok(n.mount_id),
         Some(_) => Err(Error::Unsupported),
@@ -711,7 +852,7 @@ fn xattr_mount(idx: u16) -> Result<u8, Error> {
 
 /// Read an xattr by its full `namespace.name` spelling. Returns the full
 /// length even when `out` is shorter; `None` means the name is absent.
-pub fn xattr_get(idx: u16, full_name: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
+pub fn xattr_get(idx: u32, full_name: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
     xattr_policy(idx, full_name, false)?;
     let m = xattr_mount(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
@@ -719,7 +860,7 @@ pub fn xattr_get(idx: u16, full_name: &[u8], out: &mut [u8]) -> Result<Option<us
 }
 
 /// Iterate xattrs with the full name and decoded value.
-pub fn xattr_list<F>(idx: u16, f: &mut F) -> Result<usize, Error>
+pub fn xattr_list<F>(idx: u32, f: &mut F) -> Result<usize, Error>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), Error>,
 {
@@ -749,7 +890,7 @@ where
     .map(|_| count)
 }
 
-pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result<(), Error> {
+pub fn xattr_set(idx: u32, full_name: &[u8], value: &[u8], flags: u32) -> Result<(), Error> {
     mount_writable(idx)?;
     xattr_policy(idx, full_name, true)?;
     let m = xattr_mount(idx)?;
@@ -772,7 +913,7 @@ pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result
     r
 }
 
-pub fn xattr_remove(idx: u16, full_name: &[u8]) -> Result<(), Error> {
+pub fn xattr_remove(idx: u32, full_name: &[u8]) -> Result<(), Error> {
     mount_writable(idx)?;
     xattr_policy(idx, full_name, true)?;
     let m = xattr_mount(idx)?;
@@ -787,7 +928,7 @@ pub fn xattr_remove(idx: u16, full_name: &[u8]) -> Result<(), Error> {
 /// Update the cached in-memory node metadata after a successful filesystem
 /// write.  Also refreshes any duplicate cache entries for the same object.
 unsafe fn cache_set_meta(mount_id: u8, file_id: u64, mode: u16, uid: u32, gid: u32) {
-    for i in 0..MAX_NODES {
+    for i in 0..NODES_CAP {
         if nodes_at![i].used
             && nodes_at![i].mount_id == mount_id
             && nodes_at![i].file_id == file_id
@@ -802,12 +943,12 @@ unsafe fn cache_set_meta(mount_id: u8, file_id: u64, mode: u16, uid: u32, gid: u
     }
 }
 
-fn stat_of(idx: u16) -> Result<crate::mount::StatInfo, Error> {
+fn stat_of(idx: u32) -> Result<crate::mount::StatInfo, Error> {
     stat_info(idx).ok_or(Error::NotFound)
 }
 
 /// `chmod` on an already-resolved node.
-pub unsafe fn chmod_node(idx: u16, mode: u16) -> Result<(), Error> {
+pub unsafe fn chmod_node(idx: u32, mode: u16) -> Result<(), Error> {
     use crate::linux_abi::caps;
     mount_writable(idx)?;
     let auth = AuthView::current();
@@ -854,7 +995,7 @@ pub unsafe fn chmod_path_nofollow(path: &str, mode: u16) -> Result<(), Error> {
 }
 
 /// `chown` on a resolved node.  `None` means "leave unchanged" (`-1`).
-pub unsafe fn chown_node(idx: u16, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
+pub unsafe fn chown_node(idx: u32, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
     use crate::linux_abi::caps;
     mount_writable(idx)?;
     let auth = AuthView::current();
@@ -928,7 +1069,7 @@ pub unsafe fn chown_path_nofollow(
 /// memfs and FFS2 (the link inode has its own mtime); FAT32 has no
 /// symlinks at all.
 pub unsafe fn utimens_node(
-    idx: u16,
+    idx: u32,
     atime: mount::TimeSpec,
     mtime: mount::TimeSpec,
     utime_semantics: bool,
@@ -1008,8 +1149,8 @@ pub unsafe fn utimens_path(
     utimens_node(idx, atime, mtime, utime_semantics)
 }
 
-unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
-    if parent as usize >= MAX_NODES {
+unsafe fn find_child(parent: u32, name: &[u8]) -> Option<u32> {
+    if parent as usize >= NODES_CAP {
         return None;
     }
     let mut cur = nodes_at![parent as usize].first_child;
@@ -1023,27 +1164,27 @@ unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
     None
 }
 
-unsafe fn cache_find(mount_id: u8, file_id: u64) -> Option<u16> {
+unsafe fn cache_find(mount_id: u8, file_id: u64) -> Option<u32> {
     if mount_id == 0 {
         return None;
     }
-    for i in 0..MAX_NODES {
+    for i in 0..NODES_CAP {
         let n = &nodes_at![i];
         if n.used && n.mount_id == mount_id && n.file_id == file_id {
-            return Some(i as u16);
+            return Some(i as u32);
         }
     }
     None
 }
 
-unsafe fn link_child(parent: u16, child: u16) {
+unsafe fn link_child(parent: u32, child: u32) {
     let c = &mut nodes_at![child as usize];
     c.parent = parent;
     c.next_sibling = nodes_at![parent as usize].first_child;
     nodes_at![parent as usize].first_child = child;
 }
 
-pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16> {
+pub unsafe fn create_node(parent: u32, name: &[u8], is_dir: bool) -> Option<u32> {
     create_node_meta(
         parent,
         name,
@@ -1055,14 +1196,14 @@ pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16>
 }
 
 pub unsafe fn create_node_meta(
-    parent: u16,
+    parent: u32,
     name: &[u8],
     is_dir: bool,
     mode: u16,
     uid: u32,
     gid: u32,
-) -> Option<u16> {
-    if name.is_empty() || name.len() >= NAME_MAX || parent as usize >= MAX_NODES {
+) -> Option<u32> {
+    if name.is_empty() || name.len() >= NAME_MAX || parent as usize >= NODES_CAP {
         return None;
     }
     if find_child(parent, name).is_some() {
@@ -1093,7 +1234,7 @@ pub unsafe fn create_node_meta(
 /// Mark an existing directory as the root of the synthetic devtmpfs.  Its
 /// children are device nodes and may not be created, renamed or unlinked
 /// through the ordinary VFS mutation paths.
-pub unsafe fn mark_dev_dir(idx: u16) {
+pub unsafe fn mark_dev_dir(idx: u32) {
     if let Some(n) = node_mut(idx) {
         n.dev = DEVFS_DIR;
         n.writable = false;
@@ -1102,7 +1243,7 @@ pub unsafe fn mark_dev_dir(idx: u16) {
 
 /// Create a devtmpfs subdirectory without going through the ordinary
 /// `mkdir` path (which correctly rejects writes inside `/dev`).
-pub unsafe fn create_dev_dir(parent: u16, name: &[u8]) -> Option<u16> {
+pub unsafe fn create_dev_dir(parent: u32, name: &[u8]) -> Option<u32> {
     if node(parent).map(|n| n.dev == 0).unwrap_or(true) {
         return None;
     }
@@ -1114,7 +1255,7 @@ pub unsafe fn create_dev_dir(parent: u16, name: &[u8]) -> Option<u16> {
 
 /// Install one device node in a devtmpfs directory.  `id` is the devfs table
 /// index (0-based); `Node::dev` stores it 1-based.
-pub unsafe fn create_dev_node(parent: u16, name: &[u8], id: u8) -> Option<u16> {
+pub unsafe fn create_dev_node(parent: u32, name: &[u8], id: u8) -> Option<u32> {
     if node(parent).map(|n| n.dev == 0).unwrap_or(true) || name.is_empty() {
         return None;
     }
@@ -1126,7 +1267,7 @@ pub unsafe fn create_dev_node(parent: u16, name: &[u8], id: u8) -> Option<u16> {
 
 /// Device table id for a device node, or `None` for files and devtmpfs
 /// directories.
-pub fn node_dev_id(idx: u16) -> Option<u8> {
+pub fn node_dev_id(idx: u32) -> Option<u8> {
     let n = node(idx)?;
     if n.dev == 0 || n.dev == DEVFS_DIR {
         None
@@ -1137,17 +1278,17 @@ pub fn node_dev_id(idx: u16) -> Option<u8> {
 
 /// True for any node living in the synthetic devtmpfs (including its
 /// directories).  The Linux ABI uses this to refuse ordinary file I/O.
-pub fn node_is_dev(idx: u16) -> bool {
+pub fn node_is_dev(idx: u32) -> bool {
     node(idx).map(|n| n.dev != 0).unwrap_or(false)
 }
 
 /// True for a devtmpfs directory.
-pub fn node_is_dev_dir(idx: u16) -> bool {
+pub fn node_is_dev_dir(idx: u32) -> bool {
     node(idx).map(|n| n.dev == DEVFS_DIR).unwrap_or(false)
 }
 
 unsafe fn create_fs_node(
-    parent: u16,
+    parent: u32,
     mount_id: u8,
     file_id: u64,
     name: &[u8],
@@ -1157,7 +1298,7 @@ unsafe fn create_fs_node(
     mode: u16,
     uid: u32,
     gid: u32,
-) -> Option<u16> {
+) -> Option<u32> {
     if name.is_empty() {
         return None;
     }
@@ -1206,8 +1347,8 @@ unsafe fn create_fs_node(
     Some(idx)
 }
 
-unsafe fn detach_node(idx: u16) {
-    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used || idx == 0 {
+unsafe fn detach_node(idx: u32) {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used || idx == 0 {
         return;
     }
     // POSIX unlink-while-open: keep the node (and memfs data) alive until the
@@ -1215,7 +1356,7 @@ unsafe fn detach_node(idx: u16) {
     // once unlinked from its parent.
     if !nodes_at![idx as usize].deleted && nodes_at![idx as usize].open_refs != 0 {
         let parent = nodes_at![idx as usize].parent;
-        if parent != NO_NODE && (parent as usize) < MAX_NODES {
+        if parent != NO_NODE && (parent as usize) < NODES_CAP {
             let mut prev = NO_NODE;
             let mut cur = nodes_at![parent as usize].first_child;
             while cur != NO_NODE {
@@ -1237,7 +1378,7 @@ unsafe fn detach_node(idx: u16) {
         return;
     }
     let parent = nodes_at![idx as usize].parent;
-    if parent != NO_NODE && (parent as usize) < MAX_NODES {
+    if parent != NO_NODE && (parent as usize) < NODES_CAP {
         let mut prev = NO_NODE;
         let mut cur = nodes_at![parent as usize].first_child;
         while cur != NO_NODE {
@@ -1264,7 +1405,7 @@ unsafe fn detach_node(idx: u16) {
             heap::kfree(nodes_at![idx as usize].data);
         }
     }
-    nodes_at![idx as usize] = Node::new();
+    free_slot(idx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,7 +1417,7 @@ unsafe fn detach_node(idx: u16) {
 // propagate through `mem_group_propagate`.
 // ---------------------------------------------------------------------------
 
-unsafe fn mem_group_remove(idx: u16) {
+unsafe fn mem_group_remove(idx: u32) {
     let next = nodes_at![idx as usize].link_next;
     if next == NO_NODE || next == idx {
         nodes_at![idx as usize].link_next = NO_NODE;
@@ -1287,7 +1428,7 @@ unsafe fn mem_group_remove(idx: u16) {
     let mut prev = NO_NODE;
     let mut guard = 0u32;
     loop {
-        if cur == idx || cur == NO_NODE || guard > MAX_NODES as u32 {
+        if cur == idx || cur == NO_NODE || guard > NODES_CAP as u32 {
             break;
         }
         prev = cur;
@@ -1320,7 +1461,7 @@ unsafe fn mem_group_remove(idx: u16) {
 /// Copy the mutable payload/metadata of `src` to every other name in its
 /// memfs link group.  The old shared buffer must already be accounted for by
 /// the caller: this only propagates pointers, never frees.
-unsafe fn mem_group_propagate(src: u16) {
+unsafe fn mem_group_propagate(src: u32) {
     let next = nodes_at![src as usize].link_next;
     if next == NO_NODE || next == src {
         return;
@@ -1339,7 +1480,7 @@ unsafe fn mem_group_propagate(src: u16) {
     let ctime = nodes_at![src as usize].ctime;
     let mut cur = next;
     let mut guard = 0u32;
-    while cur != src && cur != NO_NODE && guard <= MAX_NODES as u32 {
+    while cur != src && cur != NO_NODE && guard <= NODES_CAP as u32 {
         let n = &mut nodes_at![cur as usize];
         n.data = data;
         n.size = size;
@@ -1418,8 +1559,8 @@ fn normalize_into(path: &str, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> 
     Ok(len)
 }
 
-unsafe fn step_component(cur: u16, comp: &[u8]) -> Result<u16, Error> {
-    if cur as usize >= MAX_NODES || !nodes_at![cur as usize].used {
+unsafe fn step_component(cur: u32, comp: &[u8]) -> Result<u32, Error> {
+    if cur as usize >= NODES_CAP || !nodes_at![cur as usize].used {
         return Err(Error::NotFound);
     }
     if !nodes_at![cur as usize].is_dir {
@@ -1447,7 +1588,7 @@ unsafe fn step_component(cur: u16, comp: &[u8]) -> Result<u16, Error> {
     find_child(cur, comp).ok_or(Error::NotFound)
 }
 
-fn lookup_norm_cred(norm: &[u8], auth: &AuthView) -> Result<u16, Error> {
+fn lookup_norm_cred(norm: &[u8], auth: &AuthView) -> Result<u32, Error> {
     let (m, rel) = mount::match_path(norm);
     unsafe {
         let mut cur = if m == 0 {
@@ -1474,7 +1615,7 @@ fn lookup_norm_cred(norm: &[u8], auth: &AuthView) -> Result<u16, Error> {
     }
 }
 
-fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
+fn lookup_norm(norm: &[u8]) -> Result<u32, Error> {
     lookup_norm_cred(norm, &AuthView::current())
 }
 
@@ -1549,7 +1690,7 @@ fn join_cwd(path: &[u8], out: &mut [u8; WORK_PATH]) -> Result<usize, Error> {
     Ok(pos + path.len())
 }
 
-fn parent_of_node(idx: u16) -> u16 {
+fn parent_of_node(idx: u32) -> u32 {
     if idx == 0 {
         return 0;
     }
@@ -1559,11 +1700,11 @@ fn parent_of_node(idx: u16) -> u16 {
     }
 }
 
-pub fn is_symlink(idx: u16) -> bool {
+pub fn is_symlink(idx: u32) -> bool {
     node(idx).map(|n| n.is_symlink).unwrap_or(false)
 }
 
-fn readlink_node(idx: u16, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
+fn readlink_node(idx: u32, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
     let n = node(idx).ok_or(Error::NotFound)?;
     if !n.is_symlink {
         return Err(Error::Invalid);
@@ -1596,7 +1737,7 @@ unsafe fn resolve_walk(
     follow_final: bool,
     want_parent: bool,
     name_out: &mut [u8; NAME_MAX],
-) -> Result<(u16, usize), Error> {
+) -> Result<(u32, usize), Error> {
     let bytes = path.as_bytes();
     if bytes.is_empty() {
         return Err(Error::NotFound);
@@ -1618,7 +1759,7 @@ unsafe fn resolve_walk(
         len = n;
     }
     let mut pos = 0usize;
-    let mut cur = 0u16;
+    let mut cur = 0u32;
     let mut depth = 0u32;
     let auth = AuthView::current();
     loop {
@@ -1711,14 +1852,14 @@ unsafe fn resolve_walk(
 }
 
 /// Resolve a path, following the final symlink (open/stat/execve/chdir).
-pub fn lookup_result(path: &str) -> Result<u16, Error> {
+pub fn lookup_result(path: &str) -> Result<u32, Error> {
     let mut name = [0u8; NAME_MAX];
     unsafe { resolve_walk(path, true, false, &mut name).map(|(idx, _)| idx) }
 }
 
 /// Resolve a path but return the final symlink itself when present
 /// (`lstat`, `readlink`, `unlink`, `rename` source).
-pub fn lookup_nofollow_result(path: &str) -> Result<u16, Error> {
+pub fn lookup_nofollow_result(path: &str) -> Result<u32, Error> {
     let mut name = [0u8; NAME_MAX];
     unsafe { resolve_walk(path, false, false, &mut name).map(|(idx, _)| idx) }
 }
@@ -1729,7 +1870,7 @@ pub fn lookup_nofollow_result(path: &str) -> Result<u16, Error> {
 pub unsafe fn resolve_parent(
     path: &str,
     name: &mut [u8; NAME_MAX],
-) -> Result<(u16, usize), Error> {
+) -> Result<(u32, usize), Error> {
     let (parent, n) = resolve_walk(path, true, true, name)?;
     if n == 0 {
         return Err(Error::Invalid);
@@ -1737,11 +1878,11 @@ pub unsafe fn resolve_parent(
     Ok((parent, n))
 }
 
-pub unsafe fn lookup(path: &str) -> Option<u16> {
+pub unsafe fn lookup(path: &str) -> Option<u32> {
     lookup_result(path).ok()
 }
 
-unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u16, &[u8]), Error> {
+unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u32, &[u8]), Error> {
     let pos = match norm.iter().rposition(|&b| b == b'/') {
         Some(p) => p,
         None => return Err(Error::Invalid),
@@ -1768,7 +1909,7 @@ unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u16, &[u8]), Error> {
 /// Read a directory's `system.posix_acl_default` value.  A corrupt value is an
 /// error: Linux fails creation (`posix_acl_create`) rather than silently
 /// falling back to umask-filtered mode bits.
-unsafe fn parent_default_acl(parent: u16) -> Result<Option<PosixAcl>, Error> {
+unsafe fn parent_default_acl(parent: u32) -> Result<Option<PosixAcl>, Error> {
     let n = node(parent).ok_or(Error::NotFound)?;
     if n.mount_id == 0 || n.dev != 0 {
         return Ok(None);
@@ -1791,7 +1932,7 @@ unsafe fn parent_default_acl(parent: u16) -> Result<Option<PosixAcl>, Error> {
 }
 
 /// Ownership for a new child: caller fsuid plus the setgid-parent group rule.
-unsafe fn new_child_owner(parent: u16, auth: &AuthView) -> (u32, u32) {
+unsafe fn new_child_owner(parent: u32, auth: &AuthView) -> (u32, u32) {
     let (pmode, pgid) = match node(parent) {
         Some(p) => (p.mode, p.gid),
         None => (0o755, auth.fsgid),
@@ -1813,7 +1954,7 @@ unsafe fn new_child_owner(parent: u16, auth: &AuthView) -> (u32, u32) {
 /// A setgid parent supplies the child group and keeps S_ISGID on new
 /// directories.
 unsafe fn new_child_meta_mode(
-    parent: u16,
+    parent: u32,
     is_dir: bool,
     requested: u16,
 ) -> Result<(u16, u32, u32), Error> {
@@ -1839,12 +1980,12 @@ unsafe fn new_child_meta_mode(
     Ok((mode, auth.fsuid, gid))
 }
 
-unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
+unsafe fn mkdir_step(cur: u32, comp: &[u8]) -> Result<u32, Error> {
     mkdir_step_mode(cur, comp, 0o777)
 }
 
-unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, Error> {
-    if cur as usize >= MAX_NODES || !nodes_at![cur as usize].used {
+unsafe fn mkdir_step_mode(cur: u32, comp: &[u8], requested: u16) -> Result<u32, Error> {
+    if cur as usize >= NODES_CAP || !nodes_at![cur as usize].used {
         return Err(Error::NotFound);
     }
     if !nodes_at![cur as usize].is_dir {
@@ -1909,10 +2050,10 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
     }
 }
 
-pub unsafe fn mkdir_p(path: &str) -> Result<u16, &'static str> {
+pub unsafe fn mkdir_p(path: &str) -> Result<u32, &'static str> {
     let mut buf = [0u8; PATH_MAX];
     let n = normalize_into(path, &mut buf).map_err(|_| "bad path")?;
-    let mut cur = 0u16;
+    let mut cur = 0u32;
     for comp in buf[1..n].split(|&b| b == b'/') {
         if comp.is_empty() {
             continue;
@@ -1923,7 +2064,7 @@ pub unsafe fn mkdir_p(path: &str) -> Result<u16, &'static str> {
 }
 
 /// Error-preserving directory creation for syscalls.
-pub unsafe fn mkdir_result(path: &str) -> Result<u16, Error> {
+pub unsafe fn mkdir_result(path: &str) -> Result<u32, Error> {
     mkdir_result_mode(path, 0o777)
 }
 
@@ -1931,7 +2072,7 @@ pub unsafe fn mkdir_result(path: &str) -> Result<u16, Error> {
 /// multi-level path use the usual 0777 & ~umask default.  Creation walks the
 /// parent path recursively, so a symlink in an intermediate component is
 /// followed exactly as it would be for open.
-pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u16, Error> {
+pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u32, Error> {
     let p = path.trim_end_matches('/');
     if p.is_empty() || p == "/" {
         return Ok(0);
@@ -1958,7 +2099,7 @@ pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u16, Error
     mkdir_one(parent, &name[..name_len], requested)
 }
 
-unsafe fn mkdir_one(parent: u16, name: &[u8], requested: u16) -> Result<u16, Error> {
+unsafe fn mkdir_one(parent: u32, name: &[u8], requested: u16) -> Result<u32, Error> {
     if let Ok(idx) = step_component(parent, name) {
         if is_dir(idx) {
             return Ok(idx);
@@ -2000,16 +2141,16 @@ unsafe fn mkdir_one(parent: u16, name: &[u8], requested: u16) -> Result<u16, Err
     }
 }
 
-pub unsafe fn create_file_p(path: &str) -> Result<u16, &'static str> {
+pub unsafe fn create_file_p(path: &str) -> Result<u32, &'static str> {
     create_file_result(path).map_err(|_| "create failed")
 }
 
-pub unsafe fn create_file_result(path: &str) -> Result<u16, Error> {
+pub unsafe fn create_file_result(path: &str) -> Result<u32, Error> {
     create_file_mode_result(path, 0o666)
 }
 
 /// `open(O_CREAT)` with the caller's requested mode, filtered by umask.
-pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16, Error> {
+pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u32, Error> {
     match lookup_nofollow_result(path) {
         Ok(idx) => {
             if is_dir(idx) {
@@ -2057,7 +2198,7 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16,
 
 /// Create a symbolic link at `linkpath`.  `target` is stored verbatim and is
 /// resolved later; it may be relative or absolute and may dangle.
-pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error> {
+pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u32, Error> {
     let tb = target.as_bytes();
     if tb.len() >= PATH_MAX {
         return Err(Error::NameTooLong);
@@ -2212,7 +2353,7 @@ pub unsafe fn hard_link_result(
             nodes_at![cur as usize].nlink = new_nlink;
             cur = nodes_at![cur as usize].link_next;
             guard += 1;
-            if cur == src || cur == NO_NODE || guard > MAX_NODES as u32 {
+            if cur == src || cur == NO_NODE || guard > NODES_CAP as u32 {
                 break;
             }
         }
@@ -2223,7 +2364,7 @@ pub unsafe fn hard_link_result(
 
 /// Read a symlink target.  `readlink(2)` returns the bytes without NUL and
 /// truncates to the caller's buffer rather than failing.
-pub fn readlink_result(idx: u16, out: &mut [u8]) -> Result<usize, Error> {
+pub fn readlink_result(idx: u32, out: &mut [u8]) -> Result<usize, Error> {
     if !is_symlink(idx) {
         return Err(Error::Invalid);
     }
@@ -2234,12 +2375,12 @@ pub fn readlink_result(idx: u16, out: &mut [u8]) -> Result<usize, Error> {
     Ok(take)
 }
 
-pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
+pub unsafe fn write_node(idx: u32, data: &[u8]) -> Result<(), &'static str> {
     write_node_result(idx, data).map_err(|_| "write failed")
-}unsafe fn notify_modify(idx: u16) {
+}unsafe fn notify_modify(idx: u32) {
     crate::inotify::notify(idx, crate::inotify::IN_MODIFY, 0, b"");
     let parent = nodes_at![idx as usize].parent;
-    if parent != NO_NODE && (parent as usize) < MAX_NODES {
+    if parent != NO_NODE && (parent as usize) < NODES_CAP {
         let mut name = [0u8; NAME_MAX];
         let n = name_of(&nodes_at![idx as usize]).len();
         name[..n].copy_from_slice(&name_of(&nodes_at![idx as usize])[..n]);
@@ -2249,15 +2390,15 @@ pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
 
 /// Data change on a memfs inode: mtime and ctime advance.  atime is left for
 /// explicit `utimensat`/create; FerrumOS does not implement read-atime updates.
-unsafe fn stamp_memfs_write(idx: u16) {
+unsafe fn stamp_memfs_write(idx: u32) {
     let now = crate::rtc::unix_seconds();
     nodes_at![idx as usize].mtime = now;
     nodes_at![idx as usize].ctime = now;
     mem_group_propagate(idx);
 }
 
-pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
-    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+pub unsafe fn write_node_result(idx: u32, data: &[u8]) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
@@ -2311,11 +2452,11 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
 }
 
 pub unsafe fn write_node_at_result(
-    idx: u16,
+    idx: u32,
     offset: u64,
     data: &[u8],
 ) -> Result<(), Error> {
-    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
@@ -2417,8 +2558,8 @@ pub unsafe fn write_node_at_result(
     Ok(())
 }
 
-pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
-    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+pub unsafe fn truncate_node_result(idx: u32, size: u64) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
@@ -2710,7 +2851,7 @@ pub unsafe fn mount_volume_flags(
 }
 
 unsafe fn mount_here(
-    idx: u16,
+    idx: u32,
     volume: usize,
     point: &str,
     kind: Option<FsKind>,
@@ -2804,7 +2945,7 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
         return Err(Error::Busy);
     }
     let idx = mount::root_node(m).ok_or(Error::Corrupt)?;
-    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::Corrupt);
     }
     if nodes_at![idx as usize].open_refs != 0 || mount::refs(m) != 0 {
@@ -2842,12 +2983,12 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
         nodes_at![idx as usize].uid = 0;
         nodes_at![idx as usize].gid = 0;
     }
-    for i in 0..MAX_NODES {
-        if i as u16 == idx {
+    for i in 0..NODES_CAP {
+        if i as u32 == idx {
             continue;
         }
         if nodes_at![i].used && nodes_at![i].mount_id == m {
-            nodes_at![i] = Node::new();
+            free_slot(i as u32);
         }
     }
     Ok(())
@@ -2928,17 +3069,17 @@ pub fn mount_count() -> usize {
 // ---------------------------------------------------------------------------
 
 /// True when a node slot is live (including an unlinked-but-open node).
-pub fn node_used(idx: u16) -> bool {
-    unsafe { (idx as usize) < MAX_NODES && nodes_at![idx as usize].used }
+pub fn node_used(idx: u32) -> bool {
+    unsafe { (idx as usize) < NODES_CAP && nodes_at![idx as usize].used }
 }
 
 /// Mount index backing a node, or `0` for the in-memory root/initrd tree.
-pub fn node_mount(idx: u16) -> Option<u8> {
+pub fn node_mount(idx: u32) -> Option<u8> {
     unsafe { node(idx).map(|n| n.mount_id) }
 }
 
 /// statfs/fstatfs data for the filesystem backing `idx` (mount 0 = memfs).
-pub fn statfs_node(idx: u16) -> Option<mount::StatFs> {
+pub fn statfs_node(idx: u32) -> Option<mount::StatFs> {
     let m = node_mount(idx)?;
     if m == 0 {
         Some(mount::mem_statfs())
@@ -2954,9 +3095,9 @@ pub fn statfs_path(path: &str) -> Result<mount::StatFs, Error> {
     statfs_node(idx).ok_or(Error::NotMounted)
 }
 
-pub fn node(idx: u16) -> Option<&'static Node> {
+pub fn node(idx: u32) -> Option<&'static Node> {
     unsafe {
-        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
             None
         } else {
             Some(&nodes_at![idx as usize])
@@ -2964,9 +3105,9 @@ pub fn node(idx: u16) -> Option<&'static Node> {
     }
 }
 
-pub fn node_mut(idx: u16) -> Option<&'static mut Node> {
+pub fn node_mut(idx: u32) -> Option<&'static mut Node> {
     unsafe {
-        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
             None
         } else {
             Some(&mut nodes_at![idx as usize])
@@ -2974,11 +3115,11 @@ pub fn node_mut(idx: u16) -> Option<&'static mut Node> {
     }
 }
 
-pub fn node_name(idx: u16) -> &'static [u8] {
+pub fn node_name(idx: u32) -> &'static [u8] {
     node(idx).map(name_of).unwrap_or(b"?")
 }
 
-pub fn first_child(dir: u16) -> u16 {
+pub fn first_child(dir: u32) -> u32 {
     unsafe {
         let Some(n) = node(dir) else { return NO_NODE };
         if !n.is_dir {
@@ -3011,15 +3152,15 @@ pub fn first_child(dir: u16) -> u16 {
     }
 }
 
-pub fn next_sibling(idx: u16) -> u16 {
+pub fn next_sibling(idx: u32) -> u32 {
     node(idx).map(|n| n.next_sibling).unwrap_or(NO_NODE)
 }
 
-pub fn is_dir(idx: u16) -> bool {
+pub fn is_dir(idx: u32) -> bool {
     node(idx).map(|n| n.is_dir).unwrap_or(false)
 }
 
-pub fn size(idx: u16) -> u64 {
+pub fn size(idx: u32) -> u64 {
     unsafe {
         if let Some(n) = node(idx) {
             if n.mount_id != 0 && !n.is_dir {
@@ -3034,7 +3175,7 @@ pub fn size(idx: u16) -> u64 {
     0
 }
 
-pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
+pub fn stat_info(idx: u32) -> Option<mount::StatInfo> {
     let n = node(idx)?;
     if n.dev != 0 {
         let (mode, _, ino) = crate::devfs::stat_node(idx)?;
@@ -3087,7 +3228,7 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
     })
 }
 
-pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
+pub fn data_slice(idx: u32) -> Option<&'static [u8]> {
     let n = node(idx)?;
     unsafe { Some(core::slice::from_raw_parts(n.data, n.size as usize)) }
 }
@@ -3568,7 +3709,7 @@ unsafe fn pc_insert_locked(
 
 /// Page-cache identity for `idx`; `None` for memfs/initrd, directories and
 /// deleted-but-open nodes.
-unsafe fn pc_key(idx: u16) -> Option<(u8, u32, u64)> {
+unsafe fn pc_key(idx: u32) -> Option<(u8, u32, u64)> {
     let n = node(idx)?;
     if n.mount_id == 0 || n.is_dir || n.dev != 0 || n.deleted {
         return None;
@@ -3578,7 +3719,7 @@ unsafe fn pc_key(idx: u16) -> Option<(u8, u32, u64)> {
 }
 
 /// True when reads/faults of this node use the bounded page cache.
-pub fn node_cacheable(idx: u16) -> bool {
+pub fn node_cacheable(idx: u32) -> bool {
     unsafe { pc_key(idx).is_some() }
 }
 
@@ -3614,7 +3755,7 @@ unsafe fn pc_read_backing(
 
 /// Fetch a page for a user mapping and pin it (`refs += 1`).  The caller must
 /// later call [`pagecache_put`] exactly once for this reference.
-pub unsafe fn pagecache_get_page(idx: u16, page: u64) -> Option<u64> {
+pub unsafe fn pagecache_get_page(idx: u32, page: u64) -> Option<u64> {
     let file_size = size(idx);
     pagecache_get_page_sized(idx, page, file_size)
 }
@@ -3622,7 +3763,7 @@ pub unsafe fn pagecache_get_page(idx: u16, page: u64) -> Option<u64> {
 /// `pagecache_get_page` with a size the caller already read (the buffered read
 /// path avoids one `stat` per 4 KiB page under TCG).
 pub unsafe fn pagecache_get_page_sized(
-    idx: u16,
+    idx: u32,
     page: u64,
     file_size: u64,
 ) -> Option<u64> {
@@ -3685,7 +3826,7 @@ pub unsafe fn pagecache_get_page_sized(
 
 /// True when a page is resident in the bounded cache.  Does not pin or fill;
 /// used by fault-around to map a cluster cheaply.
-pub unsafe fn pagecache_present(idx: u16, page: u64) -> bool {
+pub unsafe fn pagecache_present(idx: u32, page: u64) -> bool {
     let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else {
         return false;
     };
@@ -3694,7 +3835,7 @@ pub unsafe fn pagecache_present(idx: u16, page: u64) -> bool {
 }
 
 /// Pin an already-resident page for a kernel copy.  Misses do not fill.
-pub unsafe fn pagecache_pin(idx: u16, page: u64) -> Option<u64> {
+pub unsafe fn pagecache_pin(idx: u32, page: u64) -> Option<u64> {
     let (mount_id, mount_gen, file_id) = pc_key(idx)?;
     let _g = PC_LOCK.lock();
     let (slot, _) = pc_locate(mount_id, mount_gen, file_id, page);
@@ -3752,7 +3893,7 @@ unsafe fn pc_insert_unreferenced(
 /// that is full of referenced/dirty pages.  Bounded by `PC_RA_BATCH_PAGES`
 /// and the file size; callers must not pass a range outside the file.
 pub unsafe fn pagecache_readahead(
-    idx: u16,
+    idx: u32,
     first_page: u64,
     pages: u64,
     file_size: u64,
@@ -3844,7 +3985,7 @@ pub unsafe fn pagecache_readahead(
 
 /// Fill up to `pages` following pages.  Compatibility wrapper for callers
 /// that only want a conservative fixed lookahead.
-pub unsafe fn pagecache_prefetch(idx: u16, first_page: u64, pages: u64, file_size: u64) {
+pub unsafe fn pagecache_prefetch(idx: u32, first_page: u64, pages: u64, file_size: u64) {
     let _ = pagecache_readahead(idx, first_page, pages.min(PC_RA_BATCH_PAGES), file_size);
 }
 
@@ -4054,7 +4195,7 @@ pub unsafe fn pagecache_sync_range(pml4: u64, addr: u64, len: usize) -> Result<(
 /// Drop clean, unreferenced pages for a file range.  Dirty pages and pages
 /// with live mappings are kept: this is the safe subset of `FADV_DONTNEED`.
 /// Returns the number of pages returned to the PMM.
-pub unsafe fn pagecache_drop_clean(idx: u16, first_page: u64, pages: u64) -> u64 {
+pub unsafe fn pagecache_drop_clean(idx: u32, first_page: u64, pages: u64) -> u64 {
     let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else {
         return 0;
     };
@@ -4090,7 +4231,7 @@ pub unsafe fn pagecache_drop_clean(idx: u16, first_page: u64, pages: u64) -> u64
 
 /// Invalidate all pages for a node (write/unlink/rename content hazard).
 /// Pages with live mappings are marked removed and freed by the last put.
-pub unsafe fn pagecache_invalidate_node(idx: u16) {
+pub unsafe fn pagecache_invalidate_node(idx: u32) {
     let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
     let mut free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     {
@@ -4127,7 +4268,7 @@ pub unsafe fn pagecache_invalidate_node(idx: u16) {
 
 /// Invalidate pages at or beyond `new_size`, and zero the tail of the page
 /// that contains the new EOF.  Called after the filesystem truncate succeeds.
-pub unsafe fn pagecache_truncate_node(idx: u16, new_size: u64) {
+pub unsafe fn pagecache_truncate_node(idx: u32, new_size: u64) {
     let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
     let keep_page = new_size / PC_PAGE_SIZE;
     let tail = (new_size % PC_PAGE_SIZE) as usize;
@@ -4281,7 +4422,7 @@ fn get_next_ra_size(cur: u32, max: u32) -> u32 {
 /// `get_init_ra_size` to the 256 KiB cap.  A window that cannot be admitted
 /// because the cache is full halves the cap (AIMD) instead of thrashing.
 unsafe fn pagecache_ra_after_read(
-    idx: u16,
+    idx: u32,
     offset: u64,
     done: usize,
     ra: &mut crate::sched::fdtable::RaState,
@@ -4357,7 +4498,7 @@ unsafe fn pagecache_ra_after_read(
 /// per-open-file lookahead runs only afterwards.  Kernel-internal callers
 /// that pass `None` get no speculative I/O.
 unsafe fn read_at_cached_inner(
-    idx: u16,
+    idx: u32,
     offset: u64,
     out: &mut [u8],
     ra: Option<&mut crate::sched::fdtable::RaState>,
@@ -4411,7 +4552,7 @@ unsafe fn read_at_cached_inner(
     Ok(done)
 }
 
-unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+unsafe fn read_at_cached(idx: u32, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     read_at_cached_inner(idx, offset, out, None)
 }
 
@@ -4419,7 +4560,7 @@ unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize,
 /// Used by the Linux `read`/`pread64` file path; `dup`/`fork` share `ra`
 /// because they share the open file description.
 pub unsafe fn read_at_ra(
-    idx: u16,
+    idx: u32,
     offset: u64,
     out: &mut [u8],
     ra: &mut crate::sched::fdtable::RaState,
@@ -4440,11 +4581,11 @@ pub unsafe fn read_at_ra(
     read_at_result(idx, offset, out)
 }
 
-pub unsafe fn read_at(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, &'static str> {
+pub unsafe fn read_at(idx: u32, offset: u64, out: &mut [u8]) -> Result<usize, &'static str> {
     read_at_result(idx, offset, out).map_err(|_| "read failed")
 }
 
-pub unsafe fn read_at_result(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+pub unsafe fn read_at_result(idx: u32, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     let n = node(idx).ok_or(Error::NotFound)?;
     if n.is_dir {
         return Err(Error::IsDirectory);
@@ -4467,7 +4608,7 @@ pub unsafe fn read_at_result(idx: u16, offset: u64, out: &mut [u8]) -> Result<us
     Ok(nread)
 }
 
-pub fn path_string(idx: u16, out: &mut [u8]) -> usize {
+pub fn path_string(idx: u32, out: &mut [u8]) -> usize {
     unsafe {
         let mut parts: [&[u8]; 16] = [b""; 16];
         let mut n = 0;
@@ -4502,9 +4643,9 @@ pub fn path_string(idx: u16, out: &mut [u8]) -> usize {
 // Open-file references (used to make umount report EBUSY)
 // ---------------------------------------------------------------------------
 
-pub fn open_ref(idx: u16) {
+pub fn open_ref(idx: u32) {
     unsafe {
-        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
             return;
         }
         nodes_at![idx as usize].open_refs = nodes_at![idx as usize].open_refs.saturating_add(1);
@@ -4515,9 +4656,9 @@ pub fn open_ref(idx: u16) {
     }
 }
 
-pub fn release_ref(idx: u16) {
+pub fn release_ref(idx: u32) {
     unsafe {
-        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
             return;
         }
         nodes_at![idx as usize].open_refs = nodes_at![idx as usize].open_refs.saturating_sub(1);
@@ -4543,8 +4684,8 @@ pub unsafe fn reset_tmp() {
             let data = nodes_at![cur as usize].data;
             if nodes_at![cur as usize].writable && !data.is_null() {
                 let mut shared = false;
-                for j in 0..MAX_NODES {
-                    if j as u16 != cur
+                for j in 0..NODES_CAP {
+                    if j as u32 != cur
                         && nodes_at![j].used
                         && nodes_at![j].data == data
                     {
@@ -4556,7 +4697,7 @@ pub unsafe fn reset_tmp() {
                     heap::kfree(data);
                 }
             }
-            nodes_at![cur as usize] = Node::new();
+            free_slot(cur);
         }
         cur = next;
     }
@@ -4664,13 +4805,7 @@ pub fn selftest_ok() -> bool {
 }
 
 pub fn count_nodes() -> usize {
-    unsafe {
-        let mut n = 0usize;
-        for i in 0..MAX_NODES {
-            if nodes_at![i].used {
-                n += 1;
-            }
-        }
-        n
-    }
+    // `NODES_USED` is exact by construction; scanning the (up to 2^18 entry)
+    // table on every `mem` invocation is unnecessary.
+    unsafe { NODES_USED }
 }
