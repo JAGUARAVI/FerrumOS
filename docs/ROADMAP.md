@@ -44,8 +44,8 @@ At the tree used for this consolidation:
   KMS and a Vulkan probe.
 - Native desktop and minimal Wayland compositor, opt-in master/stack tiling
   M1, in-tree native browser with TLS/HTTP2, a real non-headless Firefox
-  toplevel with a local three-colour page, GTK3/GTK4 windows; the native
-  Settings GUI is a separate pending branch.
+  toplevel with a local three-colour page, GTK3/GTK4 windows, and the native
+  four-pane Settings GUI in the optional desktop image.
 - Security: DAC/credentials, ACL-aware VFS checks, capabilities, seccomp
   strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP and Linux ASLR
   M1 (bounded stack/mmap/PIE/ld.so randomization). No KPTI, native ASLR/KASLR,
@@ -163,7 +163,8 @@ prototypes and recommended this order:
   DRM atomic/planes/vblank, libinput/udev/seatd/logind and Xwayland.  The
   bounded Hyprland-class tiling M1 is landed (master/stack, four workspaces,
   gaps/borders, keybinds, QMP pixels); it is not Hyprland parity.  The native
-  Settings GUI is the next desktop slice.  See ledger T34.
+  Settings GUI M1 (System/Network/Appearance/About) is landed.  See ledger
+  T34/T47.
 
 ## P5 — networking
 
