@@ -124,6 +124,19 @@ mapped a blank `xdg_toplevel`; QMP scanout pixels exist inside the mapped
 rectangle.  This is **not** a page-render, network, input, NSS-trust, Zen,
 GTK-desktop or GPU claim.
 
+### Content sandbox (2026-11-25)
+
+The non-headless `about:blank` window now runs e10s with
+`security.sandbox.content.level=3`.  `moz-launch` does not set
+`MOZ_DISABLE_CONTENT_SANDBOX` or `MOZ_FORCE_DISABLE_E10S`; the harness reads the
+live content process's `/proc/<pid>/status` and requires `Seccomp: 2` plus
+`NoNewPrivs: 1`, and records the `MOZ_SANDBOX_LOGGING` policy/tsync lines.  The
+committed frame has 52 sandboxed tasks and a QMP 1280x800 toplevel.  The local
+`file:///disk/window-page.html` stage still launches
+`moz-launch --ferrum-singleprocess` because e10s content paint is not working;
+that stage explicitly makes no sandbox claim.  GPU sandbox/process remain
+disabled.  QEMU TCG only; this is not network/TLS/NSS/Zen/GPU parity.
+
 **Merged-main status (2026-11-25): PASS.** `make test-firefox-window` on the
 merged auth/browser/network/fork main (kernel 13,716,064 B) mapped the real
 Firefox toplevel: 1280x800 scanout, `title="Mozilla Firefox"`,

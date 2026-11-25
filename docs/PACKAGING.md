@@ -375,7 +375,7 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | AR9271/ath9k_htc M0 scaffold + ClearBSD firmware blob (not in the default image) | `kernel/src/wifi.rs`/`usb_wifi.rs` + `system/firmware` | **Optional/hardware-blocked**; no association or usable netdev interface |
 | In-tree native browser | initrd | **Base** (the shipping `/bin/browser`), not a package |
 | Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
-| Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package |
+| Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package. about:blank runs content sandbox level 3 (seccomp-bpf/broker; live `Seccomp: 2`/`NoNewPrivs: 1`); local-page stage is an explicit single-process render fallback |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
 | Editor / basic file tools | **Base** | `/bin/edit` (nano-compatible TUI) plus `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`, `which` and `less`; `make test-userland` drives them through real PTYs on BIOS+UEFI |
@@ -481,8 +481,10 @@ xz -6 -T2 -c build/ferrum-firefox-alpha.img > ferrum-0.1.0-alpha.1-test-firefox-
 ```
 
 This image is **not** a package and not a Firefox parity claim.  The committed
-evidence covers `about:blank` and a local three-colour page in a real Wayland
-toplevel; there is no network-page, Zen, X11, GPU or physical-hardware claim.
+evidence covers `about:blank` (content sandbox level 3: seccomp-bpf + broker,
+live `Seccomp: 2`/`NoNewPrivs: 1`) and a local three-colour page in a real
+Wayland toplevel (explicit single-process render fallback, no sandbox claim);
+there is no network-page, Zen, X11, GPU or physical-hardware claim.
 See [COMPAT.md](COMPAT.md) and `tests/firefox/README.md`.
 
 Package tarball (real optional packages, built from the current binaries):

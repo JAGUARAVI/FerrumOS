@@ -255,10 +255,17 @@ The user's explicit steering for this repository:
   `make test-firefox-window-page` stage loads the local
   `file:///disk/window-page.html` fixture in the same non-headless toplevel and
   proves its three large red/green/blue blocks, white band and dark text from
-  QMP pixels.  The disposable window profile bypasses Firefox's first-run
-  Terms-of-Use/data-reporting modal (its subdialog does not paint and its 50%
-  backdrop would dim the page).  Neither stage is a network/TLS/NSS/input/
-  Zen/WebKit/Chrome or physical-hardware claim. Firefox 160.0.1
+  QMP pixels.  The about:blank window runs the real Linux content sandbox at
+  level 3 (seccomp-bpf + broker): the live `Web Content` leader reports
+  `Seccomp: 2` and `NoNewPrivs: 1`, `MOZ_DISABLE_CONTENT_SANDBOX`/
+  `MOZ_FORCE_DISABLE_E10S` are unset, and the recorded frame has 52 sandboxed
+  tasks.  The local-page stage keeps its explicit single-process render
+  fallback because e10s content paint is not working; that path makes no
+  sandbox claim.  GPU sandbox/process remain disabled.  The disposable window
+  profile bypasses Firefox's first-run Terms-of-Use/data-reporting modal (its
+  subdialog does not paint and its 50% backdrop would dim the page).  Neither
+  stage is a network/TLS/NSS/input/Zen/WebKit/Chrome or physical-hardware
+  claim. Firefox 160.0.1
   `firefox-bin --version` passes on the tested BIOS + virtio-blk + FFS2 and
   BIOS + ATA paths and
   Firefox gets a writable profile; the NSS SQL DB is staged and

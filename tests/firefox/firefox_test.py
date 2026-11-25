@@ -1536,6 +1536,7 @@ def run_window_stage(image: str, timeout: float,
                                f"within {WINDOW_PAGE_SETTLE:.0f}s: {last_error}")
                 continue
             break
+        report.pop("page_last_error", None)
         report["pixels"] = proof
         report["png"] = png_path
         report["png_sha256"] = file_sha256(png_path)
