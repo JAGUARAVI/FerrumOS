@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Assemble the FerrumOS alpha QEMU release assets.
+
+This script is deliberately separate from the build and test harness: it never
+runs a QEMU test and it never treats a missing image as success.  The release
+gate is `make test`, the subsystem suites and `make verify`; this tool only
+packages images that already exist or that it can build with `make`.
+
+Default output (build/release/<tag>/):
+
+  ferrum-alpha1-bios.img.xz
+  ferrum-alpha1-uefi.img.xz
+  ferrum-alpha1-firefox-bios.img.xz
+  ferrum-alpha1-packages.tar.xz        (when --packages is supplied)
+  ferrum-alpha1-host-tools.tar.xz
+  SHA256SUMS
+  RELEASE-NOTES.md
+  README-alpha.md
+
+The Firefox image is the disposable 2 GiB non-headless window image built by
+tests/firefox/window_image.py.  It contains the pinned Firefox 160.0.1 bundle
+and the host library closure; it is a test image, not the lean base image.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, "build")
+DEFAULT_DIST = os.path.join(BUILD, "release")
+BIOS = os.path.join(BUILD, "ferrum-bios.img")
+UEFI = os.path.join(BUILD, "ferrum-uefi.img")
+FIREFOX = os.path.join(BUILD, "firefox-window-bios.img")
+HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+
+
+def log(msg: str) -> None:
+    print(f"alpha-release: {msg}", flush=True)
+
+
+def die(msg: str) -> "NoReturn":
+    print(f"alpha-release: error: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def run(cmd: list[str], *, dry_run: bool = False, capture: bool = False) -> str:
+    if dry_run:
+        log("would run: " + " ".join(cmd))
+        return ""
+    log("run: " + " ".join(cmd))
+    r = subprocess.run(cmd, cwd=ROOT, text=True,
+                       capture_output=capture, check=False)
+    if r.returncode != 0:
+        if capture:
+            sys.stderr.write(r.stdout or "")
+            sys.stderr.write(r.stderr or "")
+        die(f"command failed ({r.returncode}): {' '.join(cmd)}")
+    return (r.stdout or "") if capture else ""
+
+
+def require_file(path: str, why: str) -> None:
+    if not os.path.isfile(path):
+        die(f"missing {path} ({why})")
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024.0
+    return f"{n:.1f} GiB"
+
+
+def compress_xz(src: str, dst: str, level: int, dry_run: bool) -> None:
+    # Keep the uncompressed image for the next run and let the operator
+    # delete it.  -T0 uses every core; the write goes to a temporary file so
+    # an interrupted run never leaves a half-written asset behind.
+    if os.path.exists(dst):
+        os.unlink(dst)
+    tmp = dst + ".part"
+    if dry_run:
+        log(f"would write {dst} from {src}")
+        return
+    with open(tmp, "wb") as out:
+        r = subprocess.run(["xz", "-T0", f"-{level}", "-c", src],
+                           cwd=ROOT, stdout=out, stderr=subprocess.PIPE,
+                           check=False)
+    if r.returncode != 0:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        die(f"xz failed: {r.stderr.decode('utf-8', 'replace')}")
+    os.replace(tmp, dst)
+    log(f"{os.path.basename(dst)}: {human_size(os.path.getsize(dst))} "
+        f"(from {human_size(os.path.getsize(src))})")
+
+
+def build_base(dry_run: bool, jobs: int | None) -> None:
+    j = str(jobs or os.cpu_count() or 1)
+    run(["make", "-j" + j], dry_run=dry_run)
+    require_file(BIOS, "base BIOS image")
+    require_file(UEFI, "base UEFI image")
+
+
+def build_firefox(dry_run: bool) -> str:
+    bundle = os.path.join(ROOT, "compat", "firefox", "cache", "firefox",
+                          "firefox-bin")
+    if not os.path.isfile(bundle):
+        die("no pinned Firefox bundle at compat/firefox/cache/firefox; "
+            "run compat/firefox/fetch.sh and stage-libs.py, or pass "
+            "--skip-firefox")
+    out = os.path.join(BUILD, "ferrum-alpha1-firefox-bios.img")
+    code = (
+        "import sys;"
+        f"sys.path.insert(0, {os.path.join(ROOT, 'tests', 'firefox')!r});"
+        "import window_image;"
+        f"print(window_image.ensure_image(out={out!r}, rebuild=True))"
+    )
+    run([sys.executable, "-c", code], dry_run=dry_run)
+    require_file(out, "Firefox window test image")
+    return out
+
+
+def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> None:
+    """entries: (host_path_or_dir, arcname).  Deterministic metadata."""
+    if dry_run:
+        log(f"would write {dst} with {len(entries)} entries")
+        return
+    tmp = dst + ".part"
+    skip = {os.path.abspath(dst), os.path.abspath(tmp)}
+    with tarfile.open(tmp, "w:xz", preset=6) as tf:
+        for host, arc in entries:
+            def add(path: str, name: str) -> None:
+                if os.path.abspath(path) in skip:
+                    return
+                ti = tf.gettarinfo(path, arcname=name)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                ti.mtime = 0
+                if ti.isdir():
+                    tf.addfile(ti)
+                elif ti.isfile():
+                    with open(path, "rb") as f:
+                        tf.addfile(ti, f)
+                else:
+                    # Symlinks are meaningful for host tools only; preserve
+                    # them rather than silently dereferencing.
+                    tf.addfile(ti)
+            if os.path.isdir(host):
+                for base, dirs, files in os.walk(host):
+                    dirs.sort()
+                    rel = os.path.relpath(base, host)
+                    name = arc if rel == "." else arc + "/" + rel.replace(os.sep, "/")
+                    add(base, name)
+                    for f in sorted(files):
+                        add(os.path.join(base, f), name + "/" + f)
+            else:
+                add(host, arc)
+    os.replace(tmp, dst)
+    log(f"{os.path.basename(dst)}: {human_size(os.path.getsize(dst))}")
+
+
+def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
+                tests: str | None) -> None:
+    lines = [
+        f"# FerrumOS {tag} — QEMU testing release",
+        "",
+        "This is the first **testing** alpha of FerrumOS, a from-scratch x86_64",
+        "operating system. It boots under QEMU BIOS and UEFI with a native",
+        "freestanding userland, the native ABI, a Linux ABI compatibility layer,",
+        "a native Wayland desktop/compositor, a native browser and a native",
+        "package manager. It is not a Linux distribution and does not use a Linux",
+        "VM.",
+        "",
+        "## Assets",
+        "",
+    ]
+    for name, desc in assets:
+        lines.append(f"- `{name}` — {desc}")
+    lines += [
+        "",
+        "## What is in this build",
+        "",
+        "- Native shell, coreutils-style tools, **edit** TUI editor and pager.",
+        "- Native Wayland desktop with launcher, panel, terminal, browser and the",
+        "  opt-in master/stack tiling mode (`--tiling`).",
+        "- Native Settings app and `settings` CLI backed by the same store.",
+        "- Native browser with in-tree Boa JavaScript; no Blink/WebKit/GTK.",
+        "- Linux ABI: static/dynamic glibc, pthreads, namespaces, seccomp,",
+        "  signals, PTY, auth/setuid, sockets and epoll.",
+        "- Native IPv4/IPv6 stack, DHCP, DNS, TCP/UDP, e1000/e1000e/virtio-net/",
+        "  RTL8139 and bounded network-control ABI.",
+        "- FFS2 with COW metadata, snapshots, permissions and hostfs/fsck tools.",
+        "- The Firefox asset is a **test image**: the real Firefox 160.0.1",
+        "  binary through the Linux ABI in a non-headless Wayland window. It is",
+        "  not Firefox render/network/Zen parity and not part of the base image.",
+        "",
+        "## Evidence and limits",
+        "",
+        tests or ("The release was assembled from a tree whose test evidence is "
+                  "recorded in docs/AGENT_LEDGER.md. A test that was not run is "
+                  "not evidence."),
+        "",
+        "Known limits: QEMU/TCG evidence only; no physical-hardware validation;",
+        "no WiFi, VLAN, MSI-X networking, offloads or multi-NIC unless the",
+        "release notes say otherwise; no GBM/EGL/DRM-atomic/vblank/layer-shell;",
+        "Firefox content sandbox and GPU process limits are stated in the",
+        "sandbox evidence; no claim of Linux or Firefox parity.",
+        "",
+        "## Boot",
+        "",
+        "```",
+        "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
+        "  -drive file=ferrum-alpha1-bios.img,format=raw,if=ide",
+        "```",
+        "",
+        "UEFI needs OVMF (`OVMF_CODE.4m.fd`/`OVMF_VARS.4m.fd`) and the UEFI image.",
+        "The Firefox image is larger and needs `-m 2048` plus the test harness",
+        "documented in tests/firefox/README.md.",
+        "",
+        "## SHA-256",
+        "",
+        "Verify every asset with `sha256sum -c SHA256SUMS`.",
+        "",
+    ]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+
+
+def write_readme(path: str, tag: str) -> None:
+    with open(path, "w") as f:
+        f.write(f"""# FerrumOS {tag}
+
+This directory contains the release assets. Start with `RELEASE-NOTES.md` and
+verify `SHA256SUMS` before booting. The BIOS/UEFI images are the base system;
+the Firefox image is a larger disposable test image. Use QEMU; this is not a
+physical-hardware release.
+
+The repository is the source of truth. `docs/AGENT_LEDGER.md` records which
+tests were actually run, and `docs/BUILDING.md` explains how to rebuild.
+""")
+
+
+def publish(tag: str, title: str, notes: str, dist: str,
+            assets: list[str], dry_run: bool) -> None:
+    cmd = ["gh", "release", "create", tag, "--prerelease",
+           "--title", title, "--notes-file", notes]
+    if dry_run:
+        cmd.append("--draft")
+    cmd += assets
+    run(cmd, dry_run=dry_run)
+    if not dry_run:
+        out = run(["gh", "release", "view", tag, "--json",
+                   "assets,url,isPrerelease"], capture=True)
+        log("published: " + out.strip())
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--tag", default="v0.1.0-alpha1")
+    ap.add_argument("--title", default="FerrumOS 0.1.0-alpha1 — QEMU testing release")
+    ap.add_argument("--dist", default=None)
+    ap.add_argument("--jobs", type=int, default=None)
+    ap.add_argument("--xz-level", type=int, default=6)
+    ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--skip-firefox", action="store_true")
+    ap.add_argument("--skip-host-tools", action="store_true")
+    ap.add_argument("--packages", default=None,
+                    help="directory of .fpkg files plus index.json")
+    ap.add_argument("--tests", default=None,
+                    help="path to a text file summarising the final gates")
+    ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    dist = a.dist or os.path.join(DEFAULT_DIST, a.tag)
+    if not a.dry_run:
+        os.makedirs(dist, exist_ok=True)
+    log(f"tag={a.tag} dist={dist}")
+
+    if not a.skip_build:
+        build_base(a.dry_run, a.jobs)
+    require_file(BIOS, "base BIOS image")
+    require_file(UEFI, "base UEFI image")
+    if not a.skip_firefox:
+        firefox = build_firefox(a.dry_run)
+    else:
+        firefox = None
+
+    assets: list[tuple[str, str]] = []
+
+    def add_image(src: str, name: str, desc: str) -> str:
+        dst = os.path.join(dist, name)
+        compress_xz(src, dst, a.xz_level, a.dry_run)
+        assets.append((name, desc))
+        return dst
+
+    add_image(BIOS, "ferrum-alpha1-bios.img.xz",
+              "base system, BIOS boot (q35, TCG)")
+    add_image(UEFI, "ferrum-alpha1-uefi.img.xz",
+              "base system, UEFI boot (OVMF)")
+    if firefox:
+        add_image(firefox, "ferrum-alpha1-firefox-bios.img.xz",
+                  "non-headless Firefox 160.0.1 Wayland test image (BIOS)")
+
+    if a.packages:
+        pdir = os.path.abspath(a.packages)
+        if not os.path.isdir(pdir):
+            die(f"packages directory missing: {pdir}")
+        pkg_dst = os.path.join(dist, "ferrum-alpha1-packages.tar.xz")
+        write_tar_xz(pkg_dst, [(pdir, "packages")], a.dry_run)
+        assets.append(("ferrum-alpha1-packages.tar.xz",
+                       "optional .fpkg packages and index"))
+
+    if not a.skip_host_tools:
+        tools = []
+        if os.path.isfile(HOSTFS):
+            tools.append((HOSTFS, "hostfs"))
+        for name in ("ffs2-read", "ffs2-write", "fsck.ffs2"):
+            p = os.path.join(ROOT, "ffs2", "target", "release", name)
+            if os.path.isfile(p):
+                tools.append((p, name))
+        if tools:
+            tmp = tempfile.mkdtemp(prefix="ferrum-alpha-tools-")
+            stage = os.path.join(tmp, "host-tools")
+            os.makedirs(stage)
+            for src, name in tools:
+                shutil.copy2(src, os.path.join(stage, name))
+            readme = os.path.join(stage, "README.txt")
+            with open(readme, "w") as f:
+                f.write("FerrumOS host tools (Linux x86_64).\n"
+                        "hostfs: inspect/edit raw FFS2 images.\n"
+                        "ffs2-read/ffs2-write/fsck.ffs2: host FFS2 core.\n")
+            tools_dst = os.path.join(dist, "ferrum-alpha1-host-tools.tar.xz")
+            write_tar_xz(tools_dst, [(stage, "ferrum-host-tools")], a.dry_run)
+            assets.append(("ferrum-alpha1-host-tools.tar.xz",
+                           "hostfs + FFS2 host tools"))
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            log("host tools not built; skipping host-tools asset")
+
+    notes = os.path.join(dist, "RELEASE-NOTES.md")
+    tests_text = None
+    if a.tests:
+        with open(a.tests) as f:
+            tests_text = f.read().strip()
+    if not a.dry_run:
+        write_notes(notes, a.tag, assets, tests_text)
+        write_readme(os.path.join(dist, "README-alpha.md"), a.tag)
+
+    sums = os.path.join(dist, "SHA256SUMS")
+    if not a.dry_run:
+        rows = []
+        for name, _ in assets:
+            p = os.path.join(dist, name)
+            require_file(p, "release asset")
+            rows.append(f"{sha256_file(p)}  {name}")
+        with open(sums, "w") as f:
+            f.write("\n".join(sorted(rows)) + "\n")
+        log("SHA256SUMS:\n" + "\n".join(sorted(rows)))
+
+    upload = [os.path.join(dist, n) for n, _ in assets]
+    upload += [notes, os.path.join(dist, "README-alpha.md"), sums]
+    if a.publish:
+        publish(a.tag, a.title, notes, dist, upload, a.dry_run)
+    else:
+        log("not publishing; pass --publish after the release gate passes")
+        log("assets: " + ", ".join(os.path.basename(p) for p in upload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
