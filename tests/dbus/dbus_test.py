@@ -433,7 +433,7 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
         # Signal monitor (separate process) then Kick the demo.
         s.serial.send(
             f"spawn /disk/bin/dbus --address {ADDR} monitor --count 1 "
-            "--interface org.ferrum.Demo --member Pinged")
+            "--timeout 180 --interface org.ferrum.Demo --member Pinged")
         ready = s.serial.read_until(b"DBUS-MONITOR-READY", 60)
         ready += wait_prompt(s, 20)
         transcript.append(ready)
@@ -442,7 +442,9 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
         s.serial.send(
             f"run /disk/bin/dbus --address {ADDR} call org.ferrum.Demo "
             "/org/ferrum/Demo org.ferrum.Demo.Kick s:ping")
-        mon = s.serial.read_until(b"DBUS-MONITOR-DONE", 60)
+        # The monitor's deadline must outlast TCG process startup; the
+        # signal assertion itself is unchanged and still must arrive.
+        mon = s.serial.read_until(b"DBUS-MONITOR-DONE", 200)
         mon += wait_prompt(s, 30)
         transcript.append(mon)
         if b"DBUS-MONITOR type=signal" not in mon or b'member=Pinged' not in mon:
