@@ -47,6 +47,9 @@ At the tree used for this consolidation:
   M1, in-tree native browser with TLS/HTTP2, a real non-headless Firefox
   toplevel with a local three-colour page, GTK3/GTK4 windows, and the native
   four-pane Settings GUI in the optional desktop image.
+- Native `cp`/`mv`/`rm`/`mkdir`/`rmdir`/`touch`/`find`/`which`/`less` and
+  the nano-compatible `edit` TUI, driven through real PTYs on BIOS+UEFI by
+  `make test-userland`.
 - Security: DAC/credentials, ACL-aware VFS checks, capabilities, seccomp
   strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP and Linux ASLR
   M1 (bounded stack/mmap/PIE/ld.so randomization). No KPTI, native ASLR/KASLR,

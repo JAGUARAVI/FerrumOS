@@ -69,7 +69,7 @@ These are the missing features this alpha does not pretend to have:
 13. no free-space estimate before touching the tree (the install can still fail with `ENOSPC`; handled failures roll back);
 14. no package database beyond per-package manifests, and a hard 31-package ceiling;
 15. no `fsync` call (FFS2's synchronous COW commit is the current durability story);
-16. no settings daemon; the Settings CLI is base, the Settings GUI ships in the optional desktop test image and the editor is a separate pending branch.
+16. no settings daemon; the Settings CLI is base, the Settings GUI ships in the optional desktop test image and the native editor/file tools are base.
 
 The practical consequence is that v1 is a **local, trusted, root-run package
 format**.  It is suitable for a demo package and for optional `/disk`
@@ -378,7 +378,7 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
-| Editor | **pending** | The `basic-userland-editor` branch adds `edit`/coreutils; not claimed in this packaging baseline until merged and tested |
+| Editor / basic file tools | **Base** | `/bin/edit` (nano-compatible TUI) plus `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`, `which` and `less`; `make test-userland` drives them through real PTYs on BIOS+UEFI |
 | Settings CLI / Settings GUI | **mixed** | `/bin/settings` and `/disk/etc/ferrum/settings.conf` are base; the four-pane Settings GUI is part of the optional `ferrum-desktop` test image. No settings daemon or security boundary |
 
 Consequences:
@@ -615,8 +615,9 @@ limit sees.
 * Secure Boot must be off; images are unsigned;
 * known limits: 31 manifests per database, 8 MiB/32 MiB/40 MiB package limits,
   no resolver, no repository client, no settings daemon, no installer or
-  recovery environment; the final notes must state the editor/GUI and
-  physical-hardware status (software 802.1Q is present; bridging/bonding/QinQ/hardware offload are not).
+  recovery environment. The editor and Settings GUI are present; the final
+  notes must state physical-hardware status (software 802.1Q is present;
+  bridging/bonding/QinQ/hardware offload are not).
 
 ## 7. Design-only versus implemented
 
