@@ -421,6 +421,13 @@ Compress it and check the result; if the compressed asset is still at or above
 
 ### 6.1 Build commands
 
+The checked-in `tools/alpha_release.py` automates the sequence below: it builds
+the base images and desktop/Firefox test images, stages the unsigned
+`ferrum-wayland`/`ferrum-desktop` packages, writes `SHA256SUMS`, and can create
+a pre-release with `--publish`. `tools/release_gate.py` runs the test suites
+sequentially with one QEMU slot and writes `build/release-gate/summary.json`.
+The manual commands remain the source of truth for the individual steps.
+
 Base images:
 
 ```sh
