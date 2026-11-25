@@ -11681,7 +11681,14 @@ pub const FD_EVENTFD: u8 = 9;
 pub const FD_TIMERFD: u8 = 10;
 pub const FD_EPOLL: u8 = 11;
 
-const EVENTFD_MAX: usize = 8;
+/// Machine-wide `eventfd` objects.  The id space is `u8`, so the table is
+/// bounded by that (256) rather than by an arbitrary small constant.  The old
+/// value of 8 was exhausted by a normal multi-process Firefox window: Gecko's
+/// IPC and thread-pool signalling allocate one per transport/worker, and
+/// `eventfd2(2)` then returned `EMFILE`, stalling the content-process message
+/// loop before it ever produced a frame.  Linux has no such global cap; the
+/// per-process descriptor limit is what bounds it there.
+const EVENTFD_MAX: usize = 256;
 
 #[derive(Clone, Copy)]
 struct EventFd {
@@ -11713,7 +11720,10 @@ pub(crate) unsafe fn eventfd_release(id: u8) {
     }
 }
 
-const TIMERFD_MAX: usize = 8;
+/// Machine-wide `timerfd` objects, bounded by the `u8` id space.  Firefox's
+/// content processes create timers per worker; the old limit of 8 returned
+/// `EMFILE` from `timerfd_create(2)` during normal startup.
+const TIMERFD_MAX: usize = 256;
 
 #[derive(Clone, Copy)]
 struct TimerFd {
@@ -11771,8 +11781,19 @@ unsafe fn timerfd_poll(id: u8) -> u64 {
     t.expirations
 }
 
-const EPOLL_MAX: usize = 32;
-const EPOLL_ENTRIES: usize = 16;
+/// Machine-wide `epoll` objects, bounded by the `u8` id space.  Gecko creates
+/// one epoll instance per IPC/event-loop thread across the UI, socket, RDD and
+/// content processes, so the old limit of 32 was reached and `epoll_create1(2)`
+/// returned `EMFILE`.
+const EPOLL_MAX: usize = 256;
+/// Watched descriptors per epoll object.  The old value of 16 is far below
+/// Linux's behaviour: a single Gecko IPC/event-loop thread watches its
+/// transport pair, every worker signal pipe and each open socket, so
+/// `epoll_ctl(ADD)` returned `ENOSPC` and that thread's message loop stopped
+/// servicing part of its set.  128 covers the measured Gecko use with
+/// headroom; `epoll_wait` batches at most 64 events at a time below, so a
+/// larger set only costs memory (128 * 32 B per object).
+const EPOLL_ENTRIES: usize = 128;
 
 #[derive(Clone, Copy)]
 struct EpEntry {
@@ -11802,14 +11823,16 @@ struct Epoll {
     used: bool,
     /// Bitmap of entries that were ready at the previous wait (or were just
     /// armed).  Ready entries are polled first so a wait with `maxevents`
-    /// already satisfied never rescans the whole 16-entry set.
-    hot: u16,
+    /// already satisfied never rescans the whole set.  `u128` covers every
+    /// `EPOLL_ENTRIES` slot (128); a narrower type silently aliased entries
+    /// past 16.
+    hot: u128,
     entries: [EpEntry; EPOLL_ENTRIES],
 }
 
 impl Epoll {
     const fn new() -> Self {
-        Epoll { used: false, hot: 0,
+        Epoll { used: false, hot: 0u128,
                 entries: [const { EpEntry::new() }; EPOLL_ENTRIES] }
     }
 }
@@ -12487,7 +12510,7 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                 if ep.entries[i].used && ep.entries[i].fd == target {
                     let held = ep.entries[i].open;
                     ep.entries[i] = EpEntry::new();
-                    ep.hot &= !(1u16 << i);
+                    ep.hot &= !(1u128 << i);
                     if !held.is_null() {
                         fdtable::open_put(held);
                     }
@@ -12532,7 +12555,7 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                     e.data = data;
                     e.last_rev = 0;
                     e.armed = true;
-                    ep.hot |= 1u16 << i;
+                    ep.hot |= 1u128 << i;
                     fdtable::open_put(target_open);
                     fdtable::open_put(open);
                     return 0;
@@ -12560,7 +12583,7 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                     last_rev: 0,
                     armed: true,
                 };
-                ep.hot |= 1u16 << i;
+                ep.hot |= 1u128 << i;
                 fdtable::open_put(open);
                 return 0;
             }
@@ -12655,7 +12678,7 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                     if n >= maxevents {
                         break 'passes;
                     }
-                    let bit = 1u16 << i;
+                    let bit = 1u128 << i;
                     if (hot & bit != 0) != (pass == 0) {
                         continue;
                     }

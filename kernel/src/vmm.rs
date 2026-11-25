@@ -134,7 +134,9 @@ static PCID_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 pub const KSTACK_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const KSTACK_SLOT: u64 = 64 * 1024;
-pub const MAX_TASKS: usize = 128;
+/// Keep in step with `sched::MAX_TASKS`: this is the kernel-stack slot count.
+/// 320 slots span 20 MiB above `KSTACK_BASE`, well below `ALIAS_BASE`.
+pub const MAX_TASKS: usize = super::sched::MAX_TASKS;
 
 static VMM_READY: AtomicBool = AtomicBool::new(false);
 
