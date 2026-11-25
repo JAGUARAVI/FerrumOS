@@ -24,3 +24,15 @@ user_pref("browser.window.width", 1024);
 user_pref("browser.window.height", 720);
 user_pref("browser.tabs.inTitlebar", 1);
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", false);
+// Firefox 160 shows a first-run Terms-of-Use / data-reporting window-modal
+// dialog.  Its subdialog content does not paint on the M1 Wayland compositor,
+// leaving only the 50% #window-modal-dialog::backdrop over the page.  These
+// are the same bypasses Firefox's own remote test harness uses; they keep the
+// window usable and do not alter page rendering.
+user_pref("termsofuse.bypassNotification", true);
+user_pref("termsofuse.acceptedVersion", 4);
+user_pref("termsofuse.acceptedDate", "1");
+user_pref("termsofuse.firstAcceptedDate", "1");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.dataSubmissionPolicyAcceptedVersion", 2);
+user_pref("datareporting.policy.dataSubmissionPolicyNotifiedTime", "1");

@@ -130,7 +130,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-vulkan test-vulkan-compute \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
 
 # ---- primary targets -----------------------------------------------------
@@ -877,6 +877,27 @@ test-firefox-window: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_B
 	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
 	    --evidence-dir "$${FIREFOX_WINDOW_EVIDENCE:-}"
 
+# Opt-in local-page stage: the same non-headless Wayland path loads
+# file:///disk/window-page.html (tests/firefox/window-page.html) instead of
+# about:blank.  PASS additionally requires the three large red/green/blue
+# page blocks, the white band and dark text pixels inside the QMP-visible
+# toplevel; the chrome-only blank proof is not relaxed.  BIOS-only in this
+# milestone.  `make test-firefox-window` remains the about:blank gate.
+test-firefox-window-page: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland window page (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 non-headless Wayland local page (q35, TCG, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window-page \
+	    --timeout "$${FIREFOX_WINDOW_PAGE_TIMEOUT:-1800}" \
+	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_PAGE_EVIDENCE:-}"
+
 # Experimental, not part of the OS image: a pinned upstream Blitz build that
 # parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and
 # paints with the CPU Vello backend.  The host target is a fast reference.
@@ -1178,6 +1199,8 @@ help:
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
+	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
+	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"

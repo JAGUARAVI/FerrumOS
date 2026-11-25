@@ -14,6 +14,11 @@ Required real-run stages:
            xdg_toplevel ("Mozilla Firefox", app_id "firefox") plus QMP scanout
            pixels.  This stage does NOT use --headless and fails if the guest
            prints the headless banner or falls back to X11.
+  window-page
+           the same non-headless path loading file:///disk/window-page.html:
+           a real toplevel plus QMP proof of three large red/green/blue page
+           blocks, a white band and dark text inside the mapped window.  The
+           default `window` stage stays about:blank.
 
 The wrapper launcher `firefox` is also attempted.  It is an ET_EXEC at
 0x200000, below FerrumOS's 4 MiB Linux main-image window, so a spawn failure is
@@ -29,6 +34,7 @@ Usage:
     python3 tests/firefox/firefox_test.py --mode bios --stage version
     python3 tests/firefox/firefox_test.py --stage page --image build/firefox-bios.img
     python3 tests/firefox/firefox_test.py --stage window --timeout 1800
+    python3 tests/firefox/firefox_test.py --stage window-page --timeout 1800
 """
 from __future__ import annotations
 
@@ -59,6 +65,7 @@ SECTOR = 512
 HDR_OFF = 0x1F00
 PROFILE = "/disk/firefox-profile/default"
 PAGE_URL = "file:///disk/firefox-test.html"
+WINDOW_PAGE_URL = "file:///disk/window-page.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -76,6 +83,22 @@ WINDOW_NEAR_WHITE = 235
 WINDOW_CONTENT_FRACTION = 0.80
 WINDOW_CHROME_FRACTION = 0.005
 WINDOW_OUTSIDE_FRACTION = 0.01
+
+# Local window-page fixture (tests/firefox/window-page.html).  The CSS paints
+# exact #d00000/#00a000/#0000d0 blocks, a #ffffff band and black text.  The
+# checker allows a per-channel tolerance for compositor conversion, never a
+# generic "some non-white pixel" rule.
+WINDOW_PAGE_RED = (208, 0, 0)
+WINDOW_PAGE_GREEN = (0, 160, 0)
+WINDOW_PAGE_BLUE = (0, 0, 208)
+WINDOW_PAGE_TOL = 48
+WINDOW_PAGE_MIN_FRACTION = 0.01
+WINDOW_PAGE_MIN_PIXELS = 4000
+WINDOW_PAGE_ROW_FRACTION = 0.20
+WINDOW_PAGE_BAND_WHITE = 0.70
+WINDOW_PAGE_TEXT_MIN = 200
+WINDOW_PAGE_TEXT_MAX = 96
+WINDOW_PAGE_SETTLE = 180.0
 
 
 def sha256(data: bytes) -> str:
@@ -774,10 +797,16 @@ WINDOW_ENV_MARKER = (b"MOZ-LAUNCH-ENV GDK_BACKEND=wayland "
                      b"WAYLAND_DISPLAY=/run/wayland-0 "
                      b"MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset "
                      b"MOZ_DEFAULT_PREFS=unset")
-WINDOW_LAUNCH_CMD = (
-    "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin "
-    "--no-remote --width 1024 --height 720 "
-    "--profile /disk/firefox-profile/default about:blank")
+
+
+def window_launch_cmd(url: str) -> str:
+    return ("linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin "
+            "--no-remote --width 1024 --height 720 "
+            f"--profile /disk/firefox-profile/default {url}")
+
+
+WINDOW_LAUNCH_CMD = window_launch_cmd("about:blank")
+WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL)
 WINDOW_COMPOSITOR_CMD = (
     "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0")
 
@@ -835,23 +864,32 @@ def window_toplevel(blob: bytes) -> dict:
         key = (int(m.group(1)), int(m.group(2)))
         maps[key] = (int(m.group(3)), int(m.group(4)),
                      int(m.group(5)), int(m.group(6)))
-    chosen = None
+    # A page load can create or update more than one toplevel.  Choose the
+    # largest *mapped* Firefox toplevel (title Mozilla Firefox or app_id
+    # firefox) instead of the last protocol event, which may be a tiny helper
+    # surface without a buffer.
+    candidates = []
+    matched = 0
     for m in tops:
         key = (int(m.group(1)), int(m.group(2)))
-        if titles.get(key) == b"Mozilla Firefox" or appids.get(key) == b"firefox":
-            chosen = (m, key)
-    if chosen is None:
-        raise Fail("window: no xdg_toplevel titled 'Mozilla Firefox' with "
+        if titles.get(key) != b"Mozilla Firefox" \
+                and appids.get(key) != b"firefox":
+            continue
+        matched += 1
+        surface = int(m.group(3))
+        rect = maps.get((key[0], surface))
+        if rect is not None:
+            candidates.append((m, key, rect))
+    if not candidates:
+        if matched:
+            raise Fail("window: Firefox toplevel has no WAYLAND-MAP:\n"
+                       + blob.decode("utf-8", "replace")[-8000:])
+        raise Fail("window: no xdg_toplevel with a TITLE marker and "
                    "app_id 'firefox':\n"
                    + blob.decode("utf-8", "replace")[-8000:])
-    m, key = chosen
+    m, key, rect = max(candidates, key=lambda c: c[2][2] * c[2][3])
     surface = int(m.group(3))
-    rect = maps.get((key[0], surface))
-    if rect is None:
-        raise Fail(f"window: Firefox toplevel surface {surface} has no "
-                   "WAYLAND-MAP:\n"
-                   + blob.decode("utf-8", "replace")[-8000:])
-    return {
+    top = {
         "client": key[0],
         "toplevel_id": key[1],
         "surface": surface,
@@ -861,6 +899,12 @@ def window_toplevel(blob: bytes) -> dict:
         "app_id": appids.get(key, b"").decode("utf-8", "replace"),
         "rect": rect,
     }
+    # Both protocol markers are part of the window proof, for the blank and
+    # page stages alike.  An empty TITLE/APPID marker is not a real toplevel.
+    if not top["title"] or not top["app_id"]:
+        raise Fail("window: xdg_toplevel is missing a non-empty TITLE or "
+                   f"APPID marker: {top}")
+    return top
 
 
 def window_required_markers(blob: bytes) -> dict:
@@ -991,6 +1035,177 @@ def window_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
     }
 
 
+def window_page_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Check the local page inside the mapped Firefox toplevel.
+
+    This is the page-specific gate; the about:blank near-white proof above is
+    unchanged.  `tests/firefox/window-page.html` is a fixed local fixture:
+
+      * a white band with large black text (30vh), then
+      * three equal #d00000/#00a000/#0000d0 blocks (70vh).
+
+    PASS requires each expected block colour (with a per-channel tolerance) to
+    cover a real area inside the visible toplevel, the three blocks in
+    left-to-right red/green/blue order at the same vertical band, and a
+    near-white band with dark text pixels immediately above the blocks.  A
+    chrome-only window, a white window, or three stray pixels cannot pass.
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    if (sw, sh) != (1280, 800):
+        raise Fail(f"window-page: QMP scanout is {sw}x{sh}, expected 1280x800")
+    x, y, ww, hh = rect
+    if ww < WINDOW_MIN_W or hh < WINDOW_MIN_H:
+        raise Fail(f"window-page: mapped toplevel {ww}x{hh} is smaller than "
+                   f"{WINDOW_MIN_W}x{WINDOW_MIN_H}")
+    vx0, vy0 = max(0, x), max(0, y)
+    vx1, vy1 = min(sw, x + ww), min(sh, y + hh)
+    vw, vh = vx1 - vx0, vy1 - vy0
+    if vw <= 0 or vh <= 0:
+        raise Fail(f"window-page: mapped toplevel {ww}x{hh} at {x},{y} is "
+                   f"entirely outside the {sw}x{sh} scanout")
+    if vw * vh < WINDOW_MIN_W * WINDOW_MIN_H:
+        raise Fail(f"window-page: only {vw}x{vh} of the toplevel is visible, "
+                   f"expected at least {WINDOW_MIN_W}x{WINDOW_MIN_H}")
+
+    def close(r: int, g: int, b: int, want: tuple[int, int, int]) -> bool:
+        return (abs(r - want[0]) <= WINDOW_PAGE_TOL
+                and abs(g - want[1]) <= WINDOW_PAGE_TOL
+                and abs(b - want[2]) <= WINDOW_PAGE_TOL)
+
+    names = ("red", "green", "blue")
+    wants = (WINDOW_PAGE_RED, WINDOW_PAGE_GREEN, WINDOW_PAGE_BLUE)
+    counts = {n: 0 for n in names}
+    # Firefox's first-run Terms-of-Use/data-reporting window-modal dialog has
+    # a 50% black backdrop.  If that regresses, the page still paints at half
+    # intensity; count the halves so the failure names the real cause instead
+    # of reporting "0 red pixels".
+    halves = tuple(tuple(c // 2 for c in want) for want in wants)
+    half_counts = {n: 0 for n in names}
+    sumx = {n: 0 for n in names}
+    sumy = {n: 0 for n in names}
+    minx = {n: sw for n in names}
+    maxx = {n: -1 for n in names}
+    miny = {n: sh for n in names}
+    maxy = {n: -1 for n in names}
+    row_colored: dict[int, int] = {}
+    for yy in range(vy0, vy1):
+        base = yy * sw
+        rowcount = 0
+        for xx in range(vx0, vx1):
+            o = (base + xx) * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            if near_white(r, g, b):
+                continue
+            matched = False
+            for name, want in zip(names, wants):
+                if close(r, g, b, want):
+                    counts[name] += 1
+                    sumx[name] += xx
+                    sumy[name] += yy
+                    minx[name] = min(minx[name], xx)
+                    maxx[name] = max(maxx[name], xx)
+                    miny[name] = min(miny[name], yy)
+                    maxy[name] = max(maxy[name], yy)
+                    rowcount += 1
+                    matched = True
+                    break
+            if not matched:
+                for name, half in zip(names, halves):
+                    if close(r, g, b, half):
+                        half_counts[name] += 1
+                        break
+        row_colored[yy] = rowcount
+
+    total = vw * vh
+    need = max(WINDOW_PAGE_MIN_PIXELS, int(total * WINDOW_PAGE_MIN_FRACTION))
+    for name in names:
+        if counts[name] < need:
+            if half_counts[name] >= need:
+                raise Fail(
+                    f"window-page: {name} is only at half intensity "
+                    f"({half_counts[name]} pixels near "
+                    f"{halves[names.index(name)]}); the page is under the "
+                    "50% window-modal backdrop (check the first-run "
+                    "termsofuse/data-reporting bypass prefs)")
+            raise Fail(f"window-page: only {counts[name]} {name} pixels inside "
+                       f"the {vw}x{vh} visible toplevel; expected at least "
+                       f"{need} ({WINDOW_PAGE_MIN_FRACTION * 100:.1f}%)")
+
+    # The blocks share one top edge and are ordered red, green, blue.
+    block_rows = [yy for yy, n in row_colored.items()
+                  if n >= max(8, int(vw * WINDOW_PAGE_ROW_FRACTION))]
+    if not block_rows:
+        raise Fail("window-page: no row inside the toplevel contains enough "
+                   "red/green/blue block pixels")
+    block_top = min(block_rows)
+    if block_top + int(vh * 0.15) > vy1:
+        raise Fail(f"window-page: colour blocks start at y={block_top}, "
+                   f"leaving too little visible height inside {vy0}..{vy1}")
+
+    centers = {n: (sumx[n] / counts[n], sumy[n] / counts[n]) for n in names}
+    rx, gx, bx = (centers[n][0] for n in names)
+    if not (rx + vw * 0.05 < gx < bx - vw * 0.05):
+        raise Fail("window-page: red/green/blue block centres are not in "
+                   f"left-to-right order: red={rx:.1f} green={gx:.1f} "
+                   f"blue={bx:.1f}")
+    ry, gy, by = (centers[n][1] for n in names)
+    if max(ry, gy, by) - min(ry, gy, by) > vh * 0.10:
+        raise Fail("window-page: red/green/blue blocks are not vertically "
+                   f"aligned: red={ry:.1f} green={gy:.1f} blue={by:.1f}")
+
+    # The white band with text sits directly above the blocks.  This window is
+    # independent of the Firefox chrome height (unlike a fixed top band).
+    band_bot = block_top - max(2, int(vh * 0.03))
+    band_top = max(vy0, block_top - int(vh * 0.22))
+    if band_bot - band_top < int(vh * 0.06):
+        raise Fail(f"window-page: white band {band_top}..{band_bot} is too "
+                   "small inside the visible toplevel")
+    band_total = band_white = band_text = 0
+    for yy in range(band_top, band_bot):
+        base = yy * sw
+        for xx in range(vx0, vx1):
+            o = (base + xx) * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            band_total += 1
+            if near_white(r, g, b):
+                band_white += 1
+            elif (r <= WINDOW_PAGE_TEXT_MAX
+                  and g <= WINDOW_PAGE_TEXT_MAX
+                  and b <= WINDOW_PAGE_TEXT_MAX):
+                band_text += 1
+    white_frac = band_white / max(1, band_total)
+    if white_frac < WINDOW_PAGE_BAND_WHITE:
+        raise Fail(f"window-page: band {band_top}..{band_bot} above the "
+                   f"blocks is only {white_frac * 100:.2f}% near-white; "
+                   f"expected >= {WINDOW_PAGE_BAND_WHITE * 100:.0f}%")
+    if band_text < WINDOW_PAGE_TEXT_MIN:
+        raise Fail(f"window-page: white band has only {band_text} dark text "
+                   f"pixels; expected at least {WINDOW_PAGE_TEXT_MIN}")
+
+    return {
+        "scanout": [sw, sh],
+        "rect": [x, y, ww, hh],
+        "visible": [vx0, vy0, vw, vh],
+        "block_top": block_top,
+        "block_rows": [min(block_rows), max(block_rows)],
+        "blocks": {
+            n: {
+                "expected_rgb": list(want),
+                "pixels": counts[n],
+                "pct_visible": round(100.0 * counts[n] / total, 2),
+                "bbox": [minx[n], miny[n], maxx[n], maxy[n]],
+                "centre": [round(centers[n][0], 1),
+                           round(centers[n][1], 1)],
+            }
+            for n, want in zip(names, wants)
+        },
+        "band": [band_top, band_bot],
+        "band_white_pct": round(100.0 * white_frac, 2),
+        "band_text_pixels": band_text,
+        "ppm": ppm,
+    }
+
+
 def write_rgb_png(path: str, width: int, height: int, px: bytes) -> None:
     """Write an 8-bit RGB PNG without requiring Pillow."""
     def chunk(kind: bytes, data: bytes) -> bytes:
@@ -1011,26 +1226,40 @@ def write_rgb_png(path: str, width: int, height: int, px: bytes) -> None:
 
 
 def run_window_stage(image: str, timeout: float,
-                     evidence_dir: str | None = None) -> tuple[bool, dict]:
+                     evidence_dir: str | None = None,
+                     page: bool = False) -> tuple[bool, dict]:
     os.makedirs(BUILD, exist_ok=True)
-    log_path = os.path.join(BUILD, "firefox-window-bios.log")
-    json_path = os.path.join(BUILD, "firefox-window-bios.json")
-    ppm_path = os.path.join(BUILD, "firefox-window-bios.ppm")
-    png_path = os.path.join(BUILD, "firefox-window-bios.png")
+    stage = "window-page" if page else "window"
+    tag = "firefox-window-page-bios" if page else "firefox-window-bios"
+    log_path = os.path.join(BUILD, tag + ".log")
+    json_path = os.path.join(BUILD, tag + ".json")
+    ppm_path = os.path.join(BUILD, tag + ".ppm")
+    png_path = os.path.join(BUILD, tag + ".png")
+    launch_cmd = WINDOW_PAGE_LAUNCH_CMD if page else WINDOW_LAUNCH_CMD
     report: dict = {
         "mode": "bios",
-        "stage": "window",
+        "stage": stage,
         "image": image,
         "image_bytes": os.path.getsize(image),
         "image_sha256": file_sha256(image),
         "expected": {
             "compositor": WINDOW_COMPOSITOR_CMD,
-            "firefox": WINDOW_LAUNCH_CMD,
+            "firefox": launch_cmd,
             "headless_allowed": False,
             "x11_fallback_allowed": False,
         },
         "result": "FAIL",
     }
+    if page:
+        report["expected"].update({
+            "url": WINDOW_PAGE_URL,
+            "blocks_rgb": {"red": list(WINDOW_PAGE_RED),
+                           "green": list(WINDOW_PAGE_GREEN),
+                           "blue": list(WINDOW_PAGE_BLUE)},
+            "colour_tolerance": WINDOW_PAGE_TOL,
+            "band_white_pct_min": int(WINDOW_PAGE_BAND_WHITE * 100),
+            "band_text_pixels_min": WINDOW_PAGE_TEXT_MIN,
+        })
     # Firefox writes caches/profile state.  Boot a sparse copy so the built
     # image stays pristine and the recorded image hash is reproducible.
     boot_dir = tempfile.mkdtemp(prefix="ferrum-ff-window-")
@@ -1080,7 +1309,7 @@ def run_window_stage(image: str, timeout: float,
                        + ready.decode("utf-8", "replace")[-6000:])
         prompt = q.read_until(SHELL_PROMPT, 30)
         serial += prompt
-        q.send(WINDOW_LAUNCH_CMD)
+        q.send(launch_cmd)
 
         deadline = time.time() + timeout
         blob = bytearray()
@@ -1125,17 +1354,51 @@ def run_window_stage(image: str, timeout: float,
 
         # The compositor composites a new toplevel before it logs
         # WAYLAND-MAP; a short settle also lets Firefox finish its first
-        # chrome frames under TCG.
-        time.sleep(1.0)
-        q.qmp.screendump(ppm_path)
-        report["screendump"] = ppm_path
-        sw, sh, px = w.read_ppm(ppm_path)
-        write_rgb_png(png_path, sw, sh, px)
-        proof = window_pixel_proof(ppm_path, top["rect"])
+        # chrome frames under TCG.  The page stage additionally polls: local
+        # paint can land a few frames after the first mapped buffer, and a
+        # chrome-only early frame must not become a PASS or a hard failure.
+        settle_deadline = time.time() + (WINDOW_PAGE_SETTLE if page else 0.0)
+        proof = None
+        last_error = None
+        while True:
+            time.sleep(2.0 if page else 1.0)
+            q.qmp.screendump(ppm_path)
+            report["screendump"] = ppm_path
+            sw, sh, px = w.read_ppm(ppm_path)
+            # Keep the latest QMP frame for evidence even when the checker
+            # rejects it (the exception is raised after the PNG is written).
+            write_rgb_png(png_path, sw, sh, px)
+            if page:
+                chunk = q.read_until(rb"(?!)", 0.2)
+                blob += chunk
+                serial += chunk
+                bad = window_failure(bytes(blob))
+                if bad:
+                    raise Fail("window-page: forbidden marker appeared: " + bad)
+                if re.search(rb"linux: pid %d exited" % pid, blob):
+                    raise Fail(f"window-page: Firefox (pid {pid}) exited "
+                               "before the page pixels appeared")
+            try:
+                if page:
+                    proof = window_page_pixel_proof(ppm_path, top["rect"])
+                else:
+                    proof = window_pixel_proof(ppm_path, top["rect"])
+            except Fail as e:
+                if not page:
+                    raise
+                last_error = str(e)
+                report["page_last_error"] = last_error
+                if time.time() >= settle_deadline:
+                    raise Fail("window-page: page proof did not converge "
+                               f"within {WINDOW_PAGE_SETTLE:.0f}s: {last_error}")
+                continue
+            break
         report["pixels"] = proof
         report["png"] = png_path
         report["png_sha256"] = file_sha256(png_path)
         report["png_bytes"] = os.path.getsize(png_path)
+        if page:
+            report["page_url"] = WINDOW_PAGE_URL
         report["result"] = "PASS"
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
@@ -1174,11 +1437,11 @@ def run_window_stage(image: str, timeout: float,
         report["json"] = json_path
         if evidence_dir:
             os.makedirs(evidence_dir, exist_ok=True)
-            for src, name in ((log_path, "window-map.log"),
-                              (json_path, "window-map.json"),
-                              (png_path, "window-map.png")):
+            evidence_tag = "window-page" if page else "window-map"
+            for src, ext in ((log_path, "log"), (json_path, "json"),
+                             (png_path, "png")):
                 if os.path.exists(src):
-                    dst = os.path.join(evidence_dir, name)
+                    dst = os.path.join(evidence_dir, evidence_tag + "." + ext)
                     shutil.copyfile(src, dst)
                     print(f"  evidence: {dst}")
             if os.path.exists(ppm_path):
@@ -1187,7 +1450,9 @@ def run_window_stage(image: str, timeout: float,
 
 
 def window_main(a) -> int:
-    print("Firefox on FerrumOS: non-headless Wayland window")
+    page = a.stage == "window-page"
+    print("Firefox on FerrumOS: non-headless Wayland window "
+          + ("(local page)" if page else "(about:blank)"))
     if a.mode == "uefi":
         print("firefox_test: the window M1 stage is BIOS-only; UEFI is not "
               "attempted", file=sys.stderr)
@@ -1222,9 +1487,10 @@ def window_main(a) -> int:
     print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
     if not header_ok:
         return 2
-    ok, report = run_window_stage(image, a.timeout, a.evidence_dir)
+    ok, report = run_window_stage(image, a.timeout, a.evidence_dir, page=page)
     print()
-    print("Firefox Wayland window (M1: blank xdg_toplevel)")
+    print("Firefox Wayland window (M1: "
+          + ("local page content)" if page else "blank xdg_toplevel)"))
     if ok:
         top = report["toplevel"]
         px = report["pixels"]
@@ -1238,11 +1504,29 @@ def window_main(a) -> int:
         print(f"  PASS xdg_toplevel: title=\"{top['title']}\" "
               f"app_id=\"{top['app_id']}\" surface={top['surface']} "
               f"rect={top['rect']}")
-        print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
-              f"lower {int(WINDOW_CONTENT_BAND * 100)}% near-white "
-              f"{px['content_near_white_pct']}% (>80%), top chrome "
-              f"non-white {px['chrome_nonwhite_pct']}%, outside non-white "
-              f"{px['outside_nonwhite_pct']}%")
+        if page:
+            blocks = px["blocks"]
+            print(f"  PASS page: {WINDOW_PAGE_URL} inside the mapped toplevel")
+            print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
+                  f"visible {px['visible'][2]}x{px['visible'][3]}, red "
+                  f"{blocks['red']['pixels']} px "
+                  f"({blocks['red']['pct_visible']}%), green "
+                  f"{blocks['green']['pixels']} px "
+                  f"({blocks['green']['pct_visible']}%), blue "
+                  f"{blocks['blue']['pixels']} px "
+                  f"({blocks['blue']['pct_visible']}%)")
+            print(f"  PASS band: y {px['band'][0]}..{px['band'][1]} "
+                  f"near-white {px['band_white_pct']}% "
+                  f"(>={int(WINDOW_PAGE_BAND_WHITE * 100)}%), dark text "
+                  f"{px['band_text_pixels']} px "
+                  f"(>={WINDOW_PAGE_TEXT_MIN}); blocks start y="
+                  f"{px['block_top']}")
+        else:
+            print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
+                  f"lower {int(WINDOW_CONTENT_BAND * 100)}% near-white "
+                  f"{px['content_near_white_pct']}% (>80%), top chrome "
+                  f"non-white {px['chrome_nonwhite_pct']}%, outside non-white "
+                  f"{px['outside_nonwhite_pct']}%")
         print(f"  PASS no headless banner, no X11 fallback, no WAYLAND-ERROR/"
               "shm failure")
         print(f"  serial: {report['log']}")
@@ -1264,7 +1548,7 @@ def main() -> int:
     ap.add_argument("--memory", type=int, default=2048)
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
-                                        "window", "all"),
+                                        "window", "window-page", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
     ap.add_argument("--json", default=os.path.join(BUILD, "firefox-report.json"))
@@ -1276,7 +1560,7 @@ def main() -> int:
                     help="copy the window serial/JSON/PNG evidence here")
     a = ap.parse_args()
 
-    if a.stage == "window":
+    if a.stage in ("window", "window-page"):
         return window_main(a)
 
     if a.mode == "both" and not (os.path.exists(OVMF_CODE) and os.path.exists(OVMF_VARS)):

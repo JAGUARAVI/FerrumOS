@@ -112,6 +112,7 @@ python3 tests/firefox/firefox_test.py --mode bios --stage version
 python3 tests/firefox/firefox_test.py --mode bios --stage nss
 python3 tests/firefox/firefox_test.py --mode bios --stage page
 python3 tests/firefox/firefox_test.py --mode bios --stage window --timeout 1800
+python3 tests/firefox/firefox_test.py --mode bios --stage window-page --timeout 1800
 python3 tests/firefox/firefox_test.py --mode both --stage all
 ```
 
@@ -128,9 +129,11 @@ merged auth/browser/network/fork main (kernel 13,716,064 B) mapped the real
 Firefox toplevel: 1280x800 scanout, `title="Mozilla Firefox"`,
 `app_id="firefox"`, surface 41 at (16,48) 1128x861; lower 60% near-white
 95.38%, top chrome non-white 21.98%, outside-rectangle non-white 100%, no
-headless banner, X11 fallback, `WAYLAND-ERROR` or shm failure. This is still
-a blank `about:blank` window: no page content, network/TLS, NSS trust, input,
-Zen, GTK-desktop, GPU or physical-hardware claim.
+headless banner, X11 fallback, `WAYLAND-ERROR` or shm failure. This stage is
+still a blank `about:blank` window; the opt-in `window-page` stage below adds
+proof of a local fixture page inside the same kind of toplevel. Neither stage
+is a network/TLS, NSS trust, input, Zen, GTK-desktop, GPU or physical-hardware
+claim.
 
 Fresh merged-main evidence is committed under
 `tests/firefox/evidence-2026-11-25/`:
@@ -157,6 +160,13 @@ The convenience target runs the same stage without `--rebuild-image`:
 ```sh
 QEMU_SLOTS=1 make test-firefox-window
 # optional: FIREFOX_WINDOW_EVIDENCE=tests/firefox/evidence-2026-11-24
+```
+
+The opt-in local-page extension keeps the blank stage as the default:
+
+```sh
+QEMU_SLOTS=1 make test-firefox-window-page
+# optional: FIREFOX_WINDOW_PAGE_EVIDENCE=tests/firefox/evidence-2026-11-25
 ```
 
 `make test-firefox-window` is separate from `make test-firefox` (which remains
@@ -196,8 +206,9 @@ added but not yet exercised on the current host.
    paths, and unsets `MOZ_HEADLESS`, `DISPLAY`, `MOZ_DEFAULT_PREFS` and
    `MOZ_X11_EGL`.  It then `execv`s
    `/disk/firefox/firefox-bin --no-remote --profile
-   /disk/firefox-profile/default about:blank`.  No `--headless` argument is
-   used anywhere in this stage.
+   /disk/firefox-profile/default about:blank`.  The `window-page` stage passes
+   `file:///disk/window-page.html` instead; the launcher is otherwise
+   identical.  No `--headless` argument is used in either stage.
 5. Waits for the actual compositor markers, then takes a QMP `screendump`,
    checks the mapped rectangle, and saves PNG/serial/JSON evidence.
 
@@ -207,16 +218,26 @@ added but not yet exercised on the current host.
 |---|---|---|
 | `/bin/wayland-shipped` | `build/diskbin/wayland` | shipped compositor |
 | `/bin/moz-launch` | `tests/firefox/moz_launch.c` | static Linux launcher; bypasses `firefox_env()` headless injection |
+| `/window-page.html` | `tests/firefox/window-page.html` | opt-in window-page fixture: white band, black text, three large colour blocks |
 | `/share/xkb/us.xkb` | `tests/gtk/fixtures/us.xkb` | compositor's 64,756-byte XKB_V1 keymap |
 | `/share/X11/xkb/**` | host `xkb-data` | GTK3 default keymap before the compositor keymap |
 | `/share/glib-2.0/schemas/gschemas.compiled` | host | GTK/GLib settings |
 | `/share/mime/**` | host `shared-mime-info` | **required**: gdk-pixbuf is built with `GDK_PIXBUF_USE_GIO_MIME`; without the mime DB even the built-in PNG loader is not selected and GTK aborts on `image-missing.png` |
 | `/lib/gconv/**` | host glibc | GLib/GTK conversion path |
-| `/firefox-profile/default/user.js` | staged profile copy + `tests/firefox/window-prefs.js` | software WebRender and deterministic startup; see the ABI note below |
+| `/firefox-profile/default/user.js` | staged profile copy + `tests/firefox/window-prefs.js` | software WebRender, deterministic startup and the first-run modal bypasses; see below |
 
 `window_image.py` copies `compat/firefox/stage/profile` to
 `build/firefox-window-profile/` and appends the window prefs there.  It never
 edits the shared staged profile.
+
+Firefox 160 opens a first-run **Terms of Use / data-reporting window-modal
+dialog** (`#window-modal-dialog`, default `termsofuse.bypassNotification=false`).
+Its subdialog content does not paint on the M1 compositor, so after the first
+page load only the dialog's 50% black backdrop remains over the page and the
+whole window is dimmed.  The disposable test profile therefore sets the same
+bypasses Firefox's own remote test harness uses (`termsofuse.*` and
+`datareporting.policy.*`); this changes no page content and no browser feature
+under test.
 
 ### Proven serial markers (this evidence)
 
@@ -285,6 +306,77 @@ harness boots a sparse copy).  The serial transcript contains the full command,
 the profile `user.js` marker and compositor markers; the QMP pixel result is
 in `window-map.json` and `window-map.png`.
 
+### Local page inside the window (window-page, opt-in, 2026-11-25)
+
+**Status: PASS** on the same q35 BIOS + virtio-gpu + virtio-tablet QEMU TCG
+path.  The non-headless Firefox 160.0.1 process loads
+`file:///disk/window-page.html` and paints the local page inside the mapped
+toplevel at full brightness.
+
+`tests/firefox/window-page.html` is injected as `/window-page.html` by
+`window_image.py`.  It is a 30vh `#ffffff` band with a 44px black heading
+(`FERRUM LOCAL WINDOW PAGE M1`) above three equal `#d00000` / `#00a000` /
+`#0000d0` blocks at 70vh, with no external resource.  This run's QMP proof:
+
+| Check | Required | Measured |
+|---|---|---|
+| visible Firefox toplevel | `WAYLAND-TOPLEVEL` + `TITLE` + `APPID` + `MAP`, app_id `firefox`, >=640x480 | title `Mozilla Firefox`, surface 42, rect 16,48 1128x861 |
+| red block `#d00000` | >=1% of visible, tolerance 48 | 124,214 px, 14.64% |
+| green block `#00a000` | >=1% of visible, tolerance 48 | 123,868 px, 14.60% |
+| blue block `#0000d0` | >=1% of visible, tolerance 48 | 124,214 px, 14.64% |
+| block order | red < green < blue centres, same vertical band | x=221 / 579.5 / 938, y=626.5; start y=454 |
+| white band above blocks | >=70% near-white | y 289..432, 86.29% |
+| visible text | >=200 dark pixels in the band | 20,431 px |
+| headless / X11 / protocol / shm failure | none | none |
+| Firefox + compositor alive at screenshot | required | both alive |
+
+The harness polls up to 180 s after the toplevel maps: Firefox first maps
+`about:blank`, then navigates and paints the local page (the blocks appeared
+around 40 s after map in this run).  Early probe frames are white; the final
+screenshot must contain all three block colours, the band and text, so an
+early chrome-only or about:blank frame is never a PASS.  The JSON keeps the
+last rejected pre-paint probe in `page_last_error` (this run: `only 0 red
+pixels`) as evidence that those frames were rejected before convergence.  The
+`about:blank` window gate above is unchanged and remains
+`make test-firefox-window`.
+
+The disposable window profile bypasses Firefox's first-run Terms-of-Use /
+data-reporting window modal (`termsofuse.bypassNotification` and the
+`datareporting.policy.*` bypasses used by Firefox's own remote test harness).
+Its subdialog content does not paint on the M1 compositor; without the bypass
+only `#window-modal-dialog::backdrop` (50% black) remains over the page.  If
+that regresses, the page checker reports "half intensity" and names the
+backdrop rather than silently accepting a dim window.
+
+Committed evidence: `tests/firefox/evidence-2026-11-25/window-page.{png,log,json}`.
+
+| file | bytes | sha256 |
+|---|---:|---|
+| `window-page.png` (1280x800) | 49,206 | `8d7cf2b039001941619f989a6421164ee6695fc1529fe09620c255cb3805d466` |
+| `window-page.log` | 29,112 | `083e6f51c6b6d9ed8d9877adc180e1274f75ad966c30aa451729392c5797171b` |
+| `window-page.json` | 7,712 | `3af51a8e2306ad9c1135dd2679796063943e61124e83c7b7c3bd9eb16e0f53cd` |
+| `build/firefox-window-bios.img` | 2,147,483,648 (sparse) | `7baada5447ce638df883944d2e0c8d6352414f56e937468148d78164325553b7` |
+
+Exact command (BIOS-only, quiet host):
+
+```sh
+export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
+QEMU_SLOTS=1 TEST_TMPDIR=/tmp \
+  FIREFOX_WINDOW_PAGE_EVIDENCE=tests/firefox/evidence-2026-11-25 \
+  make test-firefox-window-page
+```
+
+This proves a local `file://` page renders inside the real Firefox Wayland
+toplevel.  It does not prove network/HTTP(S) content, TLS or certificate
+trust, guest NSS use, input/scroll/IME/clipboard, Zen/WebKit/Chrome parity,
+GPU/EGL/GBM or physical-hardware behavior.
+
+The `about:blank` gate was re-run after the page fixture and TOU bypass were
+added to the same image: `make test-firefox-window` is **PASS** again with
+QMP 1280x800, lower 60% near-white **95.38%**, chrome non-white **21.98%**,
+outside non-white **100.0%**, and a byte-identical `window-map.png`
+(`2ce58979...`).  The page support did not change the blank-window rule.
+
 ### Known limit: 512-byte argv/env strings (parent-owned kernel gap)
 
 The window prefs initially used the plan's `MOZ_DEFAULT_PREFS` path.  The live
@@ -318,13 +410,16 @@ deliberate bounded limits, not the old 512-byte per-string bug.
 
 ### Non-claims
 
-This proves only that the real Firefox binary creates a Wayland connection,
-binds the required globals, maps a blank `about:blank` xdg_toplevel, commits
-software `wl_shm` buffers, and that the compositor scans it out.  It does not
-prove page content, network/TLS, NSS trust, input/scroll, IME, clipboard,
-DnD, accessibility, GPU/EGL/GBM/dmabuf, resize, X11/XWayland, UEFI, a GNOME/
-KDE/Hyprland desktop, or physical-hardware behavior.  All guest evidence is
-QEMU TCG.
+The `window` stage proves only that the real Firefox binary creates a Wayland
+connection, binds the required globals, maps a blank `about:blank`
+xdg_toplevel, commits software `wl_shm` buffers, and that the compositor scans
+it out.  The `window-page` stage additionally proves that the same process
+renders the local `file:///disk/window-page.html` fixture inside that toplevel
+with the expected block colours, white band and text pixels.  Neither stage
+proves a network/HTTP(S) page, TLS/certificate trust, NSS use, input/scroll,
+IME, clipboard, DnD, accessibility, GPU/EGL/GBM/dmabuf, resize, X11/XWayland,
+UEFI, a GNOME/KDE/Hyprland desktop, or physical-hardware behavior.  All guest
+evidence is QEMU TCG.
 
 ## Stages and PASS rules
 
@@ -336,7 +431,8 @@ QEMU TCG.
 | nss | host Firefox opens a profile copy, guest boots with seeded DB, DB extracted | host Firefox exit 0 + `cert9.db` written + 120 roots readable; guest DB still queryable with same root count. Guest startup may be BLOCKED. |
 | headless blank | `--screenshot /disk/ff-blank.png about:blank` | real PNG decodes, dimensions >= 320x240 and an expected white about:blank page |
 | headless page | `--screenshot /disk/ff-page.png file:///disk/firefox-test.html` | real PNG decodes and contains non-background red/green/blue paint |
-| window | non-headless Firefox on the shipped Wayland compositor | full `WAYLAND-*` marker set, `xdg_toplevel` titled Mozilla Firefox/app_id firefox, QMP toplevel pixels (near-white content + non-white chrome), no headless/X11/shm/crash marker; see the M1 section above |
+| window | non-headless Firefox on the shipped Wayland compositor, `about:blank` | full `WAYLAND-*` marker set, `xdg_toplevel` titled Mozilla Firefox/app_id firefox, QMP toplevel pixels (near-white content + non-white chrome), no headless/X11/shm/crash marker; see the M1 section above |
+| window-page | the same non-headless path at `file:///disk/window-page.html` | everything the `window` stage requires at the protocol level, plus QMP proof of large red/green/blue page blocks, a white band and dark text pixels inside the visible toplevel; no headless/X11/shm/crash marker |
 
 `about:blank` is white by definition.  A white image is evidence that the
 screenshot pipeline wrote a PNG, not evidence that a website rendered.  The
@@ -355,7 +451,9 @@ build/firefox-<mode>-page.png                    local-page screenshot
 build/firefox-host-nss.png                       host-Firefox NSS proof (white blank)
 build/firefox-window-bios.img                    window milestone image (2 GiB sparse)
 build/firefox-window-bios.log/.json/.png/.ppm    window serial, report, QMP frame
-tests/firefox/evidence-2026-11-24/window-map.*   committed window evidence
+build/firefox-window-page-bios.log/.json/.png/.ppm  window-page serial, report, QMP frame
+tests/firefox/evidence-2026-11-24/window-map.*   committed blank-window evidence
+tests/firefox/evidence-2026-11-25/window-page.*  committed local-page evidence
 ```
 
 The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,

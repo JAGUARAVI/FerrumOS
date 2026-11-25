@@ -10,6 +10,9 @@ profile, fonts and the local page.  The window milestone additionally needs:
     contain "firefox", so the kernel's `firefox_env()` (MOZ_HEADLESS=1) does
     not match it; the launcher sets the Wayland environment and execve()s
     `firefox-bin`;
+  * `/window-page.html`, the local high-contrast fixture for the page-in-window
+    stage (`make test-firefox-window-page`); the default `about:blank` window
+    stage does not load it;
   * the compositor keymap `/share/xkb/us.xkb` and the XKB data tree GTK3
     consults before the compositor keymap arrives;
   * `gschemas.compiled` and glibc gconv modules for GTK/GLib;
@@ -42,6 +45,7 @@ WAYLAND = os.path.join(BUILD, "diskbin", "wayland")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "firefox", "moz_launch.c")
 LAUNCHER = os.path.join(BUILD, "diskbin", "moz-launch")
 PREFS = os.path.join(ROOT, "tests", "firefox", "window-prefs.js")
+PAGE = os.path.join(ROOT, "tests", "firefox", "window-page.html")
 PROFILE_SRC = os.path.join(STAGE, "profile")
 PROFILE_COPY = os.path.join(BUILD, "firefox-window-profile")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
@@ -111,6 +115,7 @@ def extra_files() -> list[tuple[str, str]]:
     """Return (host, guest) pairs the window image needs beyond make_image."""
     for need, why in (
         (WAYLAND, "run make (builds build/diskbin/wayland)"),
+        (PAGE, "tests/firefox/window-page.html"),
         (XKB_KEYMAP, "tests/gtk/fixtures/us.xkb"),
         (SCHEMAS, "install libglib2.0-0 / glib2.0-dev"),
         (XKB_TREE, "install xkb-data"),
@@ -121,6 +126,7 @@ def extra_files() -> list[tuple[str, str]]:
     files: list[tuple[str, str]] = [
         (WAYLAND, "/bin/wayland-shipped"),
         (build_launcher(), "/bin/moz-launch"),
+        (PAGE, "/window-page.html"),
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
         (SCHEMAS, "/share/glib-2.0/schemas/gschemas.compiled"),
     ]
@@ -161,6 +167,7 @@ def signature() -> dict:
         "kernel_sha256": sha256_file(os.path.join(BUILD, "kernel.bin")),
         "launcher_sha256": sha256_file(build_launcher()),
         "prefs_sha256": sha256_file(PREFS),
+        "window_page_sha256": sha256_file(PAGE),
         "profile_user_js_sha256": sha256_file(
             os.path.join(prof, "user.js")),
         "profile_prefs_js_sha256": sha256_file(
