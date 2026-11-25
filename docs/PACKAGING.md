@@ -415,6 +415,12 @@ for clarity.
 | `SHA256SUMS` | n/a | generated | sorted SHA-256 lines for every published asset |
 | `RELEASE-NOTES.md` | n/a | generated | release body/notes; not a bootable asset |
 
+Latest merged-tree rehearsal (`086eef16`, QEMU/T CG tooling, xz -6):
+the 512 MiB base images compressed to **20,994,780 B** each, the 2 GiB Firefox
+window image to **134,197,352 B**, and all five `SHA256SUMS` entries verified.
+This is a rehearsal, not the final asset set; re-measure after the last
+branches merge.  The Firefox asset is far below the 2 GiB limit.
+
 The desktop image xz figure uses `xz -6 -T2`; the commands below use the same
 setting.  The Firefox image is exactly 2 GiB as a file, and GitHub requires a
 release asset to be **under** 2 GiB, so the raw image must never be uploaded.
