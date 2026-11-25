@@ -68,7 +68,8 @@ The user's explicit steering for this repository:
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 36/36 each),
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
-  `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
+  `make test-usb-storage`, `make test-usb-hub`, `tests/wifi/run.sh`,
+  `make test-net-sockets`,
   `make test-settings`, `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
@@ -479,7 +480,8 @@ The user's explicit steering for this repository:
   loopback, link-local, NDP and SLAAC paths plus Linux
   `AF_INET6`, with a bounded external QEMU-slirp TCP path tested when the host
   has a global address; DHCPv6, MLD, AAAA DNS and a general Internet-scale
-  IPv6 claim remain absent. There are no VLANs or link-state events. See `docs/NETWORKING.md`.
+  IPv6 claim remain absent. VLANs are not implemented yet; `netd` reports
+  two-sample link state. See `docs/NETWORKING.md`.
 - `kernel/src/wifi.rs`/`usb_wifi.rs` are the AR9271/ath9k_htc **M0** scaffold:
   USB claim, firmware download through a VFS-staged blob, HTC service/WMI
   version handshake and a `wifi` shell command. The 51,008-byte
