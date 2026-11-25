@@ -56,7 +56,16 @@ XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
 DEFAULT_IMAGE = os.path.join(BUILD, "firefox-window-bios.img")
 XKB_TREE = "/usr/share/X11/xkb"
 MIME_TREE = "/usr/share/mime"
-GCONV_DIR = "/usr/lib/x86_64-linux-gnu/gconv"
+def _find_gconv() -> str:
+    """Host glibc gconv modules; the path is distribution-specific."""
+    for cand in ("/usr/lib/x86_64-linux-gnu/gconv", "/usr/lib/gconv",
+                 "/usr/lib64/gconv"):
+        if os.path.isdir(cand):
+            return cand
+    return "/usr/lib/x86_64-linux-gnu/gconv"
+
+
+GCONV_DIR = _find_gconv()
 SCHEMAS = "/usr/share/glib-2.0/schemas/gschemas.compiled"
 
 NSS_FILES = ("cert9.db", "key4.db", "pkcs11.txt")
@@ -215,6 +224,12 @@ def signature() -> dict:
         "profile_prefs_js_sha256": sha256_file(
             os.path.join(prof, "prefs.js")),
         "compositor_sha256": sha256_file(WAYLAND),
+        # The combined image ships these; without them in the stamp a rebuilt
+        # desktop is silently skipped and the image keeps a stale shell.
+        "desktop_sha256": (sha256_file(FERRUM_DESKTOP)
+                           if os.path.exists(FERRUM_DESKTOP) else ""),
+        "wayland_native_sha256": (sha256_file(WAYLAND_NATIVE)
+                                  if os.path.exists(WAYLAND_NATIVE) else ""),
         "xkb_keymap_sha256": sha256_file(XKB_KEYMAP),
         "schemas_sha256": sha256_file(SCHEMAS),
         "xkb_tree": tree_signature(XKB_TREE),

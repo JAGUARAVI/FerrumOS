@@ -61,6 +61,9 @@ const KEY_COMMA: u32 = 51;
 const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
 const KEY_F1: u32 = 59;
+/// Super+F opens Firefox.  The keybind sheet and the tile already advertised
+/// it, but no arm handled the key, so pressing it did nothing.
+const KEY_F: u32 = 33;
 const KEY_HOME: u32 = 102;
 const KEY_UP: u32 = 103;
 const KEY_PAGEUP: u32 = 104;
@@ -743,7 +746,12 @@ impl Shell {
     /// True when the real Firefox bundle is staged at `/disk/firefox`.
     fn firefox_installed() -> bool {
         let mut meta = crate::FsMeta::zeroed();
-        crate::stat_meta(b"/disk/firefox/firefox-bin", &mut meta) >= 0 && meta.kind == 1
+        // SYS_STAT_META kind: 0 file, 1 directory, 2 symlink, 3 other.
+        // Testing `== 1` matched a *directory*, so this was false on every
+        // image and the launcher tile never appeared.
+        crate::stat_meta(b"/disk/firefox/firefox-bin", &mut meta) >= 0
+            && meta.kind == 0
+            && meta.size > 0
     }
 
     /// Launch the real Firefox as an external Linux-ABI xdg toplevel.
@@ -780,11 +788,14 @@ impl Shell {
             ptr: env.as_ptr() as usize,
             len: env.len(),
         }];
-        let pid = crate::spawn_linux(b"/bin/moz-launch", &argv, &envs, -1, -1, -1);
+        // /bin/moz-launch does not exist: the initrd carries only the
+        // freestanding native programs.  moz-launch is injected into FFS2 by
+        // the image builder, so the guest path is /disk/bin/moz-launch.
+        let pid = crate::spawn_linux(b"/disk/bin/moz-launch", &argv, &envs, -1, -1, -1);
         if pid > 0 {
             self.firefox_pid = Some(pid as u32);
             crate::dlog!(
-                "DESKTOP-FIREFOX-SPAWN pid={} path=/bin/moz-launch socket={} app_id=firefox",
+                "DESKTOP-FIREFOX-SPAWN pid={} path=/disk/bin/moz-launch socket={} app_id=firefox",
                 pid,
                 core::str::from_utf8(&sock).unwrap_or("")
             );
@@ -2218,6 +2229,20 @@ impl Shell {
                             self.close_menu();
                             self.activate_model(Kind::Browser);
                             crate::dlog!("DESKTOP-SHORTCUT key=meta-b action=browser");
+                            return;
+                        }
+                        KEY_F => {
+                            self.close_menu();
+                            if Self::firefox_installed() {
+                                self.activate_model(Kind::Firefox);
+                                crate::dlog!(
+                                    "DESKTOP-SHORTCUT key=meta-f action=firefox"
+                                );
+                            } else {
+                                crate::dlog!(
+                                    "DESKTOP-SHORTCUT key=meta-f action=none reason=firefox-missing"
+                                );
+                            }
                             return;
                         }
                         KEY_SLASH => {

@@ -102,7 +102,19 @@ int main(int argc, char **argv)
     /* Wayland session selection.  GDK_BACKEND=wayland makes an unavailable
      * compositor a hard, explicit failure instead of an X11 fallback. */
     put("GDK_BACKEND", "wayland");
-    put("WAYLAND_DISPLAY", "/run/wayland-0");
+    /* A parent that already knows the compositor socket (the native desktop
+     * passes FERRUM_WAYLAND / WAYLAND_DISPLAY) must win: hardcoding the
+     * harness socket here would send Firefox to a different compositor than
+     * the one it was launched from.  The window harness does not set it, so
+     * its historical /run/wayland-0 default is unchanged. */
+    {
+        const char *inherited = getenv("WAYLAND_DISPLAY");
+        if (inherited == NULL || inherited[0] == '\0') {
+            put("WAYLAND_DISPLAY", "/run/wayland-0");
+        } else {
+            /* already present in the environment; nothing to do */
+        }
+    }
     put("XDG_SESSION_TYPE", "wayland");
     put("MOZ_ENABLE_WAYLAND", "1");
     put("MOZ_WEBRENDER", "1");
