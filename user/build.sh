@@ -56,66 +56,51 @@ fi
 
 # Stable ordering so the build (and thus the initrd) is reproducible.
 mapfile -t programs < <(printf '%s\n' "${programs[@]}" | LC_ALL=C sort)
-# The embedded-browser build stays compact for the initrd; the Boa build is
-# staged on FerrumFS because the combined image would push the kernel past
-# the PMM metadata window at 32 MiB.
-programs+=("browser-boa")
+# The shipping browser is the Boa-linked build in user/browser/main.rs.  It is
+# not a user/programs/*.rs crate because the vendored Boa `std` shim owns the
+# panic handler and global allocator.  The PMM keeps its metadata outside the
+# kernel image/64 MiB window, so the full image fits in the embedded initrd.
+programs+=("browser")
 
 status=0
 for name in "${programs[@]}"; do
     src="$PROG_DIR/$name.rs"
-    if [ "$name" = "browser-boa" ]; then
-        # Boa-linked browser variant: same engine as /bin/browser, staged on
-        # FerrumFS as /disk/bin/browser-boa.
+    if [ "$name" = "browser" ]; then
         src="$ROOT/user/browser/main.rs"
     fi
     elf="$OUT/$name.elf"
-    if [ "$name" = "browser-boa" ]; then
-        elf="$ROOT/build/diskbin/browser-boa"
-    fi
     extra=()
-    if [ "$name" = "browser" ] || [ "$name" = "browser-boa" ]; then
+    if [ "$name" = "browser" ]; then
         # HTTPS links the vendored no_std rustls transport and its pure-Rust
         # RustCrypto provider.  build/tls is staged by third_party/tls/build.sh
-        # (the Makefile builds it before the userland).
+        # (the Makefile builds it before the userland).  Page JavaScript links
+        # the vendored no_std Boa engine; its `std` shim owns the
+        # panic/global-allocator lang items and forwards allocation to
+        # user/js/heap.rs, so ferrum_heap is not linked here.
         tls="$ROOT/build/tls"
         if [ ! -f "$tls/libferrum_tls.rlib" ] || [ ! -f "$tls/libferrum_heap.rlib" ]; then
             echo "BUILD FAILED: build/tls missing (run third_party/tls/build.sh)" >&2
             status=1
             continue
         fi
-        if [ "$name" = "browser-boa" ]; then
-            # Page JavaScript links the vendored no_std Boa engine.  The
-            # engine's `std` shim owns panic/global-allocator lang items and
-            # forwards allocation to user/js/heap.rs, so ferrum_heap is not
-            # linked here.
-            boa="$ROOT/build/boa"
-            std_rlib="$(ls "$boa"/deps/libstd-*.rlib 2>/dev/null | head -1)"
-            if [ ! -f "$boa/libboa_engine.rlib" ] || [ -z "$std_rlib" ]; then
-                echo "BUILD FAILED: build/boa missing (run third_party/boa/build.sh)" >&2
-                status=1
-                continue
-            fi
-            extra=(
-                --cfg ferrum_https
-                --cfg ferrum_boa_host
-                --extern boa_engine="$boa/libboa_engine.rlib"
-                --extern std="$std_rlib"
-                --extern ferrum_tls="$tls/libferrum_tls.rlib"
-                -L dependency="$boa/deps"
-                -L dependency="$tls/deps"
-                -C opt-level=z
-                -C strip=symbols
-            )
-        else
-            # Compact initrd browser: own ES5-subset interpreter, rustls.
-            extra=(
-                --cfg ferrum_https
-                --extern ferrum_tls="$tls/libferrum_tls.rlib"
-                --extern ferrum_heap="$tls/libferrum_heap.rlib"
-                -L dependency="$tls/deps"
-            )
+        boa="$ROOT/build/boa"
+        std_rlib="$(ls "$boa"/deps/libstd-*.rlib 2>/dev/null | head -1)"
+        if [ ! -f "$boa/libboa_engine.rlib" ] || [ -z "$std_rlib" ]; then
+            echo "BUILD FAILED: build/boa missing (run third_party/boa/build.sh)" >&2
+            status=1
+            continue
         fi
+        extra=(
+            --cfg ferrum_https
+            --cfg ferrum_boa_host
+            --extern boa_engine="$boa/libboa_engine.rlib"
+            --extern std="$std_rlib"
+            --extern ferrum_tls="$tls/libferrum_tls.rlib"
+            -L dependency="$boa/deps"
+            -L dependency="$tls/deps"
+            -C opt-level=z
+            -C strip=symbols
+        )
     fi
     if [ "$name" = "js" ]; then
         # The JS runtime is too large for the embedded initrd, so it lives on
@@ -154,9 +139,10 @@ for name in "${programs[@]}"; do
     fi
     rm -f "$OUT/$name.build.log"
 
-    if [ "$name" = "js" ] || [ "$name" = "browser-boa" ]; then
+    if [ "$name" = "js" ]; then
         validate_env=(FERRUM_MAX_ELF_SIZE=$((12 * 1024 * 1024)))
     elif [ "$name" = "browser" ]; then
+        # The Boa-linked browser is ~5.7 MiB; keep the native-image guard.
         validate_env=(FERRUM_MAX_ELF_SIZE=$((6 * 1024 * 1024)))
     else
         validate_env=()

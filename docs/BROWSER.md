@@ -3,39 +3,35 @@
 The in-tree browser is a freestanding Rust program on the native FerrumOS ABI,
 with its own forgiving HTML parser, heap-backed DOM arena, CSS cascade and
 block/inline/bounded-flex layout, a vendored rustls TLS client, a bounded
-HTTP/2/HPACK client and a PNG subset decoder.  Two native builds share the
-engine:
+HTTP/2/HPACK client and a PNG subset decoder.  The shipping build is:
 
 | Build | Page JavaScript | UI | Cap |
 |---|---|---|---|
-| `/bin/browser` | compact in-tree interpreter (`js.rs`) | kernel framebuffer / `SYS_INPUT` | 6 MiB |
-| `/disk/bin/browser-boa` | vendored no_std **Boa 0.21.1** (`boajs.rs`) | framebuffer or native Wayland xdg_toplevel | 12 MiB |
+| `/bin/browser` | vendored no_std **Boa 0.21.1** (`boajs.rs`) | kernel framebuffer / `SYS_INPUT`, or native Wayland xdg_toplevel | 6 MiB |
 
-`/bin/browser` is packed into the embedded initrd.  The Boa build is staged on
-FerrumFS as `/disk/bin/browser-boa`; the desktop launcher prefers it and falls
-back to the compact build.  Both can also be launched directly, and both speak
-only the FerrumOS native syscall table.
+`/bin/browser` is packed into the embedded initrd and is also launched by the
+native desktop shell as an external Wayland client.  It speaks only the
+FerrumOS native syscall table.  The older compact `js.rs` interpreter remains
+in the tree as an alternate source but is not the shipped build.
 
 **The browser is not Firefox, Zen, Gecko, Servo, WebKit, Blink or
-SpiderMonkey.**  Neither build embeds SpiderMonkey, V8 or JavaScriptCore; the
-Boa build embeds Boa, and the compact build embeds only the in-tree
-interpreter.  Neither loads a shared renderer, uses GTK/WebKit/Blitz, or is a
-Linux-ABI process.  The tested engines are deliberate subsets; the boundaries
-are listed below and in `docs/COMPAT.md`.
+SpiderMonkey.**  It embeds Boa, not SpiderMonkey, V8 or JavaScriptCore.  It
+does not load a shared renderer, use GTK/WebKit/Blitz, or run as a Linux-ABI
+process.  The tested engine is a deliberate subset; the boundaries are listed
+below and in `docs/COMPAT.md`.
 
 ## Binary and native-ABI proof
 
-Both builds are produced by `user/build.sh` with `--cfg ferrum_https` and link
-the vendored `ferrum-tls` rlib.  Both are static `ET_EXEC` images whose entry is
-`USER_BASE + 4 MiB` (`0x10000400000`); neither has `PT_INTERP`, `PT_DYNAMIC`,
-`NEEDED` libraries or undefined symbols.  `/bin/browser` links `ferrum_heap`
-and enforces a 6 MiB cap.  `/disk/bin/browser-boa` links
+`/bin/browser` is produced by `user/build.sh` from `user/browser/main.rs` with
+`--cfg ferrum_https --cfg ferrum_boa_host` and links the vendored
+`ferrum-tls` rlib.  It is a static `ET_EXEC` image whose entry is
+`USER_BASE + 4 MiB` (`0x10000400000`); it has no `PT_INTERP`, `PT_DYNAMIC`,
+`NEEDED` libraries or undefined symbols.  It links
 `build/boa/libboa_engine.rlib`, the Boa `std` shim, and `user/js/heap.rs`; the
 shim owns the panic/global-allocator lang items, so `ferrum_heap` is not linked.
-The build enforces a 12 MiB cap for that variant.
+The build enforces a 6 MiB cap on the ~5.7 MiB image.
 
-The compact build installs the native `brk` heap (16 MiB) at startup.  The Boa
-build's allocator first reserves up to 24 MiB from `brk` (bounded by
+The Boa build's allocator first reserves up to 24 MiB from `brk` (bounded by
 `USER_HEAP_LIMIT`, leaving the 2 MiB user stack untouched) and falls back to
 anonymous mmap chunks only if that region is exhausted.  This keeps the 32 MiB
 anonymous-mmap window free for the framebuffer backbuffer, page images and
@@ -50,23 +46,26 @@ no `PT_INTERP`/`PT_DYNAMIC`/`NEEDED`/undefined symbols, size at most 6 MiB, no
 `libwebkit` strings, and no `blitz`, `dlopen`, `spawn_linux`, `linux::spawn`,
 `third_party/blitz`, `wry` or `webkit2` hook in `user/browser/*.rs`.
 `tests/browser/boa_test.py` repeats the static-ELF/interpreter/dynamic/undefined
-checks on `browser-boa` and enforces its 12 MiB cap.  These are static/source
-evidence, not a runtime syscall-dispatch proof.
+checks on `/bin/browser` and enforces the same 6 MiB cap.  These are
+static/source evidence, not a runtime syscall-dispatch proof.
 
-**Why the Boa build is staged.**  Putting the 5.7 MiB Boa browser into the
-embedded initrd raised the kernel image to 13.4 MiB and `__kernel_end` to
-`0x202c000`, above the fixed preferred PMM metadata placement at 32 MiB
-(`0x2000000`).  The next boot printed the PMM line and then stopped before heap
-init.  Kernel sources are outside this workstream's ownership, so the safe
-fallback is the explicitly permitted staged variant: the compact `/bin/browser`
-stays in the initrd (kernel unchanged at 12,522,752 bytes), and the full Boa
-browser lives on FerrumFS.  The correct kernel fix is to make the PMM metadata
-placement avoid the reserved kernel/Trampoline window rather than assuming a
-free run at exactly 32 MiB (or to move the preferred base above the 64 MiB
-image bound); then Boa could return to the initrd and `/bin/browser`.
+**PMM metadata and the initrd.**  Putting the 5.7 MiB Boa browser into the
+embedded initrd raises the kernel image to about 13.4 MiB and `__kernel_end` to
+about `0x202c000`.  The old PMM placed its bitmap at a fixed preferred 32 MiB
+(`0x2000000`), inside that image, and overwrote kernel data.  Main now derives
+`__kernel_start..__stack_top`, rejects any overlap, and reserves the loader's
+full 64 MiB kernel window; metadata lands at 80 MiB (`0x5000000`) while the
+16-80 MiB growth bound and the Linux 4-16 MiB window stay intact.  With that
+fix the full Boa browser is back in the embedded initrd as `/bin/browser`; the
+temporary `/disk/bin/browser-boa` staged variant and its 12 MiB cap are gone.
+The integrated tree builds a 13,563,168-byte kernel with
+`__kernel_end 0x2051000` / `__stack_top 0x20d1000` and a 5,702,448-byte
+`/bin/browser`.  `make test-pmm` proves 50 checks against metadata at 80 MiB,
+and the normal boot/browser/desktop gates exercise the larger initrd.
 
-Evidence: `user/build.sh` (`browser`, `browser-boa`, validation caps),
-`user/browser/main.rs` (`user_main`, `rt::mmap`), `tools/check_native_browser.py`,
+Evidence: `kernel/src/pmm.rs` (`kernel_reserved_range`, `find_bitmap_region`),
+`user/build.sh` (`browser`, validation cap), `user/browser/main.rs`
+(`user_main`, `rt::mmap`), `tools/mkinitrd.py`, `tools/check_native_browser.py`,
 `tests/browser/boa_test.py`, `make test-browser-native-abi`, `make test-browser-boa`.
 
 ## Page pipeline
@@ -75,8 +74,8 @@ Evidence: `user/build.sh` (`browser`, `browser-boa`, validation caps),
 page bytes -> html.rs (tokenizer/tree builder) -> dom.rs (heap arena)
            -> css.rs (cascade) -> dom::flatten() -> layout.rs (Cmd list)
            -> gfx.rs (backbuffer) -> framebuffer blit or wl_shm commit
-      js.rs (compact) or boajs.rs (Boa) runs inline/external scripts,
-      DOM bindings, events and timers
+      boajs.rs (Boa) runs inline/external scripts, DOM bindings, events
+      and timers; js.rs is the alternate compact interpreter
 ```
 
 The initial cascade runs before scripts so `getComputedStyle()` has a resolved
@@ -101,8 +100,8 @@ Evidence: `user/browser/app.rs` (`render_page`, `inline_external_scripts`, `run`
 
 ## Native Wayland toplevel
 
-`FERRUM_WAYLAND=/run/wayland-0 /bin/browser-boa [url]` or
-`/disk/bin/browser-boa --wayland /run/wayland-0 [url]` makes the browser an
+`FERRUM_WAYLAND=/run/wayland-0 /bin/browser [url]` or
+`/bin/browser --wayland /run/wayland-0 [url]` makes the browser an
 ordinary native-ABI xdg_toplevel on the in-tree `wl_shm` compositor instead of
 a framebuffer program.  `user/browser/wayland.rs` implements a bounded client:
 
@@ -135,12 +134,13 @@ width/height the browser composed only the old 960x640 rectangle and left the
 new columns uninitialised.  The desktop gate checks the far right of the
 maximized toolbar, page and status bar, not just the top-left pixels.
 
-The compact initrd build does not link the Wayland backend; `app.rs` compiles a
-no-op backend for it.  The desktop shell's launcher tile (and `Super+B`)
-spawns the external client with `FERRUM_WAYLAND`/`--wayland`, then reaps it
-non-blocking and logs `DESKTOP-BROWSER-EXIT`; the shell has no foreign-toplevel
-protocol, so the browser owns its own close box/keyboard lifecycle and is not
-tracked in the shell taskbar.
+An optional compact build can still compile `app.rs` with a no-op Wayland
+backend; the shipped `/bin/browser` always links the real backend.  The
+desktop shell's launcher tile (and `Super+B`) spawns the initrd
+`/bin/browser` with `FERRUM_WAYLAND`/`--wayland`, then reaps it non-blocking
+and logs `DESKTOP-BROWSER-EXIT`; the shell has no foreign-toplevel protocol, so
+the browser owns its own close box/keyboard lifecycle and is not tracked in
+the shell taskbar.
 
 Tests: `make test-browser-desktop` launches it from the desktop, requires a
 mapped 960x640 shm buffer, real QMP pixels, pointer button, wheel/axis, F11
@@ -298,12 +298,12 @@ inline-block, scrolling, placeholders).
 
 ## Page JavaScript
 
-The compact `/bin/browser` uses `js.rs`, a recursive-descent interpreter.  The
-Boa build uses `boajs.rs` and the vendored no_std Boa 0.21.1 engine; the same
-DOM, events, timers and page pipeline drive both.  Neither is SpiderMonkey or a
-modern-web conformance claim.
+The shipping `/bin/browser` uses `boajs.rs` and the vendored no_std Boa 0.21.1
+engine.  The alternate compact build uses `js.rs`, a recursive-descent
+interpreter; the same DOM, events, timers and page pipeline drive both.
+Neither is SpiderMonkey or a modern-web conformance claim.
 
-### Compact interpreter (`/bin/browser`)
+### Compact interpreter (alternate build, not shipped)
 
 `js.rs` is an ES5-core language subset plus ES6 class syntax.
 
@@ -340,14 +340,16 @@ Evidence: `user/browser/js.rs` (header, `MAX_*`, parser and runtime),
 programmatic events and a real tablet click), standalone
 `tests/browser/js_test.py` (`document.write` and `document.title`).
 
-### Boa browser (`/disk/bin/browser-boa`)
+### Boa engine (`/bin/browser`)
 
-The Boa variant links the vendored `no_std + alloc` port of Boa 0.21.1
+The shipping browser links the vendored `no_std + alloc` port of Boa 0.21.1
 (`third_party/boa`, `build/boa/libboa_engine.rlib`).  Its `std` shim owns the
 panic/global-allocator lang items; allocation is forwarded to
 `user/js/heap.rs`, whose `rt::mmap` is a browser-local brk arena (with an mmap
 fallback).  It speaks only the native syscall table: no libc, ld.so, Linux
-syscalls, `spawn_linux` or dynamic loader.
+syscalls, `spawn_linux` or dynamic loader.  The full binary is packed into the
+embedded initrd, so the desktop launcher spawns `/bin/browser` with no staged
+fallback.
 
 `user/browser/boajs.rs` is the live bridge.  It installs the shared
 `user/js/dom.js` wrapper layer and implements its primitives over the browser
@@ -362,21 +364,29 @@ bubbling and `preventDefault()`.  `console.log` keeps the `[jslog]` marker and
 script errors are reported as `[js] page script error: ...` without taking the
 page down.
 
-`make test-browser-boa` injects the Boa build as `/disk/bin/browser-boa` and
-runs the 71-check `tests/browser/native/engine.html` suite: DOM creation/
+Static pages with no `<script>` elements do not instantiate a Boa context at
+all, so navigation between scriptless pages does not accumulate engine state.
+The vendored Boa `MapLock`/`SetLock` finalizers now use a non-panicking
+`try_downcast_mut`: GC can finalize a stale iterator lock while the container
+is still borrowed, and the upstream `downcast_mut` panicked (`BorrowMutError`)
+on the live `test-browser` HTTP navigation sequence.  Skipping that unlock can
+retain empty map/set slots but never aborts the browser.
+
+`make test-browser-boa` boots the initrd `/bin/browser` and runs the 71-check
+`tests/browser/native/engine.html` suite: DOM creation/
 insert/remove/clone/fragments/selectors, malformed HTML, forms, programmatic
 input/key/click/submit events, closures/prototypes/classes/exceptions,
 arrays/strings/JSON, timers, `document.write` and `document.title`, plus QMP
 pixels for flex and painted boxes.  It also hosts the static-ELF/no-Linux-hook
-preflight.  `make test-dom` remains the separate file-based `/disk/bin/js` DOM
-dump bridge; `make test-nativejs` proves the runtime CLI.
+preflight against `build/user/browser.elf`.  `make test-dom` remains the
+separate file-based `/disk/bin/js` DOM dump bridge; `make test-nativejs` proves
+the runtime CLI.
 
-The live desktop path uses the Boa build when present; the compact build is the
-initrd fallback.  Boa is substantially slower than the custom interpreter on
-large scripts under TCG: an 804 KiB Next.js bundle set was still executing
-after 420 s and had not reached first paint.  The browser therefore does not
-yet provide progressive rendering/async script scheduling; this is a performance
-gap, not a claim of modern-web compatibility.
+Boa is substantially slower than the custom interpreter on large scripts
+under TCG: an 804 KiB Next.js bundle set was still executing after 420 s and
+had not reached first paint.  The browser therefore does not yet provide
+progressive rendering/async script scheduling; this is a performance gap, not
+a claim of modern-web compatibility.
 
 Evidence: `user/browser/boajs.rs`, `user/browser/main.rs`, `user/js/dom.js`,
 `user/js/heap.rs`, `tests/browser/boa_test.py`, `make test-browser-boa`,
@@ -547,9 +557,9 @@ synchronous external `<link rel=stylesheet>` fetch and cascade.
 `make test-browser-native` runs the 71-check DOM/HTML/CSS/JS suite plus timers,
 a real click and flex pixels, and
 `make test-browser-native-abi` checks the static ELF.  `make test-browser-boa`
-runs the same 71 checks through the Boa-linked `/disk/bin/browser-boa`.
-`make test-browser-desktop` drives that build as a Wayland xdg_toplevel with
-QMP pixels, pointer, wheel, F11, keyboard scroll and close.  `make
+requires the Boa startup marker and runs the same 71 checks in `/bin/browser`.
+`make test-browser-desktop` drives that initrd build as a Wayland xdg_toplevel
+with QMP pixels, pointer, wheel, F11, keyboard scroll and close.  `make
 test-browser-tls` and `make test-browser-http2` cover the TLS and HTTP/2
 matrices; `make test-browser-img` covers PNG decoding/painting; `make test-dom`
 and `make test-nativejs` cover native Boa and the DOM dump bridge;
@@ -570,7 +580,9 @@ evidence.  Frames are in
   readable after scrolling, 3,668 px logical page.  Boa executed five page
   scripts and logged two errors (`TypeError: cannot convert 'null' or
   'undefined' to object`, `SyntaxError: expected token ';', got ':'`) while
-  the document still painted.  The
+  the document still painted.  The completion line was `js=5/0/2/2`
+  (scripts/writes/mutations/errors), not the earlier `js=0/0/0/0` reading.
+  The
   render is not visual parity: the dark default background replaces Vector
   2022's light theme, its grid/sidebar is flattened into the main column,
   SVG logos/icons become `IMG` placeholders, and hidden search/footer/TOC
@@ -596,7 +608,7 @@ SVG, fonts or modern framework support.
 
 * Not Firefox, Zen, Gecko, Servo, WebKit, Blink, Chromium or SpiderMonkey; no
   Firefox/Zen parity, modern-web compatibility or full HTML5/CSS/DOM/CSSOM/
-  ECMAScript conformance.  The optional Wayland backend is a bounded native
+  ECMAScript conformance.  The native Wayland backend is a bounded
   `wl_shm`/xdg_toplevel client for the in-tree compositor; there is no
   libwayland, EGL/GBM/dmabuf, X11, GTK/WebKit or sandboxed multi-process
   browser.

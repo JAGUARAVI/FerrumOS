@@ -33,10 +33,15 @@ the guest toolkit renders the same window on both firmware paths.
 ## 2026-11-24 browser/Wayland gallery
 
 `evidence-2026-11-24-browser/` holds the frames from the `browser-desktop`
-milestone (commit `6f6c6a05` plus the configure-relayout fix), kernel
-12,522,752 bytes.  All captures are
-`QEMU_SLOTS=1`, QEMU TCG, 1024x768 framebuffer or 1280x800 compositor output;
-`SHA256SUMS` is in the directory.
+milestone (commit `6f6c6a05` plus the configure-relayout fix), captured with a
+12,522,752-byte kernel and the Boa browser staged on FerrumFS.  The integrated
+`browser-integration` tree now packs the full Boa `/bin/browser`
+(5,702,448 bytes) in the embedded initrd: kernel 13,563,168 bytes,
+`__kernel_end 0x2051000`, `__stack_top 0x20d1000`, PMM metadata at 80 MiB.
+The same gates were re-run on that tree; these committed PNGs remain the
+original milestone captures.  All captures are `QEMU_SLOTS=1`, QEMU TCG,
+1024x768 framebuffer or 1280x800 compositor output; `SHA256SUMS` is in the
+directory.
 
 | Group | Files | Gate (all PASS) |
 |---|---|---|

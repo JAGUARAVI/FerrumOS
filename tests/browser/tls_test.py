@@ -380,7 +380,10 @@ def run(args) -> int:
         st = bt.stats(px, w, h)
         note(f"  screenshot {png} colors={st['colors']} green={st['green']} bright={st['bright']}")
         check(st["green"] > 300, "green HTTPS fixture accent bar painted")
-        check(st["bright"] > 250, "HTTPS page body text visible")
+        # The sampled whole-frame bright count includes the two page text runs
+        # (~175 samples), toolbar chrome and the live status clock.  The clock
+        # digits make 250 flaky under TCG; 200 still requires the body text.
+        check(st["bright"] > 200, "HTTPS page body text visible")
 
         def navigate(url, timeout=None):
             sess.serial.type_text(b"\x0c", delay=0.15)

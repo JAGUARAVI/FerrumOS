@@ -2,9 +2,10 @@
 """Native Ferrum browser engine test (DOM/HTML/CSS/JS, no Blitz/Linux ABI).
 
 Boots a copy of the BIOS image, injects tests/browser/native/engine.html into
-the FFS2 partition with hostfs, opens it over file://, and checks:
+the FFS2 partition with hostfs, opens it over file:// in the Boa-linked
+`/bin/browser`, and checks:
 
-  * serial PASS/FAIL markers from the page's inline native JavaScript
+  * serial PASS/FAIL markers from the page's inline JavaScript
   * the computed cascade/specificity/inheritance/important results
   * DOM creation, insertion, removal, clone, innerHTML and selectors
   * malformed HTML recovery, raw script text, table/li implicit closes
@@ -168,7 +169,7 @@ def main() -> int:
         sess.serial.type_text(b"run " + browser_cmd + b" file:///disk/engine.html\n", delay=0.012)
         load = sess.read_line_after(b"[browser] ", timeout=args.timeout)
         note("browser log: " + load.decode("latin-1", "replace").strip())
-        jsline = sess.read_line_after(b"[browserjs] ", timeout=30)
+        jsline = sess.read_line_after(b"[browserjs] ", timeout=60)
         note("engine log: " + jsline.decode("latin-1", "replace").strip())
         text = bytes(sess.serial.transcript).decode("latin-1", "replace")
         title = re.search(r"\btitle=([^\r\n]+)", text)

@@ -578,6 +578,12 @@ pub fn reset() {
 
 pub fn run_document(dom: &mut Dom) -> Stats {
     let scripts = dom.scripts();
+    // No script element means no page JS, timers or listeners.  Do not create a
+    // Boa context for static pages; this also keeps navigation between
+    // scriptless pages from accumulating engine state.
+    if scripts.is_empty() {
+        return Stats::default();
+    }
     unsafe { DOM_PTR = dom as *mut Dom };
     let ctx = context();
     let mut st = Stats::default();
@@ -607,6 +613,11 @@ fn take_stats() -> Stats {
 }
 
 pub fn run_timers(dom: &mut Dom, now: u64, _drain_zero: bool) -> bool {
+    unsafe {
+        if (*core::ptr::addr_of!(CTX)).is_none() {
+            return false;
+        }
+    }
     unsafe { DOM_PTR = dom as *mut Dom };
     let ctx = context();
     let ran = call_global(
@@ -627,6 +638,11 @@ pub fn tick(dom: &mut Dom, now: u64) -> bool {
 }
 
 pub fn dispatch(dom: &mut Dom, target: u32, kind: &[u8], key: &[u8]) -> bool {
+    unsafe {
+        if (*core::ptr::addr_of!(CTX)).is_none() {
+            return false;
+        }
+    }
     unsafe { DOM_PTR = dom as *mut Dom };
     let ctx = context();
     let ty = core::str::from_utf8(kind).unwrap_or("click");

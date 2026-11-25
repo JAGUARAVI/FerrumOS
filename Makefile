@@ -64,7 +64,6 @@ TLS_SRCS    := third_party/tls/build.sh third_party/tls/Cargo.toml \
                third_party/tls/ferrum-heap/Cargo.toml
 BOA_SRCS    := $(shell find third_party/boa/boa third_party/boa/std -type f \( -name '*.rs' -o -name 'Cargo.toml' \) | LC_ALL=C sort)
 JS_ELF      := $(BUILD)/diskbin/js
-BROWSER_BOA_ELF := $(BUILD)/diskbin/browser-boa
 WAYLAND_STAMP := $(BUILD)/.wayland-stamp
 WAYLAND_ELF := $(BUILD)/diskbin/wayland
 WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
@@ -168,9 +167,6 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 $(JS_ELF): $(USER_STAMP)
 	@test -f $@
 
-$(BROWSER_BOA_ELF): $(USER_STAMP)
-	@test -f $@
-
 $(INITRD): $(USER_STAMP) tools/mkinitrd.py
 	@mkdir -p $(BUILD)
 	@python3 tools/mkinitrd.py -o $@
@@ -231,14 +227,13 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@cargo build --release --manifest-path ffs2/Cargo.toml
 	@touch $@
 
-$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) $(BROWSER_BOA_ELF) \
+$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
              system/fonts/fonts.conf system/fonts/README.md
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + browser-boa + system fonts"
+	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
 	    --put $(JS_ELF) /bin/js \
-	    --put $(BROWSER_BOA_ELF) /bin/browser-boa \
 	    --put system/fonts/fonts.conf /etc/fonts/fonts.conf \
 	    --put system/fonts/README.md /fonts/README.md \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
@@ -745,9 +740,10 @@ test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
 	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/browser/native_test.py
 
-# Boa-linked browser variant staged at /disk/bin/browser-boa: same 71-check
-# page as test-browser-native, but page scripts run through the no_std Boa
-# engine and its native DOM bridge.  Static native ABI only.
+# The shipping /bin/browser links the no_std Boa engine and its native DOM
+# bridge.  This gate runs the same 71-check page as test-browser-native and
+# requires the Boa startup marker, DOM mutations, timers, events and pixels.
+# Static native ABI only.
 test-browser-boa: $(BIOS_IMG) $(USER_STAMP) hostfs
 	@echo "== Boa page scripting in the native browser (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/browser/boa_test.py
@@ -1129,7 +1125,9 @@ help:
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-browser-boa  Boa page scripting in the initrd /bin/browser"
 	@echo "  make test-browser-css  external <link rel=stylesheet> fetch + cascade"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-native  native DOM/CSS/JS engine + flex/events/timers (BIOS)"

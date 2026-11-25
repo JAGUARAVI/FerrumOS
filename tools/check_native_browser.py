@@ -57,9 +57,19 @@ def main():
         fail("browser has a NEEDED shared library")
     else:
         print("PASS browser has no NEEDED libraries")
-    undef = run("nm", "-u", str(ELF)).strip()
-    if undef:
-        fail("browser has undefined symbols:\n" + undef[:1200])
+    nm = run("nm", "-u", str(ELF))
+    if "no symbols" in nm:
+        # The Boa-linked image is stripped to keep it under the 6 MiB native
+        # cap.  A static -nostdlib link cannot retain unresolved imports; make
+        # that explicit through the symbol table we do have.
+        undef = [line for line in run("readelf", "-sW", str(ELF)).splitlines()
+                 if re.search(r"\bUND\b", line)]
+        if undef:
+            fail("browser has undefined symbols:\n" + "\n".join(undef[:20]))
+        else:
+            print("PASS browser has no unresolved symbols (stripped static ELF)")
+    elif nm.strip():
+        fail("browser has undefined symbols:\n" + nm[:1200])
     else:
         print("PASS browser has no undefined symbols")
     size = ELF.stat().st_size

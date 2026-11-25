@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Native browser as a real Wayland desktop toplevel (BIOS, q35, QMP).
 
-Boots a disposable FFS2 image with the native compositor, the Ferrum Nocturne
-desktop shell and `/disk/bin/browser`.  The shell's launcher starts the browser
-as an external xdg_toplevel on the same compositor; this gate proves:
+Boots a disposable FFS2 image with the native compositor and the Ferrum
+Nocturne desktop shell; the embedded initrd supplies `/bin/browser`.  The
+shell's launcher starts the Boa-linked browser as an external xdg_toplevel on
+the same compositor; this gate proves:
 
   * `DESKTOP-BROWSER-SPAWN` + `BROWSER-WAYLAND-READY` with app_id
     `ferrum.browser`, an xdg configure/ack and a mapped 960x640 wl_shm buffer;
@@ -44,7 +45,6 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 COMPOSITOR = os.path.join(BUILD, "diskbin", "wayland-native")
 DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
-BROWSER = os.path.join(BUILD, "user", "browser.elf")
 LOG = os.path.join(BUILD, "browser-desktop-test.log")
 
 TOOL_TOP = (0x17, 0x1E, 0x2A)
@@ -54,9 +54,9 @@ STATUS_BG = (0x0B, 0x10, 0x19)
 
 
 def make_disk(work: str) -> str:
-    for path in (FS_BASE, KERNEL, STAGE1, STAGE2, COMPOSITOR, DESKTOP, BROWSER):
+    for path in (FS_BASE, KERNEL, STAGE1, STAGE2, COMPOSITOR, DESKTOP):
         if not os.path.exists(path):
-            dt.fail(f"missing build artifact {path}; run make and the browser build")
+            dt.fail(f"missing build artifact {path}; run make")
     fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = w.build_hostfs()
@@ -69,9 +69,8 @@ def make_disk(work: str) -> str:
 
     put(COMPOSITOR, "/bin/wayland-native")
     put(DESKTOP, "/bin/ferrum-desktop")
-    # FFS2 is mounted at /disk in the guest, so host path /bin/browser is the
-    # guest's /disk/bin/browser.
-    put(BROWSER, "/bin/browser")
+    # /bin/browser comes from the embedded initrd, so this gate also proves
+    # the Boa browser really fits in the kernel's initrd.
     disk = os.path.join(work, "disk.img")
     r = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),

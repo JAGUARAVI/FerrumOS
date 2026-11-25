@@ -244,7 +244,7 @@ pub struct Shell {
     self_test: bool,
     /// Compositor socket passed to the external browser client.
     socket: Vec<u8>,
-    /// External `/disk/bin/browser` child (not a shell-owned Model).
+    /// External `/bin/browser` child (not a shell-owned Model).
     browser_pid: Option<u32>,
 }
 
@@ -660,29 +660,14 @@ impl Shell {
         env.extend_from_slice(&sock);
         let envs: [&[u8]; 1] = [&env];
         let argv: [&[u8]; 4] = [b"browser", b"--wayland", &sock, b"about:ferrum"];
-        let mut pid = crate::spawn_ex(
-            b"/disk/bin/browser-boa",
-            &argv,
-            &envs,
-            -1,
-            -1,
-            -1,
-        );
-        let mut path = "/disk/bin/browser-boa";
-        if pid < 0 {
-            pid = crate::spawn_ex(b"/disk/bin/browser", &argv, &envs, -1, -1, -1);
-            path = "/disk/bin/browser";
-        }
-        if pid < 0 {
-            pid = crate::spawn_ex(b"/bin/browser", &argv, &envs, -1, -1, -1);
-            path = "/bin/browser";
-        }
+        // The Boa-linked browser is part of the embedded initrd; there is no
+        // staged /disk variant and no Linux/ld.so fallback.
+        let pid = crate::spawn_ex(b"/bin/browser", &argv, &envs, -1, -1, -1);
         if pid > 0 {
             self.browser_pid = Some(pid as u32);
             crate::dlog!(
-                "DESKTOP-BROWSER-SPAWN pid={} path={} socket={} app_id=ferrum.browser",
+                "DESKTOP-BROWSER-SPAWN pid={} path=/bin/browser socket={} app_id=ferrum.browser",
                 pid,
-                path,
                 core::str::from_utf8(&sock).unwrap_or("")
             );
         } else {

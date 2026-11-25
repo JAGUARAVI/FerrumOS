@@ -190,7 +190,7 @@ Evidence: `user/desktop/theme.rs`, `user/desktop/ui.rs`,
 | Keybindings | Wayland shell | Eleven keycap rows documenting the bindings above. |
 | Clipboard Notes | Wayland shell | Single-line 1024-character field, caret and selection, Ctrl+A/C/X/V via `wl_data_device`; no multi-line, undo, images or history. |
 | Terminal / Files / Monitor / About | Framebuffer desktop | In-app command console with `run` and a pipe (not a PTY); directory browser with 48 entries, 4096-byte preview and rename; live counters; static system summary. |
-| Browser | Wayland shell (external client) / framebuffer | The shell spawns `/disk/bin/browser-boa` (falling back to `/disk/bin/browser`, then `/bin/browser`) with `--wayland` and `FERRUM_WAYLAND`; it maps as an external `ferrum.browser` xdg_toplevel showing `about:ferrum`, and the shell reaps it non-blocking. The same engine also runs as a full-screen native framebuffer program. Own DOM/HTML/CSS/JS and `file://`, HTTP and HTTPS. See [BROWSER.md](BROWSER.md). |
+| Browser | Wayland shell (external client) / framebuffer | The shell spawns the embedded-initrd `/bin/browser` with `--wayland` and `FERRUM_WAYLAND`; it maps as an external `ferrum.browser` xdg_toplevel showing `about:ferrum`, and the shell reaps it non-blocking. The same Boa-linked engine also runs as a full-screen native framebuffer program. Own DOM/HTML/CSS/JS and `file://`, HTTP and HTTPS. See [BROWSER.md](BROWSER.md). |
 
 The shell has no foreign-toplevel protocol, so the browser is not a
 shell-owned window: it is not in the taskbar, workspace hiding does not remap
@@ -224,7 +224,7 @@ not a terminal-emulator conformance suite.
 
 Evidence: `user/desktop/shell.rs` (fixed `Kind` set and app bodies),
 `user/desktop/term.rs`, `user/gui/*`, `user/programs/desktop.rs`,
-`user/programs/browser.rs`, `tests/desktop/desktop_test.py`.
+`user/browser/main.rs`, `tests/desktop/desktop_test.py`.
 
 ## Clipboard and desktop IPC
 
@@ -456,7 +456,7 @@ and exits 0. The no-DRM boot uses this mode.
 | Gate | Machine and clients | What it proves |
 |---|---|---|
 | `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; no-DRM self-test. |
-| `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + browser-boa | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
+| `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
 | `make test-wayland-native` | BIOS, native compositor + native Rust client + real libwayland client | Native ABI compositor serves both client kinds, plus data-device, subsurface, popup, input-region, viewporter and touch probes. |
 | `make test-libwayland` | BIOS, host `libwayland-client.so.0` | A 640x480 `wl_shm` surface maps and paints; QMP pixels. |

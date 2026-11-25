@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Boa page-scripting gate for the native browser (BIOS, i440fx, TCG).
 
-The shipping initrd browser is the compact interpreter build.  The Boa-linked
-native binary is staged on FerrumFS as `/disk/bin/browser-boa`; this gate boots
-that ELF, runs the same 71-check DOM/HTML/CSS engine page, and requires the
-page's own PASS markers, zero script errors, `document.write`/`document.title`
-mutations, timers, programmatic events and a real pointer click.
+The shipping `/bin/browser` is the Boa-linked native build in the embedded
+initrd.  This gate boots that ELF from the initrd, runs the same 71-check
+DOM/HTML/CSS engine page, and requires the page's own PASS markers, zero script
+errors, `document.write`/`document.title` mutations, timers, programmatic
+events and a real pointer click.
 
 A host preflight rejects PT_INTERP/PT_DYNAMIC/NEEDED/undefined symbols and the
 Blitz/GTK/WebKit/ld.so/Linux-spawn strings.  Guest execution only enters the
@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BUILD = os.path.join(ROOT, "build")
 HERE = os.path.join(ROOT, "tests", "browser")
 PAGE = os.path.join(HERE, "native", "engine.html")
-BROWSER_BOA = os.path.join(BUILD, "diskbin", "browser-boa")
+BROWSER = os.path.join(BUILD, "user", "browser.elf")
 sys.path.insert(0, HERE)
 import browser_test as bt  # noqa: E402
 import native_test as nt  # noqa: E402
@@ -45,32 +45,41 @@ class Fail(Exception):
 
 
 def preflight() -> None:
-    if not os.path.exists(BROWSER_BOA):
-        raise Fail(f"missing {BROWSER_BOA}; run make (user/build.sh builds it)")
-    size = os.path.getsize(BROWSER_BOA)
-    if size > 12 * 1024 * 1024:
-        raise Fail(f"browser-boa is {size} bytes, above the 12 MiB native cap")
-    data = open(BROWSER_BOA, "rb").read()
+    if not os.path.exists(BROWSER):
+        raise Fail(f"missing {BROWSER}; run make (user/build.sh builds it)")
+    size = os.path.getsize(BROWSER)
+    if size > 6 * 1024 * 1024:
+        raise Fail(f"browser is {size} bytes, above the 6 MiB native cap")
+    data = open(BROWSER, "rb").read()
     if data.find(b"Boa 0.21.1") < 0:
-        raise Fail("browser-boa does not contain the Boa version marker")
+        raise Fail("/bin/browser does not contain the Boa version marker")
     for bad in (b"libgtk", b"libwebkit", b"libwayland-client", b"ld-linux",
                 b"libc.so.6", b"blitz", b"spawn_linux"):
         if bad in data:
-            raise Fail(f"browser-boa contains forbidden marker {bad!r}")
+            raise Fail(f"/bin/browser contains forbidden marker {bad!r}")
     for args, what in (
-            (["readelf", "-l", BROWSER_BOA], "program headers"),
-            (["readelf", "-d", BROWSER_BOA], "dynamic section")):
+            (["readelf", "-l", BROWSER], "program headers"),
+            (["readelf", "-d", BROWSER], "dynamic section")):
         r = subprocess.run(args, capture_output=True, text=True)
         if r.returncode != 0:
             raise Fail(f"readelf {what} failed: {r.stderr}")
         if "INTERP" in r.stdout or "DYNAMIC" in r.stdout or "NEEDED" in r.stdout:
-            raise Fail(f"browser-boa {what} has an interpreter/dynamic dependency")
-    r = subprocess.run(["nm", "-u", BROWSER_BOA], capture_output=True, text=True)
+            raise Fail(f"/bin/browser {what} has an interpreter/dynamic dependency")
+    r = subprocess.run(["nm", "-u", BROWSER], capture_output=True, text=True)
     if r.returncode != 0:
-        raise Fail(f"nm -u failed: {r.stderr}")
-    if r.stdout.strip():
-        raise Fail("browser-boa has undefined symbols:\n" + r.stdout[:800])
-    print(f"  PASS browser-boa host ABI preflight ({size} bytes, static ET_EXEC)")
+        # The Boa-linked image is stripped to keep it under the 6 MiB cap.
+        # A static -nostdlib link cannot retain unresolved imports; validate
+        # the absence of UND entries rather than requiring a symbol table.
+        rr = subprocess.run(["readelf", "-sW", BROWSER], capture_output=True, text=True)
+        if rr.returncode != 0:
+            raise Fail(f"nm/readelf symbol checks failed: {r.stderr} {rr.stderr}")
+        und = [line for line in rr.stdout.splitlines() if re.search(r"\bUND\b", line)]
+        if und:
+            raise Fail("/bin/browser has undefined symbols:\n" + "\n".join(und[:20]))
+        print("  PASS /bin/browser is stripped; no unresolved symbols")
+    elif r.stdout.strip():
+        raise Fail("/bin/browser has undefined symbols:\n" + r.stdout[:800])
+    print(f"  PASS /bin/browser host ABI preflight ({size} bytes, static ET_EXEC)")
 
 
 def run() -> None:
@@ -79,7 +88,7 @@ def run() -> None:
         disk = nt.inject(
             os.path.join(BUILD, "ferrum-bios.img"),
             work,
-            [(PAGE, "/engine.html"), (BROWSER_BOA, "/bin/browser-boa")],
+            [(PAGE, "/engine.html")],
         )
         a = SimpleNamespace(
             image=disk, qemu="qemu-system-x86_64", timeout=360,
@@ -92,7 +101,7 @@ def run() -> None:
             if b"KERNEL PANIC" in boot:
                 raise Fail("kernel panic during boot")
             s.serial.type_text(
-                b"run /disk/bin/browser-boa file:///disk/engine.html\n", delay=0.012)
+                b"run /bin/browser file:///disk/engine.html\n", delay=0.012)
             load = s.read_line_after(b"[browser] ", timeout=360)
             print("  browser log:", load.decode("latin-1", "replace").strip())
             jsline = s.read_line_after(b"[browserjs] ", timeout=60)

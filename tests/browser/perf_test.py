@@ -98,8 +98,10 @@ def main() -> int:
     with open(page, "wb") as f:
         f.write(PAGE)
     files = [(page, "/blank.html")]
+    browser_cmd = b"/bin/browser"
     if args.browser_elf:
         files.append((args.browser_elf, "/bin/browser"))
+        browser_cmd = b"/disk/bin/browser"
     disk = nt.inject(args.image, work, files)
     a = SimpleNamespace(
         image=disk, qemu=args.qemu, timeout=args.timeout, http_port=0, kvm=False, net=False
@@ -111,7 +113,7 @@ def main() -> int:
         if b"KERNEL PANIC" in boot:
             raise Fail("kernel panic during boot")
         sess.serial.type_text(
-            b"run /disk/bin/browser file:///disk/blank.html\n", delay=0.012
+            b"run " + browser_cmd + b" file:///disk/blank.html\n", delay=0.012
         )
         sess.serial.read_until(b"[browsergeom]", timeout=args.timeout)
         sess.serial.read_until(b"\n", 5)

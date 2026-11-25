@@ -11,9 +11,9 @@ use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD
 use crate::page;
 use crate::util::{eq_ci, starts_with, trim, Buf};
 
-// The compact initrd build (`/bin/browser`) does not link the Wayland backend;
-// the Boa build (`/disk/bin/browser-boa`) does.  Keep one app state machine and
-// compile the compositor calls behind a small no-op for the framebuffer build.
+// The shipping `/bin/browser` links the native Wayland backend and the Boa
+// page interpreter.  Keep one app state machine so an optional compact build
+// (`ferrum_boa_host` off) still compiles the compositor calls behind a no-op.
 #[cfg(ferrum_boa_host)]
 use crate::wayland;
 #[cfg(not(ferrum_boa_host))]

@@ -104,7 +104,7 @@ hr { margin:14px 0; }
 <div class="hero">
 <p class="kicker">FERRUMOS &middot; RING 3 &middot; 32BPP</p>
 <h1>Ferrum Browser</h1>
-<p class="lead">A complete software-rendered web page viewer written from scratch in <strong>no_std Rust</strong>. It owns the framebuffer, parses HTML, applies a small CSS cascade, wraps words, lays out tables and lists, runs a compact <strong>ES5-subset JavaScript engine</strong> for page scripts, and follows links &mdash; all without libc or an external browser engine.</p>
+<p class="lead">A complete software-rendered web page viewer written from scratch in <strong>no_std Rust</strong>. It owns the framebuffer or a native Wayland toplevel, parses HTML, applies a small CSS cascade, wraps words, lays out tables and lists, runs page scripts in the vendored <strong>Boa 0.21.1</strong> engine, and follows links &mdash; all without libc, a Linux ABI or an external browser engine.</p>
 <p><a class="btn" href="about:ferrum">Home</a> <a class="btn" href="file:///etc/motd">motd</a> <a class="btn" href="https://example.com/">TLS</a></p>
 </div>
 
@@ -115,7 +115,7 @@ hr { margin:14px 0; }
 </tr></table>
 
 <h2>JavaScript, honestly</h2>
-<p class="muted">Page scripts run in a compact interpreter built into this binary: <code>var</code>/<code>let</code>/<code>const</code>, arithmetic, comparison and logic, string concatenation, <code>if</code>/<code>else</code>, <code>while</code>, <code>for</code>, functions and arrays, plus <code>document.write()</code>, <code>document.title</code> and <code>getElementById()</code> text setters. There is no event loop, no closures or prototypes, and no external script loading.</p>
+<p class="muted">Page scripts run in the vendored no_std <strong>Boa 0.21.1</strong> engine: classes, closures, prototypes, timers and events, plus <code>document.write()</code>, <code>document.title</code>, DOM mutation and computed-style queries. External <code>&lt;script src&gt;</code> is fetched synchronously; there is no asynchronous event loop or worker model. Boa is not SpiderMonkey or V8.</p>
 
 <h2>What you can try</h2>
 <ul>
