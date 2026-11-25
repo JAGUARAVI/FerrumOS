@@ -36,6 +36,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DEFAULT_DIST = os.path.join(BUILD, "release")
+# GitHub release assets are limited to 2 GiB each.  Keep a little headroom for
+# the HTTP/API overhead and reject an oversized compressed image before upload.
+GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024 - (8 * 1024 * 1024)
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
 FIREFOX = os.path.join(BUILD, "firefox-window-bios.img")
@@ -79,6 +82,32 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def git_commit() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                           text=True, capture_output=True, check=False)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def check_clean(allow_dirty: bool) -> None:
+    try:
+        r = subprocess.run(["git", "status", "--porcelain",
+                            "--untracked-files=no"], cwd=ROOT,
+                           text=True, capture_output=True, check=False)
+    except OSError as e:
+        die(f"git not available: {e}")
+    if r.returncode != 0:
+        die("git status failed: " + (r.stderr or "").strip())
+    dirty = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if dirty and not allow_dirty:
+        die("tracked files are modified; commit or pass --allow-dirty:\n  "
+            + "\n  ".join(dirty[:12]))
+
+
 def human_size(n: int) -> str:
     for unit in ("B", "KiB", "MiB", "GiB"):
         if n < 1024 or unit == "GiB":
@@ -108,13 +137,18 @@ def compress_xz(src: str, dst: str, level: int, dry_run: bool) -> None:
             pass
         die(f"xz failed: {r.stderr.decode('utf-8', 'replace')}")
     os.replace(tmp, dst)
-    log(f"{os.path.basename(dst)}: {human_size(os.path.getsize(dst))} "
+    size = os.path.getsize(dst)
+    if size > GITHUB_ASSET_LIMIT:
+        die(f"{os.path.basename(dst)} is {human_size(size)}, over the "
+            f"GitHub asset limit; use a smaller test image or split it")
+    log(f"{os.path.basename(dst)}: {human_size(size)} "
         f"(from {human_size(os.path.getsize(src))})")
 
 
 def build_base(dry_run: bool, jobs: int | None) -> None:
     j = str(jobs or os.cpu_count() or 1)
     run(["make", "-j" + j], dry_run=dry_run)
+    run(["make", "hostfs", "ffs2-tools"], dry_run=dry_run)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
 
@@ -180,9 +214,11 @@ def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> Non
 
 
 def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
-                tests: str | None) -> None:
+                tests: str | None, commit: str) -> None:
     lines = [
         f"# FerrumOS {tag} — QEMU testing release",
+        "",
+        f"Source commit: `{commit}`.",
         "",
         "This is the first **testing** alpha of FerrumOS, a from-scratch x86_64",
         "operating system. It boots under QEMU BIOS and UEFI with a native",
@@ -246,9 +282,11 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         f.write("\n".join(lines))
 
 
-def write_readme(path: str, tag: str) -> None:
+def write_readme(path: str, tag: str, commit: str) -> None:
     with open(path, "w") as f:
         f.write(f"""# FerrumOS {tag}
+
+Source commit: `{commit}`.
 
 This directory contains the release assets. Start with `RELEASE-NOTES.md` and
 verify `SHA256SUMS` before booting. The BIOS/UEFI images are the base system;
@@ -290,12 +328,17 @@ def main() -> int:
                     help="path to a text file summarising the final gates")
     ap.add_argument("--publish", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--allow-dirty", action="store_true",
+                    help="allow tracked modifications (not for a public release)")
     a = ap.parse_args()
 
+    if not a.dry_run:
+        check_clean(a.allow_dirty)
+    commit = git_commit()
     dist = a.dist or os.path.join(DEFAULT_DIST, a.tag)
     if not a.dry_run:
         os.makedirs(dist, exist_ok=True)
-    log(f"tag={a.tag} dist={dist}")
+    log(f"tag={a.tag} commit={commit} dist={dist}")
 
     if not a.skip_build:
         build_base(a.dry_run, a.jobs)
@@ -359,13 +402,14 @@ def main() -> int:
             log("host tools not built; skipping host-tools asset")
 
     notes = os.path.join(dist, "RELEASE-NOTES.md")
+    readme = os.path.join(dist, "README-alpha.md")
     tests_text = None
     if a.tests:
         with open(a.tests) as f:
             tests_text = f.read().strip()
     if not a.dry_run:
-        write_notes(notes, a.tag, assets, tests_text)
-        write_readme(os.path.join(dist, "README-alpha.md"), a.tag)
+        write_notes(notes, a.tag, assets, tests_text, commit)
+        write_readme(readme, a.tag, commit)
 
     sums = os.path.join(dist, "SHA256SUMS")
     if not a.dry_run:
@@ -374,12 +418,15 @@ def main() -> int:
             p = os.path.join(dist, name)
             require_file(p, "release asset")
             rows.append(f"{sha256_file(p)}  {name}")
+        for p in (notes, readme):
+            require_file(p, "release document")
+            rows.append(f"{sha256_file(p)}  {os.path.basename(p)}")
         with open(sums, "w") as f:
             f.write("\n".join(sorted(rows)) + "\n")
         log("SHA256SUMS:\n" + "\n".join(sorted(rows)))
 
     upload = [os.path.join(dist, n) for n, _ in assets]
-    upload += [notes, os.path.join(dist, "README-alpha.md"), sums]
+    upload += [notes, readme, sums]
     if a.publish:
         publish(a.tag, a.title, notes, dist, upload, a.dry_run)
     else:
