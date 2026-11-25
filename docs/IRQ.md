@@ -214,8 +214,10 @@ Evidence: `kernel/src/nvme.rs` (`enable_irq`, `submit`, `check_irq_health`,
 ## Polled devices
 
 Interrupt-driven sources are the PS/2 keyboard/mouse, the serial UART (IRQ4
-with a PIT-polled fallback), the PIT, NVMe when MSI/MSI-X is live, and IPIs.
-All remaining drivers are polled:
+with a PIT-polled fallback), the PIT, NVMe when MSI/MSI-X is live, one optional
+e1000e MSI-X notification vector, and IPIs.  Network packets are still drained
+by polling; the e1000e handler only acknowledges ICR and counts causes.  All
+remaining drivers are polled:
 
 | Device | Poll source | Notes |
 |---|---|---|
@@ -226,7 +228,7 @@ All remaining drivers are polled:
 | virtio-blk/net | caller used-ring polling | queue MSI-X vector written `0xffff` |
 | Intel HDA | `audiomix` task every 5 ticks | no interrupt completion |
 | virtio-gpu | caller used-ring polling | no MSI/MSI-X |
-| e1000/virtio-net | network stack callers | no PCI IRQ |
+| e1000, virtio-net, RTL8139 | network stack callers | e1000e may use one MSI-X vector for notification; packet work is polled |
 | NVMe fallback | `submit` polling | after timeout/`irq off`/no capability |
 
 The virtio transport is explicit: `setup_queue` writes `0xffff` to the queue

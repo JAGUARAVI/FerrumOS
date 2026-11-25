@@ -272,10 +272,69 @@ fn print_lapic() {
 }
 
 fn usage() {
-    crate::kprintln!("usage: irq [info|vectors|reset|legacy|poll|test]");
+    crate::kprintln!("usage: irq [info|vectors|reset|legacy|poll|test|on|off]");
     crate::kprintln!("  irq legacy  route ISA IRQ1/4/12 through the IOAPIC (default)");
     crate::kprintln!("  irq poll    mask IOAPIC routes and serve those lines from the PIC");
     crate::kprintln!("  irq test    self-IPI through an allocated MSI vector");
+    crate::kprintln!("  irq on|off  enable/mask the NIC's one MSI-X vector (packets stay polled)");
+}
+
+fn print_nic() {
+    let (driver, s) = crate::net::nic_irq_info();
+    if driver == "none" {
+        crate::kprintln!("nic: no supported NIC");
+    } else if !s.msix_supported {
+        crate::kprintln!("nic: {} no MSI-X capability (polled)", driver);
+    } else if s.enabled {
+        crate::kprintln!(
+            "nic: {} msix vector={:#04x} vectors={} count={} cause_count={} eoi_total={} causes={:#010x} link={}",
+            driver,
+            s.vector,
+            s.msix_vectors,
+            s.vector_count,
+            s.cause_count,
+            eoi_count(),
+            s.causes,
+            s.link_events
+        );
+    } else {
+        crate::kprintln!(
+            "nic: {} msix masked (vector={:#04x} vectors={} count={} cause_count={} eoi_total={}); polled fallback",
+            driver,
+            s.vector,
+            s.msix_vectors,
+            s.vector_count,
+            s.cause_count,
+            eoi_count()
+        );
+    }
+}
+
+fn nic_irq(on: bool) {
+    match crate::net::nic_irq_set(on) {
+        Ok(s) if !s.msix_supported => crate::kprintln!(
+            "irq: nic {} MSI-X unavailable (no capability); polled fallback active",
+            crate::net::driver_name()
+        ),
+        Ok(s) => {
+            if on && s.enabled {
+                crate::kprintln!(
+                    "irq: nic {} MSI-X on vector={:#04x} vectors={} count={} eoi_total={}",
+                    crate::net::driver_name(),
+                    s.vector,
+                    s.msix_vectors,
+                    s.vector_count,
+                    eoi_count()
+                );
+            } else {
+                crate::kprintln!("irq: nic MSI-X masked; polled fallback active");
+            }
+        }
+        Err(e) => crate::kprintln!(
+            "irq: nic MSI-X unavailable ({}); polled fallback active",
+            e
+        ),
+    }
 }
 
 fn command(args: &[&str]) {
@@ -290,6 +349,7 @@ fn command(args: &[&str]) {
             crate::ioapic::print_info();
             print_legacy();
             print_msi();
+            print_nic();
             print_lapic();
         }
         Some("vectors") => {
@@ -308,6 +368,7 @@ fn command(args: &[&str]) {
             }
             EOI_COUNT.store(0, Ordering::Relaxed);
             crate::nvme::reset_irq_stats();
+            crate::net::nic_irq_reset();
             crate::kprintln!("irq: counters reset");
         }
         Some("legacy") => {
@@ -325,6 +386,8 @@ fn command(args: &[&str]) {
             crate::kprintln!("irq: mode=poll (IOAPIC redirection entries masked)");
         }
         Some("test") => self_test(),
+        Some("on") => nic_irq(true),
+        Some("off") => nic_irq(false),
         Some(other) => {
             crate::kprintln!("irq: unknown subcommand '{}'", other);
             usage();

@@ -1884,6 +1884,82 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
         }
         return;
     }
+    if n >= 2 && args[1] == "irq" {
+        let sub = if n >= 3 { args[2] } else { "status" };
+        match sub {
+            "on" => match crate::net::nic_irq_set(true) {
+                Ok(irq) => crate::kprintln!(
+                    "net irq: {} MSI-X on vector={:#04x} vectors={} count={} eoi_total={}",
+                    crate::net::driver_name(),
+                    irq.vector,
+                    irq.msix_vectors,
+                    irq.vector_count,
+                    crate::irq::eoi_count()
+                ),
+                Err(e) => crate::kprintln!(
+                    "net irq: {}; polled fallback active",
+                    e
+                ),
+            },
+            "off" => match crate::net::nic_irq_set(false) {
+                Ok(s) if !s.msix_supported => crate::kprintln!(
+                    "net irq: {} has no MSI-X capability; already polled",
+                    crate::net::driver_name()
+                ),
+                Ok(_) => crate::kprintln!("net irq: MSI-X masked; polled fallback active"),
+                Err(e) => crate::kprintln!("net irq: {}", e),
+            },
+            "status" => print_nic_irq(),
+            other => crate::kprintln!("net irq: unknown subcommand '{}' (on|off|status)", other),
+        }
+        return;
+    }
+    if n >= 2 && args[1] == "offload" {
+        let sub = if n >= 3 { args[2] } else { "status" };
+        match sub {
+            "on" => {
+                if crate::net::offload_set(true) {
+                    crate::kprintln!(
+                        "net offload: TX checksum insertion on; software fallback remains"
+                    );
+                } else {
+                    crate::kprintln!(
+                        "net offload: driver has no hardware TX checksum path; software checksums only"
+                    );
+                }
+            }
+            "off" => {
+                if crate::net::offload_set(false) {
+                    crate::kprintln!(
+                        "net offload: TX checksum insertion off; software checksums only"
+                    );
+                } else {
+                    crate::kprintln!(
+                        "net offload: driver has no hardware TX checksum path; software checksums only"
+                    );
+                }
+            }
+            "status" => print_offload(),
+            "selftest" => {
+                let (pass, fail) = crate::net::offload_selftest();
+                crate::kprintln!(
+                    "net offload selftest: {}/{} parser/classifier cases passed",
+                    pass,
+                    pass + fail
+                );
+                if fail == 0 {
+                    crate::kprintln!("OFFLOAD SELFTEST OK");
+                } else {
+                    crate::kprintln!("OFFLOAD SELFTEST FAILED: {} case(s)", fail);
+                }
+            }
+            other => crate::kprintln!(
+                "net offload: unknown subcommand '{}' (on|off|status|selftest)",
+                other
+            ),
+        }
+        return;
+    }
     if n >= 5 && args[1] == "set" {
         let Some(ip) = crate::net::parse_ipv4(args[2]) else {
             crate::kprintln!("net set: bad ip '{}'", args[2]);
@@ -2010,6 +2086,42 @@ fn net_info() {
         missed,
         nobuf
     );
+    let (off, off_on, rx_hw) = crate::net::offload_info();
+    crate::kprintln!(
+        "  csum rx_good={} rx_bad={} rx_unknown={} tx_offload={} tx_fallback={} (tx_insert={} rx_hw={})",
+        off.rx_csum_good,
+        off.rx_csum_bad,
+        off.rx_csum_unknown,
+        off.tx_csum_offload,
+        off.tx_csum_fallback,
+        if off_on { 1 } else { 0 },
+        rx_hw as u8
+    );
+    let (driver, irq) = crate::net::nic_irq_info();
+    if !irq.msix_supported {
+        crate::kprintln!("  irq  {} no MSI-X capability (polled)", driver);
+    } else if irq.enabled {
+        crate::kprintln!(
+            "  irq  {} MSI-X vector={:#04x} vectors={} count={} cause_count={} eoi_total={} link={}",
+            driver,
+            irq.vector,
+            irq.msix_vectors,
+            irq.vector_count,
+            irq.cause_count,
+            crate::irq::eoi_count(),
+            irq.link_events
+        );
+    } else {
+        crate::kprintln!(
+            "  irq  {} MSI-X available ({} vectors) but masked; polled fallback, vector={:#04x} count={} cause_count={} eoi_total={}",
+            driver,
+            irq.msix_vectors,
+            irq.vector,
+            irq.vector_count,
+            irq.cause_count,
+            crate::irq::eoi_count()
+        );
+    }
     let f = crate::net::frag_stats();
     crate::kprintln!(
         "  ipv4 frag tx_datagrams={} tx_fragments={} tx_drops={} rx_fragments={} reasm_ok={} reasm_bytes={} active={} drops={}",
@@ -2084,6 +2196,40 @@ fn sockstat_cmd() {
         );
     }
     crate::kprintln!("SOCKSTAT-DONE");
+}
+
+fn print_nic_irq() {
+    let (driver, irq) = crate::net::nic_irq_info();
+    if !irq.msix_supported {
+        crate::kprintln!("net irq: {} has no MSI-X capability; polled", driver);
+        return;
+    }
+    crate::kprintln!(
+        "net irq: {} MSI-X vectors={} enabled={} vector={:#04x} count={} cause_count={} eoi_total={} causes={:#010x} link={}",
+        driver,
+        irq.msix_vectors,
+        irq.enabled as u8,
+        irq.vector,
+        irq.vector_count,
+        irq.cause_count,
+        crate::irq::eoi_count(),
+        irq.causes,
+        irq.link_events
+    );
+}
+
+fn print_offload() {
+    let (off, enabled, rx_hw) = crate::net::offload_info();
+    crate::kprintln!(
+        "net offload: tx_insert={} rx_hw_validate={} rx_good={} rx_bad={} rx_unknown={} tx_offload={} tx_fallback={}",
+        enabled as u8,
+        rx_hw as u8,
+        off.rx_csum_good,
+        off.rx_csum_bad,
+        off.rx_csum_unknown,
+        off.tx_csum_offload,
+        off.tx_csum_fallback
+    );
 }
 
 fn dhcp_cmd(n: usize, args: &[&str; 16]) {

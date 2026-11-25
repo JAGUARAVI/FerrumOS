@@ -11,8 +11,10 @@ recorded in this tree. The stack is bounded: there is no WiFi, VLAN, raw IP,
 IPsec, SACK, TCP timestamps, or general routing/firewall subsystem.
 
 NET-M1a adds a bounded driver model, a low-priority polled `netd` task,
-two-sample carrier debounce and truthful down/up reporting. It does not add
-MSI-X, multi-queue, VLAN, offloads or a second interface.
+two-sample carrier debounce and truthful down/up reporting.  NET-M2 adds one
+MSI-X vector for the 82574L/e1000e and IPv4 TCP/UDP checksum offload on
+e1000/e1000e.  It still does not add multi-queue, per-queue vectors, TSO/LRO,
+RSS, VLAN or a second interface.
 
 ## Driver layer
 
@@ -24,15 +26,43 @@ MSI-X, multi-queue, VLAN, offloads or a second interface.
 `0x10D5`, `0x10D6`, `0x150C`, `0x153A`/`0x153B`, `0x15A0`–`0x15A3`, `0x15B8`,
 `0x15D8`, `0x15E3`).
 
-* Poll mode only: every interrupt is masked (`IMC=0xFFFFFFFF`); there is no
-  MSI/MSI-X and no interrupt handler.
-* RX ring is 128 × 2048-byte buffers (256 KiB); TX ring is 32 descriptors.
-  TX completion is reclaimed lazily and a full ring waits at most 2 ms.
+* Packets are always polled by `netd` and blocking stack callers.  Boot state
+  is polled (`IMC=0xFFFFFFFF`).  On an e1000e with an MSI-X capability,
+  `irq on` allocates **one** vector, programs table entry 0, points IVAR's
+  RXQ0/TXQ0/OTHER nibbles at that entry and installs an ISR that only reads
+  ICR (acknowledge), records causes/link events and returns; the IDT dispatch
+  performs the LAPIC EOI.  `irq off` masks IMS and disables MSI-X, and the
+  unchanged polled path keeps working.  The 82540EM/e1000 has no MSI-X
+  capability in this driver and reports `no MSI-X capability (polled)`.
+  This is not a per-queue or multi-vector claim.
+* RX ring is 128 × 2048-byte buffers (256 KiB); the TX ring has 64 descriptor
+  slots.  An offloaded frame consumes one context plus one data descriptor, so
+  the effective in-flight depth stays 32 whole frames.  TX completion is
+  reclaimed lazily and a nearly full ring waits at most 2 ms.
+* IPv4 TCP/UDP checksum offload uses advanced TX descriptors: the driver
+  bounds-checks an unfragmented IPv4 TCP/UDP frame (version/IHL, total length,
+  TCP data offset, UDP length) and seeds the L4 checksum field with the folded
+  pseudo-header sum.  The NIC folds the L4 header/payload and inserts the
+  result.  Fragments, non-IPv4 frames, malformed headers and an `offload off`
+  setting keep the complete software checksum already built by `net.rs` and
+  advance `tx_fallback`; successful inserts advance `tx_offload`.  RX enables
+  `RXCSUM.TUOFL`; a whole unfragmented IPv4 TCP/UDP frame with a device-
+  validated L4 checksum skips the stack's software check, a reported TCPE bit
+  drops it and advances `rx_bad`, and every other shape stays `rx_unknown` and
+  is checked in software.  QEMU's 82540EM model leaves the L4 status bits
+  clear, so its RX traffic advances `rx_unknown` and remains software-checked.
+  There is no TSO/LRO/RSS/multi-queue offload.
 * `net` exposes RX/TX packet and byte counters plus `rx_errors`, `tx_errors`,
-  `rx_missed` and `rx_no_buffers` (the last two are hardware RX overruns). The
-  boot log names the NIC, PCI address and link state.
+  `rx_missed` and `rx_no_buffers` (the last two are hardware RX overruns), the
+  five checksum counters (`rx_good/rx_bad/rx_unknown`, `tx_offload/fallback`),
+  the MSI-X vector/count/EOI line and the current `tx_insert`/`rx_hw` mode.
+  `net offload on|off|status|selftest` toggles/validates TX insertion and the
+  bounded parser; `net irq on|off|status` and `irq on|off` control the vector.
+  The boot log names the NIC, PCI address and link state.
 * `make test-net-e1000e` repeats the network gate on QEMU's 82574L model
-  (`0x10D3`); that is a model result, not physical 82574L validation.
+  (`0x10D3`); `make test-net-msix` adds `irq on/off`, captured-wire checksum
+  verification and raw-socket RX good/bad injection.  These are model results,
+  not physical 82574L validation.
 
 ### virtio-net (modern PCI, fallback)
 
@@ -70,9 +100,10 @@ created by `sched::init`. Every 250 ms it drains at most the normal poll budget
 (32 RX frames), reclaims TX completion, samples/debounces link state, logs
 `net: link down` / `net: link up` changes and runs one bounded DHCP attempt
 after a post-boot up edge. Packet and protocol processing never run in IRQ
-context. `net`/`ifconfig` print the actual driver name and link-change
-counters; `pci` lists vendor/device/class/BARs and capability IDs including
-MSI (0x05) and MSI-X (0x11) vector counts.
+context: the optional e1000e MSI-X handler is limited to ICR acknowledge,
+atomic counters and link-event bookkeeping. `net`/`ifconfig` print the actual
+driver name and link-change counters; `pci` lists vendor/device/class/BARs and
+capability IDs including MSI (0x05) and MSI-X (0x11) vector counts.
 
 Boot remains on the static QEMU-user-net configuration. The link-up DHCP hook
 is armed only when the interactive shell starts, so a cable that arrives
@@ -148,8 +179,11 @@ preservation or 65,535-byte datagram support is implemented.
 
 UDP uses the shared socket table. `sendto` on a bound-but-unconnected socket
 keeps the local port and does not connect it, so a UDP server can answer many
-clients; `recvfrom` reports the actual source. Checksums are computed in
-software; there is no checksum offload.
+clients; `recvfrom` reports the actual source. The stack always builds a
+complete software checksum. On e1000/e1000e, an eligible unfragmented IPv4
+TCP/UDP frame may additionally use TX insertion and RX `RXCSUM.TUOFL`
+validation as described in the driver section; every other frame keeps the
+software path. RTL8139 and virtio-net have no checksum offload.
 
 Evidence: `kernel/src/net.rs` (`handle_frame`, `handle_icmp`, `handle_udp`,
 `socket_send_to`, `socket_last_sender`), `kernel/src/linux.rs`
@@ -424,7 +458,9 @@ Evidence: `kernel/src/syscall.rs` (`SYS_SOCKET`…`SYS_NETINFO`,
 
 | Commands | Purpose |
 |---|---|
-| `net` / `ifconfig`, `net set`, `net dhcp [renew]`, `dhcp`, `net arp [flush]` | Actual driver name, link up/down and change counters, MAC/IPv4/DNS/lease/counters, static configuration, lease acquisition/renewal, ARP print/clear. |
+| `net` / `ifconfig`, `net set`, `net dhcp [renew]`, `dhcp`, `net arp [flush]` | Actual driver name, link up/down and change counters, MAC/IPv4/DNS/lease/counters, checksum counters, MSI-X vector/count/EOI, static configuration, lease acquisition/renewal, ARP print/clear. |
+| `net irq on\|off\|status`, `irq on\|off` | One-vector e1000e MSI-X enable/mask and truthful vector/count/EOI/masked state. |
+| `net offload on\|off\|status\|selftest` | TX checksum insertion toggle, capability/counters and a bounded parser/classifier self-test (no hardware claim). |
 | `pci` | Read-only PCI inventory: BDF, vendor:device, class, IRQ, memory/I/O BARs, capability IDs (MSI 0x05, MSI-X 0x11) and MSI-X vector count. |
 | `ping`, `ping6`, `resolve`, `ntp`, `http` | Echo tests, DNS A lookup, SNTP/RTC sync, minimal HTTP/1.1 client (4 KiB response cap, 1024 body bytes shown). |
 | `sockstat` | TCP rows: state, tuple, `ws`, scales, both windows, RX bytes, orphan flag, TIME_WAIT age. |
@@ -449,7 +485,7 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
 | IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
-| Driver | one queue per NIC, polled `netd` (250 ms link sampling), no MSI/MSI-X, checksum/TSO offload, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; no WiFi |
+| Driver | one queue per NIC, polled `netd` (250 ms link sampling); e1000e may use one shared MSI-X vector for notification only; IPv4 TCP/UDP checksum offload on e1000/e1000e; no per-queue vectors, TSO/LRO, RSS, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; no WiFi |
 | Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
 
 **Not claimed:** Linux TCP parity, hardware NIC validation, Internet-scale
@@ -461,6 +497,7 @@ TCG in this workspace (no `/dev/kvm`).
 | Target | Evidence |
 |---|---|
 | `make test-net`, `test-net-e1000e` | BIOS e1000 (and QEMU 82574L/e1000e): actual driver label, boot `net`, DHCP + renew, static set, 3/3 ping, ARP inspect/flush, HTTP 200, native `nettest` socket path three times, DNS A (when the host resolver is available). |
+| `make test-net-msix` | BIOS+UEFI e1000e: `irq on` one-vector MSI-X with nonzero cause/EOI counts, polled `irq off` comparison, TX offload/fallback and RX good counters, host pcap checksum verification, raw-socket valid/corrupt RX injection and malformed-frame bounds; plus a truthful no-MSI-X e1000 boot. |
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 via explicit `-netdev user,id=net0 -device rtl8139,netdev=net0`: driver label, DHCP/ping/HTTP, native socket path, QEMU-monitor link down/up recovery and DHCP-on-link-up. |
 | `make test-net-link` | BIOS+UEFI e1000e and virtio-net: QMP `set_link` down/up transcript, debounced `link down`/`link up`, TX failure while down, DHCP recovery and 3/3 ping after up. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
@@ -470,4 +507,5 @@ TCG in this workspace (no `/dev/kvm`).
 
 Evidence: `tests/net/`, `tests/virtio/virtio_net_test.py`,
 `tests/linux/socket_poll_probe.c`, `tests/linux/getaddrinfo_probe.c`,
-`tests/net/ipv6_test.py`, `tests/net/ipv4_frag_test.py`, `user/programs/fragtest.rs`, `tests/net/netlink_probe.c`, `Makefile` recipes.
+`tests/net/ipv6_test.py`, `tests/net/ipv4_frag_test.py`,
+`tests/net/msix_offload_test.py`, `user/programs/fragtest.rs`, `tests/net/netlink_probe.c`, `Makefile` recipes.

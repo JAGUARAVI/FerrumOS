@@ -28,14 +28,16 @@ The interrupt machinery behind NVMe and the ISA routes is in
 | Input | PS/2 keyboard/mouse | IRQ1/IRQ12 | `crate::input`, evdev |
 | Input | virtio-tablet | polled from PIT | `crate::input`, evdev |
 | Input | USB HID | polled from PIT | `crate::input`, evdev |
-| Net | e1000/e1000e (8254x, 82574L, I21x) | polled `netd` | `net`, `pci`, RX/TX/link counters |
+| Net | e1000/e1000e (8254x, 82574L, I21x) | polled `netd` + optional one-vector MSI-X (e1000e) | `net`, `pci`, RX/TX/link/checksum counters |
 | Net | virtio-net 1.0 modern PCI | polled `netd` | `net`, `pci`, RX/TX/link counters |
 | Net | Realtek RTL8139 (legacy PCI I/O BAR) | polled `netd` | `net`, `pci`, RX/TX/link counters |
 
-The network driver model, `netd`, link debounce and DHCP-on-link-up are in
-[NETWORKING](NETWORKING.md).  `netd` is a BSP-pinned kernel task (priority 18)
-that drains RX, reclaims TX and samples link state every 250 ms; no network
-driver requests an interrupt or MSI/MSI-X vector.
+The network driver model, `netd`, link debounce, DHCP-on-link-up, e1000e
+one-vector MSI-X and checksum offload are in [NETWORKING](NETWORKING.md).
+`netd` is a BSP-pinned kernel task (priority 18) that drains RX, reclaims TX
+and samples link state every 250 ms.  Packet work is always polled; an e1000e
+may additionally request one MSI-X vector, whose ISR only acknowledges/counts
+causes.  The e1000, virtio-net and RTL8139 paths stay polled.
 
 Evidence: `kernel/src/{ata,ahci,nvme,virtio_blk,usb,hda,audio,input,evdev}.rs`,
 `kernel/src/main.rs`, `kernel/src/block.rs`.
@@ -434,8 +436,9 @@ and tests, not for normal use.
   by per-driver locks, and every polled driver runs on the BSP.
 * No power management, suspend/resume, runtime PM or shutdown-time device
   quiesce beyond flushing filesystems.
-* No MSI/MSI-X outside NVMe. USB, AHCI, ATA, virtio, HDA, DRM and networking
-  never request a vector; their queue state is drained by polling.
+* MSI/MSI-X outside NVMe is limited to one shared e1000e NIC vector
+  (notification only; packet work is polled). USB, AHCI, ATA, virtio, HDA and
+  DRM never request a vector; their queue state is drained by polling.
 * No performance claim. The 64 KiB bounce windows, one-command-at-a-time BOT
   state machine, ATA DMA/PIO and polled completion favour bounded memory and
   correctness over throughput.
@@ -451,6 +454,7 @@ and tests, not for normal use.
 | `make test-virtio-blk` | modern virtio-blk 512/4Kn, FFS2, host fsck (BIOS+UEFI) |
 | `make test-virtio-net` | virtio-net transport and stack (see NETWORKING) |
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 DHCP/ping/HTTP, native socket and monitor link flap |
+| `make test-net-msix` | BIOS+UEFI e1000e one-vector MSI-X, polled comparison, checksum counters, pcap verification and RX good/bad injection |
 | `make test-net-link` | QMP `set_link` down/up for e1000e and virtio-net, TX failure and DHCP recovery |
 | `make test-usb` | xHCI HID keyboard/mouse counters and `INPUTTEST OK` |
 | `make test-usb-hub` | hub topology, HID/storage behind hubs, hotplug, EBUSY/OFFLINE |
@@ -470,5 +474,6 @@ exercise the same drivers.
   `evdev.rs`, `devfs.rs`, `main.rs`, `pit.rs`, `netdev.rs`, `rtl8139.rs`,
   `e1000.rs`, `virtio_net.rs`, `net.rs`.
 * `tests/fs/`, `tests/virtio/`, `tests/usb/`, `tests/audio/`,
-  `tests/linux/evdev_test.py`, `tests/irq/irq_test.py`.
+  `tests/net/msix_offload_test.py`, `tests/linux/evdev_test.py`,
+  `tests/irq/irq_test.py`.
 * `Makefile` targets listed above.

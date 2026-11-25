@@ -7,9 +7,12 @@
 //! It is deliberately not a multi-interface/VLAN/offload framework.  There is
 //! one interface, one socket table and one global `NET_LOCK`; `netd` is a
 //! low-priority BSP kernel task that drains RX, reclaims TX and samples link
-//! state.  Interrupts and MSI-X wakeups are a later milestone.
+//! state.  The optional e1000e MSI-X vector is notification-only: packet work
+//! remains in `netd`/poll context.
 
-use crate::e1000::{E1000, NetError, NetStats, MAX_FRAME};
+use crate::e1000::{
+    E1000, NetError, NetStats, NicIrqStats, OffloadStats, RxCsum, MAX_FRAME,
+};
 use crate::pci::PciDevice;
 use crate::rtl8139::Rtl8139;
 use crate::virtio_net::VirtioNet;
@@ -272,6 +275,36 @@ impl Nic {
         }
     }
 
+    /// RX batch with a per-frame checksum verdict.  Only e1000/e1000e exposes
+    /// hardware validation; the other native drivers keep their existing
+    /// software-checksum behaviour and report `Unknown`.
+    pub fn poll_batch_csum(
+        &mut self,
+        out: &mut [u8],
+        stride: usize,
+        max: usize,
+        lens: &mut [usize],
+        csums: &mut [u8],
+    ) -> usize {
+        match self {
+            Nic::E1000(d) => d.poll_batch_csum(out, stride, max, lens, csums),
+            Nic::Virtio(d) => {
+                let n = d.poll_batch(out, stride, max, lens);
+                for slot in csums.iter_mut().take(n) {
+                    *slot = RxCsum::Unknown as u8;
+                }
+                n
+            }
+            Nic::Rtl8139(d) => {
+                let n = d.poll_batch(out, stride, max, lens);
+                for slot in csums.iter_mut().take(n) {
+                    *slot = RxCsum::Unknown as u8;
+                }
+                n
+            }
+        }
+    }
+
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
         match self {
             Nic::E1000(d) => d.transmit(frame),
@@ -303,6 +336,61 @@ impl Nic {
             Nic::E1000(d) => d.statistics(),
             Nic::Virtio(d) => d.statistics(),
             Nic::Rtl8139(d) => d.statistics(),
+        }
+    }
+
+    /// Checksum offload counters.  virtio-net/RTL8139 do not implement these
+    /// paths in FerrumOS and report zeros.
+    pub fn offload_stats(&self) -> OffloadStats {
+        match self {
+            Nic::E1000(d) => d.offload_stats(),
+            Nic::Virtio(_) | Nic::Rtl8139(_) => OffloadStats::empty(),
+        }
+    }
+
+    pub fn offload_enabled(&self) -> bool {
+        match self {
+            Nic::E1000(d) => d.offload_enabled(),
+            Nic::Virtio(_) | Nic::Rtl8139(_) => false,
+        }
+    }
+
+    /// True when the driver enabled hardware RX L4 checksum validation.  The
+    /// stack still falls back per frame when the descriptor does not report a
+    /// validated whole IPv4 TCP/UDP datagram.
+    pub fn rx_offload_enabled(&self) -> bool {
+        matches!(self, Nic::E1000(_))
+    }
+
+    pub fn set_offload(&mut self, enabled: bool) -> bool {
+        match self {
+            Nic::E1000(d) => {
+                d.set_offload(enabled);
+                true
+            }
+            Nic::Virtio(_) | Nic::Rtl8139(_) => false,
+        }
+    }
+
+    /// One-vector MSI-X state.  Only the Intel path implements it; the other
+    /// drivers report no capability so callers can keep the polled fallback.
+    pub fn irq_stats(&self) -> NicIrqStats {
+        match self {
+            Nic::E1000(d) => d.irq_stats(),
+            Nic::Virtio(_) | Nic::Rtl8139(_) => NicIrqStats::empty(),
+        }
+    }
+
+    pub fn enable_irq(&mut self) -> Result<(), &'static str> {
+        match self {
+            Nic::E1000(d) => unsafe { d.enable_irq() },
+            Nic::Virtio(_) | Nic::Rtl8139(_) => Err("driver has no MSI-X interrupt path"),
+        }
+    }
+
+    pub fn disable_irq(&mut self) {
+        if let Nic::E1000(d) = self {
+            unsafe { d.disable_irq() }
         }
     }
 
