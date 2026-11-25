@@ -461,6 +461,15 @@ def run(cycles: int, keep: bool, kernel: str, desktop: str) -> None:
             f.write(b"\n--- step ---\n".join(transcript))
         print(f"  log: {LOG}")
     finally:
+        # Always persist the serial transcript: a failure here is usually the
+        # desktop dying mid-run, and the wl_display.error that explains it is
+        # only in the serial stream.
+        try:
+            with open(LOG, "wb") as f:
+                f.write(bytes(s.serial.all))
+            print(f"  serial log: {LOG}")
+        except Exception:
+            pass
         try:
             s.qmp.cmd("quit")
         except Exception:
