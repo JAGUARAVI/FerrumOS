@@ -31,6 +31,7 @@ The interrupt machinery behind NVMe and the ISA routes is in
 | Net | e1000/e1000e (8254x, 82574L, I21x) | polled `netd` | `net`, `pci`, RX/TX/link counters |
 | Net | virtio-net 1.0 modern PCI | polled `netd` | `net`, `pci`, RX/TX/link counters |
 | Net | Realtek RTL8139 (legacy PCI I/O BAR) | polled `netd` | `net`, `pci`, RX/TX/link counters |
+| Net | USB Atheros AR9271 (`ath9k_htc`) | M0: claim + firmware/HTC/WMI only | `wifi` state; no netdev |
 
 The network driver model, `netd`, link debounce and DHCP-on-link-up are in
 [NETWORKING](NETWORKING.md).  `netd` is a BSP-pinned kernel task (priority 18)
@@ -297,6 +298,31 @@ Evidence: `kernel/src/usb.rs` (`MAX_DEVS`, `ROOT_POLL_TICKS`,
 `tests/usb/usb_hub_test.py`, `tests/usb/usb_storage_test.py`,
 `tests/usb/usb3_test.py`.
 
+## USB WiFi: AR9271 / ath9k_htc M0
+
+**M0 scaffold, hardware-blocked.** `kernel/src/wifi.rs` holds the pure USB
+configuration/HTC/WMI/802.11 parsers and the host-testable self-test;
+`kernel/src/usb_wifi.rs` holds the VFS firmware policy, the bounded HTC/WMI
+bring-up state machine and diagnostics; `kernel/src/usb.rs` claims the
+vendor interface after xHCI enumeration and owns the four endpoint rings.
+The device is USB 2.0 high-speed (`0cf3:9271` family), with EP1 bulk OUT,
+EP2 bulk IN, EP3 interrupt IN and EP4 interrupt OUT; EP5/EP6 are unused.
+
+Firmware is read only from the VFS on `wifi load [path]` (never
+`include_bytes!` and never during boot, because `/disk` is mounted after
+`usb::init`), downloaded through vendor requests `0x30`/`0x31`, then the HTC
+target-ready/connect-service/config-pipe/setup-complete and
+`WMI_GET_FW_VERSION` exchanges run with checked lengths and 1–2 s timeouts.
+The vendored image and ClearBSD license live under
+`system/firmware/ath9k_htc/` but are not staged into the default image.  No
+scan, association, key install, RF transmit or netdev registration is
+implemented, and QEMU has no AR9271 model.  See
+[NETWORKING](NETWORKING.md) for the protocol, source citations and the
+HTC/WMI scan/802.11/WPA2/IOMMU next steps.
+
+Evidence: `kernel/src/wifi.rs`, `kernel/src/usb_wifi.rs`,
+`kernel/src/usb.rs`, `tests/wifi/`, `system/firmware/ath9k_htc/`.
+
 ## Intel HDA audio
 
 **Implemented, Bounded (playback only).** `kernel/src/hda.rs` brings up the
@@ -455,6 +481,7 @@ and tests, not for normal use.
 | `make test-usb` | xHCI HID keyboard/mouse counters and `INPUTTEST OK` |
 | `make test-usb-hub` | hub topology, HID/storage behind hubs, hotplug, EBUSY/OFFLINE |
 | `make test-usb-storage` | FAT32/GPT/FFS2, 4Kn rejection, 2.25 TiB READ(16) |
+| `tests/wifi/run.sh`, `wifi selftest` | AR9271 pure parser/framing matrix and firmware hash; no USB WiFi hardware |
 | `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
 | `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |

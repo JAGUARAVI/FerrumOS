@@ -1,0 +1,13 @@
+# Serial cases for the hardware-independent AR9271 M0 selftest.
+# QEMU has no AR9271 model, so the device path must report absent and the
+# parser/framing matrix must still pass.  Keep `shutdown` last.
+wifi selftest
+expect:WIFI-SELFTEST-RC failures=0
+wifi
+expect:wifi: no supported AR9271
+expect:no scan, no association
+wifi load
+expect:wifi: (no xHCI controller|no claimed AR9271 device)
+usb
+expect:usb:
+shutdown

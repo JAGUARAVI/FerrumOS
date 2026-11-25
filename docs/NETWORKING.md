@@ -7,8 +7,10 @@ legacy `int 0x80`) and Linux-ABI programs.
 
 Status: **Implemented and tested under QEMU TCG** with emulated e1000, e1000e,
 modern virtio-net or RTL8139. No physical NIC or Internet-scale validation is
-recorded in this tree. The stack is bounded: there is no WiFi, VLAN, raw IP,
-IPsec, SACK, TCP timestamps, or general routing/firewall subsystem.
+recorded in this tree. The stack is bounded: there is no usable WiFi
+interface (the AR9271 M0 driver stops after firmware/HTC/WMI bring-up), no
+VLAN, raw IP, IPsec, SACK, TCP timestamps, or general routing/firewall
+subsystem.
 
 NET-M1a adds a bounded driver model, a low-priority polled `netd` task,
 two-sample carrier debounce and truthful down/up reporting. It does not add
@@ -483,6 +485,246 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 `ping_cmd`, `ping6_cmd`, `resolve_cmd`, `http_cmd`), `kernel/src/net.rs`
 (`http_get`).
 
+## USB WiFi: AR9271 / ath9k_htc M0
+
+Status: **M0 scaffold; hardware-blocked.** The driver claims the AR9271 USB
+interface, can download a firmware image from the VFS, and performs the HTC
+target-ready, WMI-control service-connect and WMI firmware-version exchanges.
+It has **no scan, no association, no WPA2 supplicant, no key installation, no
+RF transmit and no netd interface**. QEMU has no AR9271 USB device model and
+this build host has no WiFi adapter, so none of the hardware path below is
+claimed as end-to-end tested. The only executed evidence is the build, the
+pure parser/framing tests (`tests/wifi/`, `wifi selftest`) and the existing
+xHCI regressions.
+
+### Device identity and USB transport
+
+The Linux `ath9k_htc` id table (`drivers/net/wireless/ath/ath9k/hif_usb.c`)
+is the source of truth for the AR9271 family. FerrumOS implements the same
+`0cf3:9271`-class ids (plus the Netgear/AzureWave/D-Link/Ubiquiti/AVM/Philips/
+AirTies variants) and rejects the AR7010 ids (`0cf3:7010`, `0cf3:7015`,
+`0846:9018`, ...) because the AR7010 uses a different firmware text address.
+`0cf3:20ff` is the AR9271 storage-mode personality and is not claimed as
+WiFi.
+
+The common AR9271 configuration is USB 2.0 high-speed with a
+vendor-specific interface (`bInterfaceClass 0xff`, subclass 0, protocol 0)
+and six endpoints; some boards expose only the required four.  `ath9k_htc`
+requires the first four by endpoint number and ignores EP5/EP6:
+
+| Endpoint | Direction | Type | Max packet | HTC pipe number | Use |
+|---|---|---|---|---|---|
+| `0x01` | OUT | bulk | 512 | 1 | 802.11 TX (`tx_frame_hdr`) |
+| `0x82` | IN | bulk | 512 | 2 | 802.11 RX (`ath_htc_rx_status`) |
+| `0x83` | IN | interrupt | 64 | 3 | HTC control / WMI responses |
+| `0x04` | OUT | interrupt | 64 | 4 | HTC control / WMI requests |
+
+Sources: `hif_usb.c` endpoint validation and pipe constants in
+`hif_usb.h`; an `lsusb -v` dump of a `0cf3:9271` device confirms the six
+endpoints (`EP5`/`EP6` are bulk OUT and unused by the driver).
+
+FerrumOS parses the configuration with bounded descriptor lengths, accepts
+only the four required addresses/types/sizes, and rejects a malformed or
+truncated interface instead of leaving a half-claimed slot.  The xHCI
+endpoint contexts carry the bulk/interrupt types, max packet sizes and the
+high-speed interrupt interval; EP5/EP6 are deliberately left unconfigured.
+A second AR9271 is reported and ignored (M0 drives one device).
+
+### Firmware download
+
+`ath9k_htc` downloads the firmware image through vendor control request
+`0x30` (`FIRMWARE_DOWNLOAD`) in up to 4096-byte transfers, with
+`wValue = address >> 8`.  The AR9271 image loads at `0x00501000`; after the
+last chunk, request `0x31` (`FIRMWARE_DOWNLOAD_COMP`) uses
+`wValue = 0x00903000 >> 8 = 0x9030` and no data.  The transfer timeout is
+1000 ms in Linux; FerrumOS uses 2000 ms per chunk and bounds the whole image
+to 1 KiB..128 KiB.
+
+M0 does **not** use `include_bytes!` and does not load firmware at boot:
+`usb::init` runs before `vfs::init` and before `/disk` is mounted.  The shell
+command `wifi load [path]` reads the image through the existing VFS from, in
+order:
+
+1. `/disk/lib/firmware/ath9k_htc/htc_9271-1.4.0.fw` (Linux 1.4.0 path)
+2. `/disk/lib/firmware/htc_9271.fw` (legacy 1.3 filename)
+3. `/lib/firmware/ath9k_htc/htc_9271-1.4.0.fw`
+4. `/lib/firmware/htc_9271.fw`
+
+The source image is vendored at
+`system/firmware/ath9k_htc/htc_9271-1.4.0.fw` (51,008 bytes, SHA-256
+`78f7d592a95b419a02fde7440f30c606fc31a871cf0ce150ced40d4857173eb0`) with
+`LICENCE.open-ath9k-htc-firmware` and `SHA256SUMS`.  The license is the
+ClearBSD/BSD-3-Clause-Clear Qualcomm Atheros text plus the upstream
+`NOTICE.txt` (including the eCos GPLv2 linking exception and Tensilica MIT
+notice); binary redistribution is permitted with those notices.  Provenance
+is `linux-firmware` `ath9k_htc/htc_9271-1.4.0.fw`, commit
+`3de1c437e75320c0d2f23dc990fac741f0bcc3ca`, upstream
+<https://github.com/qca/open-ath9k-htc-firmware> 1.4.0.  The default image
+builder does not stage firmware; `system/firmware/ath9k_htc/README.md`
+documents the `hostfs --put` command for a writable FFS2 image.
+
+### HTC framing and target-ready handshake
+
+HTC frames use an 8-byte big-endian header:
+
+```text
+u8 endpoint_id | u8 flags | __be16 payload_len | u8 control[4]
+```
+
+Endpoint 0 is the control endpoint.  Message ids are 1 `READY`, 2
+`CONNECT_SERVICE`, 3 `CONNECT_SERVICE_RESPONSE`, 4 `SETUP_COMPLETE`, 5
+`CONFIG_PIPE` (6 is the unused config-pipe response).  The HTC service id is
+`(group << 8) | index`; group 1 is WMI, so `WMI_CONTROL_SVC` is `0x0100` and
+the data/beacon/mgmt services are `0x0101`..`0x0108`.
+
+After firmware download the target sends HTC `READY` on the interrupt IN
+pipe.  Its 8-byte payload is:
+
+```text
+__be16 message_id (1) | __be16 credits | __be16 credit_size |
+u8 max_endpoints | u8 pad
+```
+
+FerrumOS waits at most 1 s for it, validates the endpoint, message id, credit
+range and endpoint count, and records the values.  It then sends
+`CONNECT_SERVICE` for `WMI_CONTROL_SVC` (10-byte payload: message id, service
+id, flags, dl pipe 3, ul pipe 4, metadata length 0), waits at most 1 s for
+`CONNECT_SERVICE_RESPONSE`, and requires `status == 0` and an endpoint id in
+`1..21`.  Finally it sends `CONFIG_PIPE` with the bulk TX pipe (1) and 33
+credits for the AR9271, sends `SETUP_COMPLETE`, and issues
+`WMI_GET_FW_VERSION` (`0x0003`) on the WMI endpoint.
+
+WMI responses share the HTC payload with a 4-byte header
+(`__be16 command_id | __be16 sequence`).  Event ids have bit 0x1000 set;
+`WMI_TGT_RDY_EVENT` is `0x1001`.  The firmware-version reply is two big-endian
+u16s and must be at least 1.3; M0 records major/minor and stops.  Every wait
+is bounded (1 s per control exchange, 2 s per firmware chunk) and the
+completion path never reports success early.
+
+The Linux references are `htc_hst.h`/`htc_hst.c` (frame/message structs,
+service ids, pipe mapping), `htc.h` (TX headers and RX header size) and
+`wmi.h`/`wmi.c` (WMI ids, sequence matching, firmware version).
+
+### Sources
+
+The implementation follows these public interface definitions; no Linux
+source is linked into FerrumOS.
+
+* Linux `ath9k_htc` USB transport, device ids, endpoints and firmware
+  download: <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/hif_usb.c>
+  and <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/hif_usb.h>.
+* HTC framing, target-ready, service connect and pipe mapping:
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/htc_hst.h>
+  and <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/htc_hst.c>.
+* TX headers, WMI ids/sequence handling and RX status layout:
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/htc.h>,
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/wmi.h>,
+  <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/wmi.c>
+  and <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/ath/ath9k/mac.h>.
+* Scan/channel behavior (no WMI scan command; software scan via channel
+  changes and probe requests): `ath9k/htc_drv_main.c`
+  (`ath9k_htc_config`, `ath9k_htc_sw_scan_start`), plus `ath9k/htc_drv_txrx.c`.
+* IEEE 802.11-2020 MAC frame formats, information elements, RSN and CCMP;
+  IEEE 802.11i-2004 for the 4-way handshake.
+* Firmware: `linux-firmware` `ath9k_htc/htc_9271-1.4.0.fw` and
+  `LICENSES/LICENCE.open-ath9k-htc-firmware`; upstream
+  <https://github.com/qca/open-ath9k-htc-firmware>.
+* USB descriptor evidence: `lsusb -v` reports six endpoints for a
+  `0cf3:9271` AR9271 adapter (EP1 bulk OUT, EP2 bulk IN, EP3 interrupt IN,
+  EP4 interrupt OUT, EP5/EP6 bulk OUT).
+
+### What M0 reports
+
+| Command | Truthful state |
+|---|---|
+| `wifi` / `wifi status` | Device (slot, port, route, speed, VID:PID), interface, all four endpoints, phase, firmware bytes/path, HTC credits, WMI endpoint and firmware version |
+| `wifi load [path]` | Loads the image through the VFS, downloads it, runs HTC/WMI bring-up, prints the exact failing stage on error; a retry is allowed |
+| `wifi selftest` | Pure USB-config/HTC/WMI/802.11/RSN/CCMP parser and bounds matrix; prints `WIFI-SELFTEST-RC failures=N` |
+| `usb` | Includes the claimed AR9271 in the device table |
+
+No command prints a fake BSS list, association, link-up, MAC address or
+traffic counter.  `net`/`ifconfig` never gains a WiFi interface in M0.
+
+### 802.11 framing and the next data path
+
+Data and management frames follow IEEE 802.11-2020.  The 24-byte MAC header
+is frame control (2), duration (2), address 1/2/3 (6 each) and sequence
+control (2).  A fourth address adds 6 bytes for WDS; QoS data adds a 2-byte
+QoS control field, and an order bit adds 4 bytes of HT control.  Data payloads
+use the 8-byte LLC/SNAP header (`aa aa 03 00 00 00` + EtherType).  The AR9271
+reports RX frames with the 4-byte FCS included (`RX_INCLUDES_FCS`), so the
+host must strip it; TX frames are supplied without an FCS and the firmware
+appends it.
+
+TX wraps the MPDU in an HTC service frame and a driver header:
+`tx_frame_hdr` (12 bytes: data type, node/vif/tid, flags, key type/index,
+cookie) for data/beacon queues, or `tx_mgmt_hdr` (8 bytes) for management.
+RX payloads begin with the 40-byte `ath_htc_rx_status` (timestamp, length,
+status/phy error, RSSI, rate, antenna, aggregation flags, EVM) followed by the
+MPDU.  The Linux `wmi.h` has no high-level scan command: `ath9k_htc` scans in
+software by changing the channel through register writes and sending probe
+requests through the management endpoint, then filtering received beacons
+and probe responses.
+
+M0's parser accepts management and data frames, QoS/4-address lengths, FCS
+inclusion, information elements and the RSN element, but it does not enqueue
+or transmit anything.
+
+### WPA2-PSK/CCMP and regulatory requirements (not implemented)
+
+WPA2-PSK requires the RSN information element (group and pairwise cipher
+suites, AKM PSK, capabilities), the 4-way EAPOL-Key handshake, and CCMP
+(AES-128, 8-byte CCMP header, 48-bit PN, 8-byte MIC, replay-window checks).
+The AR9271 decrypts and encrypts in its key cache; `ath9k_htc` installs keys
+through register operations (which travel as `WMI_REG_WRITE`) and marks
+`IEEE80211_KEY_FLAG_GENERATE_IV` for CCMP.  FerrumOS has no EAPOL supplicant,
+no key-cache programming and no PN replay logic, so it must not associate or
+claim encryption.  TKIP/WEP are out of scope.
+
+RF transmission also requires the AR9271's internal EEPROM/OTP calibration
+and regulatory data (MAC address, channel list, power limits, crystal/RF
+calibration).  Linux reads that data and programs the regulatory domain
+before enabling the radio.  M0 never enables the radio, never derives a MAC
+address from EEPROM, and makes no regulatory-domain claim.  This is a
+2.4 GHz 1x1 802.11b/g/n part on USB 2.0 high-speed, bus-powered (500 mA);
+there is no 5 GHz, MIMO, Bluetooth coexistence or hardware-assisted scan
+claim.
+
+### Next milestones
+
+1. **HTC/WMI scan:** read EEPROM/OTP calibration and the MAC address, program
+   the regulatory domain, connect `WMI_MGMT_SVC` and the four data services,
+   set a channel through register writes, send a probe request, receive
+   beacons/probe responses, strip FCS, parse IEs, deduplicate BSS entries and
+   expose only observed results.
+2. **802.11 RX/TX:** `tx_frame_hdr` queueing (BE/BK/VI/VO), 40-byte RX status
+   handling, sequence numbers, retry/aggregation policy, and only then a
+   `netd` interface with real Ethernet-encapsulated data.
+3. **WPA2-PSK/CCMP:** a user-space supplicant (EAPOL-Key 4-way), key-cache
+   programming through `WMI_REG_WRITE`, CCMP PN/MIC/replay, group-key
+   handling and deauthentication.
+4. **Native control surface:** a cfg80211-*like* native API and shell
+   commands (`wifi scan`, `wifi connect`, events), designed as a FerrumOS
+   interface, not a Linux cfg80211/mac80211 import.  A network interface is
+   registered only after the data path works.
+5. **Alternative user-space driver domain:** an IOMMU-backed device domain
+   that owns the xHCI function and DMA mappings, with the kernel providing
+   only message passing and interrupt delivery.  This is the containment path
+   for a large, firmware-driven WiFi stack; it is not implemented (the tree
+   has no IOMMU today).
+
+**Explicitly rejected:** importing the Linux mac80211/cfg80211 stack, GPL
+wireless drivers or Linux module ABI into the kernel.  The AR9271 code here is
+a clean-room implementation of the documented USB/HTC/WMI/802.11 interfaces;
+no Linux source is linked.  A future port must keep the same boundary or move
+the driver into the IOMMU-backed user-space domain.
+
+Evidence: `kernel/src/wifi.rs` (pure parsers/framing/selftest),
+`kernel/src/usb_wifi.rs` (firmware/VFS policy, HTC/WMI state machine,
+diagnostics), `kernel/src/usb.rs` (xHCI claim, endpoints, transport),
+`kernel/src/shell.rs` (`wifi` command), `tests/wifi/` (host unit tests,
+firmware provenance) and `tests/wifi/wifi_boot_cases.txt` (serial selftest).
+
 ## Limits and explicit gaps
 
 | Item | Limit |
@@ -494,7 +736,7 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
 | IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
-| Driver | one queue per NIC, polled `netd` (250 ms link sampling), no MSI/MSI-X, checksum/TSO offload, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; no WiFi |
+| Driver | one queue per NIC, polled `netd` (250 ms link sampling), no MSI/MSI-X, checksum/TSO offload, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; AR9271 USB WiFi is an M0 scaffold with no scan, association, key installation, RF TX or netdev registration |
 | Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
 
 **Not claimed:** Linux TCP parity, hardware NIC validation, Internet-scale
@@ -513,6 +755,8 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |
 | `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback). |
+| `tests/wifi/run.sh` | Host-only AR9271 parser/framing tests and vendored-firmware SHA-256/license check; no hardware. |
+| `wifi selftest` | In-kernel pure USB-config/HTC/WMI/802.11/RSN/CCMP bounds matrix; no device or RF. |
 
 Evidence: `tests/net/`, `tests/virtio/virtio_net_test.py`,
 `tests/linux/socket_poll_probe.c`, `tests/linux/getaddrinfo_probe.c`,
