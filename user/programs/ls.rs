@@ -10,9 +10,55 @@ include!("../userlib.rs");
 
 const MAX_ENTS: usize = 32;
 const MAX_PATHS: usize = 16;
+/// Kernel `SYS_*` path arguments are 1..=127 bytes (`user::read_user_path`).
+const PATH_BUF: usize = 128;
 
 fn is_dot_name(name: &[u8]) -> bool {
     name.first().copied() == Some(b'.')
+}
+
+/// Native VFS syscalls take absolute paths: the kernel VFS has no per-task
+/// cwd and rejects a path whose first byte is not `/`.  The native shell keeps
+/// a logical cwd and exports it as `PWD`, so a relative operand is joined
+/// against it here.  With no `PWD` (for example `run /bin/ls` from the kernel
+/// monitor) the kernel-shell root is the only base the program can assume.
+fn resolve_path(operand: &[u8], out: &mut [u8; PATH_BUF]) -> Option<usize> {
+    if operand.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    if operand[0] != b'/' {
+        let pwd = env_lookup(b"PWD").unwrap_or(b"/");
+        let pwd = if pwd.first().copied() == Some(b'/') {
+            pwd
+        } else {
+            b"/"
+        };
+        if pwd.len() + 1 + operand.len() > out.len() {
+            return None;
+        }
+        out[..pwd.len()].copy_from_slice(pwd);
+        n = pwd.len();
+        if out[n - 1] != b'/' {
+            out[n] = b'/';
+            n += 1;
+        }
+    }
+    if n + operand.len() >= out.len() {
+        return None;
+    }
+    out[n..n + operand.len()].copy_from_slice(operand);
+    Some(n + operand.len())
+}
+
+/// Diagnostics go to stderr, like `rm`, `mkdir` and `find`; only listings use
+/// stdout.  The operand is printed as the user typed it, not the resolved path.
+fn fail(operand: &[u8], msg: &[u8]) {
+    write_all(2, b"ls: ");
+    write_all(2, operand);
+    write_all(2, b": ");
+    write_all(2, msg);
+    write_all(2, b"\n");
 }
 
 fn cmp_name(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
@@ -38,9 +84,6 @@ fn list_dir(path: &[u8], show_all: bool, long: bool) -> i32 {
     let mut ents = [Dirent::zeroed(); MAX_ENTS];
     let n = readdir(path, &mut ents);
     if n < 0 {
-        print!("ls: ");
-        write_all(1, path);
-        println!(": cannot open directory");
         return 1;
     }
     let mut count = (n as usize).min(MAX_ENTS);
@@ -82,26 +125,37 @@ fn list_dir(path: &[u8], show_all: bool, long: bool) -> i32 {
     0
 }
 
-fn list_one(path: &[u8], show_all: bool, long: bool) -> i32 {
+fn list_one(operand: &[u8], show_all: bool, long: bool) -> i32 {
+    if operand.is_empty() {
+        fail(operand, b"no such file or directory");
+        return 1;
+    }
+    let mut path = [0u8; PATH_BUF];
+    let Some(len) = resolve_path(operand, &mut path) else {
+        fail(operand, b"name too long");
+        return 1;
+    };
+    let path = &path[..len];
     let mut st = FsStat { size: 0, kind: 0, _pad: 0 };
     let r = stat_ex(path, &mut st);
     if r < 0 {
-        print!("ls: ");
-        write_all(1, path);
-        println!(": no such file or directory");
+        fail(operand, b"no such file or directory");
         return 1;
     }
-    if st.kind == 1 {
-        list_dir(path, show_all, long)
-    } else {
+    if st.kind != 1 {
         if long {
             write_all(1, b"- ");
             print!("{} ", Dec(st.size as i64));
         }
-        write_all(1, path);
+        write_all(1, operand);
         write_all(1, b"\n");
-        0
+        return 0;
     }
+    if list_dir(path, show_all, long) != 0 {
+        fail(operand, b"cannot open directory");
+        return 1;
+    }
+    0
 }
 
 #[no_mangle]

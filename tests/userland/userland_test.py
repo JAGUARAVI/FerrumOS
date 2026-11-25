@@ -26,8 +26,26 @@ CASES = """run /bin/userprobe
 expect:USERLAND-RESULT PASS
 run /bin/editprobe
 expect:EDIT-RESULT PASS
+run /bin/mkdir -p /tmp/lsgate
+run /bin/touch /tmp/lsgate/keeper.txt
+run /bin/sh -c 'cd /tmp/lsgate; echo LSBEGIN; ls; echo LSBAREEND; echo LSSTATUS=$?'
+expect:LSSTATUS=0
+run /bin/sh -c 'cd /tmp/lsgate; echo LSDOTBEGIN; ls .; echo LSDOTEND; echo LSDOTSTATUS=$?'
+expect:LSDOTSTATUS=0
+run /bin/sh -c 'ls /disk; echo LSDISK=$?'
+expect:hello\\.txt
+expect:LSDISK=0
+run /bin/sh -c 'ls /nonexistent-ls-gate; echo LSMISS=$?'
+expect:no such file or directory
+expect:LSMISS=1
 shutdown
 """
+
+# A bare `ls` (no operand) must list the shell's cwd, exactly like `ls .`, and
+# must not print a lookup error.  The native VFS takes absolute paths, so `ls`
+# joins a relative operand against the exported `PWD`; this gate caught the
+# regression where the default "." was passed to stat/readdir unchanged.
+LS_ERROR_TEXT = ("no such file", "cannot open directory")
 
 USERLAND_REQUIRED = [
     ("USERLAND-OK SETSID", "probe created its own session"),
@@ -92,6 +110,63 @@ EDIT_REQUIRED = [
 ]
 
 
+def _between(text: str, start: str, end: str) -> str | None:
+    """Return the log lines strictly between two marker lines, or None.
+
+    The serial transcript echoes the typed command (which also contains the
+    marker text) and the harness log repeats it in its `### [n/m]` header, so
+    the markers must match a whole output line, not a substring.
+    """
+    lines = text.splitlines()
+    begin = None
+    for i, line in enumerate(lines):
+        if line.strip() != start:
+            continue
+        begin = i + 1
+        break
+    if begin is None:
+        return None
+    for j in range(begin, len(lines)):
+        if lines[j].strip() == end:
+            return "\n".join(lines[begin:j])
+    return None
+
+
+def check_bare_ls(text: str) -> str | None:
+    """A bare `ls` and `ls .` must list the cwd, with no lookup error.
+
+    The `ls` cases print LSBEGIN/…END markers so this checks only the ls
+    output, not the surrounding shell commands.  A regression that passed the
+    literal "." (or an empty operand) to the absolute-path kernel syscalls
+    printed "ls: .: no such file or directory" inside that region.
+    """
+    regions = (
+        ("bare", _between(text, "LSBEGIN", "LSBAREEND")),
+        ("dot", _between(text, "LSDOTBEGIN", "LSDOTEND")),
+    )
+    listings = {}
+    for label, region in regions:
+        if region is None:
+            return f"bare-ls: {label} output markers missing from the log"
+        if "keeper.txt" not in region:
+            return f"bare-ls: {label} did not list keeper.txt in the cwd"
+        for bad in LS_ERROR_TEXT:
+            if bad in region:
+                return f"bare-ls: {label} printed {bad!r}: {region.strip()!r}"
+        listings[label] = region.strip()
+    if listings["bare"] != listings["dot"]:
+        return (
+            "bare-ls: `ls` and `ls .` disagree: "
+            f"{listings['bare']!r} != {listings['dot']!r}"
+        )
+    # An explicit absolute path must keep working unchanged.
+    if "hello.txt" not in text:
+        return "bare-ls: `ls /disk` did not list hello.txt"
+    if "LSMISS=1" not in text:
+        return "bare-ls: `ls` of a missing path did not exit 1"
+    return None
+
+
 def run_one(mode: str, image: str, log: str) -> tuple[bool, str]:
     if not os.path.exists(image):
         return False, f"missing image {image}"
@@ -140,9 +215,12 @@ def run_one(mode: str, image: str, log: str) -> tuple[bool, str]:
             return False, f"{mode}: probes did not both spawn"
         if text.count("exited (0)") < 2:
             return False, f"{mode}: probes did not both exit 0"
+        problem = check_bare_ls(text)
+        if problem:
+            return False, f"{mode}: {problem}"
         return True, (
-            f"{mode}: PASS ({len(USERLAND_REQUIRED)}+{len(EDIT_REQUIRED)} checks, "
-            f"{os.path.basename(log)})"
+            f"{mode}: PASS ({len(USERLAND_REQUIRED)}+{len(EDIT_REQUIRED)} checks "
+            f"+ bare-ls, {os.path.basename(log)})"
         )
     finally:
         os.unlink(cases)
