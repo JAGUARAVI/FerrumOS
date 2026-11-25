@@ -75,7 +75,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`, `make test-ipv4-frag`,
+  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-ipv6`, `make test-ipv4-frag`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
@@ -143,7 +143,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x2117000` and `__kernel_end` `0x2097000` (13,841,160-byte kernel binary).
+  `0x212c000` and `__kernel_end` `0x20ac000` (13,927,176-byte kernel binary).
   Re-measure after each driver/merge; the size and addresses are not constants.
   The PMM excludes the linked `__kernel_start..__stack_top` range and the
   loader's full 16–80 MiB `kernel_size` reservation and fatals on overlap, so
@@ -321,8 +321,11 @@ The user's explicit steering for this repository:
   `tests/auth/run.sh`, `make test-auth` (credprobe/shadowprobe).
 - Freestanding native userland now includes `id`, `whoami`, `date`, `uname`,
   `env`, `sleep`, `df`, `free`, `ps`, `ifconfig`, `hostname`, `uptime`,
-  `mount` and `umount` in addition to the shell, browser and probes.  These
-  use only the native ABI and are covered by the serial suite where listed.
+  `mount`, `umount`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`,
+  `which`, `less` and the `edit` TUI in addition to the shell, browser and
+  probes.  These use only the native ABI and are covered by the serial suite
+  where listed; `make test-userland` drives the file tools and editor through
+  real PTYs on BIOS and UEFI.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
   The Linux ABI has fork-like `clone`, `execve`, `wait4`, signals, epoll/
@@ -399,7 +402,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~13.2 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x2117000 in this worktree). Check `nm` after drivers and keep large
+  0x212c000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`

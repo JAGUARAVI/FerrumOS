@@ -68,6 +68,10 @@ Core utilities:
 | `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
 | `settings` | native settings CLI/store: `show`, `get`, `set`, `hostname`, `net dhcp|static`, `theme`, `about`, `apply`; see below |
 | `sleep` | seconds, applied in 20 ms chunks so signals stay responsive |
+| `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch` | native file management; see [Basic file tools](#basic-file-tools-and-the-native-editor) |
+| `which`, `find` | bounded PATH lookup and directory walk (glob/type/depth) |
+| `less` | forward-only terminal pager for files or piped stdin |
+| `edit` | nano-compatible native TUI editor; see the editor section below |
 | `login` | shadow + Argon2id console login; creates a session, a fresh login Principal and an interactive shell with a constructed environment |
 | `su [user]` | setuid `/disk/bin/su`; authenticates the target unless a real-root caller, keeps the login Principal, resets the environment |
 | `passwd [user]` | setuid `/disk/bin/passwd`; old-password check for non-root, root reset, fresh CSPRNG salt, Argon2id PHC update through `shadow.tmp`+rename |
@@ -95,9 +99,10 @@ Services and larger tools:
 | `bench`, `abibench` | initrd | syscall/memory benchmark and matched native-ABI workload timer |
 
 Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
-`nativeabi`, `nettest`, `fragtest`, PTY/shell/security probes) ship in the
-initrd but are
-not a stable CLI.
+`nativeabi`, `nettest`, `fragtest`, `userprobe`, `editprobe`, PTY/shell/
+security probes) ship in the initrd but are not a stable CLI.  `userprobe`
+and `editprobe` exist only for `make test-userland`; they spawn the real
+tool/editor binaries and act as their PTY terminal emulator.
 
 ### Settings store and GUI
 
@@ -166,6 +171,94 @@ Evidence: `kernel/src/pty.rs` (`MAX_PTYS`, `QUEUE`, `LINE_MAX`),
 `MAX_SEGMENTS`, `MAX_FDS_PER_MSG`), `kernel/src/memfd.rs`, `kernel/src/pipe.rs`,
 `kernel/src/clipboard.rs`, `kernel/src/native_sig.rs`, `kernel/src/syscall.rs`;
 `user/userlib.rs`; `make test-nativepty`, `make test-nativeabi`.
+
+## Basic file tools and the native editor
+
+### File management
+
+`cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `which`, `find` and `less` are
+freestanding native programs using `SYS_OPEN`/`SYS_READ`/`SYS_WRITE`,
+`SYS_STAT`, `SYS_MKDIR`, `SYS_UNLINK`, `SYS_RMDIR` and `SYS_RENAME`.  All
+paths are limited to 127 bytes by the native path syscall.  Exit status is 0
+on success, 1 on an operational failure and 2 on a usage error (the editor
+uses 2 for file/tty setup errors as well).
+
+| Command | Behavior and bounds |
+|---|---|
+| `cp [-f] [-r|-R] SOURCE... DEST` | copies regular files; `-r` copies trees to depth 8 and 512 files.  A destination directory appends the source basename.  Source files are opened `O_NOFOLLOW`, a symlink source/destination is refused, and a directory is never copied into itself.  Permissions/ownership/timestamps are not copied (native `Stat` has no mode/inode). |
+| `mv [-f] SOURCE... DEST` | rename first; if the native VFS reports a cross-directory (`-95`) or cross-mount (`-18`) rename, regular files use a checked copy+unlink fallback.  Directories are only moved by a real rename.  A non-directory destination is replaced; an existing directory is never silently overwritten. |
+| `rm [-f] [-r|-R] PATH...` | `-r` recurses to depth 16.  Symlinks are detected with `readlink` and unlinked, never followed; a link to a directory is not traversed.  `/`, `.`, `..`, `*/.` and `*/..` are refused.  `-f` suppresses missing-path errors only; a directory still needs `-r`. |
+| `mkdir [-p] DIR...` | `-p` creates missing parents and accepts an existing directory.  Without `-p`, userland checks that the parent exists because the VFS `mkdir` itself recursively creates parents (the kernel's documented `mkdir -p` behaviour). |
+| `rmdir DIR...` | empty directories only; refuses `/`, `.`, `..` and `*/..`. |
+| `touch FILE...` | creates missing files and leaves existing contents intact.  There is no native `utime`/`utimensat`, so an existing file's timestamps are **not** updated. |
+| `which [-a] COMMAND...` | searches `$PATH` (default `/bin:/disk/bin`); an explicit path is tested directly.  Native mode bits are not visible to userland, so "executable" means a regular file that opens read-only. |
+| `find [PATH...] [-name GLOB] [-maxdepth N] [-type f\|d\|l]` | basename glob (`*`, `?` only), default depth 8 (hard cap 16), 4096 visited entries per run, at most 16 starting paths.  No expression language, `-exec`, `-mtime` or symlink following. |
+| `less [FILE...]` | line-oriented forward pager: space next page, Enter one more line, `q` quit.  Keys come from stdin when it is a tty, otherwise from `/dev/tty` so a pipe can be paged; with no controlling terminal it streams unpaged.  No backward paging, search or alternate-screen handling. |
+
+### `edit`
+
+`edit [+LINE[,COLUMN]] [FILE]` is a nano-compatible TUI editor implemented
+only with the native ABI: no libc, curses, GTK, external editor or terminal
+library.  It uses `TCGETS`/`TCSETS`, ANSI/VT100 cursor addressing, an
+alternate screen, a coloured title/status/shortcut layout, line numbers,
+reverse-video selection and a scrollable help screen.  A missing file opens
+as a new buffer; a directory, over-limit file or non-terminal stdin is
+reported with status 2 before the screen is taken over.
+
+Terminal state: fd 0 is put into noncanonical mode with `ICANON|ECHO` off,
+`ISIG` kept on and `ICRNL` cleared (so Enter is CR and Ctrl-J is LF).  The
+exact saved termios is restored on normal exit, save/open errors, Ctrl-C/^\\
+and SIGTERM/SIGHUP (the handler restores and exits 128+signal).  Ctrl-Z is
+ignored rather than leaving a stopped process owning a raw terminal.
+
+| Key | Action |
+|---|---|
+| `Ctrl-O` / `M-S` | write current file / write to a new name |
+| `Ctrl-X` | exit; modified buffers ask Yes/No/Cancel |
+| `Ctrl-R` | insert a file at the cursor |
+| `Ctrl-W` / `M-W` | where-is / search next (literal or regex-lite) |
+| `Ctrl-\` | replace with per-hit Yes/No/All/Cancel |
+| `Ctrl-_` | go to `LINE[,COLUMN]`; `M-\` first line, `M-/` last line |
+| `Ctrl-K` | cut line or selection; `M-6` copy line or selection; `M-T` cut to end |
+| `Ctrl-U` | paste the 256 KiB cut buffer |
+| `Ctrl-^` / `M-A` / `Ctrl-T` / `Insert` | set/clear the mark; Esc also clears it.  `Ctrl-T` and `Insert` exist because the in-tree Ferrum Terminal drops Alt/Meta keys before the PTY. |
+| `M-U` / `M-E` | undo / redo |
+| `Ctrl-J` | justify the current paragraph |
+| `M-}` / `M-{` | indent / unindent the current line or selected lines |
+| `M-I` / `M-C` | toggle autoindent / case-insensitive search |
+| `Ctrl-G` | scrollable help; `Ctrl-L` redraw; `M-P` position report |
+| arrows, Home/End, PgUp/PgDn | cursor movement; `Ctrl-A/E/P/N/F/B/V/Y` are the nano aliases |
+| `Ctrl-D`, Backspace, Delete, `M-D`, `M-Backspace`, `Ctrl-I` | delete character/word, tab |
+
+Terminal compatibility: when `TERM=dumb`, the editor emits only
+single-parameter CSI (cursor motion is built from home/CR and one-step
+up/down/right) and uses reverse/bold instead of colour.  This is required by
+the in-tree Ferrum Terminal, whose VT parser accepts only single-digit CSI
+parameters and no alternate screen; that terminal also reports two more rows
+than its rendered cell area, so the dumb-mode layout reserves two rows for
+the status/shortcut bars.  Standard terminals get absolute cursor addressing
+and colour.  The same terminal drops Alt/Meta keys before the PTY,
+hence the `Ctrl-T` and `Insert` mark alternates.
+
+Bounds and honest gaps: one 256 KiB (262144-byte) buffer, 256 KiB
+clipboard, 1 MiB undo journal with grouped typing, 32 KiB justify scratch.
+Movement and deletion are UTF-8 code-point aware; replacement ranges are
+widened to code-point boundaries.  Display columns count code points as one
+cell (no `wcwidth`/combining-character table) and long lines scroll
+horizontally rather than soft-wrapping.  Search supports literals plus
+`. * + ? [ ] ^ $` and backslash escapes, without groups, alternation or
+backreferences.  This alpha has one buffer (no tabs/multiple open files), no
+`nanorc`, syntax highlighting, file browser, spell checker, external command
+execution, mouse, position history, backup files or file locking.  Saving
+truncates in place and refuses to follow a symlink (`O_NOFOLLOW`) rather than
+being an atomic replace.  These are limits, not claims of GNU nano parity.
+
+Evidence: `user/programs/edit.rs`, `user/programs/{cp,mv,rm,mkdir,rmdir,
+touch,which,find,less}.rs`; `tests/userland/userland_test.py` drives the real
+binaries and `/bin/edit` through PTYs on BIOS and UEFI (`make test-userland`),
+including insert/save/quit, unsaved confirmation, unnamed and save-as paths,
+mark/selection, undo/redo, regex search, replace, goto, insert-file, indent,
+justify, scrolling, help, error paths and exact termios restoration.
 
 ## Service supervision: `svcd` and `svc`
 
@@ -388,10 +481,11 @@ the native IPC/device path through native entries only. The
 `linux`/`linux-spawn`/`linux-dyn` commands and the `/bin/sh` spawn fallback are
 the only ways a native program starts a Linux task.
 
-The native tool set is deliberately small: no editor, archive, mail or
-userland network-configuration tools.  The native ABI does provide `fork`,
-threads and futex; `user/programs/forkprobe.rs` and `threadprobe.rs` are the
-native probes (`make test-nativefork`), not general-purpose userland services.
+The native tool set is deliberately small but now includes a real editor and
+basic file tools: there is no archive, mail, package-repository or userland
+network-configuration tool.  The native ABI does provide `fork`, threads and
+futex; `user/programs/forkprobe.rs` and `threadprobe.rs` are the native probes
+(`make test-nativefork`), not general-purpose userland services.
 
 Evidence: `AGENTS.md` boundary rules; `kernel/src/linux.rs`;
 `user/programs/sh.rs` (`spawn_linux_child`); `user/build.sh`;
