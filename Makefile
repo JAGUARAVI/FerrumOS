@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr test-settings \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -742,6 +742,12 @@ test-settings: $(BIOS_IMG)
 	@set -eu; python3 tests/net/settings_test.py --image $(BIOS_IMG) \
 	    --log $(BUILD)/settings-bios.log
 
+# Native chmod/chown/ln/stat on a disposable FFS2 image.  The kernel shell
+# `stat` exposes mode/uid/gid; /bin/stat reports the smaller native struct.
+test-vfs-tools: $(BIOS_IMG)
+	@echo "== native VFS tools: chmod/chown/ln/stat (BIOS, TCG)"
+	@set -eu; tests/vfs_tools/run.sh
+
 # virtio 1.0 modern PCI: blk transport, FFS2 mount/read/write, host fsck,
 # persistence and 4Kn logical sectors; BIOS + UEFI.
 test-virtio: test-virtio-blk test-virtio-net
@@ -1183,6 +1189,7 @@ help:
 	@echo "  make test-net-rtl8139 network end-to-end test on QEMU RTL8139 (BIOS+UEFI)"
 	@echo "  make test-net-link  QMP set_link down/up + DHCP recovery (e1000e/virtio)"
 	@echo "  make test-settings settings CLI/store + reboot persistence (BIOS)"
+	@echo "  make test-vfs-tools  chmod/chown/ln/stat + FFS2 metadata (BIOS)"
 	@echo "  make test-virtio-blk virtio 1.0 modern blk + FFS2 512/4Kn (BIOS+UEFI)"
 	@echo "  make test-virtio-net virtio 1.0 modern net DHCP/ping/HTTP (BIOS+UEFI)"
 	@echo "  make test-virtio     both virtio driver suites"
