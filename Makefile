@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk test-sdk test-sdk-guest \
+        sdk test-sdk test-sdk-guest test-sdk-shipped \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
@@ -172,6 +172,15 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 	else \
 	    cat $$log >&2; \
 	    echo "error: userland build failed (see $$log)" >&2; \
+	    exit 1; \
+	fi
+	@echo "[2/7] native SDK (C/C++/Rust samples into build/user)"
+	@set -eu; \
+	if python3 tools/sdk_samples.py > $(BUILD)/sdk-samples.log 2>&1; then \
+	    tail -3 $(BUILD)/sdk-samples.log; \
+	else \
+	    cat $(BUILD)/sdk-samples.log >&2; \
+	    echo "error: SDK sample build failed" >&2; \
 	    exit 1; \
 	fi
 	@touch $@
@@ -412,6 +421,11 @@ sdk: $(SDK_SRCS)
 test-sdk: sdk
 	@echo "== native SDK host gate (ELF/ABI, syscall table, no Linux surface)"
 	@set -eu; python3 tests/sdk/sdk_test.py --no-install
+
+# The samples that `make` itself ships in /bin, run from the stock images.
+test-sdk-shipped: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== SDK samples shipped in /bin (BIOS + UEFI)"
+	@set -eu; python3 tests/sdk/shipped_test.py
 
 # Guest: boot BIOS and UEFI, inject the samples into FFS2 and run them.
 test-sdk-guest: test-sdk $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
