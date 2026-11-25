@@ -1,0 +1,642 @@
+# Packaging and release layer
+
+This document owns the FerrumOS package format audit, the metadata-v2 /
+repository-index design, the FFS2 install transaction model, the base-system
+split and the alpha release asset manifest.  The shipped `pkg` command-line
+behavior and the v1 wire grammar are still described in
+[USERLAND.md](USERLAND.md); the code in `user/programs/pkg.rs` and
+`tools/mkpkg.py` is the authority where this document and the code disagree.
+
+Status vocabulary is defined in [README.md](README.md): **Implemented** means a
+named gate exercises the path, **Bounded** means explicit limits, **Partial**
+means some paths work, and **Design only** means no shipped implementation.
+
+| Area | Status | Evidence / boundary |
+|---|---|---|
+| `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
+| v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
+| v2 metadata sidecar (`.meta.json`) | **Implemented** as host metadata, **not consumed by the guest** | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
+| deterministic repository `index.json` | **Implemented** as a host artifact, **no guest repository client** | `tools/mkpkgindex.py`, host tests |
+| signatures / trust root | **Not implemented**; the tools emit `signature: null` and refuse `--sign-key` | no signing code in the tree; no fake signatures |
+| HTTPS repository fetch | **Design only**; the browser has a native rustls stack, `pkg` does not link it | [BROWSER.md](BROWSER.md), `third_party/tls/` |
+| atomic install/upgrade/remove | v1 transaction, backups and rollback **Implemented**; free-space precheck, atomic manifest rename and automatic snapshot recovery **Design only / Partial** | `user/programs/pkg.rs`, `make test-pkg` |
+| FFS2 crash backstop | FFS2 COW commits and `ffs2snap` **Implemented**; `pkg` does not invoke them automatically | [FILESYSTEM.md](FILESYSTEM.md), `make test-ffs2-snap` |
+| release bundling | manifest and commands defined below; no `make release` target and no upload performed | this document |
+
+## 1. Current `.fpkg` v1 audit
+
+The only package wire format in the tree is `FERRPKG1`.  It is little-endian,
+uncompressed and installs only local files.
+
+| Element | v1 behavior |
+|---|---|
+| Magic / version / flags | `FERRPKG1`, version `1`, flags `0`; any other value is rejected |
+| Identity | package name (1..48 bytes, starts `[a-z0-9]`, body `[a-z0-9._+-]`), version (1..32 bytes of `[A-Za-z0-9._+-]`), description (0..256 printable ASCII bytes) |
+| Architecture / license / maintainer | **absent** from the wire format |
+| Dependencies | at most 16 names; names only, **no version constraints**; the installer checks that a manifest with that name exists |
+| Provides / conflicts / replaces | **absent** |
+| Entries | at most 128; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
+| Paths | relative, 1..200 bytes, components 1..63 bytes, `[A-Za-z0-9._+/-]`, no empty/`.`/`..` component; anything at or below `var/lib/pkg` is reserved |
+| Modes | `0..0777`; `0` means the installer does **not** call `chmod`; no uid/gid, setuid/setgid/sticky bit, xattr or ACL |
+| Sizes | 8 MiB per entry, 32 MiB total payload, 40 MiB package file; no compression |
+| Integrity | per-entry CRC-32C; no package-level digest and no SHA-256 on the wire |
+| Trailer | exact `ENDP`, then exact end-of-file; trailing bytes are rejected |
+| Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 64 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
+| Install root | default `/disk`; `--root` must be a clean absolute path; package paths are always relative to that root |
+| Reactions | install refuses an installed name; `--upgrade` requires a strictly greater run-based version; `--reinstall` requires equality; `--downgrade` requires a strictly lower version; `--force` only permits replacing an untracked regular file and never bypasses ownership or version checks |
+| Removal | refuses while another installed manifest names the package as a dependency; removes files, then the manifest, then directories it created (deepest first, non-empty directories left alone) |
+| Database limit | the native `readdir` window is 32 entries, so one `pkg` database holds at most **31** package manifests; there is no lock |
+| Crash behavior | staged payloads and byte backups live in `<root>/var/lib/pkg/.txn-<pid>/`; handled failures restore replaced/obsolete files, delete new files and remove created directories; `pkg check` audits manifests against the tree.  There is no journal, database lock or crash replay |
+| Durability | `pkg` does not call `fsync`; FFS2 commits every mutation through COW and its three flush barriers, so a finished mutation is already durable.  The manifest is written directly to its final name, not temp+rename (FFS2's same-boot readdir visibility forced that choice) |
+| Trust | CRC-32C only.  A package is an integrity check, not an authenticated artifact.  A local package can overwrite any path under the selected root that is not reserved and not owned by another package (subject to `--force` for untracked files) |
+
+### 1.1 Explicit v1 gaps
+
+These are the missing features this alpha does not pretend to have:
+
+1. no package-level or file-level SHA-256 on the wire;
+2. no architecture, license or maintainer fields;
+3. no repository, index, search, resolver, mirror, HTTPS or network fetch;
+4. no signatures, key IDs, trust root, expiry or rollback protection;
+5. no version constraints for `depends`, and no `provides`/`conflicts`/`replaces`;
+6. no install/remove scripts or hooks, and no service/user creation;
+7. no payload compression and no delta packages;
+8. no files larger than 8 MiB, no payloads over 32 MiB and no package over 40 MiB;
+9. no uid/gid, setuid/setgid preservation, xattrs, ACLs, file capabilities, hard links, symlinks or device nodes;
+10. no multi-version installation: one manifest exists per package name;
+11. no transaction lock, no concurrent installer safety, no resume;
+12. no automatic FFS2 snapshot creation, rollback or crash recovery in `pkg`;
+13. no free-space estimate before touching the tree (the install can still fail with `ENOSPC`; handled failures roll back);
+14. no package database beyond per-package manifests, and a hard 31-package ceiling;
+15. no `fsync` call (FFS2's synchronous COW commit is the current durability story);
+16. no editor, settings daemon or other desktop application packaged here.
+
+The practical consequence is that v1 is a **local, trusted, root-run package
+format**.  It is suitable for a demo package and for optional `/disk`
+additions whose bytes are shipped with the release.  It is not a secure
+distribution mechanism.
+
+## 2. Metadata v2 and `.fpkg` v2 decision
+
+### 2.1 Decision: v1 payload plus a v2 metadata envelope
+
+For alpha, a package is:
+
+```text
+<name>-<version>-<arch>.fpkg          FERRPKG1 payload (unchanged)
+<name>-<version>-<arch>.meta.json     metadata v2 sidecar
+```
+
+The guest continues to consume the v1 payload.  The sidecar and the repository
+index are v2 metadata; neither is read by `pkg` at this revision.  This is
+deliberate:
+
+* the v1 parser already has a tested transaction and rollback path;
+* inventing a `FERRPKG2` binary without a guest parser and test gate would be
+  an unverified claim;
+* the 40 MiB package cap and 8 MiB entry cap make a Firefox-sized binary
+  package impossible under v1 anyway, so v2 must eventually be a new format,
+  not a cosmetic header change.
+
+A future `FERRPKG2` may embed the same fields in the payload and support
+compression, large files and detached signatures.  That format is **Design
+only** here.
+
+### 2.2 Sidecar fields
+
+`tools/mkpkg.py` writes canonical JSON (`sort_keys=True`, two-space indent,
+ASCII escapes, one trailing LF).  Fields:
+
+| Field | Meaning |
+|---|---|
+| `metadata_version` | `2` |
+| `package_format` | `"fpkg-v1"`; says what the payload is, not what the metadata is |
+| `name`, `version`, `arch` | identity; `arch` defaults to `x86_64` |
+| `license`, `description`, `maintainer` | distribution metadata; `license` and `maintainer` are required by the builder, `description` keeps the v1 printable-ASCII grammar |
+| `filename` | basename of the package file in the repository |
+| `size` | package file bytes |
+| `sha256` | SHA-256 of the whole package file |
+| `installed_size` | sum of file payload sizes, not filesystem block usage |
+| `ownership_enforced` | always `false` for v1: the guest has no uid/gid in the payload |
+| `files[]` | sorted `path`, octal `mode` string, `size`, `sha256`, `crc32c`, nominal `uid`/`gid` (always 0) |
+| `directories[]` | sorted parent directories implied by `files`; v1 installs them as needed and records the ones it creates |
+| `depends[]`, `provides[]`, `conflicts[]`, `replaces[]` | sorted name arrays for alpha; see 2.3 |
+| `scripts` | always `null`; non-empty scripts are rejected by the builder |
+| `signature` | always `null`; see 2.5 |
+| `source_date_epoch` | deterministic integer (default `SOURCE_DATE_EPOCH`, manifest value, or 0) |
+| `generator`, `generator_version` | `tools/mkpkg.py`, `1` |
+
+The JSON sidecar is not signed and not protected against replacement by
+itself.  Its `sha256` field is useful only when the index or a release
+checksum file is trusted independently.
+
+### 2.3 Relations
+
+Alpha sidecars carry **name arrays only**, matching what v1 can encode:
+
+* `depends` — package names that must already be installed;
+* `provides` — names or virtual names this package satisfies;
+* `conflicts` — names that must not be installed at the same time;
+* `replaces` — names whose files this package may take over.
+
+The builder rejects a self-conflict/self-replace, duplicate names, invalid
+names, and more than 32 entries per array.  The index warns about a dependency
+that no indexed package provides and about a cross-package conflict; `--strict`
+turns either into an error.  The guest resolver is still v1: it checks only
+that a dependency **name** has a manifest, and it has no `provides`,
+`conflicts` or `replaces` logic.
+
+A future relation object is `{ "name": ..., "op": ">=", "version": ... }` with
+`op` in `>= > = < <=`, evaluated with the existing run-based version order.
+This is **Design only**; `mkpkg.py` rejects version-constrained relations today
+because the v1 payload cannot encode them.
+
+### 2.4 Install scripts
+
+Alpha **rejects** install scripts.  `mkpkg.py` fails on a non-empty `scripts`
+object, and `mkpkgindex.py` rejects a sidecar whose `scripts` is not null.  The
+reasons are concrete:
+
+* the guest has no script interpreter guarantee at install time;
+* a script runs as root and can mutate anything outside the package file list;
+* the v1 transaction cannot roll back arbitrary script side effects;
+* there is no signature/trust root that would make root script execution a
+  defensible default.
+
+Declarative post-install actions (create user, enable service) need a separate
+signed, sandboxed design.
+
+### 2.5 Signatures and trust root
+
+There is **no signing implementation** in this tree.  The tools do not
+pretend otherwise:
+
+* every sidecar and the index carry `"signature": null`;
+* the index carries `"signed": false`;
+* `mkpkgindex.py --sign-key ...` exits non-zero with
+  `signing is not implemented`;
+* `mkpkg.py` rejects a non-null `signature` manifest field.
+
+`SHA256SUMS` proves transfer integrity, not authorship.  A future design:
+
+* detached Ed25519 signature over the canonical `index.json` bytes (which
+  contain every package SHA-256 and size);
+* a trust root staged read-only in the base image at
+  `/etc/pkg/trusted-keys.d/<key-id>.pub`, with a key-expiry/rotation policy;
+* the client refuses an unsigned index unless an explicit local-development
+  flag is set, and never trusts a key learned from the repository;
+* package signatures are optional once the index is signed because the index
+  binds the whole package hash; a detached per-package signature is useful for
+  offline transfer.
+
+None of that is implemented.  There is no claimed authenticity for any alpha
+asset.
+
+### 2.6 Repository index
+
+`tools/mkpkgindex.py` writes `index.json`:
+
+```json
+{
+  "index_version": 2,
+  "signed": false,
+  "signature": null,
+  "repo": {
+    "name": "ferrum-alpha",
+    "channel": "alpha",
+    "arch": "x86_64",
+    "base": "ferrum-0.1.0-alpha.1",
+    "generated": "2026-01-01T00:00:00Z",
+    "generator": "tools/mkpkgindex.py",
+    "generator_version": 1
+  },
+  "packages": [
+    { "metadata_version": 2, "package_format": "fpkg-v1",
+      "name": "ferrum-wayland", "version": "0.1.0", "arch": "x86_64",
+      "filename": "ferrum-wayland-0.1.0-x86_64.fpkg",
+      "size": 430069, "sha256": "...", "installed_size": 429888,
+      "files": [ "..." ], "directories": [ "bin" ],
+      "depends": [], "provides": [ "ferrum-wayland", "wayland" ],
+      "conflicts": [], "replaces": [], "scripts": null,
+      "signature": null, "source_date_epoch": 1764547200 }
+  ]
+}
+```
+
+The scanner re-reads every package, parses the v1 wire strictly, recomputes the
+package SHA-256/size and every file SHA-256/CRC-32C, and compares the sidecar.
+It rejects a missing sidecar, a sidecar that disagrees with the bytes, a
+duplicate `(name, version, arch)` identity, a duplicate filename and a fake
+signature.  Packages are sorted by name, then the guest's run-based version
+order, then arch; JSON keys and arrays are canonical.  The same inputs and
+`--generated` value produce byte-identical `index.json` independent of the
+directory path or `readdir` order.
+
+`--strict` is intended for a closed test repository: it fails on a dependency
+that no indexed package provides and on a cross-package conflict.  The alpha
+release repository should use `--strict --require-canonical` only after
+deciding that base packages are represented in the index; base components are
+currently image content, not packages (section 5).
+
+## 3. Repository model
+
+### 3.1 Local repository (`/disk/packages`)
+
+Alpha layout:
+
+```text
+/disk/packages/index.json
+/disk/packages/<name>-<version>-<arch>.fpkg
+/disk/packages/<name>-<version>-<arch>.meta.json
+/disk/packages/SHA256SUMS           (optional, release convenience)
+```
+
+Rules:
+
+* consumers address packages by explicit filename; there is no `pkg install
+  NAME` resolver and no auto-dependency installation;
+* an index update is written to a temporary name and renamed into place last,
+  so a reader never sees a new index referencing a package that is not there;
+* package and index files are written `0644`; installation still requires
+  root because the target root is `/disk` and files may be system paths;
+* the repository is data, not a mount: `pkg install /disk/packages/foo.fpkg`
+  works today, while nothing reads `index.json` in the guest.
+
+`tests/pkg/pkg_host_test.py` builds this layout and verifies its reproducibility.
+The optional desktop/wayland packages in section 6 are real examples.
+
+### 3.2 Future HTTPS repository
+
+Design only; no `pkg` network code exists.  The intended reuse is the vendored
+`no_std` rustls 0.23 stack already linked into the browser
+(`third_party/tls`, `webpki-roots`), but it is not a standalone client library
+in `pkg` today.
+
+Requirements for the future client:
+
+* HTTPS only, with hostname/chain/validity verification; **no plaintext
+  fallback**, no `http://` base URL and no HTTPS-to-HTTP redirect;
+* ALPN `http/1.1`, bounded response sizes and timeouts;
+* fail closed on a missing/ambiguous clock, and refresh the clock through the
+  existing NTP path before trusting certificate validity;
+* index freshness: `valid_until`, a monotonic `sequence`, and a persisted
+  `rollback_floor` under `/disk/var/lib/pkg/repo/`; an index older than the
+  floor is refused;
+* signature verification before any package download;
+* package SHA-256/size verification again after download, before staging.
+
+Rollback protection without a signature is not meaningful: an attacker who can
+replace the index can also replace the sequence.  The design therefore treats
+signature verification as a prerequisite for the HTTPS trust claim.  There is
+no OCSP/CRL, certificate transparency, HSTS or pinning claim.
+
+## 4. Atomic install, upgrade and remove on FFS2
+
+### 4.1 What v1 does today (Implemented)
+
+1. Parse the whole package twice: once before touching the root, once while
+   staging under `<root>/var/lib/pkg/.txn-<pid>/`.
+2. Validate every path, mode, size, CRC-32C, duplicate, reserved path,
+   dependency, version direction and ownership conflict before creating the
+   transaction directory.
+3. Copy replaced and obsolete files into transaction backups, then rename
+   staged payloads into place and `chmod` them.
+4. Remove obsolete files (their backups are already in the transaction), write
+   the manifest last, then remove directories the old version no longer needs.
+5. On handled failure, restore backups, unlink committed new files, remove
+   created directories and restore the old manifest.  `pkg remove` backs up
+   every file before unlinking the first one.
+6. Re-read every installed file in `pkg verify`; audit the whole database with
+   `pkg check`.
+
+The guest test injects failures at backup, install, manifest, unlink and
+remove-manifest points and proves the previous package remains complete
+(`make test-pkg`).
+
+### 4.2 Alpha target sequence
+
+The full v2 install sequence is:
+
+| Step | Action | Status |
+|---|---|---|
+| 1 | Resolve filename/index entry; require `index_version 2` and a matching arch | Design only |
+| 2 | Verify index signature, freshness and rollback floor | Design only |
+| 3 | Verify package file SHA-256 and size, then parse and verify every file SHA-256/CRC-32C | v1 CRC/size Implemented; SHA-256 Design |
+| 4 | Free-space precheck using `mounts()` `free_bytes`: new payload + bytes of every replaced/obsolete backup + manifest + 10% headroom + FFS2 metadata reserve | Design only (v1 relies on `ENOSPC` and rollback) |
+| 5 | Create `ffs2snap create /disk pkg-pre-<name>-<generation>` | Command Implemented; automatic use Design only |
+| 6 | Stage under the same FFS2 root so the final rename is intra-filesystem | Implemented |
+| 7 | Back up replaced/obsolete files; commit new payloads with rename+chmod | Implemented |
+| 8 | Commit the manifest/package database atomically (temp file, directory flush, rename); remove transaction | v1 direct write; atomic rename Design/blocked by FFS2 same-boot readdir visibility |
+| 9 | Delete the pre-install snapshot after a successful commit | Design only |
+| 10 | After a crash, run `pkg check`; mount the snapshot read-only if recovery is needed; never claim automatic rollback | Partial: FFS2 old/new generation and snapshot mount Implemented; automatic repair Design only |
+
+The FFS2 layer already gives a strong backstop: each mutation is a COW
+transaction with data/metadata/commit flush barriers, so a non-torn image
+contains exactly the old or the new generation, and `fsck.ffs2 --check`
+validates it.  That is filesystem crash consistency, **not** package database
+atomicity: v1's manifest write is `O_TRUNC` followed by a write, which is two
+FFS2 mutations, so a power cut between them can leave an empty manifest.  The
+recovery tools are `pkg check` (detect) and a read-only snapshot mount (manual
+restore).  There is no automatic rollback.
+
+### 4.3 Permissions, ownership and no-partial-package rule
+
+* v1 records only mode bits and calls `chmod`; new files are owned by the
+  installing process (the console is root).  Replacing a file does not
+  preserve a previous non-root owner.
+* Sidecar `uid`/`gid` are nominal 0 and `ownership_enforced` is false.  A v2
+  installer would call the native `chown` syscall (number 50) before commit,
+  require root, and record `chown` failure as a transaction failure.
+* The package is complete only when the manifest names every file and every
+  file has the expected size/CRC.  A crash before the manifest leaves the old
+  manifest (or, at the truncate/write window, no usable manifest); `pkg check`
+  reports it.  A crash after the manifest but before obsolete-file cleanup
+  leaves a complete new package with stale old files; the next upgrade removes
+  files listed in the old manifest, while `pkg check` verifies the recorded set
+  (it does not enumerate untracked leftovers).
+* There is no partial-package success output: the installer prints
+  `installed`/`upgraded` only after the manifest commit.
+
+## 5. Base system versus optional packages
+
+The base image is an immutable release artifact.  `pkg` installs below `/disk`
+by default and does not update the read-only initrd/base tree; a `--root /`
+install lands in volatile memfs and is not a supported base-update path.  Base
+`initrd` contents are therefore updated by a new image, not by a package.
+
+| Component | Placement at this revision | Alpha classification |
+|---|---|---|
+| BIOS stage1/stage2, UEFI `BOOTX64.EFI`, kernel, ESP | hybrid 512 MiB image | **Base** |
+| `/bin/sh`, coreutils (`cat`, `ls`, `grep`, `head`, `tail`, `wc`, `id`, `whoami`, `date`, `uname`, `env`, `sleep`, `df`, `free`, `ps`, `hostname`, `uptime`, `mount`, `umount`), `pkg`, `svcd`/`svc`, `login`, `logind`, `loginctl`, simple framebuffer desktop | initrd | **Base**; not package-replaceable in alpha |
+| `/bin/su`, `/bin/passwd` (04755), `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/pam.d/*` | FFS2 `/disk` seed | **Base image content**; package metadata does not create users |
+| `/bin/js` (native Boa runtime), `/fonts/**`, `/etc/fonts/fonts.conf` | FFS2 `/disk` | **Base image content** |
+| e1000/virtio-net drivers, IPv4/IPv6, DHCP/DNS/NTP, `ifconfig`, `net`, `dhcp`, `ntp` | kernel + initrd | **Base**; the network stack is not an optional package |
+| In-tree native browser | initrd | **Base** (the shipping `/bin/browser`), not a package |
+| Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
+| Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package |
+| GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
+| QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
+| Editor | **absent** | No editor exists in the tree at this revision; it is not silently claimed |
+| Settings application / settings daemon | **absent** | Theme is compiled into the desktop; there is no settings app or daemon |
+
+Consequences:
+
+* alpha packages may add files under `/disk/bin`, `/disk/share` and
+  `/disk/etc`; they do not upgrade the shell, libc-free userland, kernel or
+  boot path;
+* a bad optional package can break the optional desktop but not the boot
+  console, because the base initrd and the FFS2 seed are separate;
+* a future base-package split needs a writable system root, a recovery image
+  and a package-owned base manifest.  That is **Design only**;
+* `ferrum-wayland` and `ferrum-desktop` are real `.fpkg` v1 examples (section
+  6).  `ferrum-dbus` is defined as a future package but is not built by
+  `make` and is not in the alpha tarball.
+
+## 6. Alpha release asset manifest
+
+Release identity: `v0.1.0-alpha.1`.  All sizes below were measured in this
+packaging worktree based on `96776c28` after one `make`.  A release rebuild
+must re-measure them: the UEFI loader is not timestamp-reproducible, so even
+the same source can produce a different PE image and a different compressed
+size.  The base BIOS and UEFI images are byte-identical within one build:
+both files carry the BIOS stage1/stage2 and the UEFI ESP, so either firmware
+entry path boots the same payload.  They are still published under both names
+for clarity.
+
+| Asset | Logical bytes | Measured bytes (one build) | Contents |
+|---|---:|---:|---|
+| `ferrum-0.1.0-alpha.1-bios.img.xz` | 536,870,912 | 10,066,892 | hybrid MBR image: BIOS stage1/stage2, UEFI ESP, 384 MiB FFS2 `/disk`, kernel |
+| `ferrum-0.1.0-alpha.1-uefi.img.xz` | 536,870,912 | 10,066,892 | same payload for UEFI/OVMF; byte-identical to the BIOS image at this build |
+| `ferrum-0.1.0-alpha.1-test-desktop.img.xz` | 536,870,912 | 10,253,300 | base image plus `/bin/wayland-native` (358,632 B) and `/bin/ferrum-desktop` (299,784 B); test-only |
+| `ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz` | 2,147,483,648 | must be `< 2,147,483,648`; measure | 2 GiB sparse window image: Firefox 160.0.1, host-library closure, NSS profile, compositor, launcher, fonts, XKB/MIME/gconv; test-only |
+| `ferrum-0.1.0-alpha.1-packages.tar.xz` | n/a | 203,944 | `ferrum-wayland` 430,069 B, `ferrum-desktop` 299,935 B, their sidecars, `index.json` 2,906 B and `SHA256SUMS` |
+| `SHA256SUMS` | n/a | generated | sorted SHA-256 lines for every published asset |
+| `RELEASE-NOTES.md` | n/a | generated | release body/notes; not a bootable asset |
+
+The desktop image xz figure uses `xz -6 -T2`; the commands below use the same
+setting.  The Firefox image is exactly 2 GiB as a file, and GitHub requires a
+release asset to be **under** 2 GiB, so the raw image must never be uploaded.
+Compress it and check the result; if the compressed asset is still at or above
+2,147,483,648 bytes, split it (see 6.3).
+
+### 6.1 Build commands
+
+Base images:
+
+```sh
+export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
+make
+make test
+make verify
+make test-pkg-host          # host builder/index tests, no QEMU
+make test-pkg               # guest install/upgrade/remove matrix
+xz -6 -T2 -c build/ferrum-bios.img > ferrum-0.1.0-alpha.1-bios.img.xz
+xz -6 -T2 -c build/ferrum-uefi.img > ferrum-0.1.0-alpha.1-uefi.img.xz
+```
+
+Desktop test image (base FFS2 plus the optional Wayland/desktop binaries):
+
+```sh
+cp build/ffs2.img build/desktop-ffs2.img
+hostfs/target/release/hostfs --image build/desktop-ffs2.img \
+  --put build/diskbin/wayland-native /bin/wayland-native \
+  --put build/diskbin/ferrum-desktop /bin/ferrum-desktop
+python3 tools/mkdisk.py --stage1 build/stage1.bin --stage2 build/stage2.bin \
+  --kernel build/kernel.bin --efi build/efi-fat.img \
+  --fs build/desktop-ffs2.img --out build/ferrum-desktop-test.img --size-mb 512
+python3 tests/net/fix_layout.py --image build/ferrum-desktop-test.img \
+  --kernel build/kernel.bin --esp build/efi-fat.img --size-mb 512
+xz -6 -T2 -c build/ferrum-desktop-test.img > ferrum-0.1.0-alpha.1-test-desktop.img.xz
+```
+
+The desktop image is a **test image**: it is not covered by `make verify` and
+its optional binaries are normally injected by `make test-desktop`.  Booting
+it is the `test-desktop` flow, not a general-purpose desktop release claim.
+
+Firefox test image (requires the one-time staging):
+
+```sh
+compat/firefox/fetch.sh
+python3 compat/firefox/stage-libs.py
+python3 compat/firefox/stage-profile.py
+python3 -c 'import sys; sys.path.insert(0, "tests/firefox"); import window_image; window_image.ensure_image("build/ferrum-firefox-alpha.img")'
+xz -6 -T2 -c build/ferrum-firefox-alpha.img > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
+```
+
+This image is **not** a package and not a Firefox parity claim.  The committed
+evidence covers `about:blank` and a local three-colour page in a real Wayland
+toplevel; there is no network-page, Zen, X11, GPU or physical-hardware claim.
+See [COMPAT.md](COMPAT.md) and `tests/firefox/README.md`.
+
+Package tarball (real optional packages, built from the current binaries):
+
+```sh
+mkdir -p build/alpha-repo/stage-wayland/bin build/alpha-repo/stage-desktop/bin
+cp build/diskbin/wayland-native  build/alpha-repo/stage-wayland/bin/
+cp build/diskbin/wlclient-native build/alpha-repo/stage-wayland/bin/
+cp build/diskbin/ferrum-desktop build/alpha-repo/stage-desktop/bin/
+chmod 755 build/alpha-repo/stage-*/bin/*
+cat > build/alpha-repo/wayland.json <<'EOF'
+{"name":"ferrum-wayland","version":"0.1.0",
+ "description":"Native wl_shm/xdg-shell compositor and client",
+ "license":"MIT","maintainer":"FerrumOS authors",
+ "provides":["ferrum-wayland","wayland"],"source_date_epoch":1764547200}
+EOF
+cat > build/alpha-repo/desktop.json <<'EOF'
+{"name":"ferrum-desktop","version":"0.1.0",
+ "description":"Ferrum Nocturne native desktop shell",
+ "license":"MIT","maintainer":"FerrumOS authors",
+ "depends":["ferrum-wayland"],"provides":["ferrum-desktop"],
+ "source_date_epoch":1764547200}
+EOF
+tools/mkpkg.py --root build/alpha-repo/stage-wayland \
+  --manifest build/alpha-repo/wayland.json \
+  --out build/alpha-repo/ferrum-wayland-0.1.0-x86_64.fpkg
+tools/mkpkg.py --root build/alpha-repo/stage-desktop \
+  --manifest build/alpha-repo/desktop.json \
+  --out build/alpha-repo/ferrum-desktop-0.1.0-x86_64.fpkg
+tools/mkpkgindex.py --dir build/alpha-repo \
+  --repo-name ferrum-alpha --channel alpha --base ferrum-0.1.0-alpha.1 \
+  --generated 2026-12-01T00:00:00Z --strict --require-canonical
+( cd build/alpha-repo && sha256sum *.fpkg *.meta.json index.json |
+  LC_ALL=C sort -k2 > SHA256SUMS )
+tar --sort=name --mtime=@1764547200 --owner=0 --group=0 --numeric-owner \
+  -C build/alpha-repo -cJf ferrum-0.1.0-alpha.1-packages.tar.xz \
+  --transform='s,^,ferrum-0.1.0-alpha.1-packages/,' \
+  ferrum-wayland-0.1.0-x86_64.fpkg ferrum-wayland-0.1.0-x86_64.meta.json \
+  ferrum-desktop-0.1.0-x86_64.fpkg ferrum-desktop-0.1.0-x86_64.meta.json \
+  index.json SHA256SUMS
+```
+
+The guest installs these only by explicit filename under the current `/disk`
+root, for example:
+
+```text
+pkg install /disk/packages/ferrum-wayland-0.1.0-x86_64.fpkg
+pkg install /disk/packages/ferrum-desktop-0.1.0-x86_64.fpkg
+```
+
+There is no `pkg install ferrum-desktop` resolver.  `ferrum-dbus` is documented
+as an optional future package but is not part of this tarball because the
+D-Bus binaries are built only by `make test-dbus`.
+
+### 6.2 Checksum and publish sequence
+
+```sh
+# Final checksums for every asset, not just the package tarball.
+sha256sum ferrum-0.1.0-alpha.1-*.xz RELEASE-NOTES.md \
+  | LC_ALL=C sort -k2 > SHA256SUMS
+
+# Fail if any single asset is not strictly below GitHub's 2 GiB limit.
+find . -maxdepth 1 -name 'ferrum-0.1.0-alpha.1-*' -printf '%s %f\n' |
+  awk '$1 >= 2147483648 { print "TOO LARGE: " $2; bad=1 } END { exit bad }'
+
+# Verify before publishing.
+sha256sum -c SHA256SUMS
+
+# Create the GitHub release.  This clone's origin is a local path
+# (/home/ubuntu/my_own_os), so a GitHub remote/target must be chosen first;
+# no upload was performed by this work.
+gh release create v0.1.0-alpha.1 \
+  --title "FerrumOS 0.1.0-alpha.1" \
+  --notes-file RELEASE-NOTES.md \
+  ferrum-0.1.0-alpha.1-bios.img.xz \
+  ferrum-0.1.0-alpha.1-uefi.img.xz \
+  ferrum-0.1.0-alpha.1-test-desktop.img.xz \
+  ferrum-0.1.0-alpha.1-packages.tar.xz \
+  SHA256SUMS
+gh release upload v0.1.0-alpha.1 \
+  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz --clobber
+```
+
+`gh` 2.45.0 is installed and authenticated on this workspace as
+`JAGUARAVI` with the `repo` and `workflow` scopes.  GitHub allows up to 1,000
+assets per release, requires each individual asset to be **under 2 GiB**, and
+does not impose a total release size or bandwidth quota.  The raw Firefox
+image is exactly 2 GiB and is therefore not uploadable; the `.xz` asset must be
+measured.
+
+### 6.3 If the Firefox xz is still 2 GiB or larger
+
+Split the compressed stream into under-limit parts and publish the parts plus
+a note:
+
+```sh
+split -b 1500M --numeric-suffixes=00 \
+  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz \
+  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-
+sha256sum ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-* \
+  > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.parts.sha256
+# User side:
+cat ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-* \
+  > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
+```
+
+Do not upload the sparse raw image: HTTP expands holes to zeros, so the
+logical 2 GiB size (not the host `st_blocks` allocation) is what the asset
+limit sees.
+
+### 6.4 Release notes outline
+
+`RELEASE-NOTES.md` should state, without inflation:
+
+* BIOS and UEFI boot from the same 512 MiB hybrid image; QEMU TCG is the test
+  machine, not physical-hardware validation;
+* native shell, coreutils, browser, package manager, auth and FFS2 are in the
+  base image; the Wayland desktop is an optional test image;
+* packages are **local, unsigned** v1 packages; `SHA256SUMS` is integrity, not
+  authenticity;
+* `ferrum-wayland`/`ferrum-desktop` are optional and not required to boot;
+* the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
+  a daily-driver browser;
+* Secure Boot must be off; images are unsigned;
+* known limits: 31 manifests per database, 8 MiB/32 MiB/40 MiB package limits,
+  no resolver, no repository client, no editor/settings application, no
+  installer or recovery environment.
+
+## 7. Design-only versus implemented
+
+**Implemented and tested here**
+
+* `tools/mkpkg.py`: v1 package builder, limit checks, deterministic bytes,
+  SHA-256 sidecar, `--verify` and `--self-check`;
+* `tools/mkpkgindex.py`: deterministic v2 index, package/sidecar SHA-256 and
+  payload re-verification, duplicate/conflict/missing-dependency diagnostics,
+  canonical-name checking, explicit unsigned output and refusal to sign;
+* `tests/pkg/pkg_host_test.py`: 98 host checks (build, determinism,
+  corruption, limits, index reproducibility, duplicate identity, conflicts,
+  missing deps, fake signature rejection);
+* `make test-pkg-host` and the `make test-pkg` host preamble;
+* one real `mkpkg`-built fixture is installed by the guest `make test-pkg`
+  matrix;
+* the actual `ferrum-wayland` and `ferrum-desktop` package artifacts used for
+  the size figures in section 6 (built from the current `build/diskbin`
+  binaries; not committed).
+
+**Design only, not claimed**
+
+* `FERRPKG2` wire format, compression and large files;
+* guest consumption of metadata v2, `index.json` or `trusted-keys.d`;
+* repository resolver, version constraints, `provides`/`conflicts`/`replaces`
+  enforcement in the guest;
+* HTTPS client in `pkg`, freshness/rollback floor, signature verification;
+* free-space precheck, automatic `ffs2snap`, atomic manifest rename and
+  automatic crash recovery in `pkg`;
+* base-system packages, installer, update path and recovery environment;
+* Firefox, GTK, Blitz and D-Bus as installable packages.
+
+## 8. Evidence
+
+```sh
+make test-pkg-host                  # host tests, no QEMU
+make test-pkg                       # BIOS + UEFI guest install matrix
+make test                           # base image/initrd regression (if touched)
+make verify                         # image layout
+make check-docs                     # documentation links
+```
+
+Source of truth: `tools/mkpkg.py`, `tools/mkpkgindex.py`,
+`tests/pkg/pkg_host_test.py`, `tests/pkg/fpkg.py`, `tests/pkg/pkg_test.py`,
+`user/programs/pkg.rs`, `docs/FILESYSTEM.md` and the `Makefile` targets named
+above.  Sizes in section 6 are measurements, not format guarantees; re-run the
+commands for a release.

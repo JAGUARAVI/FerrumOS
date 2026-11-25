@@ -37,6 +37,7 @@ build/pkg-test.log and build/pkg-<backend>-<mode>.log.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -57,6 +58,7 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 PKG_ELF = os.path.join(BUILD, "user", "pkg.elf")
+MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
 FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
@@ -114,6 +116,9 @@ DEMO_REINSTALL = {
 }
 LIB_V1 = {"/pkgtest/lib/libdemo.txt": b"libdemo-1.0.0\n"}
 LIB_V2 = {"/pkgtest/lib/libdemo.txt": b"libdemo-2.0.0\n"}
+HOSTDEMO_BIN = b"#!/bin/fake\npkg-hostdemo-v1\n"
+HOSTDEMO_README = b"host-mkpkg-package\n"
+HOSTDEMO_BYTES = len(HOSTDEMO_BIN) + len(HOSTDEMO_README)
 
 
 def strip(data: bytes) -> str:
@@ -326,6 +331,47 @@ def expected_manifest(pkg: fpkg.Package, dirs: list[str]) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def build_hostdemo(work: str) -> bytes:
+    """Build one fixture with the real host tool, not the reference builder.
+
+    The guest boot matrix installs this file, so `make test-pkg` proves that
+    `tools/mkpkg.py` output (not only `tests/pkg/fpkg.py`) is accepted by the
+    native package manager.
+    """
+    stage = os.path.join(work, "hostdemo-stage")
+    os.makedirs(os.path.join(stage, "bin"), exist_ok=True)
+    os.makedirs(os.path.join(stage, "share", "hostdemo"), exist_ok=True)
+    for rel, data, mode in (
+        ("bin/hostdemo", HOSTDEMO_BIN, 0o755),
+        ("share/hostdemo/readme.txt", HOSTDEMO_README, 0o644),
+    ):
+        path = os.path.join(stage, rel)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, mode)
+    manifest = os.path.join(work, "hostdemo-package.json")
+    with open(manifest, "w", encoding="utf-8") as f:
+        json.dump({
+            "name": "hostdemo",
+            "version": "1.0.0",
+            "description": "mkpkg host-built fixture",
+            "license": "MIT",
+            "maintainer": "FerrumOS tests",
+            "provides": ["hostdemo"],
+            "source_date_epoch": 1700000000,
+        }, f)
+    out = os.path.join(work, "hostdemo.fpkg")
+    r = run([sys.executable, MKPKG, "--root", stage,
+             "--manifest", manifest, "--out", out])
+    if r.returncode != 0:
+        raise RuntimeError(
+            "mkpkg host fixture failed: "
+            + (r.stdout + r.stderr).decode(errors="replace")
+        )
+    with open(out, "rb") as f:
+        return f.read()
+
+
 class Fixtures:
     def __init__(self, work: str):
         self.dir = os.path.join(work, "fixtures")
@@ -345,6 +391,7 @@ class Fixtures:
             "demo-reinstall": self.reinstall.build(),
             "libdemo": self.lib.build(),
             "libdemo2": self.lib2.build(),
+            "hostdemo": build_hostdemo(work),
         }
         bad = fpkg.Package(
             name="badcrc", version="1.0.0",
@@ -494,7 +541,8 @@ def host_verify_files(
         if got != want:
             report.fail(f"{backend}: {path} bytes differ after {label}: {got!r} != {want!r}")
     for path in ("/escape.txt", "/pkgtest/escape.txt", "/pkgtest/tmp/escape.txt",
-                 "/pkgtest/share/demo/readme.txt"):
+                 "/pkgtest/share/demo/readme.txt",
+                 "/pkgtest/share/hostdemo/readme.txt"):
         got = host_get(backend, raw, path, os.path.join(work, "should-not-exist"))
         if got is not None:
             report.fail(f"{backend}: host found stale/escaped path {path} after {label}")
@@ -519,6 +567,7 @@ def host_verify_removed(report: Report, backend: str, image: str, work: str, lab
         if got is not None:
             report.fail(f"{backend}: {path} still present after {label}")
     for rel in ("/pkgtest/bin", "/pkgtest/etc", "/pkgtest/lib",
+                "/pkgtest/share/hostdemo",
                 "/pkgtest/var/lib/pkg/demo.manifest",
                 "/pkgtest/var/lib/pkg/libdemo.manifest"):
         if host_dir_exists(backend, raw, rel) or host_get(
@@ -575,6 +624,23 @@ def drive_boot1(report: Report, q: Qemu):
     run_pkg(report, q, f"install /disk/pkg/libdemo.fpkg {root}", 0,
             ["pkg: installed libdemo 1.0.0 (1 files, 14 bytes)"])
     run_pkg(report, q, f"list {root}", 0, ["libdemo 1.0.0 files=1 deps=0"])
+
+    # This fixture was built by tools/mkpkg.py, not tests/pkg/fpkg.py.  It
+    # proves the shipped host builder emits a package the guest accepts.
+    run_pkg(report, q, f"install /disk/pkg/hostdemo.fpkg {root}", 0,
+            [f"pkg: installed hostdemo 1.0.0 (2 files, {HOSTDEMO_BYTES} bytes)"])
+    run_pkg(report, q, f"verify hostdemo {root}", 0,
+            [f"pkg: verify OK name=hostdemo files=2 bytes={HOSTDEMO_BYTES}"])
+    shell(report, q, f"cat {TARGET_ROOT}/share/hostdemo/readme.txt",
+          ["host-mkpkg-package"])
+    run_pkg(report, q, f"check {root}", 0,
+            [f"pkg: check OK packages=2 files=3 bytes={14 + HOSTDEMO_BYTES}"])
+    run_pkg(report, q, f"remove hostdemo {root}", 0,
+            ["pkg: removed hostdemo 1.0.0 (2 files)"])
+    run_pkg(report, q, f"check {root}", 0,
+            ["pkg: check OK packages=1 files=1 bytes=14"])
+    run_pkg(report, q, f"list {root}", 0, ["libdemo 1.0.0 files=1 deps=0"])
+
     run_pkg(report, q, f"install /disk/pkg/owned.fpkg {root}", 4,
             ["already owned by package libdemo"])
     run_pkg(report, q, f"install /disk/pkg/owned.fpkg {root} --force", 4,

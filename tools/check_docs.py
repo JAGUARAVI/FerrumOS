@@ -7,7 +7,7 @@ DOCS = os.path.join(ROOT, "docs")
 keep = {
     "README", "ARCHITECTURE", "BUILDING", "SYSCALL_ABI", "LINUX_ABI",
     "FILESYSTEM", "MEMORY", "SMP", "IRQ", "NETWORKING", "DRIVERS",
-    "GRAPHICS", "DESKTOP", "BROWSER", "COMPAT", "SHELL", "USERLAND",
+    "PACKAGING", "GRAPHICS", "DESKTOP", "BROWSER", "COMPAT", "SHELL", "USERLAND",
     "SECURITY", "PERFORMANCE", "ROADMAP",
     # Preserved from main: the historical agent ledger and the ABI
     # measurement log are deliberately not folded into the scope documents.

@@ -24,6 +24,7 @@ duplicates, wrong lengths and so on).
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from dataclasses import dataclass, field
 
@@ -211,6 +212,138 @@ def lib_package_v2() -> Package:
         version="2.0.0",
         description="small dependency fixture, major upgrade",
         files=[File("lib/libdemo.txt", b"libdemo-2.0.0\n", 0o644)],
+    )
+
+
+def parse_package(raw: bytes) -> dict:
+    """Strict reference parser for the guest's v1 reader.
+
+    `build()` is deliberately permissive so negative fixtures can be made;
+    this parser is the positive-path checker used by host tests.  It rejects
+    the same conditions as `user/programs/pkg.rs`: bad magic/version/flags,
+    over-limit fields, unsafe/duplicate paths, bad modes, bad sizes/CRC,
+    missing trailer and trailing bytes.
+    """
+    if len(raw) < 32 or len(raw) > 40 * 1024 * 1024:
+        raise ValueError("package size out of bounds")
+    off = 0
+
+    def take(n: int) -> bytes:
+        nonlocal off
+        if n < 0 or off + n > len(raw):
+            raise ValueError("truncated package")
+        data = raw[off:off + n]
+        off += n
+        return data
+
+    def u32read() -> int:
+        return struct.unpack("<I", take(4))[0]
+
+    def u64read() -> int:
+        return struct.unpack("<Q", take(8))[0]
+
+    def string(max_len: int) -> str:
+        n = u32read()
+        if n > max_len:
+            raise ValueError("field exceeds format limit")
+        try:
+            return take(n).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("field is not ASCII") from exc
+
+    if take(8) != MAGIC:
+        raise ValueError("bad package magic")
+    if u32read() != FORMAT_VERSION:
+        raise ValueError("unsupported package format version")
+    if u32read() != 0:
+        raise ValueError("unsupported package flags")
+    name = string(48)
+    if not valid_name(name):
+        raise ValueError("invalid package name")
+    version = string(32)
+    if not valid_version(version):
+        raise ValueError("invalid package version")
+    description = string(256)
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in description):
+        raise ValueError("invalid package description")
+    dep_count = u32read()
+    if dep_count > 16:
+        raise ValueError("too many dependencies")
+    deps = [string(48) for _ in range(dep_count)]
+    if any(not valid_name(d) for d in deps):
+        raise ValueError("invalid dependency name")
+    entry_count = u32read()
+    if entry_count > 128:
+        raise ValueError("too many entries")
+    files = []
+    total = 0
+    seen = set()
+    for _ in range(entry_count):
+        path = string(200)
+        comps = path.split("/")
+        if (not path or path.startswith("/") or path.endswith("/")
+                or any(c in ("", ".", "..") or len(c) > 63 for c in comps)):
+            raise ValueError("unsafe or invalid entry path")
+        if any(c not in "abcdefghijklmnopqrstuvwxyz"
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-/"
+               for c in path):
+            raise ValueError("unsafe or invalid entry path")
+        if path == "var/lib/pkg" or path.startswith("var/lib/pkg/"):
+            raise ValueError("entry path is inside the package database")
+        if path in seen:
+            raise ValueError("duplicate entry path")
+        seen.add(path)
+        mode = u32read()
+        if mode > 0o777:
+            raise ValueError("mode has non-permission bits")
+        size = u64read()
+        if size > 8 * 1024 * 1024:
+            raise ValueError("entry size exceeds limit")
+        total += size
+        if total > 32 * 1024 * 1024:
+            raise ValueError("total package payload exceeds limit")
+        crc = u32read()
+        data = take(size)
+        if crc32c(data) != crc:
+            raise ValueError("payload CRC32C mismatch")
+        files.append({
+            "path": path,
+            "mode": mode,
+            "size": size,
+            "crc32c": crc,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    if take(4) != TRAILER:
+        raise ValueError("missing package trailer")
+    if off != len(raw):
+        raise ValueError("trailing bytes after package trailer")
+    return {
+        "name": name,
+        "version": version,
+        "description": description,
+        "deps": deps,
+        "files": files,
+        "installed_size": total,
+        "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def valid_name(text: str) -> bool:
+    if not text or len(text) > 48:
+        return False
+    if not (("a" <= text[0] <= "z") or ("0" <= text[0] <= "9")):
+        return False
+    return all(("a" <= c <= "z") or ("0" <= c <= "9") or c in "._+-"
+               for c in text)
+
+
+def valid_version(text: str) -> bool:
+    if not text or len(text) > 32:
+        return False
+    return all(
+        ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9")
+        or c in "._+-" for c in text
     )
 
 
