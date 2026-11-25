@@ -35,6 +35,7 @@ TARGETS = [
     ("smp", "test-smp", True, 3600, "four-CPU SMP, IPI/TLB shootdown"),
     ("fs", "test-fs", True, 3600, "ATA/FFS2/FAT32 scratch mounts"),
     ("ffs2", "test-ffs2", True, 3600, "host + kernel FFS2 read/write"),
+    ("4kn", "test-4kn", True, 1800, "4Kn logical-sector GPT/MBR/FAT32/FFS2"),
     ("ffs2-rw", "test-ffs2-rw", False, 3600, "FFS2 COW/power-cut matrix"),
     ("auth", "test-auth", True, 3600, "host auth primitives + login/su/passwd"),
     ("linux", "test-linux", True, 3600, "static/dynamic glibc + Linux ABI"),
