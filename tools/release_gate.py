@@ -48,6 +48,7 @@ TARGETS = [
     ("net", "test-net", True, 3600, "IPv4/DHCP/DNS/TCP/HTTP"),
     ("net-e1000e", "test-net-e1000e", True, 1800, "e1000e driver path"),
     ("net-msix", "test-net-msix", True, 1800, "e1000e MSI-X + checksum offload"),
+    ("net-vlan", "test-net-vlan", True, 2400, "two NICs + 802.1Q VLAN isolation"),
     ("net-rtl8139", "test-net-rtl8139", True, 1800, "native RTL8139"),
     ("net-link", "test-net-link", True, 1800, "link-state/DHCP recovery"),
     ("virtio-net", "test-virtio-net", True, 1800, "modern virtio-net"),
