@@ -74,14 +74,21 @@ validation.
 - Firefox 160.0.1 `firefox-bin --version` runs on the tested BIOS +
   virtio-blk + FFS2 and BIOS + ATA paths.  A real non-headless Wayland
   `xdg_toplevel` and a local three-colour page inside that window are proven
-  under QEMU TCG; the default stage remains `about:blank`.  A network/HTTP
-  page, guest NSS-open, input/IME, content-sandbox level and GPU process are
-  still blockers.  ATA bus-master DMA removed the old PIO stall.  `gfxtest`
+  under QEMU TCG; the default stage remains `about:blank`.  The about:blank
+  window now runs the Linux content sandbox at level 3 (seccomp-bpf + broker;
+  live `Seccomp: 2`/`NoNewPrivs: 1`).  A network/HTTP page, guest NSS-open,
+  input/IME, e10s content paint (the local-page stage is an explicit
+  single-process fallback) and the GPU process are still blockers.  ATA
+  bus-master DMA removed the old PIO stall.  `gfxtest`
   returned EOPNOTSUPP in earlier traces; the latest trace produced none, but
   the failure is not proven fixed.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
   X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
+- Next browser milestone: e10s content paint under the level-3 content
+  sandbox, replacing the single-process page fallback.  First test the
+  page-file/broker read policy and the content-process IPC/shm path; do not
+  claim the page stage is sandboxed until it paints multi-process.
 - Zen has not run. Do not describe any of this as Firefox parity.
 
 ## P2 — Linux ABI completion
@@ -217,7 +224,11 @@ prototypes and recommended this order:
   syscall-backed minimal libc/C++ runtime and a `ferrum` Rust crate. The
   generated program must use native syscalls, not the Linux ABI; full libc/
   libc++/Rust std, exceptions, in-guest self-hosting and dynamic linking are
-  later milestones and not claimed.
+  later milestones and not claimed.  M1 is static `ET_EXEC` with no
+  `PT_INTERP`/`NEEDED` and must add `.init_array`/`.fini_array` + crt0 (C/C++
+  static constructors), the minimal libc/C++ runtime and the Rust shim.  GNU
+  hash, SONAME/RPATH, DSO TLS, `PT_GNU_RELRO`, symbol versioning and IFUNC
+  are M2 dynamic-DSO work, not M1.
 - cgroups/resource control, per-user process limits and OOM policy.
 - Browser/JS/shell sandboxing and resource limits.
 - Installer, update path, recovery environment and a stable on-disk ABI.
