@@ -396,30 +396,33 @@ Consequences:
 
 ## 6. Alpha release asset manifest
 
-Release identity: `v0.1.0-alpha.1`.  All sizes below were measured in this
-packaging worktree based on `96776c28` after one `make`.  A release rebuild
-must re-measure them: the UEFI loader is not timestamp-reproducible, so even
-the same source can produce a different PE image and a different compressed
-size.  The base BIOS and UEFI images are byte-identical within one build:
-both files carry the BIOS stage1/stage2 and the UEFI ESP, so either firmware
-entry path boots the same payload.  They are still published under both names
-for clarity.
+Release identity: `v0.1.0-alpha.1`, published 2026-11-25 from `7c25d4e3`.
+The sizes below are the **actual published assets** (the earlier rehearsal
+figures were smaller because that tree predated the editor/Settings GUI and
+the final kernel).  A release rebuild must re-measure: the UEFI loader is not
+timestamp-reproducible.  The base BIOS and UEFI images are byte-identical
+within one build: both files carry the BIOS stage1/stage2 and the UEFI ESP,
+so either firmware entry path boots the same payload.  They are still
+published under both names for clarity.
 
 | Asset | Logical bytes | Measured bytes (one build) | Contents |
 |---|---:|---:|---|
-| `ferrum-0.1.0-alpha.1-bios.img.xz` | 536,870,912 | 10,066,892 | hybrid MBR image: BIOS stage1/stage2, UEFI ESP, 384 MiB FFS2 `/disk`, kernel |
-| `ferrum-0.1.0-alpha.1-uefi.img.xz` | 536,870,912 | 10,066,892 | same payload for UEFI/OVMF; byte-identical to the BIOS image at this build |
-| `ferrum-0.1.0-alpha.1-test-desktop.img.xz` | 536,870,912 | 10,253,300 | base image plus `/bin/wayland-native` (358,632 B) and `/bin/ferrum-desktop` (299,784 B); test-only |
-| `ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz` | 2,147,483,648 | must be `< 2,147,483,648`; measure | 2 GiB sparse window image: Firefox 160.0.1, host-library closure, NSS profile, compositor, launcher, fonts, XKB/MIME/gconv; test-only |
-| `ferrum-0.1.0-alpha.1-packages.tar.xz` | n/a | 203,944 | `ferrum-wayland` 430,069 B, `ferrum-desktop` 299,935 B, their sidecars, `index.json` 2,906 B and `SHA256SUMS` |
+| `ferrum-0.1.0-alpha.1-bios.img.xz` | 536,870,912 | 20,799,180 | hybrid MBR image: BIOS stage1/stage2, UEFI ESP, 384 MiB FFS2 `/disk`, kernel |
+| `ferrum-0.1.0-alpha.1-uefi.img.xz` | 536,870,912 | 20,799,180 | same payload for UEFI/OVMF; byte-identical to the BIOS image at this build |
+| `ferrum-0.1.0-alpha.1-test-desktop.img.xz` | 536,870,912 | 21,007,208 | base image plus `/bin/wayland-native` and `/bin/ferrum-desktop`; test-only |
+| `ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz` | 2,147,483,648 | 133,944,424 | 2 GiB sparse window image: Firefox 160.0.1, host-library closure, NSS profile, compositor, launcher, fonts, XKB/MIME/gconv; test-only |
+| `ferrum-0.1.0-alpha.1-packages.tar.xz` | n/a | 225,692 | `ferrum-wayland` and `ferrum-desktop` `.fpkg`s, v2 sidecars, `index.json` and `SHA256SUMS`; unsigned |
+| `ferrum-0.1.0-alpha.1-host-tools.tar.xz` | n/a | 561,400 | `hostfs`, `ffs2-read`, `ffs2-write`, `fsck.ffs2` |
 | `SHA256SUMS` | n/a | generated | sorted SHA-256 lines for every published asset |
 | `RELEASE-NOTES.md` | n/a | generated | release body/notes; not a bootable asset |
 
-Latest merged-tree rehearsal (`086eef16`, QEMU/TCG tooling, xz -6):
-the 512 MiB base images compressed to **20,994,780 B** each, the 2 GiB Firefox
-window image to **134,197,352 B**, and all five `SHA256SUMS` entries verified.
-This is a rehearsal, not the final asset set; re-measure after the last
-branches merge.  The Firefox asset is far below the 2 GiB limit.
+Published set (2026-11-25, `7c25d4e3`, xz -6): the base images are
+**20,799,180 B** each (`sha256 6d88e8bc…`), test-desktop **21,007,208 B**
+(`d903f412…`), the 2 GiB Firefox window image **133,944,424 B**
+(`ca647457…`), packages **225,692 B** (`23579199…`) and host tools
+**561,400 B** (`7c88e9a6…`).  `gh release download` plus `sha256sum -c`
+verified **8/8** hash entries.  The Firefox asset is far below the 2 GiB
+limit.
 
 The desktop image xz figure uses `xz -6 -T2`; the commands below use the same
 setting.  The Firefox image is exactly 2 GiB as a file, and GitHub requires a
