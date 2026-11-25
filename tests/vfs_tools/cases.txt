@@ -10,10 +10,14 @@ expect:uid=1000
 expect:gid=1000
 run /bin/stat /disk/ferrum-vfs-a
 expect:type=file
+expect:mode=0o100600
+expect:uid=1000
+expect:gid=1000
 expect:size=
 run /bin/ln /disk/ferrum-vfs-a /disk/ferrum-vfs-b
 run /bin/stat /disk/ferrum-vfs-b
 expect:type=file
+expect:nlink=2
 run /bin/ln -s /disk/ferrum-vfs-a /disk/ferrum-vfs-c
 run /bin/cat /disk/ferrum-vfs-c
 expect:FerrumOS

@@ -132,6 +132,8 @@ const SYS_PEERCRED: u64 = 101;
 /// `103` = `hostname` (GET/SET UTS nodename); `104` stays reserved.
 const SYS_NETCTL: u64 = 102;
 const SYS_HOSTNAME: u64 = 103;
+/// Extended native metadata.  `104` stays reserved for networking.
+const SYS_STAT_META: u64 = 105;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -649,6 +651,7 @@ unsafe fn dispatch_raw(
             SYS_SPAWN => sys_spawn(a, b as usize, c as i32),
             SYS_READDIR => sys_readdir(a, b as usize, c, d as usize),
             SYS_STAT => sys_stat(a, b as usize, c),
+            SYS_STAT_META => sys_stat_meta(a, b as usize, c),
             SYS_TIME => sys_time(a, b as usize),
             SYS_INFO => sys_info(a),
             SYS_FB_INFO => sys_fb_info(a),
@@ -2448,6 +2451,89 @@ unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         _pad: 0,
     };
     if copy_struct(out, &st).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+/// Native extended metadata (`SYS_STAT_META`, 105).  The caller passes a
+/// versioned output struct; the kernel validates its header before filling it
+/// from the VFS `StatInfo`.  Mode includes the file-type bits, as in POSIX.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FsMeta {
+    pub version: u32,
+    pub total_size: u32,
+    pub ino: u64,
+    pub size: u64,
+    pub atime: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub blocks: u32,
+    pub kind: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<FsMeta>() == 80);
+const STAT_META_VERSION: u32 = 1;
+
+unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
+    let req: FsMeta = match read_user_struct(out) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if req.version != STAT_META_VERSION
+        || req.total_size != core::mem::size_of::<FsMeta>() as u32
+    {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let idx = match vfs::lookup_result(path) {
+        Ok(i) => i,
+        Err(crate::mount::Error::Access) => return -13,
+        Err(crate::mount::Error::Perm) => return -1,
+        Err(_) => return ENOENT,
+    };
+    let Some(st) = vfs::stat_info(idx) else {
+        return ENOENT;
+    };
+    let kind = if st.is_dir {
+        1
+    } else if st.is_symlink() {
+        2
+    } else if st.mode & 0o170000 == 0o060000 {
+        3
+    } else {
+        0
+    };
+    let meta = FsMeta {
+        version: STAT_META_VERSION,
+        total_size: core::mem::size_of::<FsMeta>() as u32,
+        ino: st.id,
+        size: st.size,
+        atime: st.atime,
+        mtime: st.mtime,
+        ctime: st.ctime,
+        mode: st.mode as u32,
+        uid: st.uid,
+        gid: st.gid,
+        nlink: st.nlink.max(1),
+        blocks: st.blocks,
+        kind,
+        flags: 0,
+    };
+    if copy_struct(out, &meta).is_err() {
         return EFAULT;
     }
     0

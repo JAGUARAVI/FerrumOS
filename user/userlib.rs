@@ -39,6 +39,8 @@ pub const SYS_PEERCRED: usize = 101;
 /// GET/SET for the initial UTS namespace.  104 stays reserved.
 pub const SYS_NETCTL: usize = 102;
 pub const SYS_HOSTNAME: usize = 103;
+/// Extended native metadata; 104 remains reserved for networking.
+pub const SYS_STAT_META: usize = 105;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -1501,6 +1503,49 @@ pub struct FsStat {
     pub _pad: u32,
 }
 
+/// Extended native VFS metadata (`SYS_STAT_META`, 105).  The caller sets
+/// `version`/`total_size`; the kernel validates them before filling the rest.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FsMeta {
+    pub version: u32,
+    pub total_size: u32,
+    pub ino: u64,
+    pub size: u64,
+    pub atime: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub blocks: u32,
+    pub kind: u32,
+    pub flags: u32,
+}
+
+impl FsMeta {
+    pub const fn zeroed() -> Self {
+        FsMeta {
+            version: 0,
+            total_size: 0,
+            ino: 0,
+            size: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            nlink: 0,
+            blocks: 0,
+            kind: 0,
+            flags: 0,
+        }
+    }
+}
+const _: () = assert!(core::mem::size_of::<FsMeta>() == 80);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PsEntry {
@@ -1671,6 +1716,21 @@ pub fn stat_ex(path: &[u8], out: &mut FsStat) -> isize {
             path.as_ptr() as usize,
             path.len(),
             out as *mut FsStat as usize,
+        )
+    }
+}
+
+/// Extended native metadata (`SYS_STAT_META` 105).  Initializes the versioned
+/// header before the syscall; the kernel fills ino/mode/uid/gid/nlink/times.
+pub fn stat_meta(path: &[u8], out: &mut FsMeta) -> isize {
+    out.version = 1;
+    out.total_size = core::mem::size_of::<FsMeta>() as u32;
+    unsafe {
+        syscall3(
+            SYS_STAT_META,
+            path.as_ptr() as usize,
+            path.len(),
+            out as *mut FsMeta as usize,
         )
     }
 }

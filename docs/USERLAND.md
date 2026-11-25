@@ -59,7 +59,7 @@ Core utilities:
 | `sh` | native POSIX-style shell; see [SHELL.md](SHELL.md) |
 | `cat`, `head`, `tail`, `wc`, `grep`, `ls` | file filters; `ls [-a] [-l] [path...]` lists the native 32-entry readdir window; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
 | `chmod`, `chown` | native VFS mode/owner changes: octal mode (up to 07777) and numeric `UID[:GID]` (`-1` leaves a field unchanged); the kernel enforces owner/root policy |
-| `ln`, `stat` | `ln [-s] [-f] TARGET LINK_NAME` creates hard links or symlinks; `stat PATH...` reports the native `SYS_STAT` type/size.  Mode/uid/gid are visible through the kernel shell `stat`, not the smaller native stat struct |
+| `ln`, `stat` | `ln [-s] [-f] TARGET LINK_NAME` creates hard links or symlinks; `stat PATH...` uses versioned `SYS_STAT_META` (105) and reports type, mode (type bits included), uid/gid, nlink, size, blocks, mtime and ino |
 | `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
 | `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, `SYS_HOSTNAME` nodename, uptime/task count, environment, initrd/argv demos |
 | `df`, `free`, `ps` | mounts/free space, physical-memory accounting, task list |
@@ -73,11 +73,11 @@ Core utilities:
 | `authpty` | test probe: drives login/su/passwd and native+POSIX prompts on a real PTY |
 
 Evidence: `tests/vfs_tools/run.sh` boots a disposable BIOS image, creates an
-FFS2 file, runs `chmod 600` and `chown 1000:1000`, verifies the kernel shell
-`stat` reports `mode=0o100600 uid=1000 gid=1000`, creates a hard link and a
-symlink, reads through the symlink and checks duplicate-link/missing-file error
-paths. `13/13` QEMU cases pass; the release test is
-`make test-vfs-tools`.
+FFS2 file, runs `chmod 600` and `chown 1000:1000`, verifies `/bin/stat` reports
+`mode=0o100600 uid=1000 gid=1000`, creates a hard link (`nlink=2`) and a symlink,
+reads through the symlink and checks duplicate-link/missing-file error paths.
+The kernel shell `stat` cross-checks the same inode. `13/13` QEMU cases pass;
+the release test is `make test-vfs-tools`.
 
 Services and larger tools:
 

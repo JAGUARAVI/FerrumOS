@@ -310,7 +310,9 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 101 | `peercred` | fd, `NativePeerCredV1*`, len (>= 64) | 0 / ENOSYS |
 | 102 | `netctl` | `NetCtlReq*` (40 B), `NetCtlResp*` (64 B) | 0 / negative errno |
 | 103 | `hostname` | op (0 GET/1 SET), `HostnameBuf*` (80 B) | 0 / negative errno |
-| 104-127 | *(reserved)* | — | — |
+| 104 | *(reserved for networking)* | — | — |
+| 105 | `stat_meta` | path, len, `FsMeta*` (80 B; caller sets version/total_size) | 0 / negative errno |
+| 106-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -363,7 +365,7 @@ pid/uid/gid and, when that peer attached a ProcessCred, its audit id and
 principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
-version/size checked.  Numbers **104-127 have no assigned native call**.
+version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106-127` have no assigned native call.
 
 ## Network control and hostname (102/103)
 
@@ -395,6 +397,21 @@ is 80 B (`version,size,len,flags,name[64]`), `len <= 64`; names allow ASCII
 letters, digits, `-`, `_` and `.`. GET is unprivileged; SET requires
 `euid == 0`. This changes the live value only — `/bin/settings` owns the
 persistent `/disk/etc/ferrum/settings.conf` store.
+
+## Extended VFS metadata (105)
+
+`SYS_STAT_META` returns the metadata the kernel VFS already owns without
+overflowing the older 16-byte `FsStat`. The caller passes a `FsMeta` of
+exactly 80 bytes with `version=1` and `total_size=80`; a mismatch or a bad
+path is rejected. The kernel follows the path through the VFS (including
+symlinks), applies the normal lookup/access checks, then fills:
+
+`ino: u64`, `size: u64`, `atime/mtime/ctime: u64`, `mode: u32` (including
+the POSIX file-type bits), `uid/gid: u32`, `nlink: u32`, `blocks: u32`,
+`kind: u32` (0 file, 1 directory, 2 symlink, 3 other), `flags: u32` (0), and
+the header fields. `SYS_STAT` (17) remains the small type/size snapshot for
+older callers. This is metadata, not a security boundary; the lookup itself
+enforces the normal VFS permissions.
 
 ## File descriptors and open flags
 

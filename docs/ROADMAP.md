@@ -15,11 +15,12 @@ At the tree used for this consolidation:
   re-measure after each merge).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..103 (66 retired, 93/95-96 reserved), with vDSO v3,
+- Native ABI numbers 0..105 (66 retired, 93/95-96 reserved), with vDSO v3,
   batched I/O, registered poll sets, COW fork, native threads/join/detach,
   native futex, `mprotect` guard pages, the auth block 98-101 (`cred`,
-  `session`, `audit`, `peercred`) and network control 102 (`netctl`
-  GET/DHCP/SET) / 103 (`hostname` GET/SET).  Native `Principal`/`ProcessCred`/
+  `session`, `audit`, `peercred`), network control 102 (`netctl`
+  GET/DHCP/SET) / 103 (`hostname` GET/SET), 104 reserved for networking and
+  versioned VFS `stat_meta` 105.  Native `Principal`/`ProcessCred`/
   `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is

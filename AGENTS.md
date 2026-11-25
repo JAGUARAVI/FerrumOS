@@ -143,7 +143,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x210f000` and `__kernel_end` `0x208f000` (13,810,696-byte kernel binary).
+  `0x2111000` and `__kernel_end` `0x2091000` (13,818,888-byte kernel binary).
   Re-measure after each driver/merge; the size and addresses are not constants.
   The PMM excludes the linked `__kernel_start..__stack_top` range and the
   loader's full 16–80 MiB `kernel_size` reservation and fatals on overlap, so
@@ -173,11 +173,12 @@ The user's explicit steering for this repository:
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code has two entries
   into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
-  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-103
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-105
   (66 retired; 93 and 95-96 are reserved gaps; 83-97 are native
   fork/threads/memory; 98-101 are the auth credential/session/audit/peercred
-  block; 102 is native `netctl` GET/DHCP/SET and 103 is the UTS
-  `hostname` GET/SET; 104-127 remain reserved).
+  block; 102 is native `netctl` GET/DHCP/SET, 103 is the UTS `hostname`
+  GET/SET, 104 stays reserved for networking, 105 is versioned `stat_meta`,
+  and 106-127 remain reserved).
   Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
@@ -398,7 +399,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~13.2 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x210f000 in this worktree). Check `nm` after drivers and keep large
+  0x2111000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
