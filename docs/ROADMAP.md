@@ -152,6 +152,11 @@ prototypes and recommended this order:
 
 ## P3 — filesystem maturity
 
+- FFS2 correctness batch 1: `fsync`/`syncfs` must flush dirty `MAP_SHARED`
+  page-cache pages; make rename replacement atomic for FFS2; add
+  orphan/unlink-while-open.  Then raise `NAME_MAX` to 256 and grow/evict the
+  VFS node table, implement real `fallocate`/`PUNCH_HOLE`, `statfs` inode
+  counts and `SEEK_HOLE`/`FIEMAP`.  No ext4/XFS/Btrfs parity.
 - FFS2: quotas, project IDs, LSM labels, online fsck/repair and orphan cleanup,
   writable snapshots/rollback, reflink/clone, resumable delete, parent chains,
   verified snapshot fsck and encryption.
