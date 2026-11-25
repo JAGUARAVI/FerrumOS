@@ -541,7 +541,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         combo(s, ["meta_l"], "slash")
         expect(s, b"DESKTOP-SHORTCUT key=meta-slash", cheat_start, 60)
         expect(s, b"DESKTOP-LAUNCH name=cheats", cheat_start, 60)
-        expect(s, b"DESKTOP-CHEAT rows=15", cheat_start, 60)
+        expect(s, b"DESKTOP-CHEAT rows=16", cheat_start, 60)
         cheat = wait_rect(s, "Keybindings")
         expect(s, b"DESKTOP-FOCUS name=cheats", cheat_start, 60)
         expect(s, b"DESKTOP-FOCUS-FLUSH name=cheats", cheat_start, 60)

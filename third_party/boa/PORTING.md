@@ -2,8 +2,9 @@
 
 This directory vendors **Boa v0.21.1** (engine + its six sibling crates) and
 the minimal third-party set needed to build it without `std`, libc, a dynamic
-linker, or a Linux ABI.  It is consumed by `user/programs/js.rs` and (later)
-the in-tree browser through `build/boa/libboa_engine.rlib`.
+linker, or a Linux ABI.  It is consumed by `user/programs/js.rs`, `make
+test-dom` and the shipping in-tree `/bin/browser` through
+`build/boa/libboa_engine.rlib`.
 
 ```
 third_party/boa/
@@ -91,6 +92,14 @@ this list is authoritative.
   `PathBuf → Rc<Path>` unsizing is required.
 * `object/datatypes.rs`: removed the `HashMap` `JsData` impl that collided with
   the `hashbrown::HashMap` impl (they are the same type in the shim).
+* `object/jsobject.rs`: added `try_downcast_mut`, the non-panicking variant
+  of `downcast_mut` (uses `try_borrow_mut`).
+* `builtins/map/ordered_map.rs`, `builtins/set/ordered_set.rs`: the
+  `MapLock`/`SetLock` GC finalizers use `try_downcast_mut` and skip the
+  unlock when the container is still borrowed.  GC can finalize a stale
+  iterator lock during a live `Map`/`Set` iteration; the old finalizer
+  panicked with `BorrowMutError` on the browser `test-browser` navigation
+  sequence.  The only downside is retained empty slots, not an abort.
 * `job.rs`/`jspromise.rs`: only `core` future/pin/task types remain; the
   public `JsFuture` polling API is kept.
 * Dependencies: `indexmap` and `rustc-hash` built without `std`; `serde`

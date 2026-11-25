@@ -176,12 +176,11 @@ pub(crate) struct SetLock(JsObject);
 
 impl Finalize for SetLock {
     fn finalize(&self) {
-        // Avoids panicking inside `Finalize`, with the downside of slightly increasing
-        // memory usage if the set could not be borrowed.
-        // TODO: try_downcast_mut
-        self.0
-            .downcast_mut::<OrderedSet>()
-            .expect("SetLock does not point to a set")
-            .unlock();
+        // Never panic inside `Finalize`: the set is still mutably borrowed when
+        // GC finalizes a lock from a stale iterator.  Skipping the unlock can
+        // retain empty slots, but that is safer than aborting the process.
+        if let Some(mut set) = self.0.try_downcast_mut::<OrderedSet>() {
+            set.unlock();
+        }
     }
 }

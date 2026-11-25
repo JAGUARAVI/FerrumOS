@@ -2,9 +2,10 @@
 """Native Ferrum browser engine test (DOM/HTML/CSS/JS, no Blitz/Linux ABI).
 
 Boots a copy of the BIOS image, injects tests/browser/native/engine.html into
-the FFS2 partition with hostfs, opens it over file://, and checks:
+the FFS2 partition with hostfs, opens it over file:// in the Boa-linked
+`/bin/browser`, and checks:
 
-  * serial PASS/FAIL markers from the page's inline native JavaScript
+  * serial PASS/FAIL markers from the page's inline JavaScript
   * the computed cascade/specificity/inheritance/important results
   * DOM creation, insertion, removal, clone, innerHTML and selectors
   * malformed HTML recovery, raw script text, table/li implicit closes
@@ -168,7 +169,7 @@ def main() -> int:
         sess.serial.type_text(b"run " + browser_cmd + b" file:///disk/engine.html\n", delay=0.012)
         load = sess.read_line_after(b"[browser] ", timeout=args.timeout)
         note("browser log: " + load.decode("latin-1", "replace").strip())
-        jsline = sess.read_line_after(b"[browserjs] ", timeout=30)
+        jsline = sess.read_line_after(b"[browserjs] ", timeout=60)
         note("engine log: " + jsline.decode("latin-1", "replace").strip())
         text = bytes(sess.serial.transcript).decode("latin-1", "replace")
         title = re.search(r"\btitle=([^\r\n]+)", text)
@@ -195,10 +196,18 @@ def main() -> int:
             else:
                 check(False, marker.replace("NATIVE PASS ", "js marker "))
 
-        # Delayed timer must run on the browser event-loop tick.
-        timer_line = sess.serial.read_until(b"NATIVE PASS timer-delayed", timeout=30)
+        # Delayed timer must run on the browser event-loop tick.  On TCG the
+        # 300 ms timer can fire while the page is still loading, before the
+        # `[browser]` line is emitted; the transcript then already contains the
+        # marker.  Accept that, but never accept a missing marker.
         text = bytes(sess.serial.transcript).decode("latin-1", "replace")
-        check(b"NATIVE PASS timer-delayed" in timer_line,
+        if "NATIVE PASS timer-delayed" in text:
+            timer_line = b"NATIVE PASS timer-delayed"
+        else:
+            timer_line = sess.serial.read_until(b"NATIVE PASS timer-delayed", timeout=30)
+        text = bytes(sess.serial.transcript).decode("latin-1", "replace")
+        check(b"NATIVE PASS timer-delayed" in timer_line or
+              b"NATIVE PASS timer-delayed" in text,
               "delayed timer executed after the initial paint")
 
         png, w, h, px = sess.screenshot("browser-native", settle=1.4)

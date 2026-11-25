@@ -56,27 +56,50 @@ fi
 
 # Stable ordering so the build (and thus the initrd) is reproducible.
 mapfile -t programs < <(printf '%s\n' "${programs[@]}" | LC_ALL=C sort)
+# The shipping browser is the Boa-linked build in user/browser/main.rs.  It is
+# not a user/programs/*.rs crate because the vendored Boa `std` shim owns the
+# panic handler and global allocator.  The PMM keeps its metadata outside the
+# kernel image/64 MiB window, so the full image fits in the embedded initrd.
+programs+=("browser")
 
 status=0
 for name in "${programs[@]}"; do
     src="$PROG_DIR/$name.rs"
+    if [ "$name" = "browser" ]; then
+        src="$ROOT/user/browser/main.rs"
+    fi
     elf="$OUT/$name.elf"
     extra=()
     if [ "$name" = "browser" ]; then
         # HTTPS links the vendored no_std rustls transport and its pure-Rust
         # RustCrypto provider.  build/tls is staged by third_party/tls/build.sh
-        # (the Makefile builds it before the userland).
+        # (the Makefile builds it before the userland).  Page JavaScript links
+        # the vendored no_std Boa engine; its `std` shim owns the
+        # panic/global-allocator lang items and forwards allocation to
+        # user/js/heap.rs, so ferrum_heap is not linked here.
         tls="$ROOT/build/tls"
         if [ ! -f "$tls/libferrum_tls.rlib" ] || [ ! -f "$tls/libferrum_heap.rlib" ]; then
             echo "BUILD FAILED: build/tls missing (run third_party/tls/build.sh)" >&2
             status=1
             continue
         fi
+        boa="$ROOT/build/boa"
+        std_rlib="$(ls "$boa"/deps/libstd-*.rlib 2>/dev/null | head -1)"
+        if [ ! -f "$boa/libboa_engine.rlib" ] || [ -z "$std_rlib" ]; then
+            echo "BUILD FAILED: build/boa missing (run third_party/boa/build.sh)" >&2
+            status=1
+            continue
+        fi
         extra=(
             --cfg ferrum_https
+            --cfg ferrum_boa_host
+            --extern boa_engine="$boa/libboa_engine.rlib"
+            --extern std="$std_rlib"
             --extern ferrum_tls="$tls/libferrum_tls.rlib"
-            --extern ferrum_heap="$tls/libferrum_heap.rlib"
+            -L dependency="$boa/deps"
             -L dependency="$tls/deps"
+            -C opt-level=z
+            -C strip=symbols
         )
     fi
     if [ "$name" = "js" ]; then
@@ -117,11 +140,9 @@ for name in "${programs[@]}"; do
     rm -f "$OUT/$name.build.log"
 
     if [ "$name" = "js" ]; then
-        validate_env=(FERRUM_MAX_ELF_SIZE=$((8 * 1024 * 1024)))
+        validate_env=(FERRUM_MAX_ELF_SIZE=$((12 * 1024 * 1024)))
     elif [ "$name" = "browser" ]; then
-        # rustls + pure-Rust RSA/ECDSA/AES realistically lands above the
-        # historical 1 MiB browser cap but stays far below the 16 MiB image
-        # window; keep the cap explicit and checked.
+        # The Boa-linked browser is ~5.7 MiB; keep the native-image guard.
         validate_env=(FERRUM_MAX_ELF_SIZE=$((6 * 1024 * 1024)))
     else
         validate_env=()

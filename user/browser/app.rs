@@ -11,6 +11,24 @@ use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD
 use crate::page;
 use crate::util::{eq_ci, starts_with, trim, Buf};
 
+// The shipping `/bin/browser` links the native Wayland backend and the Boa
+// page interpreter.  Keep one app state machine so an optional compact build
+// (`ferrum_boa_host` off) still compiles the compositor calls behind a no-op.
+#[cfg(ferrum_boa_host)]
+use crate::wayland;
+#[cfg(not(ferrum_boa_host))]
+mod wayland {
+    pub fn active() -> bool { false }
+    pub fn present_blocked() -> bool { false }
+    pub fn poll(_out: &mut [crate::InputEvent], _timeout_ms: u64) -> isize { 0 }
+    pub fn close_requested() -> bool { false }
+    pub fn take_resized() -> Option<(i32, i32)> { None }
+    pub fn begin_frame() -> bool { false }
+    pub fn frame_needs_full() -> bool { false }
+    pub fn present(_dmg: crate::gfx::Damage) {}
+    pub fn set_title(_text: &[u8]) {}
+}
+
 const HTML_CAP: usize = 1_200_000;
 const TEXT_CAP: usize = 512_000;
 const ATTR_CAP: usize = 512_000;
@@ -64,6 +82,11 @@ const C_RED: u32 = 0xe0685f;
 const C_FIELD: u32 = 0x0b0f16;
 const C_FIELD_FOCUS: u32 = 0x0e141e;
 const C_HOVER: u32 = 0x202a3a;
+
+/// The native Wayland backend emits input kind 4 for wheel/axis deltas; the
+/// kernel SYS_INPUT ABI has no scroll event.  Keep the value local so the
+/// compact framebuffer build does not depend on the Boa shim's constants.
+const EV_SCROLL_KIND: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct Hist {
@@ -220,6 +243,26 @@ impl Browser {
         self.dirty = true;
     }
 
+    /// A compositor configure changed the logical window size.  The gfx
+    /// backbuffer already covers the maximum output size; relayout reflows
+    /// the page into the new viewport.
+    pub fn on_resize(&mut self, w: i32, h: i32) {
+        // The compositor buffer is already the new size and the backbuffer is
+        // allocated for the output maximum, but gfx still has the old logical
+        // width/height.  Without this the frame is composed at the old size
+        // and the newly exposed columns/rows stay uninitialised.
+        if !gfx::resize_logical(w, h) {
+            return;
+        }
+        if self.dom.is_some() {
+            self.relayout();
+        }
+        self.cx = self.cx.clamp(0, gfx::width().saturating_sub(1));
+        self.cy = self.cy.clamp(0, gfx::height().saturating_sub(1));
+        self.scroll = self.scroll.clamp(0, self.max_scroll.max(0));
+        self.dirty = true;
+    }
+
     pub fn run(&mut self) -> i32 {
         let mut events = [crate::InputEvent {
             kind: 0,
@@ -242,13 +285,26 @@ impl Browser {
                 || !self.partial.is_empty()
                 || self.cx != self.presented_cx
                 || self.cy != self.presented_cy;
-            let wait = if frame_due { 0 } else { self.next_wait_ms() };
-            let n = crate::input(&mut events, wait);
+            let mut wait = if frame_due { 0 } else { self.next_wait_ms() };
+            if wayland::active() && wayland::present_blocked() {
+                wait = wait.min(2);
+            }
+            let n = if wayland::active() {
+                wayland::poll(&mut events, wait)
+            } else {
+                crate::input(&mut events, wait)
+            };
             let mut dmg = gfx::Damage::NONE;
             if n > 0 {
                 for ev in events.iter().take(n as usize) {
                     self.handle(ev);
                 }
+            }
+            if wayland::close_requested() {
+                self.quit = true;
+            }
+            if let Some((w, h)) = wayland::take_resized() {
+                self.on_resize(w, h);
             }
             if self.quit {
                 return 0;
@@ -276,7 +332,21 @@ impl Browser {
                 }
             }
             if !dmg.is_empty() {
-                self.draw(dmg);
+                if wayland::active() {
+                    if wayland::begin_frame() {
+                        if wayland::frame_needs_full() {
+                            dmg = gfx::Damage::full();
+                        }
+                        self.draw(dmg);
+                        wayland::present(dmg);
+                    } else {
+                        // Both shm buffers are still owned by the compositor.
+                        // Keep the scene dirty and retry after its release.
+                        self.dirty = true;
+                    }
+                } else {
+                    self.draw(dmg);
+                }
             }
             self.presented_cx = self.cx;
             self.presented_cy = self.cy;
@@ -814,6 +884,9 @@ impl Browser {
         }
         self.title_len = title.n.min(127);
         self.title[..self.title_len].copy_from_slice(&title.d[..self.title_len]);
+        if wayland::active() {
+            wayland::set_title(&title.d[..self.title_len]);
+        }
 
         // Fetch and decode <img> sources before layout: intrinsic dimensions
         // decide the box, and the page is only drawn once the cache is ready.
@@ -1341,6 +1414,10 @@ impl Browser {
             // Hover, press and scrollbar-drag transitions repaint the scene.
             if left != was || self.dragging_scroll || hover_changed {
                 self.dirty = true;
+            }
+        } else if ev.kind == EV_SCROLL_KIND {
+            if ev.dy != 0 {
+                self.scroll_by(ev.dy as i32);
             }
         } else if ev.kind == crate::EV_KEY && ev.pressed != 0 {
             self.key(ev.code, ev.scancode);
@@ -1897,7 +1974,9 @@ impl Browser {
         self.draw_toolbar();
         self.draw_pagebar();
         self.draw_status();
-        gfx::cursor(self.cx, self.cy);
+        if !wayland::active() {
+            gfx::cursor(self.cx, self.cy);
+        }
         gfx::reset_clip();
         gfx::blit_rect(dmg);
     }

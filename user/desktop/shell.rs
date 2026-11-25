@@ -50,6 +50,7 @@ const KEY_T: u32 = 20;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
 const KEY_S: u32 = 31;
+const KEY_B: u32 = 48;
 const KEY_C: u32 = 46;
 const KEY_X: u32 = 45;
 const KEY_N: u32 = 49;
@@ -85,6 +86,7 @@ enum Kind {
     System,
     Cheats,
     Notes,
+    Browser,
 }
 
 impl Kind {
@@ -96,6 +98,7 @@ impl Kind {
             Kind::System => "system",
             Kind::Cheats => "cheats",
             Kind::Notes => "notes",
+            Kind::Browser => "browser",
         }
     }
 
@@ -107,6 +110,7 @@ impl Kind {
             Kind::System => "System Monitor",
             Kind::Cheats => "Keybindings",
             Kind::Notes => "Clipboard Notes",
+            Kind::Browser => "Ferrum Browser",
         }
     }
 
@@ -118,6 +122,7 @@ impl Kind {
             Kind::System => "SYSTEM",
             Kind::Cheats => "KEYS",
             Kind::Notes => "NOTES",
+            Kind::Browser => "WEB",
         }
     }
 
@@ -129,6 +134,7 @@ impl Kind {
             Kind::System => "ferrum.system",
             Kind::Cheats => "ferrum.cheats",
             Kind::Notes => "ferrum.notes",
+            Kind::Browser => "ferrum.browser",
         }
     }
 
@@ -140,6 +146,8 @@ impl Kind {
             Kind::System => (450, 300),
             Kind::Cheats => (520, 450),
             Kind::Notes => (500, 230),
+            // The browser is an external xdg toplevel on the same compositor.
+            Kind::Browser => (960, 640),
         }
     }
 
@@ -151,6 +159,7 @@ impl Kind {
             Kind::System => Icon::Monitor,
             Kind::Cheats => Icon::Keyboard,
             Kind::Notes => Icon::Info,
+            Kind::Browser => Icon::Browser,
         }
     }
 
@@ -162,6 +171,7 @@ impl Kind {
             Kind::System => "Super S",
             Kind::Cheats => "Super /",
             Kind::Notes => "Super N",
+            Kind::Browser => "Super B",
         }
     }
 
@@ -173,6 +183,7 @@ impl Kind {
             Kind::System => "System",
             Kind::Cheats => "Keybindings",
             Kind::Notes => "Notes",
+            Kind::Browser => "Browser",
         }
     }
 
@@ -181,21 +192,23 @@ impl Kind {
     }
 }
 
-const MENU_APPS: [Kind; 6] = [
+const MENU_APPS: [Kind; 7] = [
     Kind::Clock,
     Kind::Text,
     Kind::About,
     Kind::System,
     Kind::Cheats,
     Kind::Notes,
+    Kind::Browser,
 ];
-const DOCK_APPS: [Kind; 6] = [
+const DOCK_APPS: [Kind; 7] = [
     Kind::Text,
     Kind::Clock,
     Kind::About,
     Kind::System,
     Kind::Cheats,
     Kind::Notes,
+    Kind::Browser,
 ];
 
 struct Model {
@@ -229,6 +242,10 @@ pub struct Shell {
     quit: bool,
     quit_reason: &'static str,
     self_test: bool,
+    /// Compositor socket passed to the external browser client.
+    socket: Vec<u8>,
+    /// External `/bin/browser` child (not a shell-owned Model).
+    browser_pid: Option<u32>,
 }
 
 fn read_file(path: &[u8], max: usize) -> Option<String> {
@@ -343,9 +360,9 @@ fn dock_bar(width: i32) -> Rect {
     Rect::new((width - w) / 2, layout::DOCK_BAR_Y, w, DOCK_BAR_H)
 }
 
-fn dock_tile_rects(width: i32) -> [Rect; 6] {
+fn dock_tile_rects(width: i32) -> [Rect; 7] {
     let bar = dock_bar(width);
-    let mut out = [Rect::empty(); 6];
+    let mut out = [Rect::empty(); 7];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = Rect::new(
             bar.x + 12 + i as i32 * (DOCK_TILE + DOCK_GAP),
@@ -486,6 +503,8 @@ impl Shell {
             quit: false,
             quit_reason: "",
             self_test,
+            socket: path.to_vec(),
+            browser_pid: None,
         };
         shell.render_panel();
         shell.render_dock();
@@ -572,6 +591,10 @@ impl Shell {
     }
 
     fn open_model(&mut self, kind: Kind) {
+        if kind == Kind::Browser {
+            self.launch_browser();
+            return;
+        }
         if let Some(existing) = self.model_for_kind(kind) {
             let (id, ws) = (existing.id, existing.workspace);
             if ws != self.workspace {
@@ -620,6 +643,36 @@ impl Shell {
             self.models.len(),
             self.workspace
         );
+    }
+
+    /// Launch the native browser as an external xdg toplevel on the same
+    /// compositor.  It is not a shell Model: the shell has no foreign-toplevel
+    /// protocol, so the browser owns its window, input and close lifecycle.
+    /// The child is reaped non-blocking and its exit is logged.
+    fn launch_browser(&mut self) {
+        if let Some(pid) = self.browser_pid {
+            crate::dlog!("DESKTOP-BROWSER-FOCUS pid={} already-running=1", pid);
+            return;
+        }
+        let sock = self.socket.clone();
+        let mut env = Vec::new();
+        env.extend_from_slice(b"FERRUM_WAYLAND=");
+        env.extend_from_slice(&sock);
+        let envs: [&[u8]; 1] = [&env];
+        let argv: [&[u8]; 4] = [b"browser", b"--wayland", &sock, b"about:ferrum"];
+        // The Boa-linked browser is part of the embedded initrd; there is no
+        // staged /disk variant and no Linux/ld.so fallback.
+        let pid = crate::spawn_ex(b"/bin/browser", &argv, &envs, -1, -1, -1);
+        if pid > 0 {
+            self.browser_pid = Some(pid as u32);
+            crate::dlog!(
+                "DESKTOP-BROWSER-SPAWN pid={} path=/bin/browser socket={} app_id=ferrum.browser",
+                pid,
+                core::str::from_utf8(&sock).unwrap_or("")
+            );
+        } else {
+            crate::dlog!("DESKTOP-FAIL browser-spawn errno={}", pid);
+        }
     }
 
     fn activate_model(&mut self, kind: Kind) {
@@ -1010,7 +1063,7 @@ impl Shell {
                         1,
                     );
                     widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
-                    let rows: [(&str, &str); 15] = [
+                    let rows: [(&str, &str); 16] = [
                         ("Super 1..5", "switch workspace"),
                         ("Super Return", "terminal"),
                         ("Super Space", "launcher grid"),
@@ -1018,6 +1071,7 @@ impl Shell {
                         ("Super A", "about this system"),
                         ("Super S", "system monitor"),
                         ("Super N", "clipboard notes"),
+                        ("Super B", "native browser"),
                         ("Super /", "this cheatsheet"),
                         ("Super Tab", "cycle focus"),
                         ("Super Left", "snap left half"),
@@ -1048,6 +1102,10 @@ impl Shell {
                             cap.h
                         );
                     }
+                }
+                Kind::Browser => {
+                    // Never a shell-owned window: the browser is an external
+                    // xdg toplevel.  This arm only keeps the enum total.
                 }
                 Kind::Notes => {
                     c.fill(clip, color::NOTES_BG);
@@ -1456,7 +1514,7 @@ impl Shell {
                 c.text(
                     rect.right() - 132,
                     rect.bottom() - 26,
-                    "6 apps | native ABI",
+                    "7 apps | native ABI",
                     color::FAINT,
                     1,
                 );
@@ -2005,6 +2063,12 @@ impl Shell {
                             crate::dlog!("DESKTOP-SHORTCUT key=meta-n action=notes");
                             return;
                         }
+                        KEY_B => {
+                            self.close_menu();
+                            self.activate_model(Kind::Browser);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-b action=browser");
+                            return;
+                        }
                         KEY_SLASH => {
                             self.close_menu();
                             self.activate_model(Kind::Cheats);
@@ -2206,7 +2270,21 @@ impl Shell {
         }
     }
 
-    fn tick(&mut self, force: bool) {        let now = (crate::uptime() / 1000) as u64;
+    fn tick(&mut self, force: bool) {
+        if let Some(pid) = self.browser_pid {
+            let mut st = 0u32;
+            let r = crate::wait_status(pid as usize, crate::WNOHANG, &mut st);
+            if r == pid as isize {
+                self.browser_pid = None;
+                crate::dlog!(
+                    "DESKTOP-BROWSER-EXIT pid={} status={} exited={}",
+                    pid,
+                    st,
+                    crate::wifexited(st) as u8
+                );
+            }
+        }
+        let now = (crate::uptime() / 1000) as u64;
         let (clock, _) = clock_parts();
         if force || clock != self.last_clock {
             self.last_clock = clock;
@@ -2298,6 +2376,11 @@ impl Shell {
             self.flush_focus();
             self.tick(false);
             self.pump_terms();
+        }
+        if let Some(pid) = self.browser_pid {
+            let _ = crate::kill(pid, 15);
+            crate::dlog!("DESKTOP-BROWSER-TERM pid={} reason=desktop-quit", pid);
+            self.browser_pid = None;
         }
         self.desktop.quit();
         crate::dlog!("DESKTOP-QUIT reason={} windows=0", self.quit_reason);

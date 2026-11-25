@@ -219,12 +219,11 @@ impl<V> OrderedMap<V> {
 pub(crate) struct MapLock(JsObject);
 impl Finalize for MapLock {
     fn finalize(&self) {
-        // Avoids panicking inside `Finalize`, with the downside of slightly increasing
-        // memory usage if the map could not be borrowed.
-        // TODO: try_downcast_mut
-        self.0
-            .downcast_mut::<OrderedMap<JsValue>>()
-            .expect("MapLock does not point to a map")
-            .unlock();
+        // Never panic inside `Finalize`: the map is still mutably borrowed when
+        // GC finalizes a lock from a stale iterator.  Skipping the unlock can
+        // retain empty slots, but that is safer than aborting the process.
+        if let Some(mut map) = self.0.try_downcast_mut::<OrderedMap<JsValue>>() {
+            map.unlock();
+        }
     }
 }

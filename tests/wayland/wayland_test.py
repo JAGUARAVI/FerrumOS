@@ -1150,7 +1150,10 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         if b"WL-POINTER-BUTTON" not in btn or b"state=1" not in btn:
             raise Fail("client one did not receive pointer button press")
         s.qmp.key("a")
-        key = read_line(s, b"WL-KEY", 60)
+        # The global serial stream interleaves every client.  A concurrent
+        # WL-KEYBOARD-LEAVE from another client can arrive before client one's
+        # key event; match the key line itself, not the shared WL-KEY prefix.
+        key = read_line(s, b"WL-KEY serial=", 60)
         transcript.append(key)
         if b"key=30 state=1" not in key:
             raise Fail(f"client one did not receive evdev KEY_A (got {key[-800:]!r})")

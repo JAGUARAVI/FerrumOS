@@ -280,6 +280,25 @@ impl JsObject {
         None
     }
 
+    /// Tries to downcast a mutable reference to the object's inner data.
+    ///
+    /// Unlike [`JsObject::downcast_mut`], this returns `None` instead of
+    /// panicking when the object is already borrowed.  A GC finalizer can run
+    /// while an iterator still holds the container borrow; finalizers must use
+    /// this variant.
+    #[must_use]
+    pub fn try_downcast_mut<T: NativeObject>(&self) -> Option<RefMut<'_, T>> {
+        if self.is::<T>() {
+            let obj = self.try_borrow_mut().ok()?;
+
+            // SAFETY: We have verified that the object is of type `T`, so we can safely cast it.
+            let obj = unsafe { GcRefMut::cast::<Object<T>>(obj) };
+
+            return Some(RefMut::map(obj, |c| c.data_mut()));
+        }
+        None
+    }
+
     /// Checks if this object is an instance of a certain `NativeObject`.
     ///
     /// # Panics

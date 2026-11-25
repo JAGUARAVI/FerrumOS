@@ -17,6 +17,7 @@ pub enum Icon {
     Info,
     Monitor,
     Keyboard,
+    Browser,
 }
 
 /// Blend `fg` over `bg` by `t`/255 (0 = bg, 255 = fg), opaque result.
@@ -121,6 +122,20 @@ pub fn icon(c: &mut Canvas, cx: i32, cy: i32, size: i32, icon: Icon, ink: Color)
                 }
             }
             c.round_rect(Rect::new(cx - 14, cy + 12, 28, 4), 2, ink);
+        }
+        Icon::Browser => {
+            // A globe in a rounded window frame.
+            let w = s + 4;
+            let h = (s * 3) / 4;
+            let r = Rect::new(cx - w / 2, cy - h / 2 - 2, w, h);
+            c.round_rect(r, 4, ink);
+            c.round_rect(r.inset(2), 3, 0);
+            c.line(r.x + 2, r.y + 5, r.right() - 3, r.y + 5, ink);
+            let gy = r.y + h / 2 + 2;
+            let gr = (h / 3).max(4);
+            c.circle(cx, gy, gr, ink);
+            c.line(cx, gy - gr, cx, gy + gr, ink);
+            c.line(cx - gr, gy, cx + gr, gy, ink);
         }
     }
 }

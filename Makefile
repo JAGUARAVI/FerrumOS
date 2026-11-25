@@ -535,6 +535,13 @@ test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
 
+# Native browser as an external xdg_toplevel launched from the desktop
+# launcher: wl_shm map/configure/resize, pointer/keyboard/wheel input, close
+# and child reap.  QMP pixels are required; a log-only map is not evidence.
+test-browser-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) $(HOSTFS_BIN)
+	@echo "== native browser Wayland toplevel from the desktop (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/desktop/browser_test.py
+
 # Bounded Wayland text clipboard M1: two-client ownership handoff/cancellation,
 # native desktop Notes Ctrl+A/C/V through the compositor, and independent
 # Linux-ABI readers/owners against the native compositor.
@@ -748,6 +755,14 @@ test-browser-tls: $(BIOS_IMG)
 test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
 	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/browser/native_test.py
+
+# The shipping /bin/browser links the no_std Boa engine and its native DOM
+# bridge.  This gate runs the same 71-check page as test-browser-native and
+# requires the Boa startup marker, DOM mutations, timers, events and pixels.
+# Static native ABI only.
+test-browser-boa: $(BIOS_IMG) $(USER_STAMP) hostfs
+	@echo "== Boa page scripting in the native browser (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/browser/boa_test.py
 
 test-browser-native-abi: $(USER_STAMP)
 	@echo "== native browser ABI guard (host-only)"
@@ -1128,7 +1143,9 @@ help:
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-browser-boa  Boa page scripting in the initrd /bin/browser"
 	@echo "  make test-browser-css  external <link rel=stylesheet> fetch + cascade"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-native  native DOM/CSS/JS engine + flex/events/timers (BIOS)"

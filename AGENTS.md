@@ -313,10 +313,12 @@ The user's explicit steering for this repository:
   headless Blitz renderer (Stylo/Taffy/Parley/Vello CPU) runs through the
   Linux ABI and produces a byte-identical host/guest 640x480 PPM, but it has
   no window, input, GPU, network, JavaScript or font fallback and is not the
-  browser. Page `<script>` runs in a compact interpreter
-  (`user/browser/js.rs`) with lexical scopes, closures, prototypes, timers,
-  events and synchronous external `<script src>` inlining; there is no
-  asynchronous event loop or worker model. It is not SpiderMonkey.
+  browser. Page `<script>` runs in the vendored no_std Boa 0.21.1 engine
+  (`user/browser/boajs.rs`) with lexical scopes, closures, prototypes,
+  classes, timers, events and synchronous external `<script src>` inlining;
+  there is no asynchronous event loop or worker model. The older compact
+  `user/browser/js.rs` interpreter remains an alternate, non-shipping build.
+  It is not SpiderMonkey, V8 or JavaScriptCore.
 
 ## Storage drivers and kernel budget
 
