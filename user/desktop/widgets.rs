@@ -18,6 +18,7 @@ pub enum Icon {
     Monitor,
     Keyboard,
     Browser,
+    Settings,
 }
 
 /// Blend `fg` over `bg` by `t`/255 (0 = bg, 255 = fg), opaque result.
@@ -137,6 +138,16 @@ pub fn icon(c: &mut Canvas, cx: i32, cy: i32, size: i32, icon: Icon, ink: Color)
             c.line(cx, gy - gr, cx, gy + gr, ink);
             c.line(cx - gr, gy, cx + gr, gy, ink);
         }
+        Icon::Settings => {
+            // Three horizontal sliders: a settings glyph with no font or
+            // icon asset dependency.
+            let half = (s / 2).max(8);
+            for (i, knob) in [-1i32, 1, -1].iter().enumerate() {
+                let y = cy - half + 2 + i as i32 * (half * 2 / 3).max(6);
+                c.fill(Rect::new(cx - half, y, half * 2, 2), ink);
+                c.circle(cx + knob * (half / 2), y + 1, 4, ink);
+            }
+        }
     }
 }
 
@@ -217,7 +228,7 @@ pub fn status_dot(c: &mut Canvas, x: i32, y: i32, col: Color) {
 /// elevated surface and show a dot when the workspace holds windows.
 pub fn workspace_pill(c: &mut Canvas, r: Rect, number: u32, active: bool, occupied: bool) {
     if active {
-        c.round_rect(r, radius::SM + 1, color::ACCENT);
+        c.round_rect(r, radius::SM + 1, crate::theme::accent());
         let label = alloc::format!("{}", number);
         let tw = Canvas::text_width(&label, 1);
         c.text(

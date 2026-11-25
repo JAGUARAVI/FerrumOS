@@ -14,10 +14,134 @@
 
 #![allow(dead_code)]
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use crate::ui::Color;
 
 /// Stable identifier printed by the shell (`DESKTOP-THEME name=...`).
 pub const NAME: &str = "ferrum-nocturne";
+/// The only alternate palette in M1, selected by Settings and persisted as
+/// `theme=ember` in the shared store.
+pub const ALT_NAME: &str = "ferrum-ember";
+pub const DEFAULT_KEY: &[u8] = b"ferrum";
+pub const ALT_KEY: &[u8] = b"ember";
+
+/// The live palette variant (0 = Nocturne, 1 = Ember).  This is the bounded
+/// runtime theme switch: every dynamic token below falls back to the exact
+/// compile-time Nocturne constants, so the default rendering and palette
+/// contract are byte-identical.
+static VARIANT: AtomicU8 = AtomicU8::new(0);
+
+pub fn variant() -> u8 {
+    VARIANT.load(Ordering::Relaxed)
+}
+
+pub fn set_variant(v: u8) -> bool {
+    if v > 1 {
+        return false;
+    }
+    VARIANT.store(v, Ordering::Relaxed);
+    true
+}
+
+/// Map a store `theme=` value to a palette variant.  Unknown values are
+/// stored verbatim by the CLI but are not inventing a palette here.
+pub fn variant_for(key: &[u8]) -> Option<u8> {
+    if key == DEFAULT_KEY || key == NAME.as_bytes() {
+        Some(0)
+    } else if key == ALT_KEY || key == ALT_NAME.as_bytes() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub fn key_for(v: u8) -> &'static [u8] {
+    if v == 1 {
+        ALT_KEY
+    } else {
+        DEFAULT_KEY
+    }
+}
+
+pub fn name() -> &'static str {
+    if variant() == 1 {
+        ALT_NAME
+    } else {
+        NAME
+    }
+}
+
+pub fn name_for(v: u8) -> &'static str {
+    if v == 1 {
+        ALT_NAME
+    } else {
+        NAME
+    }
+}
+
+// Dynamic tokens used by the shell chrome and the Settings window.  Default
+// returns are the documented Nocturne constants.  The `*_for` forms let the
+// Appearance tab preview both palettes without switching the live one.
+pub fn accent_for(v: u8) -> Color {
+    if v == 1 {
+        0xffb787
+    } else {
+        color::ACCENT
+    }
+}
+
+pub fn accent_dim_for(v: u8) -> Color {
+    if v == 1 {
+        0x7a4a2e
+    } else {
+        color::ACCENT_DIM
+    }
+}
+
+pub fn surface0_for(v: u8) -> Color {
+    if v == 1 {
+        0x241b17
+    } else {
+        color::SURFACE0
+    }
+}
+
+pub fn wall_top_for(v: u8) -> Color {
+    if v == 1 {
+        0x120b07
+    } else {
+        0x080b13
+    }
+}
+
+pub fn wall_bottom_for(v: u8) -> Color {
+    if v == 1 {
+        0x24160f
+    } else {
+        0x121828
+    }
+}
+
+pub fn accent() -> Color {
+    accent_for(variant())
+}
+
+pub fn accent_dim() -> Color {
+    accent_dim_for(variant())
+}
+
+pub fn surface0() -> Color {
+    surface0_for(variant())
+}
+
+pub fn wall_top() -> Color {
+    wall_top_for(variant())
+}
+
+pub fn wall_bottom() -> Color {
+    wall_bottom_for(variant())
+}
 
 pub mod color {
     use crate::ui::Color;
@@ -134,6 +258,19 @@ pub mod chrome {
 /// Per-application accent so the desktop has identity without changing the
 /// global accent.
 pub fn app_accent(app_id: &str) -> Color {
+    if variant() == 1 {
+        return match app_id {
+            "ferrum.clock" => 0xffb787,
+            "ferrum.text" => color::GREEN,
+            "ferrum.about" => color::LAVENDER,
+            "ferrum.system" => color::CYAN,
+            "ferrum.cheats" => color::YELLOW,
+            "ferrum.notes" => color::GREEN,
+            "ferrum.settings" => 0xffb787,
+            "ferrum.browser" => 0xffb787,
+            _ => 0xffb787,
+        };
+    }
     match app_id {
         "ferrum.clock" => color::ACCENT,
         "ferrum.text" => color::GREEN,
@@ -141,12 +278,26 @@ pub fn app_accent(app_id: &str) -> Color {
         "ferrum.system" => color::CYAN,
         "ferrum.cheats" => color::YELLOW,
         "ferrum.notes" => color::GREEN,
+        "ferrum.settings" => color::YELLOW,
         _ => color::ACCENT,
     }
 }
 
 /// Human-readable accent name for the serial log (test evidence).
 pub fn app_accent_name(app_id: &str) -> &'static str {
+    if variant() == 1 {
+        return match app_id {
+            "ferrum.clock" => "ember",
+            "ferrum.text" => "green",
+            "ferrum.about" => "lavender",
+            "ferrum.system" => "cyan",
+            "ferrum.cheats" => "yellow",
+            "ferrum.notes" => "green",
+            "ferrum.settings" => "ember",
+            "ferrum.browser" => "ember",
+            _ => "ember",
+        };
+    }
     match app_id {
         "ferrum.clock" => "accent",
         "ferrum.text" => "green",
@@ -154,6 +305,7 @@ pub fn app_accent_name(app_id: &str) -> &'static str {
         "ferrum.system" => "cyan",
         "ferrum.cheats" => "yellow",
         "ferrum.notes" => "green",
+        "ferrum.settings" => "yellow",
         _ => "accent",
     }
 }

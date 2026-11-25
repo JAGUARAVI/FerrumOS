@@ -25,6 +25,7 @@ use crate::theme::{self, color, layout, radius, space};
 use crate::toolkit::{Desktop, Event, FORMAT_ARGB8888, FORMAT_XRGB8888, TITLE_H};
 use crate::ui::{Canvas, Rect};
 use crate::widgets::{self, Icon};
+use crate::settings;
 
 const PANEL_H: i32 = layout::PANEL_H;
 const BAR_H: i32 = layout::BAR_H;
@@ -56,6 +57,7 @@ const KEY_X: u32 = 45;
 const KEY_N: u32 = 49;
 const KEY_V: u32 = 47;
 const KEY_M: u32 = 50;
+const KEY_COMMA: u32 = 51;
 const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
 const KEY_F1: u32 = 59;
@@ -86,6 +88,7 @@ enum Kind {
     System,
     Cheats,
     Notes,
+    Settings,
     Browser,
 }
 
@@ -98,6 +101,7 @@ impl Kind {
             Kind::System => "system",
             Kind::Cheats => "cheats",
             Kind::Notes => "notes",
+            Kind::Settings => "settings",
             Kind::Browser => "browser",
         }
     }
@@ -110,6 +114,7 @@ impl Kind {
             Kind::System => "System Monitor",
             Kind::Cheats => "Keybindings",
             Kind::Notes => "Clipboard Notes",
+            Kind::Settings => settings::TITLE,
             Kind::Browser => "Ferrum Browser",
         }
     }
@@ -122,6 +127,7 @@ impl Kind {
             Kind::System => "SYSTEM",
             Kind::Cheats => "KEYS",
             Kind::Notes => "NOTES",
+            Kind::Settings => "SET",
             Kind::Browser => "WEB",
         }
     }
@@ -134,6 +140,7 @@ impl Kind {
             Kind::System => "ferrum.system",
             Kind::Cheats => "ferrum.cheats",
             Kind::Notes => "ferrum.notes",
+            Kind::Settings => settings::APP_ID,
             Kind::Browser => "ferrum.browser",
         }
     }
@@ -144,8 +151,9 @@ impl Kind {
             Kind::Text => (520, 330),
             Kind::About => (430, 286),
             Kind::System => (450, 300),
-            Kind::Cheats => (520, 450),
+            Kind::Cheats => (520, 510),
             Kind::Notes => (500, 230),
+            Kind::Settings => (settings::BODY_W, settings::BODY_H),
             // The browser is an external xdg toplevel on the same compositor.
             Kind::Browser => (960, 640),
         }
@@ -159,6 +167,7 @@ impl Kind {
             Kind::System => Icon::Monitor,
             Kind::Cheats => Icon::Keyboard,
             Kind::Notes => Icon::Info,
+            Kind::Settings => Icon::Settings,
             Kind::Browser => Icon::Browser,
         }
     }
@@ -171,6 +180,7 @@ impl Kind {
             Kind::System => "Super S",
             Kind::Cheats => "Super /",
             Kind::Notes => "Super N",
+            Kind::Settings => "Super ,",
             Kind::Browser => "Super B",
         }
     }
@@ -183,6 +193,7 @@ impl Kind {
             Kind::System => "System",
             Kind::Cheats => "Keybindings",
             Kind::Notes => "Notes",
+            Kind::Settings => "Settings",
             Kind::Browser => "Browser",
         }
     }
@@ -192,13 +203,14 @@ impl Kind {
     }
 }
 
-const MENU_APPS: [Kind; 7] = [
+const MENU_APPS: [Kind; 8] = [
     Kind::Clock,
     Kind::Text,
     Kind::About,
     Kind::System,
     Kind::Cheats,
     Kind::Notes,
+    Kind::Settings,
     Kind::Browser,
 ];
 const DOCK_APPS: [Kind; 7] = [
@@ -246,6 +258,11 @@ pub struct Shell {
     socket: Vec<u8>,
     /// External `/bin/browser` child (not a shell-owned Model).
     browser_pid: Option<u32>,
+    /// Stateful Settings application; at most one Settings window exists.
+    settings: Option<settings::SettingsApp>,
+    /// Theme value read from the shared store at startup (for the log).
+    stored_theme: String,
+    theme_mapped: bool,
 }
 
 fn read_file(path: &[u8], max: usize) -> Option<String> {
@@ -376,7 +393,7 @@ fn dock_tile_rects(width: i32) -> [Rect; 7] {
 
 /// Encode one evdev key for the PTY.  `buf` must be at least 8 bytes; returns
 /// the number of bytes written, or 0 for a key we do not send.
-fn term_key_bytes(key: u32, mods: u32, buf: &mut [u8; 8]) -> usize {
+pub(crate) fn term_key_bytes(key: u32, mods: u32, buf: &mut [u8; 8]) -> usize {
     let shift = mods & MOD_SHIFT != 0;
     let ctrl = mods & MOD_CTRL != 0;
     let alt = mods & MOD_ALT != 0;
@@ -472,6 +489,15 @@ fn note_escape(text: &str) -> String {
 
 impl Shell {
     fn new(path: &[u8], self_test: bool) -> Option<Shell> {
+        // Load the persisted theme and palette before the wallpaper, bar and
+        // dock are first painted.  Unknown store values are kept verbatim in
+        // the log but fall back to the default palette explicitly.
+        let load = crate::load_settings();
+        let stored_theme = core::str::from_utf8(load.settings.theme())
+            .unwrap_or("?")
+            .to_string();
+        let mapped = theme::variant_for(load.settings.theme());
+        theme::set_variant(mapped.unwrap_or(0));
         let mut desktop = Desktop::new(path)?;
         if !desktop.create_background(FORMAT_XRGB8888) {
             crate::dlog!("DESKTOP-FAIL background");
@@ -505,6 +531,9 @@ impl Shell {
             self_test,
             socket: path.to_vec(),
             browser_pid: None,
+            settings: None,
+            stored_theme,
+            theme_mapped: mapped.is_some(),
         };
         shell.render_panel();
         shell.render_dock();
@@ -525,13 +554,15 @@ impl Shell {
         shell.tick(true);
         shell.log_layout();
         crate::dlog!(
-            "DESKTOP-THEME name={} accent=0x{:06x} surface=0x{:06x} text=0x{:06x} radius={} spacing={}",
-            theme::NAME,
-            color::ACCENT,
-            color::SURFACE0,
+            "DESKTOP-THEME name={} accent=0x{:06x} surface=0x{:06x} text=0x{:06x} radius={} spacing={} stored=\"{}\" mapped={}",
+            theme::name(),
+            theme::accent(),
+            theme::surface0(),
             color::TEXT,
             radius::MD,
-            space::MD
+            space::MD,
+            shell.stored_theme,
+            shell.theme_mapped as u8
         );
         crate::dlog!(
             "DESKTOP-LAYOUT w={} h={} panel_h={} bar={},{},{},{} dock={},{},{},{} menu={},{},{},{}",
@@ -557,7 +588,7 @@ impl Shell {
             shell.desktop.height,
             shell.models.len(),
             shell.workspace,
-            theme::NAME
+            theme::name()
         );
         Some(shell)
     }
@@ -619,6 +650,9 @@ impl Shell {
                 crate::dlog!("DESKTOP-TERM-FAIL launch name={}", kind.name());
             }
         }
+        if kind == Kind::Settings {
+            self.settings = Some(settings::SettingsApp::new());
+        }
         self.models.push(Model {
             id,
             kind,
@@ -643,6 +677,11 @@ impl Shell {
             self.models.len(),
             self.workspace
         );
+        if kind == Kind::Settings {
+            if let Some(app) = self.settings.as_mut() {
+                app.log_open(id);
+            }
+        }
     }
 
     /// Launch the native browser as an external xdg toplevel on the same
@@ -706,6 +745,9 @@ impl Shell {
             t.close();
         }
         self.models.remove(pos);
+        if kind == Kind::Settings {
+            self.settings = None;
+        }
         self.render_panel();
         self.render_dock();
         self.log_taskbar();
@@ -1063,13 +1105,14 @@ impl Shell {
                         1,
                     );
                     widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
-                    let rows: [(&str, &str); 16] = [
+                    let rows: [(&str, &str); 17] = [
                         ("Super 1..5", "switch workspace"),
                         ("Super Return", "terminal"),
                         ("Super Space", "launcher grid"),
                         ("Super C", "clock"),
                         ("Super A", "about this system"),
                         ("Super S", "system monitor"),
+                        ("Super ,", "settings"),
                         ("Super N", "clipboard notes"),
                         ("Super B", "native browser"),
                         ("Super /", "this cheatsheet"),
@@ -1106,6 +1149,11 @@ impl Shell {
                 Kind::Browser => {
                     // Never a shell-owned window: the browser is an external
                     // xdg toplevel.  This arm only keeps the enum total.
+                }
+                Kind::Settings => {
+                    if let Some(app) = self.settings.as_mut() {
+                        app.render(c);
+                    }
                 }
                 Kind::Notes => {
                     c.fill(clip, color::NOTES_BG);
@@ -1264,7 +1312,7 @@ impl Shell {
         self.desktop.render_panel(|c| {
             c.clear(0);
             let bar = bar_rect(width);
-            widgets::floating(c, bar, layout::BAR_RADIUS, color::SURFACE0, color::BORDER);
+            widgets::floating(c, bar, layout::BAR_RADIUS, theme::surface0(), color::BORDER);
             c.fill(
                 Rect::new(
                     bar.x + layout::BAR_RADIUS,
@@ -1272,13 +1320,13 @@ impl Shell {
                     bar.w - layout::BAR_RADIUS * 2,
                     1,
                 ),
-                color::ACCENT_DIM,
+                theme::accent_dim(),
             );
             let btn = LAUNCHER;
             c.round_rect(
                 btn,
                 radius::SM,
-                if menu_open { color::ACCENT } else { color::SURFACE1 },
+                if menu_open { theme::accent() } else { color::SURFACE1 },
             );
             if !menu_open {
                 c.stroke(btn, color::BORDER_SOFT, 1);
@@ -1287,7 +1335,7 @@ impl Shell {
                 c,
                 btn.x + 8,
                 btn.y + 7,
-                if menu_open { color::BASE } else { color::ACCENT },
+                if menu_open { color::BASE } else { theme::accent() },
             );
             c.text_tracked(52, 8, "FERRUM", color::TEXT, 1, 1);
             c.text(53, 22, "NOCTURNE", color::MUTED, 1);
@@ -1361,10 +1409,10 @@ impl Shell {
         let open: Vec<Kind> = self.models.iter().map(|m| m.kind).collect();
         self.desktop.render_dock(|c| {
             c.clear(0);
-            widgets::floating(c, bar, radius::XL, color::SURFACE0, color::BORDER);
+            widgets::floating(c, bar, radius::XL, theme::surface0(), color::BORDER);
             c.fill(
                 Rect::new(bar.x + radius::XL, bar.y, bar.w - radius::XL * 2, 1),
-                color::ACCENT_DIM,
+                theme::accent_dim(),
             );
             for (i, kind) in DOCK_APPS.iter().enumerate() {
                 let r = tile_rects[i];
@@ -1514,7 +1562,7 @@ impl Shell {
                 c.text(
                     rect.right() - 132,
                     rect.bottom() - 26,
-                    "7 apps | native ABI",
+                    "8 apps | native ABI",
                     color::FAINT,
                     1,
                 );
@@ -1996,12 +2044,27 @@ impl Shell {
                     self.close_menu();
                 }
             }
-            Event::Button { window, pressed, .. } => {
+            Event::Button { window, x, y, pressed, .. } => {
                 if pressed {
                     if self.desktop.menu_open() {
                         self.close_menu();
                     }
-                    let _ = window;
+                    if let Some(id) = window {
+                        let is_settings =
+                            self.model(id).map(|m| m.kind) == Some(Kind::Settings);
+                        if is_settings {
+                            crate::dlog!(
+                                "DESKTOP-SETTINGS-CLICK x={} y={} surface={}",
+                                x,
+                                y,
+                                self.desktop.window(id).map(|w| w.surface).unwrap_or(0)
+                            );
+                            if let Some(app) = self.settings.as_mut() {
+                                let outcome = app.handle_click(x, y);
+                                self.after_settings(outcome, id);
+                            }
+                        }
+                    }
                 }
             }
             Event::Key { key, pressed, mods } => {
@@ -2055,6 +2118,12 @@ impl Shell {
                             self.close_menu();
                             self.activate_model(Kind::System);
                             crate::dlog!("DESKTOP-SHORTCUT key=meta-s action=system");
+                            return;
+                        }
+                        KEY_COMMA => {
+                            self.close_menu();
+                            self.activate_model(Kind::Settings);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-comma action=settings");
                             return;
                         }
                         KEY_N => {
@@ -2137,6 +2206,11 @@ impl Shell {
                         if self.notes_key(id, key, mods) {
                             self.render_window(id);
                         }
+                    } else if kind == Some(Kind::Settings) {
+                        if let Some(app) = self.settings.as_mut() {
+                            let outcome = app.handle_key(key, mods);
+                            self.after_settings(outcome, id);
+                        }
                     }
                 }
             }
@@ -2175,6 +2249,11 @@ impl Shell {
                 );
                 if self.desktop.resize_window(window, width, height) {
                     self.resize_term(window, width, height);
+                    if self.model(window).map(|m| m.kind) == Some(Kind::Settings) {
+                        if let Some(app) = self.settings.as_mut() {
+                            app.invalidate_layout();
+                        }
+                    }
                     self.render_window(window);
                     self.render_panel();
                 }
@@ -2216,6 +2295,40 @@ impl Shell {
         if active && self.desktop.window_mapped(id) {
             self.render_window(id);
         }
+    }
+
+    fn after_settings(&mut self, outcome: settings::Outcome, id: usize) {
+        match outcome {
+            settings::Outcome::Ignored => {}
+            settings::Outcome::Repaint => {
+                self.render_window(id);
+            }
+            settings::Outcome::ThemeChanged => {
+                self.refresh_theme();
+            }
+            settings::Outcome::CloseWindow => {
+                self.close_model(id);
+            }
+        }
+    }
+
+    /// Repaint every themed surface after a palette change.  Window chrome,
+    /// the panel/dock and the wallpaper all read the dynamic theme tokens at
+    /// paint time, so one pass makes the new palette live.
+    fn refresh_theme(&mut self) {
+        draw_wallpaper(&mut self.desktop);
+        self.render_panel();
+        self.render_dock();
+        let ids: Vec<usize> = self.models.iter().map(|m| m.id).collect();
+        for id in ids {
+            self.render_visible(id);
+        }
+        crate::dlog!(
+            "DESKTOP-THEME-APPLY name={} accent=0x{:06x} surface=0x{:06x} live=1",
+            theme::name(),
+            theme::accent(),
+            theme::surface0()
+        );
     }
 
     fn flush_focus(&mut self) {
@@ -2304,6 +2417,15 @@ impl Shell {
                 let id = model.id;
                 self.render_visible(id);
             }
+            if self.settings.is_some() {
+                if let Some(app) = self.settings.as_mut() {
+                    app.tick_live();
+                }
+                if let Some(model) = self.model_for_kind(Kind::Settings) {
+                    let id = model.id;
+                    self.render_visible(id);
+                }
+            }
         }
     }
 
@@ -2348,7 +2470,7 @@ impl Shell {
             bg,
             panel,
             self.desktop.has_dock() as u8,
-            theme::NAME
+            theme::name()
         );
         self.desktop.quit();
         0
@@ -2398,12 +2520,12 @@ fn draw_wallpaper(desktop: &mut Desktop) {
     desktop.render_background(|c| {
         c.fill_vgradient(
             Rect::new(0, 0, width, height),
-            0x080b13,
-            0x121828,
+            theme::wall_top(),
+            theme::wall_bottom(),
         );
         // Aurora glows: blue from upper-left, lavender from the lower-right,
         // a faint cyan wash at the top.  Integer falloff, no GPU shader.
-        widgets::glow(c, width * 24 / 100, height * 34 / 100, 360, color::ACCENT, 40);
+        widgets::glow(c, width * 24 / 100, height * 34 / 100, 360, theme::accent(), 40);
         widgets::glow(c, width * 78 / 100, height * 64 / 100, 420, color::LAVENDER, 28);
         widgets::glow(c, width * 58 / 100, height * 12 / 100, 250, color::CYAN, 18);
         // Very low-contrast dot matrix, offset per row so it does not look
@@ -2445,7 +2567,7 @@ fn draw_wallpaper(desktop: &mut Desktop) {
         );
         // Thin accent horizon above the dock.
         c.fill(Rect::new(0, height - DOCK_H - 26, width, 1), 0x1b2844);
-        c.fill(Rect::new(width / 2 - 90, height - DOCK_H - 27, 180, 2), color::ACCENT_DIM);
+        c.fill(Rect::new(width / 2 - 90, height - DOCK_H - 27, 180, 2), theme::accent_dim());
         c.fill_vgradient(
             Rect::new(0, height - DOCK_H - 24, width, DOCK_H + 24),
             0x0a0d15,

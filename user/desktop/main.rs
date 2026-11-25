@@ -14,6 +14,7 @@
 extern crate alloc;
 
 include!("../userlib.rs");
+include!("../settings_core.rs");
 
 #[path = "../wayland/native_alloc.rs"]
 mod native_alloc;
@@ -30,6 +31,7 @@ mod font {
 }
 
 mod shell;
+mod settings;
 mod term;
 mod theme;
 mod toolkit;
