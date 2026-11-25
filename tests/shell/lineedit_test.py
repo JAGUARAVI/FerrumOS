@@ -30,6 +30,7 @@ REQUIRED = [
     ("SHEDIT-OK SETSID", "probe created its own session for PTY allocation"),
     ("SHEDIT-OK PROMPT", "sh -i printed an interactive prompt on the PTY"),
     ("SHEDIT-OK LEFT-INSERT", "Left arrow moved the cursor and printable insertion applied"),
+    ("SHEDIT-OK CURSOR-COL-END", "cursor column is exact at end of line"),
     ("SHEDIT-OK BACKSPACE", "Backspace deleted the previous byte"),
     ("SHEDIT-OK HOME-END", "Home/End moved to the line boundaries"),
     ("SHEDIT-OK CTRL-U", "Ctrl-U discarded the line prefix"),

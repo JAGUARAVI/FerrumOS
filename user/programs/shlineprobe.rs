@@ -63,6 +63,46 @@ fn contains_from(from: usize, needle: &[u8]) -> bool {
     find_from(tslice(), needle, from).is_some()
 }
 
+/// Count the run of 0x08 bytes ending at `end` (exclusive) in the transcript.
+fn backspace_run_before(end: usize) -> usize {
+    let t = tslice();
+    let mut i = end.min(t.len());
+    let mut n = 0usize;
+    while i > 0 && t[i - 1] == 0x08 {
+        n += 1;
+        i -= 1;
+    }
+    n
+}
+
+/// The line editor redraws the prompt+line and then emits exactly one
+/// backspace per character between the cursor and the end of the line.  A
+/// renderer that counts the buffer without the prompt emits `prompt_len` extra
+/// backspaces, which parks the visible cursor at column 0 while insertion still
+/// happens at the right offset.  Assert the count is exact.
+fn check_cursor_col(master: usize, text: &[u8], want_bs: usize) -> bool {
+    let from = tlen();
+    send_bytes(master, text);
+    // Wait for the redraw that ends this edit, then measure the backspace run.
+    if wait_needle(master, from, b"\x08", 20000).is_none() && tlen() == from {
+        return false;
+    }
+    // Give the editor a moment to finish the redraw for this keystroke.
+    for _ in 0..40 {
+        pump(master);
+        if backspace_run_before(tlen()) == want_bs {
+            break;
+        }
+        let mut b = [0u8; 1];
+        let _ = read(master, &mut b);
+    }
+    let ok = backspace_run_before(tlen()) == want_bs;
+    // Leave the shell at a clean prompt so the next check starts fresh.
+    send_bytes(master, b"\x15");
+    let _ = wait_needle(master, tlen(), b"\r\n", 20000);
+    ok
+}
+
 fn pump(master: usize) {
     loop {
         let mut buf = [0u8; 1024];
@@ -356,6 +396,13 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     all &= marker(
         "LEFT-INSERT",
         run_command(m, b"echo AB$((1))C\x1b[DX\r", b"AB1XC", 20000),
+    );
+    // Cursor column: after typing a full line the cursor is at the end, so the
+    // redraw must emit exactly ONE backspace per character past the cursor
+    // (zero here).  Counting the buffer without the prompt emits prompt+1.
+    all &= marker(
+        "CURSOR-COL-END",
+        check_cursor_col(m, b"echo AB$((1))C", 0),
     );
     // Backspace over X then type Y.
     all &= marker(

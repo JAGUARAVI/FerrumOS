@@ -8741,8 +8741,15 @@ fn csi_number(params: &[u8]) -> usize {
 /// an explicit clear-screen escape.  Display width is approximated by Unicode
 /// scalar count (no wide/combining width calculation).
 fn line_render(prompt: &str, buf: &str, cursor: usize, prev_total: &mut usize) {
-    let total = prompt.chars().count() + buf.chars().count();
-    let before = buf[..cursor.min(buf.len())].chars().count();
+    let prompt_cols = prompt.chars().count();
+    let total = prompt_cols + buf.chars().count();
+    // `before` is the cursor column in display space, so it must include the
+    // prompt: the number of backspaces needed to bring the terminal cursor
+    // (which `line_render` leaves at the end of the rewritten line) back to
+    // the insertion point is `total - before`.  Counting only the buffer made
+    // every backspace run `prompt_cols` too long, which parked the visible
+    // cursor at column 0 while insertion still happened at the right offset.
+    let before = prompt_cols + buf[..cursor.min(buf.len())].chars().count();
     let mut out = String::new();
     out.push('\r');
     out.push_str(prompt);
