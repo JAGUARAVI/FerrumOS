@@ -69,7 +69,7 @@ The user's explicit steering for this repository:
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
-  `make test-irq`, `make test-nativejs`,
+  `make test-settings`, `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
@@ -170,10 +170,11 @@ The user's explicit steering for this repository:
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code has two entries
   into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
-  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-101
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-103
   (66 retired; 93 and 95-96 are reserved gaps; 83-97 are native
   fork/threads/memory; 98-101 are the auth credential/session/audit/peercred
-  block; 102-104 are reserved for networking and 105-127 remain reserved).
+  block; 102 is native `netctl` GET/DHCP/SET and 103 is the UTS
+  `hostname` GET/SET; 104-127 remain reserved).
   Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.

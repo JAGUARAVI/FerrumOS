@@ -128,6 +128,10 @@ const SYS_CRED: u64 = 98;
 const SYS_SESSION: u64 = 99;
 const SYS_AUDIT: u64 = 100;
 const SYS_PEERCRED: u64 = 101;
+/// Network-control block (NET-M1b).  `102` = `netctl` (GET/DHCP/SET static),
+/// `103` = `hostname` (GET/SET UTS nodename); `104` stays reserved.
+const SYS_NETCTL: u64 = 102;
+const SYS_HOSTNAME: u64 = 103;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -198,6 +202,9 @@ const EISDIR: i64 = -21;
 const ENOTTY: i64 = -25;
 const ESPIPE: i64 = -29;
 const ELOOP: i64 = -40;
+/// `SYS_NETCTL` DHCP while the carrier is down.  The native errno space is
+/// compact; this appends a networking code without reusing filesystem ones.
+const ENETDOWN: i64 = -41;
 /// The native table has no `ENOTSOCK`; a non-socket descriptor gets `EINVAL`.
 const ENOTSOCK_NATIVE: i64 = EINVAL;
 
@@ -623,6 +630,8 @@ unsafe fn dispatch_raw(
             SYS_SESSION => sys_session(a, b, c, d, e),
             SYS_AUDIT => sys_audit(a, b, c, d, e),
             SYS_PEERCRED => sys_peercred(a as i32, b, c as usize),
+            SYS_NETCTL => sys_netctl(a, b),
+            SYS_HOSTNAME => sys_hostname(a, b),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -4284,6 +4293,140 @@ unsafe fn sys_netinfo(ptr: u64) -> i64 {
         return EFAULT;
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// SYS_NETCTL (102) and SYS_HOSTNAME (103)
+// ---------------------------------------------------------------------------
+
+/// `SYS_HOSTNAME` request/response.  `version`/`size` must match this struct
+/// (80 bytes); `len` is the used prefix of `name` (<= 64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostnameBuf {
+    pub version: u32,
+    pub size: u32,
+    pub len: u32,
+    pub flags: u32,
+    pub name: [u8; 64],
+}
+const _: () = assert!(core::mem::size_of::<HostnameBuf>() == 80);
+const HOSTNAME_VERSION: u32 = 1;
+
+unsafe fn sys_netctl(req_ptr: u64, resp_ptr: u64) -> i64 {
+    use crate::net::{
+        netctl_status, valid_static_ipv4, NetCtlReq, NetCtlResp, NETCTL_OP_DHCP,
+        NETCTL_OP_GET, NETCTL_OP_SET, NETCTL_VERSION,
+    };
+    const REQ_SIZE: u32 = core::mem::size_of::<NetCtlReq>() as u32;
+    let req: NetCtlReq = match read_user_struct(req_ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if req.version != NETCTL_VERSION
+        || req.size != REQ_SIZE
+        || req.flags != 0
+        || req._reserved != 0
+    {
+        return EINVAL;
+    }
+    let op = req.op;
+    if op != NETCTL_OP_GET && op != NETCTL_OP_DHCP && op != NETCTL_OP_SET {
+        return EINVAL;
+    }
+    let mut err = 0i64;
+    if op == NETCTL_OP_GET {
+        // Read-only status: succeeds even when no NIC is installed, with
+        // `present=0` so callers can show the real state.
+    } else if crate::cred::current().euid != 0 {
+        err = EACCES;
+    } else if op == NETCTL_OP_DHCP {
+        if !crate::net::present() {
+            err = ENODEV;
+        } else if !crate::net::link_up() {
+            err = ENETDOWN;
+        } else {
+            let timeout = if req.timeout_ms == 0 {
+                5000
+            } else {
+                req.timeout_ms
+                    .min(crate::net::NETCTL_DHCP_TIMEOUT_MAX_MS)
+                    .max(1000)
+            };
+            if let Err(e) = crate::net::dhcp(timeout) {
+                err = if e.starts_with("DHCP busy") {
+                    EAGAIN
+                } else if e.contains("link is down") {
+                    ENETDOWN
+                } else if e.contains("no supported NIC") {
+                    ENODEV
+                } else if e.contains("NAK") {
+                    EACCES
+                } else {
+                    ETIMEDOUT
+                };
+            }
+        }
+    } else if !crate::net::present() {
+        err = ENODEV;
+    } else if !valid_static_ipv4(req.ip, req.mask, req.gw, req.dns) {
+        err = EINVAL;
+    } else if !crate::net::set_static(req.ip, req.mask, req.gw, req.dns) {
+        err = ENODEV;
+    }
+    let resp: NetCtlResp = netctl_status(err as i32);
+    if copy_struct(resp_ptr, &resp).is_err() {
+        return EFAULT;
+    }
+    err
+}
+
+unsafe fn sys_hostname(op: u64, ptr: u64) -> i64 {
+    const GET: u64 = 0;
+    const SET: u64 = 1;
+    let mut req: HostnameBuf = match read_user_struct(ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if req.version != HOSTNAME_VERSION
+        || req.size != core::mem::size_of::<HostnameBuf>() as u32
+        || req.flags != 0
+    {
+        return EINVAL;
+    }
+    match op {
+        GET => {
+            let mut out = [0u8; 65];
+            let n = crate::linux::initial_hostname(&mut out);
+            req.name = [0; 64];
+            req.name[..n.min(64)].copy_from_slice(&out[..n.min(64)]);
+            req.len = n.min(64) as u32;
+            if copy_struct(ptr, &req).is_err() {
+                return EFAULT;
+            }
+            0
+        }
+        SET => {
+            if crate::cred::current().euid != 0 {
+                return EACCES;
+            }
+            let len = req.len as usize;
+            if len == 0 || len > 64 || len > req.name.len() {
+                return EINVAL;
+            }
+            if !crate::net::valid_hostname_bytes(&req.name[..len]) {
+                return EINVAL;
+            }
+            if !crate::linux::set_initial_hostname(&req.name[..len]) {
+                return EINVAL;
+            }
+            if copy_struct(ptr, &req).is_err() {
+                return EFAULT;
+            }
+            0
+        }
+        _ => EINVAL,
+    }
 }
 
 

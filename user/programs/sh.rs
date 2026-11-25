@@ -5703,6 +5703,15 @@ fn passwd_name_for_uid(uid: u32) -> Option<String> {
 }
 
 fn configured_hostname() -> Option<String> {
+    // The kernel UTS nodename is the single source of truth: it is loaded from
+    // `/etc/hostname` at boot, then overridden by `/bin/settings`/the Settings
+    // GUI and the bounded `netd` boot apply.
+    let mut buf = [0u8; 64];
+    if let Ok(n) = hostname_get(&mut buf) {
+        if n > 0 {
+            return Some(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+    }
     let data = read_file("/etc/hostname").ok()?;
     let line = data.split(|&b| b == b'\n').next()?;
     let mut start = 0usize;

@@ -35,6 +35,10 @@ pub const SYS_CRED: usize = 98;
 pub const SYS_SESSION: usize = 99;
 pub const SYS_AUDIT: usize = 100;
 pub const SYS_PEERCRED: usize = 101;
+/// Network-control block (NET-M1b): `netctl` GET/DHCP/SET and hostname
+/// GET/SET for the initial UTS namespace.  104 stays reserved.
+pub const SYS_NETCTL: usize = 102;
+pub const SYS_HOSTNAME: usize = 103;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -1931,6 +1935,205 @@ pub fn netinfo(out: &mut NetInfo) -> isize {
 }
 
 // ---------------------------------------------------------------------------
+// Network control (SYS_NETCTL 102) and UTS hostname (SYS_HOSTNAME 103)
+// ---------------------------------------------------------------------------
+//
+// Both structures are fixed-layout and version/size checked by the kernel;
+// callers never pass raw kernel pointers.  `ip`/`mask`/`gw`/`dns` use the
+// same network-order u32 representation as `NetInfo` (`to_be_bytes()` yields
+// the dotted quad).
+
+pub const NETCTL_VERSION: u32 = 1;
+pub const NETCTL_OP_GET: u32 = 1;
+pub const NETCTL_OP_DHCP: u32 = 2;
+pub const NETCTL_OP_SET: u32 = 3;
+pub const NETCTL_DHCP_TIMEOUT_MAX_MS: u32 = 15_000;
+pub const NETCTL_SOURCE_NONE: u32 = 0;
+pub const NETCTL_SOURCE_STATIC: u32 = 1;
+pub const NETCTL_SOURCE_DHCP: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetCtlReq {
+    pub version: u32,
+    pub size: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub timeout_ms: u32,
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub _reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetCtlReq>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetCtlResp {
+    pub version: u32,
+    pub size: u32,
+    pub err: i32,
+    pub source: u32,
+    pub present: u32,
+    pub link: u32,
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub dhcp_leased: u32,
+    pub lease_remaining_s: u32,
+    pub dhcp_server: u32,
+    pub dhcp_attempts: u32,
+    pub dhcp_failures: u32,
+    pub _reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetCtlResp>() == 64);
+
+impl NetCtlReq {
+    pub const fn zeroed(op: u32) -> Self {
+        NetCtlReq {
+            version: NETCTL_VERSION,
+            size: core::mem::size_of::<NetCtlReq>() as u32,
+            op,
+            flags: 0,
+            timeout_ms: 0,
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            _reserved: 0,
+        }
+    }
+}
+
+impl NetCtlResp {
+    pub const fn zeroed() -> Self {
+        NetCtlResp {
+            version: NETCTL_VERSION,
+            size: core::mem::size_of::<NetCtlResp>() as u32,
+            err: 0,
+            source: NETCTL_SOURCE_NONE,
+            present: 0,
+            link: 0,
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            dhcp_leased: 0,
+            lease_remaining_s: 0,
+            dhcp_server: 0,
+            dhcp_attempts: 0,
+            dhcp_failures: 0,
+            _reserved: 0,
+        }
+    }
+    pub fn ip_octets(&self) -> [u8; 4] {
+        self.ip.to_be_bytes()
+    }
+    pub fn mask_octets(&self) -> [u8; 4] {
+        self.mask.to_be_bytes()
+    }
+    pub fn gw_octets(&self) -> [u8; 4] {
+        self.gw.to_be_bytes()
+    }
+    pub fn dns_octets(&self) -> [u8; 4] {
+        self.dns.to_be_bytes()
+    }
+}
+
+/// Prefix length to IPv4 netmask (same representation as `NetCtlResp::mask`).
+pub fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix as u32)
+    }
+}
+
+/// GET: current link/IP/DHCP state.  Succeeds with `present=0` when no NIC is
+/// installed.
+pub fn netctl_get(out: &mut NetCtlResp) -> isize {
+    let req = NetCtlReq::zeroed(NETCTL_OP_GET);
+    unsafe { syscall2(SYS_NETCTL, &req as *const NetCtlReq as usize, out as *mut NetCtlResp as usize) }
+}
+
+/// DHCP: bounded DISCOVER/OFFER/REQUEST/ACK.  `timeout_ms` 0 means the kernel
+/// default (5000 ms); the kernel caps it at `NETCTL_DHCP_TIMEOUT_MAX_MS`.
+pub fn netctl_dhcp(timeout_ms: u32, out: &mut NetCtlResp) -> isize {
+    let mut req = NetCtlReq::zeroed(NETCTL_OP_DHCP);
+    req.timeout_ms = timeout_ms;
+    unsafe { syscall2(SYS_NETCTL, &req as *const NetCtlReq as usize, out as *mut NetCtlResp as usize) }
+}
+
+/// SET static IPv4 configuration.  Octets are in presentation order
+/// (10.0.2.15 -> `[10, 0, 2, 15]`); `prefix` is 1..=32.
+pub fn netctl_set(
+    ip: [u8; 4],
+    prefix: u8,
+    gw: [u8; 4],
+    dns: [u8; 4],
+    out: &mut NetCtlResp,
+) -> isize {
+    let mut req = NetCtlReq::zeroed(NETCTL_OP_SET);
+    req.ip = u32::from_be_bytes(ip);
+    req.mask = ipv4_mask(prefix);
+    req.gw = u32::from_be_bytes(gw);
+    req.dns = u32::from_be_bytes(dns);
+    unsafe { syscall2(SYS_NETCTL, &req as *const NetCtlReq as usize, out as *mut NetCtlResp as usize) }
+}
+
+/// `SYS_HOSTNAME` fixed wire buffer (80 bytes, name bounded to 64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostnameBuf {
+    pub version: u32,
+    pub size: u32,
+    pub len: u32,
+    pub flags: u32,
+    pub name: [u8; 64],
+}
+const _: () = assert!(core::mem::size_of::<HostnameBuf>() == 80);
+pub const HOSTNAME_VERSION: u32 = 1;
+
+fn hostname_buf() -> HostnameBuf {
+    HostnameBuf {
+        version: HOSTNAME_VERSION,
+        size: core::mem::size_of::<HostnameBuf>() as u32,
+        len: 0,
+        flags: 0,
+        name: [0; 64],
+    }
+}
+
+/// GET the initial UTS nodename.  Returns the used prefix length; the name is
+/// NUL-padded in `out` (64 bytes).
+pub fn hostname_get(out: &mut [u8; 64]) -> Result<usize, isize> {
+    let mut buf = hostname_buf();
+    let r = unsafe { syscall2(SYS_HOSTNAME, 0, &mut buf as *mut HostnameBuf as usize) };
+    if r < 0 {
+        return Err(r);
+    }
+    *out = buf.name;
+    Ok((buf.len as usize).min(out.len()))
+}
+
+/// SET the initial UTS nodename (root only).  `name` is validated by the
+/// kernel: 1..=64 bytes of ASCII letters/digits/`-`/`_`/`.`.  This applies the
+/// runtime value; `settings hostname` also persists it.
+pub fn hostname_set(name: &[u8]) -> isize {
+    if name.is_empty() || name.len() > 64 {
+        return EINVAL;
+    }
+    let mut buf = hostname_buf();
+    buf.len = name.len() as u32;
+    buf.name[..name.len()].copy_from_slice(name);
+    unsafe { syscall2(SYS_HOSTNAME, 1, &mut buf as *mut HostnameBuf as usize) }
+}
+
+// ---------------------------------------------------------------------------
 // Mount API (native syscalls 39..41)
 // ---------------------------------------------------------------------------
 
@@ -2309,6 +2512,8 @@ pub const ETIMEDOUT: isize = -10;
 pub const ESRCH: isize = -11;
 pub const EDEADLK: isize = -12;
 pub const ENOTSUP: isize = -14;
+/// `netctl` DHCP while the carrier is down (native errno append).
+pub const ENETDOWN: isize = -41;
 
 /// Native `fork`.  The child resumes at the same instruction with the same
 /// registers except `rax == 0`; pages are shared copy-on-write.

@@ -49,6 +49,7 @@ The native ABI has a compact errno space, not the Linux numbering:
 | `-25` | `ENOTTY` |
 | `-29` | `ESPIPE` |
 | `-40` | `ELOOP` |
+| `-41` | `ENETDOWN` (`SYS_NETCTL` DHCP with the carrier down) |
 
 Filesystem/mount calls also return the Linux-style codes used by the shared
 VFS: `-5 EIO`, `-16 EBUSY`, `-17 EEXIST`, `-28 ENOSPC`, `-30 EROFS`,
@@ -307,7 +308,9 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 99 | `session` | op (JOIN/LEAVE/GET), `NativeSessionV1*`, authority | op-specific |
 | 100 | `audit` | op (APPEND/READ), `NativeAuditEventV1*`, count, seq, authority | seq / count |
 | 101 | `peercred` | fd, `NativePeerCredV1*`, len (>= 64) | 0 / ENOSYS |
-| 102-127 | *(reserved)* | — | — |
+| 102 | `netctl` | `NetCtlReq*` (40 B), `NetCtlResp*` (64 B) | 0 / negative errno |
+| 103 | `hostname` | op (0 GET/1 SET), `HostnameBuf*` (80 B) | 0 / negative errno |
+| 104-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -360,8 +363,38 @@ pid/uid/gid and, when that peer attached a ProcessCred, its audit id and
 principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
-version/size checked.  Numbers **102-104 remain reserved for the networking
-block** and 105-127 have no assigned native call.
+version/size checked.  Numbers **104-127 have no assigned native call**.
+
+## Network control and hostname (102/103)
+
+`SYS_NETCTL` is the native control plane for the single polled interface. Both
+structures carry `version=1` and their own `size`; a mismatch, unknown `op`,
+non-zero `flags`/reserved fields, an invalid netmask/address or a bad request
+pointer is `EINVAL`/`EFAULT`. `NetCtlReq` is 40 B
+(`version,size,op,flags,timeout_ms,ip,mask,gw,dns,reserved`); `NetCtlResp` is
+64 B (`version,size,err,source,present,link,ip,mask,gw,dns,dhcp_leased,
+lease_remaining_s,dhcp_server,dhcp_attempts,dhcp_failures,reserved`).
+IPv4 fields use the same network-order `u32` representation as `NetInfo`
+(`to_be_bytes()` is the dotted quad). `op`:
+
+| `op` | Name | Behaviour |
+|---:|---|---|
+| 1 | GET | Snapshot `present/link/source/ip/mask/gw/dns` plus DHCP lease/attempt counters; succeeds with `present=0` when no NIC exists. No privilege required. |
+| 2 | DHCP | Root only. Bounded DISCOVER/OFFER/REQUEST/ACK; `timeout_ms=0` means 5000 ms, clamped to 1000..15000. Applied addresses are visible to every socket. |
+| 3 | SET | Root only. Static `ip/mask/gw/dns`; mask must be contiguous, IP unicast and non-zero. Works with the carrier down. |
+
+Exact DHCP failures: `ENODEV` (no NIC), `ENETDOWN` (-41, carrier down),
+`ETIMEDOUT` (-10, no offer/ACK), `EACCES` (server NAK or non-root caller),
+`EAGAIN` (another exchange held the stack past the bounded wait). `GET`
+does not fail for a down link or missing NIC. `SYS_NETINFO` (38) remains the
+small read-only snapshot; `SYS_NETCTL` supersedes it for control.
+
+`SYS_HOSTNAME` reads or writes the initial UTS namespace nodename, so native
+`hostname`, the native shell prompt and Linux `uname(2)` agree. `HostnameBuf`
+is 80 B (`version,size,len,flags,name[64]`), `len <= 64`; names allow ASCII
+letters, digits, `-`, `_` and `.`. GET is unprivileged; SET requires
+`euid == 0`. This changes the live value only — `/bin/settings` owns the
+persistent `/disk/etc/ferrum/settings.conf` store.
 
 ## File descriptors and open flags
 
