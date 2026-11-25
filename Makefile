@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -1138,6 +1138,13 @@ test-fs-ahci: $(BIOS_IMG) hostfs
 test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
+
+# VFS dynamic limits: the node cache grows past its 1024-entry initial
+# allocation, and the mount table admits more than the old 8 simultaneous
+# mounts.  Both are guest-level gates (BIOS, TCG).
+test-vfs-dynamic: $(BIOS_IMG) ffs2-tools
+	@echo "== VFS dynamic node cache (>1024 nodes) + mount table (>8 mounts)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/fs/vfs_dynamic_test.py
 
 test-pkg-host:
 	@echo "== .fpkg v1 builder + v2 metadata/index host tests (no QEMU)"

@@ -5677,9 +5677,8 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
         // truncated through open(2).
         return Some(EACCES as i64);
     }
-    if entry.pid > u32::MAX {
-        return Some(ENOENT as i64);
-    }
+    // The proc pid now rides in the u32 `OpenFile::node` word; the old
+    // `pid > u16::MAX` guard is gone because no pid can exceed that carrier.
     let table = fd_table();
     if table.is_null() {
         return Some(ENOMEM as i64);
