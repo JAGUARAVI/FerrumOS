@@ -142,7 +142,8 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x20f8000` and `__kernel_end` `0x2078000` (13,716,064-byte kernel binary).
+  `0x210f000` and `__kernel_end` `0x208f000` (13,810,696-byte kernel binary).
+  Re-measure after each driver/merge; the size and addresses are not constants.
   The PMM excludes the linked `__kernel_start..__stack_top` range and the
   loader's full 16–80 MiB `kernel_size` reservation and fatals on overlap, so
   metadata lands at 80 MiB on the usual guest. Do not
@@ -395,8 +396,8 @@ The user's explicit steering for this repository:
   `0xFFFF_C100_0000_0000`.
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
-  ~13.1 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x20f8000 in this worktree). Check `nm` after drivers and keep large
+  ~13.2 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  0x210f000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
