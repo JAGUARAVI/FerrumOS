@@ -87,8 +87,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut groups = [0u32; 16];
     let ng = group_gids(account.name(), account.gid, &mut groups);
     audit_note(AUDIT_LOGIN_OK, account.uid, ng as u32);
-    if switch_to_login(&account, &groups[..ng]) != 0 {
-        println!("login: credential transition refused");
+    let rc = switch_to_login(&account, &groups[..ng]);
+    if rc != 0 {
+        println!("login: credential transition refused ({})", Dec(rc as i64));
         return 1;
     }
     let mut host = [0u8; 128];

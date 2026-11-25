@@ -156,8 +156,8 @@ environment or set before the first prompt) can of course have any shape.
 
 | Escape | Expansion |
 |---|---|
-| `\u` | `$USER` when non-empty, else the `/etc/passwd` name for the euid, else `uidN` |
-| `\h`, `\H` | `$HOSTNAME` when non-empty, else the first `/etc/hostname` line, else `ferrum` |
+| `\u` | `/etc/passwd` name for the live **euid** (root -> `root`, uid 1000 -> `ferrum`); `$USER` only as a fallback when the passwd lookup fails |
+| `\h`, `\H` | first `/etc/hostname` line (falling back to `$HOSTNAME`, then `ferrum`) |
 | `\w` | logical cwd, abbreviating `$HOME` |
 | `\W` | basename of the logical cwd |
 | `\$` | `#` when the effective uid is 0, `$` otherwise |
@@ -166,12 +166,24 @@ environment or set before the first prompt) can of course have any shape.
 | `\n`, `\s`, `\v`, `\\` | newline, `sh`, `0.1`, backslash |
 | `\[`, `\]` | non-printing markers; ignored |
 
-`USER`, `HOSTNAME` and the `/etc/passwd`/`/etc/hostname` fallbacks are resolved
-only for interactive startup (`sh -i`); `sh -c` and scripts do no prompt work.
-The prompt is plain text: there is no color, right prompt, `PROMPT_COMMAND`,
-command-status decoration, terminal-title update, width truncation or async
-work.  Set `PS1` to change it, for example `PS1='[\?]\$ '`.  PS2 continuation
-editing is still absent.
+The authenticated euid and configured hostname are resolved only for
+interactive startup (`sh -i`); `sh -c` and scripts do no prompt work.  An
+inherited `USER=evil`/`HOSTNAME=evil` no longer chooses `\u`/`\h` when
+`/etc/passwd` or `/etc/hostname` is readable; `login`/`su` additionally build
+the shell environment from the authenticated account rather than passing
+untrusted values through.  The prompt is plain text: there is no color, right
+prompt, `PROMPT_COMMAND`, command-status decoration, terminal-title update,
+width truncation or async work.  Set `PS1` to change it, for example
+`PS1='[\?]\$ '`.  PS2 continuation editing is still absent.
+
+POSIX shells use `/etc/profile`: when `ENV=/etc/profile` is set for an
+interactive dash/BusyBox ash, the profile installs `PS1='\u@\h:\w\$ '` unless
+an explicit `PS1` was already exported.  Dash/BusyBox expand those escapes
+themselves (`getpwuid`/`gethostname`, not the shell's `USER` variable), and
+the initial Linux UTS nodename is read once from `/etc/hostname` so `\h` and
+`/bin/hostname` agree.  `make test-auth` drives the real host dash on a PTY;
+the native shell prompt still starts with the historical `ferrum:` prefix,
+while the kernel monitor prompt remains exactly `ferrum:/# `.
 
 ### `help`
 
@@ -559,8 +571,8 @@ The native shell is **not** bash or zsh parity. Not implemented:
   `shopt`, `set -o` long options, `PROMPT_COMMAND`, zsh modules/glob
   qualifiers/`globstar`, arithmetic `for ((...))`;
 * general `trap`/signal handlers: only an EXIT trap exists;
-* a native `fork`, so no PID-isolated subshells, no background builtins or
-  compound commands, and no `$(...)` concurrency;
+* shell-level `fork`/use of `SYS_FORK`, so no PID-isolated subshells, no
+  background builtins or compound commands, and no `$(...)` concurrency;
 * hash tables, indexed arrays, here-strings, `select`, `time`, `times`,
   `ulimit`, `readonly -f`, `pushd` options beyond the basic stack, full
   POSIX `set -e` errexit-context tracking;

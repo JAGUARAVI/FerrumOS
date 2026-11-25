@@ -71,15 +71,15 @@ free-list metadata lives in free pages: blocks above 8 GiB are created before
 the high identity map, so the allocator must not write to them.  Order bitmaps
 make every free block a testable bit and allow O(1) split/coalesce.
 
-Placement is first-fit from `BITMAP_PREFERRED_PHYS` (32 MiB) with a minimum of
-16 MiB.  It avoids `BootInfo`, the memory map and the framebuffer, but not the
-16–80 MiB kernel reservation, and does not enforce an 8 GiB upper bound even
-though `pmm::init` precedes `init_high`.  The 16 MiB fallback is also the
-kernel load address and is not excluded, so a guest where the 32 MiB first-fit
-fails can place metadata on the kernel image.  On the usual guest the bitmap
-lands at 32 MiB, typically above the image and stack but inside the kernel
-window.  The linker permits image+stack growth to 80 MiB, so an image past the
-metadata address would collide at boot; keep large tables on the heap.
+Placement is first-fit from `max(BITMAP_PREFERRED_PHYS = 32 MiB, __stack_top)`
+with a minimum of `max(16 MiB, __stack_top)`.  It avoids `BootInfo`, the memory
+map, the framebuffer and (through the stack-top floor) the loaded kernel image
+and its 512 KiB boot stack.  The floor is load-bearing: after the auth slices
+grew the image, `__stack_top` crossed 32 MiB and a 32 MiB first-fit zeroed live
+stack frames during `pmm::init` (triple fault).  The allocator still does not
+enforce an 8 GiB upper bound even though `pmm::init` precedes `init_high`, and
+the metadata lives inside the 16–80 MiB kernel window; the linker permits
+image+stack growth to 80 MiB, so keep large tables on the heap.
 
 **Evidence:** `kernel/src/pmm.rs` (`BITMAP_PREFERRED_PHYS`,
 `BITMAP_MIN_PHYS`, `find_bitmap_region`, `init`, `metadata_bytes`),

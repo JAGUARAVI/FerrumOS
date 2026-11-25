@@ -296,8 +296,8 @@ buffers remain at `LINUX_PATH_MAX`.
 Proof: a static self-exec probe that passes an 8 KiB `FERRUM_BIG` environment
 value exits **42** only when the full value survives, on the laptop's FerrumOS
 image. `make test-exec` (BIOS+UEFI) and `make test-linux` pass on the merged
-kernel. The probe is currently a manual host-side check, not yet a checked-in
-`make` target.
+kernel. The probe is checked in as `tests/linux/argexec_probe.c` and runs in
+`make test-linux`.
 
 The window M1 harness still deliberately supplies prefs through the disposable
 profile's `user.js` and unsets `MOZ_DEFAULT_PREFS`; that is the documented

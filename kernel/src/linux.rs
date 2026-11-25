@@ -1268,6 +1268,20 @@ unsafe fn install_child_stdio(
 /// task pointer is used for descriptor inheritance; the child is enqueued
 /// with interrupts disabled and its explicit stdio is installed before it can
 /// run.  Any failure after `create_user` kills and reaps the child.
+/// POSIX credential/capability inheritance for a new Linux task.  Kernel
+/// spawn callers pass a root parent; a native ring-3 parent passes its own
+/// `Task.cred`, which must not silently become root in the child.
+unsafe fn inherit_linux_parent(dst: *mut sched::Task, src: *mut sched::Task) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    (*dst).cred = (*src).cred;
+    (*dst).nnp = (*src).nnp;
+    (*dst).dumpable = (*src).dumpable;
+    caps_inherit(dst, src);
+    seccomp_inherit(dst, src);
+}
+
 unsafe fn create_linux_task(
     img: NewImage,
     name: &str,
@@ -1301,6 +1315,10 @@ unsafe fn create_linux_task(
     ns_register_task(pid);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
+        // A native parent can spawn a Linux child (SYS_SPAWN_LINUX).  The
+        // child must inherit the parent's POSIX credentials and capability
+        // sets; `create_user` starts every task as root otherwise.
+        inherit_linux_parent(t, parent_task);
         (*t).mmap_next = img.mmap_next;
         (*t).brk_limit = img.brk_limit;
         (*t).mm_held = 1;
@@ -1495,13 +1513,14 @@ pub unsafe fn spawn_dynamic_ex(
     inherit_personality(pid, parent);
     ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
+        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
+        inherit_linux_parent(t, src);
         (*t).mmap_next = mmap_next;
         (*t).brk_limit = ld_base - 0x1000;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
-        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         sched::inherit_fd_table(src, t);
     }
     cpu::restore_flags(flags);
@@ -21907,14 +21926,65 @@ static mut NS_PROC: [NsProc; NS_PROC_MAX] = [NsProc::new(); NS_PROC_MAX];
 static mut NS_BY_SLOT: [i16; NS_TASK_SLOTS] = [-1; NS_TASK_SLOTS];
 static NS_INIT: AtomicBool = AtomicBool::new(false);
 
+/// Read the configured hostname for the initial UTS namespace.  `/etc` is
+/// the source `/bin/hostname` uses; `/disk/etc` is the writable auth seed.
+/// Reading it here keeps a Linux shell's `\h`/`uname -n` consistent with the
+/// native prompt instead of hardcoding `ferrum` when a file says otherwise.
+unsafe fn configured_uts_nodename() -> Option<[u8; nsabi::UTS_LEN + 1]> {
+    for path in ["/etc/hostname", "/disk/etc/hostname"] {
+        let Ok(idx) = crate::vfs::lookup_result(path) else {
+            continue;
+        };
+        let size = crate::vfs::size(idx) as usize;
+        if size == 0 || size > 128 {
+            continue;
+        }
+        let mut raw = [0u8; 128];
+        let mut got = 0usize;
+        while got < size {
+            match crate::vfs::read_at(idx, got as u64, &mut raw[got..size]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
+        }
+        if got == 0 {
+            continue;
+        }
+        let line = raw[..got].split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let mut s = 0usize;
+        let mut e = line.len();
+        while s < e && (line[s] == b' ' || line[s] == b'\t' || line[s] == b'\r') {
+            s += 1;
+        }
+        while e > s
+            && (line[e - 1] == b' ' || line[e - 1] == b'\t' || line[e - 1] == b'\r')
+        {
+            e -= 1;
+        }
+        if e == s {
+            continue;
+        }
+        let n = (e - s).min(nsabi::UTS_LEN);
+        let mut out = [0u8; nsabi::UTS_LEN + 1];
+        out[..n].copy_from_slice(&line[s..s + n]);
+        return Some(out);
+    }
+    None
+}
+
 unsafe fn ns_init() {
     if NS_INIT.load(Ordering::Acquire) {
         return;
     }
     UTS_NS[0].used = true;
     UTS_NS[0].refs = 1;
-    let name = nsabi::DEFAULT_NODENAME;
-    UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    if let Some(name) = configured_uts_nodename() {
+        UTS_NS[0].nodename = name;
+    } else {
+        let name = nsabi::DEFAULT_NODENAME;
+        UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    }
     MNT_NS[0].used = true;
     MNT_NS[0].refs = 1;
     PID_NS[0].used = true;

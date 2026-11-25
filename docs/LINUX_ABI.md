@@ -109,11 +109,12 @@ The initial stack is built by `build_stack` (`kernel/src/linux.rs:838`): `argc`,
 `envp[]`, NULL, then an auxv ending in `AT_NULL`, with `%rsp` 16-byte aligned and strings above the
 pointer arrays. The live vector is 22 pairs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ=4096`,
 `AT_BASE`, `AT_ENTRY`, `AT_UID/EUID/GID/EGID`, `AT_HWCAP`, `AT_HWCAP2`, `AT_PLATFORM="x86_64"`,
-`AT_SECURE=0`, `AT_SYSINFO_EHDR=0`, `AT_MINSIGSTKSZ=0`, `AT_RSEQ_FEATURE_SIZE=0`, `AT_RSEQ_ALIGN=0`,
+`AT_SECURE`, `AT_SYSINFO_EHDR=0`, `AT_MINSIGSTKSZ=0`, `AT_RSEQ_FEATURE_SIZE=0`, `AT_RSEQ_ALIGN=0`,
 `AT_CLKTCK=100`, `AT_RANDOM` (16 bytes from the kernel CSPRNG), `AT_EXECFN`, `AT_NULL`. Notably:
-`AT_UID/EUID/GID/EGID` are emitted as 0 (the kernel has no set-ID exec transition, see §8),
-`AT_HWCAP`/`AT_HWCAP2` are 0, and there is no `AT_SECURE` or vDSO. `AT_PHDR` points at the mapped
-program headers (either `PT_PHDR` or a synthesized copy), and `AT_BASE` is 0 for static images.
+`AT_UID/EUID/GID/EGID` are the real/effective ids after the set-ID transition and `AT_SECURE=1`
+only when S_ISUID/S_ISGID actually changed ids (see §8); `AT_HWCAP`/`AT_HWCAP2` are 0. `AT_PHDR`
+points at the mapped program headers (either `PT_PHDR` or a synthesized copy), and `AT_BASE` is 0
+for static images.
 
 `execve`/`execveat` accept a `#!` script with an optional single argument, read the image through
 the VFS, build the complete new address space first, and switch to it only on success; a failed exec
@@ -322,8 +323,10 @@ reboot.
   `/.ns<N>/...`. `mount` materializes the target below that tree, so the native shell and
   sibling namespaces cannot reach it through normal paths. `umount2` detaches a namespace-owned
   mount when no other namespace references it, otherwise hides the path in this namespace. Only
-  block-device sources (FFS2, FAT32), flags 0 or `MS_RDONLY`, and no `/proc`, `/dev`, `/.ns` or
-  nested-private targets are accepted; there is no tmpfs/proc/bind/remount/move-mount.
+  block-device sources (FFS2, FAT32), `MS_RDONLY`/`MS_NOSUID`/`MS_NOEXEC`, and no `/proc`, `/dev`,
+  `/.ns` or nested-private targets are accepted; there is no tmpfs/proc/bind/remount/move-mount.
+  The two policy bits are stored in the mount record and enforced by the VFS (`noexec` refuses
+  exec, `nosuid` suppresses the setuid/setgid exec transition).
   `/proc/self/mounts` and `mountinfo` report the global mount table, not the private view.
   Absolute symlink targets resolve in the shared VFS and can escape the private view;
   `/proc/self/exe` can reveal the internal alias path. `setns(CLONE_NEWNS)` switches only the
@@ -627,21 +630,34 @@ Evidence: `kernel/src/procfs.rs:45-190`, `kernel/src/sysfs.rs:1-60`,
 
 Classic DAC credentials are per task: real/effective/saved/fs uid and gid, up to 16 supplementary
 groups (`NGROUPS_MAX`) and a per-process umask. A task starts as root (uid/gid 0, umask 022).
-`fork`/`clone` copy the block; `execve` leaves it unchanged (there is **no set-ID exec transition**:
-S_ISUID/S_ISGID bits are stored and cleared on `chown`, but `AT_SECURE` is 0 and
-`AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` are always 0). `setuid`, `setgid`, `setreuid`, `setregid`,
-`setresuid`, `setresgid`, `getresuid`, `getresgid`, `getgroups`, `setgroups`, `setfsuid`, `setfsgid`
-and `umask` are live. set-ID calls broadcast to every live task of the thread group; `fsuid`/`fsgid`
-are per-thread and are what the VFS checks. `setfsuid`/`setfsgid` always return the previous id (no
+`fork`/`clone` copy the block. `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`,
+`setresgid`, `getresuid`, `getresgid`, `getgroups`, `setgroups`, `setfsuid`, `setfsgid` and `umask`
+are live. set-ID calls broadcast to every live task of the thread group; `fsuid`/`fsgid` are
+per-thread and are what the VFS checks. `setfsuid`/`setfsgid` always return the previous id (no
 errno path) and allow a change when the new id matches real/effective/saved/fs or the thread has
 `CAP_SETUID`/`CAP_SETGID`.
+
+`execve` now performs the Linux set-ID transition after ELF validation and before installing the
+new image: an executable S_ISUID sets euid/suid to the file uid (and fsuid), S_ISGID with the
+group-exec bit sets egid/sgid (and fsgid), and the stack publishes the real/effective ids and
+`AT_SECURE=1`. `no_new_privs` and a `nosuid` mount suppress both bits; a `#!` script never
+elevates (the interpreter is not the exec target). Native spawn/exec implements the same
+setuid/setgid rule for `/disk/bin/{su,passwd}` (04755). There are still no file capabilities in
+exec, no `rootid`, and no `nosuid` inheritance from a parent mount namespace beyond the mount
+record itself.
+
+A native parent that calls `SYS_SPAWN_LINUX` now passes its own credential block, capability sets,
+`no_new_privs` and seccomp chain into the Linux child instead of silently starting it as root.
 
 VFS permission checks implement owner/group/other mode bits, sticky directories, root bypass
 (execute still needs an x bit), ACL-based access when `system.posix_acl_access` is present, and a
 corrupt ACL denies rather than falling back to mode bits. The initrd carries `/etc/passwd`,
 `/etc/group` and `/etc/nsswitch.conf` with `passwd: files` / `group: files`; the default database
-has `root` and `ferrum` (1000/1000). There is no login, `su`, PAM, `/etc/shadow`, password
-authentication or writable user database.
+has `root` and `ferrum` (1000/1000). The writable FFS2 `/disk/etc` seed adds `/etc/shadow` (0600
+root:root, Argon2id v19), `/etc/pam.d/*` data and `/etc/hostname`; `login`, `su` and `passwd`
+authenticate against it. The PAM-shaped file is parsed by a bounded static evaluator; there is no
+libpam ABI, `dlopen`, `.so` module, `pam_exec`, writable user DB beyond the seed or `/etc` bind
+mount (`/etc` itself remains the read-only initrd).
 
 Capabilities: `capget`/`capset` implement `_LINUX_CAPABILITY_VERSION_1/2/3` and the version-0
 preferred-version write-back over five per-thread sets (effective, permitted, inheritable, bounding,
@@ -651,9 +667,15 @@ the caller. `capset` enforces effective ⊆ permitted, inheritable growth only i
 `P(inheritable) | P(permitted)`, and no growth without `CAP_SETPCAP` (`EPERM`). Sets are inherited
 across `fork`/`clone` and recomputed at exec as a kernel without file capabilities does: euid 0
 gets `P = E = bounding`, a non-root exec keeps only ambient, and the thread keyring is cleared.
-The same state backs `PR_CAPBSET_READ`/`PR_CAPBSET_DROP` and `PR_CAP_AMBIENT`. Most other
-privileged checks in the kernel still test `euid == 0` rather than a capability; there are no file
-capabilities, securebits, `PR_SET_KEEPCAPS`, user namespaces or LSM.
+The same state backs `PR_CAPBSET_READ`/`PR_CAPBSET_DROP`, `PR_CAP_AMBIENT`,
+`PR_SET_KEEPCAPS`/`GET`, and `PR_SET_SECUREBITS`/`GET` (NOROOT, NO_SETUID_FIXUP, KEEP_CAPS,
+NO_CAP_AMBIENT_RAISE and their locked bits). Exec applies KEEPCAPS for a setuid transition and
+clears ambient; `/proc/<pid>/status` reports CapInh/Prm/Eff/Bnd/Amb, NoNewPrivs and Seccomp. The
+VFS `AuthView` consults the live effective set through `vfs::set_capability_provider`, installed
+once in `linux::init`, so `capset`-dropped DAC capabilities are enforced (synthetic views such as
+`access(2)`'s real-uid credential use the classic fsuid/euid mapping instead of leaking the
+caller's caps). There are no file capabilities, user namespaces or LSM; many other privileged
+checks still test `euid == 0`.
 
 Keyrings: `add_key`, `request_key` and `keyctl` run on a bounded static table with `user` and
 `keyring` types. Limits are 64 keys globally, 32 keys and 16 KiB per uid (`EDQUOT`), a 64-byte
@@ -837,7 +859,7 @@ Notable live calls with bounded contracts (all detailed in §3–§11): `clone` 
 `eventfd`/`timerfd`/`epoll` (fixed slots), `openat2` (resolve subset; `RESOLVE_CACHED` is an
 accepted hint), `memfd_create` (16 MiB), `fallocate` (no preallocation),
 `sendfile`/`splice`/`tee`/`copy_file_range` (copy, not zero-copy), `process_vm_*` (1024 iovecs, 64
-MiB), `pidfd_*` (leader-only), `mount`/`umount2` (block sources, `MS_RDONLY` or 0),
+MiB), `pidfd_*` (leader-only), `mount`/`umount2` (block sources, `MS_RDONLY`/`MS_NOSUID`/`MS_NOEXEC`),
 `unshare`/`setns` (mount/UTS/PID/IPC only), and the keyring/mqueue/SysV tables above.
 
 Evidence: `tests/linux/syscall-matrix.tsv` header and summary line,

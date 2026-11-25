@@ -15,10 +15,12 @@
 //! * [`pam`] - bounded `/etc/pam.d/{login,su,passwd}`-shaped parser and
 //!   Linux-PAM control evaluator for the static module set.
 //!
-//! Scope honesty: these are primitives plus host tests.  `login`, `su`,
-//! `passwd`, the kernel credential/session/audit syscalls, a writable `/etc`
-//! and setuid exec are not implemented here.  Guest authentication remains
-//! explicitly blocked; see [`pam::GUEST_AUTH_BLOCK`].
+//! Scope honesty: these are primitives.  The integrated image wires them into
+//! native `login`, setuid `/disk/bin/su` and `/disk/bin/passwd`, the kernel
+//! 98-101 credential/session/audit calls and the writable `/disk/etc` seed.
+//! This module does not provide a libpam ABI, dlopen, LSM, TPM/keychain or
+//! user namespaces.  The PAM-shaped parser is host-tested data, not a guest
+//! PAM execution engine; see [`pam::GUEST_AUTH_BLOCK`].
 
 pub mod argon2;
 pub mod blake2b;

@@ -134,7 +134,9 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1fda000` and `__kernel_end` `0x1f5a000` (12,559,616 bytes). Do not
+  `0x2016000` and `__kernel_end` `0x1f96000` (12,790,304 bytes); the stack
+  now crosses the old 32 MiB PMM metadata preference, so `pmm::init` floors
+  its bitmap search at `__stack_top`. Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -160,8 +162,10 @@ The user's explicit steering for this repository:
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code has two entries
   into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
-  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-82
-  (66 retired). Linux tasks use `syscall`/`sysret` with numbers in
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-101
+  (66 retired; 93 and 95-96 are reserved gaps; 83-97 are native
+  fork/threads/memory; 98-101 are the auth credential/session/audit/peercred
+  block; 102-127 reserved). Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
 - Native user images have three shapes: legacy static `ET_EXEC` at
@@ -271,13 +275,24 @@ The user's explicit steering for this repository:
   with sticky directories and root execute-bit semantics.  FFS2 persists
   mode/uid/gid through its inode codec, FAT32 cannot persist metadata,
   and memfs/initrd metadata is volatile.  `/etc/passwd`,
-  `/etc/group` and NSS `files` are read-only initrd data.  Five per-thread
-  Linux capability sets, `capget`/`capset`, xattrs and POSIX ACL
-  storage/inheritance and ACL-aware VFS checks are implemented; capabilities
-  do not replace the classic DAC `euid == 0` checks.  Quotas, login/su/PAM/
-  shadow, a writable user database, audit and LSM labels remain absent.  See
-  `docs/SECURITY.md`; test with `tests/linux/perm_probe.c`,
-  `tests/linux/sec_probe.c` and `tests/linux/passwd_probe.c`.
+  `/etc/group` and NSS `files` are read-only initrd data; the writable auth
+  database is the FFS2 `/disk/etc` seed (`shadow` 0600 root:root, Argon2id
+  v19 m=31 MiB t=3 p=1 in the TCG profile).  Five per-thread Linux capability
+  sets, `capget`/`capset`, xattrs and POSIX ACL storage/inheritance and
+  ACL-aware VFS checks are implemented; the VFS `AuthView` reads the live
+  effective set through a provider installed by `linux::init`, so a `capset`
+  drop is observed.  Native `Principal`/`ProcessCred`/`ThreadCred`/`Authority`
+  side tables, sessions and a kernel audit ring are exposed at native
+  98-101; Linux `execve` applies setuid/setgid bits, suppresses them under
+  `no_new_privs`/`nosuid`, publishes real `AT_UID/EUID/GID/EGID/AT_SECURE`,
+  and `prctl` supports KEEPCAPS/securebits/ambient.  `login`, `su` and
+  `passwd` use the shadow/Argon2id userland; `/disk/bin/{su,passwd}` are
+  04755 and native setuid exec is tested.  There is no libpam ABI/dlopen, LSM,
+  user namespace, TPM/keychain, tamper-proof audit or claimed security
+  parity; the serial console still starts as an unauthenticated root shell.
+  See `docs/SECURITY.md`; test with `tests/linux/perm_probe.c`,
+  `tests/linux/sec_probe.c`, `tests/linux/passwd_probe.c`,
+  `tests/auth/run.sh`, `make test-auth` (credprobe/shadowprobe).
 - Freestanding native userland now includes `id`, `whoami`, `date`, `uname`,
   `env`, `sleep`, `df`, `free`, `ps`, `ifconfig`, `hostname`, `uptime`,
   `mount` and `umount` in addition to the shell, browser and probes.  These
@@ -355,8 +370,8 @@ The user's explicit steering for this repository:
   `0xFFFF_C100_0000_0000`.
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
-  ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1fda000 in this worktree). Check `nm` after drivers and keep large
+  ~12.2 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  0x2016000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`

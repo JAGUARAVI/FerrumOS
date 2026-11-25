@@ -1,11 +1,12 @@
 // shadowprobe: native self-test for the FerrumOS shadow/auth primitives.
 //
-// This is a probe, not login.  It proves the clean-room BLAKE2b/Argon2id
-// vectors, PHC round-trip/verify, shadow lock/expiry rules, strict parsing and
-// a guest tmp+rename update.  The native ABI has no fsync/directory-fsync, so
-// the guest update is *not* crash-durable evidence; FFS2 COW metadata is the
-// current backstop.  Real login/su/passwd and kernel credential/session
-// syscalls are out of scope for this program.
+// This is a primitives probe, not login.  It proves the clean-room
+// BLAKE2b/Argon2id vectors, PHC round-trip/verify, shadow lock/expiry rules,
+// strict parsing and a guest tmp+rename update.  The native ABI has no
+// fsync/directory-fsync, so the guest update is *not* crash-durable evidence;
+// FFS2 COW metadata is the current backstop.  The integrated image's
+// login/su/passwd use these primitives; they are exercised separately by
+// `/bin/authpty` and `make test-auth`.
 #![no_std]
 #![no_main]
 

@@ -1,11 +1,12 @@
 // authprobe: parse the fixed M1 PAM-shaped service records and exercise the
 // control evaluator with a fail-closed handler.
 //
-// Compile-only guest probe: it does not authenticate anyone.  The kernel
-// credential/session/audit syscalls, setuid exec, writable /etc and the
-// login/su/passwd programs do not exist in this pass.  Evaluation with a
-// handler that ignores every module must deny, which is the intended
-// fail-closed property.
+// Parser probe: it does not authenticate anyone.  The kernel
+// credential/session/audit syscalls (native 98-101), setuid exec and
+// login/su/passwd exist in the integrated image and are tested by
+// `/bin/authpty`; this probe remains the bounded PAM-shaped parser/evaluator
+// check.  Evaluation with a handler that ignores every module must deny,
+// which is the intended fail-closed property.
 #![no_std]
 #![no_main]
 

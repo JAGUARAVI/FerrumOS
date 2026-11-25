@@ -14,8 +14,14 @@ At the tree used for this consolidation:
   `0x1f5a000` and `__stack_top` `0x1fda000` (12,559,616-byte kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..82 (66 retired), with vDSO v3, batched I/O and
-  registered poll sets.
+- Native ABI numbers 0..101 (66 retired, 93/95-96 reserved), with vDSO v3,
+  batched I/O, registered poll sets, COW fork, native threads/join/detach,
+  native futex, `mprotect` guard pages and the auth block 98-101 (`cred`,
+  `session`, `audit`, `peercred`).  Native `Principal`/`ProcessCred`/
+  `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
+  and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
+  Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is
+  not libpam/LSM/userns or multi-tenant security parity.
 - Linux ABI matrix: 379 table entries, 332 live, 47 `ENOSYS`, 276 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
@@ -87,9 +93,12 @@ contract, not a score.
 Native **static-PIE and dynamic linking M1 are merged** (`9d0181ec`): static
 `ET_EXEC`, kernel-relocated static-PIE `ET_DYN`, and dynamic `ET_DYN` through
 `/bin/ld-ferrum` with page-aligned SysV-hash DSOs and eager/lazy relocation
-tests.  Native fork and threads are still absent.  The 2026-11-24 research audit
+tests.  Native fork and threads are merged as well (`b1672560`, integrated
+here): COW address spaces, blocking wait/join, per-thread TLS/FS base, native
+futex, demand-zero stacks and guard pages, proven by `make test-nativefork`
+(BIOS+UEFI).  The 2026-11-24 research audit
 (`/tmp/ferrum-native-research/NATIVE_ABI_PLAN.md`) reviewed the isolated
-prototypes and recommends a land-and-harden order:
+prototypes and recommended this order:
 
 - Fork first: COW address space, fd-table copy, fresh vDSO, wait status.  The
   prototype measured 4 MiB COW fork at ~1.52x the Linux control, with the
@@ -105,10 +114,11 @@ prototypes and recommends a land-and-harden order:
   rustc-produced DSOs.  Current support is bounded to page-aligned SysV-hash
   RELA objects with `NONE/RELATIVE/64/GLOB_DAT/JUMP_SLOT`; eager binding is
   default, lazy is opt-in, load bases are fixed and `dlopen` is absent.
-- Proposed numbering: freeze prototype 83-90 (`fork`, `thread_create`,
-  `thread_join`, `thread_detach`, `gettid`, `set_tls`, `get_tls`,
-  `mmap_lazy`); reserve 91 `thread_exit`, 92 `futex`, 93 `mmap_at`,
-  94 `mprotect`, 95 `pread64`, 96 `msync`, 97-127 reserved.  Never reuse 66.
+- Landed numbering: 83-90 (`fork`, `thread_create`, `thread_join`,
+  `thread_detach`, `gettid`, `set_tls`, `get_tls`, `mmap_lazy`), 91
+  `thread_exit`, 92 `futex`, 94 `mprotect`, 97 `thread_join_timeout`; 93 and
+  95-96 remain reserved.  98-101 are the auth block (`cred`, `session`,
+  `audit`, `peercred`).  Never reuse 66.
 - Acceptance: matched native-vs-Linux fork/thread benchmarks, BIOS+UEFI
   native suites, `make test`, `test-smp`, `test-pmm`, `verify`; no Linux
   ld.so/glibc/`dlopen`/DSO-TLS parity, native ASLR, native SMP scaling or
@@ -173,7 +183,10 @@ prototypes and recommends a land-and-harden order:
 
 ## P7 — userland and system
 
-- PID 1, login/PAM/shadow, writable home directories and session management.
+- PID 1, libpam-compatible modules, a PAM guest stack, LSM and writable home
+  directories.  Local shadow login/su/passwd and a bounded native session
+  exist (`/disk/etc`, `make test-auth`); the console still starts as root and
+  `/etc` is not a bind mount.
 - Service supervision exists (`svcd`/`svc`) but is not systemd/PID 1.
 - Package management is a local `.fpkg` format; remote repositories,
   signatures and dependency solving are absent.

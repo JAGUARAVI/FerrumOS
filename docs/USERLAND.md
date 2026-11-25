@@ -19,24 +19,27 @@ Evidence: `user/build.sh`, `user/validate.sh`, `user/user.ld`,
 ## Image placement and startup
 
 `make` packs validated programs into the read-only embedded initrd as
-`/bin/<name>` (53 binaries in the current source tree; `js` is built
-separately for `/disk/bin/js`) plus this `/etc` set. The
-initrd is a compressed FINITRD2/LZ4 container with at most 128 entries,
-63-byte names and a 16 MiB decompressed cap.
+`/bin/<name>` (all `user/programs/*.rs` except the setuid auth pair; `js` and
+the Wayland/D-Bus tools are built separately for `/disk/bin`) plus this `/etc`
+set. The initrd is a compressed FINITRD2/LZ4 container with at most 128
+entries, 63-byte names and a 16 MiB decompressed cap.
 
 | Path | Contents |
 |---|---|
-| `/bin/<name>` | every validated `user/programs/*.rs` binary |
+| `/bin/<name>` | validated `user/programs/*.rs` binaries, including `login` and `authpty` |
 | `/etc/motd`, `/etc/version` | boot text and version string |
 | `/etc/passwd`, `/etc/group` | read-only NSS `files` database |
-| `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname` | name service and hostname |
+| `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname` | name service and configured hostname |
 | `/etc/os-release`, `/etc/shells` | identification, native shell path |
-| `/etc/profile` | `PATH=/bin:/disk/bin`, `HOME=/root` as data; not sourced automatically by the native shell |
+| `/etc/profile` | PATH/HOME data plus an interactive POSIX `PS1='\u@\h:\w\$ '` when no explicit prompt is exported |
 | `/home`, `/home/ferrum` | empty home directories |
 
 `/tmp` is heap-backed and volatile; `/disk` is the persistent FFS2 data
 partition. Large or test-injected programs (`/disk/bin/js`, D-Bus binaries,
-Wayland/desktop fixtures) live on FerrumFS.
+Wayland/desktop fixtures) live on FerrumFS.  `/disk/bin/su` and
+`/disk/bin/passwd` are seeded 04755 root:root there because the initrd has no
+mode bits; `/disk/etc` carries the writable auth seed (`shadow` 0600,
+`passwd`, `group`, `pam.d/*`, `hostname`).
 
 The kernel shell starts programs with `run PATH ARGS...` (foreground; waits
 and prints the exit status) or `spawn PATH ARGS...` (background; prints the
@@ -61,6 +64,10 @@ Core utilities:
 | `mount`, `umount` | list or mount/unmount `SOURCE TARGET [ro]` through the VFS |
 | `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
 | `sleep` | seconds, applied in 20 ms chunks so signals stay responsive |
+| `login` | shadow + Argon2id console login; creates a session, a fresh login Principal and an interactive shell with a constructed environment |
+| `su [user]` | setuid `/disk/bin/su`; authenticates the target unless a real-root caller, keeps the login Principal, resets the environment |
+| `passwd [user]` | setuid `/disk/bin/passwd`; old-password check for non-root, root reset, fresh CSPRNG salt, Argon2id PHC update through `shadow.tmp`+rename |
+| `authpty` | test probe: drives login/su/passwd and native+POSIX prompts on a real PTY |
 
 Services and larger tools:
 
@@ -105,10 +112,10 @@ bounded DRM ioctl set and dumb-buffer `mmap_fd`; `/dev/input/event0..` returns
 returns `ENXIO` without one. Native AF_UNIX names are a flat kernel namespace,
 so binding creates no filesystem inode, mode or unlink.
 
-Limits: no native `fork`, so a child shares state only through inherited
-descriptors or a passed memfd/SCM_RIGHTS descriptor. No `SO_PEERCRED`/
-`SCM_CREDENTIALS`, netlink, udev, dmabuf/GBM/EGL, libinput or PTY packet
-mode. A `MAP_SHARED` memfd mapping keeps its pages alive after
+Limits: native `fork` gives COW process isolation but there is no native
+`vfork`; state is shared only through inherited descriptors or a passed
+memfd/SCM_RIGHTS descriptor. No `SO_PEERCRED`/`SCM_CREDENTIALS`, netlink, udev,
+dmabuf/GBM/EGL, libinput or PTY packet mode. A `MAP_SHARED` memfd mapping keeps its pages alive after
 `munmap`/close until the object's last reference drops.
 
 Evidence: `kernel/src/pty.rs` (`MAX_PTYS`, `QUEUE`, `LINE_MAX`),
@@ -339,7 +346,9 @@ the native IPC/device path through native entries only. The
 the only ways a native program starts a Linux task.
 
 The native tool set is deliberately small: no editor, archive, mail or
-userland network-configuration tools, and no native fork or threads.
+userland network-configuration tools.  The native ABI does provide `fork`,
+threads and futex; `user/programs/forkprobe.rs` and `threadprobe.rs` are the
+native probes (`make test-nativefork`), not general-purpose userland services.
 
 Evidence: `AGENTS.md` boundary rules; `kernel/src/linux.rs`;
 `user/programs/sh.rs` (`spawn_linux_child`); `user/build.sh`;

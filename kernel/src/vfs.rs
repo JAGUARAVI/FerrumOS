@@ -456,13 +456,24 @@ fn legacy_caps(c: &crate::cred::Cred) -> u64 {
 
 impl AuthView {
     pub fn from_cred(c: &crate::cred::Cred) -> Self {
+        // The installed provider describes the *current thread's* effective
+        // Linux set.  A synthetic credential view (access(2)'s real uid,
+        // `faccessat`'s AT_EACCESS swap, an in-kernel ownership check) is not
+        // the caller's live capability context and must fall back to the
+        // classic fsuid/euid mapping; otherwise the provider's
+        // CAP_DAC_OVERRIDE would leak across a deliberate identity override.
+        let caps = if *c == crate::cred::current() {
+            capability_provider().map(|f| f()).unwrap_or_else(|| legacy_caps(c))
+        } else {
+            legacy_caps(c)
+        };
         AuthView {
             fsuid: c.fsuid,
             fsgid: c.fsgid,
             groups: c.groups,
             ngroups: c.ngroups,
             umask: c.umask,
-            caps: capability_provider().map(|f| f()).unwrap_or_else(|| legacy_caps(c)),
+            caps,
         }
     }
 

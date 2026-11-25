@@ -36,7 +36,7 @@ pub const SERVICES: [&str; 3] = ["login", "su", "passwd"];
 
 /// Reason printed by probes and used by future login code until the kernel
 /// credential/session path exists.  Do not turn this into a success message.
-pub const GUEST_AUTH_BLOCK: &str = "guest auth execution blocked: native credential/session/audit syscalls and setuid exec do not exist yet; no login/su/passwd path uses this stack";
+pub const GUEST_AUTH_BLOCK: &str = "guest PAM stack execution blocked: this is a bounded parser/evaluator with host tests only; login/su/passwd call shadow directly, and there is no libpam/dlopen/.so module ABI";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PamType {

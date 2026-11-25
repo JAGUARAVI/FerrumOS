@@ -39,17 +39,20 @@ struct Hash {
 }
 
 fn make_hash(salt: &[u8]) -> Hash {
+    // Match the guest verification profile exactly (31 MiB under TCG); a
+    // 64 MiB fixture hash would exceed the guest work area and make login fail
+    // with WorkTooSmall before any password is checked.
     let cfg = argon2::Config::new(
-        argon2::RECOMMENDED_M_KIB,
-        argon2::RECOMMENDED_T,
-        argon2::RECOMMENDED_P,
+        argon2::GUEST_M_KIB,
+        argon2::GUEST_T,
+        argon2::GUEST_P,
     );
     let words = cfg.work_words().expect("valid argon2 profile");
     let mut work = vec![0u64; words];
     let params = phc::Params {
-        m_kib: argon2::RECOMMENDED_M_KIB,
-        t: argon2::RECOMMENDED_T,
-        p: argon2::RECOMMENDED_P,
+        m_kib: argon2::GUEST_M_KIB,
+        t: argon2::GUEST_T,
+        p: argon2::GUEST_P,
     };
     let mut text = [0u8; phc::MAX_PHC_LEN];
     let len = phc::hash_password(&mut text, PASSWORD, salt, params, &mut work)
@@ -125,8 +128,8 @@ fn main() {
         "auth-seed: {} (shadow {} bytes, argon2id m={} t={} p={}, test password documented)",
         etc.display(),
         shadow.len(),
-        argon2::RECOMMENDED_M_KIB,
-        argon2::RECOMMENDED_T,
-        argon2::RECOMMENDED_P,
+        argon2::GUEST_M_KIB,
+        argon2::GUEST_T,
+        argon2::GUEST_P,
     );
 }

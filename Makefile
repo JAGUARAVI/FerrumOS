@@ -125,10 +125,10 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
@@ -508,6 +508,12 @@ test-nativedyn: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native dynamic linking (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeabi/nativedyn_test.py --uefi
 
+# Native fork + native threads: COW address-space clone, shared-mm threads,
+# per-thread TLS/FS base, join/detach and fork/thread benchmarks.
+test-nativefork: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native fork/threads (BIOS + UEFI)"
+	@set -eu; python3 tests/nativeabi/nativefork_test.py
+
 # Native in-place SYS_EXEC: failure atomicity, argv/envp, fd CLOEXEC handling.
 test-exec: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native in-place exec (BIOS + UEFI)"
@@ -613,6 +619,14 @@ test-threads: $(BIOS_IMG)
 test-security: $(BIOS_IMG) $(HOSTFS_BIN)
 	@echo "== security regression (K-01..K-04, BIOS, TCG)"
 	@set -eu; python3 tests/security/security_test.py
+
+# Auth storage lives on the writable FFS2 partition (/disk/etc/shadow), so
+# both firmware images are exercised, not only BIOS.
+test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
+	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
+	@set -eu; tests/auth/run.sh
+	@echo "== auth login/su/passwd + prompts (PTY, BIOS + UEFI)"
+	@set -eu; python3 tests/auth/auth_test.py
 
 hostfs: $(HOSTFS_BIN)
 
@@ -1114,12 +1128,14 @@ help:
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
 	@echo "  make test-nativedyn native static-PIE/shared-library loader + ABI benchmark (BIOS+UEFI)"
+	@echo "  make test-nativefork native fork/COW/native threads (BIOS+UEFI)"
 	@echo "  make test-fonts    font licenses, families and fontconfig aliases (host)"
 	@echo "  make test-abi-perf native ABI M1: vDSO clock + readv/writev (BIOS)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
 	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
+	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"

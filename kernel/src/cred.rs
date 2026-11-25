@@ -1080,9 +1080,13 @@ pub fn native_set(req: &NativeCredV1, authority_handle: u32) -> Result<(), i32> 
         return Err(NATIVE_EINVAL);
     }
     let a = attach_current().ok_or(NATIVE_ENOMEM)?;
-    if req.principal_id != 0 && req.principal_id != a.pcred.principal {
-        // A principal is an immutable login identity; switching it would need
-        // a new authenticated session, which M1a does not have.
+    if req.principal_id != 0
+        && req.principal_id != a.pcred.principal
+        && !(req.flags & CRED_SET_PRINCIPAL != 0 && req.principal_id == PRINCIPAL_NEW)
+    {
+        // A principal is an immutable login identity.  It changes only through
+        // the explicit `CRED_SET_PRINCIPAL` path implemented below, which
+        // `login` uses after a successful shadow check.
         return Err(NATIVE_EACCES);
     }
     let mut privileged = a.pcred.euid == 0;
@@ -1129,16 +1133,22 @@ pub fn native_set(req: &NativeCredV1, authority_handle: u32) -> Result<(), i32> 
         changed = true;
     }
     if req.flags & CRED_SET_GROUPS != 0 {
-        if !privileged {
-            return Err(NATIVE_EACCES);
-        }
         let n = req.ngroups as usize;
         if n > NGROUPS_MAX {
             return Err(NATIVE_EINVAL);
         }
-        // `setgroups` returns the Linux EINVAL (-22); validate here so the
-        // native ABI only ever sees native errno values.
-        setgroups(&mut c, &req.groups[..n]).map_err(|_| NATIVE_EINVAL)?;
+        if privileged {
+            // A privileged request may carry ids and groups in one SET; the
+            // euid may already have been lowered above, so do not re-check it
+            // through `setgroups`' euid==0 rule.
+            c.groups = [0; NGROUPS_MAX];
+            c.groups[..n].copy_from_slice(&req.groups[..n]);
+            c.ngroups = n as u8;
+        } else {
+            // `setgroups` returns the Linux EINVAL (-22); validate here so
+            // the native ABI only ever sees native errno values.
+            setgroups(&mut c, &req.groups[..n]).map_err(|_| NATIVE_EINVAL)?;
+        }
         changed = true;
     }
     if req.flags & CRED_SET_UMASK != 0 {

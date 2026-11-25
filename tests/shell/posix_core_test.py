@@ -96,6 +96,7 @@ def normalize(data: bytes) -> str:
     lines = [
         line for line in text.splitlines()
         if not line.lstrip().startswith("ffs2: commit gen=")
+        and not line.lstrip().startswith("ffs2: slow commit")
         and not line.lstrip().startswith("ata0m: first DMA write ok")
     ]
     return "\n".join(lines)

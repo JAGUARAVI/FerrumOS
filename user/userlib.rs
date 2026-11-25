@@ -306,6 +306,32 @@ pub unsafe fn syscall5(
     ret as isize
 }
 
+pub unsafe fn syscall6(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: usize;
+    asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        in("r9") a6,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    ret as isize
+}
+
 // Legacy ABI v1 entry points.  The kernel keeps the lean `int 0x80` path for
 // pre-v2 binaries; these helpers let tests compare both entries in one
 // program.
@@ -1676,8 +1702,21 @@ pub fn mmap(len: usize, prot: u32) -> isize {
     unsafe { syscall2(SYS_MMAP, len, prot as usize) }
 }
 
+/// Demand-zero anonymous mapping.  Used by `thread_create` for thread stacks;
+/// ordinary callers should use `mmap`, which materialises pages eagerly.
+pub fn mmap_lazy(len: usize, prot: u32) -> isize {
+    unsafe { syscall2(SYS_MMAP_LAZY, len, prot as usize) }
+}
+
 pub fn munmap(addr: usize, len: usize) -> isize {
     unsafe { syscall2(SYS_MUNMAP, addr, len) }
+}
+
+/// Change page permissions.  M1 native supports `PROT_NONE` on untouched
+/// demand-zero pages (thread-stack guard pages); other transitions return
+/// `ENOTSUP`.
+pub fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
+    unsafe { syscall3(SYS_MPROTECT, addr, len, prot as usize) }
 }
 
 pub fn pipe(fds: &mut [i32; 2]) -> isize {
@@ -2239,6 +2278,329 @@ pub const SYS_POLLSET_WAIT: usize = 81;
 /// `pollset_free(handle)`; native ABI M2.
 pub const SYS_POLLSET_FREE: usize = 82;
 
+// Native process/thread block (additive native ABI entries; never Linux
+// numbers).
+/// `fork()`: child pid in the parent, 0 in the child.
+pub const SYS_FORK: usize = 83;
+/// `thread_create(entry, arg, stack_top, tls_base)` -> tid.
+pub const SYS_THREAD_CREATE: usize = 84;
+/// `thread_join(tid, i32 *status)` -> 0.
+pub const SYS_THREAD_JOIN: usize = 85;
+/// `thread_detach(tid)` -> 0.
+pub const SYS_THREAD_DETACH: usize = 86;
+/// `gettid()`.
+pub const SYS_GETTID: usize = 87;
+/// `set_tls(base)`.
+pub const SYS_SET_TLS: usize = 88;
+/// `get_tls()`.
+pub const SYS_GET_TLS: usize = 89;
+/// `mmap_lazy(len, prot)`: demand-zero mapping for thread stacks.
+pub const SYS_MMAP_LAZY: usize = 90;
+/// `thread_exit(code)`: exit only the calling worker thread.
+pub const SYS_THREAD_EXIT: usize = 91;
+/// `futex(addr, op, val, timeout_ms, addr2, nr)`.
+pub const SYS_FUTEX: usize = 92;
+/// `mprotect(addr, len, prot)`; PROT_NONE guard pages in M1.
+pub const SYS_MPROTECT: usize = 94;
+/// `thread_join_timeout(tid, i32 *status, timeout_ms)`.
+pub const SYS_THREAD_JOIN_TIMEOUT: usize = 97;
+
+pub const ETIMEDOUT: isize = -10;
+pub const ESRCH: isize = -11;
+pub const EDEADLK: isize = -12;
+pub const ENOTSUP: isize = -14;
+
+/// Native `fork`.  The child resumes at the same instruction with the same
+/// registers except `rax == 0`; pages are shared copy-on-write.
+pub fn fork() -> isize {
+    unsafe { syscall0(SYS_FORK) }
+}
+
+pub fn gettid() -> isize {
+    unsafe { syscall0(SYS_GETTID) }
+}
+
+/// Install the caller's IA32_FS_BASE.  TLS data is user-owned; the kernel only
+/// stores the base and restores it on every context switch.
+pub fn set_tls(base: usize) -> isize {
+    unsafe { syscall1(SYS_SET_TLS, base) }
+}
+
+pub fn get_tls() -> isize {
+    unsafe { syscall0(SYS_GET_TLS) }
+}
+
+pub type ThreadFn = extern "C" fn(usize) -> i32;
+
+#[repr(C)]
+struct ThreadStart {
+    func: ThreadFn,
+    arg: usize,
+}
+
+/// One cached thread stack.  `tid` is 0 while the record is free.
+struct StackRec {
+    tid: core::sync::atomic::AtomicUsize,
+    base: core::sync::atomic::AtomicUsize,
+    size: core::sync::atomic::AtomicUsize,
+}
+
+impl StackRec {
+    const fn new() -> Self {
+        StackRec {
+            tid: core::sync::atomic::AtomicUsize::new(0),
+            base: core::sync::atomic::AtomicUsize::new(0),
+            size: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Thread stacks are recycled exactly like a libc pthread stack cache: a
+/// join/detach-free design would otherwise pay `mmap` page-table setup (and a
+/// demand-zero fault) per thread.  Only the default 64 KiB size is cached;
+/// other sizes are unmapped on join.  The free list links blocks through
+/// their first word.
+const THREAD_CACHE_BYTES: usize = 64 * 1024;
+const THREAD_CACHE_TOTAL: usize = THREAD_CACHE_BYTES + 4096; // payload + guard
+const THREAD_CACHE_RECS: usize = 64;
+static STACK_RECS: [StackRec; THREAD_CACHE_RECS] =
+    [const { StackRec::new() }; THREAD_CACHE_RECS];
+static STACK_FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static STACK_LOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn stack_lock() {
+    use core::sync::atomic::Ordering;
+    while STACK_LOCK
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn stack_unlock() {
+    STACK_LOCK.store(0, core::sync::atomic::Ordering::Release);
+}
+
+unsafe fn stack_alloc(payload: usize) -> Option<usize> {
+    use core::sync::atomic::Ordering;
+    if payload != THREAD_CACHE_BYTES {
+        return None;
+    }
+    stack_lock();
+    let head = STACK_FREE.load(Ordering::Relaxed);
+    if head != 0 {
+        // The first word of a cached block is the guard page and faults on
+        // access; linkage lives in the first usable page above it.
+        let next = core::ptr::read_volatile((head + 4096) as *const usize);
+        STACK_FREE.store(next, Ordering::Relaxed);
+    }
+    stack_unlock();
+    if head != 0 { Some(head) } else { None }
+}
+
+unsafe fn stack_release(base: usize, total: usize) {
+    use core::sync::atomic::Ordering;
+    if base == 0 {
+        return;
+    }
+    if total != THREAD_CACHE_TOTAL {
+        let _ = munmap(base, total);
+        return;
+    }
+    stack_lock();
+    let head = STACK_FREE.load(Ordering::Relaxed);
+    core::ptr::write_volatile((base + 4096) as *mut usize, head);
+    STACK_FREE.store(base, Ordering::Relaxed);
+    stack_unlock();
+}
+
+unsafe fn stack_record(tid: usize, base: usize, size: usize) {
+    use core::sync::atomic::Ordering;
+    stack_lock();
+    for r in STACK_RECS.iter() {
+        if r.tid.load(Ordering::Relaxed) == 0 {
+            r.base.store(base, Ordering::Relaxed);
+            r.size.store(size, Ordering::Relaxed);
+            r.tid.store(tid, Ordering::Release);
+            break;
+        }
+    }
+    stack_unlock();
+}
+
+unsafe fn stack_take(tid: usize) -> Option<(usize, usize)> {
+    use core::sync::atomic::Ordering;
+    stack_lock();
+    let mut out = None;
+    for r in STACK_RECS.iter() {
+        if r.tid.load(Ordering::Acquire) == tid {
+            out = Some((
+                r.base.swap(0, Ordering::Relaxed),
+                r.size.swap(0, Ordering::Relaxed),
+            ));
+            r.tid.store(0, Ordering::Release);
+            break;
+        }
+    }
+    stack_unlock();
+    out
+}
+
+/// First ring-3 code of a native thread.  The kernel enters it with
+/// `rdi = *ThreadStart`; it calls the user function and exits the thread with
+/// that return value as the join status.
+extern "C" fn thread_trampoline(start: *const ThreadStart) -> ! {
+    let (f, a) = unsafe { ((*start).func, (*start).arg) };
+    let code = f(a);
+    thread_exit(code as usize)
+}
+
+/// Exit only the calling worker thread; the process and its other threads
+/// continue.  A leader calling this gets EINVAL (use `exit` for the process).
+pub fn thread_exit(code: usize) -> ! {
+    let r = unsafe { syscall1(SYS_THREAD_EXIT, code) };
+    if r < 0 {
+        // A leader cannot exit only itself; fall back to process exit so a
+        // stray call cannot spin forever.
+        exit(code);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Create a native thread that shares the caller's address space and fd table.
+/// The stack is a recycled 64 KiB block when available, otherwise a fresh
+/// `mmap`.  `tls_base` is installed as IA32_FS_BASE; pass 0 for none.
+pub fn thread_create(func: ThreadFn, arg: usize, stack_size: usize, tls_base: usize) -> isize {
+    let payload = if stack_size < 16 * 1024 { 16 * 1024 } else { stack_size };
+    let payload = (payload + 4095) & !4095;
+    let total = payload + 4096;
+    let base = match unsafe { stack_alloc(payload) } {
+        Some(base) => base,
+        None => {
+            let p = mmap_lazy(total, PROT_READ | PROT_WRITE);
+            if p < 0 {
+                return p;
+            }
+            let base = p as usize;
+            // A real guard page: the kernel converts the untouched lazy page
+            // to PROT_NONE, so an overflow faults instead of growing.
+            if mprotect(base, 4096, PROT_NONE) != 0 {
+                let _ = munmap(base, total);
+                return ENOTSUP;
+            }
+            base
+        }
+    };
+    let stack = base + 4096;
+    let top = (stack + payload) & !15usize;
+    // SYS_THREAD_CREATE requires a 16-byte-aligned stack_top; keep the
+    // ThreadStart record inside the stack and pass an aligned pointer.
+    let start_ptr =
+        ((top - core::mem::size_of::<ThreadStart>() - 16) & !15usize) as *mut ThreadStart;
+    unsafe {
+        core::ptr::write(start_ptr, ThreadStart { func, arg });
+    }
+    let tid = unsafe {
+        syscall4(
+            SYS_THREAD_CREATE,
+            thread_trampoline as usize,
+            start_ptr as usize,
+            start_ptr as usize,
+            tls_base,
+        )
+    };
+    if tid < 0 {
+        unsafe { stack_release(base, total) };
+        return tid;
+    }
+    unsafe { stack_record(tid as usize, base, total) };
+    tid
+}
+
+/// Join a native thread and reap its slot.  Writes the thread's i32 return
+/// value when `status` is provided.  The cached stack is returned to the free
+/// list only after the kernel has reaped the task, so it cannot be reused by
+/// a still-running thread.
+pub fn thread_join(tid: usize, status: Option<&mut i32>) -> isize {
+    let ptr = match status {
+        Some(s) => s as *mut i32 as usize,
+        None => 0,
+    };
+    let r = unsafe { syscall2(SYS_THREAD_JOIN, tid, ptr) };
+    if r == 0 {
+        if let Some((base, size)) = unsafe { stack_take(tid) } {
+            unsafe { stack_release(base, size) };
+        }
+    }
+    r
+}
+
+/// Detach a native thread; its slot is reaped automatically when it exits.
+/// The kernel owns the task after detach, so the stack cache cannot be
+/// reclaimed until process exit (same lifetime rule as a detached pthread).
+pub fn thread_detach(tid: usize) -> isize {
+    unsafe { syscall1(SYS_THREAD_DETACH, tid) }
+}
+
+/// Join with a timeout in milliseconds.  `u64::MAX` waits forever; `0` is a
+/// non-blocking probe.  Returns 0, `-ETIMEDOUT`, `-ESRCH`, `-EDEADLK` or
+/// `-EINTR`; the target's raw i32 exit status is written on success.
+pub fn thread_join_timeout(tid: usize, status: Option<&mut i32>, timeout_ms: u64) -> isize {
+    let ptr = match status {
+        Some(s) => s as *mut i32 as usize,
+        None => 0,
+    };
+    let r = unsafe { syscall3(SYS_THREAD_JOIN_TIMEOUT, tid, ptr, timeout_ms as usize) };
+    if r == 0 {
+        if let Some((base, size)) = unsafe { stack_take(tid) } {
+            unsafe { stack_release(base, size) };
+        }
+    }
+    r
+}
+
+pub const FUTEX_WAIT: usize = 0;
+pub const FUTEX_WAKE: usize = 1;
+pub const FUTEX_REQUEUE: usize = 2;
+
+/// Wait while `*addr == val`.  `timeout_ms` is relative; `u64::MAX` blocks
+/// indefinitely.  Returns 0 on wake, `-EAGAIN` when the value differs,
+/// `-ETIMEDOUT` or `-EINTR`.
+pub fn futex_wait(addr: *const u32, val: u32, timeout_ms: u64) -> isize {
+    unsafe {
+        syscall4(
+            SYS_FUTEX,
+            addr as usize,
+            FUTEX_WAIT,
+            val as usize,
+            timeout_ms as usize,
+        )
+    }
+}
+
+/// Wake at most `count` waiters on `addr`; returns the number woken.
+pub fn futex_wake(addr: *const u32, count: u32) -> isize {
+    unsafe { syscall3(SYS_FUTEX, addr as usize, FUTEX_WAKE, count as usize) }
+}
+
+/// Move at most `nr` waiters from `addr` to `addr2` without waking them.
+pub fn futex_requeue(addr: *const u32, addr2: *const u32, nr: u32) -> isize {
+    unsafe {
+        syscall6(
+            SYS_FUTEX,
+            addr as usize,
+            FUTEX_REQUEUE,
+            0,
+            u64::MAX as usize,
+            addr2 as usize,
+            nr as usize,
+        )
+    }
+}
+
 /// Maximum descriptors in one registered poll set.
 pub const POLLSET_MAX_FDS: usize = 64;
 
@@ -2293,6 +2655,7 @@ pub const MFD_ALLOW_SEALING: u32 = 0x0002;
 pub const PROT_READ: u32 = 0x1;
 pub const PROT_WRITE: u32 = 0x2;
 pub const PROT_EXEC: u32 = 0x4;
+pub const PROT_NONE: u32 = 0x0;
 pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 

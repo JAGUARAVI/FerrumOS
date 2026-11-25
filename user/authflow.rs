@@ -23,7 +23,9 @@ pub const SHADOW_TMP: &[u8] = b"/disk/etc/shadow.tmp";
 pub const PASSWD_PATHS: [&[u8]; 2] = [b"/disk/etc/passwd", b"/etc/passwd"];
 pub const GROUP_PATHS: [&[u8]; 2] = [b"/disk/etc/group", b"/etc/group"];
 pub const SHADOW_PATHS: [&[u8]; 2] = [b"/disk/etc/shadow", b"/etc/shadow"];
-pub const HOSTNAME_PATHS: [&[u8]; 2] = [b"/disk/etc/hostname", b"/etc/hostname"];
+// `/etc/hostname` is the configured source read by /bin/hostname; the
+// writable seed is only a fallback so every consumer agrees.
+pub const HOSTNAME_PATHS: [&[u8]; 2] = [b"/etc/hostname", b"/disk/etc/hostname"];
 pub const PROFILE_PATH: &[u8] = b"/etc/profile";
 pub const MAX_ACCOUNT: usize = 64;
 
@@ -283,8 +285,8 @@ pub fn read_password(prompt: &[u8], out: &mut [u8]) -> usize {
     let mut t = Termios::zeroed();
     let have_term = ioctl_ptr(0, TCGETS, &mut t) == 0;
     if have_term {
-        let saved = t;
-        t.c_lflag &= !(ECHO | ECHONL);
+        let mut saved = t;
+        t.lflag &= !ECHO;
         let _ = ioctl_ptr(0, TCSETS, &mut t);
         let n = read_secret(out);
         let _ = ioctl_ptr(0, TCSETS, &mut saved);
@@ -405,7 +407,8 @@ pub fn hash_new_password(
     out: &mut [u8; phc::MAX_PHC_LEN],
 ) -> Option<usize> {
     let mut salt = [0u8; 16];
-    if random(&mut salt) != 0 {
+    // SYS_RANDOM returns the number of bytes written, not 0.
+    if random(&mut salt) != salt.len() as isize {
         return None;
     }
     let params = phc::Params {
@@ -436,8 +439,17 @@ pub fn update_shadow(name: &[u8], new_hash: &[u8]) -> bool {
         Err(_) => return false,
     };
     let today = utc_day();
-    let mut out = String::new();
+    let mut out = [0u8; 8192];
+    let mut olen = 0usize;
     let mut replaced = false;
+    let mut append = |dst: &mut [u8; 8192], n: &mut usize, bytes: &[u8]| -> bool {
+        if *n + bytes.len() + 1 > dst.len() {
+            return false;
+        }
+        dst[*n..*n + bytes.len()].copy_from_slice(bytes);
+        *n += bytes.len();
+        true
+    };
     for line in text.split(|c| c == '\n') {
         if line.is_empty() {
             continue;
@@ -455,18 +467,22 @@ pub fn update_shadow(name: &[u8], new_hash: &[u8]) -> bool {
                     expire: e.expire,
                 };
                 let mut tmp = [0u8; shadow::MAX_LINE];
-                match shadow::write_entry(&entry, &mut tmp) {
-                    Ok(m) => {
-                        out.push_str(core::str::from_utf8(&tmp[..m]).unwrap_or(""));
-                        out.push('\n');
-                        replaced = true;
-                    }
-                    Err(_) => return false,
+                let Ok(m) = shadow::write_entry(&entry, &mut tmp) else {
+                    return false;
+                };
+                if !append(&mut out, &mut olen, &tmp[..m]) {
+                    return false;
                 }
+                out[olen] = b'\n';
+                olen += 1;
+                replaced = true;
             }
             _ => {
-                out.push_str(line);
-                out.push('\n');
+                if !append(&mut out, &mut olen, line.as_bytes()) {
+                    return false;
+                }
+                out[olen] = b'\n';
+                olen += 1;
             }
         }
     }
@@ -477,10 +493,9 @@ pub fn update_shadow(name: &[u8], new_hash: &[u8]) -> bool {
     if fd < 0 {
         return false;
     }
-    let mut data = out.into_bytes();
     let mut off = 0usize;
-    while off < data.len() {
-        let w = write(fd as usize, &data[off..]);
+    while off < olen {
+        let w = write(fd as usize, &out[off..olen]);
         if w <= 0 {
             close(fd as usize);
             let _ = unlink(SHADOW_TMP);
@@ -492,7 +507,7 @@ pub fn update_shadow(name: &[u8], new_hash: &[u8]) -> bool {
     // Policy: 0600 root:root, no granting ACL.
     let _ = chmod(SHADOW_TMP, 0o600);
     let _ = chown(SHADOW_TMP, 0, 0);
-    for b in data.iter_mut() {
+    for b in out.iter_mut() {
         *b = 0;
     }
     if rename(SHADOW_TMP, SHADOW_PATH) != 0 {
@@ -549,10 +564,18 @@ pub fn exec_shell(account: &Account, host: &[u8], argv0: &[u8]) -> ! {
     let mut arg0 = [0u8; 96];
     let an = argv0.len().min(arg0.len());
     arg0[..an].copy_from_slice(&argv0[..an]);
-    let argv = [ExecString {
-        ptr: arg0.as_ptr() as usize,
-        len: an,
-    }];
+    // login/su create an interactive shell; without `-i` the native sh would
+    // read stdin without a prompt.
+    let argv = [
+        ExecString {
+            ptr: arg0.as_ptr() as usize,
+            len: an,
+        },
+        ExecString {
+            ptr: b"-i".as_ptr() as usize,
+            len: 2,
+        },
+    ];
     let rc = exec(&shell[..sl], &argv, &envp);
     println!("auth: cannot execute shell: {}", Dec(rc as i64));
     exit(126);

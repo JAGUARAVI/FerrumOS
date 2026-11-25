@@ -5671,7 +5671,8 @@ fn help_write_list(title: &str, names: &[String]) {
 }
 
 /// Resolve a uid through /etc/passwd for the default prompt.  Only called
-/// once at interactive startup; explicit USER always wins over this fallback.
+/// once at interactive startup.  The authenticated euid wins over `USER`:
+/// an inherited environment variable must not choose the prompt identity.
 fn passwd_name_for_uid(uid: u32) -> Option<String> {
     let data = read_file("/etc/passwd").ok()?;
     for line in data.split(|&b| b == b'\n') {
@@ -6905,33 +6906,38 @@ impl Shell {
         Flow::Normal
     }
 
-    /// Resolve USER/HOSTNAME fallbacks and install the default PS1 once at
-    /// interactive startup.  Reading /etc/passwd and /etc/hostname here keeps
-    /// non-interactive `sh -c` invocations free of that work, and an explicit
-    /// USER/HOSTNAME/PS1 always wins over the defaults.
+    /// Resolve the authenticated user and configured hostname once at
+    /// interactive startup.  `/etc/passwd` for the live euid and
+    /// `/etc/hostname` are authoritative; an inherited USER/HOSTNAME value is
+    /// only a last-resort fallback when those files are unreadable, so an
+    /// untrusted environment cannot spoof the prompt identity.  PS1 itself
+    /// remains a normal override.
     fn init_prompt(&mut self) {
         if self.get_var("PS1").is_none() {
             self.set_var("PS1", DEFAULT_PS1);
         }
         if self.prompt_user.is_empty() {
-            self.prompt_user = match self.get_var("USER").filter(|u| !u.is_empty()) {
-                Some(user) => user.to_string(),
-                None => {
-                    let uid = getuid();
-                    if uid == 0 {
-                        String::from("root")
-                    } else {
-                        passwd_name_for_uid(uid)
-                            .unwrap_or_else(|| format!("uid{}", Dec(uid as i64)))
+            let uid = getuid();
+            self.prompt_user = if uid == 0 {
+                String::from("root")
+            } else {
+                passwd_name_for_uid(uid).unwrap_or_else(|| {
+                    let env = self.get_var("USER").filter(|u| !u.is_empty());
+                    match env {
+                        Some(user) => user.to_string(),
+                        None => format!("uid{}", Dec(uid as i64)),
                     }
-                }
+                })
             };
         }
         if self.prompt_host.is_empty() {
-            self.prompt_host = match self.get_var("HOSTNAME").filter(|h| !h.is_empty()) {
-                Some(host) => host.to_string(),
-                None => configured_hostname().unwrap_or_else(|| String::from("ferrum")),
-            };
+            self.prompt_host = configured_hostname()
+                .or_else(|| {
+                    self.get_var("HOSTNAME")
+                        .filter(|h| !h.is_empty())
+                        .map(|h| h.to_string())
+                })
+                .unwrap_or_else(|| String::from("ferrum"));
         }
     }
 
@@ -6949,17 +6955,11 @@ impl Shell {
                 i += 1;
                 match bytes[i] {
                     b'u' => {
-                        let user = self
-                            .get_var("USER")
-                            .filter(|u| !u.is_empty())
-                            .unwrap_or(self.prompt_user.as_str());
+                        let user = self.prompt_user.as_str();
                         out.push_str(if user.is_empty() { "root" } else { user });
                     }
                     b'h' | b'H' => {
-                        let host = self
-                            .get_var("HOSTNAME")
-                            .filter(|h| !h.is_empty())
-                            .unwrap_or(self.prompt_host.as_str());
+                        let host = self.prompt_host.as_str();
                         out.push_str(if host.is_empty() { "ferrum" } else { host });
                     }
                     b'w' => {

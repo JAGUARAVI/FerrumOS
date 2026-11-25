@@ -116,6 +116,8 @@
 #define CAP_SETGID 6
 #define CAP_SETUID 7
 #define CAP_SETPCAP 8
+#define CAP_DAC_OVERRIDE 1
+#define CAP_DAC_READ_SEARCH 2
 #define CAP_SYS_ADMIN 21
 #define CAP_LAST_CAP 40
 #define CAP_FULL_SET ((1ULL << (CAP_LAST_CAP + 1)) - 1)
@@ -211,6 +213,14 @@ static void test_fsuid(void) {
     }
     check(chmod(path, 0600) == 0, "chmod 0600");
     check(getuid() == 0 && geteuid() == 0, "probe starts as root");
+
+    /* Linux CAP_DAC_OVERRIDE applies regardless of fsuid, so the fsuid
+     * class test only makes sense after dropping the DAC capabilities from
+     * the effective set.  The VFS AuthView now projects the live capset. */
+    check(cap_set(CAP_FULL_SET & ~((1ULL << CAP_DAC_OVERRIDE) |
+                                   (1ULL << CAP_DAC_READ_SEARCH)),
+                  CAP_FULL_SET, 0) == 0,
+          "drop DAC capabilities for the fsuid test");
 
     errno = 0;
     check(syscall(SYS_setfsuid, 1234) == 0, "setfsuid(1234) returns the old fsuid 0");

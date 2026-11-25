@@ -857,8 +857,23 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
         off += bytes;
     }
     let total = align_up(off, PAGE);
-    let meta_pa = find_bitmap_region(bi, cap, total, BITMAP_PREFERRED_PHYS)
-        .or_else(|| find_bitmap_region(bi, cap, total, BITMAP_MIN_PHYS))
+    // The preferred 32 MiB window is below the static kernel stack once the
+    // image+stack grows past it.  `find_bitmap_region` only skips BootInfo,
+    // the memory map and the framebuffer, so floor the search above the
+    // linker's `__stack_top`; otherwise the bitmap zeroing wipes live stack
+    // frames (observed as a triple fault in pmm::init after the auth slices
+    // pushed the image over 32 MiB).
+    extern "C" {
+        static __stack_top: u8;
+    }
+    let stack_top = {
+        let p = core::ptr::addr_of!(__stack_top) as u64;
+        (p + PAGE - 1) & !(PAGE - 1)
+    };
+    let preferred = BITMAP_PREFERRED_PHYS.max(stack_top);
+    let minimum = BITMAP_MIN_PHYS.max(stack_top);
+    let meta_pa = find_bitmap_region(bi, cap, total, preferred)
+        .or_else(|| find_bitmap_region(bi, cap, total, minimum))
         .ok_or("no space for the PMM metadata")?;
 
     // Everything is initially unavailable; usable memory is then freed.
