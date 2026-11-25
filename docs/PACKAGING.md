@@ -370,7 +370,9 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | `/bin/sh`, coreutils (`cat`, `ls`, `grep`, `head`, `tail`, `wc`, `id`, `whoami`, `date`, `uname`, `env`, `sleep`, `df`, `free`, `ps`, `hostname`, `uptime`, `mount`, `umount`), `pkg`, `svcd`/`svc`, `login`, `logind`, `loginctl`, simple framebuffer desktop | initrd | **Base**; not package-replaceable in alpha |
 | `/bin/su`, `/bin/passwd` (04755), `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/pam.d/*` | FFS2 `/disk` seed | **Base image content**; package metadata does not create users |
 | `/bin/js` (native Boa runtime), `/fonts/**`, `/etc/fonts/fonts.conf` | FFS2 `/disk` | **Base image content** |
-| e1000/virtio-net drivers, IPv4/IPv6, DHCP/DNS/NTP, `ifconfig`, `net`, `dhcp`, `ntp` | kernel + initrd | **Base**; the network stack is not an optional package |
+| e1000/e1000e/virtio-net/RTL8139, IPv4/IPv6, boot DHCP/DNS/NTP, one-vector e1000e MSI-X + IPv4 checksum offload, `ifconfig`, `net`, `dhcp`, `ntp` | kernel + initrd | **Base**; the network stack is not an optional package |
+| `/bin/settings`, `/disk/etc/ferrum/settings.conf`, native `SYS_NETCTL`/`SYS_HOSTNAME` | initrd + FFS2 seed | **Base**; no settings daemon or security boundary |
+| AR9271/ath9k_htc M0 scaffold + ClearBSD firmware blob (not in the default image) | `kernel/src/wifi.rs`/`usb_wifi.rs` + `system/firmware` | **Optional/hardware-blocked**; no association or usable netdev interface |
 | In-tree native browser | initrd | **Base** (the shipping `/bin/browser`), not a package |
 | Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package |
