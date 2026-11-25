@@ -12,7 +12,10 @@ IPsec, SACK, TCP timestamps, or general routing/firewall subsystem.
 
 NET-M1a adds a bounded driver model, a low-priority polled `netd` task,
 two-sample carrier debounce and truthful down/up reporting. It does not add
-MSI-X, multi-queue, VLAN, offloads or a second interface.
+MSI-X, multi-queue, VLAN, offloads or a second interface.  NET-M1b adds a
+bounded boot DHCP attempt with a safe fallback, native `SYS_NETCTL` (102) /
+`SYS_HOSTNAME` (103) control, and the `/bin/settings` store/CLI; it still has
+no WiFi, VLAN, MSI-X, offload, IOMMU or physical-NIC validation.
 
 ## Driver layer
 
@@ -66,39 +69,57 @@ preference order e1000/e1000e, then modern virtio-net, then RTL8139, so a
 machine exposing more than one NIC has deterministic behaviour.
 
 `netd` is a BSP-pinned kernel task at scheduler priority 18 (the shell is 5)
-created by `sched::init`. Every 250 ms it drains at most the normal poll budget
-(32 RX frames), reclaims TX completion, samples/debounces link state, logs
-`net: link down` / `net: link up` changes and runs one bounded DHCP attempt
-after a post-boot up edge. Packet and protocol processing never run in IRQ
-context. `net`/`ifconfig` print the actual driver name and link-change
-counters; `pci` lists vendor/device/class/BARs and capability IDs including
-MSI (0x05) and MSI-X (0x11) vector counts.
+created by `sched::init`. Its first schedulable iteration is the boot hook: it
+reads `/disk/etc/ferrum/settings.conf` (bounded 2 KiB), applies the persisted
+hostname through the initial UTS nodename, and either applies `net.mode=static`
+or runs **one** bounded 3000 ms DHCP exchange when the link is up. The kernel
+shell waits up to 6000 ms for this one-shot phase before printing its banner,
+so boot DHCP diagnostics cannot interleave with the first prompt line; the
+wait is capped and the shell starts with the fallback if the attempt/data is
+missing. A down link leaves the attempt pending for the next carrier up edge.
+The attempt is never run from poll/IRQ context; a missing DHCP server leaves
+the documented QEMU fallback in place and prints
+`net: boot DHCP failed: ...`. Every 250 ms after that it drains at most the
+normal poll budget (32 RX frames), reclaims TX completion, samples/debounces
+link state, logs `net: link down` / `net: link up` changes and runs one bounded
+DHCP attempt after a post-boot up edge. Packet and protocol processing never
+run in IRQ context. `net`/`ifconfig` print the actual driver name and
+link-change counters; `pci` lists vendor/device/class/BARs and capability IDs
+including MSI (0x05) and MSI-X (0x11) vector counts.
 
-Boot remains on the static QEMU-user-net configuration. The link-up DHCP hook
-is armed only when the interactive shell starts, so a cable that arrives
-during boot cannot silently replace the documented static default before the
-first prompt. DHCP on a later down/up edge renews an existing lease or runs a
-full DISCOVER/OFFER/REQUEST/ACK, bounded to 3 s and never in IRQ context.
+Boot starts from the static QEMU-user-net configuration as a safe fallback;
+`netd` then attempts DHCP on a real LAN. QEMU user-net leases the same
+`10.0.2.15/24` (`gw 10.0.2.2`, `dns 10.0.2.3`), so the existing serial gates
+keep their addressing. The link-up service is additionally armed when the
+interactive shell starts, so a cable that arrives during boot cannot silently
+replace the fallback before the first prompt. DHCP on a later down/up edge
+renews an existing lease or runs a full DISCOVER/OFFER/REQUEST/ACK, bounded to
+3 s and never in IRQ context. Concurrent exchanges (boot `netd`, shell
+`dhcp`, CLI) are serialised by a bounded in-flight guard.
 
 Evidence: `kernel/src/e1000.rs`, `kernel/src/pci.rs`, `kernel/src/virtio.rs`,
 `kernel/src/virtio_net.rs`, `kernel/src/rtl8139.rs`, `kernel/src/netdev.rs`,
-`kernel/src/net.rs` (`init`, `netd_tick`, `service_link_events`, `link_info`),
-`kernel/src/sched.rs`, `tests/virtio/virtio_net_test.py`,
-`tests/net/net_link_test.py`, `tests/net/rtl8139_test.py`.
+`kernel/src/net.rs` (`init`, `apply_boot_settings`, `netd_tick`,
+`service_link_events`, `link_info`), `kernel/src/sched.rs`,
+`tests/virtio/virtio_net_test.py`, `tests/net/net_link_test.py`,
+`tests/net/rtl8139_test.py`, `tests/net/settings_test.py`.
 
 ## Interface, ARP and link layer
 
 One Ethernet interface (netlink additionally reports a synthetic `lo`), fixed
 MTU 1500 (`MAX_FRAME` 1518), MAC from the NIC.
-At boot the stack installs a QEMU-user-net-compatible static configuration:
+At boot the stack installs a QEMU-user-net-compatible fallback configuration:
 `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, and an IPv6 link-local
-derived from the MAC with a modified EUI-64 IID. DHCP is **not** run at boot;
-`dhcp` replaces the static configuration. A post-boot down/up edge is
-debounced by two samples, increments a bounded change counter, flushes the
-link state and runs the link-up DHCP hook (renew, else full acquisition).
-There is no netlink carrier-event group, VLAN tagging, bonding/bridging or
-promiscuous-mode control. ARP is a fixed 8-entry cache with a 60-second TTL; `net arp` prints it
-and `net arp flush` clears it.
+derived from the MAC with a modified EUI-64 IID. `netd` then runs one bounded
+boot DHCP exchange (3000 ms) when the carrier is up; on a real LAN this
+replaces the fallback, and on QEMU user-net it leases the same address. A
+failure keeps the fallback and is reported. `dhcp`, `dhcp renew`,
+`net set`/`net dhcp` and `/bin/settings net ...` replace it at runtime. A
+post-boot down/up edge is debounced by two samples, increments a bounded change
+counter, flushes the link state and runs the link-up DHCP hook (renew, else
+full acquisition). There is no netlink carrier-event group, VLAN tagging,
+bonding/bridging or promiscuous-mode control. ARP is a fixed 8-entry cache
+with a 60-second TTL; `net arp` prints it and `net arp flush` clears it.
 
 Guest-internal IPv4 loopback is real packet processing: traffic to
 `127.0.0.0/8` or the interface address is fed back through the IPv4 receive
@@ -169,8 +190,32 @@ sets `0.0.0.0`, so resolution fails until a server is configured. `net`
 reports the remaining lease and server.
 
 Evidence: `kernel/src/net.rs` (`dhcp`, `dhcp_renew`, `set_static`,
-`dhcp_lease_info`), `kernel/src/shell.rs` (`dhcp_cmd`, `net_cmd`),
-`tests/net/net_test.py` (DHCP, renew, static set, lease flag checks).
+`dhcp_lease_info`, `netctl_status`), `kernel/src/syscall.rs` (`sys_netctl`),
+`kernel/src/shell.rs` (`dhcp_cmd`, `net_cmd`), `user/programs/settings.rs`,
+`tests/net/net_test.py` (DHCP, renew, static set, lease flag checks),
+`tests/net/settings_test.py` (boot DHCP, CLI, reboot persistence).
+
+## Settings store and control ABI
+
+`/disk/etc/ferrum/settings.conf` is a bounded key=value file
+(`hostname`, `net.mode=dhcp|static`, `net.ip`, `net.prefix`, `net.gw`,
+`net.dns`, `theme`). `/bin/settings` (native ABI v2 only) owns writes: it
+creates `/disk/etc/ferrum` (0755), writes `settings.conf.tmp`, chmods it 0644,
+and renames it over the destination so a crash leaves the old or the new file.
+The CLI commands are `show`, `get KEY`, `set KEY VALUE`, `hostname NAME`,
+`net dhcp`, `net static <ip/prefix> <gw> [dns]`, `theme NAME`, `about` and
+`apply`; `apply` re-reads the store and re-applies hostname + network.
+
+Runtime control uses `SYS_NETCTL` (102): GET snapshot, bounded DHCP and SET
+static, with fixed version/size-checked 40-byte request and 64-byte response
+structs. `SYS_HOSTNAME` (103) GET/SET the initial UTS nodename (root-only for
+SET, 64-byte bound), which is also what Linux `uname(2)` and the native prompt
+read. `netd` applies the persisted hostname/net.mode at boot; the Settings GUI
+is expected to share `user/settings_core.rs` and the same userlib wrappers.
+There is no authenticated settings daemon in M1: the serial console/desktop
+run as root, so this is a convenience/configuration boundary, not a security
+boundary. Persistence is FFS2-backed and verified across a reboot by
+`make test-settings`; an absent store means documented defaults and DHCP.
 
 ## DNS and NTP
 
@@ -463,6 +508,7 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-net`, `test-net-e1000e` | BIOS e1000 (and QEMU 82574L/e1000e): actual driver label, boot `net`, DHCP + renew, static set, 3/3 ping, ARP inspect/flush, HTTP 200, native `nettest` socket path three times, DNS A (when the host resolver is available). |
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 via explicit `-netdev user,id=net0 -device rtl8139,netdev=net0`: driver label, DHCP/ping/HTTP, native socket path, QEMU-monitor link down/up recovery and DHCP-on-link-up. |
 | `make test-net-link` | BIOS+UEFI e1000e and virtio-net: QMP `set_link` down/up transcript, debounced `link down`/`link up`, TX failure while down, DHCP recovery and 3/3 ping after up. |
+| `make test-settings` | BIOS e1000: one disposable image booted twice (defaults/GET/SET, hostname apply via `SYS_HOSTNAME`, bounded DHCP, static apply, invalid-argument exit statuses, store mode 0644/0755, reboot persistence and `netd` boot re-apply), a QMP carrier-down `ENETDOWN` check and a no-DHCP-server boot proving the `ETIMEDOUT` errno and fallback. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |

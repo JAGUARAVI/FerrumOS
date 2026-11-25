@@ -105,7 +105,7 @@ KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
-               $(wildcard user/auth/*.rs) user/authflow.rs \
+               $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
                user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr test-settings \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -733,6 +733,15 @@ test-net: $(BIOS_IMG)
 	    --log $(BUILD)/net-bios.log \
 	    --screenshot $(BUILD)/net-bios.ppm
 
+# NET-M1b settings CLI + store: defaults/GET/SET, hostname via SYS_HOSTNAME,
+# bounded DHCP, static apply, invalid args, reboot persistence and boot
+# re-apply (one image booted twice, then a no-DHCP boot for the timeout/fallback
+# path and a QMP carrier-down ENETDOWN check).
+test-settings: $(BIOS_IMG)
+	@echo "== settings CLI + persistence (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/settings_test.py --image $(BIOS_IMG) \
+	    --log $(BUILD)/settings-bios.log
+
 # virtio 1.0 modern PCI: blk transport, FFS2 mount/read/write, host fsck,
 # persistence and 4Kn logical sectors; BIOS + UEFI.
 test-virtio: test-virtio-blk test-virtio-net
@@ -1137,6 +1146,7 @@ help:
 	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
 	@echo "  make test-net-rtl8139 network end-to-end test on QEMU RTL8139 (BIOS+UEFI)"
 	@echo "  make test-net-link  QMP set_link down/up + DHCP recovery (e1000e/virtio)"
+	@echo "  make test-settings settings CLI/store + reboot persistence (BIOS)"
 	@echo "  make test-virtio-blk virtio 1.0 modern blk + FFS2 512/4Kn (BIOS+UEFI)"
 	@echo "  make test-virtio-net virtio 1.0 modern net DHCP/ping/HTTP (BIOS+UEFI)"
 	@echo "  make test-virtio     both virtio driver suites"

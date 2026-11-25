@@ -59,10 +59,11 @@ Core utilities:
 | `sh` | native POSIX-style shell; see [SHELL.md](SHELL.md) |
 | `cat`, `head`, `tail`, `wc`, `grep`, `ls` | file filters; `ls [-a] [-l] [path...]` lists the native 32-entry readdir window; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
 | `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
-| `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, hostname, uptime/task count, environment, initrd/argv demos |
+| `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, `SYS_HOSTNAME` nodename, uptime/task count, environment, initrd/argv demos |
 | `df`, `free`, `ps` | mounts/free space, physical-memory accounting, task list |
 | `mount`, `umount` | list or mount/unmount `SOURCE TARGET [ro]` through the VFS |
 | `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
+| `settings` | native settings CLI/store: `show`, `get`, `set`, `hostname`, `net dhcp|static`, `theme`, `about`, `apply`; see below |
 | `sleep` | seconds, applied in 20 ms chunks so signals stay responsive |
 | `login` | shadow + Argon2id console login; creates a session, a fresh login Principal and an interactive shell with a constructed environment |
 | `su [user]` | setuid `/disk/bin/su`; authenticates the target unless a real-root caller, keeps the login Principal, resets the environment |
@@ -87,6 +88,24 @@ Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
 `nativeabi`, `nettest`, `fragtest`, PTY/shell/security probes) ship in the
 initrd but are
 not a stable CLI.
+
+### Settings store and GUI contract
+
+`/bin/settings` and the Settings GUI share `user/settings_core.rs`. The store
+is `/disk/etc/ferrum/settings.conf` (bounded key=value, atomic
+`settings.conf.tmp` + rename, file 0644, directory 0755) with keys
+`hostname`, `net.mode=dhcp|static`, `net.ip`, `net.prefix`, `net.gw`,
+`net.dns`, `theme`. Defaults are `hostname=ferrum`, `net.mode=dhcp`,
+`10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3`, `theme=ferrum`.
+
+`settings_core` exposes `Settings::{defaults,load/save via load_settings and
+save_settings,get,set}`, `parse_settings`, `serialize_settings`, IPv4/prefix
+helpers and `SETTINGS_KEYS`. Runtime application is native-ABI only:
+`userlib` `netctl_get`, `netctl_dhcp`, `netctl_set` and `hostname_get`,
+`hostname_set` (`SYS_NETCTL` 102 / `SYS_HOSTNAME` 103; fixed 40/64/80-byte
+structs). A GUI must use those wrappers, not raw pointers, and must not claim
+an authentication boundary: M1 has no settings daemon and the console/desktop
+run as root. `netd` re-applies persisted hostname/net.mode at boot.
 
 Evidence: first doc comment and argument parsing of each
 `user/programs/*.rs`; `Makefile`; `tools/mkinitrd.py`.

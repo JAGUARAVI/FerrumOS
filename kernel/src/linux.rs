@@ -22970,6 +22970,41 @@ unsafe fn ns_uname_domain(out: &mut [u8; 65]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native hostname bridge (`SYS_HOSTNAME`, 103)
+// ---------------------------------------------------------------------------
+
+/// Read the initial UTS namespace nodename as a NUL-padded 64-byte field.
+/// Shared by native tasks and Linux `uname(2)` so `/bin/hostname`, the native
+/// prompt and a Linux shell agree after `settings hostname`/boot apply.
+pub fn initial_hostname(out: &mut [u8; 65]) -> usize {
+    unsafe {
+        ns_init();
+        let mut buf = [0u8; 65];
+        ns_uname_nodename(&mut buf);
+        *out = buf;
+    }
+    out.iter().position(|&b| b == 0).unwrap_or(out.len())
+}
+
+/// Replace the initial UTS namespace nodename (already validated and bounded
+/// by `SYS_HOSTNAME`).  No namespace is created; existing tasks in the initial
+/// namespace observe the new value through `uname(2)`.
+pub fn set_initial_hostname(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > nsabi::UTS_LEN {
+        return false;
+    }
+    unsafe {
+        ns_init();
+        let field = &mut UTS_NS[0].nodename;
+        for b in field.iter_mut() {
+            *b = 0;
+        }
+        field[..value.len()].copy_from_slice(value);
+    }
+    true
+}
+
 
 // ---------------------------------------------------------------------------
 // System V IPC / POSIX message queue syscall entry points

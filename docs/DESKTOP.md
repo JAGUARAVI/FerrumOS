@@ -199,6 +199,21 @@ it, and it owns its close box and keyboard lifecycle. The shell's fixed `Kind`
 enum contains Clock, Text, About, System, Cheats, Notes and Browser; the
 Browser arm only spawns the external client.
 
+### Settings GUI contract (CLI/store side landed)
+
+The native network-control/settings CLI slice provides the contract a separate
+Settings GUI stream consumes; this tree does not contain the Settings window.
+`user/settings_core.rs` is the shared store/parser (keys `hostname`,
+`net.mode=dhcp|static`, `net.ip`, `net.prefix`, `net.gw`, `net.dns`, `theme`;
+defaults `ferrum`/dhcp/`10.0.2.15`/24/`10.0.2.2`/`10.0.2.3`; atomic
+`/disk/etc/ferrum/settings.conf` plus `.tmp`+rename, 0644 in a 0755 directory).
+Runtime application is native ABI only: userlib `netctl_get`, `netctl_dhcp`,
+`netctl_set` (`SYS_NETCTL` 102) and `hostname_get`, `hostname_set`
+(`SYS_HOSTNAME` 103), with fixed version/size-checked structs. `netd` applies
+the persisted hostname and `net.mode` at boot; there is no authenticated
+settings daemon in M1, so a Settings window must not present itself as a
+security boundary.
+
 ### Terminal
 
 Each Ferrum Terminal window opens `/dev/ptmx`, reads the slave number with

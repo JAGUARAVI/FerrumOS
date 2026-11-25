@@ -19,6 +19,9 @@ const PROMPT: &str = "\x1b[1;36mferrum\x1b[0m:\x1b[1;34m/\x1b[0m# ";
 extern "C" fn _unused() {}
 
 pub extern "C" fn run() -> ! {
+    // Wait (bounded) for netd's boot settings/DHCP phase before the banner so
+    // its diagnostics are not interleaved with the first prompt.
+    crate::net::boot_wait();
     crate::kprintln!();
     crate::kprintln!("\x1b[1;37mWelcome to the FerrumOS shell.\x1b[0m");
     crate::kprintln!("Try \x1b[1;33mhelp\x1b[0m, \x1b[1;33mrun /bin/hello\x1b[0m, \x1b[1;33mbench\x1b[0m, or \x1b[1;33mselftest\x1b[0m.");

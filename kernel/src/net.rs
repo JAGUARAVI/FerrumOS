@@ -753,6 +753,16 @@ struct NetState {
     link_dhcp_busy: bool,
     dhcp_on_link_up: bool,
     link_service_armed: bool,
+    /// One-shot boot settings apply and bounded DHCP attempt.  `netd` owns
+    /// both (schedulable task context); see `apply_boot_settings` below.
+    boot_settings_applied: bool,
+    boot_dhcp_pending: bool,
+    /// `netd` has finished the one-shot boot settings/DHCP phase.  The shell
+    /// waits (bounded) for this before printing its banner, so boot DHCP
+    /// diagnostics cannot interleave with the first prompt line.
+    boot_net_ready: bool,
+    dhcp_attempts: u32,
+    dhcp_failures: u32,
     link_tracker: LinkTracker,
     mac: [u8; 6],
     ip: u32,
@@ -847,6 +857,11 @@ impl NetState {
             link_dhcp_busy: false,
             dhcp_on_link_up: true,
             link_service_armed: false,
+            boot_settings_applied: false,
+            boot_dhcp_pending: false,
+            boot_net_ready: false,
+            dhcp_attempts: 0,
+            dhcp_failures: 0,
             link_tracker: LinkTracker::new(),
             mac: [0; 6],
             ip: 0,
@@ -1504,6 +1519,10 @@ pub fn init() -> bool {
                 n.gw = ipv4(10, 0, 2, 2);
                 n.dns = ipv4(10, 0, 2, 3);
                 n.dev = nic;
+                // `netd` applies `/disk/etc/ferrum/settings.conf` and runs one
+                // bounded boot DHCP exchange once the scheduler is running.
+                n.boot_settings_applied = false;
+                n.boot_dhcp_pending = true;
             });
             crate::kprintln!(
                 "  net: {} at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
@@ -1541,6 +1560,8 @@ pub fn init() -> bool {
             n.gw = ipv4(10, 0, 2, 2);
             n.dns = ipv4(10, 0, 2, 3);
             n.dev = Nic::Virtio(virtio);
+            n.boot_settings_applied = false;
+            n.boot_dhcp_pending = true;
         });
         crate::kprintln!(
             "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
@@ -1567,6 +1588,8 @@ pub fn init() -> bool {
             n.gw = ipv4(10, 0, 2, 2);
             n.dns = ipv4(10, 0, 2, 3);
             n.dev = Nic::Rtl8139(rtl);
+            n.boot_settings_applied = false;
+            n.boot_dhcp_pending = true;
         });
         crate::kprintln!(
             "  net: rtl8139 at PCI {:02x}:{:02x}.{} iobase {:#06x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
@@ -1705,7 +1728,14 @@ pub fn service_link_events() -> bool {
     } else {
         dhcp(3000)
     };
-    with_net(|n| n.link_dhcp_busy = false);
+    with_net(|n| {
+        n.link_dhcp_busy = false;
+        // The boot attempt owns the first exchange; a link-up edge consumes
+        // the pending flag so no second exchange runs for the same edge.
+        if n.link {
+            n.boot_dhcp_pending = false;
+        }
+    });
     match result {
         Ok((ip, mask, gw, dns)) => {
             let mut ib = [0u8; 16];
@@ -1735,6 +1765,316 @@ pub fn service_link_events() -> bool {
 /// `NET_LOCK`.
 static mut NETD_LAST_CHANGES: u32 = 0;
 
+// ---------------------------------------------------------------------------
+// Boot configuration (`/disk/etc/ferrum/settings.conf`) and boot DHCP
+// ---------------------------------------------------------------------------
+//
+// The network stack is initialised before the scheduler exists, so boot DHCP
+// cannot run there.  `netd` is the first schedulable network task: its first
+// iteration applies the persisted settings and runs at most one bounded DHCP
+// exchange.  The prompt is never blocked by a missing DHCP server; the
+// documented QEMU fallback (10.0.2.15/24) stays in place and the failure is
+// reported truthfully.
+
+const BOOT_SETTINGS_PATH: &str = "/disk/etc/ferrum/settings.conf";
+const BOOT_DHCP_TIMEOUT_MS: u32 = 3000;
+
+#[derive(Clone, Copy)]
+struct BootSettings {
+    mode_dhcp: bool,
+    static_valid: bool,
+    ip: u32,
+    prefix: u8,
+    gw: u32,
+    dns: u32,
+    hostname: [u8; 64],
+    hostname_len: usize,
+}
+
+impl BootSettings {
+    const fn defaults() -> Self {
+        BootSettings {
+            mode_dhcp: true,
+            static_valid: true,
+            ip: 0x0a00_020f,
+            prefix: 24,
+            gw: 0x0a00_0202,
+            dns: 0x0a00_0203,
+            hostname: [0; 64],
+            hostname_len: 0,
+        }
+    }
+}
+
+#[inline]
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = s {
+        if *first == b' ' || *first == b'\t' || *first == b'\r' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = s {
+        if *last == b' ' || *last == b'\t' || *last == b'\r' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Hostname bound shared by `SYS_HOSTNAME` and the boot settings parser.
+/// ASCII letters, digits, `-`, `_` and `.` are accepted; 64 bytes max.
+pub fn valid_hostname_bytes(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.iter().all(|&b| {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+        })
+}
+
+fn parse_prefix(value: &[u8]) -> Option<u8> {
+    if value.is_empty() || value.len() > 2 {
+        return None;
+    }
+    let mut n = 0u16;
+    for &b in value {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (b - b'0') as u16;
+    }
+    if n <= 32 {
+        Some(n as u8)
+    } else {
+        None
+    }
+}
+
+/// Prefix length to IPv4 netmask.  A /0 mask is all zeros.
+pub fn prefix_to_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix as u32)
+    }
+}
+
+fn parse_boot_settings(data: &[u8]) -> BootSettings {
+    let mut s = BootSettings::defaults();
+    let mut saw_ip = false;
+    let mut saw_prefix = false;
+    for raw in data.split(|&b| b == b'\n') {
+        let line = trim_ascii(raw);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key = trim_ascii(&line[..eq]);
+        let value = trim_ascii(&line[eq + 1..]);
+        match key {
+            b"hostname" => {
+                if valid_hostname_bytes(value) {
+                    let n = value.len().min(s.hostname.len());
+                    s.hostname[..n].copy_from_slice(&value[..n]);
+                    s.hostname_len = n;
+                }
+            }
+            b"net.mode" => {
+                if value == b"dhcp" {
+                    s.mode_dhcp = true;
+                } else if value == b"static" {
+                    s.mode_dhcp = false;
+                }
+            }
+            b"net.ip" => {
+                if let Ok(text) = core::str::from_utf8(value) {
+                    if let Some(ip) = parse_ipv4(text) {
+                        s.ip = ip;
+                        saw_ip = true;
+                    }
+                }
+            }
+            b"net.prefix" => {
+                if let Some(p) = parse_prefix(value) {
+                    if p >= 1 {
+                        s.prefix = p;
+                        saw_prefix = true;
+                    }
+                }
+            }
+            b"net.gw" => {
+                if let Ok(text) = core::str::from_utf8(value) {
+                    if let Some(ip) = parse_ipv4(text) {
+                        s.gw = ip;
+                    }
+                }
+            }
+            b"net.dns" => {
+                if let Ok(text) = core::str::from_utf8(value) {
+                    if let Some(ip) = parse_ipv4(text) {
+                        s.dns = ip;
+                    }
+                }
+            }
+            // `theme` and unknown keys are for userland consumers (Settings
+            // GUI); the kernel deliberately ignores them.
+            _ => {}
+        }
+    }
+    s.static_valid = saw_ip && saw_prefix && s.ip != 0;
+    s
+}
+
+/// Read a small file through the VFS without an allocation.  Returns `None`
+/// when the file is missing, empty, a directory or larger than `out`.
+fn read_small_file(path: &str, out: &mut [u8]) -> Option<usize> {
+    let idx = crate::vfs::lookup_result(path).ok()?;
+    if crate::vfs::is_dir(idx) {
+        return None;
+    }
+    let size = crate::vfs::size(idx) as usize;
+    if size == 0 || size > out.len() {
+        return None;
+    }
+    let mut got = 0usize;
+    while got < size {
+        match unsafe { crate::vfs::read_at(idx, got as u64, &mut out[got..size]) } {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => return None,
+        }
+    }
+    if got == 0 {
+        None
+    } else {
+        Some(got)
+    }
+}
+
+fn print_ipv4(prefix: &str, ip: u32) {
+    let o = ip.to_be_bytes();
+    crate::kprintln!("  net: {}{}.{}.{}.{}", prefix, o[0], o[1], o[2], o[3]);
+}
+
+/// Apply the persisted hostname and network mode once, from `netd`.  The
+/// settings file is owned by userland (`settings` CLI / Settings GUI); the
+/// kernel parser is intentionally a bounded subset of the same keys.
+fn apply_boot_settings() {
+    let mut raw = [0u8; 2048];
+    let (settings, source) = match read_small_file(BOOT_SETTINGS_PATH, &mut raw) {
+        Some(n) => (parse_boot_settings(&raw[..n]), "settings"),
+        None => (BootSettings::defaults(), "defaults"),
+    };
+    if settings.hostname_len > 0 {
+        if crate::linux::set_initial_hostname(&settings.hostname[..settings.hostname_len]) {
+            crate::kprintln!(
+                "  net: settings hostname={} ({})",
+                core::str::from_utf8(&settings.hostname[..settings.hostname_len])
+                    .unwrap_or("?"),
+                source
+            );
+        }
+    }
+    if settings.mode_dhcp {
+        with_net(|n| n.boot_dhcp_pending = true);
+        crate::kprintln!("  net: settings net.mode=dhcp ({}) - bounded boot DHCP", source);
+    } else if settings.static_valid {
+        let mask = prefix_to_mask(settings.prefix);
+        if !valid_static_ipv4(settings.ip, mask, settings.gw, settings.dns) {
+            with_net(|n| n.boot_dhcp_pending = false);
+            crate::kprintln!(
+                "  net: settings net.mode=static rejected (invalid address/mask) - keeping fallback"
+            );
+        } else if set_static(settings.ip, mask, settings.gw, settings.dns) {
+            with_net(|n| n.boot_dhcp_pending = false);
+            let o = settings.ip.to_be_bytes();
+            let g = settings.gw.to_be_bytes();
+            crate::kprintln!(
+                "  net: settings net.mode=static ip {}.{}.{}.{}/{} gw {}.{}.{}.{} ({})",
+                o[0],
+                o[1],
+                o[2],
+                o[3],
+                settings.prefix,
+                g[0],
+                g[1],
+                g[2],
+                g[3],
+                source
+            );
+        } else {
+            with_net(|n| n.boot_dhcp_pending = false);
+        }
+    } else {
+        with_net(|n| n.boot_dhcp_pending = false);
+        crate::kprintln!(
+            "  net: settings net.mode=static has no valid net.ip/net.prefix - keeping fallback"
+        );
+    }
+}
+
+/// Bounded wait for `netd`'s one-shot boot phase.  Called by the kernel shell
+/// before its banner so boot settings/DHCP output cannot land in the middle of
+/// the first prompt line.  A missing NIC returns immediately; a scheduler or
+/// DHCP stall is capped (the shell still starts and reports the fallback).
+pub fn boot_wait() {
+    if !present() {
+        return;
+    }
+    let start = now_ms();
+    // DHCP is capped at 3 s; keep the shell's wait comfortably above it but
+    // below any test harness boot timeout.
+    const BOOT_WAIT_MS: u32 = 6000;
+    loop {
+        if with_net(|n| n.boot_net_ready) {
+            return;
+        }
+        if now_ms().wrapping_sub(start) >= BOOT_WAIT_MS {
+            return;
+        }
+        crate::sched::sleep_ms(1);
+    }
+}
+
+/// One bounded boot DHCP exchange.  Called from `netd_tick` (task context)
+/// only; a down link leaves the attempt pending for the next up edge.
+fn boot_dhcp_attempt() -> bool {
+    let run = with_net(|n| {
+        if !n.boot_dhcp_pending || !n.link {
+            return false;
+        }
+        n.boot_dhcp_pending = false;
+        true
+    });
+    if !run {
+        return false;
+    }
+    crate::kprintln!("  net: boot DHCP (bounded {} ms)", BOOT_DHCP_TIMEOUT_MS);
+    match dhcp(BOOT_DHCP_TIMEOUT_MS) {
+        Ok((ip, _mask, gw, dns)) => {
+            print_ipv4("boot DHCP-OK ip ", ip);
+            print_ipv4("boot DHCP gw ", gw);
+            print_ipv4("boot DHCP dns ", dns);
+            true
+        }
+        Err(e) => {
+            crate::kprintln!(
+                "  net: boot DHCP failed: {} (keeping fallback 10.0.2.15/24; run `dhcp`)",
+                e
+            );
+            false
+        }
+    }
+}
+
+
 /// One bounded `netd` iteration: drain RX, reclaim TX, sample/debounce link
 /// state, log carrier edges and let the link-up hook run DHCP.  Called from
 /// the low-priority `netd` kernel task; never from IRQ context.
@@ -1742,6 +2082,29 @@ pub fn netd_tick() {
     if !present() {
         return;
     }
+    // First schedulable network tick: apply persisted settings (hostname and
+    // net.mode) and queue/replace the QEMU fallback with one bounded DHCP
+    // exchange.  Both happen here, never in poll/IRQ context.
+    let apply = with_net(|n| {
+        if n.boot_settings_applied {
+            false
+        } else {
+            n.boot_settings_applied = true;
+            true
+        }
+    });
+    if apply {
+        // Start boot diagnostics on a fresh line: the interactive shell has
+        // already printed its prompt, and appending directly after `# ` breaks
+        // line-oriented serial harnesses that wait for the prompt line end.
+        crate::kprintln!();
+        apply_boot_settings();
+    }
+    boot_dhcp_attempt();
+    // The one-shot boot phase is over even when the carrier was down or DHCP
+    // failed: the shell must not wait forever, and a later up edge still runs
+    // the normal link-service path.
+    with_net(|n| n.boot_net_ready = true);
     // poll() drains at most POLL_BUDGET frames and retransmits.
     poll();
     let (changes, link, driver, state) = with_net(|n| {
@@ -1848,6 +2211,161 @@ pub fn netinfo() -> NetInfo {
         }
     })
 }
+
+// ---------------------------------------------------------------------------
+// SYS_NETCTL (102) wire structures and control operations
+// ---------------------------------------------------------------------------
+
+/// `SYS_NETCTL` request version.  A caller must set `version` and `size`;
+/// the kernel rejects anything else with `EINVAL` instead of guessing.
+pub const NETCTL_VERSION: u32 = 1;
+pub const NETCTL_OP_GET: u32 = 1;
+pub const NETCTL_OP_DHCP: u32 = 2;
+pub const NETCTL_OP_SET: u32 = 3;
+/// Largest bounded DHCP wait accepted from userland (milliseconds).
+pub const NETCTL_DHCP_TIMEOUT_MAX_MS: u32 = 15_000;
+pub const NETCTL_SOURCE_NONE: u32 = 0;
+pub const NETCTL_SOURCE_STATIC: u32 = 1;
+pub const NETCTL_SOURCE_DHCP: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetCtlReq {
+    pub version: u32,
+    pub size: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub timeout_ms: u32,
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub _reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetCtlReq>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetCtlResp {
+    pub version: u32,
+    pub size: u32,
+    /// 0 on success or a negative native errno; the syscall return value is
+    /// the same number so callers can use either.
+    pub err: i32,
+    /// `NETCTL_SOURCE_*`: whether the current address came from DHCP or a
+    /// static configuration.
+    pub source: u32,
+    pub present: u32,
+    pub link: u32,
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub dhcp_leased: u32,
+    pub lease_remaining_s: u32,
+    pub dhcp_server: u32,
+    pub dhcp_attempts: u32,
+    pub dhcp_failures: u32,
+    pub _reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<NetCtlResp>() == 64);
+
+impl NetCtlResp {
+    pub const fn zeroed() -> Self {
+        NetCtlResp {
+            version: NETCTL_VERSION,
+            size: core::mem::size_of::<NetCtlResp>() as u32,
+            err: 0,
+            source: NETCTL_SOURCE_NONE,
+            present: 0,
+            link: 0,
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            dhcp_leased: 0,
+            lease_remaining_s: 0,
+            dhcp_server: 0,
+            dhcp_attempts: 0,
+            dhcp_failures: 0,
+            _reserved: 0,
+        }
+    }
+}
+
+impl NetCtlReq {
+    pub const fn zeroed(op: u32) -> Self {
+        NetCtlReq {
+            version: NETCTL_VERSION,
+            size: core::mem::size_of::<NetCtlReq>() as u32,
+            op,
+            flags: 0,
+            timeout_ms: 0,
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            _reserved: 0,
+        }
+    }
+}
+
+/// Current status snapshot for `SYS_NETCTL` GET / after an operation.
+pub fn netctl_status(err: i32) -> NetCtlResp {
+    with_net(|n| {
+        refresh_link_locked(n);
+        let present = n.present;
+        let leased = present && n.dhcp_lease;
+        let source = if leased {
+            NETCTL_SOURCE_DHCP
+        } else if present && n.ip != 0 {
+            NETCTL_SOURCE_STATIC
+        } else {
+            NETCTL_SOURCE_NONE
+        };
+        let remaining = if leased {
+            let elapsed = now_ms().wrapping_sub(n.lease_start_ms) / 1000;
+            n.lease_secs.saturating_sub(elapsed)
+        } else {
+            0
+        };
+        NetCtlResp {
+            version: NETCTL_VERSION,
+            size: core::mem::size_of::<NetCtlResp>() as u32,
+            err,
+            source,
+            present: present as u32,
+            link: (present && n.link) as u32,
+            ip: if present { n.ip } else { 0 },
+            mask: if present { n.mask } else { 0 },
+            gw: if present { n.gw } else { 0 },
+            dns: if present { n.dns } else { 0 },
+            dhcp_leased: leased as u32,
+            lease_remaining_s: remaining,
+            dhcp_server: if leased { n.dhcp_server } else { 0 },
+            dhcp_attempts: n.dhcp_attempts,
+            dhcp_failures: n.dhcp_failures,
+            _reserved: 0,
+        }
+    })
+}
+
+/// Static IPv4 configuration validation for `SYS_NETCTL SET`:
+/// non-zero unicast address, contiguous mask and a unicast/zero gateway/DNS.
+pub fn valid_static_ipv4(ip: u32, mask: u32, gw: u32, dns: u32) -> bool {
+    let unicast = |a: u32| {
+        let first = (a >> 24) as u8;
+        a != 0 && first != 127 && !(224..=239).contains(&first)
+    };
+    let mask_ok = if mask == 0 {
+        false
+    } else {
+        let inv = !mask;
+        inv & inv.wrapping_add(1) == 0
+    };
+    unicast(ip) && mask_ok && (gw == 0 || unicast(gw)) && (dns == 0 || unicast(dns))
+}
+
 
 /// Driver-side counters that are not part of the stable `NetInfo` ABI:
 /// `(rx_errors, tx_errors, missed_packets, rx_no_buffers)`.  The last two are
@@ -2453,6 +2971,36 @@ struct DhcpReply {
     lease: u32,
 }
 
+/// One DHCP exchange at a time.  The boot attempt runs in `netd`, while the
+/// shell/CLI may issue `dhcp` concurrently; the rx scratch buffer and lease
+/// state are shared, so a second caller waits for a bounded time.
+static DHCP_OP_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct DhcpOp;
+
+impl DhcpOp {
+    fn acquire(wait_ms: u32) -> Option<DhcpOp> {
+        use core::sync::atomic::Ordering;
+        let start = now_ms();
+        loop {
+            if !DHCP_OP_BUSY.swap(true, Ordering::AcqRel) {
+                return Some(DhcpOp);
+            }
+            if now_ms().wrapping_sub(start) >= wait_ms {
+                return None;
+            }
+            crate::sched::sleep_ms(5);
+        }
+    }
+}
+
+impl Drop for DhcpOp {
+    fn drop(&mut self) {
+        DHCP_OP_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 impl DhcpReply {
     const fn empty() -> Self {
         DhcpReply {
@@ -2617,7 +3165,23 @@ fn dhcp_wait(
 
 /// Run a complete DHCP DISCOVER/OFFER/REQUEST/ACK exchange and apply the
 /// lease. Returns `(ip, mask, gateway, dns)` as big-endian IPv4 words.
+///
+/// Public entry: serialises against `netd`'s boot attempt and the shell/CLI.
+/// A second caller waits (bounded) for the in-flight exchange instead of
+/// corrupting the shared `dhcp_rx` buffer.
 pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    let Some(_guard) = DhcpOp::acquire(timeout_ms.min(2000).max(100)) else {
+        return Err("DHCP busy (another attempt is in progress)");
+    };
+    with_net(|n| n.dhcp_attempts = n.dhcp_attempts.saturating_add(1));
+    let result = dhcp_inner(timeout_ms);
+    if result.is_err() {
+        with_net(|n| n.dhcp_failures = n.dhcp_failures.saturating_add(1));
+    }
+    result
+}
+
+fn dhcp_inner(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
     if !present() {
         return Err("networking disabled (no supported NIC)");
     }
@@ -2702,6 +3266,18 @@ pub fn dhcp_lease_info() -> Option<(u32, u32, u32)> {
 /// Renew an existing lease with a DHCPREQUEST (no DISCOVER).  Falls back to a
 /// full acquisition when there is no usable lease/server.
 pub fn dhcp_renew(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    let Some(_guard) = DhcpOp::acquire(timeout_ms.min(2000).max(100)) else {
+        return Err("DHCP busy (another attempt is in progress)");
+    };
+    with_net(|n| n.dhcp_attempts = n.dhcp_attempts.saturating_add(1));
+    let result = dhcp_renew_inner(timeout_ms);
+    if result.is_err() {
+        with_net(|n| n.dhcp_failures = n.dhcp_failures.saturating_add(1));
+    }
+    result
+}
+
+fn dhcp_renew_inner(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
     if !present() {
         return Err("networking disabled (no supported NIC)");
     }
@@ -2710,7 +3286,7 @@ pub fn dhcp_renew(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str>
     }
     let (ip, server, mac) = with_net(|n| (n.ip, n.dhcp_server, n.mac));
     if !with_net(|n| n.dhcp_lease) || ip == 0 || server == 0 {
-        return dhcp(timeout_ms);
+        return dhcp_inner(timeout_ms);
     }
     let xid = entropy32();
     if !dhcp_send(xid, DHCP_REQUEST, ip, server) {
