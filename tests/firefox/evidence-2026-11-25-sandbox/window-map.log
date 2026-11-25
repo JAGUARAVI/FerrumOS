@@ -29,7 +29,7 @@ FerrumOS 0.1  monolithic x86_64 Rust kernel
   paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
   heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
   virtio-input: absolute tablet ready (0:2:0)
-  timer: 1000 Hz PIT, TSC 2.484 GHz
+  timer: 1000 Hz PIT, TSC 2.529 GHz
   usb: no xHCI controller
   virtio-gpu: KMS card0 1280x800 scanout=on (0:1:0) features=0x0000010130000002 virgl=off capset=0
   virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
@@ -58,7 +58,7 @@ irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
   esp: FAT32 mounted read-only at /esp (62 MiB, 49 MiB free)
   vfs: persistent FFS2 attached at /disk
   scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
-boot complete in 1127 ms
+boot complete in 1160 ms
 
 
 Welcome to the FerrumOS shell.
@@ -138,7 +138,7 @@ user_pref("datareporting.policy.dataSubmissionPolicyAcceptedVersion", 2);
 user_pref("datareporting.policy.dataSubmissionPolicyNotifiedTime", "1");
 ferrum:/# linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0
 linux: build_stack enter argc=3 envc=0 argv0_len=25
-linux: build_stack exit sp=0x7fffee62cd00
+linux: build_stack exit sp=0x7ffffda00d00
 linux-spawn: pid 2 started (/disk/bin/wayland-shipped)
 ferrum:/# WAYLAND-DRM card0 mode=1280x800 pitch=5120 fb=1
 WAYLAND-DRM ids connector=48 encoder=32 crtc=16
@@ -150,12 +150,12 @@ WAYLAND-READY socket=/run/wayland-0 mode=1280x800 drm=1 keyboard=1 pointer=1 tou
 WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
 linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default about:blank
 linux: build_stack enter argc=10 envc=0 argv0_len=20
-linux: build_stack exit sp=0x7fffe9bc8c70
+linux: build_stack exit sp=0x7fffe0c00c70
 linux-spawn: pid 3 started (/disk/bin/moz-launch)
 ferrum:/# MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
 MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset
 linux: build_stack enter argc=9 envc=35 argv0_len=25
-linux: build_stack exit sp=0x7fffcf2ad800
+linux: build_stack exit sp=0x7fffd4091800
 WAYLAND-CLIENT id=0 fd=9
 WAYLAND-CLIENT-GONE id=0 reason=poll-hup
 WAYLAND-CLIENT id=0 fd=9
@@ -171,7 +171,7 @@ WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=11
 WAYLAND-DATA-DEVICE client=0 id=13 seat=11 version=3
 WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
 linux: build_stack enter argc=5 envc=41 argv0_len=21
-linux: build_stack exit sp=0x7ffff73e3700
+linux: build_stack exit sp=0x7ffff76a9700
 WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=16
 WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=15
 WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=19
@@ -188,9 +188,9 @@ WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
 WAYLAND-CLIENT id=1 fd=11
 WAYLAND-CLIENT-GONE id=1 reason=poll-hup
 linux: build_stack enter argc=20 envc=52 argv0_len=25
-linux: build_stack exit sp=0x7fffc926f450
+linux: build_stack exit sp=0x7fffe3cc0450
 linux: build_stack enter argc=18 envc=52 argv0_len=25
-linux: build_stack exit sp=0x7ffff8697470
+linux: build_stack exit sp=0x7fffff0a2470
 WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: policy for /dev/urandom: 1 -> 3
 [3] Sandbox: policy for /dev/random: 1 -> 3
@@ -201,13 +201,13 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: policy for /: 1 -> 1
 [3] Sandbox: Adding paths from /etc/ld.so.conf to policy.
 [3] Sandbox: Parent path is /etc
-[3] Sandbox: policy for /proc/47/statm: 1 -> 3
+[3] Sandbox: policy for /proc/48/statm: 1 -> 3
 [3] Sandbox: policy for /disk/firefox/: 1 -> 35
 [3] Sandbox: policy for /disk/firefox: 1 -> 3
 [Parent 3, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport disabled for address disabled:
 : 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:244
 
-** (firefox:3): WARNING **: 10:48:41.252: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport ?disabled? for address ?disabled:?
+** (firefox:3): WARNING **: 12:23:57.133: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport ?disabled? for address ?disabled:?
 
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
@@ -410,7 +410,7 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 199) LOAD 16  // Argument 0 (LSB)
 200) if A & 0x80000000; then JMP 201 else JMP 454
 201) LOAD 16  // Argument 0 (LSB)
-202) if A == 0x2f; then JMP 342 else JMP 317
+202) if A == 0x30; then JMP 342 else JMP 317
 203) LOAD 20  // Argument 0 (MSB)
 204) if A == 0x0; then JMP 208 else JMP 205
 205) if A == 0xffffffff; then JMP 206 else JMP 454
@@ -466,7 +466,7 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 255) LOAD 16  // Argument 0 (LSB)
 256) if A & 0x80000000; then JMP 257 else JMP 454
 257) LOAD 16  // Argument 0 (LSB)
-258) if A == 0xfffffe82; then JMP 342 else JMP 259
+258) if A == 0xfffffe7a; then JMP 342 else JMP 259
 259) LOAD 20  // Argument 0 (MSB)
 260) if A == 0x0; then JMP 264 else JMP 261
 261) if A == 0xffffffff; then JMP 262 else JMP 454
@@ -812,7 +812,7 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 601) RET 0x30002  // Trap #2
 602) RET 0x7fff0000  // Allowed
 603) RET 0x30001  // Trap #1
-[47] Sandbox: using seccomp tsync
+[48] Sandbox: using seccomp tsync
 [3] Sandbox: policy for /dev/null: 1 -> 7
 [3] Sandbox: policy for /dev/dri/: 1 -> 39
 [3] Sandbox: policy for /dev/dri: 1 -> 7
@@ -880,10 +880,10 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: policy for /disk/firefox-profile/default/chrome: 1 -> 3
 [3] Sandbox: policy for /disk/firefox-profile/default/extensions/: 1 -> 35
 [3] Sandbox: policy for /disk/firefox-profile/default/extensions: 1 -> 3
-[3] Sandbox: policy for /proc/29/maps: 1 -> 3
-[3] Sandbox: policy for /proc/29/stat: 1 -> 3
-[3] Sandbox: policy for /proc/29/statm: 1 -> 3
-[3] Sandbox: policy for /proc/29/status: 1 -> 3
+[3] Sandbox: policy for /proc/67/maps: 1 -> 3
+[3] Sandbox: policy for /proc/67/stat: 1 -> 3
+[3] Sandbox: policy for /proc/67/statm: 1 -> 3
+[3] Sandbox: policy for /proc/67/status: 1 -> 3
 [3] Sandbox: fixing recursive policy entries
 [3] Sandbox: new policy for /sys/devices/virtual/char/renderD128/uevent: 3 -> 3
 [3] Sandbox: new policy for /tmp/config/: 35 -> 35
@@ -893,7 +893,6 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: new policy for /disk/share/fonts/: 35 -> 35
 [3] Sandbox: new policy for /dev/null: 7 -> 7
 [3] Sandbox: new policy for /disk/firefox-profile/default/extensions/: 35 -> 35
-[3] Sandbox: new policy for /proc/29/status: 3 -> 3
 [3] Sandbox: new policy for /sys/dev/char/226:128: 3 -> 3
 [3] Sandbox: new policy for /disk/etc/xdg/: 35 -> 35
 [3] Sandbox: new policy for /disk/lib64: 3 -> 3
@@ -902,19 +901,21 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: new policy for /dev/random: 3 -> 3
 [3] Sandbox: new policy for /sys/devices/virtual: 3 -> 3
 [3] Sandbox: new policy for /usr/share/fonts/: 35 -> 35
-[3] Sandbox: new policy for /proc/29/maps: 3 -> 3
 [3] Sandbox: new policy for /disk/etc/fonts/: 35 -> 35
+[3] Sandbox: new policy for /proc/67/status: 3 -> 3
 [3] Sandbox: new policy for /disk/lib64/: 35 -> 35
 [3] Sandbox: new policy for /disk/etc/xdg: 3 -> 3
 [3] Sandbox: new policy for /sys/devices/virtual/char: 3 -> 3
 [3] Sandbox: new policy for /disk/lib: 3 -> 3
 [3] Sandbox: new policy for /tmp/config/mozilla/: 161 -> 163
+[3] Sandbox: new policy for /proc/67/stat: 3 -> 3
 [3] Sandbox: new policy for /disk/firefox-profile/default/extensions: 3 -> 3
 [3] Sandbox: new policy for /etc: 3 -> 3
 [3] Sandbox: new policy for /disk/firefox-profile/default/chrome/: 35 -> 35
 [3] Sandbox: new policy for /tmp/share/fonts/: 35 -> 35
 [3] Sandbox: new policy for /disk/lib/: 35 -> 35
 [3] Sandbox: new policy for /proc/cpuinfo: 3 -> 3
+[3] Sandbox: new policy for /proc/67/maps: 3 -> 3
 [3] Sandbox: new policy for /disk/firefox: 3 -> 3
 [3] Sandbox: new policy for /etc/: 35 -> 35
 [3] Sandbox: new policy for /sys/devices/virtual/char/renderD128/dev: 3 -> 3
@@ -934,13 +935,12 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: new policy for /sys/devices/virtual/char/renderD128: 3 -> 3
 [3] Sandbox: new policy for /usr/share/fonts: 3 -> 3
 [3] Sandbox: new policy for /sys/devices/virtual/char/card0/dev: 3 -> 3
+[3] Sandbox: new policy for /proc/67/statm: 3 -> 3
 [3] Sandbox: new policy for /disk/fonts: 3 -> 3
 [3] Sandbox: new policy for /tmp/fc-cache: 7 -> 7
-[3] Sandbox: new policy for /proc/29/statm: 3 -> 3
 [3] Sandbox: new policy for /tmp/config: 3 -> 3
 [3] Sandbox: new policy for /disk/firefox/: 35 -> 35
 [3] Sandbox: new policy for /tmp/fc-cache/: 39 -> 39
-[3] Sandbox: new policy for /proc/29/stat: 3 -> 3
 [3] Sandbox: new policy for /sys/devices: 3 -> 3
 WAYLAND-CLIENT id=1 fd=11
 WAYLAND-BIND client=1 name=1 interface=wl_compositor version=3 id=4
@@ -949,14 +949,9 @@ WAYLAND-OUTPUT client=1 mode=1280x800
 WAYLAND-BIND client=1 name=4 interface=wl_output version=2 id=6
 WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=8
 WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
-WAYLAND-POOL client=1 id=10 size=2304 mmap=4096
-WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
-WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
-WAYLAND-DATA-DEVICE client=1 id=13 seat=11 version=3
-WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 [3] Sandbox: policy for /dev/urandom: 1 -> 3
 [3] Sandbox: policy for /proc/cpuinfo: 1 -> 3
-[3] Sandbox: policy for /proc/61/statm: 1 -> 3
+[3] Sandbox: policy for /proc/74/statm: 1 -> 3
 [3] Sandbox: policy for /disk/firefox/: 1 -> 35
 [3] Sandbox: policy for /disk/firefox: 1 -> 3
 [3] Sandbox: policy for /dev/dri/: 1 -> 39
@@ -991,6 +986,11 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 [3] Sandbox: policy for /disk/lib: 1 -> 3
 [3] Sandbox: policy for /disk/lib64/: 1 -> 35
 [3] Sandbox: policy for /disk/lib64: 1 -> 3
+WAYLAND-POOL client=1 id=10 size=2304 mmap=4096
+WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
+WAYLAND-DATA-DEVICE client=1 id=13 seat=11 version=3
+WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
   3) RET 0x30023  // Trap #35
@@ -1198,7 +1198,7 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 205) LOAD 16  // Argument 0 (LSB)
 206) if A & 0x80000000; then JMP 207 else JMP 297
 207) LOAD 16  // Argument 0 (LSB)
-208) if A == 0x3d; then JMP 209 else JMP 380
+208) if A == 0x4a; then JMP 209 else JMP 380
 209) LOAD 28  // Argument 1 (MSB)
 210) if A == 0x0; then JMP 215 else JMP 211
 211) if A == 0xffffffff; then JMP 212 else JMP 214
@@ -1206,7 +1206,7 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 213) if A & 0x80000000; then JMP 215 else JMP 214
 214) JMP 527
 215) LOAD 24  // Argument 1 (LSB)
-216) if A == 0x3d; then JMP 217 else JMP 380
+216) if A == 0x4a; then JMP 217 else JMP 380
 217) LOAD 36  // Argument 2 (MSB)
 218) if A == 0x0; then JMP 232 else JMP 219
 219) if A == 0xffffffff; then JMP 220 else JMP 222
@@ -1239,7 +1239,7 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 246) LOAD 16  // Argument 0 (LSB)
 247) if A & 0x80000000; then JMP 248 else JMP 297
 248) LOAD 16  // Argument 0 (LSB)
-249) if A == 0x3d; then JMP 406 else JMP 380
+249) if A == 0x4a; then JMP 406 else JMP 380
 250) LOAD 20  // Argument 0 (MSB)
 251) if A == 0x0; then JMP 255 else JMP 252
 252) if A == 0xffffffff; then JMP 253 else JMP 297
@@ -1296,7 +1296,7 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 303) LOAD 16  // Argument 0 (LSB)
 304) if A & 0x80000000; then JMP 305 else JMP 554
 305) LOAD 16  // Argument 0 (LSB)
-306) if A == 0xfffffe12; then JMP 406 else JMP 307
+306) if A == 0xfffffdaa; then JMP 406 else JMP 307
 307) LOAD 20  // Argument 0 (MSB)
 308) if A == 0x0; then JMP 312 else JMP 309
 309) if A == 0xffffffff; then JMP 310 else JMP 554
@@ -1660,7 +1660,7 @@ WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 667) RET 0x30002  // Trap #2
 668) RET 0x7fff0000  // Allowed
 669) RET 0x30001  // Trap #1
-[61] Sandbox: using seccomp tsync
+[74] Sandbox: using seccomp tsync
 WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
@@ -1874,14 +1874,14 @@ WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
 210) LOAD 16  // Argument 0 (LSB)
 211) if A & 0x80000000; then JMP 212 else JMP 309
 212) LOAD 16  // Argument 0 (LSB)
-213) if A == 0x1d; then JMP 214 else JMP 399
+213) if A == 0x43; then JMP 214 else JMP 399
 214) LOAD 28  // Argument 1 (MSB)
 215) if A == 0x0; then JMP 219 else JMP 216
 216) if A == 0xffffffff; then JMP 217 else JMP 242
 217) LOAD 24  // Argument 1 (LSB)
 218) if A & 0x80000000; then JMP 219 else JMP 242
 219) LOAD 24  // Argument 1 (LSB)
-220) if A == 0x1d; then JMP 221 else JMP 399
+220) if A == 0x43; then JMP 221 else JMP 399
 221) LOAD 36  // Argument 2 (MSB)
 222) if A == 0x0; then JMP 235 else JMP 223
 223) if A == 0xffffffff; then JMP 224 else JMP 257
@@ -1929,7 +1929,7 @@ WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
 265) LOAD 16  // Argument 0 (LSB)
 266) if A & 0x80000000; then JMP 267 else JMP 309
 267) LOAD 16  // Argument 0 (LSB)
-268) if A == 0x1d; then JMP 391 else JMP 399
+268) if A == 0x43; then JMP 391 else JMP 399
 269) LOAD 20  // Argument 0 (MSB)
 270) if A == 0x0; then JMP 274 else JMP 271
 271) if A == 0xffffffff; then JMP 272 else JMP 309
@@ -1986,7 +1986,7 @@ WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
 322) LOAD 16  // Argument 0 (LSB)
 323) if A & 0x80000000; then JMP 324 else JMP 566
 324) LOAD 16  // Argument 0 (LSB)
-325) if A == 0xffffff12; then JMP 391 else JMP 326
+325) if A == 0xfffffde2; then JMP 391 else JMP 326
 326) LOAD 20  // Argument 0 (MSB)
 327) if A == 0x0; then JMP 331 else JMP 328
 328) if A == 0xffffffff; then JMP 329 else JMP 566
@@ -2322,7 +2322,7 @@ WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
 658) RET 0x30002  // Trap #2
 659) RET 0x7fff0000  // Allowed
 660) RET 0x30001  // Trap #1
-[29] Sandbox: using seccomp tsync
+[67] Sandbox: using seccomp tsync
 [3] Sandbox: policy for /proc/83/maps: 1 -> 3
 [3] Sandbox: policy for /proc/83/stat: 1 -> 3
 [3] Sandbox: policy for /proc/83/statm: 1 -> 3
@@ -2398,7 +2398,7 @@ WAYLAND-BIND client=2 name=3 interface=wl_seat version=5 id=11
 WAYLAND-DATA-DEVICE client=2 id=13 seat=11 version=3
 WAYLAND-KEYMAP client=2 format=1 size=64756 fd=8
 WAYLAND-SURFACE-DESTROY client=0 surface=30
-WAYLAND-SURFACE-DESTROY client=0 surface=36
+WAYLAND-SURFACE-DESTROY client=0 surface=40
 WAYLAND-BIND client=2 name=5 interface=xdg_wm_base version=1 id=16
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
@@ -3061,128 +3061,122 @@ WAYLAND-BIND client=2 name=5 interface=xdg_wm_base version=1 id=16
 659) RET 0x7fff0000  // Allowed
 660) RET 0x30001  // Trap #1
 [83] Sandbox: using seccomp tsync
-Crash Annotation GraphicsCriticalError: |[C0][GFX1]: no fonts - init: 1 fonts: 7 loader: 0 (t=42.02) [GFX1]: no fonts - init: 1 fonts: 7 loader: 0
-linux: fault task pid=29 tgid=29 comm=WebExtensions exe=/disk/firefox/firefox-bin vmas=737/4078
-linux: fault vma 261 which=ip file=/disk/firefox/libxul.so fileoff=0x6f1de45 read=true writable=false exec=true
-linux: fault ip=0x7effd9911e45 bytes=24048949 f6c0b2e8 55cccc03 56415741
+Crash Annotation GraphicsCriticalError: |[C0][GFX1]: no fonts - init: 1 fonts: 7 loader: 0 (t=34.119) [GFX1]: no fonts - init: 1 fonts: 7 loader: 0
+linux: fault task pid=67 tgid=67 comm=WebExtensions exe=/disk/firefox/firefox-bin vmas=746/4083
+linux: fault vma 270 which=ip file=/disk/firefox/libxul.so fileoff=0x6f1de45 read=true writable=false exec=true
+linux: fault ip=0x7eff97c89e45 bytes=24048949 f6c0b2e8 55cccc03 56415741
 
-[user fault] #PF page fault error=0x7 rip=0x7effd9911e45 cr2=0x0 cr3=0xe7f6000 cr4=0x3406b0 efer=0xd01 cs=0x23
-  rsi=0x7effd383830a rdi=0x7ffff8691630 rbp=0x7eff4095e124 rsp=0x7ffff8691610 rbx=0x7ffff8691630 r12=0x0 r13=0x0 r14=0x7ffff86916e0 r15=0x7ffff8691688
-WAYLAND-TOPLEVEL client=0 id=43 surface=37 x=16 y=48
-WAYLAND-TITLE client=0 id=43 title="Mozilla Firefox"
-WAYLAND-APPID client=0 id=43 app_id="firefox"
-WAYLAND-SUBSURFACE client=0 id=44 surface=27 parent=37 depth=0
+[user fault] #PF page fault error=0x7 rip=0x7eff97c89e45 cr2=0x0 cr3=0x73bf3000 cr4=0x3406b0 efer=0xd01 cs=0x23
+  rsi=0x7eff91bb030a rdi=0x7fffff09c630 rbp=0x7efefec5e124 rsp=0x7fffff09c610 rbx=0x7fffff09c630 r12=0x0 r13=0x0 r14=0x7fffff09c6e0 r15=0x7fffff09c688
+WAYLAND-TOPLEVEL client=0 id=48 surface=41 x=16 y=48
+WAYLAND-TITLE client=0 id=48 title="Mozilla Firefox"
+WAYLAND-APPID client=0 id=48 app_id="firefox"
+WAYLAND-SUBSURFACE client=0 id=49 surface=27 parent=41 depth=0
 WAYLAND-SUBSURFACE-SYNC client=0 surface=27 sync=0 parent_sync=0
 WAYLAND-SUBSURFACE-POS client=0 surface=27 x=0 y=0
-WAYLAND-CONFIGURE client=0 toplevel=43 xdg=42 serial=17 0x0 states=[]
+WAYLAND-CONFIGURE client=0 toplevel=48 xdg=47 serial=17 0x0 states=[]
 WAYLAND-PRESENT mode=dirtyfb 1280x800
-WAYLAND-SUBSURFACE client=0 id=50 surface=49 parent=37 depth=0
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-200 y=-200
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-198 y=-198
-WAYLAND-ACK client=0 xdg=42 serial=17
+WAYLAND-SUBSURFACE client=0 id=55 surface=54 parent=41 depth=0
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-198 y=-198
+WAYLAND-ACK client=0 xdg=47 serial=17
 WAYLAND-SUBSURFACE-POS client=0 surface=27 x=26 y=23
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-200 y=-200
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-198 y=-198
-WAYLAND-POOL client=0 id=52 size=3884832 mmap=3887104
-WAYLAND-BUFFER client=0 id=53 pool=52 offset=0 1128x861 stride=4512 format=0
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-200 y=-200
-WAYLAND-POOL client=0 id=56 size=3481936 mmap=3485696
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-198 y=-198
+WAYLAND-POOL client=0 id=57 size=3884832 mmap=3887104
+WAYLAND-BUFFER client=0 id=58 pool=57 offset=0 1128x861 stride=4512 format=0
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-200 y=-200
+WAYLAND-POOL client=0 id=61 size=3481936 mmap=3485696
 WAYLAND-VIEWPORT-DEST client=0 surface=27 w=1076 h=809 unset=0
-WAYLAND-BUFFER client=0 id=57 pool=56 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=16,48 z=1 serial=18
+WAYLAND-BUFFER client=0 id=62 pool=61 offset=0 1076x809 stride=4304 format=0
+WAYLAND-SUBSURFACE-SYNC client=0 surface=54 sync=0 parent_sync=0
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=16,48 z=1 serial=18
 WAYLAND-MAP client=0 surface=27 x=16 y=48 w=1076 h=809 scale=1
-WAYLAND-RELEASE client=0 buffer=57 serial=18
-WAYLAND-SUBSURFACE-SYNC client=0 surface=49 sync=0 parent_sync=0
+WAYLAND-RELEASE client=0 buffer=62 serial=18
 WAYLAND-SELECTION-DEVICE client=0 device=13 old_gen=0 gen=0 old_offer=None
-WAYLAND-INPUT keyboard-focus client=0 surface=37
-WAYLAND-COMMIT client=0 surface=37 buffer=53 1128x861 attach=0,0 pos=16,48 z=2 serial=20
-WAYLAND-MAP client=0 surface=37 x=16 y=48 w=1128 h=861 scale=1
-WAYLAND-RELEASE client=0 buffer=53 serial=20
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=21
-WAYLAND-RELEASE client=0 buffer=57 serial=21
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=22
-WAYLAND-RELEASE client=0 buffer=57 serial=22
-WAYLAND-SUBSURFACE-POS client=0 surface=49 x=-198 y=-198
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=23
-WAYLAND-RELEASE client=0 buffer=57 serial=23
-WAYLAND-COMMIT client=0 surface=37 buffer=53 1128x861 attach=0,0 pos=16,48 z=2 serial=24
-WAYLAND-RELEASE client=0 buffer=53 serial=24
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=25
-WAYLAND-RELEASE client=0 buffer=57 serial=25
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=26
-WAYLAND-RELEASE client=0 buffer=57 serial=26
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=27
-WAYLAND-RELEASE client=0 buffer=57 serial=27
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=28
-WAYLAND-RELEASE client=0 buffer=57 serial=28
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=29
-WAYLAND-RELEASE client=0 buffer=57 serial=29
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=30
-WAYLAND-RELEASE client=0 buffer=57 serial=30
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=31
-WAYLAND-RELEASE client=0 buffer=57 serial=31
-WAYLAND-COMMIT client=0 surface=27 buffer=57 1076x809 attach=0,0 pos=42,71 z=1 serial=32
-WAYLAND-RELEASE client=0 buffer=57 serial=32
+WAYLAND-INPUT keyboard-focus client=0 surface=41
+WAYLAND-COMMIT client=0 surface=41 buffer=58 1128x861 attach=0,0 pos=16,48 z=2 serial=20
+WAYLAND-MAP client=0 surface=41 x=16 y=48 w=1128 h=861 scale=1
+WAYLAND-RELEASE client=0 buffer=58 serial=20
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=21
+WAYLAND-RELEASE client=0 buffer=62 serial=21
+WAYLAND-SUBSURFACE-POS client=0 surface=54 x=-198 y=-198
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=22
+WAYLAND-RELEASE client=0 buffer=62 serial=22
+WAYLAND-COMMIT client=0 surface=41 buffer=58 1128x861 attach=0,0 pos=16,48 z=2 serial=23
+WAYLAND-RELEASE client=0 buffer=58 serial=23
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=24
+WAYLAND-RELEASE client=0 buffer=62 serial=24
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=25
+WAYLAND-RELEASE client=0 buffer=62 serial=25
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=26
+WAYLAND-RELEASE client=0 buffer=62 serial=26
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=27
+WAYLAND-RELEASE client=0 buffer=62 serial=27
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=28
+WAYLAND-RELEASE client=0 buffer=62 serial=28
 linux /disk/bin/sandbox-status 90
 linux: build_stack enter argc=2 envc=0 argv0_len=24
-linux: build_stack exit sp=0x7fffc773ad20
-linux: pid 112 started (/disk/bin/sandbox-status)
-SANDBOX-PROC pid=5 tgid=83 name=Worker Launcher seccomp=2 nnp=0 nspid=1232
-SANDBOX-PROC pid=8 tgid=29 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1214
-SANDBOX-PROC pid=13 tgid=47 name=ProfilerChild seccomp=2 nnp=1 nspid=1116
-SANDBOX-PROC pid=25 tgid=29 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1209
-SANDBOX-PROC pid=27 tgid=61 name=ProfilerChild seccomp=2 nnp=1 nspid=1179
-SANDBOX-PROC pid=29 tgid=29 name=WebExtensions seccomp=2 nnp=1 nspid=29
-SANDBOX-PROC pid=39 tgid=61 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1150
-SANDBOX-PROC pid=42 tgid=29 name=RemVidChild seccomp=2 nnp=0 nspid=1210
-SANDBOX-PROC pid=47 tgid=47 name=Socket Process seccomp=2 nnp=1 nspid=47
-SANDBOX-PROC pid=52 tgid=47 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1110
-SANDBOX-PROC pid=53 tgid=47 name=IPC I/O Child seccomp=2 nnp=0 nspid=1111
-SANDBOX-PROC pid=55 tgid=47 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1112
-SANDBOX-PROC pid=56 tgid=47 name=Socket Thread seccomp=2 nnp=0 nspid=1113
-SANDBOX-PROC pid=59 tgid=29 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1145
-SANDBOX-PROC pid=60 tgid=29 name=IPC I/O Child seccomp=2 nnp=0 nspid=1146
-SANDBOX-PROC pid=61 tgid=61 name=RDD Process seccomp=2 nnp=1 nspid=61
-SANDBOX-PROC pid=62 tgid=29 name=ImageIO seccomp=2 nnp=0 nspid=1211
-SANDBOX-PROC pid=65 tgid=83 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1219
-SANDBOX-PROC pid=66 tgid=61 name=IPC I/O Child seccomp=2 nnp=0 nspid=1151
-SANDBOX-PROC pid=67 tgid=29 name=Worker Launcher seccomp=2 nnp=0 nspid=1212
-SANDBOX-PROC pid=68 tgid=29 name=pool-spawner seccomp=2 nnp=0 nspid=1152
-SANDBOX-PROC pid=69 tgid=29 name=gmain seccomp=2 nnp=0 nspid=1153
-SANDBOX-PROC pid=70 tgid=83 name=RemVidChild seccomp=2 nnp=0 nspid=1230
-SANDBOX-PROC pid=72 tgid=29 name=Timer seccomp=2 nnp=0 nspid=1213
-SANDBOX-PROC pid=73 tgid=29 name=Socket Thread seccomp=2 nnp=0 nspid=1201
-SANDBOX-PROC pid=74 tgid=29 name=HTML5 Parser seccomp=2 nnp=0 nspid=1202
-SANDBOX-PROC pid=75 tgid=29 name=ProcessHangMon seccomp=2 nnp=1 nspid=1215
-SANDBOX-PROC pid=76 tgid=29 name=ProfilerChild seccomp=2 nnp=1 nspid=1216
-SANDBOX-PROC pid=78 tgid=29 name=JS Watchdog seccomp=2 nnp=0 nspid=1203
-SANDBOX-PROC pid=79 tgid=29 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1251
-SANDBOX-PROC pid=80 tgid=83 name=Timer seccomp=2 nnp=0 nspid=1233
-SANDBOX-PROC pid=82 tgid=29 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1252
+linux: build_stack exit sp=0x7fffcbc48d20
+linux: pid 50 started (/disk/bin/sandbox-status)
+SANDBOX-PROC pid=4 tgid=67 name=Socket Thread seccomp=2 nnp=0 nspid=1212
+SANDBOX-PROC pid=8 tgid=83 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1230
+SANDBOX-PROC pid=25 tgid=74 name=ProfilerChild seccomp=2 nnp=1 nspid=1190
+SANDBOX-PROC pid=26 tgid=67 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1222
+SANDBOX-PROC pid=30 tgid=48 name=ProfilerChild seccomp=2 nnp=1 nspid=1116
+SANDBOX-PROC pid=31 tgid=67 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1217
+SANDBOX-PROC pid=48 tgid=48 name=Socket Process seccomp=2 nnp=1 nspid=48
+SANDBOX-PROC pid=54 tgid=48 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1109
+SANDBOX-PROC pid=55 tgid=48 name=IPC I/O Child seccomp=2 nnp=0 nspid=1110
+SANDBOX-PROC pid=56 tgid=48 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1111
+SANDBOX-PROC pid=57 tgid=48 name=Socket Thread seccomp=2 nnp=0 nspid=1112
+SANDBOX-PROC pid=58 tgid=67 name=RemVidChild seccomp=2 nnp=0 nspid=1218
+SANDBOX-PROC pid=59 tgid=67 name=ImageIO seccomp=2 nnp=0 nspid=1219
+SANDBOX-PROC pid=60 tgid=67 name=Worker Launcher seccomp=2 nnp=0 nspid=1220
+SANDBOX-PROC pid=61 tgid=67 name=Timer seccomp=2 nnp=0 nspid=1221
+SANDBOX-PROC pid=62 tgid=67 name=ProcessHangMon seccomp=2 nnp=1 nspid=1223
+SANDBOX-PROC pid=63 tgid=67 name=ProfilerChild seccomp=2 nnp=1 nspid=1224
+SANDBOX-PROC pid=64 tgid=83 name=Worker Launcher seccomp=2 nnp=0 nspid=1250
+SANDBOX-PROC pid=65 tgid=67 name=HTML5 Parser seccomp=2 nnp=0 nspid=1213
+SANDBOX-PROC pid=66 tgid=67 name=JS Watchdog seccomp=2 nnp=0 nspid=1214
+SANDBOX-PROC pid=67 tgid=67 name=WebExtensions seccomp=2 nnp=1 nspid=67
+SANDBOX-PROC pid=70 tgid=83 name=Timer seccomp=2 nnp=0 nspid=1251
+SANDBOX-PROC pid=71 tgid=67 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1157
+SANDBOX-PROC pid=73 tgid=67 name=IPC I/O Child seccomp=2 nnp=0 nspid=1159
+SANDBOX-PROC pid=74 tgid=74 name=RDD Process seccomp=2 nnp=1 nspid=74
+SANDBOX-PROC pid=77 tgid=74 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1163
+SANDBOX-PROC pid=78 tgid=74 name=IPC I/O Child seccomp=2 nnp=0 nspid=1164
+SANDBOX-PROC pid=79 tgid=67 name=pool-spawner seccomp=2 nnp=0 nspid=1165
+SANDBOX-PROC pid=80 tgid=67 name=gmain seccomp=2 nnp=0 nspid=1166
+SANDBOX-PROC pid=81 tgid=83 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1240
 SANDBOX-PROC pid=83 tgid=83 name=Web Content seccomp=2 nnp=1 nspid=83
-SANDBOX-PROC pid=84 tgid=83 name=pool-spawner seccomp=2 nnp=0 nspid=1223
-SANDBOX-PROC pid=86 tgid=83 name=IPC I/O Child seccomp=2 nnp=0 nspid=1221
-SANDBOX-PROC pid=88 tgid=83 name=gmain seccomp=2 nnp=0 nspid=1224
-SANDBOX-PROC pid=89 tgid=83 name=pool-/disk/fire seccomp=2 nnp=0 nspid=1225
-SANDBOX-PROC pid=90 tgid=83 name=Socket Thread seccomp=2 nnp=0 nspid=1226
-SANDBOX-PROC pid=91 tgid=83 name=HTML5 Parser seccomp=2 nnp=0 nspid=1227
-SANDBOX-PROC pid=92 tgid=83 name=JS Watchdog seccomp=2 nnp=0 nspid=1228
-SANDBOX-PROC pid=93 tgid=83 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1229
-SANDBOX-PROC pid=94 tgid=83 name=ImageIO seccomp=2 nnp=0 nspid=1231
-SANDBOX-PROC pid=97 tgid=83 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1236
-SANDBOX-PROC pid=99 tgid=83 name=ProcessHangMon seccomp=2 nnp=1 nspid=1238
-SANDBOX-PROC pid=100 tgid=83 name=ProfilerChild seccomp=2 nnp=1 nspid=1239
-SANDBOX-PROC pid=101 tgid=29 name=StreamTrans #1 seccomp=2 nnp=1 nspid=1240
-SANDBOX-PROC pid=102 tgid=29 name=StreamTrans #2 seccomp=2 nnp=1 nspid=1241
-SANDBOX-PROC pid=103 tgid=29 name=StreamTrans #3 seccomp=2 nnp=1 nspid=1242
-SANDBOX-PROC pid=104 tgid=29 name=StreamTrans #4 seccomp=2 nnp=1 nspid=1243
-SANDBOX-PROC pid=105 tgid=29 name=StreamTrans #5 seccomp=2 nnp=1 nspid=1244
-SANDBOX-PROC pid=106 tgid=29 name=StreamTrans #6 seccomp=2 nnp=1 nspid=1245
-SANDBOX-PROC pid=107 tgid=29 name=StreamTrans #7 seccomp=2 nnp=1 nspid=1246
-SANDBOX-PROC pid=108 tgid=29 name=StreamTrans #8 seccomp=2 nnp=1 nspid=1247
-SANDBOX-PROC pid=109 tgid=29 name=StreamTrans #9 seccomp=2 nnp=1 nspid=1248
-SANDBOX-PROC pid=110 tgid=29 name=StreamTrans #10 seccomp=2 nnp=1 nspid=1249
-SANDBOX-PROC pid=111 tgid=29 name=StreamTrans #11 seccomp=2 nnp=1 nspid=1250
-SANDBOX-PROC count=56
-linux: pid 112 exited (0)
+SANDBOX-PROC pid=84 tgid=83 name=HTML5 Parser seccomp=2 nnp=0 nspid=1238
+SANDBOX-PROC pid=86 tgid=83 name=IPC I/O Child seccomp=2 nnp=0 nspid=1232
+SANDBOX-PROC pid=88 tgid=83 name=pool-spawner seccomp=2 nnp=0 nspid=1234
+SANDBOX-PROC pid=89 tgid=83 name=gmain seccomp=2 nnp=0 nspid=1235
+SANDBOX-PROC pid=90 tgid=83 name=pool-/disk/fire seccomp=2 nnp=0 nspid=1236
+SANDBOX-PROC pid=91 tgid=83 name=Socket Thread seccomp=2 nnp=0 nspid=1237
+SANDBOX-PROC pid=92 tgid=83 name=JS Watchdog seccomp=2 nnp=0 nspid=1239
+SANDBOX-PROC pid=93 tgid=83 name=RemVidChild seccomp=2 nnp=0 nspid=1241
+SANDBOX-PROC pid=101 tgid=83 name=ImageIO seccomp=2 nnp=0 nspid=1249
+SANDBOX-PROC pid=102 tgid=83 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1253
+SANDBOX-PROC pid=103 tgid=67 name=StreamTrans #1 seccomp=2 nnp=1 nspid=1254
+SANDBOX-PROC pid=104 tgid=67 name=StreamTrans #2 seccomp=2 nnp=1 nspid=1255
+SANDBOX-PROC pid=107 tgid=83 name=ProcessHangMon seccomp=2 nnp=1 nspid=1256
+SANDBOX-PROC pid=108 tgid=83 name=ProfilerChild seccomp=2 nnp=1 nspid=1257
+SANDBOX-PROC pid=109 tgid=67 name=StreamTrans #3 seccomp=2 nnp=1 nspid=1258
+SANDBOX-PROC pid=110 tgid=67 name=StreamTrans #4 seccomp=2 nnp=1 nspid=1259
+SANDBOX-PROC pid=111 tgid=67 name=StreamTrans #5 seccomp=2 nnp=1 nspid=1260
+SANDBOX-PROC pid=112 tgid=67 name=StreamTrans #6 seccomp=2 nnp=1 nspid=1261
+SANDBOX-PROC pid=113 tgid=67 name=StreamTrans #7 seccomp=2 nnp=1 nspid=1262
+SANDBOX-PROC pid=114 tgid=67 name=StreamTrans #8 seccomp=2 nnp=1 nspid=1263
+SANDBOX-PROC pid=115 tgid=67 name=StreamTrans #9 seccomp=2 nnp=1 nspid=1264
+SANDBOX-PROC pid=116 tgid=67 name=StreamTrans #10 seccomp=2 nnp=1 nspid=1265
+SANDBOX-PROC pid=117 tgid=67 name=StreamTrans #11 seccomp=2 nnp=1 nspid=1266
+SANDBOX-PROC pid=118 tgid=67 name=StreamTrans #12 seccomp=2 nnp=1 nspid=1267
+SANDBOX-PROC pid=119 tgid=67 name=StreamTrans #13 seccomp=2 nnp=1 nspid=1268
+SANDBOX-PROC pid=120 tgid=67 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1269
+SANDBOX-PROC pid=121 tgid=67 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1270
+SANDBOX-PROC count=58
+linux: pid 50 exited (0)
 ferrum:/# 

@@ -18,7 +18,7 @@ handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
   physical memory: 2047 MiB usable in 9 entries
   cpu: AuthenticAMD QEMU TCG CPU version 2.5+
   features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
-  paging: low identity map 0..8 GiB, pml4=0x2035000
+  paging: low identity map 0..8 GiB, pml4=0x204b000
 frame: dense DB 524255 frames x 16 B = 8192 KiB @ 0x5800000 (no hash cap, no global lock)
 frame: selftest ok
   paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 64 KiB @ 0x5000000
@@ -29,13 +29,13 @@ FerrumOS 0.1  monolithic x86_64 Rust kernel
   paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
   heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
   virtio-input: absolute tablet ready (0:2:0)
-  timer: 1000 Hz PIT, TSC 2.618 GHz
+  timer: 1000 Hz PIT, TSC 2.507 GHz
   usb: no xHCI controller
   virtio-gpu: KMS card0 1280x800 scanout=on (0:1:0) features=0x0000010130000002 virgl=off capset=0
   virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
 pagecache: capacity 32768 pages = 131072 KiB (RAM 2047 MiB / 8, slots 65536)
-  vfs: initrd mounted, 102 nodes, /tmp writable
-  initrd: 8397640 bytes from 2719239 embedded (LZ4, crc32c 0xf06754c5)
+  vfs: initrd mounted, 115 nodes, /tmp writable
+  initrd: 8735440 bytes from 2808272 embedded (LZ4, crc32c 0x4ad7edfa)
   acpi: 1 logical CPUs detected, S5 poweroff 0/0
 smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
 smp:   madt cpu0 apic id 0 enabled
@@ -58,7 +58,7 @@ irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
   esp: FAT32 mounted read-only at /esp (62 MiB, 49 MiB free)
   vfs: persistent FFS2 attached at /disk
   scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
-boot complete in 1176 ms
+boot complete in 1124 ms
 
 
 Welcome to the FerrumOS shell.
@@ -138,7 +138,7 @@ user_pref("datareporting.policy.dataSubmissionPolicyAcceptedVersion", 2);
 user_pref("datareporting.policy.dataSubmissionPolicyNotifiedTime", "1");
 ferrum:/# linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0
 linux: build_stack enter argc=3 envc=0 argv0_len=25
-linux: build_stack exit sp=0x7ffff6283d00
+linux: build_stack exit sp=0x7ffffefc6d00
 linux-spawn: pid 2 started (/disk/bin/wayland-shipped)
 ferrum:/# WAYLAND-DRM card0 mode=1280x800 pitch=5120 fb=1
 WAYLAND-DRM ids connector=48 encoder=32 crtc=16
@@ -150,12 +150,12 @@ WAYLAND-READY socket=/run/wayland-0 mode=1280x800 drm=1 keyboard=1 pointer=1 tou
 WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
 linux-spawn /disk/bin/moz-launch --ferrum-singleprocess /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default file:///disk/window-page.html
 linux: build_stack enter argc=11 envc=0 argv0_len=20
-linux: build_stack exit sp=0x7fffdabbcc50
+linux: build_stack exit sp=0x7ffff8ff0c50
 linux-spawn: pid 3 started (/disk/bin/moz-launch)
 ferrum:/# MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
 MOZ-LAUNCH-SANDBOX content=disabled e10s=disabled gpu=disabled reason=page-render-fallback
 linux: build_stack enter argc=9 envc=37 argv0_len=25
-linux: build_stack exit sp=0x7fffe2b457a0
+linux: build_stack exit sp=0x7fffc2b4b7a0
 WAYLAND-CLIENT id=0 fd=9
 WAYLAND-CLIENT-GONE id=0 reason=poll-hup
 WAYLAND-CLIENT id=0 fd=9
@@ -171,7 +171,7 @@ WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=11
 WAYLAND-DATA-DEVICE client=0 id=13 seat=11 version=3
 WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
 linux: build_stack enter argc=5 envc=43 argv0_len=21
-linux: build_stack exit sp=0x7fffc70bd6c0
+linux: build_stack exit sp=0x7fffd0d336c0
 WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=16
 WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=15
 WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=19
@@ -188,9 +188,9 @@ WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
 WAYLAND-CLIENT id=1 fd=11
 WAYLAND-CLIENT-GONE id=1 reason=poll-hup
 linux: build_stack enter argc=20 envc=54 argv0_len=25
-linux: build_stack exit sp=0x7ffff2317410
+linux: build_stack exit sp=0x7fffd0a34410
 linux: build_stack enter argc=18 envc=54 argv0_len=25
-linux: build_stack exit sp=0x7fffdb353420
+linux: build_stack exit sp=0x7fffd979d420
 WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: policy for /dev/urandom: 1 -> 3
 [3] Sandbox: policy for /dev/random: 1 -> 3
@@ -201,13 +201,13 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 [3] Sandbox: policy for /: 1 -> 1
 [3] Sandbox: Adding paths from /etc/ld.so.conf to policy.
 [3] Sandbox: Parent path is /etc
-[3] Sandbox: policy for /proc/48/statm: 1 -> 3
+[3] Sandbox: policy for /proc/46/statm: 1 -> 3
 [3] Sandbox: policy for /disk/firefox/: 1 -> 35
 [3] Sandbox: policy for /disk/firefox: 1 -> 3
 [Parent 3, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport disabled for address disabled:
 : 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:244
 
-** (firefox:3): WARNING **: 10:36:56.654: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport ?disabled? for address ?disabled:?
+** (firefox:3): WARNING **: 12:30:02.423: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport ?disabled? for address ?disabled:?
 
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
@@ -410,7 +410,7 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 199) LOAD 16  // Argument 0 (LSB)
 200) if A & 0x80000000; then JMP 201 else JMP 454
 201) LOAD 16  // Argument 0 (LSB)
-202) if A == 0x30; then JMP 342 else JMP 317
+202) if A == 0x2e; then JMP 342 else JMP 317
 203) LOAD 20  // Argument 0 (MSB)
 204) if A == 0x0; then JMP 208 else JMP 205
 205) if A == 0xffffffff; then JMP 206 else JMP 454
@@ -466,7 +466,7 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 255) LOAD 16  // Argument 0 (LSB)
 256) if A & 0x80000000; then JMP 257 else JMP 454
 257) LOAD 16  // Argument 0 (LSB)
-258) if A == 0xfffffe7a; then JMP 342 else JMP 259
+258) if A == 0xfffffe8a; then JMP 342 else JMP 259
 259) LOAD 20  // Argument 0 (MSB)
 260) if A == 0x0; then JMP 264 else JMP 261
 261) if A == 0xffffffff; then JMP 262 else JMP 454
@@ -812,11 +812,22 @@ WAYLAND-VIEWPORT client=0 id=29 surface=27
 601) RET 0x30002  // Trap #2
 602) RET 0x7fff0000  // Allowed
 603) RET 0x30001  // Trap #1
-[48] Sandbox: using seccomp tsync
+[46] Sandbox: using seccomp tsync
 WAYLAND-CLIENT id=1 fd=11
+WAYLAND-BIND client=1 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=1 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=1 mode=1280x800
+WAYLAND-BIND client=1 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
+WAYLAND-POOL client=1 id=10 size=2304 mmap=4096
+WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
+WAYLAND-DATA-DEVICE client=1 id=13 seat=11 version=3
+WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
 [3] Sandbox: policy for /dev/urandom: 1 -> 3
 [3] Sandbox: policy for /proc/cpuinfo: 1 -> 3
-[3] Sandbox: policy for /proc/66/statm: 1 -> 3
+[3] Sandbox: policy for /proc/61/statm: 1 -> 3
 [3] Sandbox: policy for /disk/firefox/: 1 -> 35
 [3] Sandbox: policy for /disk/firefox: 1 -> 3
 [3] Sandbox: policy for /dev/dri/: 1 -> 39
@@ -851,12 +862,6 @@ WAYLAND-CLIENT id=1 fd=11
 [3] Sandbox: policy for /disk/lib: 1 -> 3
 [3] Sandbox: policy for /disk/lib64/: 1 -> 35
 [3] Sandbox: policy for /disk/lib64: 1 -> 3
-WAYLAND-BIND client=1 name=1 interface=wl_compositor version=3 id=4
-WAYLAND-BIND client=1 name=2 interface=wl_shm version=1 id=5
-WAYLAND-OUTPUT client=1 mode=1280x800
-WAYLAND-BIND client=1 name=4 interface=wl_output version=2 id=6
-WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=8
-WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
   1) LOAD 4  // Architecture
   2) if A == 0xc000003e; then JMP 4 else JMP 3
   3) RET 0x30023  // Trap #35
@@ -1064,7 +1069,7 @@ WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
 205) LOAD 16  // Argument 0 (LSB)
 206) if A & 0x80000000; then JMP 207 else JMP 297
 207) LOAD 16  // Argument 0 (LSB)
-208) if A == 0x42; then JMP 209 else JMP 380
+208) if A == 0x3d; then JMP 209 else JMP 380
 209) LOAD 28  // Argument 1 (MSB)
 210) if A == 0x0; then JMP 215 else JMP 211
 211) if A == 0xffffffff; then JMP 212 else JMP 214
@@ -1072,7 +1077,7 @@ WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
 213) if A & 0x80000000; then JMP 215 else JMP 214
 214) JMP 527
 215) LOAD 24  // Argument 1 (LSB)
-216) if A == 0x42; then JMP 217 else JMP 380
+216) if A == 0x3d; then JMP 217 else JMP 380
 217) LOAD 36  // Argument 2 (MSB)
 218) if A == 0x0; then JMP 232 else JMP 219
 219) if A == 0xffffffff; then JMP 220 else JMP 222
@@ -1105,7 +1110,7 @@ WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
 246) LOAD 16  // Argument 0 (LSB)
 247) if A & 0x80000000; then JMP 248 else JMP 297
 248) LOAD 16  // Argument 0 (LSB)
-249) if A == 0x42; then JMP 406 else JMP 380
+249) if A == 0x3d; then JMP 406 else JMP 380
 250) LOAD 20  // Argument 0 (MSB)
 251) if A == 0x0; then JMP 255 else JMP 252
 252) if A == 0xffffffff; then JMP 253 else JMP 297
@@ -1162,7 +1167,7 @@ WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
 303) LOAD 16  // Argument 0 (LSB)
 304) if A & 0x80000000; then JMP 305 else JMP 554
 305) LOAD 16  // Argument 0 (LSB)
-306) if A == 0xfffffdea; then JMP 406 else JMP 307
+306) if A == 0xfffffe12; then JMP 406 else JMP 307
 307) LOAD 20  // Argument 0 (MSB)
 308) if A == 0x0; then JMP 312 else JMP 309
 309) if A == 0xffffffff; then JMP 310 else JMP 554
@@ -1526,12 +1531,7 @@ WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
 667) RET 0x30002  // Trap #2
 668) RET 0x7fff0000  // Allowed
 669) RET 0x30001  // Trap #1
-[66] Sandbox: using seccomp tsync
-WAYLAND-POOL client=1 id=10 size=2304 mmap=4096
-WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
-WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
-WAYLAND-DATA-DEVICE client=1 id=13 seat=11 version=3
-WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
+[61] Sandbox: using seccomp tsync
 WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
 WAYLAND-CLIENT id=2 fd=13
 WAYLAND-BIND client=2 name=1 interface=wl_compositor version=3 id=4
@@ -1545,267 +1545,256 @@ WAYLAND-SEAT client=2 caps=3 pointer=true keyboard=true touch=false
 WAYLAND-BIND client=2 name=3 interface=wl_seat version=5 id=11
 WAYLAND-DATA-DEVICE client=2 id=13 seat=11 version=3
 WAYLAND-KEYMAP client=2 format=1 size=64756 fd=8
-WAYLAND-SURFACE-DESTROY client=0 surface=30
-WAYLAND-SURFACE-DESTROY client=0 surface=42
 WAYLAND-BIND client=2 name=5 interface=xdg_wm_base version=1 id=16
-WAYLAND-TOPLEVEL client=0 id=49 surface=43 x=16 y=48
-WAYLAND-TITLE client=0 id=49 title="Mozilla Firefox"
-WAYLAND-APPID client=0 id=49 app_id="firefox"
-WAYLAND-SUBSURFACE client=0 id=50 surface=27 parent=43 depth=0
+WAYLAND-SURFACE-DESTROY client=0 surface=30
+WAYLAND-SURFACE-DESTROY client=0 surface=36
+WAYLAND-TOPLEVEL client=0 id=42 surface=37 x=16 y=48
+WAYLAND-TITLE client=0 id=42 title="Mozilla Firefox"
+WAYLAND-APPID client=0 id=42 app_id="firefox"
+WAYLAND-SUBSURFACE client=0 id=43 surface=27 parent=37 depth=0
 WAYLAND-SUBSURFACE-SYNC client=0 surface=27 sync=0 parent_sync=0
 WAYLAND-SUBSURFACE-POS client=0 surface=27 x=0 y=0
-WAYLAND-CONFIGURE client=0 toplevel=49 xdg=48 serial=17 0x0 states=[]
+WAYLAND-CONFIGURE client=0 toplevel=42 xdg=41 serial=17 0x0 states=[]
 WAYLAND-PRESENT mode=dirtyfb 1280x800
-WAYLAND-SUBSURFACE client=0 id=56 surface=55 parent=43 depth=0
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
-WAYLAND-ACK client=0 xdg=48 serial=17
+WAYLAND-SUBSURFACE client=0 id=49 surface=48 parent=37 depth=0
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-198 y=-198
+WAYLAND-ACK client=0 xdg=41 serial=17
 WAYLAND-SUBSURFACE-POS client=0 surface=27 x=26 y=23
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
-WAYLAND-POOL client=0 id=58 size=3884832 mmap=3887104
-WAYLAND-BUFFER client=0 id=59 pool=58 offset=0 1128x861 stride=4512 format=0
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
-WAYLAND-POOL client=0 id=63 size=3481936 mmap=3485696
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-198 y=-198
+WAYLAND-POOL client=0 id=51 size=3884832 mmap=3887104
+WAYLAND-BUFFER client=0 id=52 pool=51 offset=0 1128x861 stride=4512 format=0
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-200 y=-200
+WAYLAND-POOL client=0 id=55 size=3481936 mmap=3485696
 WAYLAND-VIEWPORT-DEST client=0 surface=27 w=1076 h=809 unset=0
-WAYLAND-BUFFER client=0 id=64 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=16,48 z=1 serial=18
+WAYLAND-BUFFER client=0 id=56 pool=55 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=16,48 z=1 serial=18
 WAYLAND-MAP client=0 surface=27 x=16 y=48 w=1076 h=809 scale=1
-WAYLAND-RELEASE client=0 buffer=64 serial=18
-WAYLAND-SUBSURFACE-SYNC client=0 surface=55 sync=0 parent_sync=0
+WAYLAND-RELEASE client=0 buffer=56 serial=18
+WAYLAND-SUBSURFACE-SYNC client=0 surface=48 sync=0 parent_sync=0
 WAYLAND-SELECTION-DEVICE client=0 device=13 old_gen=0 gen=0 old_offer=None
-WAYLAND-INPUT keyboard-focus client=0 surface=43
-WAYLAND-COMMIT client=0 surface=43 buffer=59 1128x861 attach=0,0 pos=16,48 z=2 serial=20
-WAYLAND-MAP client=0 surface=43 x=16 y=48 w=1128 h=861 scale=1
-WAYLAND-RELEASE client=0 buffer=59 serial=20
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=21
-WAYLAND-RELEASE client=0 buffer=64 serial=21
-WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=22
-WAYLAND-RELEASE client=0 buffer=64 serial=22
-WAYLAND-COMMIT client=0 surface=43 buffer=59 1128x861 attach=0,0 pos=16,48 z=2 serial=23
-WAYLAND-RELEASE client=0 buffer=59 serial=23
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=24
-WAYLAND-RELEASE client=0 buffer=64 serial=24
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=25
-WAYLAND-RELEASE client=0 buffer=64 serial=25
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=26
-WAYLAND-RELEASE client=0 buffer=64 serial=26
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=27
-WAYLAND-RELEASE client=0 buffer=64 serial=27
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=28
-WAYLAND-RELEASE client=0 buffer=64 serial=28
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=29
-WAYLAND-RELEASE client=0 buffer=64 serial=29
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=30
-WAYLAND-RELEASE client=0 buffer=64 serial=30
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=31
-WAYLAND-RELEASE client=0 buffer=64 serial=31
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=32
-WAYLAND-RELEASE client=0 buffer=64 serial=32
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=33
-WAYLAND-RELEASE client=0 buffer=64 serial=33
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=34
-WAYLAND-RELEASE client=0 buffer=64 serial=34
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=35
-WAYLAND-RELEASE client=0 buffer=64 serial=35
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=36
-WAYLAND-RELEASE client=0 buffer=64 serial=36
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=37
-WAYLAND-RELEASE client=0 buffer=64 serial=37
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=38
-WAYLAND-RELEASE client=0 buffer=64 serial=38
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=39
-WAYLAND-RELEASE client=0 buffer=64 serial=39
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=40
-WAYLAND-RELEASE client=0 buffer=64 serial=40
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=41
-WAYLAND-RELEASE client=0 buffer=64 serial=41
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=42
-WAYLAND-RELEASE client=0 buffer=64 serial=42
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=43
-WAYLAND-RELEASE client=0 buffer=64 serial=43
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=44
-WAYLAND-RELEASE client=0 buffer=64 serial=44
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=45
-WAYLAND-RELEASE client=0 buffer=64 serial=45
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=46
-WAYLAND-RELEASE client=0 buffer=64 serial=46
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=47
-WAYLAND-RELEASE client=0 buffer=64 serial=47
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=48
-WAYLAND-RELEASE client=0 buffer=64 serial=48
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=49
-WAYLAND-RELEASE client=0 buffer=64 serial=49
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=50
-WAYLAND-RELEASE client=0 buffer=64 serial=50
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=51
-WAYLAND-RELEASE client=0 buffer=64 serial=51
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=52
-WAYLAND-RELEASE client=0 buffer=64 serial=52
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=53
-WAYLAND-RELEASE client=0 buffer=64 serial=53
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=54
-WAYLAND-RELEASE client=0 buffer=64 serial=54
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=55
-WAYLAND-RELEASE client=0 buffer=64 serial=55
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=56
-WAYLAND-RELEASE client=0 buffer=64 serial=56
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=57
-WAYLAND-RELEASE client=0 buffer=64 serial=57
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=58
-WAYLAND-RELEASE client=0 buffer=64 serial=58
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=59
-WAYLAND-RELEASE client=0 buffer=64 serial=59
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=60
-WAYLAND-RELEASE client=0 buffer=64 serial=60
-WAYLAND-POOL client=0 id=45 size=3481936 mmap=3485696
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=61
-WAYLAND-RELEASE client=0 buffer=64 serial=61
-WAYLAND-BUFFER client=0 id=68 pool=45 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=68 1076x809 attach=0,0 pos=42,71 z=1 serial=62
-WAYLAND-RELEASE client=0 buffer=68 serial=62
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=63
-WAYLAND-RELEASE client=0 buffer=64 serial=63
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=64
-WAYLAND-RELEASE client=0 buffer=64 serial=64
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=65
-WAYLAND-RELEASE client=0 buffer=64 serial=65
-WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=66
-WAYLAND-RELEASE client=0 buffer=64 serial=66
-WAYLAND-BUFFER client=0 id=44 pool=45 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=67
-WAYLAND-RELEASE client=0 buffer=44 serial=67
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=68
-WAYLAND-RELEASE client=0 buffer=44 serial=68
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=69
-WAYLAND-RELEASE client=0 buffer=44 serial=69
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=70
-WAYLAND-RELEASE client=0 buffer=44 serial=70
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=71
-WAYLAND-RELEASE client=0 buffer=44 serial=71
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=72
-WAYLAND-RELEASE client=0 buffer=44 serial=72
-WAYLAND-COMMIT client=0 surface=27 buffer=44 1076x809 attach=0,0 pos=42,71 z=1 serial=73
-WAYLAND-RELEASE client=0 buffer=44 serial=73
-WAYLAND-BUFFER client=0 id=51 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=51 1076x809 attach=0,0 pos=42,71 z=1 serial=74
-WAYLAND-RELEASE client=0 buffer=51 serial=74
-WAYLAND-COMMIT client=0 surface=27 buffer=51 1076x809 attach=0,0 pos=42,71 z=1 serial=75
-WAYLAND-RELEASE client=0 buffer=51 serial=75
-WAYLAND-COMMIT client=0 surface=27 buffer=51 1076x809 attach=0,0 pos=42,71 z=1 serial=76
-WAYLAND-RELEASE client=0 buffer=51 serial=76
-WAYLAND-COMMIT client=0 surface=27 buffer=51 1076x809 attach=0,0 pos=42,71 z=1 serial=77
-WAYLAND-RELEASE client=0 buffer=51 serial=77
-WAYLAND-BUFFER client=0 id=41 pool=45 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=41 1076x809 attach=0,0 pos=42,71 z=1 serial=78
-WAYLAND-RELEASE client=0 buffer=41 serial=78
-WAYLAND-COMMIT client=0 surface=27 buffer=41 1076x809 attach=0,0 pos=42,71 z=1 serial=79
-WAYLAND-RELEASE client=0 buffer=41 serial=79
-WAYLAND-BUFFER client=0 id=40 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=80
-WAYLAND-RELEASE client=0 buffer=40 serial=80
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=81
-WAYLAND-RELEASE client=0 buffer=40 serial=81
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=82
-WAYLAND-RELEASE client=0 buffer=40 serial=82
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=83
-WAYLAND-RELEASE client=0 buffer=40 serial=83
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=84
-WAYLAND-RELEASE client=0 buffer=40 serial=84
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=85
-WAYLAND-RELEASE client=0 buffer=40 serial=85
-WAYLAND-POOL client=0 id=53 size=3481936 mmap=3485696
-WAYLAND-COMMIT client=0 surface=27 buffer=40 1076x809 attach=0,0 pos=42,71 z=1 serial=86
-WAYLAND-RELEASE client=0 buffer=40 serial=86
-WAYLAND-BUFFER client=0 id=39 pool=53 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=39 1076x809 attach=0,0 pos=42,71 z=1 serial=87
-WAYLAND-RELEASE client=0 buffer=39 serial=87
-WAYLAND-BUFFER client=0 id=38 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-POOL client=0 id=36 size=3481936 mmap=3485696
-WAYLAND-COMMIT client=0 surface=27 buffer=38 1076x809 attach=0,0 pos=42,71 z=1 serial=88
-WAYLAND-RELEASE client=0 buffer=38 serial=88
-WAYLAND-BUFFER client=0 id=37 pool=36 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=37 1076x809 attach=0,0 pos=42,71 z=1 serial=89
-WAYLAND-RELEASE client=0 buffer=37 serial=89
-WAYLAND-BUFFER client=0 id=35 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=35 1076x809 attach=0,0 pos=42,71 z=1 serial=90
-WAYLAND-RELEASE client=0 buffer=35 serial=90
-WAYLAND-BUFFER client=0 id=33 pool=53 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=91
-WAYLAND-RELEASE client=0 buffer=33 serial=91
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=92
-WAYLAND-RELEASE client=0 buffer=33 serial=92
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=93
-WAYLAND-RELEASE client=0 buffer=33 serial=93
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=94
-WAYLAND-RELEASE client=0 buffer=33 serial=94
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=95
-WAYLAND-RELEASE client=0 buffer=33 serial=95
-WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=96
-WAYLAND-RELEASE client=0 buffer=33 serial=96
-WAYLAND-BUFFER client=0 id=34 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=97
-WAYLAND-RELEASE client=0 buffer=34 serial=97
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=98
-WAYLAND-RELEASE client=0 buffer=34 serial=98
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=99
-WAYLAND-RELEASE client=0 buffer=34 serial=99
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=100
-WAYLAND-RELEASE client=0 buffer=34 serial=100
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=101
-WAYLAND-RELEASE client=0 buffer=34 serial=101
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=102
-WAYLAND-RELEASE client=0 buffer=34 serial=102
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=103
-WAYLAND-RELEASE client=0 buffer=34 serial=103
-WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=104
-WAYLAND-RELEASE client=0 buffer=34 serial=104
-WAYLAND-BUFFER client=0 id=31 pool=53 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=105
-WAYLAND-RELEASE client=0 buffer=31 serial=105
-WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=106
-WAYLAND-RELEASE client=0 buffer=31 serial=106
-WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=107
-WAYLAND-RELEASE client=0 buffer=31 serial=107
-WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=108
-WAYLAND-RELEASE client=0 buffer=31 serial=108
-WAYLAND-BUFFER client=0 id=32 pool=63 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=109
-WAYLAND-RELEASE client=0 buffer=32 serial=109
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=110
-WAYLAND-RELEASE client=0 buffer=32 serial=110
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=111
-WAYLAND-RELEASE client=0 buffer=32 serial=111
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=112
-WAYLAND-RELEASE client=0 buffer=32 serial=112
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=113
-WAYLAND-RELEASE client=0 buffer=32 serial=113
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=114
-WAYLAND-RELEASE client=0 buffer=32 serial=114
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=115
-WAYLAND-RELEASE client=0 buffer=32 serial=115
-WAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=116
-WAYLAND-RELEASE client=0 buffer=32 serial=116
-WAYLAND-BUFFER client=0 id=71 pool=53 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=71 1076x809 attach=0,0 pos=42,71 z=1 serial=117
-WAYLAND-RELEASE client=0 buffer=71 serial=117
-WAYLAND-BUFFER client=0 id=72 pool=36 offset=0 1076x809 stride=4304 format=0
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=118
-WAYLAND-RELEASE client=0 buffer=72 serial=118
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=119
-WAYLAND-RELEASE client=0 buffer=72 serial=119
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=120
-WAYLAND-RELEASE client=0 buffer=72 serial=120
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=121
-WAYLAND-RELEASE client=0 buffer=72 serial=121
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=122
-WAYLAND-RELEASE client=0 buffer=72 serial=122
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=123
-WAYLAND-RELEASE client=0 buffer=72 serial=123
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=124
-WAYLAND-RELEASE client=0 buffer=72 serial=124
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=125
-WAYLAND-RELEASE client=0 buffer=72 serial=125
-WAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=126
-WAYLAND-RELEASE client=0 buffer=72 serial=126
+WAYLAND-INPUT keyboard-focus client=0 surface=37
+WAYLAND-COMMIT client=0 surface=37 buffer=52 1128x861 attach=0,0 pos=16,48 z=2 serial=20
+WAYLAND-MAP client=0 surface=37 x=16 y=48 w=1128 h=861 scale=1
+WAYLAND-RELEASE client=0 buffer=52 serial=20
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=21
+WAYLAND-RELEASE client=0 buffer=56 serial=21
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=22
+WAYLAND-RELEASE client=0 buffer=56 serial=22
+WAYLAND-SUBSURFACE-POS client=0 surface=48 x=-198 y=-198
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=23
+WAYLAND-RELEASE client=0 buffer=56 serial=23
+WAYLAND-COMMIT client=0 surface=37 buffer=52 1128x861 attach=0,0 pos=16,48 z=2 serial=24
+WAYLAND-RELEASE client=0 buffer=52 serial=24
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=25
+WAYLAND-RELEASE client=0 buffer=56 serial=25
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=26
+WAYLAND-RELEASE client=0 buffer=56 serial=26
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=27
+WAYLAND-RELEASE client=0 buffer=56 serial=27
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=28
+WAYLAND-RELEASE client=0 buffer=56 serial=28
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=29
+WAYLAND-RELEASE client=0 buffer=56 serial=29
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=30
+WAYLAND-RELEASE client=0 buffer=56 serial=30
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=31
+WAYLAND-RELEASE client=0 buffer=56 serial=31
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=32
+WAYLAND-RELEASE client=0 buffer=56 serial=32
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=33
+WAYLAND-RELEASE client=0 buffer=56 serial=33
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=34
+WAYLAND-RELEASE client=0 buffer=56 serial=34
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=35
+WAYLAND-RELEASE client=0 buffer=56 serial=35
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=36
+WAYLAND-RELEASE client=0 buffer=56 serial=36
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=37
+WAYLAND-RELEASE client=0 buffer=56 serial=37
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=38
+WAYLAND-RELEASE client=0 buffer=56 serial=38
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=39
+WAYLAND-RELEASE client=0 buffer=56 serial=39
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=40
+WAYLAND-RELEASE client=0 buffer=56 serial=40
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=41
+WAYLAND-RELEASE client=0 buffer=56 serial=41
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=42
+WAYLAND-RELEASE client=0 buffer=56 serial=42
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=43
+WAYLAND-RELEASE client=0 buffer=56 serial=43
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=44
+WAYLAND-RELEASE client=0 buffer=56 serial=44
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=45
+WAYLAND-RELEASE client=0 buffer=56 serial=45
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=46
+WAYLAND-RELEASE client=0 buffer=56 serial=46
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=47
+WAYLAND-RELEASE client=0 buffer=56 serial=47
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=48
+WAYLAND-RELEASE client=0 buffer=56 serial=48
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=49
+WAYLAND-RELEASE client=0 buffer=56 serial=49
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=50
+WAYLAND-RELEASE client=0 buffer=56 serial=50
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=51
+WAYLAND-RELEASE client=0 buffer=56 serial=51
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=52
+WAYLAND-RELEASE client=0 buffer=56 serial=52
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=53
+WAYLAND-RELEASE client=0 buffer=56 serial=53
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=54
+WAYLAND-RELEASE client=0 buffer=56 serial=54
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=55
+WAYLAND-RELEASE client=0 buffer=56 serial=55
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=56
+WAYLAND-RELEASE client=0 buffer=56 serial=56
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=57
+WAYLAND-RELEASE client=0 buffer=56 serial=57
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=58
+WAYLAND-RELEASE client=0 buffer=56 serial=58
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=59
+WAYLAND-RELEASE client=0 buffer=56 serial=59
+WAYLAND-COMMIT client=0 surface=27 buffer=56 1076x809 attach=0,0 pos=42,71 z=1 serial=60
+WAYLAND-RELEASE client=0 buffer=56 serial=60
+WAYLAND-POOL client=0 id=38 size=3481936 mmap=3485696
+WAYLAND-BUFFER client=0 id=34 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=61
+WAYLAND-RELEASE client=0 buffer=34 serial=61
+WAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=62
+WAYLAND-RELEASE client=0 buffer=34 serial=62
+WAYLAND-BUFFER client=0 id=35 pool=55 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=35 1076x809 attach=0,0 pos=42,71 z=1 serial=63
+WAYLAND-RELEASE client=0 buffer=35 serial=63
+WAYLAND-COMMIT client=0 surface=27 buffer=35 1076x809 attach=0,0 pos=42,71 z=1 serial=64
+WAYLAND-RELEASE client=0 buffer=35 serial=64
+WAYLAND-BUFFER client=0 id=39 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=39 1076x809 attach=0,0 pos=42,71 z=1 serial=65
+WAYLAND-RELEASE client=0 buffer=39 serial=65
+WAYLAND-COMMIT client=0 surface=27 buffer=39 1076x809 attach=0,0 pos=42,71 z=1 serial=66
+WAYLAND-RELEASE client=0 buffer=39 serial=66
+WAYLAND-BUFFER client=0 id=33 pool=55 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=33 1076x809 attach=0,0 pos=42,71 z=1 serial=67
+WAYLAND-RELEASE client=0 buffer=33 serial=67
+WAYLAND-COMMIT client=0 surface=27 buffer=39 1076x809 attach=0,0 pos=42,71 z=1 serial=68
+WAYLAND-RELEASE client=0 buffer=39 serial=68
+WAYLAND-POOL client=0 id=32 size=3481936 mmap=3485696
+WAYLAND-BUFFER client=0 id=31 pool=32 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=69
+WAYLAND-RELEASE client=0 buffer=31 serial=69
+WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=70
+WAYLAND-RELEASE client=0 buffer=31 serial=70
+WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=71
+WAYLAND-RELEASE client=0 buffer=31 serial=71
+WAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=72
+WAYLAND-RELEASE client=0 buffer=31 serial=72
+WAYLAND-BUFFER client=0 id=62 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=73
+WAYLAND-RELEASE client=0 buffer=62 serial=73
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=74
+WAYLAND-RELEASE client=0 buffer=62 serial=74
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=75
+WAYLAND-RELEASE client=0 buffer=62 serial=75
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=76
+WAYLAND-RELEASE client=0 buffer=62 serial=76
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=77
+WAYLAND-RELEASE client=0 buffer=62 serial=77
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=78
+WAYLAND-RELEASE client=0 buffer=62 serial=78
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=79
+WAYLAND-RELEASE client=0 buffer=62 serial=79
+WAYLAND-BUFFER client=0 id=63 pool=32 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=80
+WAYLAND-RELEASE client=0 buffer=63 serial=80
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=81
+WAYLAND-RELEASE client=0 buffer=62 serial=81
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=82
+WAYLAND-RELEASE client=0 buffer=62 serial=82
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=83
+WAYLAND-RELEASE client=0 buffer=62 serial=83
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=84
+WAYLAND-RELEASE client=0 buffer=62 serial=84
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=85
+WAYLAND-RELEASE client=0 buffer=62 serial=85
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=86
+WAYLAND-RELEASE client=0 buffer=62 serial=86
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=87
+WAYLAND-RELEASE client=0 buffer=62 serial=87
+WAYLAND-BUFFER client=0 id=46 pool=32 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=46 1076x809 attach=0,0 pos=42,71 z=1 serial=88
+WAYLAND-RELEASE client=0 buffer=46 serial=88
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=89
+WAYLAND-RELEASE client=0 buffer=62 serial=89
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=90
+WAYLAND-RELEASE client=0 buffer=62 serial=90
+WAYLAND-COMMIT client=0 surface=27 buffer=62 1076x809 attach=0,0 pos=42,71 z=1 serial=91
+WAYLAND-RELEASE client=0 buffer=62 serial=91
+WAYLAND-BUFFER client=0 id=64 pool=32 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=92
+WAYLAND-RELEASE client=0 buffer=64 serial=92
+WAYLAND-BUFFER client=0 id=65 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=65 1076x809 attach=0,0 pos=42,71 z=1 serial=93
+WAYLAND-RELEASE client=0 buffer=65 serial=93
+WAYLAND-COMMIT client=0 surface=27 buffer=65 1076x809 attach=0,0 pos=42,71 z=1 serial=94
+WAYLAND-RELEASE client=0 buffer=65 serial=94
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=95
+WAYLAND-RELEASE client=0 buffer=64 serial=95
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=96
+WAYLAND-RELEASE client=0 buffer=64 serial=96
+WAYLAND-BUFFER client=0 id=66 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=66 1076x809 attach=0,0 pos=42,71 z=1 serial=97
+WAYLAND-RELEASE client=0 buffer=66 serial=97
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=98
+WAYLAND-RELEASE client=0 buffer=64 serial=98
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=99
+WAYLAND-RELEASE client=0 buffer=64 serial=99
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=100
+WAYLAND-RELEASE client=0 buffer=64 serial=100
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=101
+WAYLAND-RELEASE client=0 buffer=64 serial=101
+WAYLAND-BUFFER client=0 id=67 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=67 1076x809 attach=0,0 pos=42,71 z=1 serial=102
+WAYLAND-RELEASE client=0 buffer=67 serial=102
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=103
+WAYLAND-RELEASE client=0 buffer=64 serial=103
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=104
+WAYLAND-RELEASE client=0 buffer=64 serial=104
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=105
+WAYLAND-RELEASE client=0 buffer=64 serial=105
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=106
+WAYLAND-RELEASE client=0 buffer=64 serial=106
+WAYLAND-BUFFER client=0 id=69 pool=38 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=69 1076x809 attach=0,0 pos=42,71 z=1 serial=107
+WAYLAND-RELEASE client=0 buffer=69 serial=107
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=108
+WAYLAND-RELEASE client=0 buffer=64 serial=108
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=109
+WAYLAND-RELEASE client=0 buffer=64 serial=109
+WAYLAND-BUFFER client=0 id=68 pool=55 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=68 1076x809 attach=0,0 pos=42,71 z=1 serial=110
+WAYLAND-RELEASE client=0 buffer=68 serial=110
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=111
+WAYLAND-RELEASE client=0 buffer=64 serial=111
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=112
+WAYLAND-RELEASE client=0 buffer=64 serial=112
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=113
+WAYLAND-RELEASE client=0 buffer=64 serial=113
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=114
+WAYLAND-RELEASE client=0 buffer=64 serial=114
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=115
+WAYLAND-RELEASE client=0 buffer=64 serial=115
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=116
+WAYLAND-RELEASE client=0 buffer=64 serial=116
+WAYLAND-COMMIT client=0 surface=27 buffer=64 1076x809 attach=0,0 pos=42,71 z=1 serial=117
+WAYLAND-RELEASE client=0 buffer=64 serial=117
+WAYLAND-BUFFER client=0 id=70 pool=55 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=70 1076x809 attach=0,0 pos=42,71 z=1 serial=118
+WAYLAND-RELEASE client=0 buffer=70 serial=118
+WAYLAND-COMMIT client=0 surface=27 buffer=70 1076x809 attach=0,0 pos=42,71 z=1 serial=119
+WAYLAND-RELEASE client=0 buffer=70 serial=119
+WAYLAND-COMMIT client=0 surface=27 buffer=70 1076x809 attach=0,0 pos=42,71 z=1 serial=120
+WAYLAND-RELEASE client=0 buffer=70 serial=120
+WAYLAND-COMMIT client=0 surface=27 buffer=70 1076x809 attach=0,0 pos=42,71 z=1 serial=121
+WAYLAND-RELEASE client=0 buffer=70 serial=121
