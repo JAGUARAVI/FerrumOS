@@ -110,66 +110,70 @@ Evidence: `kernel/src/fdtable.rs`, `kernel/src/vfs.rs`, `kernel/src/syscall.rs`
   seccomp filter installation consult the per-thread capability sets.
 - Five per-thread Linux capability sets (effective, permitted, inheritable,
   bounding, ambient) over the Linux capability numbers; `capget`/`capset`
-  implement the transition rules. `PR_SET_NO_NEW_PRIVS` is tracked and
-  inherited.
+  implement the transition rules. `PR_SET_NO_NEW_PRIVS`,
+  `PR_SET_KEEPCAPS`/`GET`, securebits and ambient are tracked and inherited.
+  The VFS `AuthView` provider installed by `linux::init` observes the live
+  effective set, so `capset`-dropped DAC capabilities are enforced.
 - `/etc/passwd`, `/etc/group` and NSS `files` are read-only initrd data.
 
-### Deferred auth M1 integration (not merged)
+### Auth M1 (native identity, set-ID exec, local shadow)
 
-The users/permissions M1 (native `Principal`/`Authority`, setuid exec, local
-shadow/login/su/passwd and audit identity) is designed and in progress but is
-**not merged here**. The isolated `auth-core` branch (`d40cbf43`, native
-credentials/authorities/session/audit, currently numbered 83-86 on that
-branch), `auth-user` branch (`49e17cb4`, Argon2id/PHC/shadow/PAM-shaped
-primitives) and the in-progress `auth-vfs` branch are not on main.  Main has
-reserved **98-101** (`cred`, `session`, `audit`, `peercred`) for this
-integration; the auth branch must renumber to that reservation. The planned
-merge order is: credential/authority/session/audit core (no behavior change),
-then VFS `AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl,
-then native syscalls 98-101 and userlib, then `/etc`/shadow userland, then
-docs.
-Conflict points the integration owner must resolve explicitly:
+Implemented and covered by `make test-auth` plus the existing Linux probes:
 
-- `kernel/src/sched.rs` `Task` layout: `auth-core` uses side tables keyed by
-  `(tgid, group_gen)` and does not extend `Task`; native fork/threads and the
-  dynamic-link work are already merged and extend `Task`, so auth must keep
-  the side-table ownership model and must not renumber its fields.
-- `kernel/src/linux.rs` exec/argv/env/auxv: auth makes `AT_UID`/`AT_EUID`/
-  `AT_GID`/`AT_EGID`/`AT_SECURE` real and adds the setuid transition. The old
-  `read_str_array()` 512-byte cap was fixed by `0d8b3b6d` (128 KiB per string,
-  1 MiB total); auth must preserve that bound.
-- `kernel/src/vfs.rs` and `kernel/src/mount.rs`: auth adds `AuthView`, ACL
-  inheritance and ro/nosuid/noexec; filesystem/ACL work also edits these.
-- `kernel/src/fdtable.rs`: per-open state already carries the DRM client token
-  in `offset`; auth file/session objects must not overload that token without
-  a shared hook (the 12-line `open_desc`/`release_desc` contract).
-- Syscall numbers 98-101 are reserved for this auth integration; 83-97 are
-  live native fork/thread/dynamic entries and must not be reused.  The auth
-  branch must renumber its 83-86 to 98-101 before merging.
-- `tools/mkinitrd.py`, `tools/mkdisk.py`, `tests/cases.txt` and `AGENTS.md`
-  are shared append-only merge points; `/etc` storage needs the image owner.
-- Gates before any claim: `make test-auth`, `test-linux`, `test-security`,
-  `test-ffs2`, `test-shell`, `test-browser`, `test`, plus the existing
-  `PERM-OK`/`SEC-*-OK`/`PASSWD-OK`/`RANDOM-OK` probes. No auth bypass from
-  env/argv/missing `/etc`; `/etc/shadow` unreadable by uid 1000; no authority
-  escalation across fork/exec/revoke; `__stack_top` inside the 64 MiB bound.
-  The serial shell remains an unauthenticated root console until `login` is
-  the only console path and that path is tested.
+- Native `Principal` (immutable login identity with a 64-bit `audit_id`),
+  `ProcessCred` (thread-group POSIX ids/groups/umask/session), `ThreadCred`
+  (fsuid/fsgid/nnp/dumpable) and first-class attenuable `Authority` handles
+  live in bounded side tables keyed by `(tgid, group_gen)`/`(pid,
+  group_gen)`, so a recycled task slot cannot inherit stale state
+  (`kernel/src/cred.rs`, `authority.rs`, `session.rs`, `audit.rs`).
+- Native 98-101: `SYS_CRED` GET/SET/DERIVE/REVOKE/LIST, `SYS_SESSION`,
+  `SYS_AUDIT` and `SYS_PEERCRED`.  `SYS_PEERCRED` returns the endpoint's real
+  pid/uid/gid (and principal/audit id when the peer attached one); it never
+  fabricates a principal.
+- Linux and native `exec` apply S_ISUID/S_ISGID with real
+  `AT_UID/EUID/GID/EGID/AT_SECURE`; scripts never elevate; `no_new_privs` and
+  `nosuid` suppress the bits.  `/disk/bin/{su,passwd}` are 04755 root:root and
+  their native spawn transition is tested.
+- VFS `AuthView` is the single DAC/ACL/capability path: mount `ro` before DAC,
+  `nosuid`/`noexec`, directory `X`, ACL-or-mode, corrupt-ACL denial,
+  CAP_FOWNER/CHOWN/DAC rules, default-ACL-before-umask and setgid inheritance.
+  Linux `mount` accepts `MS_RDONLY|MS_NOSUID|MS_NOEXEC`.
+- `/disk/etc` is the writable auth seed: `shadow` 0600 root:root with Argon2id
+  v19 (m=31 MiB, t=3, p=1 under TCG), `/etc/pam.d`-shaped data, `passwd`,
+  `group` and `hostname`.  `login`, `su` and `passwd` (native, static,
+  freestanding) use it.  `/etc` itself is still the read-only initrd; this
+  image does not mount `/disk/etc` over it.
+- The authenticated user and configured `/etc/hostname` drive the native
+  `\u@\h` prompt; an inherited `USER`/`HOSTNAME` cannot spoof it, and an
+  explicit `PS1` still wins.  `/etc/profile` sets a POSIX `\u@\h:\w\$`
+  prompt for interactive dash/BusyBox when `ENV=/etc/profile`.
+- Sessions and the kernel audit ring have bounded lifetime; process/thread
+  credential rows and authorities are revoked on the last thread exit.
 
 **Absent or incomplete**
 
-- Capability sets exist but do not replace classic DAC: VFS permission checks
-  use `euid == 0` and mode/ACL bits, and file capabilities/user namespaces are
-  absent. `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` are not a general VFS
-  bypass.
-- No ACL enforcement on every path? Access ACLs are consulted by the VFS
-  permission helper, but there is no full POSIX ACL test matrix for every
-  filesystem operation.
-- No quotas, project IDs, on-disk quota tree, audit, LSM labels, immutable
-  flags, securebits or `PR_SET_KEEPCAPS`.
-- No login/PAM/shadow or writable user database. The serial console and shell
-  are an unauthenticated root console.
-- No user namespaces; mount/UTS/PID/IPC namespaces are the implemented subset.
+- No libpam ABI, `dlopen`, `.so` modules, `pam_exec` or Linux PAM client
+  compatibility.  The in-tree `pam.rs` parser/evaluator is host-tested data,
+  not a guest PAM stack; login/su/passwd call shadow directly.
+- No LSM (SELinux/AppArmor/TCC), user namespaces, file capabilities,
+  `security.capability` exec, TPM/keychain, quotas, audit netlink or
+  tamper-proof audit.  The audit ring/log is bounded kernel and userland
+  evidence that root can rewrite, not an append-only log.
+- The native ABI has no `fsync`/`fdatasync`/directory-fsync; `passwd` uses
+  tmp+rename and reports that FFS2 COW is the crash backstop, not a proven
+  power-loss durability path.  COW snapshots can retain old hashes; no secure
+  erase claim.
+- The serial console still starts as an unauthenticated root shell.  `login`
+  is explicit and tested on a PTY, but it is not the only console path and no
+  multi-tenant isolation is claimed.
+- `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` are general VFS bypasses only for
+  the live thread set; synthetic credential views (e.g. `access(2)` real uid)
+  deliberately fall back to the classic fsuid/euid model.  Many other kernel
+  privileged checks still test `euid == 0`.
+- No full POSIX ACL matrix for every filesystem operation; the VFS helper and
+  FFS2 storage/inheritance tests are the current evidence.
+- No KPTI/code signing/signed binaries, so native `Authority` scoping is not
+  an OS-level sandbox.
 
 ## seccomp
 

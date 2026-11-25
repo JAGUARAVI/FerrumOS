@@ -10,14 +10,18 @@ At the tree used for this consolidation:
 
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
-- Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end` about
-  `0x1f5a000` and `__stack_top` `0x1fda000` (12,559,616-byte kernel binary).
+- Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
+  `0x2078000` and `__stack_top` `0x20f8000` (13,716,064-byte kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..97 (66 retired, 93/95-96 reserved), with vDSO v3,
+- Native ABI numbers 0..101 (66 retired, 93/95-96 reserved), with vDSO v3,
   batched I/O, registered poll sets, COW fork, native threads/join/detach,
-  native futex and `mprotect` guard pages.  Numbers 98-101 are reserved for
-  the later auth integration (`cred`, `session`, `audit`, `peercred`).
+  native futex, `mprotect` guard pages and the auth block 98-101 (`cred`,
+  `session`, `audit`, `peercred`).  Native `Principal`/`ProcessCred`/
+  `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
+  and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
+  Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is
+  not libpam/LSM/userns or multi-tenant security parity.
 - Linux ABI matrix: 379 table entries, 332 live, 47 `ENOSYS`, 276 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
@@ -113,7 +117,7 @@ prototypes and recommended this order:
 - Landed numbering: 83-90 (`fork`, `thread_create`, `thread_join`,
   `thread_detach`, `gettid`, `set_tls`, `get_tls`, `mmap_lazy`), 91
   `thread_exit`, 92 `futex`, 94 `mprotect`, 97 `thread_join_timeout`; 93 and
-  95-96 remain reserved.  98-101 are reserved for auth (`cred`, `session`,
+  95-96 remain reserved.  98-101 are the auth block (`cred`, `session`,
   `audit`, `peercred`).  Never reuse 66.
 - Acceptance: matched native-vs-Linux fork/thread benchmarks, BIOS+UEFI
   native suites, `make test`, `test-smp`, `test-pmm`, `verify`; no Linux
@@ -179,7 +183,10 @@ prototypes and recommended this order:
 
 ## P7 — userland and system
 
-- PID 1, login/PAM/shadow, writable home directories and session management.
+- PID 1, libpam-compatible modules, a PAM guest stack, LSM and writable home
+  directories.  Local shadow login/su/passwd and a bounded native session
+  exist (`/disk/etc`, `make test-auth`); the console still starts as root and
+  `/etc` is not a bind mount.
 - Service supervision exists (`svcd`/`svc`) but is not systemd/PID 1.
 - Package management is a local `.fpkg` format; remote repositories,
   signatures and dependency solving are absent.

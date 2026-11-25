@@ -303,10 +303,10 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 94 | `mprotect` | addr, len, prot (M1: PROT_NONE on demand-zero pages only) | 0 / ENOTSUP |
 | 95-96 | *(reserved for pread/msync)* | — | — |
 | 97 | `thread_join_timeout` | tid, `i32*` status, timeout ms | 0 / ETIMEDOUT / ESRCH / EDEADLK |
-| 98 | *(reserved for `cred`)* | — | — |
-| 99 | *(reserved for `session`)* | — | — |
-| 100 | *(reserved for `audit`)* | — | — |
-| 101 | *(reserved for `peercred`)* | — | — |
+| 98 | `cred` | op (GET/SET/DERIVE/REVOKE/LIST), `NativeCredV1*`, handle(s) | op-specific |
+| 99 | `session` | op (JOIN/LEAVE/GET), `NativeSessionV1*`, authority | op-specific |
+| 100 | `audit` | op (APPEND/READ), `NativeAuditEventV1*`, count, seq, authority | seq / count |
+| 101 | `peercred` | fd, `NativePeerCredV1*`, len (>= 64) | 0 / ENOSYS |
 | 102-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
@@ -349,10 +349,19 @@ supports only PROT_NONE on untouched demand-zero pages (guard pages); other
 transitions return ENOTSUP.  Native ring-3 tasks remain BSP-pinned: no SMP
 thread-speed claim is made.
 
-Numbers **98-101 are reserved for the later auth integration**: 98 `cred`,
-99 `session`, 100 `audit` and 101 `peercred`.  They are not implemented on this
-branch and dispatch to ENOSYS; the auth branch must renumber to this
-reservation rather than claim 83-86, which are the native fork/thread entries.
+Numbers **98-101 are the native auth block**, separate from the native
+fork/thread entries 83-97 and from the Linux table. `SYS_CRED` attaches a
+bounded `Principal`/`ProcessCred`/`ThreadCred`, supports guarded
+GET/SET/DERIVE/REVOKE/LIST, and `CRED_SET_PRINCIPAL` is the only path that
+creates a new login identity (root-only, after the userland shadow check).
+`SYS_SESSION` creates/joins/leaves a bounded session; `SYS_AUDIT` is a
+kernel-stamped 64-entry ring; `SYS_PEERCRED` returns the endpoint's real
+pid/uid/gid and, when that peer attached a ProcessCred, its audit id and
+principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
+160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
+`NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
+version/size checked.  Numbers **102-104 remain reserved for the networking
+block** and 105-127 have no assigned native call.
 
 ## File descriptors and open flags
 

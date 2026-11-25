@@ -43,10 +43,10 @@ def build_tools() -> None:
     )
 
 
-def script_for_puts(puts: list[tuple[str, str]]) -> str:
+def script_for_puts(puts: list[tuple[str, str, int]]) -> str:
     lines: list[str] = []
     made: set[str] = set()
-    for host, guest in puts:
+    for host, guest, mode in puts:
         if not guest.startswith("/"):
             raise SystemExit(f"guest path must be absolute: {guest!r}")
         if not os.path.exists(host):
@@ -63,7 +63,11 @@ def script_for_puts(puts: list[tuple[str, str]]) -> str:
                 continue
             lines.append(f"mkdir {path}")
             made.add(path)
-        lines.append(f"create {guest} 0755")
+        # Preserve setuid-setgid-sticky and permission bits so a seeded
+        # /disk/bin/su or /etc/shadow carries the mode the security tests
+        # assert.  --put keeps its historical 0755 default; --put-mode names
+        # an explicit octal mode.
+        lines.append(f"create {guest} {mode:04o}")
         lines.append(f"truncate {guest} 0")
         lines.append(f"writefile {guest} 0 {host}")
     return "\n".join(lines) + ("\n" if lines else "")
@@ -77,6 +81,9 @@ def main() -> int:
     ap.add_argument("--uuid", default=None)
     ap.add_argument("--put", action="append", nargs=2, metavar=("HOST", "GUEST"),
                     default=[])
+    ap.add_argument("--put-mode", action="append", nargs=3,
+                    metavar=("HOST", "GUEST", "MODE"), default=[],
+                    help="inject HOST as GUEST with an explicit octal mode")
     a = ap.parse_args()
 
     build_tools()
@@ -87,8 +94,17 @@ def main() -> int:
         cmd += ["--uuid", a.uuid]
     subprocess.run(cmd, check=True)
 
-    if a.put:
-        script = script_for_puts(a.put)
+    puts: list[tuple[str, str, int]] = [(h, g, 0o755) for h, g in a.put]
+    for host, guest, mode in a.put_mode:
+        try:
+            value = int(mode, 8)
+        except ValueError:
+            raise SystemExit(f"--put-mode: {mode!r} is not octal")
+        if value < 0 or value > 0o7777:
+            raise SystemExit(f"--put-mode: {mode!r} outside 0000..7777")
+        puts.append((host, guest, value))
+    if puts:
+        script = script_for_puts(puts)
         r = subprocess.run([WRITE, "--image", a.out, "--quiet"],
                            input=script, text=True,
                            capture_output=True)

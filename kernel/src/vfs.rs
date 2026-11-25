@@ -398,6 +398,102 @@ const S_ISUID: u16 = 0o4000;
 const S_ISGID: u16 = 0o2000;
 const S_ISVTX: u16 = 0o1000;
 
+/// The credential view every VFS authorization decision uses.  It carries the
+/// file-system identity plus a capability projection; no path in this file may
+/// consult `euid` alone.
+///
+/// The projection is deliberately separate from [`crate::cred::Cred`]: the
+/// Linux capability sets live in the Linux ABI layer.  A provider can be
+/// installed there (`vfs::set_capability_provider`) to return the thread's
+/// effective set.  Until then the legacy single-user mapping is preserved:
+/// DAC bypass follows `fsuid == 0` (the old `may_access_node` rule) and the
+/// metadata rights (`CAP_FOWNER`, `CAP_CHOWN`, `CAP_FSETID`, `CAP_SYS_ADMIN`)
+/// follow `euid == 0` (the old chmod/chown/xattr rule).
+#[derive(Clone, Copy)]
+pub struct AuthView {
+    pub fsuid: u32,
+    pub fsgid: u32,
+    pub groups: [u32; crate::cred::NGROUPS_MAX],
+    pub ngroups: u8,
+    pub umask: u16,
+    /// Effective capability projection: bit `n` is `CAP_*` number `n`.
+    pub caps: u64,
+}
+
+type CapsProvider = fn() -> u64;
+static CAPS_PROVIDER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the authoritative effective-capability provider.  The Linux ABI
+/// credential core owns the per-thread sets and should register a function
+/// that returns the current thread's effective mask.
+pub fn set_capability_provider(provider: CapsProvider) {
+    CAPS_PROVIDER.store(provider as usize, Ordering::Release);
+}
+
+fn capability_provider() -> Option<CapsProvider> {
+    let p = CAPS_PROVIDER.load(Ordering::Acquire);
+    if p == 0 {
+        None
+    } else {
+        // The stored value always came from `provider as usize` above.
+        Some(unsafe { core::mem::transmute::<usize, CapsProvider>(p) })
+    }
+}
+
+fn legacy_caps(c: &crate::cred::Cred) -> u64 {
+    use crate::linux_abi::caps;
+    let dac_bits =
+        (1u64 << caps::CAP_DAC_OVERRIDE) | (1u64 << caps::CAP_DAC_READ_SEARCH);
+    let mut caps = 0u64;
+    if c.fsuid == 0 {
+        caps |= dac_bits;
+    }
+    if c.euid == 0 {
+        caps |= caps::CAP_FULL_SET & !dac_bits;
+    }
+    caps
+}
+
+impl AuthView {
+    pub fn from_cred(c: &crate::cred::Cred) -> Self {
+        // The installed provider describes the *current thread's* effective
+        // Linux set.  A synthetic credential view (access(2)'s real uid,
+        // `faccessat`'s AT_EACCESS swap, an in-kernel ownership check) is not
+        // the caller's live capability context and must fall back to the
+        // classic fsuid/euid mapping; otherwise the provider's
+        // CAP_DAC_OVERRIDE would leak across a deliberate identity override.
+        let caps = if *c == crate::cred::current() {
+            capability_provider().map(|f| f()).unwrap_or_else(|| legacy_caps(c))
+        } else {
+            legacy_caps(c)
+        };
+        AuthView {
+            fsuid: c.fsuid,
+            fsgid: c.fsgid,
+            groups: c.groups,
+            ngroups: c.ngroups,
+            umask: c.umask,
+            caps,
+        }
+    }
+
+    pub fn current() -> Self {
+        Self::from_cred(&crate::cred::current())
+    }
+
+    pub fn has_cap(&self, cap: u32) -> bool {
+        cap <= crate::linux_abi::caps::CAP_LAST_CAP && self.caps & (1u64 << cap) != 0
+    }
+
+    pub fn in_fs_group(&self, gid: u32) -> bool {
+        self.fsgid == gid || self.groups[..self.ngroups as usize].contains(&gid)
+    }
+
+    pub fn apply_umask(&self, mode: u16) -> u16 {
+        mode & !(self.umask & 0o777)
+    }
+}
+
 /// Full `st_mode` value for a Node (type plus permission bits).
 pub fn node_stat_mode(n: &Node) -> u16 {
     let ty = if n.is_dir {
@@ -410,92 +506,147 @@ pub fn node_stat_mode(n: &Node) -> u16 {
     ty | (n.mode & 0o7777)
 }
 
-fn class_bits(n: &Node, c: &crate::cred::Cred) -> u16 {
-    if c.fsuid == n.uid {
+fn class_bits(n: &Node, auth: &AuthView) -> u16 {
+    if auth.fsuid == n.uid {
         (n.mode >> 6) & 7
-    } else if c.in_fs_group(n.gid) {
+    } else if auth.in_fs_group(n.gid) {
         (n.mode >> 3) & 7
     } else {
         n.mode & 7
     }
 }
 
-/// Linux DAC decision.  Root bypasses read/write and may search any
-/// directory, but executing a regular file still needs at least one x bit.
-/// When `system.posix_acl_access` is present (and valid), the ACL decides the
-/// non-owner named-user/named-group/mask/other classes; mode bits are only the
-/// fallback when no ACL is stored.
-pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
+/// Linux DAC decision for an explicit credential view.  This is the single
+/// ACL-or-mode engine; capability bypass is applied before the ACL, except
+/// that a regular-file exec still needs at least one x bit (Linux
+/// `generic_permission`).
+fn may_access_view(idx: u16, auth: &AuthView, want: u8) -> bool {
+    use crate::linux_abi::caps;
     let Some(n) = node(idx) else { return false };
     if want & !(MAY_READ | MAY_WRITE | MAY_EXEC) != 0 {
         return false;
     }
-    if c.fsuid == 0 {
-        if want & MAY_EXEC != 0 && !n.is_dir {
-            return n.mode & 0o111 != 0;
-        }
+    if want == 0 {
         return true;
     }
+    let exec = want & MAY_EXEC != 0;
+    let exec_bit = n.mode & 0o111 != 0;
+    let dac_override = auth.has_cap(caps::CAP_DAC_OVERRIDE);
+    let read_search = auth.has_cap(caps::CAP_DAC_READ_SEARCH);
+
+    // Read/write DACs are fully overridable.  An execute check is overridable
+    // only when at least one x bit exists; CAP_DAC_READ_SEARCH additionally
+    // covers directory search and plain reads.
+    if dac_override && (!exec || n.is_dir || exec_bit) {
+        return true;
+    }
+    if n.is_dir {
+        if want & MAY_WRITE == 0 && read_search {
+            return true;
+        }
+    } else if want == MAY_READ && read_search {
+        return true;
+    }
+
     match node_acl(idx) {
         Ok(Some(acl)) => {
-            let groups = &c.groups[..c.ngroups as usize];
-            acl.permits(n.uid, n.gid, c.fsuid, c.fsgid, groups, want as u16)
+            let groups = &auth.groups[..auth.ngroups as usize];
+            acl.permits(n.uid, n.gid, auth.fsuid, auth.fsgid, groups, want as u16)
         }
-        Ok(None) => class_bits(n, c) & want as u16 == want as u16,
+        Ok(None) => class_bits(n, auth) & want as u16 == want as u16,
         // A corrupt ACL must not silently grant mode-class access.
         Err(()) => false,
     }
 }
 
-pub fn check_node_access(idx: u16, want: u8) -> Result<(), Error> {
-    let c = crate::cred::current();
-    if may_access_node(idx, &c, want) {
+/// Backwards-compatible `Cred` entry point (the Linux ABI's `access(2)` path
+/// builds a real/effective-id view here).  The projection lives in
+/// [`AuthView`], so new callers should use the `AuthView` helpers below.
+pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
+    may_access_view(idx, &AuthView::from_cred(c), want)
+}
+
+/// Mount-policy gate shared by every mutation: a mounted read-only object
+/// reports EROFS before ownership/DAC checks.
+fn mount_writable(idx: u16) -> Result<(), Error> {
+    if let Some(n) = node(idx) {
+        if n.mount_id != 0 && mount::is_read_only(n.mount_id) {
+            return Err(Error::ReadOnly);
+        }
+    }
+    Ok(())
+}
+
+/// Central authorization path: mount policy first, then DAC/ACL.
+fn authorize_node_view(idx: u16, auth: &AuthView, want: u8) -> Result<(), Error> {
+    if want & MAY_WRITE != 0 {
+        mount_writable(idx)?;
+    }
+    if may_access_view(idx, auth, want) {
         Ok(())
     } else {
         Err(Error::Access)
     }
 }
 
+pub fn check_node_access(idx: u16, want: u8) -> Result<(), Error> {
+    authorize_node_view(idx, &AuthView::current(), want)
+}
+
+/// Final `execve` check: `noexec` mounts are refused before DAC, followed by
+/// the usual execute-permission check.
 pub fn check_exec(idx: u16) -> Result<(), Error> {
     if is_dir(idx) {
         return Err(Error::Access);
     }
+    if let Some(n) = node(idx) {
+        if n.mount_id != 0 && mount::is_noexec(n.mount_id) {
+            return Err(Error::Access);
+        }
+    }
     check_node_access(idx, MAY_EXEC)
 }
 
-fn check_search(idx: u16, c: &crate::cred::Cred) -> Result<(), Error> {
-    if may_access_node(idx, c, MAY_EXEC) {
+/// `nosuid` policy for the exec transition (the transition itself belongs to
+/// the Linux/native exec paths, not to path lookup).
+pub fn node_nosuid(idx: u16) -> bool {
+    node(idx)
+        .filter(|n| n.mount_id != 0)
+        .map(|n| mount::is_nosuid(n.mount_id))
+        .unwrap_or(false)
+}
+
+fn check_search(idx: u16, auth: &AuthView) -> Result<(), Error> {
+    if may_access_view(idx, auth, MAY_EXEC) {
         Ok(())
     } else {
         Err(Error::Access)
     }
 }
 
-/// Creating/removing an entry needs W+X on its parent directory.
-fn check_dir_mutate(idx: u16, c: &crate::cred::Cred) -> Result<(), Error> {
-    if may_access_node(idx, c, MAY_WRITE | MAY_EXEC) {
-        Ok(())
-    } else {
-        Err(Error::Access)
-    }
+/// Creating/removing an entry needs W+X on its parent directory; the mount
+/// read-only policy is reported as EROFS before the DAC result.
+fn check_dir_mutate(idx: u16, auth: &AuthView) -> Result<(), Error> {
+    authorize_node_view(idx, auth, MAY_WRITE | MAY_EXEC)
 }
 
 fn is_sticky(idx: u16) -> bool {
     node(idx).map(|n| n.mode & S_ISVTX != 0).unwrap_or(false)
 }
 
-/// Sticky directory rule: root, the directory owner and the victim owner may
-/// remove or rename the entry.  Linux reports EPERM for this denial.
-fn sticky_allows(dir: u16, victim: u16, c: &crate::cred::Cred) -> bool {
+/// Sticky directory rule: the directory owner, the victim owner, or a caller
+/// with `CAP_FOWNER` may remove or rename the entry.  Linux reports EPERM.
+fn sticky_allows(dir: u16, victim: u16, auth: &AuthView) -> bool {
+    use crate::linux_abi::caps;
     if !is_sticky(dir) {
         return true;
     }
-    if c.euid == 0 {
+    if auth.has_cap(caps::CAP_FOWNER) {
         return true;
     }
     let duid = node(dir).map(|n| n.uid).unwrap_or(0);
     let huid = node(victim).map(|n| n.uid).unwrap_or(0);
-    c.euid == duid || c.euid == huid
+    auth.fsuid == duid || auth.fsuid == huid
 }
 
 /// `access(2)` style check using fsuid/fsgid.  `F_OK` is an empty mask.
@@ -511,32 +662,37 @@ pub fn check_path_access(path: &str, want: u8) -> Result<(), Error> {
 // Extended attributes
 // ---------------------------------------------------------------------------
 
-/// Linux xattr namespace policy. `system.posix_acl_*` is owner-or-root for
-/// mutation; `trusted`/`security` and non-ACL `system` names are root-only;
-/// `user` names follow the owner-or-root rule used by `perm::check_setxattr`.
+/// Linux xattr namespace policy. `system.posix_acl_*` is owner-or-`CAP_FOWNER`
+/// for mutation; `trusted`/`security` and non-ACL `system` names need
+/// `CAP_SYS_ADMIN`; `user` names follow the owner rule used by
+/// `perm::check_setxattr`.
 fn xattr_policy(idx: u16, full_name: &[u8], write: bool) -> Result<(), Error> {
+    use crate::linux_abi::caps;
     use ffs2_core::key::{XATTR_NS_SECURITY, XATTR_NS_SYSTEM, XATTR_NS_TRUSTED, XATTR_NS_USER};
     let (namespace, name) = ffs2_core::xattr::split_full_name(full_name)
         .map_err(|_| Error::Invalid)?;
-    let cred = crate::cred::current();
+    let auth = AuthView::current();
     let st = stat_info(idx).ok_or(Error::NotFound)?;
     match namespace {
         XATTR_NS_TRUSTED | XATTR_NS_SECURITY => {
-            if !cred.is_root() {
+            if !auth.has_cap(caps::CAP_SYS_ADMIN) {
                 return Err(Error::Perm);
             }
         }
         XATTR_NS_SYSTEM => {
             let acl = ffs2_core::xattr::acl_kind(namespace, name).is_some();
-            if write && !acl && !cred.is_root() {
+            if write && !acl && !auth.has_cap(caps::CAP_SYS_ADMIN) {
                 return Err(Error::Perm);
             }
-            if write && acl && !cred.is_root() && cred.euid != st.uid {
+            if write && acl
+                && !auth.has_cap(caps::CAP_FOWNER)
+                && auth.fsuid != st.uid
+            {
                 return Err(Error::Perm);
             }
         }
         XATTR_NS_USER => {
-            if write && !cred.is_root() && cred.euid != st.uid {
+            if write && !auth.has_cap(caps::CAP_FOWNER) && auth.fsuid != st.uid {
                 return Err(Error::Perm);
             }
         }
@@ -573,7 +729,8 @@ where
     // below by re-checking each candidate.
     let m = xattr_mount(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
-    let cred = crate::cred::current();
+    let auth = AuthView::current();
+    let privileged = auth.has_cap(crate::linux_abi::caps::CAP_SYS_ADMIN);
     let mut count = 0usize;
     mount::xattr_list(m, n.file_id, &mut |full, value| {
         let (namespace, _) =
@@ -581,7 +738,7 @@ where
         if matches!(
             namespace,
             ffs2_core::key::XATTR_NS_TRUSTED | ffs2_core::key::XATTR_NS_SECURITY
-        ) && !cred.is_root()
+        ) && !privileged
         {
             return Ok(());
         }
@@ -593,6 +750,7 @@ where
 }
 
 pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result<(), Error> {
+    mount_writable(idx)?;
     xattr_policy(idx, full_name, true)?;
     let m = xattr_mount(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
@@ -615,6 +773,7 @@ pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result
 }
 
 pub fn xattr_remove(idx: u16, full_name: &[u8]) -> Result<(), Error> {
+    mount_writable(idx)?;
     xattr_policy(idx, full_name, true)?;
     let m = xattr_mount(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
@@ -649,15 +808,20 @@ fn stat_of(idx: u16) -> Result<crate::mount::StatInfo, Error> {
 
 /// `chmod` on an already-resolved node.
 pub unsafe fn chmod_node(idx: u16, mode: u16) -> Result<(), Error> {
-    let c = crate::cred::current();
+    use crate::linux_abi::caps;
+    mount_writable(idx)?;
+    let auth = AuthView::current();
     let st = stat_of(idx)?;
-    if c.euid != 0 && c.euid != st.uid {
+    if auth.fsuid != st.uid && !auth.has_cap(caps::CAP_FOWNER) {
         return Err(Error::Perm);
     }
     let mut new_mode = mode & 0o7777;
     // An unprivileged owner cannot leave setgid set for a group it does not
-    // belong to; Linux silently strips that bit.
-    if c.euid != 0 && new_mode & S_ISGID != 0 && !c.in_fs_group(st.gid) {
+    // belong to; Linux silently strips that bit unless CAP_FSETID applies.
+    if !auth.has_cap(caps::CAP_FSETID)
+        && new_mode & S_ISGID != 0
+        && !auth.in_fs_group(st.gid)
+    {
         new_mode &= !S_ISGID;
     }
     let n = node(idx).ok_or(Error::NotFound)?;
@@ -691,10 +855,12 @@ pub unsafe fn chmod_path_nofollow(path: &str, mode: u16) -> Result<(), Error> {
 
 /// `chown` on a resolved node.  `None` means "leave unchanged" (`-1`).
 pub unsafe fn chown_node(idx: u16, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
-    let c = crate::cred::current();
+    use crate::linux_abi::caps;
+    mount_writable(idx)?;
+    let auth = AuthView::current();
     let st = stat_of(idx)?;
-    if c.euid != 0 {
-        if c.euid != st.uid {
+    if !auth.has_cap(caps::CAP_CHOWN) {
+        if auth.fsuid != st.uid {
             return Err(Error::Perm);
         }
         if let Some(u) = uid {
@@ -703,7 +869,7 @@ pub unsafe fn chown_node(idx: u16, uid: Option<u32>, gid: Option<u32>) -> Result
             }
         }
         if let Some(g) = gid {
-            if !c.in_group(g) {
+            if !auth.in_fs_group(g) {
                 return Err(Error::Perm);
             }
         }
@@ -767,11 +933,13 @@ pub unsafe fn utimens_node(
     mtime: mount::TimeSpec,
     utime_semantics: bool,
 ) -> Result<(), Error> {
-    let c = crate::cred::current();
+    use crate::linux_abi::caps;
+    mount_writable(idx)?;
+    let auth = AuthView::current();
     let st = stat_of(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
-    if c.euid != 0 {
-        let owner = c.euid == st.uid;
+    if !auth.has_cap(caps::CAP_FOWNER) {
+        let owner = auth.fsuid == st.uid;
         let explicit = atime.is_explicit() || mtime.is_explicit();
         if !owner {
             if explicit && !utime_semantics {
@@ -1279,7 +1447,7 @@ unsafe fn step_component(cur: u16, comp: &[u8]) -> Result<u16, Error> {
     find_child(cur, comp).ok_or(Error::NotFound)
 }
 
-fn lookup_norm_cred(norm: &[u8], cred: &crate::cred::Cred) -> Result<u16, Error> {
+fn lookup_norm_cred(norm: &[u8], auth: &AuthView) -> Result<u16, Error> {
     let (m, rel) = mount::match_path(norm);
     unsafe {
         let mut cur = if m == 0 {
@@ -1299,7 +1467,7 @@ fn lookup_norm_cred(norm: &[u8], cred: &crate::cred::Cred) -> Result<u16, Error>
             }
             // Every component is resolved through a directory, so search
             // permission is required on the directory before the next name.
-            check_search(cur, cred)?;
+            check_search(cur, auth)?;
             cur = step_component(cur, comp)?;
         }
         Ok(cur)
@@ -1307,7 +1475,7 @@ fn lookup_norm_cred(norm: &[u8], cred: &crate::cred::Cred) -> Result<u16, Error>
 }
 
 fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
-    lookup_norm_cred(norm, &crate::cred::current())
+    lookup_norm_cred(norm, &AuthView::current())
 }
 
 // ---------------------------------------------------------------------------
@@ -1384,7 +1552,7 @@ unsafe fn resolve_walk(
     let mut pos = 0usize;
     let mut cur = 0u16;
     let mut depth = 0u32;
-    let cred = crate::cred::current();
+    let auth = AuthView::current();
     loop {
         while pos < len && buf[pos] == b'/' {
             pos += 1;
@@ -1423,7 +1591,7 @@ unsafe fn resolve_walk(
         if comp.len() > 255 {
             return Err(Error::NameTooLong);
         }
-        check_search(cur, &cred)?;
+        check_search(cur, &auth)?;
         if want_parent && final_comp {
             if comp.len() > NAME_MAX {
                 return Err(Error::NameTooLong);
@@ -1529,26 +1697,78 @@ unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u16, &[u8]), Error> {
 // Creation / mutation
 // ---------------------------------------------------------------------------
 
-/// Creation metadata: umask-filtered mode, caller ownership, and setgid
-/// inheritance from the parent directory.
-unsafe fn new_child_meta(parent: u16, is_dir: bool) -> (u16, u32, u32) {
-    new_child_meta_mode(parent, is_dir, if is_dir { 0o777 } else { 0o666 })
+/// Read a directory's `system.posix_acl_default` value.  A corrupt value is an
+/// error: Linux fails creation (`posix_acl_create`) rather than silently
+/// falling back to umask-filtered mode bits.
+unsafe fn parent_default_acl(parent: u16) -> Result<Option<PosixAcl>, Error> {
+    let n = node(parent).ok_or(Error::NotFound)?;
+    if n.mount_id == 0 || n.dev != 0 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; ACL_XATTR_MAX_SIZE];
+    match mount::xattr_get(
+        n.mount_id,
+        n.file_id,
+        b"system.posix_acl_default",
+        &mut buf,
+    ) {
+        Ok(Some(len)) if len <= ACL_XATTR_MAX_SIZE => match PosixAcl::decode(&buf[..len]) {
+            Ok(acl) => Ok(Some(acl)),
+            Err(_) => Err(Error::Io),
+        },
+        Ok(Some(_)) => Err(Error::Io),
+        Ok(None) | Err(Error::Unsupported) | Err(Error::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-unsafe fn new_child_meta_mode(parent: u16, is_dir: bool, requested: u16) -> (u16, u32, u32) {
-    let c = crate::cred::current();
+/// Ownership for a new child: caller fsuid plus the setgid-parent group rule.
+unsafe fn new_child_owner(parent: u16, auth: &AuthView) -> (u32, u32) {
     let (pmode, pgid) = match node(parent) {
         Some(p) => (p.mode, p.gid),
-        None => (0o755, c.fsgid),
+        None => (0o755, auth.fsgid),
     };
-    let mut mode = c.apply_umask(requested & 0o7777);
     let gid = if pmode & S_ISGID != 0 {
-        mode |= if is_dir { S_ISGID } else { 0 };
         pgid
     } else {
-        c.fsgid
+        auth.fsgid
     };
-    (mode, c.fsuid, gid)
+    (auth.fsuid, gid)
+}
+
+/// Creation metadata: Linux `posix_acl_create` order is default-ACL
+/// inheritance before mode selection, and the umask is not applied when the
+/// parent has a default ACL.  The filesystem create stores the inherited
+/// access/default ACLs; the returned mode is the pre-inheritance request and
+/// is replaced by the on-disk metadata through `refresh_node_meta`.
+///
+/// A setgid parent supplies the child group and keeps S_ISGID on new
+/// directories.
+unsafe fn new_child_meta_mode(
+    parent: u16,
+    is_dir: bool,
+    requested: u16,
+) -> Result<(u16, u32, u32), Error> {
+    let auth = AuthView::current();
+    let (pmode, pgid) = match node(parent) {
+        Some(p) => (p.mode, p.gid),
+        None => (0o755, auth.fsgid),
+    };
+    let default_acl = parent_default_acl(parent)?;
+    let mut mode = if default_acl.is_some() {
+        requested & 0o7777
+    } else {
+        auth.apply_umask(requested & 0o7777)
+    };
+    let gid = if pmode & S_ISGID != 0 {
+        if is_dir {
+            mode |= S_ISGID;
+        }
+        pgid
+    } else {
+        auth.fsgid
+    };
+    Ok((mode, auth.fsuid, gid))
 }
 
 unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
@@ -1562,8 +1782,8 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
     if !nodes_at![cur as usize].is_dir {
         return Err(Error::NotDirectory);
     }
-    let cred = crate::cred::current();
-    check_search(cur, &cred)?;
+    let auth = AuthView::current();
+    check_search(cur, &auth)?;
     if nodes_at![cur as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
@@ -1590,8 +1810,8 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
                 .ok_or(Error::NoSpace)?)
             }
             Err(Error::NotFound) => {
-                check_dir_mutate(cur, &cred)?;
-                let (mode, uid, gid) = new_child_meta_mode(cur, true, requested);
+                check_dir_mutate(cur, &auth)?;
+                let (mode, uid, gid) = new_child_meta_mode(cur, true, requested)?;
                 let id = mount::create_entry(m, parent_id, comp, true, mode, uid, gid)?;
                 let ro = mount::is_read_only(m);
                 let node = create_fs_node(cur, m, id, comp, true, 0, !ro, mode, uid, gid)
@@ -1608,8 +1828,8 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
         }
         Ok(idx)
     } else {
-        check_dir_mutate(cur, &cred)?;
-        let (mode, uid, gid) = new_child_meta_mode(cur, true, requested);
+        check_dir_mutate(cur, &auth)?;
+        let (mode, uid, gid) = new_child_meta_mode(cur, true, requested)?;
         let created = create_node_meta(cur, comp, true, mode, uid, gid).ok_or(Error::NoSpace)?;
         crate::inotify::notify(
             cur,
@@ -1680,9 +1900,9 @@ unsafe fn mkdir_one(parent: u16, name: &[u8], requested: u16) -> Result<u16, Err
         }
         return Err(Error::NotDirectory);
     }
-    let cred = crate::cred::current();
-    check_dir_mutate(parent, &cred)?;
-    let (mode, uid, gid) = new_child_meta_mode(parent, true, requested);
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
+    let (mode, uid, gid) = new_child_meta_mode(parent, true, requested)?;
     let m = nodes_at![parent as usize].mount_id;
     if m != 0 {
         let id = mount::create_entry(
@@ -1744,9 +1964,9 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16,
     let mut name = [0u8; NAME_MAX];
     let (parent, name_len) = resolve_parent(path, &mut name)?;
     let name = &name[..name_len];
-    let cred = crate::cred::current();
-    check_dir_mutate(parent, &cred)?;
-    let (mode, uid, gid) = new_child_meta_mode(parent, false, requested);
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
+    let (mode, uid, gid) = new_child_meta_mode(parent, false, requested)?;
     if nodes_at![parent as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
@@ -1785,11 +2005,12 @@ pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error>
     let mut name = [0u8; NAME_MAX];
     let (parent, name_len) = resolve_parent(linkpath, &mut name)?;
     let name = &name[..name_len];
-    let cred = crate::cred::current();
-    check_dir_mutate(parent, &cred)?;
-    // Linux symlink mode is 0777 and is not filtered by umask.  The owner and
-    // group still follow the caller and the parent setgid rule.
-    let (_, uid, gid) = new_child_meta_mode(parent, false, 0o777);
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
+    // Linux symlink mode is 0777 and is not filtered by umask; symlinks do
+    // not inherit access/default ACLs.  The owner and group still follow the
+    // caller and the parent setgid rule.
+    let (uid, gid) = new_child_owner(parent, &auth);
     let mode = 0o777;
     let m = nodes_at![parent as usize].mount_id;
     let idx = if m != 0 {
@@ -1855,8 +2076,8 @@ pub unsafe fn hard_link_result(
     let mut name = [0u8; NAME_MAX];
     let (parent, name_len) = resolve_parent(newpath, &mut name)?;
     let name = &name[..name_len];
-    let cred = crate::cred::current();
-    check_dir_mutate(parent, &cred)?;
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
     let sm = nodes_at![src as usize].mount_id;
     let dm = nodes_at![parent as usize].mount_id;
     if sm != dm {
@@ -2227,9 +2448,9 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if idx == 0 {
         return Err(Error::Busy);
     }
-    let cred = crate::cred::current();
-    check_dir_mutate(parent, &cred)?;
-    if !sticky_allows(parent, idx, &cred) {
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
+    if !sticky_allows(parent, idx, &auth) {
         return Err(Error::Perm);
     }
     if nodes_at![idx as usize].dev != 0 {
@@ -2297,14 +2518,14 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     if sm != dm {
         return Err(Error::CrossDevice);
     }
-    let cred = crate::cred::current();
-    check_dir_mutate(sp, &cred)?;
-    check_dir_mutate(dp, &cred)?;
-    if !sticky_allows(sp, idx, &cred) {
+    let auth = AuthView::current();
+    check_dir_mutate(sp, &auth)?;
+    check_dir_mutate(dp, &auth)?;
+    if !sticky_allows(sp, idx, &auth) {
         return Err(Error::Perm);
     }
     if let Ok(dst) = step_component(dp, dname) {
-        if dst != idx && !sticky_allows(dp, dst, &cred) {
+        if dst != idx && !sticky_allows(dp, dst, &auth) {
             return Err(Error::Perm);
         }
     }
@@ -2379,6 +2600,22 @@ pub unsafe fn mount_volume(
     rw: bool,
     snapshot: Option<&str>,
 ) -> Result<u8, Error> {
+    mount_volume_flags(volume, point, kind, rw, false, false, snapshot)
+}
+
+/// [`mount_volume`] with the `nosuid`/`noexec` mount-policy bits.  The existing
+/// native and Linux entry points call the wrapper with both bits clear; the
+/// Linux `mount(2)` option parser must accept `MS_NOSUID`/`MS_NOEXEC` and call
+/// this function (see docs/report: that parser lives in `kernel/src/linux.rs`).
+pub unsafe fn mount_volume_flags(
+    volume: usize,
+    point: &str,
+    kind: Option<FsKind>,
+    rw: bool,
+    nosuid: bool,
+    noexec: bool,
+    snapshot: Option<&str>,
+) -> Result<u8, Error> {
     let mut pbuf = [0u8; PATH_MAX];
     let point = point_str(point, &mut pbuf)?;
     if point == "/" {
@@ -2397,7 +2634,7 @@ pub unsafe fn mount_volume(
         }
         Err(e) => return Err(e),
     };
-    let result = mount_here(idx, volume, point, kind, rw, snapshot);
+    let result = mount_here(idx, volume, point, kind, rw, nosuid, noexec, snapshot);
     if result.is_err() && created {
         let _ = unlink_result(point);
     }
@@ -2410,6 +2647,8 @@ unsafe fn mount_here(
     point: &str,
     kind: Option<FsKind>,
     rw: bool,
+    nosuid: bool,
+    noexec: bool,
     snapshot: Option<&str>,
 ) -> Result<u8, Error> {
     if !nodes_at![idx as usize].used {
@@ -2438,7 +2677,9 @@ unsafe fn mount_here(
     let mut sbuf = [0u8; 24];
     let source = block_source(volume, &mut sbuf)?;
     let host_file = nodes_at![idx as usize].file_id;
-    let (m, root_id) = mount::create(point, &source, kind, rw, host_mount, host_file, snapshot)?;
+    let (m, root_id) = mount::create_flagged(
+        point, &source, kind, rw, nosuid, noexec, host_mount, host_file, snapshot,
+    )?;
     let st = match mount::stat(m, root_id) {
         Ok(st) => st,
         Err(e) => {
@@ -4292,6 +4533,59 @@ pub unsafe fn self_test() -> bool {
     if lookup(path).is_some() {
         ok = false;
     }
+
+    // Authorization engine: an explicit AuthView (fsuid + capability
+    // projection), never euid alone.  A root identity with an empty
+    // projection loses DAC bypass; CAP_DAC_OVERRIDE covers read/write but a
+    // regular-file exec still needs an x bit.
+    let auth_path = "/tmp/vfs-auth.txt";
+    if let Ok(aidx) = create_file_p(auth_path) {
+        nodes_at![aidx as usize].mode = 0;
+        let base = AuthView {
+            fsuid: 1000,
+            fsgid: 1000,
+            groups: [0; crate::cred::NGROUPS_MAX],
+            ngroups: 0,
+            umask: 0o022,
+            caps: 0,
+        };
+        let root_no_caps = AuthView { fsuid: 0, fsgid: 0, ..base };
+        let dac = AuthView {
+            caps: 1u64 << crate::linux_abi::caps::CAP_DAC_OVERRIDE,
+            ..base
+        };
+        let read_search = AuthView {
+            caps: 1u64 << crate::linux_abi::caps::CAP_DAC_READ_SEARCH,
+            ..base
+        };
+        if may_access_view(aidx, &root_no_caps, MAY_READ)
+            || may_access_view(aidx, &root_no_caps, MAY_WRITE)
+        {
+            ok = false;
+        }
+        if !may_access_view(aidx, &dac, MAY_READ)
+            || !may_access_view(aidx, &dac, MAY_WRITE)
+            || may_access_view(aidx, &dac, MAY_EXEC)
+        {
+            ok = false;
+        }
+        if !may_access_view(aidx, &read_search, MAY_READ)
+            || may_access_view(aidx, &read_search, MAY_WRITE)
+        {
+            ok = false;
+        }
+        // Any x bit enables the CAP_DAC_OVERRIDE exec override.
+        nodes_at![aidx as usize].mode = 0o100;
+        if !may_access_view(aidx, &dac, MAY_EXEC)
+            || may_access_view(aidx, &read_search, MAY_EXEC)
+        {
+            ok = false;
+        }
+        let _ = unlink(auth_path);
+    } else {
+        ok = false;
+    }
+
     reset_tmp();
     SELFTEST_OK.store(ok, Ordering::Relaxed);
     ok

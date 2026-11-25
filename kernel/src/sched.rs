@@ -2315,12 +2315,16 @@ pub unsafe fn task_exit(code: i32) -> ! {
     // event is signalled by the scheduler's PTY drain.  `on_task_exit` is a
     // no-op for non-leaders and tasks without a session (native and Linux).
     // A native thread exit is not a process exit and must not hang up the
-    // controlling terminal.
+    // controlling terminal.  Linux tasks retain the original hook contract.
     if (*t).abi != 0 || (*t).thread == 0 {
         crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
         // POSIX record locks die with the process, not with one thread.
         crate::locks::release_task((*t).tgid);
     }
+    // Native principals/authorities/session references die with the last
+    // thread of the process; a worker only drops its own ThreadCred row.
+    // Linux tasks have no native credential rows.
+    crate::cred::release_task((*t).id);
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
     // only drops its reference; the table survives until the last thread.
     close_task_fds(t);
@@ -2841,6 +2845,9 @@ pub unsafe fn thread_exit(code: i32) -> ! {
         if (*t).detached != 0 {
             DEAD_THREADS.store(true, Ordering::Relaxed);
         }
+        // Drop this worker's ThreadCred row; the process row survives while
+        // the leader or another worker is live.
+        crate::cred::release_task(slot);
         {
             let _g = SCHED_LOCK.lock();
             (*t).state = TASK_ZOMBIE;
@@ -3248,6 +3255,9 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
     if let Some((tgid, sid, thread)) = hook {
         crate::linux::on_task_exit(tgid, sid, thread);
     }
+    // A killed task never runs `task_exit`, so revoke its native credential
+    // rows here (after SCHED_LOCK is dropped).  Linux tasks are a no-op.
+    unsafe { crate::cred::release_task(pid) };
     wake_parent(parent);
     true
 }

@@ -125,7 +125,22 @@ DEFAULT_PROFILE = (
     "export PATH\n"
     "HOME=${HOME:-/root}\n"
     "export HOME\n"
+    "# Interactive POSIX shells (dash/BusyBox ash) expand \\u \\h \\w \\$ in\n"
+    "# PS1.  Keep an exported PS1 override; replace only the generic default.\n"
+    "case $- in *i*)\n"
+    "  if [ -z \"${PS1:-}\" ] || [ \"$PS1\" = '$ ' ] || [ \"$PS1\" = '# ' ]; then\n"
+    "    PS1='\\u@\\h:\\w\\$ '\n"
+    "  fi\n"
+    "  ;;\n"
+    "esac\n"
+    "export PS1\n"
 )
+
+# login/su/passwd are auth userland.  su and passwd must run from the
+# writable FFS2 seed where mkffs2 can set 04755 root:root; the initrd has no
+# mode bits and would shadow them on PATH with a non-setuid copy.  login is
+# safe in the initrd (it only drops from a root console).
+INITRD_EXCLUDE = {"su.elf", "passwd.elf"}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -653,7 +668,8 @@ def collect_items(
     if not os.path.isdir(user_dir):
         raise SystemExit(f"error: user build dir not found: {user_dir}")
     names = sorted(
-        (n for n in os.listdir(user_dir) if n.endswith(".elf")),
+        (n for n in os.listdir(user_dir)
+         if n.endswith(".elf") and n not in INITRD_EXCLUDE),
         key=lambda n: n.encode("ascii"),
     )
     if not names:

@@ -566,7 +566,9 @@ end to end.  USB BOT 4Kn remains rejected; boot loaders and embedded images rema
 `mkfs.ffs2 --size-mb 32 --label probe --uuid 00112233-4455-6677-8899-aabbccddeeff` produces 8192 blocks; two
 runs are byte-identical (`sha256 110c72b18b16e927ccd878e1df3630e3ad6eafa0c6f68a51ed103c671abaa721`). The
 minimum size is 8 MiB.  `tools/mkffs2.py` wraps `ffs2-mkfs` and an `ffs2-write` transaction, produces
-`build/ffs2.img`, creates parent directories for injected files and uses mode 0755 for them.  The final
+`build/ffs2.img`, creates parent directories for injected files, uses mode 0755 for `--put` and an explicit
+octal mode for `--put-mode`.  The auth image uses `--put-mode` for `/bin/{su,passwd}` (04755 root:root) and
+`/etc/shadow` (0600 root:root); owner is root because `ffs2-write create` has no chown command.  The final
 image is reproducible only without injection, because injection commits RTC-timestamped transactions.
 
 `ffs2-read super` prints all eight slot CRCs plus selected sequence, geometry, UUID, label, features, seed,
@@ -590,6 +592,11 @@ xattr payload repair, orphan-inode lost+found recovery and any repair that would
 `--dry-run` does the same on a temporary copy and deletes it. There is no kernel fsck/repair and no
 `lost+found`.
 
+`/disk/etc/shadow` is the writable auth database (0600 root:root).  FFS2 stores the mode/uid/gid and
+ordinary xattrs/ACLs, but the platform has no native `fsync`; `passwd` uses tmp+rename and FFS2 COW metadata
+as the crash backstop, not a proven power-loss durability or secure-erase claim.  Snapshots can retain old
+hashes, so snapshot access is root-only in this M1.
+
 `hostfs --image FILE [--check] [--put HOST GUEST]... [--put-list FILE] [--get GUEST HOST] [--ls PATH]` edits
 FFS2 images offline.  Repeated `--put` writes share one transaction; parent directories are created and host
 permission bits preserved.  `--get` does not preserve host mode.  `--check` runs strict fsck and prints
@@ -607,7 +614,7 @@ The normal build produces 512 MiB sparse hybrid BIOS and UEFI images:
 |---|---|
 | ESP | 64 MiB FAT32 at LBA 2048, type `0xEF`, `EFI/BOOT/BOOTX64.EFI` + `kernel.bin` |
 | Data | 384 MiB FFS2 at LBA 135168, type `0x99`, label `FERRUM`, 98,304 x 4 KiB blocks |
-| Builder | `tools/mkdisk.py` embeds `build/ffs2.img`; `tools/mkffs2.py` builds it with `/bin/js`, `/fonts/*` and `/etc/fonts/fonts.conf` |
+| Builder | `tools/mkdisk.py` embeds `build/ffs2.img`; `tools/mkffs2.py` builds it with `/bin/js`, `/fonts/*`, `/etc/fonts/fonts.conf` and the auth seed (`/bin/{su,passwd}`, `/etc/{passwd,group,shadow,hostname,pam.d/*}`) |
 
 `make ffs2-inspect` prints the superblock, root listing and strict fsck; `make hostfs` builds the editor;
 `make fs` checks the fixture.  `make verify` checks 21 conditions per hybrid image, including MBR signature,

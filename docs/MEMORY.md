@@ -725,9 +725,10 @@ survives.
 * **Contiguous alignment is not guaranteed under fragmentation.**  The aligned
   API's page-by-page fallback is not alignment-checked; the huge heap path
   validates and falls back.
-* **PMM metadata placement assumptions.**  First-fit can put arrays at 32 MiB
-  inside the kernel window and does not enforce an 8 GiB bound before
-  `init_high`; image growth or an unusual memory map can violate placement.
+* **PMM metadata placement assumptions.**  First-fit excludes the linked
+  kernel/stack range and the loader's 16–80 MiB reservation, but does not
+  enforce an 8 GiB bound before `init_high`; an unusual memory map can still
+  put the arrays above the low identity map's first 8 GiB.
 * **Frame database can be disabled** if its contiguous metadata run cannot be
   allocated; COW/fork then fails rather than corrupting.
 * **Heap limits.**  One global lock, no per-CPU caches/slab reclaim/compaction,

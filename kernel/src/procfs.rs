@@ -848,6 +848,23 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
         out.line(format_args!("{} ", cred.groups[i]));
     }
     out.line(format_args!("\n"));
+    // Linux-compatible capability/secure-exec projection.  The native
+    // Authority handles are deliberately not exposed here: this is the
+    // numeric Linux ABI view only.
+    let (capsets, _securebits) = unsafe { crate::linux::caps_snapshot(t) };
+    out.line(format_args!("CapInh:\t{:016x}\n", capsets.inheritable));
+    out.line(format_args!("CapPrm:\t{:016x}\n", capsets.permitted));
+    out.line(format_args!("CapEff:\t{:016x}\n", capsets.effective));
+    out.line(format_args!("CapBnd:\t{:016x}\n", capsets.bounding));
+    out.line(format_args!("CapAmb:\t{:016x}\n", capsets.ambient));
+    out.line(format_args!("NoNewPrivs:\t{}\n", (*t).nnp));
+    out.line(format_args!("Seccomp:\t{}\n", (*t).seccomp));
+    let (local_tid, raw_tid) = crate::linux::ns_local_and_raw_tid(e.pid);
+    if local_tid == raw_tid {
+        out.line(format_args!("NSpid:\t{}\n", raw_tid));
+    } else {
+        out.line(format_args!("NSpid:\t{}\t{}\n", local_tid, raw_tid));
+    }
     out.line(format_args!("Threads:\t{}\n", thread_count(t)));
     out.line(format_args!("VmSize:\t{} kB\n", vma / 1024));
     out.line(format_args!("VmLck:\t0 kB\n"));

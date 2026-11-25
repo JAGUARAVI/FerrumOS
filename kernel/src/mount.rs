@@ -273,6 +273,11 @@ struct Mount {
     snapshot: [u8; 64],
     snapshot_len: u8,
     rw: bool,
+    /// Mount-policy bits applied by the VFS before DAC: `nosuid` suppresses
+    /// the setuid/setgid exec transition and file capabilities; `noexec`
+    /// refuses a final `execve`.
+    nosuid: bool,
+    noexec: bool,
     dev: u8,
     start_lba: u64,
     sectors: u64,
@@ -300,6 +305,8 @@ impl Mount {
             snapshot: [0; 64],
             snapshot_len: 0,
             rw: false,
+            nosuid: false,
+            noexec: false,
             dev: 0,
             start_lba: 0,
             sectors: 0,
@@ -520,6 +527,25 @@ pub fn create(
     host_file: u64,
     snapshot: Option<&str>,
 ) -> Result<(u8, u64), Error> {
+    create_flagged(
+        point, source, kind, rw, false, false, host_mount, host_file, snapshot,
+    )
+}
+
+/// [`create`] with the `nosuid`/`noexec` mount-policy bits.  They are stored
+/// in the mount record and enforced by the VFS; the Linux `mount(2)` parser
+/// must pass `MS_NOSUID`/`MS_NOEXEC` through to reach this path.
+pub fn create_flagged(
+    point: &str,
+    source: &str,
+    kind: Option<FsKind>,
+    rw: bool,
+    nosuid: bool,
+    noexec: bool,
+    host_mount: u8,
+    host_file: u64,
+    snapshot: Option<&str>,
+) -> Result<(u8, u64), Error> {
     if !point.starts_with('/') || point.len() > MOUNT_PATH_MAX - 1 {
         return Err(Error::InvalidName);
     }
@@ -630,6 +656,8 @@ pub fn create(
             m.snapshot_len = nl as u8;
         }
         m.rw = effective_rw;
+        m.nosuid = nosuid;
+        m.noexec = noexec;
         m.dev = vol.dev;
         m.start_lba = vol.start_lba;
         m.sectors = vol.sectors;
@@ -735,6 +763,30 @@ pub fn is_read_only(mount: u8) -> bool {
             .filter(|m| m.used)
             .map(|m| !m.rw)
             .unwrap_or(true)
+    }
+}
+
+/// `nosuid` mount policy: the exec transition must ignore S_ISUID/S_ISGID
+/// and file capabilities for objects on this mount.
+pub fn is_nosuid(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .filter(|m| m.used)
+            .map(|m| m.nosuid)
+            .unwrap_or(false)
+    }
+}
+
+/// `noexec` mount policy: a final `execve` of an object on this mount is
+/// refused.  Directory search and `access(X_OK)` are not affected.
+pub fn is_noexec(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .filter(|m| m.used)
+            .map(|m| m.noexec)
+            .unwrap_or(false)
     }
 }
 

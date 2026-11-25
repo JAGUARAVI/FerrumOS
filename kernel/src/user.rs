@@ -964,8 +964,7 @@ fn native_auxv(
     interp_base: u64,
     load_tsc: u64,
     kernel_cycles: u64,
-    uid: u32,
-    gid: u32,
+    ids: (u32, u32, u32, u32, bool),
 ) -> ([u64; 32], usize) {
     let mut a = [0u64; 32];
     let mut n = 0usize;
@@ -985,11 +984,11 @@ fn native_auxv(
     push(AT_BASE, interp_base);
     push(AT_ENTRY, loaded.entry);
     push(AT_FLAGS, 0);
-    push(AT_UID, uid as u64);
-    push(AT_EUID, uid as u64);
-    push(AT_GID, gid as u64);
-    push(AT_EGID, gid as u64);
-    push(AT_SECURE, 0);
+    push(AT_UID, ids.0 as u64);
+    push(AT_EUID, ids.1 as u64);
+    push(AT_GID, ids.2 as u64);
+    push(AT_EGID, ids.3 as u64);
+    push(AT_SECURE, ids.4 as u64);
     push(AT_FERRUM_LOAD_TSC, load_tsc);
     push(AT_FERRUM_KERNEL_CYCLES, kernel_cycles);
     push(AT_NULL, 0);
@@ -1091,6 +1090,7 @@ pub unsafe fn build_native_image(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    aux_ids: (u32, u32, u32, u32, bool),
 ) -> Result<NativeImage, i32> {
     let pml4 = new_address_space().ok_or(ENOMEM)?;
     let load_tsc = crate::cpu::read_tsc();
@@ -1177,19 +1177,12 @@ pub unsafe fn build_native_image(
     }
 
     let kernel_cycles = crate::cpu::read_tsc().wrapping_sub(load_tsc);
-    let cur = sched::current();
-    let (uid, gid) = if cur.is_null() {
-        (0, 0)
-    } else {
-        ((*cur).cred.euid, (*cur).cred.egid)
-    };
     let (auxv, auxn) = native_auxv(
         &loaded,
         interp_loaded.as_ref().map_or(0, |l| l.image_base),
         load_tsc,
         kernel_cycles,
-        uid,
-        gid,
+        aux_ids,
     );
     let (rsp, argv_base, argc) = match build_native_stack(pml4, argv, envp, &auxv[..auxn]) {
         Ok(v) => v,
@@ -1221,6 +1214,47 @@ pub unsafe fn build_native_image(
     })
 }
 
+/// Native exec credential transition.  A setuid/setgid ELF changes the
+/// effective/saved ids (and fsuid/fsgid), exactly like the POSIX rule; scripts
+/// are not executable images in the native loader, and `no_new_privs` or a
+/// `nosuid` mount suppresses the elevation.
+unsafe fn native_exec_cred(
+    path: &str,
+    mut c: crate::cred::Cred,
+    nnp: u8,
+) -> (crate::cred::Cred, bool) {
+    let mut secure = false;
+    if nnp != 0 {
+        return (c, false);
+    }
+    let Ok(idx) = vfs::lookup_result(path) else {
+        return (c, false);
+    };
+    if vfs::node_nosuid(idx) {
+        return (c, false);
+    }
+    let Some(st) = vfs::stat_info(idx) else {
+        return (c, false);
+    };
+    if st.mode & 0o4000 != 0 {
+        c.euid = st.uid;
+        c.suid = st.uid;
+        c.fsuid = st.uid;
+        secure = true;
+    }
+    if st.mode & 0o2000 != 0 && st.mode & 0o0010 != 0 {
+        c.egid = st.gid;
+        c.sgid = st.gid;
+        c.fsgid = st.gid;
+        secure = true;
+    }
+    (c, secure)
+}
+
+fn native_aux_ids(c: &crate::cred::Cred, secure: bool) -> (u32, u32, u32, u32, bool) {
+    (c.uid, c.euid, c.gid, c.egid, secure)
+}
+
 /// Spawn a native ELF with an explicit argv/envp.  `args`/`env` are bounded
 /// byte strings already validated by the syscall layer; this function also
 /// enforces the bounds for in-kernel callers.
@@ -1234,7 +1268,20 @@ pub unsafe fn spawn_env(
         return Err(EINVAL);
     }
     let file = read_image_file(path)?;
-    let img = build_native_image(&file, path, args, env)?;
+    // A spawned native child inherits the parent's POSIX ids, not the root
+    // defaults `create_user` installs.  `parent == 0` keeps the root default
+    // used by the boot/init callers.
+    let (base_cred, base_nnp) = if parent != 0 {
+        match sched::task_mut(parent) {
+            Some(p) => ((*p).cred, (*p).nnp),
+            None => (crate::cred::Cred::ROOT, 0),
+        }
+    } else {
+        (crate::cred::Cred::ROOT, 0)
+    };
+    let (child_cred, secure) = native_exec_cred(path, base_cred, base_nnp);
+    let aux = native_aux_ids(&child_cred, secure);
+    let img = build_native_image(&file, path, args, env, aux)?;
     let name = basename(path);
     let pid = match sched::create_user(
         name,
@@ -1254,6 +1301,13 @@ pub unsafe fn spawn_env(
             return Err(ENOMEM);
         }
     };
+    if let Some(child) = sched::task_mut(pid) {
+        (*child).cred = child_cred;
+        (*child).nnp = base_nnp;
+        if secure {
+            (*child).dumpable = 0;
+        }
+    }
     // init_task starts with fs_base 0; install the executable's static TLS
     // block before the child can run.  The scheduler writes FS.base from the
     // task field on the first switch, so no MSR write is needed here (and a
@@ -1295,7 +1349,9 @@ pub unsafe fn exec_current(
         return Err(EINVAL);
     }
     let file = read_image_file(path)?;
-    let img = build_native_image(&file, path, args, env)?;
+    let (newcred, secure) = native_exec_cred(path, (*cur).cred, (*cur).nnp);
+    let aux = native_aux_ids(&newcred, secure);
+    let img = build_native_image(&file, path, args, env, aux)?;
 
     let oldtable = (*cur).fdtable;
     let newtable = if oldtable.is_null() {
@@ -1317,6 +1373,14 @@ pub unsafe fn exec_current(
     (*cur).fdtable = newtable;
     if !oldtable.is_null() {
         sched::fdtable::put(oldtable);
+    }
+    if newcred != (*cur).cred {
+        (*cur).cred = newcred;
+        crate::cred::commit(newcred);
+    }
+    if secure {
+        // Linux SUID_DUMP_DISABLE for a setuid/setgid exec.
+        (*cur).dumpable = 0;
     }
     let old = (*cur).pml4;
     (*cur).pml4 = img.pml4;

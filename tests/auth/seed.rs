@@ -1,0 +1,135 @@
+// Host fixture generator for the writable `/disk/etc` auth seed.
+//
+// This is a *test fixture*, not a production credential database: every
+// account in the image uses the documented test password `ferrum` and fixed
+// salts so the image is reproducible.  Real `passwd` runs generate a fresh
+// CSPRNG salt in the guest.
+//
+// Build/run: rustc --edition 2021 -O tests/auth/seed.rs -o build/auth-seed
+//            build/auth-seed --out build/auth-etc
+//
+// Output:
+//   etc/passwd   0644 root:root
+//   etc/group    0644 root:root
+//   etc/shadow   0600 root:root (Argon2id v19, m=31 MiB, t=3, p=1)
+//   etc/hostname 0644 root:root
+//   etc/pam.d/{login,su,passwd} 0644 (data for the static evaluator only)
+
+#[path = "../../user/auth/mod.rs"]
+mod auth;
+
+use auth::argon2;
+use auth::phc;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process;
+
+const PASSWORD: &[u8] = b"ferrum";
+const LAST_CHANGE: u32 = 20_000; // fixed fixture date; max=99999 has no expiry
+
+const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
+ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n";
+const GROUP: &str = "root:x:0:\nferrum:x:1000:\n";
+const HOSTNAME: &str = "ferrum\n";
+
+struct Hash {
+    text: [u8; phc::MAX_PHC_LEN],
+    len: usize,
+}
+
+fn make_hash(salt: &[u8]) -> Hash {
+    // Match the guest verification profile exactly (31 MiB under TCG); a
+    // 64 MiB fixture hash would exceed the guest work area and make login fail
+    // with WorkTooSmall before any password is checked.
+    let cfg = argon2::Config::new(
+        argon2::GUEST_M_KIB,
+        argon2::GUEST_T,
+        argon2::GUEST_P,
+    );
+    let words = cfg.work_words().expect("valid argon2 profile");
+    let mut work = vec![0u64; words];
+    let params = phc::Params {
+        m_kib: argon2::GUEST_M_KIB,
+        t: argon2::GUEST_T,
+        p: argon2::GUEST_P,
+    };
+    let mut text = [0u8; phc::MAX_PHC_LEN];
+    let len = phc::hash_password(&mut text, PASSWORD, salt, params, &mut work)
+        .expect("argon2id hash");
+    argon2::wipe_work(&mut work);
+    Hash { text, len }
+}
+
+fn write_mode(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    fs::write(path, data)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut out = PathBuf::from("build/auth-etc");
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => {
+                out = PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("auth-seed: --out needs a directory");
+                    process::exit(2);
+                }))
+            }
+            _ => {
+                eprintln!("auth-seed: unknown argument {a}");
+                process::exit(2);
+            }
+        }
+    }
+    let etc = out.join("etc");
+    if let Err(e) = fs::create_dir_all(etc.join("pam.d")) {
+        eprintln!("auth-seed: {}: {e}", etc.display());
+        process::exit(1);
+    }
+    let root = make_hash(b"ferrum-root-salt");
+    let user = make_hash(b"ferrum-user-salt");
+    let shadow = format!(
+        "root:{}:{LAST_CHANGE}:0:99999:7:::\nferrum:{}:{LAST_CHANGE}:0:99999:7:::\n",
+        std::str::from_utf8(&root.text[..root.len]).unwrap(),
+        std::str::from_utf8(&user.text[..user.len]).unwrap(),
+    );
+    let files: [(&str, &[u8], u32); 3] = [
+        ("passwd", PASSWD.as_bytes(), 0o644),
+        ("group", GROUP.as_bytes(), 0o644),
+        ("shadow", shadow.as_bytes(), 0o600),
+    ];
+    for (name, data, mode) in files {
+        let p = etc.join(name);
+        if let Err(e) = write_mode(&p, data, mode) {
+            eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+    let pam: [(&str, &str); 3] = [
+        ("login", include_str!("pam.d/login")),
+        ("su", include_str!("pam.d/su")),
+        ("passwd", include_str!("pam.d/passwd")),
+    ];
+    for (name, data) in pam {
+        let p = etc.join("pam.d").join(name);
+        if let Err(e) = write_mode(&p, data.as_bytes(), 0o644) {
+            eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+    let p = etc.join("hostname");
+    if let Err(e) = write_mode(&p, HOSTNAME.as_bytes(), 0o644) {
+        eprintln!("auth-seed: {}: {e}", p.display());
+        process::exit(1);
+    }
+    println!(
+        "auth-seed: {} (shadow {} bytes, argon2id m={} t={} p={}, test password documented)",
+        etc.display(),
+        shadow.len(),
+        argon2::GUEST_M_KIB,
+        argon2::GUEST_T,
+        argon2::GUEST_P,
+    );
+}

@@ -532,6 +532,9 @@ pub fn init() {
         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as usize as u64);
         cpu::wrmsr(MSR_FMASK, 0x700 | (1 << 18)); // TF | IF | DF | AC (SMAP)
     }
+    // The VFS AuthView capability projection must reflect the live Linux
+    // thread sets, including a `capset` that dropped CAP_DAC_OVERRIDE.
+    install_vfs_capability_provider();
 }
 
 // ---------------------------------------------------------------------------
@@ -926,6 +929,31 @@ const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
 const AT_MINSIGSTKSZ: u64 = 51;
 
+/// Credential values an exec stack must publish.  `secure` is Linux
+/// `AT_SECURE`: a setuid/setgid transition (or, later, file capabilities)
+/// that was actually applied.
+#[derive(Clone, Copy)]
+struct ExecIds {
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+    secure: bool,
+}
+
+impl ExecIds {
+    fn current() -> Self {
+        let c = crate::cred::current();
+        ExecIds {
+            uid: c.uid,
+            euid: c.euid,
+            gid: c.gid,
+            egid: c.egid,
+            secure: false,
+        }
+    }
+}
+
 /// Build argc/argv/envp/auxv at the top of the Linux stack.  `entry`,
 /// `phdr`, `phent` and `phnum` describe the main executable; `at_base` is
 /// the dynamic-loader base (0 for a static image).
@@ -937,6 +965,7 @@ unsafe fn build_stack(
     phent: u64,
     phnum: u64,
     at_base: u64,
+    ids: ExecIds,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<u64, i32> {
@@ -989,9 +1018,11 @@ unsafe fn build_stack(
     let pairs: [(u64, u64); 22] = [
         (AT_PHDR, phdr), (AT_PHENT, phent), (AT_PHNUM, phnum),
         (AT_PAGESZ, 4096), (AT_BASE, at_base), (AT_ENTRY, entry),
-        (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
+        (AT_UID, ids.uid as u64), (AT_EUID, ids.euid as u64),
+        (AT_GID, ids.gid as u64), (AT_EGID, ids.egid as u64),
         (AT_HWCAP, 0), (AT_HWCAP2, 0), (AT_PLATFORM, platform),
-        (AT_SECURE, 0), (AT_SYSINFO_EHDR, 0), (AT_MINSIGSTKSZ, 0),
+        (AT_SECURE, ids.secure as u64), (AT_SYSINFO_EHDR, 0),
+        (AT_MINSIGSTKSZ, 0),
         (AT_RSEQ_FEATURE_SIZE, 0), (AT_RSEQ_ALIGN, 0),
         (AT_CLKTCK, 100), (AT_RANDOM, random), (AT_EXECFN, execfn),
         (AT_NULL, 0),
@@ -1151,6 +1182,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         image.phentsize as u64,
         image.phnum as u64,
         0,
+        ExecIds::current(),
         &argv_buf[..argc],
         &[],
     ) {
@@ -1236,6 +1268,20 @@ unsafe fn install_child_stdio(
 /// task pointer is used for descriptor inheritance; the child is enqueued
 /// with interrupts disabled and its explicit stdio is installed before it can
 /// run.  Any failure after `create_user` kills and reaps the child.
+/// POSIX credential/capability inheritance for a new Linux task.  Kernel
+/// spawn callers pass a root parent; a native ring-3 parent passes its own
+/// `Task.cred`, which must not silently become root in the child.
+unsafe fn inherit_linux_parent(dst: *mut sched::Task, src: *mut sched::Task) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    (*dst).cred = (*src).cred;
+    (*dst).nnp = (*src).nnp;
+    (*dst).dumpable = (*src).dumpable;
+    caps_inherit(dst, src);
+    seccomp_inherit(dst, src);
+}
+
 unsafe fn create_linux_task(
     img: NewImage,
     name: &str,
@@ -1269,6 +1315,10 @@ unsafe fn create_linux_task(
     ns_register_task(pid);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
+        // A native parent can spawn a Linux child (SYS_SPAWN_LINUX).  The
+        // child must inherit the parent's POSIX credentials and capability
+        // sets; `create_user` starts every task as root otherwise.
+        inherit_linux_parent(t, parent_task);
         (*t).mmap_next = img.mmap_next;
         (*t).brk_limit = img.brk_limit;
         (*t).mm_held = 1;
@@ -1364,7 +1414,7 @@ pub unsafe fn spawn_ex_io(
         }
     };
     let img = match build_exec_image(file, path.as_bytes(), &owned_argv, &owned_env,
-                                     aslr_enabled(parent)) {
+                                     aslr_enabled(parent), ExecIds::current()) {
         Ok(img) => img,
         Err(e) => {
             for o in opens {
@@ -1448,7 +1498,7 @@ pub unsafe fn spawn_dynamic_ex(
     let use_env = if env.is_empty() { default_env } else { env };
     let rsp = match build_stack(pml4, stack_base + STACK_SIZE, at_entry, phdr,
                                 image.phentsize as u64, image.phnum as u64,
-                                ld_base, argv, use_env) {
+                                ld_base, ExecIds::current(), argv, use_env) {
         Ok(sp) => sp,
         Err(e) => { destroy_low_address_space(pml4); return Err(e); }
     };
@@ -1463,13 +1513,14 @@ pub unsafe fn spawn_dynamic_ex(
     inherit_personality(pid, parent);
     ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
+        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
+        inherit_linux_parent(t, src);
         (*t).mmap_next = mmap_next;
         (*t).brk_limit = ld_base - 0x1000;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
-        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         sched::inherit_fd_table(src, t);
     }
     cpu::restore_flags(flags);
@@ -13253,8 +13304,12 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_SET_KEEPCAPS: u64 = 8;
+    const PR_GET_KEEPCAPS: u64 = 9;
     const PR_CAPBSET_READ: u64 = 23;
     const PR_CAPBSET_DROP: u64 = 24;
+    const PR_SET_SECUREBITS: u64 = 28;
+    const PR_GET_SECUREBITS: u64 = 27;
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
     const PR_CAP_AMBIENT: u64 = 47;
     const PR_CAP_AMBIENT_IS_SET: u64 = 1;
@@ -13267,6 +13322,39 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     match r.rdi {
         PR_SET_PDEATHSIG => 0,
         PR_GET_PDEATHSIG => 0,
+        PR_SET_KEEPCAPS => {
+            // PR_SET_KEEPCAPS(18/19 in some headers) only toggles the
+            // KEEP_CAPS securebit; a locked bit cannot be changed.
+            if r.rsi > 1 {
+                return EINVAL as i64;
+            }
+            let bits = unsafe { caps_securebits(task) };
+            if bits & SECBIT_KEEP_CAPS_LOCKED != 0 {
+                return EPERM as i64;
+            }
+            let new = if r.rsi == 1 {
+                bits | SECBIT_KEEP_CAPS
+            } else {
+                bits & !SECBIT_KEEP_CAPS
+            };
+            unsafe { caps_set_securebits(task, new) };
+            0
+        }
+        PR_GET_KEEPCAPS => {
+            (unsafe { caps_securebits(task) } & SECBIT_KEEP_CAPS != 0) as i64
+        }
+        PR_SET_SECUREBITS => {
+            if r.rsi & !(SECBITS_KNOWN as u64) != 0 {
+                return EINVAL as i64;
+            }
+            let sets = unsafe { caps_of(task) };
+            if !sets.has_effective(caps::CAP_SETPCAP) {
+                return EPERM as i64;
+            }
+            unsafe { caps_set_securebits(task, r.rsi as u32) };
+            0
+        }
+        PR_GET_SECUREBITS => unsafe { caps_securebits(task) as i64 },
         PR_CAPBSET_READ => {
             if r.rsi > caps::CAP_LAST_CAP as u64 {
                 return EINVAL as i64;
@@ -13306,8 +13394,12 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
                 PR_CAP_AMBIENT_RAISE => {
                     let bit = 1u64 << r.rdx;
                     // A capability can only be ambient while it is both
-                    // permitted and inheritable (cap_task_prctl).
-                    if sets.permitted & bit == 0 || sets.inheritable & bit == 0 {
+                    // permitted and inheritable (cap_task_prctl), and
+                    // SECBIT_NO_CAP_AMBIENT_RAISE blocks the raise.
+                    if unsafe { caps_securebits(task) } & SECBIT_NO_CAP_AMBIENT_RAISE != 0
+                        || sets.permitted & bit == 0
+                        || sets.inheritable & bit == 0
+                    {
                         return EPERM as i64;
                     }
                     sets.ambient |= bit;
@@ -13400,6 +13492,9 @@ struct CapSlot {
     /// PML4 at that time; a new PML4 means the thread exec'd.
     pml4: u64,
     sets: caps::CapSets,
+    /// Linux `securebits` (PR_SET_SECUREBITS).  They live beside the sets so
+    /// the VFS provider and procfs see one consistent snapshot.
+    securebits: u32,
 }
 
 const CAP_SLOT_EMPTY: CapSlot = CapSlot {
@@ -13408,6 +13503,7 @@ const CAP_SLOT_EMPTY: CapSlot = CapSlot {
     euid: 0,
     pml4: 0,
     sets: caps::CapSets::EMPTY,
+    securebits: 0,
 };
 
 static mut CAP_SLOTS: [CapSlot; sched::MAX_TASKS] = [CAP_SLOT_EMPTY; sched::MAX_TASKS];
@@ -13444,6 +13540,7 @@ unsafe fn caps_of(t: *mut sched::Task) -> caps::CapSets {
             euid,
             pml4,
             sets,
+            securebits: 0,
         };
         return sets;
     }
@@ -13471,6 +13568,7 @@ pub unsafe fn caps_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
             euid: (*dst).cred.euid,
             pml4: (*dst).pml4,
             sets,
+            securebits: CAP_SLOTS[(*src).id as usize].securebits,
         };
     }
 }
@@ -13687,12 +13785,14 @@ fn sys_capset(r: &LinuxRegs) -> i64 {
         };
         let slot = (*t).id as usize;
         if slot < sched::MAX_TASKS {
+            let securebits = CAP_SLOTS[slot].securebits;
             CAP_SLOTS[slot] = CapSlot {
                 used: true,
                 tid: (*t).tid,
                 euid: (*t).cred.euid,
                 pml4,
                 sets: new,
+                securebits,
             };
         }
     }
@@ -13702,12 +13802,147 @@ fn sys_capset(r: &LinuxRegs) -> i64 {
 unsafe fn caps_store(t: *mut sched::Task, sets: caps::CapSets) {
     let slot = (*t).id as usize;
     if slot < sched::MAX_TASKS {
+        let securebits = CAP_SLOTS[slot].securebits;
         CAP_SLOTS[slot] = CapSlot {
             used: true,
             tid: (*t).tid,
             euid: (*t).cred.euid,
             pml4: (*t).pml4,
             sets,
+            securebits,
+        };
+    }
+}
+
+// Linux securebits values (include/uapi/linux/securebits.h).
+const SECBIT_NOROOT: u32 = 1 << 0;
+const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
+const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
+const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
+const SECBITS_KNOWN: u32 = (1 << 8) - 1;
+const SECBITS_LOCKED: u32 = SECBIT_NOROOT_LOCKED
+    | SECBIT_NO_SETUID_FIXUP_LOCKED
+    | SECBIT_KEEP_CAPS_LOCKED
+    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+
+unsafe fn caps_securebits(t: *mut sched::Task) -> u32 {
+    caps_of(t);
+    let slot = (*t).id as usize;
+    if slot < sched::MAX_TASKS && CAP_SLOTS[slot].used {
+        CAP_SLOTS[slot].securebits
+    } else {
+        0
+    }
+}
+
+unsafe fn caps_set_securebits(t: *mut sched::Task, bits: u32) {
+    let sets = caps_of(t);
+    let slot = (*t).id as usize;
+    if slot < sched::MAX_TASKS {
+        CAP_SLOTS[slot] = CapSlot {
+            used: true,
+            tid: (*t).tid,
+            euid: (*t).cred.euid,
+            pml4: (*t).pml4,
+            sets,
+            securebits: bits & SECBITS_KNOWN,
+        };
+    }
+}
+
+/// Snapshot used by procfs and the VFS capability projection.
+pub unsafe fn caps_snapshot(t: *mut sched::Task) -> (caps::CapSets, u32) {
+    if t.is_null() {
+        return (caps::CapSets::EMPTY, 0);
+    }
+    (caps_of(t), caps_securebits(t))
+}
+
+/// VFS capability provider: the current thread's effective Linux set.
+fn vfs_effective_caps() -> u64 {
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return 0;
+    }
+    unsafe { caps_of(t).effective }
+}
+
+/// Apply the capability half of an exec credential transition.  Installed
+/// once in `linux::init`, so VFS sees `capset`-dropped DAC rights.
+pub fn install_vfs_capability_provider() {
+    crate::vfs::set_capability_provider(vfs_effective_caps);
+}
+
+/// Recompute the Linux capability sets across an `execve` whose new euid and
+/// address space are already installed.  Mirrors the no-file-capability
+/// branch of Linux `cap_bprm_creds_from_file`:
+/// * euid 0 restores `E = P = bounding` unless `SECBIT_NOROOT` is set;
+/// * a setuid transition with `SECBIT_KEEP_CAPS` keeps permitted;
+/// * otherwise a non-root exec keeps only the ambient set.
+/// The ambient set is cleared by a setuid exec.  `SECBIT_KEEP_CAPS` is itself
+/// cleared on exec unless locked, as `securebits(7)` specifies.
+unsafe fn caps_apply_exec(
+    t: *mut sched::Task,
+    old: caps::CapSets,
+    old_bits: u32,
+    setid: bool,
+) {
+    let euid = (*t).cred.euid;
+    let mut bits = old_bits;
+    if bits & SECBIT_KEEP_CAPS_LOCKED == 0 {
+        bits &= !SECBIT_KEEP_CAPS;
+    }
+    let new = if euid == 0 {
+        if old_bits & SECBIT_NOROOT != 0 {
+            caps::CapSets {
+                effective: 0,
+                permitted: 0,
+                inheritable: old.inheritable,
+                bounding: old.bounding,
+                ambient: 0,
+            }
+        } else {
+            caps::CapSets {
+                effective: old.bounding,
+                permitted: old.bounding,
+                inheritable: old.inheritable,
+                bounding: old.bounding,
+                ambient: if setid { 0 } else { old.ambient & old.bounding },
+            }
+        }
+    } else if setid {
+        let keep = old_bits & SECBIT_KEEP_CAPS != 0;
+        let permitted = if keep { old.permitted & old.bounding } else { 0 };
+        caps::CapSets {
+            effective: 0,
+            permitted,
+            inheritable: old.inheritable,
+            bounding: old.bounding,
+            ambient: 0,
+        }
+    } else {
+        let amb = old.ambient & old.inheritable;
+        caps::CapSets {
+            effective: amb,
+            permitted: amb,
+            inheritable: old.inheritable,
+            bounding: old.bounding,
+            ambient: amb,
+        }
+    };
+    let slot = (*t).id as usize;
+    if slot < sched::MAX_TASKS {
+        CAP_SLOTS[slot] = CapSlot {
+            used: true,
+            tid: (*t).tid,
+            euid,
+            pml4: (*t).pml4,
+            sets: new,
+            securebits: bits,
         };
     }
 }
@@ -20200,6 +20435,7 @@ unsafe fn build_exec_image(
     argv: &[alloc::vec::Vec<u8>],
     envp: &[alloc::vec::Vec<u8>],
     randomize: bool,
+    ids: ExecIds,
 ) -> Result<NewImage, i32> {
     let hdr = elf::parse_header(file).map_err(|_| ENOEXEC)?;
     let interp = elf_interp_path(file);
@@ -20303,7 +20539,7 @@ unsafe fn build_exec_image(
             let rsp = build_stack(
                 pml4, stack_base + STACK_SIZE, at_entry, phdr,
                 image.phentsize as u64, image.phnum as u64,
-                ld_base, &av, &ev,
+                ld_base, ids, &av, &ev,
             )?;
             let brk = (main_end + 0xfff) & !0xfff;
             Ok((ldimg.entry + ld_base, rsp, brk, ld_base - 0x1000))
@@ -20331,7 +20567,7 @@ unsafe fn build_exec_image(
             let rsp = build_stack(
                 pml4, stack_base + STACK_SIZE, entry, phdr,
                 image.phentsize as u64, image.phnum as u64,
-                0, &av, &ev,
+                0, ids, &av, &ev,
             )?;
             let brk = (base + image.load_max + 0xfff) & !0xfff;
             Ok((entry, rsp, brk, BRK_LIMIT))
@@ -20376,11 +20612,23 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let mut file = match read_vfs_file(core::str::from_utf8(path).unwrap_or("")) {
+    let path_str = core::str::from_utf8(path).unwrap_or("");
+    // Capture the on-disk exec metadata before reading the image.  The read
+    // path repeats the VFS `noexec`/DAC check; this snapshot only supplies
+    // the setuid/setgid bits and the mount `nosuid` policy.
+    let target_meta = crate::vfs::lookup_result(path_str)
+        .ok()
+        .and_then(|idx| {
+            let st = crate::vfs::stat_info(idx)?;
+            Some((st.mode, st.uid, st.gid, crate::vfs::node_nosuid(idx)))
+        });
+    let mut file = match read_vfs_file(path_str) {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
+    let mut is_script = false;
     if file.len() >= 2 && file[0] == b'#' && file[1] == b'!' {
+        is_script = true;
         let end = file.iter().position(|&b| b == b'\n').unwrap_or(file.len());
         let line = &file[2..end];
         let mut parts = line.split(|&b| b == b' ' || b == b'\t');
@@ -20408,14 +20656,47 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         }
         argv = nargv;
     }
+    // setuid/setgid exec transition.  Scripts never elevate: their
+    // interpreter would otherwise be the elevation target (Linux rule).
+    // `no_new_privs` and a `nosuid` mount suppress both bits.
+    let mut newcred = (*cur).cred;
+    let mut secure = false;
+    if !is_script {
+        if let Some((mode, fuid, fgid, nosuid)) = target_meta {
+            if (*cur).nnp == 0 && !nosuid {
+                if mode & 0o4000 != 0 {
+                    newcred.euid = fuid;
+                    newcred.suid = fuid;
+                    newcred.fsuid = fuid;
+                    secure = true;
+                }
+                // Linux requires the group-execute bit for setgid exec.
+                if mode & 0o2000 != 0 && mode & 0o0010 != 0 {
+                    newcred.egid = fgid;
+                    newcred.sgid = fgid;
+                    newcred.fsgid = fgid;
+                    secure = true;
+                }
+            }
+        }
+    }
+    let ids = ExecIds {
+        uid: newcred.uid,
+        euid: newcred.euid,
+        gid: newcred.gid,
+        egid: newcred.egid,
+        secure,
+    };
     let img = match build_exec_image(&file, path, &argv, &envp,
-                                     aslr_enabled((*cur).id)) {
+                                     aslr_enabled((*cur).id), ids) {
         Ok(v) => v,
         Err(e) => {
             crate::kprintln!("linux: execve image error {}", e);
             return e as i64;
         }
     };
+    let old_caps = unsafe { caps_of(cur) };
+    let old_secbits = unsafe { caps_securebits(cur) };
     if !address_space_register(img.pml4) {
         crate::kprintln!("linux: execve mm register failed pml4={:#x}", img.pml4);
         destroy_low_address_space(img.pml4);
@@ -20460,6 +20741,13 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).brk = img.brk;
     (*cur).brk_limit = img.brk_limit;
     (*cur).mmap_next = img.mmap_next;
+    if newcred != (*cur).cred {
+        crate::cred::commit(newcred);
+    }
+    // Recompute the Linux capability sets with the *pre-exec* snapshot; the
+    // lazy reconcile in `caps_of` cannot see SECBIT_KEEP_CAPS.
+    unsafe { caps_apply_exec(cur, old_caps, old_secbits, secure) };
+    crate::user::vdso_refresh();
     (*cur).fs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
@@ -21638,14 +21926,65 @@ static mut NS_PROC: [NsProc; NS_PROC_MAX] = [NsProc::new(); NS_PROC_MAX];
 static mut NS_BY_SLOT: [i16; NS_TASK_SLOTS] = [-1; NS_TASK_SLOTS];
 static NS_INIT: AtomicBool = AtomicBool::new(false);
 
+/// Read the configured hostname for the initial UTS namespace.  `/etc` is
+/// the source `/bin/hostname` uses; `/disk/etc` is the writable auth seed.
+/// Reading it here keeps a Linux shell's `\h`/`uname -n` consistent with the
+/// native prompt instead of hardcoding `ferrum` when a file says otherwise.
+unsafe fn configured_uts_nodename() -> Option<[u8; nsabi::UTS_LEN + 1]> {
+    for path in ["/etc/hostname", "/disk/etc/hostname"] {
+        let Ok(idx) = crate::vfs::lookup_result(path) else {
+            continue;
+        };
+        let size = crate::vfs::size(idx) as usize;
+        if size == 0 || size > 128 {
+            continue;
+        }
+        let mut raw = [0u8; 128];
+        let mut got = 0usize;
+        while got < size {
+            match crate::vfs::read_at(idx, got as u64, &mut raw[got..size]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
+        }
+        if got == 0 {
+            continue;
+        }
+        let line = raw[..got].split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let mut s = 0usize;
+        let mut e = line.len();
+        while s < e && (line[s] == b' ' || line[s] == b'\t' || line[s] == b'\r') {
+            s += 1;
+        }
+        while e > s
+            && (line[e - 1] == b' ' || line[e - 1] == b'\t' || line[e - 1] == b'\r')
+        {
+            e -= 1;
+        }
+        if e == s {
+            continue;
+        }
+        let n = (e - s).min(nsabi::UTS_LEN);
+        let mut out = [0u8; nsabi::UTS_LEN + 1];
+        out[..n].copy_from_slice(&line[s..s + n]);
+        return Some(out);
+    }
+    None
+}
+
 unsafe fn ns_init() {
     if NS_INIT.load(Ordering::Acquire) {
         return;
     }
     UTS_NS[0].used = true;
     UTS_NS[0].refs = 1;
-    let name = nsabi::DEFAULT_NODENAME;
-    UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    if let Some(name) = configured_uts_nodename() {
+        UTS_NS[0].nodename = name;
+    } else {
+        let name = nsabi::DEFAULT_NODENAME;
+        UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    }
     MNT_NS[0].used = true;
     MNT_NS[0].refs = 1;
     PID_NS[0].used = true;
@@ -22238,7 +22577,9 @@ unsafe fn ns_mount(
     flags: u64,
 ) -> i64 {
     const MS_RDONLY: u64 = 1;
-    if flags & !MS_RDONLY != 0 {
+    const MS_NOSUID: u64 = 2;
+    const MS_NOEXEC: u64 = 4;
+    if flags & !(MS_RDONLY | MS_NOSUID | MS_NOEXEC) != 0 {
         return EINVAL as i64;
     }
     if !ns_sys_root() {
@@ -22274,6 +22615,8 @@ unsafe fn ns_mount(
         Err(_) => return ENODEV as i64,
     };
     let rw = flags & MS_RDONLY == 0;
+    let nosuid = flags & MS_NOSUID != 0;
+    let noexec = flags & MS_NOEXEC != 0;
     let cur_ns = ns_current_mnt();
     let mut real = [0u8; NS_REAL_MAX];
     let real_n;
@@ -22299,7 +22642,9 @@ unsafe fn ns_mount(
         return ENOENT as i64;
     }
     let result = unsafe {
-        crate::vfs::mount_volume(volume, real_str, kind, rw, snapshot)
+        crate::vfs::mount_volume_flags(
+            volume, real_str, kind, rw, nosuid, noexec, snapshot,
+        )
     };
     match result {
         Ok(_) => {
@@ -22558,6 +22903,16 @@ unsafe fn ns_local_tid_of(raw_slot: u32) -> u32 {
         Some(e) => (*e).local_tid,
         None => raw_slot,
     }
+}
+
+/// Bounded procfs `NSpid` view: (local tid, raw tid).  A task outside a PID
+/// namespace returns the same value twice.
+pub unsafe fn ns_local_and_raw_tid(raw_slot: u32) -> (u32, u32) {
+    let raw = match sched::task_mut(raw_slot) {
+        Some(t) if (*t).used != 0 => (*t).tid,
+        _ => raw_slot,
+    };
+    (ns_local_tid_of(raw_slot), raw)
 }
 
 /// The ID of a just-created child as seen in the caller's PID namespace.

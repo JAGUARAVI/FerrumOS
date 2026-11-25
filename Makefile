@@ -86,6 +86,16 @@ DBUS_SRCS := $(wildcard user/dbus/*.rs) user/dbus/build.sh \
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
 FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
+# Writable auth seed (/disk/etc).  Generated on the host with the same
+# Argon2id/PHC code the guest uses; the test password is documented in
+# tests/auth/seed.rs (fixture only, fixed salts for reproducibility).
+AUTH_SEED_BIN := $(BUILD)/auth-seed
+AUTH_ETC      := $(BUILD)/auth-etc
+AUTH_ETC_STAMP := $(AUTH_ETC)/.stamp
+AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
+                  $(AUTH_ETC)/etc/shadow $(AUTH_ETC)/etc/hostname \
+                  $(AUTH_ETC)/etc/pam.d/login $(AUTH_ETC)/etc/pam.d/su \
+                  $(AUTH_ETC)/etc/pam.d/passwd
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
@@ -95,6 +105,7 @@ KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
+               $(wildcard user/auth/*.rs) user/authflow.rs \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
                user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
@@ -114,7 +125,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
@@ -227,15 +238,39 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@cargo build --release --manifest-path ffs2/Cargo.toml
 	@touch $@
 
+$(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
+                  tests/auth/pam.d/login tests/auth/pam.d/su tests/auth/pam.d/passwd
+	@mkdir -p $(BUILD)
+	@echo "[5a/7] auth seed generator"
+	@rustc --edition 2021 -O tests/auth/seed.rs -o $@
+
+$(AUTH_ETC_STAMP): $(AUTH_SEED_BIN)
+	@rm -rf $(AUTH_ETC)
+	@$(AUTH_SEED_BIN) --out $(AUTH_ETC)
+	@touch $@
+
+$(AUTH_ETC_FILES): $(AUTH_ETC_STAMP)
+	@test -f $@
+
 $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
-             system/fonts/fonts.conf system/fonts/README.md
+             system/fonts/fonts.conf system/fonts/README.md \
+             $(USER_STAMP) $(AUTH_ETC_STAMP)
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts"
+	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts + auth seed"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
 	    --put $(JS_ELF) /bin/js \
 	    --put system/fonts/fonts.conf /etc/fonts/fonts.conf \
 	    --put system/fonts/README.md /fonts/README.md \
+	    --put-mode $(BUILD)/user/su.elf /bin/su 04755 \
+	    --put-mode $(BUILD)/user/passwd.elf /bin/passwd 04755 \
+	    --put-mode $(AUTH_ETC)/etc/passwd /etc/passwd 0644 \
+	    --put-mode $(AUTH_ETC)/etc/group /etc/group 0644 \
+	    --put-mode $(AUTH_ETC)/etc/shadow /etc/shadow 0600 \
+	    --put-mode $(AUTH_ETC)/etc/hostname /etc/hostname 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/login /etc/pam.d/login 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/su /etc/pam.d/su 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/passwd /etc/pam.d/passwd 0644 \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
 
@@ -591,6 +626,14 @@ test-threads: $(BIOS_IMG)
 test-security: $(BIOS_IMG) $(HOSTFS_BIN)
 	@echo "== security regression (K-01..K-04, BIOS, TCG)"
 	@set -eu; python3 tests/security/security_test.py
+
+# Auth storage lives on the writable FFS2 partition (/disk/etc/shadow), so
+# both firmware images are exercised, not only BIOS.
+test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
+	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
+	@set -eu; tests/auth/run.sh
+	@echo "== auth login/su/passwd + prompts (PTY, BIOS + UEFI)"
+	@set -eu; python3 tests/auth/auth_test.py
 
 hostfs: $(HOSTFS_BIN)
 
@@ -1125,6 +1168,7 @@ help:
 	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
+	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"

@@ -30,6 +30,11 @@ pub const SYS_CLOSE: usize = 9;
 pub const SYS_TICKS: usize = 10;
 pub const SYS_GETPPID: usize = 11;
 pub const SYS_UNAME: usize = 12;
+/// Native credential/authority block (users/permissions M1a).
+pub const SYS_CRED: usize = 98;
+pub const SYS_SESSION: usize = 99;
+pub const SYS_AUDIT: usize = 100;
+pub const SYS_PEERCRED: usize = 101;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -41,6 +46,7 @@ pub const EAGAIN: isize = -6;
 pub const EINTR: isize = -7;
 pub const ENOSYS: isize = -8;
 pub const EEXIST: isize = -9;
+pub const EACCES: isize = -13;
 
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 
@@ -2874,4 +2880,448 @@ pub fn pollset_wait(handle: usize, revents: &mut [u16], timeout_ms: i64) -> isiz
 /// Release a registered set.  Returns 0 or `EINVAL` for an unknown handle.
 pub fn pollset_free(handle: usize) -> isize {
     unsafe { syscall1(SYS_POLLSET_FREE, handle) }
+}
+
+// ---------------------------------------------------------------------------
+// Native credentials, authorities, sessions and audit (ABI numbers 98-101)
+// ---------------------------------------------------------------------------
+
+pub const CRED_GET: usize = 0;
+pub const CRED_SET: usize = 1;
+pub const CRED_DERIVE: usize = 2;
+pub const CRED_REVOKE: usize = 3;
+pub const CRED_LIST: usize = 4;
+
+pub const SESSION_JOIN: usize = 0;
+pub const SESSION_LEAVE: usize = 1;
+pub const SESSION_GET: usize = 2;
+
+pub const AUDIT_APPEND: usize = 0;
+pub const AUDIT_READ: usize = 1;
+
+pub const NATIVE_CRED_VERSION: u32 = 1;
+pub const NATIVE_CRED_SIZE: u32 = 160;
+pub const NATIVE_AUTHORITY_VERSION: u32 = 1;
+pub const NATIVE_AUTHORITY_SIZE: u32 = 64;
+pub const NATIVE_SESSION_VERSION: u32 = 1;
+pub const NATIVE_SESSION_SIZE: u32 = 128;
+pub const NATIVE_AUDIT_VERSION: u32 = 1;
+pub const NATIVE_AUDIT_SIZE: u32 = 64;
+
+pub const CRED_SET_UID: u32 = 1 << 0;
+pub const CRED_SET_GID: u32 = 1 << 1;
+pub const CRED_SET_GROUPS: u32 = 1 << 2;
+pub const CRED_SET_UMASK: u32 = 1 << 3;
+/// Create a new login Principal for the requested ids (privileged only).
+pub const CRED_SET_PRINCIPAL: u32 = 1 << 4;
+pub const PRINCIPAL_NEW: u32 = 0xffff_ffff;
+pub const CRED_REVOKE_ALL: u32 = 1;
+
+pub const AUTH_SCOPE_ANY: u32 = 0;
+pub const AUTH_SCOPE_INODE: u32 = 1;
+pub const AUTH_SCOPE_PATH: u32 = 2;
+pub const AUTH_SCOPE_NAMESPACE: u32 = 3;
+pub const AUTH_SCOPE_SESSION: u32 = 4;
+pub const AUTH_SCOPE_PROCESS: u32 = 5;
+
+pub const AUTH_RIGHT_VFS_READ: u32 = 1 << 0;
+pub const AUTH_RIGHT_VFS_WRITE: u32 = 1 << 1;
+pub const AUTH_RIGHT_VFS_EXEC: u32 = 1 << 2;
+pub const AUTH_RIGHT_BYPASS_DAC: u32 = 1 << 3;
+pub const AUTH_RIGHT_CHOWN: u32 = 1 << 4;
+pub const AUTH_RIGHT_SETUID: u32 = 1 << 5;
+pub const AUTH_RIGHT_SETGID: u32 = 1 << 6;
+pub const AUTH_RIGHT_MOUNT: u32 = 1 << 7;
+pub const AUTH_RIGHT_NET_BIND: u32 = 1 << 8;
+pub const AUTH_RIGHT_AUDIT_READ: u32 = 1 << 9;
+pub const AUTH_RIGHT_AUDIT_WRITE: u32 = 1 << 10;
+pub const AUTH_RIGHT_SESSION_ADMIN: u32 = 1 << 11;
+pub const AUTH_RIGHT_PROCESS_SPAWN: u32 = 1 << 12;
+pub const AUTH_RIGHT_PROC_SIGNAL: u32 = 1 << 13;
+pub const AUTH_RIGHT_SYS_ADMIN: u32 = 1 << 14;
+
+pub const SESSION_ACTIVE: u32 = 1;
+pub const SESSION_LOCKED: u32 = 2;
+pub const SESSION_FLAG_INTERACTIVE: u32 = 1 << 0;
+pub const SESSION_FLAG_REMOTE: u32 = 1 << 1;
+
+/// First userland audit-event kind.  Kernels reserve kinds below this value.
+pub const AUDIT_KIND_USER_BASE: u32 = 0x1000;
+pub const AUDIT_KIND_CRED_ATTACH: u32 = 1;
+pub const AUDIT_KIND_CRED_SET: u32 = 2;
+pub const AUDIT_KIND_CRED_DERIVE: u32 = 3;
+pub const AUDIT_KIND_CRED_REVOKE: u32 = 4;
+pub const AUDIT_KIND_SESSION_CREATE: u32 = 5;
+pub const AUDIT_KIND_SESSION_JOIN: u32 = 6;
+pub const AUDIT_KIND_SESSION_LEAVE: u32 = 7;
+
+/// Fixed-size 160-byte credential view (ABI v1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeCredV1 {
+    pub version: u32,
+    pub size: u32,
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub umask: u32,
+    pub ngroups: u32,
+    pub flags: u32,
+    pub groups: [u32; 16],
+    pub audit_id: u64,
+    pub principal_id: u32,
+    pub authority: [u32; 4],
+    pub revoke_epoch: u32,
+    pub reserved: u32,
+}
+
+impl NativeCredV1 {
+    pub const fn zeroed() -> Self {
+        NativeCredV1 {
+            version: 0,
+            size: 0,
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            umask: 0,
+            ngroups: 0,
+            flags: 0,
+            groups: [0; 16],
+            audit_id: 0,
+            principal_id: 0,
+            authority: [0; 4],
+            revoke_epoch: 0,
+            reserved: 0,
+        }
+    }
+}
+
+/// Fixed-size 64-byte authority view (ABI v1).  `handle` is the bounded
+/// generation-checked handle; `reserved` must be zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeAuthorityV1 {
+    pub version: u32,
+    pub size: u32,
+    pub rights_lo: u32,
+    pub rights_hi: u32,
+    pub scope_kind: u32,
+    pub scope_id: u32,
+    pub issuer: u32,
+    pub flags: u32,
+    pub expiry_ns: u64,
+    pub epoch: u64,
+    pub parent: u64,
+    pub handle: u32,
+    pub reserved: u32,
+}
+
+impl NativeAuthorityV1 {
+    pub const fn zeroed() -> Self {
+        NativeAuthorityV1 {
+            version: 0,
+            size: 0,
+            rights_lo: 0,
+            rights_hi: 0,
+            scope_kind: 0,
+            scope_id: 0,
+            issuer: 0,
+            flags: 0,
+            expiry_ns: 0,
+            epoch: 0,
+            parent: 0,
+            handle: 0,
+            reserved: 0,
+        }
+    }
+}
+
+/// Fixed-size 128-byte session view (ABI v1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeSessionV1 {
+    pub version: u32,
+    pub size: u32,
+    pub id: u32,
+    pub generation: u32,
+    pub principal_id: u32,
+    pub principal_gen: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub state: u32,
+    pub seat: u32,
+    pub flags: u32,
+    pub leader_pid: u32,
+    pub audit_id: u64,
+    pub created_ns: u64,
+    pub ttl_ns: u64,
+    pub lock_epoch: u64,
+    pub reserved: [u64; 6],
+}
+
+impl NativeSessionV1 {
+    pub const fn zeroed() -> Self {
+        NativeSessionV1 {
+            version: 0,
+            size: 0,
+            id: 0,
+            generation: 0,
+            principal_id: 0,
+            principal_gen: 0,
+            uid: 0,
+            gid: 0,
+            state: 0,
+            seat: 0,
+            flags: 0,
+            leader_pid: 0,
+            audit_id: 0,
+            created_ns: 0,
+            ttl_ns: 0,
+            lock_epoch: 0,
+            reserved: [0; 6],
+        }
+    }
+}
+
+/// Fixed-size 64-byte audit event (ABI v1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeAuditEventV1 {
+    pub version: u32,
+    pub size: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub seq: u64,
+    pub timestamp_ns: u64,
+    pub audit_id: u64,
+    pub pid: u32,
+    pub uid: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub arg2: u32,
+    pub arg3: u32,
+}
+
+impl NativeAuditEventV1 {
+    pub const fn zeroed() -> Self {
+        NativeAuditEventV1 {
+            version: 0,
+            size: 0,
+            kind: 0,
+            flags: 0,
+            seq: 0,
+            timestamp_ns: 0,
+            audit_id: 0,
+            pid: 0,
+            uid: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<NativeCredV1>() == NATIVE_CRED_SIZE as usize);
+const _: () = assert!(
+    core::mem::size_of::<NativeAuthorityV1>() == NATIVE_AUTHORITY_SIZE as usize
+);
+const _: () = assert!(
+    core::mem::size_of::<NativeSessionV1>() == NATIVE_SESSION_SIZE as usize
+);
+const _: () = assert!(
+    core::mem::size_of::<NativeAuditEventV1>() == NATIVE_AUDIT_SIZE as usize
+);
+
+/// Read the caller's native credential view.
+pub fn cred_get(out: &mut NativeCredV1) -> isize {
+    out.version = NATIVE_CRED_VERSION;
+    out.size = NATIVE_CRED_SIZE;
+    unsafe { syscall2(SYS_CRED, CRED_GET, out as *mut NativeCredV1 as usize) }
+}
+
+/// Apply a `SET` selection (`CRED_SET_*` flags).  `authority` may be a
+/// `SETUID` authority handle when the caller is not POSIX root.
+pub fn cred_set(req: &NativeCredV1, authority: u32) -> isize {
+    let mut v = *req;
+    v.version = NATIVE_CRED_VERSION;
+    v.size = NATIVE_CRED_SIZE;
+    unsafe {
+        syscall5(
+            SYS_CRED,
+            CRED_SET,
+            &v as *const NativeCredV1 as usize,
+            0,
+            0,
+            authority as usize,
+        )
+    }
+}
+
+/// Derive an attenuated authority from `parent` (0 = root bootstrap).  Returns
+/// the child handle (a positive integer) or a negative errno.
+pub fn cred_derive(req: &mut NativeAuthorityV1, parent: u32) -> isize {
+    req.version = NATIVE_AUTHORITY_VERSION;
+    req.size = NATIVE_AUTHORITY_SIZE;
+    req.parent = parent as u64;
+    unsafe { syscall2(SYS_CRED, CRED_DERIVE, req as *mut NativeAuthorityV1 as usize) }
+}
+
+/// Revoke one owned authority (`all == false`) or every authority owned by
+/// the process (`all == true`).  M1a revocation advances the process epoch,
+/// so all outstanding handles become stale.
+pub fn cred_revoke(handle: u32, all: bool) -> isize {
+    let flags = if all { CRED_REVOKE_ALL } else { 0 };
+    unsafe {
+        syscall4(
+            SYS_CRED,
+            CRED_REVOKE,
+            0,
+            flags as usize,
+            handle as usize,
+        )
+    }
+}
+
+/// List live authorities owned by the caller into `out`; returns the number
+/// written (bounded by the slice length).
+pub fn cred_list(out: &mut [NativeAuthorityV1]) -> isize {
+    unsafe {
+        syscall3(
+            SYS_CRED,
+            CRED_LIST,
+            out.as_mut_ptr() as usize,
+            out.len(),
+        )
+    }
+}
+
+/// Create a session (`req.id == 0`) or join an existing one.  Requires POSIX
+/// root or a `SESSION_ADMIN` authority in M1a.
+pub fn session_join(req: &mut NativeSessionV1, authority: u32) -> isize {
+    req.version = NATIVE_SESSION_VERSION;
+    req.size = NATIVE_SESSION_SIZE;
+    unsafe {
+        syscall5(
+            SYS_SESSION,
+            SESSION_JOIN,
+            req as *mut NativeSessionV1 as usize,
+            0,
+            0,
+            authority as usize,
+        )
+    }
+}
+
+/// Leave the caller's current session.
+pub fn session_leave() -> isize {
+    unsafe { syscall1(SYS_SESSION, SESSION_LEAVE) }
+}
+
+/// Copy the caller's current session into `out`.
+pub fn session_get(out: &mut NativeSessionV1) -> isize {
+    out.version = NATIVE_SESSION_VERSION;
+    out.size = NATIVE_SESSION_SIZE;
+    unsafe { syscall2(SYS_SESSION, SESSION_GET, out as *mut NativeSessionV1 as usize) }
+}
+
+/// Append a user audit event (kind >= `AUDIT_KIND_USER_BASE`).  The kernel
+/// stamps sequence, timestamp, pid, uid and `audit_id`.  Requires POSIX root
+/// or an `AUDIT_WRITE` authority.
+pub fn audit_append(ev: &mut NativeAuditEventV1, authority: u32) -> isize {
+    ev.version = NATIVE_AUDIT_VERSION;
+    ev.size = NATIVE_AUDIT_SIZE;
+    unsafe {
+        syscall5(
+            SYS_AUDIT,
+            AUDIT_APPEND,
+            ev as *mut NativeAuditEventV1 as usize,
+            0,
+            0,
+            authority as usize,
+        )
+    }
+}
+
+/// Read buffered audit events with `seq >= start_seq` (0 = oldest).  Requires
+/// POSIX root or an `AUDIT_READ` authority.
+pub fn audit_read(
+    out: &mut [NativeAuditEventV1],
+    start_seq: u64,
+    authority: u32,
+) -> isize {
+    unsafe {
+        syscall5(
+            SYS_AUDIT,
+            AUDIT_READ,
+            out.as_mut_ptr() as usize,
+            out.len(),
+            start_seq as usize,
+            authority as usize,
+        )
+    }
+}
+
+/// Fixed-size 64-byte native AF_UNIX peer identity (`SYS_PEERCRED`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativePeerCredV1 {
+    pub version: u32,
+    pub size: u32,
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub flags: u32,
+    pub audit_id: u64,
+    pub principal_id: u32,
+    pub reserved: u32,
+    pub reserved2: [u64; 3],
+}
+
+impl NativePeerCredV1 {
+    pub const fn zeroed() -> Self {
+        NativePeerCredV1 {
+            version: 0,
+            size: 0,
+            pid: 0,
+            uid: 0,
+            gid: 0,
+            flags: 0,
+            audit_id: 0,
+            principal_id: 0,
+            reserved: 0,
+            reserved2: [0; 3],
+        }
+    }
+}
+
+pub const NATIVE_PEERCRED_VERSION: u32 = 1;
+pub const NATIVE_PEERCRED_SIZE: u32 = 64;
+pub const PEER_FLAG_PRINCIPAL: u32 = 1;
+
+/// Query the native AF_UNIX peer's pid/uid/gid and, when that peer attached a
+/// ProcessCred, its audit id and principal handle (`PEER_FLAG_PRINCIPAL`).
+/// `EBADF` and `EINVAL` describe a bad or non-socket descriptor; `ENOSYS` is
+/// reserved for a socket whose endpoint has no peer identity at all.
+pub fn peercred(fd: i32, out: &mut NativePeerCredV1) -> isize {
+    out.version = NATIVE_PEERCRED_VERSION;
+    out.size = NATIVE_PEERCRED_SIZE;
+    unsafe {
+        syscall3(
+            SYS_PEERCRED,
+            fd as usize,
+            out as *mut NativePeerCredV1 as usize,
+            NATIVE_PEERCRED_SIZE as usize,
+        )
+    }
 }
