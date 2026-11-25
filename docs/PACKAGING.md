@@ -69,7 +69,7 @@ These are the missing features this alpha does not pretend to have:
 13. no free-space estimate before touching the tree (the install can still fail with `ENOSPC`; handled failures roll back);
 14. no package database beyond per-package manifests, and a hard 31-package ceiling;
 15. no `fsync` call (FFS2's synchronous COW commit is the current durability story);
-16. no editor, settings daemon or other desktop application packaged here.
+16. no settings daemon or other desktop application packaged here; the Settings CLI is base and the editor/GUI land in their own branches.
 
 The practical consequence is that v1 is a **local, trusted, root-run package
 format**.  It is suitable for a demo package and for optional `/disk`
@@ -376,8 +376,8 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
-| Editor | **absent** | No editor exists in the tree at this revision; it is not silently claimed |
-| Settings application / settings daemon | **absent** | Theme is compiled into the desktop; there is no settings app or daemon |
+| Editor | **pending** | The `basic-userland-editor` branch adds `edit`/coreutils; not claimed in this packaging baseline until merged and tested |
+| Settings CLI / Settings GUI | **mixed** | `/bin/settings` and `/disk/etc/ferrum/settings.conf` are base; the native Settings GUI and desktop integration are a separate branch. No settings daemon or security boundary |
 
 Consequences:
 
@@ -600,8 +600,8 @@ limit sees.
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
 * known limits: 31 manifests per database, 8 MiB/32 MiB/40 MiB package limits,
-  no resolver, no repository client, no editor/settings application, no
-  installer or recovery environment.
+  no resolver, no repository client, no settings daemon, no installer or
+  recovery environment; the final release notes state the editor/GUI status.
 
 ## 7. Design-only versus implemented
 
