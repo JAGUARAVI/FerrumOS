@@ -592,7 +592,14 @@ limit sees.
 * BIOS and UEFI boot from the same 512 MiB hybrid image; QEMU TCG is the test
   machine, not physical-hardware validation;
 * native shell, coreutils, browser, package manager, auth and FFS2 are in the
-  base image; the Wayland desktop is an optional test image;
+  base image; boot DHCP/netctl/hostname and the Settings CLI/store are base;
+  the Wayland desktop (and, when merged, the Settings GUI) is an optional test
+  image;
+* e1000e uses at most one shared MSI-X notification vector with a polled
+  fallback and IPv4 TCP/UDP checksum offload; there is no per-queue vector,
+  TSO/LRO/RSS or IPv6 checksum offload;
+* AR9271/ath9k_htc is a hardware-blocked **M0** scaffold: no scan,
+  association, WPA2 key installation or usable netdev interface;
 * packages are **local, unsigned** v1 packages; `SHA256SUMS` is integrity, not
   authenticity;
 * `ferrum-wayland`/`ferrum-desktop` are optional and not required to boot;
@@ -601,7 +608,8 @@ limit sees.
 * Secure Boot must be off; images are unsigned;
 * known limits: 31 manifests per database, 8 MiB/32 MiB/40 MiB package limits,
   no resolver, no repository client, no settings daemon, no installer or
-  recovery environment; the final release notes state the editor/GUI status.
+  recovery environment; the final notes must state the editor/GUI and
+  VLAN/physical-hardware status.
 
 ## 7. Design-only versus implemented
 

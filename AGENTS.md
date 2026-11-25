@@ -66,7 +66,7 @@ The user's explicit steering for this repository:
   `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 36/36 each),
-  `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
+  `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-net-msix`, `make test-linux`,
   `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `tests/wifi/run.sh`,
   `make test-net-sockets`,
