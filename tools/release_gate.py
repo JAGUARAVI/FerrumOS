@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Run the FerrumOS alpha release gate sequentially and record evidence.
+
+The release gate is intentionally explicit: a target that was not run is not
+a pass.  Each target gets its own log and the summary records the exact
+command, start/end time, exit status and log path.  The runner refuses to
+start while another QEMU guest is alive unless --allow-concurrent is passed.
+
+Usage:
+  python3 tools/release_gate.py --list
+  python3 tools/release_gate.py                 # all alpha targets
+  python3 tools/release_gate.py --only core net auth verify
+  python3 tools/release_gate.py --profile quick
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "build", "release-gate")
+SLOTS = "/tmp/ferrum-release-gate-slots"
+
+# (name, make target, required for alpha, timeout seconds, description)
+TARGETS = [
+    ("core", "test", True, 3600, "mock selftest + BIOS/UEFI serial suite"),
+    ("verify", "verify", True, 300, "BIOS/UEFI image layout and content"),
+    ("pmm", "test-pmm", True, 1800, "buddy PMM, reservations, 12 GiB path"),
+    ("fs", "test-fs", True, 3600, "ATA/FFS2/FAT32 scratch mounts"),
+    ("ffs2", "test-ffs2", True, 3600, "host + kernel FFS2 read/write"),
+    ("ffs2-rw", "test-ffs2-rw", False, 3600, "FFS2 COW/power-cut matrix"),
+    ("auth", "test-auth", True, 3600, "host auth primitives + login/su/passwd"),
+    ("linux", "test-linux", True, 3600, "static/dynamic glibc + Linux ABI"),
+    ("threads", "test-threads", True, 1800, "glibc pthreads"),
+    ("net", "test-net", True, 3600, "IPv4/DHCP/DNS/TCP/HTTP"),
+    ("net-e1000e", "test-net-e1000e", True, 1800, "e1000e driver path"),
+    ("net-rtl8139", "test-net-rtl8139", True, 1800, "native RTL8139"),
+    ("net-link", "test-net-link", True, 1800, "link-state/DHCP recovery"),
+    ("virtio-net", "test-virtio-net", True, 1800, "modern virtio-net"),
+    ("irq", "test-irq", True, 1800, "IOAPIC + MSI/MSI-X"),
+    ("shell", "test-shell", True, 1800, "native shell/pipelines"),
+    ("shell-edit", "test-shell-edit", True, 1800, "line editor/history"),
+    ("bash", "test-bash-plugins", True, 1800, "dash/BusyBox through Linux ABI"),
+    ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
+    ("pkg", "test-pkg", True, 1800, ".fpkg install/list/remove"),
+    ("settings", "test-settings", True, 1800, "settings CLI/store/network apply"),
+    ("browser", "test-browser", True, 2400, "native browser HTML/CSS/HTTP"),
+    ("browser-native", "test-browser-native", True, 2400, "native browser ABI/JS"),
+    ("browser-desktop", "test-browser-desktop", True, 1800, "browser Wayland toplevel"),
+    ("desktop", "test-desktop", True, 1800, "native desktop shell"),
+    ("wayland", "test-wayland", True, 2400, "wl_shm/xdg compositor"),
+    ("tiling", "test-wayland-tiling", True, 1800, "opt-in tiling M1"),
+    ("nativejs", "test-nativejs", False, 2400, "Boa ES2024 runtime"),
+    ("dom", "test-dom", False, 2400, "Boa DOM + browser paint"),
+    ("firefox-window", "test-firefox-window", True, 3600,
+     "real Firefox non-headless about:blank"),
+    ("firefox-window-page", "test-firefox-window-page", True, 3600,
+     "real Firefox local page pixels"),
+    ("docs", "check-docs", True, 300, "documentation links/claims"),
+]
+
+QUICK = ["core", "verify", "auth", "net", "net-e1000e", "shell",
+         "browser-native", "desktop", "wayland", "tiling", "docs"]
+
+
+def log(msg: str) -> None:
+    print(f"release-gate: {msg}", flush=True)
+
+
+def qemu_alive() -> list[str]:
+    try:
+        r = subprocess.run(["pgrep", "-af", "qemu-system-x86_64"],
+                           text=True, capture_output=True, check=False)
+    except OSError:
+        return []
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--profile", choices=("alpha", "quick"), default="alpha")
+    ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--skip", nargs="*", default=[])
+    ap.add_argument("--timeout", type=int, default=0,
+                    help="override per-target timeout; 0 keeps the table")
+    ap.add_argument("--allow-concurrent", action="store_true")
+    ap.add_argument("--keep-going", action="store_true",
+                    help="continue after a failed target")
+    ap.add_argument("--out", default=OUT)
+    a = ap.parse_args()
+
+    selected = TARGETS
+    if a.profile == "quick":
+        wanted = set(QUICK)
+        selected = [t for t in TARGETS if t[0] in wanted]
+    if a.only:
+        wanted = set(a.only)
+        unknown = wanted - {t[0] for t in TARGETS}
+        if unknown:
+            log("unknown targets: " + ", ".join(sorted(unknown)))
+            return 2
+        selected = [t for t in TARGETS if t[0] in wanted]
+    skip = set(a.skip)
+    selected = [t for t in selected if t[0] not in skip]
+
+    if a.list:
+        for name, target, required, timeout, desc in TARGETS:
+            print(f"{name:20s} make {target:24s} "
+                  f"{'required' if required else 'optional':8s} {desc}")
+        return 0
+
+    active = qemu_alive()
+    if active and not a.allow_concurrent:
+        log("another QEMU is active; refusing to interfere")
+        for line in active[:4]:
+            log("  " + line[:180])
+        log("wait for the builders to finish, or pass --allow-concurrent")
+        return 3
+
+    out = os.path.abspath(a.out)
+    os.makedirs(out, exist_ok=True)
+    env = dict(os.environ)
+    env.update({
+        "QEMU_SLOTS": "1",
+        "QEMU_SLOT_DIR": SLOTS,
+        "TEST_TMPDIR": "/tmp",
+        "PATH": os.path.expanduser("~/.cargo/bin") + ":/usr/sbin:" + env.get("PATH", ""),
+    })
+    summary = {
+        "started": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "profile": a.profile,
+        "targets": [],
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+    }
+    failed = False
+    for name, target, required, timeout, desc in selected:
+        log(f"=== {name}: make {target} ({desc})")
+        log_path = os.path.join(out, name + ".log")
+        t0 = time.time()
+        with open(log_path, "wb") as f:
+            try:
+                r = subprocess.run(["make", target], cwd=ROOT, env=env,
+                                   stdout=f, stderr=subprocess.STDOUT,
+                                   timeout=a.timeout or timeout, check=False)
+                rc = r.returncode
+            except subprocess.TimeoutExpired:
+                rc = 124
+                f.write(b"\nrelease-gate: TIMEOUT\n")
+            except OSError as e:
+                rc = 125
+                f.write(f"\nrelease-gate: exec error: {e}\n".encode())
+        elapsed = round(time.time() - t0, 1)
+        ok = rc == 0
+        summary["targets"].append({
+            "name": name, "make": target, "required": required,
+            "description": desc, "exit": rc, "ok": ok,
+            "seconds": elapsed, "log": os.path.relpath(log_path, ROOT),
+        })
+        if ok:
+            summary["passed"] += 1
+            log(f"PASS {name} ({elapsed:.1f}s)")
+        else:
+            summary["failed"] += 1
+            failed = True
+            log(f"FAIL {name} exit={rc} ({elapsed:.1f}s): {log_path}")
+            try:
+                with open(log_path, "r", errors="replace") as f:
+                    tail = f.readlines()[-20:]
+                for line in tail:
+                    sys.stderr.write("  " + line)
+            except OSError:
+                pass
+            if required and not a.keep_going:
+                break
+    summary["finished"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    summary["ok"] = summary["failed"] == 0
+    summary_path = os.path.join(out, "summary.json")
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2, sort_keys=True)
+        f.write("\n")
+    log(f"summary: {summary_path} "
+        f"({summary['passed']} passed, {summary['failed']} failed)")
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
