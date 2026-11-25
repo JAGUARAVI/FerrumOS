@@ -386,6 +386,14 @@ sibling stacks and destroy, with a depth cap of 16; input regions are
 inherited down the chain, and an empty child region falls through. The desktop
 shell uses neither popups nor subsurfaces.
 
+The popup and subsurface parent relations are validated as trees. A
+`get_popup` whose parent surface already descends from the requesting surface
+is a `xdg_wm_base` protocol error (`invalid_popup_parent`), and the dismissal
+walk is iterative with a visited set, so a malformed or hostile client cannot
+drive the compositor into unbounded recursion. Every rejected request is
+logged as `WAYLAND-ERROR` and disconnects that client only; the compositor
+keeps serving the others.
+
 Not implemented at the protocol level: layer-shell, xdg-decoration,
 xdg-activation, foreign-toplevel, screencopy, primary selection, idle-inhibit,
 session-lock, pointer-constraints, relative-pointer, tablet-v2, input-method,
