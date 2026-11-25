@@ -62,6 +62,11 @@ struct MapRef {
     pml4: u64,
     id: u8,
     pages: u32,
+    /// Virtual range of the mapping; 0 when only whole-space accounting is
+    /// known (legacy `add_mapping` callers pass 0).  `munmap` uses it to
+    /// release exactly the pages that disappeared.
+    start: u64,
+    end: u64,
 }
 
 static mut MAPREFS: [Option<Box<MapRef>>; 4096] = [const { None }; 4096];
@@ -131,6 +136,11 @@ pub fn release(id: u8) {
 /// space dies (`unmap_space`), not on `munmap` (there is no page-level unmap
 /// accounting yet).
 pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
+    add_mapping_range(pml4, id, pages, 0, 0)
+}
+
+/// Register a shared memfd view together with its virtual range.
+pub fn add_mapping_range(pml4: u64, id: u8, pages: u32, start: u64, end: u64) {
     let _g = MEMFD_LOCK.lock();
     if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
         if m.used {
@@ -140,8 +150,58 @@ pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
     unsafe {
         for slot in MAPREFS.iter_mut() {
             if slot.is_none() {
-                *slot = Some(Box::new(MapRef { pml4, id, pages }));
+                *slot = Some(Box::new(MapRef { pml4, id, pages, start, end }));
                 return;
+            }
+        }
+    }
+}
+
+/// Release the mapping references covering `[start, end)` in `pml4`.
+///
+/// `F_SEAL_WRITE` must succeed once no writable mapping exists (Gecko's
+/// `SharedMemory::Freeze()` does `mmap`, `munmap`, then seal).  Before this,
+/// `maps` was only decremented when the whole address space died, so a
+/// map/unmap cycle left a permanent `EBUSY` and Freeze() always failed.
+pub unsafe fn unmap_range(pml4: u64, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let mut released: Vec<(u8, u32)> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        for slot in MAPREFS.iter_mut() {
+            let Some(m) = slot else { continue };
+            if m.pml4 != pml4 || m.end <= m.start {
+                continue;
+            }
+            if m.end <= start || m.start >= end {
+                continue;
+            }
+            // Pages of this mapping that fall inside the unmapped range.
+            let lo = m.start.max(start);
+            let hi = m.end.min(end);
+            let pages = ((hi - lo) / 4096) as u32;
+            if pages == 0 {
+                continue;
+            }
+            released.push((m.id, pages));
+            if lo == m.start && hi == m.end {
+                *slot = None;
+            } else if lo == m.start {
+                m.start = hi;
+            } else if hi == m.end {
+                m.end = lo;
+            } else {
+                // A hole in the middle: keep the head, stop tracking the tail.
+                m.end = lo;
+            }
+        }
+        for (id, pages) in released.iter() {
+            if let Some(Some(m)) = MEMFDS.get_mut(*id as usize) {
+                if m.used {
+                    m.maps = m.maps.saturating_sub(*pages);
+                }
             }
         }
     }
@@ -152,14 +212,14 @@ pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
 /// memfd object's mapping count correct so neither address space frees pages
 /// that the other still maps.
 pub fn clone_space_refs(src: u64, dst: u64) -> bool {
-    let mut refs: Vec<(u8, u32)> = Vec::new();
+    let mut refs: Vec<(u8, u32, u64, u64)> = Vec::new();
     {
         let _g = MEMFD_LOCK.lock();
         unsafe {
             for slot in MAPREFS.iter() {
                 let Some(m) = slot else { continue };
                 if m.pml4 == src {
-                    refs.push((m.id, m.pages));
+                    refs.push((m.id, m.pages, m.start, m.end));
                 }
             }
         }
@@ -174,7 +234,7 @@ pub fn clone_space_refs(src: u64, dst: u64) -> bool {
     if free < refs.len() {
         return false;
     }
-    for (id, pages) in refs {
+    for (id, pages, start, end) in refs {
         unsafe {
             if let Some(Some(m)) = MEMFDS.get_mut(id as usize) {
                 if m.used {
@@ -183,7 +243,7 @@ pub fn clone_space_refs(src: u64, dst: u64) -> bool {
             }
             for slot in MAPREFS.iter_mut() {
                 if slot.is_none() {
-                    *slot = Some(Box::new(MapRef { pml4: dst, id, pages }));
+                    *slot = Some(Box::new(MapRef { pml4: dst, id, pages, start, end }));
                     break;
                 }
             }
@@ -249,6 +309,42 @@ fn release_zero(id: u8) {
     }
 }
 
+/// True when some live mapping of `id` still has a writable page table entry.
+///
+/// `maps` alone cannot answer this: it counts pages, not permissions, and is
+/// only released at address-space teardown.  Walking the registered address
+/// spaces gives the correct `F_SEAL_WRITE` answer after a plain `munmap`.
+fn has_writable_mapping(id: u8) -> bool {
+    let mut spaces: Vec<(u64, u64, u64)> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        unsafe {
+            for slot in MAPREFS.iter() {
+                let Some(m) = slot else { continue };
+                if m.id == id && m.end > m.start {
+                    spaces.push((m.pml4, m.start, m.end));
+                }
+            }
+        }
+    }
+    for (pml4, start, end) in spaces {
+        let mut va = start;
+        while va < end {
+            let mut found = false;
+            if let Some(pte) = unsafe { crate::vmm::walk(pml4, va) } {
+                if pte & crate::vmm::PRESENT != 0 && pte & crate::vmm::WRITE != 0 {
+                    found = true;
+                }
+            }
+            if found {
+                return true;
+            }
+            va += 4096;
+        }
+    }
+    false
+}
+
 pub fn size(id: u8) -> u64 {
     let _g = MEMFD_LOCK.lock();
     match unsafe { MEMFDS.get(id as usize) } {
@@ -278,8 +374,13 @@ pub fn add_seals(id: u8, seals: u32) -> Result<(), i32> {
                 return Err(EPERM);
             }
             if seals & F_SEAL_WRITE != 0 && m.maps != 0 {
-                // A writable mapping exists; Linux returns EBUSY (16).
-                return Err(-16);
+                // Linux returns EBUSY only while a *writable* mapping exists.
+                // `maps` is advisory accounting; the authoritative test is the
+                // live page tables.  Treat the counter as a fast path and fall
+                // back to scanning mapped PTEs for write permission.
+                if has_writable_mapping(id) {
+                    return Err(-16);
+                }
             }
             m.seals |= seals;
             Ok(())

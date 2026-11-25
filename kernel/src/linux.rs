@@ -3772,7 +3772,8 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         if let Some(id) = memfd {
             if flags & MAP_SHARED != 0 && shared_pages > 0 {
-                crate::memfd::add_mapping((*t).pml4, id, shared_pages);
+                crate::memfd::add_mapping_range(
+                    (*t).pml4, id, shared_pages, base, base + len);
             }
         }
         drop(keep_file);
@@ -3880,6 +3881,10 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
         mm_unmap_pages(pml4, start, end);
         sysv_ipc::munmap_range(pml4, start, end);
         vma_uring_release_range(pml4, start, end);
+        // Release the memfd mapping references covering this range.  Without
+        // this, `F_SEAL_WRITE` (Gecko's SharedMemory::Freeze) stays EBUSY
+        // forever after the first map/unmap cycle.
+        crate::memfd::unmap_range(pml4, start, end);
         vma_remove_range(pml4, start, end);
     }
     0

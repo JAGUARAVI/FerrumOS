@@ -466,6 +466,15 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
 
+# Cross-process shared memory: memfd + SCM_RIGHTS + MAP_SHARED between two
+# real processes (fork+exec, separate fd tables and page tables).  This is the
+# path Firefox's multi-process compositor uses to hand a content-process frame
+# to the UI process; tests/linux/ipc.c only covers it between pthreads that
+# share one fd table and address space.  BIOS and UEFI.
+test-linux-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
+	@echo "== cross-process memfd/SCM_RIGHTS (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/xproc_memfd_test.py
+
 # Focused repeated-read A/B for the RAM-derived page-cache bound.  The same
 # static probe runs on this kernel and (via --kernel/--fs) a baseline kernel
 # with the old fixed 32 MiB cache; pass-2 misses and wall time are printed.
