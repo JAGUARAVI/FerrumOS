@@ -21,8 +21,9 @@ The user's explicit steering for this repository:
   but Hyprland/GNOME/KDE require Wayland/X11, libinput/evdev, DRM/GBM/EGL,
   D-Bus and a PTY.  `user/desktop/` is the native-ABI Wayland desktop M1
   (toolkit, wallpaper, panel/clock, launcher, taskbar, live toplevels, drag/
-  focus/raise/resize/maximize, and a System/Network/Appearance/About Settings
-  app), gated by `make test-desktop` and `make test-settings-gui`.
+  focus/raise/configure-snap resize/maximize, and a System/Network/Appearance/
+  About Settings app), gated by `make test-desktop` and
+  `make test-settings-gui`.
   `user/wayland/` is a bounded **minimal `wl_shm`/xdg-shell compositor core**
   with native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev, a native Rust client and a
   real `libwayland-client` proof (`make test-wayland-native`).  An opt-in
