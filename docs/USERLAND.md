@@ -89,9 +89,10 @@ Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
 initrd but are
 not a stable CLI.
 
-### Settings store and GUI contract
+### Settings store and GUI
 
-`/bin/settings` and the Settings GUI share `user/settings_core.rs`. The store
+`/bin/settings` and the native desktop **Settings** window share
+`user/settings_core.rs` (included once in each binary). The store
 is `/disk/etc/ferrum/settings.conf` (bounded key=value, atomic
 `settings.conf.tmp` + rename, file 0644, directory 0755) with keys
 `hostname`, `net.mode=dhcp|static`, `net.ip`, `net.prefix`, `net.gw`,
@@ -103,12 +104,25 @@ save_settings,get,set}`, `parse_settings`, `serialize_settings`, IPv4/prefix
 helpers and `SETTINGS_KEYS`. Runtime application is native-ABI only:
 `userlib` `netctl_get`, `netctl_dhcp`, `netctl_set` and `hostname_get`,
 `hostname_set` (`SYS_NETCTL` 102 / `SYS_HOSTNAME` 103; fixed 40/64/80-byte
-structs). A GUI must use those wrappers, not raw pointers, and must not claim
-an authentication boundary: M1 has no settings daemon and the console/desktop
-run as root. `netd` re-applies persisted hostname/net.mode at boot.
+structs). `netd` re-applies persisted hostname/net.mode at boot and performs
+one bounded DHCP attempt when carrier is up.
 
-Evidence: first doc comment and argument parsing of each
-`user/programs/*.rs`; `Makefile`; `tools/mkinitrd.py`.
+The desktop Settings window (`Super+,` or the launcher tile) has System,
+Network, Appearance and About panes.  It validates with the shared
+`settings_core` helpers, applies the runtime value **before** writing the
+store, and reports a partial failure if the runtime succeeds but the store
+write fails.  Revert reloads the store and re-applies it.  Appearance switches
+the live Nocturne/**Ember** palette and persists `theme=`.  Text fields are
+bounded with caret editing and Ctrl+U clear; Tab/Shift+Tab/Enter/Esc and
+clicks operate the window.  This is not an authentication boundary: M1 has no
+settings daemon, PAM integration, user separation or policy enforcement; the
+console and desktop run as root.  A CLI-written unknown theme is displayed
+and shown as unmapped rather than silently invented.
+
+Evidence: `user/desktop/settings.rs`, `user/desktop/theme.rs`,
+`user/programs/settings.rs`, `tests/desktop/settings_gui_test.py`,
+`tests/net/settings_test.py`, `Makefile` (`test-settings`,
+`test-settings-gui`).
 
 ## Native terminal and IPC surface
 

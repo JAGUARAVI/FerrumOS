@@ -9,6 +9,7 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 |---|---|---|
 | Framebuffer desktop `/bin/desktop` | **Implemented** | Direct `SYS_FB_MAP`/`SYS_INPUT` window manager with four applications. BIOS and UEFI gates; timing-sensitive under TCG. |
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
+| Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
 | Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
@@ -33,10 +34,12 @@ windows, three workspaces, and Terminal, Files, Monitor and About.
 
 `/disk/bin/ferrum-desktop` is built by `user/desktop/build.sh` from
 `user/desktop/*` as a native Wayland client: `wl_shm` memfd buffers and
-`wl_seat` evdev input through the compositor, six windows, five client-side
-workspaces, and Terminal, Clock, About, System Monitor, Keybindings and
-Clipboard Notes. The Wayland binaries are not in the embedded initrd; test
-images inject them into FFS2.
+`wl_seat` evdev input through the compositor, seven application types, five
+client-side workspaces, and Terminal, Clock, About, System Monitor, Keybindings and
+Clipboard Notes.  The Settings application adds a seventh shell-owned window
+(`ferrum.settings`) using the shared store/validators in
+`user/settings_core.rs`.  The Wayland binaries are not in the embedded initrd;
+test images inject them into FFS2.
 
 The Wayland shell never opens `/dev/fb0` or `/dev/dri/card0`. It calls
 `SYS_GUI(true)` only to suppress the kernel console input path while it owns
@@ -133,6 +136,7 @@ There is no workspace protocol and no foreign-toplevel discovery.
 | `Super+Return` / `Super+T` | open or raise Ferrum Terminal |
 | `Super+Space` / `F1` | toggle launcher grid |
 | `Super+C` / `Super+A` / `Super+S` | open or raise Clock / About / System Monitor |
+| `Super+,` | open or raise Settings |
 | `Super+N` / `Super+/` | open or raise Clipboard Notes / Keybindings |
 | `Super+B` | launch the Browser xdg_toplevel (or raise the running instance) |
 | `Super+Tab` / `Super+M` | cycle visible windows / maximize or restore |
@@ -177,8 +181,16 @@ frame, 30 px titlebar and 10 px body radius. The font is ASCII plus a
 CP437 mapping in the terminal; there is no shaping, fallback or full Unicode
 coverage.
 
+The alternate **Ferrum Ember** palette reuses the same layout and typography
+with a warm accent `#ffb787`, warm bar surface `#241b17` and wallpaper
+`#120b07`..`#24160f`.  Only the dynamic tokens (`accent`, `accent_dim`,
+`surface0`, `wall_top`, `wall_bottom`, per-app accents) switch; the default
+Nocturne returns are the exact constants above, so the default pixel contract
+is unchanged.  Settings persists the choice as `theme=ferrum|ember`.
+
 Evidence: `user/desktop/theme.rs`, `user/desktop/ui.rs`,
-`user/desktop/widgets.rs`, `tests/desktop/desktop_test.py` palette checks.
+`user/desktop/widgets.rs`, `tests/desktop/desktop_test.py` palette checks,
+`tests/desktop/settings_gui_test.py` default and Ember pixels.
 
 ## Applications
 
@@ -188,7 +200,8 @@ Evidence: `user/desktop/theme.rs`, `user/desktop/ui.rs`,
 | Clock | Wayland shell | Live RTC time/date plus uptime, task count and free memory. |
 | About FerrumOS | Wayland shell | `/etc/version`, ABI, compositor/protocol, output, tasks, memory, uptime and clock; states CPU-only, no GPU/EGL, text clipboard. |
 | System Monitor | Wayland shell | Live `SYS_INFO` memory meter, tasks, CPUs, uptime, display, TSC and ABI. |
-| Keybindings | Wayland shell | Eleven keycap rows documenting the bindings above. |
+| Settings | Wayland shell | Four-pane hostname/network/palette/About window over the shared settings store; runtime-before-store Apply, Revert, bounded fields. |
+| Keybindings | Wayland shell | Seventeen keycap rows documenting the bindings above. |
 | Clipboard Notes | Wayland shell | Single-line 1024-character field, caret and selection, Ctrl+A/C/X/V via `wl_data_device`; no multi-line, undo, images or history. |
 | Terminal / Files / Monitor / About | Framebuffer desktop | In-app command console with `run` and a pipe (not a PTY); directory browser with 48 entries, 4096-byte preview and rename; live counters; static system summary. |
 | Browser | Wayland shell (external client) / framebuffer | The shell spawns the embedded-initrd `/bin/browser` with `--wayland` and `FERRUM_WAYLAND`; it maps as an external `ferrum.browser` xdg_toplevel showing `about:ferrum`, and the shell reaps it non-blocking. The same Boa-linked engine also runs as a full-screen native framebuffer program. Own DOM/HTML/CSS/JS and `file://`, HTTP and HTTPS. See [BROWSER.md](BROWSER.md). |
@@ -196,23 +209,58 @@ Evidence: `user/desktop/theme.rs`, `user/desktop/ui.rs`,
 The shell has no foreign-toplevel protocol, so the browser is not a
 shell-owned window: it is not in the taskbar, workspace hiding does not remap
 it, and it owns its close box and keyboard lifecycle. The shell's fixed `Kind`
-enum contains Clock, Text, About, System, Cheats, Notes and Browser; the
-Browser arm only spawns the external client.
+enum contains Clock, Text, About, System, Cheats, Notes, Settings and Browser;
+the Browser arm only spawns the external client.
 
-### Settings GUI contract (CLI/store side landed)
+### Settings application
 
-The native network-control/settings CLI slice provides the contract a separate
-Settings GUI stream consumes; this tree does not contain the Settings window.
-`user/settings_core.rs` is the shared store/parser (keys `hostname`,
-`net.mode=dhcp|static`, `net.ip`, `net.prefix`, `net.gw`, `net.dns`, `theme`;
-defaults `ferrum`/dhcp/`10.0.2.15`/24/`10.0.2.2`/`10.0.2.3`; atomic
-`/disk/etc/ferrum/settings.conf` plus `.tmp`+rename, 0644 in a 0755 directory).
-Runtime application is native ABI only: userlib `netctl_get`, `netctl_dhcp`,
-`netctl_set` (`SYS_NETCTL` 102) and `hostname_get`, `hostname_set`
-(`SYS_HOSTNAME` 103), with fixed version/size-checked structs. `netd` applies
-the persisted hostname and `net.mode` at boot; there is no authenticated
-settings daemon in M1, so a Settings window must not present itself as a
-security boundary.
+`Super+,` and the launcher grid open the shell-owned **Settings** toplevel
+(titled `Settings`, app id `ferrum.settings`, 660x480 body).  It is a native
+toolkit window: no GTK/Qt, WebKit, Linux ABI, D-Bus daemon, PAM or policy kit.
+The four panes are **System**, **Network**, **Appearance** and **About**.
+`user/settings_core.rs` is included once in the desktop binary, so the GUI and
+`/bin/settings` share the same keys, defaults, parser/serializer, atomic
+`settings.conf.tmp`+rename write and IPv4/prefix/hostname/theme validators.
+
+* System shows the editable hostname, the live `SYS_HOSTNAME` value,
+  `/etc/version`, the `0.1.0-alpha.1` release, uptime, the native ABI and the
+  live `SYS_NETCTL` link/address/source summary.  Apply validates with
+  `settings_core::valid_hostname`, calls `hostname_set` **first**, then writes
+  the store.
+* Network selects DHCP or static, edits IPv4 address/prefix/gateway/DNS, shows
+  the live link/address/source/DHCP lease and attempts, and offers Apply and
+  Revert.  Static values pass `parse_ipv4`/`parse_prefix` and
+  `valid_static_ipv4` before `netctl_set`; DHCP uses a bounded `netctl_dhcp`.
+  The store is written only after the runtime call succeeds, so a rejected or
+  failed Apply cannot persist a new configuration.  A store write that fails
+  after a successful runtime apply is reported as a partial failure.
+* Appearance offers the in-tree **Ferrum Nocturne** default and the alternate
+  **Ferrum Ember** palette.  Selecting one switches the bar, dock, workspace
+  pill, wallpaper and window accents immediately (the shell repaints every
+  themed surface) and then persists `theme=ferrum` or `theme=ember`.
+  A CLI-written theme value with no palette is shown explicitly and falls back
+  to Nocturne rather than inventing a palette.
+* About states `FerrumOS`, `0.1.0-alpha.1`, the native ABI and the explicit
+  non-claim: the serial console and desktop run as uid 0; there is no
+  authentication, PAM, user separation or settings daemon, so this window is
+  not a security boundary.
+
+Keyboard and pointer operation: Tab/Shift+Tab move through the four tab
+buttons, fields, mode buttons, theme cards and Apply/Revert; Enter activates
+the focused item (and applies when a field is focused); Esc closes the window;
+clicking tabs, fields, mode buttons, theme cards and action buttons works.
+Fields are single-line and bounded (hostname 64 bytes, IPv4 15, prefix 2) with
+Backspace/Delete/Left/Right/Home/End, Ctrl+U clear, a visible caret and no
+panics on invalid text.  Status text distinguishes success, rejection and
+partial runtime/store outcomes.
+
+`make test-settings-gui` boots BIOS q35 with virtio-gpu/virtio-tablet, drives
+`Super+,` and the launcher tile, edits fields with QMP input, proves
+hostname/static/DHCP apply and invalid rejection, Revert, the live Ember
+top-bar pixel, About and clean Esc/Meta+W close, then reads the store and live
+hostname back through `/bin/settings show`, `settings get net.ip` and
+`/bin/hostname` after the desktop exits.  It does not claim physical hardware,
+authentication, user separation or a settings daemon.
 
 ### Terminal
 
@@ -541,6 +589,7 @@ and exits 0. The no-DRM boot uses this mode.
 | Gate | Machine and clients | What it proves |
 |---|---|---|
 | `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; no-DRM self-test. |
+| `make test-settings-gui` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | `Super+,`/launcher Settings; four panes and title; hostname Apply then store; invalid hostname/IP rejection; DHCP/static and Revert; live Ember top-bar pixel; Esc/Meta+W close; CLI store/live read-back. |
 | `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
 | `make test-wayland-native` | BIOS, native compositor + native Rust client + real libwayland client | Native ABI compositor serves both client kinds, plus data-device, subsurface, popup, input-region, viewporter and touch probes. |

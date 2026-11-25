@@ -75,7 +75,7 @@ WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
                 tests/wayland/wl_shm_client.c
 WL_DESKTOP_SRCS := $(wildcard user/desktop/*.rs) user/desktop/*.sh \
                    $(wildcard user/wayland/*.rs) user/user.ld \
-                   user/userlib.rs user/validate.sh kernel/src/font.rs
+                   user/userlib.rs user/settings_core.rs user/validate.sh kernel/src/font.rs
 DBUS_STAMP := $(BUILD)/.dbus-stamp
 DBUSD_ELF := $(BUILD)/diskbin/dbusd
 DBUS_ELF := $(BUILD)/diskbin/dbus
@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
@@ -578,6 +578,14 @@ test-wayland-tiling: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_E
 test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
+
+# Native Settings window: Super+, and the launcher tile, four panes, bounded
+# field editing, runtime-before-store Apply through SYS_NETCTL/SYS_HOSTNAME,
+# rejection without store mutation, Revert, a live palette swap and clean
+# close, proved by serial markers, QMP input and QMP pixels.
+test-settings-gui: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
+	@echo "== native Settings GUI: store/ABI, fields, Apply/Revert, palette (q35, QMP)"
+	@set -eu; python3 tests/desktop/settings_gui_test.py
 
 # Native browser as an external xdg_toplevel launched from the desktop
 # launcher: wl_shm map/configure/resize, pointer/keyboard/wheel input, close
@@ -1235,6 +1243,7 @@ help:
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-settings-gui native Settings window: store/netctl apply + QMP (BIOS)"
 	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-boa  Boa page scripting in the initrd /bin/browser"
