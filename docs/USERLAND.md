@@ -63,6 +63,7 @@ Core utilities:
 | `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
 | `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, `SYS_HOSTNAME` nodename, uptime/task count, environment, initrd/argv demos |
 | `df`, `free`, `ps` | mounts/free space, physical-memory accounting, task list |
+| `du [-s] [-a] PATH...` | bounded recursive disk usage in KiB; `-s` prints only each named total, `-a` prints every file/directory, symlinks are not followed |
 | `mount`, `umount` | list or mount/unmount `SOURCE TARGET [ro]` through the VFS |
 | `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
 | `settings` | native settings CLI/store: `show`, `get`, `set`, `hostname`, `net dhcp|static`, `theme`, `about`, `apply`; see below |

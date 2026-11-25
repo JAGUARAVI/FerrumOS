@@ -26,4 +26,8 @@ expect:errno
 run /bin/ln -sf /disk/ferrum-vfs-a /disk/ferrum-vfs-c
 run /bin/stat /nonexistent-ferrum-vfs
 expect:errno
+run /bin/du -s /etc
+expect:/etc
+run /bin/du -a /etc
+expect:/etc/version
 shutdown
