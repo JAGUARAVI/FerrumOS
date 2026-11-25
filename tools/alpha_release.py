@@ -462,17 +462,62 @@ tests were actually run, and `docs/BUILDING.md` explains how to rebuild.
 
 
 def publish(tag: str, title: str, notes: str, dist: str,
-            assets: list[str], dry_run: bool) -> None:
+            assets: list[str], dry_run: bool,
+            verify_downloads: bool = False) -> None:
     cmd = ["gh", "release", "create", tag, "--prerelease",
            "--title", title, "--notes-file", notes]
     if dry_run:
         cmd.append("--draft")
     cmd += assets
     run(cmd, dry_run=dry_run)
-    if not dry_run:
-        out = run(["gh", "release", "view", tag, "--json",
-                   "assets,url,isPrerelease"], capture=True)
-        log("published: " + out.strip())
+    if dry_run:
+        return
+    out = run(["gh", "release", "view", tag, "--json",
+               "url,isPrerelease,assets"], capture=True)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        die("gh release view did not return JSON: " + out.strip()[:200])
+    if not data.get("isPrerelease"):
+        die("release is not marked as a pre-release")
+    expected = {os.path.basename(p): os.path.getsize(p) for p in assets}
+    remote = {a.get("name"): a for a in data.get("assets", [])}
+    missing = sorted(set(expected) - set(remote))
+    if missing:
+        die("release is missing assets: " + ", ".join(missing))
+    for name, size in expected.items():
+        a = remote[name]
+        if int(a.get("size", -1)) != size:
+            die(f"release asset {name} size {a.get('size')} != local {size}")
+        digest = a.get("digest")
+        if digest and str(digest).startswith("sha256:"):
+            local = sha256_file(os.path.join(dist, name))
+            if digest.split(":", 1)[1].lower() != local:
+                die(f"release asset {name} digest mismatch")
+    log(f"published and verified {len(expected)} assets: {data.get('url')}")
+    if not verify_downloads:
+        return
+    tmp = tempfile.mkdtemp(prefix="ferrum-release-verify-")
+    try:
+        run(["gh", "release", "download", tag, "--dir", tmp])
+        sums = os.path.join(tmp, "SHA256SUMS")
+        require_file(sums, "downloaded SHA256SUMS")
+        checked = 0
+        with open(sums) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                digest, name = line.split(None, 1)
+                name = name.lstrip("*")
+                p = os.path.join(tmp, name)
+                require_file(p, "downloaded release asset")
+                if sha256_file(p) != digest:
+                    die(f"downloaded asset hash mismatch: {name}")
+                checked += 1
+        log(f"re-download verified {checked} hash entries")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> int:
@@ -492,6 +537,8 @@ def main() -> int:
     ap.add_argument("--tests", default=None,
                     help="path to a text file summarising the final gates")
     ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--verify-downloads", action="store_true",
+                    help="re-download the published assets and check SHA256SUMS")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--allow-dirty", action="store_true",
                     help="allow tracked modifications (not for a public release)")
@@ -606,7 +653,8 @@ def main() -> int:
     upload = [os.path.join(dist, n) for n, _ in assets]
     upload += [notes, readme, sums]
     if a.publish:
-        publish(a.tag, a.title, notes, dist, upload, a.dry_run)
+        publish(a.tag, a.title, notes, dist, upload, a.dry_run,
+                a.verify_downloads)
     else:
         log("not publishing; pass --publish after the release gate passes")
         log("assets: " + ", ".join(os.path.basename(p) for p in upload))
