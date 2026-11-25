@@ -201,6 +201,14 @@ prototypes and recommended this order:
 
 ## P5 — networking
 
+- NET-A1: compute the software IPv4 UDP TX checksum; expose all interfaces
+  (eth0/eth1/VLANs) read-only through netlink, `/proc/net` and `SIOCGIF*`
+  getters with stable ifindex; relax the carrier gate on `socket()`/`bind()`.
+  Then nonblocking connect/send + `SO_ERROR`, DHCP T1/resolver propagation,
+  route metrics/`SO_BINDTODEVICE`, IPv6 MLD/RDNSS/AAAA, SYN cookies/RST
+  validation, broadcast/multicast and AF_PACKET capture. No Linux networking
+  parity.
+
 - IPv6: extend and harden the bounded external SLAAC/NDP path; MLD,
   DHCPv6/RDNSS, AAAA DNS, IPv4-mapped dual-stack sockets and Internet-scale
   routing are open.
@@ -216,7 +224,7 @@ prototypes and recommended this order:
   IPv6 SLAAC remains primary-interface only.  A single e1000e MSI-X
   notification vector and IPv4 checksum offload are present.  No
   physical-NIC/IOMMU/offload-parity claim.
-- Socket scale: fixed 16 server sockets, backlog 4, polled `netd` plus the
+- Socket scale: fixed 64 server sockets, backlog 4, polled `netd` plus the
   optional one-vector MSI-X notification; no `SO_REUSEPORT` groups.
 
 ## P6 — kernel and hardware

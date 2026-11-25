@@ -52,8 +52,9 @@ hardware-blocked M0 scaffold, not a usable interface.
   TCP data offset, UDP length) and seeds the L4 checksum field with the folded
   pseudo-header sum.  The NIC folds the L4 header/payload and inserts the
   result.  Fragments, non-IPv4 frames, malformed headers and an `offload off`
-  setting keep the complete software checksum already built by `net.rs` and
-  advance `tx_fallback`; successful inserts advance `tx_offload`.  RX enables
+  setting keep the software TCP/ICMP checksum built by `net.rs` and advance
+  `tx_fallback`; IPv4 UDP currently carries a zero checksum on these paths
+  (NET-A1 gap). Successful inserts advance `tx_offload`.  RX enables
   `RXCSUM.TUOFL`; a whole unfragmented IPv4 TCP/UDP frame with a device-
   validated L4 checksum skips the stack's software check, a reported TCPE bit
   drops it and advances `rx_bad`, and every other shape stays `rx_unknown` and
@@ -265,11 +266,13 @@ preservation or 65,535-byte datagram support is implemented.
 
 UDP uses the shared socket table. `sendto` on a bound-but-unconnected socket
 keeps the local port and does not connect it, so a UDP server can answer many
-clients; `recvfrom` reports the actual source. The stack always builds a
-complete software checksum. On e1000/e1000e, an eligible unfragmented IPv4
-TCP/UDP frame may additionally use TX insertion and RX `RXCSUM.TUOFL`
-validation as described in the driver section; every other frame keeps the
-software path. RTL8139 and virtio-net have no checksum offload.
+clients; `recvfrom` reports the actual source. IPv4 TCP and ICMP checksums are
+built in software. IPv4 UDP transmit currently writes checksum 0; on
+e1000/e1000e an eligible unfragmented IPv4 TCP/UDP frame may additionally use
+TX insertion and RX `RXCSUM.TUOFL` validation as described in the driver
+section. Fragmented/offload-off UDP frames carry a zero checksum, and
+RTL8139/virtio-net have no checksum offload; a software IPv4 UDP checksum is
+the NET-A1 fix.
 
 Evidence: `kernel/src/net.rs` (`handle_frame`, `handle_icmp`, `handle_udp`,
 `socket_send_to`, `socket_last_sender`), `kernel/src/linux.rs`
