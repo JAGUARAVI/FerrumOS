@@ -457,8 +457,14 @@ The user's explicit steering for this repository:
 - `virtio-blk`/`virtio-net` are modern virtio 1.0 PCI drivers on a
   shared transport; e1000 remains the preferred NIC when present. See
   `docs/DRIVERS.md`, `docs/NETWORKING.md` and `make test-virtio`.
-- e1000 is polled. Boot defaults to QEMU user-net
-  (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`); the `dhcp` shell
+- e1000 is polled. `netd` applies `/disk/etc/ferrum/settings.conf` and runs
+  one bounded 3000 ms DHCP attempt when carrier is up (never in IRQ/poll
+  context); QEMU user-net leases the same `10.0.2.15/24`, gateway
+  `10.0.2.2`, DNS `10.0.2.3`, and a down link defers the attempt to the
+  existing link-up service. A failed boot DHCP keeps that static fallback.
+  Native `SYS_NETCTL` (102) exposes GET/DHCP/SET and `SYS_HOSTNAME` (103)
+  GET/SET; the native `settings` CLI/store is `/bin/settings` and
+  `/disk/etc/ferrum/settings.conf`. The `dhcp` shell
   command performs a real DISCOVER/OFFER/REQUEST/ACK and replaces the address,
   mask, gateway and DNS at runtime; it parses lease/server options, `net`
   reports the remaining lease, and `dhcp renew` sends a renewal REQUEST
@@ -474,6 +480,16 @@ The user's explicit steering for this repository:
   `AF_INET6`, with a bounded external QEMU-slirp TCP path tested when the host
   has a global address; DHCPv6, MLD, AAAA DNS and a general Internet-scale
   IPv6 claim remain absent. There are no VLANs or link-state events. See `docs/NETWORKING.md`.
+- `kernel/src/wifi.rs`/`usb_wifi.rs` are the AR9271/ath9k_htc **M0** scaffold:
+  USB claim, firmware download through a VFS-staged blob, HTC service/WMI
+  version handshake and a `wifi` shell command. The 51,008-byte
+  `system/firmware/ath9k_htc/htc_9271-1.4.0.fw` blob is redistributable with
+  its ClearBSD/NOTICE license but is **not** staged into the default image.
+  M0 stops at WMI-ready: no scan, association, WPA2 key install, RF TX,
+  packet RX or netd interface. QEMU has no AR9271 model and this host has no
+  WiFi card, so the hardware path is unexecuted; no WiFi/physical-hardware
+  claim. In-kernel mac80211/cfg80211 and GPL driver imports are rejected. See
+  `docs/NETWORKING.md` and `docs/DRIVERS.md`.
 
 ## Documentation
 
