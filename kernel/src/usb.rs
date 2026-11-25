@@ -29,6 +29,8 @@ use crate::pci::{self, PciDevice};
 use crate::pmm;
 use crate::sync::IrqSpinLock;
 use crate::usb_hid::{self, HidLayout, HidState};
+use crate::usb_wifi;
+use crate::wifi;
 use crate::vmm;
 use crate::kprintln;
 use core::ptr::{read_volatile, write_volatile};
@@ -54,6 +56,12 @@ const STORAGE_DATA_PAGES: usize = 16;
 const STORAGE_DATA_SIZE: usize = STORAGE_DATA_PAGES * 4096;
 const STORAGE_MAX_SECTORS: u32 = (STORAGE_DATA_SIZE / 512) as u32;
 const STORAGE_TIMEOUT_MS: u64 = 5000;
+
+// AR9271 WiFi M0 (see usb_wifi.rs / wifi.rs).
+const WIFI_TRBS: usize = 16;
+const WIFI_BUF_SIZE: usize = 4096;
+const EP_TYPE_INTERRUPT_OUT: u32 = 3;
+const EP_TYPE_INTERRUPT_IN: u32 = 7;
 
 const BOT_CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" on the wire
 const BOT_CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" on the wire
@@ -429,9 +437,10 @@ unsafe fn ep_ctx_write(
     burst: u8,
     ring_pa: u64,
     avg_trb: u32,
+    interval: u8,
 ) {
     let ep = (in_ctx + (dci as u64 + 1) * cs as u64) as *mut u32;
-    write_volatile(ep, 0);
+    write_volatile(ep, (interval as u32) << 16);
     write_volatile(
         ep.add(1),
         (ty << 3)
@@ -442,6 +451,24 @@ unsafe fn ep_ctx_write(
     write_volatile(ep.add(2), (ring_pa as u32) | 1);
     write_volatile(ep.add(3), (ring_pa >> 32) as u32);
     write_volatile(ep.add(4), avg_trb.min(0xffff));
+}
+
+/// xHCI device context index for an endpoint address (IN endpoints use the
+/// odd DCI).
+fn endpoint_dci(addr: u8) -> u8 {
+    (addr & 0x0f) * 2 + if addr & 0x80 != 0 { 1 } else { 0 }
+}
+
+/// Convert a USB endpoint `bInterval` into the xHCI endpoint context interval
+/// field.  High-speed interrupt endpoints encode 2^(bInterval-1) microframes;
+/// full/low-speed endpoints use the descriptor value directly.
+fn hci_interval(binterval: u8, speed: u8) -> u8 {
+    let b = binterval.max(1).min(16);
+    if speed == 3 {
+        (1u8 << (b - 1).min(4)).min(16)
+    } else {
+        b
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -520,6 +547,8 @@ struct UsbDev {
     is_storage: bool,
     storage_ok: bool,
     is_hub: bool,
+    is_wifi: bool,
+    wifi_ok: bool,
     hub_ports: u8,
     hub_power_ms: u16,
     hub_mtt: bool,
@@ -581,6 +610,8 @@ impl UsbDev {
             is_storage: false,
             storage_ok: false,
             is_hub: false,
+            is_wifi: false,
+            wifi_ok: false,
             hub_ports: 0,
             hub_power_ms: 0,
             hub_mtt: false,
@@ -683,6 +714,60 @@ impl Storage {
 
     fn product(&self) -> &str {
         trim_fixed(&self.inq[16..32])
+    }
+}
+
+/// One claimed AR9271 vendor interface.  The HTC/WMI protocol state lives in
+/// `usb_wifi`; this record owns the four xHCI endpoint rings and the DMA
+/// bounce pages the transport adapter hands to that module.
+#[derive(Clone, Copy)]
+struct Wifi {
+    used: bool,
+    dev: usize,
+    slot: u8,
+    iface: u8,
+    config_value: u8,
+    bulk_out_dci: u8,
+    bulk_in_dci: u8,
+    reg_out_dci: u8,
+    reg_in_dci: u8,
+    bulk_out_maxp: u16,
+    bulk_in_maxp: u16,
+    reg_out_maxp: u16,
+    reg_in_maxp: u16,
+    bulk_out_ring: Ring,
+    bulk_in_ring: Ring,
+    reg_out_ring: Ring,
+    reg_in_ring: Ring,
+    ctl_pa: u64,
+    tx_pa: u64,
+    rx_pa: u64,
+}
+
+impl Wifi {
+    const fn empty() -> Self {
+        Wifi {
+            used: false,
+            dev: 0,
+            slot: 0,
+            iface: 0,
+            config_value: 0,
+            bulk_out_dci: 0,
+            bulk_in_dci: 0,
+            reg_out_dci: 0,
+            reg_in_dci: 0,
+            bulk_out_maxp: 0,
+            bulk_in_maxp: 0,
+            reg_out_maxp: 0,
+            reg_in_maxp: 0,
+            bulk_out_ring: Ring::empty(),
+            bulk_in_ring: Ring::empty(),
+            reg_out_ring: Ring::empty(),
+            reg_in_ring: Ring::empty(),
+            ctl_pa: 0,
+            tx_pa: 0,
+            rx_pa: 0,
+        }
     }
 }
 
@@ -890,11 +975,15 @@ static PORT_CHANGES: AtomicU32 = AtomicU32::new(0);
 static EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static ERROR_COUNT: AtomicU32 = AtomicU32::new(0);
 static mut STORAGE: [Storage; STORAGE_SLOTS] = [Storage::empty(); STORAGE_SLOTS];
+/// Only one AR9271 is driven in M0; the hardware supports more but a single
+/// firmware/HTC session is the honest bound.
+static mut WIFI: Wifi = Wifi::empty();
 /// Serialises BOT command execution and all xHCI ring/event state used by
 /// storage.  The lock disables interrupts, so the PIT poller cannot drain a
 /// transfer event between a command TRB and its waiter.  HID polling resumes
 /// when the lock is released.
 static STORAGE_LOCK: IrqSpinLock = IrqSpinLock::new();
+static WIFI_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 #[inline]
 unsafe fn rd32(base: *mut u8, off: u32) -> u32 {
@@ -1263,6 +1352,16 @@ impl Controller {
                     self.ctl_pa = ev.param;
                     self.ctl_code = code;
                     self.ctl_residual = residual;
+                } else if self.is_wifi_slot(slot) {
+                    // WiFi boot holds WIFI_LOCK (interrupts disabled), so at
+                    // most one WiFi transfer is outstanding.  Record the
+                    // completion exactly like a BOT bulk wait.
+                    self.bulk_done = true;
+                    self.bulk_slot = slot;
+                    self.bulk_dci = ep;
+                    self.bulk_pa = ev.param;
+                    self.bulk_code = code;
+                    self.bulk_residual = residual;
                 } else if self.is_storage_slot(slot) {
                     // BOT waits are serialised by STORAGE_LOCK, so recording
                     // the completion here is race-free: the PIT poller cannot
@@ -1298,6 +1397,16 @@ impl Controller {
         for i in 0..MAX_DEVS {
             let d = &self.devices[i];
             if d.used && d.slot == slot && d.is_storage {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_wifi_slot(&self, slot: u8) -> bool {
+        for i in 0..MAX_DEVS {
+            let d = &self.devices[i];
+            if d.used && d.slot == slot && d.is_wifi {
                 return true;
             }
         }
@@ -1463,7 +1572,32 @@ impl Controller {
         self.control_transfer(di, setup)
     }
 
+    /// Control transfer with an external, page-aligned DMA data buffer.  The
+    /// AR9271 firmware download sends 4096-byte vendor requests, larger than
+    /// the shared 1024-byte descriptor buffer used by `control_in*`.
+    fn control_out_buf(
+        &mut self,
+        di: usize,
+        setup: Setup,
+        buf_pa: u64,
+    ) -> Result<usize, UsbError> {
+        if setup.len as usize > 4096 || buf_pa == 0 {
+            return Err(UsbError::BadDescriptor);
+        }
+        self.control_transfer_buf(di, setup, buf_pa)
+    }
+
     fn control_transfer(&mut self, di: usize, setup: Setup) -> Result<usize, UsbError> {
+        let buf = unsafe { self.ctl_buf() as u64 };
+        self.control_transfer_buf(di, setup, buf)
+    }
+
+    fn control_transfer_buf(
+        &mut self,
+        di: usize,
+        setup: Setup,
+        buf_pa: u64,
+    ) -> Result<usize, UsbError> {
         let slot = self.devices[di].slot;
         let mut ring = self.devices[di].ep0;
         let len = setup.len as usize;
@@ -1481,9 +1615,8 @@ impl Controller {
         pas[npa] = setup_pa;
         npa += 1;
         if len != 0 {
-            let buf = unsafe { self.ctl_buf() as u64 };
             let flags = (TRB_DATA << 10) | if dir_in { TRB_DIR_IN } else { 0 };
-            pas[npa] = ring.push(buf, len as u32, flags);
+            pas[npa] = ring.push(buf_pa, len as u32, flags);
             npa += 1;
         }
         // Status stage: OUT for an IN data stage, IN for OUT/no data.
@@ -2062,6 +2195,7 @@ impl Controller {
                 s.in_burst,
                 s.in_ring.pa,
                 (s.in_maxp as u32) * (s.in_burst as u32 + 1),
+                0,
             );
             ep_ctx_write(
                 in_ctx,
@@ -2072,12 +2206,204 @@ impl Controller {
                 s.out_burst,
                 s.out_ring.pa,
                 (s.out_maxp as u32) * (s.out_burst as u32 + 1),
+                0,
             );
         }
         fence(Ordering::SeqCst);
         let result = self.command(TRB_CONFIG_EP, slot, in_ctx, 0);
         result?;
         Ok(())
+    }
+
+    /// Configure the four AR9271 endpoints in one Configure Endpoint command.
+    /// The bulk pair carries 802.11 TX/RX; the interrupt pair carries HTC
+    /// control and WMI.  EP5/EP6 exist on some boards but `ath9k_htc` does
+    /// not use them, so they stay unconfigured here.
+    fn configure_wifi_endpoints(
+        &mut self,
+        w: &Wifi,
+        cfg: &wifi::WifiConfig,
+    ) -> Result<(), UsbError> {
+        let di = w.dev;
+        let slot = self.devices[di].slot;
+        let cs = self.ctx_size;
+        let in_ctx = self.in_ctx_pa;
+        let highest = w
+            .bulk_out_dci
+            .max(w.bulk_in_dci)
+            .max(w.reg_out_dci)
+            .max(w.reg_in_dci) as u32;
+        let interval = hci_interval(cfg.reg_in.interval, self.devices[di].speed);
+        unsafe {
+            zero_page(in_ctx);
+            let icc = in_ctx as *mut u32;
+            write_volatile(icc, 0);
+            write_volatile(
+                icc.add(1),
+                (1 << 0)
+                    | (1 << w.bulk_out_dci)
+                    | (1 << w.bulk_in_dci)
+                    | (1 << w.reg_out_dci)
+                    | (1 << w.reg_in_dci),
+            );
+            self.fill_slot_ctx(in_ctx, cs, di, highest);
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                w.bulk_out_dci,
+                EP_TYPE_BULK_OUT,
+                w.bulk_out_maxp,
+                0,
+                w.bulk_out_ring.pa,
+                w.bulk_out_maxp as u32,
+                0,
+            );
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                w.bulk_in_dci,
+                EP_TYPE_BULK_IN,
+                w.bulk_in_maxp,
+                0,
+                w.bulk_in_ring.pa,
+                w.bulk_in_maxp as u32,
+                0,
+            );
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                w.reg_out_dci,
+                EP_TYPE_INTERRUPT_OUT,
+                w.reg_out_maxp,
+                0,
+                w.reg_out_ring.pa,
+                w.reg_out_maxp as u32,
+                interval,
+            );
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                w.reg_in_dci,
+                EP_TYPE_INTERRUPT_IN,
+                w.reg_in_maxp,
+                0,
+                w.reg_in_ring.pa,
+                w.reg_in_maxp as u32,
+                interval,
+            );
+        }
+        fence(Ordering::SeqCst);
+        self.command(TRB_CONFIG_EP, slot, in_ctx, 0)?;
+        Ok(())
+    }
+
+    /// Claim one AR9271 vendor interface, allocate its four rings and three
+    /// DMA pages, and publish the enumerated state.  Firmware is not touched
+    /// here: `/disk` is not mounted yet during boot.
+    fn configure_wifi(&mut self, di: usize, cfg: &wifi::WifiConfig) -> Result<(), UsbError> {
+        if unsafe { (*core::ptr::addr_of!(WIFI)).used } {
+            kprintln!(
+                "  usb: additional AR9271 {:04x}:{:04x} ignored (M0 drives one WiFi device)",
+                self.devices[di].vid,
+                self.devices[di].pid
+            );
+            return Ok(());
+        }
+        // Put the device in its single configuration before any endpoint is
+        // configured.
+        self.control_out(
+            di,
+            Setup::new(
+                0x00,
+                REQ_SET_CONFIGURATION,
+                cfg.config_value as u16,
+                0,
+                0,
+            ),
+        )?;
+
+        let bulk_out_pa = alloc_dma_page()?;
+        let bulk_in_pa = alloc_dma_page()?;
+        let reg_out_pa = alloc_dma_page()?;
+        let reg_in_pa = alloc_dma_page()?;
+        let ctl_pa = alloc_dma_page()?;
+        let tx_pa = alloc_dma_page()?;
+        let rx_pa = alloc_dma_page()?;
+        unsafe {
+            zero_page(bulk_out_pa);
+            zero_page(bulk_in_pa);
+            zero_page(reg_out_pa);
+            zero_page(reg_in_pa);
+            zero_page(ctl_pa);
+            zero_page(tx_pa);
+            zero_page(rx_pa);
+        }
+
+        let mut w = Wifi::empty();
+        w.used = true;
+        w.dev = di;
+        w.slot = self.devices[di].slot;
+        w.iface = cfg.interface;
+        w.config_value = cfg.config_value;
+        w.bulk_out_dci = endpoint_dci(cfg.bulk_out.addr);
+        w.bulk_in_dci = endpoint_dci(cfg.bulk_in.addr);
+        w.reg_out_dci = endpoint_dci(cfg.reg_out.addr);
+        w.reg_in_dci = endpoint_dci(cfg.reg_in.addr);
+        w.bulk_out_maxp = cfg.bulk_out.max_packet;
+        w.bulk_in_maxp = cfg.bulk_in.max_packet;
+        w.reg_out_maxp = cfg.reg_out.max_packet;
+        w.reg_in_maxp = cfg.reg_in.max_packet;
+        w.bulk_out_ring = unsafe { Ring::init(bulk_out_pa, WIFI_TRBS) };
+        w.bulk_in_ring = unsafe { Ring::init(bulk_in_pa, WIFI_TRBS) };
+        w.reg_out_ring = unsafe { Ring::init(reg_out_pa, WIFI_TRBS) };
+        w.reg_in_ring = unsafe { Ring::init(reg_in_pa, WIFI_TRBS) };
+        w.ctl_pa = ctl_pa;
+        w.tx_pa = tx_pa;
+        w.rx_pa = rx_pa;
+
+        self.stage = "configure wifi endpoints";
+        self.configure_wifi_endpoints(&w, cfg)?;
+
+        self.devices[di].is_wifi = true;
+        self.devices[di].wifi_ok = true;
+        self.devices[di].iface = cfg.interface;
+        self.devices[di].i_class = wifi::USB_CLASS_VENDOR;
+        self.devices[di].i_subclass = 0;
+        self.devices[di].i_protocol = 0;
+        self.devices[di].config_value = cfg.config_value;
+        self.devices[di].ep_addr = cfg.reg_in.addr;
+        unsafe {
+            WIFI = w;
+        }
+        usb_wifi::record_device(
+            di,
+            self.devices[di].slot,
+            self.devices[di].port,
+            self.devices[di].route,
+            self.devices[di].speed,
+            speed_name(self.devices[di].speed),
+            self.devices[di].vid,
+            self.devices[di].pid,
+            cfg,
+        );
+        kprintln!(
+            "  usb: AR9271 WiFi interface claimed (root port {} route {:#x}, slot {}, {:04x}:{:04x}, {}), firmware not loaded (M0)",
+            self.devices[di].port,
+            self.devices[di].route,
+            self.devices[di].slot,
+            self.devices[di].vid,
+            self.devices[di].pid,
+            speed_name(self.devices[di].speed)
+        );
+        Ok(())
+    }
+
+    fn detach_wifi(&mut self, di: usize) {
+        let w = unsafe { &mut *core::ptr::addr_of_mut!(WIFI) };
+        if w.used && w.dev == di {
+            w.used = false;
+            usb_wifi::record_unplugged();
+        }
     }
 
     /// Probe one BOT interface: GET MAX LUN (best effort), TEST UNIT READY
@@ -2798,11 +3124,16 @@ impl Controller {
         if self.devices[di].is_storage {
             let _ = self.detach_storage(di);
         }
+        if self.devices[di].is_wifi {
+            self.detach_wifi(di);
+        }
         let slot = self.devices[di].slot;
         let label = if self.devices[di].is_hub {
             "hub"
         } else if self.devices[di].is_storage {
             "mass storage"
+        } else if self.devices[di].is_wifi {
+            "AR9271 WiFi"
         } else {
             hid_name(self.devices[di].kind)
         };
@@ -3381,6 +3712,61 @@ impl Controller {
             }
             return Ok(());
         }
+        // AR9271 WiFi.  Match the USB id table first, then require the exact
+        // vendor interface/endpoint shape.  A malformed or unsupported AR9271
+        // interface is reported and its slot disabled rather than left in a
+        // half-claimed state.  The AR7010 shares the HTC protocol but uses a
+        // different firmware download base, so M0 rejects it explicitly.
+        match wifi::classify_device(self.devices[di].vid, self.devices[di].pid) {
+            wifi::Chip::Ar9271 => {
+                self.ndev += 1;
+                self.stage = "wifi interface";
+                match wifi::parse_config(&cfg[..n]) {
+                    Ok(wcfg) => {
+                        self.stage = "wifi setup";
+                        if let Err(e) = self.configure_wifi(di, &wcfg) {
+                            kprintln!(
+                                "  xhci: AR9271 on root port {} route {:#x} setup failed: {}",
+                                root_port,
+                                route,
+                                e.name()
+                            );
+                            self.devices[di].used = false;
+                            let _ = self.command(TRB_DISABLE_SLOT, slot, 0, 0);
+                            self.ndev = self.ndev.saturating_sub(1);
+                            ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(pe) => {
+                        kprintln!(
+                            "  usb: AR9271 {:04x}:{:04x} on root port {} route {:#x}: {} (ignored)",
+                            self.devices[di].vid,
+                            self.devices[di].pid,
+                            root_port,
+                            route,
+                            pe.name()
+                        );
+                        self.devices[di].used = false;
+                        let _ = self.command(TRB_DISABLE_SLOT, slot, 0, 0);
+                        self.ndev = self.ndev.saturating_sub(1);
+                    }
+                }
+                return Ok(());
+            }
+            wifi::Chip::Ar7010 => {
+                kprintln!(
+                    "  usb: AR7010 {:04x}:{:04x} on root port {} route {:#x} is not supported by WiFi M0 (AR9271 only)",
+                    self.devices[di].vid,
+                    self.devices[di].pid,
+                    root_port,
+                    route
+                );
+                self.ndev += 1;
+                return Ok(());
+            }
+            _ => {}
+        }
+
         if info.is_none() {
             if let Some(bot) = bot {
                 self.devices[di].iface = bot.iface;
@@ -4325,6 +4711,12 @@ pub fn shell_info() {
             "mass storage"
         } else if d.is_storage {
             "mass storage (not registered)"
+        } else if d.is_wifi {
+            if d.wifi_ok {
+                "AR9271 WiFi M0"
+            } else {
+                "AR9271 WiFi (not claimed)"
+            }
         } else {
             hid_name(d.kind)
         };
@@ -4727,6 +5119,227 @@ pub fn storage_flush(index: usize) -> Result<(), StorageError> {
             s.errors += 1;
             log_io_error(s, index, "flush", 0, 0, e);
             Err(map_storage_error(s, e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AR9271 WiFi transport adapter and shell command
+// ---------------------------------------------------------------------------
+
+/// Adapter that lets `usb_wifi`'s HTC/WMI state machine use the xHCI rings
+/// owned by this driver.  A single `WIFI_LOCK` serialises the whole boot
+/// sequence; the PIT poller is disabled while it runs.
+struct WifiBus<'a> {
+    c: &'a mut Controller,
+    w: &'a mut Wifi,
+}
+
+fn wifi_usb_error(e: UsbError) -> usb_wifi::WifiError {
+    usb_wifi::WifiError::Usb(e.name())
+}
+
+fn wifi_completion_error(code: u8) -> usb_wifi::WifiError {
+    usb_wifi::WifiError::UsbCode(code)
+}
+
+impl usb_wifi::Transport for WifiBus<'_> {
+    fn control_out(
+        &mut self,
+        request: u8,
+        value: u16,
+        data: &[u8],
+    ) -> Result<(), usb_wifi::WifiError> {
+        if data.len() > WIFI_BUF_SIZE {
+            return Err(usb_wifi::WifiError::Protocol("control data too large"));
+        }
+        let di = self.w.dev;
+        let pa = self.w.ctl_pa;
+        if data.len() != 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), pa as *mut u8, data.len());
+            }
+        }
+        let setup = Setup::new(0x40, request, value, 0, data.len() as u16);
+        match self.c.control_out_buf(di, setup, pa) {
+            Ok(n) if n == data.len() => Ok(()),
+            Ok(_) => {
+                self.c.recover_ep0(di);
+                Err(usb_wifi::WifiError::Protocol("short control transfer"))
+            }
+            Err(e) => {
+                self.c.recover_ep0(di);
+                Err(wifi_usb_error(e))
+            }
+        }
+    }
+
+    fn frame_out(
+        &mut self,
+        ep: usb_wifi::EpKind,
+        data: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(), usb_wifi::WifiError> {
+        if data.is_empty() || data.len() > WIFI_BUF_SIZE {
+            return Err(usb_wifi::WifiError::Protocol("bad HTC frame length"));
+        }
+        let slot = self.w.slot;
+        let (dci, buf_pa, ring) = match ep {
+            usb_wifi::EpKind::BulkOut => (
+                self.w.bulk_out_dci,
+                self.w.tx_pa,
+                &mut self.w.bulk_out_ring,
+            ),
+            usb_wifi::EpKind::RegOut => (
+                self.w.reg_out_dci,
+                self.w.ctl_pa,
+                &mut self.w.reg_out_ring,
+            ),
+            _ => return Err(usb_wifi::WifiError::Protocol("wrong OUT pipe")),
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), buf_pa as *mut u8, data.len());
+        }
+        match self
+            .c
+            .bulk_xfer(slot, dci, ring, buf_pa, data.len() as u32, timeout_ms)
+        {
+            Ok((code, _, _)) if code == COMP_SUCCESS || code == COMP_SHORT => Ok(()),
+            Ok((code, _, _)) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(wifi_completion_error(code))
+            }
+            Err(UsbError::Timeout) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(usb_wifi::WifiError::Timeout("usb"))
+            }
+            Err(e) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(wifi_usb_error(e))
+            }
+        }
+    }
+
+    fn frame_in(
+        &mut self,
+        ep: usb_wifi::EpKind,
+        out: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, usb_wifi::WifiError> {
+        if out.is_empty() || out.len() > WIFI_BUF_SIZE {
+            return Err(usb_wifi::WifiError::Protocol("bad HTC receive length"));
+        }
+        let slot = self.w.slot;
+        let (dci, ring) = match ep {
+            usb_wifi::EpKind::BulkIn => (self.w.bulk_in_dci, &mut self.w.bulk_in_ring),
+            usb_wifi::EpKind::RegIn => (self.w.reg_in_dci, &mut self.w.reg_in_ring),
+            _ => return Err(usb_wifi::WifiError::Protocol("wrong IN pipe")),
+        };
+        let buf_pa = self.w.rx_pa;
+        let requested = out.len().min(WIFI_BUF_SIZE);
+        unsafe {
+            core::ptr::write_bytes(buf_pa as *mut u8, 0, requested);
+        }
+        match self
+            .c
+            .bulk_xfer(slot, dci, ring, buf_pa, requested as u32, timeout_ms)
+        {
+            Ok((code, residual, _)) if code == COMP_SUCCESS || code == COMP_SHORT => {
+                let actual = requested.saturating_sub(residual as usize).min(out.len());
+                unsafe {
+                    core::ptr::copy_nonoverlapping(buf_pa as *const u8, out.as_mut_ptr(), actual);
+                }
+                Ok(actual)
+            }
+            Ok((code, _, _)) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(wifi_completion_error(code))
+            }
+            Err(UsbError::Timeout) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(usb_wifi::WifiError::Timeout("usb"))
+            }
+            Err(e) => {
+                let _ = self.c.reset_ring_ep(slot, dci, ring);
+                Err(wifi_usb_error(e))
+            }
+        }
+    }
+}
+
+/// Shell entry point: `wifi`, `wifi info`, `wifi load [path]`, `wifi selftest`.
+pub fn shell_wifi(args: &[&str]) {
+    match args.first().copied() {
+        None | Some("info") | Some("status") => usb_wifi::print_status(),
+        Some("load") | Some("fw") => wifi_load(args.get(1).copied()),
+        Some("selftest") => {
+            let failures = usb_wifi::selftest();
+            kprintln!("WIFI-SELFTEST-RC failures={}", failures);
+        }
+        Some("help") => kprintln!(
+            "usage: wifi [info|status] | wifi load [path] | wifi selftest"
+        ),
+        Some(_) => kprintln!("usage: wifi [info|status] | wifi load [path] | wifi selftest"),
+    }
+}
+
+fn wifi_load(explicit: Option<&str>) {
+    if !present() {
+        kprintln!("wifi: no xHCI controller");
+        return;
+    }
+    if !unsafe { (*core::ptr::addr_of!(WIFI)).used } {
+        kprintln!(
+            "wifi: no claimed AR9271 device; QEMU has no AR9271 model, so this path is hardware-only"
+        );
+        return;
+    }
+    // Read the firmware with interrupts enabled; the VFS read can touch the
+    // page cache and must not run with a spinlock held.  The device can be
+    // unplugged between this read and the lock, which the re-check handles.
+    let fw = match usb_wifi::load_firmware(explicit) {
+        Ok(fw) => fw,
+        Err(e) => {
+            usb_wifi::record_failure("firmware file", e);
+            kprintln!(
+                "wifi: {} (run 'wifi load /path/to/htc_9271-1.4.0.fw' after mounting /disk)",
+                e.name()
+            );
+            return;
+        }
+    };
+
+    let _g = WIFI_LOCK.lock();
+    let w = unsafe { &mut *core::ptr::addr_of_mut!(WIFI) };
+    if !w.used {
+        usb_wifi::record_failure("firmware", usb_wifi::WifiError::NoDevice);
+        kprintln!("wifi: device disappeared before firmware download");
+        return;
+    }
+    usb_wifi::record_firmware(fw.path(), fw.data.len());
+    kprintln!(
+        "wifi: downloading {} bytes from {} (bounded HTC/WMI bring-up)...",
+        fw.data.len(),
+        fw.path()
+    );
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    let mut bus = WifiBus { c, w };
+    match usb_wifi::boot(&mut bus, &fw.data) {
+        Ok(o) => kprintln!(
+            "wifi: M0 bring-up complete (HTC credits {} x {} B, WMI ep {}, firmware {}.{}); no scan/association implemented",
+            o.htc_credits,
+            o.htc_credit_size,
+            o.wmi_endpoint,
+            o.fw_major,
+            o.fw_minor
+        ),
+        Err(e) => {
+            let s = usb_wifi::status();
+            kprintln!(
+                "wifi: bring-up failed at '{}': {} (device remains enumerated; retry 'wifi load')",
+                s.last_stage,
+                e.name()
+            );
         }
     }
 }

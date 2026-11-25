@@ -85,6 +85,8 @@ mod virtio_input;
 mod virtio_net;
 mod usb;
 mod usb_hid;
+mod usb_wifi;
+mod wifi;
 mod devfs;
 
 use bootinfo::{BootInfo, BOOT_MAGIC};

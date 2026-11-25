@@ -233,6 +233,7 @@ fn execute(text: &str) {
             crate::kprintln!("  usb                  xHCI controller, HID, hubs and mass-storage devices");
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
             crate::kprintln!("  usb remove <idx>     unplug a device (EBUSY when storage is mounted)");
+            crate::kprintln!("  wifi [info|load|selftest]  AR9271 USB WiFi M0 state / firmware+HTC bring-up / parsers");
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
             crate::kprintln!("  irq [info|vectors|reset|legacy|poll|test]  IOAPIC/MSI state and counters");
             crate::kprintln!("  ping <ip> [bytes]    send 3 ICMP echo requests (fragments > 1472)");
@@ -611,6 +612,7 @@ fn execute(text: &str) {
         "nvme" => crate::nvme::command(&args[1..n]),
         "irq" | "ints" => crate::irq::shell(&args[1..n]),
         "usb" => crate::usb::shell_command(&args[1..n]),
+        "wifi" => crate::usb::shell_wifi(&args[1..n]),
         "ahci" => crate::ahci::shell(&args[..n]),
         "ping" => {
             if n > 1 {
