@@ -1,8 +1,11 @@
 //! FerrumOS network stack: Ethernet/ARP/IPv4/ICMP/UDP/DNS/TCP + sockets.
 //!
-//! The e1000, virtio-net and RTL8139 drivers are polled (no PCI IRQ). Every
-//! blocking network operation polls the NIC and sleeps between attempts, so
-//! the scheduler and timer keep running for other tasks.
+//! Packet processing is polled: `netd` and every blocking network operation
+//! drain the NIC, so the scheduler and timer keep running for other tasks.
+//! An e1000e may additionally deliver one MSI-X vector; its ISR only
+//! acknowledges/counts causes, and polling remains the sole packet path.
+//! IPv4 TCP/UDP checksum offload is optional per frame; when ineligible or
+//! disabled, the software checksum already built here is used unchanged.
 //!
 //! Boot defaults to QEMU user-mode networking (guest 10.0.2.15/24, gateway
 //! 10.0.2.2, DNS 10.0.2.3) so the test image works without extra setup.  The
@@ -16,7 +19,7 @@
 //! table. It is never held across a sleep; poll/transmit hold it only for the
 //! duration of one MMIO/DMA/port-I/O operation.
 
-use crate::e1000::{E1000, NetError, MAX_FRAME};
+use crate::e1000::{E1000, NetError, NicIrqStats, OffloadStats, RxCsum, MAX_FRAME};
 use crate::netdev::{LinkTracker, Nic};
 use crate::rtl8139::Rtl8139;
 use crate::sync::IrqSpinLock;
@@ -2380,6 +2383,62 @@ pub fn net_diag() -> (u64, u64, u32, u32) {
         let (missed, nobuf) = n.dev.rx_missed();
         (st.rx_errors, st.tx_errors, missed, nobuf)
     })
+}
+
+/// Checksum offload capability/state and counters for `net`/`irq`.
+/// `(stats, tx_insert_enabled, rx_hw_validation_enabled)`.
+pub fn offload_info() -> (OffloadStats, bool, bool) {
+    with_net(|n| {
+        (
+            n.dev.offload_stats(),
+            n.dev.offload_enabled(),
+            n.dev.rx_offload_enabled(),
+        )
+    })
+}
+
+/// Enable/disable TX checksum insertion.  Disabling never disables the
+/// software checksum: `net.rs` always builds a complete checksum, and the
+/// driver only overwrites it when it actually posts an offload descriptor.
+pub fn offload_set(enabled: bool) -> bool {
+    with_net(|n| n.dev.set_offload(enabled))
+}
+
+/// One-vector MSI-X state for the active NIC, plus its driver name.
+pub fn nic_irq_info() -> (&'static str, NicIrqStats) {
+    with_net(|n| {
+        if n.present {
+            (n.dev.name(), n.dev.irq_stats())
+        } else {
+            ("none", NicIrqStats::empty())
+        }
+    })
+}
+
+/// Enable (`on`) or mask (`off`) the NIC's one MSI-X vector.  The packet path
+/// stays polled in both modes; this only changes interrupt notification.
+pub fn nic_irq_set(on: bool) -> Result<NicIrqStats, &'static str> {
+    with_net(|n| {
+        if !n.present {
+            return Err("no supported NIC");
+        }
+        if on {
+            n.dev.enable_irq()?;
+        } else {
+            n.dev.disable_irq();
+        }
+        Ok(n.dev.irq_stats())
+    })
+}
+
+pub fn nic_irq_reset() {
+    crate::e1000::reset_irq_stats();
+}
+
+/// Parser/classifier bounds self-test for the TX/RX checksum offload paths.
+/// This does not touch a device and never claims hardware validation.
+pub fn offload_selftest() -> (u32, u32) {
+    crate::e1000::offload_selftest()
 }
 
 /// IPv4 fragmentation/reassembly counters plus the current active-datagram
@@ -4966,6 +5025,13 @@ fn tcp_queue_send(n: &mut NetState, i: usize, data: &[u8]) -> usize {
 }
 
 fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
+    handle_udp_csum(n, src, dst, data, RxCsum::Unknown)
+}
+
+/// UDP entry with an optional hardware RX verdict.  `Good` skips the software
+/// pseudo-header check only for a non-zero IPv4 UDP checksum; `Bad` drops;
+/// `Unknown` keeps the original software validation.
+fn handle_udp_csum(n: &mut NetState, src: u32, dst: u32, data: &[u8], csum: RxCsum) {
     if data.len() < 8 {
         return;
     }
@@ -4975,11 +5041,19 @@ fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     if len < 8 || len > data.len() {
         return;
     }
-    if rd16(data, 6) != 0 {
-        // The pseudo-header destination is the IP destination, which is not
-        // always our unicast address: DHCP replies are broadcast.
-        if pseudo_checksum(src, dst, IP_UDP, len as u16, &data[..len]) != 0 {
-            return;
+    let field = rd16(data, 6);
+    match csum {
+        RxCsum::Bad => return,
+        RxCsum::Good if field != 0 => {}
+        _ => {
+            if field != 0 {
+                // The pseudo-header destination is the IP destination, which
+                // is not always our unicast address: DHCP replies are
+                // broadcast.
+                if pseudo_checksum(src, dst, IP_UDP, len as u16, &data[..len]) != 0 {
+                    return;
+                }
+            }
         }
     }
     let payload = &data[8..len];
@@ -5674,11 +5748,23 @@ fn tcp_receive(n: &mut NetState, family: u8, src: TcpAddr, dst: TcpAddr, data: &
 
 /// IPv4 entry point: header sanity plus the v4 pseudo-header checksum.
 fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
+    handle_tcp_csum(n, src, dst, data, RxCsum::Unknown)
+}
+
+/// TCP entry with an optional hardware RX verdict.  `Good` trusts the device's
+/// validated checksum; `Bad` drops; `Unknown` runs the software check.
+fn handle_tcp_csum(n: &mut NetState, src: u32, dst: u32, data: &[u8], csum: RxCsum) {
     if data.len() < 20 {
         return;
     }
-    if pseudo_checksum(src, dst, IP_TCP, data.len() as u16, data) != 0 {
-        return;
+    match csum {
+        RxCsum::Bad => return,
+        RxCsum::Good => {}
+        RxCsum::Unknown => {
+            if pseudo_checksum(src, dst, IP_TCP, data.len() as u16, data) != 0 {
+                return;
+            }
+        }
     }
     tcp_receive(n, AF_INET, TcpAddr::V4(src), TcpAddr::V4(dst), data);
 }
@@ -5853,6 +5939,10 @@ fn handle_ipv4_fragment(
 }
 
 fn handle_frame(n: &mut NetState, frame: &[u8]) {
+    handle_frame_csum(n, frame, RxCsum::Unknown)
+}
+
+fn handle_frame_csum(n: &mut NetState, frame: &[u8], csum: RxCsum) {
     if frame.len() < 14 {
         return;
     }
@@ -5914,8 +6004,8 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
     }
     match proto {
         IP_ICMP => handle_icmp(n, src, &ip[ihl..total]),
-        IP_UDP => handle_udp(n, src, dst, &ip[ihl..total]),
-        IP_TCP => handle_tcp(n, src, dst, &ip[ihl..total]),
+        IP_UDP => handle_udp_csum(n, src, dst, &ip[ihl..total], csum),
+        IP_TCP => handle_tcp_csum(n, src, dst, &ip[ihl..total], csum),
         _ => {}
     }
 }
@@ -6131,6 +6221,7 @@ pub fn poll() {
     // would cost more than the copy it protects.
     let mut bufs = [[0u8; MAX_FRAME]; RX_BATCH];
     let mut lens = [0usize; RX_BATCH];
+    let mut csums = [RxCsum::Unknown as u8; RX_BATCH];
     'outer: while frames < POLL_BUDGET {
         let batch = with_net(|n| {
             if !n.present {
@@ -6143,7 +6234,9 @@ pub fn poll() {
                     RX_BATCH * MAX_FRAME,
                 )
             };
-            let got = n.dev.poll_batch(flat, MAX_FRAME, RX_BATCH, &mut lens);
+            let got = n
+                .dev
+                .poll_batch_csum(flat, MAX_FRAME, RX_BATCH, &mut lens, &mut csums);
             for i in 0..got {
                 n.rx_packets += 1;
                 n.rx_bytes += lens[i] as u64;
@@ -6155,7 +6248,12 @@ pub fn poll() {
         }
         for i in 0..batch {
             let len = lens[i];
-            with_net(|n| handle_frame(n, &bufs[i][..len]));
+            let csum = match csums[i] {
+                1 => RxCsum::Good,
+                2 => RxCsum::Bad,
+                _ => RxCsum::Unknown,
+            };
+            with_net(|n| handle_frame_csum(n, &bufs[i][..len], csum));
             frames += 1;
             if frames >= POLL_BUDGET {
                 break 'outer;

@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr test-settings \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-ipv6 test-linux test-aslr test-settings \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -779,6 +779,16 @@ test-net-e1000e: $(BIOS_IMG)
 	    --log $(BUILD)/net-e1000e-bios.log \
 	    --screenshot $(BUILD)/net-e1000e-bios.ppm
 
+# e1000e one-vector MSI-X + IPv4 TCP/UDP checksum offload: `irq on|off`
+# polled comparison, offload on/off fallback counters, host pcap checksum
+# verification, raw-socket RX good/bad injection and a malformed-frame bounds
+# pass.  BIOS + UEFI e1000e plus a truthfulness boot on the 82540EM e1000.
+test-net-msix: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== e1000e MSI-X + checksum offload (BIOS+UEFI, TCG)"
+	@set -eu; python3 tests/net/msix_offload_test.py \
+	    --image $(BIOS_IMG) --uefi-image $(UEFI_IMG) --mode both \
+	    --log $(BUILD)/msix-offload.log
+
 # Legacy Realtek RTL8139: explicit -netdev/-device pair, DHCP/ping/HTTP,
 # native socket path and a QEMU monitor link down/up recovery.  BIOS+UEFI.
 test-net-rtl8139: $(BIOS_IMG) $(UEFI_IMG)
@@ -1169,6 +1179,7 @@ help:
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
 	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
+	@echo "  make test-net-msix  e1000e MSI-X + checksum offload (BIOS+UEFI)"
 	@echo "  make test-net-rtl8139 network end-to-end test on QEMU RTL8139 (BIOS+UEFI)"
 	@echo "  make test-net-link  QMP set_link down/up + DHCP recovery (e1000e/virtio)"
 	@echo "  make test-settings settings CLI/store + reboot persistence (BIOS)"
