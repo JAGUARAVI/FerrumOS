@@ -397,6 +397,34 @@ this further and **retract "the content process is idle and blocked"**:
   cannot be made to build its own list, and it does complete the handshake
   anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
 
+**Decisive measurement (2026-11-26): the navigation never reaches any content
+process.**  With both diagnostics armed, the harvested Gecko logs answer the
+question directly rather than by inference from silence:
+
+* The **parent** log (`gfx--main.*`) contains **zero** occurrences of both
+  `file:///disk/window-page.html` and `window-page`.  The UI process never
+  logs the URL at all.
+* The **content** log (`gfx--child.*`) creates `DocumentChannel` objects only
+  for `moz-extension://<uuid>/_generated_background_page.html` — the four
+  built-in extension background pages.  It never sees the `file://` URI, so
+  it never opens the fixture, never builds a document, and never paints one.
+  Its `PresShell::Paint, first paint` belongs to its initial `about:blank`.
+* `nsStreamPump` and `nsPipe` appear **zero** times, so the abort is not in
+  the async-copy stage; there is no stream to copy.
+
+So the earlier phrasing "the content process renders and ships a display
+list but the parent never composites it" was wrong in its first half: the
+content process never gets the document.  The failure is in the **parent's
+process-selection / document-channel creation path**, upstream of both the
+renderer and the compositor.  That also explains why every fix aimed at the
+child (viewport size, fonts, sync IPC, shared memory) changed nothing.
+
+A kernel-side contributor was found and fixed on the way: `prctl` rejected
+`PR_SET_VMA` (Firefox's `about:memory` mapping labels) 92 times per run with
+`EINVAL`, and Gecko maps an unrecognised errno to bare `NS_ERROR_FAILURE` —
+the exact code the load aborts with.  Implementing it did not make the gate
+pass, so it is merged on its own merit, not as the fix.
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
