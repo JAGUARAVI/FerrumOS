@@ -4859,6 +4859,227 @@ pub fn ping6_echo(addr: &[u8; 16], seq: u16, timeout_ms: u32) -> Result<u32, Pin
     }
 }
 
+// ---------------------------------------------------------------------------
+// SYS_PING (109) wire structures and the kernel-mediated probe adapter
+// ---------------------------------------------------------------------------
+//
+// Ring-3 has no raw ICMP socket (native `socket()` rejects it, and the native
+// table has no `sendto`/`recvfrom`), so `ping` is a bounded reachability
+// probe through the already-tested `ping_echo_sized`/`ping6_echo` paths
+// rather than a userspace ICMP stack.  One syscall is one probe: retry policy,
+// the inter-probe interval and Ctrl-C live in userland, where they are
+// visible.
+//
+// Honest limits of this wire response (do not fabricate the missing fields):
+//   * `ttl`/`hop_limit` are 0 — "not reported by this stack".  Transmit
+//     hardcodes TTL/hop limit 64 and `handle_icmp`/`handle_icmp6` never
+//     record the received value, so there is nothing truthful to print.  The
+//     kernel shell's `ttl=64` is a literal, not a measurement.
+//   * `rtt_ms` has 1 ms resolution because `now_ms()` is `pit::uptime_ms()`
+//     and the PIT runs at 1 kHz; a sub-millisecond reply reports 0.
+//   * Reply acceptance is `(seq, payload_len, FNV-1a payload tag)`.  The ICMP
+//     identifier (bytes 4..6) and the reply source address are still not
+//     recorded or checked, so this is not spoof-resistant yet.
+//   * The accepted reply is a single global slot (`NetState::icmp_*`), shared
+//     with the kernel shell's own `ping`.  One probe must therefore run at a
+//     time; that holds today because native ring-3 tasks and the shell are
+//     BSP-pinned and the probe blocks inside the syscall, but it is a real
+//     concurrency limit, not a guarantee of the wire ABI.
+
+/// `SYS_PING` request version.  A caller must set `version` and `size`; the
+/// kernel rejects anything else with `EINVAL` instead of guessing.
+pub const PING_VERSION: u32 = 1;
+/// ICMPv4 echo request (`addr[0..4]` is the destination).
+pub const PING_OP_ECHO_V4: u32 = 0;
+/// ICMPv6 echo request (`addr` is the 16-byte destination).
+pub const PING_OP_ECHO_V6: u32 = 1;
+/// Payload used when `payload_len == 0`, matching `ping_echo`.
+pub const PING_DEFAULT_PAYLOAD: usize = 32;
+/// Probe timeout used when `timeout_ms == 0`.
+pub const PING_DEFAULT_TIMEOUT_MS: u32 = 1000;
+/// Bounds applied to any non-zero `timeout_ms`.
+pub const PING_TIMEOUT_MIN_MS: u32 = 50;
+pub const PING_TIMEOUT_MAX_MS: u32 = 10_000;
+
+// Native errno values carried in `PingResp.err`.  `ENODEV`, `ETIMEDOUT` and
+// `ENETDOWN` already exist in the native table; `ENETUNREACH`,
+// `EHOSTUNREACH` and `EMSGSIZE` were missing and are appended here with the
+// same numbers `docs/SYSCALL_ABI.md` records.  `EMSGSIZE` (-90) matches the
+// value `syscall.rs` already returns for an oversized UDP datagram.
+const PING_EINVAL: i32 = -1;
+const PING_ETIMEDOUT: i32 = -10;
+const PING_ENODEV: i32 = -19;
+const PING_ENETDOWN: i32 = -41;
+const PING_EMSGSIZE: i32 = -90;
+const PING_ENETUNREACH: i32 = -101;
+const PING_EHOSTUNREACH: i32 = -113;
+
+/// `SYS_PING` request (48 bytes).  The design is protocol-versioned so a
+/// future switch to a measurement-bearing receive path is additive.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PingReq {
+    /// `PING_VERSION`.
+    pub version: u32,
+    /// `core::mem::size_of::<PingReq>()`; a mismatch is `EINVAL`.
+    pub size: u32,
+    /// `PING_OP_ECHO_V4` or `PING_OP_ECHO_V6`.
+    pub op: u32,
+    /// Must be 0.  Reserved for future request modifiers.
+    pub flags: u32,
+    /// Caller-owned; must be non-zero so a stale reply cannot alias seq 0.
+    pub seq: u16,
+    /// ICMP data bytes, 8..=`IPV4_MAX_PAYLOAD`; 0 means 32.
+    pub payload_len: u16,
+    /// 0 means `PING_DEFAULT_TIMEOUT_MS`; otherwise clamped to
+    /// `PING_TIMEOUT_MIN_MS..=PING_TIMEOUT_MAX_MS`.
+    pub timeout_ms: u32,
+    /// IPv4 destination in bytes 0..4 (0-padded) or a full IPv6 address.
+    pub addr: [u8; 16],
+    pub _reserved: [u32; 2],
+}
+// 4+4+4+4+2+2+4+16+8 = 48, 4-byte aligned, no padding.
+const _: () = assert!(core::mem::size_of::<PingReq>() == 48);
+
+/// `SYS_PING` response (28 bytes).  `err` mirrors the syscall return value so
+/// a caller can use either; `status` carries the typed `PingError` reason so a
+/// tool never has to translate errno into "link down" vs "no ARP reply".
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PingResp {
+    /// `PING_VERSION`.
+    pub version: u32,
+    /// `core::mem::size_of::<PingResp>()`; 28.
+    pub size: u32,
+    /// 0 on success or a negative native errno.
+    pub err: i32,
+    /// `PingError::wire_code()`; 0 on success.  Stable numbering.
+    pub status: u32,
+    /// Echoed from the accepted reply (the probe's own seq).
+    pub seq: u16,
+    /// Bytes actually quoted; 0 when no reply was accepted.
+    pub payload_len: u16,
+    /// PIT milliseconds; 0 if `err != 0`.
+    pub rtt_ms: u32,
+    /// 0 = not reported by this stack (never a fabricated 64).
+    pub ttl: u8,
+    /// 0 = not reported by this stack.
+    pub hop_limit: u8,
+}
+// 4+4+4+4+2+2+4+1+1 = 28; repr(C) aligns to 4 => exactly 28, no tail padding.
+const _: () = assert!(core::mem::size_of::<PingResp>() == 28);
+
+impl PingResp {
+    /// A fully zeroed response with the version/size stamp filled in, so a
+    /// caller never observes stale bytes from its own buffer.  `err` is the
+    /// reason this response carries no measurement.
+    pub const fn zeroed(err: i32) -> Self {
+        PingResp {
+            version: PING_VERSION,
+            size: core::mem::size_of::<PingResp>() as u32,
+            err,
+            status: 0,
+            seq: 0,
+            payload_len: 0,
+            rtt_ms: 0,
+            ttl: 0,
+            hop_limit: 0,
+        }
+    }
+}
+
+impl PingError {
+    /// Stable wire numbering for `PingResp.status`.  Explicit so reordering
+    /// the enum (or adding a variant) cannot silently renumber the ABI.
+    pub fn wire_code(&self) -> u32 {
+        match self {
+            PingError::NotReady => 1,
+            PingError::LinkDown => 2,
+            PingError::ArpTimeout => 3,
+            PingError::NdpTimeout => 4,
+            PingError::Timeout => 5,
+            PingError::NoRoute => 6,
+            PingError::TooLarge => 7,
+        }
+    }
+
+    /// Native errno for this failure.  The mapping is intentionally lossy:
+    /// `status` is the precise reason, `err` the portable class.
+    fn errno(&self) -> i32 {
+        match self {
+            PingError::NotReady => PING_ENODEV,
+            PingError::LinkDown => PING_ENETDOWN,
+            PingError::ArpTimeout | PingError::NdpTimeout => PING_EHOSTUNREACH,
+            PingError::Timeout => PING_ETIMEDOUT,
+            PingError::NoRoute => PING_ENETUNREACH,
+            PingError::TooLarge => PING_EMSGSIZE,
+        }
+    }
+}
+
+/// Validate and execute one `SYS_PING` probe.  Always returns a complete
+/// response: a rejected request carries `err = EINVAL` and no measurement.
+/// The caller copies this out even when it rejects the request, so the
+/// response buffer can never hold stale bytes.
+pub fn ping_request(req: &PingReq) -> PingResp {
+    let req_size = core::mem::size_of::<PingReq>() as u32;
+    if req.version != PING_VERSION
+        || req.size != req_size
+        || req.flags != 0
+        || req._reserved != [0, 0]
+        || req.seq == 0
+    {
+        return PingResp::zeroed(PING_EINVAL);
+    }
+    if req.op != PING_OP_ECHO_V4 && req.op != PING_OP_ECHO_V6 {
+        return PingResp::zeroed(PING_EINVAL);
+    }
+    let payload_len = if req.payload_len == 0 {
+        PING_DEFAULT_PAYLOAD
+    } else {
+        req.payload_len as usize
+    };
+    let timeout_ms = if req.timeout_ms == 0 {
+        PING_DEFAULT_TIMEOUT_MS
+    } else {
+        req.timeout_ms.clamp(PING_TIMEOUT_MIN_MS, PING_TIMEOUT_MAX_MS)
+    };
+    if req.op == PING_OP_ECHO_V6 && payload_len != PING_DEFAULT_PAYLOAD {
+        // `ping6_echo` has no size parameter; accepting and ignoring the value
+        // would report a 32-byte probe as if it were the requested size.
+        return PingResp::zeroed(PING_EINVAL);
+    }
+    if req.op == PING_OP_ECHO_V4 && !(8..=IPV4_MAX_PAYLOAD).contains(&payload_len) {
+        // Same class `ping_echo_sized` would return (TooLarge), so the typed
+        // reason and the errno agree whether the check happens here or there.
+        let mut rejected = PingResp::zeroed(PING_EMSGSIZE);
+        rejected.status = PingError::TooLarge.wire_code();
+        return rejected;
+    }
+    let measured = if req.op == PING_OP_ECHO_V4 {
+        let ip = u32::from_be_bytes([req.addr[0], req.addr[1], req.addr[2], req.addr[3]]);
+        ping_echo_sized(ip, req.seq, timeout_ms, payload_len)
+    } else {
+        ping6_echo(&req.addr, req.seq, timeout_ms)
+    };
+    let mut resp = PingResp::zeroed(0);
+    resp.seq = req.seq;
+    match measured {
+        Ok(rtt_ms) => {
+            resp.payload_len = payload_len as u16;
+            resp.rtt_ms = rtt_ms;
+            // `ttl`/`hop_limit` deliberately stay 0: the receive path does
+            // not record them, so any other value would be invented.
+            resp
+        }
+        Err(e) => {
+            resp.err = e.errno();
+            resp.status = e.wire_code();
+            resp
+        }
+    }
+}
+
 /// IPv6 diagnostics for the shell: `(rx, tx, drops, answered-echoes)`.
 pub fn ipv6_counters() -> (u64, u64, u64, u64) {
     with_net(|n| (n.ipv6_rx, n.ipv6_tx, n.ipv6_drops, n.icmp6_requests))

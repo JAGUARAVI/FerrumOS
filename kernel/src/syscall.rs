@@ -160,6 +160,13 @@ const SYS_GETCWD: u64 = 107;
 /// 4 KiB granules for the calling address space.  Debug/observability only;
 /// this is the counter that makes a one-way arena visible.
 const SYS_MMAP_INFO: u64 = 108;
+/// `ping(PingReq*, PingResp*)` -> 0 or a negative errno: one kernel-mediated
+/// ICMP/ICMPv6 echo probe.  Deliberately unprivileged — it is a bounded
+/// reachability probe over the stack's own echo client, not a raw ICMP
+/// socket, so it grants no packet-crafting or spoofing primitive (the reply
+/// is one datagram to the address the caller named, and the kernel owns
+/// every header byte).  See docs/SYSCALL_ABI.md.
+const SYS_PING: u64 = 109;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -768,6 +775,7 @@ unsafe fn dispatch_raw(
             SYS_PEERCRED => sys_peercred(a as i32, b, c as usize),
             SYS_NETCTL => sys_netctl(a, b),
             SYS_HOSTNAME => sys_hostname(a, b),
+            SYS_PING => sys_ping(a, b),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -4965,6 +4973,39 @@ unsafe fn sys_hostname(op: u64, ptr: u64) -> i64 {
         }
         _ => EINVAL,
     }
+}
+
+/// `SYS_PING` (109): one kernel-mediated echo probe.
+///
+/// The native table has no raw ICMP socket and no `sendto`/`recvfrom`, so
+/// ring-3 reachability goes through the same `ping_echo_sized`/`ping6_echo`
+/// client the kernel shell uses.  All validation and reason mapping lives in
+/// `net::ping_request`; this handler only moves the two fixed-size structures
+/// across the user boundary.  A malformed request still gets a zeroed
+/// response so the caller can never read stale bytes from its own buffer.
+///
+/// No privilege gate: this is not a socket.  The caller cannot choose any
+/// header field (the kernel owns the ICMP identifier, type, checksum and the
+/// IP header), cannot send to more than the one address it names, and gets
+/// back only `err`/`status`/`seq`/`payload_len`/`rtt_ms`.  There is no
+/// spoofing primitive to gate, unlike a raw socket.
+unsafe fn sys_ping(req_ptr: u64, resp_ptr: u64) -> i64 {
+    use crate::net::{ping_request, PingReq, PingResp};
+    let req: PingReq = match read_user_struct(req_ptr) {
+        Ok(v) => v,
+        Err(e) => {
+            // A bad request pointer has no validated request to probe with;
+            // still publish an explicit zeroed response when possible.
+            let err = e as i32;
+            let _ = copy_struct(resp_ptr, &PingResp::zeroed(err));
+            return e;
+        }
+    };
+    let resp = ping_request(&req);
+    if copy_struct(resp_ptr, &resp).is_err() {
+        return EFAULT;
+    }
+    resp.err as i64
 }
 
 

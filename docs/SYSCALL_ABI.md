@@ -49,7 +49,10 @@ The native ABI has a compact errno space, not the Linux numbering:
 | `-25` | `ENOTTY` |
 | `-29` | `ESPIPE` |
 | `-40` | `ELOOP` |
-| `-41` | `ENETDOWN` (`SYS_NETCTL` DHCP with the carrier down) |
+| `-41` | `ENETDOWN` (`SYS_NETCTL` DHCP with the carrier down; `SYS_PING` link down) |
+| `-90` | `EMSGSIZE` (`SYS_PING` payload over the datagram cap) |
+| `-101` | `ENETUNREACH` (`SYS_PING` no IPv6 source/route) |
+| `-113` | `EHOSTUNREACH` (`SYS_PING` no ARP/NDP reply) |
 
 Filesystem/mount calls also return the Linux-style codes used by the shared
 VFS: `-5 EIO`, `-16 EBUSY`, `-17 EEXIST`, `-28 ENOSPC`, `-30 EROFS`,
@@ -339,7 +342,8 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 106 | `chdir` | path, len | 0 / negative errno |
 | 107 | `getcwd` | buf, len | bytes written (excludes NUL) / ERANGE |
 | 108 | `mmap_info` | `MmapArenaInfo*` (40 B) | 0 / negative errno |
-| 109-127 | *(reserved)* | — | — |
+| 109 | `ping` | `PingReq*` (48 B), `PingResp*` (28 B) | 0 / negative errno |
+| 110-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -393,7 +397,8 @@ principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
 version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
-`109-127` have no assigned native call.
+`109` is the kernel-mediated `ping` probe.  `110-127` have no assigned native
+call.
 
 ## Working directory (106/107)
 
@@ -453,6 +458,66 @@ is 80 B (`version,size,len,flags,name[64]`), `len <= 64`; names allow ASCII
 letters, digits, `-`, `_` and `.`. GET is unprivileged; SET requires
 `euid == 0`. This changes the live value only — `/bin/settings` owns the
 persistent `/disk/etc/ferrum/settings.conf` store.
+
+## Kernel-mediated ping probe (109)
+
+`SYS_PING` is the first native entry that answers "is this address reachable
+right now, and how long did the echo take". Ring-3 cannot send ICMP: native
+`socket()` rejects anything but TCP/UDP, `socket_open_family` refuses
+`SOCK_RAW`, and the native table has no `sendto`/`recvfrom`; `handle_icmp`
+writes replies into global counters rather than a socket ring. A userspace
+ICMP stack would therefore need several new kernel paths *and* would hand an
+unprivileged caller an ICMP-spoofing primitive Linux gates behind
+`CAP_NET_RAW`. Instead the syscall is a thin, bounds-checked adapter over the
+already-tested `net::ping_echo_sized` / `net::ping6_echo` client: route
+selection, ARP/NDP resolution, payload tagging, datagram reassembly checks and
+the typed error taxonomy stay in one place.
+
+**No privilege gate.** This is not a socket and grants no packet-crafting
+primitive: the caller cannot choose the ICMP identifier, type, checksum or any
+IP header field, cannot send to more than the one address it names, and reads
+back only `err`/`status`/`seq`/`payload_len`/`rtt_ms`. Any user may probe any
+address it could already `connect()` to. A future raw-ICMP socket would be the
+`CAP_NET_RAW` surface, and is not this call.
+
+`PingReq` is 48 B
+(`version,size,op,flags,seq,payload_len,timeout_ms,addr[16],reserved[2]`);
+`PingResp` is 28 B
+(`version,size,err,status,seq,payload_len,rtt_ms,ttl,hop_limit`). Both are
+`repr(C)` with a compile-time size assertion, and both carry `version=1` plus
+their own `size`. A malformed request (`version`/`size` mismatch, non-zero
+`flags`/`reserved`, `seq == 0`, unknown `op`) returns `EINVAL` **and still
+writes a zeroed `PingResp`**, so a caller can never read stale bytes from its
+own buffer. A bad request pointer is `EFAULT` with the same zeroed response
+attempted.
+
+| `op` | Name | Behaviour |
+|---:|---|---|
+| 0 | ICMPv4 echo | `payload_len` 8..=8192 (0 means 32); `addr[0..4]` is the dotted quad in presentation order. |
+| 1 | ICMPv6 echo | `addr` is the full 16-byte address. `payload_len` must be 0 or 32 (the v6 path has no size parameter); anything else is `EINVAL` rather than a silently-ignored size. |
+
+`timeout_ms = 0` means 1000; otherwise it is clamped to 50..=10000. One
+syscall is one probe — the retry count, interval and Ctrl-C live in userland
+where they are visible.
+
+`PingResp.err` mirrors the syscall return value. `PingResp.status` carries the
+typed kernel reason with stable numbering, so a tool never has to translate
+errno into "link down" vs "no ARP reply":
+
+| `status` | `PingError` | `err` |
+|---:|---|---|
+| 0 | success | 0 |
+| 1 | `NotReady` | `ENODEV` (-19) |
+| 2 | `LinkDown` | `ENETDOWN` (-41) |
+| 3 | `ArpTimeout` | `EHOSTUNREACH` (-113) |
+| 4 | `NdpTimeout` | `EHOSTUNREACH` (-113) |
+| 5 | `Timeout` | `ETIMEDOUT` (-10) |
+| 6 | `NoRoute` | `ENETUNREACH` (-101) |
+| 7 | `TooLarge` | `EMSGSIZE` (-90) |
+
+Three native errno numbers are appended by this call: `ENETUNREACH` (-101),
+`EHOSTUNREACH` (-113) and `EMSGSIZE` (-90, the value the native UDP send path
+already returns for an oversized datagram).
 
 ## Extended VFS metadata (105)
 

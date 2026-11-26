@@ -590,6 +590,51 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 `ping_cmd`, `ping6_cmd`, `resolve_cmd`, `http_cmd`), `kernel/src/net.rs`
 (`http_get`).
 
+## Native network tools
+
+`/bin/ping` is the first ring-3 networking tool. It is **not** a raw-ICMP
+client: ring-3 cannot open one (native `socket()` accepts only TCP/UDP, and
+the native table has no `sendto`/`recvfrom`), so it issues one `SYS_PING`
+(109) per probe and the kernel answers through its own tested
+`ping_echo_sized`/`ping6_echo` client. `PING_REQ`/`PING_RESP` are 48/28-byte
+versioned structures; see [SYSCALL_ABI.md](SYSCALL_ABI.md#kernel-mediated-ping-probe-109).
+
+```
+ping [-c count] [-s size] [-W timeout_ms] [-i interval_ms] [-6] HOST
+```
+
+Defaults: 4 probes, 32 data bytes, 1000 ms timeout, 1000 ms interval. HOST
+must be a numeric IPv4 or IPv6 literal — there is no userland resolver in
+this binary, and a hostname is rejected (`ping: no userland resolver`) with
+exit 2 rather than being guessed at. Exit status is 0 if at least one reply
+arrived, 1 if none did, and 2 for usage/ABI errors. A kernel `EINVAL` on a
+request this binary built itself is treated as an ABI mismatch (exit 2), not
+as packet loss.
+
+The first line mirrors Linux's `PING host (host) data(icmp) bytes of data.`
+form and states the ICMP message size: 8 header bytes + payload for v4, and
+the 48-byte ICMPv6 envelope for v6.
+
+Honest limits, and what the output does about each:
+
+| Limit | Output |
+|---|---|
+| The stack does not record the received IPv4 TTL / IPv6 hop limit (`handle_icmp`/`handle_icmp6` keep only seq/len/tag; transmit hardcodes 64). | The reply line prints `ttl=?` / `hlim=?`. The kernel shell's `ttl=64` is a literal, not a measurement. |
+| RTT is `pit::uptime_ms()` and the PIT runs at `HZ = 1000`. | Whole milliseconds only: a fast reply prints `time=0 ms`, and `rtt min/avg/max` is whole ms. No decimal digit is ever printed. |
+| Reply acceptance is `(seq, payload_len, FNV-1a payload tag)`; the ICMP identifier (bytes 4..6) and the reply source address are not checked. | Not spoof-resistant. Stated in `ping --help`; see the follow-up below. |
+| No `-I` source pinning beyond what the route selects, no arbitrary payload, no `-f` flood, no broadcast/multicast (the stack refuses multicast transmit). | Stated in `ping --help`. |
+| IPv6 echo has no size parameter; its payload is fixed at 32 bytes. | `-6 -s N` with `N != 32` is a usage error, not a silently ignored size. |
+| The accepted reply is one global slot (`NetState::icmp_*`), shared with the kernel shell's `ping`; one probe at a time. | Not observable today (native tasks and the shell are BSP-pinned and the probe blocks inside the syscall), but it is a limit, not a guarantee. |
+
+`-s` up to 8192 rides the same IPv4 fragmentation path `make test-ipv4-frag`
+proves, so `ping -c 1 -s 4000 10.0.2.2` fragments the request and reassembles
+the reply.
+
+**Follow-up (not done here):** spoof resistance needs `handle_icmp` to record
+the reply source (`net.rs:4090-4097`) and `ping_echo_sized` to require that
+source *and* the echo identifier, not only `(seq, len, tag)`. Recording the
+received TTL/hop limit is the same five-line change in the receive path.
+
 ## USB WiFi: AR9271 / ath9k_htc M0
 
 Status: **M0 scaffold; hardware-blocked.** The driver claims the AR9271 USB
