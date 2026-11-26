@@ -162,14 +162,62 @@ int main(int argc, char **argv)
          * start its render loop?" -- the question the kernel-side IPC trace
          * cannot answer, because the content leader's own syscall mix is an
          * idle event loop (clock_gettime + futex + epoll_wait) whether or not
-         * a layout ever happened.  Every module name below was checked to
-         * exist as a string in this libxul build; an unknown module name is
-         * silently ignored by NSPR, which would make a missing module look
-         * like a silent code path. */
+         * a layout ever happened.
+         *
+         * The names below are the LazyLogModule names this libxul build
+         * actually registers, checked against the Firefox 160.0.1 sources:
+         *
+         *   DocumentChannel   netwerk/ipc/DocumentLoadListener.cpp + the
+         *                     DocumentChannel{Parent,Child} actors.  Logs
+         *                     "DocumentLoadListener [%p] OpenDocument
+         *                     [uri=%s]", "Open failed ...", "Disconnect",
+         *                     "TriggerRedirectToRealChannel" and
+         *                     "RedirectToRealChannelFinished".  This is the
+         *                     parent-side step that turns a navigation into
+         *                     a document in a content process, and it is the
+         *                     only module that can name the failing step
+         *                     between "the URL bar committed" and "the child
+         *                     swapped documents".
+         *   DocLoader          uriloader/base/nsDocLoader.cpp.  Logs
+         *                     "OnStartRequest"/"OnStopRequest ... status=%u",
+         *                     "load group", "Is now idle" and "Firing load
+         *                     event" -- i.e. whether a load *finished*.
+         *   ProcessIsolation   dom/ipc/ProcessIsolation.cpp.  Logs the
+         *                     remote-type decision and the reasons a process
+         *                     switch was refused.
+         *   Process            dom/ipc/ContentParent.cpp.  Logs
+         *                     "GetNewOrUsedProcess for type %s" and
+         *                     "Launching new process immediately for type %s",
+         *                     which says whether a file:// load ever asked
+         *                     for a content process at all.
+         *   ipc                ipc/glue/MessageChannel.cpp.  Logs the send and
+         *                     receive sequence numbers, so a message that the
+         *                     parent sent but the child never dispatched is
+         *                     distinguishable from one that was never sent.
+         *   BrowsingContext    docshell/base/BrowsingContext.cpp.  Logs
+         *                     navigation/commit state changes.
+         *
+         * `DocumentLoad`, `Navigation` and `BrowserChild` are NOT registered
+         * module names in this build even though their text appears as a
+         * debug tag elsewhere; NSPR silently ignores an unknown name, so a
+         * silent module proves nothing.  They were replaced above.
+         *
+         * `PresShell` does not log DoReflow in a release build (the reflow
+         * logs are textperf, a separate module), so "no reflow line" is not
+         * evidence by itself; the load begin/load done pair is.
+         *
+         * `CSMLog` (dom/security/nsContentSecurityManager.cpp) is the last
+         * link when the replacement channel's `AsyncOpen` /
+         * `CompleteRedirectSetup` fails: `nsBaseChannel::AsyncOpen` runs
+         * `doContentSecurityCheck` first, and that is where a content-process
+         * `file://` document open can be refused.  Without it the content log
+         * ends at `DocumentChannel ShutdownListeners [..., status=80004005]`
+         * and the cause is invisible. */
         put("MOZ_LOG",
-            "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5,"
-            "nsDocShell:5,PresShell:5,DocumentLoad:5,Navigation:5,"
-            "nsRefreshDriver:5,BrowserChild:5");
+            "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,"
+            "nsDocShell:5,PresShell:5,nsRefreshDriver:5,"
+            "DocumentChannel:5,DocLoader:5,ProcessIsolation:5,Process:5,"
+            "ipc:4,BrowsingContext:5,CSMLog:5");
         put("MOZ_LOG_FILE", "/tmp/cache/gfx-%PID%.log");
     }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");
