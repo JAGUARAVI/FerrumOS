@@ -1782,6 +1782,9 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         (*t).pgid = pid;
         (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
+        // This path builds its own stack (and passes no environment), so its
+        // command line is recorded from the same `argv_buf` it installed.
+        sched::set_exec_args(pid, &argv_buf[..argc], &[]);
         // Exec-style inheritance: keep non-CLOEXEC descriptors.
         let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         sched::inherit_fd_table(src, t);
@@ -1876,6 +1879,10 @@ unsafe fn create_linux_task(
     sched::set_abi(pid, ABI_LINUX);
     inherit_personality(pid, parent);
     ns_register_task(pid);
+    // `img.args` was recorded from the exact vectors `build_stack` installed
+    // for this image, so the child's `/proc/<pid>/{cmdline,environ}` describe
+    // what it really started with.  Linux replaces them on the next exec.
+    sched::set_exec_args_record(pid, &img.args);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
         // A native parent can spawn a Linux child (SYS_SPAWN_LINUX).  The
@@ -2084,6 +2091,10 @@ pub unsafe fn spawn_dynamic_ex(
         (*t).pgid = pid;
         (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
+        // `use_env` is what `build_stack` really installed (the caller's
+        // environment or the default LD_LIBRARY_PATH), so `environ` reports
+        // the child's real environment.
+        sched::set_exec_args(pid, argv, use_env);
         sched::inherit_fd_table(src, t);
     }
     cpu::restore_flags(flags);
@@ -6205,8 +6216,10 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
 }
 
 /// Executable path recorded by the most recent Linux `execve`/spawn.  This is
-/// the live source for `/proc/self/exe`, `cmdline` and the process name; argv
-/// and environ are not retained by the kernel.
+/// the live source for `/proc/self/exe` and the process name.  The command
+/// line and environment live in the per-slot `sched::EXEC_ARGS` record
+/// instead, because `/proc/<pid>/cmdline` must describe the
+/// *target* task and a global path only describes the one that ran last.
 pub(crate) fn proc_exe_path() -> &'static [u8] {
     unsafe {
         if LINUX_EXE_PATH_LEN == 0 {
@@ -21526,6 +21539,9 @@ unsafe fn do_fork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
+        // fork keeps the current image, so the child's command line and
+        // environment are the parent's until it execs.
+        sched::inherit_exec_args(pid, (*cur).id);
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
@@ -21618,6 +21634,9 @@ unsafe fn do_vfork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
+        // vfork shares the parent's image until it execs, so it inherits the
+        // same command line/environment record.
+        sched::inherit_exec_args(pid, (*cur).id);
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
@@ -21772,6 +21791,14 @@ struct NewImage {
     brk: u64,
     brk_limit: u64,
     mmap_next: u64,
+    /// Bounded copy of the argument vector and environment `build_stack`
+    /// installed on the new stack, so the creator can publish them to
+    /// `/proc/<pid>/{cmdline,environ}` on the same task record.  It travels
+    /// with the image because the creator is the only place that knows the
+    /// pid (an `execve` replaces them on the caller, a spawn on the child).
+    /// It is recorded *after* this builder appends the default
+    /// `LD_LIBRARY_PATH`, so the file reports what the image really got.
+    args: sched::ExecArgs,
 }
 
 unsafe fn build_exec_image(
@@ -21926,7 +21953,19 @@ unsafe fn build_exec_image(
             if let Ok(p) = core::str::from_utf8(path) {
                 record_exe_path(p);
             }
-            Ok(NewImage { pml4, entry, rsp, brk, brk_limit, mmap_next })
+            // `av`/`ev` are the exact vectors `build_stack` installed above,
+            // including the default LD_LIBRARY_PATH this builder appends, so
+            // /proc/<pid>/cmdline and /proc/<pid>/environ report what the new
+            // image really received rather than a re-derivation.
+            Ok(NewImage {
+                pml4,
+                entry,
+                rsp,
+                brk,
+                brk_limit,
+                mmap_next,
+                args: sched::ExecArgs::pack(&av, &ev),
+            })
         }
         Err(e) => {
             crate::kprintln!("linux: build_exec_image inner result err {}", e);
@@ -22087,6 +22126,10 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).brk = img.brk;
     (*cur).brk_limit = img.brk_limit;
     (*cur).mmap_next = img.mmap_next;
+    // exec replaces the whole image, so the command line and environment are
+    // the new ones, not the predecessor's.  Publishing here (after every
+    // fallible step) keeps a failed exec from rewriting the record.
+    sched::set_exec_args_record((*cur).id, &img.args);
     if newcred != (*cur).cred {
         crate::cred::commit(newcred);
     }
@@ -22521,6 +22564,9 @@ fn sys_clone_common(
             (*child).cred = (*cur).cred;
             (*child).nnp = (*cur).nnp;
             (*child).dumpable = (*cur).dumpable;
+            // A CLONE_THREAD sibling belongs to the same image, so its
+            // command line and environment are the leader's.
+            sched::inherit_exec_args(pid, (*cur).id);
             seccomp_inherit(child, cur);
             caps_inherit(child, cur);
             // A clone child inherits the caller's live FPU state (saving it

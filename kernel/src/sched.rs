@@ -226,6 +226,134 @@ impl FpuState {
 
 static FPU_INIT: FpuState = FpuState::new();
 
+/// Bytes retained per task for the argv block and for the envp block.  Linux
+/// keeps the full strings on the user stack and lets a `read(2)` of
+/// `/proc/<pid>/cmdline` truncate at the caller's buffer size.  This kernel
+/// cannot point the proc entry at the *live* user stack: the image may have
+/// been replaced, and a hostile task could rewrite its stack strings after
+/// `execve`, so `ps`/`pgrep -f` must read the arguments the kernel actually
+/// installed.  A bounded copy in the task record is therefore taken at exec
+/// time.  512 bytes covers a normal shell command line and the first few
+/// environment entries; longer input is truncated at an entry boundary (see
+/// [`ExecArgs::pack`]) and that is a real prefix, never a fabricated string.
+pub const EXEC_ARGS_MAX: usize = 512;
+
+/// One bounded, NUL-separated argv or envp block: every entry followed by
+/// `\0`, exactly the format `/proc/<pid>/{cmdline,environ}` streams.  `len`
+/// is the number of valid bytes in `buf`.
+///
+/// A zero `len` means "this task has no recorded exec": a kernel thread, a
+/// native task, or a slot that has never been used by `execve`/spawn.  Linux
+/// reports zero bytes for those, which is what tells `ps` to fall back to
+/// `comm` instead of showing a fake argument list.
+#[derive(Clone, Copy)]
+pub struct ExecArgs {
+    buf: [u8; EXEC_ARGS_MAX],
+    /// Length of the argv block, which starts at `buf[0]`.
+    argv_len: u16,
+    /// Length of the envp block, which starts at `buf[argv_len]`.
+    envp_len: u16,
+}
+
+impl ExecArgs {
+    pub const fn new() -> Self {
+        ExecArgs {
+            buf: [0; EXEC_ARGS_MAX],
+            argv_len: 0,
+            envp_len: 0,
+        }
+    }
+
+    /// Pack as many whole entries as fit into `buf[at..]`.  A partially
+    /// copied entry would be reported as a different, shorter argument, so the
+    /// block stops before the entry that would overflow: what a reader sees is
+    /// always a true prefix of the real vector.  If even the first entry does
+    /// not fit, nothing is stored rather than 512 bytes that read as an
+    /// argument the process was never given.
+    fn pack_into(buf: &mut [u8], items: &[&[u8]]) -> usize {
+        let mut n = 0usize;
+        for item in items {
+            if n + item.len() + 1 > buf.len() {
+                break;
+            }
+            buf[n..n + item.len()].copy_from_slice(item);
+            n += item.len();
+            buf[n] = 0;
+            n += 1;
+        }
+        n
+    }
+
+    /// Store one exec's vectors.  argv is packed first because every tool that
+    /// reads `/proc/<pid>/cmdline` needs the whole argument list while the
+    /// environment is usually probed for a few names; whatever room is left
+    /// after argv becomes the envp budget.
+    pub fn pack(argv: &[&[u8]], envp: &[&[u8]]) -> Self {
+        let mut r = Self::new();
+        let alen = Self::pack_into(&mut r.buf, argv);
+        let elen = Self::pack_into(&mut r.buf[alen..], envp);
+        r.argv_len = alen as u16;
+        r.envp_len = elen as u16;
+        r
+    }
+
+    /// The recorded environment, or a copy of an existing record's argv.
+    pub fn argv(&self) -> &[u8] {
+        &self.buf[..self.argv_len as usize]
+    }
+
+    pub fn envp(&self) -> &[u8] {
+        let a = self.argv_len as usize;
+        &self.buf[a..a + self.envp_len as usize]
+    }
+
+    /// Drop the record.  Slots are recycled, so a fresh task must never see
+    /// the previous owner's command line.
+    pub fn clear(&mut self) {
+        self.argv_len = 0;
+        self.envp_len = 0;
+    }
+}
+
+/// Per-task exec vector records, indexed by task slot.
+///
+/// These live in their own all-zero array instead of inside [`Task`] on
+/// purpose: `TASKS` has nonzero initialisers (`cred`, `mmap_next`), so it is
+/// emitted into `.data`, and a kilobyte of command-line buffers per slot
+/// would then be copied as part of the kernel *image* on every boot.  An
+/// all-zero static goes to `.bss`, which the loaders zero without storing it:
+/// the same bounded RAM for no image bytes.
+static mut EXEC_ARGS: [ExecArgs; MAX_TASKS] = [const { ExecArgs::new() }; MAX_TASKS];
+
+/// The exec record of one task slot.  `slot` is `Task::id` (the table index),
+/// so a recycled slot always addresses its own record.
+pub unsafe fn exec_args(slot: u32) -> &'static ExecArgs {
+    &EXEC_ARGS[(slot as usize).min(MAX_TASKS - 1)]
+}
+
+/// Publish a new image's vectors on a task slot.  Called at exec/spawn time —
+/// the only point where the kernel holds the exact strings it installed.
+pub unsafe fn set_exec_args(slot: u32, argv: &[&[u8]], envp: &[&[u8]]) {
+    let i = (slot as usize).min(MAX_TASKS - 1);
+    EXEC_ARGS[i] = ExecArgs::pack(argv, envp);
+}
+
+/// Copy a fork/clone child's record from its parent.  Linux keeps argv/envp
+/// across `fork` and `vfork` (the child is the same image) and replaces it on
+/// `execve`, so this is exactly the inheritance rule.
+pub unsafe fn inherit_exec_args(dst: u32, src: u32) {
+    let s = (src as usize).min(MAX_TASKS - 1);
+    let d = (dst as usize).min(MAX_TASKS - 1);
+    EXEC_ARGS[d] = EXEC_ARGS[s];
+}
+
+/// Publish an already-packed record (`NewImage::args`) on a task slot.  The
+/// image builder is the only owner of the packed form; this keeps the
+/// creator's copy free of the vector-of-slices lifetime.
+pub unsafe fn set_exec_args_record(slot: u32, rec: &ExecArgs) {
+    EXEC_ARGS[(slot as usize).min(MAX_TASKS - 1)] = *rec;
+}
+
 #[repr(C, align(64))]
 pub struct Task {
     pub state: u8,
@@ -1652,6 +1780,8 @@ unsafe fn init_task(
     (*t).seccomp = 0;
     (*t).seccomp_filter = 0;
     (*t).sig_state = 0;
+    // A recycled slot must not inherit the previous owner's command line.
+    set_exec_args(slot as u32, &[], &[]);
     // Task slots are recycled, so every per-task field must be reset here: a
     // stale cwd would make a fresh process resolve relative paths in the
     // previous owner's directory.  `cwd == 0` means `/` (see `vfs::cwd_prefix`).

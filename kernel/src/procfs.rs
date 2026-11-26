@@ -14,8 +14,10 @@
 //!
 //! This is deliberately not a general procfs.  Unknown `/proc` paths return
 //! `ENOENT`; writable sysctls, namespaces, cgroups, `/proc/kcore`,
-//! `/proc/self/pagemap`, per-task argv/environ and thread-specific task
-//! directories are not implemented.  See `docs/LINUX_ABI.md`.
+//! `/proc/self/pagemap` and thread-specific task directories are not
+//! implemented.  `cmdline` and `environ` are served from a bounded per-task
+//! copy of the exec vectors (see `sched::ExecArgs`), not from the live user
+//! stack.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
 
@@ -87,6 +89,9 @@ const K_SYS_FS_FILE_MAX: u8 = 47;
 const K_IO: u8 = 48;
 const K_WCHAN: u8 = 49;
 const K_SMAPS_ROLLUP: u8 = 50;
+// `environ` follows the concurrent `io`/`wchan`/`smaps_rollup` additions
+// (48..50).  New classes take 51 and above.
+const K_ENVIRON: u8 = 51;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -167,6 +172,11 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         "stat" => Some(Entry::new(K_STAT, pid)),
         "statm" => Some(Entry::new(K_STATM, pid)),
         "cmdline" => Some(Entry::new(K_CMDLINE, pid)),
+        // `/proc/<pid>/environ`: the environment the image was exec'd with,
+        // in the same `NAME=value\0` form `cmdline` uses.  `ps e`,
+        // `/proc/<pid>/environ` readers and any tool that inspects a child's
+        // environment need it, and it was simply absent.
+        "environ" => Some(Entry::new(K_ENVIRON, pid)),
         // `/proc/<pid>/io`: per-task byte and syscall counts.  `iotop`,
         // `atop`, `pidstat -d` and process supervisors read these; they were
         // absent entirely, so those tools reported nothing rather than zero.
@@ -1145,19 +1155,30 @@ unsafe fn emit_cmdline(e: Entry, out: &mut Sink) -> Result<(), i64> {
     if t.is_null() {
         return Err(ENOENT);
     }
-    // This kernel does not retain argv/envp after exec.  Report the recorded
-    // executable path as argv[0] (Linux's usual first element), or the task
-    // name for tasks without a recorded exec path.
-    if e.pid == self_pid() && !crate::linux::proc_exe_path().is_empty() {
-        let exe = crate::linux::proc_exe_path();
-        out.put(exe);
-        out.put(&[0]);
-        return Ok(());
+    // Report the argv the image was actually exec'd with, recorded at exec
+    // time (`sched::set_exec_args`).  The entries are already NUL separated
+    // with a trailing NUL, which is exactly the proc format, so the bytes are
+    // streamed verbatim through the read-offset `Sink`: a caller reading 8
+    // bytes at a time reassembles the same block as one read.
+    //
+    // A task that never exec'd (kernel thread, native task, or a slot only
+    // just created) has no record and contributes nothing.  That is Linux's
+    // zero-byte answer, and it is what tells `ps` to show `comm` instead of
+    // inventing an argument list from the task name.
+    out.put(sched::exec_args((*t).id).argv());
+    Ok(())
+}
+
+/// `/proc/<pid>/environ`: the environment block the image was exec'd with, in
+/// the same `NAME=value\0` form as `cmdline`.  Same zero-length rule for a
+/// task with no recorded exec; there is deliberately no synthesized `PATH=`
+/// or other filler.
+unsafe fn emit_environ(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
     }
-    let mut name = [0u8; 32];
-    let n = copy_task_name(t, &mut name);
-    out.put(&name[..n]);
-    out.put(&[0]);
+    out.put(sched::exec_args((*t).id).envp());
     Ok(())
 }
 
@@ -1947,6 +1968,7 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_WCHAN => emit_wchan(e, out),
         K_SMAPS_ROLLUP => emit_smaps_rollup(e, out),
         K_CMDLINE => emit_cmdline(e, out),
+        K_ENVIRON => emit_environ(e, out),
         K_MAPS => emit_maps(e, out),
         K_LIMITS => emit_limits(e, out),
         K_MEMINFO => {
