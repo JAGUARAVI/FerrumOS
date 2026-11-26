@@ -497,6 +497,23 @@ impl Term {
         for row in self.scroll.iter_mut() {
             row.resize(cols, Cell::BLANK);
         }
+        // A parked primary screen has to follow the geometry too.  Without
+        // this, resizing the window while `vim` holds the alternate screen
+        // would restore a grid of the old size on exit, and the next
+        // erase_display would index past its rows.
+        if let Some(saved) = self.alt_saved.as_mut() {
+            let mut grid = Vec::with_capacity(rows);
+            for y in 0..rows {
+                let mut row = if y < saved.len() {
+                    saved[y].clone()
+                } else {
+                    blank_row(cols)
+                };
+                row.resize(cols, Cell::BLANK);
+                grid.push(row);
+            }
+            *saved = grid;
+        }
         self.cols = cols;
         self.rows = rows;
         self.cx = self.cx.min(cols - 1);
