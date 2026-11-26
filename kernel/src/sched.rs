@@ -3841,7 +3841,10 @@ unsafe fn reparent_children_locked(pid: u32, gen: u32, deaths: &mut [u32], nd: &
         // `SCHED_LOCK` held and signal delivery takes it.  The caller posts
         // the recorded signals after releasing the lock.
         if (*c).pdeathsig != 0 && (*c).state != TASK_ZOMBIE && *nd < deaths.len() {
-            deaths[*nd] = (*c).id | ((*c).pdeathsig as u32) << 24;
+            // Record the *slot*, not the TID: `task_mut`/`queue_signal` index
+            // the task table by slot, and for a CLONE_THREAD sibling the TID
+            // and the slot are different numbers.
+            deaths[*nd] = (i as u32) | ((*c).pdeathsig as u32) << 24;
             *nd += 1;
             (*c).pdeathsig = 0; // one-shot, as Linux delivers it once
         }

@@ -909,6 +909,14 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     } else {
         count_user_pages((*t).pml4)
     };
+    // `max_rss_pages` is the resident high-water mark.  `getrusage` samples
+    // the live page tables before reporting `ru_maxrss`, and the status file
+    // must do the same: a task that has never called `getrusage` still has
+    // resident memory, and reporting `VmHWM: 0` for it would be a fabricated
+    // zero that also fails the invariant `VmHWM >= VmRSS`.
+    if rss_pages > (*t).max_rss_pages {
+        (*t).max_rss_pages = rss_pages;
+    }
     out.line(format_args!("Name:\t{}\n", name));
     out.line(format_args!("Umask:\t{:04o}\n", cred.umask));
     out.line(format_args!(

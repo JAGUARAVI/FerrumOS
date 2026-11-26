@@ -17129,21 +17129,23 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
     let stats = crate::pmm::stats();
     let mut si = [0u8; 112];
     si[0..8].copy_from_slice(&(crate::pit::uptime_ms() / 1000).to_le_bytes());
-    // `loads[0..3]` are the real exponentially decaying runnable averages in
-    // Linux's SI_LOAD_SHIFT (16) fixed point, scaled from the scheduler's
-    // FSHIFT (11) representation.  They used to be deliberately zero because
-    // no sampling existed; now the scheduler samples every 5 s with Linux's
-    // own constants, so GLIBC's `getloadavg`, `top`, `htop` and psutil read a
-    // figure with the same meaning and time constants as on Linux.  A load of
-    // 1.00 reports as 1<<16 = 65536, exactly as Linux does.
+    // `loads[0..3]` are the real exponentially decaying runnable averages.
+    // Linux's struct is `unsigned long loads[3]` at offset 8 on x86_64, so
+    // each entry is **8 bytes**: writing 4 bytes at offset 16 (as an earlier
+    // version of this code did) left `loads[1]`/`loads[2]` half-written and
+    // scribbled over the `totalram`/`freeram` region, which is how `sysinfo`
+    // came back with `loads[1] = 73117523312384`.
+    //
+    // Units are `avenrun[i] << SI_LOAD_SHIFT` with SI_LOAD_SHIFT = 16, which
+    // is exactly what `getloadavg(3)` divides by.  The stored averages are
+    // fixed point with FSHIFT 11, so the conversion is a left shift by 5.
     {
         let la = sched::loadavg_milli();
         for i in 0..3 {
-            // milli -> FIXED_1(11) -> SI_LOAD_SHIFT(16): shift up by 5 after
-            // converting the milli-thousandths back to the fixed value.
+            // milli-thousandths -> FSHIFT 11 fixed -> SI_LOAD_SHIFT 16.
             let fixed11 = (la[i] as u64) * ((1u64 << 11) / 1000);
-            let fixed16 = (fixed11 << (16 - 11)).min(u32::MAX as u64) as u32;
-            si[16 + i * 4..20 + i * 4].copy_from_slice(&fixed16.to_le_bytes());
+            let fixed16 = (fixed11 << (16 - 11)).min(u64::MAX >> 1);
+            si[8 + i * 8..16 + i * 8].copy_from_slice(&fixed16.to_le_bytes());
         }
     }
     si[32..40].copy_from_slice(&stats.total.to_le_bytes());
