@@ -86,6 +86,7 @@ const K_SYS_FS_DIR: u8 = 46;
 const K_SYS_FS_FILE_MAX: u8 = 47;
 const K_IO: u8 = 48;
 const K_WCHAN: u8 = 49;
+const K_SMAPS_ROLLUP: u8 = 50;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -174,6 +175,10 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         // `ps -o wchan`, `htop` and `top` read it to explain why a process
         // is not running.  It was absent entirely.
         "wchan" => Some(Entry::new(K_WCHAN, pid)),
+        // `/proc/<pid>/smaps_rollup`: whole-address-space memory totals in one
+        // short read.  `ps_mem`, `systemd-cgtop` and container accounting use
+        // it instead of summing every line of `smaps`.
+        "smaps_rollup" => Some(Entry::new(K_SMAPS_ROLLUP, pid)),
         "maps" => Some(Entry::new(K_MAPS, pid)),
         "limits" => Some(Entry::new(K_LIMITS, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
@@ -1075,6 +1080,20 @@ unsafe fn emit_io(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+/// `/proc/<pid>/smaps_rollup`: delegate to the VMA-aware implementation in
+/// `linux.rs`, which already owns the per-address-space mapping table.
+unsafe fn emit_smaps_rollup(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    // A kernel/internal task has no Linux mapping table; an empty rollup is
+    // honest (it has no user mappings), not a fabricated one.
+    let linux_mm = (*t).abi == 1 && (*t).mm_held != 0;
+    crate::linux::proc_smaps_rollup((*t).pml4, linux_mm, out);
+    Ok(())
+}
+
 /// `/proc/<pid>/wchan`.
 ///
 /// On Linux this is the kernel symbol the task is sleeping in.  This kernel
@@ -1918,6 +1937,7 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_STATM => emit_statm(e, out),
         K_IO => emit_io(e, out),
         K_WCHAN => emit_wchan(e, out),
+        K_SMAPS_ROLLUP => emit_smaps_rollup(e, out),
         K_CMDLINE => emit_cmdline(e, out),
         K_MAPS => emit_maps(e, out),
         K_LIMITS => emit_limits(e, out),

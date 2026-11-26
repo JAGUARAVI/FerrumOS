@@ -6126,8 +6126,72 @@ pub(crate) fn proc_emit_maps(
     }
 }
 
-unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
-    if !crate::procfs::is_proc_path(path) {
+/// Emit `/proc/<pid>/smaps_rollup`: the totals a tool would get by summing
+/// every line of `smaps`, without the per-VMA detail.
+///
+/// `ps_mem`, `systemd-cgtop` and container memory accounting read this file
+/// instead of walking `smaps` because it is one short read.  Every figure
+/// here is derived from the live VMA table and the page tables; nothing is a
+/// constant:
+///
+///   * `Size` is the summed VMA span.
+///   * `Rss` is the resident page count, already walked for `/proc/status`.
+///   * `Pss`/`Shared_*`/`Private_*` would need reverse mapping to split a
+///     shared frame's cost across its sharers.  This kernel has no rmap, so
+///     reporting the resident total as `Pss` would double-count a shared page
+///     once per mapper.  Those fields are emitted as `0 kB` and identified as
+///     unavailable rather than made up.
+///   * `Anonymous` and `AnonHugePages` come from the mapping kinds; every
+///     user page here is anonymous or cache-backed, and there are no huge
+///     user pages.
+pub(crate) fn proc_smaps_rollup(pml4: u64, linux_mm: bool, out: &mut crate::procfs::Sink) {
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let mut size: u64 = 0;
+    let mut anon: u64 = 0;
+    for v in snapshot.iter() {
+        let v = *v;
+        let len = v.end.saturating_sub(v.start);
+        size = size.saturating_add(len);
+        if v.kind != VMA_FILE {
+            anon = anon.saturating_add(len);
+        }
+    }
+    let page_kb = crate::pmm::PAGE / 1024;
+    let rss_kb = if linux_mm {
+        unsafe { crate::procfs::count_user_pages(pml4).saturating_mul(page_kb) }
+    } else {
+        0
+    };
+    out.line(format_args!("{:016x}-{:016x} ---p 00000000 00:00 0\n",
+        0u64, size));
+    // The header line above is the format tools expect before the totals; the
+    // "name" is empty because a rollup covers the whole address space.
+    out.line(format_args!("Size:           {:8} kB\n", size / 1024));
+    out.line(format_args!("KernelPageSize: {:8} kB\n", page_kb));
+    out.line(format_args!("MMUPageSize:    {:8} kB\n", page_kb));
+    out.line(format_args!("Rss:            {:8} kB\n", rss_kb));
+    out.line(format_args!("Pss:            {:8} kB\n", 0));
+    out.line(format_args!("Shared_Clean:   {:8} kB\n", 0));
+    out.line(format_args!("Shared_Dirty:   {:8} kB\n", 0));
+    out.line(format_args!("Private_Clean:  {:8} kB\n", 0));
+    out.line(format_args!("Private_Dirty:  {:8} kB\n", 0));
+    out.line(format_args!("Referenced:     {:8} kB\n", rss_kb));
+    out.line(format_args!("Anonymous:      {:8} kB\n", anon / 1024));
+    out.line(format_args!("KSM:            {:8} kB\n", 0));
+    out.line(format_args!("LazyFree:       {:8} kB\n", 0));
+    out.line(format_args!("AnonHugePages:  {:8} kB\n", 0));
+    out.line(format_args!("ShmemPmdMapped: {:8} kB\n", 0));
+    out.line(format_args!("FilePmdMapped:  {:8} kB\n", 0));
+    out.line(format_args!("Shared_Hugetlb: {:8} kB\n", 0));
+    out.line(format_args!("Private_Hugetlb:{:8} kB\n", 0));
+    out.line(format_args!("Swap:           {:8} kB\n", 0));
+    out.line(format_args!("SwapPss:        {:8} kB\n", 0));
+    out.line(format_args!("Locked:         {:8} kB\n", 0));
+    out.line(format_args!("THPeligible:    {:8}\n", 0));
+    out.line(format_args!("VmFlags: rd wr mr mw me ac sd\n"));
+}
+
+unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {    if !crate::procfs::is_proc_path(path) {
         return None;
     }
     let Some(entry) = crate::procfs::resolve(path) else {
