@@ -2724,6 +2724,35 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
 /// destination are replaced; directories are not replaced.  The VFS node
 /// cache is updated so an open node remains valid across the rename.
 pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
+    rename_flags(old, new, RenameMode::Replace)
+}
+
+/// Which `renameat2(2)` variant to perform.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenameMode {
+    /// Plain `rename(2)`: an existing destination is replaced.
+    Replace,
+    /// `RENAME_NOREPLACE`: an existing destination yields `EEXIST`.
+    NoReplace,
+    /// `RENAME_EXCHANGE`: the two names are swapped atomically.
+    Exchange,
+}
+
+/// `renameat2(2)` with the flags this VFS can honour.
+///
+/// `noreplace` is the one rename flag every filesystem can honour without
+/// extra on-disk state: the destination must not exist, and the check must be
+/// atomic with the rename.  It was previously rejected with `EINVAL`, which
+/// broke `mv -n`, `mv -T` and the `renameat2(NOREPLACE)` calls modern
+/// package managers and `systemd`'s atomic-write path rely on.
+///
+/// The atomicity comes free here: the whole VFS tree is protected by one lock
+/// (`nodes_at!`), so testing the destination and moving the entry cannot
+/// interleave with another rename.  `RENAME_EXCHANGE` is implemented as a
+/// three-step swap that is likewise unobservable from outside the lock, with
+/// full rollback if a step fails.
+pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(), Error> {
+    let noreplace = mode == RenameMode::NoReplace;
     let mut sname = [0u8; NAME_MAX];
     let mut dname = [0u8; NAME_MAX];
     let (sp, sname_len) = resolve_parent(old, &mut sname)?;
@@ -2758,6 +2787,19 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
         if dst != idx && !sticky_allows(dp, dst, &auth) {
             return Err(Error::Perm);
         }
+    }
+    // RENAME_NOREPLACE: the caller wants to be told the destination is taken
+    // rather than have it silently replaced.  Test it under the same lock the
+    // move takes, so the answer cannot go stale before the rename.
+    if noreplace {
+        if let Ok(dst) = step_component(dp, dname) {
+            if dst != idx {
+                return Err(Error::Exists);
+            }
+        }
+    }
+    if mode == RenameMode::Exchange {
+        return exchange_entries(sp, sname, dp, dname, idx);
     }
     if sm == 0 {
         // Memfs/initrd tree: only same-directory renames are supported.
@@ -2811,6 +2853,167 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     // and matches the conservative coherency rule in docs/MEMORY.md.
     pagecache_invalidate_node(idx);
     Ok(())
+}
+
+/// Atomic swap for `RENAME_EXCHANGE`.
+///
+/// Both names must already exist; an absent destination is `ENOENT`, which is
+/// what Linux returns (unlike plain `rename`, which creates it).  Caller has
+/// already validated permissions, same-mount and that neither entry is the
+/// mount root.
+///
+/// Memfs swaps the two node records' names in place, which is genuinely
+/// atomic because the lock is held for the whole operation.  A mounted
+/// filesystem has no "swap two directory entries" primitive, so the swap is
+/// done as move-away / move-in / move-back under the same lock, and any
+/// failure is rolled back to the original names before the error is returned.
+/// The intermediate state is not observable by another task because every
+/// path lookup takes the same tree lock.
+unsafe fn exchange_entries(
+    sp: u32,
+    sname: &[u8],
+    dp: u32,
+    dname: &[u8],
+    idx: u32,
+) -> Result<(), Error> {
+    let dst = match step_component(dp, dname) {
+        Ok(d) if d != idx => d,
+        Ok(_) => return Err(Error::InvalidName),
+        Err(Error::NotFound) => return Err(Error::NotFound),
+        Err(e) => return Err(e),
+    };
+    if is_dir(idx) != is_dir(dst) {
+        // Linux requires both names to be of the same type for an exchange.
+        return Err(Error::IsDirectory);
+    }
+    let sm = nodes_at![sp as usize].mount_id;
+    if sm == 0 {
+        // A name swap is just the two node records exchanging names.
+        let cookie = crate::inotify::next_cookie();
+        crate::inotify::notify(sp, crate::inotify::IN_MOVED_FROM, cookie, sname);
+        crate::inotify::notify(dp, crate::inotify::IN_MOVED_FROM, cookie, dname);
+        let a_name = nodes_at![idx as usize].name;
+        let b_name = nodes_at![dst as usize].name;
+        nodes_at![idx as usize].name = b_name;
+        nodes_at![dst as usize].name = a_name;
+        crate::inotify::notify(sp, crate::inotify::IN_MOVED_TO, cookie, &b_name[..b_name_len(&b_name)]);
+        crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, &a_name[..a_name_len(&a_name)]);
+        pagecache_invalidate_node(idx);
+        pagecache_invalidate_node(dst);
+        return Ok(());
+    }
+    if mount::root_node(sm) == Some(idx) || mount::root_node(sm) == Some(dst) {
+        return Err(Error::Busy);
+    }
+    // Three-step swap on a real filesystem.  A scratch name is derived from
+    // the destination so it stays inside the same directory and cannot
+    // collide with a name the caller chose (it is checked and retried).
+    let mut scratch = [0u8; NAME_MAX];
+    let mut scratch_len = 0usize;
+    for attempt in 0u32..8 {
+        let want = match fmt_scratch(&mut scratch, dname, attempt) {
+            Some(n) => n,
+            None => return Err(Error::NameTooLong),
+        };
+        if step_component(dp, &scratch[..want]) == Err(Error::NotFound) {
+            scratch_len = want;
+            break;
+        }
+    }
+    if scratch_len == 0 {
+        return Err(Error::Exists);
+    }
+    let scratch = &scratch[..scratch_len];
+    let sdir = nodes_at![sp as usize].file_id;
+    let ddir = nodes_at![dp as usize].file_id;
+    mount::rename(sm, ddir, dname, ddir, scratch)?;
+    if let Err(e) = mount::rename(sm, sdir, sname, ddir, dname) {
+        // Put the destination back before reporting the failure.
+        let _ = mount::rename(sm, ddir, scratch, ddir, dname);
+        return Err(e);
+    }
+    if let Err(e) = mount::rename(sm, ddir, scratch, sdir, sname) {
+        // Undo the half-swap: destination back to its own name, source back.
+        let _ = mount::rename(sm, ddir, dname, ddir, scratch);
+        let _ = mount::rename(sm, ddir, scratch, ddir, dname);
+        return Err(e);
+    }
+    // Both nodes are now under the other's old name.
+    let a_parent = nodes_at![idx as usize].parent;
+    let a_name = nodes_at![idx as usize].name;
+    let b_parent = nodes_at![dst as usize].parent;
+    let b_name = nodes_at![dst as usize].name;
+    {
+        let n = &mut nodes_at![idx as usize];
+        n.parent = b_parent;
+        n.name = b_name;
+    }
+    {
+        let n = &mut nodes_at![dst as usize];
+        n.parent = a_parent;
+        n.name = a_name;
+    }
+    let cookie = crate::inotify::next_cookie();
+    crate::inotify::notify(sp, crate::inotify::IN_MOVED_FROM, cookie, sname);
+    crate::inotify::notify(dp, crate::inotify::IN_MOVED_FROM, cookie, dname);
+    crate::inotify::notify(sp, crate::inotify::IN_MOVED_TO, cookie, dname);
+    crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, sname);
+    pagecache_invalidate_node(idx);
+    pagecache_invalidate_node(dst);
+    Ok(())
+}
+
+fn a_name_len(name: &[u8; NAME_MAX]) -> usize {
+    name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX)
+}
+
+fn b_name_len(name: &[u8; NAME_MAX]) -> usize {
+    a_name_len(name)
+}
+
+/// Build `.<dest>.ferrum-swap<N>` for the exchange scratch entry.
+fn fmt_scratch(out: &mut [u8; NAME_MAX], dname: &[u8], attempt: u32) -> Option<usize> {
+    let suffix = b".ferrum-swap";
+    let mut n = 0usize;
+    let mut push = |b: u8, n: &mut usize| -> bool {
+        if *n >= NAME_MAX - 8 {
+            return false;
+        }
+        out[*n] = b;
+        *n += 1;
+        true
+    };
+    if !push(b'.', &mut n) {
+        return None;
+    }
+    for &b in dname {
+        if !push(b, &mut n) {
+            return None;
+        }
+    }
+    for &b in suffix {
+        if !push(b, &mut n) {
+            return None;
+        }
+    }
+    let mut digits = [0u8; 4];
+    let mut d = 0usize;
+    let mut v = attempt;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 || d == digits.len() {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        if !push(digits[d], &mut n) {
+            return None;
+        }
+    }
+    Some(n)
 }
 
 // ---------------------------------------------------------------------------

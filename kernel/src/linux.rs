@@ -200,6 +200,7 @@ const EXDEV: i32 = -18;
 const ENODEV: i32 = -19;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
+const ETXTBSY: i32 = -26;
 const ENAMETOOLONG: i32 = -36;
 const ELOOP: i32 = -40;
 const EEXIST: i32 = -17;
@@ -6080,8 +6081,83 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
         return Some(ENOENT as i64);
     };
     if crate::procfs::is_link(entry) {
-        // readlink(2) is the supported access path for the synthetic links;
-        // open-through of /proc/self/exe is not implemented.
+        // `/proc/self/exe` is a magic link, and Linux lets it be *opened*: a
+        // program reopens its own executable to hash it, `readelf`/`gdb` read
+        // it, and some runtimes reopen it after a self-update.  Returning
+        // ENOENT forced every one of those callers to special-case the
+        // syscall's one documented exception.  The link target is the recorded
+        // exec path, so the open is just a normal open of that path with the
+        // caller's flags, done here before the generic VFS lookup.
+        if entry.kind == crate::procfs::EXE_LINK {
+            if flags & O_NOFOLLOW != 0 {
+                return Some(ELOOP as i64);
+            }
+            if entry.pid != crate::procfs::self_pid() {
+                // Only the current process's exe is recorded; another pid's
+                // would need per-task exec paths the kernel does not keep.
+                return Some(ENOENT as i64);
+            }
+            let exe = crate::linux::proc_exe_path();
+            if exe.is_empty() {
+                return Some(ENOENT as i64);
+            }
+            let s = match core::str::from_utf8(exe) {
+                Ok(s) => s,
+                Err(_) => return Some(ENOENT as i64),
+            };
+            let idx = match crate::vfs::lookup_result(s) {
+                Ok(i) => i,
+                Err(e) => return Some(crate::mount::errno(e)),
+            };
+            // Opening your own executable is read-only in practice: the kernel
+            // may have mapped its text from the same inode, and honouring
+            // O_TRUNC/O_WRONLY here would let a process truncate the file it is
+            // executing.  Linux permits the open and relies on the mount's
+            // writability plus ETXTBSY; this kernel has no ETXTBSY accounting,
+            // so refuse the write modes outright rather than allow a
+            // self-destroying truncate.
+            let access = (flags as u32) & fdtable::O_ACCMODE;
+            if access != 0 {
+                return Some(ETXTBSY as i64);
+            }
+            if flags & (O_CREAT | O_EXCL) != 0 {
+                return Some(EINVAL as i64);
+            }
+            if flags & O_DIRECTORY != 0 {
+                return Some(ENOTDIR as i64);
+            }
+            if let Err(e) = crate::vfs::check_node_access(idx, crate::vfs::MAY_READ) {
+                return Some(crate::mount::errno(e));
+            }
+            let table = fd_table();
+            if table.is_null() {
+                return Some(ENOMEM as i64);
+            }
+            let status = (flags as u32)
+                & (fdtable::O_ACCMODE
+                    | O_APPEND as u32
+                    | O_NONBLOCK as u32
+                    | fdtable::O_PATH);
+            let open = fdtable::open_new(crate::pipe::FD_FILE, 0, idx, status);
+            if open.is_null() {
+                return Some(ENOMEM as i64);
+            }
+            let fd_flags = if flags & O_CLOEXEC != 0 {
+                fdtable::FD_CLOEXEC
+            } else {
+                0
+            };
+            return Some(match fdtable::alloc(table, open, fd_flags, fdtable::FD_MIN_ALLOC) {
+                Ok(fd) => fd as i64,
+                Err(e) => {
+                    fdtable::open_put(open);
+                    fd_err(e)
+                }
+            });
+        }
+        // readlink(2) is the supported access path for the remaining synthetic
+        // links (fd/cwd/root); opening through them would need a path rebuild
+        // that also has to honour rename races.
         return Some(if flags & O_NOFOLLOW != 0 {
             ELOOP as i64
         } else {
@@ -13847,10 +13923,24 @@ fn sys_renameat2(r: &LinuxRegs) -> i64 {
 }
 
 fn do_renameat(r: &LinuxRegs, flags: u64) -> i64 {
-    if flags != 0 {
-        // RENAME_NOREPLACE/EXCHANGE/WHITEOUT are not implemented.
+    const RENAME_NOREPLACE: u64 = 1;
+    const RENAME_EXCHANGE: u64 = 2;
+    const RENAME_WHITEOUT: u64 = 4;
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
         return EINVAL as i64;
     }
+    if flags & RENAME_WHITEOUT != 0 {
+        // Overlayfs whiteouts need an on-disk encoding this kernel has no
+        // format for.
+        return EOPNOTSUPP as i64;
+    }
+    let mode = if flags & RENAME_EXCHANGE != 0 {
+        crate::vfs::RenameMode::Exchange
+    } else if flags & RENAME_NOREPLACE != 0 {
+        crate::vfs::RenameMode::NoReplace
+    } else {
+        crate::vfs::RenameMode::Replace
+    };
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -13870,7 +13960,7 @@ fn do_renameat(r: &LinuxRegs, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    match unsafe { crate::vfs::rename_result(old, new) } {
+    match unsafe { crate::vfs::rename_flags(old, new, mode) } {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }

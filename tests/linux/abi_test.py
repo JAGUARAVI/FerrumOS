@@ -836,14 +836,21 @@ def main() -> int:
             transcript.append(out_at)
             for marker in (b"DIR-OK", b"AT-OK", b"PRCTL-OK", b"RUSAGE-OK",
                            b"RUSAGE-CPU", b"RUSAGE-CHILDREN-OK",
-                           b"SYSINFO-OK", b"AT-PROBE-OK"):
+                           b"SYSINFO-OK", b"SYSINFO-LOADS-OK",
+                           b"RENAME2-OK noreplace=EEXIST",
+                           b"RENAME2-OK noreplace-free",
+                           b"RENAME2-OK exchange-swapped",
+                           b"RENAME2-OK exchange-missing=ENOENT",
+                           b"RENAME2-OK whiteout=EOPNOTSUPP",
+                           b"RENAME2-OK unknown-flag=EINVAL",
+                           b"AT-PROBE-OK"):
                 if marker not in out_at:
                     failures.append(
                         f"at probe: {marker.decode()} missing; got:\n"
                         + out_at.decode("utf-8", "replace")[-700:])
             # A RUSAGE-FAIL or SYSINFO-FAIL line means the probe's own
             # assertions rejected a fabricated field; surface it explicitly.
-            for bad in (b"RUSAGE-FAIL", b"SYSINFO-FAIL"):
+            for bad in (b"RUSAGE-FAIL", b"SYSINFO-FAIL", b"RENAME2-FAIL"):
                 if bad in out_at:
                     failures.append(
                         f"at probe: {bad.decode()} reported; got:\n"

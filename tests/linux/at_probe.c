@@ -15,6 +15,20 @@
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
+/* renameat2(2) and its flags are glibc 2.28+ / _GNU_SOURCE territory; the
+ * probe declares them itself so it builds against any host glibc. */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1 << 2)
+#endif
+extern int renameat2(int olddirfd, const char *oldpath, int newdirfd,
+                     const char *newpath, unsigned int flags);
+
 int main(void) {
     int fail = 0;
 
@@ -52,6 +66,107 @@ int main(void) {
         fail++;
     }
     printf("AT-OK\n");
+
+    /* renameat2(2) flag semantics.  All three variants were previously
+     * rejected with EINVAL, which silently broke `mv -n`/`mv -T`, dpkg's
+     * unpack path and systemd's atomic-write helper.  Each assertion below
+     * distinguishes the flags from plain rename, so a regression to "accept
+     * the flag but ignore it" fails here rather than passing. */
+    {
+        int f1 = open("/tmp/rn2-a", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        int f2 = open("/tmp/rn2-b", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (f1 < 0 || f2 < 0) {
+            perror("renameat2 setup");
+            fail++;
+        } else {
+            if (write(f1, "AAA", 3) != 3 || write(f2, "BBB", 3) != 3) {
+                perror("renameat2 write");
+                fail++;
+            }
+        }
+        if (f1 >= 0) close(f1);
+        if (f2 >= 0) close(f2);
+
+        /* NOREPLACE onto an existing name must be EEXIST and must not have
+         * replaced it: a plain rename here would return 0 and clobber b. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-a", AT_FDCWD, "/tmp/rn2-b",
+                      RENAME_NOREPLACE) != -1 || errno != EEXIST) {
+            printf("RENAME2-FAIL noreplace errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("RENAME2-OK noreplace=EEXIST\n");
+        }
+
+        /* NOREPLACE onto a free name must succeed. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-a", AT_FDCWD, "/tmp/rn2-c",
+                      RENAME_NOREPLACE) != 0 || access("/tmp/rn2-c", F_OK) != 0) {
+            printf("RENAME2-FAIL noreplace-free errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("RENAME2-OK noreplace-free\n");
+        }
+
+        /* EXCHANGE must swap contents and leave both names present. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-c", AT_FDCWD, "/tmp/rn2-b",
+                      RENAME_EXCHANGE) != 0) {
+            printf("RENAME2-FAIL exchange errno=%d\n", errno);
+            fail++;
+        } else {
+            char buf[8];
+            int fc = open("/tmp/rn2-c", O_RDONLY);
+            int fb = open("/tmp/rn2-b", O_RDONLY);
+            ssize_t nc = fc >= 0 ? read(fc, buf, sizeof(buf)) : -1;
+            int c_ok = (nc == 3 && memcmp(buf, "BBB", 3) == 0);
+            ssize_t nb = fb >= 0 ? read(fb, buf, sizeof(buf)) : -1;
+            int b_ok = (nb == 3 && memcmp(buf, "AAA", 3) == 0);
+            if (fc >= 0) close(fc);
+            if (fb >= 0) close(fb);
+            if (!c_ok || !b_ok) {
+                printf("RENAME2-FAIL exchange contents c=%d b=%d\n",
+                       c_ok, b_ok);
+                fail++;
+            } else {
+                printf("RENAME2-OK exchange-swapped\n");
+            }
+        }
+
+        /* EXCHANGE against a missing name must be ENOENT, never a create. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-b", AT_FDCWD, "/tmp/rn2-missing",
+                      RENAME_EXCHANGE) != -1 || errno != ENOENT) {
+            printf("RENAME2-FAIL exchange-missing errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("RENAME2-OK exchange-missing=ENOENT\n");
+        }
+
+        /* WHITEOUT is a real overlayfs feature this kernel has no on-disk
+         * encoding for; it must report EOPNOTSUPP rather than fake success. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-b", AT_FDCWD, "/tmp/rn2-w",
+                      RENAME_WHITEOUT) != -1 || errno != EOPNOTSUPP) {
+            printf("RENAME2-FAIL whiteout errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("RENAME2-OK whiteout=EOPNOTSUPP\n");
+        }
+
+        /* An unknown flag bit must be EINVAL, not silently ignored. */
+        errno = 0;
+        if (renameat2(AT_FDCWD, "/tmp/rn2-b", AT_FDCWD, "/tmp/rn2-z", 0x80) != -1 ||
+            errno != EINVAL) {
+            printf("RENAME2-FAIL unknown-flag errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("RENAME2-OK unknown-flag=EINVAL\n");
+        }
+
+        unlink("/tmp/rn2-b");
+        unlink("/tmp/rn2-c");
+    }
 
     char setname[16] = "atprobe";
     char got[16] = {0};

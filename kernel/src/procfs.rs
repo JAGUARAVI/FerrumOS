@@ -50,6 +50,10 @@ const K_FD_LINK: u8 = 14;
 const K_EXE_LINK: u8 = 15;
 const K_CWD_LINK: u8 = 16;
 const K_ROOT_LINK: u8 = 17;
+
+/// Exposed so `linux.rs` can special-case the one synthetic link Linux lets a
+/// process open through (`/proc/self/exe`).
+pub const EXE_LINK: u8 = K_EXE_LINK;
 const K_MOUNTINFO: u8 = 18;
 const K_FILESYSTEMS: u8 = 19;
 const K_PROC_STAT: u8 = 20;
@@ -138,7 +142,7 @@ fn task_exists(pid: u32) -> bool {
     unsafe { sched::task_mut(pid).is_some() }
 }
 
-fn self_pid() -> u32 {
+pub fn self_pid() -> u32 {
     sched::current_tgid()
 }
 
