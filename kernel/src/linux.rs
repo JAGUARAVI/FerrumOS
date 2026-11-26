@@ -4850,6 +4850,203 @@ unsafe fn madvise_willneed(pml4: u64, start: u64, end: u64) {
     }
 }
 
+/// Which file a `MADV_REMOVE` will be applied to, resolved from the mapping
+/// that covers `start`.
+#[derive(Clone, Copy)]
+struct MadvRemoveTarget {
+    node: u32,
+    /// The VMA's file offset at `start`, so the range maps 1:1 to file bytes.
+    file_off: u64,
+    size: u64,
+}
+
+/// Validate and resolve one `MADV_REMOVE` range.
+///
+/// The contract is Linux's: the range must be **shared file-backed** and every
+/// page in it must have a mapping.
+/// * An absent page with no VMA anywhere in the range is `ENOMEM` (Linux's
+///   `madvise_walk_vmas` result for a hole, and for a range that is not
+///   mapped at all).
+/// * An anonymous mapping is `EINVAL`, and a private file mapping is `EACCES`,
+///   matching what Linux 7.0 returns for each (`EINVAL` for anon, `EACCES`
+///   when the mapping is not shared).  A present page whose mapping has no VMA
+///   (a `MAP_SHARED` memfd/DRM object, or a `MAP_SHARED` mapping of a
+///   non-cacheable memfs file) is also `EINVAL`: this kernel has no page-cache
+///   entry to drop and no hole to punch for it.
+/// * The whole range must belong to one file.  Crossing into another object
+///   is `EINVAL` rather than punching two files in one call.
+///
+/// The mapping's `PROT_WRITE` bit is *not* required: Linux accepts a read-only
+/// shared mapping of a writable file and lets the backing write decide.  The
+/// write below runs through the VFS with the caller's credentials, so an
+/// `O_RDONLY` file still fails `EACCES` exactly where Linux does.
+unsafe fn madvise_remove_target(
+    pml4: u64,
+    start: u64,
+    end: u64,
+) -> Result<MadvRemoveTarget, i32> {
+    // Linux checks the mapping kind before walking for holes: an anonymous
+    // mapping is EINVAL even when the range also has a hole in it.  A private
+    // file mapping is EACCES on Linux (measured on 7.0: the accepted shape is
+    // `MAP_SHARED`; a private map fails that test with EACCES).
+    let Some(first) = vma_find(pml4, start) else {
+        return Err(if vmm::walk(pml4, start).is_some() { EINVAL } else { ENOMEM });
+    };
+    match first.kind {
+        VMA_FILE if first.shared => {}
+        VMA_FILE => return Err(EACCES),
+        // Anonymous private and shared-anonymous mappings have no backing
+        // object to punch.  Linux's shared-anon case succeeds because it has
+        // a shmem pager; this kernel's MAP_SHARED|MAP_ANONYMOUS is an eager
+        // refcounted mapping with no pager, so claiming success would be a
+        // lie.  EINVAL is the honest answer for both.
+        _ => return Err(EINVAL),
+    }
+    if !crate::vfs::node_cacheable(first.node) {
+        // A memfs/initrd MAP_SHARED mapping lives in an in-RAM object with no
+        // on-disk file to zero through the VFS write path.
+        return Err(EINVAL);
+    }
+    // Validate the whole range against one snapshot instead of taking the VMA
+    // lock once per page.  The ranges are sorted, so the covering VMA for each
+    // page is found by binary search.
+    let snapshot = vma_snapshot(pml4);
+    let mut va = start;
+    while va < end {
+        let i = snapshot.partition_point(|v| v.start <= va);
+        let v = if i == 0 { None } else {
+            let v = snapshot[i - 1];
+            if va < v.end { Some(v) } else { None }
+        };
+        match v {
+            Some(v) => {
+                if v.kind != VMA_FILE || !v.shared || v.node != first.node
+                    || !crate::vfs::node_cacheable(v.node)
+                {
+                    return Err(EINVAL);
+                }
+            }
+            None => {
+                // An absent page under the VMA is legal: it has no cache
+                // reference and no PTE to drop, and the file bytes there are
+                // already zero.  A present page without a VMA is an
+                // object-backed mapping this call cannot resolve.
+                return Err(if vmm::walk(pml4, va).is_some() { EINVAL } else { ENOMEM });
+            }
+        }
+        va += 4096;
+    }
+    let file_off = first.file_off + (start - first.start);
+    Ok(MadvRemoveTarget { node: first.node, file_off, size: crate::vfs::size(first.node) })
+}
+
+/// `MADV_REMOVE` for a shared file mapping: discard `[start, end)` so later
+/// reads see zeros.
+///
+/// Linux punches a hole with `FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE`, so
+/// the file length does not change and the range reads as zeros.  FerrumFS2
+/// has no sparse block deallocation — its `fallocate(PUNCH_HOLE)` is a
+/// zero-fill through the write path, recorded in `docs/FILESYSTEM.md` — so
+/// this implementation does the same: the bytes are zeroed through the VFS
+/// and the range is dropped from the page cache and the mapping, but the
+/// blocks stay allocated on disk.  It does not claim reclaimed blocks.
+///
+/// Order matters: the write path invalidates the node's cache entries, so the
+/// PTEs are dropped afterwards or a removed page could stay mapped.
+unsafe fn madvise_remove_file(
+    pml4: u64,
+    start: u64,
+    end: u64,
+    target: &MadvRemoveTarget,
+) -> i64 {
+    // Clamp to exactly EOF.  Linux keeps the file size (`FALLOC_FL_KEEP_SIZE`)
+    // and ignores the tail past the last byte; bytes beyond EOF already read
+    // as zero and have nothing to punch.  The clamp is byte-exact on purpose:
+    // `write_node_at_result` grows a file when `offset + len` passes its
+    // current size, so rounding the tail up to a page boundary would extend
+    // a file whose length is not page-aligned.
+    let zero_start = target.file_off.min(target.size);
+    let zero_end = target
+        .file_off
+        .saturating_add(end - start)
+        .min(target.size);
+    if zero_start < zero_end {
+        // Zero in large chunks: every `write_node_at_result` call invalidates
+        // the node's whole page-cache range, so a 4 KiB loop would rescan the
+        // cache once per page.
+        const CHUNK: usize = 1024 * 1024;
+        let zeros = match try_zeroed_vec(CHUNK) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let mut off = zero_start;
+        while off < zero_end {
+            let n = ((zero_end - off) as usize).min(zeros.len());
+            if let Err(e) = crate::vfs::write_node_at_result(target.node, off, &zeros[..n]) {
+                return crate::mount::errno(e);
+            }
+            off += n as u64;
+        }
+    }
+    // Drop the mapped pages so the next read faults and re-reads the file.
+    // Only CACHE leaves belong to this mapping's page-cache reference; any
+    // other page in the range would contradict the VMA check above and is
+    // left alone rather than freed blindly.
+    let mut va = start;
+    while va < end {
+        if let Some(pte) = vmm::walk(pml4, va) {
+            if pte & vmm::CACHE != 0 {
+                if let Some(pa) = vmm::unmap_page(pml4, va) {
+                    crate::vfs::pagecache_put(pa);
+                }
+            }
+        }
+        va += 4096;
+    }
+    0
+}
+
+/// `MADV_DONTNEED`/`MADV_FREE` backing store: drop the pages of `[start, end)`
+/// from this mapping, keeping every VMA and page-table entry that is still
+/// meaningful.
+///
+/// A `SHARED` leaf is left alone on purpose.  Linux's `MADV_DONTNEED` on a
+/// `MAP_SHARED` file mapping does not evict the page-cache page (measured on
+/// Linux 7.0: `mincore` still reports the page resident and the mapping keeps
+/// reading the file's bytes), and memfd/DRM objects own their mapping
+/// references until `munmap`/teardown, so half-dropping one here would leak
+/// or double-free.  Shared-anonymous memory is visible through every mapping
+/// and is zeroed in place instead of discarded.
+///
+/// A private page is discarded and its COW/REF/cache reference released; the
+/// next fault allocates zero or re-reads the file.
+unsafe fn madvise_drop_range(pml4: u64, start: u64, end: u64) {
+    let mut va = start;
+    while va < end {
+        if let Some(pte) = vmm::walk(pml4, va) {
+            if pte & vmm::PRESENT != 0 && pte & vmm::USER != 0 {
+                if pte & vmm::SHARED != 0 {
+                    va += 4096;
+                    continue;
+                }
+                let v = vma_find(pml4, va);
+                if v.map(|v| v.kind == VMA_ANON_SHARED).unwrap_or(false) {
+                    if let Some(pa) = vmm::translate(pml4, va) {
+                        core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
+                    }
+                } else if v.is_some() || pte & (vmm::COW | vmm::REF) != 0 {
+                    if let Some(pa) = vmm::unmap_page(pml4, va) {
+                        release_user_page(pa, pte);
+                    }
+                } else if let Some(pa) = vmm::translate(pml4, va) {
+                    core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
+                }
+            }
+        }
+        va += 4096;
+    }
+}
+
 fn sys_madvise(r: &LinuxRegs) -> i64 {
     let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
         return EINVAL as i64;
@@ -4897,42 +5094,24 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
         | 20 | 21 | 22 | 23 => 0,
         4 | 8 => {
             unsafe {
-                let t = group_task();
-                let pml4 = (*t).pml4;
-                let mut va = start;
-                while va < end {
-                    if let Some(pte) = vmm::walk(pml4, va) {
-                        if pte & vmm::SHARED != 0 { va += 4096; continue; }
-                        let v = vma_find(pml4, va);
-                        if v.map(|v| v.kind == VMA_ANON_SHARED).unwrap_or(false) {
-                            // Shared anonymous memory is visible in every
-                            // mapping; zero in place instead of splitting it.
-                            if let Some(pa) = vmm::translate(pml4, va) {
-                                core::ptr::write_bytes(
-                                    vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
-                            }
-                        } else if v.is_some() || pte & (vmm::COW | vmm::REF) != 0 {
-                            // Private anonymous/file page: discard it and let
-                            // the next fault allocate zero or re-read the
-                            // file.  COW/REF pages release one reference.
-                            if let Some(pa) = vmm::unmap_page(pml4, va) {
-                                release_user_page(pa, pte);
-                            }
-                        } else if let Some(pa) = vmm::translate(pml4, va) {
-                            // Legacy non-VMA anonymous page (stack/brk before
-                            // this change): zero in place.
-                            core::ptr::write_bytes(
-                                vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
-                        }
-                    }
-                    va += 4096;
-                }
+                let pml4 = (*group_task()).pml4;
+                madvise_drop_range(pml4, start, end);
             }
             0
         }
-        // MADV_REMOVE would need to punch a hole in the backing file and make
-        // future accesses fault; that is not implemented honestly yet.
-        9 => EINVAL as i64,
+        // REMOVE: discard a shared file mapping's pages and make the bytes
+        // read as zeros.  Only `MAP_SHARED` page-cache file ranges qualify;
+        // Linux answers EINVAL for anonymous, EACCES for a private file
+        // mapping, and ENOMEM for a hole in the range.
+        9 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                match madvise_remove_target(pml4, start, end) {
+                    Ok(t) => madvise_remove_file(pml4, start, end, &t),
+                    Err(e) => e as i64,
+                }
+            }
+        }
         _ => EINVAL as i64,
     }
 }
@@ -26911,35 +27090,6 @@ const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const MADV_COLD: u64 = 20;
 const MADV_PAGEOUT: u64 = 21;
-
-/// Drop the private pages of `[start, end)` in `pml4`, leaving the VMA and
-/// page tables intact (MADV_DONTNEED semantics).
-unsafe fn madvise_drop_range(pml4: u64, start: u64, end: u64) {
-    let mut va = start;
-    while va < end {
-        if let Some(pte) = vmm::walk(pml4, va) {
-            if pte & vmm::PRESENT != 0 && pte & vmm::USER != 0 {
-                if pte & vmm::SHARED != 0 {
-                    va += 4096;
-                    continue;
-                }
-                let v = vma_find(pml4, va);
-                if v.map(|v| v.kind == VMA_ANON_SHARED).unwrap_or(false) {
-                    if let Some(pa) = vmm::translate(pml4, va) {
-                        core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
-                    }
-                } else if v.is_some() || pte & (vmm::COW | vmm::REF) != 0 {
-                    if let Some(pa) = vmm::unmap_page(pml4, va) {
-                        release_user_page(pa, pte);
-                    }
-                } else if let Some(pa) = vmm::translate(pml4, va) {
-                    core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
-                }
-            }
-        }
-        va += 4096;
-    }
-}
 
 unsafe fn pidfd_task(pidfd: i32, allow_zombie: bool) -> Result<*mut sched::Task, i64> {
     let open = fd_open(pidfd);

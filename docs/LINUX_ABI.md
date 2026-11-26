@@ -127,8 +127,12 @@ Memory-related syscalls are live: `mmap`, `munmap`, `mprotect`, `brk`, `mremap` 
 no `DONTUNMAP`), `mincore`, `mlock`, `mlock2`, `mlockall`, `munlock`, `munlockall`, `madvise`,
 `msync`, `remap_file_pages`, `process_madvise`, `process_mrelease`, `readahead` and `cachestat`.
 `mlock`/`mlock2`/`mlockall` are modeled (accounting/no-op); there is no pinning guarantee. `madvise`
-covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE and related hints, with no
-`MADV_HUGEPAGE`/`MADV_COLLAPSE`. `mremap` grows in place when the following range is free and
+covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE and related hints, with no
+`MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_REMOVE` accepts only a `MAP_SHARED` page-cache file
+mapping, zeroes the range through the VFS write path (FFS2 cannot punch a sparse hole) and drops
+its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES` as on Linux 7.0, while
+`MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager (Linux succeeds
+there). `mremap` grows in place when the following range is free and
 otherwise moves present PTEs; shared mappings and overlapping fixed moves are rejected. Anonymous
 private mappings are demand-paged with zero-fill faults; file-backed mappings are cache-backed
 through the bounded page cache; `MAP_POPULATE` fills without creating private copies. `fork` is
@@ -293,7 +297,8 @@ Recognized-but-unimplemented requests are `EOPNOTSUPP`; unknown requests are `EI
   dumpable target is required (the bounded `PTRACE_MODE_ATTACH_REALCREDS` equivalent).
   Unknown/zombie targets are `ESRCH`, denied targets `EPERM`.
 * `process_madvise` takes a pidfd and up to 1024 iovecs, requires root for another process, and
-  applies destructive advice to self only. `process_mrelease` accepts a SIGKILLed zombie with no
+  applies destructive advice to self only; `MADV_REMOVE` stays `EINVAL` through this path (it is
+  a self-only `madvise` operation here). `process_mrelease` accepts a SIGKILLed zombie with no
   live `CLONE_VM` siblings, drops its user pages and returns 0.
 * `reboot` (see §10), `times`, `getrusage` and `sysinfo` report the PIT/CMOS clocks and
   task-group CPU ticks.
