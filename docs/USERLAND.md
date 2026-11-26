@@ -66,6 +66,7 @@ Core utilities:
 | `du [-s] [-a] PATH...` | bounded recursive disk usage in KiB; `-s` prints only each named total, `-a` prints every file/directory, symlinks are not followed |
 | `mount`, `umount` | list or mount/unmount `SOURCE TARGET [ro]` through the VFS |
 | `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
+| `ping` | native ICMP/ICMPv6 reachability probe over `SYS_PING` (109): `ping [-c count] [-s size] [-W timeout_ms] [-i interval_ms] [-6] HOST`. Numeric literals only (no resolver); prints `ttl=?` because the stack does not report it, and whole-millisecond RTTs because the kernel clock is 1 kHz. See [NETWORKING.md](NETWORKING.md#native-network-tools) |
 | `settings` | native settings CLI/store: `show`, `get`, `set`, `hostname`, `net dhcp|static`, `theme`, `about`, `apply`; see below |
 | `sleep` | seconds, applied in 20 ms chunks so signals stay responsive |
 | `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch` | native file management; see [Basic file tools](#basic-file-tools-and-the-native-editor) |

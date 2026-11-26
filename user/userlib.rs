@@ -45,6 +45,10 @@ pub const SYS_STAT_META: usize = 105;
 /// 108-127 remain reserved.
 pub const SYS_CHDIR: usize = 106;
 pub const SYS_GETCWD: usize = 107;
+/// Kernel-mediated ICMP/ICMPv6 echo probe (`SYS_PING`, 109).  Ring-3 has no
+/// raw ICMP socket; this is one bounded probe through the kernel's own echo
+/// client.  108 is `mmap_info`, so 109 is the first free slot.
+pub const SYS_PING: usize = 109;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -2303,6 +2307,172 @@ pub fn hostname_set(name: &[u8]) -> isize {
     buf.len = name.len() as u32;
     buf.name[..name.len()].copy_from_slice(name);
     unsafe { syscall2(SYS_HOSTNAME, 1, &mut buf as *mut HostnameBuf as usize) }
+}
+
+// ---------------------------------------------------------------------------
+// Ping probe (SYS_PING 109)
+// ---------------------------------------------------------------------------
+//
+// The kernel already owns a complete, tested ICMP/ICMPv6 echo client (route
+// selection, ARP/NDP, payload tagging, reassembly length checks, timeouts and
+// a typed failure reason).  Ring-3 has no raw ICMP socket, so `ping` is one
+// syscall per probe rather than a userspace stack.  The cost is stated in the
+// tool's usage text: no `-I` source pinning beyond what the route picks, no
+// arbitrary payload injection, no flood mode, no broadcast/multicast.
+//
+// Honest limits, mirrored from the kernel:
+//   * `rtt_ms` is whole PIT milliseconds (1 kHz); a sub-millisecond reply is
+//     reported as 0, never as invented precision.
+//   * `ttl`/`hop_limit` are 0 = "not reported by this stack".  The receive
+//     path does not record them; printing 64 would be a fabrication.
+//   * Reply acceptance is `(seq, payload_len, payload tag)`, not the ICMP
+//     identifier or the reply source, so this is not spoof-resistant yet.
+
+pub const PING_VERSION: u32 = 1;
+pub const PING_OP_ECHO_V4: u32 = 0;
+pub const PING_OP_ECHO_V6: u32 = 1;
+/// Payload used when `payload_len == 0`.
+pub const PING_DEFAULT_PAYLOAD: u16 = 32;
+/// Probe timeout used when `timeout_ms == 0`.
+pub const PING_DEFAULT_TIMEOUT_MS: u32 = 1000;
+pub const PING_TIMEOUT_MIN_MS: u32 = 50;
+pub const PING_TIMEOUT_MAX_MS: u32 = 10_000;
+/// Smallest accepted ICMP data length.
+pub const PING_MIN_PAYLOAD: u16 = 8;
+/// Largest accepted ICMP data length (`net::IPV4_MAX_PAYLOAD`).
+pub const PING_MAX_PAYLOAD: u16 = 8192;
+
+/// `PingError` discriminants, as carried in `PingResp.status`.  Stable wire
+/// numbering; 0 means success.
+pub const PING_STATUS_OK: u32 = 0;
+pub const PING_STATUS_NOT_READY: u32 = 1;
+pub const PING_STATUS_LINK_DOWN: u32 = 2;
+pub const PING_STATUS_ARP_TIMEOUT: u32 = 3;
+pub const PING_STATUS_NDP_TIMEOUT: u32 = 4;
+pub const PING_STATUS_TIMEOUT: u32 = 5;
+pub const PING_STATUS_NO_ROUTE: u32 = 6;
+pub const PING_STATUS_TOO_LARGE: u32 = 7;
+
+/// Native errno values appended by `SYS_PING` (`ENODEV`/`ETIMEDOUT`/
+/// `ENETDOWN` already exist above).  Keep in step with
+/// `kernel/src/net.rs::PingError::errno`.
+pub const EMSGSIZE: isize = -90;
+pub const ENETUNREACH: isize = -101;
+pub const EHOSTUNREACH: isize = -113;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PingReq {
+    pub version: u32,
+    pub size: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub seq: u16,
+    pub payload_len: u16,
+    pub timeout_ms: u32,
+    pub addr: [u8; 16],
+    pub _reserved: [u32; 2],
+}
+const _: () = assert!(core::mem::size_of::<PingReq>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PingResp {
+    pub version: u32,
+    pub size: u32,
+    pub err: i32,
+    pub status: u32,
+    pub seq: u16,
+    pub payload_len: u16,
+    pub rtt_ms: u32,
+    pub ttl: u8,
+    pub hop_limit: u8,
+}
+const _: () = assert!(core::mem::size_of::<PingResp>() == 28);
+
+impl PingReq {
+    /// IPv4 echo request.  `payload_len == 0` selects the kernel default
+    /// (32); `timeout_ms == 0` selects 1000 ms.
+    pub const fn echo_v4(addr: [u8; 4], seq: u16, payload_len: u16, timeout_ms: u32) -> Self {
+        PingReq {
+            version: PING_VERSION,
+            size: core::mem::size_of::<PingReq>() as u32,
+            op: PING_OP_ECHO_V4,
+            flags: 0,
+            seq,
+            payload_len,
+            timeout_ms,
+            addr: [addr[0], addr[1], addr[2], addr[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            _reserved: [0, 0],
+        }
+    }
+
+    /// ICMPv6 echo request.  The kernel's v6 path has no size parameter, so
+    /// `payload_len` must be 0 or 32; anything else is `EINVAL` rather than a
+    /// silently-ignored size.
+    pub const fn echo_v6(addr: [u8; 16], seq: u16, timeout_ms: u32) -> Self {
+        PingReq {
+            version: PING_VERSION,
+            size: core::mem::size_of::<PingReq>() as u32,
+            op: PING_OP_ECHO_V6,
+            flags: 0,
+            seq,
+            payload_len: PING_DEFAULT_PAYLOAD,
+            timeout_ms,
+            addr,
+            _reserved: [0, 0],
+        }
+    }
+}
+
+impl PingResp {
+    pub const fn zeroed() -> Self {
+        PingResp {
+            version: PING_VERSION,
+            size: core::mem::size_of::<PingResp>() as u32,
+            err: 0,
+            status: PING_STATUS_OK,
+            seq: 0,
+            payload_len: 0,
+            rtt_ms: 0,
+            ttl: 0,
+            hop_limit: 0,
+        }
+    }
+
+    /// `true` when this response carries a measurement.
+    pub fn ok(&self) -> bool {
+        self.err == 0
+    }
+
+    /// Human-readable reason for a failed probe.  These are the kernel's own
+    /// `PingError` classes, which is why `ping` can say *why* a probe failed
+    /// instead of only `EHOSTUNREACH`.
+    pub fn reason(&self) -> &'static str {
+        match self.status {
+            PING_STATUS_NOT_READY => "networking disabled (no supported NIC)",
+            PING_STATUS_LINK_DOWN => "network link is down",
+            PING_STATUS_ARP_TIMEOUT => "no ARP reply from the destination",
+            PING_STATUS_NDP_TIMEOUT => "no NDP neighbour advertisement",
+            PING_STATUS_TIMEOUT => "no ICMP echo reply",
+            PING_STATUS_NO_ROUTE => "no IPv6 source/route configured",
+            PING_STATUS_TOO_LARGE => "requested payload exceeds the datagram cap",
+            _ => "probe failed",
+        }
+    }
+}
+
+/// One `SYS_PING` probe.  Returns the response's `err` (0 or a negative
+/// native errno); `out` is always fully written, including on a rejected
+/// request.
+pub fn ping_probe(req: &PingReq, out: &mut PingResp) -> isize {
+    unsafe {
+        syscall2(
+            SYS_PING,
+            req as *const PingReq as usize,
+            out as *mut PingResp as usize,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

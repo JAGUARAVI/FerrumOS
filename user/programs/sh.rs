@@ -5679,6 +5679,7 @@ const EXTERNAL_DOCS: &[(&str, &str, &str)] = &[
     ("hostname", "hostname", "print /etc/hostname"),
     ("id", "id", "print uid/gid and resolved names"),
     ("ifconfig", "ifconfig", "report network interface state"),
+    ("ping", "ping [-c N] [-s SIZE] [-W MS] [-i MS] [-6] HOST", "ICMP/ICMPv6 probe (numeric address, no resolver)"),
     ("ls", "ls [-a] [-l] [PATH...]", "list a directory (/bin/ls); -a dotfiles, -l size"),
     ("mount", "mount | mount SOURCE TARGET [ro]", "list or mount a filesystem"),
     ("ps", "ps", "list live tasks"),
