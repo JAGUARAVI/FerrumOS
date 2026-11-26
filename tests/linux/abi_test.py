@@ -302,6 +302,13 @@ def main() -> int:
              "-o", proctabprobe],
             check=True,
         )
+        mprotprobe = os.path.join(work, "mprotect-probe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "mprotect_probe.c"),
+             "-o", mprotprobe],
+            check=True,
+        )
         statxprobe = os.path.join(work, "statxprobe")
         subprocess.run(
             ["gcc", "-O2", "-no-pie",
@@ -505,6 +512,7 @@ def main() -> int:
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
             (proctabprobe, "/bin/proctabprobe"),
+            (mprotprobe, "/bin/mprotect-probe"),
             (statxprobe, "/bin/statxprobe"),
             (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
@@ -698,6 +706,37 @@ def main() -> int:
                 failures.append("demand mmap probe reported a failure")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_dm):
                 failures.append("demand mmap probe did not exit 0")
+
+            # mprotect(2) behaviour and madvise(MADV_REMOVE/MADV_DONTNEED).
+            # Each marker is a behavioural result (a store that landed, a
+            # SIGSEGV that was delivered, a range that read as zeros, RSS that
+            # fell), not merely a return code.
+            q.send("linux /disk/bin/mprotect-probe")
+            out_mp = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_mp)
+            for marker in (
+                b"MPROTECT-RW-OK", b"MPROTECT-SEGV-OK", b"MPROTECT-MAPS-OK",
+                b"MPROTECT-ENOMEM-OK", b"MPROTECT-ENOMEM-MID-OK",
+                b"MPROTECT-EXEC-OK", b"MPROTECT-MAPS-EXEC-OK",
+                b"MPROTECT-NX-OK",
+                b"MPROTECT-REMOVE-ANON-OK", b"MPROTECT-REMOVE-HOLE-OK",
+                b"MPROTECT-REMOVE-UNMAPPED-OK", b"MPROTECT-REMOVE-PRIVATE-OK",
+                b"MPROTECT-REMOVE-SHARED-ANON-OK", b"MPROTECT-REMOVE-RSS-OK",
+                b"MPROTECT-REMOVE-OK", b"MPROTECT-REMOVE-FILE-OK",
+                b"MPROTECT-REMOVE-SIZE-OK", b"MPROTECT-REMOVE-UNALIGNED-OK",
+                b"MPROTECT-DONTNEED-OK",
+                b"MPROTECT RESULT PASS",
+            ):
+                if marker not in out_mp:
+                    failures.append(
+                        "mprotect probe: " + marker.decode() + " missing; got:\n"
+                        + out_mp.decode("utf-8", "replace")[-2000:])
+            if b"MPROTECT-FAIL" in out_mp or b"MPROTECT RESULT FAIL" in out_mp:
+                failures.append(
+                    "mprotect probe reported a failure; got:\n"
+                    + out_mp.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_mp):
+                failures.append("mprotect probe did not exit 0")
 
             q.send("linux /disk/bin/cow-fork")
             out_cow = q.read_until(rb"ferrum:/# ", 240)

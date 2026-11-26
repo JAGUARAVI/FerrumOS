@@ -413,10 +413,18 @@ memory is eager and refcounted because there is no shared-anonymous pager.
 `mincore` walks PTEs and reports `1` for present pages, so untouched
 reservations are non-resident.  `madvise(MADV_DONTNEED)` on a private VMA
 unmaps and releases COW/REF/cache references, so the next touch is zero or
-re-reads the file; a shared cache mapping is left alone.  There is no swap or
-anonymous reclaim, so a touched anonymous page stays resident until `munmap`,
-`madvise` or teardown.  The ELF loader is eager (whole-file read plus copied
-`PT_LOAD`), so large executables are not demand-mapped.
+re-reads the file; a shared cache mapping is left alone (Linux does not evict
+a shared file page on `MADV_DONTNEED` either).  `madvise(MADV_REMOVE)` on a
+`MAP_SHARED` file mapping zeroes `[start, end)` through the VFS write path and
+drops the range's PTEs and cache references, so the bytes read as zeros and
+the range is non-resident afterwards; FFS2 has no sparse block deallocation,
+so the blocks are not reclaimed on disk.  Anonymous, private and
+shared-anonymous mappings are refused (`EINVAL`/`EACCES`, matching Linux on
+7.0 for anonymous and private file maps), and a hole in the range is
+`ENOMEM`.  There is no swap or anonymous reclaim, so a touched anonymous page
+stays resident until `munmap`, `madvise` or teardown.  The ELF loader is eager
+(whole-file read plus copied `PT_LOAD`), so large executables are not
+demand-mapped.
 
 **Evidence:** `kernel/src/linux.rs` (`handle_user_page_fault`,
 `fault_in_page`, `vma_read_page`, `install_fault_page`,
@@ -437,7 +445,7 @@ anonymous reclaim, so a touched anonymous page stays resident until `munmap`,
 | `madvise(NORMAL/RANDOM/SEQUENTIAL)` | sets/clears `VMA_RA_*` flags on every overlapping VMA (whole VMA) |
 | `madvise(WILLNEED)` | batch-fills backing ranges in 512-page chunks; never faults |
 | `madvise(DONTNEED/FREE)` | discards private pages, zeroes shared-anonymous pages in place, no-ops shared cache PTEs, zeroes legacy stack/brk pages in place |
-| `madvise(REMOVE)` | `EINVAL` (hole punching not implemented) |
+| `madvise(REMOVE)` | shared file mappings only: zeroes `[start, end)` through the VFS write path and drops the range's PTEs/cache references, so the range reads as zeros and is non-resident afterwards. Anonymous (`EINVAL`), private file (`EACCES`) and holes (`ENOMEM`) match Linux 7.0; `MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because this kernel has no shmem pager to discard from (Linux succeeds there). FFS2 has no sparse block deallocation, so the bytes are zeroed but blocks are **not** reclaimed on disk |
 | other `madvise` | known-harmless set returns 0; unknown values `EINVAL` |
 
 `brk` is eager: growth maps zeroed pages and records a writable `VMA_ANON`;
@@ -449,7 +457,8 @@ read; writes and fetches are blocked.
 
 **Evidence:** `kernel/src/linux.rs` (`sys_munmap`, `sys_mprotect_inner`,
 `sys_mremap`, `sys_mincore`, `sys_mlock*`, `sys_madvise`),
-`tests/linux/mm_probe.c`, `tests/linux/demand_mmap.c`.
+`tests/linux/mm_probe.c`, `tests/linux/demand_mmap.c`,
+`tests/linux/mprotect_probe.c`.
 
 ## COW fork and page ownership
 
@@ -753,10 +762,13 @@ survives.
   synchronous; no dirty throttling.
 * **No shared-anonymous pager.**  `MAP_SHARED|MAP_ANONYMOUS` is eager and
   refcounted; no shmem object, so it cannot grow lazily or outlive mappings.
-* **No THP or user huge leaves, and no `userfaultfd`, `MADV_REMOVE`, hole
-  punching, `MREMAP_DONTUNMAP` or page-cache large folios.**  Pages are 4 KiB
-  in PMM, page cache and PTE paths; a 2 MiB user leaf would be deep-copied,
-  not COW'd.
+* **No THP or user huge leaves, and no `userfaultfd`, sparse hole punching,
+  `MREMAP_DONTUNMAP` or page-cache large folios.**  Pages are 4 KiB in PMM,
+  page cache and PTE paths; a 2 MiB user leaf would be deep-copied, not COW'd.
+  `MADV_REMOVE` zeroes the range through the VFS write path rather than
+  deallocating blocks, because FFS2 has no sparse extent removal; it also
+  refuses `MAP_SHARED|MAP_ANONYMOUS`, which Linux accepts only because it has a
+  shmem pager.
 * **No NUMA, memory hotplug, memory cgroups, per-mount limits, quotas or
   `posix_fadvise` policy beyond the advices above.**
 * **Runtime-sized 32–128 MiB cache and 256 KiB readahead cap.**  The cache is
