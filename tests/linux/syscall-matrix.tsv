@@ -73,7 +73,7 @@
 69	msgsnd	4	live	sys_msgsnd(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	MSGMAX 8192, positive mtype, blocking on a full byte queue; IPC_NOWAIT EAGAIN
 70	msgrcv	5	live	sys_msgrcv(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	msgtyp 0/positive/negative, MSG_EXCEPT/MSG_COPY/MSG_NOERROR, E2BIG before removal, blocking wake
 71	msgctl	3	live	sys_msgctl(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	IPC_RMID/SET/STAT, MSG_STAT[_ANY]; q_qbytes capped at MSGMNB; IPC_INFO/MSG_INFO EINVAL
-72	fcntl	3	live	sys_fcntl(regs)	dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,firefox_prereq.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c,xproc_memfd.c	direct:dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,firefox_prereq.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c,xproc_memfd.c;required-headless	
+72	fcntl	3	live	sys_fcntl(regs)	at_probe.c,dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,firefox_prereq.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c,xproc_memfd.c	direct:at_probe.c,dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,firefox_prereq.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c,xproc_memfd.c;required-headless	
 73	flock	2	live	sys_flock(regs)	-	-	
 74	fsync	1	live	sys_fsync_common(regs)	pagecache_probe.c,statfs_probe.c	direct:pagecache_probe.c,statfs_probe.c;required-headless	file/FFS/FAT32 flush
 75	fdatasync	1	live	sys_fsync_common(regs)	-	-	alias of fsync on FerrumOS
@@ -316,7 +316,7 @@
 312	kcmp	5	live	sys_kcmp(regs)	procabi_probe.c	direct:procabi_probe.c	FILE/FILES/VM/SIGHAND/FS/IO/SYSVSEM/EPOLL_TFD; same-uid/root; FS/IO return 3 (no ordering)
 313	finit_module	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no module loader (CONFIG_MODULES=n model)
 314	sched_setattr	3	live	sys_sched_setattr(regs)	procabi_probe.c	direct:procabi_probe.c	sched_attr v0 size/flags/policy validation; OTHER/BATCH/IDLE stored and re-bucketed; FIFO/RR/DEADLINE EPERM; no util-clamp
-315	sched_getattr	4	live	sys_sched_getattr(regs)	procabi_probe.c	direct:procabi_probe.c	size min(request,56); policy/nice/flags + util_min 0/util_max 1024; no RT
+315	sched_getattr	4	live	sys_sched_getattr(regs)	abi_gap_probe.c,procabi_probe.c	direct:abi_gap_probe.c,procabi_probe.c	size min(request,56); policy/nice/flags + util_min 0/util_max 1024; no RT
 316	renameat2	5	live	sys_renameat2(regs)	-	-	
 317	seccomp	3	live	sys_seccomp(regs)	sec_probe.c,seccomp_probe.c	direct:sec_probe.c,seccomp_probe.c;required-headless	strict + classic-BPF filter mode; NNP or CAP_SYS_ADMIN gate; ALLOW/ERRNO/KILL/TRAP/LOG; fork/exec inheritance, COW chains, TSYNC/TSYNC_ESRCH; GET_NOTIF_SIZES; no listener fd/user-notif delivery/ptrace-log
 318	getrandom	3	live	sys_getrandom(regs)	random_probe.c	direct:random_probe.c;required-headless	kernel CSPRNG; GRND_NONBLOCK handled; GRND_RANDOM treated as urandom

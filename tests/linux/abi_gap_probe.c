@@ -52,6 +52,9 @@
 #ifndef SYS_sched_getscheduler
 #define SYS_sched_getscheduler 145
 #endif
+#ifndef SYS_sched_getattr
+#define SYS_sched_getattr 315
+#endif
 #ifndef SYS_sched_setscheduler
 #define SYS_sched_setscheduler 144
 #endif
@@ -396,6 +399,50 @@ static void test_sched(void) {
     CHECK(sched_setparam(0, &sp) == 0, "sched_setparam priority 0");
     CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0,
           "sched_setscheduler SCHED_OTHER");
+
+    /* SCHED_BATCH and SCHED_IDLE need no privilege on Linux, and this kernel
+     * grants them for real (lowest nice bucket).  Crucially, the getter must
+     * report back what was set: it used to be hardcoded to SCHED_OTHER, so a
+     * caller could set a policy and read a different one. */
+    CHECK(sched_setscheduler(0, SCHED_BATCH, &sp) == 0,
+          "sched_setscheduler SCHED_BATCH");
+    CHECK(sched_getscheduler(0) == SCHED_BATCH,
+          "sched_getscheduler reports SCHED_BATCH");
+    CHECK(getpriority(PRIO_PROCESS, 0) == 10,
+          "SCHED_BATCH deprioritises the task");
+    CHECK(sched_setscheduler(0, SCHED_IDLE, &sp) == 0,
+          "sched_setscheduler SCHED_IDLE");
+    CHECK(sched_getscheduler(0) == SCHED_IDLE,
+          "sched_getscheduler reports SCHED_IDLE");
+    CHECK(getpriority(PRIO_PROCESS, 0) == 19,
+          "SCHED_IDLE is the lowest bucket");
+    /* sched_getattr must agree with sched_getscheduler for the same task. */
+    {
+        /* Declared locally: this probe builds against whatever host headers
+         * are present, and `struct sched_attr` moved between glibc versions. */
+        struct ferrum_sched_attr {
+            unsigned int size;
+            unsigned int sched_policy;
+            unsigned long long sched_flags;
+            int sched_nice;
+            unsigned int sched_priority;
+            unsigned long long sched_runtime;
+            unsigned long long sched_deadline;
+            unsigned long long sched_period;
+            unsigned int sched_util_min;
+            unsigned int sched_util_max;
+        } attr;
+        memset(&attr, 0, sizeof(attr));
+        if (syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0) {
+            CHECK(attr.sched_policy == SCHED_IDLE,
+                  "sched_getattr agrees with sched_getscheduler");
+        }
+    }
+    /* Restore, so the rest of the probe runs as SCHED_OTHER. */
+    CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0,
+          "sched_setscheduler restore SCHED_OTHER");
+    CHECK(sched_getscheduler(0) == SCHED_OTHER,
+          "sched_getscheduler restored");
 
     sp.sched_priority = 1;
     CHECK_ERR(sched_setparam(0, &sp), EINVAL,

@@ -17171,34 +17171,72 @@ fn sys_sched_getparam(r: &LinuxRegs) -> i64 {
     0
 }
 
-/// `sched_getscheduler(pid)`: FerrumOS only implements the CFS-like
-/// SCHED_OTHER class (`SCHED_NORMAL`, value 0).
+/// `sched_getscheduler(pid)`: report the policy actually in force for the
+/// task, which is what `sched_getattr` already returns.  This used to be a
+/// hardcoded 0 (SCHED_OTHER) even after a successful `sched_setscheduler` to
+/// SCHED_BATCH or SCHED_IDLE, so a caller could set a policy, read it back as
+/// something else, and have no way to notice.
 fn sys_sched_getscheduler(r: &LinuxRegs) -> i64 {
-    match sched_target(r.rdi as i32) {
-        Ok(()) => 0,
-        Err(e) => e,
+    unsafe {
+        let (t, _) = match sched_attr_target(r.rdi as i32) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let slot = (*t).id as usize;
+        SCHED_POLICY[slot] as i64
     }
 }
 
-/// `sched_setscheduler(pid, policy, param)`: SCHED_OTHER with priority 0 is a
-/// no-op success.  Real-time/batch/idle/deadline policies are not implemented
-/// and report EPERM (the same error an unprivileged Linux caller sees for RT);
-/// unknown policy numbers are EINVAL.
+/// `sched_setscheduler(pid, policy, param)`.
+///
+/// SCHED_OTHER, SCHED_BATCH and SCHED_IDLE are all granted, with a real
+/// effect: BATCH and IDLE are the "please deprioritise this" policies that
+/// background indexers and build daemons ask for, and refusing them with
+/// EPERM is not what Linux does (they need no privilege).  This kernel's
+/// scheduler has no separate batch/idle class, so the honest mapping is to
+/// the lowest nice bucket: the task really does run less often, and
+/// `sched_getattr` reports both the policy and that nice value so the caller
+/// can see what it got.
+///
+/// SCHED_FIFO/RR/DEADLINE need a real-time scheduler, which does not exist
+/// here, so they keep reporting EPERM — the same error an unprivileged Linux
+/// caller sees — rather than pretending to install a priority.
 fn sys_sched_setscheduler(r: &LinuxRegs) -> i64 {
-    if let Err(e) = sched_target(r.rdi as i32) {
-        return e;
-    }
-    match r.rsi {
-        0 => {
-            let pml4 = unsafe { (*sched::current()).pml4 };
-            match read_sched_param(pml4, r.rdx) {
-                Ok(0) => 0,
+    unsafe {
+        let (t, _) = match sched_attr_target(r.rdi as i32) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let pml4 = (*sched::current()).pml4;
+        match r.rsi {
+            SCHED_NORMAL => match read_sched_param(pml4, r.rdx) {
+                Ok(0) => {
+                    let slot = (*t).id as usize;
+                    SCHED_POLICY[slot] = SCHED_NORMAL as u32;
+                    0
+                }
                 Ok(_) => EINVAL as i64,
                 Err(e) => e,
-            }
+            },
+            SCHED_BATCH | SCHED_IDLE => match read_sched_param(pml4, r.rdx) {
+                // Both policies require priority 0, exactly as
+                // `sched_get_priority_min` advertises for them.
+                Ok(0) => {
+                    let slot = (*t).id as usize;
+                    SCHED_POLICY[slot] = r.rsi as u32;
+                    let nice = if r.rsi == SCHED_IDLE { 19 } else { 10 };
+                    (*t).nice = nice;
+                    // Re-bucket a queued task so the new class takes effect
+                    // immediately rather than at the next respawn.
+                    sched::set_task_priority(t, sched::priority_for_nice(nice));
+                    0
+                }
+                Ok(_) => EINVAL as i64,
+                Err(e) => e,
+            },
+            SCHED_FIFO | SCHED_RR | SCHED_DEADLINE => EPERM as i64,
+            _ => EINVAL as i64,
         }
-        1 | 2 | 3 | 5 | 6 => EPERM as i64, // FIFO, RR, BATCH, IDLE, DEADLINE
-        _ => EINVAL as i64,
     }
 }
 
