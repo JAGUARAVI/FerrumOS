@@ -248,7 +248,10 @@ ceiling is only paid when that many nodes are concurrently live.
 Growth is a single `kmalloc` of the larger array, a `copy_nonoverlapping` of
 the live range, and one store to republish the base pointer; it happens under
 an `IrqSpinLock` while the caller already holds whatever VFS serialization the
-operation needs.  A failed allocation returns `ENOSPC` with the old table
+operation needs.  Because indices, `used` flags and generations are copied
+verbatim, an open file description still resolves to the same node after a
+doubling; `make test-vfs-dynamic --phase growth` re-reads through a descriptor
+held across 1024 → 8192 entries to prove it.  A failed allocation returns `ENOSPC` with the old table
 fully intact.  The superseded array is not freed, because unlocked readers load
 `NODES_PTR` without a generation to validate; growth is geometric and capped,
 so the retained total is bounded by roughly twice the ceiling in the worst

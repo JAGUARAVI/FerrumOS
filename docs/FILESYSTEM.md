@@ -62,8 +62,9 @@ hard ceiling `MAX_NODES = 262,144` (2^18).  At 440 bytes per `Node` the ceiling 
 when that many nodes are actually live; a default boot stays at the 1024-entry initial allocation.  Growth
 happens under the VFS growth lock: a complete new array is allocated and the live range copied into it
 before a single store republishes the pointer, so indices, `used` flags and generations are preserved
-exactly.  A failed allocation leaves the old table, its capacity and every live node untouched and the
-create reports `ENOSPC` — there is no partial state.  The superseded array is deliberately retained, not
+exactly, so an open file description keeps naming the same node (its pinned generation still matches) and
+its bytes stay readable across a doubling.  A failed allocation leaves the old table, its capacity and every
+live node untouched and the create reports `ENOSPC` — there is no partial state.  The superseded array is deliberately retained, not
 freed, because the VFS reads `NODES_PTR` without a per-read generation and a reader could still hold the
 old base pointer; growth is rare (1024 → 2048 → 4096 …) and capped, so the retained total is bounded by the
 ceiling.
@@ -687,7 +688,7 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
 | `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
-| `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink) and >8 simultaneous mounts |
+| `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
 | `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
 
 The read-only FFS2 script prints seven PASS lines (ATA and partitioned mounts,
