@@ -10,8 +10,16 @@
 
 include!("../userlib.rs");
 
-const PATH_BUF: usize = 128;
+/// `vfs::PATH_MAX`: one component may be 255 bytes, so the old 128-byte
+/// buffer could not spell a legal long name path.
+const PATH_BUF: usize = 512;
 const MAX_ARGS: usize = 16;
+/// Directory entries fetched per `readdir` during a recursive copy.  A v2
+/// `Dirent` is 272 bytes, so 64 entries is 17 KiB per `copy_tree` frame;
+/// recursion is capped at depth 8 (9 frames ≈ 156 KiB of the 2 MiB user
+/// stack).  The old 32-entry window silently copied only a prefix of any
+/// larger directory.
+const MAX_DIRENTS: usize = 64;
 const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 512;
 
@@ -207,14 +215,18 @@ fn copy_tree(src: &[u8], dst: &[u8], depth: usize, files: &mut usize, force: boo
         }
     }
 
-    let mut ents = [Dirent::zeroed(); 32];
+    let mut ents = [Dirent::zeroed(); MAX_DIRENTS];
     let n = readdir(src, &mut ents);
     if n < 0 {
         fail(b"cannot read directory ", src, n);
         return false;
     }
-    let count = (n as usize).min(32);
+    let count = (n as usize).min(MAX_DIRENTS);
     let mut ok = true;
+    if n as usize >= MAX_DIRENTS {
+        fail(b"directory larger than the readdir window under ", src, 0);
+        ok = false;
+    }
     let mut i = 0usize;
     while i < count {
         let name = ents[i].name_bytes();

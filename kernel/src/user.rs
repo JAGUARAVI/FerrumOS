@@ -859,11 +859,22 @@ pub unsafe fn read_user(pml4: u64, va: u64, out: &mut [u8]) -> Result<(), i32> {
     Ok(())
 }
 
-pub unsafe fn read_user_path(pml4: u64, va: u64, len: usize) -> Result<[u8; 128], i32> {
-    if len == 0 || len >= 128 {
+/// Maximum native path text, in bytes, that one syscall argument may carry.
+///
+/// This used to be 128, which was smaller than a single legal path component
+/// (255 bytes) plus a directory prefix, so no user program could ever open a
+/// long FFS2 name even after the VFS learned to store it.  The bound is
+/// `vfs::PATH_MAX` (512) because that is the documented on-disk/filesystem
+/// path ceiling: `resolve_walk` rejects anything longer with `ENAMETOOLONG`
+/// rather than truncating.  The buffer costs 512 bytes of one syscall frame
+/// on a 64 KiB kernel stack.
+pub const PATH_BUF: usize = 512;
+
+pub unsafe fn read_user_path(pml4: u64, va: u64, len: usize) -> Result<[u8; PATH_BUF], i32> {
+    if len == 0 || len >= PATH_BUF {
         return Err(EINVAL);
     }
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; PATH_BUF];
     read_user(pml4, va, &mut buf[..len])?;
     if buf[..len].contains(&0) {
         return Err(EINVAL);

@@ -148,28 +148,37 @@ fn sys_wait(pid: u32) -> isize {
     unsafe { sc1(NR_WAIT, pid as usize) }
 }
 
-/// Must match the kernel/userlib `Dirent` layout exactly: 64-byte name,
-/// a kind byte, seven padding bytes, then a 64-bit size (80 bytes total).
-/// The old 76-byte variant shifted every entry after the first.
+/// Must match the kernel/userlib `Dirent` v2 layout exactly: `char name[256]`,
+/// a kind byte, a version byte, two pad bytes, a `u32` VFS node index, then a
+/// `u64` size (272 bytes total).  v1 was 80 bytes with a 64-byte name; the
+/// stride is part of the wire contract, so this private copy is what keeps a
+/// glob expansion from mis-parsing every entry after the first.
 #[repr(C)]
 struct DirEnt {
-    name: [u8; 64],
+    name: [u8; 256],
     kind: u8,
-    _pad: [u8; 7],
+    version: u8,
+    _pad: [u8; 2],
+    node: u32,
     size: u64,
 }
+
+/// `SYS_READDIR` `max` flag: ask for 272-byte v2 records.  The included
+/// `userlib` already defines `READDIR_V2`; `sys_readdir` below uses it.
 
 impl DirEnt {
     const fn zeroed() -> Self {
         DirEnt {
-            name: [0; 64],
+            name: [0; 256],
             kind: 0,
-            _pad: [0; 7],
+            version: 0,
+            _pad: [0; 2],
+            node: 0,
             size: 0,
         }
     }
     fn name(&self) -> &[u8] {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(64);
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(256);
         &self.name[..n]
     }
 }
@@ -202,7 +211,7 @@ fn sys_readdir(path: &str, out: &mut [DirEnt]) -> isize {
             path.as_ptr() as usize,
             path.len(),
             out.as_mut_ptr() as usize,
-            out.len(),
+            out.len() | READDIR_V2,
         )
     }
 }
@@ -3038,7 +3047,10 @@ impl Shell {
             let mut np = Vec::new();
             for (di, disp) in displays.iter().enumerate() {
                 let dir = &paths[di];
-                let mut ents = [const { DirEnt::zeroed() }; 64];
+                // A v2 `Dirent` is 272 bytes: 32 entries is 8.5 KiB of stack
+                // per glob expansion.  The old 64-entry v1 window was 5 KiB;
+                // this keeps the frame smaller while still covering `/bin`.
+                let mut ents = [const { DirEnt::zeroed() }; 32];
                 let n = sys_readdir(dir, &mut ents);
                 if n <= 0 {
                     continue;
@@ -5667,7 +5679,7 @@ const EXTERNAL_DOCS: &[(&str, &str, &str)] = &[
     ("hostname", "hostname", "print /etc/hostname"),
     ("id", "id", "print uid/gid and resolved names"),
     ("ifconfig", "ifconfig", "report network interface state"),
-    ("ls", "ls [-a] [-l] [PATH...]", "list up to 32 entries per directory; -a dotfiles, -l size"),
+    ("ls", "ls [-a] [-l] [PATH...]", "list a directory (/bin/ls); -a dotfiles, -l size"),
     ("mount", "mount | mount SOURCE TARGET [ro]", "list or mount a filesystem"),
     ("ps", "ps", "list live tasks"),
     ("sh", "sh [-c COMMAND] [-i] [SCRIPT [ARG...]]", "this native POSIX-style shell"),
@@ -6055,10 +6067,11 @@ impl Shell {
         None
     }
 
-    /// Executable names visible in PATH.  The bounded native readdir window
-    /// (32 entries per directory) means this is a real but partial directory
-    /// scan; the EXTERNAL_DOCS names are added independently when present so
-    /// core utilities such as `ls` are always found.
+    /// Executable names visible in PATH.  This scans one bounded readdir
+    /// window (32 × 272-byte v2 `Dirent` = 8.5 KiB) per PATH directory, so a
+    /// directory with more than 32 entries is a real but partial scan; the
+    /// EXTERNAL_DOCS names are added independently when present so core
+    /// utilities such as `ls` are always found.
     fn help_path_commands(&self) -> (Vec<String>, bool) {
         let mut out: Vec<String> = Vec::new();
         for (name, _, _) in EXTERNAL_DOCS {

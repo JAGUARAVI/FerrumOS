@@ -247,7 +247,7 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 13 | `kill` | pid, signal/code | 0 / `-ENOENT` |
 | 14 | `wait` | pid | exit code; reaps child |
 | 15 | `spawn` | path, len, stdout fd (`-1` = console) | pid |
-| 16 | `readdir` | path, len, out, max (<= 4096) | entry count |
+| 16 | `readdir` | path, len, out, max = `READDIR_V2 \| entries` (<= 4096) | entry count |
 | 17 | `stat` | path, len, `FsStat*` | 0 |
 | 18 | `time` | buf, len | bytes of `YYYY-MM-DD HH:MM:SS\n` |
 | 19 | `info` | `SysInfo*` | 0 |
@@ -417,6 +417,12 @@ a joined path longer than the resolver's `WORK_PATH` bound is
 layer still joins `AT_FDCWD` relative paths itself and passes absolute paths
 to the VFS.
 
+The native path argument itself is 1..=511 bytes (`user::PATH_BUF`, matching
+`vfs::PATH_MAX`); it was 127 bytes, which is smaller than one legal 255-byte
+component, so no program could have opened a long FFS2 name.  A path of 512
+bytes or more, or a component of 256 bytes or more, is `EINVAL`/`ENAMETOOLONG`
+at the syscall boundary rather than a shortened path.
+
 ## Network control and hostname (102/103)
 
 `SYS_NETCTL` is the native control plane for the single polled interface. Both
@@ -519,16 +525,54 @@ field order a v0 caller compiles against is still what it sees.
 
 `SYS_READDIR` itself now fills up to `NATIVE_READDIR_MAX` = 4096 entries per
 call (it was capped at 32, which is smaller than the stock `/bin`), in
-sibling order, and copies the array out in 32-entry batches so the kernel
-frame stays fixed. Entries are not resumable across calls: a caller that
-wants more than 4096 entries has to filter by name or use a narrower path.
+sibling order, and copies the array out in 8-entry batches so the kernel
+frame stays fixed.
+
+### `Dirent` v1 -> v2: the 255-byte name
+
+v0/v1 carried `char name[64]`, i.e. 63 usable bytes, while the VFS and
+FerrumFS2 both store 255. A longer name was therefore listed as a truncated
+prefix and could not be opened at all. v2 widens the name to the filesystem
+limit:
+
+| Offset (v1 / v2) | v1 (bytes) | v2 (bytes) |
+|---:|---|---|
+| 0 | `char name[64]` | `char name[256]` |
+| 64 / 256 | `u8 kind` | `u8 kind` |
+| 65 / 257 | `u8 version` (1) | `u8 version` (**2**) |
+| 66 / 258 | `u8 _pad[2]` | `u8 _pad[2]` |
+| 68 / 260 | `u32 node` | `u32 node` |
+| 72 / 264 | `u64 size` | `u64 size` |
+| 80 / 272 | *end* | *end* |
+
+The stride is part of the wire contract, so v2 is **not** selected by
+`version` after the fact; it is selected by the caller. `SYS_READDIR`'s
+`max` argument is `READDIR_V2 | entries`, where `READDIR_V2 = 1 << 31` (far
+above `NATIVE_READDIR_MAX`, so it cannot be mistaken for a count). A caller
+that passes a plain count gets legacy 80-byte v1 records with
+`version == 1`, which is how a v1 consumer keeps working against a v2
+kernel. If that directory contains a name of 64 bytes or more, the v1 call
+returns `ENAMETOOLONG` (-36) instead of writing a truncated record; the v2
+call has no such limit because `name[256]` holds every legal VFS/FFS2 name.
+A v2 consumer that forgets the flag therefore cannot silently mis-parse
+272-byte records: it receives 80-byte v1 records (with `version == 1`) or a
+loud error.
+
+`user/userlib.rs` exposes `DIRENT_VERSION = 2`, `READDIR_V2`, and
+`readdir()` always ORs the flag, so every in-tree program and the SDK's
+`ferrum::fs::read_dir` get full names automatically. `DirentV1` remains
+documented above for a consumer built against the old stride.
 
 `tests/fs/statmeta_test.py` (probe `tests/fs/statmeta_probe.rs`) proves the
-widen end to end on BIOS and UEFI: `Dirent` size/offset invariants, non-zero
-and stable `ino` across two calls, `kind` 0/1/2/3 agreement with the entry
-type, `Dirent.node != 0`, and — when the tree has the dynamic node table — a
->1100-entry directory whose every reported node index is above the old 1024
-boundary.
+widen end to end on BIOS and UEFI: `Dirent` size/offset invariants,
+non-zero and stable `ino` across two calls, `kind` 0/1/2/3 agreement with the
+entry type, `Dirent.node != 0`, and — when the tree has the dynamic node
+table — a >1100-entry directory whose every reported node index is above the
+old 1024 boundary. It also creates a 200-byte and a 255-byte file, lists
+both at full length, reads the 255-byte path back, requires `ENAMETOOLONG`
+for a 256-byte create, and requires the legacy 80-byte `readdir` stride to
+return `ENAMETOOLONG` on that directory instead of truncating.
+`make test-name-max` is the dedicated host-fixture gate.
 
 ## File descriptors and open flags
 
@@ -654,15 +698,25 @@ struct SysInfo {                /* 72 bytes */
     u64 uptime_ms, total_mem, free_mem, used_mem, tsc_hz;
     u32 cpu_count, tasks, fb_width, fb_height, fb_pitch, fb_bpp, gui, _pad;
 };
-/* Dirent layout v1 (SYS_READDIR, 16).  Still 80 bytes; v0 was
-   char name[64]; u8 kind; u8 _pad[7]; u64 size; with the pad bytes always
-   zero, so v1 only reuses bytes a v0 consumer ignored. */
-struct Dirent {                 /* 80 bytes */
-    char name[64];
+/* Dirent layout v2 (SYS_READDIR, 16; 272 bytes).  v0 was
+   char name[64]; u8 kind; u8 _pad[7]; u64 size; (80 bytes) and v1 reused the
+   pad for version/node at the same size.  v2 widens the name to the VFS/FFS2
+   255-byte limit; the stride is selected by READDIR_V2 (1 << 31) in `max`,
+   and a plain count gets the legacy 80-byte v1 records with version == 1. */
+struct Dirent {                 /* 272 bytes */
+    char name[256];             /* NUL-terminated; <= 255 usable bytes */
     u8   kind;                  /* 1 = directory, 0 = anything else */
-    u8   version;               /* 1 here; 0 from a pre-widen kernel */
+    u8   version;               /* 2 here; 1 for a legacy-stride call */
     u8   _pad[2];
-    u32  node;                  /* VFS node index (u16 before the widen) */
+    u32  node;                  /* VFS node index (u32 since the widen) */
+    u64  size;
+};
+struct DirentV1 {               /* 80 bytes, legacy stride */
+    char name[64];
+    u8   kind;
+    u8   version;               /* 1 from this kernel */
+    u8   _pad[2];
+    u32  node;
     u64  size;
 };
 struct FsStat { u64 size; u32 kind; u32 _pad; };          /* 16 bytes, kind 1=dir */

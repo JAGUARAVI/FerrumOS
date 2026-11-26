@@ -8,8 +8,13 @@
 
 include!("../userlib.rs");
 
+/// Directory entries fetched per `readdir`.  A v2 `Dirent` is 272 bytes and
+/// `walk` recurses to depth 32, so 64 entries is 17 KiB per frame; the
+/// worst-case path (33 live frames) stays near 0.6 MiB of the 2 MiB user
+/// stack.  A 32-entry window silently under-reported any large directory.
 const MAX_ENTRIES: usize = 64;
 const MAX_DEPTH: usize = 32;
+/// `vfs::PATH_MAX`; the kernel rejects longer paths with `ENAMETOOLONG`.
 const PATH_MAX: usize = 512;
 
 fn join(dir: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {

@@ -9,7 +9,8 @@
 
 include!("../userlib.rs");
 
-const PATH_BUF: usize = 128;
+/// `vfs::PATH_MAX`: one component may be 255 bytes.
+const PATH_BUF: usize = 512;
 const MAX_ARGS: usize = 16;
 
 const EINVAL_: isize = -22;

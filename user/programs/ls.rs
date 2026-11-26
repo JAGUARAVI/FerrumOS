@@ -1,21 +1,22 @@
 // ls: list directory entries through the native ABI.
 //
 // Supports the common `-a` (include dotfiles) and `-l` (size in bytes) forms.
-// The kernel readdir window is 32 entries, which is the VFS sibling cap; this
-// command never invents a second window or an unbounded scan.
+// The kernel readdir window is 4096 entries; the userland window below is the
+// only limit this command imposes, and it reports truncation explicitly.
 #![no_std]
 #![no_main]
 
 include!("../userlib.rs");
 
-/// Directory entries fetched per `readdir`.  The kernel window is 4096, but a
-/// 4096-entry `Dirent` array is 320 KiB and does not fit the user stack; 512
-/// entries is 40 KiB and covers any realistic directory.  `/bin` alone holds
-/// 90 programs, so the old 32 silently listed only the first 32.
+/// Directory entries fetched per `readdir`.  A v2 `Dirent` is 272 bytes, so
+/// 512 entries is 136 KiB of the 2 MiB user stack and covers any realistic
+/// directory (`/bin` alone holds 100+ programs).  The old 32-entry window
+/// silently listed only the first 32.
 const MAX_ENTS: usize = 512;
 const MAX_PATHS: usize = 16;
-/// Kernel `SYS_*` path arguments are 1..=127 bytes (`user::read_user_path`).
-const PATH_BUF: usize = 128;
+/// Kernel `SYS_*` path arguments are 1..=511 bytes (`user::PATH_BUF`, the
+/// VFS `PATH_MAX`); one component may be 255 bytes.
+const PATH_BUF: usize = 512;
 
 fn is_dot_name(name: &[u8]) -> bool {
     name.first().copied() == Some(b'.')

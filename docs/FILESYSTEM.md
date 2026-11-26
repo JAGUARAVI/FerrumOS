@@ -58,7 +58,9 @@ where `file_id` is an FFS2 inode or FAT directory-entry location.  Lookup keys o
 `/disk` and inode 7 on another FFS2 volume are distinct.
 
 The cache **grows**: it starts at `NODE_CAPACITY_INITIAL = 1024` entries and doubles when full, up to the
-hard ceiling `MAX_NODES = 262,144` (2^18).  At 440 bytes per `Node` the ceiling costs 110 MiB, and only
+hard ceiling `MAX_NODES = 262,144` (2^18).  At 632 bytes per `Node` (the name
+buffer grew from 64 to 256 bytes for the 255-byte VFS/FFS2 name limit) the
+ceiling costs 158 MiB, and only
 when that many nodes are actually live; a default boot stays at the 1024-entry initial allocation.  Growth
 happens under the VFS growth lock: a complete new array is allocated and the live range copied into it
 before a single store republishes the pointer, so indices, `used` flags and generations are preserved
@@ -79,9 +81,10 @@ data until the last reference is released.  Directory order is the filesystem's 
 
 | Limit | Value | Consequence |
 |---|---|---|
-| VFS node-name buffer | 64 bytes | Cached name stores at most 63 bytes; overlong create/rename is `ENAMETOOLONG` |
-| FFS2 on-disk name | 255 bytes | Host tools can create names the VFS displays truncated |
+| VFS node-name buffer | 256 bytes | 255 usable bytes plus NUL; a longer create/rename is `ENAMETOOLONG` |
+| FFS2 on-disk name | 255 bytes | Same limit as the VFS, so every on-disk name is cacheable and listable |
 | Path component | 255 bytes | Longer component is `ENAMETOOLONG` |
+| Path text (`PATH_MAX`) | 512 bytes | Native syscalls accept 1..=511 bytes; longer is `ENAMETOOLONG` |
 | Symlink target / `PATH_MAX` | 512 bytes | FFS2 targets up to 511 bytes |
 | Symlink expansions | 40 | Further expansion is `ELOOP` |
 | Mount point / source | 96 / 24 bytes | Longer mount point is `EINVAL` |
@@ -93,10 +96,13 @@ A relative target starts at the link's parent, an absolute target at `/`. `..` i
 already reached, so crossing a mount root works; at `/` it stays at `/` rather than escaping.  The separate
 textual normalizer used for mount points rejects `..` above `/` with `EINVAL`.
 
-VFS creation cannot address a name over 64 bytes, and cached names hold only 63.  A 255-byte FFS2 host-created
-name can still be opened by path because the walker passes the full component to the mounted filesystem,
-but listings and cache identity see the truncated name.  This is a VFS limitation, not an FFS2 format
-limit.
+VFS creation addresses the same 255-byte names FFS2 stores, so a host-created 200- or 255-byte name is
+listed at full length and can be opened, renamed, copied and unlinked by path.  There is no truncation
+anywhere on this path: a component of 256 bytes or more is `ENAMETOOLONG` at create, rename, lookup and
+`readdir`, never a shortened name.  (Before the name-width fix the VFS held 63 usable bytes while FFS2
+stored 255, so a long host-created name listed as an unopenable prefix.)  The native `Dirent` wire record
+grew to `name[256]` (272 bytes) for the same reason; a caller that asks for the legacy 80-byte stride gets
+`ENAMETOOLONG` rather than a truncated record — see `docs/SYSCALL_ABI.md`.
 
 The VFS stores `mode`/`uid`/`gid` and checks DAC on lookup (directory search), open, read, write, truncate,
 unlink and rename.  Root bypasses read/write and may search any directory, but executing a regular file
@@ -657,7 +663,7 @@ transactions.
 
 | Limit | Value |
 |---|---|
-| VFS nodes / name buffer / cached name | 1024 initial → 262,144 ceiling / 64 / 63 bytes |
+| VFS nodes / name buffer / cached name | 1024 initial → 262,144 ceiling / 256 / 255 bytes |
 | VFS `PATH_MAX` / symlink work buffer / expansions | 512 / 1024 bytes / 40 |
 | Mount table / point / source | 64 entries / 96 / 24 bytes |
 | `MountInfo` | 112 bytes (point 64, source 24) |
@@ -735,7 +741,8 @@ Known gaps:
   journal.  FAT32 cannot persist mode/uid/gid, xattrs, ACLs, links or separate timestamps; non-ASCII LFN names
   decode as `?`.
 * **VFS name/cache limits.**  The node cache starts at 1024 entries and doubles up to 262,144; names
-  truncate to 63 bytes, and the mount table has 64 slots including `/` and `/dev` (so 60 are available at
+  hold the full 255 bytes FFS2 stores (a 256-byte component or a path over 511 bytes is `ENAMETOOLONG`,
+  never truncated), and the mount table has 64 slots including `/` and `/dev` (so 60 are available at
   boot).  Growth is a whole-table copy and never frees the superseded array; there is no shrinking, per-mount
   quota or LRU eviction of cold nodes.  There is no automounter, `/etc/fstab`, UUID/LABEL lookup or
   partition rescan.

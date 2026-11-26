@@ -238,10 +238,11 @@ beyond the buddy allocator.
 ### VFS node cache
 
 `kernel/src/vfs.rs` owns the node cache, a flat `Node` array allocated through
-`kmalloc`.  Each `Node` is 440 bytes (`NAME_MAX = 64`, a 260-byte cached
-`PosixAcl`, links and metadata), and the array starts at
-`NODE_CAPACITY_INITIAL = 1024` entries (440 KiB).  It doubles when full, up to
-`MAX_NODES = 262,144` entries (2^18, 110 MiB) — the size the old fixed table
+`kmalloc`.  Each `Node` is 632 bytes (`NAME_MAX = 256` — 255 usable name bytes
+plus NUL, a 260-byte cached `PosixAcl`, links and metadata), and the array
+starts at `NODE_CAPACITY_INITIAL = 1024` entries (632 KiB).  It doubles when
+full, up to
+`MAX_NODES = 262,144` entries (2^18, 158 MiB) — the size the old fixed table
 reserved eagerly for 1024 entries is now the *initial* allocation, and the
 ceiling is only paid when that many nodes are concurrently live.
 

@@ -20,14 +20,23 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Hard ceiling on the node cache (2^18 entries).  The cache starts at
 /// [`NODE_CAPACITY_INITIAL`] and doubles on demand up to this bound; at
-/// 440 bytes per `Node` the ceiling costs 110 MiB, and only when that many
-/// nodes are actually live.  `NO_NODE` is `u32::MAX`, so every index below
-/// the ceiling is addressable and distinguishable from the sentinel.
+/// 632 bytes per `Node` the ceiling costs 158 MiB of kernel heap, and only
+/// when that many nodes are actually live.  `NO_NODE` is `u32::MAX`, so every
+/// index below the ceiling is addressable and distinguishable from the
+/// sentinel.
 pub const MAX_NODES: usize = 1 << 18;
 /// Capacity of the first node allocation.  This is also the capacity a
 /// default boot observes: growth only happens when the tree really needs it.
+/// 1024 × 632 bytes = 647,168 bytes (632 KiB), up from 440 KiB at 64-byte
+/// names.
 pub const NODE_CAPACITY_INITIAL: usize = 1024;
-pub const NAME_MAX: usize = 64;
+/// Bytes in `Node::name`, including the trailing NUL: **255 usable bytes plus
+/// a terminator**, matching Linux `NAME_MAX` and the FerrumFS2 on-disk limit
+/// (`ffs2_core::key::MAX_NAME_LEN`).  `Node::name` previously held 64 bytes
+/// (63 usable), which made a host-created 64..=255-byte FFS2 name impossible
+/// to cache, list or open.  Nothing may truncate into this buffer: a longer
+/// component is `ENAMETOOLONG` (`mount::Error::NameTooLong`).
+pub const NAME_MAX: usize = 256;
 pub const PATH_MAX: usize = 512;
 pub const NO_NODE: u32 = u32::MAX;
 const INITRD_MAGIC: u64 = 0x54494E4952524546;
@@ -392,6 +401,9 @@ pub fn initialized() -> bool {
 }
 
 fn name_of(n: &Node) -> &[u8] {
+    // `Node::name` is NUL-padded, so the first zero ends the name.  A name
+    // that exactly fills the buffer (255 bytes) has its terminator written by
+    // the creation paths; `NAME_MAX` itself is never a legal length.
     let len = n.name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX);
     &n.name[..len]
 }
@@ -1299,7 +1311,12 @@ unsafe fn create_fs_node(
     uid: u32,
     gid: u32,
 ) -> Option<u32> {
-    if name.is_empty() {
+    // Every caller passes a component produced by `resolve_parent` or a
+    // mount-table `EntryInfo`, both of which are bounded by `NAME_MAX - 1`
+    // (255) usable bytes.  A longer name is a bug, not a name to shorten:
+    // truncating here is exactly the bug that made a 200-byte FFS2 name
+    // unreachable (the cached node held a name that did not exist on disk).
+    if name.is_empty() || name.len() >= NAME_MAX {
         return None;
     }
     if let Some(idx) = cache_find(mount_id, file_id) {
@@ -1341,8 +1358,9 @@ unsafe fn create_fs_node(
     n.atime = now;
     n.mtime = now;
     n.ctime = now;
-    let nlen = name.len().min(NAME_MAX - 1);
-    n.name[..nlen].copy_from_slice(&name[..nlen]);
+    // `Node::name` stays NUL-terminated: the buffer is `[0; NAME_MAX]`, so
+    // copying at most 255 bytes leaves the terminator in place.
+    n.name[..name.len()].copy_from_slice(name);
     link_child(parent, idx);
     Some(idx)
 }
@@ -1535,7 +1553,10 @@ fn normalize_into(path: &str, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> 
             depth -= 1;
             continue;
         }
-        if comp.len() > 255 {
+        // `NAME_MAX` is the capacity of a `Node` name including its NUL, and
+        // it is also the FFS2/Linux limit; a component of 256 bytes or more
+        // is rejected, never shortened.
+        if comp.len() >= NAME_MAX {
             return Err(Error::NameTooLong);
         }
         if depth >= 63 {
@@ -1797,14 +1818,14 @@ unsafe fn resolve_walk(
             cur = parent_of_node(cur);
             continue;
         }
-        if comp.len() > 255 {
+        // A component may use the full 255-byte FFS2/Linux limit.  `NAME_MAX`
+        // is the byte capacity including the NUL, so `len == NAME_MAX` is one
+        // byte too long and must fail rather than be shortened.
+        if comp.len() >= NAME_MAX {
             return Err(Error::NameTooLong);
         }
         check_search(cur, &auth)?;
         if want_parent && final_comp {
-            if comp.len() > NAME_MAX {
-                return Err(Error::NameTooLong);
-            }
             name_out[..comp.len()].copy_from_slice(comp);
             return Ok((cur, comp.len()));
         }
@@ -1891,7 +1912,7 @@ unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u32, &[u8]), Error> {
     if name.is_empty() {
         return Err(Error::Invalid);
     }
-    if name.len() > 255 {
+    if name.len() >= NAME_MAX {
         return Err(Error::NameTooLong);
     }
     let parent_path = if pos == 0 { &norm[..1] } else { &norm[..pos] };

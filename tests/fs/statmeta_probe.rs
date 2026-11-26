@@ -8,7 +8,7 @@
 // that aliases the `NO_NODE` sentinel.  The probe therefore:
 //
 //   * lists a directory with `readdir` and requires every entry to carry the
-//     v1 `Dirent.version` and a non-zero `Dirent.node`;
+//     v2 `Dirent.version` (`2`) and a non-zero `Dirent.node`;
 //   * stats each entry with `stat_meta` and requires `ino != 0`;
 //   * stats each entry twice and requires a byte-identical `ino` (stability);
 //   * cross-checks `ino` against `readdir`'s `node` for in-memory nodes,
@@ -20,7 +20,11 @@
 //     `/tmp/statmeta-wide`), lists it and asserts every reported node index
 //     is above 1024, which is the node-cache boundary this refactor touched;
 //   * verifies the layout invariants a consumer depends on: `sizeof(Dirent)`
-//     is 80, `Dirent.version` is 1, and `FsMeta` total_size/version echo.
+//     is 272, `name`/`kind`/`version`/`node`/`size` sit at their documented
+//     v2 offsets, `Dirent.version` is 2, and `FsMeta` total_size/version echo.
+//   * exercises the layout flag: a plain 80-byte v1 request still returns v1
+//     records whose `version` is 1, and the same call in a directory holding a
+//     >63-byte name fails with `ENAMETOOLONG` instead of truncating.
 //
 // A build against the pre-widen kernel cannot pass the wide-index case, which
 // is exactly the point: the case is skipped with an explicit marker only when
@@ -40,7 +44,12 @@ const KIND_OTHER: u32 = 3;
 /// node table grows, so it is the boundary this probe is built to exercise.
 const NODE_CACHE_LEGACY: u32 = 1024;
 
-const MAX_ENTRIES: usize = 4096;
+/// Entries fetched per `readdir` in the wide-index case.  The probe creates
+/// 1200 files, so 1280 covers the whole directory in one call (the native ABI
+/// has no cursor).  A v2 `Dirent` is 272 bytes, so the array is 348,160 bytes
+/// (340 KiB), which `walk` uses as its only large frame on the 2 MiB stack;
+/// `walk` is not recursive.  The old 4096-entry window would now be 1.06 MiB.
+const MAX_ENTRIES: usize = 1280;
 
 static mut PASS: u32 = 0;
 static mut FAIL: u32 = 0;
@@ -76,7 +85,7 @@ fn meta_of(path: &[u8], out: &mut FsMeta) -> isize {
 
 fn join(dir: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
     let nlen = name.len();
-    if nlen == 0 || nlen >= 64 {
+    if nlen == 0 || nlen >= 256 {
         return None;
     }
     let need = dir.len() + 1 + nlen;
@@ -99,20 +108,23 @@ fn join(dir: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
 /// userlib.rs is a second, independent check).
 fn layout_check() -> bool {
     let d = Dirent::zeroed();
-    let size_ok = core::mem::size_of::<Dirent>() == 80;
+    let size_ok = core::mem::size_of::<Dirent>() == 272;
     let meta_size_ok = core::mem::size_of::<FsMeta>() == 80;
-    // `name`/`kind`/`size` keep their v0 offsets; only the pad bytes moved.
+    // v2 keeps the v1 field order and only widens `name`, so every offset
+    // after the name shifts by 192 bytes (256 - 64).
     let name_off = core::mem::offset_of!(Dirent, name);
     let kind_off = core::mem::offset_of!(Dirent, kind);
     let size_off = core::mem::offset_of!(Dirent, size);
-    let offs_ok = name_off == 0 && kind_off == 64 && size_off == 72;
+    let offs_ok = name_off == 0 && kind_off == 256 && size_off == 264;
     let d_node_off = core::mem::offset_of!(Dirent, node);
-    let node_ok = d_node_off == 68;
+    let node_ok = d_node_off == 260;
+    let version_ok = DIRENT_VERSION == 2;
     let _ = d;
-    print!("STATMETA-DIAG layout size={} meta={} name={} kind={} node={} size_off={}\n",
+    print!("STATMETA-DIAG layout size={} meta={} name={} kind={} node={} size_off={} version={}\n",
         Dec(size_ok as i64), Dec(meta_size_ok as i64), Dec(name_off as i64),
-        Dec(kind_off as i64), Dec(d_node_off as i64), Dec(size_off as i64));
-    size_ok && meta_size_ok && offs_ok && node_ok
+        Dec(kind_off as i64), Dec(d_node_off as i64), Dec(size_off as i64),
+        Dec(DIRENT_VERSION as i64));
+    size_ok && meta_size_ok && offs_ok && node_ok && version_ok
 }
 
 /// One directory: list it, stat every entry, and assert the per-entry
@@ -148,7 +160,10 @@ fn walk(dir: &[u8], wide: bool) -> bool {
     let mut wide_seen = 0u32;
     let mut kinds = [0u32; 4];
     let mut max_node = 0u32;
-    let mut child = [0u8; 256];
+    // `join` accepts a 255-byte component, so the destination must be able to
+    // hold the directory prefix plus the longest legal name (`vfs::PATH_MAX`
+    // is 512; these paths are at most /tmp/statmeta-wide/<name>).
+    let mut child = [0u8; 512];
     let mut checked = 0usize;
     for i in 0..count {
         let name = ents[i].name_bytes();
@@ -235,7 +250,7 @@ fn walk(dir: &[u8], wide: bool) -> bool {
         Dec(kinds[2] as i64),
         Dec(kinds[3] as i64)
     );
-    check(b"dirent-version", all_version, b"a Dirent.version is not 1");
+    check(b"dirent-version", all_version, b"a Dirent.version is not 2");
     check(b"dirent-node-nonzero", all_node_nonzero, b"a Dirent.node is 0");
     if wide {
         check(
@@ -410,6 +425,147 @@ fn main() -> i32 {
     }
     let _ = unlink(b"/tmp/statmeta-link");
     let _ = unlink(b"/tmp/statmeta-target");
+
+    // 5. The name-width fix: a legal 255-byte component must round-trip
+    //    through create + readdir at the v2 stride, and the legacy 80-byte
+    //    v1 stride must fail loudly (`ENAMETOOLONG`) instead of truncating.
+    let long_dir = b"/tmp/statmeta-long";
+    let _ = rmdir(long_dir);
+    let dir_ok = mkdir(long_dir) == 0;
+    let mut long_ok = dir_ok;
+    let mut nm200 = [b'p'; 200];
+    let mut nm255 = [b'q'; 255];
+    for b in nm200.iter_mut() {
+        *b = b'p';
+    }
+    for b in nm255.iter_mut() {
+        *b = b'q';
+    }
+    let mut pbuf = [0u8; 512];
+    let mk = |name: &[u8], buf: &mut [u8; 512]| -> Option<usize> {
+        let n = name.len();
+        if n == 0 || n >= 256 || long_dir.len() + 1 + n >= buf.len() {
+            return None;
+        }
+        buf[..long_dir.len()].copy_from_slice(long_dir);
+        buf[long_dir.len()] = b'/';
+        buf[long_dir.len() + 1..long_dir.len() + 1 + n].copy_from_slice(name);
+        Some(long_dir.len() + 1 + n)
+    };
+    let mk200 = mk(&nm200, &mut pbuf);
+    let created200 = match mk200 {
+        Some(n) => write_file(&pbuf[..n], b"long-name-ok") == 12,
+        None => false,
+    };
+    let mk255 = mk(&nm255, &mut pbuf);
+    let created255 = match mk255 {
+        Some(n) => write_file(&pbuf[..n], b"x") == 1,
+        None => false,
+    };
+    long_ok &= created200 && created255;
+
+    // Reading the 255-byte path back through the same syscall surface proves
+    // the widened path buffer, not only the widened node name.
+    let read_back = match mk255 {
+        Some(n) => {
+            let fd = open(&pbuf[..n], O_RDONLY);
+            if fd < 0 {
+                false
+            } else {
+                let mut one = [0u8; 4];
+                let r = read(fd as usize, &mut one);
+                let _ = close(fd as usize);
+                r == 1 && one[0] == b'x'
+            }
+        }
+        None => false,
+    };
+    long_ok &= read_back;
+
+    // v2 listing: both long names must appear at full length.
+    let mut seen200 = false;
+    let mut seen255 = false;
+    if dir_ok {
+        let mut ents = [Dirent::zeroed(); 8];
+        let n = readdir(long_dir, &mut ents);
+        if n >= 0 {
+            for e in &ents[..(n as usize).min(ents.len())] {
+                let name = e.name_bytes();
+                if name.len() == 200 && name == &nm200[..] {
+                    seen200 = true;
+                }
+                if name.len() == 255 && name == &nm255[..] {
+                    seen255 = true;
+                }
+            }
+        }
+        long_ok &= seen200 && seen255;
+    }
+    check(
+        b"long-name-v2",
+        long_ok,
+        b"a 200/255-byte name did not create/list/open at the v2 stride",
+    );
+    print!(
+        "STATMETA-DIAG long-name created200={} created255={} read-back={} seen200={} seen255={}\n",
+        Dec(created200 as i64),
+        Dec(created255 as i64),
+        Dec(read_back as i64),
+        Dec(seen200 as i64),
+        Dec(seen255 as i64)
+    );
+
+    // Legacy stride over the same directory: an 80-byte record cannot hold a
+    // 200-byte name, so the kernel must refuse the call.
+    if dir_ok {
+        let mut v1 = [0u8; 80 * 8];
+        let r = unsafe {
+            syscall4(
+                SYS_READDIR,
+                long_dir.as_ptr() as usize,
+                long_dir.len(),
+                v1.as_mut_ptr() as usize,
+                8,
+            )
+        };
+        check(
+            b"long-name-v1-refused",
+            r == ENAMETOOLONG,
+            b"a legacy v1 readdir of a long name did not return ENAMETOOLONG",
+        );
+        print!("STATMETA-DIAG v1-readdir errno={}\n", Dec(r as i64));
+    }
+
+    // One byte past the limit must be refused at creation.  The path is built
+    // by hand because the helper above (correctly) refuses a 256-byte
+    // component; the kernel must see one and answer `ENAMETOOLONG`.
+    let mut nm256 = [b'r'; 256];
+    for b in nm256.iter_mut() {
+        *b = b'r';
+    }
+    let too_long = if long_dir.len() + 1 + nm256.len() < pbuf.len() {
+        pbuf[..long_dir.len()].copy_from_slice(long_dir);
+        pbuf[long_dir.len()] = b'/';
+        pbuf[long_dir.len() + 1..long_dir.len() + 1 + nm256.len()].copy_from_slice(&nm256);
+        let n = long_dir.len() + 1 + nm256.len();
+        open(&pbuf[..n], O_WRONLY | O_CREAT) == ENAMETOOLONG
+    } else {
+        false
+    };
+    check(
+        b"long-name-256-refused",
+        too_long,
+        b"a 256-byte create did not return ENAMETOOLONG",
+    );
+
+    if dir_ok {
+        for name in [&nm200[..], &nm255[..]] {
+            if let Some(n) = mk(name, &mut pbuf) {
+                let _ = unlink(&pbuf[..n]);
+            }
+        }
+        let _ = rmdir(long_dir);
+    }
 
     print!(
         "STATMETA-RESULT pass={} fail={}\n",

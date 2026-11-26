@@ -407,7 +407,7 @@ impl Term {
     }
 
     fn cmd_ls(&mut self, rest: &[u8]) {
-        let mut path = [0u8; 128];
+        let mut path = [0u8; 512];
         let plen = util::normalize_path(rest, &mut path);
         let mut entries = [Dirent::zeroed(); 48];
         let n = crate::readdir(&path[..plen], &mut entries);
@@ -419,7 +419,7 @@ impl Term {
         self.line_fmt(C_HEAD, format_args!("{}  ({} entries)", core::str::from_utf8(&path[..plen]).unwrap_or("/"), n));
         for e in entries.iter().take(n) {
             let name = e.name_bytes();
-            let mut line = Buf::<96>::new();
+            let mut line = Buf::<320>::new();
             if e.is_dir() {
                 line.push_str("  d  ");
                 line.push_bytes(name);
@@ -441,7 +441,7 @@ impl Term {
     }
 
     fn cmd_cat(&mut self, rest: &[u8]) {
-        let mut path = [0u8; 128];
+        let mut path = [0u8; 512];
         let plen = util::normalize_path(rest, &mut path);
         if plen == 1 {
             self.write_line(b"usage: cat <file>", C_DIM);
@@ -475,8 +475,8 @@ impl Term {
             self.write_line(b"usage: mv <src> <dst>", C_DIM);
             return;
         }
-        let mut sp = [0u8; 128];
-        let mut dp = [0u8; 128];
+        let mut sp = [0u8; 512];
+        let mut dp = [0u8; 512];
         let sn = util::normalize_path(src, &mut sp);
         let dn = util::normalize_path(dst, &mut dp);
         let r = crate::rename(&sp[..sn], &dp[..dn]);
@@ -495,7 +495,7 @@ impl Term {
     }
 
     fn cmd_rm(&mut self, rest: &[u8]) {
-        let mut p = [0u8; 128];
+        let mut p = [0u8; 512];
         let n = util::normalize_path(rest, &mut p);
         if n <= 1 {
             self.write_line(b"usage: rm <path>", C_DIM);
@@ -513,7 +513,7 @@ impl Term {
     }
 
     fn cmd_mkdir(&mut self, rest: &[u8]) {
-        let mut p = [0u8; 128];
+        let mut p = [0u8; 512];
         let n = util::normalize_path(rest, &mut p);
         if n <= 1 {
             self.write_line(b"usage: mkdir <path>", C_DIM);
@@ -531,7 +531,7 @@ impl Term {
     }
 
     fn cmd_touch(&mut self, rest: &[u8]) {
-        let mut p = [0u8; 128];
+        let mut p = [0u8; 512];
         let n = util::normalize_path(rest, &mut p);
         if n <= 1 {
             self.write_line(b"usage: touch <path>", C_DIM);
@@ -549,7 +549,7 @@ impl Term {
     }
 
     fn cmd_run(&mut self, rest: &[u8]) {
-        let mut path = [0u8; 128];
+        let mut path = [0u8; 512];
         let plen = util::normalize_path(rest, &mut path);
         if plen == 1 {
             self.write_line(b"usage: run /bin/hello", C_DIM);
@@ -624,7 +624,7 @@ impl Term {
                 5 => "zombie",
                 _ => "?",
             };
-            let mut line = Buf::<96>::new();
+            let mut line = Buf::<320>::new();
             line.push_str("  ");
             line.u64_pad(p.pid as u64, 3);
             line.push_str("  ");

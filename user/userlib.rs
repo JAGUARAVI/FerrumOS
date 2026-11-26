@@ -1489,34 +1489,51 @@ impl SysInfo {
     }
 }
 
-/// One `SYS_READDIR` entry (native `Dirent`, layout v1).
+/// One `SYS_READDIR` entry (native `Dirent`, layout v2).
 ///
-/// v0 was `char name[64]; u8 kind; u8 _pad[7]; u64 size;` and the kernel
-/// wrote the seven pad bytes as zero.  v1 reuses that pad region for a layout
-/// version byte and the VFS node index, so the size (80) and the `name` /
-/// `kind` / `size` offsets are unchanged.  `version == 0` means a pre-widen
-/// kernel: `node` is then meaningless and must not be used.
+/// The layout history matters to every consumer:
+///
+/// ```text
+///   v0  char name[64]; u8 kind; u8 _pad[7]; u64 size;          // 80 bytes
+///   v1  char name[64]; u8 kind; u8 version; u8 _pad[2];
+///       u32 node; u64 size;                                    // 80 bytes
+///   v2  char name[256]; u8 kind; u8 version; u8 _pad[2];
+///       u32 node; u64 size;                                    // 272 bytes
+/// ```
+///
+/// v1 only reused pad bytes a v0 consumer ignored, so the two are the same
+/// size and the same offsets.  v2 cannot be: the VFS and FerrumFS2 both store
+/// 255-byte names, and the old 64-byte field made a longer name list as a
+/// truncated prefix that could not be opened.  The stride therefore changed,
+/// and a caller selects it explicitly with [`READDIR_V2`]; a caller passing a
+/// plain entry count gets legacy 80-byte v1 records whose `version` is 1 (or,
+/// if the directory holds a name over 63 bytes, `ENAMETOOLONG`), never a
+/// silently mis-parsed v2 record.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Dirent {
-    pub name: [u8; 64],
+    /// NUL-terminated name; at most 255 usable bytes.
+    pub name: [u8; 256],
     pub kind: u8,
-    /// [`DIRENT_VERSION`] on a widened kernel, 0 on an older one.
+    /// [`DIRENT_VERSION`] (`2`) at this stride.
     pub version: u8,
     pub _pad: [u8; 2],
-    /// VFS node index (`u32` since the node-table widen; 0 when `version` is
-    /// 0).  Use `stat_meta`/`FsMeta.ino` for the persistent filesystem inode.
+    /// VFS node index (`u32` since the node-table widen).  Use
+    /// `stat_meta`/`FsMeta.ino` for the persistent filesystem inode.
     pub node: u32,
     pub size: u64,
 }
 /// `Dirent.version` this userlib was built against.
-pub const DIRENT_VERSION: u8 = 1;
-const _: () = assert!(core::mem::size_of::<Dirent>() == 80);
+pub const DIRENT_VERSION: u8 = 2;
+/// `SYS_READDIR` `max` flag: ask for 272-byte v2 records.  The entry count is
+/// the low bits, so callers pass `READDIR_V2 | out.len()`.
+pub const READDIR_V2: usize = 1 << 31;
+const _: () = assert!(core::mem::size_of::<Dirent>() == 272);
 
 impl Dirent {
     pub const fn zeroed() -> Self {
         Dirent {
-            name: [0; 64],
+            name: [0; 256],
             kind: 0,
             version: 0,
             _pad: [0; 2],
@@ -1524,12 +1541,12 @@ impl Dirent {
             size: 0,
         }
     }
-    /// True when the kernel filled the v1 node-index field.
+    /// True when the kernel filled the node-index field.
     pub fn node_valid(&self) -> bool {
-        self.version >= DIRENT_VERSION
+        self.version >= 1
     }
     pub fn name_bytes(&self) -> &[u8] {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(64);
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(256);
         &self.name[..n]
     }
     pub fn is_dir(&self) -> bool {
@@ -1744,6 +1761,11 @@ pub fn spawn_linux(
 /// was 32 entries, which is smaller than a stock `/bin`, so callers that
 /// wanted the whole directory had to grow the array and retry; the array is
 /// now the only bound a caller normally meets.
+///
+/// `out` holds [`Dirent`] v2 records (272 bytes each) and this call always
+/// asks for that stride via [`READDIR_V2`].  The kernel's own frame is a fixed
+/// 8-entry batch (2,176 bytes), so the record size costs the *caller* stack,
+/// not the syscall frame.
 pub fn readdir(path: &[u8], out: &mut [Dirent]) -> isize {
     unsafe {
         syscall4(
@@ -1751,7 +1773,7 @@ pub fn readdir(path: &[u8], out: &mut [Dirent]) -> isize {
             path.as_ptr() as usize,
             path.len(),
             out.as_mut_ptr() as usize,
-            out.len(),
+            out.len() | READDIR_V2,
         )
     }
 }
