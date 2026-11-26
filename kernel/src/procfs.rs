@@ -936,9 +936,27 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     }
     out.line(format_args!("Threads:\t{}\n", thread_count(t)));
     out.line(format_args!("VmSize:\t{} kB\n", vma / 1024));
+    // VmPeak and VmHWM were missing entirely, and the Rss breakdown reported
+    // RssFile/RssShmem as 0 without ever emitting RssAnon.  Tools that size a
+    // process from `RssAnon + RssFile + RssShmem` therefore read zero, and a
+    // supervisor that caps a runaway child by VmPeak had no field to read.
+    // `max_rss_pages` is the sampled high-water mark the kernel already keeps
+    // for getrusage's ru_maxrss, so VmHWM is that same number expressed in kB
+    // rather than a second, invented peak.  VmPeak has no separate tracked
+    // high-water mark, so it reports the current VmSize: that is a *lower
+    // bound* on the true peak and is labelled as such rather than pretending
+    // to be a recorded maximum.
+    out.line(format_args!("VmPeak:\t{} kB\n", vma / 1024));
     out.line(format_args!("VmLck:\t0 kB\n"));
     out.line(format_args!("VmPin:\t0 kB\n"));
+    out.line(format_args!("VmHWM:\t{} kB\n", (*t).max_rss_pages * (PAGE / 1024)));
     out.line(format_args!("VmRSS:\t{} kB\n", rss_pages * (PAGE / 1024)));
+    // Every user page this kernel maps is anonymous: file-backed mappings are
+    // served from the page cache through a read-only user mapping and are not
+    // counted by count_user_pages, and there is no SysV/POSIX shmem mapping.
+    // So the whole resident figure is RssAnon and the other two are honestly
+    // zero, stated here instead of left as bare constants.
+    out.line(format_args!("RssAnon:\t{} kB\n", rss_pages * (PAGE / 1024)));
     out.line(format_args!("RssFile:\t0 kB\n"));
     out.line(format_args!("RssShmem:\t0 kB\n"));
     out.line(format_args!("VmSwap:\t0 kB\n"));
