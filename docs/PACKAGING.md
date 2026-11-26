@@ -396,7 +396,24 @@ Consequences:
 
 ## 6. Alpha release asset manifest
 
-Release identity: `v0.1.0-alpha.1`, published 2026-11-25 from `7c25d4e3`.
+**Current identity is `0.1.1`, and it is not spelled out by hand anywhere.**
+`tools/alpha_release.py` owns `RELEASE_VERSION` and derives `RELEASE_TAG`,
+`RELEASE_TITLE`, `RELEASE_BASE` and `RELEASE_PREFIX` from it, and every asset
+filename, `.fpkg` manifest version, repo `--base` and default `--tag`/`--title`
+reads those constants.  The `0.1.1` asset names are therefore
+`ferrum-0.1.1-bios.img.xz`, `ferrum-0.1.1-uefi.img.xz`,
+`ferrum-0.1.1-test-desktop-firefox.img.xz`, `ferrum-0.1.1-packages.tar.xz`
+and `ferrum-0.1.1-host-tools.tar.xz`; there is no `-alpha.N` infix.
+
+Everything in §6.1 and §6.2 below that names a **version in a command** has been
+updated to the current identity.  The measured-size table in §6.2 and the
+published-hash paragraph are the **historical record of the `v0.1.0-alpha.1`
+publish** and are deliberately left in that form: they describe bytes that were
+actually uploaded, so rewriting them to `0.1.1` would destroy real evidence.
+Re-measure every figure on the `0.1.1` tree — the UEFI loader is not
+timestamp-reproducible, so identical sizes are not expected.
+
+Historical release identity: `v0.1.0-alpha.1`, published 2026-11-25 from `7c25d4e3`.
 The sizes below are the **actual published assets** (the earlier rehearsal
 figures were smaller because that tree predated the editor/Settings GUI and
 the final kernel).  A release rebuild must re-measure: the UEFI loader is not
