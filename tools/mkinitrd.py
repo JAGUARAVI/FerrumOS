@@ -103,7 +103,7 @@ DEFAULT_MOTD = (
     "Try: hello world, bench, files, spin, crash\n"
     "Desktop: type 'gui' at the shell prompt.\n"
 )
-DEFAULT_VERSION = "FerrumOS 0.1 (initrd v1)\n"
+DEFAULT_VERSION = "FerrumOS 0.1.1 (initrd v1)\n"
 DEFAULT_RESOLV = "nameserver 10.0.2.3\n"
 DEFAULT_HOSTS = "127.0.0.1 localhost\n10.0.2.15 ferrum\n"
 DEFAULT_NSSWITCH = "passwd: files\ngroup: files\nhosts: files dns\n"

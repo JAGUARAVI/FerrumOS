@@ -8,12 +8,12 @@ packages images that already exist or that it can build with `make`.
 
 Default output (build/release/<tag>/):
 
-  ferrum-0.1.0-alpha.1-bios.img.xz
-  ferrum-0.1.0-alpha.1-uefi.img.xz
-  ferrum-0.1.0-alpha.1-test-desktop.img.xz
-  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
-  ferrum-0.1.0-alpha.1-packages.tar.xz        (when --packages is supplied)
-  ferrum-0.1.0-alpha.1-host-tools.tar.xz
+  ferrum-0.1.1-bios.img.xz
+  ferrum-0.1.1-uefi.img.xz
+  ferrum-0.1.1-test-desktop.img.xz
+  ferrum-0.1.1-test-firefox-160.0.1.img.xz
+  ferrum-0.1.1-packages.tar.xz        (when --packages is supplied)
+  ferrum-0.1.1-host-tools.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
@@ -59,6 +59,16 @@ KERNEL_BIN = os.path.join(BUILD, "kernel.bin")
 EFI_FAT = os.path.join(BUILD, "efi-fat.img")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
 FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
+# Single source of truth for the release identity.  Every filename, manifest
+# version, repo base and default tag derives from these two strings; before
+# this they were spelled out by hand in ~20 places and a bump could silently
+# leave stale ones behind (the 0.1.0 -> 0.1.1 bump hit exactly that).
+RELEASE_VERSION = "0.1.1"
+RELEASE_TAG = f"v{RELEASE_VERSION}"
+RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — QEMU testing release"
+RELEASE_BASE = f"ferrum-{RELEASE_VERSION}"
+RELEASE_PREFIX = f"ferrum-{RELEASE_VERSION}-"
+
 ALPHA_REPO = os.path.join(BUILD, "alpha-repo")
 MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
 MKPKGINDEX = os.path.join(ROOT, "tools", "mkpkgindex.py")
@@ -372,7 +382,7 @@ def build_alpha_repo(dry_run: bool) -> str:
     manifests = {
         "wayland": {
             "name": "ferrum-wayland",
-            "version": "0.1.0",
+            "version": RELEASE_VERSION,
             "description": "Native wl_shm/xdg-shell compositor and client",
             "license": "MIT",
             "maintainer": "FerrumOS authors",
@@ -381,7 +391,7 @@ def build_alpha_repo(dry_run: bool) -> str:
         },
         "desktop": {
             "name": "ferrum-desktop",
-            "version": "0.1.0",
+            "version": RELEASE_VERSION,
             "description": "Ferrum Nocturne native desktop shell",
             "license": "MIT",
             "maintainer": "FerrumOS authors",
@@ -398,16 +408,16 @@ def build_alpha_repo(dry_run: bool) -> str:
     run([sys.executable, MKPKG,
          "--root", os.path.join(ALPHA_REPO, "stage-wayland"),
          "--manifest", os.path.join(ALPHA_REPO, "wayland.json"),
-         "--out", os.path.join(ALPHA_REPO, "ferrum-wayland-0.1.0-x86_64.fpkg")])
+         "--out", os.path.join(ALPHA_REPO, f"ferrum-wayland-{RELEASE_VERSION}-x86_64.fpkg")])
     run([sys.executable, MKPKG,
          "--root", os.path.join(ALPHA_REPO, "stage-desktop"),
          "--manifest", os.path.join(ALPHA_REPO, "desktop.json"),
-         "--out", os.path.join(ALPHA_REPO, "ferrum-desktop-0.1.0-x86_64.fpkg")])
+         "--out", os.path.join(ALPHA_REPO, f"ferrum-desktop-{RELEASE_VERSION}-x86_64.fpkg")])
     run([sys.executable, MKPKGINDEX,
          "--dir", ALPHA_REPO,
          "--repo-name", "ferrum-alpha",
          "--channel", "alpha",
-         "--base", "ferrum-0.1.0-alpha.1",
+         "--base", RELEASE_BASE,
          "--generated", "2026-11-25T00:00:00Z",
          "--strict", "--require-canonical"])
 
@@ -547,7 +557,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "```",
         "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
-        "  -drive file=ferrum-0.1.0-alpha.1-bios.img,format=raw,if=ide",
+        f"  -drive file={RELEASE_PREFIX}bios.img,format=raw,if=ide",
         "```",
         "",
         "UEFI needs OVMF (`OVMF_CODE.4m.fd`/`OVMF_VARS.4m.fd`) and the UEFI image.",
@@ -640,8 +650,8 @@ def publish(tag: str, title: str, notes: str, dist: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tag", default="v0.1.0-alpha.1")
-    ap.add_argument("--title", default="FerrumOS 0.1.0-alpha.1 — QEMU testing release")
+    ap.add_argument("--tag", default=RELEASE_TAG)
+    ap.add_argument("--title", default=RELEASE_TITLE)
     ap.add_argument("--dist", default=None)
     ap.add_argument("--jobs", type=int, default=None)
     ap.add_argument("--xz-level", type=int, default=6)
@@ -692,15 +702,15 @@ def main() -> int:
         assets.append((name, desc))
         return dst
 
-    add_image(BIOS, "ferrum-0.1.0-alpha.1-bios.img.xz",
+    add_image(BIOS, RELEASE_PREFIX + "bios.img.xz",
               "base system, BIOS boot (q35, TCG)")
-    add_image(UEFI, "ferrum-0.1.0-alpha.1-uefi.img.xz",
+    add_image(UEFI, RELEASE_PREFIX + "uefi.img.xz",
               "base system, UEFI boot (OVMF)")
     if firefox:
-        add_image(firefox, "ferrum-0.1.0-alpha.1-test-desktop-firefox.img.xz",
+        add_image(firefox, RELEASE_PREFIX + "test-desktop-firefox.img.xz",
                   "2 GiB desktop + real Firefox 160.0.1 (test image)")
     elif desktop:
-        add_image(desktop, "ferrum-0.1.0-alpha.1-test-desktop.img.xz",
+        add_image(desktop, RELEASE_PREFIX + "test-desktop.img.xz",
                   "base + Wayland compositor/desktop (test image)")
 
     if a.packages:
@@ -712,10 +722,11 @@ def main() -> int:
     else:
         pdir = None
     if pdir:
-        pkg_dst = os.path.join(dist, "ferrum-0.1.0-alpha.1-packages.tar.xz")
-        write_tar_xz(pkg_dst, [(pdir, "ferrum-0.1.0-alpha.1-packages")],
+        pkg_name = RELEASE_PREFIX + "packages.tar.xz"
+        pkg_dst = os.path.join(dist, pkg_name)
+        write_tar_xz(pkg_dst, [(pdir, RELEASE_PREFIX + "packages")],
                      a.dry_run)
-        assets.append(("ferrum-0.1.0-alpha.1-packages.tar.xz",
+        assets.append((pkg_name,
                        "optional .fpkg packages and index"))
 
     if not a.skip_host_tools:
@@ -737,9 +748,10 @@ def main() -> int:
                 f.write("FerrumOS host tools (Linux x86_64).\n"
                         "hostfs: inspect/edit raw FFS2 images.\n"
                         "ffs2-read/ffs2-write/fsck.ffs2: host FFS2 core.\n")
-            tools_dst = os.path.join(dist, "ferrum-0.1.0-alpha.1-host-tools.tar.xz")
+            tools_name = RELEASE_PREFIX + "host-tools.tar.xz"
+            tools_dst = os.path.join(dist, tools_name)
             write_tar_xz(tools_dst, [(stage, "ferrum-host-tools")], a.dry_run)
-            assets.append(("ferrum-0.1.0-alpha.1-host-tools.tar.xz",
+            assets.append((tools_name,
                            "hostfs + FFS2 host tools"))
             shutil.rmtree(tmp, ignore_errors=True)
         else:
