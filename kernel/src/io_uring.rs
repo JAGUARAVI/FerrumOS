@@ -10,9 +10,14 @@
 //!   (`IORING_SETUP_CQSIZE`), rejects `SQPOLL`, `IOPOLL` and every other
 //!   setup flag;
 //! * `io_uring_enter` submits SQEs synchronously.  NOP, READV, WRITEV,
-//!   READ_FIXED, WRITE_FIXED, FSYNC and POLL_ADD are supported.  There is no
-//!   worker-thread offload, no linked/drained chains and no cancellation;
-//! * `io_uring_register` implements registered files and registered buffers
+//!   READ_FIXED, WRITE_FIXED, FSYNC, POLL_ADD and POLL_REMOVE are supported.
+//!   There is no worker-thread offload and no linked/drained chains;
+//! * `io_uring_enter` honours `IORING_ENTER_EXT_ARG`: the `ts` inside
+//!   `struct io_uring_getevents_arg` is a real relative deadline and the
+//!   `sigmask` temporarily replaces the blocked set for the wait (see
+//!   `parse_ext_arg`/`apply_wait_sigmask`);
+//! * `io_uring_register` implements registered files, in-place fixed-file
+//!   updates (`FILES_UPDATE`/`FILES_UPDATE2`) and registered buffers
 //!   (no eventfd/personality/restriction registration).
 //!
 //! The ring pages are contiguous PMM allocations shared with user space with
@@ -23,11 +28,14 @@
 //! syscall at a time drives a ring, but two threads may share the fd and the
 //! shared SQ/CQ indices remain well-defined.
 //!
-//! Not implemented: SQPOLL, IOPOLL, `IORING_ENTER_EXT_ARG` timeouts,
-//! signal-mask arguments, overflow CQEs (back-pressure instead), provided
-//! buffer selection, fixed-file updates, poll cancellation, personalities,
-//! restrictions, and registered-buffer page pinning.  `io_uring_enter` blocks
-//! for at most 60 s (the same bounded-wait policy as the rest of the kernel).
+//! Not implemented: SQPOLL, IOPOLL, overflow CQEs (back-pressure instead),
+//! provided-buffer selection, buffered-write/`IOSQE_CQE_SKIP`,
+//! `IORING_REGISTER_EVENTFD`, personalities, restrictions, registered-buffer
+//! page pinning and `IORING_ENTER_EXT_ARG_REG`/`ABS_TIMER`.  Resource tags are
+//! validated on update but never readable, because `IORING_FEAT_RSRC_TAGS` is
+//! not advertised.
+//! A wait is always bounded: the `EXT_ARG` deadline, or 60 s when there is
+//! none (the same bounded-wait policy as the rest of the kernel).
 
 use crate::pmm;
 use crate::sched::fdtable;
@@ -52,6 +60,26 @@ pub const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
 pub const IORING_FEAT_RW_CUR_POS: u32 = 1 << 3;
 
 pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+/// Ring fd is a registered ring index instead of a real descriptor.
+pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+/// `ts` is an absolute `CLOCK_MONOTONIC` deadline instead of a relative one.
+/// Note the bit numbers: `REGISTERED_RING` is bit 4, so a wrong shift here
+/// would silently alias it.
+pub const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
+/// Read the wait arguments from a registered region instead of user memory.
+pub const IORING_ENTER_EXT_ARG_REG: u32 = 1 << 6;
+/// A single enter call waits at most this long, even with no deadline.  The
+/// same policy as every other blocking syscall here: a lost wakeup must not
+/// pin the only CPU forever.
+const ENTER_MAX_WAIT_MS: u64 = 60_000;
+
+/// `struct io_uring_getevents_arg` (24 bytes on x86_64): `sigmask`,
+/// `sigmask_sz`, `min_wait_usec` and `ts`.  A non-NULL `sigmask` must be an
+/// 8-byte `sigset_t` (`sigmask_sz == 8`) because this kernel has no larger
+/// sigset ABI; a NULL one ignores the size, as `set_user_sigmask` does.
+const GETEVENTS_ARG_SIZE: usize = 24;
+const GETEVENTS_SIGMASK_SZ: u32 = 8;
 
 pub const IORING_OP_NOP: u8 = 0;
 pub const IORING_OP_READV: u8 = 1;
@@ -60,17 +88,44 @@ pub const IORING_OP_FSYNC: u8 = 3;
 pub const IORING_OP_READ_FIXED: u8 = 4;
 pub const IORING_OP_WRITE_FIXED: u8 = 5;
 pub const IORING_OP_POLL_ADD: u8 = 6;
+pub const IORING_OP_POLL_REMOVE: u8 = 7;
 
 pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
+
+/// `IORING_OP_POLL_REMOVE` request flags (`sqe.len`) and the `POLL_ADD`
+/// multishot bit.
+const POLL_UPDATE_EVENTS: u32 = 1 << 1;
+const POLL_UPDATE_USER_DATA: u32 = 1 << 2;
+const POLL_ADD_MULTI: u32 = 1 << 0;
 
 pub const IORING_REGISTER_BUFFERS: u32 = 0;
 pub const IORING_UNREGISTER_BUFFERS: u32 = 1;
 pub const IORING_REGISTER_FILES: u32 = 2;
 pub const IORING_UNREGISTER_FILES: u32 = 3;
+pub const IORING_REGISTER_FILES_UPDATE: u32 = 6;
+pub const IORING_REGISTER_FILES_UPDATE2: u32 = 14;
+
+/// Fixed-file update sentinels, matching `IORING_REGISTER_FILES_*`:
+/// `-2` skips a slot (leaves it untouched) and `-1` clears it.
+const FILES_UPDATE_SKIP: i32 = -2;
+const FILES_UPDATE_CLEAR: i32 = -1;
 
 const EINVAL: i32 = -22;
 const ENOMEM: i32 = -12;
 const EBADF: i32 = -9;
+const EAGAIN: i32 = -11;
+const ENOENT: i32 = -2;
+const EFAULT: i32 = -14;
+/// `ETIME` (62), the "deadline expired" result `io_cqring_wait` returns.
+const ETIME: i32 = -62;
+/// `ECANCELED` (125), the completion result of a removed `POLL_ADD`.
+const ECANCELED: i32 = -125;
+/// `ENXIO` (6): a fixed-file update on a ring that registered no table.
+const ENXIO: i32 = -6;
+/// `EOVERFLOW` (75): `offset + nr` wrapped a `u32` in a fixed-file update.
+const EOVERFLOW: i32 = -75;
+/// `EOPNOTSUPP` as a local code, so `parse_ext_arg` can report it.
+const EOPNOTSUPP_CODE: i32 = -95;
 
 /// Offsets are relative to the single SQ/CQ mmap and are byte offsets, as the
 /// Linux ABI requires.  The CQ ring follows the SQ array (its `cqes` offset is
@@ -111,6 +166,10 @@ pub struct Sqe {
     pub user_data: u64,
     pub buf_index: u16,
     pub personality: u16,
+    /// `sqe->file_index`/`sqe->buf_group` (offset 44).  For
+    /// `IOSQE_FIXED_FILE` Linux takes the slot from `sqe->fd`, so this field
+    /// is only the buffer group for `IOSQE_BUFFER_SELECT`, which is not
+    /// implemented; it is kept so the 64-byte layout stays explicit.
     pub file_index: u32,
 }
 
@@ -646,6 +705,56 @@ pub unsafe fn poll_clear(id: u16, i: usize) {
     }
 }
 
+/// Disarm the `POLL_ADD` whose `user_data` matches.  `ENOENT` means nothing
+/// matched; the caller then publishes `-ECANCELED` on the removed request's
+/// `user_data` so the application observes the original poll completing with
+/// a cancellation (`io_poll_remove` sets that CQE to `-ECANCELED` and
+/// completes the remove itself with result 0) instead of leaking a wait.
+/// Only `user_data` identifies a poll in this bounded model; poll updates
+/// (`IORING_POLL_UPDATE_*`) are not implemented.
+pub unsafe fn poll_remove(id: u16, user_data: u64) -> Result<(), i32> {
+    if id as usize >= MAX_RINGS {
+        return Err(EINVAL);
+    }
+    let mut open = core::ptr::null_mut();
+    let mut found = false;
+    {
+        let _g = RING_LOCK.lock();
+        let r = &mut RINGS[id as usize];
+        if !r.used {
+            return Err(EBADF);
+        }
+        for p in r.polls.iter_mut() {
+            if p.used && p.user_data == user_data {
+                open = p.open;
+                *p = PollReq::empty();
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return Err(ENOENT);
+    }
+    if !open.is_null() {
+        fdtable::open_put(open);
+    }
+    Ok(())
+}
+
+/// Resolve the fixed-file slot from the raw `sqe->fd` field.
+///
+/// With `IOSQE_FIXED_FILE` Linux treats `sqe->fd` as a table index
+/// (`io_file_get_fixed(req, req->cqe.fd, ...)` where `cqe.fd` comes from
+/// `sqe->fd`), and a negative value is simply out of range.  Reading
+/// `sqe->file_index` instead would silently open the wrong slot.
+pub unsafe fn acquire_fixed(id: u16, fd: i32) -> *mut fdtable::OpenFile {
+    if fd < 0 {
+        return core::ptr::null_mut();
+    }
+    acquire_file(id, fd as u32)
+}
+
 /// Take a temporary reference on a registered file.  The caller must
 /// `open_put` it after the operation.
 pub unsafe fn acquire_file(id: u16, index: u32) -> *mut fdtable::OpenFile {
@@ -704,6 +813,42 @@ pub unsafe fn set_files(id: u16, files: &[*mut fdtable::OpenFile]) -> Result<(),
     }
     for p in old.iter().take(nold) {
         fdtable::open_put(*p);
+    }
+    Ok(())
+}
+
+/// Replace one entry of the registered-file table in place.  The ring already
+/// owns a reference on every non-null slot, so the new reference replaces the
+/// old one and the old one is released *after* the lock is dropped.  `None`
+/// clears the slot.  This is Linux `IORING_REGISTER_FILES_UPDATE`: the table
+/// keeps its indices and length, which is what a server re-registering a
+/// per-connection descriptor relies on.
+pub unsafe fn update_file(
+    id: u16,
+    index: u32,
+    file: Option<*mut fdtable::OpenFile>,
+) -> Result<(), i32> {
+    if id as usize >= MAX_RINGS || index as usize >= MAX_FILES {
+        return Err(EINVAL);
+    }
+    let mut old;
+    {
+        let _g = RING_LOCK.lock();
+        let r = &mut RINGS[id as usize];
+        if !r.used {
+            return Err(EBADF);
+        }
+        if index as usize >= r.nr_files as usize {
+            // Updating past the registered length would silently create a
+            // hole the application never asked for; Linux bounds the update
+            // by `nr_user_files` the same way.
+            return Err(EINVAL);
+        }
+        old = r.files[index as usize];
+        r.files[index as usize] = file.unwrap_or(core::ptr::null_mut());
+    }
+    if !old.is_null() {
+        fdtable::open_put(old);
     }
     Ok(())
 }
@@ -992,7 +1137,9 @@ unsafe fn uring_readv(
     }
     let mut open = core::ptr::null_mut();
     if fixed {
-        open = acquire_file(id, sqe.file_index);
+        // Linux takes the fixed-file slot from `sqe->fd` when
+        // `IOSQE_FIXED_FILE` is set; `sqe->file_index` is the buffer group.
+        open = acquire_fixed(id, sqe.fd);
         if open.is_null() {
             return super::EBADF as i64;
         }
@@ -1059,7 +1206,9 @@ unsafe fn uring_writev(
     }
     let mut open = core::ptr::null_mut();
     if fixed {
-        open = acquire_file(id, sqe.file_index);
+        // Linux takes the fixed-file slot from `sqe->fd` when
+        // `IOSQE_FIXED_FILE` is set; `sqe->file_index` is the buffer group.
+        open = acquire_fixed(id, sqe.fd);
         if open.is_null() {
             return super::EBADF as i64;
         }
@@ -1220,7 +1369,7 @@ unsafe fn submit_sqe(id: u16, sqe: &Sqe, pml4: u64) -> Option<i64> {
             let off = if sqe.off == u64::MAX { None } else { Some(sqe.off) };
             let mut open = core::ptr::null_mut();
             if fixed {
-                open = acquire_file(id, sqe.file_index);
+                open = acquire_fixed(id, sqe.fd);
             } else if off.is_some() {
                 open = super::fd_open(sqe.fd);
             }
@@ -1247,7 +1396,7 @@ unsafe fn submit_sqe(id: u16, sqe: &Sqe, pml4: u64) -> Option<i64> {
             }
             let mut open = core::ptr::null_mut();
             if fixed {
-                open = acquire_file(id, sqe.file_index);
+                open = acquire_fixed(id, sqe.fd);
             } else if sqe.fd >= 0 {
                 open = super::fd_open(sqe.fd);
             }
@@ -1264,7 +1413,7 @@ unsafe fn submit_sqe(id: u16, sqe: &Sqe, pml4: u64) -> Option<i64> {
             let events = sqe.op_flags as u16;
             let mut open = core::ptr::null_mut();
             if fixed {
-                open = acquire_file(id, sqe.file_index);
+                open = acquire_fixed(id, sqe.fd);
             } else if sqe.fd >= 0 {
                 open = super::fd_open(sqe.fd);
             }
@@ -1298,6 +1447,54 @@ unsafe fn submit_sqe(id: u16, sqe: &Sqe, pml4: u64) -> Option<i64> {
                 }
             }
         }
+        IORING_OP_POLL_REMOVE => {
+            // Linux layout: `addr` carries the *target* poll's user_data,
+            // `len` the update flags, `off` the replacement user_data and
+            // `op_flags` the replacement event mask.  The validations below
+            // follow `io_poll_remove_prep` in order.
+            let upd = sqe.len;
+            if sqe.buf_index != 0 {
+                return Some(super::EINVAL as i64);
+            }
+            if upd & !(POLL_UPDATE_EVENTS | POLL_UPDATE_USER_DATA | POLL_ADD_MULTI) != 0 {
+                return Some(super::EINVAL as i64);
+            }
+            // `IORING_POLL_ADD_MULTI` alone is meaningless without an update.
+            if upd == POLL_ADD_MULTI {
+                return Some(super::EINVAL as i64);
+            }
+            // A replacement user_data is only addressable together with
+            // IORING_POLL_UPDATE_USER_DATA, and an event mask only with
+            // IORING_POLL_UPDATE_EVENTS.
+            if upd & POLL_UPDATE_USER_DATA == 0 && sqe.off != 0 {
+                return Some(super::EINVAL as i64);
+            }
+            if upd & POLL_UPDATE_EVENTS == 0 && sqe.op_flags != 0 {
+                return Some(super::EINVAL as i64);
+            }
+            // Re-arming an armed poll with new events/user_data needs the
+            // wait request to stay in place while its key changes; this
+            // bounded model keeps one key per poll, so an update is refused
+            // rather than silently turning into a cancellation.
+            if upd & (POLL_UPDATE_EVENTS | POLL_UPDATE_USER_DATA) != 0 {
+                return Some(super::EOPNOTSUPP as i64);
+            }
+            match poll_remove(id, sqe.addr) {
+                Ok(()) => {
+                    // Linux queues the disarmed poll's completion through
+                    // task_work and completes the remove inline, so the
+                    // remove's own CQE (res 0) is published *before* the
+                    // cancelled poll's -ECANCELED.  `sys_enter` reserved both
+                    // CQ slots before calling here, so neither push can fail.
+                    if !push_cqe(id, sqe.user_data, 0, 0) {
+                        return Some(super::EBUSY as i64);
+                    }
+                    let _ = push_cqe(id, sqe.addr, ECANCELED as i32, 0);
+                    None
+                }
+                Err(e) => Some(e as i64),
+            }
+        }
         _ => Some(super::EINVAL as i64),
     }
 }
@@ -1329,12 +1526,116 @@ unsafe fn process_polls(id: u16) -> u32 {
     done
 }
 
+/// Parse `struct io_uring_getevents_arg` when `IORING_ENTER_EXT_ARG` is set.
+/// Returns the *relative* timeout in milliseconds (`None` = wait forever),
+/// the sigmask pointer and its size.  `argsz` must equal the struct size, as
+/// Linux checks in `io_get_ext_arg`; a zero `ts` pointer means "no timeout",
+/// and a zero `sigmask` means "leave the caller's mask alone".
+unsafe fn parse_ext_arg(pml4: u64, argp: u64, argsz: u64) -> Result<(Option<u64>, u64, u32), i32> {
+    if argsz as usize != GETEVENTS_ARG_SIZE {
+        return Err(EINVAL);
+    }
+    let mut b = [0u8; GETEVENTS_ARG_SIZE];
+    super::copy_from_user(pml4, argp, &mut b)?;
+    let sigmask = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let sigmask_sz = u32::from_le_bytes(b[8..12].try_into().unwrap());
+    let min_wait_usec = u32::from_le_bytes(b[12..16].try_into().unwrap());
+    let ts = u64::from_le_bytes(b[16..24].try_into().unwrap());
+    // `min_wait_usec` only has meaning together with `IORING_FEAT_MIN_TIMEOUT`
+    // (hybrid-poll minimum wait), which is not advertised.  Refusing a
+    // non-zero value is honest: silently ignoring it would return *earlier*
+    // than the application asked.
+    if min_wait_usec != 0 {
+        return Err(EOPNOTSUPP_CODE);
+    }
+    // `set_user_sigmask` returns 0 for a NULL set without looking at the
+    // size, and only a non-NULL set has to match `sizeof(sigset_t)`.
+    if sigmask != 0 && sigmask_sz != GETEVENTS_SIGMASK_SZ {
+        return Err(EINVAL);
+    }
+    if ts == 0 {
+        return Ok((None, sigmask, sigmask_sz));
+    }
+    // `ts` is a relative `struct __kernel_timespec`.  Only the absolute form
+    // goes through `timespec64_valid()`; a relative timeout is normalised by
+    // `timespec64_to_ktime`, so a negative value is an already-expired
+    // deadline and `nsec >= 1e9` simply carries into seconds.  Verified
+    // against Linux: `{0,1000000000}` waits 1 s and `{-1,0}` returns ETIME
+    // at once instead of EINVAL.
+    let mut tb = [0u8; 16];
+    super::copy_from_user(pml4, ts, &mut tb)?;
+    let sec = i64::from_le_bytes(tb[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(tb[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 {
+        return Ok((Some(0), sigmask, sigmask_sz));
+    }
+    let ms = (sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((nsec as u64) / 1_000_000);
+    Ok((Some(ms), sigmask, sigmask_sz))
+}
+
+/// Apply a temporary wait sigmask.  Returns the previous mask so it can be
+/// restored, or `u64::MAX` when no mask was installed.  The set is the same
+/// 8-byte `sigset_t` `rt_sigprocmask` takes, minus SIGKILL/SIGSTOP which
+/// Linux never lets a caller block; any other set size is `EINVAL`, exactly
+/// like `set_user_sigmask`.
+unsafe fn apply_wait_sigmask(pml4: u64, sigmask: u64, sigmask_sz: u32) -> Result<Option<u64>, i32> {
+    if sigmask == 0 {
+        return Ok(None);
+    }
+    if sigmask_sz != GETEVENTS_SIGMASK_SZ {
+        return Err(EINVAL);
+    }
+    let mut b = [0u8; 8];
+    super::copy_from_user(pml4, sigmask, &mut b)?;
+    let unblockable = super::sig_bit(super::SIGKILL) | super::sig_bit(super::SIGSTOP);
+    let set = u64::from_le_bytes(b) & !unblockable;
+    let Some(st) = super::current_sig() else { return Ok(None) };
+    let old = st.blocked;
+    st.blocked = set;
+    Ok(Some(old))
+}
+
+unsafe fn restore_wait_sigmask(old: Option<u64>) {
+    if let Some(old) = old {
+        if let Some(st) = super::current_sig() {
+            st.blocked = old;
+        }
+    }
+}
+
+/// `io_uring_enter(2)`.
+///
+/// `IORING_ENTER_EXT_ARG` makes the wait honour a real relative deadline
+/// (`ETIME` when it expires, as Linux `io_cqring_wait` reports) and
+/// optionally install a temporary sigmask.  Without a deadline the wait is
+/// still bounded to `ENTER_MAX_WAIT_MS` and reports `EAGAIN`, because a
+/// syscall must never pin the only CPU on a lost wakeup; liburing retries on
+/// `EAGAIN` exactly like `EINTR`, so a bounded wait stays invisible to it.
 pub fn sys_enter(r: &super::LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let to_submit = r.rsi as u32;
-    let min_complete = r.rdx as u32;
+    let mut min_complete = r.rdx as u32;
     let flags = r.r10 as u32;
-    if flags & !IORING_ENTER_GETEVENTS != 0 {
+    // `IORING_ENTER_ABS_TIMER` turns `ts` into an absolute CLOCK_MONOTONIC
+    // deadline and `IORING_ENTER_EXT_ARG_REG` reads the wait arguments from
+    // a registered region; neither is modelled, so say so instead of
+    // pretending the flag worked.
+    if flags & (IORING_ENTER_ABS_TIMER | IORING_ENTER_EXT_ARG_REG) != 0 {
+        return super::EOPNOTSUPP as i64;
+    }
+    // Ignoring this one would be actively wrong: it makes `fd` an index into
+    // a registered-ring table, so treating it as a descriptor would drive an
+    // unrelated ring.  `IORING_REGISTER_RING_FDS` is not implemented.
+    if flags & IORING_ENTER_REGISTERED_RING != 0 {
+        return super::EOPNOTSUPP as i64;
+    }
+    // SQ_WAKEUP/SQ_WAIT only mean something for a SQPOLL ring (rejected by
+    // `io_uring_setup`) and REGISTERED_RING needs `IORING_REGISTER_RING_FDS`;
+    // Linux returns EINVAL for an unknown enter flag, and the SQPOLL-only
+    // bits stay rejected so a caller cannot believe they did something.
+    if flags & !(IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG) != 0 {
         return super::EINVAL as i64;
     }
     unsafe {
@@ -1349,21 +1650,46 @@ pub fn sys_enter(r: &super::LinuxRegs) -> i64 {
             return super::EBADF as i64;
         }
         let cq_entries = RINGS[id as usize].cq_entries;
-        if min_complete > cq_entries {
-            return super::EINVAL as i64;
-        }
+        // Linux clamps the requested wait depth to the CQ size instead of
+        // rejecting it (`min(min_complete, ctx->cq_entries)`).
+        min_complete = min_complete.min(cq_entries);
         let pml4 = user_pml4();
+        // Linux only interprets `argp`/`argsz` inside the GETEVENTS branch
+        // (`io_get_ext_arg`), so a submission-only call ignores them.
+        let (rel_ms, sigmask, sigmask_sz) = if flags & IORING_ENTER_GETEVENTS == 0 {
+            (None, 0, 0)
+        } else if flags & IORING_ENTER_EXT_ARG != 0 {
+            match parse_ext_arg(pml4, r.r8, r.r9) {
+                Ok(v) => v,
+                Err(e) => return e as i64,
+            }
+        } else if r.r8 != 0 {
+            // Without EXT_ARG the `argp` pointer *is* the sigset and `argsz`
+            // its size (`io_uring_enter2`), which is what older liburing
+            // passes.
+            (None, r.r8, r.r9 as u32)
+        } else {
+            (None, 0, 0)
+        };
         let mut submitted = 0u32;
         while submitted < to_submit {
             if sq_ready(id) == 0 {
                 break;
             }
-            // Every SQE may need one CQE.  Back-pressure instead of dropping
-            // a completion when the CQ ring is full.
-            if cq_ready(id) >= cq_entries {
+            // Every SQE publishes at most one CQE, except POLL_REMOVE, which
+            // cancels a queued poll (one CQE) *and* completes itself (one
+            // CQE).  Reserve both so a cancellation can never half-succeed.
+            let pending = {
+                let Some(sqe) = peek_sqe(id) else { break };
+                let slots = if sqe.valid && sqe.opcode == IORING_OP_POLL_REMOVE { 2 } else { 1 };
+                (sqe, slots)
+            };
+            let (sqe, slots) = pending;
+            // Back-pressure instead of dropping a completion when the CQ ring
+            // is full.
+            if cq_ready(id).saturating_add(slots as u32) > cq_entries {
                 break;
             }
-            let Some(sqe) = peek_sqe(id) else { break };
             let outcome = submit_sqe(id, &sqe, pml4);
             if let Some(result) = outcome {
                 if !push_cqe(id, sqe.user_data, result as i32, 0) {
@@ -1373,23 +1699,48 @@ pub fn sys_enter(r: &super::LinuxRegs) -> i64 {
             sq_advance(id);
             submitted += 1;
         }
-        if flags & IORING_ENTER_GETEVENTS != 0 {
-            let start = crate::pit::ticks();
-            loop {
-                process_polls(id);
-                if min_complete == 0 || cq_ready(id) >= min_complete {
-                    break;
-                }
-                if super::signal_pending() {
-                    return super::EINTR as i64;
-                }
-                if crate::pit::ticks().saturating_sub(start) > 60_000 {
-                    return super::EINTR as i64;
-                }
-                super::block_ticks(2);
-            }
+        // Linux returns the submission count without waiting when the SQ
+        // could not be fully consumed (`if (ret != to_submit) goto out`) and
+        // ignores the wait result whenever at least one SQE was submitted
+        // (`if (!ret) ret = ret2`).
+        if flags & IORING_ENTER_GETEVENTS == 0 || submitted != to_submit {
+            return submitted as i64;
         }
-        submitted as i64
+        // The deadline is relative to the start of the *wait*, not to the
+        // submission, which is where Linux takes `start_time`.
+        let now = crate::pit::ticks();
+        let wait_deadline = match rel_ms {
+            Some(ms) => now.saturating_add(ms).min(now.saturating_add(ENTER_MAX_WAIT_MS)),
+            None => now.saturating_add(ENTER_MAX_WAIT_MS),
+        };
+        let saved_mask = match apply_wait_sigmask(pml4, sigmask, sigmask_sz) {
+            Ok(old) => old,
+            Err(e) => return e as i64,
+        };
+        let mut rc = 0i64;
+        loop {
+            process_polls(id);
+            if min_complete == 0 || cq_ready(id) >= min_complete {
+                break;
+            }
+            // A pending signal ends the wait only when the *effective* mask
+            // (the caller's, or the temporary override) leaves it unblocked;
+            // `signal_pending` reads exactly that state.
+            if super::signal_pending() {
+                rc = super::EINTR as i64;
+                break;
+            }
+            if crate::pit::ticks() >= wait_deadline {
+                // A real deadline expires as ETIME, matching
+                // `io_cqring_wait()`; the internal safety bound keeps EAGAIN
+                // so the two are distinguishable.
+                rc = if rel_ms.is_some() { ETIME as i64 } else { EAGAIN as i64 };
+                break;
+            }
+            super::block_ticks(2);
+        }
+        restore_wait_sigmask(saved_mask);
+        if submitted != 0 { submitted as i64 } else { rc }
     }
 }
 
@@ -1456,26 +1807,47 @@ pub fn sys_register(r: &super::LinuxRegs) -> i64 {
                 0
             }
             IORING_REGISTER_FILES => {
-                if nr as usize > MAX_FILES {
+                // Linux: no entries is EINVAL, a second registration while a
+                // table exists is EBUSY, and a too-large count is EMFILE.
+                if nr == 0 {
                     return super::EINVAL as i64;
                 }
-                let mut files = [core::ptr::null_mut(); MAX_FILES];
+                if nr as usize > MAX_FILES {
+                    return super::EMFILE as i64;
+                }
+                match nr_files(id) {
+                    Ok(_) => return super::EBUSY as i64,
+                    Err(ENXIO) => {}
+                    Err(e) => return e as i64,
+                }
+                let mut files: [*mut fdtable::OpenFile; MAX_FILES] =
+                    [core::ptr::null_mut(); MAX_FILES];
                 let mut got = 0usize;
                 for i in 0..nr as u64 {
                     let mut b = [0u8; 4];
                     if super::copy_from_user(pml4, arg + i * 4, &mut b).is_err() {
                         for p in files.iter().take(got) {
-                            fdtable::open_put(*p);
+                            if !p.is_null() {
+                                fdtable::open_put(*p);
+                            }
                         }
                         return super::EFAULT as i64;
                     }
                     let ufd = i32::from_le_bytes(b);
-                    let p = if ufd < 0 { core::ptr::null_mut() } else {
-                        super::fd_open(ufd)
-                    };
+                    // Linux allows a sparse set: `-1` leaves that slot empty
+                    // (`io_sqe_files_register`: "allow sparse sets").  Only a
+                    // non-negative descriptor can be EBADF.
+                    if ufd == -1 {
+                        files[got] = core::ptr::null_mut();
+                        got += 1;
+                        continue;
+                    }
+                    let p = super::fd_open(ufd);
                     if p.is_null() {
                         for q in files.iter().take(got) {
-                            fdtable::open_put(*q);
+                            if !q.is_null() {
+                                fdtable::open_put(*q);
+                            }
                         }
                         return super::EBADF as i64;
                     }
@@ -1486,7 +1858,9 @@ pub fn sys_register(r: &super::LinuxRegs) -> i64 {
                     Ok(()) => 0,
                     Err(e) => {
                         for p in files.iter().take(got) {
-                            fdtable::open_put(*p);
+                            if !p.is_null() {
+                                fdtable::open_put(*p);
+                            }
                         }
                         e as i64
                     }
@@ -1496,12 +1870,171 @@ pub fn sys_register(r: &super::LinuxRegs) -> i64 {
                 if nr != 0 {
                     return super::EINVAL as i64;
                 }
+                // Linux `io_sqe_files_unregister`: nothing registered is
+                // ENXIO, not a silent success.
+                match nr_files(id) {
+                    Ok(_) => {}
+                    Err(e) => return e as i64,
+                }
                 match set_files(id, &[]) {
                     Ok(()) => 0,
                     Err(e) => e as i64,
                 }
             }
+            // In-place fixed-file replacement via the legacy 16-byte
+            // `struct io_uring_files_update { u32 offset; u32 resv; u64 fds; }`
+            // with the count in `nr_args`.  This is what lets a server swap
+            // one connection without rebuilding the whole table.
+            IORING_REGISTER_FILES_UPDATE => {
+                if nr == 0 {
+                    return super::EINVAL as i64;
+                }
+                let mut ub = [0u8; 16];
+                if super::copy_from_user(pml4, arg, &mut ub).is_err() {
+                    return super::EFAULT as i64;
+                }
+                let offset = u32::from_le_bytes(ub[0..4].try_into().unwrap());
+                let resv = u32::from_le_bytes(ub[4..8].try_into().unwrap());
+                let fds_ptr = u64::from_le_bytes(ub[8..16].try_into().unwrap());
+                if resv != 0 {
+                    return super::EINVAL as i64;
+                }
+                update_files(id, pml4, offset, fds_ptr, nr, 0)
+            }
+            // The same replacement described by a 32-byte
+            // `struct io_uring_rsrc_update2`; here `nr_args` is the struct
+            // size and the entry count lives in the struct.
+            IORING_REGISTER_FILES_UPDATE2 => {
+                if nr as usize != 32 {
+                    return super::EINVAL as i64;
+                }
+                let mut ub = [0u8; 32];
+                if super::copy_from_user(pml4, arg, &mut ub).is_err() {
+                    return super::EFAULT as i64;
+                }
+                let offset = u32::from_le_bytes(ub[0..4].try_into().unwrap());
+                let resv = u32::from_le_bytes(ub[4..8].try_into().unwrap());
+                let fds_ptr = u64::from_le_bytes(ub[8..16].try_into().unwrap());
+                let tags = u64::from_le_bytes(ub[16..24].try_into().unwrap());
+                let count = u32::from_le_bytes(ub[24..28].try_into().unwrap());
+                let resv2 = u32::from_le_bytes(ub[28..32].try_into().unwrap());
+                if resv != 0 || resv2 != 0 {
+                    return super::EINVAL as i64;
+                }
+                if count == 0 {
+                    return super::EINVAL as i64;
+                }
+                // Tags are honoured exactly as far as this model can: they
+                // are validated (a tag with no replacement file is EINVAL,
+                // as Linux rejects) but never read back, because neither
+                // `IORING_FEAT_RSRC_TAGS` nor `IORING_REGISTER_RESOURCE_UPDATE`
+                // are advertised.  Verified against Linux: a tags pointer
+                // with valid entries succeeds and returns the count.
+                update_files(id, pml4, offset, fds_ptr, count, tags)
+            }
             _ => super::EINVAL as i64,
         }
     }
+}
+
+/// Number of fixed-file slots currently registered, or `ENXIO` when the ring
+/// never registered a table (Linux `__io_sqe_files_update`).
+pub unsafe fn nr_files(id: u16) -> Result<u32, i32> {
+    if id as usize >= MAX_RINGS {
+        return Err(EINVAL);
+    }
+    let _g = RING_LOCK.lock();
+    let r = &RINGS[id as usize];
+    if !r.used {
+        return Err(EBADF);
+    }
+    if r.nr_files == 0 {
+        return Err(ENXIO);
+    }
+    Ok(r.nr_files as u32)
+}
+
+/// Shared body of `IORING_REGISTER_FILES_UPDATE`/`_UPDATE2`: replace `nr`
+/// fixed-file slots starting at `offset` from the user `__s32[]` at
+/// `fds_ptr`, matching Linux `__io_sqe_files_update` step for step.
+///
+/// * `-2` (`IORING_REGISTER_FILES_SKIP`) leaves the slot untouched,
+/// * `-1` clears the slot,
+/// * a valid fd replaces the slot,
+/// * an invalid fd clears the slot and stops, and
+/// * the return value is the number of slots processed before stopping (so a
+///   partial update reports success and the caller sees the count).
+///
+/// Verified against Linux: `[valid, bad]` with `nr=2` returns 1 with slot 0
+/// replaced and slot 1 cleared.  Tags are accepted and ignored because this
+/// model never advertises `IORING_FEAT_RSRC_TAGS`.
+unsafe fn update_files(
+    id: u16,
+    pml4: u64,
+    offset: u32,
+    fds_ptr: u64,
+    nr: u32,
+    tags_ptr: u64,
+) -> i64 {
+    let limit = match nr_files(id) {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    // Linux checks `offset + nr_args` with `check_add_overflow` and compares
+    // against the registered length; an offset past the table is EINVAL, a
+    // wrapping sum is EOVERFLOW.
+    if offset.checked_add(nr).is_none() {
+        return EOVERFLOW as i64;
+    }
+    if offset.saturating_add(nr) > limit {
+        return super::EINVAL as i64;
+    }
+    let mut done = 0u32;
+    for i in 0..nr as u64 {
+        let mut b = [0u8; 4];
+        if super::copy_from_user(pml4, fds_ptr + i * 4, &mut b).is_err() {
+            return if done != 0 { done as i64 } else { super::EFAULT as i64 };
+        }
+        let ufd = i32::from_le_bytes(b);
+        let tag = if tags_ptr != 0 {
+            let mut tb = [0u8; 8];
+            if super::copy_from_user(pml4, tags_ptr + i * 8, &mut tb).is_err() {
+                return if done != 0 { done as i64 } else { super::EFAULT as i64 };
+            }
+            u64::from_le_bytes(tb)
+        } else {
+            0
+        };
+        // A tag without a replacement file has nothing to attach to.
+        if (ufd == FILES_UPDATE_SKIP || ufd == FILES_UPDATE_CLEAR) && tag != 0 {
+            return if done != 0 { done as i64 } else { super::EINVAL as i64 };
+        }
+        if ufd == FILES_UPDATE_SKIP {
+            done += 1;
+            continue;
+        }
+        let slot = offset + done;
+        if ufd == FILES_UPDATE_CLEAR {
+            if let Err(e) = update_file(id, slot, None) {
+                return if done != 0 { done as i64 } else { e as i64 };
+            }
+            done += 1;
+            continue;
+        }
+        // A bad fd still consumes the slot: Linux clears it before `fget`
+        // and reports `done` for the entries it already processed.
+        let p = super::fd_open(ufd);
+        let installed = update_file(id, slot, if p.is_null() { None } else { Some(p) });
+        if let Err(e) = installed {
+            if !p.is_null() {
+                fdtable::open_put(p);
+            }
+            return if done != 0 { done as i64 } else { e as i64 };
+        }
+        if p.is_null() {
+            return if done != 0 { done as i64 } else { super::EBADF as i64 };
+        }
+        done += 1;
+    }
+    done as i64
 }

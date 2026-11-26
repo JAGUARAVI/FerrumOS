@@ -486,15 +486,36 @@ descriptor and an unlinked queue stays alive while a descriptor exists.
 * 2..4096 SQ entries, rounded to a power of two, optional `IORING_SETUP_CQSIZE` (up to 4096);
   every other setup flag is `EINVAL`; `IORING_FEAT_SINGLE_MMAP` is advertised, offset 0 maps
   SQ+CQ+CQE and `IORING_OFF_SQES` maps the SQE array. 16 rings; one ring maps at most 96 pages.
-* SQEs: `NOP`, `READV`, `WRITEV`, `FSYNC`, `READ_FIXED`, `WRITE_FIXED` and `POLL_ADD`;
-  `IOSQE_FIXED_FILE` is the only SQE flag.
-* `enter` submits synchronously and supports `IORING_ENTER_GETEVENTS`; a full CQ ring applies
-  back-pressure rather than dropping a CQE; the call blocks at most 60 s.
-* `register` implements registered files (64) and buffers (16); other opcodes are `EINVAL`.
+* SQEs: `NOP`, `READV`, `WRITEV`, `FSYNC`, `READ_FIXED`, `WRITE_FIXED`, `POLL_ADD` and
+  `POLL_REMOVE`; `IOSQE_FIXED_FILE` is the only SQE flag. With it the slot number is
+  `sqe->fd`, as in Linux (`io_file_get_fixed`); `sqe->file_index` is the buffer group and is
+  not a descriptor index.
+* `enter` submits synchronously. `IORING_ENTER_GETEVENTS` waits for completions and
+  `IORING_ENTER_EXT_ARG` supplies a real *relative* `timespec` deadline (`-ETIME` when it
+  expires, `-EINTR` for an unblocked pending signal) plus an optional temporary 8-byte
+  `sigset_t` that replaces the blocked set for that wait only; `nsec >= 1e9` carries into
+  seconds and a negative relative timeout is an already-expired deadline instead of `EINVAL`,
+  matching Linux. `IORING_ENTER_ABS_TIMER`/`EXT_ARG_REG` are `-EOPNOTSUPP`. `min_complete`
+  is clamped to the CQ size, the return value is the submission count once any SQE was
+  submitted, and a full CQ ring applies back-pressure rather than dropping a CQE; a wait
+  without an `EXT_ARG` deadline is bounded to 60 s and reports `-EAGAIN`.
+* `register` implements registered files (64), registered buffers (16), and in-place updates
+  through `IORING_REGISTER_FILES_UPDATE`/`_UPDATE2`. An update returns the number of entries
+  processed; `-2` skips a slot, `-1` clears it, and an invalid fd clears its slot and stops
+  the update with a partial-success count (all verified against Linux). Registering a second
+  table is `EBUSY`, unregistering none is `ENXIO`, an update on an unregistered ring is
+  `ENXIO`, and `offset + nr` overflow is `EOVERFLOW`. Resource tags are accepted and
+  validated but never read back, because `IORING_FEAT_RSRC_TAGS` is not advertised.
+* `POLL_REMOVE` cancels a queued `POLL_ADD` by `user_data`: the remove completes `0`, then
+  the cancelled poll completes `-ECANCELED`; an unknown target is `-ENOENT`. `off` without
+  `IORING_POLL_UPDATE_USER_DATA`, `op_flags` without `IORING_POLL_UPDATE_EVENTS`, and a
+  non-zero `buf_index` are `EINVAL`. Re-arming an armed poll with new events or `user_data`
+  is `-EOPNOTSUPP` rather than a silent cancellation.
 
-Missing: SQPOLL/IOPOLL/ATTACH_WQ/CLAMP, linked or drained chains, worker offload, `EXT_ARG`
-timeouts, cancellation, provided-buffer selection, personalities, restrictions, eventfd registration
-and registered-buffer page pinning. Queued `POLL_ADD` requests are bounded at 64 per ring.
+Missing: SQPOLL/IOPOLL/ATTACH_WQ/CLAMP, linked or drained chains, worker offload,
+`IORING_POLL_UPDATE_*` re-arming, multishot polls, provided-buffer selection, personalities,
+restrictions, eventfd registration, registered-buffer page pinning and `ABS_TIMER`/
+`EXT_ARG_REG`. Queued `POLL_ADD` requests are bounded at 64 per ring.
 
 ### 5.7 POSIX AIO and data-movement calls
 
@@ -962,8 +983,8 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    instances, 256 epoll instances of 128 watches, 256 eventfd and 256 timerfd. eventfd,
    timerfd and epoll slots are reclaimed on last close. No SysV `IPC_INFO`/`*_INFO`; no
    mqueue filesystem or `SIGEV_THREAD`. io_uring lacks
-   SQPOLL/IOPOLL, chains, cancellation, provided buffers and worker offload. AF_UNIX has no
-   `SCM_PIDFD` or credential namespace mapping.
+   SQPOLL/IOPOLL, chains, `POLL_UPDATE_*` re-arming, multishot polls, provided buffers and
+   worker offload. AF_UNIX has no `SCM_PIDFD` or credential namespace mapping.
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
    255 B and values at 2048 B; FAT32/memfs have no xattr backend. No quotas, file
    handles/exportfs, fanotify or dnotify; `O_PATH` is bounded as described in §4, and

@@ -14,6 +14,7 @@ Required markers:
     URING-POLL-OK
     URING-FILES-OK / URING-BUFFERS-OK
     URING-ERROR-OK / URING-THREAD-OK / URING-CLOSE-OK
+    URING-EXTARG-OK / URING-FILES-UPDATE-OK / URING-POLL-REMOVE-OK
     URING-OK
 
 and ``linux: pid N exited (0)``.
@@ -41,6 +42,7 @@ MARKERS = (
     b"URING-WRITEV-OK", b"URING-READV-OK", b"URING-FSYNC-OK",
     b"URING-POLL-OK", b"URING-FILES-OK", b"URING-BUFFERS-OK",
     b"URING-ERROR-OK", b"URING-THREAD-OK", b"URING-EXEC-OK", b"URING-CLOSE-OK",
+    b"URING-EXTARG-OK", b"URING-FILES-UPDATE-OK", b"URING-POLL-REMOVE-OK",
     b"URING-OK",
 )
 
@@ -225,6 +227,12 @@ def main() -> int:
     print("  PASS two threads sharing one ring fd submit 16 SQEs")
     print("  PASS fork-shared ring; exec closes the CLOEXEC ring fd and frees its slot")
     print("  PASS 20 setup/close cycles (bounded ring-slot teardown)")
+    print("  PASS IORING_ENTER_EXT_ARG relative deadline (-ETIME), nsec carry, "
+          "argsz/sigmask validation and temporary sigmask masking an interrupt")
+    print("  PASS IORING_REGISTER_FILES_UPDATE/_UPDATE2 in-place slots, -2 skip, "
+          "-1 clear, partial count and ENXIO on an unregistered ring")
+    print("  PASS IORING_OP_POLL_REMOVE cancel by user_data (-ECANCELED), "
+          "ENOENT miss and rejected poll updates")
     print("  PASS io_uring probe exited 0")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")

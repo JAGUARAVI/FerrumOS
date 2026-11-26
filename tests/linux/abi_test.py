@@ -1369,7 +1369,9 @@ def main() -> int:
                 failures.append("namespace probe did not exit 0")
 
             # Bounded raw io_uring M1: shared SQ/CQ rings, NOP/READV/WRITEV/
-            # FSYNC/POLL_ADD, registered files/buffers and error paths.
+            # FSYNC/POLL_ADD, registered files/buffers and error paths, plus
+            # IORING_ENTER_EXT_ARG timeouts, in-place fixed-file updates and
+            # POLL_REMOVE cancellation.
             q.send("linux /disk/bin/io-uring-probe")
             out_uring = q.read_until(rb"ferrum:/# ", 300)
             transcript.append(out_uring)
@@ -1378,7 +1380,8 @@ def main() -> int:
                 b"URING-WRITEV-OK", b"URING-READV-OK", b"URING-FSYNC-OK",
                 b"URING-POLL-OK", b"URING-FILES-OK", b"URING-BUFFERS-OK",
                 b"URING-ERROR-OK", b"URING-THREAD-OK", b"URING-EXEC-OK",
-                b"URING-CLOSE-OK", b"URING-OK",
+                b"URING-CLOSE-OK", b"URING-EXTARG-OK",
+                b"URING-FILES-UPDATE-OK", b"URING-POLL-REMOVE-OK", b"URING-OK",
             ):
                 if marker not in out_uring:
                     failures.append(
@@ -1557,6 +1560,9 @@ def main() -> int:
     print("  PASS data movement: sendfile/splice/tee/copy_file_range/fallocate/process_vm real bytes, offsets, short counts and errno on FFS2")
     print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
     print("  PASS io_uring: SINGLE_MMAP rings, NOP/READV/WRITEV/FSYNC/POLL_ADD, registered files/buffers, CQE order/errors, shared-ring threads, teardown")
+    print("  PASS io_uring EXT_ARG: relative timespec deadline returns ETIME, nsec carry, argsz/sigmask validation, temporary sigmask blocks or unblocks a pending signal")
+    print("  PASS io_uring fixed files: FILES_UPDATE/_UPDATE2 in-place slots via sqe->fd, -2 skip, -1 clear, partial count, EBUSY/ENXIO/EOVERFLOW")
+    print("  PASS io_uring POLL_REMOVE: cancel by user_data (remove 0 then -ECANCELED), ENOENT miss, EINVAL off/op_flags/buf_index, update refused EOPNOTSUPP")
     print("  PASS process control: siginfo queue/timeouts, ptrace stops+registers, futex2 waitv/wake/wait/requeue, robust lists, kcmp, sched_attr, process_madvise/mrelease")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
