@@ -958,7 +958,7 @@ fn emit_char(e: Entry, out: &mut Sink) -> Result<(), i64> {
 
 fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
-        K_OSRELEASE => out.line(format_args!("6.1.0-ferrum\n")),
+        K_OSRELEASE => out.line(format_args!("{}\n", crate::KERNEL_RELEASE)),
         K_NET_ADDRESS | K_NET_OPERSTATE | K_NET_IFINDEX | K_NET_TYPE | K_NET_MTU
         | K_NET_UEVENT
         // Per-interface statistics counters (`<iface>/statistics/*`).

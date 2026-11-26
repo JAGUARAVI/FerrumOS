@@ -64,7 +64,7 @@
 60	exit	1	live	sys_exit_thread(regs)	modern_probe.c,seccomp_probe.c	direct:modern_probe.c,seccomp_probe.c	
 61	wait4	4	live	sys_wait4(regs)	process.c,pty_job_probe.c	direct:process.c,pty_job_probe.c;required-headless	WNOHANG/WUNTRACED/WCONTINUED subset
 62	kill	2	live	sys_kill(regs)	dash_pty_job.c,modern_probe.c,ns_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c	direct:dash_pty_job.c,modern_probe.c,ns_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c;required-headless	process/group/session signalling subset
-63	uname	1	live	sys_uname(regs)	ns_probe.c	direct:ns_probe.c;required-headless	
+63	uname	1	live	sys_uname(regs)	ns_probe.c,proc_probe.c	direct:ns_probe.c,proc_probe.c;required-headless	
 64	semget	3	live	sys_semget(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	64 sets, 64 semaphores/set; IPC_PRIVATE/CREAT/EXCL; existing-set growth EINVAL
 65	semop	3	live	sys_semop(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	operation arrays up to 32, atomic rollback, IPC_NOWAIT, SEM_UNDO; blocking down/zero waits
 66	semctl	4	live	sys_semctl(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	IPC_RMID/SET/STAT, SEM_STAT[_ANY], GETPID/GETVAL/GETALL/GETNCNT/GETZCNT, SETVAL/SETALL; IPC_INFO/ SEM_INFO EINVAL

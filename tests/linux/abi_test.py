@@ -1124,6 +1124,11 @@ def main() -> int:
                 b"PROC-NET-UNIX-OK",
                 # /proc/partitions + /proc/diskstats block accounting.
                 b"PROC-PARTITIONS-OK", b"PROC-DISKSTATS-OK",
+                # Read-only /proc/sys: live values, and a write is refused.
+                b"PROC-SYS-HOSTNAME-OK", b"PROC-SYS-OSTYPE-OK",
+                b"PROC-SYS-pid_max-OK", b"PROC-SYS-threads-max-OK",
+                b"PROC-SYS-file-max-OK", b"PROC-SYS-overcommit_memory-OK",
+                b"PROC-SYS-BOOTID-OK",
             ):
                 if marker not in out_proc:
                     failures.append(

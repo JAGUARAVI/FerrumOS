@@ -6636,10 +6636,15 @@ fn sys_uname(r: &LinuxRegs) -> i64 {
         ns_uname_nodename(&mut node);
         ns_uname_domain(&mut domain);
     }
+    // `uname -r`, `/proc/sys/kernel/osrelease`, `/proc/version` and
+    // `/sys/kernel/osrelease` must all report the same release string: Linux
+    // guarantees `uname -r` matches `/proc/sys/kernel/osrelease`, and a tool
+    // that cross-checks them (or a bug report that quotes one and greps the
+    // other) would otherwise see two different kernels.
     let fields: [&[u8]; 6] = [
         b"Linux",
         &node,
-        b"0.1.0",
+        crate::KERNEL_RELEASE.as_bytes(),
         b"FerrumOS",
         b"x86_64",
         &domain,
@@ -23574,8 +23579,7 @@ unsafe fn ns_uname_domain(out: &mut [u8; 65]) {
 /// Read the initial UTS namespace nodename as a NUL-padded 64-byte field.
 /// Shared by native tasks and Linux `uname(2)` so `/bin/hostname`, the native
 /// prompt and a Linux shell agree after `settings hostname`/boot apply.
-pub fn initial_hostname(out: &mut [u8; 65]) -> usize {
-    unsafe {
+pub fn initial_hostname(out: &mut [u8; 65]) -> usize {    unsafe {
         ns_init();
         let mut buf = [0u8; 65];
         ns_uname_nodename(&mut buf);

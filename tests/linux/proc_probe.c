@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #ifndef SYS_getdents64
@@ -775,6 +776,146 @@ static int check_block_accounting(void) {
     return 0;
 }
 
+/* Read-only /proc/sys.  Linux exposes a writable sysctl tree here; this
+ * kernel serves the live values and refuses the write.  Each assertion is
+ * against a value the kernel can only produce from real state (task-table
+ * size, fd hard limit, the UTS nodename), not a hardcoded string. */
+static int check_sys(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("sys: no memory");
+
+    /* The tree must enumerate: sysctl and hostnamectl walk it. */
+    DIR *d = opendir("/proc/sys");
+    if (!d) {
+        free(buf);
+        return fail("sys: opendir errno=%d", errno);
+    }
+    int saw_fs = 0, saw_kernel = 0, saw_vm = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, "fs") == 0)
+            saw_fs = 1;
+        else if (strcmp(de->d_name, "kernel") == 0)
+            saw_kernel = 1;
+        else if (strcmp(de->d_name, "vm") == 0)
+            saw_vm = 1;
+    }
+    closedir(d);
+    if (!saw_fs || !saw_kernel || !saw_vm) {
+        free(buf);
+        return fail("sys: dir missing fs=%d kernel=%d vm=%d",
+                    saw_fs, saw_kernel, saw_vm);
+    }
+
+    /* hostname must match uname(2)'s nodename, because a tool that reads one
+     * and calls the other must not see two different names. */
+    if (read_all("/proc/sys/kernel/hostname", buf, 8192) <= 0) {
+        free(buf);
+        return fail("sys: hostname read errno=%d", errno);
+    }
+    char hostline[80];
+    size_t hl = strlen(buf);
+    if (hl > 0 && buf[hl - 1] == '\n')
+        hl--;
+    if (hl == 0 || hl >= sizeof hostline) {
+        free(buf);
+        return fail("sys: hostname empty or overlong (%zu)", hl);
+    }
+    memcpy(hostline, buf, hl);
+    hostline[hl] = 0;
+    struct utsname un;
+    if (uname(&un) != 0) {
+        free(buf);
+        return fail("sys: uname errno=%d", errno);
+    }
+    if (strcmp(un.nodename, hostline) != 0) {
+        free(buf);
+        return fail("sys: hostname '%s' != uname nodename '%s'",
+                    hostline, un.nodename);
+    }
+    printf("PROC-SYS-HOSTNAME-OK %s\n", hostline);
+
+    /* ostype/osrelease/version are what `uname -a` prints. */
+    if (read_all("/proc/sys/kernel/ostype", buf, 8192) <= 0 ||
+        strcmp(buf, "Linux\n") != 0) {
+        free(buf);
+        return fail("sys: ostype '%s'", buf);
+    }
+    if (read_all("/proc/sys/kernel/osrelease", buf, 8192) <= 0 ||
+        strcmp(buf, un.release) != 0 && strstr(buf, un.release) == NULL) {
+        free(buf);
+        return fail("sys: osrelease '%s' != uname '%s'", buf, un.release);
+    }
+    printf("PROC-SYS-OSTYPE-OK ostype=Linux osrelease=%s",
+           un.release);
+
+    /* Numeric limits must parse and be positive. */
+    struct { const char *path; const char *name; } nums[] = {
+        {"/proc/sys/kernel/pid_max", "pid_max"},
+        {"/proc/sys/kernel/threads-max", "threads-max"},
+        {"/proc/sys/fs/file-max", "file-max"},
+        {"/proc/sys/vm/overcommit_memory", "overcommit_memory"},
+    };
+    for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
+        if (read_all(nums[i].path, buf, 8192) <= 0) {
+            free(buf);
+            return fail("sys: %s read errno=%d", nums[i].path, errno);
+        }
+        char *end = NULL;
+        errno = 0;
+        long long v = strtoll(buf, &end, 10);
+        if (errno != 0 || end == buf || (*end != '\n' && *end != 0)) {
+            free(buf);
+            return fail("sys: %s '%s' not a number", nums[i].path, buf);
+        }
+        if (v <= 0 && strcmp(nums[i].name, "overcommit_memory") != 0) {
+            free(buf);
+            return fail("sys: %s is %lld", nums[i].name, v);
+        }
+        printf("PROC-SYS-%s-OK %lld\n", nums[i].name, v);
+    }
+
+    /* boot_id is the RFC-4122-shaped id a tool uses to tell boots apart. */
+    if (read_all("/proc/sys/kernel/random/boot_id", buf, 8192) <= 0) {
+        free(buf);
+        return fail("sys: boot_id read errno=%d", errno);
+    }
+    if (strlen(buf) != 37 || buf[8] != '-' || buf[13] != '-' ||
+        buf[18] != '-' || buf[23] != '-' || buf[36] != '\n') {
+        free(buf);
+        return fail("sys: boot_id '%s' is not 8-4-4-4-12", buf);
+    }
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+            continue;
+        char ch = buf[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            free(buf);
+            return fail("sys: boot_id digit '%c'", ch);
+        }
+    }
+    printf("PROC-SYS-BOOTID-OK %s", buf);
+
+    /* Writing a sysctl must be refused, not silently accepted: the value would
+     * not change, and a tool that believed it had applied a setting would be
+     * lied to. */
+    int wfd = open("/proc/sys/kernel/hostname", O_WRONLY);
+    if (wfd >= 0) {
+        ssize_t wr = write(wfd, "x", 1);
+        int werr = errno;
+        close(wfd);
+        if (wr == 1) {
+            free(buf);
+            return fail("sys: write to a read-only sysctl succeeded");
+        }
+        (void)werr;
+    }
+
+    free(buf);
+    return 0;
+}
+
 int main(void) {
     check_status();
     check_stat();
@@ -794,6 +935,7 @@ int main(void) {
     check_unknown();
     check_net();
     check_block_accounting();
+    check_sys();
 
     if (failures) {
         printf("PROC-FAILURES %d\n", failures);

@@ -4,6 +4,15 @@
 
 use core::panic::PanicInfo;
 
+/// The kernel release string, in one place.
+///
+/// Linux guarantees `uname -r` reports the same value as
+/// `/proc/sys/kernel/osrelease`; `/proc/version` and `/sys/kernel/osrelease`
+/// carry it too.  Before this constant existed `uname(2)` answered `0.1.0`
+/// while the other three answered `6.1.0-ferrum`, so a tool or a bug report
+/// that cross-checked them saw two different kernels.
+pub const KERNEL_RELEASE: &str = "6.1.0-ferrum";
+
 #[macro_use]
 extern crate alloc;
 

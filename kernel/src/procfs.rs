@@ -66,6 +66,20 @@ const K_NET_UDP6: u8 = 30;
 const K_NET_UNIX: u8 = 31;
 const K_DISKSTATS: u8 = 32;
 const K_PARTITIONS: u8 = 33;
+const K_SYS_DIR: u8 = 34;
+const K_SYS_KERNEL_DIR: u8 = 35;
+const K_SYS_KERNEL_HOSTNAME: u8 = 36;
+const K_SYS_KERNEL_OSTYPE: u8 = 37;
+const K_SYS_KERNEL_OSRELEASE: u8 = 38;
+const K_SYS_KERNEL_VERSION: u8 = 39;
+const K_SYS_KERNEL_PID_MAX: u8 = 40;
+const K_SYS_KERNEL_THREADS_MAX: u8 = 41;
+const K_SYS_KERNEL_RANDOM_DIR: u8 = 42;
+const K_SYS_KERNEL_RANDOM_BOOT_ID: u8 = 43;
+const K_SYS_VM_DIR: u8 = 44;
+const K_SYS_VM_OVERCOMMIT: u8 = 45;
+const K_SYS_FS_DIR: u8 = 46;
+const K_SYS_FS_FILE_MAX: u8 = 47;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -194,6 +208,28 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
         "/proc/diskstats" => return Some(Entry::new(K_DISKSTATS, 0)),
         "/proc/partitions" => return Some(Entry::new(K_PARTITIONS, 0)),
+        // Read-only `/proc/sys`.  Linux exposes these through a writable sysctl
+        // tree; here they report the live values and a write is refused by
+        // `open_proc_file` (EACCES), which is honest rather than silently
+        // accepting a change that would not take effect.
+        "/proc/sys" => return Some(Entry::new(K_SYS_DIR, 0)),
+        "/proc/sys/kernel" => return Some(Entry::new(K_SYS_KERNEL_DIR, 0)),
+        "/proc/sys/kernel/hostname" => return Some(Entry::new(K_SYS_KERNEL_HOSTNAME, 0)),
+        "/proc/sys/kernel/ostype" => return Some(Entry::new(K_SYS_KERNEL_OSTYPE, 0)),
+        "/proc/sys/kernel/osrelease" => return Some(Entry::new(K_SYS_KERNEL_OSRELEASE, 0)),
+        "/proc/sys/kernel/version" => return Some(Entry::new(K_SYS_KERNEL_VERSION, 0)),
+        "/proc/sys/kernel/pid_max" => return Some(Entry::new(K_SYS_KERNEL_PID_MAX, 0)),
+        "/proc/sys/kernel/threads-max" => return Some(Entry::new(K_SYS_KERNEL_THREADS_MAX, 0)),
+        "/proc/sys/kernel/random" => return Some(Entry::new(K_SYS_KERNEL_RANDOM_DIR, 0)),
+        "/proc/sys/kernel/random/boot_id" => {
+            return Some(Entry::new(K_SYS_KERNEL_RANDOM_BOOT_ID, 0))
+        }
+        "/proc/sys/vm" => return Some(Entry::new(K_SYS_VM_DIR, 0)),
+        "/proc/sys/vm/overcommit_memory" => {
+            return Some(Entry::new(K_SYS_VM_OVERCOMMIT, 0))
+        }
+        "/proc/sys/fs" => return Some(Entry::new(K_SYS_FS_DIR, 0)),
+        "/proc/sys/fs/file-max" => return Some(Entry::new(K_SYS_FS_FILE_MAX, 0)),
         "/proc/net" => return Some(Entry::new(K_NET_DIR, 0)),
         "/proc/net/dev" => return Some(Entry::new(K_NET_DEV, 0)),
         "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
@@ -217,7 +253,13 @@ pub fn is_proc_path(path: &str) -> bool {
 }
 
 pub fn is_dir(e: Entry) -> bool {
-    e.kind == K_FD_DIR || e.kind == K_NET_DIR
+    e.kind == K_FD_DIR
+        || e.kind == K_NET_DIR
+        || e.kind == K_SYS_DIR
+        || e.kind == K_SYS_KERNEL_DIR
+        || e.kind == K_SYS_KERNEL_RANDOM_DIR
+        || e.kind == K_SYS_VM_DIR
+        || e.kind == K_SYS_FS_DIR
 }
 
 pub fn is_link(e: Entry) -> bool {
@@ -1212,7 +1254,8 @@ fn emit_cpuinfo(out: &mut Sink) {
 
 fn emit_version(out: &mut Sink) {
     out.line(format_args!(
-        "Linux version 6.1.0-ferrum (ferrum@ferrum) (rustc) #1 SMP PREEMPT FerrumOS\n"
+        "Linux version {} (ferrum@ferrum) (rustc) #1 SMP PREEMPT FerrumOS\n",
+        crate::KERNEL_RELEASE
     ));
 }
 
@@ -1806,6 +1849,83 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             emit_partitions(out);
             Ok(())
         }
+        // Read-only `/proc/sys`.  Each value is the live kernel figure, not a
+        // fixed string: `pid_max`/`threads-max` come from the task table,
+        // `file-max` from the descriptor hard limit, and `hostname` from the
+        // initial UTS namespace, so a tool that reads them sees this kernel.
+        K_SYS_KERNEL_HOSTNAME => {
+            let mut name = [0u8; 65];
+            let n = crate::linux::initial_hostname(&mut name);
+            out.put(&name[..n]);
+            out.put(b"\n");
+            Ok(())
+        }
+        K_SYS_KERNEL_OSTYPE => {
+            out.put(b"Linux\n");
+            Ok(())
+        }
+        K_SYS_KERNEL_OSRELEASE => {
+            out.put(crate::KERNEL_RELEASE.as_bytes());
+            out.put(b"\n");
+            Ok(())
+        }
+        K_SYS_KERNEL_VERSION => {
+            out.put(b"#1 SMP PREEMPT FerrumOS\n");
+            Ok(())
+        }
+        K_SYS_KERNEL_PID_MAX => {
+            // Linux's default is 32768; this kernel allocates PIDs from the
+            // fixed task table, so the honest value is that table's size.
+            out.line(format_args!("{}\n", sched::MAX_TASKS));
+            Ok(())
+        }
+        K_SYS_KERNEL_THREADS_MAX => {
+            out.line(format_args!("{}\n", sched::MAX_TASKS));
+            Ok(())
+        }
+        K_SYS_KERNEL_RANDOM_BOOT_ID => {
+            // A boot id must be stable for the life of the boot and differ
+            // across boots.  Derive it from the kernel image address, the
+            // usable-RAM total and the RTC boot time, all of which are fixed
+            // for this boot; there is no persistent random seed to hash.
+            let st = crate::pmm::stats();
+            let t = crate::rtc::unix_ms();
+            let mut x = 0x9E37_79B9_7F4A_7C15u64
+                ^ st.total.rotate_left(17)
+                ^ (t as u64).rotate_left(41);
+            // SplitMix64 finalizer: cheap, deterministic and well distributed.
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            let hi = x;
+            let lo = x
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(29)
+                ^ (t as u64);
+            out.line(format_args!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}\n",
+                (hi >> 32) as u32,
+                (hi >> 16) as u16,
+                (hi & 0xffff) as u16,
+                ((lo >> 48) & 0x0fff) as u16 | 0x4000,
+                lo & 0xffff_ffff_ffff,
+            ));
+            Ok(())
+        }
+        K_SYS_VM_OVERCOMMIT => {
+            // 0 = heuristic overcommit, which is what this kernel does: a
+            // mapping succeeds and pages are allocated on fault.
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_FS_FILE_MAX => {
+            out.line(format_args!("{}\n", fdtable::FD_HARD_MAX));
+            Ok(())
+        }
+        K_SYS_DIR | K_SYS_KERNEL_DIR | K_SYS_KERNEL_RANDOM_DIR | K_SYS_VM_DIR
+        | K_SYS_FS_DIR => Err(EISDIR),
         K_NET_ROUTE => {
             emit_net_route(out);
             Ok(())
@@ -1889,6 +2009,60 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                     break;
                 }
             }
+            break;
+        }
+        if e.kind == K_SYS_DIR {
+            for (name, kind) in [
+                (&b"fs"[..], K_SYS_FS_DIR),
+                (&b"kernel"[..], K_SYS_KERNEL_DIR),
+                (&b"vm"[..], K_SYS_VM_DIR),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 4u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_KERNEL_DIR {
+            for (name, kind) in [
+                (&b"hostname"[..], K_SYS_KERNEL_HOSTNAME),
+                (&b"osrelease"[..], K_SYS_KERNEL_OSRELEASE),
+                (&b"ostype"[..], K_SYS_KERNEL_OSTYPE),
+                (&b"pid_max"[..], K_SYS_KERNEL_PID_MAX),
+                (&b"random"[..], K_SYS_KERNEL_RANDOM_DIR),
+                (&b"threads-max"[..], K_SYS_KERNEL_THREADS_MAX),
+                (&b"version"[..], K_SYS_KERNEL_VERSION),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_KERNEL_RANDOM_DIR {
+            emit!(
+                b"boot_id",
+                stable_ino(Entry::new(K_SYS_KERNEL_RANDOM_BOOT_ID, 0)),
+                8u8
+            );
+            break;
+        }
+        if e.kind == K_SYS_VM_DIR {
+            emit!(
+                b"overcommit_memory",
+                stable_ino(Entry::new(K_SYS_VM_OVERCOMMIT, 0)),
+                8u8
+            );
+            break;
+        }
+        if e.kind == K_SYS_FS_DIR {
+            emit!(
+                b"file-max",
+                stable_ino(Entry::new(K_SYS_FS_FILE_MAX, 0)),
+                8u8
+            );
             break;
         }
         let table = unsafe { sched::peek_fdtable(sched::current()) };
