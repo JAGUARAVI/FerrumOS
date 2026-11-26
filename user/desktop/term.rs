@@ -17,10 +17,14 @@
 //! and DEC 1000/1002/1006 pointer reporting (forwarded to the PTY as SGR or
 //! x10 reports when the application enables it).
 //!
-//! Not implemented (reported honestly, never faked): alternate screen buffer
-//! (`?1049`), bracketed paste, sixel/graphics, 256-color and
-//! truecolor SGR (mapped to the nearest 16-color entry), and `?1` application
-//! cursor keys (we always send normal cursor sequences).
+//! The alternate screen buffer (`?1049`/`?1047`/`?47`) is implemented: the
+//! primary rows are parked and restored, so `vim`, `less` and `top` no longer
+//! draw over the shell history.
+//!
+//! Not implemented (reported honestly, never faked): bracketed paste,
+//! sixel/graphics, 256-color and truecolor SGR (mapped to the nearest
+//! 16-color entry), and `?1` application cursor keys (we always send normal
+//! cursor sequences).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -130,6 +134,11 @@ pub struct Term {
     /// Bounded log of parsed output rows: one marker per changed row, capped.
     out_rows: usize,
     probed: bool,
+    /// Primary-screen contents saved while an alternate screen is active.
+    /// `Some` exactly while the application has switched away via `?1049`;
+    /// `None` means the visible screen *is* the primary one, so the common
+    /// case costs nothing.
+    alt_saved: Option<Vec<Vec<Cell>>>,
     read_err_logged: bool,
     /// Count of parsed printable characters, for the input-delivery test.
     echo_log: usize,
@@ -313,6 +322,7 @@ impl Term {
             osc: String::new(),
             out_rows: 0,
             probed: false,
+            alt_saved: None,
             read_err_logged: false,
             echo_log: 0,
             mouse_1000: false,
@@ -926,6 +936,16 @@ impl Term {
                             1000 => self.mouse_1000 = on,
                             1002 => self.mouse_1002 = on,
                             1006 => self.mouse_1006 = on,
+                            // Alternate screen buffer.  vim, less, top and
+                            // every full-screen TUI switch to it so their
+                            // output does not scroll the user's shell history
+                            // away, and restore the primary on exit.
+                            // 1049 is the modern "save cursor + clear" form;
+                            // 47 is the original; 1047 clears on return.
+                            // All three are the same operation here: park the
+                            // primary rows, show a blank screen, and put the
+                            // primary back on the matching reset.
+                            1049 | 1047 | 47 => self.set_alt_screen(on),
                             _ => {}
                         }
                     }
@@ -978,6 +998,46 @@ impl Term {
                 _ => {}
             }
             i += 1;
+        }
+    }
+
+    /// Switch to or from the alternate screen buffer (`?1049`, `?1047`, `?47`).
+    ///
+    /// Entering parks the primary rows and shows a blank screen with the
+    /// cursor at home; leaving restores the parked rows.  Both directions are
+    /// idempotent, because applications disagree about how many times they
+    /// send the reset (vim sends 1049l from more than one exit path).
+    ///
+    /// This was the last thing standing between the desktop terminal and
+    /// every full-screen TUI: without it `less` and `vim` drew onto the
+    /// scrolling shell history and then left their last frame there.
+    fn set_alt_screen(&mut self, on: bool) {
+        match (on, self.alt_saved.is_some()) {
+            (true, false) => {
+                // Park a copy of the primary rows, then start clean.
+                let saved = core::mem::replace(
+                    &mut self.screen,
+                    (0..self.rows).map(|_| blank_row(self.cols)).collect(),
+                );
+                self.alt_saved = Some(saved);
+                self.cx = 0;
+                self.cy = 0;
+                self.wrap_pending = false;
+                self.dirty = true;
+            }
+            (false, true) => {
+                // The application's last frame is discarded, exactly as a real
+                // terminal discards it: only the primary rows come back.
+                if let Some(saved) = self.alt_saved.take() {
+                    self.screen = saved;
+                }
+                self.cx = 0;
+                self.cy = 0;
+                self.wrap_pending = false;
+                self.dirty = true;
+            }
+            // Already in the requested state: nothing to do.
+            _ => {}
         }
     }
 
