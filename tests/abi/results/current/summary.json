@@ -9,88 +9,88 @@
     "rows": {
       "NATIVE/getpid_uid_gid": {
         "n": 50000,
-        "total": 1425960,
-        "cpo100": 2851
+        "total": 1392078,
+        "cpo100": 2784
       },
       "NATIVE/clock_mono_vdso": {
         "n": 50000,
-        "total": 17079552,
-        "cpo100": 34159
+        "total": 9268476,
+        "cpo100": 18536
       },
       "NATIVE/clock_mono_trap": {
         "n": 20000,
-        "total": 53968222,
-        "cpo100": 269841
+        "total": 62440610,
+        "cpo100": 312203
       },
       "NATIVE/clock_real_vdso": {
         "n": 20000,
-        "total": 7098516,
-        "cpo100": 35492
+        "total": 3801094,
+        "cpo100": 19005
       },
       "NATIVE/clock_real_trap": {
         "n": 20000,
-        "total": 54869798,
-        "cpo100": 274348
+        "total": 62708140,
+        "cpo100": 313540
       },
       "NATIVE/write4_pipe": {
         "n": 5000,
-        "total": 878427140,
-        "cpo100": 17568542
+        "total": 908710322,
+        "cpo100": 18174206
       },
       "NATIVE/writev4_pipe": {
         "n": 5000,
-        "total": 839270676,
-        "cpo100": 16785413
+        "total": 919462074,
+        "cpo100": 18389241
       },
       "NATIVE/read4_pipe": {
         "n": 5000,
-        "total": 867775058,
-        "cpo100": 17355501
+        "total": 900518906,
+        "cpo100": 18010378
       },
       "NATIVE/readv4_pipe": {
         "n": 5000,
-        "total": 922932510,
-        "cpo100": 18458650
+        "total": 872427558,
+        "cpo100": 17448551
       },
       "NATIVE/write8_memfd": {
         "n": 1,
-        "total": 25056,
-        "cpo100": 2505600
+        "total": 26130,
+        "cpo100": 2613000
       },
       "NATIVE/writev8_memfd": {
         "n": 1,
-        "total": 14578,
-        "cpo100": 1457800
+        "total": 15652,
+        "cpo100": 1565200
       },
       "NATIVE/read8_memfd": {
         "n": 1,
-        "total": 27726,
-        "cpo100": 2772600
+        "total": 30116,
+        "cpo100": 3011600
       },
       "NATIVE/readv8_memfd": {
         "n": 1,
-        "total": 17584,
-        "cpo100": 1758400
+        "total": 19054,
+        "cpo100": 1905400
       },
       "NATIVE/poll16_empty": {
         "n": 1,
-        "total": 15466,
-        "cpo100": 1546600
+        "total": 16694,
+        "cpo100": 1669400
       },
       "NATIVE/regpoll16_empty": {
         "n": 1,
-        "total": 12184,
-        "cpo100": 1218400
+        "total": 12680,
+        "cpo100": 1268000
       },
       "NATIVE/poll64_cheap": {
         "n": 1,
-        "total": 37220,
-        "cpo100": 3722000
+        "total": 37406,
+        "cpo100": 3740600
       },
       "NATIVE/regpoll64_cheap": {
         "n": 1,
-        "total": 22702,
-        "cpo100": 2270200
+        "total": 22782,
+        "cpo100": 2278200
       }
     },
     "checks": {
@@ -114,6 +114,8 @@
       "writev_roundtrip": true,
       "readv_roundtrip": true,
       "writev_bad_fd": true,
+      "writev_nine_iovecs": true,
+      "writev_iov_max": true,
       "writev_too_many": true,
       "readv_too_many": true,
       "writev_zero_len": true,

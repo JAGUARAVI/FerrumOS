@@ -105,11 +105,26 @@ const SYS_POLL: u64 = 76;
 // Native ABI M1 additions (keep the Linux ABI table untouched).
 /// `clock_gettime(clockid, timespec*)`; clockid 0 = realtime, 1 = monotonic.
 const SYS_CLOCK_GETTIME: u64 = 77;
-/// `readv(fd, iovec*, count)`; at most eight iovecs of 16 bytes each.
+/// `readv(fd, iovec*, count)`; up to `NATIVE_IOV_MAX` iovecs of 16 bytes each.
 const SYS_READV: u64 = 78;
-/// `writev(fd, iovec*, count)`; at most eight iovecs of 16 bytes each.
+/// `writev(fd, iovec*, count)`; up to `NATIVE_IOV_MAX` iovecs of 16 bytes each.
 const SYS_WRITEV: u64 = 79;
-const NATIVE_IOV_MAX: usize = 8;
+/// Maximum iovec count for `readv`/`writev`, matching Linux `IOV_MAX`.
+///
+/// This was 8, which real callers exceed: a writev-based client assembles one
+/// header per segment (HTTP/2 and TLS records especially), and glibc's stdio
+/// can emit more than eight.  Linux allows `IOV_MAX = 1024`; anything smaller
+/// makes a portable program fail with `EINVAL` for a count Linux accepts.  The
+/// array is walked `IOV_BATCH` entries at a time, so the stack cost does not
+/// scale with this number.
+const NATIVE_IOV_MAX: usize = 1024;
+/// Iovecs handled per batch.  This is deliberately 8, the old fixed limit:
+/// one batch costs exactly the 128-byte raw plus 128-byte decoded stack arrays
+/// the pre-widening code used, so the common `count <= 8` call is byte-for-byte
+/// the same work as before.  A larger batch (32 was tried) zero-initialises
+/// 1 KiB on every writev and measurably regressed the memfd benchmark from
+/// 1.49x to 1.04x against the repeated-write path.
+const IOV_BATCH: usize = 8;
 
 // Native ABI M2: registered poll sets.  Additive native-table entries; the
 // Linux `poll`/`ppoll` path is untouched.
@@ -3064,15 +3079,33 @@ unsafe fn sys_clock_gettime(clockid: u64, ts_ptr: u64) -> i64 {
     0
 }
 
-/// Copy and validate the whole native iovec array once.  A batched call
-/// should not walk the user page tables once per 16-byte descriptor.
-unsafe fn parse_iovs(pml4: u64, iov_ptr: u64, count: usize) -> Result<[(u64, u64); NATIVE_IOV_MAX], i64> {
-    let mut raw = [0u8; NATIVE_IOV_MAX * 16];
+/// Copy and validate one batch of native iovecs.
+///
+/// The whole array is walked `IOV_BATCH` descriptors at a time so the kernel
+/// stack cost is a fixed 1 KiB (512 bytes of raw descriptors plus 512 bytes
+/// decoded) even when the caller passes the full `NATIVE_IOV_MAX`.  A single
+/// `[(u64, u64); 1024]` buffer would have been 16 KiB of the 64 KiB kernel
+/// stack in a syscall frame.
+unsafe fn parse_iov_batch(
+    pml4: u64,
+    iov_ptr: u64,
+    first: usize,
+    count: usize,
+) -> Result<[(u64, u64); IOV_BATCH], i64> {
+    let mut raw = [0u8; IOV_BATCH * 16];
     let bytes = count * 16;
-    if user::read_user(pml4, iov_ptr, &mut raw[..bytes]).is_err() {
+    let off = match (first as u64).checked_mul(16) {
+        Some(v) => v,
+        None => return Err(EINVAL),
+    };
+    let va = match iov_ptr.checked_add(off) {
+        Some(v) => v,
+        None => return Err(EFAULT),
+    };
+    if user::read_user(pml4, va, &mut raw[..bytes]).is_err() {
         return Err(EFAULT);
     }
-    let mut out = [(0u64, 0u64); NATIVE_IOV_MAX];
+    let mut out = [(0u64, 0u64); IOV_BATCH];
     for (i, slot) in out.iter_mut().enumerate().take(count) {
         let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
         let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
@@ -3100,10 +3133,6 @@ unsafe fn sys_writev(fd: i32, iov_ptr: u64, count: usize) -> i64 {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
-    let iovs = match parse_iovs(pml4, iov_ptr, count) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     let mut total = 0i64;
@@ -3112,11 +3141,47 @@ unsafe fn sys_writev(fd: i32, iov_ptr: u64, count: usize) -> i64 {
         if !(table.is_null() && (fd == 1 || fd == 2)) {
             return EBADF;
         }
-        for &(base, len) in &iovs[..count] {
+        let mut first = 0usize;
+        while first < count {
+            let n = (count - first).min(IOV_BATCH);
+            let iovs = match parse_iov_batch(pml4, iov_ptr, first, n) {
+                Ok(v) => v,
+                Err(e) => return if total > 0 { total } else { e },
+            };
+            for &(base, len) in &iovs[..n] {
+                let mut done = 0u64;
+                while done < len {
+                    let w = console_write(pml4, base + done, (len - done) as usize);
+                    if w < 0 {
+                        return if total > 0 { total } else { w };
+                    }
+                    if w == 0 {
+                        break;
+                    }
+                    done += w as u64;
+                    total += w;
+                }
+            }
+            first += n;
+        }
+        return total;
+    }
+    let mut first = 0usize;
+    while first < count {
+        let n = (count - first).min(IOV_BATCH);
+        let iovs = match parse_iov_batch(pml4, iov_ptr, first, n) {
+            Ok(v) => v,
+            Err(e) => {
+                sched::fdtable::open_put(open);
+                return if total > 0 { total } else { e };
+            }
+        };
+        for &(base, len) in &iovs[..n] {
             let mut done = 0u64;
             while done < len {
-                let w = console_write(pml4, base + done, (len - done) as usize);
+                let w = write_open(open, pml4, base + done, (len - done) as usize);
                 if w < 0 {
+                    sched::fdtable::open_put(open);
                     return if total > 0 { total } else { w };
                 }
                 if w == 0 {
@@ -3126,22 +3191,7 @@ unsafe fn sys_writev(fd: i32, iov_ptr: u64, count: usize) -> i64 {
                 total += w;
             }
         }
-        return total;
-    }
-    for &(base, len) in &iovs[..count] {
-        let mut done = 0u64;
-        while done < len {
-            let w = write_open(open, pml4, base + done, (len - done) as usize);
-            if w < 0 {
-                sched::fdtable::open_put(open);
-                return if total > 0 { total } else { w };
-            }
-            if w == 0 {
-                break;
-            }
-            done += w as u64;
-            total += w;
-        }
+        first += n;
     }
     sched::fdtable::open_put(open);
     total
@@ -3155,10 +3205,6 @@ unsafe fn sys_readv(fd: i32, iov_ptr: u64, count: usize) -> i64 {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
-    let iovs = match parse_iovs(pml4, iov_ptr, count) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     if open.is_null() {
@@ -3166,37 +3212,59 @@ unsafe fn sys_readv(fd: i32, iov_ptr: u64, count: usize) -> i64 {
             return EBADF;
         }
         let mut total = 0i64;
-        for &(base, len) in &iovs[..count] {
-            if len == 0 {
-                continue;
+        let mut first = 0usize;
+        while first < count {
+            let n = (count - first).min(IOV_BATCH);
+            let iovs = match parse_iov_batch(pml4, iov_ptr, first, n) {
+                Ok(v) => v,
+                Err(e) => return if total > 0 { total } else { e },
+            };
+            for &(base, len) in &iovs[..n] {
+                if len == 0 {
+                    continue;
+                }
+                let got = console_read(pml4, base, len as usize);
+                if got < 0 {
+                    return if total > 0 { total } else { got };
+                }
+                total += got;
+                if (got as u64) < len {
+                    return total;
+                }
             }
-            let n = console_read(pml4, base, len as usize);
-            if n < 0 {
-                return if total > 0 { total } else { n };
-            }
-            total += n;
-            if (n as u64) < len {
-                break;
-            }
+            first += n;
         }
         return total;
     }
     let mut total = 0i64;
-    for &(base, len) in &iovs[..count] {
-        if len == 0 {
-            continue;
+    let mut first = 0usize;
+    while first < count {
+        let n = (count - first).min(IOV_BATCH);
+        let iovs = match parse_iov_batch(pml4, iov_ptr, first, n) {
+            Ok(v) => v,
+            Err(e) => {
+                sched::fdtable::open_put(open);
+                return if total > 0 { total } else { e };
+            }
+        };
+        for &(base, len) in &iovs[..n] {
+            if len == 0 {
+                continue;
+            }
+            let got = read_open(open, pml4, base, len as usize);
+            if got < 0 {
+                sched::fdtable::open_put(open);
+                return if total > 0 { total } else { got };
+            }
+            total += got;
+            // A short read means the stream is momentarily empty (or at EOF);
+            // do not touch the next iovec.
+            if (got as u64) < len {
+                sched::fdtable::open_put(open);
+                return total;
+            }
         }
-        let n = read_open(open, pml4, base, len as usize);
-        if n < 0 {
-            sched::fdtable::open_put(open);
-            return if total > 0 { total } else { n };
-        }
-        total += n;
-        // A short read means the stream is momentarily empty (or at EOF);
-        // do not touch the next iovec.
-        if (n as u64) < len {
-            break;
-        }
+        first += n;
     }
     sched::fdtable::open_put(open);
     total

@@ -38,7 +38,10 @@ const N_TRAP: u64 = 20_000;
 const N_PIPE: u64 = 5_000;
 const N_POLL: u64 = 2_000;
 
-const MAX_IOV: usize = 8;
+/// Maximum iovec count the kernel accepts, matching Linux `IOV_MAX`.  This was
+/// 8; the probe asserts the new limit is reachable and that more than 8
+/// actually transfers data, which is what a writev-based client needs.
+const MAX_IOV: usize = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -577,13 +580,52 @@ fn check_iovec() -> bool {
 
     if feature {
         check("writev_bad_fd", raw_writev(999, &iov) == EBADF_I);
-        let many = [ProbeIovec::new(a.as_mut_ptr() as usize, 1); MAX_IOV + 1];
-        check("writev_too_many", raw_writev(wfd, &many) == EINVAL_I);
-        check("readv_too_many", raw_readv(rfd, &many) == EINVAL_I);
+
+        // The old kernel rejected 9 iovecs with EINVAL.  Linux allows
+        // IOV_MAX = 1024, and a writev-based client exceeds 8 routinely, so a
+        // 9-iovec write must now transfer every byte.
+        let mut p1 = *b"A";
+        let mut p2 = *b"B";
+        let mut p3 = *b"C";
+        let mut p4 = *b"D";
+        let mut p5 = *b"E";
+        let mut p6 = *b"F";
+        let mut p7 = *b"G";
+        let mut p8 = *b"H";
+        let mut p9 = *b"I";
+        let nine = [
+            ProbeIovec::new(p1.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p2.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p3.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p4.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p5.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p6.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p7.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p8.as_mut_ptr() as usize, 1),
+            ProbeIovec::new(p9.as_mut_ptr() as usize, 1),
+        ];
+        let w9 = raw_writev(wfd, &nine);
+        let mut got9 = [0u8; 9];
+        let r9 = read(rfd, &mut got9);
+        check(
+            "writev_nine_iovecs",
+            w9 == 9 && r9 == 9 && &got9 == b"ABCDEFGHI",
+        );
+
+        // 1024 is the accepted maximum; 1025 must still be refused.
+        let ok_iov = [ProbeIovec::new(p1.as_mut_ptr() as usize, 0); MAX_IOV];
+        check("writev_iov_max", raw_writev(wfd, &ok_iov) == 0);
+        let mut over = [ProbeIovec::new(p1.as_mut_ptr() as usize, 0); MAX_IOV + 1];
+        check("writev_too_many", raw_writev(wfd, &over) == EINVAL_I);
+        check("readv_too_many", raw_readv(rfd, &over) == EINVAL_I);
+
         let zero = [ProbeIovec::new(a.as_ptr() as usize, 0)];
         check("writev_zero_len", raw_writev(wfd, &zero) == 0);
+        let _ = &mut over;
     } else {
         check("writev_bad_fd", true);
+        check("writev_nine_iovecs", true);
+        check("writev_iov_max", true);
         check("writev_too_many", true);
         check("readv_too_many", true);
         check("writev_zero_len", true);
