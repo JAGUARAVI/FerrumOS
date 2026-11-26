@@ -13,6 +13,7 @@ layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree ar
 | FFS2 persistent snapshots | **Implemented**, bounded slice |
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
 | FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
+| ext2/ext3/ext4 read-only mount | **Implemented**, read-only; no journal replay |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
 | Writable snapshots, rollback, kernel reflink, preallocation | **Not implemented** |
@@ -140,9 +141,9 @@ or Linux descriptor opened on a mounted file increments the mount reference and 
 `SYS_MOUNT` accepts only flag bit 0 (read-only); any other bit is `EINVAL`. `SYS_MOUNTS` accepts at most 16
 requested entries but the table has 8. `MountInfo` is 112 bytes: `point[64]`, `source[24]`, `kind`, `rw`,
 two pad bytes, `refs`, `free_bytes`, `total_bytes`.  Point strings truncate to 63 bytes and sources to 23.
-Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs.
+Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs, `5` ext2/3/4.
 
-Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2]`, `mount ffs2
+Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2|ext4]`, `mount ffs2
 <source>@<snapshot> <dir> ro`, `umount`, `blk`, `disk`, `df`, `sync`, `ffs2stat`, `ffs2snap
 create|list|delete`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
 `dls`/`dcat`/`dwrite`/`dmkdir`/`drm`.
@@ -542,6 +543,53 @@ leave them divergent and `fsck.vfat` is the repair tool.
 **Evidence:** `kernel/src/fat32.rs` (`mount`, `validate_root`, `load_fsinfo`, `write_fsinfo`, `scan_dir`,
 `name_plan`, `write_file`, `rename`), `kernel/src/mount.rs`, `tests/fs/mount_fat_test.py`,
 `tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`, `tests/fs/4kn_test.py`.
+
+## 10a. ext2/ext3/ext4 (read-only)
+
+Every Linux-installed volume is ext4, so this is the format that matters for interchange.  The driver
+reads ext2, ext3 and ext4 and never writes: a writable mount request is refused with `EROFS` **before** a
+mount entry exists, and every mutator (`unlink`, `rmdir`, `mkdir`, `rename`, `link`, `symlink`, `chmod`,
+`chown`, `open` for write, `write_file`, `set_times`, xattr set/remove) returns the exact `EROFS` errno
+rather than an "unsupported" catch-all.
+
+| Piece | Supported |
+|---|---|
+| Block size | 1024 / 2048 / 4096 (larger refused) |
+| Revision | 0 and 1; inode size 128..=1024 |
+| Descriptors | 32-byte, plus the 64BIT high words and META_BG placement |
+| Feature bits accepted | `FILETYPE`, `META_BG`, `EXTENTS`, `64BIT`, `MMP`, `FLEX_BG`, `CSUM_SEED` |
+| Feature bits refused by name | `RECOVER`, `INLINE_DATA`, `BIGALLOC`, `ENCRYPT`, `CASEFOLD`, `COMPRESSION`, `JOURNAL_DEV`, `EA_INODE`, `DIRDATA`, `LARGEDIR`, and any unknown incompatible bit |
+| File mapping | Extent trees to depth 5, written and unwritten (`ee_len > 0x8000`) extents; classic 12-direct / single / double / triple indirect map for ext2 inodes |
+| Names | `ext4_dir_entry_2` with and without `FILETYPE`, 4-byte alignment, deletion markers, metadata-checksum tail; up to 255 bytes |
+| Links | Fast symlinks (`i_size <= 60`, no data blocks) and slow symlinks; hard links share the on-disk inode and report its `i_links_count` |
+| Other inodes | Block/char/fifo/socket reported as "other" with the real `st_mode` |
+
+A volume with `RECOVER` set is refused: this driver never replays a journal, so a filesystem whose committed
+metadata still depends on one is not the tree the VFS assumes.  Metadata checksums are not verified,
+`DIR_INDEX` leaves are walked linearly (the htree root lives in the record padding and is skipped by the
+normal walk), and there are no xattrs or ACLs — `xattr_get` reports the attribute absent rather than
+guessing.  Every on-disk length, index, block number and record is bounded against the superblock, so a
+malformed image returns an error and never panics, loops or addresses outside the volume.
+
+Node keying is `(mount_id, file_id(u32))`, so equal inode numbers on two different mounts stay distinct.
+Hard links produce distinct VFS nodes that share the inode number and report the inode's `nlink`.
+
+Auto-detection probes FFS2 first, then FAT32, then the `0xEF53` superblock magic at byte 1024 (`1024 + 0x38`),
+so ext4 can never shadow either of the native formats.  `MountInfo.kind` is `5`, and `statfs` reports
+`EXT2_SUPER_MAGIC` (`0xEF53`) with the real block totals.
+
+**Evidence:** `kernel/src/ext4.rs`, `kernel/src/mount.rs`, `user/programs/ext4probe.rs`,
+`tests/fs/ext4_ro_test.py`, `make test-ext4`.  The gate builds three images with host `mke2fs`/`debugfs` and
+compares the guest's results against `dumpe2fs`: a 256 MiB ext4 volume with 4 KiB blocks and 256-byte
+inodes (fast/slow symlinks, a 70 MiB sparse file with markers at 0/8M/50M, an unwritten extent, a
+320-entry directory, a hard-link pair, block/char/fifo inodes), a 64 MiB ext2 volume with 1 KiB blocks
+exercising the classic indirect map, and a 64 MiB ext4 volume with 1 KiB blocks whose punched-out odd/third
+blocks force a walk through a real depth-2 extent tree (`debugfs stat` shows `ETB0`/`ETB1` index blocks).
+`RESULT: PASS`, host facts cross-checked with `dumpe2fs`, guest `total_bytes` equals
+`block_count × block_size`, and the boot image sha256 is unchanged afterwards.
+
+Non-claims: no journal replay, no write path, no xattrs/ACLs, no htree index use, no inline data, no
+bigalloc, no encryption or casefolding, no physical-media validation.
 
 ## 11. 4Kn storage
 
