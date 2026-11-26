@@ -567,18 +567,28 @@ Evidence: `kernel/src/pty.rs:1-33`, `tests/linux/ipc_test.py`
 
 A bounded synthetic procfs is resolved before the VFS, so unknown `/proc` paths return `ENOENT`
 instead of stale files. Resolved paths:
-`/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,filesystems,stat,pagecache}`, and
+`/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,filesystems,stat,pagecache,diskstats,partitions}`, and
 `/proc/<pid>/{status,stat,statm,cmdline,maps,limits,mounts,mountinfo}` for live tasks;
 `/proc/self/{exe,cwd,root}` and `/proc/self/fd`, `/proc/self/fd/N` are links for the caller only.
 The network views are `/proc/net` (an enumerable directory) containing
-`dev`, `if_inet6`, `tcp`, `tcp6`, `route` and `arp`, all generated from the live interface,
-route, ARP and socket tables under the network lock (see §7.1.1).
+`dev`, `if_inet6`, `tcp`, `tcp6`, `udp`, `udp6`, `unix`, `route` and `arp`, all generated from the
+live interface, route, ARP and socket tables under the network lock (see §7.1.1). A read-only
+`/proc/sys` tree exists too (see §7.1.2).
 Data is generated at read time from the scheduler, credentials, fd table, live VMAs/page tables,
 PMM, mount table, CPUID and PIT; no VFS node or heap object is created per open and the path parser
 is capped at 256 bytes. `VmSize` is the sum of tracked VMA lengths and `VmRSS` is a
 present-user-page walk, not an LRU statistic. Synthetic files report `st_size = 0` like Linux
 procfs, so `SEEK_END` is zero while `SEEK_SET` and short reads work. `/proc/pagecache` is a
 FerrumOS-specific summary of the bounded page cache.
+
+`/proc/diskstats` and `/proc/partitions` are generated from the live block layer, which keeps real
+per-device I/O counters (`block::io_stats`): completed requests and logical sectors, incremented only
+after a successful extent transfer. Minor numbering is `240:<device index>` for whole disks and
+`240:<MAX_DEVICES + volume index>` for partitions, the same scheme `/sys/dev/block` publishes, so a
+tool that cross-references the two sees one device. The `diskstats` merge, in-progress and timing
+columns are honestly zero — this layer performs one synchronous extent per call, with no request
+queue and no per-request completion timestamps — and per-partition counter rows are zero because
+per-partition counters are not tracked.
 
 Limits: read-only; no writable sysctls, cgroups or per-PID-namespace `/proc`; no
 `kcore`/`pagemap`/`smaps`/`environ`/`auxv`; `loadavg` averages are synthetic `0.00` while the
@@ -593,11 +603,31 @@ These exist because Linux tools and Gecko read them rather than issuing netlink 
 | `/proc/net/dev` | The two Linux header lines and one row per present interface in the Linux column order. A VLAN is a row like any other. Per-queue `drop`/`fifo`/`frame`/`compressed`/`multicast` are zero because the stack keeps no such counters; `errs` reports the tagged-drop/error counters it does keep. |
 | `/proc/net/if_inet6` | One row per configured IPv6 address: 32 lowercase hex digits, interface index, prefix length, `IPV6_ADDR_*` scope, flags, device. Empty when no IPv6 address is configured, which is legal. |
 | `/proc/net/tcp`, `/proc/net/tcp6` | Linux column layout with the in-memory little-endian address and port printed as hex, and the numeric `TCP_*` state code that tools parse (`tcp_state_proc_code` maps this stack's smaller state set onto it; FIN_WAIT_1/2 and LAST_ACK/CLOSING are not distinguished). Paged by socket slot, so listing all 1024 sockets never needs a table-sized kernel stack array. |
+| `/proc/net/udp`, `/proc/net/udp6` | The same column layout for datagram sockets, with state `07` (`TCP_CLOSE`) for an unconnected socket as Linux prints it, and `rx_queue` reporting the real receive-ring occupancy. Paged by slot. |
+| `/proc/net/unix` | Linux's `Num RefCount Protocol Flags Type St Inode Path` layout. The inode column is `0` because this stack has no inode for a socket; the flags column carries Linux's ACC bit for a listening endpoint; `St` is SS_CONNECTED or SS_UNCONNECTED. An abstract name is printed with Linux's `@` prefix, derived from the name's leading NUL. Paged by slot over the 2048-endpoint table. |
 | `/proc/net/route` | On-link and default rows in Linux's little-endian hex columns. There is no policy routing to report. |
 | `/proc/net/arp` | Live ARP entries from every present interface. |
 
-Not implemented: `/proc/net/{udp,udplite,raw,unix,snmp,netlink,ip_tables,...}`, writable
+Not implemented: `/proc/net/{udplite,raw,snmp,netlink,ip_tables,...}`, writable
 `/proc/sys/net/*`, and the namespace-scoped variants.
+
+#### 7.1.2 `/proc/sys`
+
+A **read-only** sysctl tree, because Linux exposes these values here and tools (`sysctl`,
+`hostnamectl`, monitoring agents) read them rather than calling a syscall:
+
+| path | value |
+|---|---|
+| `/proc/sys/kernel/hostname` | The initial UTS namespace nodename, so it always equals `uname(2)`'s `nodename`. |
+| `/proc/sys/kernel/ostype`, `osrelease`, `version` | `Linux`, the `KERNEL_RELEASE` constant and the build string. `osrelease` is the same string `uname -r`, `/proc/version` and `/sys/kernel/osrelease` report, by construction. |
+| `/proc/sys/kernel/pid_max`, `threads-max` | The task table size (`sched::MAX_TASKS`). |
+| `/proc/sys/kernel/random/boot_id` | A UUID-shaped id stable for one boot and different across boots, derived from the usable-RAM total and boot RTC. |
+| `/proc/sys/vm/overcommit_memory` | `0`, because this kernel faults and allocates on demand rather than reserving. |
+| `/proc/sys/fs/file-max` | `fdtable::FD_HARD_MAX`. |
+
+A write is refused with `EACCES` by the procfs open path. Accepting a sysctl write and not applying
+it would be worse than refusing, because the caller would believe the setting took effect. There is
+no writable sysctl, no `sysctl.d` and no `/proc/sys/net`.
 
 ### 7.2 `/sys`
 
