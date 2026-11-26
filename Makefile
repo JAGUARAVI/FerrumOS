@@ -125,7 +125,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk test-sdk test-sdk-guest test-sdk-shipped \
@@ -786,6 +786,12 @@ test-userland: $(BIOS_IMG) $(UEFI_IMG)
 # Native per-task working directory: chdir/getcwd (106/107), relative-path
 # resolution in the VFS, cwd inheritance across fork/spawn, and the native
 # tools that were broken on relative operands.  Real PTYs, BIOS and UEFI.
+# `ls` on a directory bigger than the readdir window (the kernel window is
+# 4096, but the userland buffer was still 32, so /bin listed a prefix).
+test-ls-bigdir: $(BIOS_IMG)
+	@echo "== ls lists a directory larger than the old readdir window (BIOS)"
+	@set -eu; python3 tests/userland/ls_bigdir_test.py
+
 test-cwd: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native cwd + relative paths (PTY, BIOS + UEFI)"
 	@set -eu; tests/cwd/run.sh

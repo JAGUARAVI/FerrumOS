@@ -8,7 +8,11 @@
 
 include!("../userlib.rs");
 
-const MAX_ENTS: usize = 32;
+/// Directory entries fetched per `readdir`.  The kernel window is 4096, but a
+/// 4096-entry `Dirent` array is 320 KiB and does not fit the user stack; 512
+/// entries is 40 KiB and covers any realistic directory.  `/bin` alone holds
+/// 90 programs, so the old 32 silently listed only the first 32.
+const MAX_ENTS: usize = 512;
 const MAX_PATHS: usize = 16;
 /// Kernel `SYS_*` path arguments are 1..=127 bytes (`user::read_user_path`).
 const PATH_BUF: usize = 128;
@@ -97,6 +101,12 @@ fn list_dir(path: &[u8], show_all: bool, long: bool) -> i32 {
             j -= 1;
         }
         i += 1;
+    }
+    // If the directory is exactly as large as the window, the listing may be
+    // truncated.  Say so rather than silently showing a prefix: that silent
+    // prefix is what hid `/bin` entries behind a 32-entry buffer.
+    if n as usize >= MAX_ENTS {
+        fail(path, b"listing truncated (directory larger than the readdir window)");
     }
     let mut printed = 0usize;
     for e in ents[..count].iter() {
