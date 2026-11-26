@@ -568,7 +568,7 @@ Evidence: `kernel/src/pty.rs:1-33`, `tests/linux/ipc_test.py`
 A bounded synthetic procfs is resolved before the VFS, so unknown `/proc` paths return `ENOENT`
 instead of stale files. Resolved paths:
 `/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,filesystems,stat,pagecache,diskstats,partitions}`, and
-`/proc/<pid>/{status,stat,statm,cmdline,maps,limits,mounts,mountinfo}` for live tasks;
+`/proc/<pid>/{status,stat,statm,cmdline,environ,maps,limits,mounts,mountinfo}` for live tasks;
 `/proc/self/{exe,cwd,root}` and `/proc/self/fd`, `/proc/self/fd/N` are links for the caller only.
 The network views are `/proc/net` (an enumerable directory) containing
 `dev`, `if_inet6`, `tcp`, `tcp6`, `udp`, `udp6`, `unix`, `route` and `arp`, all generated from the
@@ -590,8 +590,18 @@ columns are honestly zero — this layer performs one synchronous extent per cal
 queue and no per-request completion timestamps — and per-partition counter rows are zero because
 per-partition counters are not tracked.
 
+`/proc/<pid>/cmdline` and `/proc/<pid>/environ` stream the real vectors the image was exec'd with:
+each entry followed by `\0`, no trailing newline, honouring the read offset so a long command line can
+be read in chunks. They are served from a bounded per-task record (`sched::ExecArgs`, 512 bytes shared
+by both blocks) filled at `execve`/spawn time from the exact strings `build_stack` installs, not from
+the live user stack, which the process can rewrite. A longer vector is truncated at a whole-entry
+boundary and the record is then a true prefix; nothing is fabricated. A task that never exec'd (kernel
+thread, native task, fresh slot) reads zero bytes from both, which is Linux's answer and what `ps`
+uses to fall back to `comm`. `fork`/`vfork`/`CLONE_THREAD` copy the parent's record because the child
+is the same image; `execve` replaces it.
+
 Limits: read-only; no writable sysctls, cgroups or per-PID-namespace `/proc`; no
-`kcore`/`pagemap`/`smaps`/`environ`/`auxv`; `loadavg` averages are synthetic `0.00` while the
+`kcore`/`pagemap`/`smaps`/`auxv`; `loadavg` averages are synthetic `0.00` while the
 runnable/total pair and last pid are live; `mounts`/`mountinfo` are not namespace-aware (see §3.6).
 
 #### 7.1.1 `/proc/net`

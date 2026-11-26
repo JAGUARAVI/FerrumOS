@@ -1154,7 +1154,11 @@ def main() -> int:
             transcript.append(out_proc)
             for marker in (
                 b"PROC-STATUS-OK", b"PROC-STAT-OK", b"PROC-STATM-OK",
-                b"PROC-CMDLINE-OK", b"PROC-MAPS-OK", b"PROC-MEMINFO-OK",
+                b"PROC-CMDLINE-OK", b"PROC-CMDLINE-ARGV-OK",
+                b"PROC-CMDLINE-CHUNKED-OK", b"PROC-CMDLINE-NOEXEC-OK",
+                b"PROC-CMDLINE-INHERIT-OK", b"PROC-ENVIRON-OK",
+                b"PROC-ENVIRON-CHUNKED-OK",
+                b"PROC-MAPS-OK", b"PROC-MEMINFO-OK",
                 b"PROC-CPUINFO-OK", b"PROC-VERSION-OK", b"PROC-UPTIME-OK",
                 b"PROC-LOADAVG-OK", b"PROC-MOUNTS-OK", b"PROC-LIMITS-OK",
                 b"PROC-1-STATUS-OK", b"PROC-FD-DIR-OK",
@@ -1502,6 +1506,7 @@ def main() -> int:
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS administrative: getitimer/alarm/setitimer, times, clock discipline/adjtimex, syslog reads, quotactl/quotactl_fd ABI, reboot errno/permission, chroot, ioprio, statmount/listmount, documented ENOSYS facilities")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
+    print("  PASS /proc/<pid>/cmdline+environ: real exec argv/envp (all args, NUL-separated, chunked reads), fork inheritance, zero bytes for a never-exec'd kernel task")
     print("  PASS read-only /sys: class/net + block + dev/char/block + devices discovery, readlink/follow, lseek/ENOENT/EISDIR/ENOTDIR, 0444/0555/0777")
     print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")
     print("  PASS epoll_pwait2: timespec deadline, NULL timeout readiness, tv_nsec/negative EINVAL, EBADF")

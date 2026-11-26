@@ -9,6 +9,9 @@
  *   - open-through /proc/self/fd/N
  *   - lseek, short reads, st_size=0 proc stat semantics
  *   - unknown /proc paths return ENOENT (no stale VFS data)
+ *   - /proc/self/cmdline carries every exec argument, not just argv[0], and
+ *     survives chunked reads; /proc/self/environ carries the real environment
+ *   - a kernel task that never exec'd reads cmdline as zero bytes
  *
  * Build: gcc -static -O2 -no-pie proc_probe.c -o procprobe
  * Run:   linux /disk/bin/procprobe
@@ -27,6 +30,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SYS_getdents64
@@ -195,16 +199,269 @@ static int check_statm(void) {
     return 0;
 }
 
-static int check_cmdline(void) {
-    char buf[1024];
-    ssize_t n = read_all("/proc/self/cmdline", buf, sizeof(buf));
-    if (n <= 0)
-        return fail("cmdline: read errno=%d", errno);
-    if (buf[0] != '/')
-        fail("cmdline: argv0 does not start with /");
+/* The three arguments the probe re-execs itself with.  They are deliberately
+ * distinctive (`pgrep -f`-style matching) and one contains spaces, so a
+ * kernel that keeps only argv[0] — or that re-splits the command line on
+ * whitespace — fails instead of looking plausible. */
+static const char *ARGV_MARK_A = "--ferrum-argv-a";
+static const char *ARGV_MARK_B = "--ferrum-argv-b";
+static const char *ARGV_MARK_C = "a value with spaces";
+static const char *ENV_MARK_NAME = "FERRUM_PROC_ENVIRON";
+static const char *ENV_MARK_VALUE = "ferrum-environ-value";
+
+/* Bytes the kernel retains per exec vector (`sched::EXEC_ARGS_MAX`).  A
+ * longer vector is truncated at a whole-entry boundary and the recorded block
+ * is then a true prefix, which is what a proc reader is allowed to see. */
+#define EXEC_BLOCK_MAX 512
+
+/* Build the NUL-separated block Linux streams: every entry followed by '\0'.
+ * Returns the used length (including the final NUL) or 0 on overflow. */
+static size_t join_nul(char *out, size_t cap, size_t count, char *const *items) {
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = strlen(items[i]);
+        if (used + len + 1 > cap)
+            return 0;
+        memcpy(out + used, items[i], len);
+        used += len;
+        out[used++] = 0;
+    }
+    return used;
+}
+
+/* Compare the kernel's recorded block with the vector the process itself
+ * holds.  Below `EXEC_BLOCK_MAX` the two must be byte-identical: a kernel
+ * that dropped or invented an entry fails.  Above it the kernel's copy is
+ * necessarily truncated, so the requirement is the honest one — the record
+ * must be a whole-entry prefix of the real vector, never a reordered or
+ * fabricated list.  Returns 0 on match, -1 with a reason otherwise. */
+static int block_matches(const char *path, const char *expect, size_t expect_len,
+                         char *got, size_t cap, ssize_t *got_len) {
+    ssize_t n = read_all(path, got, cap);
+    if (n < 0)
+        return fail("%s: read errno=%d", path, errno);
+    *got_len = n;
+    if (expect_len <= EXEC_BLOCK_MAX) {
+        if ((size_t)n != expect_len || memcmp(got, expect, expect_len) != 0)
+            return fail("%s: %zd bytes do not equal the %zu-byte exec vector",
+                        path, n, expect_len);
+        return 0;
+    }
+    if ((size_t)n > expect_len || memcmp(got, expect, (size_t)n) != 0)
+        return fail("%s: %zd-byte record is not a prefix of the %zu-byte "
+                    "vector", path, n, expect_len);
+    if (n == 0 || got[n - 1] != 0)
+        return fail("%s: truncated record ends mid-entry", path);
+    return 0;
+}
+
+/* Read a proc file in fixed-size chunks, using the file offset machinery
+ * rather than one large read.  Stops at EOF or when the buffer is full. */
+static ssize_t read_chunked(const char *path, char *buf, size_t cap,
+                            size_t chunk) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    size_t used = 0;
+    while (used < cap) {
+        size_t want = cap - used < chunk ? cap - used : chunk;
+        ssize_t n = read(fd, buf + used, want);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        used += (size_t)n;
+    }
+    close(fd);
+    return (ssize_t)used;
+}
+
+/* The first stage (spawned by the `linux` shell command) installs the marker
+ * environment variable and re-execs with three extra arguments.  Its child is
+ * the stage that asserts on the recorded vectors; a kernel that only kept
+ * argv[0] could never pass the child because the extra words are not in the
+ * original spawn. */
+static int reexec_with_args(const char *self) {
+    if (setenv(ENV_MARK_NAME, ENV_MARK_VALUE, 1) != 0) {
+        return fail("cmdline: setenv errno=%d", errno);
+    }
+    char *av[] = {(char *)self, (char *)ARGV_MARK_A, (char *)ARGV_MARK_B,
+                  (char *)ARGV_MARK_C, NULL};
+    execve(self, av, environ);
+    return fail("cmdline: re-exec %s errno=%d", self, errno);
+}
+
+static int check_cmdline(int argc, char **argv) {
+    char buf[4096];
+    char chunked[4096];
+    char expect[8192];
+    ssize_t n = 0;
+
+    /* The real argv this image was exec'd with, as one NUL-separated block. */
+    size_t expect_len = join_nul(expect, sizeof(expect), (size_t)argc, argv);
+    if (expect_len == 0)
+        return fail("cmdline: cannot build expected block");
+
+    if (block_matches("/proc/self/cmdline", expect, expect_len, buf, sizeof(buf),
+                      &n) != 0)
+        return -1;
+    /* argc must be well past the one entry the old implementation kept. */
+    if (argc < 4)
+        return fail("cmdline: probe was not re-exec'd (argc=%d)", argc);
+    /* The block is NUL-separated, so a plain strstr would stop at argv[0];
+     * search the recorded bytes by length instead. */
+    if (memmem(buf, (size_t)n, ARGV_MARK_A, strlen(ARGV_MARK_A)) == NULL ||
+        memmem(buf, (size_t)n, ARGV_MARK_B, strlen(ARGV_MARK_B)) == NULL ||
+        memmem(buf, (size_t)n, ARGV_MARK_C, strlen(ARGV_MARK_C)) == NULL) {
+        return fail("cmdline: an argument beyond argv[0] is missing");
+    }
+    /* NUL separators, no trailing newline (a newline would be a fake line). */
     if (buf[n - 1] != 0)
-        fail("cmdline: not NUL terminated");
-    printf("PROC-CMDLINE-OK argv0=%s\n", buf);
+        return fail("cmdline: not NUL terminated");
+    if (memchr(buf, '\n', (size_t)n) != NULL)
+        return fail("cmdline: contains a newline");
+    /* Every retained entry is a whole argument; `entries` may be fewer than
+     * `argc` only through the documented 512-byte truncation, and then the
+     * record must end exactly where an entry ends. */
+    size_t entries = 0;
+    for (ssize_t i = 0; i < n; i++)
+        if (buf[i] == 0)
+            entries++;
+    if (entries > (size_t)argc)
+        return fail("cmdline: %zu NUL-separated entries for argc=%d", entries,
+                    argc);
+    if (entries < (size_t)argc)
+        printf("PROC-CMDLINE-TRUNCATED-OK entries=%zu argc=%d\n", entries, argc);
+
+    /* A large block must be readable in small pieces: the read offset has to
+     * resume inside the recorded bytes, not restart the generation. */
+    ssize_t cn = read_chunked("/proc/self/cmdline", chunked, sizeof(chunked), 8);
+    if (cn != n || memcmp(chunked, buf, (size_t)n) != 0)
+        return fail("cmdline: 8-byte chunked read (%zd) differs from single "
+                    "read (%zd)", cn, n);
+
+    printf("PROC-CMDLINE-OK argc=%d bytes=%zd\n", argc, n);
+    printf("PROC-CMDLINE-ARGV-OK a b spaces\n");
+    printf("PROC-CMDLINE-CHUNKED-OK bytes=%zd chunk=8\n", cn);
+    return 0;
+}
+
+static int check_environ(void) {
+    char buf[4096];
+    char chunked[4096];
+    char expect[4096];
+    ssize_t n = 0;
+
+    /* `environ` is the array execve handed the kernel, so byte-equality with
+     * it is what proves the kernel recorded the real environment instead of
+     * a synthetic one. */
+    size_t count = 0;
+    while (environ[count] != NULL)
+        count++;
+    if (count == 0)
+        return fail("environ: probe has an empty environment");
+    size_t expect_len = join_nul(expect, sizeof(expect), count, environ);
+    if (expect_len == 0)
+        return fail("environ: cannot build expected block");
+
+    if (block_matches("/proc/self/environ", expect, expect_len, buf, sizeof(buf),
+                      &n) != 0)
+        return -1;
+    char marker[128];
+    size_t klen = strlen(ENV_MARK_NAME);
+    size_t vlen = strlen(ENV_MARK_VALUE);
+    if (klen + vlen + 2 > sizeof(marker))
+        return fail("environ: marker too long");
+    memcpy(marker, ENV_MARK_NAME, klen);
+    marker[klen] = '=';
+    memcpy(marker + klen + 1, ENV_MARK_VALUE, vlen);
+    marker[klen + 1 + vlen] = 0;
+    if (memmem(buf, (size_t)n, marker, klen + 1 + vlen + 1) == NULL) {
+        return fail("environ: %s is missing from the recorded block", marker);
+    }
+    if (buf[n - 1] != 0)
+        return fail("environ: not NUL terminated");
+
+    ssize_t cn = read_chunked("/proc/self/environ", chunked, sizeof(chunked), 8);
+    if (cn != n || memcmp(chunked, buf, (size_t)n) != 0)
+        return fail("environ: 8-byte chunked read (%zd) differs from single "
+                    "read (%zd)", cn, n);
+
+    printf("PROC-ENVIRON-OK entries=%zu bytes=%zd\n", count, n);
+    printf("PROC-ENVIRON-CHUNKED-OK bytes=%zd chunk=8\n", cn);
+    return 0;
+}
+
+/* A fork child keeps the parent's image, so its cmdline and environ are the
+ * parent's until it execs; reading the parent's entry from the child also
+ * exercises the numeric-pid path of both files. */
+static int check_cmdline_inherit(void) {
+    char mine[1024];
+    ssize_t mn = read_all("/proc/self/cmdline", mine, sizeof(mine));
+    if (mn <= 0)
+        return fail("cmdline-inherit: read errno=%d", errno);
+    pid_t pid = fork();
+    if (pid < 0)
+        return fail("cmdline-inherit: fork errno=%d", errno);
+    if (pid == 0) {
+        char child[1024];
+        char parent[1024];
+        char path[64];
+        ssize_t cn = read_all("/proc/self/cmdline", child, sizeof(child));
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", getppid());
+        ssize_t pn = read_all(path, parent, sizeof(parent));
+        int ok = cn == mn && pn == mn &&
+                 memcmp(child, mine, (size_t)mn) == 0 &&
+                 memcmp(parent, mine, (size_t)mn) == 0;
+        _exit(ok ? 0 : 1);
+    }
+    int status = -1;
+    if (waitpid(pid, &status, 0) != pid)
+        return fail("cmdline-inherit: waitpid errno=%d", errno);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail("cmdline-inherit: fork child status=%#x (its own or the "
+                    "parent's cmdline did not match the parent's record)",
+                    status);
+    }
+    printf("PROC-CMDLINE-INHERIT-OK bytes=%zd\n", mn);
+    return 0;
+}
+
+/* A kernel task never ran execve, so it has no command line and no
+ * environment.  Linux answers zero bytes and `ps` falls back to `comm`; a
+ * fabricated task name here would be indistinguishable from a real
+ * single-argument command line.  The probe first proves that pid 1 really is
+ * a kernel task (one of the names `sched::init` creates) so a configuration
+ * change cannot make this check vacuous. */
+static int check_cmdline_noexec(void) {
+    char buf[256];
+    char status[4096];
+    if (read_all("/proc/1/status", status, sizeof(status)) <= 0)
+        return fail("noexec: /proc/1/status errno=%d", errno);
+    const char *line = line_start(status, "Name:");
+    if (line == NULL)
+        return fail("noexec: /proc/1/status has no Name");
+    const char *name = line + strlen("Name:");
+    while (*name == ' ' || *name == '\t')
+        name++;
+    if (strncmp(name, "ksh", 3) != 0 && strncmp(name, "idle", 4) != 0 &&
+        strncmp(name, "netd", 4) != 0 && strncmp(name, "smpstress", 9) != 0) {
+        return fail("noexec: /proc/1 is not a kernel task (Name: %.32s)", name);
+    }
+    const char *paths[] = {"/proc/1/cmdline", "/proc/1/environ"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        memset(buf, 0x5a, sizeof(buf));
+        ssize_t n = read_all(paths[i], buf, sizeof(buf));
+        if (n < 0)
+            return fail("noexec: read %s errno=%d", paths[i], errno);
+        if (n != 0)
+            return fail("noexec: %s returned %zd bytes, want 0", paths[i], n);
+    }
+    printf("PROC-CMDLINE-NOEXEC-OK bytes=0\n");
     return 0;
 }
 
@@ -672,7 +929,6 @@ static int check_fd_dir_and_links(void) {
 static int check_unknown(void) {
     const char *paths[] = {
         "/proc/does/not/exist",
-        "/proc/self/environ",
         "/proc/self/pagemap",
         "/proc/kcore",
     };
@@ -1052,11 +1308,18 @@ static int check_sys(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     check_status();
     check_stat();
     check_statm();
-    check_cmdline();
+    /* Stage 1 re-execs itself with three extra arguments and a marker
+     * environment variable; the child asserts on the recorded vectors. */
+    if (getenv(ENV_MARK_NAME) == NULL)
+        return reexec_with_args(argv[0]);
+    check_cmdline(argc, argv);
+    check_environ();
+    check_cmdline_inherit();
+    check_cmdline_noexec();
     check_maps();
     check_meminfo();
     check_cpuinfo();
