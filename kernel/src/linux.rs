@@ -14304,7 +14304,23 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
             {
                 return EINVAL as i64;
             }
-            unsafe { (*task).pdeathsig = r.rsi as u8 };
+            // POSIX race, which Linux handles explicitly: if the parent is
+            // already gone when the child arms the signal, the signal is
+            // delivered immediately.  Without this, a child that armed
+            // PDEATHSIG after its parent's last thread exited would wait
+            // forever for a notification that had already been decided --
+            // exactly the leak the feature exists to prevent.  The child was
+            // reparented to the reaper by then, so `parent` naming the reaper
+            // is how "my real parent is gone" is detected.
+            let already_orphaned = unsafe {
+                let me = &*task;
+                let reaper = sched::reaper_pid();
+                me.parent != 0 && me.parent == reaper && me.orphaned != 0
+            };
+            unsafe { (*task).pdeathsig = if already_orphaned { 0 } else { r.rsi as u8 } };
+            if already_orphaned && r.rsi != 0 {
+                return unsafe { queue_signal((*task).tgid, r.rsi, false) };
+            }
             0
         }
         PR_GET_PDEATHSIG => {
@@ -17483,6 +17499,16 @@ fn sys_sched_setscheduler(r: &LinuxRegs) -> i64 {
                 Ok(0) => {
                     let slot = (*t).id as usize;
                     SCHED_POLICY[slot] = SCHED_NORMAL as u32;
+                    // SCHED_BATCH/SCHED_IDLE deprioritise by raising nice to
+                    // 10/19, so going back to SCHED_OTHER has to restore the
+                    // default.  Without this, `sched_setscheduler(SCHED_IDLE)`
+                    // followed by `sched_setscheduler(SCHED_OTHER)` left the
+                    // task at nice 19 while reporting SCHED_OTHER -- and
+                    // `getpriority` then disagreed with the policy the caller
+                    // had just set.  Linux keeps nice at 0 across that pair,
+                    // which is what the gate now asserts.
+                    (*t).nice = 0;
+                    sched::set_task_priority(t, sched::priority_for_nice(0));
                     0
                 }
                 Ok(_) => EINVAL as i64,

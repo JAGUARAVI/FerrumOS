@@ -1808,6 +1808,16 @@ unsafe fn init_task(
     (*t).nvcsw = 0;
     (*t).nivcsw = 0;
     (*t).max_rss_pages = 0;
+    // Slot recycling must reset every added per-task field.  `pdeathsig` in
+    // particular is a *behaviour* leak: a recycled slot would inherit the
+    // previous owner's death signal, and `PR_GET_PDEATHSIG` would report a
+    // value this task never set.  The I/O counters are the same class of
+    // stale state -- a fresh process would start with another's byte counts.
+    (*t).pdeathsig = 0;
+    (*t).rchar = 0;
+    (*t).wchar = 0;
+    (*t).syscr = 0;
+    (*t).syscw = 0;
     (*t).child_utime = 0;
     (*t).child_stime = 0;
     (*t).child_min_flt = 0;
