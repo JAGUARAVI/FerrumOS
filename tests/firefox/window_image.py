@@ -177,6 +177,9 @@ def extra_files(with_desktop: bool = False,
         # Diagnostic-only no-text variant; harmless when unused.
         (os.path.join(ROOT, "tests", "firefox", "window-page-notext.html"),
          "/window-page-notext.html"),
+        # Diagnostic-only no-font variant; harmless when unused.
+        (os.path.join(ROOT, "tests", "firefox", "window-page-minimal.html"),
+         "/window-page-minimal.html"),
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
         (SCHEMAS, "/share/glib-2.0/schemas/gschemas.compiled"),
     ]
