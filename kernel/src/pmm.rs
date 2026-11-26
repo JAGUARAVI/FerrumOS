@@ -62,11 +62,17 @@ const BITMAP_PREFERRED_PHYS: u64 = 32 * 1024 * 1024;
 /// 16 MiB is the first page above the Linux low window.
 const BITMAP_MIN_PHYS: u64 = 16 * 1024 * 1024;
 /// Upper bound on the number of distinct reserved ranges `free_pages` refuses
-/// to hand back to the allocator.
-const MAX_RESERVED_RANGES: usize = 16;
+/// to hand back to the allocator.  Boot records one per reservation (low 1 MiB,
+/// kernel window, Linux 4..16 MiB window, BootInfo, memmap, framebuffer, PMM
+/// metadata) and the frame database adds one at runtime, so 64 leaves ample
+/// headroom at 16 bytes per entry.  Overflow is fail-safe: see
+/// `RESERVED_OVERFLOW`.
+const MAX_RESERVED_RANGES: usize = 64;
 /// MEM_USABLE ranges captured at init.  Used to reject an ACPI-reported MMIO
-/// page (IOAPIC) that actually falls inside RAM.
-const MAX_USABLE_RANGES: usize = 32;
+/// page (IOAPIC) that actually falls inside RAM.  Real E820 maps commonly have
+/// 6..12 usable entries out of 15..40 total; server firmware with hotplug or
+/// NVDIMM can exceed that, so this is generous and overflow is fail-safe.
+const MAX_USABLE_RANGES: usize = 64;
 /// Largest single contiguous request, in pages (256 MiB).  This is the frame
 /// database's metadata request at the 64 GiB ceiling.
 pub const MAX_CONTIG_PAGES: usize = 65536;
@@ -150,9 +156,15 @@ static CACHES: [CpuCache; MAX_CACHES] = [const { CpuCache::new() }; MAX_CACHES];
 static mut RESERVED_RANGES: [(u64, u64); MAX_RESERVED_RANGES] =
     [(0, 0); MAX_RESERVED_RANGES];
 static RESERVED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Set when a reservation could not be recorded.  Every contiguity check then
+/// refuses, because no block can be proven free of reserved pages.
+static RESERVED_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static mut USABLE_RANGES: [(u64, u64); MAX_USABLE_RANGES] =
     [(0, 0); MAX_USABLE_RANGES];
 static USABLE_RANGE_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Set when a MEM_USABLE entry could not be recorded.  `overlaps_usable` then
+/// answers `true`, so firmware MMIO is never placed where RAM might be.
+static USABLE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn bitmap() -> (*mut u64, usize) {
@@ -439,6 +451,20 @@ unsafe fn record_reserved(start: u64, end: u64) {
     if (n as usize) < MAX_RESERVED_RANGES {
         RESERVED_RANGES[n as usize] = (start, end);
         RESERVED_COUNT.store(n + 1, Ordering::Relaxed);
+    } else {
+        // Overflow must never silently widen the set of pages that look free.
+        // The whole point of this table is that `range_is_reserved` can veto a
+        // contiguous DMA block over kernel metadata; dropping an entry would
+        // hand such a block out.  Record it and make every contiguity check
+        // refuse until the boot is fixed.  This is a hard internal limit, not
+        // a userspace-reachable one.
+        RESERVED_OVERFLOW.store(1, Ordering::Relaxed);
+        crate::kprintln!(
+            "pmm: reserved-range table full ({}) at [{:#x},{:#x}); contiguous allocation disabled",
+            MAX_RESERVED_RANGES,
+            start,
+            end
+        );
     }
 }
 
@@ -447,9 +473,15 @@ unsafe fn record_reserved(start: u64, end: u64) {
 /// allocation consults this helper before handing out a block so the
 /// kernel-window, Linux-window, BootInfo/memmap, framebuffer and PMM metadata
 /// reservations are enforced through the same table.
+///
+/// Returns `true` on overflow: if a reservation could not be recorded, no
+/// contiguous block can be proven safe.
 fn range_is_reserved(start: u64, end: u64) -> bool {
     if end <= start {
         return false;
+    }
+    if RESERVED_OVERFLOW.load(Ordering::Relaxed) != 0 {
+        return true;
     }
     let n = RESERVED_COUNT.load(Ordering::Relaxed) as usize;
     for i in 0..n {
@@ -969,6 +1001,18 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
         if n < MAX_USABLE_RANGES {
             USABLE_RANGES[n] = (start, end);
             USABLE_RANGE_COUNT.store((n + 1) as u64, Ordering::Relaxed);
+        } else {
+            // Same fail-safe as the reserved table: a MEM_USABLE range we cannot
+            // remember would let `overlaps_usable` say "not RAM" for an address
+            // that is RAM, which is how firmware MMIO lands on live memory.
+            USABLE_OVERFLOW.store(1, Ordering::Relaxed);
+            crate::kprintln!(
+                "pmm: usable-range table full ({}) at [{:#x},{:#x}); MMIO placed only below {} MiB",
+                MAX_USABLE_RANGES,
+                start,
+                end,
+                16
+            );
         }
         let first = (start / PAGE) as usize;
         let last = (end / PAGE) as usize;
