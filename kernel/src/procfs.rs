@@ -1110,20 +1110,43 @@ unsafe fn emit_limits(e: Entry, out: &mut Sink) -> Result<(), i64> {
 
 fn emit_meminfo(out: &mut Sink) {
     let s = crate::pmm::stats();
+    // `free` is the PMM's free-byte count and the page cache holds file pages
+    // that are reclaimable, so `MemAvailable` is free plus resident cache.
+    // Reporting `Cached: 0` while this kernel holds a live page cache was the
+    // same fabrication as `sysinfo`'s old `procs = 1`: every monitoring tool
+    // saw a system whose cache was empty no matter what it had read.
+    let pc = crate::vfs::pagecache_stats();
+    let page_kb = crate::pmm::PAGE / 1024;
+    let cached_kb = pc.resident_pages.saturating_mul(page_kb);
+    let dirty_kb = pc.dirty_pages.saturating_mul(page_kb);
+    let avail = s.free.saturating_add(pc.resident_pages.saturating_mul(crate::pmm::PAGE));
     out.line(format_args!("MemTotal:       {} kB\n", s.total / 1024));
     out.line(format_args!("MemFree:        {} kB\n", s.free / 1024));
-    out.line(format_args!("MemAvailable:   {} kB\n", s.free / 1024));
+    out.line(format_args!("MemAvailable:   {} kB\n", avail / 1024));
+    // There is no separate block-buffer cache: `read_sectors` stages into a
+    // driver scratch buffer and file data lives in the page cache, so a
+    // nonzero `Buffers` would be invented.
     out.line(format_args!("Buffers:        0 kB\n"));
-    out.line(format_args!("Cached:         0 kB\n"));
+    out.line(format_args!("Cached:         {} kB\n", cached_kb));
+    // Swap is not implemented, and `Writeback` is always 0 because writes are
+    // synchronous (there is no writeback daemon); both are honest zeros.
     out.line(format_args!("SwapCached:     0 kB\n"));
     out.line(format_args!("SwapTotal:      0 kB\n"));
     out.line(format_args!("SwapFree:       0 kB\n"));
-    out.line(format_args!("Dirty:          0 kB\n"));
+    out.line(format_args!("Dirty:          {} kB\n", dirty_kb));
     out.line(format_args!("Writeback:      0 kB\n"));
+    // `Slab`/`SReclaimable`/`SUnreclaim` describe a slab allocator; the kernel
+    // heap is a buddy-backed allocator with no reclaimable object cache, so it
+    // reports zero rather than a made-up split.  `PageTables` likewise has no
+    // per-page accounting yet.
     out.line(format_args!("Slab:           0 kB\n"));
     out.line(format_args!("SReclaimable:   0 kB\n"));
     out.line(format_args!("SUnreclaim:     0 kB\n"));
     out.line(format_args!("PageTables:     0 kB\n"));
+    // FerrumOS extensions consumed by `tests/linux/pagecache_probe.c`; Linux
+    // emits these too, and a tool that wants the raw page counts gets them
+    // without converting through kB.
+    out.line(format_args!("PageCache:      {} kB\n", cached_kb));
 }
 
 /// FerrumOS extension used by `tests/linux/pagecache_probe.c`.  Every

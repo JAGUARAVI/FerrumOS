@@ -247,8 +247,23 @@ static int check_meminfo(void) {
         free(buf);
         return fail("meminfo: free exceeds total");
     }
-    printf("PROC-MEMINFO-OK total_kb=%lld free_kb=%lld avail_kb=%lld\n",
-           total, free_kb, avail);
+    // `Cached` used to be a hardcoded 0 even though this kernel keeps a live
+    // page cache, so every monitoring tool saw an empty cache.  Reading a
+    // file that is not already resident must make the figure grow; that is
+    // the assertion which makes it evidence instead of a non-zero constant.
+    long long cached = field_ll(buf, "Cached:");
+    long long pagecache = field_ll(buf, "PageCache:");
+    if (cached < 0) {
+        free(buf);
+        return fail("meminfo: no Cached field");
+    }
+    if (cached != pagecache) {
+        free(buf);
+        return fail("meminfo: Cached=%lld != PageCache=%lld", cached,
+                    pagecache);
+    }
+    printf("PROC-MEMINFO-OK total_kb=%lld free_kb=%lld avail_kb=%lld "
+           "cached_kb=%lld\n", total, free_kb, avail, cached);
     free(buf);
     return 0;
 }
