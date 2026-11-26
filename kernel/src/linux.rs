@@ -389,6 +389,164 @@ const IPC_TRACE_MAX: u32 = 64;
 static IPC_TRACE_SEND: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_RECV: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_POLL: AtomicU32 = AtomicU32::new(0);
+static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
+
+/// Trace `open`/`openat` of a document under `/disk` while the diagnostic is
+/// armed.  This answers the question the IPC counters cannot: did the browser
+/// ever try to read the local fixture at all, and from which process?  A page
+/// that is never opened cannot be laid out, so a navigation that is lost
+/// before the read looks exactly like an idle renderer from the kernel side.
+fn ipc_diag_open_trace(path: &str) {
+    if !ipc_diag_enabled() || !path.starts_with("/disk/") || !path.ends_with(".html") {
+        return;
+    }
+    if ipc_trace_slot(&IPC_TRACE_OPEN).is_none() {
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    let mut name = [0u8; 32];
+    unsafe {
+        let t = sched::current();
+        if !t.is_null() {
+            name = (*t).name;
+        }
+    }
+    crate::kprintln!("ipc-diag open pid={} tgid={} name={} path={}",
+                     pid, tgid,
+                     core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
+                     path);
+}
+
+/// Per-thread syscall-entry records, indexed by task slot.  The aggregate
+/// syscall histogram cannot answer "what is the *leader* doing?" because the
+/// counts are summed over every thread of the process, and a healthy event
+/// loop of 16 worker threads hides one parked main thread perfectly.  This
+/// table is written on syscall entry and cleared on exit, so a dump taken
+/// while the leader is inside a blocking call names the call and its target
+/// descriptor.  Rows are plain integers (no pointers to user state), written
+/// only while the diagnostic is armed; a slot that is not inside a syscall
+/// has `nr == u64::MAX`.
+struct IpcPark {
+    nr: AtomicU64,
+    fd: AtomicU64,
+    since: AtomicU64,
+}
+
+static IPC_PARK: [IpcPark; sched::MAX_TASKS] = {
+    // `const` array of atomics: sched::MAX_TASKS rows built by a macro-free
+    // repeat expression (Rust allows this for `[expr; N]` when `expr` is a
+    // const item, which `IpcPark::new()` is).
+    [const { IpcPark::new() }; sched::MAX_TASKS]
+};
+
+impl IpcPark {
+    const fn new() -> Self {
+        IpcPark {
+            nr: AtomicU64::new(u64::MAX),
+            fd: AtomicU64::new(u64::MAX),
+            since: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Record that the current task is entering syscall `nr` on `fd` (the first
+/// argument when it names a descriptor; `u64::MAX` otherwise).
+fn ipc_park_enter(nr: u64, fd: u64) {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return;
+        }
+        let slot = (*t).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return;
+        }
+        let row = &IPC_PARK[slot];
+        row.fd.store(fd, Ordering::Relaxed);
+        row.since.store(crate::pit::ticks(), Ordering::Relaxed);
+        // Publish last: the dump reads `nr` to decide whether the row is live.
+        row.nr.store(nr, Ordering::Release);
+    }
+}
+
+/// Clear the syscall-entry record for the current task.  Called on the
+/// dispatcher's exit path, so the record only ever names a call the task is
+/// still inside.
+fn ipc_park_exit() {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return;
+        }
+        let slot = (*t).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return;
+        }
+        IPC_PARK[slot].nr.store(u64::MAX, Ordering::Release);
+    }
+}
+
+/// Dump one content thread's syscall-entry record.  A thread that is between
+/// syscalls prints `in_syscall=0`; a thread parked inside `recvmsg` prints
+/// the number, the descriptor it is reading, and that descriptor's resolved
+/// socket endpoint so the dump names the *channel*, not just the number.
+unsafe fn ipc_diag_dump_park(t: *mut sched::Task) {
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return;
+    }
+    let row = &IPC_PARK[slot];
+    let nr = row.nr.load(Ordering::Acquire);
+    let name = core::str::from_utf8(&(*t).name).unwrap_or("?");
+    let state = if (*t).state == sched::TASK_SLEEPING {
+        "sleeping"
+    } else {
+        "runnable"
+    };
+    if nr == u64::MAX {
+        crate::kprintln!("ipc-diag park pid={} name={} state={} in_syscall=0",
+                         (*t).id, name, state);
+        return;
+    }
+    let fd = row.fd.load(Ordering::Relaxed);
+    let since = row.since.load(Ordering::Relaxed);
+    let now = crate::pit::ticks();
+    // Resolve the target descriptor through this task's own table.  `rdi` is
+    // the descriptor for read/write/recvmsg/sendmsg/poll/close; for syscalls
+    // whose first argument is a pointer (`epoll_wait`, `futex`, ...) the
+    // resolved kind is simply absent.
+    let mut kind = "none";
+    let mut id = -1i64;
+    let mut qbytes = 0u64;
+    let table = sched::peek_fdtable(t);
+    if !table.is_null() && fd != u64::MAX && fd < 1 << 20 {
+        let open = fdtable::acquire(table, fd as i32);
+        if !open.is_null() {
+            id = (*open).pipe as i64;
+            kind = match (*open).kind {
+                crate::pipe::FD_FILE => "file",
+                crate::pipe::FD_MEMFD => "memfd",
+                crate::pipe::FD_PIPE_READ => "pipe-r",
+                crate::pipe::FD_PIPE_WRITE => "pipe-w",
+                crate::pipe::FD_UNIX => "unix",
+                FD_EVENTFD => "eventfd",
+                FD_TIMERFD => "timerfd",
+                FD_EPOLL => "epoll",
+                crate::net::FD_SOCKET => "net",
+                _ => "other",
+            };
+            if (*open).kind == crate::pipe::FD_UNIX {
+                qbytes = crate::unix_socket::readable_count((*open).pipe) as u64;
+            }
+            fdtable::open_put(open);
+        }
+    }
+    crate::kprintln!(
+        "ipc-diag park pid={} name={} state={} in_syscall=1 nr={} fd={} kind={} id={} qbytes={} since={} held_ms={}",
+        (*t).id, name, state, nr,
+        if fd == u64::MAX { -1i64 } else { fd as i64 },
+        kind, id, qbytes, since, now.saturating_sub(since));
+}
 
 pub fn ipc_diag_enabled() -> bool {
     IPC_DIAG.load(Ordering::Relaxed)
@@ -618,6 +776,18 @@ unsafe fn ipc_diag_dump_blocked() {
     for k in 0..nleaders {
         let t = leaders[k];
         ipc_diag_dump_one(t);
+        // Per-thread park records for *every* thread in the group.  The
+        // fd dump above shows readiness; only this names the syscall the
+        // thread is inside and the descriptor it is watching, which is the
+        // difference between "idle event loop" and "blocked on a reply".
+        let g = (*t).tgid;
+        for i in 0..sched::MAX_TASKS {
+            let Some(p) = sched::task_mut(i as u32) else { continue };
+            if (*p).tgid != g || p == t || p == worker {
+                continue;
+            }
+            ipc_diag_dump_park(p);
+        }
         if worker.is_null() || (*worker).tgid != (*t).tgid {
             continue;
         }
@@ -634,6 +804,7 @@ unsafe fn ipc_diag_dump_one(t: *mut sched::Task) {
     };
     crate::kprintln!("ipc-diag blocked pid={} tgid={} name={} state={} wake_tick={} cpu_ticks={}",
                      (*t).id, (*t).tgid, name, state, (*t).wake_tick, (*t).cpu_ticks);
+    ipc_diag_dump_park(t);
     ipc_diag_dump_fds(t);
     IPC_DIAG_DUMPS.fetch_add(1, Ordering::Relaxed);
     if IPC_DIAG_DUMPS.load(Ordering::Relaxed) >= IPC_DIAG_MAX_DUMPS {
@@ -5001,6 +5172,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             return ret;
         }
     }
+    ipc_diag_open_trace(path);
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
     if let Some(ret) = open_sysfs_file(pml4, path, flags) { return ret; }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
@@ -28066,6 +28238,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     }
     if ipc_diag_enabled() && ipc_diag_is_content() {
         ipc_note_syscall(regs.nr);
+        // Blocking-call attribution: `rdi` is the descriptor for every
+        // descriptor-taking syscall (read/write/recvmsg/sendmsg/poll/...).
+        ipc_park_enter(regs.nr, regs.rdi);
     }
     let mut ret: i64 = match unsafe { seccomp_precheck(regs) } {
         Some(v) => v,
@@ -28456,6 +28631,11 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // Descriptor teardown can defer a terminal hangup while it holds the
     // scheduler lock; deliver it as soon as the syscall is finished.
     drain_pty_events();
+    if ipc_diag_enabled() {
+        // The record must not outlive the call: a later dump must never
+        // report this thread as parked in a syscall it already returned from.
+        ipc_park_exit();
+    }
     ret as u64
 }
 
