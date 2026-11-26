@@ -196,9 +196,12 @@ The user's explicit steering for this repository:
   `/bin/js` 8 MiB).  The native loader resolves `DT_NEEDED` against
   `/lib:/disk/lib:/bin:/disk/bin` with SysV hash and RELA relocation types
   `NONE/RELATIVE/64/GLOB_DAT/JUMP_SLOT`; eager binding is the default and lazy
-  is opt-in.  There is no DSO TLS, `mprotect`/RELRO, `dlopen`, symbol
-  versioning, `rpath` or native ASLR; loop `SYS_MMAP_AT`/`SYS_MPROTECT` and the
-  high arena are still planned.  `make test-nativedyn` covers static,
+  is opt-in.  Native `SYS_MPROTECT` (94) is the guard-page subset only:
+  `PROT_NONE` converts an untouched demand-zero page to a guard, and every
+  other protection value returns `ENOTSUP`, so there is no general
+  `mprotect`, no RELRO, no `dlopen`, no symbol versioning, no `rpath` and no
+  native ASLR; loop `SYS_MMAP_AT` and the high arena are still planned.
+  `make test-nativedyn` covers static,
   static-PIE and dynamic spawn/exits; `mkinitrd.py` still packs only static
   images and the test injects dynamic probes into FFS2.  Linux tasks are marked
   with `Task.abi` and use `linux::spawn`, not `user::spawn`.
