@@ -68,7 +68,17 @@ TARGETS = [
     ("shell-edit", "test-shell-edit", True, 1800, "line editor/history"),
     ("bash", "test-bash-plugins", True, 1800, "dash/BusyBox through Linux ABI"),
     ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
+    ("pkg-host", "test-pkg-host", True, 900, ".fpkg builder + v2 index host tests"),
     ("pkg", "test-pkg", True, 1800, ".fpkg install/list/remove"),
+    # The native SDK is a shipped claim: `make` builds the C/C++/Rust
+    # toolchain into the tree and the samples are staged into /bin.  It was
+    # not in this gate at all, so a release could ship a broken SDK while
+    # every other suite stayed green.
+    ("sdk", "test-sdk", True, 1800, "native C/C++/Rust SDK host gate"),
+    ("sdk-shipped", "test-sdk-shipped", True, 1800, "SDK samples staged in /bin"),
+    ("fonts", "test-fonts", True, 600, "system fonts, fontconfig aliases, licenses"),
+    ("name-max", "test-name-max", True, 2400, "255-byte VFS names listed and read"),
+    ("vfs-dynamic", "test-vfs-dynamic", True, 1800, "growable node cache / mount table"),
     ("settings", "test-settings", True, 1800, "settings CLI/store/network apply"),
     ("settings-gui", "test-settings-gui", True, 2400, "native Settings GUI + QMP apply/theme"),
     ("vfs-tools", "test-vfs-tools", True, 1800, "chmod/chown/ln/stat + FFS2 metadata"),
