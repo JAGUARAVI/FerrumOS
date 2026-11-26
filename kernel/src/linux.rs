@@ -14748,7 +14748,16 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
             }
             0
         }
-        _ => EINVAL as i64,
+        other => {
+            // Name the rejected option while the diagnostic is armed: a bare
+            // EINVAL from prctl is exactly what Gecko turns into
+            // NS_ERROR_FAILURE, and the option number is the only thing that
+            // identifies which call failed.
+            if ipc_diag_enabled() && ipc_diag_is_content() {
+                crate::kprintln!("ipc-diag prctl-unknown option={} arg2={}", other, r.rsi);
+            }
+            EINVAL as i64
+        }
     }
 }
 
