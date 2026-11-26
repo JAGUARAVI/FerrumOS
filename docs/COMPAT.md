@@ -281,7 +281,7 @@ are not idle.  Measured on the default multi-process, level-3 launch
 | Observation | Measured value |
 |---|---|
 | content leader state at every 20 s snapshot | `runnable`, never sleeping |
-| content thread-group CPU | ~8,300 CPU ticks / 20 s (~42% of the core) |
+| content thread-group CPU | **~1.6–9.3 % of one core** (see the correction below) |
 | content `epoll_wait` returns with 0 events | 0 |
 | content `memfd_create` | 2 |
 | content `recvmsg` / `sendmsg` | 66 / 23 traced, plus fd-bearing messages |
@@ -298,6 +298,22 @@ allocated a framebuffer-sized shared surface (1128x861x4 is ~3.9 MiB; its
 largest memfd was 597,168 bytes) and never sent a display list or frame larger
 than 4 KiB.  The UI process keeps committing its own blank buffer, so the
 missing link is a *content-side* render product, not emption or wake-up.
+
+**Correction (re-measured 2026-11-26):** the "~42 % of the core" figure above
+was wrong and is retracted.  Reading the snapshot deltas instead of the
+cumulative counter gives the thread group's real occupancy over consecutive
+20 s windows: **3.7 %, 9.3 %, 1.6 %, 2.2 %, 4.4 %** of one core
+(`cpu_ticks` 7369 → 8110 → 9968 → 10298 → 10745 → 11626 at
+t = 111.8/131.8/151.8/171.8/191.8/211.8 s).  The child is therefore *idle and
+waiting*, not spinning: its `clock_gettime`/`futex`/`epoll_wait` mix is a
+normal idle event loop whose poll timeouts expire, not a busy-wait.  That
+matters for the diagnosis, because a spinner would point at a broken timer
+deadline; an idle child that never receives work points at the frame/publication
+handoff — consistent with the compositor-side observation that the content
+pipeline `1500000000` gets exactly one `RecvSetDisplayList` and zero
+`CompositeToTarget`.  The leader still reports `runnable` at each snapshot;
+`runnable` here describes the task state the scheduler records, and is not
+evidence of CPU consumption.
 
 Two claims that used to sit here are wrong on this tree and are retracted:
 
