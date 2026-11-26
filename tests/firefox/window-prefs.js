@@ -12,6 +12,11 @@ user_pref("ferrum.window.milestone", "m1");
 // /proc/<pid>/status Seccomp: 2 and the MOZ_SANDBOX_LOGGING serial lines.
 user_pref("security.sandbox.content.level", 3);
 user_pref("media.cubeb.sandbox", true);
+// Diagnostic-only content-viewport probe (FERRUM_FIREFOX_PAGE_DIMS=1): the
+// probe fixture reports window.innerWidth/Height from the content process via
+// dump(), which needs this pref.  Harmless in the gate path, which never loads
+// the probe fixture.
+user_pref("browser.dom.window.dump.enabled", true);
 // The image stages its fonts under /disk/fonts and fontconfig under
 // /disk/etc/fonts, which are not part of Firefox's generic read policy for
 // this non-/usr prefix.  Allow reads only; writes stay denied.

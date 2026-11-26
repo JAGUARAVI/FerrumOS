@@ -74,6 +74,12 @@ if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
 # "the content process cannot render text" from "no frame reaches the UI".
 if os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1":
     WINDOW_PAGE_URL = "file:///disk/window-page-minimal.html"
+# Diagnostic only: the same layout as the gate fixture plus a script that
+# reports the CONTENT process's own CSS viewport via dump() (serial console).
+# Answers "what size does the content process lay out at?" directly.  Never a
+# gate pass.
+if os.environ.get("FERRUM_FIREFOX_PAGE_DIMS") == "1":
+    WINDOW_PAGE_URL = "file:///disk/window-page-dims.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -1615,11 +1621,24 @@ def run_window_stage(image: str, timeout: float,
         diag_nosandbox = os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1"
         diag_gfxlog = os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1"
         diag_ipcdiag = os.environ.get("FERRUM_FIREFOX_PAGE_IPCDIAG") == "1"
-        if (diag_single or diag_nosandbox or diag_gfxlog or diag_ipcdiag) and page:
-            # Diagnostic-only: the pre-e10s fallback has no content process,
-            # so it cannot carry the sandbox proof.  Never a gate pass.
+        diag_dims = os.environ.get("FERRUM_FIREFOX_PAGE_DIMS") == "1"
+        # Content-viewport probe lines: the content process's own CSS viewport,
+        # printed by the dims fixture with dump().
+        dims_lines = [ln for ln in re.findall(
+            rb"(?m)^FERRUM-DIMS[^\r\n]*", bytes(blob))]
+        if dims_lines:
+            report["content_dimensions"] = [
+                ln.decode("utf-8", "replace") for ln in dims_lines[-12:]]
+        if (diag_single or diag_nosandbox or diag_gfxlog or diag_ipcdiag
+                or diag_dims) and page:
+            # Diagnostic-only: the viewport probe changes the fixture and the
+            # pre-e10s fallback has no content process, so neither can carry
+            # the gate's sandbox proof.  Never a gate pass.
             report["sandbox"] = {"claim": False,
-                                 "reason": "diagnostic single-process run"}
+                                 "reason": ("diagnostic single-process run"
+                                            if diag_single else
+                                            "diagnostic content-viewport "
+                                            "probe")}
             q.send(WINDOW_SANDBOX_STATUS_CMD)
             sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 60)
             sandbox_out += q.read_until(SHELL_PROMPT, 20)
@@ -1654,6 +1673,51 @@ def run_window_stage(image: str, timeout: float,
                 report["result"] = "DIAGNOSTIC"
                 report["sandbox"] = {"claim": False,
                                      "reason": "single-process diagnostic"}
+
+        # Diagnostic-only content-viewport probe: the fixture's script reports
+        # the content process's own CSS viewport through document.title, which
+        # the parent forwards to the compositor as xdg_toplevel.set_title
+        # (WAYLAND-TITLE).  Wait for a bounded number of title updates, keep a
+        # screenshot as evidence, and return a DIAGNOSTIC report (never a gate
+        # PASS).  It never runs the pixel gate, so a probe fixture can never
+        # stand in for the gate fixture.
+        if diag_dims:
+            deadline = time.time() + (WINDOW_PAGE_SETTLE if page else 60.0)
+            while time.time() < deadline:
+                chunk = q.read_until(rb"(?!)", 0.5)
+                blob += chunk
+                serial += chunk
+                bad = window_failure(bytes(blob))
+                if bad:
+                    raise Fail("window-page: forbidden marker appeared: " + bad)
+                titles = re.findall(
+                    rb'WAYLAND-TITLE client=(\d+) id=(\d+) title="([^"]*)"',
+                    bytes(blob))
+                probes = [t for t in titles if t[2].startswith(b"CV ")]
+                if len(probes) >= 3:
+                    break
+            q.qmp.screendump(ppm_path)
+            report["screendump"] = ppm_path
+            write_rgb_png(png_path, *w.read_ppm(ppm_path))
+            report["png"] = png_path
+            report["png_sha256"] = file_sha256(png_path)
+            report["png_bytes"] = os.path.getsize(png_path)
+            titles = re.findall(
+                rb'WAYLAND-TITLE client=(\d+) id=(\d+) title="([^"]*)"',
+                bytes(blob))
+            report["content_dimensions"] = [
+                t[2].decode("utf-8", "replace") for t in titles
+                if t[2].startswith(b"CV")][-12:]
+            if not report["content_dimensions"]:
+                raise Fail(
+                    "window-page: the content process never reported its "
+                    "viewport; the page script did not run or document.title "
+                    "never reached the parent (titles seen: "
+                    + repr([t[2].decode("utf-8", "replace")
+                            for t in titles][-6:]) + ")")
+            report["page_url"] = WINDOW_PAGE_URL
+            report["result"] = "DIAGNOSTIC"
+            return True, report
 
         # The compositor composites a new toplevel before it logs
         # WAYLAND-MAP; a short settle also lets Firefox finish its first
