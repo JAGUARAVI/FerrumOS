@@ -507,6 +507,15 @@ test-linux-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
 	@echo "== cross-process memfd/SCM_RIGHTS (BIOS + UEFI)"
 	@set -eu; python3 tests/linux/xproc_memfd_test.py
 
+# Cross-process MAP_SHARED page coherence, in the order a compositor actually
+# uses it: the reader maps *before* the writer stores, and the object can grow
+# between the two.  `test-linux-xproc` maps only after the other side has
+# finished writing, and `tests/linux/ipc.c`'s two views share one address
+# space, so neither can see a private-copy mmap.  BIOS + UEFI.
+test-linux-shm-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
+	@echo "== cross-process MAP_SHARED memfd coherence (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/shm_xproc_test.py
+
 # AF_UNIX + epoll edge-trigger wakeups exactly as Gecko's IPC channel registers
 # them (EPOLLIN|EPOLLRDHUP|EPOLLET on a SOCK_SEQPACKET pair).  Firefox's content
 # process parks on such a registration, so a missed edge looks identical to
