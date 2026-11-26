@@ -203,7 +203,8 @@ prototypes and recommended this order:
 ## P5 — networking
 
 - NET-A1: compute the software IPv4 UDP TX checksum; expose all interfaces
-  (eth0/eth1/VLANs) read-only through netlink, `/proc/net` and `SIOCGIF*`
+  (eth0/eth1/VLANs) read-only through netlink, `/proc/net` (now implemented:
+  `dev`, `if_inet6`, `tcp`, `tcp6`, `route`, `arp`) and `SIOCGIF*`
   getters with stable ifindex; relax the carrier gate on `socket()`/`bind()`.
   Then nonblocking connect/send + `SO_ERROR`, DHCP T1/resolver propagation,
   route metrics/`SO_BINDTODEVICE`, IPv6 MLD/RDNSS/AAAA, SYN cookies/RST

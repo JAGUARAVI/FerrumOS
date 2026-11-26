@@ -570,6 +570,9 @@ instead of stale files. Resolved paths:
 `/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,filesystems,stat,pagecache}`, and
 `/proc/<pid>/{status,stat,statm,cmdline,maps,limits,mounts,mountinfo}` for live tasks;
 `/proc/self/{exe,cwd,root}` and `/proc/self/fd`, `/proc/self/fd/N` are links for the caller only.
+The network views are `/proc/net` (an enumerable directory) containing
+`dev`, `if_inet6`, `tcp`, `tcp6`, `route` and `arp`, all generated from the live interface,
+route, ARP and socket tables under the network lock (see §7.1.1).
 Data is generated at read time from the scheduler, credentials, fd table, live VMAs/page tables,
 PMM, mount table, CPUID and PIT; no VFS node or heap object is created per open and the path parser
 is capped at 256 bytes. `VmSize` is the sum of tracked VMA lengths and `VmRSS` is a
@@ -580,6 +583,21 @@ FerrumOS-specific summary of the bounded page cache.
 Limits: read-only; no writable sysctls, cgroups or per-PID-namespace `/proc`; no
 `kcore`/`pagemap`/`smaps`/`environ`/`auxv`; `loadavg` averages are synthetic `0.00` while the
 runnable/total pair and last pid are live; `mounts`/`mountinfo` are not namespace-aware (see §3.6).
+
+#### 7.1.1 `/proc/net`
+
+These exist because Linux tools and Gecko read them rather than issuing netlink requests:
+
+| path | content |
+|---|---|
+| `/proc/net/dev` | The two Linux header lines and one row per present interface in the Linux column order. A VLAN is a row like any other. Per-queue `drop`/`fifo`/`frame`/`compressed`/`multicast` are zero because the stack keeps no such counters; `errs` reports the tagged-drop/error counters it does keep. |
+| `/proc/net/if_inet6` | One row per configured IPv6 address: 32 lowercase hex digits, interface index, prefix length, `IPV6_ADDR_*` scope, flags, device. Empty when no IPv6 address is configured, which is legal. |
+| `/proc/net/tcp`, `/proc/net/tcp6` | Linux column layout with the in-memory little-endian address and port printed as hex, and the numeric `TCP_*` state code that tools parse (`tcp_state_proc_code` maps this stack's smaller state set onto it; FIN_WAIT_1/2 and LAST_ACK/CLOSING are not distinguished). Paged by socket slot, so listing all 1024 sockets never needs a table-sized kernel stack array. |
+| `/proc/net/route` | On-link and default rows in Linux's little-endian hex columns. There is no policy routing to report. |
+| `/proc/net/arp` | Live ARP entries from every present interface. |
+
+Not implemented: `/proc/net/{udp,udplite,raw,unix,snmp,netlink,ip_tables,...}`, writable
+`/proc/sys/net/*`, and the namespace-scoped variants.
 
 ### 7.2 `/sys`
 
