@@ -161,16 +161,20 @@ workspace has no `/dev/kvm`.
 - No KPTI, native ASLR/KASLR, stack canaries, IOMMU or verified boot. Linux
   ASLR M1 is bounded; Secure Boot is off.
 - No swap or reclaim-to-disk; the ELF loader is eager and the page cache is
-  bounded at 32 MiB.
+  bounded by usable RAM at 32 MiB minimum to a 128 MiB ceiling.
 - Ring-3 tasks are pinned to the BSP; Linux-task SMP and scheduler
   load-balancing are absent.
-- The Linux ABI has 47 `ENOSYS` entries, including BPF, perf, userfaultfd,
-  pkeys, Landlock, fanotify, ptrace and the new mount API.
+- The Linux ABI answers `ENOSYS` for 32 dispatch entries, including BPF, perf,
+  userfaultfd, pkeys, Landlock, fanotify, ptrace and the new mount API; the
+  live list is `kernel/src/linux.rs` and `tests/linux/syscall-matrix.tsv`.
 - FFS2 lacks quotas, LSM labels, online fsck/repair, writable snapshots and
-  reflink; VFS is capped at 1024 nodes and 64-byte names.
+  reflink. The VFS node cache grows geometrically to `MAX_NODES` (2^18) and
+  names are the full FFS2 255 bytes; there is no 1024-node/64-byte cap any
+  more.
 - IPv4 fragmentation/reassembly is bounded to 8192 bytes and four slots; no
   PMTUD/DF. IPv6 external routing, MLD and DHCPv6/RDNSS are incomplete; the
-  network stack is IPv4-first and polled.
+  network stack is IPv4-first and polled. `traceroute` is not possible yet:
+  the stack never generates ICMP Time Exceeded and ignores inbound TTL.
 - USB/AHCI/NVMe/GPU coverage is QEMU-first; there is no physical-hardware
   validation claim.
 - The desktop is a native M1, not GNOME/KDE/Hyprland. Native desktop/browser
@@ -178,10 +182,11 @@ workspace has no `/dev/kvm`.
   X11/XWayland, GBM/EGL, dmabuf, IME, accessibility and multi-output are
   absent.
 - Firefox `firefox-bin --version` runs on the tested BIOS + virtio-blk + FFS2
-  and BIOS + ATA paths; a real page, a window and guest NSS-open are not
-  proven. ATA bus-master DMA removed the old PIO stall; the latest page
-  command timed out in FFS2 commit/refcount metadata work. Zen has not run.
-  The browser is not Firefox/SpiderMonkey.
+  and BIOS + ATA paths, and `about:blank` maps a real non-headless Wayland
+  toplevel with the level-3 content sandbox live (`Seccomp: 2`,
+  `NoNewPrivs: 1`). A multi-process local page does not paint yet, so the
+  page-in-window gate is red; Zen has not run. The browser is not
+  Firefox/SpiderMonkey.
 - The serial console and kernel shell are an unauthenticated root console.
   Do not run untrusted binaries where data matters.
 
