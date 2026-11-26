@@ -38,6 +38,16 @@ expect:LSDISK=0
 run /bin/sh -c 'ls /nonexistent-ls-gate; echo LSMISS=$?'
 expect:no such file or directory
 expect:LSMISS=1
+run /bin/sh -c 'touch /tmp/chowngate && /bin/chown ferrum:ferrum /tmp/chowngate; echo CHOWNAME=$?'
+expect:CHOWNAME=0
+run /bin/stat /tmp/chowngate
+expect:uid=1000 gid=1000
+run /bin/sh -c 'touch /tmp/chowngate2 && /bin/chown 1234:5678 /tmp/chowngate2; echo CHOWNNUM=$?'
+expect:CHOWNNUM=0
+run /bin/stat /tmp/chowngate2
+expect:uid=1234 gid=5678
+run /bin/sh -c '/bin/chown nosuchuser /tmp/chowngate; echo CHOWNMISS=$?'
+expect:CHOWNMISS=2
 shutdown
 """
 
