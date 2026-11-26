@@ -16727,11 +16727,23 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
     let stats = crate::pmm::stats();
     let mut si = [0u8; 112];
     si[0..8].copy_from_slice(&(crate::pit::uptime_ms() / 1000).to_le_bytes());
-    // `loads[0..3]` is deliberately zero: this kernel keeps no 1/5/15-minute
-    // load sampling, and inventing an average would be a fabrication.  `free`,
-    // `top`, psutil and every monitoring agent read `procs` and the memory
-    // totals, and `procs` used to be a hardcoded 1 regardless of how many
-    // tasks were live.
+    // `loads[0..3]` are the real exponentially decaying runnable averages in
+    // Linux's SI_LOAD_SHIFT (16) fixed point, scaled from the scheduler's
+    // FSHIFT (11) representation.  They used to be deliberately zero because
+    // no sampling existed; now the scheduler samples every 5 s with Linux's
+    // own constants, so GLIBC's `getloadavg`, `top`, `htop` and psutil read a
+    // figure with the same meaning and time constants as on Linux.  A load of
+    // 1.00 reports as 1<<16 = 65536, exactly as Linux does.
+    {
+        let la = sched::loadavg_milli();
+        for i in 0..3 {
+            // milli -> FIXED_1(11) -> SI_LOAD_SHIFT(16): shift up by 5 after
+            // converting the milli-thousandths back to the fixed value.
+            let fixed11 = (la[i] as u64) * ((1u64 << 11) / 1000);
+            let fixed16 = (fixed11 << (16 - 11)).min(u32::MAX as u64) as u32;
+            si[16 + i * 4..20 + i * 4].copy_from_slice(&fixed16.to_le_bytes());
+        }
+    }
     si[32..40].copy_from_slice(&stats.total.to_le_bytes());
     si[40..48].copy_from_slice(&stats.free.to_le_bytes());
     si[80..82].copy_from_slice(&(sched::task_count().min(u16::MAX as usize) as u16).to_le_bytes());

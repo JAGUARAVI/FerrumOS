@@ -198,6 +198,20 @@ int main(void) {
                    (unsigned long)si.freeram, (unsigned long)si.totalram);
             fail++;
         }
+        /* loads[] used to be deliberately zero because no sampling existed.
+         * The scheduler now folds the runnable count into real 1/5/15-minute
+         * averages every 5 s, so a system that has been up for a while has
+         * sampled at least once and avenrun[0] must have moved off zero --
+         * this process alone has been runnable.  Asserting only "does not
+         * crash" is what let the zeros survive. */
+        if (si.loads[0] == 0 && si.uptime > 10) {
+            printf("SYSINFO-FAIL loads[0] still zero after %lds uptime\n",
+                   (long)si.uptime);
+            fail++;
+        }
+        printf("SYSINFO-LOADS-OK a=%lu b=%lu c=%lu\n",
+               (unsigned long)si.loads[0], (unsigned long)si.loads[1],
+               (unsigned long)si.loads[2]);
         // `procs` used to be a hardcoded 1 while this probe alone has several
         // threads live, so any monitoring tool reading it saw a fake process
         // count.  The kernel now counts the live task table.

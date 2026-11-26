@@ -329,6 +329,14 @@ static int check_loadavg(void) {
     if (a < 0 || b < 0 || c < 0 || run < 0 || total < 1 || run > total ||
         last < 0)
         fail("loadavg: implausible values");
+    /* The three averages were synthetic zeros until the scheduler started
+     * folding the runnable count every 5 s.  This probe's own process has been
+     * runnable since boot, so by the time it reads the file at least one
+     * sample has been folded and the 1-minute average must be positive.
+     * Without this the zeros could come back and the gate would still pass. */
+    if (a <= 0.0) {
+        fail("loadavg: 1-minute average is %.2f (fabricated zero?)", a);
+    }
     printf("PROC-LOADAVG-OK a=%.2f b=%.2f c=%.2f run=%d total=%d last=%d\n",
            a, b, c, run, total, last);
     return 0;

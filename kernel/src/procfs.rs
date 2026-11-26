@@ -1311,10 +1311,17 @@ unsafe fn emit_loadavg(out: &mut Sink) {
             }
         }
     }
-    // No 1/5/15-minute load sampling exists; the three averages are explicitly
-    // synthetic zeros.  The runnable/total pair and last pid are live.
+    // The three averages used to be synthetic zeros.  They are now real
+    // exponentially decaying runnable averages sampled by the scheduler every
+    // 5 s with Linux's own fixed-point constants, so `uptime`, `top` and
+    // monitoring agents see figures with the same meaning and time constants
+    // as a Linux system.  The runnable/total pair and last pid are live.
+    let la = sched::loadavg_milli();
     out.line(format_args!(
-        "0.00 0.00 0.00 {}/{} {}\n",
+        "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
+        la[0] / 1000, (la[0] % 1000) / 10,
+        la[1] / 1000, (la[1] % 1000) / 10,
+        la[2] / 1000, (la[2] % 1000) / 10,
         runnable,
         total,
         last

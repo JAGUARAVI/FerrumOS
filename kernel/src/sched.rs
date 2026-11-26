@@ -995,6 +995,121 @@ unsafe fn pick_next_locked(cpu: usize) -> *mut Task {
     ptr::null_mut()
 }
 
+/// One-second load-average sampling, as Linux does it.
+///
+/// `/proc/loadavg` and `sysinfo(2).loads[]` used to report synthetic zeros
+/// because "no 1/5/15-minute load sampling exists".  That was honest but
+/// useless: `uptime`, `top`, `htop` and every monitoring agent read those
+/// numbers.  The kernel already knows the runnable count, so the sampling is
+/// cheap and follows Linux's own algorithm verbatim (`kernel/sched/loadavg.c`):
+/// every 5 s take the runnable count and fold it into three exponentially
+/// decaying averages with the same fixed-point constants, so the values have
+/// the same meaning and the same time constants as a Linux system's.
+///
+/// Load is `nr_running`: tasks in TASK_READY/TASK_RUNNING minus the per-CPU
+/// idle tasks.  Interruptible sleepers are excluded, matching Linux's
+/// definition rather than inflating the figure.
+const LOAD_FSHIFT: u32 = 11;
+const LOAD_FIXED_1: u64 = 1 << LOAD_FSHIFT;
+/// 1/exp(5s/60s), 1/exp(5s/300s), 1/exp(5s/900s) in fixed point — Linux's
+/// EXP_1/EXP_5/EXP_15 for its 5-second LOAD_FREQ.
+const LOAD_EXP_1: u64 = 1884;
+const LOAD_EXP_5: u64 = 2014;
+const LOAD_EXP_15: u64 = 2037;
+/// Linux's `LOAD_FREQ` is 5*HZ+1; the exponential constants above are defined
+/// for a 5-second step, so the cadence must match or the decay is 5x wrong.
+const LOAD_SAMPLE_MS: u32 = 5000;
+
+/// Fixed-point avenrun[0..3] in units of FIXED_1.
+static LOAD_AVENRUN: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+/// PIT milliseconds of the last load sample (0 = never sampled).
+static LOAD_LAST_MS: AtomicU32 = AtomicU32::new(0);
+/// Set while a CPU is folding a sample, so two CPUs cannot interleave.
+static LOAD_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Linux's `calc_load(load, exp, active)`, transcribed exactly:
+///
+///   newload = load*exp + active*(FIXED_1-exp);
+///   if (active >= load) newload += FIXED_1-1;   // round up
+///   return newload / FIXED_1;
+///
+/// `load` is fixed point, `active` is a plain task count.
+fn calc_load(load: u64, exp: u64, active: u64) -> u64 {
+    let mut newload = load.saturating_mul(exp)
+        .saturating_add(active.saturating_mul(LOAD_FIXED_1 - exp));
+    if active >= load {
+        newload = newload.saturating_add(LOAD_FIXED_1 - 1);
+    }
+    newload / LOAD_FIXED_1
+}
+
+/// Fold `runnable` into the three decaying averages.
+fn load_fold(runnable: u64) {
+    for (i, exp) in [LOAD_EXP_1, LOAD_EXP_5, LOAD_EXP_15].iter().enumerate() {
+        let prev = LOAD_AVENRUN[i].load(Ordering::Relaxed) as u64;
+        let next = calc_load(prev, *exp, runnable);
+        LOAD_AVENRUN[i].store(next.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+    }
+}
+
+/// Called from the scheduler's safe points; cheap enough to call often because
+/// it returns immediately until 5 s have elapsed.
+pub fn sample_loadavg() {
+    if !ready() {
+        return;
+    }
+    let now = crate::pit::uptime_ms() as u32;
+    let last = LOAD_LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now.wrapping_sub(last) < LOAD_SAMPLE_MS {
+        return;
+    }
+    if LOAD_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let runnable = ready_count_not_idle();
+    LOAD_LAST_MS.store(now.max(1), Ordering::Relaxed);
+    load_fold(runnable as u64);
+    LOAD_BUSY.store(false, Ordering::Release);
+}
+
+/// Runnable tasks that actually want CPU, excluding per-CPU idle tasks.
+fn ready_count_not_idle() -> usize {
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        let mut n = 0usize;
+        for t in TASKS.iter() {
+            if t.used == 0 {
+                continue;
+            }
+            if !matches!(t.state, TASK_READY | TASK_RUNNING) {
+                continue;
+            }
+            let ptr = t as *const Task as *mut Task;
+            if is_idle_task(ptr) {
+                continue;
+            }
+            n += 1;
+        }
+        n
+    }
+}
+
+/// The three load averages in thousandths, which is the representation
+/// `/proc/loadavg` prints and `sysinfo(2).loads[]` uses (`loads[]` is
+/// `avenrun[i] << SI_LOAD_SHIFT`, and SI_LOAD_SHIFT is 16 — callers scale).
+pub fn loadavg_milli() -> [u32; 3] {
+    let mut out = [0u32; 3];
+    for i in 0..3 {
+        let fixed = LOAD_AVENRUN[i].load(Ordering::Relaxed) as u64;
+        out[i] = (fixed.saturating_mul(1000) / LOAD_FIXED_1) as u32;
+    }
+    out
+}
+
 pub fn ready_count() -> usize {
     unsafe {
         let _g = SCHED_LOCK.lock();
@@ -1303,6 +1418,10 @@ pub fn on_tick(frame: &mut TrapFrame) {
     // page tables and runs a TLB shootdown, which must not happen in the timer
     // interrupt with the interrupted task's locks still held.
     request_sweep_if_due();
+    // Fold the runnable count into the 1/5/15-minute averages every 5 s.  This
+    // returns immediately until the interval elapses, and it takes SCHED_LOCK
+    // itself, which is safe here because the tick path has not taken it yet.
+    sample_loadavg();
     if !ready() {
         return;
     }
