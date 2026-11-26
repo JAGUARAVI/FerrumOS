@@ -194,7 +194,7 @@ pages when CPUID.80000001H:EDX.PDPE1GB and `CR4.PSE` are available; otherwise
 it allocates 56 page directories from the PMM (below 8 GiB) and maps 2 MiB
 pages. The boot log states which leaf size is in use.
 
-`KSTACK_BASE = 0xFFFF_8000_0000_0000`, `KSTACK_SLOT = 64 KiB`, 128 slots.
+`KSTACK_BASE = 0xFFFF_8000_0000_0000`, `KSTACK_SLOT = 64 KiB`, 320 slots (follows `sched::MAX_TASKS`).
 `map_kstack(slot)` maps pages `1..16` of the slot with
 `PRESENT | WRITE | NX`; page 0 is left unmapped as a guard page. The initial
 `%rsp` is `base + 64 KiB`. Overflow hits the guard and faults in kernel mode,
@@ -358,7 +358,7 @@ Evidence: `kernel/src/gdt.rs`, `kernel/src/idt.rs`, `kernel/src/isr.s`,
 ## Scheduler and tasks
 
 `kernel/src/sched.rs` implements preemptive priority scheduling with one
-global run queue and per-CPU current/idle state. `MAX_TASKS = 128`; the slot
+global run queue and per-CPU current/idle state. `MAX_TASKS = 320`; the slot
 index is the PID, so a PID is stable until the task is reaped. `Task` records
 state, ABI (`0` native, `1` Linux), priority/quantum, saved `rsp`,
 kernel-stack top/slot, `pml4`/PCID, FS/GS bases, FPU state, credentials,

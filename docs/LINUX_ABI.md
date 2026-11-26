@@ -164,7 +164,7 @@ Evidence: `kernel/src/linux.rs:60-80`, `838-936`, `1281-1310`, `3191-3240`, `197
 
 ### 3.1 Creation and exit
 
-The task table has 128 slots (`sched::MAX_TASKS`); clone siblings receive TIDs above that range so a
+The task table has 320 slots (`sched::MAX_TASKS`); clone siblings receive TIDs above that range so a
 TID never collides with a slot number. Linux tasks are created by `clone`, `fork`, `vfork`, `clone3`
 and the native→Linux bridge.
 

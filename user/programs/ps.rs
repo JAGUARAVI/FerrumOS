@@ -19,7 +19,7 @@ fn state_name(s: u8) -> &'static [u8] {
 
 #[no_mangle]
 pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
-    let mut out = [PsEntry::zeroed(); 64];
+    let mut out = [PsEntry::zeroed(); 128];
     let n = ps(&mut out);
     if n < 0 {
         println!("ps: failed ({})", Dec(n as i64));

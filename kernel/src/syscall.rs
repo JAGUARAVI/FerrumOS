@@ -3091,8 +3091,9 @@ unsafe fn sys_readv(fd: i32, iov_ptr: u64, count: usize) -> i64 {
 
 unsafe fn sys_info(ptr: u64) -> i64 {
     let ps = crate::pmm::stats();
-    let mut tasks = [sched::TaskInfo::empty(); 128];
-    let count = sched::get_tasks(&mut tasks);
+    // Count directly: MAX_TASKS is 320, so a fixed 128-entry snapshot would
+    // report a hard 128 for any busier system.
+    let count = sched::task_count();
     let (_, w, h, pitch, bpp, _, _, _, _present) = console::fb_geometry();
     let info = SysInfo {
         uptime_ms: crate::pit::uptime_ms(),
@@ -3596,10 +3597,15 @@ unsafe fn sys_random(ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn sys_ps(ptr: u64, max: usize) -> i64 {
-    let max = max.min(64);
-    let mut tasks = [sched::TaskInfo::empty(); 64];
+    // PS_ENTRIES bounds the kernel-side scratch array, which lives on the
+    // 64 KiB kernel stack; the requested count is clamped to it.  Keep the
+    // userspace buffer at or below this so nothing is silently dropped:
+    // with MAX_TASKS at 320, a 64-entry cap hid most of the table.
+    const PS_ENTRIES: usize = 128;
+    let max = max.min(PS_ENTRIES);
+    let mut tasks = [sched::TaskInfo::empty(); PS_ENTRIES];
     let n = sched::get_tasks(&mut tasks[..max]);
-    let mut out: [PsEntry; 64] = [const {
+    let mut out: [PsEntry; PS_ENTRIES] = [const {
         PsEntry {
             pid: 0,
             ppid: 0,
@@ -3611,7 +3617,7 @@ unsafe fn sys_ps(ptr: u64, max: usize) -> i64 {
             name: [0; 32],
             _pad2: [0; 8],
         }
-    }; 64];
+    }; PS_ENTRIES];
     for i in 0..n {
         out[i].pid = tasks[i].pid;
         out[i].ppid = tasks[i].ppid;

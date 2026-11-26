@@ -3875,6 +3875,17 @@ impl TaskInfo {
     }
 }
 
+/// Number of live task slots.  `get_tasks` stops at `out.len()`, so callers
+/// that only want a count (SYS_INFO) must not infer it from a bounded snapshot:
+/// with MAX_TASKS at 320 a 128-entry buffer would report 128 for any load
+/// above that.  Counting is a cheap scan under the same lock.
+pub fn task_count() -> usize {
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        TASKS.iter().filter(|t| t.used != 0).count()
+    }
+}
+
 pub fn get_tasks(out: &mut [TaskInfo]) -> usize {
     unsafe {
         let _g = SCHED_LOCK.lock();
