@@ -85,6 +85,7 @@ const K_SYS_VM_OVERCOMMIT: u8 = 45;
 const K_SYS_FS_DIR: u8 = 46;
 const K_SYS_FS_FILE_MAX: u8 = 47;
 const K_IO: u8 = 48;
+const K_WCHAN: u8 = 49;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -169,6 +170,10 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         // `atop`, `pidstat -d` and process supervisors read these; they were
         // absent entirely, so those tools reported nothing rather than zero.
         "io" => Some(Entry::new(K_IO, pid)),
+        // `/proc/<pid>/wchan`: the wait channel a blocked task sits on.
+        // `ps -o wchan`, `htop` and `top` read it to explain why a process
+        // is not running.  It was absent entirely.
+        "wchan" => Some(Entry::new(K_WCHAN, pid)),
         "maps" => Some(Entry::new(K_MAPS, pid)),
         "limits" => Some(Entry::new(K_LIMITS, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
@@ -1070,6 +1075,44 @@ unsafe fn emit_io(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+/// `/proc/<pid>/wchan`.
+///
+/// On Linux this is the kernel symbol the task is sleeping in.  This kernel
+/// keeps no per-task saved instruction pointer and exports no symbol table to
+/// user space, so a symbol name would be invented.  What it *does* know is the
+/// scheduler's wait classification, so the file reports that instead:
+///
+///   `0`        -- not blocked (Linux also prints 0 for a running task)
+///   `input`    -- blocked in `wait_input` (the keyboard/console path)
+///   `blocked`  -- TASK_BLOCKED with no more specific class, e.g. a futex,
+///                 pipe or poll wait
+///   `sleeping` -- a timed `sleep_ms`
+///   `stopped`, `zombie`, `running`, `ready` for the non-waiting states
+///
+/// That is less informative than Linux and it is not pretending otherwise:
+/// a tool that greps for a symbol sees a word it can still group by, and the
+/// code says exactly why the word is not a symbol.
+unsafe fn emit_wchan(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let name = match (*t).state {
+        sched::TASK_BLOCKED => match (*t).wait_kind {
+            sched::WAIT_INPUT => "input",
+            _ => "blocked",
+        },
+        sched::TASK_SLEEPING => "sleeping",
+        sched::TASK_STOPPED => "stopped",
+        sched::TASK_ZOMBIE => "zombie",
+        sched::TASK_RUNNING => "running",
+        sched::TASK_READY => "ready",
+        _ => "0",
+    };
+    out.line(format_args!("{}\n", name));
+    Ok(())
+}
+
 unsafe fn emit_cmdline(e: Entry, out: &mut Sink) -> Result<(), i64> {
     let t = task_ptr(e.pid);
     if t.is_null() {
@@ -1874,6 +1917,7 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_STAT => emit_stat(e, out),
         K_STATM => emit_statm(e, out),
         K_IO => emit_io(e, out),
+        K_WCHAN => emit_wchan(e, out),
         K_CMDLINE => emit_cmdline(e, out),
         K_MAPS => emit_maps(e, out),
         K_LIMITS => emit_limits(e, out),

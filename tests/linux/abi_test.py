@@ -295,6 +295,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "at_probe.c"), "-o", atprobe],
             check=True,
         )
+        proctabprobe = os.path.join(work, "proctabprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "proctab_probe.c"),
+             "-o", proctabprobe],
+            check=True,
+        )
         statxprobe = os.path.join(work, "statxprobe")
         subprocess.run(
             ["gcc", "-O2", "-no-pie",
@@ -497,6 +504,7 @@ def main() -> int:
             (pidfdprobe, "/bin/pidfdprobe"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
+            (proctabprobe, "/bin/proctabprobe"),
             (statxprobe, "/bin/statxprobe"),
             (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
@@ -862,6 +870,23 @@ def main() -> int:
                         + out_at.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_at):
                 failures.append("at probe did not exit 0")
+
+            q.send("linux-dyn /disk/bin/proctabprobe")
+            out_proctab = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_proctab)
+            for marker in (b"PROCTAB-OK io ", b"PROCTAB-OK wchan=",
+                           b"PROCTAB-OK status ", b"PROCTAB-OK uptime ",
+                           b"PROCTAB-PROBE-OK"):
+                if marker not in out_proctab:
+                    failures.append(
+                        f"proctab probe: {marker.decode()} missing; got:\n"
+                        + out_proctab.decode("utf-8", "replace")[-900:])
+            if b"PROCTAB-FAIL" in out_proctab:
+                failures.append(
+                    "proctab probe: a live-value check failed; got:\n"
+                    + out_proctab.decode("utf-8", "replace")[-900:])
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_proctab):
+                failures.append("proctab probe did not exit 0")
 
             q.send("linux-dyn /disk/bin/statxprobe")
             out_statx = q.read_until(rb"ferrum:/# ", 90)
