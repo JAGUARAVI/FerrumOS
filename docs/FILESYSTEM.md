@@ -1,7 +1,7 @@
 # Filesystems, mount table and block devices
 
-FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus FAT32 for the UEFI System Partition and
-interchange media.  Both mount through a small VFS and a fixed-size mount table over a logical-sector block
+FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus the FAT family (FAT32 read/write,
+FAT12/FAT16 read-only) for the UEFI System Partition and interchange media.  Both mount through a small VFS and a fixed-size mount table over a logical-sector block
 layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree are volatile VFS objects.
 
 | Area | Status |
@@ -13,6 +13,7 @@ layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree ar
 | FFS2 persistent snapshots | **Implemented**, bounded slice |
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
 | FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
+| FAT12/FAT16 read-only (fixed root, 12/16-bit FAT) | **Implemented**, read-only |
 | ext2/ext3/ext4 read-only mount | **Implemented**, read-only; no journal replay |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
@@ -507,20 +508,46 @@ and `ffs2-read cat` prints inline targets but does not copy an extent-backed ext
 `link_inode`), `kernel/src/ffs2_rw/ops.rs`, `kernel/src/fat32.rs`, `tests/fs/links_test.py`,
 `tests/linux/link_probe.c`.
 
-## 10. FAT32
+## 10. FAT family (FAT32 read/write, FAT12/FAT16 read-only)
 
-The FAT32 driver is read/write with VFAT long names.  It serves the ESP (mounted read-only at `/esp`) and
-interchange media.
+The FAT driver is read/write for FAT32 with VFAT long names and read-only for FAT12 and FAT16.  It serves the
+ESP (mounted read-only at `/esp`) and interchange media.  One driver handles all three widths so directory,
+LFN and read paths are identical; only FAT decoding and root layout differ.
 
 * Boot signature `55 AA`; `bytes_per_sector` must be 512 or 4096 and equal the device logical sector size.  A
-  512-byte BPB on 4Kn is refused with a diagnostic, never reinterpreted.
-* Power-of-two cluster size, nonzero reserved/FAT geometry, media byte `>= 0xF0`, FAT32 root cluster, at least
-  65,525 clusters, FAT capacity for all clusters, and total sectors inside the device.  FAT12/16 are
-  `Unsupported`; exFAT is not implemented.
-* FSInfo is validated by its signature triple.  Valid FSInfo supplies free and next-free hints; invalid FSInfo
-  triggers a full FAT free count.  Hints are written to the primary and, when present, backup FSInfo.
-* The complete root chain is walked and every root entry validated before publication, so a cyclic chain,
-  out-of-range start cluster or nonsense zero-cluster file is rejected at mount.
+  512-byte BPB on 4Kn is refused with a diagnostic naming both sizes, never reinterpreted.  exFAT (OEM
+  `EXFAT   `, no `55 AA` at 510) is rejected as `Unsupported`.
+* Power-of-two cluster size, nonzero reserved/FAT geometry, media byte `>= 0xF0`, a root cluster for FAT32 or
+  a non-empty fixed root region for FAT12/16, FAT capacity for all clusters, and total sectors inside the
+  device.  The width is selected by the computed cluster count per the Microsoft specification
+  (`<= 4084` FAT12, `< 65,525` FAT16, otherwise FAT32), never by the `BS_FilSysType` label; a BPB whose
+  fields contradict that geometry (FATSz32 with too few clusters, FATSz16 with a zero RootEntCnt, a small-FAT
+  BPB claiming 65k+ clusters) is refused as `BadBpb`.  exFAT is not implemented.
+* FAT32 FSInfo is validated by its signature triple.  Valid FSInfo supplies free and next-free hints; invalid
+  FSInfo triggers a full FAT free count.  Hints are written to the primary and, when present, backup FSInfo.
+  FAT12/16 have no FSInfo; free space is counted once at mount.
+* FAT12 packs two 12-bit entries in three bytes (`n + n/2`); an entry may straddle a BPB-sector boundary and
+  its second byte is read from the next sector.  Even clusters take the low 12 bits, odd clusters the high 12.
+  FAT16 entries are little-endian 16-bit words.  EOC is `>= 0xFF8` / `>= 0xFFF8`; the eight values below EOC
+  (bad cluster included) are reserved and rejected as chain links.  Every walk is bounded by the cluster
+  count, so a cycle, a zero link, or a link outside the data region is `Corrupt`, never a hang.
+* The complete root chain (FAT32) or the whole fixed root region (FAT12/16) is scanned and every entry
+  validated before publication, so a cyclic chain, out-of-range start cluster or nonsense zero-cluster file is
+  rejected at mount.
+
+FAT12/16 are **read-only** in this driver.  The fixed root region is addressed internally as parent `0`
+(no real cluster is 0) and its entries get `dir = u32::MAX`, so their ids never alias the root id `{0,0}`.
+`Fat32::mount` refuses a read-write mount of a FAT12/16 volume when the device is writable, returning
+`ReadOnly`; callers must mount with `ro`, which makes the mount table and `df` report `ro`.  Independently,
+every mutating entry point (`create`, `write_file`/`truncate`, `set_times`, `unlink`, `rename`,
+`mkdir`/`rmdir`, and the internal FAT/slot writers) returns `ReadOnly` for a non-FAT32 kind, so no allocation
+or directory write can start even if a caller bypassed the mount flag.  Reads (`list`, `lookup`, `stat`,
+`read_at` at any offset) are fully supported, including nested directories, `.`/`..` and LFNs.
+
+Mounts must name the FAT family explicitly (`mount fat32 <src> <mnt> ro`; `fat`, `vfat` and `fat32` are the
+shell aliases for `FsKind::Fat32`, which the driver now resolves to the actual on-disk width).  Bare
+`mount <src> <mnt>` auto-detection still lives in `kernel/src/mount.rs` and recognises only a FAT32 BPB, so a
+FAT12/16 volume needs the explicit type; extending auto-detection is tracked in the roadmap, not claimed here.
 
 Entries support 8.3 names with NT lowercase flags, VFAT LFN runs with checksum/sequence validation, volume
 labels (skipped), deleted `0xE5` and the `0x00` end marker.  Lookup is ASCII case-insensitive and accepts
@@ -533,13 +560,14 @@ Read follows the cluster chain.  Create, truncate/write, mkdir (with `.` and `..
 cluster 0), unlink (directories only when empty), cluster allocation/freeing and both FAT copies are
 implemented.  The driver has no partial-write primitive, so the VFS read-modify-replaces through a
 whole-file buffer capped at 256 MiB.  The on-disk `u32` size field allows 4 GiB, but the VFS path cannot
-write a FAT file above 256 MiB.  Reads above `u32::MAX` offset return EOF.
+write a FAT file above 256 MiB.  Reads above `u32::MAX` offset return EOF.  Those write paths exist only for
+FAT32.
 
 Rename handles same-directory and cross-directory moves, LFN slot growth/shrink, directory `..` updates and
 non-directory destination replacement; the VFS removes a non-directory destination first, so that
 replacement is not atomic.  `tests/fs/fat_rename_test.py` exists but is not wired into a Makefile target.
 
-FAT32 has no hard links, symlinks, mode/uid/gid, xattrs, ACLs or per-entry `fsync`.  `stat` reports 0755 for
+FAT has no hard links, symlinks, mode/uid/gid, xattrs, ACLs or per-entry `fsync`.  `stat` reports 0755 for
 directories, 0644 for files, uid/gid 0, and one DOS write timestamp for atime/mtime/ctime.  That timestamp
 has two-second resolution and no timezone; FerrumOS interprets it as UTC.  New entries are stamped with the
 RTC value captured when the filesystem was mounted, not at each write; `utimensat` can update a specific
@@ -547,8 +575,9 @@ entry's write time.  There is no journal; FAT copies are written sequentially, s
 leave them divergent and `fsck.vfat` is the repair tool.
 
 **Evidence:** `kernel/src/fat32.rs` (`mount`, `validate_root`, `load_fsinfo`, `write_fsinfo`, `scan_dir`,
-`name_plan`, `write_file`, `rename`), `kernel/src/mount.rs`, `tests/fs/mount_fat_test.py`,
-`tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`, `tests/fs/4kn_test.py`.
+`scan_root`, `fat12_get`/`fat16_get`, `name_plan`, `write_file`, `rename`), `kernel/src/mount.rs`,
+`tests/fs/mount_fat_test.py`, `tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`,
+`tests/fs/4kn_test.py`, `tests/fat/fat12_16_test.py` (`make test-fat12-16`, BIOS + UEFI).
 
 ## 10a. ext2/ext3/ext4 (read-only)
 
@@ -719,6 +748,7 @@ transactions.
 | ATA DMA/PIO | 512-byte; LBA28 plus LBA48 when advertised; 64 KiB per DMA command |
 | memfs per-file cap | 64 MiB |
 | FAT32 clusters / VFS whole-file fallback / size field | 65,525 min / 256 MiB / `u32` |
+| FAT12/FAT16 clusters | `<= 4,084` / `< 65,525`; read-only |
 | FFS2 block / minimum / group | 4096 / 2048 blocks / 32,768 blocks |
 | FFS2 inode / inline / extent length | 256 / 80 bytes / `u32` blocks (16 TiB - 4 KiB) |
 | FFS2 xattr / snapshot record / snapshot label | 2048 / 320 / 64 bytes |
@@ -728,7 +758,8 @@ transactions.
 
 Status vocabulary is defined at the top.  FFS2 ring/checksum/COW, kernel
 reads/writes, links, xattrs/ACLs and snapshots are **Implemented** (snapshots
-bounded); FAT32 is **Implemented** and bounded; quotas are **Design only**;
+bounded); FAT32 is **Implemented** and bounded; FAT12/FAT16 are **Implemented**
+read-only; quotas are **Design only**;
 journal, kernel fsck/repair, reflink, preallocation, immutable/append-only
 policy, casefold, compression and encryption are **Not implemented**.
 
@@ -742,6 +773,7 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
 | `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
+| `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
 | `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
 

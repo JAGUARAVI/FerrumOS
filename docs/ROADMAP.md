@@ -177,8 +177,10 @@ prototypes and recommended this order:
   verified snapshot fsck and encryption.
 - Access-ACL enforcement across every VFS operation and every filesystem, with
   a POSIX ACL test matrix; default ACL inheritance on all create paths.
-- FAT32: exFAT/FAT12/FAT16 are absent; non-ASCII LFN creation and full crash
-  consistency are not proven.
+- FAT12/FAT16 are read-only (fixed root, 12/16-bit FAT decode, LFN and
+  arbitrary-offset reads); write support, exFAT, non-ASCII LFN creation and
+  full crash consistency are absent.  Bare `mount` auto-detection still
+  recognises only FAT32, so FAT12/16 volumes need an explicit `fat32` type.
 - VFS: node indices are `u32` and the cache grows to 262,144, but 64-byte
   names and fixed per-path limits remain; the page cache is bounded at
   32 MiB.

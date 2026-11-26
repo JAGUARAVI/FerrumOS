@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -1227,6 +1227,14 @@ test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
 
+# Read-only FAT12/FAT16: real mkfs.vfat images at 512-byte and 4096-byte BPB
+# sectors, host fsck.vfat/mdir/mtype oracles, a >=200-entry directory, LFN,
+# non-zero-offset reads, EROFS on every mutation, corrupt-geometry negatives,
+# and a FAT32 control.  BIOS and UEFI, 512-byte IDE + 4Kn NVMe.
+test-fat12-16: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools
+	@echo "== read-only FAT12/FAT16 (BIOS + UEFI, 512-byte and 4Kn)"
+	@set -eu; python3 tests/fat/fat12_16_test.py
+
 # VFS dynamic limits: the node cache grows past its 1024-entry initial
 # allocation, and the mount table admits more than the old 8 simultaneous
 # mounts.  Both are guest-level gates (BIOS, TCG).
@@ -1396,6 +1404,7 @@ help:
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-ext4     ext2/ext3/ext4 read-only mount (e2fsprogs fixtures)"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
+	@echo "  make test-fat12-16 read-only FAT12/FAT16 (512-byte and 4Kn, BIOS+UEFI)"
 	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"

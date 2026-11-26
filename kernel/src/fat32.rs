@@ -1,16 +1,23 @@
-//! FAT32: read/write driver with VFAT long names.
+//! FAT family driver: FAT32 read/write, FAT12/FAT16 read-only, VFAT long names.
 //!
 //! Supported: mount/validate, directory listing, case-insensitive lookup,
-//! 8.3 and VFAT LFN entries, file read, create/truncate/write, mkdir, unlink,
-//! cluster allocation, both FAT copies and FSInfo updates.
+//! 8.3 and VFAT LFN entries, file read at arbitrary offsets, create/
+//! truncate/write/mkdir/unlink/rename on FAT32, cluster allocation, both FAT
+//! copies and FSInfo updates on FAT32.
 //!
-//! Deliberately unsupported: FAT12/FAT16, logical/BPB sectors other than 512
-//! or 4096 bytes, and a BPB sector size that differs from the device's
-//! logical sector size (a 512-byte-formatted image on 4Kn is rejected, not
-//! reinterpreted).  Also unsupported: non-ASCII long names (decoded as `?`),
-//! fragmented directory-entry spans for a single long name (the SFN+LFN run
-//! must fit one cluster), chkdsk, and any journal.  Every on-disk offset is
-//! bounds-checked; corrupt images produce an error, never a panic.
+//! FAT12/FAT16 are **read-only**: the fixed root directory and 12/16-bit FAT
+//! entries are decoded for reads, but every mutating path returns
+//! `FatError::ReadOnly` (mounting one with a writable device is refused too).
+//! The FAT variant is selected by the computed cluster count (<4085 FAT12,
+//! <65525 FAT16, otherwise FAT32), not by the `BS_FilSysType` label.
+//!
+//! Deliberately unsupported: exFAT, logical/BPB sectors other than 512 or 4096
+//! bytes, and a BPB sector size that differs from the device's logical sector
+//! size (a 512-byte-formatted image on 4Kn is rejected, not reinterpreted).
+//! Also unsupported: non-ASCII long names (decoded as `?`), fragmented
+//! directory-entry spans for a single long name (the SFN+LFN run must fit one
+//! cluster), chkdsk, and any journal.  Every on-disk offset is bounds-checked;
+//! corrupt images produce an error, never a panic.
 
 use crate::block::{BlockError, VolumeDevice, MAX_SECTOR_SIZE};
 use core::cmp;
@@ -26,7 +33,39 @@ pub const ATTR_LFN: u8 = 0x0F;
 const FAT_EOC: u32 = 0x0FFF_FFFF;
 const FAT_BAD: u32 = 0x0FFF_FFF7;
 const FAT_MASK: u32 = 0x0FFF_FFFF;
+/// Largest cluster count that still selects FAT12 (`< 4085` per the
+/// Microsoft FAT specification); the next cluster count is FAT16.
+const MAX_FAT12_CLUSTERS: u32 = 4_084;
 const MIN_FAT32_CLUSTERS: u32 = 65_525;
+
+/// On-disk FAT variant, selected by the computed cluster count (never by the
+/// `BS_FilSysType` label, which formatters write inconsistently).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatKind {
+    Fat12,
+    Fat16,
+    Fat32,
+}
+
+impl FatKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            FatKind::Fat12 => "fat12",
+            FatKind::Fat16 => "fat16",
+            FatKind::Fat32 => "fat32",
+        }
+    }
+
+    /// EOC / bad-cluster sentinels for this FAT width.
+    fn eoc(self) -> u32 {
+        match self {
+            FatKind::Fat12 => 0x0FF8,
+            FatKind::Fat16 => 0xFFF8,
+            FatKind::Fat32 => 0x0FFF_FFF8,
+        }
+    }
+
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatError {
@@ -65,6 +104,11 @@ pub struct FileId {
 
 pub const ROOT_ID: FileId = FileId { dir: 0, index: 0 };
 
+/// Internal parent marker for a FAT12/16 fixed root region.  Real clusters
+/// start at 2, so `u32::MAX` can never name one; entry ids in the root get
+/// this `dir` value and therefore never alias `ROOT_ID` (which is `{0, 0}`).
+const FIXED_ROOT: u32 = u32::MAX;
+
 #[derive(Clone, Copy)]
 pub struct FatEntry {
     pub id: FileId,
@@ -94,12 +138,17 @@ impl FatEntry {
 
 pub struct Fat32 {
     dev: VolumeDevice,
+    kind: FatKind,
     bytes_per_sector: u16,
     sectors_per_cluster: u8,
     reserved: u16,
     num_fats: u8,
     fat_size: u32,
     root_cluster: u32,
+    /// FAT12/16 only: number of 32-byte entries in the fixed root region.
+    root_entries: u16,
+    /// FAT12/16 only: first sector of that fixed root region.
+    root_dir_start: u32,
     total_sectors: u32,
     first_data_sector: u32,
     cluster_count: u32,
@@ -121,6 +170,12 @@ impl Fat32 {
         }
         let mut b = [0u8; MAX_SECTOR_SIZE];
         dev.read_sectors(0, 1, &mut b[..dev_ss])?;
+        // exFAT advertises its OEM name at offset 3 and has no 0x55AA boot
+        // signature at 510; reject it by name instead of falling through to a
+        // bogus BPB parse.
+        if &b[3..11] == b"EXFAT   " {
+            return Err(FatError::Unsupported);
+        }
         if b[510] != 0x55 || b[511] != 0xAA {
             return Err(FatError::BadBpb);
         }
@@ -131,12 +186,12 @@ impl Fat32 {
         let root_entries = u16::from_le_bytes([b[0x11], b[0x12]]);
         let total16 = u16::from_le_bytes([b[0x13], b[0x14]]) as u32;
         let media = b[0x15];
+        let fat_size16 = u16::from_le_bytes([b[0x16], b[0x17]]) as u32;
         let total32 = u32::from_le_bytes([b[0x20], b[0x21], b[0x22], b[0x23]]);
-        let fat_size = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
+        let fat_size32 = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
         let root_cluster = u32::from_le_bytes([b[0x2C], b[0x2D], b[0x2E], b[0x2F]]);
         let fsinfo_sector = u16::from_le_bytes([b[0x30], b[0x31]]);
         let backup_boot = u16::from_le_bytes([b[0x32], b[0x33]]);
-        let fs_type = &b[0x52..0x5A];
 
         // The BPB sector is the addressable unit; on 4Kn it must be 4096 so
         // every logical device sector is a complete FAT sector.  A 512-byte
@@ -144,7 +199,7 @@ impl Fat32 {
         // unaligned read-modify-write layer, so it is refused explicitly.
         if bps as usize != dev_ss {
             crate::kprintln!(
-                "fat32: BPB sector size {} does not match device logical sector size {}; refusing",
+                "fat: BPB sector size {} does not match device logical sector size {}; refusing",
                 bps,
                 dev_ss
             );
@@ -156,42 +211,84 @@ impl Fat32 {
         {
             return Err(FatError::Unsupported);
         }
-        if reserved == 0 || num_fats == 0 || num_fats > 4 || fat_size == 0 {
+        if reserved == 0 || num_fats == 0 || num_fats > 4 {
             return Err(FatError::BadBpb);
         }
-        if media < 0xF0 || root_entries != 0 {
+        if media < 0xF0 {
             return Err(FatError::BadBpb);
-        }
-        if fs_type != b"FAT32   " && fs_type != b"FAT32 \0\0\0" {
-            // Some formatters use the field loosely; the geometry below is
-            // authoritative, but a FAT16 label is a hard rejection.
-            if fs_type.starts_with(b"FAT12") || fs_type.starts_with(b"FAT16") {
-                return Err(FatError::Unsupported);
-            }
         }
         let total_sectors = if total16 != 0 { total16 } else { total32 };
         if total_sectors == 0 {
             return Err(FatError::BadBpb);
         }
-        let root_dir_sectors = 0u32; // FAT32 root is a cluster chain.
-        let first_data = reserved as u32
-            + (num_fats as u32)
-                .checked_mul(fat_size)
-                .ok_or(FatError::BadBpb)?
-                + root_dir_sectors;
+
+        // FAT12/16 carry FATSz16 and a fixed root region; FAT32 carries FATSz32
+        // and a root cluster chain.  `fat_size == 0` means FAT32 here: the
+        // 16-bit field is zero/reserved for FAT32 and the spec-level
+        // requirement is FATSz16 == 0 when FATSz32 != 0.
+        let (kind, fat_size, root_dir_sectors) = if fat_size16 != 0 {
+            let root_secs = (root_entries as u32 * 32)
+                .div_ceil(bps as u32);
+            if root_entries == 0 || root_secs == 0 {
+                // A FAT12/16 volume must have a non-empty fixed root region.
+                return Err(FatError::BadBpb);
+            }
+            (FatKind::Fat12, fat_size16, root_secs)
+        } else {
+            if fat_size32 == 0 || root_entries != 0 || root_cluster < 2 {
+                return Err(FatError::BadBpb);
+            }
+            (FatKind::Fat32, fat_size32, 0u32)
+        };
+        let first_data = (reserved as u32)
+            .checked_add((num_fats as u32).checked_mul(fat_size).ok_or(FatError::BadBpb)?)
+            .ok_or(FatError::BadBpb)?
+            .checked_add(root_dir_sectors)
+            .ok_or(FatError::BadBpb)?;
         if first_data >= total_sectors {
             return Err(FatError::BadBpb);
         }
         let data_sectors = total_sectors - first_data;
         let cluster_count = data_sectors / spc as u32;
-        if cluster_count < MIN_FAT32_CLUSTERS {
-            return Err(FatError::Unsupported);
-        }
-        if root_cluster < 2 || root_cluster >= cluster_count + 2 {
+        if cluster_count == 0 {
             return Err(FatError::BadBpb);
         }
-        let fat_entries = (fat_size as u64) * bps as u64 / 4;
-        if fat_entries < cluster_count as u64 + 2 {
+        // FAT type comes from the cluster count, not the label.  A geometry
+        // that contradicts its label is still accepted (formatters disagree),
+        // but a fat_size/kind mismatch is not: FAT12/16 FATs are 12/16 bits
+        // per entry and FAT32 needs 32.
+        let kind = if kind == FatKind::Fat32 {
+            if cluster_count < MIN_FAT32_CLUSTERS {
+                // A FATSz32 BPB with fewer than 65,525 clusters is an
+                // inconsistent geometry (a small volume must be FAT12/16 and
+                // declare FATSz16 plus a fixed root); refuse rather than
+                // guess at a root region the BPB does not describe.
+                return Err(FatError::BadBpb);
+            }
+            FatKind::Fat32
+        } else if cluster_count <= MAX_FAT12_CLUSTERS {
+            FatKind::Fat12
+        } else if cluster_count < MIN_FAT32_CLUSTERS {
+            FatKind::Fat16
+        } else {
+            // A small-FAT BPB claiming 65k+ clusters is not a valid FAT16.
+            return Err(FatError::BadBpb);
+        };
+        let max_cluster = cluster_count + 2;
+        if kind == FatKind::Fat32 {
+            if root_cluster < 2 || root_cluster >= max_cluster {
+                return Err(FatError::BadBpb);
+            }
+        }
+        // The FAT must hold an entry for every cluster plus the two reserved
+        // entries.  FAT12 packs 1.5 bytes per entry.
+        let fat_bytes = (fat_size as u64) * bps as u64;
+        let fat_entries = match kind {
+            FatKind::Fat12 => fat_bytes * 2 / 3,
+            FatKind::Fat16 => fat_bytes / 2,
+            FatKind::Fat32 => fat_bytes / 4,
+        };
+        if fat_entries < max_cluster as u64 {
             return Err(FatError::BadBpb);
         }
         let dev_sectors = dev.sector_count();
@@ -199,14 +296,35 @@ impl Fat32 {
             return Err(FatError::BadBpb);
         }
 
+        let (root_cluster, root_dir_start) = if kind == FatKind::Fat32 {
+            (root_cluster, 0)
+        } else {
+            // BPB 0x2C is boot code on FAT12/16; the root is the fixed region
+            // after the FAT copies and has no cluster number.
+            (0, reserved as u32 + (num_fats as u32) * fat_size)
+        };
+        // FAT12/16 are read-only in this driver.  Refuse a writable mount
+        // outright: the mount table only records the caller's flag, so a
+        // read-write mount would be advertised rw while every mutation fails.
+        // Callers mount these with `ro` (the boot ESP path already does).
+        if kind != FatKind::Fat32 && !dev.is_read_only() {
+            crate::kprintln!(
+                "fat: {} is read-only in this build; mount it with `ro` (use `mount fat32 <src> <mnt> ro`)",
+                kind.name()
+            );
+            return Err(FatError::ReadOnly);
+        }
         let mut fs = Fat32 {
             dev,
+            kind,
             bytes_per_sector: bps,
             sectors_per_cluster: spc,
             reserved,
             num_fats,
             fat_size,
             root_cluster,
+            root_entries,
+            root_dir_start,
             total_sectors,
             first_data_sector: first_data,
             cluster_count,
@@ -219,8 +337,20 @@ impl Fat32 {
             wdate: (2020u16 - 1980) << 9 | (1 << 5) | 1,
             dirty: false,
         };
-        fs.load_fsinfo()?;
+        if kind == FatKind::Fat32 {
+            fs.load_fsinfo()?;
+        } else {
+            fs.free_clusters = fs.count_free()?;
+        }
         fs.validate_root()?;
+        if kind != FatKind::Fat32 {
+            crate::kprintln!(
+                "  fat: {} volume, {} clusters x {} B, mounted read-only",
+                kind.name(),
+                cluster_count,
+                spc as u32 * bps as u32
+            );
+        }
         Ok(fs)
     }
 
@@ -229,31 +359,38 @@ impl Fat32 {
     /// before any caller can see a partially usable volume.
     fn validate_root(&mut self) -> Result<(), FatError> {
         let max_cluster = self.cluster_count + 2;
-        // Follow the whole root chain first: a directory scan may stop at the
-        // first 0x00 entry and never notice a cyclic chain beyond it.
-        let mut c = self.root_cluster;
-        let mut prev = 0u32;
-        let mut guard = 0u32;
-        loop {
-            let next = self.fat_get(c)?;
-            if next >= 0x0FFF_FFF8 {
-                break;
-            }
-            if next == 0 || next == FAT_BAD || next < 2 || next >= max_cluster {
-                return Err(FatError::Corrupt);
-            }
-            if next == c || next == prev {
-                return Err(FatError::Corrupt);
-            }
-            prev = c;
-            c = next;
-            guard += 1;
-            if guard > self.cluster_count {
-                return Err(FatError::Corrupt);
+        if self.kind == FatKind::Fat32 {
+            // Follow the whole root chain first: a directory scan may stop at
+            // the first 0x00 entry and never notice a cyclic chain beyond it.
+            let mut c = self.root_cluster;
+            let mut prev = 0u32;
+            let mut guard = 0u32;
+            loop {
+                let next = self.fat_get(c)?;
+                if next >= 0x0FFF_FFF8 {
+                    break;
+                }
+                if next == 0 || next == FAT_BAD || next < 2 || next >= max_cluster {
+                    return Err(FatError::Corrupt);
+                }
+                if next == c || next == prev {
+                    return Err(FatError::Corrupt);
+                }
+                prev = c;
+                c = next;
+                guard += 1;
+                if guard > self.cluster_count {
+                    return Err(FatError::Corrupt);
+                }
             }
         }
         let mut bad = false;
-        self.scan_dir(self.root_cluster, |e| {
+        let root = if self.kind == FatKind::Fat32 {
+            self.root_cluster
+        } else {
+            0
+        };
+        self.scan_dir(root, |e| {
             if e.first_cluster != 0
                 && (e.first_cluster < 2 || e.first_cluster >= max_cluster)
             {
@@ -293,7 +430,21 @@ impl Fat32 {
     }
 
     pub fn read_only(&self) -> bool {
-        self.dev.is_read_only()
+        self.kind != FatKind::Fat32 || self.dev.is_read_only()
+    }
+
+    pub fn kind(&self) -> FatKind {
+        self.kind
+    }
+
+    /// Every mutating path starts here.  FAT12/FAT16 are read-only in this
+    /// driver regardless of the device flag; the mount path also refuses a
+    /// writable mount so the mount table never advertises `rw` for them.
+    fn writable(&self) -> Result<(), FatError> {
+        if self.kind != FatKind::Fat32 || self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// Stamp created/written entries with the RTC date/time.
@@ -347,9 +498,7 @@ impl Fat32 {
     }
 
     fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if lba >= self.total_sectors as u64 || data.len() < self.bps() {
             return Err(FatError::Corrupt);
         }
@@ -360,29 +509,74 @@ impl Fat32 {
 
     // -- FAT chain ----------------------------------------------------------
 
+    /// Byte offset of `cluster`'s FAT entry within one FAT (no sector
+    /// quantization; FAT12's 1.5-byte entries stay byte-granular).
+    fn fat_entry_offset(&self, cluster: u32) -> u64 {
+        match self.kind {
+            FatKind::Fat12 => cluster as u64 + cluster as u64 / 2,
+            FatKind::Fat16 => cluster as u64 * 2,
+            FatKind::Fat32 => cluster as u64 * 4,
+        }
+    }
+
     fn fat_sector(&self, cluster: u32) -> (u64, usize) {
-        let entry = cluster as u64 * 4;
+        let entry = self.fat_entry_offset(cluster);
         let bps = self.bytes_per_sector as u64;
         let sector = entry / bps;
         let off = (entry % bps) as usize;
         (self.reserved as u64 + sector, off)
     }
 
+    /// FAT12 packs two 12-bit entries into three bytes; an entry can straddle
+    /// a BPB-sector boundary, so the second byte may come from the next
+    /// sector.  Even clusters use the low 12 bits, odd clusters the high 12.
+    fn fat12_get(&mut self, cluster: u32) -> Result<u32, FatError> {
+        let off = self.fat_entry_offset(cluster);
+        let bps = self.bytes_per_sector as u64;
+        let sector = self.reserved as u64 + off / bps;
+        let within = (off % bps) as usize;
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
+        self.read_sector(sector, &mut buf)?;
+        let b0 = buf[within] as u32;
+        let b1 = if within + 1 < self.bps() {
+            buf[within + 1] as u32
+        } else {
+            let mut next = [0u8; MAX_SECTOR_SIZE];
+            self.read_sector(sector + 1, &mut next)?;
+            next[0] as u32
+        };
+        let word = b0 | (b1 << 8);
+        Ok(if cluster & 1 == 0 { word & 0x0FFF } else { word >> 4 })
+    }
+
+    /// FAT16 stores a little-endian 16-bit entry; bits 15..12 are reserved.
+    fn fat16_get(&mut self, cluster: u32) -> Result<u32, FatError> {
+        let (sector, off) = self.fat_sector(cluster);
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
+        self.read_sector(sector, &mut buf)?;
+        Ok((u16::from_le_bytes([buf[off], buf[off + 1]]) as u32) & 0xFFFF)
+    }
+
     fn fat_get(&mut self, cluster: u32) -> Result<u32, FatError> {
         if cluster >= self.cluster_count + 2 {
             return Err(FatError::Corrupt);
         }
-        let (sector, off) = self.fat_sector(cluster);
-        let mut buf = [0u8; MAX_SECTOR_SIZE];
-        self.read_sector(sector, &mut buf)?;
-        let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        Ok(v & FAT_MASK)
+        match self.kind {
+            FatKind::Fat12 => self.fat12_get(cluster),
+            FatKind::Fat16 => self.fat16_get(cluster),
+            FatKind::Fat32 => {
+                let (sector, off) = self.fat_sector(cluster);
+                let mut buf = [0u8; MAX_SECTOR_SIZE];
+                self.read_sector(sector, &mut buf)?;
+                let v =
+                    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                Ok(v & FAT_MASK)
+            }
+        }
     }
 
     fn fat_set(&mut self, cluster: u32, value: u32) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if cluster >= self.cluster_count + 2 {
             return Err(FatError::Corrupt);
         }
@@ -403,10 +597,15 @@ impl Fat32 {
 
     fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, FatError> {
         let v = self.fat_get(cluster)?;
-        if v >= 0x0FFF_FFF8 {
+        let eoc = self.kind.eoc();
+        if v >= eoc {
             return Ok(None);
         }
-        if v == 0 || v == FAT_BAD || v < 2 || v >= self.cluster_count + 2 {
+        // The eight values directly below EOC are reserved (the top one is
+        // "bad cluster"); none may appear as a chain link.  `v < 2` also
+        // rejects the two reserved FAT entries and a zeroed/never-allocated
+        // link, and the count bound keeps every walk inside the data region.
+        if v < 2 || v >= eoc - 8 || v >= self.cluster_count + 2 {
             return Err(FatError::Corrupt);
         }
         if v == cluster {
@@ -433,9 +632,7 @@ impl Fat32 {
     }
 
     fn alloc_cluster(&mut self) -> Result<u32, FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if self.free_clusters == 0 {
             return Err(FatError::NoSpace);
         }
@@ -542,6 +739,9 @@ impl Fat32 {
     }
 
     fn count_free(&mut self) -> Result<u32, FatError> {
+        if self.kind != FatKind::Fat32 {
+            return self.count_free_small_fat();
+        }
         let mut free = 0u32;
         let entries_per_sector = self.bytes_per_sector as u32 / 4;
         let sectors = (self.cluster_count + 2).div_ceil(entries_per_sector);
@@ -565,8 +765,59 @@ impl Fat32 {
         Ok(free)
     }
 
+    /// Free-cluster count for FAT12/FAT16.  The FAT is scanned one sector at a
+    /// time in byte order; FAT12's packed entries stay byte-granular and a
+    /// straddling entry takes its second byte from the next sector.
+    fn count_free_small_fat(&mut self) -> Result<u32, FatError> {
+        let bps = self.bytes_per_sector as u64;
+        let mut free = 0u32;
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
+        let mut next = [0u8; MAX_SECTOR_SIZE];
+        let mut loaded: Option<u64> = None;
+        let mut loaded_next: Option<u64> = None;
+        for c in 2..self.cluster_count + 2 {
+            let entry = self.fat_entry_offset(c);
+            let sector = self.reserved as u64 + entry / bps;
+            let within = (entry % bps) as usize;
+            if loaded != Some(sector) {
+                self.read_sector(sector, &mut buf)?;
+                loaded = Some(sector);
+            }
+            let v = match self.kind {
+                FatKind::Fat16 => {
+                    u16::from_le_bytes([buf[within], buf[within + 1]]) as u32
+                }
+                FatKind::Fat12 => {
+                    let b0 = buf[within] as u32;
+                    let b1 = if within + 1 < self.bps() {
+                        buf[within + 1] as u32
+                    } else {
+                        if loaded_next != Some(sector + 1) {
+                            self.read_sector(sector + 1, &mut next)?;
+                            loaded_next = Some(sector + 1);
+                        }
+                        next[0] as u32
+                    };
+                    let word = b0 | (b1 << 8);
+                    if c & 1 == 0 {
+                        word & 0x0FFF
+                    } else {
+                        word >> 4
+                    }
+                }
+                FatKind::Fat32 => 0,
+            };
+            if v == 0 {
+                free += 1;
+            }
+        }
+        Ok(free)
+    }
+
     fn write_fsinfo(&mut self) -> Result<(), FatError> {
-        if !self.fsinfo_valid || self.dev.is_read_only() {
+        // FSInfo exists only on FAT32; a FAT12/16 mount is read-only and never
+        // reaches here with `dirty` set.
+        if self.kind != FatKind::Fat32 || !self.fsinfo_valid || self.dev.is_read_only() {
             return Ok(());
         }
         let mut b = [0u8; MAX_SECTOR_SIZE];
@@ -598,13 +849,32 @@ impl Fat32 {
 
     // -- directory entries --------------------------------------------------
 
+    /// FAT12/16 fixed root region length in BPB sectors.
+    fn root_dir_sectors(&self) -> u32 {
+        (self.root_entries as u32 * 32).div_ceil(self.bytes_per_sector as u32)
+    }
+
     fn dir_cluster_of(&mut self, id: FileId) -> Result<u32, FatError> {
         if id == ROOT_ID {
-            return Ok(self.root_cluster);
+            // FAT12/16 root is a fixed region, addressed as cluster 0 (which
+            // no real cluster can be).
+            return Ok(if self.kind == FatKind::Fat32 {
+                self.root_cluster
+            } else {
+                0
+            });
         }
         let e = self.entry_at(id)?;
         if !e.is_dir() {
             return Err(FatError::NotDirectory);
+        }
+        if self.kind != FatKind::Fat32 && e.first_cluster == 0 {
+            // A `..` entry that points at the fixed root is legal on FAT12/16
+            // (cluster 0 is not a real cluster, so this cannot alias one).
+            if e.name_bytes() == b".." {
+                return Ok(0);
+            }
+            return Err(FatError::Corrupt);
         }
         if !self.valid_cluster(e.first_cluster) {
             return Err(FatError::Corrupt);
@@ -616,6 +886,10 @@ impl Fat32 {
     where
         F: FnMut(&FatEntry) -> bool,
     {
+        // `0` and `FIXED_ROOT` both name the FAT12/16 fixed root region.
+        if self.kind != FatKind::Fat32 && (first_cluster == 0 || first_cluster == FIXED_ROOT) {
+            return self.scan_root(&mut cb);
+        }
         if !self.valid_cluster(first_cluster) {
             return Err(FatError::Corrupt);
         }
@@ -636,66 +910,9 @@ impl Fat32 {
                 let mut sec = [0u8; MAX_SECTOR_SIZE];
                 self.read_sector(base + s, &mut sec)?;
                 for i in 0..eps as usize {
-                    let off = i * 32;
                     let slot = ordinal * epc + s as u32 * eps + i as u32;
-                    let first = sec[off];
-                    if first == 0x00 {
-                        return Ok(());
-                    }
-                    if first == 0xE5 {
-                        lfn.active = false;
-                        continue;
-                    }
-                    let attr = sec[off + 0x0B];
-                    if attr == ATTR_LFN {
-                        lfn.feed(&sec[off..off + 32], slot);
-                        continue;
-                    }
-                    if attr & ATTR_VOLUME_ID != 0 {
-                        lfn.active = false;
-                        continue;
-                    }
-                    let mut sfn = [0u8; 11];
-                    sfn.copy_from_slice(&sec[off..off + 11]);
-                    let hi = u16::from_le_bytes([sec[off + 0x14], sec[off + 0x15]]) as u32;
-                    let lo = u16::from_le_bytes([sec[off + 0x1A], sec[off + 0x1B]]) as u32;
-                    let mut entry = FatEntry {
-                        id: FileId {
-                            dir: first_cluster,
-                            index: slot,
-                        },
-                        name: [0u8; 255],
-                        name_len: 0,
-                        attr,
-                        first_cluster: (hi << 16) | lo,
-                        size: u32::from_le_bytes([
-                            sec[off + 0x1C],
-                            sec[off + 0x1D],
-                            sec[off + 0x1E],
-                            sec[off + 0x1F],
-                        ]),
-                        wdate: u16::from_le_bytes([sec[off + 0x18], sec[off + 0x19]]),
-                        wtime: u16::from_le_bytes([sec[off + 0x16], sec[off + 0x17]]),
-                        slot_start: slot,
-                        sfn,
-                    };
-                    let is_dot = sfn[0] == b'.' && (sfn[1] == b' ' || sfn[1] == b'.');
-                    if !is_dot && lfn.active && lfn.next == 0 && lfn.columns > 0 {
-                        entry.name = lfn.name;
-                        entry.name_len = lfn.len;
-                        entry.slot_start = lfn.start;
-                    } else {
-                        let (name, len) = sfn_name(&sfn, sec[off + 0x0C]);
-                        entry.name[..len].copy_from_slice(&name[..len]);
-                        entry.name_len = len;
-                    }
-                    if entry.name_len == 0 {
-                        lfn.active = false;
-                        continue;
-                    }
-                    let cont = cb(&entry);
-                    lfn.active = false;
-                    if !cont {
+                    let wide = self.kind == FatKind::Fat32;
+                    if !slot_entry(&sec, i * 32, first_cluster, slot, wide, &mut lfn, &mut cb) {
                         return Ok(());
                     }
                 }
@@ -712,6 +929,33 @@ impl Fat32 {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// Scan the linear FAT12/16 root directory.  Entries are numbered from 0
+    /// in this region and carry `FIXED_ROOT` as their parent, so their ids
+    /// cannot collide with `ROOT_ID {0, 0}`.
+    fn scan_root<F>(&mut self, cb: &mut F) -> Result<(), FatError>
+    where
+        F: FnMut(&FatEntry) -> bool,
+    {
+        let eps = self.entries_per_sector();
+        let sectors = self.root_dir_sectors();
+        let mut lfn = LfnState::new();
+        let mut slot = 0u32;
+        for s in 0..sectors {
+            let mut sec = [0u8; MAX_SECTOR_SIZE];
+            self.read_sector(self.root_dir_start as u64 + s as u64, &mut sec)?;
+            for i in 0..eps as usize {
+                if slot >= self.root_entries as u32 {
+                    return Ok(());
+                }
+                if !slot_entry(&sec, i * 32, FIXED_ROOT, slot, false, &mut lfn, cb) {
+                    return Ok(());
+                }
+                slot += 1;
+            }
+        }
+        Ok(())
     }
 
     fn entry_at(&mut self, id: FileId) -> Result<FatEntry, FatError> {
@@ -802,8 +1046,20 @@ impl Fat32 {
     // -- entry encoding -----------------------------------------------------
 
     fn read_slot(&mut self, first_cluster: u32, index: u32) -> Result<([u8; 32], u64), FatError> {
-        let epc = self.entries_per_cluster();
         let eps = self.entries_per_sector();
+        if self.kind != FatKind::Fat32 && (first_cluster == 0 || first_cluster == FIXED_ROOT) {
+            if index >= self.root_entries as u32 {
+                return Err(FatError::Corrupt);
+            }
+            let sector = self.root_dir_start as u64 + (index / eps) as u64;
+            let off = (index % eps) as usize * 32;
+            let mut sec = [0u8; MAX_SECTOR_SIZE];
+            self.read_sector(sector, &mut sec)?;
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&sec[off..off + 32]);
+            return Ok((out, sector));
+        }
+        let epc = self.entries_per_cluster();
         let ordinal = index / epc;
         let within = index % epc;
         let cluster = self.walk_chain(first_cluster, ordinal)?;
@@ -822,6 +1078,7 @@ impl Fat32 {
         index: u32,
         entry: &[u8; 32],
     ) -> Result<(), FatError> {
+        self.writable()?;
         let epc = self.entries_per_cluster();
         let eps = self.entries_per_sector();
         let ordinal = index / epc;
@@ -963,9 +1220,7 @@ impl Fat32 {
         name: &[u8],
         is_dir: bool,
     ) -> Result<FileId, FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if name.is_empty() || name.len() > 255 || name == b"." || name == b".." {
             return Err(FatError::InvalidName);
         }
@@ -1075,7 +1330,9 @@ impl Fat32 {
         }
         let avail = (e.size - offset) as usize;
         let n = cmp::min(out.len(), avail);
-        if e.first_cluster == 0 {
+        if !self.valid_cluster(e.first_cluster) {
+            // A zero first cluster on a non-empty file, or any start outside
+            // the data region, is corruption rather than an empty read.
             return Err(FatError::Corrupt);
         }
         let cbytes = self.cluster_bytes();
@@ -1124,9 +1381,7 @@ impl Fat32 {
     }
 
     pub fn write_file(&mut self, id: FileId, data: &[u8]) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if data.len() > u32::MAX as usize {
             return Err(FatError::TooLarge);
         }
@@ -1209,9 +1464,7 @@ impl Fat32 {
     /// read-modify-write of the 32-byte entry slot (the same primitive used by
     /// `write_file`), followed by a caller-requested `sync`.
     pub fn set_times(&mut self, id: FileId, secs: u64) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         if id == ROOT_ID {
             return Err(FatError::Unsupported);
         }
@@ -1228,9 +1481,7 @@ impl Fat32 {
     }
 
     pub fn unlink(&mut self, parent: FileId, name: &[u8]) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         let e = self.lookup(parent, name)?;
         if e.is_dir() {
             if !self.dir_is_empty(e.id)? {
@@ -1254,9 +1505,7 @@ impl Fat32 {
         dst_parent: FileId,
         dst_name: &[u8],
     ) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
+        self.writable()?;
         for name in [src_name, dst_name] {
             if name.is_empty() || name.len() > 255 || name == b"." || name == b".." {
                 return Err(FatError::InvalidName);
@@ -1515,6 +1764,87 @@ impl Fat32 {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Decode one 32-byte directory slot into a `FatEntry` and hand it to `cb`.
+/// Returns `false` when the caller asked to stop (or the 0x00 end marker was
+/// reached).  Shared by cluster-chain directories and the FAT12/16 fixed root
+/// region so LFN/8.3 handling is identical for both layouts.
+fn slot_entry<F>(
+    sec: &[u8; MAX_SECTOR_SIZE],
+    off: usize,
+    parent: u32,
+    slot: u32,
+    wide_cluster: bool,
+    lfn: &mut LfnState,
+    cb: &mut F,
+) -> bool
+where
+    F: FnMut(&FatEntry) -> bool,
+{
+    let first = sec[off];
+    if first == 0x00 {
+        return false;
+    }
+    if first == 0xE5 {
+        lfn.active = false;
+        return true;
+    }
+    let attr = sec[off + 0x0B];
+    if attr == ATTR_LFN {
+        lfn.feed(&sec[off..off + 32], slot);
+        return true;
+    }
+    if attr & ATTR_VOLUME_ID != 0 {
+        lfn.active = false;
+        return true;
+    }
+    let mut sfn = [0u8; 11];
+    sfn.copy_from_slice(&sec[off..off + 11]);
+    // FAT12/16 entries keep only the low 16-bit cluster; 0x14 is reserved.
+    let hi = if wide_cluster {
+        u16::from_le_bytes([sec[off + 0x14], sec[off + 0x15]]) as u32
+    } else {
+        0
+    };
+    let lo = u16::from_le_bytes([sec[off + 0x1A], sec[off + 0x1B]]) as u32;
+    let mut entry = FatEntry {
+        id: FileId {
+            dir: parent,
+            index: slot,
+        },
+        name: [0u8; 255],
+        name_len: 0,
+        attr,
+        first_cluster: (hi << 16) | lo,
+        size: u32::from_le_bytes([
+            sec[off + 0x1C],
+            sec[off + 0x1D],
+            sec[off + 0x1E],
+            sec[off + 0x1F],
+        ]),
+        wdate: u16::from_le_bytes([sec[off + 0x18], sec[off + 0x19]]),
+        wtime: u16::from_le_bytes([sec[off + 0x16], sec[off + 0x17]]),
+        slot_start: slot,
+        sfn,
+    };
+    let is_dot = sfn[0] == b'.' && (sfn[1] == b' ' || sfn[1] == b'.');
+    if !is_dot && lfn.active && lfn.next == 0 && lfn.columns > 0 {
+        entry.name = lfn.name;
+        entry.name_len = lfn.len;
+        entry.slot_start = lfn.start;
+    } else {
+        let (name, len) = sfn_name(&sfn, sec[off + 0x0C]);
+        entry.name[..len].copy_from_slice(&name[..len]);
+        entry.name_len = len;
+    }
+    if entry.name_len == 0 {
+        lfn.active = false;
+        return true;
+    }
+    let cont = cb(&entry);
+    lfn.active = false;
+    cont
+}
 
 struct NamePlan {
     sfn: [u8; 11],
