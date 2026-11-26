@@ -8364,6 +8364,17 @@ fn poll_one_open(open: *mut fdtable::OpenFile, events: u16) -> u16 {
     poll_revents(unsafe { open_readiness(open) }, events)
 }
 
+/// Largest `nfds` accepted by `poll`/`ppoll`/`select`.
+///
+/// Linux has no fixed `poll` cap: a program may poll as many descriptors as it
+/// has open, bounded only by memory.  This kernel's `RLIMIT_NOFILE` hard limit
+/// is `fdtable::FD_HARD_MAX` (65536), so the old 1024 was a real
+/// incompatibility — a server with a large fd set got `EINVAL` from `poll` for
+/// a descriptor count it was legitimately allowed to hold.  Tying the bound to
+/// the fd limit keeps the two from drifting apart; the scan itself is batched
+/// 64 descriptors at a time, so the stack frame stays 512 bytes regardless.
+const POLL_NFDS_MAX: usize = fdtable::FD_HARD_MAX as usize;
+
 /// `poll(2)` with real readiness for pipes, unix sockets, PTYs and memfds.
 ///
 /// A timeout of -1 blocks, but for at most 60 s: every kernel wait in this
@@ -8371,12 +8382,11 @@ fn poll_one_open(open: *mut fdtable::OpenFile, events: u16) -> u16 {
 /// not implemented here (owned by the process/signal work); see
 /// `docs/LINUX_ABI.md`.
 fn sys_poll(r: &LinuxRegs) -> i64 {
-    const MAX_NFDS: usize = 1024;
     /// One user copy in and one out per 64 `pollfd` entries (512 bytes)
     /// instead of two copies per descriptor.
     const PFD_BATCH: usize = 64;
     let nfds = r.rsi as usize;
-    if nfds > MAX_NFDS {
+    if nfds > POLL_NFDS_MAX {
         return EINVAL as i64;
     }
     let timeout = r.rdx as i64;
@@ -8582,9 +8592,8 @@ fn sys_pselect6(r: &LinuxRegs) -> i64 {
 
 /// ppoll(fds, nfds, timeout_timespec *, sigmask, sigsetsize).
 fn sys_ppoll(r: &LinuxRegs) -> i64 {
-    const MAX_NFDS: usize = 1024;
     let nfds = r.rsi as usize;
-    if nfds > MAX_NFDS {
+    if nfds > POLL_NFDS_MAX {
         return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };

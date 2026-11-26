@@ -1,6 +1,7 @@
-/* select/pselect6 probe over pipes and an invalid fd. */
+/* select/pselect6 + large poll probe over pipes and an invalid fd. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
@@ -77,6 +78,40 @@ int main(void) {
     if (n != -1 || errno != EBADF) {
         printf("SELECT-FAIL badfd n=%d errno=%d\n", n, errno);
         return 12;
+    }
+
+    // `poll` must accept as many descriptors as RLIMIT_NOFILE allows.  The old
+    // kernel rejected nfds > 1024 with EINVAL even though its own fd hard limit
+    // was 65536; Linux has no fixed poll cap.  1100 duplicates of the read end
+    // is a count a large event loop can legitimately hold.
+    {
+        enum { POLL_N = 1100 };
+        static struct pollfd pfds[POLL_N];
+        for (int i = 0; i < POLL_N; i++) {
+            pfds[i].fd = p[0];
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+        errno = 0;
+        n = poll(pfds, POLL_N, 0);
+        if (n < 0) {
+            printf("POLL-BIG-FAIL n=%d errno=%d %s\n", n, errno, strerror(errno));
+            return 13;
+        }
+        if (n != 0) {
+            printf("POLL-BIG-FAIL expected 0 ready, got %d\n", n);
+            return 14;
+        }
+        if (write(p[1], "z", 1) != 1) return 15;
+        for (int i = 0; i < POLL_N; i++)
+            pfds[i].revents = 0;
+        n = poll(pfds, POLL_N, 0);
+        if (n != POLL_N) {
+            printf("POLL-BIG-FAIL expected %d ready, got %d\n", POLL_N, n);
+            return 16;
+        }
+        if (read(p[0], &c, 1) != 1 || c != 'z') return 17;
+        printf("POLL-BIG-OK %d descriptors\n", POLL_N);
     }
 
     close(p[0]);

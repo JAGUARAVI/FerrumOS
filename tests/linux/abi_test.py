@@ -862,6 +862,12 @@ def main() -> int:
                 failures.append(
                     "select probe: SELECT-OK missing; got:\n"
                     + out_sel.decode("utf-8", "replace")[-700:])
+            # poll() must accept more descriptors than the old 1024 ceiling,
+            # which sat below this kernel's own RLIMIT_NOFILE.
+            if b"POLL-BIG-OK 1100 descriptors" not in out_sel:
+                failures.append(
+                    "select probe: poll rejected more than 1024 descriptors; got:\n"
+                    + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
 
