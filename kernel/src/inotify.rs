@@ -44,6 +44,14 @@ const MAX_WATCHES: usize = 64;
 const EVENT_RING: usize = 32;
 /// Capacity including the NUL, matching `vfs::NAME_MAX` and FFS2's 255-byte
 /// on-disk limit.  An event carries the full child name; nothing is truncated.
+///
+/// Cost: an `Event` is 276 bytes, so the whole table is
+/// `MAX_INSTANCES * EVENT_RING * 276` = 565,248 bytes (552 KiB) of `.data`.
+/// Before the name widen it was 84 bytes per event (172,032 bytes total), so
+/// the widen adds 393,216 bytes (384 KiB).  It is a fixed table rather than
+/// heap because the Linux ABI's inotify ring must stay allocation-free on the
+/// notify path; the earlier 64-byte name held only 63 usable bytes and would
+/// have emitted a truncated child name for a legal 255-byte FFS2 entry.
 const NAME_MAX: usize = crate::vfs::NAME_MAX;
 
 #[derive(Clone, Copy)]

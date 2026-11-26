@@ -98,7 +98,7 @@
 94	lchown	3	live	sys_chown(regs)	-	-	
 95	umask	1	live	sys_umask(regs)	perm_probe.c	direct:perm_probe.c;required-headless	
 96	gettimeofday	2	live	sys_gettimeofday(regs)	admin_probe.c,timer_probe.c	direct:admin_probe.c,timer_probe.c	
-97	getrlimit	2	live	sys_getrlimit(regs)	-	-	RLIMIT_NOFILE live, RLIMIT_STACK fixed 8 MiB; others EINVAL
+97	getrlimit	2	live	sys_getrlimit(regs)	-	-	all 16 Linux resources answer from one source of truth: RLIMIT_NOFILE live, RLIMIT_STACK = the mapped stack, NPROC = task-table ceiling, SIGPENDING/MSGQUEUE/NICE/RTPRIO real; the rest RLIM_INFINITY
 98	getrusage	2	live	sys_getrusage(regs)	at_probe.c	direct:at_probe.c;required-headless	real utime/stime from the per-task user/system tick split, maxrss from a page-table walk, minflt/majflt and nvcsw/nivcsw per task; RUSAGE_CHILDREN folds at wait4; ixrss/idrss/isrss/nswap/inblock/oublock/msgsnd/msgrcv/nsignals are zero (no such accounting)
 99	sysinfo	1	live	sys_sysinfo(regs)	at_probe.c,cow_fork.c,demand_mmap.c,pagecache_probe.c,vma_fork.c	direct:at_probe.c,cow_fork.c,demand_mmap.c,pagecache_probe.c,vma_fork.c;required-headless	
 100	times	1	live	sys_times(regs)	admin_probe.c	direct:admin_probe.c	PIT uptime plus the real per-task user/system tick split; cutime/cstime accumulate at wait4
@@ -161,7 +161,7 @@
 157	prctl	5	live	sys_prctl(regs)	at_probe.c,sec_probe.c,seccomp_probe.c	direct:at_probe.c,sec_probe.c,seccomp_probe.c;required-headless	PDEATHSIG/dumpable/name/no_new_privs, real CAPBSET_READ/DROP and CAP_AMBIENT raise/lower/read/clear; no speculation controls
 158	arch_prctl	2	live	sys_arch_prctl(regs)	-	required-headless	
 159	adjtimex	1	live	sys_adjtimex(regs)	admin_probe.c	direct:admin_probe.c	software NTP offset/frequency: ADJ_SETOFFSET steps, ADJ_OFFSET/adjtime slew at 500 ppm, status/error/TAI stored; no PLL, PPS, leap-second or tick reprogramming (rejected with EINVAL)
-160	setrlimit	2	live	sys_setrlimit(regs)	-	-	RLIMIT_NOFILE only; RLIMIT_STACK is a no-op success
+160	setrlimit	2	live	sys_setrlimit(regs)	-	-	RLIMIT_NOFILE has live storage; every other resource is fixed, so a differing request returns EPERM instead of being accepted and ignored
 161	chroot	1	live	sys_chroot(regs)	admin_probe.c	direct:admin_probe.c	per-process lexical root with .. clamped at the root; does not change cwd; absolute symlink targets still resolve in the shared VFS (escape), unlike Linux
 162	sync	0	live	sys_sync(regs)	-	-	syncs every mounted filesystem
 163	acct	1	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: kernel built without BSD process accounting
@@ -303,7 +303,7 @@
 299	recvmmsg	5	live	sys_recvmmsg(regs)	-	-	recvmsg loop with a poll deadline; no per-message timestamps
 300	fanotify_init	2	ENOSYS	ENOSYS	fileabi_probe.c	direct:fileabi_probe.c	ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics)
 301	fanotify_mark	5	ENOSYS	ENOSYS	fileabi_probe.c	direct:fileabi_probe.c	ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics)
-302	prlimit64	4	live	sys_prlimit64(regs)	-	required-headless	RLIMIT_NOFILE; RLIMIT_STACK query only; other resources EINVAL
+302	prlimit64	4	live	sys_prlimit64(regs)	-	required-headless	query all 16 resources; set RLIMIT_NOFILE; a differing set on a fixed resource returns EPERM
 303	name_to_handle_at	5	live	sys_name_to_handle_at(regs)	fileabi_probe.c	direct:fileabi_probe.c	EOPNOTSUPP (no exportfs/fh encoder); path/flag/pointer errors real
 304	open_by_handle_at	3	live	sys_open_by_handle_at(regs)	fileabi_probe.c	direct:fileabi_probe.c	EOPNOTSUPP after EBADF/EPERM/EINVAL checks; no fh decoder
 305	clock_adjtime	2	live	sys_clock_adjtime(regs)	admin_probe.c	direct:admin_probe.c	CLOCK_REALTIME uses the shared timex state; other known clocks EOPNOTSUPP, unknown EINVAL

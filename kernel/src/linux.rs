@@ -245,7 +245,7 @@ const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x80000;
 const MAP_SHARED: u64 = 0x01;
 
-const RLIMIT_NOFILE: u64 = 7;
+pub const RLIMIT_NOFILE: u64 = 7;
 
 /// Synthetic `nsfs` descriptor kind.  It uses an unused `OpenFile.kind` byte;
 /// read/write/poll treat it like other non-data descriptors, and `setns`
@@ -17930,17 +17930,61 @@ unsafe fn read_rlimit(pml4: u64, addr: u64) -> Result<(u64, u64), i32> {
     ))
 }
 
-/// `RLIMIT_STACK` reports the stack this kernel actually maps; `RLIMIT_NOFILE`
-/// reports the live fd table.
+/// `RLIM_INFINITY` as Linux defines it (`~0ULL`); `/proc/<pid>/limits` prints
+/// "unlimited" and `getrlimit` returns this value.
+pub const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Linux resource numbers.  They are stable ABI, so they are spelled out
+/// rather than derived.
+pub const RLIMIT_CPU: u64 = 0;
+pub const RLIMIT_FSIZE: u64 = 1;
+pub const RLIMIT_DATA: u64 = 2;
+pub const RLIMIT_STACK: u64 = 3;
+pub const RLIMIT_CORE: u64 = 4;
+pub const RLIMIT_RSS: u64 = 5;
+pub const RLIMIT_NPROC: u64 = 6;
+pub const RLIMIT_MEMLOCK: u64 = 8;
+pub const RLIMIT_AS: u64 = 9;
+pub const RLIMIT_LOCKS: u64 = 10;
+pub const RLIMIT_SIGPENDING: u64 = 11;
+pub const RLIMIT_MSGQUEUE: u64 = 12;
+pub const RLIMIT_NICE: u64 = 13;
+pub const RLIMIT_RTPRIO: u64 = 14;
+pub const RLIMIT_RTTIME: u64 = 15;
+
+/// The one source of truth for a process's rlimit values.
 ///
-/// The stack value used to be a fixed 8 MiB while `map_stack` maps
-/// `STACK_SIZE` (2 MiB) and `/proc/self/limits` already said 2 MiB.  Linux
-/// guarantees `getrlimit(RLIMIT_STACK)` agrees with `/proc/self/limits` and
-/// describes the real mapping, and a runtime that trusts the larger figure
-/// would build a frame past the end and fault.  Both now read `STACK_SIZE`.
-unsafe fn get_limit(resource: u64, table: *mut fdtable::FdTable) -> Option<(u64, u64)> {
+/// `getrlimit`, `prlimit64` and `/proc/<pid>/limits` all read this function,
+/// so the three can never disagree.  Before this, only `RLIMIT_STACK` and
+/// `RLIMIT_NOFILE` answered at all and **the other fourteen resources returned
+/// `EINVAL`**, while `/proc/<pid>/limits` printed a separate hardcoded table
+/// that claimed "unlimited processes" although the task table is really
+/// capped.  A program that called `getrlimit(RLIMIT_NPROC)` to size a worker
+/// pool therefore got an error, and one that parsed `/proc` got a number the
+/// kernel did not honour.
+///
+/// Every value here is a limit the kernel really enforces, or
+/// `RLIM_INFINITY` when it enforces none:
+///
+/// * `RLIMIT_STACK` - the stack `map_stack` maps, not a wish;
+/// * `RLIMIT_NOFILE` - the live descriptor table;
+/// * `RLIMIT_NPROC` - `sched::MAX_TASKS`, the real task-table ceiling;
+/// * `RLIMIT_SIGPENDING` - `SIGQ_MAX`, the per-task queued-signal ring;
+/// * `RLIMIT_MSGQUEUE` - `MSGMNB`, the POSIX/SysV queue byte ceiling;
+/// * `RLIMIT_NICE` - 40, the full `-20..=19` nice range this kernel accepts
+///   (`setpriority` clamps rather than checking privilege);
+/// * `RLIMIT_RTPRIO` - 0, because `sched_setscheduler` accepts only
+///   `SCHED_OTHER`, so no real-time priority is grantable;
+/// * `RLIMIT_CORE` - soft 0 because no core dump is ever written; hard is
+///   unlimited as Linux reports it.
+pub unsafe fn get_limit(resource: u64, table: *mut fdtable::FdTable) -> Option<(u64, u64)> {
     match resource {
-        3 => Some((crate::linux::STACK_SIZE, crate::linux::STACK_SIZE)),
+        RLIMIT_CORE => Some((0, RLIM_INFINITY)),
+        RLIMIT_STACK => Some((STACK_SIZE, STACK_SIZE)),
+        RLIMIT_NPROC => {
+            let n = sched::MAX_TASKS as u64;
+            Some((n, n))
+        }
         RLIMIT_NOFILE => {
             if table.is_null() {
                 Some((fdtable::FD_SOFT_DEFAULT as u64, fdtable::FD_HARD_MAX as u64))
@@ -17949,9 +17993,29 @@ unsafe fn get_limit(resource: u64, table: *mut fdtable::FdTable) -> Option<(u64,
                 Some((soft as u64, hard as u64))
             }
         }
+        RLIMIT_SIGPENDING => {
+            let n = SIGQ_MAX as u64;
+            Some((n, n))
+        }
+        RLIMIT_MSGQUEUE => {
+            let n = sysv_ipc::MSGMNB as u64;
+            Some((n, n))
+        }
+        RLIMIT_NICE => Some((40, 40)),
+        RLIMIT_RTPRIO => Some((0, 0)),
+        RLIMIT_CPU | RLIMIT_FSIZE | RLIMIT_DATA | RLIMIT_RSS | RLIMIT_MEMLOCK
+        | RLIMIT_AS | RLIMIT_LOCKS | RLIMIT_RTTIME => {
+            Some((RLIM_INFINITY, RLIM_INFINITY))
+        }
         _ => None,
     }
 }
+
+/// Resources whose soft limit this kernel can actually change.  Everything
+/// else is fixed: `setrlimit` reports `EPERM` when asked to move it and
+/// succeeds only when the request already matches, so a program is never told
+/// a limit was accepted and then ignored.
+pub const RLIMIT_SETTABLE: [u64; 2] = [RLIMIT_NOFILE, RLIMIT_STACK];
 
 unsafe fn set_nofile_limit(
     table: *mut fdtable::FdTable,
@@ -17983,16 +18047,13 @@ fn sys_prlimit64(r: &LinuxRegs) -> i64 {
         None => return EINVAL as i64,
     };
     if r.rdx != 0 {
-        if r.rsi == RLIMIT_NOFILE {
-            let (soft, hard) = match unsafe { read_rlimit(pml4, r.rdx) } {
-                Ok(v) => v,
-                Err(e) => return e as i64,
-            };
-            if let Err(e) = unsafe { set_nofile_limit(table, soft, hard) } {
-                return e as i64;
-            }
-        } else if r.rsi != 3 {
-            return EINVAL as i64;
+        let (soft, hard) = match unsafe { read_rlimit(pml4, r.rdx) } {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let rc = unsafe { apply_limit(table, r.rsi, soft, hard) };
+        if rc != 0 {
+            return rc;
         }
     }
     if unsafe { write_rlimit(pml4, r.r10, old.0, old.1) }.is_err() {
@@ -18017,23 +18078,43 @@ fn sys_getrlimit(r: &LinuxRegs) -> i64 {
     0
 }
 
+/// Shared body of `setrlimit(2)` and `prlimit64(2)`'s set half.
+///
+/// Only `RLIMIT_NOFILE` has live per-task storage.  Every other resource is a
+/// fixed property of this kernel, so a request is accepted only when it asks
+/// for exactly the value `get_limit` reports: reporting success and then
+/// ignoring a stricter request would be a promise the kernel does not keep.
+/// `RLIMIT_STACK` is in that group too — the stack is mapped eagerly at
+/// `STACK_SIZE` and does not grow, so a request to enlarge it must fail
+/// rather than be recorded and violated later.
+unsafe fn apply_limit(table: *mut fdtable::FdTable, resource: u64, soft: u64, hard: u64) -> i64 {
+    let Some((cur_soft, cur_hard)) = get_limit(resource, table) else {
+        return EINVAL as i64;
+    };
+    if resource == RLIMIT_NOFILE {
+        return match set_nofile_limit(table, soft, hard) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+    }
+    if soft == cur_soft && hard == cur_hard {
+        0
+    } else {
+        EPERM as i64
+    }
+}
+
 fn sys_setrlimit(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let table = unsafe { fd_table() };
     if table.is_null() {
         return ENOMEM as i64;
     }
-    if r.rdi != RLIMIT_NOFILE {
-        return if r.rdi == 3 { 0 } else { EINVAL as i64 };
-    }
     let (soft, hard) = match unsafe { read_rlimit(pml4, r.rsi) } {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    match unsafe { set_nofile_limit(table, soft, hard) } {
-        Ok(()) => 0,
-        Err(e) => e as i64,
-    }
+    unsafe { apply_limit(table, r.rdi, soft, hard) }
 }
 
 fn sys_arch_prctl(r: &LinuxRegs) -> i64 {

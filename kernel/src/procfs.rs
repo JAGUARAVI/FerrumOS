@@ -1058,72 +1058,53 @@ unsafe fn emit_limits(e: Entry, out: &mut Sink) -> Result<(), i64> {
         return Err(ENOENT);
     }
     let table = sched::peek_fdtable(t);
-    let (soft, hard) = if table.is_null() {
-        (fdtable::FD_SOFT_DEFAULT, fdtable::FD_HARD_MAX)
-    } else {
-        let (s, h, _, _) = fdtable::limits(table);
-        (s, h)
-    };
     out.line(format_args!(
         "{:<25} {:<20} {:<20} {}\n",
         "Limit", "Soft Limit", "Hard Limit", "Units"
     ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max cpu time", "unlimited", "unlimited", "seconds"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max file size", "unlimited", "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max data size", "unlimited", "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max stack size", 2 * 1024 * 1024u64, 2 * 1024 * 1024u64, "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max core file size", 0, "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max resident set", "unlimited", "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max processes", "unlimited", "unlimited", "processes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max open files", soft, hard, "files"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max locked memory", "unlimited", "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max address space", "unlimited", "unlimited", "bytes"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max file locks", "unlimited", "unlimited", "locks"
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max nice priority", 0, 0, ""
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max realtime priority", 0, 0, ""
-    ));
-    out.line(format_args!(
-        "{:<25} {:<20} {:<20} {}\n",
-        "Max realtime timeout", "unlimited", "unlimited", "us"
-    ));
+    // Linux emits the 16 resources in numeric order and tools such as
+    // `ulimit`/`systemd`/psutil index them positionally.  Every row therefore
+    // comes from the same `linux::get_limit` the syscall uses, so the file and
+    // `getrlimit` cannot disagree, and "unlimited" is printed only when the
+    // kernel really returns RLIM_INFINITY.  This table used to be a separate
+    // hardcoded list that was missing `Max pending signals` and
+    // `Max msgqueue size`, which shifted every later row for a positional
+    // parser.
+    const ROWS: [(u64, &str, &str); 16] = [
+        (crate::linux::RLIMIT_CPU, "Max cpu time", "seconds"),
+        (crate::linux::RLIMIT_FSIZE, "Max file size", "bytes"),
+        (crate::linux::RLIMIT_DATA, "Max data size", "bytes"),
+        (crate::linux::RLIMIT_STACK, "Max stack size", "bytes"),
+        (crate::linux::RLIMIT_CORE, "Max core file size", "bytes"),
+        (crate::linux::RLIMIT_RSS, "Max resident set", "bytes"),
+        (crate::linux::RLIMIT_NPROC, "Max processes", "processes"),
+        (crate::linux::RLIMIT_NOFILE, "Max open files", "files"),
+        (crate::linux::RLIMIT_MEMLOCK, "Max locked memory", "bytes"),
+        (crate::linux::RLIMIT_AS, "Max address space", "bytes"),
+        (crate::linux::RLIMIT_LOCKS, "Max file locks", "locks"),
+        (crate::linux::RLIMIT_SIGPENDING, "Max pending signals", "signals"),
+        (crate::linux::RLIMIT_MSGQUEUE, "Max msgqueue size", "bytes"),
+        (crate::linux::RLIMIT_NICE, "Max nice priority", ""),
+        (crate::linux::RLIMIT_RTPRIO, "Max realtime priority", ""),
+        (crate::linux::RLIMIT_RTTIME, "Max realtime timeout", "us"),
+    ];
+    for (resource, label, units) in ROWS {
+        let (soft, hard) = crate::linux::get_limit(resource, table)
+            .unwrap_or((crate::linux::RLIM_INFINITY, crate::linux::RLIM_INFINITY));
+        if soft == crate::linux::RLIM_INFINITY {
+            out.line(format_args!(
+                "{:<25} {:<20} {:<20} {}\n", label, "unlimited", "unlimited", units
+            ));
+        } else if hard == crate::linux::RLIM_INFINITY {
+            out.line(format_args!(
+                "{:<25} {:<20} {:<20} {}\n", label, soft, "unlimited", units
+            ));
+        } else {
+            out.line(format_args!(
+                "{:<25} {:<20} {:<20} {}\n", label, soft, hard, units
+            ));
+        }
+    }
     Ok(())
 }
 

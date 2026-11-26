@@ -105,7 +105,10 @@ const SEMOPM: usize = 32;
 const SEMVMX: i32 = 32767;
 
 const MSGMAX: usize = 8192;
-const MSGMNB: usize = 16384;
+/// Per-queue byte ceiling (`/proc/sys/kernel/msgmnb` on Linux).  Public so
+/// `getrlimit(RLIMIT_MSGQUEUE)` and `/proc/<pid>/limits` report the ceiling a
+/// send really hits instead of inventing a larger one.
+pub const MSGMNB: usize = 16384;
 
 /// Per-task wait registration table.  Task ids are dense slots below
 /// `sched::MAX_TASKS`, exactly like the futex tables.

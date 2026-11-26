@@ -431,7 +431,7 @@ def run_one(mode: str, work: str) -> int:
             print("    " + msg)
         return 1
     print(f"  PASS {mode}: exact 200/255-byte names listed, read back; "
-          "256-byte refused by shell/bin touch, mkdir and rm; probe 10/10")
+          "256-byte refused by shell/bin touch, mkdir and rm; probe 9/9")
     return 0
 
 
