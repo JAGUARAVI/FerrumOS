@@ -206,18 +206,34 @@ int main(int argc, char **argv)
          * logs are textperf, a separate module), so "no reflow line" is not
          * evidence by itself; the load begin/load done pair is.
          *
-         * `CSMLog` (dom/security/nsContentSecurityManager.cpp) is the last
-         * link when the replacement channel's `AsyncOpen` /
-         * `CompleteRedirectSetup` fails: `nsBaseChannel::AsyncOpen` runs
-         * `doContentSecurityCheck` first, and that is where a content-process
-         * `file://` document open can be refused.  Without it the content log
-         * ends at `DocumentChannel ShutdownListeners [..., status=80004005]`
-         * and the cause is invisible. */
+         * `CSMLog` (dom/security/nsContentSecurityManager.cpp) dumps the
+         * replacement channel's loadInfo.  It is needed to prove the security
+         * check is NOT the failure: when the loadInfo already has
+         * `initialSecurityChecksDone: true`, `doContentSecurityCheck` returns
+         * NS_OK before `ValidateSecurityFlags` (nsContentSecurityManager.cpp
+         * "if (loadInfo->GetInitialSecurityCheckDone()) { return NS_OK; }"),
+         * so a failure afterwards is inside `BeginPumpingData`.
+         *
+         * `nsStreamPump` / `nsPipe` / `nsThreadPool` split that remainder.
+         * `nsBaseChannel::BeginPumpingData` first calls `OpenContentStream`
+         * (which for file: builds a DEFER_OPEN nsFileInputStream and asks the
+         * MIME service for a content type) and then `NS_MakeAsyncNonBlockingInputStream`
+         * -> `nsIStreamTransportService::CreateInputTransport` ->
+         * `nsInputStreamTransport::OpenInputStream` -> `NS_AsyncCopy` on the
+         * "StreamTrans" pool, whose output is an nsPipe and whose reader is
+         * nsInputStreamPump.  A bare 0x80004005 with no pump/pipe line means
+         * OpenContentStream failed; pump/pipe lines plus an early stop mean
+         * the async copy or the pipe did.  This discrimination is still
+         * missing: the run that identified BeginPumpingData did not enable
+         * these three modules, and the SANDBOX-PROC thread snapshot in that
+         * run is taken before the page load, so it says nothing about which
+         * threads the file:// process had at failure time. */
         put("MOZ_LOG",
             "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,"
             "nsDocShell:5,PresShell:5,nsRefreshDriver:5,"
             "DocumentChannel:5,DocLoader:5,ProcessIsolation:5,Process:5,"
-            "ipc:4,BrowsingContext:5,CSMLog:5");
+            "ipc:4,BrowsingContext:5,CSMLog:5,"
+            "nsStreamPump:5,nsPipe:5,nsThreadPool:5,HelperAppService:5");
         put("MOZ_LOG_FILE", "/tmp/cache/gfx-%PID%.log");
     }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");
