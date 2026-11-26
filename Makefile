@@ -132,7 +132,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal
 
 # ---- primary targets -----------------------------------------------------
 
@@ -514,6 +514,14 @@ test-linux-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
 test-linux-ipc-et: $(BIOS_IMG) ffs2-tools hostfs
 	@echo "== AF_UNIX + epoll edge-trigger wakeups (BIOS)"
 	@set -eu; python3 tests/linux/ipc_et_test.py
+
+# User faults must arrive as Linux signals: #PF -> SIGSEGV, #UD -> SIGILL,
+# #DE -> SIGFPE, and a fatal unhandled signal must kill the thread group so
+# `wait4` reports WIFSIGNALED.  Without this a multi-threaded process whose
+# renderer faults keeps its group leader runnable forever.
+test-linux-fault-signal: $(BIOS_IMG) ffs2-tools hostfs
+	@echo "== user fault -> Linux signal (#PF/#UD/#DE), thread-group kill (BIOS)"
+	@set -eu; python3 tests/linux/fault_signal_test.py
 
 # Focused repeated-read A/B for the RAM-derived page-cache bound.  The same
 # static probe runs on this kernel and (via --kernel/--fs) a baseline kernel
@@ -1359,6 +1367,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-zsh-module real zsh 5.9 + zmodload ELF module (BIOS/UEFI)"
