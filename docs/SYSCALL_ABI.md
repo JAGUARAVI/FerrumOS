@@ -243,7 +243,7 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 13 | `kill` | pid, signal/code | 0 / `-ENOENT` |
 | 14 | `wait` | pid | exit code; reaps child |
 | 15 | `spawn` | path, len, stdout fd (`-1` = console) | pid |
-| 16 | `readdir` | path, len, out, max | entry count |
+| 16 | `readdir` | path, len, out, max (<= 4096) | entry count |
 | 17 | `stat` | path, len, `FsStat*` | 0 |
 | 18 | `time` | buf, len | bytes of `YYYY-MM-DD HH:MM:SS\n` |
 | 19 | `info` | `SysInfo*` | 0 |
@@ -258,7 +258,7 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 28 | `ps` | out, max entries | entry count |
 | 29 | `mkdir` | path, len | 0 |
 | 30 | `unlink` | path, len | 0 |
-| 31 | `write_file` | path, len, data, data_len | bytes (bounded whole-file helper) |
+| 31 | `write_file` | path, len, data, data_len (<= 64 KiB) | bytes (bounded whole-file helper) |
 | 32 | `shutdown` | mode (0=poweroff, 1=reboot) | does not return |
 | 33 | `socket` | domain (2=AF_INET, 1=AF_UNIX), type (1=TCP, 2=UDP), proto | fd >= 3 |
 | 34 | `connect` | fd, sockaddr, len (16) | 0 |
@@ -331,7 +331,7 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 102 | `netctl` | `NetCtlReq*` (40 B), `NetCtlResp*` (64 B) | 0 / negative errno |
 | 103 | `hostname` | op (0 GET/1 SET), `HostnameBuf*` (80 B) | 0 / negative errno |
 | 104 | *(reserved for networking)* | — | — |
-| 105 | `stat_meta` | path, len, `FsMeta*` (80 B; caller sets version/total_size) | 0 / negative errno |
+| 105 | `stat_meta` | path, len, `FsMeta*` (80 B; caller sets version/total_size/flags) | 0 / negative errno |
 | 106 | `chdir` | path, len | 0 / negative errno |
 | 107 | `getcwd` | buf, len | bytes written (excludes NUL) / ERANGE |
 | 108-127 | *(reserved)* | — | — |
@@ -342,9 +342,9 @@ console `TIOCGWINSZ`, and `FIONREAD` for sockets/pipes/memfds. There is no
 separate device-ioctl syscall.
 
 `readv`/`writev` use native 16-byte `iovec { u64 base; u64 len; }`, validate
-each range against the user window, accept at most eight vectors and 1 MiB per
-vector. `writev` writes each vector to completion unless an error occurs;
-`readv` stops after a short read.
+each range against the user window, accept at most eight vectors and
+`NATIVE_IO_MAX` (16 MiB) per vector. `writev` writes each vector to
+completion unless an error occurs; `readv` stops after a short read.
 
 ## Native fork, threads and futex
 
@@ -453,10 +453,77 @@ symlinks), applies the normal lookup/access checks, then fills:
 
 `ino: u64`, `size: u64`, `atime/mtime/ctime: u64`, `mode: u32` (including
 the POSIX file-type bits), `uid/gid: u32`, `nlink: u32`, `blocks: u32`,
-`kind: u32` (0 file, 1 directory, 2 symlink, 3 other), `flags: u32` (0), and
+`kind: u32` (0 file, 1 directory, 2 symlink, 3 other), `flags: u32`, and
 the header fields. `SYS_STAT` (17) remains the small type/size snapshot for
 older callers. This is metadata, not a security boundary; the lookup itself
 enforces the normal VFS permissions.
+
+`kind` is derived from the POSIX type bits (with `is_dir`/`is_symlink` as a
+fallback for a backing store that reports a bare mode). "Other" (3) is any
+non-regular, non-directory, non-symlink node: character and block devices,
+FIFOs and sockets. A pre-widen kernel only recognised block devices there and
+reported `/dev/null` as a regular file; the classification now matches this
+document for every type.
+
+`flags` is a request word on input. Bit 0 is `STAT_META_NOFOLLOW`: classify
+the final component itself instead of following a trailing symlink, which is
+what makes `kind == 2` observable (`stat_meta` without the bit follows the
+link, as before). Any other request bit is `EINVAL`, so a caller built
+against an older kernel gets an error instead of a silently followed lookup.
+The kernel echoes `flags = 0` in the result; the request and result share one
+struct, as they always have. `user/userlib.rs` exposes this as
+`lstat_meta(path, &mut meta)`.
+
+## Node identity after the u32 widen
+
+The VFS node table used to be a fixed 1024-entry array with `u16` indices;
+it is now a heap table that grows from 1024 entries to a 2^18 ceiling, so a
+node index is a `u32` (see [FILESYSTEM.md](FILESYSTEM.md)). Two native wire
+fields carry that identity and both are wide enough for the ceiling:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `FsMeta.ino` | `u64` | Persistent identity. A mounted filesystem reports its on-disk inode (FerrumFS2 inodes are `u64`); a device reports the devfs synthetic id; an in-memory node reports the memfs file id or the node index. Never truncated to 16 bits. |
+| `Dirent.node` | `u32` | The VFS node index of the listed entry. This is the *in-memory* id, not the persistent inode: use `FsMeta.ino` to join a directory entry to what `stat_meta` reports for a mounted file. |
+
+`FsMeta` itself did not change shape: `ino` was already `u64`, so its
+`version` stays 1 and no consumer has to change. `Dirent` did change layout,
+and because it is the entry type every directory walker re-declares, the
+change is versioned rather than silent.
+
+### `Dirent` v0 -> v1
+
+| Offset | v0 (bytes) | v1 (bytes) |
+|---:|---|---|
+| 0 | `char name[64]` | `char name[64]` |
+| 64 | `u8 kind` | `u8 kind` |
+| 65 | `u8 _pad[7]` (always written 0) | `u8 version` (1) |
+| 66 | — (part of `_pad`) | `u8 _pad[2]` |
+| 68 | — (part of `_pad`) | `u32 node` |
+| 72 | `u64 size` | `u64 size` |
+| 80 | *end* | *end* |
+
+The size and the `name`/`kind`/`size` offsets are unchanged, and v1 only
+writes bytes that a v0 kernel always wrote as zero, so a v0 consumer that
+walks directories keeps working without any change. A consumer that wants
+`node` checks `version`: a v1 kernel writes `1`, a pre-widen kernel leaves
+the byte at `0`. `user/userlib.rs` exposes
+`Dirent::node_valid()` (`version >= DIRENT_VERSION`) for exactly that test;
+`DIRENT_VERSION` is 1. There is no v0 struct to keep in the tree because the
+field order a v0 caller compiles against is still what it sees.
+
+`SYS_READDIR` itself now fills up to `NATIVE_READDIR_MAX` = 4096 entries per
+call (it was capped at 32, which is smaller than the stock `/bin`), in
+sibling order, and copies the array out in 32-entry batches so the kernel
+frame stays fixed. Entries are not resumable across calls: a caller that
+wants more than 4096 entries has to filter by name or use a narrower path.
+
+`tests/fs/statmeta_test.py` (probe `tests/fs/statmeta_probe.rs`) proves the
+widen end to end on BIOS and UEFI: `Dirent` size/offset invariants, non-zero
+and stable `ino` across two calls, `kind` 0/1/2/3 agreement with the entry
+type, `Dirent.node != 0`, and — when the tree has the dynamic node table — a
+>1100-entry directory whose every reported node index is above the old 1024
+boundary.
 
 ## File descriptors and open flags
 
@@ -543,8 +610,16 @@ struct SysInfo {                /* 72 bytes */
     u64 uptime_ms, total_mem, free_mem, used_mem, tsc_hz;
     u32 cpu_count, tasks, fb_width, fb_height, fb_pitch, fb_bpp, gui, _pad;
 };
+/* Dirent layout v1 (SYS_READDIR, 16).  Still 80 bytes; v0 was
+   char name[64]; u8 kind; u8 _pad[7]; u64 size; with the pad bytes always
+   zero, so v1 only reuses bytes a v0 consumer ignored. */
 struct Dirent {                 /* 80 bytes */
-    char name[64]; u8 kind; u8 _pad[7]; u64 size;
+    char name[64];
+    u8   kind;                  /* 1 = directory, 0 = anything else */
+    u8   version;               /* 1 here; 0 from a pre-widen kernel */
+    u8   _pad[2];
+    u32  node;                  /* VFS node index (u16 before the widen) */
+    u64  size;
 };
 struct FsStat { u64 size; u32 kind; u32 _pad; };          /* 16 bytes, kind 1=dir */
 struct PsEntry {                /* 64 bytes */
@@ -606,3 +681,23 @@ directory. See [FILESYSTEM.md](FILESYSTEM.md).
   [SECURITY.md](SECURITY.md)).
 - The native table is not a Linux compatibility surface. Linux tasks use the
   numbers and structures in [LINUX_ABI.md](LINUX_ABI.md).
+
+### Bounds raised with the node widen
+
+These native bounds were smaller than a real application plausibly needs, so
+they grew in the same change that carried the `u32` node identity. None of
+them changes a syscall number or a struct layout.
+
+| Bound | Was | Now | Why |
+|---|---:|---:|---|
+| `SYS_READDIR` entries per call (`NATIVE_READDIR_MAX`) | 32 | 4096 | 32 is smaller than the stock `/bin` (~90 programs), so every lister saw a prefix; entries are copied out in 32-entry batches, so the kernel frame stays fixed. |
+| `SYS_READ`/`SYS_WRITE` bytes (`NATIVE_IO_MAX`) | 1 MiB | 16 MiB | 1 MiB is smaller than a single mmap'd file window; every backend already loops in its own bounded chunks, so this is a length guard, not an allocation. |
+| `SYS_READV`/`SYS_WRITEV` bytes per iovec | 1 MiB | 16 MiB | Same `NATIVE_IO_MAX`; the 8-iovec count bound is unchanged. |
+| `SYS_POLL` descriptors (`NATIVE_POLL_MAX`) | 1024 | 8192 | A full descriptor table (`FD_SOFT_DEFAULT` 1024) leaves no room for the sentinel entries a server adds; the array is copied in 64-entry batches and stays below `FD_HARD_MAX` 65536. |
+| `SYS_WRITE_FILE` payload (`NATIVE_WRITE_FILE_MAX`) | 4096 | 64 KiB | 4 KiB is one page, smaller than an editor buffer; 64 KiB matches the descriptor write path's `FILE_WRITE_CHUNK`, so it is still one FFS2 COW transaction. |
+
+`user/userlib.rs` mirrors each bound (`READDIR_MAX`, `NATIVE_IO_MAX`,
+`NATIVE_IOV_LEN_MAX`, `POLL_MAX_FDS`, `WRITE_FILE_MAX`) so a wrapper can size
+its own buffers without guessing. `spawn_ex` also stopped silently truncating
+argv/envp at 32 entries; it now accepts the kernel's `EXEC_MAX_STRINGS` (64).
+

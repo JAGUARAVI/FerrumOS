@@ -1316,7 +1316,10 @@ pub struct SpawnReq {
     pub flags: u32,
 }
 
-/// Spawn with up to 32 argv/envp strings and explicit child stdio.
+/// Spawn with up to [`EXEC_MAX_STRINGS`] argv/envp strings and explicit child
+/// stdio.  The old wrapper silently truncated at 32 strings even though the
+/// kernel has always accepted 64; a wrapper must not truncate a list the
+/// kernel would take.
 pub fn spawn_ex(
     path: &[u8],
     argv: &[&[u8]],
@@ -1325,10 +1328,10 @@ pub fn spawn_ex(
     stdout_fd: isize,
     stderr_fd: isize,
 ) -> isize {
-    let mut args = [SpawnString { ptr: 0, len: 0 }; 32];
-    let mut envs = [SpawnString { ptr: 0, len: 0 }; 32];
-    let ac = argv.len().min(32);
-    let ec = envp.len().min(32);
+    let mut args = [SpawnString { ptr: 0, len: 0 }; EXEC_MAX_STRINGS];
+    let mut envs = [SpawnString { ptr: 0, len: 0 }; EXEC_MAX_STRINGS];
+    let ac = argv.len().min(EXEC_MAX_STRINGS);
+    let ec = envp.len().min(EXEC_MAX_STRINGS);
     for i in 0..ac {
         args[i].ptr = argv[i].as_ptr() as u64;
         args[i].len = argv[i].len() as u64;
@@ -1486,23 +1489,44 @@ impl SysInfo {
     }
 }
 
+/// One `SYS_READDIR` entry (native `Dirent`, layout v1).
+///
+/// v0 was `char name[64]; u8 kind; u8 _pad[7]; u64 size;` and the kernel
+/// wrote the seven pad bytes as zero.  v1 reuses that pad region for a layout
+/// version byte and the VFS node index, so the size (80) and the `name` /
+/// `kind` / `size` offsets are unchanged.  `version == 0` means a pre-widen
+/// kernel: `node` is then meaningless and must not be used.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Dirent {
     pub name: [u8; 64],
     pub kind: u8,
-    pub _pad: [u8; 7],
+    /// [`DIRENT_VERSION`] on a widened kernel, 0 on an older one.
+    pub version: u8,
+    pub _pad: [u8; 2],
+    /// VFS node index (`u32` since the node-table widen; 0 when `version` is
+    /// 0).  Use `stat_meta`/`FsMeta.ino` for the persistent filesystem inode.
+    pub node: u32,
     pub size: u64,
 }
+/// `Dirent.version` this userlib was built against.
+pub const DIRENT_VERSION: u8 = 1;
+const _: () = assert!(core::mem::size_of::<Dirent>() == 80);
 
 impl Dirent {
     pub const fn zeroed() -> Self {
         Dirent {
             name: [0; 64],
             kind: 0,
-            _pad: [0; 7],
+            version: 0,
+            _pad: [0; 2],
+            node: 0,
             size: 0,
         }
+    }
+    /// True when the kernel filled the v1 node-index field.
+    pub fn node_valid(&self) -> bool {
+        self.version >= DIRENT_VERSION
     }
     pub fn name_bytes(&self) -> &[u8] {
         let n = self.name.iter().position(|&b| b == 0).unwrap_or(64);
@@ -1522,7 +1546,15 @@ pub struct FsStat {
 }
 
 /// Extended native VFS metadata (`SYS_STAT_META`, 105).  The caller sets
-/// `version`/`total_size`; the kernel validates them before filling the rest.
+/// `version` ([`STAT_META_VERSION`]) and `total_size`; the kernel validates
+/// them before filling the rest.
+///
+/// `ino` is a `u64` on purpose.  A mounted filesystem reports its persistent
+/// on-disk inode there (FerrumFS2 inodes are `u64`); an in-memory node reports
+/// its memfs file id or, failing that, the VFS node index.  Since the node
+/// table widened from a fixed 1024 entries to a dynamically grown one with
+/// `u32` indices, the identity can exceed `u16::MAX`, which is why nothing
+/// here truncates to `u16`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FsMeta {
@@ -1561,8 +1593,19 @@ impl FsMeta {
             flags: 0,
         }
     }
+    /// True when the kernel echoed the header this caller sent, i.e. the
+    /// struct was filled by a kernel that speaks the same layout version.
+    pub fn valid_header(&self) -> bool {
+        self.version == STAT_META_VERSION
+            && self.total_size == core::mem::size_of::<FsMeta>() as u32
+    }
 }
 const _: () = assert!(core::mem::size_of::<FsMeta>() == 80);
+/// `FsMeta.version` this userlib fills in and expects echoed.
+pub const STAT_META_VERSION: u32 = 1;
+/// `FsMeta.flags` request bit: `lstat` semantics (do not follow the final
+/// symlink).  Zero means the historical follow behaviour.
+pub const STAT_META_NOFOLLOW: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1694,6 +1737,13 @@ pub fn spawn_linux(
     unsafe { syscall1(SYS_SPAWN_LINUX, &req as *const SpawnLinuxReq as usize) }
 }
 
+/// List one directory into `out`; returns the entry count.
+///
+/// The kernel fills at most `out.len()` entries and at most
+/// [`READDIR_MAX`] (4096) in one call, in sibling order.  The old kernel cap
+/// was 32 entries, which is smaller than a stock `/bin`, so callers that
+/// wanted the whole directory had to grow the array and retry; the array is
+/// now the only bound a caller normally meets.
 pub fn readdir(path: &[u8], out: &mut [Dirent]) -> isize {
     unsafe {
         syscall4(
@@ -1740,9 +1790,31 @@ pub fn stat_ex(path: &[u8], out: &mut FsStat) -> isize {
 
 /// Extended native metadata (`SYS_STAT_META` 105).  Initializes the versioned
 /// header before the syscall; the kernel fills ino/mode/uid/gid/nlink/times.
+/// Extended native metadata (`SYS_STAT_META` 105).  Initializes the versioned
+/// header before the syscall; the kernel fills ino/mode/uid/gid/nlink/times.
+/// `ino` is a `u64` so a node identity above `u16::MAX` survives.
 pub fn stat_meta(path: &[u8], out: &mut FsMeta) -> isize {
-    out.version = 1;
+    out.version = STAT_META_VERSION;
     out.total_size = core::mem::size_of::<FsMeta>() as u32;
+    out.flags = 0;
+    unsafe {
+        syscall3(
+            SYS_STAT_META,
+            path.as_ptr() as usize,
+            path.len(),
+            out as *mut FsMeta as usize,
+        )
+    }
+}
+
+/// `lstat`-style metadata: classify the final component itself instead of
+/// following a trailing symlink, so `kind == 2` (symlink) is observable.  A
+/// kernel that predates the `STAT_META_NOFOLLOW` request bit rejects the call
+/// with `EINVAL` rather than silently following.
+pub fn lstat_meta(path: &[u8], out: &mut FsMeta) -> isize {
+    out.version = STAT_META_VERSION;
+    out.total_size = core::mem::size_of::<FsMeta>() as u32;
+    out.flags = STAT_META_NOFOLLOW;
     unsafe {
         syscall3(
             SYS_STAT_META,
@@ -2884,6 +2956,12 @@ pub fn futex_requeue(addr: *const u32, addr2: *const u32, nr: u32) -> isize {
     }
 }
 
+/// Maximum descriptors in one `SYS_POLL` array (kernel `NATIVE_POLL_MAX`).
+/// The old kernel bound was 1024; a server-style program with a full
+/// descriptor table hits that, so the kernel now accepts 8192 and copies the
+/// array in 64-entry batches.
+pub const POLL_MAX_FDS: usize = 8192;
+
 /// Maximum descriptors in one registered poll set.
 pub const POLLSET_MAX_FDS: usize = 64;
 
@@ -2891,6 +2969,18 @@ pub const CLOCK_REALTIME: usize = 0;
 pub const CLOCK_MONOTONIC: usize = 1;
 /// Maximum iovec count accepted by `SYS_READV`/`SYS_WRITEV`.
 pub const NATIVE_IOV_MAX: usize = 8;
+/// Maximum bytes per iovec accepted by `SYS_READV`/`SYS_WRITEV` (kernel
+/// `NATIVE_IO_MAX`).  The old kernel bound was 1 MiB, which is smaller than a
+/// single mmap'd file window; the kernel now validates 16 MiB and every
+/// backend still copies in its own bounded inner chunks.
+pub const NATIVE_IOV_LEN_MAX: usize = 16 * 1024 * 1024;
+/// Maximum byte count for one `SYS_READ`/`SYS_WRITE`.
+pub const NATIVE_IO_MAX: usize = 16 * 1024 * 1024;
+/// Maximum entries one `readdir` call can return (kernel `NATIVE_READDIR_MAX`).
+pub const READDIR_MAX: usize = 4096;
+/// Maximum payload of the one-shot `write_file` helper (kernel
+/// `NATIVE_WRITE_FILE_MAX`; it used to be 4096 bytes).
+pub const WRITE_FILE_MAX: usize = 64 * 1024;
 
 /// `struct timespec` for `SYS_CLOCK_GETTIME`.
 #[repr(C)]

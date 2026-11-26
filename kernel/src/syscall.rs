@@ -189,8 +189,39 @@ const NATIVE_POLLSET_FDS: usize = 64;
 /// Per-address-space registered sets.  Small on purpose: a process that needs
 /// more can keep several sets or use `SYS_POLL`.
 const NATIVE_POLLSET_SETS: usize = 4;
-/// `SYS_POLL` accepts at most 1024 descriptors (unchanged from M1).
-const NATIVE_POLL_MAX: usize = 1024;
+/// `SYS_READDIR` fills at most this many entries per call.
+///
+/// The old window was 32 entries, which is smaller than a stock `/bin` (the
+/// initrd ships ~90 programs), so every directory lister silently saw a
+/// prefix.  The native `readdir` call has no directory-offset cookie, so the
+/// window *is* the whole namespace a caller can observe in one pass; it is
+/// therefore sized for the tree, not for the stack: the kernel serializes
+/// entries into a small fixed batch and copies each batch out, so the frame
+/// cost does not grow with the window.  `NATIVE_READDIR_BATCH` is the stack
+/// granularity.
+const NATIVE_READDIR_MAX: usize = 4096;
+const NATIVE_READDIR_BATCH: usize = 32;
+
+/// Native `read`, `write`, `readv` and `writev` accept at most this many
+/// bytes per call (the old cap was 1 MiB).  Every backend already loops in
+/// bounded inner chunks, so this is a length-validation bound, not a buffer
+/// allocation: it exists so a bogus/hostile length fails fast.  16 MiB is
+/// 8x the largest single page-cache object a native program can map and well
+/// below the 64 MiB user window, so no legal buffer can exceed it.
+const NATIVE_IO_MAX: usize = 16 * 1024 * 1024;
+
+/// Hard ceiling on one native `poll` descriptor array.  The old value was
+/// 1024, which a server-style program with a full descriptor table reaches;
+/// entries are copied in 64-descriptor batches, so the frame is constant.
+/// It stays below `fdtable::FD_HARD_MAX` (65536) on purpose: a poll that
+/// large is a throughput problem, not a correctness one, and 8192 is 8x the
+/// old bound while keeping one blocking iteration's work bounded.
+const NATIVE_POLL_MAX: usize = 8192;
+
+/// [`SYS_WRITE_FILE`] whole-file helper bound.  The old 4 KiB cap was smaller
+/// than one editor buffer page; 64 KiB matches `FILE_WRITE_CHUNK`, the size
+/// the descriptor write path already materialises in one VFS transaction.
+const NATIVE_WRITE_FILE_MAX: usize = FILE_WRITE_CHUNK;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -333,13 +364,42 @@ pub struct SysInfo {
     pub _pad: u32,
 }
 
+/// One `SYS_READDIR` entry.
+///
+/// The first native layout (v0) was
+///
+/// ```text
+///   char name[64]; u8 kind; u8 _pad[7]; u64 size;      // 80 bytes
+/// ```
+///
+/// and the kernel always wrote the seven `_pad` bytes as zero.  The node-id
+/// widening reuses that guaranteed-zero region for a layout version and the
+/// VFS node index, so the size (80) and the offsets of `name`, `kind` and
+/// `size` are unchanged: a v0 consumer keeps working and simply never looks
+/// at the new fields, while a v1 consumer can tell the two apart because a v0
+/// kernel reports `version == 0` there.  See docs/SYSCALL_ABI.md.
 #[repr(C)]
 pub struct Dirent {
     pub name: [u8; 64],
+    /// 1 = directory, 0 = anything else.  This is the legacy two-valued
+    /// field; use `SYS_STAT_META`'s `kind` for the full file/directory/
+    /// symlink/other split.
     pub kind: u8,
-    pub _pad: [u8; 7],
+    /// [`DIRENT_VERSION`] on this kernel; 0 from a pre-widen kernel.
+    pub version: u8,
+    pub _pad: [u8; 2],
+    /// VFS node index of this entry, widened from the 16-bit node cache to
+    /// `u32` so it is lossless up to `vfs::MAX_NODES` (2^18).  Stable while
+    /// the entry stays live and never zero for a listed entry.  This is the
+    /// in-memory node id, not the persistent filesystem inode: that one is
+    /// `FsMeta.ino` (`u64`) from `SYS_STAT_META`.
+    pub node: u32,
     pub size: u64,
 }
+/// `Dirent.version` written by this kernel.  `node` is meaningful only when
+/// a reader observes this value (a pre-widen kernel writes 0 there).
+pub const DIRENT_VERSION: u8 = 1;
+const _: () = assert!(core::mem::size_of::<Dirent>() == 80);
 
 #[repr(C)]
 pub struct Stat {
@@ -876,7 +936,7 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
-    if len > 1024 * 1024 {
+    if len > NATIVE_IO_MAX {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
@@ -1316,7 +1376,7 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
-    if len > 1024 * 1024 {
+    if len > NATIVE_IO_MAX {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
@@ -2425,29 +2485,57 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
     if let Err(e) = vfs::check_node_access(dir, vfs::MAY_READ) {
         return crate::mount::errno(e);
     }
-    let max = max.min(32);
-    let mut entries: [Dirent; 32] = [const {
+    let max = max.min(NATIVE_READDIR_MAX);
+    let mut batch: [Dirent; NATIVE_READDIR_BATCH] = [const {
         Dirent {
             name: [0; 64],
             kind: 0,
-            _pad: [0; 7],
+            version: DIRENT_VERSION,
+            _pad: [0; 2],
+            node: 0,
             size: 0,
         }
-    }; 32];
+    }; NATIVE_READDIR_BATCH];
     let mut n = 0usize;
     let mut cur = vfs::first_child(dir);
-    while cur != u16::MAX && n < max {
-        let name = vfs::node_name(cur);
-        let len = name.len().min(63);
-        entries[n].name[..len].copy_from_slice(&name[..len]);
-        entries[n].kind = if vfs::is_dir(cur) { 1 } else { 0 };
-        entries[n].size = vfs::size(cur);
-        n += 1;
-        cur = vfs::next_sibling(cur);
-    }
-    let bytes = core::slice::from_raw_parts(entries.as_ptr() as *const u8, n * core::mem::size_of::<Dirent>());
-    if user::copy_to_user(pml4, buf, bytes).is_err() {
-        return EFAULT;
+    // `node_used` is the width-agnostic end-of-list test: it is false for the
+    // sentinel (`u16::MAX` today, `u32::MAX` after the node-table widen) and
+    // for a slot that was unlinked mid-walk.
+    while vfs::node_used(cur) && n < max {
+        // Fill one bounded batch, then copy it out.  A 4096-entry window is
+        // 320 KiB of `Dirent`, which does not fit the 64 KiB kernel stack
+        // slot; serializing 32 at a time keeps the frame fixed while the
+        // window itself is the caller's array.
+        let mut b = 0usize;
+        while vfs::node_used(cur) && n < max && b < batch.len() {
+            let name = vfs::node_name(cur);
+            let len = name.len().min(63);
+            // The batch array is reused across copies, so each slot's name must
+            // be cleared first: a shorter name after a longer one would
+            // otherwise keep the longer name's tail and every caller that
+            // reads `name` as a string would see a corrupted entry.
+            batch[b].name = [0; 64];
+            batch[b].name[..len].copy_from_slice(&name[..len]);
+            batch[b].kind = if vfs::is_dir(cur) { 1 } else { 0 };
+            batch[b].node = cur as u32;
+            batch[b].size = vfs::size(cur);
+            b += 1;
+            cur = vfs::next_sibling(cur);
+        }
+        if b == 0 {
+            break;
+        }
+        let bytes = core::slice::from_raw_parts(
+            batch.as_ptr() as *const u8,
+            b * core::mem::size_of::<Dirent>(),
+        );
+        let Some(dst) = buf.checked_add((n * core::mem::size_of::<Dirent>()) as u64) else {
+            return EFAULT;
+        };
+        if user::copy_to_user(pml4, dst, bytes).is_err() {
+            return EFAULT;
+        }
+        n += b;
     }
     n as i64
 }
@@ -2482,6 +2570,13 @@ unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
 /// Native extended metadata (`SYS_STAT_META`, 105).  The caller passes a
 /// versioned output struct; the kernel validates its header before filling it
 /// from the VFS `StatInfo`.  Mode includes the file-type bits, as in POSIX.
+///
+/// `kind` is the documented 0 file / 1 directory / 2 symlink / 3 other split:
+/// "other" is any non-regular, non-directory, non-symlink node (character and
+/// block devices, FIFOs, sockets).  The pre-widen code only recognised block
+/// devices as 3 and reported a character device as a regular file, which
+/// contradicted the documented meaning; the classification now follows the
+/// POSIX type bits for every type.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FsMeta {
@@ -2502,6 +2597,12 @@ pub struct FsMeta {
 }
 const _: () = assert!(core::mem::size_of::<FsMeta>() == 80);
 const STAT_META_VERSION: u32 = 1;
+/// `FsMeta.flags` request bit: classify the path's final component itself
+/// instead of following a trailing symlink (`lstat` semantics).  A v1 caller
+/// that leaves `flags` zero keeps the historical follow behaviour, and a
+/// pre-widen kernel rejects the whole request with `EINVAL` rather than
+/// silently following, so the two are never confused.
+const STAT_META_NOFOLLOW: u32 = 1;
 
 unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
     let req: FsMeta = match read_user_struct(out) {
@@ -2510,6 +2611,7 @@ unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
     };
     if req.version != STAT_META_VERSION
         || req.total_size != core::mem::size_of::<FsMeta>() as u32
+        || req.flags & !STAT_META_NOFOLLOW != 0
     {
         return EINVAL;
     }
@@ -2522,7 +2624,11 @@ unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let idx = match vfs::lookup_result(path) {
+    let idx = match if req.flags & STAT_META_NOFOLLOW != 0 {
+        vfs::lookup_nofollow_result(path)
+    } else {
+        vfs::lookup_result(path)
+    } {
         Ok(i) => i,
         Err(crate::mount::Error::Access) => return -13,
         Err(crate::mount::Error::Perm) => return -1,
@@ -2531,14 +2637,21 @@ unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
     let Some(st) = vfs::stat_info(idx) else {
         return ENOENT;
     };
-    let kind = if st.is_dir {
+    // `kind` follows the POSIX file-type bits, then `is_dir`/`is_symlink` as a
+    // fallback for a backing store that reports a bare mode.  A character or
+    // block device is "other" (3), not a regular file: the old code tested
+    // only `0o060000`, so `/dev/null` (0o020666) came back as a file.
+    let kind = if st.is_dir || st.mode & 0o170000 == 0o040000 {
         1
-    } else if st.is_symlink() {
+    } else if st.is_symlink() || st.mode & 0o170000 == 0o120000 {
         2
-    } else if st.mode & 0o170000 == 0o060000 {
-        3
-    } else {
+    } else if st.mode & 0o170000 == 0o100000 || st.mode & 0o170000 == 0 {
+        // A regular file, or a backing store with no type bits at all (the
+        // memfs/initrd fallback reports only permission bits).
         0
+    } else {
+        // Character device, block device, FIFO or socket.
+        3
     };
     let meta = FsMeta {
         version: STAT_META_VERSION,
@@ -2958,7 +3071,7 @@ unsafe fn parse_iovs(pml4: u64, iov_ptr: u64, count: usize) -> Result<[(u64, u64
     for (i, slot) in out.iter_mut().enumerate().take(count) {
         let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
         let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
-        if len > 1024 * 1024 {
+        if len > NATIVE_IO_MAX as u64 {
             return Err(EINVAL);
         }
         if len != 0
@@ -4116,7 +4229,7 @@ unsafe fn sys_clipboard_get(ptr: u64, max: usize) -> i64 {
 }
 
 unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len: usize) -> i64 {
-    if data_len > 4096 {
+    if data_len > NATIVE_WRITE_FILE_MAX {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
@@ -4128,16 +4241,23 @@ unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
-    let buf = init_prefix(&mut raw, data_len);
-    if user::read_user(pml4, data_ptr, buf).is_err() {
+    // The whole-file helper now accepts up to `NATIVE_WRITE_FILE_MAX` (64 KiB),
+    // so the payload is materialised on the heap in one buffer: chunking would
+    // turn one FFS2 COW transaction into sixteen.  This matches the descriptor
+    // write path, which materialises `FILE_WRITE_CHUNK` the same way.
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if buf.try_reserve_exact(data_len).is_err() {
+        return ENOMEM;
+    }
+    buf.resize(data_len, 0);
+    if data_len != 0 && user::read_user(pml4, data_ptr, &mut buf).is_err() {
         return EFAULT;
     }
     let idx = match unsafe { vfs::create_file_result(path) } {
         Ok(i) => i,
         Err(e) => return crate::mount::errno(e),
     };
-    match unsafe { vfs::write_node_result(idx, buf) } {
+    match unsafe { vfs::write_node_result(idx, &buf) } {
         Ok(_) => data_len as i64,
         Err(e) => crate::mount::errno(e),
     }
@@ -5445,11 +5565,10 @@ unsafe fn poll_fd_revents(table: *mut sched::fdtable::FdTable, fd: i32, events: 
 /// pays O(N/64) user copies instead of O(N) and does not re-read the array
 /// when it wakes.  This matches Linux's snapshot-at-entry semantics.
 unsafe fn sys_poll(fds_ptr: u64, nfds: usize, timeout_ms: i64) -> i64 {
-    const MAX_NFDS: usize = 1024;
     /// One user copy in/out per 64 `pollfd` entries instead of two copies per
     /// descriptor.
     const PFD_BATCH: usize = 64;
-    if nfds > MAX_NFDS || (nfds > 0 && fds_ptr == 0) {
+    if nfds > NATIVE_POLL_MAX || (nfds > 0 && fds_ptr == 0) {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
