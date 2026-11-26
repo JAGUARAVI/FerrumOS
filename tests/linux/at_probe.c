@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -73,7 +74,111 @@ int main(void) {
         perror("getrusage");
         fail++;
     } else {
-        printf("RUSAGE-OK\n");
+        printf("RUSAGE-OK maxrss=%ld minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld\n",
+               (long)ru.ru_maxrss, (long)ru.ru_minflt, (long)ru.ru_majflt,
+               (long)ru.ru_nvcsw, (long)ru.ru_nivcsw);
+        // The struct used to be written as 144 zero bytes, so every consumer
+        // (top, time(1), a shell's job accounting) saw a process that had
+        // never faulted, never switched and used no memory.
+        if (ru.ru_maxrss <= 0) {
+            printf("RUSAGE-FAIL maxrss=%ld, expected resident KiB\n",
+                   (long)ru.ru_maxrss);
+            fail++;
+        }
+        // utime+stime must be structurally valid.
+        long long cpu_us = (long long)ru.ru_utime.tv_sec * 1000000
+                         + ru.ru_utime.tv_usec
+                         + (long long)ru.ru_stime.tv_sec * 1000000
+                         + ru.ru_stime.tv_usec;
+        printf("RUSAGE-CPU utime=%ld.%06ld stime=%ld.%06ld\n",
+               (long)ru.ru_utime.tv_sec, (long)ru.ru_utime.tv_usec,
+               (long)ru.ru_stime.tv_sec, (long)ru.ru_stime.tv_usec);
+        if (cpu_us < 0) {
+            printf("RUSAGE-FAIL negative cpu time\n");
+            fail++;
+        }
+    }
+
+    // Force a known number of demand-zero faults instead of hoping for
+    // incidental ones: this kernel faults anonymous mappings lazily, so
+    // touching N fresh pages must add at least N minor faults.  Without this
+    // the fault counters could stay zero forever and the assertion above
+    // would still pass.
+    {
+        const size_t pages = 64;
+        const size_t len = pages * 4096;
+        struct rusage before, after;
+        if (getrusage(RUSAGE_SELF, &before) != 0) {
+            perror("getrusage before fault");
+            fail++;
+        }
+        volatile unsigned char *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            perror("mmap fault probe");
+            fail++;
+        } else {
+            for (size_t i = 0; i < pages; i++) {
+                p[i * 4096] = (unsigned char)i;
+            }
+            if (getrusage(RUSAGE_SELF, &after) != 0) {
+                perror("getrusage after fault");
+                fail++;
+            }
+            long dmin = (long)(after.ru_minflt - before.ru_minflt);
+            long dmaj = (long)(after.ru_majflt - before.ru_majflt);
+            printf("RUSAGE-FAULTS minflt_delta=%ld majflt_delta=%ld\n", dmin, dmaj);
+            if (dmin < (long)pages) {
+                printf("RUSAGE-FAIL minflt_delta=%ld, expected >= %ld demand "
+                       "faults\n", dmin, (long)pages);
+                fail++;
+            }
+            if (dmaj != 0) {
+                printf("RUSAGE-FAIL majflt_delta=%ld for anonymous pages\n", dmaj);
+                fail++;
+            }
+            // A touched page must be resident: maxrss has to cover it.
+            if (after.ru_maxrss <= before.ru_maxrss) {
+                printf("RUSAGE-FAIL maxrss did not grow (%ld -> %ld) after "
+                       "touching %ld pages\n", (long)before.ru_maxrss,
+                       (long)after.ru_maxrss, (long)pages);
+                fail++;
+            }
+            munmap((void *)p, len);
+        }
+    }
+
+    // Context switches: blocking on a short sleep guarantees at least one
+    // voluntary switch.  The old all-zero struct made this unreachable.
+    {
+        struct rusage before, after;
+        if (getrusage(RUSAGE_SELF, &before) != 0) {
+            perror("getrusage before sleep");
+            fail++;
+        }
+        usleep(20000);
+        if (getrusage(RUSAGE_SELF, &after) != 0) {
+            perror("getrusage after sleep");
+            fail++;
+        }
+        long dv = (long)(after.ru_nvcsw - before.ru_nvcsw);
+        printf("RUSAGE-SWITCHES nvcsw_delta=%ld nivcsw=%ld\n",
+               dv, (long)after.ru_nivcsw);
+        if (dv < 1) {
+            printf("RUSAGE-FAIL nvcsw_delta=%ld, expected a voluntary switch "
+                   "while blocked in usleep\n", dv);
+            fail++;
+        }
+    }
+
+    // RUSAGE_CHILDREN must be structurally valid even before a child exits.
+    struct rusage ruc;
+    if (getrusage(RUSAGE_CHILDREN, &ruc) != 0) {
+        perror("getrusage CHILDREN");
+        fail++;
+    } else {
+        printf("RUSAGE-CHILDREN-OK cutime=%ld cstime=%ld\n",
+               (long)ruc.ru_utime.tv_sec, (long)ruc.ru_stime.tv_sec);
     }
 
     struct sysinfo si;

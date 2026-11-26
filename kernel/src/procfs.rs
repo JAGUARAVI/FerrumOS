@@ -452,7 +452,7 @@ fn state_desc(state: u8) -> &'static str {
 /// Count present USER leaf pages in a Linux task's page tables.  Supervisor
 /// identity/kernel/MMIO mappings never carry the USER bit and are skipped, so
 /// this is a real resident-user-page count, not process size.
-unsafe fn count_user_pages(pml4: u64) -> u64 {
+pub(crate) unsafe fn count_user_pages(pml4: u64) -> u64 {
     if pml4 == 0 {
         return 0;
     }
@@ -967,17 +967,31 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
     } else {
         count_user_pages((*t).pml4)
     };
-    let jiffies = (*t).cpu_ticks / 10; // PIT 1 kHz -> Linux 100 Hz ticks
+    // Fields 14/15 and 16/17 carry the user/system split and the reaped-child
+    // totals; 10/12 are the real minor/major fault counts.  A shell that runs
+    // a compile reads these, so reporting one undivided bucket would make
+    // every `times`-style report wrong.
+    let utime = (*t).user_ticks / 10; // PIT 1 kHz -> Linux 100 Hz ticks
+    let stime = (*t).sys_ticks / 10;
+    let cutime = (*t).child_utime / 10;
+    let cstime = (*t).child_stime / 10;
+    // 52 space-separated fields; the 19 `{}` are, in order: pid, comm, state,
+    // ppid, pgrp, session, minflt, majflt, utime, stime, cutime, cstime,
+    // priority, num_threads, vsize, rss, rsslim, exit_signal, start_brk.
     out.line(format_args!(
-        "{} ({}) {} {} {} {} 0 0 0 0 0 0 0 {} {} 0 0 {} 0 {} 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 {} 0 0 0 0 0\n",
+        "{} ({}) {} {} {} {} 0 0 0 {} 0 {} 0 {} {} {} {} {} 0 {} 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 {} 0 0 0 0 0\n",
         (*t).tgid,
         name,
         state_char((*t).state),
         (*t).parent,
         (*t).pgid,
         (*t).session,
-        jiffies,
-        jiffies,
+        (*t).min_flt,
+        (*t).maj_flt,
+        utime,
+        stime,
+        cutime,
+        cstime,
         (*t).priority,
         thread_count(t),
         vma,

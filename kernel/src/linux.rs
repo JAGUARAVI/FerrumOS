@@ -3653,6 +3653,25 @@ pub unsafe fn dump_fault_context(va: u64, ip: u64) {
     }
 }
 
+unsafe fn note_user_fault(major: bool) {
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return;
+    }
+    if major {
+        (*t).maj_flt += 1;
+    } else {
+        (*t).min_flt += 1;
+    }
+}
+
+/// Does this file page already live in the page cache?  Used to classify a
+/// resolved file fault: a cache hit (or a fault-around map of a page another
+/// fault already filled) is minor, a fill from the backing store is major.
+unsafe fn file_page_resident(node: u32, off: u64) -> bool {
+    crate::vfs::pagecache_present(node, off / 4096)
+}
+
 pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
     if error & 4 == 0 { return false; }
     let page = va & !0xfff;
@@ -3666,7 +3685,11 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
             if error & 2 == 0 { return false; }
             let Some(v) = vma_find(pml4, page) else { return false; };
             if !v.writable { return false; }
-            return break_cow_page(pml4, page);
+            let ok = break_cow_page(pml4, page);
+            if ok {
+                note_user_fault(false);
+            }
+            return ok;
         }
         let Some(v) = vma_find(pml4, page) else { return false; };
         if error & 2 != 0 && !v.writable { return false; }
@@ -3680,9 +3703,13 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         }
         if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node) {
             let off = v.file_off.saturating_add(page - v.start);
+            // Classify before the map: a page already resident in the cache is
+            // a minor fault, a fill from the backing store is major.
+            let resident = file_page_resident(v.node, off);
             if map_file_cache_page(
                 pml4, page, v.node, off, v.writable, v.exec, v.shared,
             ) {
+                note_user_fault(!resident);
                 // A kernel write fault (or an instruction write fault) on a
                 // private mapping needs the private copy now; otherwise the
                 // caller would loop on a read-only COW PTE.
@@ -3701,6 +3728,8 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
         if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
         if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
+        // A demand-zero or COW fault never touches the backing store.
+        note_user_fault(false);
         true
     }
 }
@@ -16570,15 +16599,125 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
     }
 }
 
+/// `struct rusage` field offsets for the x86_64 kernel ABI (144 bytes):
+/// `ru_utime`@0, `ru_stime`@16 (each `{ i64 sec; i64 usec }`), `ru_maxrss`@32,
+/// `ru_ixrss`@40, `ru_idrss`@48, `ru_isrss`@56, `ru_minflt`@64, `ru_majflt`@72,
+/// `ru_nswap`@80, `ru_inblock`@88, `ru_oublock`@96, `ru_msgsnd`@104,
+/// `ru_msgrcv`@112, `ru_nsignals`@120, `ru_nvcsw`@128, `ru_nivcsw`@136`.
+const RUSAGE_BYTES: usize = 144;
+const RUSAGE_UTIME: usize = 0;
+const RUSAGE_STIME: usize = 16;
+const RUSAGE_MAXRSS: usize = 32;
+const RUSAGE_MINFLT: usize = 64;
+const RUSAGE_MAJFLT: usize = 72;
+const RUSAGE_NVCSW: usize = 128;
+const RUSAGE_NIVCSW: usize = 136;
+
+/// Write one `timeval` (seconds, microseconds) into a `struct rusage` image.
+fn rusage_put_timeval(ru: &mut [u8], off: usize, ticks: u64) {
+    // `ticks` are PIT milliseconds (1 kHz).  Linux reports whole microseconds.
+    let secs = (ticks / 1000) as i64;
+    let usec = ((ticks % 1000) * 1000) as i64;
+    ru[off..off + 8].copy_from_slice(&secs.to_le_bytes());
+    ru[off + 8..off + 16].copy_from_slice(&usec.to_le_bytes());
+}
+
 fn sys_getrusage(r: &LinuxRegs) -> i64 {
-    // RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1.
-    if r.rdi != 0 && r.rdi != 1 && r.rdi != (-1i64 as u64) {
+    // RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1.  glibc's `who` is a
+    // 32-bit int, so RUSAGE_CHILDREN arrives as 0x0000_0000_FFFF_FFFF rather
+    // than a sign-extended -1; test the low word, as Linux does.
+    let which = r.rdi as i32;
+    if which != 0 && which != 1 && which != -1 {
         return EINVAL as i64;
     }
-    let pml4 = unsafe { (*sched::current()).pml4 };
-    let ru = [0u8; 144];
-    if unsafe { write_user(pml4, r.rsi, &ru) }.is_err() {
-        return EFAULT as i64;
+    let children = which == -1;
+    unsafe {
+        let me = sched::current();
+        if me.is_null() {
+            return EINVAL as i64;
+        }
+        let pml4 = (*me).pml4;
+        let mut ru = [0u8; RUSAGE_BYTES];
+        if children {
+            // Reaped children only, folded into the process leader at
+            // `wait4`.  Linux keys this to the thread group, not the calling
+            // thread.
+            let owner = group_task();
+            if owner.is_null() {
+                return EINVAL as i64;
+            }
+            rusage_put_timeval(&mut ru, RUSAGE_UTIME, (*owner).child_utime);
+            rusage_put_timeval(&mut ru, RUSAGE_STIME, (*owner).child_stime);
+            let rss = (*owner).child_max_rss_pages * (crate::pmm::PAGE / 1024);
+            ru[RUSAGE_MAXRSS..RUSAGE_MAXRSS + 8]
+                .copy_from_slice(&(rss as i64).to_le_bytes());
+            ru[RUSAGE_MINFLT..RUSAGE_MINFLT + 8]
+                .copy_from_slice(&((*owner).child_min_flt as i64).to_le_bytes());
+            ru[RUSAGE_MAJFLT..RUSAGE_MAJFLT + 8]
+                .copy_from_slice(&((*owner).child_maj_flt as i64).to_le_bytes());
+            ru[RUSAGE_NVCSW..RUSAGE_NVCSW + 8]
+                .copy_from_slice(&((*owner).child_nvcsw as i64).to_le_bytes());
+            ru[RUSAGE_NIVCSW..RUSAGE_NIVCSW + 8]
+                .copy_from_slice(&((*owner).child_nivcsw as i64).to_le_bytes());
+        } else {
+            // RUSAGE_SELF sums the whole thread group; RUSAGE_THREAD reports
+            // only the calling thread.  A task's own ticks are the honest
+            // per-thread figures.
+            let (mut utime, mut stime) = (0u64, 0u64);
+            let (mut minflt, mut majflt) = (0u64, 0u64);
+            let (mut nvcsw, mut nivcsw) = (0u64, 0u64);
+            let mut max_rss = 0u64;
+            if which == 1 {
+                utime = (*me).user_ticks;
+                stime = (*me).sys_ticks;
+                minflt = (*me).min_flt;
+                majflt = (*me).maj_flt;
+                nvcsw = (*me).nvcsw;
+                nivcsw = (*me).nivcsw;
+                max_rss = (*me).max_rss_pages;
+            } else {
+                let tgid = (*me).tgid;
+                for i in 0..sched::MAX_TASKS {
+                    let Some(t) = sched::task_mut(i as u32) else { continue };
+                    if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).tgid != tgid {
+                        continue;
+                    }
+                    utime = utime.saturating_add((*t).user_ticks);
+                    stime = stime.saturating_add((*t).sys_ticks);
+                    minflt = minflt.saturating_add((*t).min_flt);
+                    majflt = majflt.saturating_add((*t).maj_flt);
+                    nvcsw = nvcsw.saturating_add((*t).nvcsw);
+                    nivcsw = nivcsw.saturating_add((*t).nivcsw);
+                    max_rss = max_rss.max((*t).max_rss_pages);
+                }
+            }
+            // Sample the live page tables so `ru_maxrss` is at least as large
+            // as what is mapped right now; the walk is the same one
+            // `/proc/<pid>/status` uses.
+            if (*me).pml4 != 0 {
+                let live = crate::procfs::count_user_pages((*me).pml4);
+                if live > max_rss {
+                    max_rss = live;
+                    (*me).max_rss_pages = live;
+                }
+            }
+            rusage_put_timeval(&mut ru, RUSAGE_UTIME, utime);
+            rusage_put_timeval(&mut ru, RUSAGE_STIME, stime);
+            let rss = max_rss * (crate::pmm::PAGE / 1024);
+            ru[RUSAGE_MAXRSS..RUSAGE_MAXRSS + 8]
+                .copy_from_slice(&(rss as i64).to_le_bytes());
+            ru[RUSAGE_MINFLT..RUSAGE_MINFLT + 8]
+                .copy_from_slice(&(minflt as i64).to_le_bytes());
+            ru[RUSAGE_MAJFLT..RUSAGE_MAJFLT + 8]
+                .copy_from_slice(&(majflt as i64).to_le_bytes());
+            ru[RUSAGE_NVCSW..RUSAGE_NVCSW + 8]
+                .copy_from_slice(&(nvcsw as i64).to_le_bytes());
+            ru[RUSAGE_NIVCSW..RUSAGE_NIVCSW + 8]
+                .copy_from_slice(&(nivcsw as i64).to_le_bytes());
+        }
+        if write_user(pml4, r.rsi, &ru).is_err() {
+            return EFAULT as i64;
+        }
     }
     0
 }
@@ -21631,6 +21770,12 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT {
                     let local = ns_raw_to_local_pid(ev.pid as u32);
+                    // Fold the child's final accounting into the process
+                    // leader before the slot is released: `RUSAGE_CHILDREN`
+                    // and `times(2)`'s cutime/cstime are otherwise
+                    // permanently zero, which is what a shell sees when it
+                    // measures a compile.
+                    fold_child_rusage(group_task(), ev.pid);
                     sched::reap(ev.pid);
                     return local as i64;
                 }
@@ -24049,10 +24194,58 @@ impl ItimerState {
 static mut ITIMERS: [ItimerState; sched::MAX_TASKS * admin::ITIMER_COUNT] =
     [const { ItimerState::new() }; sched::MAX_TASKS * admin::ITIMER_COUNT];
 
+/// Fold a reaped child's accounting into its parent.  Must run before
+/// `sched::reap` releases the slot: `RUSAGE_CHILDREN` and `times(2)`'s
+/// `cutime`/`cstime` are otherwise permanently zero, which is what a shell
+/// sees when it measures a compile.  Linux folds the whole thread group, so
+/// every sibling with the child's tgid contributes.
+unsafe fn fold_child_rusage(parent: *mut sched::Task, child: u32) {
+    if parent.is_null() || child as usize >= sched::MAX_TASKS {
+        return;
+    }
+    let Some(lead) = sched::task_mut(child) else { return };
+    if (*lead).used == 0 || (*lead).abi != ABI_LINUX {
+        return;
+    }
+    let tgid = (*lead).tgid;
+    let (mut ut, mut st) = (0u64, 0u64);
+    let (mut minf, mut majf) = (0u64, 0u64);
+    let (mut nv, mut niv) = (0u64, 0u64);
+    let mut maxrss = 0u64;
+    for i in 0..sched::MAX_TASKS {
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).tgid != tgid {
+            continue;
+        }
+        ut = ut.saturating_add((*t).user_ticks);
+        st = st.saturating_add((*t).sys_ticks);
+        minf = minf.saturating_add((*t).min_flt);
+        majf = majf.saturating_add((*t).maj_flt);
+        nv = nv.saturating_add((*t).nvcsw);
+        niv = niv.saturating_add((*t).nivcsw);
+        maxrss = maxrss.max((*t).max_rss_pages);
+    }
+    // The child may already have released its page tables; only sample while
+    // its address space is still alive.
+    if (*lead).pml4 != 0 {
+        let live = crate::procfs::count_user_pages((*lead).pml4);
+        if live > maxrss {
+            maxrss = live;
+        }
+    }
+    (*parent).child_utime = (*parent).child_utime.saturating_add(ut);
+    (*parent).child_stime = (*parent).child_stime.saturating_add(st);
+    (*parent).child_min_flt = (*parent).child_min_flt.saturating_add(minf);
+    (*parent).child_maj_flt = (*parent).child_maj_flt.saturating_add(majf);
+    (*parent).child_nvcsw = (*parent).child_nvcsw.saturating_add(nv);
+    (*parent).child_nivcsw = (*parent).child_nivcsw.saturating_add(niv);
+    (*parent).child_max_rss_pages = (*parent).child_max_rss_pages.max(maxrss);
+}
+
 /// CPU time consumed by one thread group, in 1 ms PIT ticks.  `cpu_ticks`
-/// counts every tick the task was current; FerrumOS does not split user and
-/// kernel time, so this is the process CPU clock used by `times(2)` and
-/// `ITIMER_VIRTUAL`.
+/// counts every tick the task was current, user and kernel together, so this
+/// is the process CPU clock used by `ITIMER_VIRTUAL` and the virtual/process
+/// timers.  `times(2)` and `getrusage` use the split counters instead.
 unsafe fn process_cpu_ticks(owner: u32) -> u64 {
     let mut ticks = 0u64;
     for i in 0..sched::MAX_TASKS {
@@ -24293,12 +24486,27 @@ fn sys_times(r: &LinuxRegs) -> i64 {
     if r.rdi != 0 {
         unsafe {
             let (owner, _) = timer_owner();
-            let utime = process_cpu_ticks(owner) / (1000 / admin::USER_HZ);
+            // Real user/system split plus the reaped-child totals folded in at
+            // `wait4`.  Reporting every tick as user time made `time(1)` and
+            // every build measurement wrong for kernel-heavy work.
+            let (mut utime, mut stime) = (0u64, 0u64);
+            let (mut cutime, mut cstime) = (0u64, 0u64);
+            for i in 0..sched::MAX_TASKS {
+                let Some(t) = sched::task_mut(i as u32) else { continue };
+                if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).tgid != owner {
+                    continue;
+                }
+                utime = utime.saturating_add((*t).user_ticks);
+                stime = stime.saturating_add((*t).sys_ticks);
+                cutime = cutime.saturating_add((*t).child_utime);
+                cstime = cstime.saturating_add((*t).child_stime);
+            }
+            let hz = 1000 / admin::USER_HZ;
             let mut tms = [0u8; admin::TMS_BYTES];
-            tms[0..8].copy_from_slice(&(utime as i64).to_le_bytes());
-            // stime: FerrumOS counts scheduler ticks without a user/kernel
-            // split, so every tick is reported as user time.
-            // cutime/cstime: reaped children are not accumulated.
+            tms[0..8].copy_from_slice(&((utime / hz) as i64).to_le_bytes());
+            tms[8..16].copy_from_slice(&((stime / hz) as i64).to_le_bytes());
+            tms[16..24].copy_from_slice(&((cutime / hz) as i64).to_le_bytes());
+            tms[24..32].copy_from_slice(&((cstime / hz) as i64).to_le_bytes());
             if write_user(pml4, r.rdi, &tms).is_err() {
                 return EFAULT as i64;
             }

@@ -835,10 +835,18 @@ def main() -> int:
             out_at = q.read_until(rb"ferrum:/# ", 120)
             transcript.append(out_at)
             for marker in (b"DIR-OK", b"AT-OK", b"PRCTL-OK", b"RUSAGE-OK",
+                           b"RUSAGE-CPU", b"RUSAGE-CHILDREN-OK",
                            b"SYSINFO-OK", b"AT-PROBE-OK"):
                 if marker not in out_at:
                     failures.append(
                         f"at probe: {marker.decode()} missing; got:\n"
+                        + out_at.decode("utf-8", "replace")[-700:])
+            # A RUSAGE-FAIL or SYSINFO-FAIL line means the probe's own
+            # assertions rejected a fabricated field; surface it explicitly.
+            for bad in (b"RUSAGE-FAIL", b"SYSINFO-FAIL"):
+                if bad in out_at:
+                    failures.append(
+                        f"at probe: {bad.decode()} reported; got:\n"
                         + out_at.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_at):
                 failures.append("at probe did not exit 0")

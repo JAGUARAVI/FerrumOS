@@ -10,9 +10,9 @@
 6	lstat	2	live	sys_stat_path(regs)	link_probe.c,proc_probe.c,sysfs_probe.c	direct:link_probe.c,proc_probe.c,sysfs_probe.c;required-headless	
 7	poll	3	live	sys_poll(regs)	dash_pty_job.c,evdev_probe.c,inotify_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c,select_probe.c,socket_poll_probe.c	direct:dash_pty_job.c,evdev_probe.c,inotify_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c,select_probe.c,socket_poll_probe.c;required-headless	poll/ppoll/pselect6/select over pipes/sockets/tty/evdev/timerfd/signalfd
 8	lseek	3	live	sys_lseek(regs)	data_movement_probe.c,evdev_probe.c,fdtable.c,fileabi_probe.c,pagecache_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c	direct:data_movement_probe.c,evdev_probe.c,fdtable.c,fileabi_probe.c,pagecache_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c;required-headless	
-9	mmap	6	live	sys_mmap(regs)	aslr_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,high_mmap.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,sec_probe.c,vma_fork.c,xproc_memfd.c	direct:aslr_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,high_mmap.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,sec_probe.c,vma_fork.c,xproc_memfd.c;required-headless	private/shared anon+file, MAP_FIXED; no MAP_HUGETLB/MAP_SYNC/memfd sealing
+9	mmap	6	live	sys_mmap(regs)	aslr_probe.c,at_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,high_mmap.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,sec_probe.c,vma_fork.c,xproc_memfd.c	direct:aslr_probe.c,at_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,high_mmap.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,sec_probe.c,vma_fork.c,xproc_memfd.c;required-headless	private/shared anon+file, MAP_FIXED; no MAP_HUGETLB/MAP_SYNC/memfd sealing
 10	mprotect	3	live	sys_mprotect(regs)	demand_mmap.c,firefox_prereq.c,vma_fork.c	direct:demand_mmap.c,firefox_prereq.c,vma_fork.c;required-headless	
-11	munmap	2	live	sys_munmap(regs)	cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,vma_fork.c,xproc_memfd.c	direct:cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,vma_fork.c,xproc_memfd.c;required-headless	
+11	munmap	2	live	sys_munmap(regs)	at_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,vma_fork.c,xproc_memfd.c	direct:at_probe.c,cow_fork.c,data_movement_probe.c,demand_mmap.c,fileabi_probe.c,firefox_prereq.c,io_uring_probe.c,ipc.c,mm_probe.c,pagecache_probe.c,procabi_probe.c,process.c,vma_fork.c,xproc_memfd.c;required-headless	
 12	brk	1	live	sys_brk(regs)	brk_probe.c	direct:brk_probe.c;required-headless	
 13	rt_sigaction	4	live	sys_rt_sigaction(regs)	-	required-headless	
 14	rt_sigprocmask	4	live	sys_rt_sigprocmask(regs)	procabi_probe.c	direct:procabi_probe.c;required-headless	
@@ -99,9 +99,9 @@
 95	umask	1	live	sys_umask(regs)	perm_probe.c	direct:perm_probe.c;required-headless	
 96	gettimeofday	2	live	sys_gettimeofday(regs)	admin_probe.c,timer_probe.c	direct:admin_probe.c,timer_probe.c	
 97	getrlimit	2	live	sys_getrlimit(regs)	-	-	RLIMIT_NOFILE live, RLIMIT_STACK fixed 8 MiB; others EINVAL
-98	getrusage	2	live	sys_getrusage(regs)	at_probe.c	direct:at_probe.c;required-headless	
+98	getrusage	2	live	sys_getrusage(regs)	at_probe.c	direct:at_probe.c;required-headless	real utime/stime from the per-task user/system tick split, maxrss from a page-table walk, minflt/majflt and nvcsw/nivcsw per task; RUSAGE_CHILDREN folds at wait4; ixrss/idrss/isrss/nswap/inblock/oublock/msgsnd/msgrcv/nsignals are zero (no such accounting)
 99	sysinfo	1	live	sys_sysinfo(regs)	at_probe.c,cow_fork.c,demand_mmap.c,pagecache_probe.c,vma_fork.c	direct:at_probe.c,cow_fork.c,demand_mmap.c,pagecache_probe.c,vma_fork.c;required-headless	
-100	times	1	live	sys_times(regs)	admin_probe.c	direct:admin_probe.c	PIT uptime and thread-group cpu_ticks; all ticks reported as utime (no user/kernel split); cutime/cstime not accumulated
+100	times	1	live	sys_times(regs)	admin_probe.c	direct:admin_probe.c	PIT uptime plus the real per-task user/system tick split; cutime/cstime accumulate at wait4
 101	ptrace	4	live	sys_ptrace(regs)	-	-	TRACEME/ATTACH/CONT/SYSCALL/KILL/DETACH, peek/poke, GETREGS/SETREGS, GETSIGINFO, TRACESYSGOOD/EXEC/EXITKILL; no SEIZE/INTERRUPT/single-step/FPU/regset/fork-autoattach
 102	getuid	0	live	sys_getuid(regs)	ipc.c,perm_probe.c,procabi_probe.c,sec_probe.c,seccomp_probe.c	direct:ipc.c,perm_probe.c,procabi_probe.c,sec_probe.c,seccomp_probe.c;required-headless	classic DAC credentials; capability sets exist but do not gate getuid
 103	syslog	3	live	sys_syslog(regs)	admin_probe.c	direct:admin_probe.c	READ/READ_ALL/READ_CLEAR over the 16 KiB console dmesg ring plus SIZE_UNREAD/SIZE_BUFFER; READ is non-blocking with a snapshot cursor; CLEAR and CONSOLE_* ENOSYS (the console ring has no clear/loglevel API); empty on a pure-serial boot
@@ -202,7 +202,7 @@
 198	lremovexattr	2	live	sys_removexattr_common(regs, false)	-	-	
 199	fremovexattr	2	live	sys_fremovexattr(regs)	-	-	
 200	tkill	2	live	sys_tkill(regs)	procabi_probe.c	direct:procabi_probe.c	thread-directed send; SI_TKILL; shared process-wide siginfo queue
-201	time	1	live	sys_time(regs)	time_probe.c	direct:time_probe.c	
+201	time	1	live	sys_time(regs)	at_probe.c,time_probe.c	direct:at_probe.c,time_probe.c	
 202	futex	6	live	sys_futex(regs)	-	required-headless	WAIT/WAKE/WAIT_BITSET/WAKE_BITSET/REQUEUE/CMP_REQUEUE; robust wakes; no PI/requeue-PI/NUMA
 203	sched_setaffinity	3	live	sys_sched_setaffinity(regs)	statx_probe.c	direct:statx_probe.c	accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)
 204	sched_getaffinity	3	live	sys_getaffinity(regs)	firefox_prereq.c	direct:firefox_prereq.c;required-headless	reports the single CPU 0 mask

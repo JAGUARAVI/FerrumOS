@@ -244,6 +244,38 @@ pub struct Task {
     pub ticks_left: u32,
     pub quantum: u32,
     pub cpu_ticks: u64,
+    /// PIT ticks (1 kHz) this task spent in ring 3 and in ring 0.  The timer
+    /// interrupt splits them from the interrupted CS, which is what lets
+    /// `getrusage`, `times(2)` and `/proc/<pid>/stat` report a real
+    /// utime/stime pair instead of one undivided bucket.
+    pub user_ticks: u64,
+    pub sys_ticks: u64,
+    /// Page faults taken by this task.  A fault the kernel resolved by
+    /// filling from the backing store through the page cache is major; every
+    /// other resolved fault (demand-zero, COW copy, fault-around hit) is
+    /// minor.
+    pub min_flt: u64,
+    pub maj_flt: u64,
+    /// Voluntary (gave up the CPU by blocking) and involuntary (preempted by
+    /// the scheduler tick) context switches, as `getrusage` reports them.
+    pub nvcsw: u64,
+    pub nivcsw: u64,
+    /// Highest resident-user-page count ever sampled for this task.  RSS is
+    /// sampled where the page tables are already walked (rusage, `/proc`
+    /// status/statm, exit), so this is a real observation rather than an
+    /// invented constant; a spike between two samples is not captured.
+    pub max_rss_pages: u64,
+    /// Reaped-child totals folded into this task at `wait4`.  Linux keeps the
+    /// same accumulators for `RUSAGE_CHILDREN` and `times(2)`'s `cutime`/
+    /// `cstime`; without them a shell that runs a compile sees zero child CPU
+    /// time no matter how much work its children did.
+    pub child_utime: u64,
+    pub child_stime: u64,
+    pub child_min_flt: u64,
+    pub child_maj_flt: u64,
+    pub child_nvcsw: u64,
+    pub child_nivcsw: u64,
+    pub child_max_rss_pages: u64,
     pub wake_tick: u64,
     pub rsp: u64,
     pub kernel_stack_top: u64,
@@ -402,6 +434,20 @@ impl Task {
             ticks_left: 0,
             quantum: 10,
             cpu_ticks: 0,
+            user_ticks: 0,
+            sys_ticks: 0,
+            min_flt: 0,
+            maj_flt: 0,
+            nvcsw: 0,
+            nivcsw: 0,
+            max_rss_pages: 0,
+            child_utime: 0,
+            child_stime: 0,
+            child_min_flt: 0,
+            child_maj_flt: 0,
+            child_nvcsw: 0,
+            child_nivcsw: 0,
+            child_max_rss_pages: 0,
             wake_tick: 0,
             rsp: 0,
             kernel_stack_top: 0,
@@ -1038,6 +1084,11 @@ pub unsafe fn schedule() {
     let mut no_switch = false;
     {
         let _g = SCHED_LOCK.lock();
+        // Capture the state the task gave up the CPU in.  A task that blocked
+        // or slept switched voluntarily (`nvcsw`); one that was still runnable
+        // when the tick preempted it did not (`nivcsw`).  `getrusage`, `times`
+        // and `/proc/<pid>/status` report the pair.
+        let prev_state = (*prev).state;
         if (*prev).state == TASK_RUNNING {
             (*prev).state = TASK_READY;
         }
@@ -1054,6 +1105,15 @@ pub unsafe fn schedule() {
             pc.pending.store(ptr::null_mut(), Ordering::Release);
             no_switch = true;
         } else {
+            // Only a real context switch retires the counters; a wakeup that
+            // reschedules the same task is not a switch.
+            if (*prev).used != 0 {
+                if prev_state == TASK_RUNNING || prev_state == TASK_READY {
+                    (*prev).nivcsw += 1;
+                } else {
+                    (*prev).nvcsw += 1;
+                }
+            }
             (*next).state = TASK_RUNNING;
             (*next).on_cpu = cpu as i8;
             pc.current.store(next, Ordering::Release);
@@ -1257,6 +1317,14 @@ pub fn on_tick(frame: &mut TrapFrame) {
             pc.task_ticks.fetch_add(1, Ordering::Relaxed);
         }
         (*t).cpu_ticks += 1;
+        // Split the tick by the privilege level the timer interrupted.  The
+        // idle task and kernel threads only ever take kernel ticks, so this is
+        // the user/system split `getrusage` and `times(2)` report.
+        if frame.is_user() {
+            (*t).user_ticks += 1;
+        } else {
+            (*t).sys_ticks += 1;
+        }
         if frame.is_user() {
             if (*t).ticks_left > 0 {
                 (*t).ticks_left -= 1;
@@ -1453,6 +1521,20 @@ unsafe fn init_task(
     (*t).ticks_left = quantum;
     (*t).quantum = quantum;
     (*t).cpu_ticks = 0;
+    (*t).user_ticks = 0;
+    (*t).sys_ticks = 0;
+    (*t).min_flt = 0;
+    (*t).maj_flt = 0;
+    (*t).nvcsw = 0;
+    (*t).nivcsw = 0;
+    (*t).max_rss_pages = 0;
+    (*t).child_utime = 0;
+    (*t).child_stime = 0;
+    (*t).child_min_flt = 0;
+    (*t).child_maj_flt = 0;
+    (*t).child_nvcsw = 0;
+    (*t).child_nivcsw = 0;
+    (*t).child_max_rss_pages = 0;
     (*t).wake_tick = 0;
     (*t).rsp = 0;
     (*t).entry = 0;
