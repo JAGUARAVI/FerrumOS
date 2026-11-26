@@ -1354,7 +1354,7 @@ unsafe fn load_segment_at(
     // mprotect on text/data split the region instead of leaving stale state.
     if !vma_add(Vma {
         used: true, readable: true, writable, exec, shared: false, kind: VMA_ANON,
-        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0,
+        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -1390,7 +1390,7 @@ unsafe fn map_stack(pml4: u64, base: u64) -> Result<(), i32> {
         used: true, readable: true, writable: true, exec: false, shared: false,
         kind: VMA_STACK,
         pml4, start: base, end: base + STACK_SIZE,
-        file_off: 0, size: 0, node: 0, ra_flags: 0,
+        file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -3287,7 +3287,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
             let ok = vma_add(Vma {
                 used: true, readable: true, writable: true, exec: false,
                 shared: false, kind: VMA_ANON, pml4, start: brk_start, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0,
+                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
             });
             if !ok {
                 mm_unmap_pages(pml4, old_end, end);
@@ -3340,6 +3340,10 @@ struct Vma {
     start: u64, end: u64, file_off: u64, size: u64, node: u32,
     /// `VMA_RA_*` advice; advisory and applied to the whole VMA.
     ra_flags: u8,
+    /// `PR_SET_VMA_ANON_NAME` label, NUL-padded.  Firefox labels its
+    /// anonymous mappings for `about:memory`; the label is surfaced in
+    /// `/proc/<pid>/maps` and nowhere else, so a bounded field is enough.
+    anon_name: [u8; 16],
 }
 /// Per-address-space VMA metadata, heap-backed and sorted by `start`.
 ///
@@ -3352,6 +3356,29 @@ struct Vma {
 /// with the last address-space reference, so process churn cannot leak VMA
 /// metadata.  The vector is kept sorted and non-overlapping so a fault
 /// lookup is a binary search rather than a machine-wide linear scan.
+/// Longest `PR_SET_VMA_ANON_NAME` label, NUL excluded.  Long enough for
+/// Gecko's labels ("js-main-runtime", "shared-memory") and short enough that
+/// 65,530 VMAs do not each pay a heap allocation for a label nobody set.
+const VMA_ANON_NAME_MAX: usize = 16;
+
+/// Record a label on the VMA that owns `va`.  Labels are advisory metadata:
+/// a failure to find the VMA is not an error here because the caller already
+/// validated the range.
+unsafe fn vma_set_anon_name(pml4: u64, start: u64, end: u64, name: &[u8]) {
+    let _g = VMA_LOCK.lock();
+    if let Some(si) = vma_space_pos(pml4) {
+        for v in VMA_SPACES[si].vmas.iter_mut() {
+            if v.start == start && v.end == end {
+                v.anon_name = [0; VMA_ANON_NAME_MAX];
+                let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                let n = n.min(VMA_ANON_NAME_MAX - 1);
+                v.anon_name[..n].copy_from_slice(&name[..n]);
+                return;
+            }
+        }
+    }
+}
+
 const VMA_MAX_PER_SPACE: usize = 65530;
 
 struct VmaSpace {
@@ -4319,7 +4346,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 file_off: off,
                 size: len,
                 node: id as u32,
-                ra_flags: 0,
+                ra_flags: 0, anon_name: [0; 16],
             });
             if !tracked {
                 mm_unmap_pages((*t).pml4, base, end);
@@ -4333,22 +4360,22 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             vma_add(Vma { used: true, readable, writable, exec,
                 shared: flags & MAP_SHARED != 0, kind: VMA_FILE,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: n, ra_flags: 0 })
+                file_off: off, size: file_size, node: n, ra_flags: 0, anon_name: [0; 16] })
         } else if track_memfd {
             let id = memfd.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: id as u32, ra_flags: 0 })
+                file_off: off, size: file_size, node: id as u32, ra_flags: 0, anon_name: [0; 16] })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0 })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16] })
         } else if anon {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON,
                 pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0 })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16] })
         } else {
             true
         };
@@ -4722,7 +4749,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             used: true, readable: new_read, writable: new_write, exec: new_exec,
             shared: vma_src.map(|v| v.shared).unwrap_or(false),
             kind: new_kind, pml4, start: dst, end: dst + new_len,
-            file_off, size, node, ra_flags: 0,
+            file_off, size, node, ra_flags: 0, anon_name: [0; 16],
         });
         if !vma_ok {
             return ENOMEM as i64;
@@ -5640,7 +5667,19 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
 
 fn sys_openat(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    unsafe { do_open(pml4, r.rdi as i32, r.rsi, r.rdx, r.r10) }
+    let ret = unsafe { do_open(pml4, r.rdi as i32, r.rsi, r.rdx, r.r10) };
+    // A failed open in a content process is worth naming by path: the
+    // window-page load aborts with a bare NS_ERROR_FAILURE, and "which file
+    // could not be opened" is the one fact the Gecko log does not give.
+    if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 192];
+        if let Ok(n) = unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+            if let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) {
+                crate::kprintln!("ipc-diag open-fail errno={} path={}", -ret, path);
+            }
+        }
+    }
+    ret
 }
 
 /// `openat2(2)`: decode `struct open_how { u64 flags; u64 mode; u64 resolve; }`
@@ -6520,7 +6559,13 @@ pub(crate) fn proc_emit_maps(
         let x = if v.exec { 'x' } else { '-' };
         let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
         let mut pb = [0u8; 192];
-        let name: &str = if v.kind == VMA_STACK {
+        // An explicit PR_SET_VMA_ANON_NAME label wins: it is what the owner
+        // asked to be called, and `about:memory` looks for exactly that.
+        let name: &str = if v.anon_name[0] != 0 {
+            let len = v.anon_name.iter().position(|&b| b == 0)
+                .unwrap_or(v.anon_name.len());
+            core::str::from_utf8(&v.anon_name[..len]).unwrap_or("[anon]")
+        } else if v.kind == VMA_STACK {
             "[stack]"
         } else if v.kind == VMA_FILE {
             let n = crate::vfs::path_string(v.node, &mut pb);
@@ -14745,6 +14790,58 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
             }
             if unsafe { write_user(pml4, r.rsi, &name) }.is_err() {
                 return EFAULT as i64;
+            }
+            0
+        }
+        PR_SET_VMA => {
+            // `PR_SET_VMA(PR_SET_VMA_ANON_NAME, start, len, name)` labels a
+            // range for `about:memory` and `/proc/<pid>/maps`.  Returning
+            // EINVAL (as the catch-all did) is wrong twice over: Linux
+            // accepts it, and Gecko maps an unrecognised errno to bare
+            // NS_ERROR_FAILURE -- the exact code the window-page load aborts
+            // with, 92 times per run.
+            //
+            // The label is a real, recorded attribute here, not a no-op: it
+            // is stored on the VMA and printed in `maps`, so a caller can
+            // read back what it set.  A name that does not fit the field is
+            // rejected rather than silently truncated, because a truncated
+            // label is a different label.
+            const PR_SET_VMA_ANON_NAME: u64 = 0;
+            if r.rsi != PR_SET_VMA_ANON_NAME {
+                return EINVAL as i64;
+            }
+            let start = r.rdx;
+            let len = r.r10;
+            if len == 0 || start.checked_add(len).is_none() {
+                return EINVAL as i64;
+            }
+            let mut raw = [0u8; VMA_ANON_NAME_MAX];
+            if r.r8 != 0 {
+                if unsafe { copy_from_user(pml4, r.r8, &mut raw) }.is_err() {
+                    return EFAULT as i64;
+                }
+                if !raw.contains(&0) {
+                    return ENAMETOOLONG as i64;
+                }
+            }
+            unsafe {
+                let pml4t = (*task).pml4;
+                let end = start + len;
+                let mut va = start & !0xfff;
+                while va < end {
+                    match vma_find(pml4t, va) {
+                        Some(v) => {
+                            vma_set_anon_name(pml4t, v.start, v.end, &raw);
+                            va = v.end.max(va + 4096);
+                        }
+                        None => {
+                            // Linux also reports EINVAL for a range with no
+                            // VMA; skipping it would claim a label that was
+                            // never recorded.
+                            return EINVAL as i64;
+                        }
+                    }
+                }
             }
             0
         }
