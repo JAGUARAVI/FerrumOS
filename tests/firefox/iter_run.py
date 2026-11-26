@@ -65,11 +65,18 @@ def main() -> int:
     ap.add_argument("--stage", default="window-page",
                     choices=["window", "window-page"])
     ap.add_argument("--base", default=os.path.join(BUILD, "firefox-window-bios.img"))
+    ap.add_argument("--kernel", default="",
+                    help="kernel.bin to inject (default build/kernel.bin).  "
+                         "Developer A/B only: it lets a run compare this "
+                         "tree against another tree's kernel without "
+                         "rebuilding the 2 GiB image.")
     ap.add_argument("--settle", default="")
     ap.add_argument("--timeout", default="600")
     a = ap.parse_args()
 
     kernel = os.path.join(BUILD, "kernel.bin")
+    if a.kernel:
+        kernel = a.kernel
     launcher = os.path.join(BUILD, "diskbin", "moz-launch")
     if not os.path.exists(kernel):
         print("iter_run: missing build/kernel.bin; run make", file=sys.stderr)

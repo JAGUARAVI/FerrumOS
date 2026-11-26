@@ -824,6 +824,52 @@ WINDOW_SANDBOX_LOG_MARKERS = (
 )
 
 
+def gfx_log_names(listing: bytes) -> list:
+    """Return the MOZ_LOG files Gecko wrote, whatever it named them.
+
+    `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log` is a *template*, not a filename:
+    NSPR appends `.<process-type>-<n>.moz_log` and leaves the `%PID%` token in
+    place when it cannot expand it, so the real names look like
+    `gfx--main.3%.log.moz_log` / `gfx--child.48%.log.child-1.moz_log`.  An
+    anchored `gfx-main.<pid>.log` pattern therefore matched nothing and the
+    parent's 33 KB log was thrown away.  Accept any directory entry that starts
+    with the template prefix and carries NSPR's `.moz_log` suffix.
+    """
+    return [n for n in re.findall(rb"gfx-[^\s/]*\.moz_log", listing)]
+
+
+def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
+    """Copy Gecko's per-process MOZ_LOG files out of the guest.
+
+    Diagnostic-only (`FERRUM_FIREFOX_PAGE_GFXLOG=1`), and deliberately called
+    on both the PASS and the FAIL path: a failing run is the one whose log is
+    needed.  The guest shell has no `;` separator, and the shell prompt is not
+    a safe terminator - it appears in the echoed `cat` command line while the
+    compositor keeps printing `WAYLAND-COMMIT` lines from another task, which
+    truncated the log to the command echo.  Read until an explicit `echo`
+    marker instead; it can only appear after the file.
+    """
+    q.send("ls /tmp/cache")
+    q.send("echo GFX-LS-END")
+    listing = q.read_until(b"GFX-LS-END", 30)
+    serial += listing
+    logs = {}
+    for i, raw in enumerate(gfx_log_names(listing)[:6]):
+        name = raw.decode("ascii", "replace")
+        end = b"GFX-LOG-END-%d" % i
+        q.send(f"cat /tmp/cache/{name}")
+        q.send(f"echo {end.decode()}")
+        text = q.read_until(end, 120)
+        serial += text
+        body = text.decode("utf-8", "replace")
+        if len(body) > 32:
+            logs[name] = body[-120000:]
+    if logs:
+        report["gfx_logs"] = logs
+        # Keep the legacy single-file key for the largest log too.
+        report["gfx_log"] = max(logs.items(), key=lambda kv: len(kv[1]))[1]
+
+
 def window_launch_cmd(url: str, singleprocess: bool = False,
                       nosandbox: bool = False, gfxlog: bool = False,
                       ipcdiag: bool = False) -> str:
@@ -1658,15 +1704,8 @@ def run_window_stage(image: str, timeout: float,
         if os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
             # Diagnostic-only: pull Gecko's graphics log out of the guest so a
             # failing run explains itself instead of just reporting blank
-            # pixels.
-            for path in ("/tmp/cache/gfx.log", "/tmp/gfx.log"):
-                q.send(f"cat {path}")
-                gfx = q.read_until(SHELL_PROMPT, 120)
-                serial += gfx
-                text = gfx.decode("utf-8", "replace")
-                if "does not exist" not in text and len(text) > 200:
-                    report["gfx_log"] = text[-200000:]
-                    break
+            # pixels.  See harvest_gfx_logs for the naming/termination rules.
+            harvest_gfx_logs(q, serial, report)
         report.pop("page_last_error", None)
         report["pixels"] = proof
         report["png"] = png_path
@@ -1678,6 +1717,13 @@ def run_window_stage(image: str, timeout: float,
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
         report["error"] = f"{type(e).__name__}: {e}"
+        if os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
+            # Diagnostic-only: a failing run is exactly the one whose log is
+            # needed, so harvest it here as well as on the PASS path.
+            try:
+                harvest_gfx_logs(q, serial, report)
+            except Exception as log_fail:  # noqa: BLE001
+                report["gfx_log_error"] = str(log_fail)
         try:
             regs = q.hmp("info registers")
             report["monitor"] = regs

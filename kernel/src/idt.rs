@@ -320,8 +320,25 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         if vector == 14 && crate::linux::handle_user_page_fault(cr2, f.error) {
             return;
         }
+        // Map every exception that has a Linux signal identity.  #PF was
+        // missing, so a user page fault (a MOZ_CRASH null store, a bad
+        // pointer) fell through to the synthetic thread exit below instead of
+        // becoming SIGSEGV: `wait4` saw a plain exit, no signal was reported,
+        // and only the faulting thread died.  That is precisely how a
+        // multi-threaded content renderer can vanish while its process stays
+        // "runnable" forever.  #DF/#TS/#SS/#MF/#VE have no portable Linux
+        // signal identity of their own here, so they keep the diagnostic exit.
         let sig = match vector {
-            0 => 8, 4 => 4, 6 => 4, 8 => 8, 11 => 11, 13 => 11, 16 => 8, 19 => 4, _ => 0,
+            0 => 8,   // #DE -> SIGFPE
+            4 => 4,   // #OF -> SIGILL
+            6 => 4,   // #UD -> SIGILL
+            8 => 8,   // #DF -> SIGFPE (not recoverable, kept for completeness)
+            11 => 11, // #NP -> SIGSEGV
+            13 => 11, // #GP -> SIGSEGV
+            14 => 11, // #PF -> SIGSEGV
+            16 => 8,  // #MF -> SIGFPE
+            19 => 4,  // #XM -> SIGILL
+            _ => 0,
         };
         if sig != 0 && crate::linux::deliver_user_fault(f, sig) {
             return;

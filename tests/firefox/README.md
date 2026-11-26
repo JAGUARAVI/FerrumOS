@@ -319,17 +319,55 @@ harness boots a sparse copy).  The serial transcript contains the full command,
 the profile `user.js` marker and compositor markers; the QMP pixel result is
 in `window-map.json` and `window-map.png`.
 
-### Local page inside the window (window-page, opt-in, 2026-11-25)
+### Local page inside the window (window-page, opt-in)
 
-**Status: PASS** on the same q35 BIOS + virtio-gpu + virtio-tablet QEMU TCG
-path.  The non-headless Firefox 160.0.1 process loads
-`file:///disk/window-page.html` and paints the local page inside the mapped
-toplevel at full brightness.
+**Status: FAIL under e10s on current main (measured 2026-11-26); the page
+itself renders.**  The 2026-11-25 PASS below was taken when the kernel forced
+`MOZ_DISABLE_CONTENT_SANDBOX=1` + `MOZ_FORCE_DISABLE_E10S=1` for every Firefox
+launch, i.e. in-process; its log contains no `Sandbox:` lines, no
+`[Child ...]` lines and no content process.  It therefore does not prove the
+current gate, which runs the default sandboxed multi-process launch.
+
+Same image, same kernel, same fixture, four launches:
+
+| Launch | Result |
+|---|---|
+| default (e10s + level-3 content sandbox) — the gate | **FAIL**: 0 red / 0 green / 0 blue px |
+| e10s, sandbox disabled (`FERRUM_FIREFOX_PAGE_NOSANDBOX=1`) | **FAIL**: 0/0/0 px |
+| text-free fixture under e10s (`FERRUM_FIREFOX_PAGE_MINIMAL=1`) | **FAIL**: 0/0/0 px |
+| single-process (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, diagnostic) | **PASS**: 18.07 / 18.01 / 18.07 %, 20,386 text px |
+
+A newer local `main` kernel (10 unpublished commits, including the 256 MiB
+memfd display-surface change) fails identically, so this is not one of those
+gaps.  The sandbox is not the blocker: it fails the same way with the sandbox
+off.  Fonts are not the blocker either — the committed **PASS** for the
+sandboxed multi-process `about:blank` window
+(`evidence-2026-11-25-sandbox/window-map.log`) carries the same
+`no fonts - init: 1 fonts: 7 loader: 0` annotation and the same
+`libxul.so` `#PF` (`fileoff 0x6f1de45`, `cr2=0x0`), and the font-free fixture
+also paints 0 px.
+
+What the compositor *does* receive (from `--ferrum-gfxlog`, Gecko's own
+`WebRenderBridgeParent` module): the root chrome pipeline (`1300000000`,
+`root 1`, 17× `RecvSetDisplayList`) and one non-root pipeline (`1500000000`,
+`root 0`) with a `RecvSetDisplayList`.  So display lists do cross; what is
+missing is the page's own frame on the visible surface.
+
+To reproduce the green render without it being a gate pass:
+
+```sh
+FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1 \
+  python3 tests/firefox/iter_run.py --stage window-page
+```
+
+The fixture, QMP checks and documented 2026-11-25 measurements are unchanged
+and are kept below as the single-process result.
 
 `tests/firefox/window-page.html` is injected as `/window-page.html` by
 `window_image.py`.  It is a 30vh `#ffffff` band with a 44px black heading
 (`FERRUM LOCAL WINDOW PAGE M1`) above three equal `#d00000` / `#00a000` /
-`#0000d0` blocks at 70vh, with no external resource.  This run's QMP proof:
+`#0000d0` blocks at 70vh, with no external resource.  The 2026-11-25 run's QMP
+proof (single-process launch):
 
 | Check | Required | Measured |
 |---|---|---|
@@ -360,6 +398,25 @@ Its subdialog content does not paint on the M1 compositor; without the bypass
 only `#window-modal-dialog::backdrop` (50% black) remains over the page.  If
 that regresses, the page checker reports "half intensity" and names the
 backdrop rather than silently accepting a dim window.
+
+#### Diagnostics (off by default)
+
+All three are opt-in and none is used by a gate:
+
+| Variable | Effect |
+|---|---|
+| `FERRUM_FIREFOX_PAGE_GFXLOG=1` | `moz-launch --ferrum-gfxlog` sets Gecko `MOZ_LOG=WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5` and `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log`; the harness harvests the per-process files on PASS *and* FAIL |
+| `FERRUM_FIREFOX_PAGE_IPCDIAG=1` | `moz-launch --ferrum-ipcdiag` arms the kernel's bounded `FERRUM_LINUX_IPC_DIAG` tracing |
+| `FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1` / `_NOSANDBOX=1` / `_MINIMAL=1` | the A/B launches in the table above; never a gate pass |
+
+`MOZ_LOG_FILE` with a `%PID%` token is a *template*: NSPR leaves the token
+unexpanded and appends its own suffix, so the files are named
+`gfx--main.3%.log.moz_log` / `gfx--child.54%.log.child-2.moz_log`.  The
+harvester therefore matches `gfx-*.moz_log` instead of an anchored
+`gfx-main.<pid>.log`, and it terminates each `cat` with an explicit
+`echo GFX-LOG-END-n` rather than the shell prompt, because the prompt appears
+in the echoed command line and the compositor keeps printing
+`WAYLAND-COMMIT` lines from another task.
 
 Committed evidence: `tests/firefox/evidence-2026-11-25/window-page.{png,log,json}`.
 

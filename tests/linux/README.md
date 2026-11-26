@@ -42,6 +42,7 @@ Related gates that are not part of `make test-linux`:
 |---|---|
 | glibc pthreads, clone/futex/TLS | `make test-threads` |
 | fork/exec/wait4/signals/epoll/eventfd/timerfd | `python3 tests/linux/process_test.py` |
+| user fault → Linux signal (incl. `#PF` → SIGSEGV) | `python3 tests/linux/fault_signal_test.py` |
 | PIE dash pipelines/redirection/external applets | `python3 tests/linux/dash_test.py` |
 | controlling PTY + job control | `make test-ptyjob`, `make test-dash-job` |
 | native parent -> Linux child bridge | `make test-native-linux` |

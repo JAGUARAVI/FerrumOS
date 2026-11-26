@@ -18482,10 +18482,52 @@ pub unsafe fn on_task_exit(tgid: u32, sid: u32, thread: u8) {
     let _ = crate::pty::hangup_for_session(sid);
 }
 
+/// Linux `complete_signal` semantics: a fatal default action terminates the
+/// whole thread group, not just the thread that happened to take the fault.
+///
+/// The `terminate_current` path is shared by `sys_tgkill`/`kill(2)` deliveries
+/// of an unhandled fatal signal and by the exception handler's user-fault
+/// fallback.  Firefox's multi-threaded content process is the workload that
+/// makes the distinction visible: a render thread that dies alone leaves the
+/// group leader runnable and the IPC channel alive, so the UI process waits
+/// forever for a frame that can no longer be produced.  Linux instead marks
+/// the group dead and every sibling stops at its next signal check.
+///
+/// `kill_group` already stops the siblings; the caller still has to drop its
+/// own thread through `exit_current(0, false)` (which marks this slot a
+/// non-leader zombie).  `FERRUM_LINUX_SIGNAL_DIAG=1` echoes each such kill so
+/// a serial transcript names the signal and the group.
 unsafe fn terminate_current(sig: u64) -> ! {
     let t = sched::current();
     (*t).exit_sig = sig as u8;
+    if ipc_diag_enabled() {
+        crate::kprintln!(
+            "ipc-diag fatal sig={} pid={} tgid={} comm={} group_exit",
+            sig, (*t).id, (*t).tgid,
+            core::str::from_utf8(&(*t).name).unwrap_or("?"));
+    }
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    kill_thread_group_sig(tgid, gen, sig);
     exit_current(0, false)
+}
+
+/// Linux `complete_signal`: an unhandled default-fatal signal terminates the
+/// process, not the one thread that received it.  `sched::kill_group` marks
+/// every sibling a zombie but leaves `exit_sig` unset, so a waiter would see a
+/// plain exit instead of `WIFSIGNALED`; stamp the signal on the victims here.
+unsafe fn kill_thread_group_sig(tgid: u32, gen: u32, sig: u64) {
+    let me = sched::current();
+    sched::kill_group(tgid, gen, 128 + sig as i32);
+    for i in 0..sched::MAX_TASKS {
+        let Some(p) = sched::task_mut(i as u32) else { continue };
+        if p == me || (*p).used == 0 || (*p).tgid != tgid || (*p).group_gen != gen {
+            continue;
+        }
+        if (*p).state == sched::TASK_ZOMBIE {
+            (*p).exit_sig = sig as u8;
+        }
+    }
 }
 
 const SIG_MAGIC: u64 = 0x4645_5252_554D_5346; // "FERRUMSF"

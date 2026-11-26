@@ -27,7 +27,7 @@ claimed.
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
-| Firefox local page inside the Wayland window | **BIOS/QEMU TCG guest-proven 2026-11-25**: `file:///disk/window-page.html` with QMP red/green/blue block, white band and dark-text proof inside the visible toplevel; local file only | `make test-firefox-window-page` |
+| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px.  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -199,6 +199,14 @@ sha256 `8d7cf2b039001941619f989a6421164ee6695fc1529fe09620c255cb3805d466`,
 `.log` `083e6f51c6b6d9ed8d9877adc180e1274f75ad966c30aa451729392c5797171b`,
 `.json` `3af51a8e2306ad9c1135dd2679796063943e61124e83c7b7c3bd9eb16e0f53cd`;
 image sha256 `7baada5447ce638df883944d2e0c8d6352414f56e937468148d78164325553b7`.
+**Caveat:** that PASS is not evidence for the current gate.  It ran before the
+content-sandbox proof existed, when the kernel set
+`MOZ_DISABLE_CONTENT_SANDBOX=1` + `MOZ_FORCE_DISABLE_E10S=1` for every Firefox
+launch (see `c50dfe38`), i.e. single-process; its log has no `Sandbox:` lines,
+no `[Child ...]` lines and no content process.  On current main the same page
+under the default sandboxed e10s launch paints 0 px; only
+`--ferrum-singleprocess` reproduces the 2026-11-25 result (measured
+2026-11-26: 18.07 / 18.01 / 18.07 %, 20,386 text px).
 The `about:blank` gate re-ran **PASS** after this change with the same QMP
 metrics and `window-map.png` sha256 `2ce58979...`.
 
@@ -249,12 +257,14 @@ policy and `using seccomp tsync` lines.  There is still no GPU process/EGL,
 so `MOZ_DISABLE_GPU_SANDBOX=1`/`MOZ_DISABLE_GPU_PROCESS=1` remain and are
 never presented as content-sandbox parity.
 
-The local-page gate does **not** claim a sandbox: e10s content processes
-start and stay sandboxed, but the local document is not painted yet, so
-`moz-launch --ferrum-singleprocess` keeps the page-render regression on the
-pre-e10s path.  Linux level 1 was removed upstream (it is clamped to 2), and
-level 4 needs user namespaces, id maps and the chroot helper, which this
-kernel does not implement; level 3 is the highest real level demonstrated.
+The local-page gate does **not** claim a sandbox pass: e10s content processes
+start and stay sandboxed (`Seccomp: 2`, `NoNewPrivs: 1` are proved on every
+run), but the local document is not painted through e10s yet, so the gate
+itself is red.  The only green page render is the explicit
+`moz-launch --ferrum-singleprocess` diagnostic path, which is not a gate pass.
+Linux level 1 was removed upstream (it is clamped to 2), and level 4 needs
+user namespaces, id maps and the chroot helper, which this kernel does not
+implement; level 3 is the highest real level demonstrated.
 The kernel's Firefox environment still forces single-process for the
 direct/headless path and does not disable the content sandbox.
 
@@ -283,15 +293,49 @@ are not idle.  Measured on the default multi-process, level-3 launch
 | QMP pixels in the content area | 0 red / 0 green / 0 blue |
 
 So the content process is alive, scheduled, exchanging IPC in both directions,
-receiving descriptors, and creating memfds — but it never allocates a
-framebuffer-sized shared surface (1128x861x4 is ~3.9 MiB; the largest memfd is
-0.6 MiB) and never sends a display list or frame larger than 4 KiB.  The UI
-process keeps committing its own blank buffer, so the missing link is a
-*content-side* render product, not emption or wake-up.  Note also that
-`[GFX1]: no fonts - init: 1 fonts: 7 loader: 0` appears in every page-loading
-run (including the passing single-process control) and a newer font-free
-fixture (`window-page-minimal.html`, no text and no `font-family`) also paints
-0 pixels, so font loading is not the discriminator either.
+receiving descriptors, and creating memfds — but in that sample it never
+allocated a framebuffer-sized shared surface (1128x861x4 is ~3.9 MiB; its
+largest memfd was 597,168 bytes) and never sent a display list or frame larger
+than 4 KiB.  The UI process keeps committing its own blank buffer, so the
+missing link is a *content-side* render product, not emption or wake-up.
+
+Two claims that used to sit here are wrong on this tree and are retracted:
+
+* **Font loading is not the discriminator.**  `[GFX1]: no fonts - init: 1
+  fonts: 7 loader: 0` is *not* specific to the failing page: the committed
+  **PASS** run for the sandboxed multi-process `about:blank` window
+  (`tests/firefox/evidence-2026-11-25-sandbox/window-map.log`) contains the
+  same annotation and the same `#PF` at `libxul.so` fileoff `0x6f1de45`
+  (`cr2=0x0`, the `MOZ_CRASH_UNSAFE` null store from
+  `gfxFontGroup::GetDefaultFont` in `gfx/thebes/gfxTextRun.cpp`, Firefox 160
+  source).  A text-free, font-free fixture (`window-page-minimal.html`, no
+  text and no `font-family`) also paints 0 pixels under e10s.  The crashing
+  process in every sample is `WebExtensions`, not the `file:// Content`
+  renderer, so it cannot be the reason the content frame is missing.
+* **The content process does produce display lists.**  With `--ferrum-gfxlog`
+  the parent compositor logs two `WebRenderBridgeParent` pipelines: root
+  chrome (`PipelineId 1300000000`, `root 1`, 17× `RecvSetDisplayList`) and one
+  **non-root** pipeline (`PipelineId 1500000000`, `root 0`) with a
+  `RecvSetDisplayList`.  So "no display list is ever sent" is not what the
+  evidence shows for the compositor side; what is missing is that the page's
+  own content never reaches the visible surface.
+
+The A/B matrix narrows the failure to e10s itself, not the environment, the
+fixture or the sandbox:
+
+| Configuration (same image, same kernel, same page) | Result |
+|---|---|
+| default: e10s + level-3 content sandbox (the gate) | **FAIL**, 0/0/0 px |
+| e10s, content sandbox disabled (`FERRUM_FIREFOX_PAGE_NOSANDBOX=1`) | **FAIL**, 0/0/0 px |
+| text-free/font-free fixture under e10s (`FERRUM_FIREFOX_PAGE_MINIMAL=1`) | **FAIL**, 0/0/0 px |
+| single-process (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, diagnostic only) | **PASS**, 18.07/18.01/18.07 % + 20,386 text px |
+| newer local `main` kernel (10 unpublished commits incl. 256 MiB memfd) | **FAIL**, identical |
+
+So the page renders correctly when the same code runs in-process, and the
+sandbox is not the blocker (it fails identically with the sandbox off).  This
+is a precise negative result: the remaining work is the e10s content
+renderer's frame-publication path, not the environment, fonts, the sandbox or
+IPC wake-up.
 
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
@@ -299,8 +343,7 @@ traces, per-content syscall and clock histograms, and a stalled-content fd
 dump; off by default), `tests/firefox/evidence-2026-11-26/`, and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's
 exact `EPOLLIN|EPOLLRDHUP|EPOLLET` AF_UNIX registration does wake correctly in
-this kernel.  This is a precise negative result: the remaining work is the
-content renderer's surface/shared-memory allocation path, not IPC.
+this kernel.
 
 Evidence: `compat/firefox/stage-profile.py`, `compat/firefox/make_image.py`,
 `tests/firefox/firefox_test.py` (`nss` stage, `host_firefox_nss_proof`),
@@ -507,7 +550,7 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | user/network namespaces | not implemented | Firefox level 4/chroot helper and WebKit namespace sandboxes cannot be reproduced |
 | classic-BPF seccomp, no-new-privs | implemented | sandbox filters possible; no `bpf(2)` maps/verifier |
 | `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |
-| Firefox content sandbox | Linux level 3 (seccomp-bpf + broker) in the about:blank Wayland window; content-process leader `Seccomp: 2`, `NoNewPrivs: 1` | not a page-render or production-parity claim; page gate uses the documented single-process fallback |
+| Firefox content sandbox | Linux level 3 (seccomp-bpf + broker) in the about:blank Wayland window; content-process leader `Seccomp: 2`, `NoNewPrivs: 1` | not a page-render or production-parity claim; the e10s page gate is red (the green page render is the single-process diagnostic path) |
 | Firefox GPU sandbox/process | disabled (no GPU process/EGL) | separate concession, never content-sandbox parity |
 
 The Vulkan V0 probe (`compat/vulkan`, `make test-vulkan`) is a Linux-ABI

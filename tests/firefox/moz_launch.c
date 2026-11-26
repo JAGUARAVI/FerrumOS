@@ -146,10 +146,20 @@ int main(int argc, char **argv)
         drop("FERRUM_LINUX_IPC_DIAG");
     }
     if (gfxlog) {
-        put("MOZ_LOG", "WebRender:5,gfxConfig:5,Compositor:5,GFX:4");
-        /* The content sandbox only permits writes under /tmp/cache/, so the
-         * log destination must live there or every process fails to create it. */
-        put("MOZ_LOG_FILE", "/tmp/cache/gfx.log");
+        /* Diagnostic only.  Module names are the ones Gecko actually
+         * registers: `WebRenderBridgeParent` logs every RecvSetDisplayList on
+         * the compositor side (the direct proof that a content process built
+         * and shipped a display list), `fontlist`/`fontinit`/`textrun` name the
+         * font-list path that MOZ_CRASHes with "unable to find a usable font",
+         * and `sync` covers the IPC dispatch.  Gecko does not expand %PID%:
+         * the files land as `gfx--main.3%.log.moz_log`,
+         * `gfx--child.54%.log.child-2.moz_log`, which the harness matches on
+         * the `gfx-*.moz_log` glob, so separate processes are still separable.
+         * The content sandbox only permits writes under /tmp/cache/, so the
+         * destination lives there. */
+        put("MOZ_LOG",
+            "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5");
+        put("MOZ_LOG_FILE", "/tmp/cache/gfx-%PID%.log");
     }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");
     drop("MOZ_FORCE_DISABLE_E10S");
