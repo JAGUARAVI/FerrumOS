@@ -2896,8 +2896,8 @@ unsafe fn exchange_entries(
         let b_name = nodes_at![dst as usize].name;
         nodes_at![idx as usize].name = b_name;
         nodes_at![dst as usize].name = a_name;
-        crate::inotify::notify(sp, crate::inotify::IN_MOVED_TO, cookie, &b_name[..b_name_len(&b_name)]);
-        crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, &a_name[..a_name_len(&a_name)]);
+        crate::inotify::notify(sp, crate::inotify::IN_MOVED_TO, cookie, &b_name[..name_field_len(&b_name)]);
+        crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, &a_name[..name_field_len(&a_name)]);
         pagecache_invalidate_node(idx);
         pagecache_invalidate_node(dst);
         return Ok(());
@@ -2926,16 +2926,34 @@ unsafe fn exchange_entries(
     let scratch = &scratch[..scratch_len];
     let sdir = nodes_at![sp as usize].file_id;
     let ddir = nodes_at![dp as usize].file_id;
+    // Step 1: park the destination under the scratch name.  `dname` is now
+    // free and `scratch` names the destination node.
     mount::rename(sm, ddir, dname, ddir, scratch)?;
+    // Step 2: move the source onto the destination's old name.
     if let Err(e) = mount::rename(sm, sdir, sname, ddir, dname) {
-        // Put the destination back before reporting the failure.
+        // Nothing has moved to `dname` yet, so undoing is one rename: the
+        // destination goes back from `scratch` to `dname`.
         let _ = mount::rename(sm, ddir, scratch, ddir, dname);
         return Err(e);
     }
+    // Step 3: the parked destination takes the source's old name.
+    //
+    // If this fails the state is `dname -> source`, `scratch -> dest`,
+    // `sname` free.  The source is already correct, so the only repair
+    // needed is `scratch -> sname`.  Renaming `dname` anywhere here would
+    // replace the entry that holds the destination and unlink it, which is
+    // why the first draft of this rollback lost the destination node.
     if let Err(e) = mount::rename(sm, ddir, scratch, sdir, sname) {
-        // Undo the half-swap: destination back to its own name, source back.
-        let _ = mount::rename(sm, ddir, dname, ddir, scratch);
-        let _ = mount::rename(sm, ddir, scratch, ddir, dname);
+        if mount::rename(sm, ddir, scratch, sdir, sname).is_err() {
+            // The destination is still reachable under the scratch name and
+            // the source is under its own.  Report the failure rather than
+            // claim a swap that did not finish.
+            crate::kprintln!(
+                "vfs: rename exchange left '{}' under a scratch name: {:?}",
+                scratch_str(scratch),
+                e
+            );
+        }
         return Err(e);
     }
     // Both nodes are now under the other's old name.
@@ -2963,12 +2981,14 @@ unsafe fn exchange_entries(
     Ok(())
 }
 
-fn a_name_len(name: &[u8; NAME_MAX]) -> usize {
+/// Length of a fixed-width NUL-padded name field.
+fn name_field_len(name: &[u8; NAME_MAX]) -> usize {
     name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX)
 }
 
-fn b_name_len(name: &[u8; NAME_MAX]) -> usize {
-    a_name_len(name)
+/// Render a raw name field for a diagnostic line.
+fn scratch_str(name: &[u8]) -> &str {
+    core::str::from_utf8(name).unwrap_or("?")
 }
 
 /// Build `.<dest>.ferrum-swap<N>` for the exchange scratch entry.
