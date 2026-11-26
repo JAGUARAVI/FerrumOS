@@ -371,6 +371,52 @@ def build_mbr4k(out: str, parts: list[tuple[str, int]]) -> dict:
     return {"disk_lbas": disk_lbas, "parts": entries}
 
 
+# A minimal exFAT boot sector.  exFAT writes a 53-byte boot sector with an
+# "EXFAT   " OEM name and deliberately *no* 0x55AA signature at 510, so it can
+# never be mistaken for FAT12/16/32.  `mkfs.exfat` is not installed on every
+# host, so the fields are written here directly.
+def make_exfat(path: str) -> None:
+    total = 4096                      # 2 MiB of 512-byte LPBs
+    fat_off = 24
+    clusters = 3900
+    fat_len = (clusters * 4 + 511) // 512
+    b = bytearray(512)
+    b[0:3] = b"\xEB\x76\x90"
+    b[3:11] = b"EXFAT   "
+    struct.pack_into("<Q", b, 0x40, 0)            # PartitionOffset
+    struct.pack_into("<Q", b, 0x48, total)        # VolumeLength
+    struct.pack_into("<I", b, 0x50, fat_off)      # FatOffset
+    struct.pack_into("<I", b, 0x54, fat_len)      # FatLength
+    struct.pack_into("<I", b, 0x58, fat_off + fat_len)  # ClusterHeapOffset
+    struct.pack_into("<I", b, 0x5C, clusters)     # ClusterCount
+    struct.pack_into("<I", b, 0x60, 2)            # FirstClusterOfRootDirectory
+    struct.pack_into("<I", b, 0x64, 0x12345678)   # VolumeSerialNumber
+    struct.pack_into("<H", b, 0x68, 0x0100)       # FileSystemRevision
+    b[0x6C] = 9                                   # BytesPerSectorShift (512)
+    b[0x6D] = 0                                   # SectorsPerClusterShift (1)
+    b[0x6E] = 1                                   # NumberOfFats
+    b[0x6F] = 0x80                                # DriveSelect
+    b[510] = 0x55
+    b[511] = 0xAA
+    with open(path, "wb") as f:
+        f.write(b)
+        f.truncate(total * 512)
+
+
+# A FAT16 BPB whose RootEntCnt is zero: the fixed root the FATSz16 layout
+# requires does not exist, so the geometry contradicts its own FAT width and
+# both the probe and mount must call it BadBpb rather than mounting it.
+def make_bad_fat16_root(path: str) -> None:
+    with open(path, "wb") as f:
+        f.truncate(16 * 1024 * 1024)
+    r = run(["mkfs.vfat", "-F", "16", "-s", "4", "-n", "BADROOT", path])
+    if r.returncode != 0:
+        raise RuntimeError(f"mkfs.vfat BADROOT failed: {r.stderr.decode()}")
+    with open(path, "r+b") as f:
+        f.seek(0x11)
+        f.write(struct.pack("<H", 0))
+
+
 def build_probe(work: str) -> str:
     rustc = os.environ.get("RUSTC") or shutil.which("rustc")
     if not rustc:
@@ -895,6 +941,170 @@ def run_corrupt_boot(res: Result, mode: str, disk: str, work: str) -> None:
         q.stop()
 
 
+def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
+                        work: str) -> None:
+    """Boot D: the *bare* `mount <src> <mnt>` form must find the FAT family.
+
+    The explicit `mount fat32 <src> <mnt>` form is exercised in Boot A; this
+    boot proves a volume's own bytes are enough.  Slot plan (q35 scratch ports
+    are ahci1..5):
+
+      ahci1  FAT12 (1.44 MiB, spc 1)  -- bare mount, ro, byte-exact read
+      ahci2  FAT16 (16 MiB, spc 4)    -- bare mount, ro, byte-exact read
+      ahci3  FAT12 (spare)            -- bare mount *without* ro: ReadOnly
+      ahci4  FAT32 (64 MiB)           -- bare mount stays read-write
+      ahci5  exFAT                    -- must not be claimed by the FAT driver
+
+    The contradictory-geometry image is booted separately so the ReadOnly case
+    is not tangled with a refusal case sharing the five scratch ports.
+    """
+    f12 = images["f12_512_1"]
+    f16 = images["f16_512_4"]
+    rwspare = images["auto_rw"]
+    f32 = images["f32_512"]
+    exfat = images["exfat"]
+    hashes = {p: sha256(p) for p in (f12, f16, rwspare)}
+
+    q = Qemu(disk, [f12, f16, rwspare, f32, exfat], mode)
+    try:
+        boot = boot_shell(res, q, mode, "autodetect")
+        if "/esp" in boot and "FAT32 mounted read-only at /esp" in boot:
+            res.ok(f"{mode}/auto: boot ESP still auto-mounted as FAT32")
+        cmd(res, q, "mkdir /mnt", ["mkdir:"])
+        cmd(res, q, "mkdir /mnt/a12", ["mkdir:"])
+        cmd(res, q, "mkdir /mnt/a16", ["mkdir:"])
+
+        # 1) A bare FAT12 mount with `ro` must succeed and name the family.
+        out = cmd(res, q, "mount ahci1 /mnt/a12 ro", ["on /mnt/a12 (fat32, ro)"])
+        if "fat: fat12 volume" not in out:
+            res.fail(f"{mode}/auto: bare FAT12 mount did not report fat12: "
+                     f"{out[-700:]}")
+        else:
+            res.ok(f"{mode}/auto: bare mount detected FAT12 (no type argument)")
+
+        # 2) The same for FAT16.
+        out = cmd(res, q, "mount ahci2 /mnt/a16 ro", ["on /mnt/a16 (fat32, ro)"])
+        if "fat: fat16 volume" not in out:
+            res.fail(f"{mode}/auto: bare FAT16 mount did not report fat16: "
+                     f"{out[-700:]}")
+        else:
+            res.ok(f"{mode}/auto: bare mount detected FAT16 (no type argument)")
+
+        # 3) Byte-exact reads through the auto-detected mounts, whole and at a
+        #    non-zero offset that crosses a cluster boundary.
+        cmd(res, q, "cat /mnt/a12/HELLO.TXT", ["fat12 read ok"],
+            reject=["No such", "cat:"])
+        cmd(res, q, "cat /mnt/a12/NESTED/INNER.TXT", ["fat12 inner ok"])
+        cmd(res, q, f'cat "/mnt/a12/{LFN_NAME}"', ["fat long name ok"])
+        cmd(res, q, "cat /mnt/a16/HELLO.TXT", ["fat12 read ok"],
+            reject=["No such", "cat:"])
+        cmd(res, q, "stat /mnt/a12/BIG.BIN", ["type=file", f"size={BIG_BYTES}"])
+        cmd(res, q, "stat /mnt/a16/BIG.BIN", ["type=file", f"size={BIG_BYTES}"])
+        res.ok(f"{mode}/auto: auto-detected FAT12/FAT16 read byte-exactly")
+
+        # 4) A bare mount with no `ro` must be refused with the read-only
+        #    message, before any mount entry exists -- not crash, not a wrong
+        #    filesystem, not a silent downgrade.
+        cmd(res, q, "mkdir /mnt/a12rw", ["mkdir:"])
+        out = cmd(res, q, "mount ahci3 /mnt/a12rw", timeout=240)
+        if "on /mnt/a12rw" in out:
+            res.fail(f"{mode}/auto: bare writable FAT12 mount was accepted: "
+                     f"{out[-700:]}")
+        elif "ReadOnly" not in out:
+            res.fail(f"{mode}/auto: bare writable FAT12 mount did not report "
+                     f"ReadOnly: {out[-700:]}")
+        elif "fat12" not in out:
+            res.fail(f"{mode}/auto: read-only refusal did not name fat12: "
+                     f"{out[-700:]}")
+        else:
+            res.ok(f"{mode}/auto: bare writable FAT12 mount refused with "
+                   "ReadOnly naming fat12")
+        out = cmd(res, q, "mounts", [], timeout=240)
+        if "/mnt/a12rw" in out:
+            res.fail(f"{mode}/auto: refused writable mount left a mount entry")
+        else:
+            res.ok(f"{mode}/auto: refused writable mount left no mount entry")
+
+        # 5) FAT32 must still auto-detect read-write.
+        cmd(res, q, "mkdir /mnt/a32", ["mkdir:"])
+        cmd(res, q, "mount ahci4 /mnt/a32", ["on /mnt/a32 (fat32, rw)"])
+        cmd(res, q, "write /mnt/a32/AUTO.TXT bare-autodetect-rw", ["write:"])
+        cmd(res, q, "cat /mnt/a32/AUTO.TXT", ["bare-autodetect-rw"])
+        res.ok(f"{mode}/auto: FAT32 auto-detected read-write and kept rw")
+
+        # 6) exFAT must be refused, never claimed.
+        cmd(res, q, "mkdir /mnt/aex", ["mkdir:"])
+        out = cmd(res, q, "mount ahci5 /mnt/aex ro", timeout=240)
+        if "on /mnt/aex" in out:
+            res.fail(f"{mode}/auto: exFAT volume was mounted: {out[-700:]}")
+        elif "Unsupported" not in out:
+            res.fail(f"{mode}/auto: exFAT refusal did not say Unsupported: "
+                     f"{out[-700:]}")
+        else:
+            res.ok(f"{mode}/auto: exFAT refused as Unsupported, not FAT")
+        cmd(res, q, "mounts", ["/mnt/a12", "/mnt/a16", "/mnt/a32"],
+            reject=["/mnt/aex", "/mnt/a12rw"])
+
+        for path in (f12, f16, rwspare):
+            res.expect(sha256(path) == hashes[path],
+                       f"{mode}/auto: {os.path.basename(path)} unchanged")
+        res.expect(run(["fsck.vfat", "-n", f32]).returncode == 0,
+                   f"{mode}/auto: auto-mounted FAT32 passes fsck.vfat after writes")
+        q.send("shutdown")
+    finally:
+        q.stop()
+
+
+def run_bpb_boot(res: Result, mode: str, disk: str, work: str) -> None:
+    """Boot E: contradictory BPBs must be refused, not detected.
+
+    A FAT16 BPB with RootEntCnt = 0 has no fixed root region for its declared
+    FATSz16 layout, so it is bad geometry.  A FATSz32 BPB with too few
+    clusters contradicts itself the other way.  Both must report the driver's
+    named error through the *bare* form instead of mounting.
+    """
+    bad_root = os.path.join(work, f"{mode}-badroot.img")
+    make_bad_fat16_root(bad_root)
+    # A FAT32 BPB shrunk to 2 MiB: FATSz32 with far too few clusters.
+    small32 = os.path.join(work, f"{mode}-small32.img")
+    with open(small32, "wb") as f:
+        f.truncate(2 * 1024 * 1024)
+    r = run(["mkfs.vfat", "-F", "32", "-s", "1", "-n", "SMALL32", small32])
+    if r.returncode != 0:
+        raise RuntimeError(f"mkfs.vfat SMALL32 failed: {r.stderr.decode()}")
+    geom = bpb_geometry(small32)
+    if geom["kind"] == 32 and geom["clusters"] >= 65525:
+        raise RuntimeError("SMALL32 fixture is not a contradictory geometry")
+
+    q = Qemu(disk, [bad_root, small32], mode)
+    try:
+        boot_shell(res, q, mode, "bpb")
+        cmd(res, q, "mkdir /mnt", ["mkdir:"])
+        for idx, (key, path) in enumerate(
+                (("badroot", bad_root), ("small32", small32)), start=1):
+            mp = f"/mnt/{key}"
+            cmd(res, q, f"mkdir {mp}", ["mkdir:"])
+            out = cmd(res, q, f"mount ahci{idx} {mp} ro", timeout=240)
+            if f"on {mp}" in out:
+                res.fail(f"{mode}/bpb: contradictory {key} BPB was mounted: "
+                         f"{out[-700:]}")
+                continue
+            if "BadBpb" not in out and "Corrupt" not in out:
+                res.fail(f"{mode}/bpb: contradictory {key} BPB gave no named "
+                         f"error: {out[-700:]}")
+                continue
+            res.ok(f"{mode}/bpb: contradictory {key} BPB refused by name "
+                   "(not detected)")
+        out = cmd(res, q, "mounts", [], timeout=240)
+        for key in ("badroot", "small32"):
+            if f"/mnt/{key}" in out:
+                res.fail(f"{mode}/bpb: refused /mnt/{key} still in mount table")
+        res.ok(f"{mode}/bpb: mount table clean after contradictory BPBs")
+        q.send("shutdown")
+    finally:
+        q.stop()
+
+
 def run_mode(mode: str, disk: str, work: str) -> Result:
     res = Result()
     res.notes.append(f"=== {mode.upper()} ===")
@@ -912,9 +1122,30 @@ def run_mode(mode: str, disk: str, work: str) -> Result:
         host_oracle(res, path, f"{mode}/{key} (FAT{geom['kind']}, bps {geom['bps']}, "
                                f"spc {geom['spc']}, {geom['clusters']} clusters)")
 
+    # Extra volumes for the auto-detect boot: a spare FAT12 (the bare
+    # *writable* refusal must not disturb the mounted ones) and an exFAT
+    # volume built here because `mkfs.exfat` is not a host requirement.
+    auto_rw = os.path.join(work, f"{mode}-auto-rw.img")
+    geom = make_image(auto_rw, "AUTORW", F12_512_1[1], F12_512_1[2],
+                      F12_512_1[3], F12_512_1[4], work)
+    if geom["kind"] != 12:
+        raise RuntimeError(f"auto-rw: wanted FAT12, got FAT{geom['kind']}")
+    ide["auto_rw"] = auto_rw
+    host_oracle(res, auto_rw, f"{mode}/auto_rw (FAT12 spare)")
+    exfat = os.path.join(work, f"{mode}-exfat.img")
+    make_exfat(exfat)
+    with open(exfat, "rb") as f:
+        head = f.read(512)
+    if head[3:11] != b"EXFAT   " or head[510:512] != b"\x55\xAA":
+        raise RuntimeError("exFAT fixture is not shaped as intended")
+    ide["exfat"] = exfat
+    res.ok(f"{mode}: auto-detect fixtures prepared (FAT12 spare + exFAT)")
+
     res.ok(f"{mode}: host fixtures verified by fsck.vfat/mdir/mtype before boot")
 
     run_ide_boot(res, mode, disk, ide)
+    run_autodetect_boot(res, mode, disk, ide, work)
+    run_bpb_boot(res, mode, disk, work)
     run_4kn_boot(res, mode, disk, work)
     run_corrupt_boot(res, mode, disk, work)
     return res

@@ -426,33 +426,61 @@ pub fn kind_name(kind: FsKind) -> &'static str {
 }
 
 pub fn probe_kind(volume: usize) -> Option<FsKind> {
-    detect_kind(volume)
+    detect(volume).ok().map(|d| d.kind)
 }
 
-fn detect_kind(volume: usize) -> Option<FsKind> {
-    let v = block::volume(volume)?;
-    let dev = block::device(v.dev as usize)?;
+/// What auto-detection found on a volume.
+#[derive(Clone, Copy)]
+struct Detection {
+    kind: FsKind,
+    /// The FAT driver's width, when `kind` is the FAT family.  The mount table
+    /// has one FAT kind for all three widths; `create_flagged` needs the width
+    /// because FAT12/16 are read-only and FAT32 is writable.
+    fat_kind: Option<fat32::FatKind>,
+}
+
+/// Identify the filesystem on a volume from its bytes.  A volume is only
+/// claimed when the owning driver would actually mount it, so detection cannot
+/// report a filesystem that then fails at mount.
+///
+/// The error is the reason a FAT-shaped volume was declined (the driver's own
+/// `BadBpb`/`Corrupt`/`Unsupported`), or `Unsupported` when no probe
+/// recognised the volume at all.  This is what makes a bare `mount` name the
+/// same failure the explicit `mount fat32` form gives.
+fn detect(volume: usize) -> Result<Detection, Error> {
+    let v = block::volume(volume).ok_or(Error::NoDevice)?;
+    let dev = block::device(v.dev as usize).ok_or(Error::NoDevice)?;
     let ss = dev.sector_size as usize;
     if !block::valid_sector_size(ss) {
-        return None;
+        return Err(Error::Unsupported);
     }
     let mut b = [0u8; block::MAX_SECTOR_SIZE];
     if block::read_sectors(volume, 0, 1, &mut b[..ss]).is_err() {
-        return None;
+        return Err(Error::Io);
     }
     // FerrumFS2 starts every volume with a 4 KiB superblock slot; the magic is
     // at byte 0, so the first logical sector is enough to probe it.
     if &b[0..8] == b"FFS2\r\n\0\0" {
-        return Some(FsKind::FerrumFs2);
+        return Ok(Detection { kind: FsKind::FerrumFs2, fat_kind: None });
     }
-    if b[510] == 0x55 && b[511] == 0xAA {
-        let bps = u16::from_le_bytes([b[0x0B], b[0x0C]]);
-        let spc = b[0x0D];
-        let fat32 = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
-        let root = u32::from_le_bytes([b[0x2C], b[0x2D], b[0x2E], b[0x2F]]);
-        if bps as usize == ss && spc != 0 && spc & (spc - 1) == 0 && fat32 != 0 && root >= 2 {
-            return Some(FsKind::Fat32);
+    // The FAT driver's own BPB parser decides the width (FAT12/FAT16/FAT32
+    // from the computed cluster count, not the BS_FilSysType label) and
+    // rejects a geometry it would not mount.  `FsKind::Fat32` is the FAT
+    // family's kind in the mount table; the driver resolves the real width
+    // from the same BPB again when it mounts.
+    //
+    // A refused FAT-shaped BPB does not stop the search: detection order is
+    // preserved, so a volume whose first sector carries `55 AA` but which is
+    // really ext4 still gets its ext4 magic probed.  The refusal is only
+    // reported when nothing else claims the volume, which is what makes a
+    // contradictory FAT geometry say `BadBpb` instead of "unsupported".
+    let mut fat_refusal = None;
+    match fat32::Fat32::probe(&b[..ss], ss, v.sectors) {
+        fat32::Probe::Mountable(width) => {
+            return Ok(Detection { kind: FsKind::Fat32, fat_kind: Some(width) })
         }
+        fat32::Probe::Rejected(e) => fat_refusal = Some(Error::from(e)),
+        fat32::Probe::NotFat => {}
     }
     // ext2/3/4 magic lives at byte 1024 + 0x38.  The read-only driver validates
     // the rest of the superblock (geometry, feature bits) when it mounts; this
@@ -460,10 +488,10 @@ fn detect_kind(volume: usize) -> Option<FsKind> {
     let mut sb = [0u8; 4];
     if block::read_bytes(volume, 1024 + 0x38, &mut sb).is_ok() {
         if u16::from_le_bytes([sb[0], sb[1]]) == ext4::SUPER_MAGIC {
-            return Some(FsKind::Ext4);
+            return Ok(Detection { kind: FsKind::Ext4, fat_kind: None });
         }
     }
-    None
+    Err(fat_refusal.unwrap_or(Error::Unsupported))
 }
 
 fn fat_id(id: FileId) -> u64 {
@@ -626,6 +654,17 @@ pub fn create_flagged(
     if !block::valid_sector_size(devinfo.sector_size as usize) {
         return Err(Error::Unsupported);
     }
+    // The auto-detected path already knows the FAT width from the sector it
+    // read; the explicit `fat32` form (which covers all three widths in the
+    // shell) has to ask the driver to read the BPB for it.
+    let detected = match kind {
+        Some(_) => None,
+        // A FAT-shaped BPB the driver refuses is reported with the driver's
+        // own reason rather than a generic "unsupported", so a bare `mount`
+        // says `BadBpb`/`Corrupt` exactly as the explicit form does instead of
+        // silently treating the volume as an unknown filesystem.
+        None => Some(detect(volume)?),
+    };
     let fs_kind = match kind {
         Some(k) => {
             if k == FsKind::Mem || k == FsKind::Devtmpfs {
@@ -633,7 +672,7 @@ pub fn create_flagged(
             }
             k
         }
-        None => detect_kind(volume).ok_or(Error::Unsupported)?,
+        None => detected.map(|d| d.kind).ok_or(Error::Unsupported)?,
     };
     if fs_kind == FsKind::FerrumFs2 {
         let block_sectors = 4096u64 / devinfo.sector_size as u64;
@@ -662,12 +701,37 @@ pub fn create_flagged(
     // The mount table records the requested mode.  A filesystem that cannot
     // support it fails the mount instead of silently downgrading; reads still
     // work through a separate read-only mount.  ext4 has no write path at all,
-    // so a writable request must be refused here rather than accepted and
-    // failing later at the first write.
+    // and FAT12/16 has no write path in this driver, so a writable request
+    // must be refused here rather than accepted and failing at the first write.
+    // The FAT width is only known from the BPB, so it is read once for both
+    // the auto-detected and the explicit `fat32` form: the shell's type name
+    // covers the whole FAT family.
+    let fat_kind = if fs_kind == FsKind::Fat32 {
+        match detected.and_then(|d| d.fat_kind) {
+            Some(k) => Some(k),
+            None => fat32::Fat32::probe_volume_width(
+                volume,
+                devinfo.sector_size,
+                vol.sectors,
+            ),
+        }
+    } else {
+        None
+    };
+    let fat_read_only = matches!(fat_kind, Some(k) if k != fat32::FatKind::Fat32);
     if fs_kind == FsKind::Ext4 && rw {
         return Err(Error::ReadOnly);
     }
-    let effective_rw = rw && fs_kind != FsKind::Ext4;
+    if fat_read_only && rw {
+        // Refuse before a mount entry exists, naming the width so the caller
+        // knows why: FAT12/16 has no write path in this driver.
+        crate::kprintln!(
+            "fat: {} is read-only in this build; mount it with `ro`",
+            fat_kind.map(|k| k.name()).unwrap_or("fat")
+        );
+        return Err(Error::ReadOnly);
+    }
+    let effective_rw = rw && fs_kind != FsKind::Ext4 && !fat_read_only;
 
     let _g = MOUNT_LOCK.lock();
     unsafe {
