@@ -306,7 +306,13 @@ pub fn listen(id: u16, backlog: u32) -> Result<(), i32> {
                 return Err(EOPNOTSUPP);
             }
             e.listening = true;
-            e.backlog = backlog.min(16) as u8;
+            // Linux clamps an AF_UNIX backlog to `somaxconn` (4096 by
+            // default).  The old cap of 16 was a real incompatibility: D-Bus
+            // and Firefox's socket servers call `listen(fd, 128)`, and a
+            // 16-deep accept queue drops simultaneous connects.  The queue is
+            // a heap `VecDeque`, so this costs nothing until it is used, and
+            // `backlog` is a `u8`, which holds 128.
+            e.backlog = backlog.min(128) as u8;
             Ok(())
         }
         _ => Err(EBADF),

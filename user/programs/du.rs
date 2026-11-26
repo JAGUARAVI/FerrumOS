@@ -81,6 +81,14 @@ fn walk(path: &[u8], depth: usize, all: bool, summary: bool, status: &mut i32) -
         *status = 1;
         return 0;
     }
+    // A directory that fills the window may have more entries; say so rather
+    // than silently under-reporting the total.
+    if n as usize >= MAX_ENTRIES {
+        print!("du: directory larger than the readdir window: ");
+        write_all(1, path);
+        println!();
+        *status = 1;
+    }
     let mut total = 0u64;
     let mut child = [0u8; PATH_MAX];
     for i in 0..n as usize {

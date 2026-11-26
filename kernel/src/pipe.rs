@@ -14,7 +14,14 @@ pub const PIPE_SIZE: usize = 4096;
 /// arrays live inside the heap-allocated `Pipe`, so a user cannot grow kernel
 /// memory by piling waiters on a pipe; a task beyond the bound falls back to
 /// the timed poll path instead of sleeping untracked.
-pub const MAX_WAITERS: usize = 8;
+///
+/// The old value of 8 was low enough that a thread pool of a real browser
+/// could not all block on one pipe: the 9th waiter fell back to the timed
+/// `block_ticks` poll, which costs a 1-2 tick wakeup and repeated readiness
+/// checks.  64 costs 512 bytes per allocated pipe (the 64 KiB buffer
+/// dominates), so a fully populated 4096-pipe table grows by 2 MiB only when
+/// those pipes and waiters actually exist.  `WAIT_NOROOM` remains the bound.
+pub const MAX_WAITERS: usize = 64;
 
 /// Result of an atomic "check readiness and register waiter" operation.
 pub const WAIT_READY: u8 = 0;

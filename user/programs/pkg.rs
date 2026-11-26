@@ -28,6 +28,11 @@ const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
 const MANIFEST_MAX: usize = 64 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 32;
+/// Directory entries fetched per `readdir` when scanning the package
+/// database.  The kernel window is 4096, but a `Dirent` is 80 bytes, so this
+/// stays bounded; the old 32 was a real truncation (it silently hid
+/// manifests) and is 40 KiB here.
+const MANIFEST_ENTRIES: usize = 512;
 const MAX_FILES_IN_MANIFEST: usize = 128;
 
 const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
@@ -1386,7 +1391,7 @@ fn list_manifests(root: &Path) -> Result<Names, &'static str> {
     if !db_dir(root, &mut db) {
         return Err("database path too long");
     }
-    let mut entries = [Dirent::zeroed(); 32];
+    let mut entries = [Dirent::zeroed(); MANIFEST_ENTRIES];
     let r = readdir(db.as_bytes(), &mut entries);
     if r < 0 {
         if r == ENOENT {
@@ -1406,7 +1411,7 @@ fn list_manifests(root: &Path) -> Result<Names, &'static str> {
         }
         names.add(stem);
     }
-    if r == 32 {
+    if r >= MANIFEST_ENTRIES {
         names.truncated = true;
     }
     names.sort();
@@ -2861,8 +2866,14 @@ fn check_package(root: &Path) -> i32 {
 
     let mut db = Path::new();
     if db_dir(root, &mut db) {
-        let mut entries = [Dirent::zeroed(); 32];
+        let mut entries = [Dirent::zeroed(); MANIFEST_ENTRIES];
         let r = readdir(db.as_bytes(), &mut entries);
+        if r as usize >= MANIFEST_ENTRIES {
+            eprintln!(
+                "pkg: check FAIL: package database larger than the readdir window"
+            );
+            return EXIT_DB;
+        }
         if r > 0 {
             for i in 0..r as usize {
                 let n = entries[i].name_bytes();

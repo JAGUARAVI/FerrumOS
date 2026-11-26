@@ -16,6 +16,12 @@ const MAX_PATHS: usize = 16;
 const MAX_PATTERN: usize = 64;
 const HARD_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 4096;
+/// Directory entries fetched per `readdir` call while walking.  The kernel
+/// window is 4096, but a `Dirent` is 80 bytes and `visit` recurses, so the
+/// per-frame batch stays small: 256 entries is 20 KiB and the walk is capped
+/// at depth 16.  The old 32-entry window silently hid most of a large
+/// directory (`/bin` alone held 101 entries).
+const MAX_DIRENTS: usize = 256;
 
 const EINVAL_: isize = -22;
 const ENOENT_: isize = -2;
@@ -143,13 +149,21 @@ impl Walk {
         if kind != b'd' || depth >= self.maxdepth {
             return true;
         }
-        let mut ents = [Dirent::zeroed(); 32];
+        // The kernel's readdir window is 4096, but one `Dirent` is 80 bytes and
+        // `visit` recurses, so this stays bounded: 256 entries is 20 KiB per
+        // frame, and the walk is capped at depth 16 (~320 KiB of 2 MiB stack).
+        // A 32-entry window silently hid most of a large directory.
+        let mut ents = [Dirent::zeroed(); MAX_DIRENTS];
         let n = readdir(path, &mut ents);
         if n < 0 {
             fail(b"cannot read directory ", path, n);
             return false;
         }
-        let count = (n as usize).min(32);
+        if n as usize >= MAX_DIRENTS {
+            fail(b"directory listing truncated at ", path, 0);
+            self.over_limit = true;
+        }
+        let count = (n as usize).min(MAX_DIRENTS);
         let mut ok = true;
         let mut i = 0usize;
         while i < count {

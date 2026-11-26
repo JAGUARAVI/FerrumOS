@@ -120,7 +120,16 @@ pub const SOCKET_TABLE_MAX: usize = 64;
 /// Per-listener accept queue bound.  `listen(backlog)` is clamped to this
 /// range; additional SYNs are dropped (the peer retransmits) rather than
 /// growing kernel memory without limit.
-const MAX_BACKLOG: usize = 4;
+///
+/// The old value was 4, which is a real Linux-API incompatibility rather than
+/// a resource guard: a server calling `listen(fd, 128)` (the common idiom, and
+/// what Firefox's socket server and most HTTP servers use) would silently
+/// keep only 4 pending connections and drop the rest, so bursts of parallel
+/// connections failed with no error anywhere.  Linux's `somaxconn` default is
+/// 4096; 128 is the classic `SOMAXCONN` value and costs 248 bytes per socket
+/// (256-byte queue vs 8-byte), 248 KiB across the 1024-socket table.  A
+/// backlog of 0 still admits one connection.
+const MAX_BACKLOG: usize = 128;
 const ARP_TTL_MS: u32 = 60_000;
 /// Bounded NDP neighbour cache.  Eight neighbours is enough for one router,
 /// the QEMU user-net host/DNS pair and a handful of on-link peers; an evicted

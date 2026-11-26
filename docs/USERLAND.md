@@ -57,7 +57,7 @@ Core utilities:
 | Program | Behavior |
 |---|---|
 | `sh` | native POSIX-style shell; see [SHELL.md](SHELL.md) |
-| `cat`, `head`, `tail`, `wc`, `grep`, `ls` | file filters; `ls [-a] [-l] [path...]` lists the native 32-entry readdir window; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
+| `cat`, `head`, `tail`, `wc`, `grep`, `ls` | file filters; `ls [-a] [-l] [path...]` lists up to 512 entries from the 4096-entry native readdir window and reports truncation instead of shortening silently; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
 | `chmod`, `chown` | native VFS mode/owner changes: octal mode (up to 07777) and numeric `UID[:GID]` (`-1` leaves a field unchanged); the kernel enforces owner/root policy |
 | `ln`, `stat` | `ln [-s] [-f] TARGET LINK_NAME` creates hard links or symlinks; `stat PATH...` uses versioned `SYS_STAT_META` (105) and reports type, mode (type bits included), uid/gid, nlink, size, blocks, mtime and ino |
 | `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
@@ -379,8 +379,10 @@ compare numerically, non-numeric runs bytewise, a numeric run sorts above a
 non-numeric run at the same position, and a shorter version sorts first
 (`1.0 < 1.0.0`).
 
-Honest limits: the native `readdir` window caps the database at 31 manifests
-(a 32-entry table); backups need free space for the new payload plus old
+Honest limits: the package database scan uses a 512-entry `Dirent` batch
+against the kernel's 4096-entry `readdir` window and reports truncation rather
+than silently listing a prefix; the manifest *list* itself is still bounded at
+`MAX_PACKAGES = 32`; backups need free space for the new payload plus old
 bytes; symlink checks are userland TOCTOU-hardened (no `openat`/`O_NOFOLLOW`
 directory-fd API); modes persist on FFS2 but not FAT32; no package signature,
 multi-user isolation or apt/rpm/dpkg parity.
