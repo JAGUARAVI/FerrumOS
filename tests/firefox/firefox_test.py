@@ -903,8 +903,13 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
         report["gfx_log"] = max(logs.items(), key=lambda kv: len(kv[1]))[1]
 
 
-GFX_LOG_HEAD_CHARS = 60000
-GFX_LOG_TAIL_CHARS = 60000
+# The head is where startup decisions live: window creation, the command-line
+# URI, and the process-selection that decides whether a content process ever
+# receives the document.  60 KB was not enough for the parent log on a
+# window-page run and the answer was cut out of the middle, so the head gets
+# the larger budget and the tail keeps enough for the final compositor state.
+GFX_LOG_HEAD_CHARS = 400000
+GFX_LOG_TAIL_CHARS = 40000
 
 
 def clip_log(body: str) -> str:
