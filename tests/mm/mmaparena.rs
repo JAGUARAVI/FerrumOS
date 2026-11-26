@@ -29,7 +29,54 @@
 #![no_std]
 #![no_main]
 
-include!("../userlib.rs");
+// The native arena probe is test-only: `user/userlib.rs` is shared by every
+// in-tree program and another stream owns `user/programs/**`, so the syscall
+// number and the payload struct live here rather than in the common library.
+include!("../../user/userlib.rs");
+
+/// Native `mmap_info(MmapArenaInfo*)`; 106/107 are chdir/getcwd and 108-127
+/// were reserved before this debug-only probe took 108.
+const SYS_MMAP_INFO: usize = 108;
+
+/// Native anonymous `mmap` arena occupancy.  One granule is 4 KiB;
+/// `used + free == total` for the caller's address space.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MmapArenaInfo {
+    version: u32,
+    granule_size: u32,
+    total: u32,
+    used: u32,
+    free: u32,
+    reserved: u32,
+    base: u64,
+    limit: u64,
+}
+
+impl MmapArenaInfo {
+    const fn zeroed() -> Self {
+        MmapArenaInfo {
+            version: 0,
+            granule_size: 0,
+            total: 0,
+            used: 0,
+            free: 0,
+            reserved: 0,
+            base: 0,
+            limit: 0,
+        }
+    }
+}
+
+fn mmap_info(out: &mut MmapArenaInfo) -> isize {
+    unsafe {
+        syscall2(
+            SYS_MMAP_INFO,
+            out as *mut MmapArenaInfo as usize,
+            core::mem::size_of::<MmapArenaInfo>(),
+        )
+    }
+}
 
 /// One arena granule is one 4 KiB page.
 const GRANULE: usize = 4096;

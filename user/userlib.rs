@@ -45,8 +45,6 @@ pub const SYS_STAT_META: usize = 105;
 /// 108-127 remain reserved.
 pub const SYS_CHDIR: usize = 106;
 pub const SYS_GETCWD: usize = 107;
-/// Native arena occupancy probe (`MmapArenaInfo`); debug/observability only.
-pub const SYS_MMAP_INFO: usize = 108;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -1488,36 +1486,6 @@ impl SysInfo {
     }
 }
 
-/// Native anonymous `mmap` arena occupancy (`SYS_MMAP_INFO`, 108).  One
-/// granule is 4 KiB; `used + free == total` for the caller's address space.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MmapArenaInfo {
-    pub version: u32,
-    pub granule_size: u32,
-    pub total: u32,
-    pub used: u32,
-    pub free: u32,
-    pub reserved: u32,
-    pub base: u64,
-    pub limit: u64,
-}
-
-impl MmapArenaInfo {
-    pub const fn zeroed() -> Self {
-        MmapArenaInfo {
-            version: 0,
-            granule_size: 0,
-            total: 0,
-            used: 0,
-            free: 0,
-            reserved: 0,
-            base: 0,
-            limit: 0,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Dirent {
@@ -1795,18 +1763,6 @@ pub fn info(out: &mut SysInfo) -> isize {
 
 pub fn fb_info(out: &mut FbInfo) -> isize {
     unsafe { syscall2(SYS_FB_INFO, out as *mut FbInfo as usize, core::mem::size_of::<FbInfo>()) }
-}
-
-/// Native anonymous-arena occupancy (`SYS_MMAP_INFO`, 108).  Debug/observability
-/// only: the numbers are the caller's own address space, not a global.
-pub fn mmap_info(out: &mut MmapArenaInfo) -> isize {
-    unsafe {
-        syscall2(
-            SYS_MMAP_INFO,
-            out as *mut MmapArenaInfo as usize,
-            core::mem::size_of::<MmapArenaInfo>(),
-        )
-    }
 }
 
 pub fn fb_map() -> isize {

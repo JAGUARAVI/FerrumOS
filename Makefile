@@ -188,6 +188,24 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 $(JS_ELF): $(USER_STAMP)
 	@test -f $@
 
+# Native mmap-arena probe.  It is a diagnostic, not a shipped program, so it
+# is built from tests/mm/ instead of being auto-discovered from
+# user/programs/*.rs (which every stream shares and mkinitrd packs).
+MMAPARENA_ELF := $(BUILD)/user/mmaparena.elf
+
+$(MMAPARENA_ELF): tests/mm/mmaparena.rs user/userlib.rs user/user.ld
+	@mkdir -p $(BUILD)/user
+	@rustc --edition 2021 --crate-type bin --target x86_64-unknown-linux-gnu \
+	    -C opt-level=2 -C panic=abort -C debuginfo=0 -C strip=debuginfo \
+	    -C codegen-units=1 -C relocation-model=static -C code-model=large \
+	    -C no-redzone=yes -C force-frame-pointers=no \
+	    -C link-arg=-T$(CURDIR)/user/user.ld -C link-arg=-nostdlib \
+	    -C link-arg=-no-pie -C link-arg=-Wl,--no-dynamic-linker \
+	    -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,noexecstack \
+	    -C link-arg=-Wl,--gc-sections \
+	    tests/mm/mmaparena.rs -o $@
+	@echo "  mmaparena.elf     $$(stat -c %s $@) bytes"
+
 $(INITRD): $(USER_STAMP) tools/mkinitrd.py
 	@mkdir -p $(BUILD)
 	@python3 tools/mkinitrd.py -o $@
@@ -608,7 +626,7 @@ test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 # Native mmap arena: fill the 32 MiB - 4 KiB window, munmap everything, fill
 # again, then a mixed-size hole-reuse pattern.  Fails on a one-way bump
 # pointer; `--kernel K --expect fail` runs the same probe against a baseline.
-test-mmap-arena: $(BIOS_IMG) $(HOSTFS_BIN) build/user/mmaparena.elf
+test-mmap-arena: $(BIOS_IMG) $(HOSTFS_BIN) $(MMAPARENA_ELF)
 	@echo "== native mmap arena reclaim + refill (BIOS)"
 	@set -eu; python3 tests/mm/arena_test.py
 

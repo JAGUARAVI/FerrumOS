@@ -76,13 +76,56 @@ const CLIPBOARD_TIMEOUT_MS: u32 = 15000;
 
 pub const TITLE_H: i32 = theme::chrome::TITLE_H;
 
+/// `SYS_MMAP_INFO` (108).  The payload and the number are local to this
+/// client: `user/userlib.rs` is shared by every in-tree program and must not
+/// grow desktop-only surface.
+const SYS_MMAP_INFO: usize = 108;
+
+/// Native anonymous `mmap` arena occupancy.  One granule is 4 KiB;
+/// `used + free == total` for the caller's address space.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MmapArenaInfo {
+    version: u32,
+    granule_size: u32,
+    total: u32,
+    used: u32,
+    free: u32,
+    reserved: u32,
+    base: u64,
+    limit: u64,
+}
+
+impl MmapArenaInfo {
+    const fn zeroed() -> Self {
+        MmapArenaInfo {
+            version: 0,
+            granule_size: 0,
+            total: 0,
+            used: 0,
+            free: 0,
+            reserved: 0,
+            base: 0,
+            limit: 0,
+        }
+    }
+}
+
+unsafe fn mmap_arena_info(out: &mut MmapArenaInfo) -> isize {
+    crate::syscall2(
+        SYS_MMAP_INFO,
+        out as *mut MmapArenaInfo as usize,
+        core::mem::size_of::<MmapArenaInfo>(),
+    )
+}
+
 /// Emit one `DESKTOP-ARENA` line with the native arena occupancy of this
 /// process.  `tag` identifies the allocation edge so the launcher-cycle
 /// regression can prove the counter returns to its baseline after a
 /// close instead of growing without bound.
 pub(crate) fn log_arena(tag: &str) {
-    let mut a = crate::MmapArenaInfo::zeroed();
-    if crate::mmap_info(&mut a) != 0 {
+    let mut a = MmapArenaInfo::zeroed();
+    if unsafe { mmap_arena_info(&mut a) } != 0 {
         crate::dlog!("DESKTOP-ARENA tag={} error=1", tag);
         return;
     }
