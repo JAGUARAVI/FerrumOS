@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -341,6 +342,7 @@ static int check_limits(void) {
         return fail("limits: Max open files missing");
     }
     unsigned long long soft = 0, hard = 0;
+    unsigned long long stack_soft = 0;
     const char *nums = line + strlen("Max open files");
     while (*nums == ' ')
         nums++;
@@ -356,7 +358,36 @@ static int check_limits(void) {
         free(buf);
         return fail("limits: Max stack size missing");
     }
-    printf("PROC-LIMITS-OK nofile_soft=%llu nofile_hard=%llu\n", soft, hard);
+    // getrlimit(RLIMIT_STACK) and /proc/self/limits must agree, and both must
+    // describe the stack this kernel actually maps.  They disagreed before:
+    // getrlimit answered 8 MiB while the mapping and /proc said 2 MiB, and a
+    // runtime trusting the larger figure would build a frame past the end.
+    {
+        const char *sl = line_start(buf, "Max stack size");
+        unsigned long long ssoft = 0, shard = 0;
+        const char *sn = sl + strlen("Max stack size");
+        while (*sn == ' ')
+            sn++;
+        if (sscanf(sn, "%llu %llu", &ssoft, &shard) != 2) {
+            free(buf);
+            return fail("limits: cannot parse Max stack size");
+        }
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) != 0) {
+            free(buf);
+            return fail("limits: getrlimit(RLIMIT_STACK) errno=%d", errno);
+        }
+        if ((unsigned long long)rl.rlim_cur != ssoft ||
+            (unsigned long long)rl.rlim_max != shard) {
+            free(buf);
+            return fail("limits: getrlimit stack %llu/%llu != proc %llu/%llu",
+                        (unsigned long long)rl.rlim_cur,
+                        (unsigned long long)rl.rlim_max, ssoft, shard);
+        }
+        stack_soft = ssoft;
+    }
+    printf("PROC-LIMITS-OK nofile_soft=%llu nofile_hard=%llu stack=%llu\n",
+           soft, hard, stack_soft);
     free(buf);
     return 0;
 }

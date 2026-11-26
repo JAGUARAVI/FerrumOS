@@ -17783,10 +17783,17 @@ unsafe fn read_rlimit(pml4: u64, addr: u64) -> Result<(u64, u64), i32> {
     ))
 }
 
-/// RLIMIT_STACK is fixed at 8 MiB.  RLIMIT_NOFILE reports the live fd table.
+/// `RLIMIT_STACK` reports the stack this kernel actually maps; `RLIMIT_NOFILE`
+/// reports the live fd table.
+///
+/// The stack value used to be a fixed 8 MiB while `map_stack` maps
+/// `STACK_SIZE` (2 MiB) and `/proc/self/limits` already said 2 MiB.  Linux
+/// guarantees `getrlimit(RLIMIT_STACK)` agrees with `/proc/self/limits` and
+/// describes the real mapping, and a runtime that trusts the larger figure
+/// would build a frame past the end and fault.  Both now read `STACK_SIZE`.
 unsafe fn get_limit(resource: u64, table: *mut fdtable::FdTable) -> Option<(u64, u64)> {
     match resource {
-        3 => Some((8 * 1024 * 1024, 8 * 1024 * 1024)),
+        3 => Some((crate::linux::STACK_SIZE, crate::linux::STACK_SIZE)),
         RLIMIT_NOFILE => {
             if table.is_null() {
                 Some((fdtable::FD_SOFT_DEFAULT as u64, fdtable::FD_HARD_MAX as u64))
