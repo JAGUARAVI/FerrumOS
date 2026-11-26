@@ -467,8 +467,8 @@ make test
 make verify
 make test-pkg-host          # host builder/index tests, no QEMU
 make test-pkg               # guest install/upgrade/remove matrix
-xz -6 -T2 -c build/ferrum-bios.img > ferrum-0.1.0-alpha.1-bios.img.xz
-xz -6 -T2 -c build/ferrum-uefi.img > ferrum-0.1.0-alpha.1-uefi.img.xz
+xz -6 -T2 -c build/ferrum-bios.img > ferrum-0.1.1-bios.img.xz
+xz -6 -T2 -c build/ferrum-uefi.img > ferrum-0.1.1-uefi.img.xz
 ```
 
 Desktop test image (base FFS2 plus the optional Wayland/desktop binaries):
@@ -483,7 +483,7 @@ python3 tools/mkdisk.py --stage1 build/stage1.bin --stage2 build/stage2.bin \
   --fs build/desktop-ffs2.img --out build/ferrum-desktop-test.img --size-mb 512
 python3 tests/net/fix_layout.py --image build/ferrum-desktop-test.img \
   --kernel build/kernel.bin --esp build/efi-fat.img --size-mb 512
-xz -6 -T2 -c build/ferrum-desktop-test.img > ferrum-0.1.0-alpha.1-test-desktop.img.xz
+xz -6 -T2 -c build/ferrum-desktop-test.img > ferrum-0.1.1-test-desktop.img.xz
 ```
 
 The desktop image is a **test image**: it is not covered by `make verify` and
@@ -497,7 +497,7 @@ compat/firefox/fetch.sh
 python3 compat/firefox/stage-libs.py
 python3 compat/firefox/stage-profile.py
 python3 -c 'import sys; sys.path.insert(0, "tests/firefox"); import window_image; window_image.ensure_image("build/ferrum-firefox-alpha.img")'
-xz -6 -T2 -c build/ferrum-firefox-alpha.img > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
+xz -6 -T2 -c build/ferrum-firefox-alpha.img > ferrum-0.1.1-test-firefox-160.0.1.img.xz
 ```
 
 This image is **not** a package and not a Firefox parity claim.  The committed
@@ -516,13 +516,13 @@ cp build/diskbin/wlclient-native build/alpha-repo/stage-wayland/bin/
 cp build/diskbin/ferrum-desktop build/alpha-repo/stage-desktop/bin/
 chmod 755 build/alpha-repo/stage-*/bin/*
 cat > build/alpha-repo/wayland.json <<'EOF'
-{"name":"ferrum-wayland","version":"0.1.0",
+{"name":"ferrum-wayland","version":"0.1.1",
  "description":"Native wl_shm/xdg-shell compositor and client",
  "license":"MIT","maintainer":"FerrumOS authors",
  "provides":["ferrum-wayland","wayland"],"source_date_epoch":1764547200}
 EOF
 cat > build/alpha-repo/desktop.json <<'EOF'
-{"name":"ferrum-desktop","version":"0.1.0",
+{"name":"ferrum-desktop","version":"0.1.1",
  "description":"Ferrum Nocturne native desktop shell",
  "license":"MIT","maintainer":"FerrumOS authors",
  "depends":["ferrum-wayland"],"provides":["ferrum-desktop"],
@@ -530,20 +530,20 @@ cat > build/alpha-repo/desktop.json <<'EOF'
 EOF
 tools/mkpkg.py --root build/alpha-repo/stage-wayland \
   --manifest build/alpha-repo/wayland.json \
-  --out build/alpha-repo/ferrum-wayland-0.1.0-x86_64.fpkg
+  --out build/alpha-repo/ferrum-wayland-0.1.1-x86_64.fpkg
 tools/mkpkg.py --root build/alpha-repo/stage-desktop \
   --manifest build/alpha-repo/desktop.json \
-  --out build/alpha-repo/ferrum-desktop-0.1.0-x86_64.fpkg
+  --out build/alpha-repo/ferrum-desktop-0.1.1-x86_64.fpkg
 tools/mkpkgindex.py --dir build/alpha-repo \
-  --repo-name ferrum-alpha --channel alpha --base ferrum-0.1.0-alpha.1 \
+  --repo-name ferrum-alpha --channel alpha --base ferrum-0.1.1 \
   --generated 2026-12-01T00:00:00Z --strict --require-canonical
 ( cd build/alpha-repo && sha256sum *.fpkg *.meta.json index.json |
   LC_ALL=C sort -k2 > SHA256SUMS )
 tar --sort=name --mtime=@1764547200 --owner=0 --group=0 --numeric-owner \
-  -C build/alpha-repo -cJf ferrum-0.1.0-alpha.1-packages.tar.xz \
-  --transform='s,^,ferrum-0.1.0-alpha.1-packages/,' \
-  ferrum-wayland-0.1.0-x86_64.fpkg ferrum-wayland-0.1.0-x86_64.meta.json \
-  ferrum-desktop-0.1.0-x86_64.fpkg ferrum-desktop-0.1.0-x86_64.meta.json \
+  -C build/alpha-repo -cJf ferrum-0.1.1-packages.tar.xz \
+  --transform='s,^,ferrum-0.1.1-packages/,' \
+  ferrum-wayland-0.1.1-x86_64.fpkg ferrum-wayland-0.1.1-x86_64.meta.json \
+  ferrum-desktop-0.1.1-x86_64.fpkg ferrum-desktop-0.1.1-x86_64.meta.json \
   index.json SHA256SUMS
 ```
 
@@ -551,8 +551,8 @@ The guest installs these only by explicit filename under the current `/disk`
 root, for example:
 
 ```text
-pkg install /disk/packages/ferrum-wayland-0.1.0-x86_64.fpkg
-pkg install /disk/packages/ferrum-desktop-0.1.0-x86_64.fpkg
+pkg install /disk/packages/ferrum-wayland-0.1.1-x86_64.fpkg
+pkg install /disk/packages/ferrum-desktop-0.1.1-x86_64.fpkg
 ```
 
 There is no `pkg install ferrum-desktop` resolver.  `ferrum-dbus` is documented
@@ -563,11 +563,11 @@ D-Bus binaries are built only by `make test-dbus`.
 
 ```sh
 # Final checksums for every asset, not just the package tarball.
-sha256sum ferrum-0.1.0-alpha.1-*.xz RELEASE-NOTES.md \
+sha256sum ferrum-0.1.1-*.xz RELEASE-NOTES.md \
   | LC_ALL=C sort -k2 > SHA256SUMS
 
 # Fail if any single asset is not strictly below GitHub's 2 GiB limit.
-find . -maxdepth 1 -name 'ferrum-0.1.0-alpha.1-*' -printf '%s %f\n' |
+find . -maxdepth 1 -name 'ferrum-0.1.1-*' -printf '%s %f\n' |
   awk '$1 >= 2147483648 { print "TOO LARGE: " $2; bad=1 } END { exit bad }'
 
 # Verify before publishing.
@@ -576,16 +576,16 @@ sha256sum -c SHA256SUMS
 # Create the GitHub release.  This clone's origin is a local path
 # (/home/ubuntu/my_own_os), so a GitHub remote/target must be chosen first;
 # no upload was performed by this work.
-gh release create v0.1.0-alpha.1 \
-  --title "FerrumOS 0.1.0-alpha.1" \
+gh release create v0.1.1 \
+  --title "FerrumOS 0.1.1" \
   --notes-file RELEASE-NOTES.md \
-  ferrum-0.1.0-alpha.1-bios.img.xz \
-  ferrum-0.1.0-alpha.1-uefi.img.xz \
-  ferrum-0.1.0-alpha.1-test-desktop.img.xz \
-  ferrum-0.1.0-alpha.1-packages.tar.xz \
+  ferrum-0.1.1-bios.img.xz \
+  ferrum-0.1.1-uefi.img.xz \
+  ferrum-0.1.1-test-desktop.img.xz \
+  ferrum-0.1.1-packages.tar.xz \
   SHA256SUMS
-gh release upload v0.1.0-alpha.1 \
-  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz --clobber
+gh release upload v0.1.1 \
+  ferrum-0.1.1-test-firefox-160.0.1.img.xz --clobber
 ```
 
 `gh` 2.45.0 is installed and authenticated on this workspace as
@@ -602,13 +602,13 @@ a note:
 
 ```sh
 split -b 1500M --numeric-suffixes=00 \
-  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz \
-  ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-
-sha256sum ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-* \
-  > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.parts.sha256
+  ferrum-0.1.1-test-firefox-160.0.1.img.xz \
+  ferrum-0.1.1-test-firefox-160.0.1.img.xz.part-
+sha256sum ferrum-0.1.1-test-firefox-160.0.1.img.xz.part-* \
+  > ferrum-0.1.1-test-firefox-160.0.1.img.xz.parts.sha256
 # User side:
-cat ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz.part-* \
-  > ferrum-0.1.0-alpha.1-test-firefox-160.0.1.img.xz
+cat ferrum-0.1.1-test-firefox-160.0.1.img.xz.part-* \
+  > ferrum-0.1.1-test-firefox-160.0.1.img.xz
 ```
 
 Do not upload the sparse raw image: HTTP expands holes to zeros, so the
