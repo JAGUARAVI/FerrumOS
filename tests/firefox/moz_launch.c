@@ -157,8 +157,19 @@ int main(int argc, char **argv)
          * the `gfx-*.moz_log` glob, so separate processes are still separable.
          * The content sandbox only permits writes under /tmp/cache/, so the
          * destination lives there. */
+        /* The document-load and refresh-driver modules are the ones that
+         * answer "did the content process finish loading the document and
+         * start its render loop?" -- the question the kernel-side IPC trace
+         * cannot answer, because the content leader's own syscall mix is an
+         * idle event loop (clock_gettime + futex + epoll_wait) whether or not
+         * a layout ever happened.  Every module name below was checked to
+         * exist as a string in this libxul build; an unknown module name is
+         * silently ignored by NSPR, which would make a missing module look
+         * like a silent code path. */
         put("MOZ_LOG",
-            "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5");
+            "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5,"
+            "nsDocShell:5,PresShell:5,DocumentLoad:5,Navigation:5,"
+            "nsRefreshDriver:5,BrowserChild:5");
         put("MOZ_LOG_FILE", "/tmp/cache/gfx-%PID%.log");
     }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");
