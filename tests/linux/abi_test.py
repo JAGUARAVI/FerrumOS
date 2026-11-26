@@ -846,6 +846,7 @@ def main() -> int:
                            b"PDEATHSIG-OK roundtrip=15",
                            b"PDEATHSIG-OK sigkill=EINVAL",
                            b"PDEATHSIG-OK delivered-on-parent-exit",
+                           b"SYSINFO-LOADS-LIVE",
                            b"AT-PROBE-OK"):
                 if marker not in out_at:
                     failures.append(

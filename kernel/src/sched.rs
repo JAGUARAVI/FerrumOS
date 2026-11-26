@@ -1057,7 +1057,15 @@ static LOAD_BUSY: AtomicBool = AtomicBool::new(false);
 ///   if (active >= load) newload += FIXED_1-1;   // round up
 ///   return newload / FIXED_1;
 ///
-/// `load` is fixed point, `active` is a plain task count.
+/// **`load` and `active` must be in the same units.**  Linux's `avenrun[]` is
+/// fixed point (a load of 1.0 is `FIXED_1`), and `nr_running` is a plain task
+/// count, so `calc_load`'s caller scales `delta`/`active` up by `FIXED_1`
+/// before the fold.  Doing that is not an optimisation: without the scale the
+/// recurrence converges to `count/FIXED_1`, i.e. a load of one task reports as
+/// 0.0005 and rounds to 0.00 in `/proc/loadavg` -- indistinguishable from the
+/// fabricated zero this replaces.  A host-side check of this exact function
+/// with `active = count*FIXED_1` converges to `count*FIXED_1`, and with a raw
+/// `count` it does not.
 fn calc_load(load: u64, exp: u64, active: u64) -> u64 {
     let mut newload = load.saturating_mul(exp)
         .saturating_add(active.saturating_mul(LOAD_FIXED_1 - exp));
@@ -1067,11 +1075,14 @@ fn calc_load(load: u64, exp: u64, active: u64) -> u64 {
     newload / LOAD_FIXED_1
 }
 
-/// Fold `runnable` into the three decaying averages.
+/// Fold `runnable` (a plain task count) into the three decaying averages.
 fn load_fold(runnable: u64) {
+    // Scale the count to fixed point once; `calc_load` requires both of its
+    // value arguments in the same units as `avenrun`.
+    let active = runnable.saturating_mul(LOAD_FIXED_1);
     for (i, exp) in [LOAD_EXP_1, LOAD_EXP_5, LOAD_EXP_15].iter().enumerate() {
         let prev = LOAD_AVENRUN[i].load(Ordering::Relaxed) as u64;
-        let next = calc_load(prev, *exp, runnable);
+        let next = calc_load(prev, *exp, active);
         LOAD_AVENRUN[i].store(next.min(u32::MAX as u64) as u32, Ordering::Relaxed);
     }
 }

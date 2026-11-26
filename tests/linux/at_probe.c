@@ -436,23 +436,48 @@ int main(void) {
                    (unsigned long)si.freeram, (unsigned long)si.totalram);
             fail++;
         }
-        /* loads[] used to be deliberately zero because no sampling existed.
-         * The scheduler now folds the runnable count into real 1/5/15-minute
-         * averages every 5 s, so a system that has been up for a while has
-         * sampled at least once and avenrun[0] must have moved off zero --
-         * this process alone has been runnable.  Asserting only "does not
-         * crash" is what let the zeros survive. */
-        if (si.loads[0] == 0 && si.uptime > 10) {
-            printf("SYSINFO-FAIL loads[0] still zero after %lds uptime\n",
-                   (long)si.uptime);
-            fail++;
+        /* loads[] used to be hardcoded zero because no sampling existed.
+         * Asserting "loads[0] != 0" would be wrong in the other direction: an
+         * idle guest genuinely has no runnable task at the sampling instant,
+         * and Linux would print 0.00 too.  What proves the sampler works is
+         * that a *sustained* runnable load moves the average off zero, so
+         * fork a spin child, keep it runnable across at least one 5 s sample
+         * window, and read again. */
+        {
+            pid_t spinner = fork();
+            if (spinner == 0) {
+                volatile unsigned long x = 0;
+                for (;;) { x++; if (x == 0) _exit(0); }
+            } else if (spinner < 0) {
+                printf("SYSINFO-FAIL load spin fork errno=%d\n", errno);
+                fail++;
+            } else {
+                /* Longer than LOAD_SAMPLE_MS (5 s) plus scheduling slack. */
+                sleep(7);
+                struct sysinfo si2;
+                if (sysinfo(&si2) != 0) {
+                    printf("SYSINFO-FAIL sysinfo reload errno=%d\n", errno);
+                    fail++;
+                } else if (si2.loads[0] == 0) {
+                    printf("SYSINFO-FAIL loads[0] still zero with a "
+                           "spinning child for 7s\n");
+                    fail++;
+                } else {
+                    printf("SYSINFO-LOADS-LIVE a=%lu b=%lu c=%lu\n",
+                           (unsigned long)si2.loads[0],
+                           (unsigned long)si2.loads[1],
+                           (unsigned long)si2.loads[2]);
+                }
+                kill(spinner, SIGKILL);
+                waitpid(spinner, NULL, 0);
+            }
         }
         printf("SYSINFO-LOADS-OK a=%lu b=%lu c=%lu\n",
                (unsigned long)si.loads[0], (unsigned long)si.loads[1],
                (unsigned long)si.loads[2]);
-        // `procs` used to be a hardcoded 1 while this probe alone has several
-        // threads live, so any monitoring tool reading it saw a fake process
-        // count.  The kernel now counts the live task table.
+        /* `procs` used to be a hardcoded 1 while this probe alone has several
+         * threads live, so any monitoring tool reading it saw a fake process
+         * count.  The kernel now counts the live task table. */
         if (si.procs < 2) {
             printf("SYSINFO-FAIL procs=%u, expected the live task count\n",
                    (unsigned)si.procs);
