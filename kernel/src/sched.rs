@@ -3856,17 +3856,20 @@ unsafe fn reparent_children_locked(pid: u32, gen: u32, deaths: &mut [u32], nd: &
 /// Reparent the children of an exiting process.  `tgid`/`gen` identify the
 /// process; only the last thread calls this.  Must not hold `SCHED_LOCK`.
 pub unsafe fn reparent_children(tgid: u32, gen: u32) -> usize {
-    // A process cannot have more children than the task table has slots.
-    let mut deaths = [0u32; 32];
+    // The task table is the hard bound: a process cannot have more children
+    // than there are slots.  A smaller buffer would silently drop
+    // PDEATHSIG notifications for the tail, which is exactly the leak the
+    // feature exists to prevent, so the buffer is sized to the table.
+    // 320 * 4 bytes is 1280 bytes of stack on a kernel stack that is
+    // measured in pages; this runs once per exiting process leader.
+    let mut deaths = [0u32; MAX_TASKS];
     let mut nd = 0usize;
     let n = {
         let _g = SCHED_LOCK.lock();
         reparent_children_locked(tgid, gen, &mut deaths, &mut nd)
     };
-    // Deliver the PDEATHSIG notifications outside the lock.  A task with more
-    // than `deaths.len()` armed children still gets them all reparented; the
-    // overflow is simply not signalled, matching the bounded-work rule the
-    // rest of this file follows rather than looping unboundedly here.
+    // Deliver the PDEATHSIG notifications outside the lock, which signal
+    // delivery needs.
     for i in 0..nd {
         let id = deaths[i] & 0x00ff_ffff;
         let sig = (deaths[i] >> 24) as u64;
