@@ -1,0 +1,243 @@
+{
+ "bindings": {
+  "wl_compositor": [
+   3,
+   4,
+   3,
+   3
+  ],
+  "wl_output": [
+   2,
+   3,
+   2,
+   2
+  ],
+  "wl_seat": [
+   5,
+   5,
+   5,
+   5
+  ],
+  "wl_shm": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "xdg_wm_base": [
+   1,
+   1,
+   1,
+   1
+  ]
+ },
+ "boot_image": "/tmp/ferrum-ff-window-30bi25z6/disk.img",
+ "boot_image_sha256": "8059d30a3d1dd581e880c0cfbb1a5210d2e54388784888d0e90bacd4ea169e56",
+ "content_sandbox_level": 3,
+ "error": "Fail: window-page: page proof did not converge within 180s: window-page: only 0 red pixels inside the 1128x752 visible toplevel; expected at least 8482 (1.0%)",
+ "expected": {
+  "band_text_pixels_min": 200,
+  "band_white_pct_min": 70,
+  "blocks_rgb": {
+   "blue": [
+    0,
+    0,
+    208
+   ],
+   "green": [
+    0,
+    160,
+    0
+   ],
+   "red": [
+    208,
+    0,
+    0
+   ]
+  },
+  "colour_tolerance": 48,
+  "compositor": "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0",
+  "content_sandbox_level": 3,
+  "firefox": "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default http://10.0.2.2:8765/window-page.html",
+  "headless_allowed": false,
+  "nic": "user,model=e1000",
+  "url": "http://10.0.2.2:8765/window-page.html",
+  "x11_fallback_allowed": false
+ },
+ "image": "/tmp/ferrum-ffx-http/build/firefox-window-bios.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "8059d30a3d1dd581e880c0cfbb1a5210d2e54388784888d0e90bacd4ea169e56",
+ "launcher_marker": "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset",
+ "log": "/tmp/ferrum-ffx-http/build/firefox-window-page-bios.log",
+ "log_bytes": 235615,
+ "log_sha256": "7df266afd516001e1bb6c83172f87022a26594feb146dd4cb74121edd7cff090",
+ "mode": "bios",
+ "monitor": "iininfinfoinfo info rinfo reinfo reginfo regiinfo regisinfo registinfo registeinfo registerinfo registers\r\n\r\nCPU#0\r\nRAX=0000000000010005 RBX=0000000000000008 RCX=000000007ffa8000 RDX=0000000000000000\r\nRSI=0000000000000000 RDI=ffff80000079b188 RBP=0000000000000000 RSP=ffff80000079b0d0\r\nR8 =0000000000000000 R9 =000000007ffb0000 R10=0000000000000001 R11=0000000000000001\r\nR12=0000000080000fff R13=0000000000010000 R14=0000000000000025 R15=00000000feba2100\r\nRIP=0000000001055be6 RFL=00000046 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=0\r\nES =0000 0000000000000000 ffffffff 00cf1300\r\nCS =0008 0000000000000000 ffffffff 00a09b00 DPL=0 CS64 [-RA]\r\nSS =0010 0000000000000000 ffffffff 00c09300 DPL=0 DS   [-WA]\r\nDS =0000 0000000000000000 ffffffff 00cf1300\r\nFS =0000 00007ef6b8fff6c0 ffffffff 00cf1300\r\nGS =0000 00000000018e7800 ffffffff 00cf1300\r\nLDT=0000 0000000000000000 0000ffff 00008200 DPL=0 LDT\r\nTR =0028 0000000001517a28 00000067 00008900 DPL=0 TSS64-avl\r\nGDT=     00000000018e1830 0000003f\r\nIDT=     00000000018e1d34 00000fff\r\nCR0=80010013 CR2=00007ef6bbd28010 CR3=00000000062e0000 CR4=003406b0\r\nDR0=0000000000000000 DR1=0000000000000000 DR2=0000000000000000 DR3=0000000000000000 \r\nDR6=00000000ffff0ff0 DR7=0000000000000400\r\nEFER=0000000000000d01\r\nFCW=037f FSW=0000 [ST=0] FTW=00 MXCSR=00001fb5\r\nFPR0=0000000000000000 0000 FPR1=0000000000000000 0000\r\nFPR2=0000000000000000 0000 FPR3=0000000000000000 0000\r\nFPR4=0000000000000000 0000 FPR5=0000000000000000 0000\r\nFPR6=8000000000000000 403e FPR7=0000000000000000 0000\r\nYMM00=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM01=0000000000000000 0000000000000000 00650064002f0065 006c00690066006f\r\nYMM02=0000000000000000 0000000000000000 74726f7065726174 61642f746c756166\r\nYMM03=0000000000000000 0000000000000000 00000000006d616e 7465735f64616572\r\nYMM04=0000000000000000 0000000000000000 6b636f6c2d72656b 6e696c00706e5f65\r\nYMM05=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM06=0000000000000000 0000000000000000 0000000000000000 0000ff0000000000\r\nYMM07=0000000000000000 0000000000000000 2f2f2f2f2f2f2f2f 2f2f2f2f2f2f2f2f\r\nYMM08=0000000000000000 0000000000000000 0000000000000002 0000000000000000\r\nYMM09=0000000000000000 0000000000000000 0000000000000000 42a8000000000000\r\nYMM10=0000000000000000 0000000000000000 0000000000000000 00000000c3900000\r\nYMM11=0000000000000000 0000000000000000 0000000000000000 000000003f800000\r\nYMM12=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM13=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM14=0000000000000000 0000000000000000 000000003f800000 000000003f800000\r\nYMM15=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\n(qemu) ",
+ "moz_launch_pid": 4,
+ "page_last_error": "window-page: only 0 red pixels inside the 1128x752 visible toplevel; expected at least 8482 (1.0%)",
+ "page_pixels_fail": {
+  "block_rows": null,
+  "blocks": {
+   "blue": {
+    "half_intensity_pixels": 0,
+    "pct_visible": 0.0,
+    "pixels": 0
+   },
+   "green": {
+    "half_intensity_pixels": 46128,
+    "pct_visible": 0.0,
+    "pixels": 0
+   },
+   "red": {
+    "half_intensity_pixels": 0,
+    "pct_visible": 0.0,
+    "pixels": 0
+   }
+  },
+  "dark_text_pixels": 64583,
+  "near_white_pct": 91.6,
+  "near_white_pixels": 776976,
+  "rect": [
+   16,
+   48,
+   1128,
+   861
+  ],
+  "scanout": [
+   1280,
+   800
+  ],
+  "visible": [
+   16,
+   48,
+   1128,
+   752
+  ],
+  "visible_px": 848256
+ },
+ "profile_user_js_lines": 81,
+ "profile_user_js_marker": true,
+ "qemu_log_tail": "qemu-system-x86_64: -serial unix:/tmp/ferrum-firefox-xa9d3xtx/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-firefox-xa9d3xtx/serial.sock,server=on\n",
+ "result": "FAIL",
+ "sandbox": {
+  "broker_denials": [],
+  "content_processes": [
+   {
+    "name": "Web Content",
+    "no_new_privs": 1,
+    "nspid": "87",
+    "pid": 87,
+    "seccomp": 2,
+    "tgid": 87
+   }
+  ],
+  "env_marker": "MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset",
+  "log_lines": [
+   "[4] Sandbox: policy for /dev/urandom: 1 -> 3",
+   "[4] Sandbox: policy for /dev/random: 1 -> 3",
+   "[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3",
+   "[4] Sandbox: policy for /proc/meminfo: 1 -> 3",
+   "[4] Sandbox: policy for /etc/: 1 -> 35",
+   "[4] Sandbox: policy for /etc: 1 -> 3",
+   "[4] Sandbox: policy for /: 1 -> 1",
+   "[4] Sandbox: Adding paths from /etc/ld.so.conf to policy.",
+   "[4] Sandbox: Parent path is /etc",
+   "[4] Sandbox: policy for /proc/45/statm: 1 -> 3",
+   "[4] Sandbox: policy for /disk/firefox/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 1 -> 3",
+   "[45] Sandbox: using seccomp tsync",
+   "[4] Sandbox: policy for /dev/null: 1 -> 7",
+   "[4] Sandbox: policy for /dev/dri/: 1 -> 39",
+   "[4] Sandbox: policy for /dev/dri: 1 -> 7",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128/uevent: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices: 1 -> 3",
+   "[4] Sandbox: policy for /sys: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char/226:128: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0/uevent: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices: 3 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char/226:0: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char: 3 -> 3",
+   "[4] Sandbox: policy for /sys/dev: 3 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /etc/: 1 -> 35",
+   "[4] Sandbox: policy for /etc: 1 -> 3",
+   "[4] Sandbox: policy for /dev/urandom: 1 -> 3",
+   "[4] Sandbox: policy for /dev/random: 1 -> 3",
+   "[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3",
+   "[4] Sandbox: policy for /proc/meminfo: 1 -> 3",
+   "[4] Sandbox: policy for /etc/: 35 -> 35",
+   "[4] Sandbox: policy for /etc: 3 -> 3",
+   "[4] Sandbox: policy for /disk/firefox/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 1 -> 3",
+   "[4] Sandbox: policy for /disk/lib/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/lib: 1 -> 3",
+   "[4] Sandbox: policy for /disk/lib64/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/lib64: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/config/: 1 -> 35",
+   "[4] Sandbox: policy for /tmp/config: 1 -> 3",
+   "[4] Sandbox: policy for /disk/etc/xdg/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/etc/xdg: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /tmp/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /disk/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /usr/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /usr/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/config/mozilla/: 1 -> 161",
+   "[4] Sandbox: policy for /tmp/config/mozilla: 1 -> 129",
+   "[4] Sandbox: policy for /disk/firefox/: 35 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 3 -> 3",
+   "[4] Sandbox: policy for /tmp/fc-cache/: 1 -> 39",
+   "[4] Sandbox: policy for /tmp/fc-cache: 1 -> 7",
+   "[4] Sandbox: policy for /tmp/cache/: 1 -> 39",
+   "[4] Sandbox: policy for /tmp/cache: 1 -> 7",
+   "[4] Sandbox: policy for /disk/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /disk/etc/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/etc/fonts.conf: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/fc-cache/: 39 -> 39",
+   "[4] Sandbox: policy for /tmp/fc-cache: 7 -> 7",
+   "[4] Sandbox: policy for /disk/window-page.html: 1 -> 3",
+   "[4] Sandbox: policy for /disk/firefox-profile/default/chrome/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/firefox-profile/default/chrome: 1 -> 3",
+   "[4] Sandbox: policy for /disk/firefox-profile/default/extensions/: 1 -> 35"
+  ],
+  "logging": "MOZ_SANDBOX_LOGGING=1",
+  "sandboxed_tasks": 54
+ },
+ "sandbox_content_pids": [
+  87
+ ],
+ "sandbox_status": "linux /disk/bin/sandbox-status 90\r\nlinux: build_stack enter argc=2 envc=0 argv0_len=24\r\nlinux: build_stack exit sp=0x7ffff51d4d20\r\nlinux: pid 32 started (/disk/bin/sandbox-status)\r\nWAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=30\r\nWAYLAND-RELEASE client=0 buffer=63 serial=30\r\nWAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=31\r\nWAYLAND-RELEASE client=0 buffer=63 serial=31\r\nWAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=32\r\nWAYLAND-RELEASE client=0 buffer=63 serial=32\r\nSANDBOX-PROC pid=6 tgid=87 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1243\r\nSANDBOX-PROC pid=9 tgid=39 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1223\r\nSANDBOX-PROC pid=39 tgid=39 name=WebExtensions seccomp=2 nnp=1 nspid=39\r\nSANDBOX-PROC pid=43 tgid=58 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1148\r\nSANDBOX-PROC pid=45 tgid=45 name=Socket Process seccomp=2 nnp=1 nspid=45\r\nSANDBOX-PROC pid=47 tgid=39 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1142\r\nSANDBOX-PROC pid=48 tgid=45 name=ProfilerChild seccomp=2 nnp=1 nspid=1116\r\nSANDBOX-PROC pid=51 tgid=45 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1109\r\nSANDBOX-PROC pid=52 tgid=45 name=IPC I/O Child seccomp=2 nnp=0 nspid=1110\r\nSANDBOX-PROC pid=55 tgid=45 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1111\r\nSANDBOX-PROC pid=56 tgid=45 name=Socket Thread seccomp=2 nnp=0 nspid=1112\r\nSANDBOX-PROC pid=57 tgid=39 name=IPC I/O Child seccomp=2 nnp=0 nspid=1144\r\nSANDBOX-PROC pid=58 tgid=58 name=RDD Process seccomp=2 nnp=1 nspid=58\r\nSANDBOX-PROC pid=59 tgid=39 name=JS Watchdog seccomp=2 nnp=0 nspid=1189\r\nSANDBOX-PROC pid=62 tgid=39 name=ProcessHangMon seccomp=2 nnp=1 nspid=1224\r\nSANDBOX-PROC pid=65 tgid=58 name=IPC I/O Child seccomp=2 nnp=0 nspid=1149\r\nSANDBOX-PROC pid=67 tgid=39 name=Socket Thread seccomp=2 nnp=0 nspid=1156\r\nSANDBOX-PROC pid=68 tgid=39 name=StreamTrans #1 seccomp=2 nnp=1 nspid=1228\r\nSANDBOX-PROC pid=69 tgid=39 name=pool-spawner seccomp=2 nnp=0 nspid=1150\r\nSANDBOX-PROC pid=70 tgid=39 name=ProfilerChild seccomp=2 nnp=1 nspid=1225\r\nSANDBOX-PROC pid=71 tgid=39 name=StreamTrans #2 seccomp=2 nnp=1 nspid=1229\r\nSANDBOX-PROC pid=72 tgid=39 name=gmain seccomp=2 nnp=0 nspid=1151\r\nSANDBOX-PROC pid=74 tgid=39 name=StreamTrans #3 seccomp=2 nnp=1 nspid=1230\r\nSANDBOX-PROC pid=75 tgid=39 name=StreamTrans #4 seccomp=2 nnp=1 nspid=1231\r\nSANDBOX-PROC pid=76 tgid=39 name=StreamTrans #5 seccomp=2 nnp=1 nspid=1232\r\nSANDBOX-PROC pid=78 tgid=39 name=StreamTrans #6 seccomp=2 nnp=1 nspid=1233\r\nSANDBOX-PROC pid=79 tgid=39 name=StreamTrans #7 seccomp=2 nnp=1 nspid=1234\r\nSANDBOX-PROC pid=80 tgid=39 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1197\r\nSANDBOX-PROC pid=81 tgid=39 name=StreamTrans #8 seccomp=2 nnp=1 nspid=1235\r\nSANDBOX-PROC pid=82 tgid=39 name=StreamTrans #9 seccomp=2 nnp=1 nspid=1236\r\nSANDBOX-PROC pid=83 tgid=39 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1237\r\nSANDBOX-PROC pid=84 tgid=39 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1238\r\nSANDBOX-PROC pid=87 tgid=87 name=Web Content seccomp=2 nnp=1 nspid=87\r\nSANDBOX-PROC pid=88 tgid=39 name=HTML5 Parser seccomp=2 nnp=0 nspid=1170\r\nSANDBOX-PROC pid=89 tgid=58 name=ProfilerChild seccomp=2 nnp=1 nspid=1171\r\nSANDBOX-PROC pid=90 tgid=87 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1258\r\nSANDBOX-PROC pid=91 tgid=87 name=IPC I/O Child seccomp=2 nnp=0 nspid=1244\r\nSANDBOX-PROC pid=94 tgid=87 name=pool-spawner seccomp=2 nnp=0 nspid=1247\r\nSANDBOX-PROC pid=95 tgid=87 name=gmain seccomp=2 nnp=0 nspid=1248\r\nSANDBOX-PROC pid=96 tgid=87 name=pool-/disk/fire seccomp=2 nnp=0 nspid=1249\r\nSANDBOX-PROC pid=97 tgid=87 name=Socket Thread seccomp=2 nnp=0 nspid=1250\r\nSANDBOX-PROC pid=98 tgid=87 name=HTML5 Parser seccomp=2 nnp=0 nspid=1251\r\nSANDBOX-PROC pid=99 tgid=87 name=JS Watchdog seccomp=2 nnp=0 nspid=1252\r\nSANDBOX-PROC pid=100 tgid=87 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1253\r\nSANDBOX-PROC pid=101 tgid=87 name=RemVidChild seccomp=2 nnp=0 nspid=1254\r\nSANDBOX-PROC pid=102 tgid=87 name=ImageIO seccomp=2 nnp=0 nspid=1255\r\nSANDBOX-PROC pid=103 tgid=87 name=Worker Launcher seccomp=2 nnp=0 nspid=1256\r\nSANDBOX-PROC pid=107 tgid=39 name=RemVidChild seccomp=2 nnp=0 nspid=1198\r\nSANDBOX-PROC pid=108 tgid=39 name=ImageIO seccomp=2 nnp=0 nspid=1199\r\nSANDBOX-PROC pid=109 tgid=87 name=Timer seccomp=2 nnp=0 nspid=1257\r\nSANDBOX-PROC pid=116 tgid=39 name=Worker Launcher seccomp=2 nnp=0 nspid=1207\r\nSANDBOX-PROC pid=117 tgid=39 name=Timer seccomp=2 nnp=0 nspid=1208\r\nSANDBOX-PROC pid=119 tgid=87 name=ProcessHangMon seccomp=2 nnp=1 nspid=1265\r\nSANDBOX-PROC pid=120 tgid=87 name=ProfilerChild seccomp=2 nnp=1 nspid=1266\r\nSANDBOX-PROC count=54\r\nlinux: pid 32 exited (0)\r\nferrum:/# ",
+ "screendump": "/tmp/ferrum-ffx-http/build/firefox-window-page-bios.ppm",
+ "serial_excerpt_tail": "9 attach=0,0 pos=42,71 z=1 serial=404\r\nWAYLAND-RELEASE client=0 buffer=147 serial=404\r\nWAYLAND-BUFFER client=0 id=150 pool=40 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=150 1076x809 attach=0,0 pos=42,71 z=1 serial=405\r\nWAYLAND-RELEASE client=0 buffer=150 serial=405\r\nWAYLAND-COMMIT client=0 surface=27 buffer=150 1076x809 attach=0,0 pos=42,71 z=1 serial=406\r\nWAYLAND-RELEASE client=0 buffer=150 serial=406\r\nWAYLAND-COMMIT client=0 surface=27 buffer=147 1076x809 attach=0,0 pos=42,71 z=1 serial=407\r\nWAYLAND-RELEASE client=0 buffer=147 serial=407\r\nWAYLAND-COMMIT client=0 surface=27 buffer=147 1076x809 attach=0,0 pos=42,71 z=1 serial=408\r\nWAYLAND-RELEASE client=0 buffer=147 serial=408\r\nWAYLAND-COMMIT client=0 surface=27 buffer=150 1076x809 attach=0,0 pos=42,71 z=1 serial=409\r\nWAYLAND-RELEASE client=0 buffer=150 serial=409\r\nWAYLAND-COMMIT client=0 surface=27 buffer=150 1076x809 attach=0,0 pos=42,71 z=1 serial=410\r\nWAYLAND-RELEASE client=0 buffer=150 serial=410\r\nWAYLAND-BUFFER client=0 id=151 pool=85 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=151 1076x809 attach=0,0 pos=42,71 z=1 serial=411\r\nWAYLAND-RELEASE client=0 buffer=151 serial=411\r\nWAYLAND-BUFFER client=0 id=149 pool=40 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=149 1076x809 attach=0,0 pos=42,71 z=1 serial=412\r\nWAYLAND-RELEASE client=0 buffer=149 serial=412\r\nWAYLAND-COMMIT client=0 surface=27 buffer=149 1076x809 attach=0,0 pos=42,71 z=1 serial=413\r\nWAYLAND-RELEASE client=0 buffer=149 serial=413\r\nWAYLAND-BUFFER client=0 id=153 pool=53 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=153 1076x809 attach=0,0 pos=42,71 z=1 serial=414\r\nWAYLAND-RELEASE client=0 buffer=153 serial=414\r\nWAYLAND-COMMIT client=0 surface=27 buffer=149 1076x809 attach=0,0 pos=42,71 z=1 serial=415\r\nWAYLAND-RELEASE client=0 buffer=149 serial=415\r\nWAYLAND-COMMIT client=0 surface=27 buffer=149 1076x809 attach=0,0 pos=42,71 z=1 serial=416\r\nWAYLAND-RELEASE client=0 buffer=149 serial=416\r\nWAYLAND-BUFFER client=0 id=152 pool=85 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=417\r\nWAYLAND-RELEASE client=0 buffer=152 serial=417\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=418\r\nWAYLAND-RELEASE client=0 buffer=152 serial=418\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=419\r\nWAYLAND-RELEASE client=0 buffer=152 serial=419\r\nWAYLAND-BUFFER client=0 id=155 pool=40 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=155 1076x809 attach=0,0 pos=42,71 z=1 serial=420\r\nWAYLAND-RELEASE client=0 buffer=155 serial=420\r\nWAYLAND-COMMIT client=0 surface=27 buffer=155 1076x809 attach=0,0 pos=42,71 z=1 serial=421\r\nWAYLAND-RELEASE client=0 buffer=155 serial=421\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=422\r\nWAYLAND-RELEASE client=0 buffer=152 serial=422\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=423\r\nWAYLAND-RELEASE client=0 buffer=152 serial=423\r\nWAYLAND-BUFFER client=0 id=156 pool=40 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=156 1076x809 attach=0,0 pos=42,71 z=1 serial=424\r\nWAYLAND-RELEASE client=0 buffer=156 serial=424\r\nWAYLAND-COMMIT client=0 surface=27 buffer=156 1076x809 attach=0,0 pos=42,71 z=1 serial=425\r\nWAYLAND-RELEASE client=0 buffer=156 serial=425\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=426\r\nWAYLAND-RELEASE client=0 buffer=152 serial=426\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=427\r\nWAYLAND-RELEASE client=0 buffer=152 serial=427\r\nWAYLAND-COMMIT client=0 surface=27 buffer=152 1076x809 attach=0,0 pos=42,71 z=1 serial=428\r\nWAYLAND-RELEASE client=0 buffer=152 serial=428\r\n",
+ "stage": "window-page",
+ "tag": "http-default",
+ "toplevel": {
+  "app_id": "firefox",
+  "client": 0,
+  "rect": [
+   16,
+   48,
+   1128,
+   861
+  ],
+  "surface": 43,
+  "title": "Mozilla Firefox",
+  "toplevel_id": 49,
+  "x": 16,
+  "y": 48
+ }
+}

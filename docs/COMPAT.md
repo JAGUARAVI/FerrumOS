@@ -27,7 +27,7 @@ claimed.
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
-| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px.  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
+| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -345,18 +345,35 @@ fixture or the sandbox:
 | e10s, content sandbox disabled (`FERRUM_FIREFOX_PAGE_NOSANDBOX=1`) | **FAIL**, 0/0/0 px |
 | text-free/font-free fixture under e10s (`FERRUM_FIREFOX_PAGE_MINIMAL=1`) | **FAIL**, 0/0/0 px |
 | single-process (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, diagnostic only) | **PASS**, 18.07/18.01/18.07 % + 20,386 text px |
+| the same fixture served over `http://` (`FERRUM_FIREFOX_PAGE_URL`, `Web Content`) | **FAIL**, 0/0/0 px |
+| `file://` with `browser.tabs.remote.separateFileUriProcess=false` (`Web Content`) | **FAIL**, 0/0/0 px |
 | newer local `main` kernel (10 unpublished commits incl. 256 MiB memfd) | **FAIL**, identical |
+
+The `http://` row rules out Firefox's dedicated `file:// Content` remote type
+and its broker file-read policy: the host HTTP access log records the guest's
+`GET /window-page.html 200`, the live content leader is `Web Content` with
+`Seccomp: 2`/`NoNewPrivs: 1`, and the frame still has 0 red/green/blue pixels.
+The `separateFileUriProcess=false` row routes the same `file://` document into
+that normal `web` content process and also paints 0 px, so the remote-type
+split is exonerated directly.  Both URLs also show the same GFX signature: the
+content process logs `PresShell::Paint, first paint` and `Completed
+transaction id 1`, the parent `WebRenderBridgeParent` gets
+`RecvSetDisplayList` for the non-root content pipeline (`PipelineId
+1500000000 root 0`) but never calls `CompositeToTarget`/`MaybeGenerateFrame`
+for it (only for the chrome pipeline).
 
 So the page renders correctly when the same code runs in-process, and the
 sandbox is not the blocker (it fails identically with the sandbox off).  This
 is a precise negative result: the remaining work is the e10s content
-renderer's frame-publication path, not the environment, fonts, the sandbox or
-IPC wake-up.
+renderer's frame-publication path, not the environment, fonts, the sandbox,
+`file://` routing, the broker read policy, IPC wake-up or the network layer.
 
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, and a stalled-content fd
-dump; off by default), `tests/firefox/evidence-2026-11-26/`, and
+dump; off by default), `tests/firefox/evidence-2026-11-26/`,
+`tests/firefox/evidence-2026-11-26-http-ab/` (the `file://` vs `http://` and
+`separateFileUriProcess` A/B pair), and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's
 exact `EPOLLIN|EPOLLRDHUP|EPOLLET` AF_UNIX registration does wake correctly in
 this kernel.
