@@ -408,6 +408,7 @@ All three are opt-in and none is used by a gate:
 | `FERRUM_FIREFOX_PAGE_GFXLOG=1` | `moz-launch --ferrum-gfxlog` sets Gecko `MOZ_LOG=WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5` and `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log`; the harness harvests the per-process files on PASS *and* FAIL |
 | `FERRUM_FIREFOX_PAGE_IPCDIAG=1` | `moz-launch --ferrum-ipcdiag` arms the kernel's bounded `FERRUM_LINUX_IPC_DIAG` tracing |
 | `FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1` / `_NOSANDBOX=1` / `_MINIMAL=1` | the A/B launches in the table above; never a gate pass |
+| `FERRUM_FIREFOX_PAGE_DIMS=1` | loads `tests/firefox/window-page-dims.html`, the gate fixture plus a script that reports the **content process's own** `window.innerWidth/Height`, visual viewport and `document.body` box through `document.title` (the parent forwards titles to the compositor as `WAYLAND-TITLE`; a sandboxed content child's `dump()` does not reach the serial console).  The harness records them as `content_dimensions` in the report JSON and returns `result: DIAGNOSTIC` (it never runs the pixel gate); never a gate pass |
 
 `MOZ_LOG_FILE` with a `%PID%` token is a *template*: NSPR leaves the token
 unexpanded and appends its own suffix, so the files are named

@@ -180,6 +180,9 @@ def extra_files(with_desktop: bool = False,
         # Diagnostic-only no-font variant; harmless when unused.
         (os.path.join(ROOT, "tests", "firefox", "window-page-minimal.html"),
          "/window-page-minimal.html"),
+        # Diagnostic-only content-viewport probe; harmless when unused.
+        (os.path.join(ROOT, "tests", "firefox", "window-page-dims.html"),
+         "/window-page-dims.html"),
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
         (SCHEMAS, "/share/glib-2.0/schemas/gschemas.compiled"),
     ]
@@ -222,6 +225,8 @@ def signature() -> dict:
         "sandbox_status_sha256": sha256_file(build_sandbox_status()),
         "prefs_sha256": sha256_file(PREFS),
         "window_page_sha256": sha256_file(PAGE),
+        "window_page_dims_sha256": sha256_file(
+            os.path.join(ROOT, "tests", "firefox", "window-page-dims.html")),
         "profile_user_js_sha256": sha256_file(
             os.path.join(prof, "user.js")),
         "profile_prefs_js_sha256": sha256_file(

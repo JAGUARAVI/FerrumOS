@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FerrumOS content viewport probe boot</title>
+<style>
+  /* Diagnostic-only fixture (FERRUM_FIREFOX_PAGE_DIMS=1).  Same layout as
+     window-page.html so the gate's pixel checker could still read it, plus a
+     script that reports the CONTENT process's own CSS viewport by setting
+     document.title.  Title changes are the one page-script -> parent channel
+     this milestone already proves end to end: the parent forwards them to the
+     compositor as xdg_toplevel.set_title (WAYLAND-TITLE), which the serial
+     harness parses.  dump()/console.log() do not reach the FerrumOS serial
+     console from a level-3-sandboxed content child. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ffffff;
+    color: #000000;
+  }
+  body { font-family: "DejaVu Sans", sans-serif; }
+  #band {
+    height: 30vh;
+    background: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #band h1 {
+    margin: 0;
+    padding: 0;
+    color: #000000;
+    font-size: 44px;
+    line-height: 1;
+    letter-spacing: 1px;
+    font-weight: bold;
+    white-space: nowrap;
+  }
+  #blocks {
+    height: 70vh;
+    display: flex;
+  }
+  #blocks div { flex: 1 1 0; }
+  #red   { background: #d00000; }
+  #green { background: #00a000; }
+  #blue  { background: #0000d0; }
+</style>
+</head>
+<body>
+<div id="band"><h1>FERRUM LOCAL WINDOW PAGE M1</h1></div>
+<div id="blocks">
+  <div id="red"></div>
+  <div id="green"></div>
+  <div id="blue"></div>
+</div>
+<script>
+/* Bounded diagnostic: report the content process's own CSS viewport through
+   document.title.  Reported serially as the page settles, so a title that
+   never changes means the content process never laid the page out. */
+(function () {
+  function report(tag) {
+    try {
+      var d = document.documentElement;
+      var b = document.body;
+      var vv = window.visualViewport;
+      function box(el) {
+        var r = el.getBoundingClientRect();
+        return Math.round(r.width) + "x" + Math.round(r.height);
+      }
+      document.title = "CV " + tag +
+        " inner=" + window.innerWidth + "x" + window.innerHeight +
+        " dpr=" + window.devicePixelRatio +
+        " visual=" + (vv ? Math.round(vv.width) + "x" +
+                            Math.round(vv.height) : "none") +
+        " docClient=" + d.clientWidth + "x" + d.clientHeight +
+        " body=" + box(b);
+    } catch (e) {
+      document.title = "CV-ERR " + tag + " " + e;
+    }
+  }
+  report("load");
+  setTimeout(function () { report("t1"); }, 1000);
+  setTimeout(function () { report("t2"); }, 3000);
+  setTimeout(function () { report("t3"); }, 8000);
+  window.addEventListener("resize", function () { report("resize"); });
+})();
+</script>
+</body>
+</html>
