@@ -883,15 +883,31 @@ static int check_sys(void) {
     printf("PROC-SYS-HOSTNAME-OK %s\n", hostline);
 
     /* ostype/osrelease/version are what `uname -a` prints. */
-    if (read_all("/proc/sys/kernel/ostype", buf, 8192) <= 0 ||
-        strcmp(buf, "Linux\n") != 0) {
+    if (read_all("/proc/sys/kernel/ostype", buf, 8192) <= 0) {
         free(buf);
-        return fail("sys: ostype '%s'", buf);
+        return fail("sys: ostype read errno=%d", errno);
     }
-    if (read_all("/proc/sys/kernel/osrelease", buf, 8192) <= 0 ||
-        strcmp(buf, un.release) != 0 && strstr(buf, un.release) == NULL) {
+    if (strcmp(buf, "Linux\n") != 0) {
+        /* Format before free: the old code passed the freed buffer straight
+         * to fail(), so the message printed heap garbage. */
+        char got[64];
+        snprintf(got, sizeof(got), "%.63s", buf);
         free(buf);
-        return fail("sys: osrelease '%s' != uname '%s'", buf, un.release);
+        return fail("sys: ostype '%s'", got);
+    }
+    if (read_all("/proc/sys/kernel/osrelease", buf, 8192) <= 0) {
+        free(buf);
+        return fail("sys: osrelease read errno=%d", errno);
+    }
+    /* Linux writes the release with a trailing newline; accept either exact
+     * equality or containment so a future format tweak does not fail the
+     * gate spuriously.  Parenthesised so the intent is not a compiler
+     * warning. */
+    if (strcmp(buf, un.release) != 0 && strstr(buf, un.release) == NULL) {
+        char got[64];
+        snprintf(got, sizeof(got), "%.63s", buf);
+        free(buf);
+        return fail("sys: osrelease '%s' != uname '%s'", got, un.release);
     }
     printf("PROC-SYS-OSTYPE-OK ostype=Linux osrelease=%s",
            un.release);
@@ -912,8 +928,10 @@ static int check_sys(void) {
         errno = 0;
         long long v = strtoll(buf, &end, 10);
         if (errno != 0 || end == buf || (*end != '\n' && *end != 0)) {
+            char got[64];
+            snprintf(got, sizeof(got), "%.63s", buf);
             free(buf);
-            return fail("sys: %s '%s' not a number", nums[i].path, buf);
+            return fail("sys: %s '%s' not a number", nums[i].path, got);
         }
         if (v <= 0 && strcmp(nums[i].name, "overcommit_memory") != 0) {
             free(buf);
@@ -929,8 +947,10 @@ static int check_sys(void) {
     }
     if (strlen(buf) != 37 || buf[8] != '-' || buf[13] != '-' ||
         buf[18] != '-' || buf[23] != '-' || buf[36] != '\n') {
+        char got[64];
+        snprintf(got, sizeof(got), "%.63s", buf);
         free(buf);
-        return fail("sys: boot_id '%s' is not 8-4-4-4-12", buf);
+        return fail("sys: boot_id '%s' is not 8-4-4-4-12", got);
     }
     for (int i = 0; i < 36; i++) {
         if (i == 8 || i == 13 || i == 18 || i == 23)
