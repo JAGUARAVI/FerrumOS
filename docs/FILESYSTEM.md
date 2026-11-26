@@ -544,10 +544,14 @@ every mutating entry point (`create`, `write_file`/`truncate`, `set_times`, `unl
 or directory write can start even if a caller bypassed the mount flag.  Reads (`list`, `lookup`, `stat`,
 `read_at` at any offset) are fully supported, including nested directories, `.`/`..` and LFNs.
 
-Mounts must name the FAT family explicitly (`mount fat32 <src> <mnt> ro`; `fat`, `vfat` and `fat32` are the
-shell aliases for `FsKind::Fat32`, which the driver now resolves to the actual on-disk width).  Bare
-`mount <src> <mnt>` auto-detection still lives in `kernel/src/mount.rs` and recognises only a FAT32 BPB, so a
-FAT12/16 volume needs the explicit type; extending auto-detection is tracked in the roadmap, not claimed here.
+Bare `mount <src> <mnt>` auto-detects all three widths.  `fat32::Fat32::probe` parses the boot sector with
+the same `Geometry::parse` the driver's own `mount` uses and reports the width it computes, so the probe can
+only claim a volume the mount path accepts; a FAT-shaped BPB it refuses is reported as
+`BadBpb`/`Corrupt`/`Unsupported` through the bare form too, never detected and then failed at mount.  The
+explicit form (`mount fat32|fat|vfat <src> <mnt>`) still works and resolves the same width from the same BPB;
+the type name covers the whole family because `FsKind` has one FAT variant.  A bare FAT12/16 mount must ask
+for `ro`: requesting `rw` is refused with `ReadOnly` and the detected width named, before a mount entry
+exists, and a bare FAT32 mount stays read-write.  exFAT is never claimed by any form.
 
 Entries support 8.3 names with NT lowercase flags, VFAT LFN runs with checksum/sequence validation, volume
 labels (skipped), deleted `0xE5` and the `0x00` end marker.  Lookup is ASCII case-insensitive and accepts
@@ -609,8 +613,9 @@ malformed image returns an error and never panics, loops or addresses outside th
 Node keying is `(mount_id, file_id(u32))`, so equal inode numbers on two different mounts stay distinct.
 Hard links produce distinct VFS nodes that share the inode number and report the inode's `nlink`.
 
-Auto-detection probes FFS2 first, then FAT32, then the `0xEF53` superblock magic at byte 1024 (`1024 + 0x38`),
-so ext4 can never shadow either of the native formats.  `MountInfo.kind` is `5`, and `statfs` reports
+Auto-detection probes FFS2 first, then the whole FAT family through `fat32::Fat32::probe`, then the
+`0xEF53` superblock magic at byte 1024 (`1024 + 0x38`), so ext4 can never shadow either of the native
+formats and a FAT12/16 volume is found by its BPB.  `MountInfo.kind` is `5`, and `statfs` reports
 `EXT2_SUPER_MAGIC` (`0xEF53`) with the real block totals.
 
 **Evidence:** `kernel/src/ext4.rs`, `kernel/src/mount.rs`, `user/programs/ext4probe.rs`,
@@ -773,7 +778,7 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
 | `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
-| `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, FAT32 control; BIOS + UEFI |
+| `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, **bare-mount auto-detect of FAT12/16/FAT32/exFAT and of contradictory BPBs**, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
 | `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
 

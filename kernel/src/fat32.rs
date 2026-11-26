@@ -67,6 +67,17 @@ impl FatKind {
 
 }
 
+/// What the FAT driver makes of a volume's boot sector; see [`Fat32::probe`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// No FAT boot record here (no `55 AA`, or an exFAT OEM name).
+    NotFat,
+    /// A BPB this driver would mount, with its on-disk width.
+    Mountable(FatKind),
+    /// A FAT-shaped BPB this driver refuses, and why.
+    Rejected(FatError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatError {
     Io,
@@ -162,81 +173,112 @@ pub struct Fat32 {
     dirty: bool,
 }
 
-impl Fat32 {
-    pub fn mount(dev: VolumeDevice) -> Result<Self, FatError> {
-        let dev_ss = dev.sector_size();
-        if dev_ss != 512 && dev_ss != MAX_SECTOR_SIZE {
-            return Err(FatError::Unsupported);
+/// A validated BPB: the fields `mount` installs, produced only by
+/// [`Geometry::parse`].
+struct Geometry {
+    kind: FatKind,
+    bytes_per_sector: u16,
+    sectors_per_cluster: u8,
+    reserved: u16,
+    num_fats: u8,
+    fat_size: u32,
+    root_cluster: u32,
+    root_entries: u16,
+    root_dir_start: u32,
+    total_sectors: u32,
+    first_data_sector: u32,
+    cluster_count: u32,
+    fsinfo_sector: u16,
+    backup_boot: u16,
+}
+
+/// Why a BPB was refused.  The BPB-sector/device-sector mismatch carries the
+/// BPB's own sector size so `mount` can name both sizes in its diagnostic
+/// without parsing the sector a second time.
+enum BpbError {
+    SectorMismatch(u16),
+    Fat(FatError),
+}
+
+impl From<FatError> for BpbError {
+    fn from(e: FatError) -> Self {
+        BpbError::Fat(e)
+    }
+}
+
+impl Geometry {
+    /// Parse and fully validate a FAT boot sector.
+    ///
+    /// `sector` is the volume's first logical sector (at least `dev_ss`
+    /// bytes), `dev_ss` the device logical sector size and `dev_sectors` the
+    /// length of the volume in those sectors.  Every check the mount path
+    /// depends on lives here, so the auto-detect probe and `mount` cannot
+    /// disagree about whether a volume is a FAT volume.
+    fn parse(sector: &[u8], dev_ss: usize, dev_sectors: u64) -> Result<Self, BpbError> {
+        if dev_ss < 512 || sector.len() < dev_ss {
+            return Err(BpbError::Fat(FatError::Io));
         }
-        let mut b = [0u8; MAX_SECTOR_SIZE];
-        dev.read_sectors(0, 1, &mut b[..dev_ss])?;
         // exFAT advertises its OEM name at offset 3 and has no 0x55AA boot
         // signature at 510; reject it by name instead of falling through to a
         // bogus BPB parse.
-        if &b[3..11] == b"EXFAT   " {
-            return Err(FatError::Unsupported);
+        if &sector[3..11] == b"EXFAT   " {
+            return Err(BpbError::Fat(FatError::Unsupported));
         }
-        if b[510] != 0x55 || b[511] != 0xAA {
-            return Err(FatError::BadBpb);
+        if sector[510] != 0x55 || sector[511] != 0xAA {
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
-        let bps = u16::from_le_bytes([b[0x0B], b[0x0C]]);
-        let spc = b[0x0D];
-        let reserved = u16::from_le_bytes([b[0x0E], b[0x0F]]);
-        let num_fats = b[0x10];
-        let root_entries = u16::from_le_bytes([b[0x11], b[0x12]]);
-        let total16 = u16::from_le_bytes([b[0x13], b[0x14]]) as u32;
-        let media = b[0x15];
-        let fat_size16 = u16::from_le_bytes([b[0x16], b[0x17]]) as u32;
-        let total32 = u32::from_le_bytes([b[0x20], b[0x21], b[0x22], b[0x23]]);
-        let fat_size32 = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
-        let root_cluster = u32::from_le_bytes([b[0x2C], b[0x2D], b[0x2E], b[0x2F]]);
-        let fsinfo_sector = u16::from_le_bytes([b[0x30], b[0x31]]);
-        let backup_boot = u16::from_le_bytes([b[0x32], b[0x33]]);
+        let bps = u16::from_le_bytes([sector[0x0B], sector[0x0C]]);
+        let spc = sector[0x0D];
+        let reserved = u16::from_le_bytes([sector[0x0E], sector[0x0F]]);
+        let num_fats = sector[0x10];
+        let root_entries = u16::from_le_bytes([sector[0x11], sector[0x12]]);
+        let total16 = u16::from_le_bytes([sector[0x13], sector[0x14]]) as u32;
+        let media = sector[0x15];
+        let fat_size16 = u16::from_le_bytes([sector[0x16], sector[0x17]]) as u32;
+        let total32 = u32::from_le_bytes([sector[0x20], sector[0x21], sector[0x22], sector[0x23]]);
+        let fat_size32 = u32::from_le_bytes([sector[0x24], sector[0x25], sector[0x26], sector[0x27]]);
+        let root_cluster = u32::from_le_bytes([sector[0x2C], sector[0x2D], sector[0x2E], sector[0x2F]]);
+        let fsinfo_sector = u16::from_le_bytes([sector[0x30], sector[0x31]]);
+        let backup_boot = u16::from_le_bytes([sector[0x32], sector[0x33]]);
 
         // The BPB sector is the addressable unit; on 4Kn it must be 4096 so
         // every logical device sector is a complete FAT sector.  A 512-byte
         // BPB on a 4Kn device cannot be addressed without inventing an
         // unaligned read-modify-write layer, so it is refused explicitly.
         if bps as usize != dev_ss {
-            crate::kprintln!(
-                "fat: BPB sector size {} does not match device logical sector size {}; refusing",
-                bps,
-                dev_ss
-            );
-            return Err(FatError::Unsupported);
+            return Err(BpbError::SectorMismatch(bps));
         }
         if (bps != 512 && bps as usize != MAX_SECTOR_SIZE)
             || spc == 0
             || spc & (spc - 1) != 0
         {
-            return Err(FatError::Unsupported);
+            return Err(BpbError::Fat(FatError::Unsupported));
         }
         if reserved == 0 || num_fats == 0 || num_fats > 4 {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
         if media < 0xF0 {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
         let total_sectors = if total16 != 0 { total16 } else { total32 };
         if total_sectors == 0 {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
 
         // FAT12/16 carry FATSz16 and a fixed root region; FAT32 carries FATSz32
-        // and a root cluster chain.  `fat_size == 0` means FAT32 here: the
+        // and a root cluster chain.  `fat_size16 == 0` means FAT32 here: the
         // 16-bit field is zero/reserved for FAT32 and the spec-level
         // requirement is FATSz16 == 0 when FATSz32 != 0.
         let (kind, fat_size, root_dir_sectors) = if fat_size16 != 0 {
-            let root_secs = (root_entries as u32 * 32)
-                .div_ceil(bps as u32);
+            let root_secs = (root_entries as u32 * 32).div_ceil(bps as u32);
             if root_entries == 0 || root_secs == 0 {
                 // A FAT12/16 volume must have a non-empty fixed root region.
-                return Err(FatError::BadBpb);
+                return Err(BpbError::Fat(FatError::BadBpb));
             }
             (FatKind::Fat12, fat_size16, root_secs)
         } else {
             if fat_size32 == 0 || root_entries != 0 || root_cluster < 2 {
-                return Err(FatError::BadBpb);
+                return Err(BpbError::Fat(FatError::BadBpb));
             }
             (FatKind::Fat32, fat_size32, 0u32)
         };
@@ -246,12 +288,12 @@ impl Fat32 {
             .checked_add(root_dir_sectors)
             .ok_or(FatError::BadBpb)?;
         if first_data >= total_sectors {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
         let data_sectors = total_sectors - first_data;
         let cluster_count = data_sectors / spc as u32;
         if cluster_count == 0 {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
         // FAT type comes from the cluster count, not the label.  A geometry
         // that contradicts its label is still accepted (formatters disagree),
@@ -263,7 +305,7 @@ impl Fat32 {
                 // inconsistent geometry (a small volume must be FAT12/16 and
                 // declare FATSz16 plus a fixed root); refuse rather than
                 // guess at a root region the BPB does not describe.
-                return Err(FatError::BadBpb);
+                return Err(BpbError::Fat(FatError::BadBpb));
             }
             FatKind::Fat32
         } else if cluster_count <= MAX_FAT12_CLUSTERS {
@@ -272,13 +314,11 @@ impl Fat32 {
             FatKind::Fat16
         } else {
             // A small-FAT BPB claiming 65k+ clusters is not a valid FAT16.
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         };
         let max_cluster = cluster_count + 2;
-        if kind == FatKind::Fat32 {
-            if root_cluster < 2 || root_cluster >= max_cluster {
-                return Err(FatError::BadBpb);
-            }
+        if kind == FatKind::Fat32 && (root_cluster < 2 || root_cluster >= max_cluster) {
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
         // The FAT must hold an entry for every cluster plus the two reserved
         // entries.  FAT12 packs 1.5 bytes per entry.
@@ -289,11 +329,10 @@ impl Fat32 {
             FatKind::Fat32 => fat_bytes / 4,
         };
         if fat_entries < max_cluster as u64 {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
-        let dev_sectors = dev.sector_count();
         if total_sectors as u64 > dev_sectors {
-            return Err(FatError::BadBpb);
+            return Err(BpbError::Fat(FatError::BadBpb));
         }
 
         let (root_cluster, root_dir_start) = if kind == FatKind::Fat32 {
@@ -303,19 +342,7 @@ impl Fat32 {
             // after the FAT copies and has no cluster number.
             (0, reserved as u32 + (num_fats as u32) * fat_size)
         };
-        // FAT12/16 are read-only in this driver.  Refuse a writable mount
-        // outright: the mount table only records the caller's flag, so a
-        // read-write mount would be advertised rw while every mutation fails.
-        // Callers mount these with `ro` (the boot ESP path already does).
-        if kind != FatKind::Fat32 && !dev.is_read_only() {
-            crate::kprintln!(
-                "fat: {} is read-only in this build; mount it with `ro` (use `mount fat32 <src> <mnt> ro`)",
-                kind.name()
-            );
-            return Err(FatError::ReadOnly);
-        }
-        let mut fs = Fat32 {
-            dev,
+        Ok(Geometry {
             kind,
             bytes_per_sector: bps,
             sectors_per_cluster: spc,
@@ -329,8 +356,60 @@ impl Fat32 {
             first_data_sector: first_data,
             cluster_count,
             fsinfo_sector,
-            fsinfo_valid: false,
             backup_boot,
+        })
+    }
+}
+
+impl Fat32 {
+    pub fn mount(dev: VolumeDevice) -> Result<Self, FatError> {
+        let dev_ss = dev.sector_size();
+        if dev_ss != 512 && dev_ss != MAX_SECTOR_SIZE {
+            return Err(FatError::Unsupported);
+        }
+        let mut b = [0u8; MAX_SECTOR_SIZE];
+        dev.read_sectors(0, 1, &mut b[..dev_ss])?;
+        let g = match Geometry::parse(&b[..dev_ss], dev_ss, dev.sector_count()) {
+            Ok(g) => g,
+            Err(BpbError::Fat(e)) => return Err(e),
+            Err(BpbError::SectorMismatch(bps)) => {
+                crate::kprintln!(
+                    "fat: BPB sector size {} does not match device logical sector size {}; refusing",
+                    bps,
+                    dev_ss
+                );
+                return Err(FatError::Unsupported);
+            }
+        };
+        let kind = g.kind;
+        // FAT12/16 are read-only in this driver.  Refuse a writable mount
+        // outright: the mount table only records the caller's flag, so a
+        // read-write mount would be advertised rw while every mutation fails.
+        // Callers mount these with `ro` (the boot ESP path already does).
+        if kind != FatKind::Fat32 && !dev.is_read_only() {
+            crate::kprintln!(
+                "fat: {} is read-only in this build; mount it with `ro`",
+                kind.name()
+            );
+            return Err(FatError::ReadOnly);
+        }
+        let mut fs = Fat32 {
+            dev,
+            kind,
+            bytes_per_sector: g.bytes_per_sector,
+            sectors_per_cluster: g.sectors_per_cluster,
+            reserved: g.reserved,
+            num_fats: g.num_fats,
+            fat_size: g.fat_size,
+            root_cluster: g.root_cluster,
+            root_entries: g.root_entries,
+            root_dir_start: g.root_dir_start,
+            total_sectors: g.total_sectors,
+            first_data_sector: g.first_data_sector,
+            cluster_count: g.cluster_count,
+            fsinfo_sector: g.fsinfo_sector,
+            fsinfo_valid: false,
+            backup_boot: g.backup_boot,
             free_clusters: 0,
             next_free: 2,
             wtime: 0,
@@ -347,8 +426,8 @@ impl Fat32 {
             crate::kprintln!(
                 "  fat: {} volume, {} clusters x {} B, mounted read-only",
                 kind.name(),
-                cluster_count,
-                spc as u32 * bps as u32
+                fs.cluster_count,
+                fs.sectors_per_cluster as u32 * fs.bytes_per_sector as u32
             );
         }
         Ok(fs)
@@ -445,6 +524,61 @@ impl Fat32 {
             return Err(FatError::ReadOnly);
         }
         Ok(())
+    }
+
+    /// Inspect a volume's first sector and report what the FAT driver makes of
+    /// it.  `sector` is the volume's first logical sector (at least `dev_ss`
+    /// bytes), `dev_ss` the device logical sector size and `dev_sectors` the
+    /// volume length in those sectors.
+    ///
+    /// Three outcomes, deliberately distinct:
+    ///
+    /// * `NotFat` — no FAT boot record (no `55 AA` at 510, or an exFAT OEM
+    ///   name).  The probe must fall through to the other filesystem probes.
+    /// * `Mountable(kind)` — a BPB this driver's `mount` accepts, with the
+    ///   width it derives from the cluster count.  Auto-detection may claim
+    ///   the volume; mount will not fail on the geometry.
+    /// * `Rejected(e)` — a FAT-shaped BPB that `mount` would refuse.  The
+    ///   probe does **not** claim it, but the caller can report the driver's
+    ///   own reason (`BadBpb`/`Corrupt`/`Unsupported`) instead of a vague
+    ///   "unsupported filesystem", so a contradictory geometry still says why.
+    pub fn probe(sector: &[u8], dev_ss: usize, dev_sectors: u64) -> Probe {
+        if dev_ss < 512 || sector.len() < dev_ss {
+            return Probe::NotFat;
+        }
+        // A FAT boot record carries 55 AA at 510; exFAT has an OEM name at 3
+        // and no such signature, and is never a FAT12/16/32 volume.
+        if &sector[3..11] == b"EXFAT   " || sector[510] != 0x55 || sector[511] != 0xAA {
+            return Probe::NotFat;
+        }
+        match Geometry::parse(sector, dev_ss, dev_sectors) {
+            Ok(g) => Probe::Mountable(g.kind),
+            // A BPB-sector/device-sector mismatch cannot be addressed at all on
+            // this device; `mount` names both sizes for the explicit form.
+            Err(BpbError::SectorMismatch(_)) => Probe::Rejected(FatError::Unsupported),
+            Err(BpbError::Fat(e)) => Probe::Rejected(e),
+        }
+    }
+
+    /// The width of a volume that has already been identified as FAT by
+    /// [`Fat32::probe`], or `None` if the sector cannot be read or is not a
+    /// BPB the driver would mount.  Callers use this to decide whether a
+    /// mount must be read-only before any mount entry exists.
+    pub fn probe_volume_width(
+        volume: usize,
+        sector_size: u16,
+        sectors: u64,
+    ) -> Option<FatKind> {
+        let ss = sector_size as usize;
+        if !crate::block::valid_sector_size(ss) {
+            return None;
+        }
+        let mut b = [0u8; MAX_SECTOR_SIZE];
+        crate::block::read_sectors(volume, 0, 1, &mut b[..ss]).ok()?;
+        match Self::probe(&b[..ss], ss, sectors) {
+            Probe::Mountable(k) => Some(k),
+            _ => None,
+        }
     }
 
     /// Stamp created/written entries with the RTC date/time.
