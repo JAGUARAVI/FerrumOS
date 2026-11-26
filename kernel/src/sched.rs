@@ -3996,13 +3996,21 @@ pub fn cpu_time_totals() -> (u64, u64, u64) {
             if t.used == 0 {
                 continue;
             }
+            // Skip the per-CPU idle tasks.  They are real scheduler tasks and
+            // the timer does add their ticks to `sys_ticks` (the idle loop runs
+            // in ring 0), but Linux reports idle time as `idle`, not `system`.
+            // Counting them here as well as in the `idle` figure below would
+            // report every idle second twice and make `top` show a busy system.
+            let ptr = t as *const Task as *mut Task;
+            if is_idle_task(ptr) {
+                continue;
+            }
             user = user.saturating_add(t.user_ticks);
             sys = sys.saturating_add(t.sys_ticks);
         }
-        // Idle is measured per CPU rather than per task: the idle task is
-        // outside the scheduler's user/system split, and `ticks` counts every
-        // PIT interrupt this CPU took while `task_ticks` counts only those
-        // that interrupted a non-idle task.
+        // Idle is measured per CPU rather than per task: `ticks` counts every
+        // PIT interrupt this CPU took, `task_ticks` counts only those that
+        // interrupted a non-idle task, so the difference is genuinely idle.
         let mut total_ticks = 0u64;
         let mut busy_ticks = 0u64;
         for cpu in 0..crate::smp::MAX_CPUS {
