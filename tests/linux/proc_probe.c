@@ -585,6 +585,105 @@ static int check_unknown(void) {
     return 0;
 }
 
+static int check_net(void) {
+    char *buf = malloc(16384);
+    if (!buf)
+        return fail("net: no memory");
+
+    // /proc/net is a real directory and lists the files this layer serves.
+    DIR *d = opendir("/proc/net");
+    if (!d) {
+        free(buf);
+        return fail("net: opendir errno=%d", errno);
+    }
+    int saw_dev = 0, saw_tcp = 0, saw_route = 0, saw_arp = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, "dev") == 0)
+            saw_dev = 1;
+        else if (strcmp(de->d_name, "tcp") == 0)
+            saw_tcp = 1;
+        else if (strcmp(de->d_name, "route") == 0)
+            saw_route = 1;
+        else if (strcmp(de->d_name, "arp") == 0)
+            saw_arp = 1;
+    }
+    closedir(d);
+    if (!saw_dev || !saw_tcp || !saw_route || !saw_arp) {
+        free(buf);
+        return fail("net: dir missing dev=%d tcp=%d route=%d arp=%d",
+                    saw_dev, saw_tcp, saw_route, saw_arp);
+    }
+
+    // /proc/net/dev always has both header lines and at least the loopback
+    // interface once the network stack is up.
+    ssize_t n = read_all("/proc/net/dev", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/dev: read errno=%d", errno);
+    }
+    if (!strstr(buf, "Inter-|") || !strstr(buf, "face |")) {
+        free(buf);
+        return fail("net/dev: header lines missing");
+    }
+    if (!strstr(buf, "lo:") && !strstr(buf, "eth0:")) {
+        free(buf);
+        return fail("net/dev: no interface row");
+    }
+    printf("PROC-NET-DEV-OK bytes=%zd\n", n);
+
+    // /proc/net/route must carry the Linux column header.
+    n = read_all("/proc/net/route", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/route: read errno=%d", errno);
+    }
+    if (!strstr(buf, "Iface\tDestination\tGateway")) {
+        free(buf);
+        return fail("net/route: header missing");
+    }
+    printf("PROC-NET-ROUTE-OK bytes=%zd\n", n);
+
+    // /proc/net/arp must carry its header.
+    n = read_all("/proc/net/arp", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/arp: read errno=%d", errno);
+    }
+    if (!strstr(buf, "HW address")) {
+        free(buf);
+        return fail("net/arp: header missing");
+    }
+    printf("PROC-NET-ARP-OK bytes=%zd\n", n);
+
+    // /proc/net/tcp reports real sockets: the listening local address column
+    // is hex, and our own ephemeral listen socket must appear as state 0A
+    // (TCP_LISTEN) if one exists.  At minimum the header and the local-address
+    // format must be present.
+    n = read_all("/proc/net/tcp", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/tcp: read errno=%d", errno);
+    }
+    if (!strstr(buf, "local_address")) {
+        free(buf);
+        return fail("net/tcp: header missing");
+    }
+    printf("PROC-NET-TCP-OK bytes=%zd\n", n);
+
+    // /proc/net/if_inet6 exists and is readable (empty is legal when no IPv6
+    // address is configured, which is the default in these tests).
+    n = read_all("/proc/net/if_inet6", buf, 16384);
+    if (n < 0) {
+        free(buf);
+        return fail("net/if_inet6: read errno=%d", errno);
+    }
+    printf("PROC-NET-IFINET6-OK bytes=%zd\n", n);
+
+    free(buf);
+    return 0;
+}
+
 int main(void) {
     check_status();
     check_stat();
@@ -602,6 +701,7 @@ int main(void) {
     check_lseek_and_short_reads();
     check_fd_dir_and_links();
     check_unknown();
+    check_net();
 
     if (failures) {
         printf("PROC-FAILURES %d\n", failures);

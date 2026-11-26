@@ -2621,6 +2621,14 @@ pub struct IfaceInfo {
     pub mask: u32,
     pub gw: u32,
     pub dns: u32,
+    /// Link-local and global IPv6 addresses.  `/proc/net/if_inet6` needs both
+    /// and Linux tools (`ip -6 addr`, Firefox's interface enumeration) read
+    /// them from there rather than from netlink.
+    pub ipv6_ll: [u8; 16],
+    pub ipv6_ll_valid: u8,
+    pub ipv6_global: [u8; 16],
+    pub ipv6_global_valid: u8,
+    pub ipv6_prefix_len: u8,
     pub dhcp_lease: u8,
     pub lease_secs: u32,
     pub lease_left: u32,
@@ -2648,6 +2656,11 @@ impl IfaceInfo {
             mask: 0,
             gw: 0,
             dns: 0,
+            ipv6_ll: [0; 16],
+            ipv6_ll_valid: 0,
+            ipv6_global: [0; 16],
+            ipv6_global_valid: 0,
+            ipv6_prefix_len: 0,
             dhcp_lease: 0,
             lease_secs: 0,
             lease_left: 0,
@@ -2694,6 +2707,11 @@ pub fn iface_snapshot(out: &mut [IfaceInfo; IFACE_TABLE_MAX]) -> usize {
                 mask: f.mask,
                 gw: f.gw,
                 dns: f.dns,
+                ipv6_ll: f.ipv6_ll,
+                ipv6_ll_valid: f.ipv6_ll_valid as u8,
+                ipv6_global: f.ipv6_global,
+                ipv6_global_valid: f.ipv6_global_valid as u8,
+                ipv6_prefix_len: f.ipv6_prefix_len,
                 dhcp_lease: f.dhcp_lease as u8,
                 lease_secs: f.lease_secs,
                 lease_left: f.dhcp_remaining_secs(now),
@@ -8543,6 +8561,27 @@ pub fn tcp_state_name(state: u8) -> &'static str {
     }
 }
 
+/// `/proc/net/tcp` state code for a socket state.
+///
+/// Linux reports the TCP state machine's numeric codes (`TCP_ESTABLISHED` =
+/// 0x01 ... `TCP_LISTEN` = 0x0A) in this file, not the longer names the shell
+/// prints, and tools parse that hex column.  This stack's state set is smaller
+/// than Linux's, so each one maps onto the nearest Linux code: the distinct
+/// FIN_WAIT_1/2 and LAST_ACK/CLOSING states are not distinguished here.
+pub fn tcp_state_proc_code(state: u8) -> u8 {
+    match state {
+        SOCK_ESTABLISHED => 0x01, // TCP_ESTABLISHED
+        SOCK_SYN_SENT => 0x02,    // TCP_SYN_SENT
+        SOCK_SYN_RCVD => 0x03,    // TCP_SYN_RECV
+        SOCK_FIN_WAIT => 0x04,    // TCP_FIN_WAIT1
+        SOCK_TIME_WAIT => 0x06,   // TCP_TIME_WAIT
+        SOCK_CLOSED => 0x07,      // TCP_CLOSE
+        SOCK_CLOSE_WAIT => 0x08,  // TCP_CLOSE_WAIT
+        SOCK_LISTEN => 0x0a,      // TCP_LISTEN
+        _ => 0x07,
+    }
+}
+
 /// Copy every live TCP socket into `out`, returning the row count.  The table
 /// is fixed-size, so this is bounded and allocation-free.  A poll first
 /// services RX and the TIME_WAIT/FIN_WAIT_2 timers so the report is live even
@@ -8583,6 +8622,58 @@ pub fn tcp_sock_snapshot(out: &mut [TcpSockInfo]) -> usize {
             count += 1;
         }
         count
+    })
+}
+
+/// Copy live TCP sockets into `out`, starting at table slot `start`.
+///
+/// `/proc/net/tcp` must list the whole 1024-slot table, but a stack array of
+/// that many `TcpSockInfo` rows would be ~100 KiB.  Paging by slot number lets
+/// the caller emit the file in bounded batches and still cover every socket.
+/// Returns `(rows_written, next_start)`; `next_start` is the slot count when
+/// the scan is complete.
+pub fn tcp_sock_snapshot_from(start: usize, out: &mut [TcpSockInfo]) -> (usize, usize) {
+    poll();
+    let now = now_ms();
+    with_net(|n| {
+        let mut count = 0usize;
+        let mut i = start;
+        while i < n.sockets.len() && count < out.len() {
+            let s = &n.sockets[i];
+            i += 1;
+            if !s.used || s.proto != SOCK_TCP {
+                continue;
+            }
+            out[count] = TcpSockInfo {
+                slot: (i - 1) as u16,
+                state: s.state,
+                family: s.family,
+                local_ip: s.local_ip,
+                local_ip6: s.local_ip6,
+                local_port: s.local_port,
+                remote_ip: s.remote_ip,
+                remote_ip6: s.remote_ip6,
+                remote_port: s.remote_port,
+                ws_ok: s.ws_ok,
+                snd_scale: s.snd_scale,
+                rcv_scale: s.rcv_scale,
+                snd_wnd: s.snd_wnd,
+                rcv_wnd: s.rcv_wnd,
+                rx_count: s.rx_count,
+                fin_seen: s.fin_seen,
+                orphan: s.orphan,
+                age_ms: if s.state == SOCK_TIME_WAIT {
+                    now.wrapping_sub(s.tw_time)
+                } else {
+                    0
+                },
+            };
+            count += 1;
+        }
+        if count == 0 {
+            i = n.sockets.len();
+        }
+        (count, i)
     })
 }
 

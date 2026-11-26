@@ -54,6 +54,13 @@ const K_MOUNTINFO: u8 = 18;
 const K_FILESYSTEMS: u8 = 19;
 const K_PROC_STAT: u8 = 20;
 const K_PAGECACHE: u8 = 21;
+const K_NET_DEV: u8 = 22;
+const K_NET_IF_INET6: u8 = 23;
+const K_NET_TCP: u8 = 24;
+const K_NET_ROUTE: u8 = 25;
+const K_NET_ARP: u8 = 26;
+const K_NET_DIR: u8 = 27;
+const K_NET_TCP6: u8 = 28;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -180,6 +187,13 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/filesystems" => return Some(Entry::new(K_FILESYSTEMS, 0)),
         "/proc/stat" => return Some(Entry::new(K_PROC_STAT, 0)),
         "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
+        "/proc/net" => return Some(Entry::new(K_NET_DIR, 0)),
+        "/proc/net/dev" => return Some(Entry::new(K_NET_DEV, 0)),
+        "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
+        "/proc/net/tcp" => return Some(Entry::new(K_NET_TCP, 0)),
+        "/proc/net/tcp6" => return Some(Entry::new(K_NET_TCP6, 0)),
+        "/proc/net/route" => return Some(Entry::new(K_NET_ROUTE, 0)),
+        "/proc/net/arp" => return Some(Entry::new(K_NET_ARP, 0)),
         _ => {}
     }
     resolve_pid_path(path)
@@ -193,7 +207,7 @@ pub fn is_proc_path(path: &str) -> bool {
 }
 
 pub fn is_dir(e: Entry) -> bool {
-    e.kind == K_FD_DIR
+    e.kind == K_FD_DIR || e.kind == K_NET_DIR
 }
 
 pub fn is_link(e: Entry) -> bool {
@@ -1279,6 +1293,211 @@ fn emit_proc_stat(out: &mut Sink) {
     out.line(format_args!("btime {}\n", crate::rtc::unix_ms() / 1000));
 }
 
+// ---------------------------------------------------------------------------
+// /proc/net: read-only IPv4/IPv6 interface, route, ARP and TCP views
+// ---------------------------------------------------------------------------
+//
+// Linux tools and Firefox enumerate interfaces and sockets through these files
+// (`netstat`, `ss`, `ip -6 addr` fallbacks, Gecko's network probes).  Every
+// field is generated from the live `net` snapshot under its own lock, so a
+// read never returns stale data.  Formats follow Linux byte order: the 32-bit
+// address and port columns are the in-memory little-endian values printed as
+// hex, which is why a dotted-quad has to be byte-swapped relative to the
+// numeric `>> 24` form used inside the stack.
+
+/// Print one 16-byte IPv6 address as 32 lowercase hex digits.
+fn ipv6_hex(a: &[u8; 16]) -> ([u8; 32], usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, b) in a.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    (out, 32)
+}
+
+/// IPv6 scope code as `/proc/net/if_inet6` reports it (Linux `IPV6_ADDR_*`).
+fn ipv6_scope(a: &[u8; 16]) -> u32 {
+    if a == &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+        0x10 // IPV6_ADDR_LOOPBACK
+    } else if a[0] == 0xfe && (a[1] & 0xc0) == 0x80 {
+        0x20 // IPV6_ADDR_LINKLOCAL
+    } else {
+        0x00 // IPV6_ADDR_UNIVERSE_GLOBAL
+    }
+}
+
+/// `/proc/net/dev`.  Two header lines then one row per present interface, in
+/// the Linux column order.  A VLAN is a row like any other, matching the
+/// per-interface counters the stack keeps.
+fn emit_net_dev(out: &mut Sink) {
+    out.put(b"Inter-|   Receive                                                |  Transmit\n");
+    out.put(b" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for f in rows[..n].iter() {
+        let name = f.name_str();
+        // No per-queue drop/fifo/frame/compressed/multicast accounting exists
+        // here, so those columns are zero exactly as the stack reports them.
+        out.line(format_args!(
+            "{:>6}: {:>8} {:>8} {:>4} {:>4} 0 0 0 0 {:>8} {:>8} {:>4} {:>4} 0 0 0 0\n",
+            name,
+            f.rx_bytes,
+            f.rx_packets,
+            f.rx_tagged_drops,
+            f.rx_tagged_drops,
+            f.tx_bytes,
+            f.tx_packets,
+            f.tx_errors,
+            f.tx_errors,
+        ));
+    }
+}
+
+/// `/proc/net/if_inet6`: `<addr> <ifindex> <prefix len> <scope> <flags> <dev>`.
+/// Only addresses that are actually configured appear.
+fn emit_net_if_inet6(out: &mut Sink) {
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for (i, f) in rows[..n].iter().enumerate() {
+        if f.ipv6_ll_valid != 0 {
+            let (hex, len) = ipv6_hex(&f.ipv6_ll);
+            let text = core::str::from_utf8(&hex[..len]).unwrap_or("");
+            out.line(format_args!(
+                "{} {:02x} 40 {:02x} 80 {:>8}\n",
+                text,
+                i,
+                ipv6_scope(&f.ipv6_ll),
+                f.name_str()
+            ));
+        }
+        if f.ipv6_global_valid != 0 {
+            let (hex, len) = ipv6_hex(&f.ipv6_global);
+            let text = core::str::from_utf8(&hex[..len]).unwrap_or("");
+            let plen = if f.ipv6_prefix_len == 0 { 64 } else { f.ipv6_prefix_len };
+            out.line(format_args!(
+                "{} {:02x} {:02x} 00 80 {:>8}\n",
+                text,
+                i,
+                plen,
+                f.name_str()
+            ));
+        }
+    }
+}
+
+/// `/proc/net/tcp` (and `tcp6`).  Addresses and ports are the in-memory
+/// little-endian values in hex, so an IPv4 address is byte-swapped relative to
+/// its dotted form; the state column is the Linux `TCP_*` code from
+/// `net::tcp_state_proc_code`.
+fn emit_net_tcp(out: &mut Sink, want_v6: bool) {
+    out.put(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    // Rows are paged by slot so a full 1024-socket table never needs a
+    // table-sized stack array here.
+    const BATCH: usize = 16;
+    let mut rows = [crate::net::TcpSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    let mut sl = 0usize;
+    loop {
+        let (n, next) = crate::net::tcp_sock_snapshot_from(start, &mut rows);
+        for r in rows[..n].iter() {
+            let is_v6 = r.family == crate::net::AF_INET6;
+            if is_v6 != want_v6 {
+                sl += 1;
+                continue;
+            }
+            let family_bits = if is_v6 { "0000000000000000" } else { "" };
+            if is_v6 {
+                let (lh, ll) = ipv6_hex(&r.local_ip6);
+                let (rh, rl) = ipv6_hex(&r.remote_ip6);
+                out.line(format_args!(
+                    "{:>4}: {}{:04X} {}{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 0\n",
+                    sl,
+                    core::str::from_utf8(&lh[..ll]).unwrap_or(""),
+                    r.local_port,
+                    core::str::from_utf8(&rh[..rl]).unwrap_or(""),
+                    r.remote_port,
+                    crate::net::tcp_state_proc_code(r.state),
+                ));
+            } else {
+                out.line(format_args!(
+                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 0\n",
+                    sl,
+                    r.local_ip.swap_bytes(),
+                    r.local_port,
+                    r.remote_ip.swap_bytes(),
+                    r.remote_port,
+                    crate::net::tcp_state_proc_code(r.state),
+                ));
+            }
+            let _ = family_bits;
+            sl += 1;
+        }
+        if next >= 1024 || n == 0 {
+            break;
+        }
+        start = next;
+    }
+}
+
+/// `/proc/net/route`: the per-interface on-link route plus the default route,
+/// in Linux's little-endian hex columns.  This stack has no routing table
+/// beyond per-interface destination/gateway, so the two rows are the honest
+/// content; there is no policy routing to report.
+fn emit_net_route(out: &mut Sink) {
+    out.put(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for f in rows[..n].iter() {
+        if f.ip == 0 && f.gw == 0 {
+            continue;
+        }
+        let name = f.name_str();
+        if f.gw != 0 {
+            out.line(format_args!(
+                "{}\t{:08X}\t{:08X}\t0003\t0\t0\t0\t{:08X}\t0\t0\t0\n",
+                name,
+                0u32.swap_bytes(),
+                f.gw.swap_bytes(),
+                0u32.swap_bytes(),
+            ));
+        }
+        if f.ip != 0 {
+            // On-link: destination is the interface network, gateway zero.
+            let dest = f.ip & f.mask;
+            out.line(format_args!(
+                "{}\t{:08X}\t{:08X}\t0001\t0\t0\t0\t{:08X}\t0\t0\t0\n",
+                name,
+                dest.swap_bytes(),
+                0u32.swap_bytes(),
+                f.mask.swap_bytes(),
+            ));
+        }
+    }
+}
+
+/// `/proc/net/arp`: live ARP entries from every present interface.
+fn emit_net_arp(out: &mut Sink) {
+    out.put(b"IP address       HW type     Flags       HW address            Mask     Device\n");
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for (i, f) in rows[..n].iter().enumerate() {
+        let mut arp = [(0u32, [0u8; 6]); crate::netif::ARP_ENTRIES];
+        let k = crate::net::arp_snapshot_if(i, &mut arp);
+        for &(ip, mac) in arp[..k].iter() {
+            out.line(format_args!(
+                "{}.{}.{}.{}         0x1         0x2         {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}     *        {}\n",
+                (ip >> 24) & 0xff,
+                (ip >> 16) & 0xff,
+                (ip >> 8) & 0xff,
+                ip & 0xff,
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                f.name_str(),
+            ));
+        }
+    }
+}
+
 unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
         K_STATUS => emit_status(e, out),
@@ -1328,6 +1547,31 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             Ok(())
         }
         K_FD_DIR => Err(EISDIR),
+        K_NET_DIR => Err(EISDIR),
+        K_NET_DEV => {
+            emit_net_dev(out);
+            Ok(())
+        }
+        K_NET_IF_INET6 => {
+            emit_net_if_inet6(out);
+            Ok(())
+        }
+        K_NET_TCP => {
+            emit_net_tcp(out, false);
+            Ok(())
+        }
+        K_NET_TCP6 => {
+            emit_net_tcp(out, true);
+            Ok(())
+        }
+        K_NET_ROUTE => {
+            emit_net_route(out);
+            Ok(())
+        }
+        K_NET_ARP => {
+            emit_net_arp(out);
+            Ok(())
+        }
         _ => Err(EINVAL),
     }
 }
@@ -1383,6 +1627,25 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
     loop {
         emit!(b".", stable_ino(e), 4u8);
         emit!(b"..", 0x5052_4f43_0000_0000u64, 4u8);
+        if e.kind == K_NET_DIR {
+            // A fixed, ordered set; Linux lists the same names here.  Only the
+            // files this layer implements are advertised, so a tool that walks
+            // the directory never opens a path that returns ENOENT.
+            for (name, kind) in [
+                (&b"dev"[..], K_NET_DEV),
+                (&b"if_inet6"[..], K_NET_IF_INET6),
+                (&b"tcp"[..], K_NET_TCP),
+                (&b"tcp6"[..], K_NET_TCP6),
+                (&b"route"[..], K_NET_ROUTE),
+                (&b"arp"[..], K_NET_ARP),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
         let table = unsafe { sched::peek_fdtable(sched::current()) };
         if !table.is_null() {
             let high = unsafe { fdtable::high_water(table) }.min(fdtable::FD_HARD_MAX);
