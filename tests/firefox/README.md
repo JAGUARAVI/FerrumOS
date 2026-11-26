@@ -337,21 +337,67 @@ Same image, same kernel, same fixture, four launches:
 | text-free fixture under e10s (`FERRUM_FIREFOX_PAGE_MINIMAL=1`) | **FAIL**: 0/0/0 px |
 | single-process (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, diagnostic) | **PASS**: 18.07 / 18.01 / 18.07 %, 20,386 text px |
 
-A newer local `main` kernel (10 unpublished commits, including the 256 MiB
-memfd display-surface change) fails identically, so this is not one of those
-gaps.  The sandbox is not the blocker: it fails the same way with the sandbox
-off.  Fonts are not the blocker either — the committed **PASS** for the
-sandboxed multi-process `about:blank` window
+#### The same fixture over `http://` also paints 0 px (2026-11-26)
+
+The obvious "is it peculiar to `file://`?" split — Firefox gives top-level
+`file://` its own `file:// Content` remote type, while an `http://` page uses
+the normal `Web Content` type and a different broker read path — is ruled out
+by measurement.  The identical fixture bytes were served from the host and
+loaded over the guest's e1000 NIC:
+
+```sh
+cd tests/firefox && python3 -m http.server 8765 --bind 0.0.0.0 &
+FERRUM_FIREFOX_PAGE_URL=http://10.0.2.2:8765/window-page.html \
+  python3 tests/firefox/firefox_test.py --mode bios --stage window-page --timeout 1800
+```
+
+`FERRUM_FIREFOX_PAGE_URL` (documented in `firefox_test.py`) replaces the page
+URL; the window stage then attaches `-nic user,model=e1000` and the guest's
+normal boot DHCP/static `10.0.2.15/24` path reaches slirp's `10.0.2.2`.  The
+host access log records the guest's `GET /window-page.html 200` during the run,
+so this is not a silent network failure.  Result on the same image/kernel:
+
+| Launch (identical default profile) | Content process | Red / green / blue | Result |
+|---|---|---|---|
+| `file:///disk/window-page.html` | `file:// Content`, `Seccomp: 2`, `NoNewPrivs: 1` | 0 / 0 / 0 px (near-white 90.78%, 67,433 dark text px) | **FAIL** |
+| `http://10.0.2.2:8765/window-page.html` | `Web Content`, `Seccomp: 2`, `NoNewPrivs: 1` | 0 / 0 / 0 px (near-white 91.6%, 64,583 dark text px) | **FAIL** |
+
+Both runs show the **same GFX signature** as the earlier `file://` runs: every
+document load commits, the content process logs `PresShell::Paint, first paint`
+and `Completed transaction id 1`, and the parent's `WebRenderBridgeParent`
+receives `RecvSetDisplayList` for the non-root content pipeline
+(`PipelineId 1500000000 root 0`) but never calls `CompositeToTarget` /
+`MaybeGenerateFrame` for it — only for the chrome pipeline.  `no fonts` and the
+`libxul.so` `#PF` are present in both and are therefore not discriminators.
+
+`browser.tabs.remote.separateFileUriProcess=false` was also tested on the
+original `file://` URL (via `FERRUM_FIREFOX_WINDOW_EXTRA_PREFS`) to force the
+document into the normal `web` content process: it **also paints 0/0/0 px**,
+with the same `Web Content` / `Seccomp: 2` / `NoNewPrivs: 1` process and the
+same GFX handoff point.  So the dedicated `file://` remote type, its broker
+read policy and the `file://` network layer are all exonerated.
+
+Committed evidence for this A/B: `tests/firefox/evidence-2026-11-26-http-ab/`
+(all three runs' JSON/PNG/serial, `SHA256SUMS`, and the shared image sha256).
+
+Implication: the remaining blocker is the **universal e10s content-frame
+handoff** — the content process produces a display list (and even a "first
+paint" transaction) but the parent compositor never composites the non-root
+content pipeline onto the visible surface (`about:blank` chrome-only frames do
+composite).  It is not the sandbox (fails identically with the sandbox off),
+not fonts, not the fixture, not `file://`, and not HTTP.
+
+Earlier context, retested for this A/B: fonts are not the blocker either — the
+committed **PASS** for the sandboxed multi-process `about:blank` window
 (`evidence-2026-11-25-sandbox/window-map.log`) carries the same
 `no fonts - init: 1 fonts: 7 loader: 0` annotation and the same
 `libxul.so` `#PF` (`fileoff 0x6f1de45`, `cr2=0x0`), and the font-free fixture
-also paints 0 px.
-
-What the compositor *does* receive (from `--ferrum-gfxlog`, Gecko's own
-`WebRenderBridgeParent` module): the root chrome pipeline (`1300000000`,
-`root 1`, 17× `RecvSetDisplayList`) and one non-root pipeline (`1500000000`,
-`root 0`) with a `RecvSetDisplayList`.  So display lists do cross; what is
-missing is the page's own frame on the visible surface.
+also paints 0 px.  What the compositor *does* receive (from
+`--ferrum-gfxlog`, Gecko's own `WebRenderBridgeParent` module): the root
+chrome pipeline (`1300000000`, `root 1`, 17× `RecvSetDisplayList`) and one
+non-root pipeline (`1500000000`, `root 0`) with `RecvSetDisplayList`.  So
+display lists do cross; what is missing is the page's own frame on the
+visible surface.
 
 To reproduce the green render without it being a gate pass:
 
@@ -405,9 +451,12 @@ All three are opt-in and none is used by a gate:
 
 | Variable | Effect |
 |---|---|
-| `FERRUM_FIREFOX_PAGE_GFXLOG=1` | `moz-launch --ferrum-gfxlog` sets Gecko `MOZ_LOG=WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,sync:5` and `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log`; the harness harvests the per-process files on PASS *and* FAIL |
+| `FERRUM_FIREFOX_PAGE_GFXLOG=1` | `moz-launch --ferrum-gfxlog` sets Gecko `MOZ_LOG` (`WebRenderBridgeParent`, `fontlist`, `fontinit`, `textrun`, `sync`, `nsDocShell`, `PresShell`, `DocumentLoad`, `Navigation`, `nsRefreshDriver`, `BrowserChild`) and `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log`; the harness harvests the per-process files on PASS *and* FAIL |
 | `FERRUM_FIREFOX_PAGE_IPCDIAG=1` | `moz-launch --ferrum-ipcdiag` arms the kernel's bounded `FERRUM_LINUX_IPC_DIAG` tracing |
-| `FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1` / `_NOSANDBOX=1` / `_MINIMAL=1` | the A/B launches in the table above; never a gate pass |
+| `FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1` / `_NOSANDBOX=1` / `_MINIMAL=1` / `_NOTEXT=1` | the A/B launches in the table above; never a gate pass |
+| `FERRUM_FIREFOX_PAGE_URL=<url>` | replace the window-page URL (e.g. `http://10.0.2.2:8765/window-page.html`); the window stage attaches `-nic user,model=e1000` for non-`file://` URLs.  Same pixel checker; a test-input override, not a relaxation |
+| `FERRUM_FIREFOX_PAGE_TAG=<name>` | keep a per-run copy `build/firefox-window-page-bios-<name>.{json,log,png}` so an A/B pair does not overwrite one JSON |
+| `FERRUM_FIREFOX_WINDOW_EXTRA_PREFS=<file>` | append extra prefs to the disposable profile's `user.js` (used for `browser.tabs.remote.separateFileUriProcess=false`); the default shipped profile is unchanged |
 
 `MOZ_LOG_FILE` with a `%PID%` token is a *template*: NSPR leaves the token
 unexpanded and appends its own suffix, so the files are named

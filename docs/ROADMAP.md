@@ -91,9 +91,19 @@ validation.
   read policy and no broker denial; the remaining leads are document/stream
   delivery or painted-frame IPC/shm (H3) and a zero-size/solid-colour viewport
   (H4).  The prepared patch makes the page gate multi-process and requires the
-  `Seccomp: 2`/`NoNewPrivs: 1` proof; `browser.tabs.remote.separateFileUriProcess
-  = false` is the read-whitelist control.  Do not claim the page stage is
-  sandboxed until a QEMU run paints and proves it.
+  `Seccomp: 2`/`NoNewPrivs: 1` proof.  The 2026-11-26 A/B ruled out the
+  `file://` remote type: serving the identical fixture over `http://` (real
+  guest e1000 GET, `Web Content` leader, `Seccomp: 2`/`NoNewPrivs: 1`) paints
+  0/0/0 px, and `browser.tabs.remote.separateFileUriProcess=false` on the
+  original `file://` URL (document moves to the normal `web` process) also
+  paints 0/0/0 px.  Contents and sandbox are fine in both; the content process
+  logs `PresShell::Paint, first paint` and one `Completed transaction id 1`,
+  but the parent `WebRenderBridgeParent` never calls `CompositeToTarget`/
+  `MaybeGenerateFrame` for the non-root content pipeline `1500000000` (only for
+  the chrome pipeline).  Remaining lead is therefore the universal e10s
+  content-frame publication/composite path, not `file://` routing, the broker
+  or the network layer.  Do not claim the page stage is sandboxed until a QEMU
+  run paints and proves it.
 - Zen has not run. Do not describe any of this as Firefox parity.
 
 ## P2 — Linux ABI completion

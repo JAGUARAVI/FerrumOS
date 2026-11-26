@@ -66,6 +66,19 @@ HDR_OFF = 0x1F00
 PROFILE = "/disk/firefox-profile/default"
 PAGE_URL = "file:///disk/firefox-test.html"
 WINDOW_PAGE_URL = "file:///disk/window-page.html"
+# The window-page fixture is normally a local file:// load.  A second served
+# copy proves whether a content-process paint failure is specific to Firefox's
+# separate `file:// Content` remote type / its broker file-read policy or is
+# the universal e10s frame handoff.  The fixture bytes are identical: serve
+# tests/firefox/ (python3 -m http.server) and point the gate at the
+# guest-visible slirp address (QEMU user-net maps 10.0.2.2 to the host
+# loopback), e.g.
+#   FERRUM_FIREFOX_PAGE_URL=http://10.0.2.2:8765/window-page.html
+# The QEMU window stage then attaches user-mode networking; a local file URL
+# still boots with no NIC.  This is a test-input override, not a relaxation:
+# the same pixel proof runs against the same HTML.
+if os.environ.get("FERRUM_FIREFOX_PAGE_URL"):
+    WINDOW_PAGE_URL = os.environ["FERRUM_FIREFOX_PAGE_URL"]
 # Diagnostic only: the same three colour blocks with no text, to separate
 # "the content process cannot load fonts" from "frames never arrive".
 if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
@@ -410,7 +423,7 @@ def extract_guest(image: str, guest: str, outdir: str) -> str | None:
 # ---- QEMU -----------------------------------------------------------------
 class Qemu:
     def __init__(self, image: str, mode: str = "bios", memory: int = 2048,
-                 window: bool = False):
+                 window: bool = False, nic: str = "none"):
         self.dir = tempfile.mkdtemp(prefix="ferrum-firefox-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.mon = os.path.join(self.dir, "monitor.sock")
@@ -420,6 +433,7 @@ class Qemu:
         self.mode = mode
         self.memory = memory
         self.window = window
+        self.nic = nic
         self.proc = None
         self.ser = None
         self.vars = None
@@ -457,7 +471,7 @@ class Qemu:
                 "-display", display, "-no-reboot", "-vga", "none",
                 "-device", "virtio-gpu-pci",
                 "-device", "virtio-tablet-pci",
-                "-nic", "none",
+                "-nic", self.nic,
                 "-serial", f"unix:{self.sock},server=on,wait=on",
                 "-monitor", f"unix:{self.mon},server=on,wait=off",
                 "-qmp", f"unix:{self.qmp_sock},server=on,wait=off",
@@ -1273,6 +1287,90 @@ def window_page_blocks_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
     return {"blocks": counts, "visible_px": area}
 
 
+def window_page_pixel_stats(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Measure the page-specific pixel evidence without asserting a PASS.
+
+    Diagnostic-only: on FAIL the gate's JSON must carry the measured
+    red/green/blue/near-white/text numbers, otherwise a zero-pixel failure is
+    indistinguishable from "the checker never ran".  Uses exactly the counting
+    rules of window_page_pixel_proof; it never converts a failure into a PASS.
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    x, y, ww, hh = rect
+    vx0, vy0 = max(0, x), max(0, y)
+    vx1, vy1 = min(sw, x + ww), min(sh, y + hh)
+    vw, vh = max(0, vx1 - vx0), max(0, vy1 - vy0)
+    names = ("red", "green", "blue")
+    wants = (WINDOW_PAGE_RED, WINDOW_PAGE_GREEN, WINDOW_PAGE_BLUE)
+    counts = {n: 0 for n in names}
+    halves = tuple(tuple(c // 2 for c in want) for want in wants)
+    half_counts = {n: 0 for n in names}
+    white = text = 0
+    row_colored: dict[int, int] = {}
+
+    def close(r: int, g: int, b: int, want: tuple[int, int, int]) -> bool:
+        return (abs(r - want[0]) <= WINDOW_PAGE_TOL
+                and abs(g - want[1]) <= WINDOW_PAGE_TOL
+                and abs(b - want[2]) <= WINDOW_PAGE_TOL)
+
+    def half_tinted(r: int, g: int, b: int,
+                    want: tuple[int, int, int]) -> bool:
+        """The 50%-backdrop variant of `want`, with its own channel leading.
+
+        A plain per-channel tolerance also matches the dark Firefox chrome
+        (24,32,40) against half-green (0,80,0); that produced a misleading
+        "half intensity" diagnostic on a completely unpainted page.  Require
+        the same channel dominance as the full colour.
+        """
+        if not close(r, g, b, want):
+            return False
+        lead = want.index(max(want))
+        vals = (r, g, b)
+        others = [vals[i] for i in range(3) if i != lead]
+        return vals[lead] > max(others) + 40
+
+    for yy in range(vy0, vy1):
+        base = yy * sw
+        rowcount = 0
+        for xx in range(vx0, vx1):
+            o = (base + xx) * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            if near_white(r, g, b):
+                white += 1
+            elif r <= WINDOW_PAGE_TEXT_MAX \
+                    and g <= WINDOW_PAGE_TEXT_MAX and b <= WINDOW_PAGE_TEXT_MAX:
+                text += 1
+            for name, want in zip(names, wants):
+                if close(r, g, b, want):
+                    counts[name] += 1
+                    rowcount += 1
+                    break
+            else:
+                for name, half in zip(names, halves):
+                    if half_tinted(r, g, b, half):
+                        half_counts[name] += 1
+                        break
+        row_colored[yy] = rowcount
+    total = max(1, vw * vh)
+    block_rows = [yy for yy, n in row_colored.items()
+                  if n >= max(8, int(vw * WINDOW_PAGE_ROW_FRACTION))]
+    return {
+        "scanout": [sw, sh],
+        "rect": list(rect),
+        "visible": [vx0, vy0, vw, vh],
+        "visible_px": vw * vh,
+        "blocks": {n: {"pixels": counts[n],
+                       "pct_visible": round(100.0 * counts[n] / total, 2),
+                       "half_intensity_pixels": half_counts[n]}
+                   for n in names},
+        "near_white_pixels": white,
+        "near_white_pct": round(100.0 * white / total, 2),
+        "dark_text_pixels": text,
+        "block_rows": ([min(block_rows), max(block_rows)]
+                       if block_rows else None),
+    }
+
+
 def window_page_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
     """Check the local page inside the mapped Firefox toplevel.
 
@@ -1309,6 +1407,20 @@ def window_page_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
         return (abs(r - want[0]) <= WINDOW_PAGE_TOL
                 and abs(g - want[1]) <= WINDOW_PAGE_TOL
                 and abs(b - want[2]) <= WINDOW_PAGE_TOL)
+
+    def half_tinted(r: int, g: int, b: int,
+                    want: tuple[int, int, int]) -> bool:
+        """Match a 50%-dimmed block without matching dark neutral chrome.
+
+        A plain tolerance matches the chrome colour (24,32,40) against
+        half-green (0,80,0), which reported a bogus "half intensity" result
+        for a page with zero paint.  The leading channel must still lead.
+        """
+        if not close(r, g, b, want):
+            return False
+        lead = want.index(max(want))
+        vals = (r, g, b)
+        return vals[lead] > max(vals[i] for i in range(3) if i != lead) + 40
 
     names = ("red", "green", "blue")
     wants = (WINDOW_PAGE_RED, WINDOW_PAGE_GREEN, WINDOW_PAGE_BLUE)
@@ -1349,7 +1461,7 @@ def window_page_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
                     break
             if not matched:
                 for name, half in zip(names, halves):
-                    if close(r, g, b, half):
+                    if half_tinted(r, g, b, half):
                         half_counts[name] += 1
                         break
         row_colored[yy] = rowcount
@@ -1488,9 +1600,14 @@ def run_window_stage(image: str, timeout: float,
         },
         "result": "FAIL",
     }
+    tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG", "") if page else ""
+    if tag_note:
+        report["tag"] = tag_note
     if page:
         report["expected"].update({
             "url": WINDOW_PAGE_URL,
+            "nic": ("user,model=e1000"
+                    if not WINDOW_PAGE_URL.startswith("file://") else "none"),
             "blocks_rgb": {"red": list(WINDOW_PAGE_RED),
                            "green": list(WINDOW_PAGE_GREEN),
                            "blue": list(WINDOW_PAGE_BLUE)},
@@ -1512,7 +1629,9 @@ def run_window_stage(image: str, timeout: float,
     except Exception:
         shutil.rmtree(boot_dir, ignore_errors=True)
         raise
-    q = Qemu(boot_image, mode="bios", memory=2048, window=True)
+    q = Qemu(boot_image, mode="bios", memory=2048, window=True,
+             nic=("user,model=e1000" if page and "://" in WINDOW_PAGE_URL
+                  and not WINDOW_PAGE_URL.startswith("file://") else "none"))
     serial = bytearray()
     try:
         q.start()
@@ -1717,6 +1836,14 @@ def run_window_stage(image: str, timeout: float,
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
         report["error"] = f"{type(e).__name__}: {e}"
+        if page and os.path.exists(ppm_path) and report.get("toplevel"):
+            # Record the measured page pixels on FAIL too, so the JSON proves
+            # what the failed frame actually contained.
+            try:
+                report["page_pixels_fail"] = window_page_pixel_stats(
+                    ppm_path, report["toplevel"]["rect"])
+            except Exception as stats_fail:  # noqa: BLE001
+                report["page_pixels_fail_error"] = str(stats_fail)
         if os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
             # Diagnostic-only: a failing run is exactly the one whose log is
             # needed, so harvest it here as well as on the PASS path.
@@ -1752,10 +1879,27 @@ def run_window_stage(image: str, timeout: float,
         report["log_bytes"] = os.path.getsize(log_path)
         report["serial_excerpt_tail"] = bytes(serial)[-4000:].decode(
             "utf-8", "replace")
+        # Keep a per-run copy so an A/B pair (e.g. file:// vs http://) does not
+        # overwrite one JSON with the other.  The stable path above stays the
+        # canonical result for the default configuration.  Copy *after* the
+        # canonical JSON/PNG are final, or the pair file is the previous run.
         with open(json_path, "w") as f:
             json.dump(report, f, indent=1, sort_keys=True)
             f.write("\n")
         report["json"] = json_path
+        tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG")
+        if page and tag_note:
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "-", tag_note)[:80]
+            pair_json = os.path.join(BUILD, f"{tag}-{safe}.json")
+            pair_log = os.path.join(BUILD, f"{tag}-{safe}.log")
+            pair_png = os.path.join(BUILD, f"{tag}-{safe}.png")
+            shutil.copyfile(json_path, pair_json)
+            shutil.copyfile(log_path, pair_log)
+            if os.path.exists(png_path):
+                shutil.copyfile(png_path, pair_png)
+            report["pair_json"] = pair_json
+            report["pair_log"] = pair_log
+            report["pair_png"] = pair_png
         if evidence_dir:
             os.makedirs(evidence_dir, exist_ok=True)
             evidence_tag = "window-page" if page else "window-map"

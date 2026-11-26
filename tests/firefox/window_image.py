@@ -221,6 +221,9 @@ def signature() -> dict:
         "launcher_sha256": sha256_file(build_launcher()),
         "sandbox_status_sha256": sha256_file(build_sandbox_status()),
         "prefs_sha256": sha256_file(PREFS),
+        "extra_prefs_sha256": (
+            sha256_file(os.environ["FERRUM_FIREFOX_WINDOW_EXTRA_PREFS"])
+            if os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS") else ""),
         "window_page_sha256": sha256_file(PAGE),
         "profile_user_js_sha256": sha256_file(
             os.path.join(prof, "user.js")),
@@ -256,13 +259,23 @@ def build_profile_copy() -> str:
     if os.path.exists(user_js):
         base = open(user_js, "r", encoding="utf-8", errors="replace").read()
     prefs = open(PREFS, "r", encoding="utf-8", errors="replace").read()
+    # Optional extra prefs for focused A/B runs.  The default shipped profile
+    # is unchanged; a caller that sets this file gets exactly its preface after
+    # the normal window prefs.  Used by `make test-firefox-window-page`'s
+    # file://-routing A/B (browser.tabs.remote.separateFileUriProcess=false).
+    extra = os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS")
+    body = prefs
+    if extra:
+        with open(extra, "r", encoding="utf-8", errors="replace") as f:
+            body += "\n// ---- extra prefs (FERRUM_FIREFOX_WINDOW_EXTRA_PREFS) ----\n"
+            body += f.read()
     with open(user_js, "w", encoding="utf-8") as f:
         f.write(base)
         if base and not base.endswith("\n"):
             f.write("\n")
         f.write("\n// ---- window-milestone prefs ----\n")
-        f.write(prefs)
-        if not prefs.endswith("\n"):
+        f.write(body)
+        if not body.endswith("\n"):
             f.write("\n")
     return PROFILE_COPY
 
