@@ -848,6 +848,14 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
     compositor keeps printing `WAYLAND-COMMIT` lines from another task, which
     truncated the log to the command echo.  Read until an explicit `echo`
     marker instead; it can only appear after the file.
+
+    Each body keeps BOTH ends: the first `GFX_LOG_HEAD_CHARS` and the last
+    `GFX_LOG_TAIL_CHARS`.  The old tail-only slice was actively misleading:
+    a refresh-driver-only child log is ~99% "ticking drivers.../done." pairs,
+    so tail-only truncation threw away the single `about:blank` document that
+    proved the process never left its initial document, and kept thousands of
+    identical ticks.  The head is where a document load, a process type
+    decision and the first paint appear.
     """
     q.send("ls /tmp/cache")
     q.send("echo GFX-LS-END")
@@ -862,12 +870,31 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
         text = q.read_until(end, 120)
         serial += text
         body = text.decode("utf-8", "replace")
+        # Drop only the harvest framing, never real log content.
+        kept = [ln for ln in body.splitlines()
+                if "GFX-LOG-END" not in ln and "GFX-LS-END" not in ln
+                and not ln.startswith("ferrum:/#")]
+        body = "\n".join(kept)
         if len(body) > 32:
-            logs[name] = body[-120000:]
+            logs[name] = clip_log(body)
     if logs:
         report["gfx_logs"] = logs
         # Keep the legacy single-file key for the largest log too.
         report["gfx_log"] = max(logs.items(), key=lambda kv: len(kv[1]))[1]
+
+
+GFX_LOG_HEAD_CHARS = 60000
+GFX_LOG_TAIL_CHARS = 60000
+
+
+def clip_log(body: str) -> str:
+    """Keep the head and the tail of a long per-process MOZ_LOG body."""
+    if len(body) <= GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS:
+        return body
+    omitted = len(body) - GFX_LOG_HEAD_CHARS - GFX_LOG_TAIL_CHARS
+    return (body[:GFX_LOG_HEAD_CHARS]
+            + f"\n...[harness: {omitted} bytes omitted]...\n"
+            + body[-GFX_LOG_TAIL_CHARS:])
 
 
 def window_launch_cmd(url: str, singleprocess: bool = False,
