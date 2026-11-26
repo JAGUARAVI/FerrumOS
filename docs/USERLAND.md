@@ -178,8 +178,10 @@ Evidence: `kernel/src/pty.rs` (`MAX_PTYS`, `QUEUE`, `LINE_MAX`),
 
 `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `which`, `find` and `less` are
 freestanding native programs using `SYS_OPEN`/`SYS_READ`/`SYS_WRITE`,
-`SYS_STAT`, `SYS_MKDIR`, `SYS_UNLINK`, `SYS_RMDIR` and `SYS_RENAME`.  All
-paths are limited to 127 bytes by the native path syscall.  Exit status is 0
+`SYS_STAT`, `SYS_MKDIR`, `SYS_UNLINK`, `SYS_RMDIR` and `SYS_RENAME`.  Native
+paths are limited to 511 bytes (`vfs::PATH_MAX`) by the path syscall, and one
+component may use the full 255-byte VFS/FFS2 limit; a longer path or component
+is `ENAMETOOLONG`, never truncated.  Exit status is 0
 on success, 1 on an operational failure and 2 on a usage error (the editor
 uses 2 for file/tty setup errors as well).
 

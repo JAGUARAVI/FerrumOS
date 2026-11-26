@@ -9,9 +9,15 @@
 
 include!("../userlib.rs");
 
-const PATH_BUF: usize = 128;
+/// `vfs::PATH_MAX`: one component may be 255 bytes.
+const PATH_BUF: usize = 512;
 const MAX_ARGS: usize = 32;
 const MAX_DEPTH: usize = 16;
+/// Directory entries fetched per `readdir`.  A v2 `Dirent` is 272 bytes, so
+/// 64 entries is 17 KiB per `remove_tree` frame; recursion is capped at depth
+/// 16 (17 frames ≈ 290 KiB of the 2 MiB user stack).  The old 32-entry window
+/// silently left entries behind in any larger directory.
+const MAX_DIRENTS: usize = 64;
 
 const EINVAL_: isize = -22;
 const ENOENT_: isize = -2;
@@ -143,13 +149,13 @@ fn remove_tree(path: &[u8], depth: usize) -> bool {
             true
         }
         Kind::Dir => {
-            let mut ents = [Dirent::zeroed(); 32];
+            let mut ents = [Dirent::zeroed(); MAX_DIRENTS];
             let n = readdir(path, &mut ents);
             if n < 0 {
                 fail(path, n);
                 return false;
             }
-            let count = (n as usize).min(32);
+            let count = (n as usize).min(MAX_DIRENTS);
             let mut ok = true;
             for e in ents[..count].iter() {
                 let name = e.name_bytes();

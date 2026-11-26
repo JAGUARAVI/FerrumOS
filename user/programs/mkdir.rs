@@ -5,7 +5,9 @@
 
 include!("../userlib.rs");
 
-const PATH_BUF: usize = 128;
+/// `vfs::PATH_MAX`: one component may be 255 bytes, so a 128-byte buffer
+/// could not spell a legal long name path.
+const PATH_BUF: usize = 512;
 const MAX_ARGS: usize = 32;
 
 const EINVAL_: isize = -22;

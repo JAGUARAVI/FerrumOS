@@ -151,21 +151,40 @@ impl FsMeta {
 const _: () = assert!(core::mem::size_of::<FsMeta>() == 80);
 const _: () = assert!(core::mem::size_of::<FsStat>() == 16);
 
+/// One `SYS_READDIR` entry at the v2 stride (272 bytes).
+///
+/// v0/v1 were 80 bytes with a 64-byte name, which made every FFS2 name over 63
+/// bytes list as a truncated prefix.  v2 carries the full 255-byte name and
+/// selects its stride through the `READDIR_V2` bit in `SYS_READDIR`'s `max`
+/// argument; a plain count gets the legacy 80-byte records back.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Dirent {
-    pub name: [u8; 64],
+    pub name: [u8; 256],
     pub kind: u8,
-    pub _pad: [u8; 7],
+    /// `DIRENT_VERSION` (`2`) at this stride.
+    pub version: u8,
+    pub _pad: [u8; 2],
+    pub node: u32,
     pub size: u64,
 }
 
+/// `SYS_READDIR` `max` flag selecting 272-byte v2 records.
+pub const READDIR_V2: usize = 1 << 31;
+
 impl Dirent {
     pub const fn zeroed() -> Self {
-        Dirent { name: [0; 64], kind: 0, _pad: [0; 7], size: 0 }
+        Dirent {
+            name: [0; 256],
+            kind: 0,
+            version: 2,
+            _pad: [0; 2],
+            node: 0,
+            size: 0,
+        }
     }
     pub fn name_bytes(&self) -> &[u8] {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(64);
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(256);
         &self.name[..n]
     }
     pub fn is_dir(&self) -> bool {

@@ -180,11 +180,13 @@ pub fn chmod(path: &str, mode: u32) -> Result<(), isize> {
     }
 }
 
-/// List a directory.  The kernel returns at most 32 entries per call; this
-/// helper returns the one bounded batch (there is no cursor in the native
-/// ABI, so a larger directory needs the caller to page by name).
+/// List a directory.  The kernel fills at most 4096 entries per call and this
+/// helper returns one 64-entry batch (there is no cursor in the native ABI, so
+/// a directory larger than the batch is reported short; 64 covers the stock
+/// `/bin`, which is what SDK programs list in practice).  A v2 `Dirent` is 272
+/// bytes, so the batch is 17 KiB of the caller's stack.
 pub fn read_dir(path: &str) -> Result<Vec<(String, bool, u64)>, isize> {
-    let mut entries = [abi::Dirent::zeroed(); 32];
+    let mut entries = [abi::Dirent::zeroed(); 64];
     let (p, n) = path_ptr(path);
     let r = unsafe {
         abi::syscall4(
@@ -192,7 +194,7 @@ pub fn read_dir(path: &str) -> Result<Vec<(String, bool, u64)>, isize> {
             p,
             n,
             entries.as_mut_ptr() as usize,
-            entries.len(),
+            entries.len() | abi::READDIR_V2,
         )
     };
     if r < 0 {

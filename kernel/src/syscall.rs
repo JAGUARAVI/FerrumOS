@@ -216,10 +216,10 @@ const NATIVE_POLLSET_SETS: usize = 4;
 /// window *is* the whole namespace a caller can observe in one pass; it is
 /// therefore sized for the tree, not for the stack: the kernel serializes
 /// entries into a small fixed batch and copies each batch out, so the frame
-/// cost does not grow with the window.  `NATIVE_READDIR_BATCH` is the stack
-/// granularity.
+/// cost does not grow with the window.  A v2 entry is 272 bytes, so a
+/// 4096-entry window is 1.06 MiB of *caller* memory; the kernel's own batch
+/// is 8 entries (2,176 bytes) and lives in `sys_readdir`'s frame.
 const NATIVE_READDIR_MAX: usize = 4096;
-const NATIVE_READDIR_BATCH: usize = 32;
 
 /// Native `read`, `write`, `readv` and `writev` accept at most this many
 /// bytes per call (the old cap was 1 MiB).  Every backend already loops in
@@ -258,6 +258,8 @@ const ENODEV: i64 = -19;
 const EACCES: i64 = -13;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
+/// Name longer than `vfs::NAME_MAX - 1` (255 usable bytes); Linux `ENAMETOOLONG`.
+const ENAMETOOLONG: i64 = -36;
 /// Buffer too small (`SYS_GETCWD`); matches the Linux ERANGE value.
 const ERANGE: i64 = -34;
 const ENOTTY: i64 = -25;
@@ -385,26 +387,42 @@ pub struct SysInfo {
 
 /// One `SYS_READDIR` entry.
 ///
-/// The first native layout (v0) was
+/// The native layout history is:
 ///
 /// ```text
-///   char name[64]; u8 kind; u8 _pad[7]; u64 size;      // 80 bytes
+///   v0  char name[64]; u8 kind; u8 _pad[7]; u64 size;          // 80 bytes
+///   v1  char name[64]; u8 kind; u8 version; u8 _pad[2];
+///       u32 node; u64 size;                                    // 80 bytes
+///   v2  char name[256]; u8 kind; u8 version; u8 _pad[2];
+///       u32 node; u64 size;                                    // 272 bytes
 /// ```
 ///
-/// and the kernel always wrote the seven `_pad` bytes as zero.  The node-id
-/// widening reuses that guaranteed-zero region for a layout version and the
-/// VFS node index, so the size (80) and the offsets of `name`, `kind` and
-/// `size` are unchanged: a v0 consumer keeps working and simply never looks
-/// at the new fields, while a v1 consumer can tell the two apart because a v0
-/// kernel reports `version == 0` there.  See docs/SYSCALL_ABI.md.
+/// v0 and v1 are the same size: the v1 node-id widen reused the seven `_pad`
+/// bytes the kernel always wrote as zero, so a v0 consumer kept working and a
+/// v1 consumer could tell the kernels apart (`version == 0` from a v0 kernel).
+///
+/// v2 is the **name-width fix**.  The VFS and FerrumFS2 both store 255-byte
+/// names, but v0/v1 carried 63 usable bytes, so a host-created longer name was
+/// listed as a truncated prefix that could not be opened.  v2 carries the full
+/// 255-byte name plus a NUL, so the record grows to 272 bytes and the stride
+/// changes.  Because the stride is part of the wire contract, a caller selects
+/// the layout explicitly: `SYS_READDIR`'s `max` argument ORs in
+/// [`READDIR_V2`].  A caller that does not set the flag gets v1 records and
+/// never sees a v2 record; if the directory contains a name longer than 63
+/// bytes that call fails with `ENAMETOOLONG` rather than truncating it.  A
+/// v2 caller that forgets the flag therefore cannot mis-parse a v2 kernel: it
+/// gets v1 records whose `version` is 1 (or a loud `ENAMETOOLONG`).
+/// See docs/SYSCALL_ABI.md.
 #[repr(C)]
 pub struct Dirent {
-    pub name: [u8; 64],
+    /// NUL-terminated directory-entry name; up to 255 usable bytes.
+    pub name: [u8; 256],
     /// 1 = directory, 0 = anything else.  This is the legacy two-valued
     /// field; use `SYS_STAT_META`'s `kind` for the full file/directory/
     /// symlink/other split.
     pub kind: u8,
-    /// [`DIRENT_VERSION`] on this kernel; 0 from a pre-widen kernel.
+    /// [`DIRENT_VERSION`] (`2`) at this stride; a legacy-stride call writes
+    /// [`DIRENT_V1_VERSION`] (`1`) into the `DirentV1` record instead.
     pub version: u8,
     pub _pad: [u8; 2],
     /// VFS node index of this entry, widened from the 16-bit node cache to
@@ -415,10 +433,38 @@ pub struct Dirent {
     pub node: u32,
     pub size: u64,
 }
-/// `Dirent.version` written by this kernel.  `node` is meaningful only when
-/// a reader observes this value (a pre-widen kernel writes 0 there).
-pub const DIRENT_VERSION: u8 = 1;
-const _: () = assert!(core::mem::size_of::<Dirent>() == 80);
+/// `Dirent.version` written by this kernel at the v2 stride.  A reader that
+/// observes 1 is talking to a 80-byte-stride kernel and must not read past
+/// `name[64]`.
+pub const DIRENT_VERSION: u8 = 2;
+const _: () = assert!(core::mem::size_of::<Dirent>() == 272);
+
+/// `SYS_READDIR` `max` flag: fill the caller's buffer with [`Dirent`] v2
+/// records (272-byte stride) instead of the legacy 80-byte v1 records.
+///
+/// The count of entries is the low bits, so `max` is
+/// `READDIR_V2 | entries`.  `1 << 31` is far above [`NATIVE_READDIR_MAX`] and
+/// cannot be mistaken for an entry count.  A v1 caller passes a plain count.
+pub const READDIR_V2: usize = 1 << 31;
+
+/// Legacy 80-byte `SYS_READDIR` record, written only to a caller that did not
+/// pass [`READDIR_V2`].  It is v1 exactly: `name[64]`, `kind`, `version`,
+/// two pad bytes, `u32 node`, `u64 size`.  It exists so a pre-widen consumer
+/// observes the same stride and field offsets it was built against; this
+/// kernel's `version` is 1 there (not 2), which is how such a consumer knows
+/// it is not seeing v2.
+#[repr(C)]
+pub struct DirentV1 {
+    pub name: [u8; 64],
+    pub kind: u8,
+    pub version: u8,
+    pub _pad: [u8; 2],
+    pub node: u32,
+    pub size: u64,
+}
+/// `DirentV1.version` written by this kernel.
+pub const DIRENT_V1_VERSION: u8 = 1;
+const _: () = assert!(core::mem::size_of::<DirentV1>() == 80);
 
 #[repr(C)]
 pub struct Stat {
@@ -2344,10 +2390,12 @@ fn string_refs(
     Ok(out)
 }
 
-/// Copy a bounded native path from user memory.  Paths use the same 128-byte
-/// ceiling as `SYS_OPEN`; NUL bytes and invalid UTF-8 are rejected.
+/// Copy a bounded native path from user memory.  Paths use the same
+/// `user::PATH_BUF` ceiling as `SYS_OPEN`; NUL bytes and invalid UTF-8 are
+/// rejected.  The ceiling is the VFS path limit, not the old 128-byte one,
+/// because a single legal component is 255 bytes.
 unsafe fn read_exec_path(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, i32> {
-    if len == 0 || len >= 128 {
+    if len == 0 || len >= user::PATH_BUF as u64 {
         return Err(EINVAL as i32);
     }
     let mut path: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
@@ -2495,8 +2543,12 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
     };
     let dir = match vfs::lookup_result(path) {
         Ok(i) => i,
+        // Keep the established NotFound -> -3 mapping (the native `stat`
+        // ENOENT) but surface an over-long component as ENAMETOOLONG rather
+        // than pretending the file does not exist.
         Err(crate::mount::Error::Access) => return -13,
         Err(crate::mount::Error::Perm) => return -1,
+        Err(crate::mount::Error::NameTooLong) => return ENAMETOOLONG,
         Err(_) => return ENOENT,
     };
     if !vfs::is_dir(dir) {
@@ -2505,37 +2557,60 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
     if let Err(e) = vfs::check_node_access(dir, vfs::MAY_READ) {
         return crate::mount::errno(e);
     }
-    let max = max.min(NATIVE_READDIR_MAX);
-    let mut batch: [Dirent; NATIVE_READDIR_BATCH] = [const {
+    // `max` is an entry count plus an optional layout flag.  A v2 caller ORs
+    // in `READDIR_V2` and gets 272-byte records with the full 255-byte name;
+    // a v1 caller passes a plain count and gets the legacy 80-byte stride.
+    let v2 = max & READDIR_V2 != 0;
+    let max = (max & !READDIR_V2).min(NATIVE_READDIR_MAX);
+    let stride = if v2 {
+        core::mem::size_of::<Dirent>()
+    } else {
+        core::mem::size_of::<DirentV1>()
+    };
+    // The kernel serializes one bounded batch at a time, so the syscall frame
+    // is a constant.  Arithmetic: the batch below is 8 × 272 = 2,176 bytes
+    // for v2 and 8 × 80 = 640 bytes for v1, regardless of the caller's
+    // window.  The window itself is the caller's array: a 4096-entry v2
+    // window is 1,114,112 bytes (1.06 MiB) of user memory, which is why the
+    // userland batches are much smaller and `find` lowers its recursive
+    // per-frame batch (see user/programs/find.rs).
+    const BATCH: usize = 8;
+    let mut batch: [Dirent; BATCH] = [const {
         Dirent {
-            name: [0; 64],
+            name: [0; 256],
             kind: 0,
             version: DIRENT_VERSION,
             _pad: [0; 2],
             node: 0,
             size: 0,
         }
-    }; NATIVE_READDIR_BATCH];
+    }; BATCH];
     let mut n = 0usize;
     let mut cur = vfs::first_child(dir);
     // `node_used` is the width-agnostic end-of-list test: it is false for the
     // sentinel (`u16::MAX` today, `u32::MAX` after the node-table widen) and
     // for a slot that was unlinked mid-walk.
     while vfs::node_used(cur) && n < max {
-        // Fill one bounded batch, then copy it out.  A 4096-entry window is
-        // 320 KiB of `Dirent`, which does not fit the 64 KiB kernel stack
-        // slot; serializing 32 at a time keeps the frame fixed while the
-        // window itself is the caller's array.
         let mut b = 0usize;
-        while vfs::node_used(cur) && n < max && b < batch.len() {
+        while vfs::node_used(cur) && n < max && b < BATCH {
             let name = vfs::node_name(cur);
-            let len = name.len().min(63);
-            // The batch array is reused across copies, so each slot's name must
-            // be cleared first: a shorter name after a longer one would
+            // A name that does not fit the record is an error, never a
+            // truncated listing: that truncation is what made a long FFS2
+            // name both unlistable and unopenable.  The v2 record fits the
+            // full VFS/FFS2 limit, so only the legacy v1 stride can hit this.
+            if v2 {
+                if name.len() >= vfs::NAME_MAX {
+                    return ENAMETOOLONG;
+                }
+            } else if name.len() >= 64 {
+                return ENAMETOOLONG;
+            }
+            // The batch array is reused across copies, so each slot's name
+            // must be cleared first: a shorter name after a longer one would
             // otherwise keep the longer name's tail and every caller that
             // reads `name` as a string would see a corrupted entry.
-            batch[b].name = [0; 64];
-            batch[b].name[..len].copy_from_slice(&name[..len]);
+            batch[b].name = [0; 256];
+            batch[b].name[..name.len()].copy_from_slice(name);
             batch[b].kind = if vfs::is_dir(cur) { 1 } else { 0 };
             batch[b].node = cur as u32;
             batch[b].size = vfs::size(cur);
@@ -2545,15 +2620,41 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
         if b == 0 {
             break;
         }
-        let bytes = core::slice::from_raw_parts(
-            batch.as_ptr() as *const u8,
-            b * core::mem::size_of::<Dirent>(),
-        );
-        let Some(dst) = buf.checked_add((n * core::mem::size_of::<Dirent>()) as u64) else {
+        let Some(dst) = buf.checked_add((n * stride) as u64) else {
             return EFAULT;
         };
-        if user::copy_to_user(pml4, dst, bytes).is_err() {
-            return EFAULT;
+        if v2 {
+            let bytes = core::slice::from_raw_parts(
+                batch.as_ptr() as *const u8,
+                b * core::mem::size_of::<Dirent>(),
+            );
+            if user::copy_to_user(pml4, dst, bytes).is_err() {
+                return EFAULT;
+            }
+        } else {
+            for (i, d) in batch[..b].iter().enumerate() {
+                // `name` was already length-checked to fit 63 bytes above.
+                let nlen = d.name.iter().position(|&x| x == 0).unwrap_or(0);
+                let mut rec = DirentV1 {
+                    name: [0; 64],
+                    kind: d.kind,
+                    version: DIRENT_V1_VERSION,
+                    _pad: [0; 2],
+                    node: d.node,
+                    size: d.size,
+                };
+                rec.name[..nlen].copy_from_slice(&d.name[..nlen]);
+                let bytes = core::slice::from_raw_parts(
+                    &rec as *const DirentV1 as *const u8,
+                    core::mem::size_of::<DirentV1>(),
+                );
+                let Some(at) = dst.checked_add((i * stride) as u64) else {
+                    return EFAULT;
+                };
+                if user::copy_to_user(pml4, at, bytes).is_err() {
+                    return EFAULT;
+                }
+            }
         }
         n += b;
     }
@@ -2574,6 +2675,7 @@ unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         Ok(i) => i,
         Err(crate::mount::Error::Access) => return -13,
         Err(crate::mount::Error::Perm) => return -1,
+        Err(crate::mount::Error::NameTooLong) => return ENAMETOOLONG,
         Err(_) => return ENOENT,
     };
     let st = Stat {
@@ -2652,6 +2754,7 @@ unsafe fn sys_stat_meta(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         Ok(i) => i,
         Err(crate::mount::Error::Access) => return -13,
         Err(crate::mount::Error::Perm) => return -1,
+        Err(crate::mount::Error::NameTooLong) => return ENAMETOOLONG,
         Err(_) => return ENOENT,
     };
     let Some(st) = vfs::stat_info(idx) else {

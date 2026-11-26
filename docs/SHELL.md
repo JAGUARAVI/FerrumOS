@@ -296,7 +296,7 @@ Evidence: `user/programs/sh.rs` (`find_in_path`, `spawn_simple_external`,
 
 `exec` replaces the current native image through `SYS_EXEC`:
 
-* the request carries a path (1..127 bytes, valid UTF-8, no NUL), up to 64
+* the request carries a path (1..511 bytes, valid UTF-8, no NUL), up to 64
   argv and 64 envp strings of up to 4096 bytes each;
 * only a native static `ET_EXEC` is accepted; there is no shebang handling;
 * `pid`, parent, native process group and session, credentials and cwd are

@@ -554,8 +554,9 @@ Evidence: `kernel/src/user.rs` (`USER_*`, `new_address_space`,
 `kernel/src/vfs.rs` is a namespace over memfs/initrd nodes and mounted
 filesystems. The node cache **grows**: `NODE_CAPACITY_INITIAL = 1024`, doubling
 on demand up to `MAX_NODES = 262,144`; node indices and tree links are `u32`,
-so a 1024-entry ceiling no longer caps the tree. Each node has a 64-byte name,
-mode/uid/gid, timestamps, link count, mount index and filesystem object id;
+so a 1024-entry ceiling no longer caps the tree. Each node has a 256-byte name
+buffer (255 usable bytes plus NUL, matching FFS2), mode/uid/gid, timestamps,
+link count, mount index and filesystem object id;
 paths are capped at 512 bytes. Nodes with
 `mount_id == 0` are heap/initrd; mounted nodes carry `(mount_id, file_id)` so
 inode numbers cannot collide across filesystems.

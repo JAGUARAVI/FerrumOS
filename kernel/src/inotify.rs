@@ -42,7 +42,9 @@ pub const EAGAIN: i64 = -11;
 const MAX_INSTANCES: usize = 64;
 const MAX_WATCHES: usize = 64;
 const EVENT_RING: usize = 32;
-const NAME_MAX: usize = 64;
+/// Capacity including the NUL, matching `vfs::NAME_MAX` and FFS2's 255-byte
+/// on-disk limit.  An event carries the full child name; nothing is truncated.
+const NAME_MAX: usize = crate::vfs::NAME_MAX;
 
 #[derive(Clone, Copy)]
 struct Watch {
@@ -69,7 +71,9 @@ struct Event {
     wd: i32,
     mask: u32,
     cookie: u32,
-    name_len: u8,
+    /// Byte length of `name` (0 for events on the watched object itself);
+    /// `u16` because a 255-byte name does not fit in a byte.
+    name_len: u16,
     name: [u8; NAME_MAX],
 }
 
@@ -270,13 +274,20 @@ pub fn notify(node: u32, mask: u32, cookie: u32, name: &[u8]) {
             if ii >= MAX_INSTANCES || !INSTANCES[ii].used {
                 continue;
             }
-            let nlen = name.len().min(NAME_MAX);
+            if name.len() >= NAME_MAX {
+                // VFS rejects longer names before they can reach a watch, so
+                // this is a kernel bug; drop the event rather than silently
+                // emitting a truncated name.
+                debug_assert!(false, "inotify: name exceeds NAME_MAX");
+                continue;
+            }
+            let nlen = name.len();
             let mut ev = Event {
                 used: true,
                 wd: watch.wd,
                 mask: event_bits & watch.mask,
                 cookie,
-                name_len: nlen as u8,
+                name_len: nlen as u16,
                 name: [0; NAME_MAX],
             };
             ev.name[..nlen].copy_from_slice(&name[..nlen]);

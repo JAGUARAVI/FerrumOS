@@ -11,17 +11,26 @@
 
 include!("../userlib.rs");
 
-const PATH_BUF: usize = 128;
+const PATH_BUF: usize = 512;
 const MAX_PATHS: usize = 16;
 const MAX_PATTERN: usize = 64;
 const HARD_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 4096;
 /// Directory entries fetched per `readdir` call while walking.  The kernel
-/// window is 4096, but a `Dirent` is 80 bytes and `visit` recurses, so the
-/// per-frame batch stays small: 256 entries is 20 KiB and the walk is capped
-/// at depth 16.  The old 32-entry window silently hid most of a large
-/// directory (`/bin` alone held 101 entries).
-const MAX_DIRENTS: usize = 256;
+/// window is 4096, but `visit` recurses and a v2 `Dirent` is 272 bytes, so
+/// the per-frame batch must stay small.  Stack arithmetic for the worst
+/// legal walk (depth 16 = 17 live `visit` frames, each holding one batch and
+/// one `[u8; PATH_BUF]` join buffer):
+///
+///   128 * 272              = 34,816 B per frame
+///   17 frames * 34,816     = 591,872 B
+///   17 * (512 + ~256)      =  13,056 B paths/locals
+///   total                  ~605 KiB of the 2 MiB user stack
+///
+/// 128 entries also covers the stock `/bin` (101 programs), so `find /`
+/// lists every program; a directory bigger than the batch still reports
+/// truncation explicitly.  The old 32-entry window silently hid entries.
+const MAX_DIRENTS: usize = 128;
 
 const EINVAL_: isize = -22;
 const ENOENT_: isize = -2;
@@ -149,10 +158,11 @@ impl Walk {
         if kind != b'd' || depth >= self.maxdepth {
             return true;
         }
-        // The kernel's readdir window is 4096, but one `Dirent` is 80 bytes and
-        // `visit` recurses, so this stays bounded: 256 entries is 20 KiB per
-        // frame, and the walk is capped at depth 16 (~320 KiB of 2 MiB stack).
-        // A 32-entry window silently hid most of a large directory.
+        // The kernel's readdir window is 4096, but one v2 `Dirent` is 272
+        // bytes and `visit` recurses, so this stays bounded: 128 entries is
+        // 34 KiB per frame and the walk is capped at depth 16, i.e. ~605 KiB
+        // of the 2 MiB user stack (see MAX_DIRENTS).  A 32-entry window
+        // silently hid most of a large directory.
         let mut ents = [Dirent::zeroed(); MAX_DIRENTS];
         let n = readdir(path, &mut ents);
         if n < 0 {

@@ -5,7 +5,13 @@ use crate::input::{self, KEY_DOWN, KEY_UP};
 use crate::sched::{self, TaskInfo, TASK_ZOMBIE};
 use crate::vfs;
 
-const MAX_LINE: usize = 192;
+/// Maximum command line accepted by the monitor-shell line reader.
+///
+/// A single legal path component is 255 bytes (`vfs::NAME_MAX - 1`), so the
+/// old 192-byte line could not even spell `run /bin/cat /disk/<name>`.  The
+/// bound now leaves room for a command word plus a full-length FFS2 path.
+/// `HIST` costs `HIST_MAX * MAX_LINE` = 4 KiB of `.bss` at this size.
+const MAX_LINE: usize = 512;
 const HIST_MAX: usize = 8;
 
 static mut HIST: [[u8; MAX_LINE]; HIST_MAX] = [[0; MAX_LINE]; HIST_MAX];

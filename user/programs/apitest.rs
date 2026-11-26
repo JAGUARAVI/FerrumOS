@@ -74,10 +74,10 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         fail += 1;
     }
 
-    // `readdir` returns at most 32 siblings (kernel cap) in sibling order;
-    // /bin now has more than 32 entries, so use /etc and two known names.
-    // This still checks name parsing and a real multi-entry directory
-    // without depending on /bin's insertion order.
+    // `readdir` returns the directory in sibling order; a v2 `Dirent` is 272
+    // bytes, so this 32-entry window is 8.5 KiB of stack and covers a stock
+    // /etc with room to spare.  A directory larger than the window reports a
+    // short count rather than silently pretending it was the whole listing.
     let mut ents = [Dirent::zeroed(); 32];
     let n = readdir(b"/etc", &mut ents);
     let mut saw_motd = false;

@@ -3,12 +3,13 @@
 
 VFS node indices moved from `u16` to `u32` and the node cache stopped being a
 fixed 1024-entry array, so the native syscall surface that carries node
-identities had to widen with it.  This gate boots a real guest, runs the
-freestanding `statmeta_probe.rs` program through the native ABI, and rejects
-any truncation, instability or type misreport:
+identities had to widen with it.  The name-width fix then changed the
+`Dirent` wire stride: v2 is 272 bytes with a 256-byte name buffer.  This gate
+boots a real guest, runs the freestanding `statmeta_probe.rs` program through
+the native ABI, and rejects any truncation, instability or type misreport:
 
-  * `Dirent` is 80 bytes with `name`/`kind`/`size` at their v0 offsets and the
-    new `version`/`node` fields in the pad region; `version` is 1.
+  * `Dirent` is 272 bytes with `name`/`kind`/`version`/`node`/`size` at their
+    documented v2 offsets (`0`/`256`/`260`/`264`); `version` is 2.
   * `FsMeta.ino` is non-zero and identical across two calls for every entry.
   * `readdir`'s `node` is non-zero for every entry.
   * `kind` is the documented 0/1/2/3 split, and a directory entry's
@@ -19,6 +20,10 @@ any truncation, instability or type misreport:
     truncation of a wide id into 16 bits would collide.  On a tree without
     the dynamic node table the probe prints `STATMETA-SKIP wide-index` and the
     runner reports that one case as SKIP, never as PASS.
+  * A 200-byte and a 255-byte component create, list at full length and read
+    back through a 512-byte path sargument; a 256-byte create is
+    `ENAMETOOLONG`; a legacy 80-byte `readdir` of that directory is
+    `ENAMETOOLONG` rather than a truncated record.
 
 Usage:
   python3 tests/fs/statmeta_test.py [bios|uefi]
@@ -74,6 +79,9 @@ REQUIRED = [
     "STATMETA-OK symlink-target",
     "STATMETA-OK dirent-version",
     "STATMETA-OK dirent-node-nonzero",
+    "STATMETA-OK long-name-v2",
+    "STATMETA-OK long-name-v1-refused",
+    "STATMETA-OK long-name-256-refused",
     "STATMETA-OK meta-ino-nonzero",
     "STATMETA-OK meta-ino-stable",
     "STATMETA-OK meta-kind-range",

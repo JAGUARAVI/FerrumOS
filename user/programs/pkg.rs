@@ -21,6 +21,9 @@ const MAX_DEPS: usize = 16;
 const MAX_ENTRIES: usize = 128;
 const MAX_DIRS: usize = 128;
 const MAX_PATH: usize = 200;
+/// One path component.  This is the **package-format** rule (`tools/mkpkg.py`
+/// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
+/// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
 const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
@@ -29,10 +32,12 @@ const MANIFEST_MAX: usize = 64 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 32;
 /// Directory entries fetched per `readdir` when scanning the package
-/// database.  The kernel window is 4096, but a `Dirent` is 80 bytes, so this
-/// stays bounded; the old 32 was a real truncation (it silently hid
-/// manifests) and is 40 KiB here.
-const MANIFEST_ENTRIES: usize = 512;
+/// database.  A v2 `Dirent` is 272 bytes, so 256 entries is 68 KiB and the
+/// old 512-entry (v1) buffer would be 136 KiB; `list_manifests` has two live
+/// calls at most (`check` reuses one at a time), so this stays far inside the
+/// 2 MiB user stack.  The old 32 was a real truncation (it silently hid
+/// manifests).
+const MANIFEST_ENTRIES: usize = 256;
 const MAX_FILES_IN_MANIFEST: usize = 128;
 
 const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
@@ -1400,7 +1405,7 @@ fn list_manifests(root: &Path) -> Result<Names, &'static str> {
         return Err("cannot read package database");
     }
     let r = r as usize;
-    for i in 0..r {
+    for i in 0..r.min(MANIFEST_ENTRIES) {
         let name = entries[i].name_bytes();
         if name == b"." || name == b".." || !name.ends_with(b".manifest") {
             continue;

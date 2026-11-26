@@ -10,20 +10,22 @@ pub const MAX_ENTRIES: usize = 48;
 pub const PREVIEW_MAX: usize = 4096;
 
 pub struct Files {
-    path: [u8; 128],
+    path: [u8; 512],
     plen: usize,
+    /// 48 v2 `Dirent`s is 13 KiB and this struct is a long-lived desktop
+    /// object, not a per-frame stack allocation.
     entries: [Dirent; MAX_ENTRIES],
     n: usize,
     sel: i32,
     top: usize,
     preview: [u8; PREVIEW_MAX],
     preview_len: usize,
-    preview_name: [u8; 64],
+    preview_name: [u8; 256],
     preview_name_len: usize,
     preview_off: usize,
     mode_preview: bool,
     rename_mode: bool,
-    rename_buf: [u8; 64],
+    rename_buf: [u8; 256],
     rename_len: usize,
     pub dirty: bool,
     err: bool,
@@ -36,7 +38,7 @@ pub struct Files {
 impl Files {
     pub const fn new() -> Self {
         Files {
-            path: [0; 128],
+            path: [0; 512],
             plen: 1,
             entries: [Dirent::zeroed(); MAX_ENTRIES],
             n: 0,
@@ -44,12 +46,12 @@ impl Files {
             top: 0,
             preview: [0; PREVIEW_MAX],
             preview_len: 0,
-            preview_name: [0; 64],
+            preview_name: [0; 256],
             preview_name_len: 0,
             preview_off: 0,
             mode_preview: false,
             rename_mode: false,
-            rename_buf: [0; 64],
+            rename_buf: [0; 256],
             rename_len: 0,
             dirty: false,
             err: false,
@@ -222,10 +224,13 @@ impl Files {
         if name == b".." || name.is_empty() {
             return;
         }
+        // A legal directory entry may be 255 bytes; the old 64-byte copy
+        // silently shortened a long name before the rename reached the VFS.
         let n = name.len().min(self.rename_buf.len() - 1);
-        let mut tmp = [0u8; 64];
+        let mut tmp = [0u8; 256];
         tmp[..n].copy_from_slice(&name[..n]);
         self.rename_buf[..n].copy_from_slice(&tmp[..n]);
+        self.rename_buf[n] = 0;
         self.rename_len = n;
         self.rename_mode = true;
         self.err = false;
@@ -248,14 +253,14 @@ impl Files {
             self.set_err(b"cannot rename ..");
             return;
         }
-        let mut oldname = [0u8; 64];
-        let on = name.len().min(oldname.len());
+        let mut oldname = [0u8; 256];
+        let on = name.len().min(oldname.len() - 1);
         oldname[..on].copy_from_slice(&name[..on]);
-        let mut oldp = [0u8; 128];
-        let mut newp = [0u8; 128];
+        let mut oldp = [0u8; 512];
+        let mut newp = [0u8; 512];
         let oldn = self.join(&oldname[..on], &mut oldp);
         let newn = self.join(&self.rename_buf[..self.rename_len], &mut newp);
-        let mut dir = [0u8; 128];
+        let mut dir = [0u8; 512];
         let dlen = self.plen.min(dir.len());
         dir[..dlen].copy_from_slice(&self.path[..dlen]);
         let rc = crate::rename(&oldp[..oldn], &newp[..newn]);
@@ -287,14 +292,14 @@ impl Files {
 
     fn activate(&mut self, idx: usize) {
         let (name, is_dir, _) = self.name_at(idx);
-        let mut nm = [0u8; 64];
-        let n = name.len().min(64);
+        let mut nm = [0u8; 256];
+        let n = name.len().min(nm.len() - 1);
         nm[..n].copy_from_slice(&name[..n]);
         if is_dir {
             if n == 2 && &nm[..2] == b".." {
                 self.go_parent();
             } else {
-                let mut p = [0u8; 128];
+                let mut p = [0u8; 512];
                 let plen = self.join(&nm[..n], &mut p);
                 self.load(&p[..plen]);
             }
@@ -314,12 +319,12 @@ impl Files {
         if end == 0 {
             end = 1;
         }
-        let mut p = [0u8; 128];
+        let mut p = [0u8; 512];
         p[..end].copy_from_slice(&self.path[..end]);
         self.load(&p[..end]);
     }
 
-    fn join(&self, name: &[u8], out: &mut [u8; 128]) -> usize {
+    fn join(&self, name: &[u8], out: &mut [u8; 512]) -> usize {
         let mut n = self.plen;
         if n == 0 {
             out[0] = b'/';
@@ -344,7 +349,7 @@ impl Files {
     }
 
     fn open_preview(&mut self, name: &[u8]) {
-        let mut p = [0u8; 128];
+        let mut p = [0u8; 512];
         let plen = self.join(name, &mut p);
         let r = sys::read_file(&p[..plen], &mut self.preview);
         if r < 0 {
@@ -354,8 +359,9 @@ impl Files {
         let total = r as usize;
         self.preview_len = total;
         self.preview_off = 0;
-        self.preview_name_len = name.len().min(64);
-        self.preview_name[..self.preview_name_len].copy_from_slice(&name[..self.preview_name_len]);
+        self.preview_name_len = name.len().min(self.preview_name.len() - 1);
+        self.preview_name[..self.preview_name_len]
+            .copy_from_slice(&name[..self.preview_name_len]);
         self.mode_preview = true;
         self.err = false;
         self.dirty = true;

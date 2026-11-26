@@ -3,7 +3,15 @@
 use crate::io::{inb, outb};
 use crate::sync::IrqSpinLock;
 
-const INPUT_SIZE: usize = 256;
+/// Serial/keyboard input ring.
+///
+/// This was 256 bytes, which is smaller than one legal native path command:
+/// `cat /disk/` plus a 255-byte FFS2 name is 260 bytes, so the tail of the
+/// line was **silently dropped** and the shell executed a truncated command.
+/// The ring is now 1024 bytes (1 KiB of `.bss`), comfortably above the
+/// 512-byte `MAX_LINE` the line reader enforces, so an over-long line is
+/// refused at the line buffer instead of being mangled by the queue.
+const INPUT_SIZE: usize = 1024;
 
 static INPUT_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut BUF: [u8; INPUT_SIZE] = [0; INPUT_SIZE];
