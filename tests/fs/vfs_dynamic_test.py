@@ -28,6 +28,7 @@ serial (one QEMU at a time) because this host runs TCG only.
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
@@ -302,6 +303,11 @@ def phase_mounts(q: Qemu) -> None:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="VFS dynamic node/mount limits")
+    ap.add_argument("--phase", choices=("nodes", "mounts", "both"), default="both",
+                    help="run only one phase (default: both)")
+    args = ap.parse_args()
+
     if not os.path.exists(BOOT):
         print(f"missing {BOOT}; run `make` first", file=sys.stderr)
         return 2
@@ -322,10 +328,12 @@ def main() -> int:
         boot = strip(q.read_until(PROMPT, 300))
         if not boot:
             raise Fail("boot did not reach the shell prompt")
-        phase_nodes(q)
-        checks += 6
-        phase_mounts(q)
-        checks += 5
+        if args.phase in ("nodes", "both"):
+            phase_nodes(q)
+            checks += 6
+        if args.phase in ("mounts", "both"):
+            phase_mounts(q)
+            checks += 5
     except Fail as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1
@@ -334,7 +342,9 @@ def main() -> int:
             q.stop()
         shutil.rmtree(work, ignore_errors=True)
 
-    print(f"PASS: {checks} checks (>{1024} nodes, >8 mounts)")
+    what = {"nodes": ">1024 nodes", "mounts": ">8 mounts",
+            "both": ">1024 nodes, >8 mounts"}[args.phase]
+    print(f"PASS: {checks} checks ({what})")
     return 0
 
 
