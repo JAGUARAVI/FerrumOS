@@ -502,7 +502,7 @@ fn execute(text: &str) {
                 mount_cmd(args[1], args[2], &args[3..n]);
             } else {
                 crate::kprintln!(
-                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ffs2]"
+                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ffs2|ext4]"
                 );
             }
         }
@@ -845,6 +845,7 @@ fn fs_kind_from_name(name: &str) -> Option<crate::mount::FsKind> {
     match name {
         "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
         "ferrumfs2" | "ffs2" => Some(crate::mount::FsKind::FerrumFs2),
+        "ext4" | "ext3" | "ext2" => Some(crate::mount::FsKind::Ext4),
         _ => None,
     }
 }

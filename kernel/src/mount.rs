@@ -8,6 +8,7 @@
 //! and the directory node that hosts it so `umount` can restore that node.
 
 use crate::block::{self, VolumeDevice};
+use crate::ext4::{self, Ext4};
 use crate::fat32::{self, Fat32, FileId};
 use crate::ffs2::Fs2;
 use crate::sync::IrqSpinLock;
@@ -35,6 +36,8 @@ pub enum FsKind {
     Fat32,
     FerrumFs2,
     Devtmpfs,
+    /// ext2/ext3/ext4, read-only (inode 2 is the root; see `ext4.rs`).
+    Ext4,
 }
 
 impl FsKind {
@@ -44,6 +47,7 @@ impl FsKind {
             FsKind::Fat32 => "fat32",
             FsKind::FerrumFs2 => "ferrumfs2",
             FsKind::Devtmpfs => "devtmpfs",
+            FsKind::Ext4 => "ext4",
         }
     }
 }
@@ -119,6 +123,31 @@ impl From<fat32::FatError> for Error {
             fat32::FatError::NameTooLong => Error::NameTooLong,
             fat32::FatError::NotEmpty => Error::NotEmpty,
             fat32::FatError::TooLarge => Error::TooLarge,
+        }
+    }
+}
+
+impl From<ext4::Error> for Error {
+    fn from(e: ext4::Error) -> Self {
+        match e {
+            ext4::Error::Io => Error::Io,
+            ext4::Error::Corrupt => Error::Corrupt,
+            ext4::Error::Unsupported => Error::Unsupported,
+            ext4::Error::NotFound => Error::NotFound,
+            ext4::Error::NotDirectory => Error::NotDirectory,
+            ext4::Error::IsDirectory => Error::IsDirectory,
+            ext4::Error::ReadOnly => Error::ReadOnly,
+            ext4::Error::InvalidName => Error::InvalidName,
+            ext4::Error::TooLarge => Error::TooLarge,
+        }
+    }
+}
+
+impl From<ext4::MountError> for Error {
+    fn from(e: ext4::MountError) -> Self {
+        match e {
+            ext4::MountError::Io => Error::Io,
+            ext4::MountError::Refused(_) => Error::Unsupported,
         }
     }
 }
@@ -230,6 +259,7 @@ impl FsKind {
             FsKind::Fat32 => 0x0000_4d44,    // MSDOS_SUPER_MAGIC
             FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
             FsKind::Devtmpfs => 0x6465_7674,  // "devt"
+            FsKind::Ext4 => 0x0000_EF53,      // EXT2_SUPER_MAGIC
         }
     }
 }
@@ -271,6 +301,7 @@ enum FsImpl {
     None,
     Fat(Fat32),
     Ffs2(Fs2),
+    Ext(Ext4),
 }
 
 struct Mount {
@@ -423,13 +454,13 @@ fn detect_kind(volume: usize) -> Option<FsKind> {
             return Some(FsKind::Fat32);
         }
     }
-    // ext2 magic lives at byte 1024 + 0x38.  The read-only driver is not
-    // present in this build, so an ext2 volume is reported as unsupported
-    // rather than misidentified as something else.
+    // ext2/3/4 magic lives at byte 1024 + 0x38.  The read-only driver validates
+    // the rest of the superblock (geometry, feature bits) when it mounts; this
+    // probe only identifies the format so auto-detect can select it.
     let mut sb = [0u8; 4];
     if block::read_bytes(volume, 1024 + 0x38, &mut sb).is_ok() {
-        if u16::from_le_bytes([sb[0], sb[1]]) == 0xEF53 {
-            return None;
+        if u16::from_le_bytes([sb[0], sb[1]]) == ext4::SUPER_MAGIC {
+            return Some(FsKind::Ext4);
         }
     }
     None
@@ -446,6 +477,15 @@ fn from_fat_id(id: u64) -> FileId {
     }
 }
 
+/// The mount ABI carries 64-bit ids; ext inode numbers are 32-bit and only
+/// unique within one mount, which is exactly how the VFS cache keys them.
+fn ext4_id(id: u64) -> Result<ext4::FileId, Error> {
+    if id > u32::MAX as u64 {
+        return Err(Error::NotFound);
+    }
+    Ok(ext4::FileId(id as u32))
+}
+
 fn fill_entry_fat(e: &fat32::FatEntry) -> EntryInfo {
     let mut info = EntryInfo {
         id: fat_id(e.id),
@@ -459,6 +499,23 @@ fn fill_entry_fat(e: &fat32::FatEntry) -> EntryInfo {
         gid: 0,
     };
     let n = e.name_len.min(NAME_BUF);
+    info.name[..n].copy_from_slice(&e.name[..n]);
+    info
+}
+
+fn fill_entry_ext(e: &ext4::Entry) -> EntryInfo {
+    let n = (e.name_len as usize).min(NAME_BUF);
+    let mut info = EntryInfo {
+        id: e.id.0 as u64,
+        name: [0; NAME_BUF],
+        name_len: n as u16,
+        is_dir: e.is_dir(),
+        size: e.size,
+        mtime: e.mtime as u64,
+        mode: e.mode,
+        uid: e.uid,
+        gid: e.gid,
+    };
     info.name[..n].copy_from_slice(&e.name[..n]);
     info
 }
@@ -604,8 +661,13 @@ pub fn create_flagged(
     }
     // The mount table records the requested mode.  A filesystem that cannot
     // support it fails the mount instead of silently downgrading; reads still
-    // work through a separate read-only mount.
-    let effective_rw = rw;
+    // work through a separate read-only mount.  ext4 has no write path at all,
+    // so a writable request must be refused here rather than accepted and
+    // failing later at the first write.
+    if fs_kind == FsKind::Ext4 && rw {
+        return Err(Error::ReadOnly);
+    }
+    let effective_rw = rw && fs_kind != FsKind::Ext4;
 
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -646,6 +708,16 @@ pub fn create_flagged(
                 };
                 let root = fs.root_ino();
                 (FsImpl::Ffs2(fs), root)
+            }
+            FsKind::Ext4 => {
+                let mut fs = Ext4::mount(dev)?;
+                // The root directory has to be a directory; an inode 2 that is
+                // not one means the metadata is not the tree the VFS assumes.
+                let root_id = fs.root_id();
+                if !fs.stat(root_id)?.is_dir() {
+                    return Err(Error::Corrupt);
+                }
+                (FsImpl::Ext(fs), root_id.0 as u64)
             }
             FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
         };
@@ -964,6 +1036,8 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                 match &mut m.fs {
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Ffs2(fs) => fs.sync()?,
+                    // ext4 is never mounted writable, so nothing can be dirty.
+                    FsImpl::Ext(_) => {}
                     FsImpl::None => {}
                 }
             }
@@ -989,6 +1063,10 @@ pub fn summary(mount: u8) -> Option<Summary> {
             FsImpl::Ffs2(fs) => (
                 fs.free_blocks() * fs.block_size(),
                 fs.total_blocks() * fs.block_size(),
+            ),
+            FsImpl::Ext(fs) => (
+                fs.free_blocks() * fs.block_size() as u64,
+                fs.total_blocks() * fs.block_size() as u64,
             ),
             FsImpl::None => (0, 0),
         };
@@ -1024,9 +1102,15 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
                 let bs = fs.block_size();
                 (bs as u32, fs.total_blocks(), fs.free_blocks())
             }
+            FsImpl::Ext(fs) => (
+                fs.block_size(),
+                fs.total_blocks(),
+                fs.free_blocks(),
+            ),
             FsImpl::None => (4096u32, 0, 0),
         };
         let (files, free_files) = match &m.fs {
+            FsImpl::Ext(fs) => (fs.inodes_count() as u64, fs.free_inodes()),
             _ => (0, 0),
         };
         Some(StatFs {
@@ -1117,6 +1201,25 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     nlink: st.nlink.max(1),
                 })
             }
+            FsImpl::Ext(fs) => {
+                let ino = ext4_id(id)?;
+                let st = fs.stat(ino)?;
+                Ok(StatInfo {
+                    id,
+                    is_dir: st.is_dir(),
+                    size: st.size,
+                    atime: st.atime as u64,
+                    mtime: st.mtime as u64,
+                    ctime: st.ctime as u64,
+                    // The on-disk mode is the full st_mode already; the VFS
+                    // keeps only the permission bits in its own node cache.
+                    mode: st.mode,
+                    uid: st.uid,
+                    gid: st.gid,
+                    blocks: st.blocks.min(u32::MAX as u64) as u32,
+                    nlink: (st.nlink as u32).max(1),
+                })
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1133,6 +1236,12 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
             FsImpl::Fat(fs) => {
                 let e = fs.lookup(from_fat_id(dir), name).map_err(Error::from)?;
                 Ok(fill_entry_fat(&e))
+            }
+            FsImpl::Ext(fs) => {
+                let e = fs
+                    .lookup(ext4_id(dir)?, name)?
+                    .ok_or(Error::NotFound)?;
+                Ok(fill_entry_ext(&e))
             }
             FsImpl::Ffs2(fs) => {
                 let e = fs.lookup(dir, name)?.ok_or(Error::NotFound)?;
@@ -1171,6 +1280,7 @@ pub fn read_at(mount: u8, id: u64, offset: u64, out: &mut [u8]) -> Result<usize,
                 fs.read_at(from_fat_id(id), offset as u32, out).map_err(Error::from)
             }
             FsImpl::Ffs2(fs) => fs.read_at(id, offset, out),
+            FsImpl::Ext(fs) => fs.read_at(ext4_id(id)?, offset, out).map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1192,6 +1302,13 @@ pub fn read_link(mount: u8, id: u64, out: &mut [u8]) -> Result<usize, Error> {
                     return Err(Error::Invalid);
                 }
                 fs.read_at(id, 0, out)
+            }
+            FsImpl::Ext(fs) => {
+                let st = fs.stat(ext4_id(id)?)?;
+                if !st.is_symlink() {
+                    return Err(Error::Invalid);
+                }
+                fs.read_link(ext4_id(id)?, out).map_err(Error::from)
             }
             FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
@@ -1218,6 +1335,7 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
                 // VFS `write_file` replaces the file content at offset 0.
                 fs.replace_file(id, data)?;
             }
+            FsImpl::Ext(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1249,6 +1367,7 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.write_at(id, offset, data),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             _ => Err(Error::Unsupported),
         }
     }
@@ -1380,6 +1499,7 @@ pub fn create_entry(
                 Ok(fat_id(id))
             }
             FsImpl::Ffs2(fs) => fs.create_entry(parent, name, is_dir, mode as u32, uid, gid),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1409,6 +1529,7 @@ pub fn create_symlink(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.symlink_entry(parent, name, target, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1433,6 +1554,7 @@ pub fn hard_link(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.link_inode(dst_parent, dst_name, src_id),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1453,6 +1575,7 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1480,6 +1603,9 @@ pub fn xattr_get(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_get(id, namespace, name, out),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            // ext2/3/4 xattrs live in inode/file-ACL blocks this driver does
+            // not decode; reading them would be a guess, so report absent.
+            FsImpl::Ext(_) => Ok(None),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1520,6 +1646,7 @@ where
                 Ok(n)
             }
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Ok(0),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1548,6 +1675,7 @@ pub fn xattr_set(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1567,6 +1695,7 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1610,6 +1739,7 @@ pub fn set_times(
                 // FAT32 has no atime/ctime fields.
                 Ok(())
             }
+            FsImpl::Ext(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1631,6 +1761,9 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                 fs.sync().map_err(Error::from)?;
             }
             FsImpl::Ffs2(fs) => fs.remove_entry(parent, name)?,
+            // Unreachable: ext4 mounts are always read-only and the `!m.rw`
+            // check above returns first.
+            FsImpl::Ext(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1667,6 +1800,7 @@ pub fn rename(
             FsImpl::Ffs2(fs) => {
                 fs.rename(src_parent, src_name, dst_parent, dst_name)?;
             }
+            FsImpl::Ext(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1716,6 +1850,9 @@ where
                 })?;
                 Ok(())
             }
+            FsImpl::Ext(fs) => fs
+                .list(ext4_id(dir)?, |e| cb(&fill_entry_ext(e)))
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1731,6 +1868,7 @@ pub fn dir_is_empty(mount: u8, dir: u64) -> Result<bool, Error> {
         match &mut m.fs {
             FsImpl::Fat(fs) => fs.dir_is_empty(from_fat_id(dir)).map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.dir_is_empty(dir),
+            FsImpl::Ext(fs) => fs.dir_is_empty(ext4_id(dir)?).map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1749,6 +1887,7 @@ pub fn sync(mount: u8) -> Result<(), Error> {
         match &mut m.fs {
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.sync(),
+            FsImpl::Ext(_) => Ok(()),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1759,6 +1898,7 @@ pub fn free_inodes(mount: u8) -> Option<(u32, u32)> {
     unsafe {
         let m = mnt_get(mount as usize).filter(|m| m.used)?;
         match &m.fs {
+            FsImpl::Ext(fs) => Some((fs.inodes_count(), fs.free_inodes() as u32)),
             _ => None,
         }
     }
