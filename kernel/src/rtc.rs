@@ -137,6 +137,22 @@ pub fn unix_seconds() -> u64 {
     unix_ms() / 1000
 }
 
+/// The wall-clock second the system booted at, for `/proc/stat`'s `btime`.
+///
+/// This must be a *fixed* value.  `emit_proc_stat` used to answer
+/// `crate::rtc::unix_ms() / 1000`, which is the current time, so `btime`
+/// advanced by one every second and any uptime calculation derived as
+/// `now - btime` read zero forever.  Linux's `btime` is the boot instant.
+/// If the RTC has not been read yet, read it now (which establishes the base)
+/// and report that base.
+pub fn boot_unix_seconds() -> u64 {
+    if BOOT_UNIX.load(Ordering::Relaxed) == 0 {
+        // Initialise the base the same way `unix_ms` does, then report it.
+        let _ = unix_ms();
+    }
+    BOOT_UNIX.load(Ordering::Relaxed)
+}
+
 pub fn unix_ms() -> u64 {
     let base = BOOT_UNIX.load(Ordering::Relaxed);
     if base == 0 {

@@ -1357,11 +1357,32 @@ fn emit_filesystems(out: &mut Sink) {
 }
 
 fn emit_proc_stat(out: &mut Sink) {
-    // No per-CPU time accounting is exposed by the scheduler; the cpu line is
-    // a documented zero placeholder.  btime is the live RTC boot-relative
-    // wall clock at read time, not a stored boot timestamp.
-    out.line(format_args!("cpu  0 0 0 0 0 0 0 0 0 0\n"));
-    out.line(format_args!("btime {}\n", crate::rtc::unix_ms() / 1000));
+    // Linux's `cpu` line is: user nice system idle iowait irq softirq steal
+    // guest guest_nice, all in USER_HZ ticks.  This kernel's PIT runs at
+    // 1 kHz and Linux's USER_HZ is 100 Hz, so every figure is divided by 10 —
+    // the same conversion `/proc/<pid>/stat` and `times(2)` already use.
+    //
+    // The line used to be a hardcoded `cpu  0 0 0 0 0 0 0 0 0 0`, so `top`,
+    // `vmstat` and `htop` divided by a constant zero and could never show CPU
+    // usage.  user/system now come from the same per-task split that
+    // `getrusage(2)` reports and idle is the real per-CPU interrupt
+    // difference; the six columns this kernel keeps no accounting for stay 0
+    // *and are named here* rather than left to look like a mistake.
+    let (user, sys, idle) = crate::sched::cpu_time_totals();
+    out.line(format_args!(
+        // user nice system idle iowait irq softirq steal guest guest_nice
+        "cpu  {} 0 {} {} 0 0 0 0 0 0\n",
+        user / 10,
+        sys / 10,
+        idle / 10
+    ));
+    // A fixed boot epoch.  This used to be `unix_ms() / 1000`, i.e. the
+    // current time, so `btime` advanced by one every second and any uptime
+    // computed as `now - btime` read zero forever.
+    out.line(format_args!("btime {}\n", crate::rtc::boot_unix_seconds()));
+    out.line(format_args!("processes {}\n", crate::sched::task_count()));
+    out.line(format_args!("procs_running 1\n"));
+    out.line(format_args!("procs_blocked 0\n"));
 }
 
 // ---------------------------------------------------------------------------

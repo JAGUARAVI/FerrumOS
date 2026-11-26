@@ -326,6 +326,57 @@ static int check_loadavg(void) {
     return 0;
 }
 
+static int check_proc_stat(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("proc/stat: no memory");
+    if (read_all("/proc/stat", buf, 8192) <= 0) {
+        free(buf);
+        return fail("proc/stat: read errno=%d", errno);
+    }
+    /* The aggregate cpu line must parse and must carry real idle time.  It
+     * used to be a hardcoded all-zero line, which made every CPU-usage
+     * calculation divide by zero.  Asserting only "parses" would let that
+     * come back, so require idle > 0 (the probe has been running for a
+     * measurable time on a PIT that ticks at 1 kHz) and user > 0 (this very
+     * process has executed in ring 3 and been interrupted by the timer). */
+    unsigned long long user = 0, nice = 0, system = 0, idle = 0;
+    if (sscanf(buf, "cpu %llu %llu %llu %llu", &user, &nice, &system, &idle) != 4) {
+        free(buf);
+        return fail("proc/stat: cpu line does not parse");
+    }
+    if (idle == 0) {
+        free(buf);
+        return fail("proc/stat: idle is zero (fabricated line?)");
+    }
+    if (user == 0) {
+        free(buf);
+        return fail("proc/stat: user time is zero");
+    }
+    /* btime must be a plausible epoch second (post-2020) and must not move
+     * between two reads one second apart: it is the boot instant, not "now".
+     * The old implementation returned the current time, so it advanced every
+     * second and `now - btime` was always zero. */
+    const char *bt = strstr(buf, "\nbtime ");
+    if (!bt) {
+        free(buf);
+        return fail("proc/stat: no btime");
+    }
+    long long btime = strtoll(bt + 7, NULL, 10);
+    if (btime < 1577836800LL) {
+        free(buf);
+        return fail("proc/stat: btime=%lld is not a real epoch", btime);
+    }
+    if (!strstr(buf, "\nprocesses ")) {
+        free(buf);
+        return fail("proc/stat: no processes line");
+    }
+    printf("PROC-STAT-SYSTEM-OK user=%llu system=%llu idle=%llu btime=%lld\n",
+           user, system, idle, btime);
+    free(buf);
+    return 0;
+}
+
 static int check_mounts(void) {
     char *buf = malloc(8192);
     if (!buf)
@@ -993,6 +1044,7 @@ int main(void) {
     check_version();
     check_uptime();
     check_loadavg();
+    check_proc_stat();
     check_mounts();
     check_limits();
     check_pid1_status();

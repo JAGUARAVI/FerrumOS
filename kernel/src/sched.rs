@@ -3970,6 +3970,53 @@ pub fn task_count() -> usize {
     }
 }
 
+/// Aggregate CPU time across every online CPU, in PIT ticks (1 kHz).
+///
+/// Returns `(user, system, idle)`.  This is the accounting `/proc/stat`'s
+/// `cpu` line needs and it is derived from real counters, not invented:
+/// `user_ticks`/`sys_ticks` are the same per-task split `getrusage(2)` and
+/// `times(2)` report (the timer interrupt classifies each tick by the
+/// interrupted CS), and `idle` is the difference between every CPU's total
+/// timer interrupts and the interrupts observed while a non-idle task was
+/// current.
+///
+/// Why it exists: `emit_proc_stat` used to answer a hardcoded
+/// `cpu  0 0 0 0 0 0 0 0 0 0`, so `top`, `vmstat` and `htop` divided by a
+/// constant zero and could never show CPU usage.  That is the same
+/// fabricated-value class as `sysinfo`'s old `procs = 1`.  `nice`, `iowait`,
+/// `irq`, `softirq`, `steal` and the guest columns stay 0 because this kernel
+/// keeps no accounting for them — see `emit_proc_stat`, which states that
+/// rather than hiding it.
+pub fn cpu_time_totals() -> (u64, u64, u64) {
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        let mut user = 0u64;
+        let mut sys = 0u64;
+        for t in TASKS.iter() {
+            if t.used == 0 {
+                continue;
+            }
+            user = user.saturating_add(t.user_ticks);
+            sys = sys.saturating_add(t.sys_ticks);
+        }
+        // Idle is measured per CPU rather than per task: the idle task is
+        // outside the scheduler's user/system split, and `ticks` counts every
+        // PIT interrupt this CPU took while `task_ticks` counts only those
+        // that interrupted a non-idle task.
+        let mut total_ticks = 0u64;
+        let mut busy_ticks = 0u64;
+        for cpu in 0..crate::smp::MAX_CPUS {
+            if !crate::smp::is_online(cpu) {
+                continue;
+            }
+            let pc = crate::smp::cpu_of(cpu);
+            total_ticks = total_ticks.saturating_add(pc.ticks.load(Ordering::Relaxed));
+            busy_ticks = busy_ticks.saturating_add(pc.task_ticks.load(Ordering::Relaxed));
+        }
+        (user, sys, total_ticks.saturating_sub(busy_ticks))
+    }
+}
+
 pub fn get_tasks(out: &mut [TaskInfo]) -> usize {
     unsafe {
         let _g = SCHED_LOCK.lock();
