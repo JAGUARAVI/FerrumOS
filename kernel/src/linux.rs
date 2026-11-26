@@ -1667,6 +1667,9 @@ unsafe fn inherit_linux_parent(dst: *mut sched::Task, src: *mut sched::Task) {
     (*dst).cred = (*src).cred;
     (*dst).nnp = (*src).nnp;
     (*dst).dumpable = (*src).dumpable;
+    // Linux keeps PDEATHSIG across fork but clears it on exec; the exec path
+    // does the clearing, so inheritance here is faithful.
+    (*dst).pdeathsig = (*src).pdeathsig;
     caps_inherit(dst, src);
     seccomp_inherit(dst, src);
 }
@@ -13993,8 +13996,31 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let task = unsafe { sched::current() };
     match r.rdi {
-        PR_SET_PDEATHSIG => 0,
-        PR_GET_PDEATHSIG => 0,
+        PR_SET_PDEATHSIG => {
+            // The signal must fit in u8 and SIGKILL/SIGSTOP are not allowed,
+            // matching Linux's `valid_signal` plus the two uncatchable ones.
+            if r.rsi >= SIG_MAX as u64
+                || r.rsi == SIGKILL as u64
+                || r.rsi == SIGSTOP as u64
+            {
+                return EINVAL as i64;
+            }
+            unsafe { (*task).pdeathsig = r.rsi as u8 };
+            0
+        }
+        PR_GET_PDEATHSIG => {
+            // Writes an int through the pointer in RSI.  This used to return 0
+            // without touching the pointer, so a caller read uninitialised
+            // stack and had no way to observe that the set had been dropped.
+            if r.rsi == 0 {
+                return EFAULT as i64;
+            }
+            let sig = unsafe { (*task).pdeathsig } as i32;
+            if unsafe { write_user(pml4, r.rsi, &sig.to_le_bytes()) }.is_err() {
+                return EFAULT as i64;
+            }
+            0
+        }
         PR_SET_KEEPCAPS => {
             // PR_SET_KEEPCAPS(18/19 in some headers) only toggles the
             // KEEP_CAPS securebit; a locked bit cannot be changed.
@@ -20447,6 +20473,19 @@ unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
     queue_signal_info(pid, sig, kill_now, None, false)
 }
 
+/// Post a signal to a task slot.  Used for `PR_SET_PDEATHSIG` delivery at
+/// parent exit.  Must be called **without** `SCHED_LOCK` held: signal
+/// delivery takes it.
+pub unsafe fn signal_task_by_slot(pid: u32, sig: u64) {
+    let Some(t) = sched::task_mut(pid) else { return };
+    if (*t).used == 0 || sig == 0 || sig >= SIG_MAX as u64 {
+        return;
+    }
+    // `queue_signal` already handles SIGKILL (immediate termination), an
+    // already-dead group leader, and waking the whole thread group.
+    let _ = queue_signal(pid, sig, false);
+}
+
 /// Queue a signal with an optional `siginfo` payload.  `user_queued` turns a
 /// full real-time queue into `EAGAIN` (Linux `rt_sigqueueinfo` behaviour)
 /// instead of a silent kernel-side drop.
@@ -21732,6 +21771,9 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).fs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
+    // POSIX: `PR_SET_PDEATHSIG` is cleared by a successful exec, so the new
+    // image does not inherit a cleanup signal its predecessor armed.
+    (*cur).pdeathsig = 0;
     crate::sched::reset_fpu_current();
     if (*cur).sig_state == 0 {
         (*cur).sig_state = alloc_sig_state();

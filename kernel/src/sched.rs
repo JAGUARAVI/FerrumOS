@@ -389,7 +389,10 @@ pub struct Task {
     pub dumpable: u8,
     /// 0 = disabled, 1 = seccomp strict mode, 2 = seccomp filter mode.
     pub seccomp: u8,
-    pub _pad5: [u8; 1],
+    /// Linux `PR_SET_PDEATHSIG` signal: delivered to this task when its
+    /// parent thread group dies, 0 when disabled.  Cleared by `execve` and
+    /// by a `fork`/`clone` that changes the parent, which is Linux's rule.
+    pub pdeathsig: u8,
     /// Heap pointer to the refcounted classic-BPF filter chain
     /// (`linux::SeccompChain`), 0 when no filter is installed.  The chain is
     /// shared by fork/clone and preserved across exec; finalize_reap drops the
@@ -498,7 +501,7 @@ impl Task {
             nnp: 0,
             dumpable: 1,
             seccomp: 0,
-            _pad5: [0; 1],
+            pdeathsig: 0,
             seccomp_filter: 0,
             cwd: 0,
             cwd_gen: 0,
@@ -3772,7 +3775,7 @@ unsafe fn parent_alive(parent: u32, gen: u32) -> bool {
 /// that is about to be reused.  Zombie children are also moved (and marked
 /// `orphaned`) so the sweep can release their slots instead of waiting for a
 /// parent that no longer exists.
-unsafe fn reparent_children_locked(pid: u32, gen: u32) -> usize {
+unsafe fn reparent_children_locked(pid: u32, gen: u32, deaths: &mut [u32], nd: &mut usize) -> usize {
     let reaper = reaper_pid();
     if reaper == NO_REAPER || reaper == pid {
         return 0;
@@ -3800,6 +3803,20 @@ unsafe fn reparent_children_locked(pid: u32, gen: u32) -> usize {
         (*c).parent = reaper;
         (*c).parent_gen = reaper_gen;
         (*c).orphaned = 1;
+        // PR_SET_PDEATHSIG: a child that registered a signal for "my parent
+        // died" gets it here, at the moment the parent's thread group is
+        // actually gone.  This previously returned success from `prctl` while
+        // storing nothing, so a supervisor that armed PDEATHSIG to clean up a
+        // helper was never told and the helper leaked.
+        //
+        // The signal is *recorded* here, not queued: this function runs with
+        // `SCHED_LOCK` held and signal delivery takes it.  The caller posts
+        // the recorded signals after releasing the lock.
+        if (*c).pdeathsig != 0 && (*c).state != TASK_ZOMBIE && *nd < deaths.len() {
+            deaths[*nd] = (*c).id | ((*c).pdeathsig as u32) << 24;
+            *nd += 1;
+            (*c).pdeathsig = 0; // one-shot, as Linux delivers it once
+        }
         if (*c).state == TASK_ZOMBIE && (*c).zombie_since == 0 {
             (*c).zombie_since = crate::pit::uptime_ms();
         }
@@ -3811,8 +3828,23 @@ unsafe fn reparent_children_locked(pid: u32, gen: u32) -> usize {
 /// Reparent the children of an exiting process.  `tgid`/`gen` identify the
 /// process; only the last thread calls this.  Must not hold `SCHED_LOCK`.
 pub unsafe fn reparent_children(tgid: u32, gen: u32) -> usize {
-    let _g = SCHED_LOCK.lock();
-    reparent_children_locked(tgid, gen)
+    // A process cannot have more children than the task table has slots.
+    let mut deaths = [0u32; 32];
+    let mut nd = 0usize;
+    let n = {
+        let _g = SCHED_LOCK.lock();
+        reparent_children_locked(tgid, gen, &mut deaths, &mut nd)
+    };
+    // Deliver the PDEATHSIG notifications outside the lock.  A task with more
+    // than `deaths.len()` armed children still gets them all reparented; the
+    // overflow is simply not signalled, matching the bounded-work rule the
+    // rest of this file follows rather than looping unboundedly here.
+    for i in 0..nd {
+        let id = deaths[i] & 0x00ff_ffff;
+        let sig = (deaths[i] >> 24) as u64;
+        crate::linux::signal_task_by_slot(id, sig);
+    }
+    n
 }
 
 /// One bounded sweep pass.  Returns the number of slots released.

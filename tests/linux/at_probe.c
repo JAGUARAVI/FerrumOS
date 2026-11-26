@@ -29,6 +29,28 @@
 extern int renameat2(int olddirfd, const char *oldpath, int newdirfd,
                      const char *newpath, unsigned int flags);
 
+/* PR_SET_PDEATHSIG does not necessarily exist in the host headers this probe
+ * builds against; the numbers are stable in Linux and in the guest. */
+#ifndef PR_SET_PDEATHSIG
+#define PR_SET_PDEATHSIG 1
+#endif
+#ifndef PR_GET_PDEATHSIG
+#define PR_GET_PDEATHSIG 2
+#endif
+
+#include <signal.h>
+#include <sys/wait.h>
+
+static int pdeathsig_death_fd = -1;
+
+static void pdeathsig_handler(int sig) {
+    (void)sig;
+    if (pdeathsig_death_fd >= 0) {
+        ssize_t r = write(pdeathsig_death_fd, "D", 1);
+        (void)r;
+    }
+}
+
 int main(void) {
     int fail = 0;
 
@@ -179,6 +201,107 @@ int main(void) {
         fail++;
     }
     printf("PRCTL-OK name=%s\n", got);
+
+    /* PR_SET_PDEATHSIG used to return 0 while storing nothing, so a
+     * supervisor that armed it to clean up a helper was never told.  This
+     * exercises the whole feature: the getter must read back what was set,
+     * an invalid signal must be EINVAL, and a real child must actually
+     * receive the signal when its parent dies. */
+    {
+        int got_sig = -1;
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0) {
+            printf("PDEATHSIG-FAIL set errno=%d\n", errno);
+            fail++;
+        } else if (prctl(PR_GET_PDEATHSIG, &got_sig, 0, 0, 0) != 0 ||
+                   got_sig != SIGTERM) {
+            printf("PDEATHSIG-FAIL get=%d errno=%d\n", got_sig, errno);
+            fail++;
+        } else {
+            printf("PDEATHSIG-OK roundtrip=%d\n", got_sig);
+        }
+        /* An unrepresentable or uncatchable signal must be rejected; a
+         * "store whatever" implementation would accept it. */
+        errno = 0;
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != -1 || errno != EINVAL) {
+            printf("PDEATHSIG-FAIL sigkill-accepted errno=%d\n", errno);
+            fail++;
+        } else {
+            printf("PDEATHSIG-OK sigkill=EINVAL\n");
+        }
+        /* Disable it again so the delivery test below is the only user. */
+        prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0);
+
+        /* Delivery: parent -> child -> grandchild, where the *child* dies.
+         * The grandchild arms SIGUSR1 and parks; when its parent exits it
+         * must be signalled and its handler must run.  Two pipes make the
+         * handshake race-free:
+         *   ready: grandchild -> child   ("armed, you may exit")
+         *   death: grandchild -> probe   ("the signal arrived and ran")
+         * The grandchild is reparented to the reaper, so the probe cannot
+         * waitpid on it; a handler that writes a byte is the observable
+         * proof that delivery happened rather than a timeout. */
+        {
+            int ready[2], death[2];
+            if (pipe(ready) != 0 || pipe(death) != 0) {
+                printf("PDEATHSIG-FAIL pipe errno=%d\n", errno);
+                fail++;
+            } else {
+                pid_t mid = fork();
+                if (mid == 0) {
+                    /* Middle process: create the grandchild, then exit. */
+                    close(ready[0]);
+                    close(death[0]);
+                    pid_t g = fork();
+                    if (g == 0) {
+                        /* Grandchild. */
+                        struct sigaction sa;
+                        memset(&sa, 0, sizeof(sa));
+                        sa.sa_handler = pdeathsig_handler;
+                        sigaction(SIGUSR1, &sa, NULL);
+                        close(death[0]);
+                        pdeathsig_death_fd = death[1];
+                        if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0)
+                            _exit(11);
+                        /* If the parent already exited between fork and the
+                         * prctl, Linux signals immediately; this kernel does
+                         * not implement that check, so the handshake below
+                         * guarantees the parent is still alive at this point. */
+                        if (write(ready[1], "R", 1) != 1)
+                            _exit(12);
+                        for (;;) pause();
+                        _exit(0);
+                    }
+                    char c = 0;
+                    if (read(ready[0], &c, 1) != 1 || c != 'R')
+                        _exit(13);
+                    _exit(0); /* parent of the grandchild dies here */
+                }
+                if (mid > 0) {
+                    int st = 0;
+                    close(ready[1]);
+                    close(death[1]);
+                    waitpid(mid, &st, 0);
+                    /* Bounded wait: the read end is non-blocking so a broken
+                     * implementation fails the gate instead of hanging it. */
+                    fcntl(death[0], F_SETFL, O_NONBLOCK);
+                    int got = -1;
+                    for (int spin = 0; spin < 4000; spin++) {
+                        char b;
+                        if (read(death[0], &b, 1) == 1) { got = b; break; }
+                        usleep(1000);
+                    }
+                    if (got == 'D') {
+                        printf("PDEATHSIG-OK delivered-on-parent-exit\n");
+                    } else {
+                        printf("PDEATHSIG-FAIL no-delivery got=%d\n", got);
+                        fail++;
+                    }
+                    close(ready[0]);
+                    close(death[0]);
+                }
+            }
+        }
+    }
     if (strcmp(got, "atprobe") != 0) {
         printf("PRCTL-FAIL name mismatch\n");
         fail++;

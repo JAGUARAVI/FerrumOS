@@ -843,6 +843,9 @@ def main() -> int:
                            b"RENAME2-OK exchange-missing=ENOENT",
                            b"RENAME2-OK whiteout=EOPNOTSUPP",
                            b"RENAME2-OK unknown-flag=EINVAL",
+                           b"PDEATHSIG-OK roundtrip=15",
+                           b"PDEATHSIG-OK sigkill=EINVAL",
+                           b"PDEATHSIG-OK delivered-on-parent-exit",
                            b"AT-PROBE-OK"):
                 if marker not in out_at:
                     failures.append(
@@ -850,7 +853,8 @@ def main() -> int:
                         + out_at.decode("utf-8", "replace")[-700:])
             # A RUSAGE-FAIL or SYSINFO-FAIL line means the probe's own
             # assertions rejected a fabricated field; surface it explicitly.
-            for bad in (b"RUSAGE-FAIL", b"SYSINFO-FAIL", b"RENAME2-FAIL"):
+            for bad in (b"RUSAGE-FAIL", b"SYSINFO-FAIL", b"RENAME2-FAIL",
+                        b"PDEATHSIG-FAIL"):
                 if bad in out_at:
                     failures.append(
                         f"at probe: {bad.decode()} reported; got:\n"
