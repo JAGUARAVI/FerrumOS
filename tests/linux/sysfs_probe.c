@@ -15,14 +15,17 @@
  * Run:   linux /disk/bin/sysfsprobe
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -347,6 +350,118 @@ static int check_net(void) {
         printf("SYSFS-NET-ETH-OK addr=%s", addr);
     } else {
         printf("SYSFS-NET-ETH-SKIP no NIC present\n");
+    }
+
+    /* /sys/class/net/<iface>/statistics counters: what `ip -s link` reads
+     * instead of
+     * /proc/net/dev.  Every standard counter must be openable (a missing one
+     * is ENOENT to a monitoring agent), and the byte/packet totals must be
+     * live unsigned integers rather than an error or a fixed constant. */
+    {
+        char names2[16][32];
+        int n2 = 0;
+        if (dir_list("/sys/class/net/lo/statistics", names2, types, 16, &n2) != 0)
+            return -1;
+        static const char *want[] = {
+            "rx_bytes", "rx_packets", "rx_errors", "rx_dropped",
+            "tx_bytes", "tx_packets", "tx_errors", "tx_dropped",
+            "multicast",
+        };
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            int seen = 0;
+            for (int j = 0; j < n2; j++) {
+                if (strcmp(names2[j], want[i]) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen)
+                return fail("net statistics: %s missing", want[i]);
+        }
+        char buf[64];
+        if (read_all("/sys/class/net/lo/statistics/rx_bytes", buf,
+                     sizeof(buf)) <= 0)
+            return fail("net statistics: rx_bytes read errno=%d", errno);
+        char *end = NULL;
+        errno = 0;
+        unsigned long long before = strtoull(buf, &end, 10);
+        if (errno != 0 || end == buf || (*end != '\n' && *end != 0))
+            return fail("net statistics: rx_bytes '%s' not a number", buf);
+
+        /* Generate real loopback traffic rather than assuming earlier probes
+         * touched 127.0.0.1: a listening socket, a connect, a few bytes each
+         * way.  This exercises the actual loopback send path, so the counter
+         * must move. */
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0)
+            return fail("net statistics: socket errno=%d", errno);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = 0;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(lfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            close(lfd);
+            return fail("net statistics: bind errno=%d", errno);
+        }
+        socklen_t sl = sizeof sa;
+        if (getsockname(lfd, (struct sockaddr *)&sa, &sl) != 0 ||
+            listen(lfd, 4) != 0) {
+            close(lfd);
+            return fail("net statistics: listen errno=%d", errno);
+        }
+        int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (cfd < 0 || connect(cfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            close(lfd);
+            if (cfd >= 0)
+                close(cfd);
+            return fail("net statistics: connect errno=%d", errno);
+        }
+        int afd = accept(lfd, NULL, NULL);
+        if (afd < 0) {
+            close(cfd);
+            close(lfd);
+            return fail("net statistics: accept errno=%d", errno);
+        }
+        static const char msg[] = "loopback-statistics-probe";
+        if (write(cfd, msg, sizeof msg - 1) != (ssize_t)(sizeof msg - 1)) {
+            close(afd);
+            close(cfd);
+            close(lfd);
+            return fail("net statistics: write errno=%d", errno);
+        }
+        char got[64];
+        ssize_t rn = read(afd, got, sizeof msg - 1);
+        int traffic_ok = (rn == (ssize_t)(sizeof msg - 1) &&
+                          memcmp(got, msg, sizeof msg - 1) == 0);
+        close(afd);
+        close(cfd);
+        close(lfd);
+        if (!traffic_ok)
+            return fail("net statistics: loopback round-trip failed");
+
+        /* Retry briefly: the counter is updated on the send path, so it is
+         * already visible by the time the read returned, but a scheduling
+         * delay must not turn a real pass into a flake. */
+        unsigned long long after = before;
+        for (int i = 0; i < 50 && after <= before; i++) {
+            if (read_all("/sys/class/net/lo/statistics/rx_bytes", buf,
+                         sizeof(buf)) > 0) {
+                errno = 0;
+                end = NULL;
+                unsigned long long v = strtoull(buf, &end, 10);
+                if (errno == 0 && end != buf)
+                    after = v;
+            }
+            if (after <= before && i < 49)
+                usleep(10000);
+        }
+        if (after <= before)
+            return fail("net statistics: lo rx_bytes did not grow "
+                        "(%llu -> %llu) after loopback TCP",
+                        before, after);
+        printf("SYSFS-NET-STATS-OK lo rx_bytes %llu -> %llu entries=%d\n",
+               before, after, n2);
     }
     return 0;
 }

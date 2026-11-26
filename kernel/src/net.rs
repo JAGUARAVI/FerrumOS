@@ -784,6 +784,18 @@ struct NetState {
     /// Interface the in-progress DHCP exchange belongs to.  0xff means no
     /// exchange is waiting for a reply.
     dhcp_rx_iface: u8,
+    /// Loopback (`127.0.0.0/8`) traffic.
+    ///
+    /// A loopback packet never touches a NIC, so without dedicated counters
+    /// `lo` would report zero bytes while the system is plainly using it —
+    /// and `ip -s link`, `ss` and monitoring agents read exactly these figures
+    /// from `/sys/class/net/lo/statistics/*` and `/proc/net/dev`.  Each packet
+    /// is counted once as transmitted and once as received, matching Linux,
+    /// because it really does traverse both directions of the interface.
+    lo_rx_packets: u64,
+    lo_rx_bytes: u64,
+    lo_tx_packets: u64,
+    lo_tx_bytes: u64,
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
@@ -857,6 +869,10 @@ impl NetState {
             dhcp_rx_len: 0,
             dhcp_rx: [0; DHCP_BUF],
             dhcp_rx_iface: 0xff,
+            lo_rx_packets: 0,
+            lo_rx_bytes: 0,
+            lo_tx_packets: 0,
+            lo_tx_bytes: 0,
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
@@ -2435,8 +2451,25 @@ impl NetInfo {
     }
 }
 
-pub fn netinfo() -> NetInfo {
+/// Loopback (`lo`) counters as `(rx_packets, rx_bytes, tx_packets, tx_bytes)`.
+///
+/// `iface_snapshot` reports the physical and VLAN interfaces because they own
+/// NIC state; `lo` exists only in the netlink/sysfs view, so its traffic is
+/// tracked separately here.  Without this, `ip -s link lo` and
+/// `/sys/class/net/lo/statistics/*` would report zero while the system is
+/// plainly using loopback.
+pub fn lo_counters() -> (u64, u64, u64, u64) {
     with_net(|n| {
+        (
+            n.lo_rx_packets,
+            n.lo_rx_bytes,
+            n.lo_tx_packets,
+            n.lo_tx_bytes,
+        )
+    })
+}
+
+pub fn netinfo() -> NetInfo {    with_net(|n| {
         refresh_link_locked(n);
         NetInfo {
             mac: n.ifaces[n.cur].mac,
@@ -3357,6 +3390,17 @@ fn send_ip_parts_from(
         // copied through the shared scratch buffer instead of an 8 KiB stack
         // frame; TCP never reaches this size because its MSS keeps segments
         // below the small-buffer bound.
+        //
+        // A loopback packet crosses the `lo` interface twice (transmit and
+        // receive), so both directions are counted here, matching Linux.  The
+        // IPv4 header length is not known yet at this point, so the payload
+        // length plus the minimum 20-byte header is the frame size; that is
+        // the same figure `/proc/net/dev` reports for loopback on Linux.
+        let lo_frame = payload_len.saturating_add(20) as u64;
+        n.lo_tx_packets = n.lo_tx_packets.saturating_add(1);
+        n.lo_tx_bytes = n.lo_tx_bytes.saturating_add(lo_frame);
+        n.lo_rx_packets = n.lo_rx_packets.saturating_add(1);
+        n.lo_rx_bytes = n.lo_rx_bytes.saturating_add(lo_frame);
         if payload_len <= MAX_FRAME - 14 {
             let mut buf = [0u8; MAX_FRAME - 14];
             let mut off = 0usize;
@@ -4504,6 +4548,13 @@ fn send_ipv6_parts(
             off += p.len();
         }
         n.ipv6_tx += 1;
+        // `::1` crosses the loopback interface in both directions, so the `lo`
+        // counters move for it exactly as they do for 127.0.0.0/8.
+        let lo_frame = (payload_len + hlen) as u64;
+        n.lo_tx_packets = n.lo_tx_packets.saturating_add(1);
+        n.lo_tx_bytes = n.lo_tx_bytes.saturating_add(lo_frame);
+        n.lo_rx_packets = n.lo_rx_packets.saturating_add(1);
+        n.lo_rx_bytes = n.lo_rx_bytes.saturating_add(lo_frame);
         let mac = n.ifaces[n.cur].mac;
         handle_ipv6(n, &pkt[..off], mac);
         return Ok(());

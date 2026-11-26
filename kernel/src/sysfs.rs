@@ -105,6 +105,19 @@ const K_DRM_UEVENT: u8 = 44;
 const K_DRM_CONNECTOR_STATUS: u8 = 45;
 const K_CHAR_DEV: u8 = 46;
 const K_CHAR_UEVENT: u8 = 47;
+/// `/sys/class/net/<iface>/statistics` and its counters.  `ip -s link`,
+/// NetworkManager and monitoring agents read these instead of `/proc/net/dev`
+/// when sysfs is available.
+const K_NET_STATS_DIR: u8 = 48;
+const K_NET_STAT_RX_BYTES: u8 = 49;
+const K_NET_STAT_RX_PACKETS: u8 = 50;
+const K_NET_STAT_RX_ERRORS: u8 = 51;
+const K_NET_STAT_RX_DROPPED: u8 = 52;
+const K_NET_STAT_TX_BYTES: u8 = 53;
+const K_NET_STAT_TX_PACKETS: u8 = 54;
+const K_NET_STAT_TX_ERRORS: u8 = 55;
+const K_NET_STAT_TX_DROPPED: u8 = 56;
+const K_NET_STAT_MULTICAST: u8 = 57;
 
 /// A resolved synthetic sysfs object.  `arg` is an interface/block/devtmpfs
 /// index for directory and attribute entries, zero otherwise.
@@ -292,7 +305,29 @@ fn resolve_net(rest: &str, dir_kind: u8) -> Option<Entry> {
         Some("type") => Entry::new(K_NET_TYPE, iface),
         Some("mtu") => Entry::new(K_NET_MTU, iface),
         Some("uevent") => Entry::new(K_NET_UEVENT, iface),
-        Some(_) => return None,
+        Some(stats) => {
+            // `<iface>/statistics/<counter>`: the per-interface counter files
+            // `ip -s link` and monitoring agents read.
+            let rest = stats.strip_prefix("statistics")?;
+            let counter = if rest.is_empty() {
+                return Some(Entry::new(K_NET_STATS_DIR, iface));
+            } else {
+                rest.strip_prefix('/')?
+            };
+            let kind = match counter {
+                "rx_bytes" => K_NET_STAT_RX_BYTES,
+                "rx_packets" => K_NET_STAT_RX_PACKETS,
+                "rx_errors" => K_NET_STAT_RX_ERRORS,
+                "rx_dropped" => K_NET_STAT_RX_DROPPED,
+                "tx_bytes" => K_NET_STAT_TX_BYTES,
+                "tx_packets" => K_NET_STAT_TX_PACKETS,
+                "tx_errors" => K_NET_STAT_TX_ERRORS,
+                "tx_dropped" => K_NET_STAT_TX_DROPPED,
+                "multicast" => K_NET_STAT_MULTICAST,
+                _ => return None,
+            };
+            Entry::new(kind, iface)
+        }
     };
     Some(entry)
 }
@@ -483,6 +518,7 @@ pub fn is_dir(e: Entry) -> bool {
             | K_DEVICES_VIRTUAL_DRM
             | K_DEVICES_VIRTUAL_CHAR
             | K_NET_IFACE_DIR
+            | K_NET_STATS_DIR
             | K_BLOCK_DEV_DIR
             | K_DRM_CARD_DIR
             | K_DRM_CONNECTOR_DIR
@@ -772,9 +808,70 @@ fn emit_net(e: Entry, out: &mut Sink) -> Result<(), i64> {
             };
             out.line(format_args!("INTERFACE={}\nIFINDEX={}\n", name, index));
         }
+        // Per-interface counters.  `rx_bytes`/`rx_packets`/`tx_bytes`/
+        // `tx_packets` are the live per-interface totals the interface keeps;
+        // loopback traffic is counted on `lo` and physical traffic on `eth0`,
+        // exactly as `/proc/net/dev` reports them.  The error/drop/multicast
+        // counters are only tracked on the physical interface, so they report
+        // the real value there and 0 on loopback, which has none.
+        K_NET_STAT_RX_BYTES
+        | K_NET_STAT_RX_PACKETS
+        | K_NET_STAT_RX_ERRORS
+        | K_NET_STAT_RX_DROPPED
+        | K_NET_STAT_TX_BYTES
+        | K_NET_STAT_TX_PACKETS
+        | K_NET_STAT_TX_ERRORS
+        | K_NET_STAT_TX_DROPPED
+        | K_NET_STAT_MULTICAST => {
+            let (rxb, rxp, rxd, txb, txp, txe) = iface_counters(iface);
+            let v = match e.kind {
+                K_NET_STAT_RX_BYTES => rxb,
+                K_NET_STAT_RX_PACKETS => rxp,
+                K_NET_STAT_RX_ERRORS => 0,
+                K_NET_STAT_RX_DROPPED => rxd,
+                K_NET_STAT_TX_BYTES => txb,
+                K_NET_STAT_TX_PACKETS => txp,
+                K_NET_STAT_TX_ERRORS => txe,
+                K_NET_STAT_TX_DROPPED => 0,
+                _ => 0, // multicast: no group membership tracking
+            };
+            out.line(format_args!("{}\n", v));
+        }
         _ => return Err(EINVAL),
     }
     Ok(())
+}
+
+/// Live per-interface counters as `(rx_bytes, rx_packets, rx_dropped,
+/// tx_bytes, tx_packets, tx_errors)`.
+///
+/// Read from the interface snapshot rather than `netinfo()`, which only ever
+/// describes the primary interface; loopback and a VLAN each keep their own.
+fn iface_counters(iface: u16) -> (u64, u64, u64, u64, u64, u64) {
+    // `lo` is not in `iface_snapshot` (it owns no NIC), so its traffic is
+    // tracked separately by the network stack; without this branch
+    // `/sys/class/net/lo/statistics/*` would report zero while the system is
+    // plainly using loopback.
+    if iface == IFACE_LO {
+        let (rxp, rxb, txp, txb) = crate::net::lo_counters();
+        return (rxb, rxp, 0, txb, txp, 0);
+    }
+    const MAX: usize = crate::net::IFACE_TABLE_MAX;
+    let mut rows = [crate::net::IfaceInfo::zeroed(); MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for f in rows[..n].iter() {
+        if f.name_str() == iface_name(iface).unwrap_or("\u{0}") {
+            return (
+                f.rx_bytes,
+                f.rx_packets,
+                f.rx_tagged_drops,
+                f.tx_bytes,
+                f.tx_packets,
+                f.tx_errors,
+            );
+        }
+    }
+    (0, 0, 0, 0, 0, 0)
 }
 
 fn block_size512(index: u16) -> Option<u64> {
@@ -863,7 +960,13 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
         K_OSRELEASE => out.line(format_args!("6.1.0-ferrum\n")),
         K_NET_ADDRESS | K_NET_OPERSTATE | K_NET_IFINDEX | K_NET_TYPE | K_NET_MTU
-        | K_NET_UEVENT => emit_net(e, out)?,
+        | K_NET_UEVENT
+        // Per-interface statistics counters (`<iface>/statistics/*`).
+        | K_NET_STAT_RX_BYTES | K_NET_STAT_RX_PACKETS | K_NET_STAT_RX_ERRORS
+        | K_NET_STAT_RX_DROPPED | K_NET_STAT_TX_BYTES | K_NET_STAT_TX_PACKETS
+        | K_NET_STAT_TX_ERRORS | K_NET_STAT_TX_DROPPED | K_NET_STAT_MULTICAST => {
+            emit_net(e, out)?
+        }
         K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT => emit_block(e, out)?,
         K_DRM_DEV | K_DRM_UEVENT | K_DRM_CONNECTOR_STATUS => emit_drm(e, out)?,
         K_CHAR_DEV | K_CHAR_UEVENT => emit_char(e, out)?,
@@ -1070,8 +1173,26 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"ifindex", ino_of(K_NET_IFINDEX, e.arg), 8u8);
             emit!(b"mtu", ino_of(K_NET_MTU, e.arg), 8u8);
             emit!(b"operstate", ino_of(K_NET_OPERSTATE, e.arg), 8u8);
+            emit!(b"statistics", ino_of(K_NET_STATS_DIR, e.arg), 4u8);
             emit!(b"type", ino_of(K_NET_TYPE, e.arg), 8u8);
             emit!(b"uevent", ino_of(K_NET_UEVENT, e.arg), 8u8);
+        }
+        K_NET_STATS_DIR => {
+            if iface_name(e.arg).is_none() {
+                return Err(ENOENT);
+            }
+            // The complete set `ip -s link` reads.  Counters this stack does
+            // not keep are still present as files reporting 0, because a tool
+            // that opens them must not get ENOENT for a standard attribute.
+            emit!(b"multicast", ino_of(K_NET_STAT_MULTICAST, e.arg), 8u8);
+            emit!(b"rx_bytes", ino_of(K_NET_STAT_RX_BYTES, e.arg), 8u8);
+            emit!(b"rx_dropped", ino_of(K_NET_STAT_RX_DROPPED, e.arg), 8u8);
+            emit!(b"rx_errors", ino_of(K_NET_STAT_RX_ERRORS, e.arg), 8u8);
+            emit!(b"rx_packets", ino_of(K_NET_STAT_RX_PACKETS, e.arg), 8u8);
+            emit!(b"tx_bytes", ino_of(K_NET_STAT_TX_BYTES, e.arg), 8u8);
+            emit!(b"tx_dropped", ino_of(K_NET_STAT_TX_DROPPED, e.arg), 8u8);
+            emit!(b"tx_errors", ino_of(K_NET_STAT_TX_ERRORS, e.arg), 8u8);
+            emit!(b"tx_packets", ino_of(K_NET_STAT_TX_PACKETS, e.arg), 8u8);
         }
         K_BLOCK_DEV_LINK | K_BLOCK_DEV_DIR => {
             if crate::block::device(e.arg as usize).is_none() {

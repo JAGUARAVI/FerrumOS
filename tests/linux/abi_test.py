@@ -1144,7 +1144,8 @@ def main() -> int:
             transcript.append(out_sysfs)
             for marker in (
                 b"SYSFS-OSRELEASE-OK", b"SYSFS-DIRS-OK", b"SYSFS-NET-OK",
-                b"SYSFS-NET-ETH-OK", b"SYSFS-BLOCK-OK", b"SYSFS-CHAR-OK",
+                b"SYSFS-NET-ETH-OK", b"SYSFS-NET-STATS-OK",
+                b"SYSFS-BLOCK-OK", b"SYSFS-CHAR-OK",
                 b"SYSFS-ERRORS-OK", b"SYSFS-OK",
             ):
                 if marker not in out_sysfs:
