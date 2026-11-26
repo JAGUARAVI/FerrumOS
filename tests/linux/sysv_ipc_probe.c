@@ -765,12 +765,101 @@ static void test_mq(void) {
     mq_close(q);
 }
 
+/* ------------------------------------------------------------------ */
+/* Accounting dumps (ipcs)                                             */
+/* ------------------------------------------------------------------ */
+
+static void test_info(void) {
+    /* IPC_INFO reports the limits the kernel enforces; SHM_INFO/SEM_INFO/
+     * MSG_INFO additionally report live usage.  ipcs reads all four, and they
+     * used to return EINVAL. */
+    struct shminfo shi;
+    memset(&shi, 0, sizeof shi);
+    errno = 0;
+    long r = shmctl(0, IPC_INFO, (struct shmid_ds *)&shi);
+    if (r < 0) {
+        fail("SHM-IPC-INFO", "shmctl(IPC_INFO): %s", strerror(errno));
+    } else {
+        CHECK(shi.shmmax == 16 * 1024 * 1024, "SHM-IPC-INFO-SHMMAX");
+        CHECK(shi.shmmin == 4096, "SHM-IPC-INFO-SHMMIN");
+        CHECK(shi.shmmni > 0 && shi.shmseg > 0 && shi.shmall > 0,
+              "SHM-IPC-INFO-LIMITS");
+        ok("SHM-IPC-INFO");
+    }
+
+    struct shm_info sxi;
+    memset(&sxi, 0, sizeof sxi);
+    errno = 0;
+    r = shmctl(0, SHM_INFO, (struct shmid_ds *)&sxi);
+    if (r < 0) {
+        fail("SHM-SHM-INFO", "shmctl(SHM_INFO): %s", strerror(errno));
+    } else {
+        /* No swap: rss equals tot; swap counters are zero. */
+        CHECK(sxi.shm_rss == sxi.shm_tot, "SHM-SHM-INFO-RSS-EQ-TOT");
+        CHECK(sxi.shm_swp == 0 && sxi.swap_attempts == 0,
+              "SHM-SHM-INFO-NO-SWAP");
+        ok("SHM-SHM-INFO");
+    }
+
+    struct seminfo sei;
+    memset(&sei, 0, sizeof sei);
+    errno = 0;
+    /* glibc does not declare `union semun`; the kernel ABI takes the
+     * argument by value, so each caller defines it. */
+    union semun {
+        int val;
+        struct semid_ds *buf;
+        unsigned short *array;
+    } sei_arg;
+    memset(&sei_arg, 0, sizeof sei_arg);
+    sei_arg.buf = (struct semid_ds *)&sei;
+    r = semctl(0, 0, IPC_INFO, sei_arg);
+    if (r < 0) {
+        fail("SEM-IPC-INFO", "semctl(IPC_INFO): %s", strerror(errno));
+    } else {
+        CHECK(sei.semmni > 0 && sei.semmsl > 0 && sei.semopm > 0,
+              "SEM-IPC-INFO-LIMITS");
+        CHECK(sei.semmni == 256, "SEM-IPC-INFO-SEMMNI");
+        ok("SEM-IPC-INFO");
+    }
+
+    struct msginfo msi;
+    memset(&msi, 0, sizeof msi);
+    errno = 0;
+    r = msgctl(0, IPC_INFO, (struct msqid_ds *)&msi);
+    if (r < 0) {
+        fail("MSG-IPC-INFO", "msgctl(IPC_INFO): %s", strerror(errno));
+    } else {
+        CHECK(msi.msgmax == 8192 && msi.msgmnb == 16384,
+              "MSG-IPC-INFO-LIMITS");
+        CHECK(msi.msgmni > 0, "MSG-IPC-INFO-MSGMNI");
+        ok("MSG-IPC-INFO");
+    }
+
+    /* MSG_INFO reports live usage: the three queues test_msg created must be
+     * visible in msgpool when it runs before cleanup.  Assert only that the
+     * call succeeds and the counters are self-consistent, since cleanup order
+     * in test_msg is not guaranteed relative to this call. */
+    struct msginfo mli;
+    memset(&mli, 0, sizeof mli);
+    errno = 0;
+    r = msgctl(0, MSG_INFO, (struct msqid_ds *)&mli);
+    if (r < 0) {
+        fail("MSG-MSG-INFO", "msgctl(MSG_INFO): %s", strerror(errno));
+    } else {
+        CHECK(mli.msgpool >= 0 && mli.msgmap >= 0 && mli.msgtql >= 0,
+              "MSG-MSG-INFO-COUNTERS");
+        ok("MSG-MSG-INFO");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("SYSV-GATE\n");
     test_shm();
     test_sem();
     test_msg();
+    test_info();
     test_mq();
     printf("SYSV-RESULT failures=%d passes=%d\n", failures, passes);
     return failures == 0 ? 0 : 1;

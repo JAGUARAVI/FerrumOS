@@ -731,10 +731,21 @@ pub fn shmdt(pml4: u64, addr: u64) -> Result<i32, i32> {
 pub fn shmctl(pml4: u64, id: i32, cmd: u32, buf: u64) -> Result<i32, i32> {
     unsafe {
         let _g = SHM_LOCK.lock();
-        if cmd == IPC_INFO || cmd == 14 {
-            // SHM_INFO/IPC_INFO need the large shminfo structures and system
-            // accounting; an honest EINVAL is better than fabricated limits.
-            return Err(EINVAL);
+        if cmd == IPC_INFO {
+            // `struct shminfo` (glibc x86_64: 72 bytes of `long`).  The values
+            // are the limits `shmget` actually enforces, not arbitrary
+            // numbers; the return value is the highest live index like Linux.
+            let out = shminfo_bytes();
+            crate::linux::write_user(pml4, buf, &out)?;
+            return Ok(highest_shm_index_locked());
+        }
+        if cmd == 14 {
+            // SHM_INFO: `struct shm_info` (48 bytes of `int`).  There is no
+            // swap, so `shm_rss` equals `shm_tot` and the swap counters are
+            // zero - which is exactly what Linux reports on a swapless system.
+            let out = shm_info_bytes_locked();
+            crate::linux::write_user(pml4, buf, &out)?;
+            return Ok(highest_shm_index_locked());
         }
         if cmd == SHM_STAT || cmd == SHM_STAT_ANY {
             let index = (id & 0xffff) as usize;
@@ -805,6 +816,54 @@ pub fn shmctl(pml4: u64, id: i32, cmd: u32, buf: u64) -> Result<i32, i32> {
             _ => Err(EINVAL),
         }
     }
+}
+
+/// `struct shminfo` exactly as glibc x86_64 lays it out (72 bytes of `long`):
+/// `shmmax, shmmin, shmmni, shmseg, shmall`.
+///
+/// The values are the limits `shmget` really enforces (`SHM_MAX_SEG_BYTES`,
+/// `SHM_MAX_TOTAL_BYTES`, `MAX_SHM`, `MAX_ATTACH`) rather than invented
+/// numbers, so `ipcs -l` describes this kernel truthfully.
+fn shminfo_bytes() -> [u8; 72] {
+    let mut out = [0u8; 72];
+    out[0..8].copy_from_slice(&SHM_MAX_SEG_BYTES.to_le_bytes());
+    out[8..16].copy_from_slice(&4096u64.to_le_bytes()); // shmmin: one page
+    out[16..24].copy_from_slice(&(MAX_SHM as u64).to_le_bytes());
+    out[24..32].copy_from_slice(&(MAX_ATTACH as u64).to_le_bytes());
+    // shmall is in 4 KiB pages.
+    out[32..40].copy_from_slice(&(SHM_MAX_TOTAL_BYTES / 4096).to_le_bytes());
+    out
+}
+
+/// `struct shm_info` (48 bytes of `int`).  No swap exists, so `shm_rss` is
+/// `shm_tot` and the swap counters are zero - the same report Linux gives on a
+/// swapless machine.
+unsafe fn shm_info_bytes_locked() -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let used = SHM.iter().filter(|s| s.as_ref().map_or(false, |s| s.used)).count();
+    let total = shm_total_locked();
+    out[0..4].copy_from_slice(&(used as i32).to_le_bytes());
+    out[8..12].copy_from_slice(&((total / 4096) as i32).to_le_bytes()); // shm_tot: pages
+    out[16..20].copy_from_slice(&((total / 4096) as i32).to_le_bytes()); // shm_rss
+    out[24..28].copy_from_slice(&0i32.to_le_bytes()); // shm_swp
+    out
+}
+
+/// Highest live shared-memory index, the value Linux returns from
+/// `IPC_INFO`/`SHM_INFO` so a caller knows where to stop iterating
+/// `SHM_STAT`.  `-1` when no segment is live.
+unsafe fn highest_shm_index_locked() -> i32 {
+    let mut hi: i32 = -1;
+    for (i, s) in SHM.iter().enumerate() {
+        if s.as_ref().map_or(false, |s| s.used) {
+            hi = i as i32;
+        }
+    }
+    // `ipc_result` maps a negative return to `-errno`, and Linux's
+    // IPC_INFO returns 0 when nothing is live (a negative value would be
+    // reported as EPERM).  Clamping keeps the "iterate 0..=r" contract that
+    // `ipcs` relies on.
+    hi.max(0)
 }
 
 fn shm_stat_bytes(s: &ShmSeg) -> [u8; 112] {
@@ -1273,8 +1332,17 @@ pub fn semctl(pml4: u64, id: i32, semnum: i32, cmd: u32, arg: u64) -> Result<i32
     unsafe {
         let _g = SEM_LOCK.lock();
         if cmd == 3 || cmd == 19 {
-            // IPC_INFO/SEM_INFO are accounting dumps, not implemented.
-            return Err(EINVAL);
+            // IPC_INFO (3) / SEM_INFO (19): both answer with `struct seminfo`.
+            // SEM_INFO additionally reports live usage in semusz/semaem.
+            //
+            // Linux does **not** require a capability for these: they expose
+            // system-wide limits and aggregate counts, which `ipcs -l` reads as
+            // an ordinary user.  An earlier version of this code checked
+            // `euid == 0` and broke `ipcs` for every non-root process, which
+            // the probe caught (`semctl(IPC_INFO): Operation not permitted`).
+            let out = seminfo_bytes_locked(cmd == 19);
+            crate::linux::write_user(pml4, arg, &out)?;
+            return Ok(highest_sem_index_locked());
         }
         if cmd == 18 || cmd == 20 {
             // SEM_STAT/SEM_STAT_ANY: id is an index.
@@ -1403,6 +1471,53 @@ pub fn semctl(pml4: u64, id: i32, semnum: i32, cmd: u32, arg: u64) -> Result<i32
             _ => Err(EINVAL),
         }
     }
+}
+
+/// `struct seminfo` exactly as glibc x86_64 lays it out (40 bytes of `int`):
+/// `semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz, semvmx,
+/// semaem`.
+///
+/// `live` selects the `SEM_INFO` reading, where Linux reports current usage in
+/// `semusz` (sets in use) and `semaem` (total semaphores) instead of the
+/// configured limits.  Every other field is the limit this kernel enforces.
+unsafe fn seminfo_bytes_locked(live: bool) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    let sets = SEMS.iter().filter(|s| s.as_ref().map_or(false, |s| s.used)).count();
+    let total_sems: usize = SEMS
+        .iter()
+        .filter_map(|s| s.as_ref())
+        .filter(|s| s.used)
+        .map(|s| s.nsems)
+        .sum();
+    out[4..8].copy_from_slice(&(MAX_SEM as i32).to_le_bytes()); // semmni
+    out[8..12].copy_from_slice(&((MAX_SEM * SEMMSL) as i32).to_le_bytes()); // semmns
+    // One undo record per (process, set, semaphore); the table is 256 slots.
+    out[12..16].copy_from_slice(&256i32.to_le_bytes()); // semmnu
+    out[16..20].copy_from_slice(&(SEMMSL as i32).to_le_bytes()); // semmsl
+    out[20..24].copy_from_slice(&(SEMOPM as i32).to_le_bytes()); // semopm
+    out[24..28].copy_from_slice(&256i32.to_le_bytes()); // semume
+    if live {
+        out[28..32].copy_from_slice(&(sets as i32).to_le_bytes()); // semusz
+        out[36..40].copy_from_slice(&(total_sems as i32).to_le_bytes()); // semaem
+    } else {
+        out[28..32].copy_from_slice(&(MAX_SEM as i32).to_le_bytes()); // semusz
+        out[36..40].copy_from_slice(&SEMVMX.to_le_bytes()); // semaem
+    }
+    out
+}
+
+unsafe fn highest_sem_index_locked() -> i32 {
+    let mut hi: i32 = -1;
+    for (i, s) in SEMS.iter().enumerate() {
+        if s.as_ref().map_or(false, |s| s.used) {
+            hi = i as i32;
+        }
+    }
+    // `ipc_result` maps a negative return to `-errno`, and Linux's
+    // IPC_INFO returns 0 when nothing is live (a negative value would be
+    // reported as EPERM).  Clamping keeps the "iterate 0..=r" contract that
+    // `ipcs` relies on.
+    hi.max(0)
 }
 
 fn sem_stat_bytes(s: &SemSet) -> [u8; 104] {
@@ -1743,8 +1858,14 @@ pub fn msgctl(pml4: u64, id: i32, cmd: u32, buf: u64) -> Result<i32, i32> {
     unsafe {
         let _g = MSG_LOCK.lock();
         if cmd == 3 || cmd == 12 {
-            // IPC_INFO/MSG_INFO are accounting dumps, not implemented.
-            return Err(EINVAL);
+            // IPC_INFO (3) / MSG_INFO (12): both answer with `struct msginfo`.
+            // MSG_INFO additionally reports live usage in msgpool/msgmap/msgtql.
+            //
+            // Linux does **not** require a capability for these; they are
+            // limit/usage queries that `ipcs -l` reads as an ordinary user.
+            let out = msginfo_bytes_locked(cmd == 12);
+            crate::linux::write_user(pml4, buf, &out)?;
+            return Ok(highest_msg_index_locked());
         }
         if cmd == MSG_STAT || cmd == MSG_STAT_ANY {
             let index = (id & 0xffff) as usize;
@@ -1818,6 +1939,57 @@ pub fn msgctl(pml4: u64, id: i32, cmd: u32, buf: u64) -> Result<i32, i32> {
             _ => Err(EINVAL),
         }
     }
+}
+
+/// `struct msginfo` exactly as glibc x86_64 lays it out (32 bytes of `int`):
+/// `msgpool, msgmap, msgmax, msgmnb, msgmni, msgssz, msgtql, msgseg`.
+///
+/// `IPC_INFO` reports the configured limits; `MSG_INFO` reports **live usage**
+/// in `msgpool` (queues), `msgmap` (queued messages) and `msgtql` (queued
+/// bytes), which is what `ipcs` distinguishes them for.
+unsafe fn msginfo_bytes_locked(live: bool) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let queues = MSGQ.iter().filter(|q| q.as_ref().map_or(false, |q| q.used)).count();
+    let messages: usize = MSGQ
+        .iter()
+        .filter_map(|q| q.as_ref())
+        .filter(|q| q.used)
+        .map(|q| q.msgs.len())
+        .sum();
+    let bytes: usize = MSGQ
+        .iter()
+        .filter_map(|q| q.as_ref())
+        .filter(|q| q.used)
+        .map(|q| q.cbytes)
+        .sum();
+    if live {
+        out[0..4].copy_from_slice(&(queues as i32).to_le_bytes()); // msgpool
+        out[4..8].copy_from_slice(&(messages as i32).to_le_bytes()); // msgmap
+        out[24..28].copy_from_slice(&(bytes as i32).to_le_bytes()); // msgtql
+    } else {
+        out[0..4].copy_from_slice(&(MAX_MSG as i32).to_le_bytes()); // msgpool
+        out[4..8].copy_from_slice(&(MAX_MSG as i32).to_le_bytes()); // msgmap
+    }
+    out[8..12].copy_from_slice(&(MSGMAX as i32).to_le_bytes()); // msgmax
+    out[12..16].copy_from_slice(&(MSGMNB as i32).to_le_bytes()); // msgmnb
+    out[16..20].copy_from_slice(&(MAX_MSG as i32).to_le_bytes()); // msgmni
+    out[20..24].copy_from_slice(&16i32.to_le_bytes()); // msgssz
+    out[28..32].copy_from_slice(&(MAX_MSG as i32).to_le_bytes()); // msgseg
+    out
+}
+
+unsafe fn highest_msg_index_locked() -> i32 {
+    let mut hi: i32 = -1;
+    for (i, q) in MSGQ.iter().enumerate() {
+        if q.as_ref().map_or(false, |q| q.used) {
+            hi = i as i32;
+        }
+    }
+    // `ipc_result` maps a negative return to `-errno`, and Linux's
+    // IPC_INFO returns 0 when nothing is live (a negative value would be
+    // reported as EPERM).  Clamping keeps the "iterate 0..=r" contract that
+    // `ipcs` relies on.
+    hi.max(0)
 }
 
 fn msg_stat_bytes(q: &MsgQ) -> [u8; 120] {
