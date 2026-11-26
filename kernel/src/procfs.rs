@@ -84,6 +84,7 @@ const K_SYS_VM_DIR: u8 = 44;
 const K_SYS_VM_OVERCOMMIT: u8 = 45;
 const K_SYS_FS_DIR: u8 = 46;
 const K_SYS_FS_FILE_MAX: u8 = 47;
+const K_IO: u8 = 48;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -164,6 +165,10 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         "stat" => Some(Entry::new(K_STAT, pid)),
         "statm" => Some(Entry::new(K_STATM, pid)),
         "cmdline" => Some(Entry::new(K_CMDLINE, pid)),
+        // `/proc/<pid>/io`: per-task byte and syscall counts.  `iotop`,
+        // `atop`, `pidstat -d` and process supervisors read these; they were
+        // absent entirely, so those tools reported nothing rather than zero.
+        "io" => Some(Entry::new(K_IO, pid)),
         "maps" => Some(Entry::new(K_MAPS, pid)),
         "limits" => Some(Entry::new(K_LIMITS, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
@@ -1041,6 +1046,30 @@ unsafe fn emit_statm(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+/// `/proc/<pid>/io`.
+///
+/// Linux distinguishes bytes that actually reached storage (`read_bytes` /
+/// `write_bytes`) from the logical amounts (`rchar` / `wchar`).  This kernel's
+/// page cache sits above the same read/write entry points, so a cache hit and
+/// a miss are indistinguishable at the syscall boundary.  Reporting the same
+/// figure for both pairs is honest about that; inventing a separate
+/// cache-miss count would not be.  `cancelled_write_bytes` is genuinely zero
+/// because no write is ever cancelled after being accepted.
+unsafe fn emit_io(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    out.line(format_args!("rchar: {}\n", (*t).rchar));
+    out.line(format_args!("wchar: {}\n", (*t).wchar));
+    out.line(format_args!("syscr: {}\n", (*t).syscr));
+    out.line(format_args!("syscw: {}\n", (*t).syscw));
+    out.line(format_args!("read_bytes: {}\n", (*t).rchar));
+    out.line(format_args!("write_bytes: {}\n", (*t).wchar));
+    out.line(format_args!("cancelled_write_bytes: 0\n"));
+    Ok(())
+}
+
 unsafe fn emit_cmdline(e: Entry, out: &mut Sink) -> Result<(), i64> {
     let t = task_ptr(e.pid);
     if t.is_null() {
@@ -1844,6 +1873,7 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_STATUS => emit_status(e, out),
         K_STAT => emit_stat(e, out),
         K_STATM => emit_statm(e, out),
+        K_IO => emit_io(e, out),
         K_CMDLINE => emit_cmdline(e, out),
         K_MAPS => emit_maps(e, out),
         K_LIMITS => emit_limits(e, out),

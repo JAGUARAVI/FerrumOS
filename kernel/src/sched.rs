@@ -276,6 +276,19 @@ pub struct Task {
     pub child_nvcsw: u64,
     pub child_nivcsw: u64,
     pub child_max_rss_pages: u64,
+    /// Bytes this task moved through `read`/`write` and their vectored and
+    /// positional forms.  Linux's `/proc/<pid>/io` distinguishes bytes that
+    /// actually reached storage (`read_bytes`/`write_bytes`, which exclude
+    /// page-cache hits) from the logical amounts (`rchar`/`wchar`).  This
+    /// kernel's page cache sits above the same read/write entry points, so a
+    /// hit and a miss are not separable at the syscall boundary; the same
+    /// number is therefore reported for both pairs, and the file says so
+    /// instead of inventing a cache-miss count.
+    pub rchar: u64,
+    pub wchar: u64,
+    /// `read`/`write` syscall counts (Linux's `syscr`/`syscw`).
+    pub syscr: u64,
+    pub syscw: u64,
     pub wake_tick: u64,
     pub rsp: u64,
     pub kernel_stack_top: u64,
@@ -451,6 +464,10 @@ impl Task {
             child_nvcsw: 0,
             child_nivcsw: 0,
             child_max_rss_pages: 0,
+            rchar: 0,
+            wchar: 0,
+            syscr: 0,
+            syscw: 0,
             wake_tick: 0,
             rsp: 0,
             kernel_stack_top: 0,

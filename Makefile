@@ -841,6 +841,14 @@ test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
 
+# Native /bin/ping through SYS_PING (109): the kernel does the ICMP work, the
+# ring-3 tool formats it.  Covers a normal reply, a large payload, a bounded
+# timeout with no reply, the usage and resolver errors, and checks the tool
+# never prints a fabricated ttl.  BIOS + e1000 + QEMU slirp.
+test-ping: $(BIOS_IMG) hostfs
+	@echo "== native /bin/ping over SYS_PING (BIOS, e1000)"
+	@set -eu; python3 tests/net/ping_test.py --image $(BIOS_IMG) --mode bios
+
 # AF_INET server sockets: guest-internal loopback (two processes) plus
 # host -> guest HTTP through QEMU slirp hostfwd.
 test-tcp-server: $(BIOS_IMG) hostfs

@@ -2437,7 +2437,34 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
 
 fn sys_write(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
+    // All write paths funnel through `write_fd` (writev and friends included),
+    // so this is the one place per-task I/O accounting can be complete.
+    let ret = unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) };
+    unsafe { account_write(ret) };
+    ret
+}
+
+/// Fold a completed read/write into the calling task's `/proc/<pid>/io`
+/// counters.  Negative returns (errors) contribute nothing; a partial write
+/// contributes exactly what it moved.
+unsafe fn account_write(ret: i64) {
+    if ret > 0 {
+        let t = sched::current();
+        if !t.is_null() {
+            (*t).wchar = (*t).wchar.saturating_add(ret as u64);
+            (*t).syscw = (*t).syscw.saturating_add(1);
+        }
+    }
+}
+
+unsafe fn account_read(ret: i64) {
+    if ret > 0 {
+        let t = sched::current();
+        if !t.is_null() {
+            (*t).rchar = (*t).rchar.saturating_add(ret as u64);
+            (*t).syscr = (*t).syscr.saturating_add(1);
+        }
+    }
 }
 
 unsafe fn pipe_read(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
@@ -2857,7 +2884,9 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
 
 fn sys_read(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    unsafe { read_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
+    let ret = unsafe { read_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) };
+    unsafe { account_read(ret) };
+    ret
 }
 
 fn sys_pread64(r: &LinuxRegs) -> i64 {
@@ -2908,6 +2937,7 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
         ESPIPE as i64
     };
     unsafe { fdtable::open_put(open) };
+    unsafe { account_read(ret) };
     ret
 }
 
@@ -2948,6 +2978,7 @@ fn sys_pwrite64(r: &LinuxRegs) -> i64 {
         }
     };
     unsafe { fdtable::open_put(open) };
+    unsafe { account_write(ret) };
     ret
 }
 
