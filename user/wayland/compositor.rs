@@ -792,6 +792,12 @@ pub struct Server {
     keymap_fd: c_int,
     keymap_size: u32,
     pending_commits: Vec<(usize, u32)>,
+    /// `wl_buffer.release` owed to a client after its buffer has actually been
+    /// composited: `(client, buffer object, serial)`.
+    pending_releases: Vec<(usize, u32, u32)>,
+    /// `wl_callback.done` owed for a presented frame: `(client, callback
+    /// object, serial)`.
+    pending_frame_done: Vec<(usize, u32, u32)>,
     damage: Damage,
     drm_presented: bool,
     headless_reported: bool,
@@ -876,6 +882,8 @@ impl Server {
             keymap_fd,
             keymap_size,
             pending_commits: Vec::new(),
+            pending_releases: Vec::new(),
+            pending_frame_done: Vec::new(),
             damage: Damage::NONE,
             drm_presented: false,
             headless_reported: false,
@@ -5943,6 +5951,47 @@ impl Server {
         // committed surface rectangles.  Coalescing repeated commits of the
         // same surface is already done at request time.
         self.redraw();
+        // Only now that the pixels are in the scanout image may a client be
+        // told it can reuse the buffer, or that its frame is done.
+        self.flush_presented();
+    }
+
+    /// Deliver the `wl_buffer.release` and `wl_callback.done` events owed for
+    /// buffers that have just been composited.
+    ///
+    /// Wayland's contract is that `release` means "the compositor is finished
+    /// reading this buffer".  Emitting it from `commit_surface` told the client
+    /// it could overwrite the pixels while `redraw()` had not read them yet;
+    /// a client that draws on release (most toolkits retire a buffer in the
+    /// frame callback) could then tear.  `process_commits` queues both events
+    /// and calls this once the composite has run.
+    fn flush_presented(&mut self) {
+        if self.pending_releases.is_empty() && self.pending_frame_done.is_empty() {
+            return;
+        }
+        let releases = core::mem::take(&mut self.pending_releases);
+        for (ci, buffer_id, serial) in releases {
+            let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
+            self.emit(ci, &mut rel);
+            logline!(
+                "WAYLAND-RELEASE client={} buffer={} serial={}",
+                ci,
+                buffer_id,
+                serial
+            );
+        }
+        let frames = core::mem::take(&mut self.pending_frame_done);
+        for (ci, cb, serial) in frames {
+            let mut done = Writer::new(cb, 0); // wl_callback.done
+            done.u32(serial);
+            self.emit(ci, &mut done);
+            let mut del = Writer::new(1, 1); // wl_display.delete_id
+            del.u32(cb);
+            self.emit(ci, &mut del);
+            if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                client.objects.remove(&cb);
+            }
+        }
     }
 
     fn commit_surface(&mut self, ci: usize, sid: u32) {
@@ -6101,8 +6150,13 @@ impl Server {
             }
         }
         let serial = self.next_serial();
-        let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
-        self.emit(ci, &mut rel);
+        // Defer `wl_buffer.release` and `wl_callback.done` until after this
+        // buffer has actually been composited.  Emitting them here told the
+        // client it could overwrite the pixels while `redraw()` had not read
+        // them yet, which is a real reuse race for a client that draws on the
+        // release or on the frame callback (most toolkits retire a buffer in
+        // the callback).  The queue is drained by `flush_presented`.
+        self.pending_releases.push((ci, buffer_id, serial));
         logline!(
             "WAYLAND-COMMIT client={} surface={} buffer={} {}x{} attach={},{} pos={},{} z={} serial={}",
             ci,
@@ -6130,17 +6184,8 @@ impl Server {
             );
         }
         for cb in callbacks {
-            let mut done = Writer::new(cb, 0); // wl_callback.done
-            done.u32(serial);
-            self.emit(ci, &mut done);
-            let mut del = Writer::new(1, 1); // wl_display.delete_id
-            del.u32(cb);
-            self.emit(ci, &mut del);
-            if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
-                client.objects.remove(&cb);
-            }
+            self.pending_frame_done.push((ci, cb, serial));
         }
-        logline!("WAYLAND-RELEASE client={} buffer={} serial={}", ci, buffer_id, serial);
         self.apply_pending_subsurface_state(ci, sid, 0);
     }
 
