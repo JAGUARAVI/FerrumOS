@@ -81,10 +81,33 @@ int main(void) {
         perror("sysinfo");
         fail++;
     } else {
-        printf("SYSINFO-OK uptime=%ld totalram=%lu\n",
-               (long)si.uptime, (unsigned long)si.totalram);
+        printf("SYSINFO-OK uptime=%ld totalram=%lu procs=%u mem_unit=%u\n",
+               (long)si.uptime, (unsigned long)si.totalram,
+               (unsigned)si.procs, (unsigned)si.mem_unit);
         if (si.totalram == 0) {
             printf("SYSINFO-FAIL totalram zero\n");
+            fail++;
+        }
+        if (si.freeram > si.totalram) {
+            printf("SYSINFO-FAIL freeram %lu > totalram %lu\n",
+                   (unsigned long)si.freeram, (unsigned long)si.totalram);
+            fail++;
+        }
+        // `procs` used to be a hardcoded 1 while this probe alone has several
+        // threads live, so any monitoring tool reading it saw a fake process
+        // count.  The kernel now counts the live task table.
+        if (si.procs < 2) {
+            printf("SYSINFO-FAIL procs=%u, expected the live task count\n",
+                   (unsigned)si.procs);
+            fail++;
+        }
+        if (si.mem_unit != 1) {
+            printf("SYSINFO-FAIL mem_unit=%u, expected 1 (byte units)\n",
+                   (unsigned)si.mem_unit);
+            fail++;
+        }
+        if (si.uptime <= 0) {
+            printf("SYSINFO-FAIL uptime=%ld\n", (long)si.uptime);
             fail++;
         }
     }

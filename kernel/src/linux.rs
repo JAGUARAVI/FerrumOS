@@ -16588,10 +16588,18 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
     let stats = crate::pmm::stats();
     let mut si = [0u8; 112];
     si[0..8].copy_from_slice(&(crate::pit::uptime_ms() / 1000).to_le_bytes());
+    // `loads[0..3]` is deliberately zero: this kernel keeps no 1/5/15-minute
+    // load sampling, and inventing an average would be a fabrication.  `free`,
+    // `top`, psutil and every monitoring agent read `procs` and the memory
+    // totals, and `procs` used to be a hardcoded 1 regardless of how many
+    // tasks were live.
     si[32..40].copy_from_slice(&stats.total.to_le_bytes());
     si[40..48].copy_from_slice(&stats.free.to_le_bytes());
-    si[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
-    si[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    si[80..82].copy_from_slice(&(sched::task_count().min(u16::MAX as usize) as u16).to_le_bytes());
+    // mem_unit = 1 means the byte counts above are already in bytes, which is
+    // what PMM reports; Linux's own kernel uses larger units only to fit the
+    // 32-bit fields of an old struct.
+    si[104..108].copy_from_slice(&1u32.to_le_bytes());
     if unsafe { write_user(pml4, r.rdi, &si) }.is_err() {
         return EFAULT as i64;
     }
