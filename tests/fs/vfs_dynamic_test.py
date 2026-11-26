@@ -16,7 +16,12 @@ This test proves both ceilings moved in a real guest:
   baseline live count afterwards.  On the pre-change tree the same probe dies
   with ENOSPC at index 900 and the cache pins at 1024/1024.
 
-  Phase 2 (>8 simultaneous mounts): mount one FFS2 image read-write, take a
+  Phase 2 (growth is coherent): hold one open file descriptor, force several
+  doublings, then re-read **through the original fd**.  It must still name the
+  same node generation and return the same bytes: growth copies live nodes, it
+  never renumbers them or invalidates a descriptor.
+
+  Phase 3 (>8 simultaneous mounts): mount one FFS2 image read-write, take a
   snapshot, then mount that snapshot read-only on 55 distinct directories.
   Every mount must succeed; `mount` must list all 60 entries; unmounting a
   middle view must leave the rest intact, and every remaining view must still
@@ -53,6 +58,7 @@ ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 PANIC = re.compile(rb"PANIC|EXCEPTION|triple fault", re.I)
 
 NODE_COUNT = 1200
+GROWTH_COUNT = 6000
 # `mount::MAX_MOUNTS` is 64.  A default boot already holds `/`, `/dev`,
 # `/disk` and `/esp` (4), and the test adds one live FFS2 mount, so 55
 # snapshot views put 60 filesystems in the table at once: well past the old
@@ -257,8 +263,31 @@ def phase_nodes(q: Qemu) -> None:
     print(f"   after unlink: {used2} used / {cap2} live  (no slot leak)", flush=True)
 
 
+def phase_growth(q: Qemu) -> None:
+    print("== phase 2: open fds survive node-table growth", flush=True)
+    out = cmd(q, f"run /bin/vfsnodes survive /tmp {GROWTH_COUNT}", timeout=900)
+    require(
+        f"open fd + data survived growth to >= {GROWTH_COUNT} nodes" in out,
+        f"an open fd did not survive growth:\n{out[-1200:]}",
+    )
+    used, cap, _ = parse_mem(cmd(q, "mem"))
+    require(cap >= 4096, f"growth did not cross a doubling (live {cap})")
+    require(used >= GROWTH_COUNT, f"only {used} nodes live after growing to {GROWTH_COUNT}")
+
+    out = cmd(q, f"run /bin/vfsnodes unlink /tmp {GROWTH_COUNT}", timeout=900)
+    require(
+        f"vfsnodes: removed {GROWTH_COUNT} file(s)" in out,
+        f"unlinking the growth nodes failed:\n{out[-1200:]}",
+    )
+    used2, cap2, _ = parse_mem(cmd(q, "mem"))
+    require(used2 <= 200, f"slots leaked after growth/unlink ({used2} live)")
+    require(cap2 >= cap, "capacity shrank after growth")
+    print(f"   fd effective after growth to {cap} live entries; {used2} used after unlink",
+          flush=True)
+
+
 def phase_mounts(q: Qemu) -> None:
-    print("== phase 2: >8 simultaneous mounts", flush=True)
+    print("== phase 3: >8 simultaneous mounts", flush=True)
     out = cmd(q, "mount ffs2 ata1s /mnt/ffs2 rw", timeout=300)
     require("ferrumfs2" in out, f"initial FFS2 mount failed:\n{out[-800:]}")
 
@@ -304,7 +333,8 @@ def phase_mounts(q: Qemu) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="VFS dynamic node/mount limits")
-    ap.add_argument("--phase", choices=("nodes", "mounts", "both"), default="both",
+    ap.add_argument("--phase", choices=("nodes", "growth", "mounts", "both"),
+                    default="both",
                     help="run only one phase (default: both)")
     args = ap.parse_args()
 
@@ -331,6 +361,9 @@ def main() -> int:
         if args.phase in ("nodes", "both"):
             phase_nodes(q)
             checks += 6
+        if args.phase in ("growth", "both"):
+            phase_growth(q)
+            checks += 5
         if args.phase in ("mounts", "both"):
             phase_mounts(q)
             checks += 5
@@ -342,8 +375,9 @@ def main() -> int:
             q.stop()
         shutil.rmtree(work, ignore_errors=True)
 
-    what = {"nodes": ">1024 nodes", "mounts": ">8 mounts",
-            "both": ">1024 nodes, >8 mounts"}[args.phase]
+    what = {"nodes": ">1024 nodes", "growth": "growth coherence",
+            "mounts": ">8 mounts",
+            "both": ">1024 nodes, growth coherence, >8 mounts"}[args.phase]
     print(f"PASS: {checks} checks ({what})")
     return 0
 
