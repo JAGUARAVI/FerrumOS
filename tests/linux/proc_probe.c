@@ -304,7 +304,15 @@ static int check_uptime(void) {
     if (sscanf(buf, "%lf %lf", &up, &idle) != 2)
         return fail("uptime: parse");
     if (up < 0.0 || idle < 0.0)
-        fail("uptime: negative");
+        return fail("uptime: negative");
+    /* The second field is total idle CPU time.  It used to be a hardcoded
+     * zero, so `utilisation = 1 - idle_delta/uptime_delta` always read 100 %
+     * busy.  This probe has been running for a measurable time on a guest
+     * that spent most of it idle, so a real figure must be positive.  A zero
+     * here means the field went back to being fabricated. */
+    if (idle <= 0.0) {
+        return fail("uptime: idle is %.2f (fabricated zero?)", idle);
+    }
     printf("PROC-UPTIME-OK up=%.2f idle=%.2f\n", up, idle);
     return 0;
 }

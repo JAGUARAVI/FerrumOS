@@ -1281,8 +1281,16 @@ fn emit_uptime(out: &mut Sink) {
     let ms = crate::pit::uptime_ms();
     let secs = ms / 1000;
     let centis = (ms % 1000) / 10;
-    // CPU idle time is not accounted by this kernel; report a documented zero.
-    out.line(format_args!("{}.{:02} 0.00\n", secs, centis));
+    // The second field is total idle CPU time, summed over CPUs as Linux does.
+    // It used to be a documented zero, which meant a tool computing
+    //   utilisation = 1 - (idle_delta / uptime_delta)
+    // always reported 100 % busy.  `cpu_time_totals` returns PIT ticks (1 kHz),
+    // so the figure is converted to seconds with centisecond precision like the
+    // uptime itself.
+    let (_, _, idle_ticks) = crate::sched::cpu_time_totals();
+    let idle_secs = idle_ticks / 1000;
+    let idle_centis = (idle_ticks % 1000) / 10;
+    out.line(format_args!("{}.{:02} {}.{:02}\n", secs, centis, idle_secs, idle_centis));
 }
 
 unsafe fn emit_loadavg(out: &mut Sink) {
