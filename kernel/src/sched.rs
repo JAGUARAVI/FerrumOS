@@ -364,8 +364,10 @@ pub struct Task {
     /// task's reference.
     pub seccomp_filter: u64,
     /// Linux current working directory as a VFS node (0 = root), plus the
-    /// node generation so a stale cwd cannot alias a recycled slot.
-    pub cwd: u16,
+    /// node generation so a stale cwd cannot alias a recycled slot.  The node
+    /// index widened to `u32` with the dynamically grown VFS node table; the
+    /// generation still detects a reused slot.
+    pub cwd: u32,
     pub cwd_gen: u32,
     /// Heap pointer to the Linux signal state (linux::SigState), 0 none.
     pub sig_state: u64,

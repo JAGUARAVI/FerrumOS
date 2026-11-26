@@ -281,7 +281,7 @@ unsafe fn fd_table_peek() -> *mut fdtable::FdTable {
 unsafe fn install_kind(
     kind: u8,
     id: u16,
-    node: u16,
+    node: u32,
     status: u32,
     cloexec: bool,
 ) -> i64 {
@@ -2662,7 +2662,7 @@ struct Vma {
     /// and never enter the private COW path.
     shared: bool,
     kind: u8, pml4: u64,
-    start: u64, end: u64, file_off: u64, size: u64, node: u16,
+    start: u64, end: u64, file_off: u64, size: u64, node: u32,
     /// `VMA_RA_*` advice; advisory and applied to the whole VMA.
     ra_flags: u8,
 }
@@ -2804,7 +2804,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
     // reference per page so either process can unmap/exit independently.
     for v in nv.iter() {
         if v.kind == VMA_URING && v.end > v.start {
-            io_uring::map_hold(v.node, ((v.end - v.start) / 4096) as u32);
+            io_uring::map_hold(v.node as u16, ((v.end - v.start) / 4096) as u32);
         }
     }
     VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv, mmap_miss: 0, last_fault_page: u64::MAX });
@@ -2828,7 +2828,7 @@ unsafe fn vma_uring_release_range(pml4: u64, start: u64, end: u64) {
         let s = v.start.max(start);
         let e = v.end.min(end);
         if e > s {
-            io_uring::unmap_pages(v.node, ((e - s) / 4096) as u32);
+            io_uring::unmap_pages(v.node as u16, ((e - s) / 4096) as u32);
         }
     }
 }
@@ -2838,7 +2838,7 @@ unsafe fn vma_uring_release_all(pml4: u64) {
     let Some(si) = vma_space_pos(pml4) else { return };
     for v in VMA_SPACES[si].vmas.iter() {
         if v.kind == VMA_URING && v.end > v.start {
-            io_uring::unmap_pages(v.node, ((v.end - v.start) / 4096) as u32);
+            io_uring::unmap_pages(v.node as u16, ((v.end - v.start) / 4096) as u32);
         }
     }
 }
@@ -2956,7 +2956,7 @@ unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
     let n = ((v.size - off) as usize).min(4096);
     let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, n);
     if v.kind == VMA_MEMFD {
-        crate::memfd::read(v.node, off, dst).is_ok()
+        crate::memfd::read(v.node as u16, off, dst).is_ok()
     } else {
         crate::vfs::read_at(v.node, off, dst).is_ok()
     }
@@ -2973,7 +2973,7 @@ unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
 unsafe fn map_file_cache_page(
     pml4: u64,
     va: u64,
-    node: u16,
+    node: u32,
     file_off: u64,
     writable: bool,
     exec: bool,
@@ -3614,7 +3614,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 end,
                 file_off: off,
                 size: len,
-                node: id as u16,
+                node: id as u32,
                 ra_flags: 0,
             });
             if !tracked {
@@ -3635,7 +3635,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: id as u16, ra_flags: 0 })
+                file_off: off, size: file_size, node: id as u32, ra_flags: 0 })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
@@ -5686,9 +5686,8 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
         // truncated through open(2).
         return Some(EACCES as i64);
     }
-    if entry.pid > u16::MAX as u32 {
-        return Some(ENOENT as i64);
-    }
+    // The proc pid now rides in the u32 `OpenFile::node` word; the old
+    // `pid > u16::MAX` guard is gone because no pid can exceed that carrier.
     let table = fd_table();
     if table.is_null() {
         return Some(ENOMEM as i64);
@@ -5697,7 +5696,7 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
     let open = fdtable::open_new(
         crate::procfs::FD_PROCFS,
         entry.kind as u16,
-        entry.pid as u16,
+        entry.pid,
         status,
     );
     if open.is_null() {
@@ -5749,7 +5748,8 @@ unsafe fn open_sysfs_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
     let open = fdtable::open_new(
         crate::sysfs::FD_SYSFS,
         entry.kind as u16,
-        entry.arg,
+        // sysfs attribute index: a small enum, so this widening is lossless.
+        entry.arg as u32,
         status,
     );
     if open.is_null() {
@@ -6393,7 +6393,7 @@ unsafe fn xattr_path_index(
     pml4: u64,
     ptr: u64,
     follow: bool,
-) -> Result<u16, i64> {
+) -> Result<u32, i64> {
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = read_at_path(pml4, AT_FDCWD, ptr, &mut raw)?;
     let Ok(path) = core::str::from_utf8(path_str(&raw, n)) else {
@@ -6424,7 +6424,7 @@ unsafe fn xattr_name(
     Ok((out, n))
 }
 
-unsafe fn xattr_fd(fd: i32) -> Result<u16, i64> {
+unsafe fn xattr_fd(fd: i32) -> Result<u32, i64> {
     let open = fd_open(fd);
     if open.is_null() {
         return Err(EBADF as i64);
@@ -6683,7 +6683,7 @@ unsafe fn xattr_path_index_at(
     dirfd: i32,
     ptr: u64,
     at_flags: u64,
-) -> Result<u16, i64> {
+) -> Result<u32, i64> {
     if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(EINVAL as i64);
     }
@@ -6786,7 +6786,7 @@ fn sys_getxattrat(r: &LinuxRegs) -> i64 {
     n as i64
 }
 
-fn listxattr_idx(pml4: u64, idx: u16, list_ptr: u64, size: usize) -> i64 {
+fn listxattr_idx(pml4: u64, idx: u32, list_ptr: u64, size: usize) -> i64 {
     let mut total = 0usize;
     if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
         total = total.saturating_add(full.len() + 1);
@@ -7532,7 +7532,7 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
 /// uid/gid (`faccessat2` with `AT_EACCESS`) instead of the real uid/gid that
 /// `access(2)` and plain `faccessat(2)` use.  The VFS DAC engine only looks at
 /// `fsuid`/`fsgid`, so this is where the real/effective distinction is made.
-fn access_node(idx: u16, want: u8, effective: bool) -> i64 {
+fn access_node(idx: u32, want: u8, effective: bool) -> i64 {
     if want & !7 != 0 {
         return EINVAL as i64;
     }
@@ -16562,7 +16562,7 @@ fn sys_sched_setparam(r: &LinuxRegs) -> i64 {
 }
 
 unsafe fn collect_vfs_dir_entries(
-    node_idx: u16,
+    node_idx: u32,
 ) -> Result<alloc::vec::Vec<(alloc::vec::Vec<u8>, u64, u8)>, i64> {
     let Some(node) = crate::vfs::node(node_idx) else {
         return Err(EBADF as i64);
@@ -16580,7 +16580,7 @@ unsafe fn collect_vfs_dir_entries(
     } else {
         crate::vfs::stat_info(node_idx).map(|s| s.id).unwrap_or(node_idx as u64 + 1)
     };
-    let parent_id = if node.parent != u16::MAX {
+    let parent_id = if node.parent != crate::vfs::NO_NODE {
         match crate::vfs::node(node.parent) {
             Some(p) if p.mount_id != 0 => p.file_id,
             Some(_) => crate::vfs::stat_info(node.parent)
@@ -16616,7 +16616,7 @@ unsafe fn collect_vfs_dir_entries(
         }
     } else {
         let mut cur = crate::vfs::first_child(node_idx);
-        while cur != u16::MAX {
+        while cur != crate::vfs::NO_NODE {
             let name = crate::vfs::node_name(cur);
             let dtype = if crate::vfs::is_dir(cur) {
                 4
@@ -16935,7 +16935,7 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
         } else {
             crate::vfs::stat_info(node_idx).map(|s| s.id).unwrap_or(node_idx as u64 + 1)
         };
-        let parent_id = if node.parent != u16::MAX {
+        let parent_id = if node.parent != crate::vfs::NO_NODE {
             match crate::vfs::node(node.parent) {
                 Some(p) if p.mount_id != 0 => p.file_id,
                 Some(_) => crate::vfs::stat_info(node.parent)
@@ -16973,7 +16973,7 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
             }
         } else {
             let mut cur = crate::vfs::first_child(node_idx);
-            while cur != u16::MAX {
+            while cur != crate::vfs::NO_NODE {
                 let name = crate::vfs::node_name(cur);
                 let dtype = if crate::vfs::is_dir(cur) {
                     4

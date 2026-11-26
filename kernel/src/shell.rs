@@ -1157,10 +1157,11 @@ fn meminfo() {
         h.bytes_in_use / 1024
     );
     crate::kprintln!(
-        "vfs: {} node(s) used of {} ({} free)",
+        "vfs: {} node(s) used of {} live / {} ceiling ({} free)",
         crate::vfs::count_nodes(),
+        crate::vfs::node_capacity(),
         crate::vfs::MAX_NODES,
-        crate::vfs::MAX_NODES.saturating_sub(crate::vfs::count_nodes())
+        crate::vfs::node_capacity().saturating_sub(crate::vfs::count_nodes())
     );
     crate::kprintln!(" caches:  size  objects  free  allocs");
     let caches = unsafe { crate::heap::cache_stats() };
@@ -1365,14 +1366,14 @@ fn ls(path: &str, show_long: bool) {
             return;
         }
         let mut cur = vfs::first_child(dir);
-        while cur != u16::MAX {
+        while cur != vfs::NO_NODE {
             print_entry(cur, show_long);
             cur = vfs::next_sibling(cur);
         }
     }
 }
 
-fn print_entry(idx: u16, show_long: bool) {
+fn print_entry(idx: u32, show_long: bool) {
     let name = core::str::from_utf8(vfs::node_name(idx)).unwrap_or("?");
     if vfs::is_dir(idx) {
         crate::kprintln!("\x1b[1;34m{}/\x1b[0m", name);

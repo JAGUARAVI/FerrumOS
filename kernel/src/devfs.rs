@@ -123,7 +123,7 @@ pub fn encode_rdev(major: u16, minor: u16) -> u32 {
 }
 
 /// `(mode, rdev, ino)` for a devfs VFS node.  `None` for a normal file.
-pub fn stat_node(idx: u16) -> Option<(u32, u32, u64)> {
+pub fn stat_node(idx: u32) -> Option<(u32, u32, u64)> {
     let node = vfs::node(idx)?;
     if node.dev == 0 {
         return None;

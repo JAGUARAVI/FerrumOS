@@ -1,12 +1,12 @@
 # Filesystems, mount table and block devices
 
 FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus FAT32 for the UEFI System Partition and
-interchange media.  Both mount through a small VFS and a fixed mount table over a logical-sector block
+interchange media.  Both mount through a small VFS and a fixed-size mount table over a logical-sector block
 layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree are volatile VFS objects.
 
 | Area | Status |
 |---|---|
-| VFS, node cache, mount table | **Implemented**, bounded (1024 nodes, 8 mounts) |
+| VFS, node cache, mount table | **Implemented**, bounded (node cache 1024→262,144 growable; 64 mounts) |
 | FFS2 format, mkfs, reader, host fsck/writer | **Implemented** |
 | FFS2 kernel read-only mount | **Implemented** |
 | FFS2 kernel COW writes, create/mkdir/unlink/rmdir/rename/link/symlink | **Implemented** |
@@ -51,15 +51,31 @@ capped at 64 MiB.  Mounted-file reads and `mmap` use the RAM-derived 32–128 Mi
 
 ## 2. VFS model and limits
 
-A `Node` is a cached handle, not an inode.  The 1024-entry array is a kernel heap allocation.  Memory nodes
-have `mount_id == 0`; mounted nodes carry `(mount_id, file_id)`, where `file_id` is an FFS2 inode or FAT
-directory-entry location.  Lookup keys on that pair, so inode 7 on `/disk` and inode 7 on another FFS2
-volume are distinct.
+A `Node` is a cached handle, not an inode.  The node cache is one heap-backed array addressed by flat index:
+node ids are `u32` indices, so `NO_NODE` is `u32::MAX` and a stale id is detected by the slot generation
+rather than by the width.  Memory nodes have `mount_id == 0`; mounted nodes carry `(mount_id, file_id)`,
+where `file_id` is an FFS2 inode or FAT directory-entry location.  Lookup keys on that pair, so inode 7 on
+`/disk` and inode 7 on another FFS2 volume are distinct.
+
+The cache **grows**: it starts at `NODE_CAPACITY_INITIAL = 1024` entries and doubles when full, up to the
+hard ceiling `MAX_NODES = 262,144` (2^18).  At 440 bytes per `Node` the ceiling costs 110 MiB, and only
+when that many nodes are actually live; a default boot stays at the 1024-entry initial allocation.  Growth
+happens under the VFS growth lock: a complete new array is allocated and the live range copied into it
+before a single store republishes the pointer, so indices, `used` flags and generations are preserved
+exactly, so an open file description keeps naming the same node (its pinned generation still matches) and
+its bytes stay readable across a doubling.  A failed allocation leaves the old table, its capacity and every
+live node untouched and the create reports `ENOSPC` — there is no partial state.  The superseded array is deliberately retained, not
+freed, because the VFS reads `NODES_PTR` without a per-read generation and a reader could still hold the
+old base pointer; growth is rare (1024 → 2048 → 4096 …) and capped, so the retained total is bounded by the
+ceiling.
+
+A creation that exceeds a genuinely full 262,144-entry cache returns `ENOSPC` for the new lookup/list; the
+cache is still not an on-disk inode limit.  `mem` prints `vfs: N node(s) used of LIVE live / CEILING
+ceiling` so growth is observable, and `df /` reports the live capacity rather than the ceiling.
 
 Each node stores a monotonic slot generation; an open-file description pins it, so an unlinked-but-open file
 cannot be reached through a stale descriptor after slot reuse.  Unlink-while-open keeps the node and memfs
-data until the last reference is released.  Directory order is the filesystem's readdir order.  Exhausting
-1024 nodes returns `ENOSPC` for a new lookup/list; the cache is not an on-disk inode limit.
+data until the last reference is released.  Directory order is the filesystem's readdir order.
 
 | Limit | Value | Consequence |
 |---|---|---|
@@ -69,7 +85,7 @@ data until the last reference is released.  Directory order is the filesystem's 
 | Symlink target / `PATH_MAX` | 512 bytes | FFS2 targets up to 511 bytes |
 | Symlink expansions | 40 | Further expansion is `ELOOP` |
 | Mount point / source | 96 / 24 bytes | Longer mount point is `EINVAL` |
-| Node cache | 1024 | Global across all mounts |
+| Node cache | 1024 → 262,144 | Starts at 1024; doubles when full; global across all mounts |
 
 Path resolution is symlink-aware and walks one component at a time. Intermediate symlinks are followed; the
 final component is followed for open/stat/exec/chdir and not for `lstat`, `readlink`, `unlink` or `rename`.
@@ -88,15 +104,18 @@ still needs an execute bit.  Sticky directories and the parent set-gid rule are 
 `system.posix_acl_access` is evaluated by the same permission path through a per-node cache; a corrupt ACL
 fails closed.  FAT32 and memfs have no ACLs and use mode bits.
 
-**Evidence:** `kernel/src/vfs.rs` (`Node`, `MAX_NODES`, `NAME_MAX`, `PATH_MAX`, `MAX_SYMLINK_DEPTH`,
-`resolve_walk`, `may_access_node`).
+**Evidence:** `kernel/src/vfs.rs` (`Node`, `MAX_NODES`, `NODE_CAPACITY_INITIAL`, `NODES_CAP`,
+`node_table_grow`, `NAME_MAX`, `PATH_MAX`, `MAX_SYMLINK_DEPTH`, `resolve_walk`, `may_access_node`).
 
 ## 3. Mount table and syscall surface
 
-`MAX_MOUNTS` is 8.  Slot 0 is the in-memory root; the table is heap-allocated. At boot `/`, `/dev`, `/disk`
-and `/esp` occupy four slots, leaving four for additional mounts.  Each entry records mount point, source,
-kind, read/write flag, block device and partition extent, open references, the VFS mount node, the previous
-host directory identity, a page-cache generation and the filesystem instance.
+`MAX_MOUNTS` is 64.  Slot 0 is the in-memory root; the table is heap-allocated (64 × ~264 bytes).  At boot
+`/`, `/dev`, `/disk` and `/esp` occupy four slots, leaving 60 for additional mounts.  Mount ids stay `u8`
+through the VFS, the page-cache key and the syscall ABI, so a compile-time assertion keeps `MAX_MOUNTS`
+below `u8::MAX`; the table is not otherwise dynamic, because a mount is a long-lived filesystem instance
+rather than a per-object cache entry.  Each entry records mount point, source, kind, read/write flag,
+block device and partition extent, open references, the VFS mount node, the previous host directory
+identity, a page-cache generation and the filesystem instance.
 
 Resolution is longest-prefix: `/disk/docs` selects `/disk`, while `/mnt/fs2` selects the second FFS2 mount
 even though `/mnt` is in memfs.  A volume (device + start LBA + sector count) can be mounted once; a second
@@ -638,9 +657,9 @@ transactions.
 
 | Limit | Value |
 |---|---|
-| VFS nodes / name buffer / cached name | 1024 / 64 / 63 bytes |
+| VFS nodes / name buffer / cached name | 1024 initial → 262,144 ceiling / 64 / 63 bytes |
 | VFS `PATH_MAX` / symlink work buffer / expansions | 512 / 1024 bytes / 40 |
-| Mount table / point / source | 8 entries / 96 / 24 bytes |
+| Mount table / point / source | 64 entries / 96 / 24 bytes |
 | `MountInfo` | 112 bytes (point 64, source 24) |
 | Block devices / volumes / sector size | 8 / 32 / 512 or 4096 |
 | ATA DMA/PIO | 512-byte; LBA28 plus LBA48 when advertised; 64 KiB per DMA command |
@@ -669,6 +688,7 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
 | `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
+| `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
 | `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
 
 The read-only FFS2 script prints seven PASS lines (ATA and partitioned mounts,
@@ -714,9 +734,11 @@ Known gaps:
 * **FAT32 is not crash-safe.**  Duplicate FATs are written sequentially, FSInfo is a hint, and there is no
   journal.  FAT32 cannot persist mode/uid/gid, xattrs, ACLs, links or separate timestamps; non-ASCII LFN names
   decode as `?`.
-* **VFS name/cache limits.**  Only 1024 nodes are cached, names truncate to 63 bytes, and the mount table has
-  eight slots including `/` and `/dev`.  There is no automounter, `/etc/fstab`, UUID/LABEL lookup or partition
-  rescan.
+* **VFS name/cache limits.**  The node cache starts at 1024 entries and doubles up to 262,144; names
+  truncate to 63 bytes, and the mount table has 64 slots including `/` and `/dev` (so 60 are available at
+  boot).  Growth is a whole-table copy and never frees the superseded array; there is no shrinking, per-mount
+  quota or LRU eviction of cold nodes.  There is no automounter, `/etc/fstab`, UUID/LABEL lookup or
+  partition rescan.
 * **4Kn has an untested AHCI path here.**  QEMU 8.2 cannot create a 4096-byte-LBA `ide-hd`; only NVMe is
   machine-tested.  USB BOT 4Kn is rejected.
 * **`ext2` is not implemented.**  Its magic is detected and reported unsupported, not misidentified.

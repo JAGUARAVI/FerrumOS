@@ -169,8 +169,9 @@ prototypes and recommended this order:
   a POSIX ACL test matrix; default ACL inheritance on all create paths.
 - FAT32: exFAT/FAT12/FAT16 are absent; non-ASCII LFN creation and full crash
   consistency are not proven.
-- VFS: 1024 nodes, 64-byte names and fixed per-path limits remain; the page
-  cache is bounded at 32 MiB.
+- VFS: node indices are `u32` and the cache grows to 262,144, but 64-byte
+  names and fixed per-path limits remain; the page cache is bounded at
+  32 MiB.
 - Block: hotplug/rescan beyond USB, multipath/RAID, device removal while
   mounted and physical-hardware/UDMA-mode ATA coverage; the LBA48 high-offset
   and injected-failure gates passed on QEMU.

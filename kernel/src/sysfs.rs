@@ -120,9 +120,13 @@ impl Entry {
     }
 }
 
-/// Reconstruct the entry behind an already-open sysfs file.
-pub fn entry_of_open(kind: u8, node: u16) -> Entry {
-    Entry { kind, arg: node }
+/// Reconstruct the entry behind an already-open sysfs file.  `node` is the
+/// `OpenFile::node` word; sysfs arguments are interface/block/device ids that
+/// were `u16` before the VFS node index widened, so the narrowing round-trips
+/// exactly for every value `resolve()` can produce.
+pub fn entry_of_open(kind: u8, node: u32) -> Entry {
+    debug_assert!(node <= u16::MAX as u32);
+    Entry { kind, arg: node as u16 }
 }
 
 fn parse_u16(s: &str) -> Option<u16> {

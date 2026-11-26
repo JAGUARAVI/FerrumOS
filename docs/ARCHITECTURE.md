@@ -551,10 +551,12 @@ Evidence: `kernel/src/user.rs` (`USER_*`, `new_address_space`,
 
 ## VFS, initrd and mounts
 
-`kernel/src/vfs.rs` is a fixed-size namespace over memfs/initrd nodes and
-mounted filesystems. The node cache has `MAX_NODES = 1024` entries with a
-64-byte name, tree links, mode/uid/gid, timestamps, link count, mount index
-and filesystem object id; paths are capped at 512 bytes. Nodes with
+`kernel/src/vfs.rs` is a namespace over memfs/initrd nodes and mounted
+filesystems. The node cache **grows**: `NODE_CAPACITY_INITIAL = 1024`, doubling
+on demand up to `MAX_NODES = 262,144`; node indices and tree links are `u32`,
+so a 1024-entry ceiling no longer caps the tree. Each node has a 64-byte name,
+mode/uid/gid, timestamps, link count, mount index and filesystem object id;
+paths are capped at 512 bytes. Nodes with
 `mount_id == 0` are heap/initrd; mounted nodes carry `(mount_id, file_id)` so
 inode numbers cannot collide across filesystems.
 

@@ -235,8 +235,43 @@ cannot find every PTE that maps a frame.
 There are no per-CPU caches, slab reclaim, compaction or fragmentation policy
 beyond the buddy allocator.
 
+### VFS node cache
+
+`kernel/src/vfs.rs` owns the node cache, a flat `Node` array allocated through
+`kmalloc`.  Each `Node` is 440 bytes (`NAME_MAX = 64`, a 260-byte cached
+`PosixAcl`, links and metadata), and the array starts at
+`NODE_CAPACITY_INITIAL = 1024` entries (440 KiB).  It doubles when full, up to
+`MAX_NODES = 262,144` entries (2^18, 110 MiB) — the size the old fixed table
+reserved eagerly for 1024 entries is now the *initial* allocation, and the
+ceiling is only paid when that many nodes are concurrently live.
+
+Growth is a single `kmalloc` of the larger array, a `copy_nonoverlapping` of
+the live range, and one store to republish the base pointer; it happens under
+an `IrqSpinLock` while the caller already holds whatever VFS serialization the
+operation needs.  Because indices, `used` flags and generations are copied
+verbatim, an open file description still resolves to the same node after a
+doubling; `make test-vfs-dynamic --phase growth` re-reads through a descriptor
+held across 1024 → 8192 entries to prove it.  A failed allocation returns `ENOSPC` with the old table
+fully intact.  The superseded array is not freed, because unlocked readers load
+`NODES_PTR` without a generation to validate; growth is geometric and capped,
+so the retained total is bounded by roughly twice the ceiling in the worst
+case and is normally one or two doublings.
+
+`NODES_USED` is an exact live-slot counter maintained by `alloc_node` and
+`free_slot`, so the reserve check is O(1) and `mem` can report usage without
+scanning a quarter-million entries.  `mount::mem_statfs` reports the live
+capacity (not the ceiling) as the in-memory filesystem's size, so `df /`
+never advertises memory the cache has not reserved.
+
+The mount table is separate: `mount::MAX_MOUNTS = 64` fixed `Mount` records
+(~264 bytes each, 16.5 KiB) in one heap allocation, because a mount is a
+long-lived filesystem instance rather than a cache entry.
+
 **Evidence:** `kernel/src/heap.rs` (`CACHE_SIZES`, `alloc_huge`,
 `alloc_large_4k`, `kmalloc`, `kfree`, `KernelAllocator`, `stress`),
+`kernel/src/vfs.rs` (`NODE_CAPACITY_INITIAL`, `MAX_NODES`, `node_table_grow`,
+`node_table_reserve`, `free_slot`, `count_nodes`), `kernel/src/mount.rs`
+(`MAX_MOUNTS`, `mem_statfs`),
 `kernel/src/main.rs`, `kernel/src/shell.rs`.
 
 ## Kernel virtual map and address-space protection
