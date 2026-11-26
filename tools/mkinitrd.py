@@ -115,8 +115,8 @@ DEFAULT_GROUP = "root:x:0:\nferrum:x:1000:\n"
 DEFAULT_OS_RELEASE = (
     'NAME="FerrumOS"\n'
     'ID=ferrumos\n'
-    'VERSION_ID="0.1"\n'
-    'PRETTY_NAME="FerrumOS 0.1 (x86_64)"\n'
+    'VERSION_ID="0.1.1"\n'
+    'PRETTY_NAME="FerrumOS 0.1.1 (x86_64)"\n'
 )
 DEFAULT_SHELLS = "/bin/sh\n"
 DEFAULT_HOSTNAME = "ferrum\n"
