@@ -175,13 +175,14 @@ The user's explicit steering for this repository:
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code has two entries
   into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
-  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-105
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-109
   (66 retired; 93 and 95-96 are reserved gaps; 83-97 are native
   fork/threads/memory; 98-101 are the auth credential/session/audit/peercred
   block; 102 is native `netctl` GET/DHCP/SET, 103 is the UTS `hostname`
   GET/SET, 104 stays reserved for networking, 105 is versioned `stat_meta`,
-  106/107 are the native per-task `chdir`/`getcwd`, and 108-127 remain
-  reserved).
+  106/107 are the native per-task `chdir`/`getcwd`, 108 remains reserved, 109
+  is the kernel-mediated ICMP echo client `PingReq`/`PingResp`
+  (`/bin/ping`), and 110-127 remain reserved).
   Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
