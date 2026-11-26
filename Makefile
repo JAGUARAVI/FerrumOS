@@ -132,7 +132,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
-        test-pmm test-pmm-ab
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles
 
 # ---- primary targets -----------------------------------------------------
 
@@ -187,6 +187,24 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 
 $(JS_ELF): $(USER_STAMP)
 	@test -f $@
+
+# Native mmap-arena probe.  It is a diagnostic, not a shipped program, so it
+# is built from tests/mm/ instead of being auto-discovered from
+# user/programs/*.rs (which every stream shares and mkinitrd packs).
+MMAPARENA_ELF := $(BUILD)/user/mmaparena.elf
+
+$(MMAPARENA_ELF): tests/mm/mmaparena.rs user/userlib.rs user/user.ld
+	@mkdir -p $(BUILD)/user
+	@rustc --edition 2021 --crate-type bin --target x86_64-unknown-linux-gnu \
+	    -C opt-level=2 -C panic=abort -C debuginfo=0 -C strip=debuginfo \
+	    -C codegen-units=1 -C relocation-model=static -C code-model=large \
+	    -C no-redzone=yes -C force-frame-pointers=no \
+	    -C link-arg=-T$(CURDIR)/user/user.ld -C link-arg=-nostdlib \
+	    -C link-arg=-no-pie -C link-arg=-Wl,--no-dynamic-linker \
+	    -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,noexecstack \
+	    -C link-arg=-Wl,--gc-sections \
+	    tests/mm/mmaparena.rs -o $@
+	@echo "  mmaparena.elf     $$(stat -c %s $@) bytes"
 
 $(INITRD): $(USER_STAMP) tools/mkinitrd.py
 	@mkdir -p $(BUILD)
@@ -605,6 +623,13 @@ test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
 	@set -eu; python3 tests/wayland/wayland_test.py
 
+# Native mmap arena: fill the 32 MiB - 4 KiB window, munmap everything, fill
+# again, then a mixed-size hole-reuse pattern.  Fails on a one-way bump
+# pointer; `--kernel K --expect fail` runs the same probe against a baseline.
+test-mmap-arena: $(BIOS_IMG) $(HOSTFS_BIN) $(MMAPARENA_ELF)
+	@echo "== native mmap arena reclaim + refill (BIOS)"
+	@set -eu; python3 tests/mm/arena_test.py
+
 test-libwayland: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@echo "== real libwayland-client wl_shm test (G7 M1, q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/libwayland_test.py
@@ -632,6 +657,14 @@ test-wayland-tiling: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_E
 test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
+
+# Launcher-cycle regression: 20 open/close cycles plus 10 Clock and 10
+# Terminal create/destroy cycles must leave the native mmap arena bounded, keep
+# the desktop alive and produce no wl_display.error.  Fails on the one-way
+# arena (fourth open -> SHM_INVALID_FD, desktop exit 1).
+test-launcher-cycles: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
+	@echo "== native desktop launcher-cycle arena regression (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/desktop/launcher_cycles_test.py --cycles 20
 
 # Native Settings window: Super+, and the launcher tile, four panes, bounded
 # field editing, runtime-before-store Apply through SYS_NETCTL/SYS_HOSTNAME,
@@ -1351,11 +1384,13 @@ help:
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
+	@echo "  make test-mmap-arena native mmap arena reclaim/refill exhaustion probe (BIOS)"
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-launcher-cycles desktop launcher-cycle arena regression (BIOS)"
 	@echo "  make test-settings-gui native Settings window: store/netctl apply + QMP (BIOS)"
 	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"

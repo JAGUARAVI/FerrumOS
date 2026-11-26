@@ -141,6 +141,10 @@ const SYS_STAT_META: u64 = 105;
 /// relative paths.  108-127 remain reserved.
 const SYS_CHDIR: u64 = 106;
 const SYS_GETCWD: u64 = 107;
+/// `mmap_info(MmapArenaInfo*)` -> 0: native anonymous-arena occupancy in
+/// 4 KiB granules for the calling address space.  Debug/observability only;
+/// this is the counter that makes a one-way arena visible.
+const SYS_MMAP_INFO: u64 = 108;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -663,6 +667,7 @@ unsafe fn dispatch_raw(
             SYS_STAT_META => sys_stat_meta(a, b as usize, c),
             SYS_CHDIR => sys_chdir(a, b as usize),
             SYS_GETCWD => sys_getcwd(a, b as usize),
+            SYS_MMAP_INFO => sys_mmap_info(a),
             SYS_TIME => sys_time(a, b as usize),
             SYS_INFO => sys_info(a),
             SYS_FB_INFO => sys_fb_info(a),
@@ -3110,6 +3115,35 @@ unsafe fn sys_info(ptr: u64) -> i64 {
     0
 }
 
+/// `SYS_MMAP_INFO` (108): native arena occupancy for the caller's address
+/// space.  The kernel records one 4 KiB granule per live `mmap`/`mmap_fd`, so
+/// `used` growing without bound across an alloc/free cycle is the signature of
+/// a one-way arena.  `reserved` is always 0 on the current layout: the arena
+/// starts exactly at `USER_MMAP_BASE` and 8191 page granules tile it with no
+/// remainder.  It stays in the structure so a future layout can report an
+/// untracked prefix without a version bump.
+unsafe fn sys_mmap_info(ptr: u64) -> i64 {
+    let t = mm_task();
+    if t.is_null() || (*t).abi != 0 {
+        return EINVAL;
+    }
+    let (used, free) = user::mmap_arena_usage(t);
+    let info = user::MmapArenaInfo {
+        version: user::MMAP_ARENA_INFO_VERSION,
+        granule_size: user::MMAP_GRANULE_SIZE as u32,
+        total: user::MMAP_GRANULES as u32,
+        used,
+        free,
+        reserved: (user::MMAP_ARENA_START - user::USER_MMAP_BASE) as u32,
+        base: user::MMAP_ARENA_START,
+        limit: user::USER_MMAP_LIMIT,
+    };
+    if copy_struct(ptr, &info).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
 unsafe fn sys_fb_info(ptr: u64) -> i64 {
     let (addr, w, h, pitch, bpp, rm, gm, bm, present) = console::fb_geometry();
     let info = FbInfo {
@@ -3194,10 +3228,11 @@ unsafe fn sys_mmap_inner(len: usize, prot: u32, lazy: bool) -> i64 {
     if t.is_null() {
         return EINVAL;
     }
-    let addr = (*t).mmap_next;
-    if addr + len as u64 > user::USER_MMAP_LIMIT {
+    // Reserve arena VA first: first-fit over the page occupancy bitmap, so a
+    // `munmap`ed range is reusable instead of burning the bump pointer.
+    let Some(addr) = user::mmap_arena_alloc(t, len as u64) else {
         return ENOMEM;
-    }
+    };
     // Historical native `SYS_MMAP` interpretation: bit 0 is writable and bit
     // 1 is executable (the userland constants are the Linux PROT_* values,
     // but the kernel contract predates them).  Preserve it: apitest and the
@@ -3210,9 +3245,16 @@ unsafe fn sys_mmap_inner(len: usize, prot: u32, lazy: bool) -> i64 {
         crate::vmm::map_eager_range((*t).pml4, addr, len as u64, writable, exec)
     };
     if !ok {
+        // Partial page tables may remain; return the reservation so a later
+        // mapping can retry the same range.
+        let mut p = addr;
+        while p < addr + len as u64 {
+            crate::vmm::release_user_page((*t).pml4, p);
+            p += 4096;
+        }
+        user::mmap_arena_release(t, addr, len as u64);
         return ENOMEM;
     }
-    (*t).mmap_next = addr + len as u64;
     addr as i64
 }
 
@@ -3466,7 +3508,13 @@ unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
     if t.is_null() {
         return EINVAL;
     }
-    let end = (addr + len as u64 + 4095) & !4095;
+    let Some(end) = addr.checked_add(len as u64) else {
+        return EINVAL;
+    };
+    if end > user::USER_MMAP_LIMIT {
+        return EINVAL;
+    }
+    let end = (end + 4095) & !4095;
     let mut p = addr & !4095;
     while p < end && p < user::USER_MMAP_LIMIT {
         // COW/COW_RO leaves drop a frame reference; SHARED leaves belong to a
@@ -3474,6 +3522,11 @@ unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
         crate::vmm::release_user_page((*t).pml4, p);
         p += 4096;
     }
+    // Return the range to the native arena.  Without this the arena is a
+    // one-way bump pointer and a long-running native process (the desktop
+    // launcher's 4 MiB overlay layer, window resize buffers, every shm pool
+    // the compositor maps) dies of ENOMEM after a few cycles.
+    user::mmap_arena_release(t, addr, len as u64);
     0
 }
 
@@ -5284,18 +5337,22 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
         return EINVAL;
     }
     let pml4 = (*t).pml4;
-    let base = (*t).mmap_next;
-    let Some(end) = base.checked_add(len as u64) else {
+    // Reserve the virtual range before touching any object: every failure
+    // below has to return these granules to the arena or a repeated failing
+    // map (full shm pool, bad offset) still leaks the window.
+    let Some(base) = user::mmap_arena_alloc(t, len as u64) else {
         return ENOMEM;
     };
-    if end > user::USER_MMAP_LIMIT {
+    let Some(end) = base.checked_add(len as u64) else {
+        user::mmap_arena_release(t, base, len as u64);
         return ENOMEM;
-    }
+    };
     let writable = prot & PROT_WRITE != 0;
     let exec = prot & PROT_EXEC != 0;
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     if open.is_null() {
+        user::mmap_arena_release(t, base, len as u64);
         return EBADF;
     }
     let kind = (*open).kind;
@@ -5304,23 +5361,33 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
     let valid = sched::fdtable::file_node_valid(open);
     sched::fdtable::open_put(open);
     if !valid {
+        user::mmap_arena_release(t, base, len as u64);
         return EBADF;
     }
 
     // DRM dumb-buffer mappings own their pages and offset token.
     if kind == crate::pipe::FD_DEV {
+        // devfs takes a u16 device id; the arena reservation must be released
+        // on every early return from here on.
         let Some(d) = crate::devfs::info(id as u16) else {
+            user::mmap_arena_release(t, base, len as u64);
             return ENODEV;
         };
         if d.role != crate::devfs::ROLE_DRM {
+            user::mmap_arena_release(t, base, len as u64);
             return ENODEV;
         }
         if !shared {
+            user::mmap_arena_release(t, base, len as u64);
             return EINVAL;
         }
+        // `drm::mmap` takes the devfs device id, which is one of 19 slots, so
+        // the u8 cast cannot truncate.  The arena hint is no longer a bump
+        // pointer; the allocation is recorded in the per-task bitmap and is
+        // released by munmap, so there is nothing to advance here.
         let r = crate::drm::mmap(pml4, id as u8, base, len as u64, offset, writable);
-        if r >= 0 {
-            (*t).mmap_next = end;
+        if r < 0 {
+            user::mmap_arena_release(t, base, len as u64);
         }
         return native_err(r);
     }
@@ -5328,11 +5395,15 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
     let file_size = match kind {
         crate::pipe::FD_MEMFD => crate::memfd::size(id),
         crate::pipe::FD_FILE => vfs::size(node) as u64,
-        _ => return EBADF,
+        _ => {
+            user::mmap_arena_release(t, base, len as u64);
+            return EBADF;
+        }
     };
     if kind == crate::pipe::FD_MEMFD {
         let map_size = (file_size + 0xfff) & !0xfff;
         if offset.checked_add(len as u64).map_or(true, |e| e > map_size) {
+            user::mmap_arena_release(t, base, len as u64);
             return ENOMEM;
         }
     }
@@ -5354,12 +5425,14 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
                 Some(p) => p,
                 None => {
                     native_unmap_range(pml4, base, va);
+                    user::mmap_arena_release(t, base, len as u64);
                     return ENOMEM;
                 }
             }
         } else {
             let Some(p) = crate::pmm::alloc_zeroed_page() else {
                 native_unmap_range(pml4, base, va);
+                user::mmap_arena_release(t, base, len as u64);
                 return ENOMEM;
             };
             if kind == crate::pipe::FD_MEMFD {
@@ -5383,6 +5456,7 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
                 crate::pmm::free_page(pa);
             }
             native_unmap_range(pml4, base, va);
+            user::mmap_arena_release(t, base, len as u64);
             return ENOMEM;
         }
         if is_shared {
@@ -5391,9 +5465,8 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
         va += 4096;
     }
     if kind == crate::pipe::FD_MEMFD && shared && mapped_pages > 0 {
-        crate::memfd::add_mapping(pml4, id, mapped_pages);
+        crate::memfd::add_mapping_range(pml4, id, mapped_pages, base, end);
     }
-    (*t).mmap_next = end;
     base as i64
 }
 

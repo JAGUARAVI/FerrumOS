@@ -54,6 +54,183 @@ pub const USER_TLS_BASE: u64 = USER_BASE + 0x01A0_0000; // 26 MiB
 pub const USER_TLS_MAX: u64 = 0x1_0000;
 
 pub const USER_MMAP_LIMIT: u64 = USER_STARTUP_BASE; // reserve startup + vDSO pages
+
+/// Native `mmap` arena granularity.  One occupancy bit describes one 4 KiB
+/// page of `[USER_MMAP_BASE, USER_MMAP_LIMIT)`.  The window is 32 MiB - 4 KiB,
+/// which is exactly 8191 pages, so the bitmap tiles it with no remainder: any
+/// `munmap(base, len)` whose `len` is page-rounded releases precisely the
+/// pages the matching `mmap` reserved, including a single-page mapping.
+///
+/// A coarser (8 KiB) granule was rejected: 33,550,336 / 8192 is 4095.5, so it
+/// leaves an untrackable tail and a `munmap` shorter than one granule can
+/// never release its reservation without aliasing a neighbour.
+pub const MMAP_GRANULE_SIZE: u64 = 4096;
+/// Bits in `Task.mmap_used`: 128 words.  Only the first `MMAP_GRANULES` are
+/// addressable in the current layout; the rest stay zero.
+pub const MMAP_GRANULE_BITS: usize = 8192;
+pub const MMAP_GRANULE_WORDS: usize = MMAP_GRANULE_BITS / 64;
+/// `(USER_MMAP_LIMIT - USER_MMAP_BASE) / MMAP_GRANULE_SIZE`, exact.
+pub const MMAP_GRANULES: usize = ((USER_MMAP_LIMIT - USER_MMAP_BASE) / MMAP_GRANULE_SIZE) as usize;
+
+/// First address the bitmap describes.  `USER_MMAP_BASE` is already page
+/// aligned, so the arena covers the whole window; the last granule ends
+/// exactly at `USER_MMAP_LIMIT`.
+pub const MMAP_ARENA_START: u64 = USER_MMAP_BASE;
+
+/// Bitmap layout: bit `i` covers `[MMAP_ARENA_START + i*4 KiB, +4 KiB)`.
+/// `MMAP_ARENA_START + MMAP_GRANULES*4 KiB == USER_MMAP_LIMIT`.
+const _: () = assert!(
+    MMAP_ARENA_START + (MMAP_GRANULES as u64) * MMAP_GRANULE_SIZE == USER_MMAP_LIMIT,
+    "native mmap arena must tile into whole granules"
+);
+const _: () = assert!(MMAP_GRANULES <= MMAP_GRANULE_BITS);
+
+/// Serializes bitmap and `mmap_next` updates.  The native mmap/munmap paths
+/// are entered from BSP-pinned ring-3 tasks and can be preempted between the
+/// search and the page-table update, so the reservation itself must be atomic
+/// even though the PTE installation happens outside the lock.
+static MMAP_ARENA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+
+/// `SYS_MMAP_INFO` (108) payload: native arena occupancy for the caller's
+/// address space.  Granule counts let a debug log watch for a one-way arena.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MmapArenaInfo {
+    pub version: u32,
+    pub granule_size: u32,
+    pub total: u32,
+    pub used: u32,
+    pub free: u32,
+    pub reserved: u32,
+    pub base: u64,
+    pub limit: u64,
+}
+
+pub const MMAP_ARENA_INFO_VERSION: u32 = 1;
+
+#[inline]
+fn granule_bit(addr: u64) -> Option<usize> {
+    if addr < MMAP_ARENA_START || addr >= USER_MMAP_LIMIT {
+        return None;
+    }
+    let i = ((addr - MMAP_ARENA_START) / MMAP_GRANULE_SIZE) as usize;
+    if i < MMAP_GRANULES {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn granule_free(words: &[u64; MMAP_GRANULE_WORDS], i: usize) -> bool {
+    words[i / 64] & (1u64 << (i % 64)) == 0
+}
+
+/// Reserve `len` bytes from the native arena and return the base address.
+///
+/// The length is rounded up to whole 4 KiB granules and the returned address is
+/// granule-aligned, so any later `munmap` of a kernel-returned base can return
+/// the exact reservation.  First fit starts at `mmap_next` (the monotone hint
+/// that keeps the common grow-only case a single scan) and wraps once, so
+/// freed holes below the hint are reclaimed too.  Returns `None` (ENOMEM) when
+/// no run fits.
+pub unsafe fn mmap_arena_alloc(t: *mut sched::Task, len: u64) -> Option<u64> {
+    if t.is_null() || len == 0 {
+        return None;
+    }
+    let needed =
+        ((len + MMAP_GRANULE_SIZE - 1) / MMAP_GRANULE_SIZE) as usize;
+    if needed == 0 || needed > MMAP_GRANULES {
+        return None;
+    }
+    let _g = MMAP_ARENA_LOCK.lock();
+    let words = &mut (*t).mmap_used;
+    let start = granule_bit((*t).mmap_next).unwrap_or(0);
+    for pass in 0..2 {
+        let (from, to) = if pass == 0 {
+            (start, MMAP_GRANULES)
+        } else {
+            (0, start)
+        };
+        let mut run_start = 0usize;
+        let mut run = 0usize;
+        for i in from..to {
+            if granule_free(words, i) {
+                if run == 0 {
+                    run_start = i;
+                }
+                run += 1;
+                if run == needed {
+                    for j in run_start..run_start + needed {
+                        words[j / 64] |= 1u64 << (j % 64);
+                    }
+                    let base = MMAP_ARENA_START + run_start as u64 * MMAP_GRANULE_SIZE;
+                    (*t).mmap_next = base + needed as u64 * MMAP_GRANULE_SIZE;
+                    return Some(base);
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    None
+}
+
+/// Return `[addr, addr+len)` to the native arena.  The range is page-rounded
+/// outward and every page it covers is released.  `mmap_arena_alloc` always
+/// returns page-aligned bases and page-rounded lengths, and native `munmap`
+/// requires page-aligned scalars, so a well-formed free releases exactly what
+/// was reserved.  A caller that passes a bogus range is clamped to the arena
+/// instead of corrupting the bitmap.  The hint moves down to the freed address
+/// so a repeated same-size cycle reuses the same VA.
+pub unsafe fn mmap_arena_release(t: *mut sched::Task, addr: u64, len: u64) -> bool {
+    if t.is_null() || len == 0 {
+        return false;
+    }
+    let Some(end_addr) = addr.checked_add(len) else {
+        return false;
+    };
+    if end_addr > USER_MMAP_LIMIT || end_addr <= addr {
+        return false;
+    }
+    let lo = addr.max(MMAP_ARENA_START) & !(MMAP_GRANULE_SIZE - 1);
+    if lo >= end_addr {
+        return false;
+    }
+    let start = ((lo - MMAP_ARENA_START) / MMAP_GRANULE_SIZE) as usize;
+    let mut end = (((end_addr + MMAP_GRANULE_SIZE - 1) & !(MMAP_GRANULE_SIZE - 1))
+        - MMAP_ARENA_START) as usize
+        / MMAP_GRANULE_SIZE as usize;
+    end = end.min(MMAP_GRANULES);
+    if start >= end {
+        return false;
+    }
+    let _g = MMAP_ARENA_LOCK.lock();
+    let words = &mut (*t).mmap_used;
+    for i in start..end {
+        words[i / 64] &= !(1u64 << (i % 64));
+    }
+    let freed = MMAP_ARENA_START + start as u64 * MMAP_GRANULE_SIZE;
+    if (*t).mmap_next > freed {
+        (*t).mmap_next = freed;
+    }
+    true
+}
+
+/// Occupancy for the instrumentation syscall: `(used, free)` granules.
+pub unsafe fn mmap_arena_usage(t: *mut sched::Task) -> (u32, u32) {
+    if t.is_null() {
+        return (0, MMAP_GRANULES as u32);
+    }
+    let _g = MMAP_ARENA_LOCK.lock();
+    let mut used = 0u32;
+    for w in (*t).mmap_used.iter() {
+        used += w.count_ones();
+    }
+    let used = used.min(MMAP_GRANULES as u32);
+    (used, MMAP_GRANULES as u32 - used)
+}
+
 pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
 
 /// Native `SYS_EXEC`/`SYS_SPAWN_LINUX` request limits.  These are also the
@@ -1409,6 +1586,7 @@ pub unsafe fn exec_current(
     (*cur).brk_start = img.brk;
     (*cur).brk = img.brk;
     (*cur).mmap_next = USER_MMAP_BASE;
+    (*cur).mmap_used = [0u64; MMAP_GRANULE_WORDS];
     (*cur).fb_mapped = false;
     // A native task is executing in this address space right now, so setting
     // the task field alone would defer the new FS.base to the next context

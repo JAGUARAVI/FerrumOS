@@ -92,10 +92,14 @@ shapes, all large-code-model:
 | `USER_BASE + 64 MiB` | hard user-VA limit (`USER_LIMIT`) |
 | `0x2000_0000_0000` (2 TiB) | framebuffer mapping from `fb_map` |
 
-`munmap` rejects addresses below the mmap base, and `brk`/`mmap` stop below the
-startup page, so neither the handoff page nor the vDSO can be unmapped through
-the native ABI. User pages are NX except executable image pages; SMEP/SMAP/NX
-are enabled when the CPU advertises them.
+`munmap` rejects addresses below the mmap base or past the startup page, and
+`brk`/`mmap` stop below the startup page, so neither the handoff page nor the
+vDSO can be unmapped through the native ABI. The `mmap` window itself is
+reclaimed: `munmap` returns its range to a per-task 4 KiB-granule occupancy
+bitmap and the next `mmap`/`mmap_fd` first-fits into the lowest reusable hole
+(see "The native mmap arena reclaims unmapped ranges"). User pages are NX
+except executable image pages; SMEP/SMAP/NX are enabled when the CPU
+advertises them.
 
 ## Initial stack and auxiliary vector
 
@@ -334,7 +338,8 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 105 | `stat_meta` | path, len, `FsMeta*` (80 B; caller sets version/total_size) | 0 / negative errno |
 | 106 | `chdir` | path, len | 0 / negative errno |
 | 107 | `getcwd` | buf, len | bytes written (excludes NUL) / ERANGE |
-| 108-127 | *(reserved)* | — | — |
+| 108 | `mmap_info` | `MmapArenaInfo*` (40 B) | 0 / negative errno |
+| 109-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -387,8 +392,8 @@ pid/uid/gid and, when that peer attached a ProcessCred, its audit id and
 principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
-version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory and
-`108-127` have no assigned native call.
+version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
+`109-127` have no assigned native call.
 
 ## Working directory (106/107)
 
@@ -480,6 +485,45 @@ helper; `write` on a file descriptor is the streaming path.
 
 Native `mmap` is anonymous. Shared memfd/file and DRM dumb-buffer mappings use
 `mmap_fd`; `munmap` never frees pages owned by a shared object.
+
+### The native mmap arena reclaims unmapped ranges
+
+The native anonymous arena is `USER_MMAP_BASE .. USER_MMAP_LIMIT`
+(`USER_BASE + 32 MiB - 4 KiB .. USER_STARTUP_BASE`) = 33,550,336 B = 8191
+pages. `Task.mmap_used` is an occupancy bitmap with **one bit per 4 KiB page**
+(128 `u64` words; 8191 bits used). A 4 KiB granule divides the window
+exactly, which is why it was chosen: an 8 KiB granule does not
+(33,550,336 / 8192 = 4095.5).
+
+* `mmap`, `mmap_lazy` and `mmap_fd` reserve their range with a **first-fit
+  search** over that bitmap. `mmap_next` is only a *hint*: the scan starts
+  there and wraps once, so the grow-only case stays one pass over the bits
+  while a freed hole below the hint is still found. The returned base is
+  page-aligned and the reservation is page-rounded; `ENOMEM` means no
+  contiguous run of the requested length exists — not that a monotone cursor
+  reached the limit.
+* `munmap(addr, len)` clears the bits for `[addr, addr+len)` after it drops
+  the page-table leaves (a `SHARED`/`REF` leaf only loses its mapping; a
+  `COW`/`COW_RO` leaf drops a frame reference). **This is the reclamation
+  rule: an unmapped range returns to the arena and can be handed out again.**
+  A range outside `[USER_MMAP_BASE, USER_MMAP_LIMIT)` or one that overflows
+  past the limit is `EINVAL` and leaves the bitmap alone.
+* Every `mmap_fd` early return (bad descriptor, wrong device role, a memfd
+  window beyond `ftruncate`, a `page_for` failure, a `map_page` failure)
+  releases its reservation before returning, so a repeatedly failing map
+  cannot leak the window.
+* `exec` resets the bitmap with the address space. `fork` copies it: the
+  child's mappings are private COW copies, so its later `munmap` must clear
+  its own bits and never the parent's. `thread_create` shares the leader's
+  bitmap because native threads share one address space; every native
+  mmap/munmap path routes through `mm_task()` to the group leader.
+* `mmap_info(MmapArenaInfo*)` (108) reports `{version, granule_size, total,
+  used, free, reserved, base, limit}` in granules for the caller's address
+  space. The desktop logs it as `DESKTOP-ARENA used=… free=…` around the
+  launcher toggle; a `used` that climbs every alloc/free cycle is the
+  signature of this bug class.
+* The Linux ABI is untouched: Linux tasks use their own arena and VMA tree in
+  `kernel/src/linux.rs` and never read or write this bitmap.
 
 ## Spawn, exec and Linux children
 

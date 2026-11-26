@@ -278,20 +278,38 @@ page, which is why each task gets private low page tables.
 | User base | 1 TiB (`USER_BASE`) | low window 4–16 MiB; high arena 64–127 TiB |
 | Per-process extent | 64 MiB (`USER_LIMIT`) | high arena `HIGH_START..HIGH_END` |
 | Stack | 2 MiB below 30 MiB | 2 MiB near the top of user space, randomized by ASLR M1 |
-| `mmap` | 32–64 MiB, eager, grows upward | high arena, randomized start, demand-paged |
+| `mmap` | 32–64 MiB, eager, **first-fit into freed holes** | high arena, randomized start, demand-paged |
 | Page fault | no user demand path; faults become signals | `handle_user_page_fault` backs or COWs |
 | Fork/COW | no COW fork | 4 KiB COW `fork` |
 | File mapping | `SYS_MMAP_FD` maps eagerly | lazy through the page cache |
 
-Native `SYS_MMAP` only checks the rounded length fits below `USER_MMAP_LIMIT`;
-`user::map_range` allocates and maps every page.  A native fault cannot reach
-the Linux demand path: `handle_user_page_fault` rejects
-`Task.abi != ABI_LINUX` and the IDT delivers a signal.  Native layout is in
+The native `SYS_MMAP`/`SYS_MMAP_FD` arena is not a bump pointer.  Each task
+owns a `Task.mmap_used` occupancy bitmap with one bit per 4 KiB page over
+`USER_MMAP_BASE .. USER_MMAP_LIMIT` (8191 pages in 128 words).  An allocation
+rounds its length to pages and first-fits that many clear bits, starting at
+`mmap_next` and wrapping once; `munmap` clears the bits for the range it
+unmapped, so unmapped virtual address space is reusable.  `mmap_next` is only
+a search hint.  `exec` zeroes the bitmap, `fork` copies it (the child's COW
+mappings are private), and native threads share the leader's copy through
+`mm_task()`.  `SYS_MMAP_INFO` (108) exposes `{used, free, total}` granules so
+a leak of this class is observable.
+
+Consequences worth knowing: a native process can now run an unbounded number
+of map/unmap cycles at any sizes, and a whole-arena allocation succeeds after
+arbitrary churn because first fit coalesces by construction (it only needs one
+contiguous run of clear bits).  A native fault still cannot reach the Linux
+demand path: `handle_user_page_fault` rejects `Task.abi != ABI_LINUX` and the
+IDT delivers a signal.  `mmap_lazy` is the one demand-zero native variant
+(page tables only, first touch materialises a frame).  Native layout is in
 [SYSCALL_ABI.md](SYSCALL_ABI.md); Linux contract in [LINUX_ABI.md](LINUX_ABI.md).
 
 **Evidence:** `kernel/src/user.rs` (`USER_BASE`, `USER_LIMIT`,
-`USER_MMAP_BASE`, `map_range`), `kernel/src/syscall.rs`, `kernel/src/idt.rs`,
-`kernel/src/linux.rs`.
+`USER_MMAP_BASE`, `mmap_arena_alloc`, `mmap_arena_release`,
+`mmap_arena_usage`), `kernel/src/syscall.rs` (`sys_mmap_inner`,
+`sys_mmap_fd`, `sys_munmap`, `sys_mmap_info`), `kernel/src/sched.rs`
+(`Task.mmap_used`), `kernel/src/idt.rs`, `kernel/src/linux.rs`;
+`tests/mm/arena_test.py` and `tests/desktop/launcher_cycles_test.py` are the
+gates.
 
 ## Linux address spaces and VMAs
 
