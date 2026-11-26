@@ -951,6 +951,14 @@ elif os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1":
     # Diagnostic A/B: e10s stays on (a separate content process), the sandbox
     # does not.  Never a gate pass.
     WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, nosandbox=True)
+elif (os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1"
+      and os.environ.get("FERRUM_FIREFOX_PAGE_IPCDIAG") == "1"):
+    # Diagnostic: both channels in one boot.  The two flags are independent in
+    # moz_launch, so the combined case is the only way to correlate Gecko's
+    # own per-process log with the kernel's syscall-level park record from the
+    # same run.  Still a failing pixel proof, never a gate pass.
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, gfxlog=True,
+                                               ipcdiag=True)
 elif os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
     # Diagnostic: normal multi-process sandboxed launch plus Gecko graphics
     # logging.  Produces a failing run, but its serial log explains why the

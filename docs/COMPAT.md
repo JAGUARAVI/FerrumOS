@@ -368,10 +368,40 @@ is a precise negative result: the remaining work is the e10s content
 renderer's frame-publication path, not the environment, fonts, the sandbox,
 `file://` routing, the broker read policy, IPC wake-up or the network layer.
 
+Two follow-up measurements (2026-11-26, default sandboxed e10s launch) narrow
+this further and **retract "the content process is idle and blocked"**:
+
+* **The content leader is not parked.**  The new per-thread park record
+  (`ipc-diag park`, see below) reports
+  `pid=49 name=file:// Content state=runnable in_syscall=1 nr=7 ... held_ms=113`
+  and `held_ms=44` on successive 20 s snapshots, i.e. 44–113 ms inside
+  `poll(2)` at each sample and never in a blocking `recvmsg`/`read`/`futex`.
+  It also has `cpu_ticks` 7,520 → 8,862 → 9,157 across those snapshots.  A
+  process blocked on a synchronous IPC reply would sit in `recvmsg` for the
+  whole interval; this one does not.
+* **The fixture is read by the parent, not by the content process.**  The
+  `ipc-diag open` trace fires exactly once:
+  `ipc-diag open pid=58 tgid=3 name=StreamT~ns #125 path=/disk/window-page.html`
+  — a *parent-process* StreamTransport thread, i.e. a network/stream channel.
+  The content leader (pid 49) only ever receives the initial 8×4096-byte
+  setup burst plus small control messages, and after the fixture open there
+  are **no further traced send/recv pairs at all**.
+* **A real pref cannot turn the shared font list off in this build.**  Firefox
+  160.0.1 gates `fontlist::FontList` unconditionally
+  (`gfx/thebes/gfxPlatformFontList.cpp:InitFontList`, release source): the
+  `gfx.e10s.font-list.shared` pref that later trains added does not exist in
+  this libxul.  Enumerated `gfx.*font*` strings in the shipped bundle are only
+  `gfx.font-list-omt.enabled`, `gfx.font_loader.delay`,
+  `gfx.bundled-fonts.activate`, `gfx.missing_font(s).notify`,
+  `gfx.downloadable_fonts.*` and `gfx.font_rendering.*`.  The child therefore
+  cannot be made to build its own list, and it does complete the handshake
+  anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
-traces, per-content syscall and clock histograms, and a stalled-content fd
-dump; off by default), `tests/firefox/evidence-2026-11-26/`,
+traces, per-content syscall and clock histograms, a stalled-content fd dump,
+document-`open` traces and the per-thread syscall park record; off by
+default), `tests/firefox/evidence-2026-11-26/`,
 `tests/firefox/evidence-2026-11-26-http-ab/` (the `file://` vs `http://` and
 `separateFileUriProcess` A/B pair), and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's
