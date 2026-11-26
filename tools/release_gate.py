@@ -35,7 +35,11 @@ TARGETS = [
     ("smp", "test-smp", True, 3600, "four-CPU SMP, IPI/TLB shootdown"),
     ("fs", "test-fs", True, 3600, "ATA/FFS2/FAT32 scratch mounts"),
     ("ext4", "test-ext4", True, 1800, "ext2/ext3/ext4 read-only mounts"),
-    ("fat12-16", "test-fat12-16", True, 2400,
+    # Two full guest boots (BIOS + UEFI) across six images, each with host
+    # fsck/mdir/mtype oracles run first, so this needs more than the usual
+    # budget: it finished its 125 checks per firmware at ~2400 s and the
+    # timeout then killed it after the pass line had already printed.
+    ("fat12-16", "test-fat12-16", True, 3600,
      "FAT12/FAT16 read-only mounts beside FAT32"),
     ("linux-xproc", "test-linux-xproc", True, 2400,
      "cross-process memfd + SCM_RIGHTS handoff"),
