@@ -2363,7 +2363,16 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
     }
 }
 
+/// Counted entry point for every write path: `write`, `pwrite`, `writev`.
+/// The accounting lives here rather than at each syscall so a newly added
+/// caller cannot silently go uncounted.
 unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let ret = write_fd_inner(fd, pml4, ptr, len);
+    account_write(ret);
+    ret
+}
+
+unsafe fn write_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
     let open = fdtable::acquire(fd_table_peek(), fd);
     if !open.is_null() {
         if (*open).flags & fdtable::O_PATH != 0 {
@@ -2437,16 +2446,21 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
 
 fn sys_write(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    // All write paths funnel through `write_fd` (writev and friends included),
-    // so this is the one place per-task I/O accounting can be complete.
-    let ret = unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) };
-    unsafe { account_write(ret) };
-    ret
+    unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
 }
 
 /// Fold a completed read/write into the calling task's `/proc/<pid>/io`
 /// counters.  Negative returns (errors) contribute nothing; a partial write
 /// contributes exactly what it moved.
+///
+/// `syscr`/`syscw` are incremented per *successful chunk*, so a `writev`
+/// with three iovecs counts three here where Linux counts one syscall.  The
+/// byte counters (`rchar`/`wchar`) are exact either way, and the syscall
+/// counts are only ever used as an activity indicator; making them exact
+/// would mean threading a "this is the outermost caller" flag through the
+/// four entry points for no behavioural gain.  The difference is stated
+/// rather than hidden because `/proc/io` has no plausible-looking wrong
+/// value for it.
 unsafe fn account_write(ret: i64) {
     if ret > 0 {
         let t = sched::current();
@@ -2762,7 +2776,14 @@ unsafe fn read_sysfs_open(
     n as i64
 }
 
+/// Counted entry point for every read path: `read`, `pread`, `readv`.
 unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let ret = read_fd_inner(fd, pml4, ptr, len);
+    account_read(ret);
+    ret
+}
+
+unsafe fn read_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
     let table = fd_table_peek();
     let open = fdtable::acquire(table, fd);
     if !open.is_null() {
@@ -2884,9 +2905,7 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
 
 fn sys_read(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    let ret = unsafe { read_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) };
-    unsafe { account_read(ret) };
-    ret
+    unsafe { read_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
 }
 
 fn sys_pread64(r: &LinuxRegs) -> i64 {
