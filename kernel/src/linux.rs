@@ -627,6 +627,55 @@ fn ipc_note_syscall(nr: u64) {
 }
 
 
+/// Failed-syscall histogram for content processes: (nr, errno) pairs.
+///
+/// Gecko turns an unrecognised errno into bare `NS_ERROR_FAILURE`
+/// (0x80004005), which is exactly the code the local-page load dies with.
+/// Recording the pair here names the syscall the errno came from, which the
+/// Gecko log cannot.
+const IPC_FAIL_SLOTS: usize = 8;
+static IPC_FAIL: [(AtomicU32, AtomicU32, AtomicU64); IPC_FAIL_SLOTS] = [
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
+];
+
+fn ipc_note_failure(nr: u32, errno: u32) {
+    for slot in IPC_FAIL.iter() {
+        let cur_nr = slot.0.load(Ordering::Relaxed);
+        let cur_e = slot.1.load(Ordering::Relaxed);
+        if cur_nr == nr && cur_e == errno {
+            slot.2.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur_nr == u32::MAX {
+            if slot.0.compare_exchange(u32::MAX, nr, Ordering::Relaxed,
+                                       Ordering::Relaxed).is_ok() {
+                slot.1.store(errno, Ordering::Relaxed);
+                slot.2.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+fn ipc_dump_failures() {
+    for slot in IPC_FAIL.iter() {
+        let nr = slot.0.load(Ordering::Relaxed);
+        if nr == u32::MAX {
+            continue;
+        }
+        let errno = slot.1.load(Ordering::Relaxed);
+        let n = slot.2.load(Ordering::Relaxed);
+        crate::kprintln!("ipc-diag fail nr={} errno={} count={}", nr, -((errno) as i32), n);
+    }
+}
+
 /// `clock_gettime` clock-id histogram for content processes.  A renderer that
 /// never produces a frame still samples the clock at ~500 Hz; the id it asks
 /// for says whether that is a vsync/idle heuristic or a timer.
@@ -760,6 +809,7 @@ unsafe fn ipc_diag_dump_blocked() {
     crate::kprintln!("ipc-diag snapshot t={} ms content_leaders={}", now, nleaders);
     ipc_dump_syscalls();
     ipc_dump_clocks();
+    ipc_dump_failures();
     for k in 0..nleaders {
         let g = (*leaders[k]).tgid;
         let mut group_ticks = 0u64;
@@ -838,6 +888,10 @@ pub fn ipc_diag_report() {
         "ipc-diag totals send_calls={} send_bytes={} send_fds={} recv_calls={} recv_bytes={} recv_fds={} content_epoll_empty={}",
         sc, sb, sf, rc, rb, rf, IPC_EPOLL_EMPTY.load(Ordering::Relaxed)
     );
+    // The failed-syscall histogram is what names the call behind Gecko's
+    // bare NS_ERROR_FAILURE, so it is printed with every totals line rather
+    // than only from the richer snapshot path.
+    ipc_dump_failures();
 }
 
 /// Dump one task's descriptor table with the readiness each description
@@ -29123,6 +29177,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         _ => ENOSYS as i64,
         },
     };
+    // Failed-syscall attribution for a content process.  The local-page gate
+    // dies with a bare NS_ERROR_FAILURE, which is what Gecko reports when an
+    // errno is not in its `nsresultForErrno` table -- so the errno alone
+    // does not name the failing call.  This records (nr, errno) pairs so the
+    // offending syscall can be identified from the serial log.
+    if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
+        ipc_note_failure(regs.nr as u32, (-ret) as u32);
+    }
     // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
     // signal before the syscall returns to user space.
     unsafe {
