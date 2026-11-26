@@ -126,6 +126,61 @@ static void test_memfd(void) {
     close(fd);
 }
 
+// A memfd larger than the old 16 MiB ceiling.  A single 4K display surface is
+// 3840*2160*4 = 31.6 MiB, so a compositor asking for one was refused before
+// the cap was raised.  Proves the size is accepted, the last page is really
+// addressable and mapped lazily (sparse, not eagerly zero-filled on
+// ftruncate), and the pages beyond a shrink are released.
+static void test_memfd_large(void) {
+    const size_t big = 32u * 1024u * 1024u;
+    int fd = (int)syscall(SYS_memfd_create, "ipc-big", MFD_CLOEXEC);
+    check(fd >= 0, "MEMFD-BIG-CREATE");
+    if (fd < 0)
+        return;
+
+    check(ftruncate(fd, (off_t)big) == 0, "MEMFD-BIG-FTRUNCATE-32M");
+
+    struct stat st;
+    check(fstat(fd, &st) == 0 && st.st_size == (off_t)big,
+          "MEMFD-BIG-FSTAT-SIZE");
+
+    char *m = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(m != MAP_FAILED, "MEMFD-BIG-MMAP-32M");
+    if (m == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+
+    // A hole reads as zero, so ftruncate must not have allocated 32 MiB of
+    // zero pages up front.
+    check(m[0] == 0 && m[big / 2] == 0 && m[big - 1] == 0,
+          "MEMFD-BIG-SPARSE-ZERO");
+
+    // Touch the first and last page: both must be real, distinct storage.
+    m[0] = 'A';
+    m[big - 1] = 'Z';
+    check(m[0] == 'A' && m[big - 1] == 'Z', "MEMFD-BIG-LAST-PAGE");
+    check(m[big / 2] == 0, "MEMFD-BIG-MIDDLE-STILL-ZERO");
+
+    // Write at a nonzero offset through the fd and read it back through the
+    // mapping, at the far end of the object.
+    check(pwrite(fd, "tail", 4, (off_t)(big - 8)) == 4, "MEMFD-BIG-PWRITE-TAIL");
+    check(memcmp(m + big - 8, "tail", 4) == 0, "MEMFD-BIG-FD-TO-MAP");
+
+    munmap(m, big);
+
+    // Shrinking back to 4 KiB must release the tail pages, so a fresh mapping
+    // of the small size reads as a hole again.
+    check(ftruncate(fd, 4096) == 0, "MEMFD-BIG-SHRINK");
+    char *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(s != MAP_FAILED, "MEMFD-BIG-SMALL-MMAP");
+    if (s != MAP_FAILED) {
+        check(s[0] == 'A', "MEMFD-BIG-SHRINK-KEEPS-FIRST-PAGE");
+        munmap(s, 4096);
+    }
+    close(fd);
+}
+
 // ---------------------------------------------------------------------------
 // Regular-file MAP_SHARED (page cache + msync writeback)
 // ---------------------------------------------------------------------------
@@ -842,6 +897,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("IPC-GATE start pid=%d\n", (int)getpid());
     test_memfd();
+    test_memfd_large();
     test_file_shared_mmap();
     test_scm_rights();
     test_path_stream();

@@ -11,9 +11,10 @@
 //! through `vfs::write_node` (read-modify-write).  Cache entries live for the
 //! boot; the table is bounded to `MAX_FILEMAP` pages (256 KiB of RAM).
 //!
-//! Limits are intentionally small: 16 MiB per memfd and 16 memfds.  They are
-//! enough for Wayland/D-Bus/GTK buffer tests and keep the heap bounded.  No
-//! seals are enforced for `F_SEAL_FUTURE_WRITE` beyond the write seal.
+//! Limits: 256 MiB per memfd (sparse; metadata is 8 bytes per 4 KiB page) and
+//! 256 memfds.  They cover Wayland/D-Bus/GTK buffers, a 4K or 8K shared
+//! surface and a browser's shmem pool without the old 16 MiB wall.  No seals
+//! are enforced for `F_SEAL_FUTURE_WRITE` beyond the write seal.
 
 use crate::pmm;
 use crate::sync::IrqSpinLock;
@@ -22,7 +23,20 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 pub const MAX_MEMFDS: usize = 256;
-pub const MAX_SIZE: u64 = 16 * 1024 * 1024;
+/// Largest single memfd.
+///
+/// Linux has no fixed per-object cap.  The old 16 MiB here was smaller than
+/// one 4K display frame (3840x2160x4 = 31.6 MiB), so a compositor asking for a
+/// shared surface at 4K — or a browser allocating a 2560x1440 double buffer
+/// (29.5 MiB) — would have been refused with `EFBIG`/`ENOSPC`.  256 MiB holds
+/// an 8K single buffer (7680x4320x4 = 126.6 MiB) with room to spare.
+///
+/// Pages stay sparse: `pages` holds one 8-byte slot per 4 KiB page, so a fully
+/// populated memfd costs 0.2% of its size in metadata (512 KiB at 256 MiB) and
+/// an untouched one costs nothing but the slot array.  Every growth uses
+/// `try_reserve`, so a userspace `ftruncate` past the heap's ability returns
+/// `ENOSPC` instead of aborting the kernel.
+pub const MAX_SIZE: u64 = 256 * 1024 * 1024;
 pub const MAX_FILEMAP: usize = 4096;
 /// Bytes copied back per `msync` file write.  Larger files are not written
 /// back (the mapping still shares pages between processes).
@@ -389,6 +403,7 @@ pub fn truncate(id: u16, len: u64) -> Result<(), i32> {
     const EINVAL: i32 = -22;
     const EPERM: i32 = -1;
     const EFBIG: i32 = -27;
+    const ENOSPC: i32 = -28;
     if len > MAX_SIZE {
         return Err(EFBIG);
     }
@@ -406,6 +421,12 @@ pub fn truncate(id: u16, len: u64) -> Result<(), i32> {
             return Err(EPERM);
         }
         let want = ((len + 4095) / 4096) as usize;
+        // Reserve before resizing: `Vec::resize` aborts the kernel on
+        // allocation failure, and this length comes straight from a userspace
+        // `ftruncate`.  Growing to 256 MiB must return ENOSPC, never panic.
+        if want > m.pages.len() && m.pages.try_reserve(want - m.pages.len()).is_err() {
+            return Err(ENOSPC);
+        }
         while m.pages.len() > want {
             let pa = m.pages.pop().unwrap_or(0);
             if pa != 0 {
