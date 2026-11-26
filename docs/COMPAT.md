@@ -419,6 +419,22 @@ process-selection / document-channel creation path**, upstream of both the
 renderer and the compositor.  That also explains why every fix aimed at the
 child (viewport size, fonts, sync IPC, shared memory) changed nothing.
 
+Two parent-side candidates were tested and **eliminated** by A/B:
+
+* **Broken Places database.**  The run does log
+  `PlacesUtils.sys.mjs: TypeError: can't access property
+  "executeBeforeShutdown", db is undefined`, so the Places database never
+  opens.  But a run with `places.enabled=false`,
+  `places.history.enabled=false` and session restore disabled paints the
+  same 0 red pixels, so Places is a symptom of the profile staging, not the
+  cause of the blank frame.  (The pref file is kept as
+  `tests/firefox/window-prefs-no-places.js` for the record.)
+* **A missing or unopenable file.**  The content process's failed `openat`
+  calls are only benign ENOENTs: `/proc/self/cgroup`,
+  `/sys/devices/system/cpu/{possible,present}`,
+  `/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache`,
+  `/dev/shm/dummy`.  Nothing resembling the fixture or a Gecko resource.
+
 A kernel-side contributor was found and fixed on the way: `prctl` rejected
 `PR_SET_VMA` (Firefox's `about:memory` mapping labels) 92 times per run with
 `EINVAL`, and Gecko maps an unrecognised errno to bare `NS_ERROR_FAILURE` —
