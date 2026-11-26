@@ -507,6 +507,14 @@ test-linux-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
 	@echo "== cross-process memfd/SCM_RIGHTS (BIOS + UEFI)"
 	@set -eu; python3 tests/linux/xproc_memfd_test.py
 
+# AF_UNIX + epoll edge-trigger wakeups exactly as Gecko's IPC channel registers
+# them (EPOLLIN|EPOLLRDHUP|EPOLLET on a SOCK_SEQPACKET pair).  Firefox's content
+# process parks on such a registration, so a missed edge looks identical to
+# "the parent never sent".  Runs in about a minute on BIOS.
+test-linux-ipc-et: $(BIOS_IMG) ffs2-tools hostfs
+	@echo "== AF_UNIX + epoll edge-trigger wakeups (BIOS)"
+	@set -eu; python3 tests/linux/ipc_et_test.py
+
 # Focused repeated-read A/B for the RAM-derived page-cache bound.  The same
 # static probe runs on this kernel and (via --kernel/--fs) a baseline kernel
 # with the old fixed 32 MiB cache; pass-2 misses and wall time are printed.

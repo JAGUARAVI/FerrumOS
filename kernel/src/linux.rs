@@ -361,6 +361,383 @@ pub fn set_pipe_waitq(on: bool) {
     PIPE_WAITQ.store(on, Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// Gated Linux IPC diagnostics
+// ---------------------------------------------------------------------------
+//
+// Diagnostic support for the multi-process Firefox local-page stall: bounded
+// per-direction IPC traces, per-content syscall and clock histograms, and a
+// stalled-content fd dump.  They answer "is the content process parked, and if
+// so on what?" without a 10-minute run and without changing behaviour.
+//
+// Off by default.  `FERRUM_LINUX_IPC_DIAG=1` in an execve environment arms
+// them (moz-launch --ferrum-ipcdiag sets it); no test gate and no default
+// launcher path ever sets it, and `moz-launch` explicitly unsets it otherwise.
+// Every counter is a relaxed atomic, so with the switch off the cost is one
+// relaxed load per traced syscall.
+static IPC_DIAG: AtomicBool = AtomicBool::new(false);
+/// Per-direction totals for the whole boot.
+static IPC_SEND_CALLS: AtomicU64 = AtomicU64::new(0);
+static IPC_SEND_BYTES: AtomicU64 = AtomicU64::new(0);
+static IPC_SEND_FDS: AtomicU64 = AtomicU64::new(0);
+static IPC_RECV_CALLS: AtomicU64 = AtomicU64::new(0);
+static IPC_RECV_BYTES: AtomicU64 = AtomicU64::new(0);
+static IPC_RECV_FDS: AtomicU64 = AtomicU64::new(0);
+/// Bounded per-line traces; a boot makes thousands of calls, so each class
+/// stops after this many lines and says so once.
+const IPC_TRACE_MAX: u32 = 64;
+static IPC_TRACE_SEND: AtomicU32 = AtomicU32::new(0);
+static IPC_TRACE_RECV: AtomicU32 = AtomicU32::new(0);
+static IPC_TRACE_POLL: AtomicU32 = AtomicU32::new(0);
+
+pub fn ipc_diag_enabled() -> bool {
+    IPC_DIAG.load(Ordering::Relaxed)
+}
+
+pub fn ipc_diag_set(on: bool) {
+    IPC_DIAG.store(on, Ordering::Relaxed);
+}
+
+/// (send calls, bytes, fds, recv calls, bytes, fds).
+pub fn ipc_diag_totals() -> (u64, u64, u64, u64, u64, u64) {
+    (
+        IPC_SEND_CALLS.load(Ordering::Relaxed),
+        IPC_SEND_BYTES.load(Ordering::Relaxed),
+        IPC_SEND_FDS.load(Ordering::Relaxed),
+        IPC_RECV_CALLS.load(Ordering::Relaxed),
+        IPC_RECV_BYTES.load(Ordering::Relaxed),
+        IPC_RECV_FDS.load(Ordering::Relaxed),
+    )
+}
+
+
+/// True when the current task is a Gecko content process or one of its
+/// threads.  The mount of trace lines above is dominated by the UI process's
+/// own channels; content traffic is what the local-page stall is about.
+fn ipc_diag_is_content() -> bool {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return false;
+        }
+        let group = (*t).tgid;
+        for i in 0..sched::MAX_TASKS {
+            let Some(p) = sched::task_mut(i as u32) else { continue };
+            if (*p).tgid != group || (*p).tid != group {
+                continue;
+            }
+            let name = core::str::from_utf8(&(*p).name).unwrap_or("?");
+            return name.contains("Content");
+        }
+        false
+    }
+}
+
+
+/// Content-process syscall histogram.  A content process that spins burns CPU
+/// in a small set of syscalls; the histogram names them.  Only maintained
+/// while the diagnostic is armed.
+const IPC_NR_BUCKETS: usize = 8;
+static IPC_NR: [(AtomicU32, AtomicU64); IPC_NR_BUCKETS] = [
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+    (AtomicU32::new(0), AtomicU64::new(0)),
+];
+
+fn ipc_note_syscall(nr: u64) {
+    for slot in IPC_NR.iter() {
+        let cur = slot.0.load(Ordering::Relaxed);
+        if cur == nr as u32 {
+            slot.1.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0 {
+            if slot.0.compare_exchange(0, nr as u32, Ordering::Relaxed,
+                                       Ordering::Relaxed).is_ok() {
+                slot.1.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // Someone claimed this slot first; re-scan from the top.
+        }
+    }
+}
+
+
+/// `clock_gettime` clock-id histogram for content processes.  A renderer that
+/// never produces a frame still samples the clock at ~500 Hz; the id it asks
+/// for says whether that is a vsync/idle heuristic or a timer.
+static IPC_CLOCK_CALLS: AtomicU64 = AtomicU64::new(0);
+static IPC_CLOCK_IDS: [AtomicU64; 16] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+fn ipc_dump_clocks() {
+    let total = IPC_CLOCK_CALLS.load(Ordering::Relaxed);
+    if total == 0 {
+        return;
+    }
+    let mut line = alloc::string::String::new();
+    for (id, c) in IPC_CLOCK_IDS.iter().enumerate() {
+        let n = c.load(Ordering::Relaxed);
+        if n == 0 {
+            continue;
+        }
+        let _ = core::fmt::write(&mut line, format_args!(" {}={}", id, n));
+    }
+    crate::kprintln!("ipc-diag clocks total={}{}", total, line);
+}
+
+fn ipc_dump_syscalls() {
+    for slot in IPC_NR.iter() {
+        let nr = slot.0.load(Ordering::Relaxed);
+        if nr == 0 {
+            continue;
+        }
+        crate::kprintln!("ipc-diag syscall nr={} count={}", nr, slot.1.load(Ordering::Relaxed));
+    }
+}
+
+fn ipc_trace_slot(counter: &AtomicU32) -> Option<u32> {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    if n < IPC_TRACE_MAX {
+        return Some(n);
+    }
+    if n == IPC_TRACE_MAX {
+        crate::kprintln!("ipc-diag: trace limit reached for one class; further lines suppressed");
+    }
+    None
+}
+
+/// Diagnostic arming through the child's own environment.
+///
+/// `FERRUM_LINUX_IPC_DIAG=1` in an `execve` environment turns the bounded IPC
+/// traces on for the whole boot.  This is a developer diagnostic, exactly like
+/// `pipewait`; no launcher or test gate sets it, so the gates run with the
+/// tracing compiled in but never enabled.  The variable is read from the
+/// envp the caller already passed, so it costs one prefix compare per exec.
+fn arm_ipc_diag_env(envp: &[alloc::vec::Vec<u8>]) {
+    const WANT: &[u8] = b"FERRUM_LINUX_IPC_DIAG=1";
+    for e in envp {
+        if e.as_slice() == WANT {
+            if !ipc_diag_enabled() {
+                ipc_diag_set(true);
+                crate::kprintln!("ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1");
+            }
+            return;
+        }
+    }
+}
+
+/// Bounded "who is parked and what are they watching" snapshots.  Once the
+/// diagnostic is armed, every ~20 s of guest uptime one still-blocked Linux
+/// task gets a descriptor dump, so a stalled multi-process browser explains
+/// itself in the serial log instead of only at the end of a 10-minute run.
+static IPC_DIAG_NEXT_TICK: AtomicU64 = AtomicU64::new(0);
+static IPC_DIAG_DUMPS: AtomicU32 = AtomicU32::new(0);
+const IPC_DIAG_MAX_DUMPS: u32 = 8;
+
+unsafe fn ipc_diag_dump_blocked() {
+    let now = crate::pit::ticks();
+    let next = IPC_DIAG_NEXT_TICK.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    // First arming starts the clock; 20 s is long enough that the dump lands
+    // in the stall, not during startup.
+    IPC_DIAG_NEXT_TICK.store(now.saturating_add(20_000), Ordering::Relaxed);
+    if IPC_DIAG_DUMPS.load(Ordering::Relaxed) >= IPC_DIAG_MAX_DUMPS {
+        return;
+    }
+    let cur = sched::current();
+    if cur.is_null() {
+        return;
+    }
+    // Content-process leaders are the ones that stall.  Gecko names them
+    // "<remote type> Content" ("Web Content", "file:// Content"); the name is
+    // the only stable kernel-visible marker and there is exactly one leader
+    // per remote type, so the UI process's many threads never consume the
+    // budget.  Worker threads of the content process are dumped too, but only
+    // after the leader, and only two of them: the transport thread and the
+    // main thread are what matter.
+    let mut leaders: [*mut sched::Task; 4] = [core::ptr::null_mut(); 4];
+    let mut nleaders = 0usize;
+    let mut worker: *mut sched::Task = core::ptr::null_mut();
+    for i in 0..sched::MAX_TASKS {
+        let t = match sched::task_mut(i as u32) {
+            Some(p) => p,
+            None => continue,
+        };
+        if (*t).abi != ABI_LINUX || t == cur {
+            continue;
+        }
+        let name = core::str::from_utf8(&(*t).name).unwrap_or("?");
+        if !name.contains("Content") {
+            continue;
+        }
+        if !leaders[..nleaders].iter().any(|p| !p.is_null() && (*(*p)).tgid == (*t).tgid) {
+            if nleaders < leaders.len() {
+                leaders[nleaders] = t;
+                nleaders += 1;
+            }
+            continue;
+        }
+        // Same thread group as a leader we already picked: remember the first
+        // non-leader (normally "IPC I/O Child") as the transport thread.
+        if worker.is_null() && (*t).tid != (*t).tgid {
+            worker = t;
+        }
+    }
+    if nleaders == 0 {
+        return;
+    }
+    crate::kprintln!("ipc-diag snapshot t={} ms content_leaders={}", now, nleaders);
+    ipc_dump_syscalls();
+    ipc_dump_clocks();
+    for k in 0..nleaders {
+        let g = (*leaders[k]).tgid;
+        let mut group_ticks = 0u64;
+        let mut nthreads = 0u32;
+        for i in 0..sched::MAX_TASKS {
+            let Some(p) = sched::task_mut(i as u32) else { continue };
+            if (*p).tgid == g {
+                group_ticks = group_ticks.saturating_add((*p).cpu_ticks);
+                nthreads += 1;
+            }
+        }
+        crate::kprintln!("ipc-diag group tgid={} threads={} cpu_ticks={}",
+                         g, nthreads, group_ticks);
+    }
+    for k in 0..nleaders {
+        let t = leaders[k];
+        ipc_diag_dump_one(t);
+        if worker.is_null() || (*worker).tgid != (*t).tgid {
+            continue;
+        }
+        ipc_diag_dump_one(worker);
+    }
+}
+
+unsafe fn ipc_diag_dump_one(t: *mut sched::Task) {
+    let name = core::str::from_utf8(&(*t).name).unwrap_or("?");
+    let state = if (*t).state == sched::TASK_SLEEPING {
+        "sleeping"
+    } else {
+        "runnable"
+    };
+    crate::kprintln!("ipc-diag blocked pid={} tgid={} name={} state={} wake_tick={} cpu_ticks={}",
+                     (*t).id, (*t).tgid, name, state, (*t).wake_tick, (*t).cpu_ticks);
+    ipc_diag_dump_fds(t);
+    IPC_DIAG_DUMPS.fetch_add(1, Ordering::Relaxed);
+    if IPC_DIAG_DUMPS.load(Ordering::Relaxed) >= IPC_DIAG_MAX_DUMPS {
+        crate::kprintln!("ipc-diag snapshot budget exhausted");
+    }
+}
+
+/// Print the running totals every 60 s while armed, so a run that never
+/// exits still shows whether the two directions ever carried the handshake.
+static IPC_DIAG_NEXT_TOTALS: AtomicU64 = AtomicU64::new(0);
+
+fn ipc_diag_tick() {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    unsafe {
+        ipc_diag_dump_blocked();
+        let now = crate::pit::ticks();
+        if now >= IPC_DIAG_NEXT_TOTALS.load(Ordering::Relaxed) {
+            IPC_DIAG_NEXT_TOTALS.store(now.saturating_add(60_000), Ordering::Relaxed);
+            ipc_diag_report();
+        }
+    }
+}
+
+/// Running totals for the armed diagnostic.
+pub fn ipc_diag_report() {
+    let (sc, sb, sf, rc, rb, rf) = ipc_diag_totals();
+    crate::kprintln!(
+        "ipc-diag totals send_calls={} send_bytes={} send_fds={} recv_calls={} recv_bytes={} recv_fds={} content_epoll_empty={}",
+        sc, sb, sf, rc, rb, rf, IPC_EPOLL_EMPTY.load(Ordering::Relaxed)
+    );
+}
+
+/// Dump one task's descriptor table with the readiness each description
+/// currently reports.  A stalled multi-process browser is diagnosed by *what*
+/// the child is watching, so this prints kind, id, flags and the live
+/// (readable, writable, hup) triple for every live descriptor.
+pub unsafe fn ipc_diag_dump_fds(t: *mut sched::Task) {
+    if t.is_null() {
+        return;
+    }
+    let table = sched::peek_fdtable(t);
+    if table.is_null() {
+        crate::kprintln!("ipc-diag fds pid={} (no fd table)", (*t).id);
+        return;
+    }
+    let high = fdtable::high_water(table).min(256);
+    crate::kprintln!("ipc-diag fds pid={} tgid={} high_water={}",
+                     (*t).id, (*t).tgid, high);
+    for fd in 0..high as i32 {
+        let open = fdtable::acquire(table, fd);
+        if open.is_null() {
+            continue;
+        }
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        let flags = (*open).flags;
+        let off = (*open).offset;
+        let ready = fdtable::open_readiness(open);
+        let label = match kind {
+            crate::pipe::FD_FILE => "file",
+            crate::pipe::FD_MEMFD => "memfd",
+            crate::pipe::FD_PIPE_READ => "pipe-r",
+            crate::pipe::FD_PIPE_WRITE => "pipe-w",
+            crate::pipe::FD_UNIX => "unix",
+            crate::pipe::FD_PTY_MASTER => "pty-m",
+            crate::pipe::FD_PTY_SLAVE => "pty-s",
+            crate::pipe::FD_DEV => "dev",
+            crate::pipe::FD_INOTIFY => "inotify",
+            crate::pipe::FD_PIDFD => "pidfd",
+            crate::pipe::FD_SIGNALFD => "signalfd",
+            crate::pipe::FD_DMABUF => "dmabuf",
+            FD_EVENTFD => "eventfd",
+            FD_TIMERFD => "timerfd",
+            FD_EPOLL => "epoll",
+            crate::procfs::FD_PROCFS => "procfs",
+            crate::sysfs::FD_SYSFS => "sysfs",
+            crate::net::FD_SOCKET => "net",
+            fdtable::FD_CONSOLE_IN => "conin",
+            fdtable::FD_CONSOLE_OUT => "conout",
+            _ => "other",
+        };
+        let (r, w, h) = match ready {
+            Some(v) => v,
+            None => (false, false, false),
+        };
+        // memfd size is the framebuffer-sized-render-target signal: a content
+        // process that allocated a 1128x861 ARGB buffer shows ~3.9 MiB here.
+        let extra = if kind == crate::pipe::FD_MEMFD {
+            crate::memfd::size(id)
+        } else if kind == crate::pipe::FD_UNIX {
+            crate::unix_socket::readable_count(id) as u64
+        } else {
+            0
+        };
+        crate::kprintln!(
+            "ipc-diag fd={} kind={} id={} flags={:#x} off={} r={} w={} hup={} qbytes={}",
+            fd, label, id, flags, off, r as u8, w as u8, h as u8, extra);
+        fdtable::open_put(open);
+    }
+}
+
+
 /// Sleep on a pipe until data/space/EOF/EPIPE or `deadline`.  The readiness
 /// test and waiter registration are atomic under `PIPE_LOCK`; the task is
 /// already marked sleeping when `prepare_wait` returns, so a waker can never
@@ -1935,7 +2312,15 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
             }
             let mut nofds: alloc::vec::Vec<*mut fdtable::OpenFile> = alloc::vec::Vec::new();
             let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
-            match crate::unix_socket::send(id, None, &data, &mut nofds, nb) {
+            let r = crate::unix_socket::send(id, None, &data, &mut nofds, nb);
+            if ipc_diag_enabled() && len >= 4096 {
+                if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
+                    crate::kprintln!("ipc-diag write pid={} sock={} bytes={} nb={} -> {:?}",
+                                     sched::current_tgid(), id, len, nb as u8,
+                                     r.as_ref().map(|v| *v).map_err(|e| *e));
+                }
+            }
+            match r {
                 Ok(n) => n as i64,
                 Err(e) => e as i64,
             }
@@ -10773,8 +11158,23 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
         };
         let nb = (*open).flags & fdtable::O_NONBLOCK != 0 || r.rdx & MSG_DONTWAIT != 0;
         let id = (*open).pipe;
+        let nfds_in = fds.len();
         let ret = match crate::unix_socket::send(id, dest.as_deref(), &data, &mut fds, nb) {
-            Ok(n) => n as i64,
+            Ok(n) => {
+                IPC_SEND_CALLS.fetch_add(1, Ordering::Relaxed);
+                IPC_SEND_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                IPC_SEND_FDS.fetch_add(nfds_in as u64, Ordering::Relaxed);
+                // fd-bearing messages are the frame/SharedMap handoff, so
+                // trace those from every process, content or UI.
+                if ipc_diag_enabled() && (ipc_diag_is_content() || nfds_in > 0) {
+                    if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
+                        crate::kprintln!(
+                            "ipc-diag send pid={} fd={} sock={} bytes={} fds={} nb={} -> {}",
+                            sched::current_tgid(), fd, id, data.len(), nfds_in, nb as u8, n);
+                    }
+                }
+                n as i64
+            }
             Err(e) => {
                 if e != EAGAIN as i32 {
                     crate::kprintln!("linux: sendmsg FAIL fd={} data={} fds={} ctrl={:#x} -> {}",
@@ -11004,7 +11404,26 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
             Err(e) => return e as i64,
         };
         if seg.eof && seg.data.is_empty() && seg.fds.is_empty() {
+            if ipc_diag_enabled() {
+                if let Some(_) = ipc_trace_slot(&IPC_TRACE_RECV) {
+                    crate::kprintln!("ipc-diag recv pid={} fd={} sock={} EOF",
+                                     sched::current_tgid(), fd, id);
+                }
+            }
             return 0;
+        }
+        IPC_RECV_CALLS.fetch_add(1, Ordering::Relaxed);
+        IPC_RECV_BYTES.fetch_add(seg.data.len() as u64, Ordering::Relaxed);
+        IPC_RECV_FDS.fetch_add(seg.fds.len() as u64, Ordering::Relaxed);
+        // Every message with a frame-sized payload is the display-list / frame
+        // handoff, so trace those from any process, not only content.
+        if ipc_diag_enabled() && (ipc_diag_is_content() || seg.data.len() >= 4096) {
+            if let Some(_) = ipc_trace_slot(&IPC_TRACE_RECV) {
+                crate::kprintln!(
+                    "ipc-diag recv pid={} fd={} sock={} bytes={} fds={} eof={} nb={}",
+                    sched::current_tgid(), fd, id, seg.data.len(), seg.fds.len(),
+                    seg.eof as u8, nb as u8);
+            }
         }
         let mut send_flags = 0u32;
         if seg.truncated {
@@ -11466,6 +11885,10 @@ fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     let allow = flags & crate::memfd::MFD_ALLOW_SEALING != 0;
     let Some(id) = crate::memfd::create(flags, allow) else { return ENOMEM as i64 };
     let ce = flags & crate::memfd::MFD_CLOEXEC != 0;
+    if ipc_diag_enabled() && ipc_diag_is_content() {
+        crate::kprintln!("ipc-diag memfd_create pid={} id={} flags={:#x}",
+                         sched::current_tgid(), id, flags);
+    }
     // Linux creates memfds read/write.  The access-mode bits matter: fallocate,
     // copy_file_range and splice consult them, and fcntl(F_GETFL) reports them.
     unsafe { install_kind(crate::pipe::FD_MEMFD, id, 0, 2, ce) }
@@ -12806,10 +13229,44 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
     }
 }
 
-fn sys_epoll_wait(r: &LinuxRegs) -> i64 {
-    epoll_wait_common(r.rdi as i32, r.rsi, r.rdx as i32, r.r10 as i32 as i64)
-}
+/// Count of `epoll_wait` calls that returned with no events (a timeout or a
+/// spurious wake).  A message loop that is "parked in poll" makes few of these;
+/// one that spins makes thousands, so this distinguishes idle from spinning.
+static IPC_EPOLL_EMPTY: AtomicU64 = AtomicU64::new(0);
+static IPC_EPOLL_EMPTY_TRACE: AtomicU32 = AtomicU32::new(0);
 
+fn sys_epoll_wait(r: &LinuxRegs) -> i64 {
+    let n = epoll_wait_common(r.rdi as i32, r.rsi, r.rdx as i32, r.r10 as i32 as i64);
+    if ipc_diag_enabled() && ipc_diag_is_content() {
+        if n == 0 {
+            IPC_EPOLL_EMPTY.fetch_add(1, Ordering::Relaxed);
+            if IPC_EPOLL_EMPTY_TRACE.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::kprintln!("ipc-diag epoll_empty pid={} epfd={} timeout={}",
+                                 sched::current_tgid(), r.rdi as i32, r.r10 as i32 as i64);
+            }
+        } else if n < 0 {
+            crate::kprintln!("ipc-diag epoll_err pid={} epfd={} -> {}",
+                             sched::current_tgid(), r.rdi as i32, n);
+        }
+    }
+    if ipc_diag_enabled() && n > 0 && ipc_diag_is_content() {
+        if let Some(_) = ipc_trace_slot(&IPC_TRACE_POLL) {
+            let pml4 = unsafe { (*sched::current()).pml4 };
+            let mut b = [0u8; 12];
+            let (rev, data) = match unsafe { copy_from_user(pml4, r.rsi, &mut b) } {
+                Ok(()) => (
+                    u32::from_le_bytes(b[0..4].try_into().unwrap()) as u16,
+                    u64::from_le_bytes(b[4..12].try_into().unwrap()),
+                ),
+                Err(_) => (0, 0),
+            };
+            crate::kprintln!(
+                "ipc-diag epoll_wait pid={} epfd={} n={} revents={:#x} data={} timeout={}",
+                sched::current_tgid(), r.rdi as i32, n, rev, data, r.r10 as i32 as i64);
+        }
+    }
+    n
+}
 fn sys_epoll_pwait(r: &LinuxRegs) -> i64 {
     // The sigmask is ignored; pending signals are checked between polls.
     epoll_wait_common(r.rdi as i32, r.rsi, r.rdx as i32, r.r10 as i32 as i64)
@@ -17015,6 +17472,11 @@ fn clock_ms(clockid: u64) -> u64 {
 }
 
 fn sys_clock_gettime(r: &LinuxRegs) -> i64 {
+    if ipc_diag_enabled() && ipc_diag_is_content() {
+        IPC_CLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        let band = (r.rdi as usize).min(15);
+        IPC_CLOCK_IDS[band].fetch_add(1, Ordering::Relaxed);
+    }
     let ms = clock_ms(r.rdi);
     // 16-byte timespec on the stack: the previous `.to_le_bytes().concat()`
     // allocated twice per call, and clock_gettime is a glibc hot path.
@@ -17952,6 +18414,7 @@ pub fn drain_pty_events() {
             TIMER_IDLE_SEQ.store(seq, Ordering::Release);
         }
     }
+    ipc_diag_tick();
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -20725,6 +21188,7 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Ok(v) => v,
         Err(e) => return e as i64,
     };
+    arm_ipc_diag_env(&envp);
     let path_str = core::str::from_utf8(path).unwrap_or("");
     // Capture the on-disk exec metadata before reading the image.  The read
     // path repeats the VFS `noexec`/DAC check; this snapshot only supplies
@@ -27229,6 +27693,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             sched::kill_group((*t).tgid, (*t).group_gen, 128 + SIGKILL as i32);
             sched::kill_current_sig(SIGKILL as u8);
         }
+    }
+    if ipc_diag_enabled() && ipc_diag_is_content() {
+        ipc_note_syscall(regs.nr);
     }
     let mut ret: i64 = match unsafe { seccomp_precheck(regs) } {
         Some(v) => v,

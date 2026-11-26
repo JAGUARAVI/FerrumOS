@@ -1,0 +1,893 @@
+ferrum:/# linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0
+linux-spawn: pid 2 started (/disk/bin/wayland-shipped)
+linux-spawn /disk/bin/moz-launch --ferrum-ipcdiag /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default file:///disk/window-page.html
+linux-spawn: pid 3 started (/disk/bin/moz-launch)
+ferrum:/# MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
+MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset
+ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1
+ipc-diag totals send_calls=0 send_bytes=0 send_fds=0 recv_calls=0 recv_bytes=0 recv_fds=0 content_epoll_empty=0
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-BIND client=0 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=0 name=7 interface=wl_subcompositor version=1 id=9
+ipc-diag send pid=3 fd=11 sock=2 bytes=124 fds=1 nb=1 -> 124
+ipc-diag send pid=3 fd=13 sock=4 bytes=124 fds=1 nb=1 -> 124
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=11
+ipc-diag send pid=2 fd=9 sock=5 bytes=16 fds=1 nb=1 -> 16
+ipc-diag send pid=3 fd=12 sock=3 bytes=16 fds=1 nb=1 -> 16
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=16
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=15
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=19
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=20
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=21
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=22
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=23
+WAYLAND-BIND client=0 name=7 interface=wl_subcompositor version=1 id=24
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=25
+WAYLAND-BIND client=0 name=9 interface=wp_fractional_scale_manager_v1 version=1 id=26
+ipc-diag send pid=2 fd=9 sock=5 bytes=16 fds=1 nb=1 -> 16
+ipc-diag send pid=3 fd=12 sock=3 bytes=16 fds=1 nb=1 -> 16
+WAYLAND-CLIENT id=1 fd=11
+WAYLAND-CLIENT-GONE id=1 reason=poll-hup
+ipc-diag send pid=3 fd=58 sock=8 bytes=136 fds=1 nb=1 -> 136
+ipc-diag send pid=3 fd=53 sock=10 bytes=64 fds=1 nb=0 -> 64
+ipc-diag send pid=3 fd=67 sock=16 bytes=832 fds=5 nb=0 -> 832
+ipc-diag send pid=3 fd=53 sock=10 bytes=64 fds=1 nb=0 -> 64
+ipc-diag send pid=3 fd=81 sock=18 bytes=696 fds=4 nb=0 -> 696
+ipc-diag send pid=3 fd=65 sock=14 bytes=4852 fds=2 nb=1 -> 4852
+ipc-diag send pid=3 fd=65 sock=14 bytes=136 fds=1 nb=1 -> 136
+ipc-diag send pid=3 fd=65 sock=14 bytes=1024 fds=13 nb=1 -> 1024
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=2 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag send pid=3 fd=65 sock=14 bytes=124 fds=1 nb=1 -> 124
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=4096 fds=0 eof=0 nb=1
+WAYLAND-CLIENT id=1 fd=11
+WAYLAND-BIND client=1 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=1 name=2 interface=wl_shm version=1 id=5
+WAYLAND-BIND client=1 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
+ipc-diag send pid=3 fd=82 sock=16 bytes=584 fds=1 nb=1 -> 584
+ipc-diag send pid=49 fd=4 sock=20 bytes=124 fds=1 nb=1 -> 124
+WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
+ipc-diag send pid=2 fd=11 sock=21 bytes=16 fds=1 nb=1 -> 16
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=49 fd=14 sock=15 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=49 fd=14 sock=15 bytes=112 fds=0 nb=1 -> 112
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag snapshot t=71772 ms content_leaders=1
+ipc-diag syscall nr=89 count=2
+ipc-diag syscall nr=228 count=68
+ipc-diag syscall nr=232 count=3
+ipc-diag syscall nr=318 count=20
+ipc-diag syscall nr=95 count=2
+ipc-diag syscall nr=4 count=1
+ipc-diag syscall nr=302 count=2
+ipc-diag syscall nr=9 count=28
+ipc-diag clocks total=68 1=65 6=3
+ipc-diag group tgid=49 threads=8 cpu_ticks=2099
+ipc-diag blocked pid=49 tgid=49 name=Web Content state=runnable wake_tick=0 cpu_ticks=2000
+ipc-diag fds pid=49 tgid=49 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=14 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=20 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=72
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=14 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=4 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=15 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=2 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=15 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=15 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=16 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=16 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=memfd id=18 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=460800
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=2 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1048576
+ipc-diag fd=26 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=564248
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=45 kind=unix id=19 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=46 kind=memfd id=16 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=22 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=22 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag send pid=3 fd=65 sock=14 bytes=128 fds=1 nb=1 -> 128
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=128 fds=1 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=49 fd=14 sock=15 bytes=292 fds=0 nb=1 -> 292
+ipc-diag send pid=49 fd=4 sock=20 bytes=36 fds=0 nb=1 -> 36
+ipc-diag recv pid=49 fd=4 sock=20 bytes=12 fds=0 eof=0 nb=1
+WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=160 fds=0 nb=1 -> 160
+ipc-diag recv pid=49 fd=4 sock=20 bytes=16 fds=1 eof=0 nb=1
+ipc-diag epoll_wait pid=49 epfd=15 n=2 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=0
+ipc-diag recv pid=49 fd=14 sock=15 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=128 fds=0 nb=1 -> 128
+ipc-diag memfd_create pid=49 id=20 flags=0xb
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=49 fd=14 sock=15 bytes=292 fds=0 nb=1 -> 292
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=160 fds=0 nb=1 -> 160
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=128 fds=0 nb=1 -> 128
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=49 fd=14 sock=15 bytes=292 fds=0 nb=1 -> 292
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=160 fds=0 nb=1 -> 160
+ipc-diag epoll_wait pid=49 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=49 fd=14 sock=15 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=49 fd=14 sock=15 bytes=128 fds=0 nb=1 -> 128
+ipc-diag recv pid=49 fd=4 sock=20 bytes=16 fds=0 eof=0 nb=1
+ipc-diag recv pid=49 fd=4 sock=20 bytes=28 fds=0 eof=0 nb=1
+ipc-diag send pid=3 fd=65 sock=14 bytes=152 fds=1 nb=1 -> 152
+ipc-diag send pid=3 fd=53 sock=10 bytes=64 fds=1 nb=0 -> 64
+ipc-diag send pid=3 fd=78 sock=28 bytes=832 fds=5 nb=0 -> 832
+ipc-diag send pid=3 fd=76 sock=26 bytes=4852 fds=2 nb=1 -> 4852
+ipc-diag send pid=3 fd=76 sock=26 bytes=136 fds=1 nb=1 -> 136
+ipc-diag send pid=3 fd=76 sock=26 bytes=1024 fds=13 nb=1 -> 1024
+ipc-diag send pid=3 fd=76 sock=26 bytes=124 fds=1 nb=1 -> 124
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=2 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=4096 fds=0 eof=0 nb=1
+WAYLAND-CLIENT id=2 fd=13
+WAYLAND-BIND client=2 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=2 name=2 interface=wl_shm version=1 id=5
+WAYLAND-BIND client=2 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=2 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=2 name=7 interface=wl_subcompositor version=1 id=9
+ipc-diag send pid=83 fd=4 sock=30 bytes=124 fds=1 nb=1 -> 124
+WAYLAND-BIND client=2 name=3 interface=wl_seat version=5 id=11
+ipc-diag send pid=2 fd=13 sock=31 bytes=16 fds=1 nb=1 -> 16
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag recv pid=3 fd=65 sock=14 bytes=4096 fds=0 eof=0 nb=1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=884 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=83 fd=14 sock=27 bytes=112 fds=0 nb=1 -> 112
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=216 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=83 fd=14 sock=27 bytes=292 fds=0 nb=1 -> 292
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=160 fds=0 nb=1 -> 160
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=128 fds=0 nb=1 -> 128
+ipc-diag send pid=83 fd=4 sock=30 bytes=36 fds=0 nb=1 -> 36
+ipc-diag recv pid=83 fd=4 sock=30 bytes=12 fds=0 eof=0 nb=1
+WAYLAND-BIND client=2 name=5 interface=xdg_wm_base version=1 id=16
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag recv pid=83 fd=4 sock=30 bytes=16 fds=1 eof=0 nb=1
+ipc-diag recv pid=83 fd=4 sock=30 bytes=16 fds=0 eof=0 nb=1
+ipc-diag memfd_create pid=83 id=21 flags=0xb
+ipc-diag epoll_wait pid=83 epfd=15 n=2 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=0
+ipc-diag recv pid=83 fd=14 sock=27 bytes=116 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=292 fds=0 nb=1 -> 292
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=160 fds=0 nb=1 -> 160
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=128 fds=0 nb=1 -> 128
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=83 fd=14 sock=27 bytes=292 fds=0 nb=1 -> 292
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=96 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=160 fds=0 nb=1 -> 160
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag recv pid=83 fd=14 sock=27 bytes=160 fds=0 eof=0 nb=1
+ipc-diag send pid=83 fd=14 sock=27 bytes=128 fds=0 nb=1 -> 128
+ipc-diag: trace limit reached for one class; further lines suppressed
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag send pid=3 fd=76 sock=26 bytes=128 fds=1 nb=1 -> 128
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=83 fd=14 sock=27 bytes=128 fds=0 nb=1 -> 128
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=83 fd=14 sock=27 bytes=112 fds=0 nb=1 -> 112
+ipc-diag send pid=83 fd=14 sock=27 bytes=112 fds=0 nb=1 -> 112
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+ipc-diag send pid=83 fd=14 sock=27 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=83 fd=14 sock=27 bytes=264 fds=0 nb=1 -> 264
+ipc-diag send pid=83 fd=14 sock=27 bytes=136 fds=0 nb=1 -> 136
+ipc-diag send pid=83 fd=14 sock=27 bytes=120 fds=0 nb=1 -> 120
+ipc-diag send pid=83 fd=14 sock=27 bytes=148 fds=0 nb=1 -> 148
+ipc-diag send pid=83 fd=14 sock=27 bytes=148 fds=0 nb=1 -> 148
+ipc-diag: trace limit reached for one class; further lines suppressed
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=2 revents=0x1 data=18 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=0
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+Crash Annotation GraphicsCriticalError: |[C0][GFX1]: no fonts - init: 1 fonts: 7 loader: 0 (t=33.79) [GFX1]: no fonts - init: 1 fonts: 7 loader: 0
+WAYLAND-TOPLEVEL client=0 id=44 surface=38 x=16 y=48
+WAYLAND-SUBSURFACE client=0 id=45 surface=27 parent=38 depth=0
+WAYLAND-SUBSURFACE-SYNC client=0 surface=27 sync=0 parent_sync=0
+WAYLAND-SUBSURFACE-POS client=0 surface=27 x=0 y=0
+WAYLAND-PRESENT mode=dirtyfb 1280x800
+WAYLAND-SUBSURFACE client=0 id=51 surface=50 parent=38 depth=0
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-198 y=-198
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+WAYLAND-SUBSURFACE-POS client=0 surface=27 x=26 y=23
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-198 y=-198
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-200 y=-200
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+WAYLAND-SUBSURFACE-SYNC client=0 surface=50 sync=0 parent_sync=0
+ipc-diag totals send_calls=1846 send_bytes=519712 send_fds=70 recv_calls=1870 recv_bytes=519412 recv_fds=70 content_epoll_empty=0
+ipc-diag snapshot t=91777 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=1440
+ipc-diag syscall nr=232 count=45
+ipc-diag syscall nr=318 count=155
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=2
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=154
+ipc-diag clocks total=1440 1=1200 2=2 6=236 7=2
+ipc-diag group tgid=83 threads=17 cpu_ticks=4269
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=4112
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+WAYLAND-SUBSURFACE-POS client=0 surface=50 x=-198 y=-198
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+linux: pid 80 started (/disk/bin/sandbox-status)
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+SANDBOX-PROC pid=8 tgid=49 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1211
+SANDBOX-PROC pid=25 tgid=63 name=ProfilerChild seccomp=2 nnp=1 nspid=1172
+SANDBOX-PROC pid=26 tgid=83 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1219
+SANDBOX-PROC pid=28 tgid=49 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1206
+SANDBOX-PROC pid=29 tgid=49 name=RemVidChild seccomp=2 nnp=0 nspid=1207
+SANDBOX-PROC pid=45 tgid=45 name=Socket Process seccomp=2 nnp=1 nspid=45
+SANDBOX-PROC pid=46 tgid=49 name=ImageIO seccomp=2 nnp=0 nspid=1208
+SANDBOX-PROC pid=48 tgid=45 name=ProfilerChild seccomp=2 nnp=1 nspid=1112
+SANDBOX-PROC pid=49 tgid=49 name=WebExtensions seccomp=2 nnp=1 nspid=49
+SANDBOX-PROC pid=50 tgid=63 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1140
+SANDBOX-PROC pid=54 tgid=45 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1105
+SANDBOX-PROC pid=55 tgid=45 name=IPC I/O Child seccomp=2 nnp=0 nspid=1106
+SANDBOX-PROC pid=56 tgid=45 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1107
+SANDBOX-PROC pid=57 tgid=45 name=Socket Thread seccomp=2 nnp=0 nspid=1108
+SANDBOX-PROC pid=58 tgid=49 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1135
+SANDBOX-PROC pid=61 tgid=49 name=IPC I/O Child seccomp=2 nnp=0 nspid=1137
+SANDBOX-PROC pid=62 tgid=83 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1229
+SANDBOX-PROC pid=63 tgid=63 name=RDD Process seccomp=2 nnp=1 nspid=63
+SANDBOX-PROC pid=64 tgid=49 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1255
+SANDBOX-PROC pid=67 tgid=63 name=IPC I/O Child seccomp=2 nnp=0 nspid=1142
+SANDBOX-PROC pid=68 tgid=49 name=pool-spawner seccomp=2 nnp=0 nspid=1143
+SANDBOX-PROC pid=69 tgid=49 name=gmain seccomp=2 nnp=0 nspid=1144
+SANDBOX-PROC pid=70 tgid=49 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1256
+SANDBOX-PROC pid=71 tgid=49 name=Worker Launcher seccomp=2 nnp=0 nspid=1209
+SANDBOX-PROC pid=72 tgid=49 name=Timer seccomp=2 nnp=0 nspid=1210
+SANDBOX-PROC pid=73 tgid=49 name=ProcessHangMon seccomp=2 nnp=1 nspid=1212
+SANDBOX-PROC pid=74 tgid=49 name=ProfilerChild seccomp=2 nnp=1 nspid=1213
+SANDBOX-PROC pid=75 tgid=83 name=RemVidChild seccomp=2 nnp=0 nspid=1233
+SANDBOX-PROC pid=76 tgid=83 name=ImageIO seccomp=2 nnp=0 nspid=1234
+SANDBOX-PROC pid=79 tgid=49 name=Socket Thread seccomp=2 nnp=0 nspid=1197
+SANDBOX-PROC pid=81 tgid=49 name=HTML5 Parser seccomp=2 nnp=0 nspid=1198
+SANDBOX-PROC pid=83 tgid=83 name=file:// Content seccomp=2 nnp=1 nspid=83
+SANDBOX-PROC pid=86 tgid=83 name=IPC I/O Child seccomp=2 nnp=0 nspid=1221
+SANDBOX-PROC pid=89 tgid=83 name=Worker Launcher seccomp=2 nnp=0 nspid=1235
+SANDBOX-PROC pid=91 tgid=83 name=Timer seccomp=2 nnp=0 nspid=1236
+SANDBOX-PROC pid=96 tgid=83 name=pool-spawner seccomp=2 nnp=0 nspid=1223
+SANDBOX-PROC pid=97 tgid=83 name=gmain seccomp=2 nnp=0 nspid=1224
+SANDBOX-PROC pid=98 tgid=83 name=pool-/disk/fire seccomp=2 nnp=0 nspid=1225
+SANDBOX-PROC pid=99 tgid=83 name=Socket Thread seccomp=2 nnp=0 nspid=1226
+SANDBOX-PROC pid=100 tgid=49 name=JS Watchdog seccomp=2 nnp=0 nspid=1205
+SANDBOX-PROC pid=101 tgid=83 name=HTML5 Parser seccomp=2 nnp=0 nspid=1227
+SANDBOX-PROC pid=102 tgid=83 name=JS Watchdog seccomp=2 nnp=0 nspid=1228
+SANDBOX-PROC pid=104 tgid=49 name=StreamTrans #1 seccomp=2 nnp=1 nspid=1238
+SANDBOX-PROC pid=105 tgid=83 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1239
+SANDBOX-PROC pid=106 tgid=49 name=StreamTrans #2 seccomp=2 nnp=1 nspid=1240
+SANDBOX-PROC pid=107 tgid=49 name=StreamTrans #3 seccomp=2 nnp=1 nspid=1241
+SANDBOX-PROC pid=108 tgid=49 name=StreamTrans #4 seccomp=2 nnp=1 nspid=1242
+SANDBOX-PROC pid=109 tgid=49 name=StreamTrans #5 seccomp=2 nnp=1 nspid=1243
+SANDBOX-PROC pid=110 tgid=49 name=StreamTrans #6 seccomp=2 nnp=1 nspid=1244
+SANDBOX-PROC pid=111 tgid=49 name=StreamTrans #7 seccomp=2 nnp=1 nspid=1245
+SANDBOX-PROC pid=112 tgid=49 name=StreamTrans #8 seccomp=2 nnp=1 nspid=1246
+SANDBOX-PROC pid=113 tgid=83 name=ProcessHangMon seccomp=2 nnp=1 nspid=1247
+SANDBOX-PROC pid=114 tgid=83 name=ProfilerChild seccomp=2 nnp=1 nspid=1248
+SANDBOX-PROC pid=115 tgid=49 name=StreamTrans #9 seccomp=2 nnp=1 nspid=1249
+SANDBOX-PROC pid=116 tgid=49 name=StreamTrans #10 seccomp=2 nnp=1 nspid=1250
+SANDBOX-PROC pid=117 tgid=49 name=StreamTrans #11 seccomp=2 nnp=1 nspid=1251
+SANDBOX-PROC pid=118 tgid=49 name=StreamTrans #12 seccomp=2 nnp=1 nspid=1252
+SANDBOX-PROC pid=119 tgid=49 name=StreamTrans #13 seccomp=2 nnp=1 nspid=1253
+SANDBOX-PROC pid=120 tgid=49 name=StreamTrans #14 seccomp=2 nnp=1 nspid=1254
+SANDBOX-PROC count=59
+linux: pid 80 exited (0)
+linux: pid 80 started (/disk/bin/sandbox-status)
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=18 timeout=-1
+SANDBOX-PROC pid=8 tgid=49 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1211
+SANDBOX-PROC pid=25 tgid=63 name=ProfilerChild seccomp=2 nnp=1 nspid=1172
+SANDBOX-PROC pid=26 tgid=83 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1219
+SANDBOX-PROC pid=28 tgid=49 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1206
+SANDBOX-PROC pid=29 tgid=49 name=RemVidChild seccomp=2 nnp=0 nspid=1207
+SANDBOX-PROC pid=45 tgid=45 name=Socket Process seccomp=2 nnp=1 nspid=45
+SANDBOX-PROC pid=46 tgid=49 name=ImageIO seccomp=2 nnp=0 nspid=1208
+SANDBOX-PROC pid=48 tgid=45 name=ProfilerChild seccomp=2 nnp=1 nspid=1112
+SANDBOX-PROC pid=49 tgid=49 name=WebExtensions seccomp=2 nnp=1 nspid=49
+SANDBOX-PROC pid=50 tgid=63 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1140
+SANDBOX-PROC pid=54 tgid=45 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1105
+SANDBOX-PROC pid=55 tgid=45 name=IPC I/O Child seccomp=2 nnp=0 nspid=1106
+SANDBOX-PROC pid=56 tgid=45 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1107
+SANDBOX-PROC pid=57 tgid=45 name=Socket Thread seccomp=2 nnp=0 nspid=1108
+SANDBOX-PROC pid=58 tgid=49 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1135
+SANDBOX-PROC pid=61 tgid=49 name=IPC I/O Child seccomp=2 nnp=0 nspid=1137
+SANDBOX-PROC pid=62 tgid=83 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1229
+SANDBOX-PROC pid=63 tgid=63 name=RDD Process seccomp=2 nnp=1 nspid=63
+SANDBOX-PROC pid=64 tgid=49 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1255
+SANDBOX-PROC pid=67 tgid=63 name=IPC I/O Child seccomp=2 nnp=0 nspid=1142
+SANDBOX-PROC pid=68 tgid=49 name=pool-spawner seccomp=2 nnp=0 nspid=1143
+SANDBOX-PROC pid=69 tgid=49 name=gmain seccomp=2 nnp=0 nspid=1144
+SANDBOX-PROC pid=70 tgid=49 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1256
+SANDBOX-PROC pid=71 tgid=49 name=Worker Launcher seccomp=2 nnp=0 nspid=1209
+SANDBOX-PROC pid=72 tgid=49 name=Timer seccomp=2 nnp=0 nspid=1210
+SANDBOX-PROC pid=73 tgid=49 name=ProcessHangMon seccomp=2 nnp=1 nspid=1212
+SANDBOX-PROC pid=74 tgid=49 name=ProfilerChild seccomp=2 nnp=1 nspid=1213
+SANDBOX-PROC pid=75 tgid=83 name=RemVidChild seccomp=2 nnp=0 nspid=1233
+SANDBOX-PROC pid=76 tgid=83 name=ImageIO seccomp=2 nnp=0 nspid=1234
+SANDBOX-PROC pid=79 tgid=49 name=Socket Thread seccomp=2 nnp=0 nspid=1197
+SANDBOX-PROC pid=81 tgid=49 name=HTML5 Parser seccomp=2 nnp=0 nspid=1198
+SANDBOX-PROC pid=83 tgid=83 name=file:// Content seccomp=2 nnp=1 nspid=83
+SANDBOX-PROC pid=86 tgid=83 name=IPC I/O Child seccomp=2 nnp=0 nspid=1221
+SANDBOX-PROC pid=89 tgid=83 name=Worker Launcher seccomp=2 nnp=0 nspid=1235
+SANDBOX-PROC pid=91 tgid=83 name=Timer seccomp=2 nnp=0 nspid=1236
+SANDBOX-PROC pid=96 tgid=83 name=pool-spawner seccomp=2 nnp=0 nspid=1223
+SANDBOX-PROC pid=97 tgid=83 name=gmain seccomp=2 nnp=0 nspid=1224
+SANDBOX-PROC pid=98 tgid=83 name=pool-/disk/fire seccomp=2 nnp=0 nspid=1225
+SANDBOX-PROC pid=99 tgid=83 name=Socket Thread seccomp=2 nnp=0 nspid=1226
+SANDBOX-PROC pid=100 tgid=49 name=JS Watchdog seccomp=2 nnp=0 nspid=1205
+SANDBOX-PROC pid=101 tgid=83 name=HTML5 Parser seccomp=2 nnp=0 nspid=1227
+SANDBOX-PROC pid=102 tgid=83 name=JS Watchdog seccomp=2 nnp=0 nspid=1228
+SANDBOX-PROC pid=104 tgid=49 name=StreamTrans #1 seccomp=2 nnp=1 nspid=1238
+SANDBOX-PROC pid=105 tgid=83 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1239
+SANDBOX-PROC pid=106 tgid=49 name=StreamTrans #2 seccomp=2 nnp=1 nspid=1240
+SANDBOX-PROC pid=107 tgid=49 name=StreamTrans #3 seccomp=2 nnp=1 nspid=1241
+SANDBOX-PROC pid=108 tgid=49 name=StreamTrans #4 seccomp=2 nnp=1 nspid=1242
+SANDBOX-PROC pid=109 tgid=49 name=StreamTrans #5 seccomp=2 nnp=1 nspid=1243
+SANDBOX-PROC pid=110 tgid=49 name=StreamTrans #6 seccomp=2 nnp=1 nspid=1244
+SANDBOX-PROC pid=111 tgid=49 name=StreamTrans #7 seccomp=2 nnp=1 nspid=1245
+SANDBOX-PROC pid=112 tgid=49 name=StreamTrans #8 seccomp=2 nnp=1 nspid=1246
+SANDBOX-PROC pid=113 tgid=83 name=ProcessHangMon seccomp=2 nnp=1 nspid=1247
+SANDBOX-PROC pid=114 tgid=83 name=ProfilerChild seccomp=2 nnp=1 nspid=1248
+SANDBOX-PROC pid=115 tgid=49 name=StreamTrans #9 seccomp=2 nnp=1 nspid=1249
+SANDBOX-PROC pid=116 tgid=49 name=StreamTrans #10 seccomp=2 nnp=1 nspid=1250
+SANDBOX-PROC pid=117 tgid=49 name=StreamTrans #11 seccomp=2 nnp=1 nspid=1251
+SANDBOX-PROC pid=118 tgid=49 name=StreamTrans #12 seccomp=2 nnp=1 nspid=1252
+SANDBOX-PROC pid=119 tgid=49 name=StreamTrans #13 seccomp=2 nnp=1 nspid=1253
+SANDBOX-PROC pid=120 tgid=49 name=StreamTrans #14 seccomp=2 nnp=1 nspid=1254
+SANDBOX-PROC count=59
+linux: pid 80 exited (0)
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag epoll_wait pid=83 epfd=15 n=1 revents=0x1 data=14 timeout=-1
+ipc-diag: trace limit reached for one class; further lines suppressed
+WAYLAND-CLIENT id=3 fd=18
+ipc-diag snapshot t=111777 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=3337
+ipc-diag syscall nr=232 count=129
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=165
+ipc-diag clocks total=3337 1=2621 2=2 6=712 7=2
+ipc-diag group tgid=83 threads=16 cpu_ticks=5053
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=4833
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+WAYLAND-BIND client=3 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=3 name=2 interface=wl_shm version=1 id=5
+WAYLAND-BIND client=3 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=3 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=3 name=7 interface=wl_subcompositor version=1 id=9
+ipc-diag snapshot t=131779 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=7696
+ipc-diag syscall nr=232 count=278
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=174
+ipc-diag clocks total=7696 1=6144 2=2 6=1548 7=2
+ipc-diag group tgid=83 threads=18 cpu_ticks=5716
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=5358
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag snapshot t=151782 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=17153
+ipc-diag syscall nr=232 count=750
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=174
+ipc-diag clocks total=17153 1=13237 2=2 6=3912 7=2
+ipc-diag group tgid=83 threads=17 cpu_ticks=6537
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=5862
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag totals send_calls=25956 send_bytes=3363780 send_fds=103 recv_calls=26026 recv_bytes=3363576 recv_fds=103 content_epoll_empty=0
+ipc-diag snapshot t=171782 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=27595
+ipc-diag syscall nr=232 count=1273
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=174
+ipc-diag clocks total=27595 1=21068 2=2 6=6523 7=2
+ipc-diag group tgid=83 threads=17 cpu_ticks=7434
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=6425
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag snapshot t=191789 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=38275
+ipc-diag syscall nr=232 count=1807
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=174
+ipc-diag clocks total=38275 1=29078 2=2 6=9193 7=2
+ipc-diag group tgid=83 threads=17 cpu_ticks=8335
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=6963
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag totals send_calls=60273 send_bytes=6577492 send_fds=103 recv_calls=60343 recv_bytes=6577288 recv_fds=103 content_epoll_empty=0
+ipc-diag snapshot t=211800 ms content_leaders=1
+ipc-diag syscall nr=89 count=8
+ipc-diag syscall nr=228 count=48476
+ipc-diag syscall nr=232 count=2316
+ipc-diag syscall nr=318 count=174
+ipc-diag syscall nr=95 count=4
+ipc-diag syscall nr=4 count=3
+ipc-diag syscall nr=302 count=6
+ipc-diag syscall nr=9 count=174
+ipc-diag clocks total=48476 1=36730 2=2 6=11742 7=2
+ipc-diag group tgid=83 threads=17 cpu_ticks=9214
+ipc-diag blocked pid=83 tgid=83 name=file:// Content state=runnable wake_tick=0 cpu_ticks=7509
+ipc-diag fds pid=83 tgid=83 high_water=256
+ipc-diag fd=0 kind=conin id=0 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=1 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=2 kind=conout id=0 flags=0x1 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=3 kind=pipe-r id=24 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=4 kind=unix id=30 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=5 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=6 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=7 kind=dev id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=8 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=9 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=10 kind=pipe-w id=24 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=11 kind=eventfd id=9 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=12 kind=eventfd id=10 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=13 kind=unix id=6 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=14 kind=unix id=27 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=15 kind=epoll id=7 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=16 kind=pipe-r id=25 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=17 kind=pipe-w id=25 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=18 kind=pipe-r id=26 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=19 kind=file id=0 flags=0x0 off=0 r=1 w=1 hup=0 qbytes=0
+ipc-diag fd=20 kind=pipe-w id=26 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=21 kind=memfd id=17 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=300508
+ipc-diag fd=22 kind=unix id=33 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=23 kind=pipe-r id=3 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=24 kind=pipe-w id=3 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=25 kind=memfd id=41 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=597168
+ipc-diag fd=26 kind=unix id=29 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=27 kind=pipe-r id=5 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=28 kind=pipe-w id=5 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=29 kind=pipe-r id=6 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=30 kind=pipe-w id=6 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=31 kind=memfd id=4 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=7032
+ipc-diag fd=32 kind=pipe-r id=7 flags=0x800 off=0 r=1 w=0 hup=0 qbytes=0
+ipc-diag fd=33 kind=memfd id=5 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=226
+ipc-diag fd=34 kind=memfd id=6 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=6190
+ipc-diag fd=35 kind=memfd id=7 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2172
+ipc-diag fd=36 kind=memfd id=8 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2356
+ipc-diag fd=37 kind=memfd id=9 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=71522
+ipc-diag fd=38 kind=memfd id=10 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=24560
+ipc-diag fd=39 kind=memfd id=11 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=170
+ipc-diag fd=40 kind=memfd id=12 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=2748
+ipc-diag fd=41 kind=memfd id=13 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=1488
+ipc-diag fd=42 kind=memfd id=14 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=25136
+ipc-diag fd=43 kind=memfd id=15 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=11822
+ipc-diag fd=44 kind=memfd id=3 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=182
+ipc-diag fd=46 kind=memfd id=19 flags=0x2 off=0 r=1 w=1 hup=0 qbytes=12096
+ipc-diag fd=47 kind=pipe-r id=27 flags=0x0 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=48 kind=pipe-w id=27 flags=0x0 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag fd=49 kind=pipe-r id=28 flags=0x800 off=0 r=0 w=0 hup=0 qbytes=0
+ipc-diag fd=50 kind=pipe-w id=28 flags=0x800 off=0 r=0 w=1 hup=0 qbytes=0
+ipc-diag snapshot budget exhausted

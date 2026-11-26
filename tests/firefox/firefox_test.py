@@ -70,6 +70,10 @@ WINDOW_PAGE_URL = "file:///disk/window-page.html"
 # "the content process cannot load fonts" from "frames never arrive".
 if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
     WINDOW_PAGE_URL = "file:///disk/window-page-notext.html"
+# Diagnostic only: a page with no text and no font-family at all, to separate
+# "the content process cannot render text" from "no frame reaches the UI".
+if os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1":
+    WINDOW_PAGE_URL = "file:///disk/window-page-minimal.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -821,7 +825,8 @@ WINDOW_SANDBOX_LOG_MARKERS = (
 
 
 def window_launch_cmd(url: str, singleprocess: bool = False,
-                      nosandbox: bool = False, gfxlog: bool = False) -> str:
+                      nosandbox: bool = False, gfxlog: bool = False,
+                      ipcdiag: bool = False) -> str:
     mode = ""
     if singleprocess:
         mode = "--ferrum-singleprocess "
@@ -829,6 +834,8 @@ def window_launch_cmd(url: str, singleprocess: bool = False,
         mode = "--ferrum-no-content-sandbox "
     if gfxlog:
         mode += "--ferrum-gfxlog "
+    if ipcdiag:
+        mode += "--ferrum-ipcdiag "
     return ("linux-spawn /disk/bin/moz-launch " + mode
             + "/disk/firefox/firefox-bin "
             "--no-remote --width 1024 --height 720 "
@@ -856,6 +863,13 @@ elif os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1":
     # logging.  Produces a failing run, but its serial log explains why the
     # content process never renders.
     WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, gfxlog=True)
+elif os.environ.get("FERRUM_FIREFOX_PAGE_IPCDIAG") == "1":
+    # Diagnostic: the default multi-process sandboxed launch, unchanged, with
+    # the kernel's bounded IPC tracing armed through the launcher.  The stage
+    # still fails its pixel proof (the tracing does not change behaviour); its
+    # serial log answers "did the parent send, and what is the child parked
+    # on?".  Never a gate pass.
+    WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL, ipcdiag=True)
 else:
     WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL)
 WINDOW_COMPOSITOR_CMD = (
@@ -1554,7 +1568,8 @@ def run_window_stage(image: str, timeout: float,
         diag_single = os.environ.get("FERRUM_FIREFOX_PAGE_SINGLEPROCESS") == "1"
         diag_nosandbox = os.environ.get("FERRUM_FIREFOX_PAGE_NOSANDBOX") == "1"
         diag_gfxlog = os.environ.get("FERRUM_FIREFOX_PAGE_GFXLOG") == "1"
-        if (diag_single or diag_nosandbox or diag_gfxlog) and page:
+        diag_ipcdiag = os.environ.get("FERRUM_FIREFOX_PAGE_IPCDIAG") == "1"
+        if (diag_single or diag_nosandbox or diag_gfxlog or diag_ipcdiag) and page:
             # Diagnostic-only: the pre-e10s fallback has no content process,
             # so it cannot carry the sandbox proof.  Never a gate pass.
             report["sandbox"] = {"claim": False,
@@ -1622,7 +1637,8 @@ def run_window_stage(image: str, timeout: float,
                                "before the page pixels appeared")
             try:
                 if page:
-                    if os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1":
+                    if (os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1"
+                            or os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1"):
                         # Diagnostic-only fixture: colour blocks, no text.
                         proof = window_page_blocks_proof(ppm_path, top["rect"])
                     else:

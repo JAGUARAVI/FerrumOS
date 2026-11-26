@@ -38,6 +38,7 @@ int main(int argc, char **argv)
     int singleprocess = 0;
     int nosandbox = 0;
     int gfxlog = 0;
+    int ipcdiag = 0;
     /* Diagnostic-only render fallback.  The about:blank and local-page gates
      * both use the default multi-process, sandboxed path; the page gate fails
      * if this flag is present because it must prove the live content-process
@@ -54,6 +55,11 @@ int main(int argc, char **argv)
      * that never starts a renderer says why. */
     if (argi < argc && strcmp(argv[argi], "--ferrum-gfxlog") == 0) {
         gfxlog = 1;
+        argi++;
+    }
+    /* Diagnostic only: arm the kernel's bounded Linux IPC tracing. */
+    if (argi < argc && strcmp(argv[argi], "--ferrum-ipcdiag") == 0) {
+        ipcdiag = 1;
         argi++;
     }
     if (argi >= argc) {
@@ -128,6 +134,17 @@ int main(int argc, char **argv)
     put("MOZ_DISABLE_GPU_PROCESS", "1");
     put("MOZ_CRASHREPORTER_DISABLE", "1");
     put("MOZ_SANDBOX_LOGGING", "1");
+    /* Diagnostic only, never used by a gate: --ferrum-ipcdiag turns on the
+     * kernel's bounded IPC tracing (FERRUM_LINUX_IPC_DIAG), so a failing run
+     * says whether the UI process ever sent the content process its first
+     * message and what the child is parked on.  The variable is explicitly
+     * unset otherwise so an inherited value can never arm tracing under a
+     * gate. */
+    if (ipcdiag) {
+        put("FERRUM_LINUX_IPC_DIAG", "1");
+    } else {
+        drop("FERRUM_LINUX_IPC_DIAG");
+    }
     if (gfxlog) {
         put("MOZ_LOG", "WebRender:5,gfxConfig:5,Compositor:5,GFX:4");
         /* The content sandbox only permits writes under /tmp/cache/, so the

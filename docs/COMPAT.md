@@ -258,11 +258,56 @@ kernel does not implement; level 3 is the highest real level demonstrated.
 The kernel's Firefox environment still forces single-process for the
 direct/headless path and does not disable the content sandbox.
 
+#### Where the multi-process local page stops (measured 2026-11-26)
+
+An earlier reading of this blocker was "the content process parks in `poll`
+right after binding the Wayland globals, so either the parent never sends the
+first `PBrowser` message or the child never notices".  The gated kernel
+tracing below **disproves** that: the child is not parked and the transports
+are not idle.  Measured on the default multi-process, level-3 launch
+(`FERRUM_FIREFOX_PAGE_IPCDIAG=1`, evidence in
+`tests/firefox/evidence-2026-11-26/`):
+
+| Observation | Measured value |
+|---|---|
+| content leader state at every 20 s snapshot | `runnable`, never sleeping |
+| content thread-group CPU | ~8,300 CPU ticks / 20 s (~42% of the core) |
+| content `epoll_wait` returns with 0 events | 0 |
+| content `memfd_create` | 2 |
+| content `recvmsg` / `sendmsg` | 66 / 23 traced, plus fd-bearing messages |
+| content fds received through `SCM_RIGHTS` | yes (`fds=1` recv) |
+| boot-wide `sendmsg`/`recvmsg` totals at 200 s | 60,273 / 60,343, 103 fds each way |
+| largest payload in either direction | 4,852 bytes |
+| largest content memfd | 597,168 bytes |
+| content `clock_gettime` | ~11,000 per 20 s (~565/s, `CLOCK_MONOTONIC`/`BOOTTIME`) |
+| QMP pixels in the content area | 0 red / 0 green / 0 blue |
+
+So the content process is alive, scheduled, exchanging IPC in both directions,
+receiving descriptors, and creating memfds — but it never allocates a
+framebuffer-sized shared surface (1128x861x4 is ~3.9 MiB; the largest memfd is
+0.6 MiB) and never sends a display list or frame larger than 4 KiB.  The UI
+process keeps committing its own blank buffer, so the missing link is a
+*content-side* render product, not emption or wake-up.  Note also that
+`[GFX1]: no fonts - init: 1 fonts: 7 loader: 0` appears in every page-loading
+run (including the passing single-process control) and a newer font-free
+fixture (`window-page-minimal.html`, no text and no `font-family`) also paints
+0 pixels, so font loading is not the discriminator either.
+
+Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
+(`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
+traces, per-content syscall and clock histograms, and a stalled-content fd
+dump; off by default), `tests/firefox/evidence-2026-11-26/`, and
+`tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's
+exact `EPOLLIN|EPOLLRDHUP|EPOLLET` AF_UNIX registration does wake correctly in
+this kernel.  This is a precise negative result: the remaining work is the
+content renderer's surface/shared-memory allocation path, not IPC.
+
 Evidence: `compat/firefox/stage-profile.py`, `compat/firefox/make_image.py`,
 `tests/firefox/firefox_test.py` (`nss` stage, `host_firefox_nss_proof`),
 `tests/firefox/evidence-2026-11-23-nss.txt`,
-`tests/firefox/evidence-2026-11-23.txt` and
-`tests/firefox/evidence-2026-11-25-sandbox/`.
+`tests/firefox/evidence-2026-11-23.txt`,
+`tests/firefox/evidence-2026-11-25-sandbox/` and
+`tests/firefox/evidence-2026-11-26/`.
 
 ### Firefox launcher
 

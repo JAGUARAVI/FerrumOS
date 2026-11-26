@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FerrumOS minimal paint probe</title>
+<style>
+  /* Minimal paint probe.  Three absolutely-positioned divs with no text and
+     no font-family: nothing in this document requires a font, a stylesheet
+     fetch or the network.  If a content process cannot get these three
+     rectangles to the compositor then the blocker is frame transport, not
+     text/font handling; if it does paint, the font path is the blocker. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ffffff;
+  }
+  #r, #g, #b {
+    position: absolute;
+    top: 30%;
+    width: 30%;
+    height: 60%;
+  }
+  #r { left: 2%;  background: #d00000; }
+  #g { left: 35%; background: #00a000; }
+  #b { left: 68%; background: #0000d0; }
+  #band {
+    position: absolute;
+    top: 2%;
+    left: 2%;
+    width: 96%;
+    height: 24%;
+    background: #ffffff;
+  }
+</style>
+</head>
+<body>
+<div id="band"></div>
+<div id="r"></div>
+<div id="g"></div>
+<div id="b"></div>
+</body>
+</html>
