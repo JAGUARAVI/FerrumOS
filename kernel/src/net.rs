@@ -151,7 +151,7 @@ const TCP_MSS: usize = 1200;
 /// 96 KiB is advertised as a 49,152 field with shift 1, which is 98,304 bytes
 /// of in-flight allowance.  A peer that never sends a window-scale option gets
 /// the shrinking 32 KiB logical window below instead.
-const SOCK_RX: usize = 96 * 1024;
+pub const SOCK_RX: usize = 96 * 1024;
 /// Receive-window shift offered in SYN/SYN-ACK (RFC 7323 caps the value at 14).
 /// `SOCK_RX >> TCP_RCV_SCALE` (`98304 >> 1 = 49152`) fits the 16-bit field, so
 /// the whole ring can be advertised without ever overstating free space.
@@ -183,7 +183,7 @@ const TCP_FIN_WAIT2_MS: u32 = 60_000;
 /// Unacknowledged TCP send queue.  `send(2)` accepts data while this much is
 /// queued and reports a short write beyond it; the rows are retransmitted from
 /// here, so no separate retransmit buffer is needed.
-const TCP_SNDBUF: usize = 24 * 1024;
+pub const TCP_SNDBUF: usize = 24 * 1024;
 /// Segment records covering the send queue.  A record describes a transmitted
 /// byte range; the payload itself stays in `Socket::snd_buf`.
 const TCP_SND_SEGS: usize = TCP_SNDBUF / TCP_MSS + 4;

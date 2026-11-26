@@ -167,6 +167,12 @@ def main() -> int:
         transcript += strip(out)
         if "SOCKPOLL-OK" not in strip(out):
             failures.append(f"probe did not report SOCKPOLL-OK:\n{strip(out)[-1000:]}")
+        # SO_RCVBUF/SO_SNDBUF must report the real buffers, not a hardcoded
+        # 8192: the receive ring is 96 KiB and a caller sizes reads from this.
+        if "SOCKPOLL-BUF-Ok" not in strip(out):
+            failures.append(
+                "probe: getsockopt(SO_RCVBUF/SO_SNDBUF) did not report the "
+                f"real buffers:\n{strip(out)[-1000:]}")
         if not re.search(r"linux: pid \d+ exited \(0\)", strip(out)):
             failures.append("probe did not exit 0")
         if "POLLOUT" not in strip(out) or "POLLIN" not in strip(out):

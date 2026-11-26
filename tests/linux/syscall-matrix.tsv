@@ -56,7 +56,7 @@
 52	getpeername	3	live	sys_getpeername(regs)	ipc.c	direct:ipc.c;required-headless	
 53	socketpair	4	live	sys_socketpair(regs)	abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,xproc_memfd.c	direct:abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,xproc_memfd.c;required-headless	
 54	setsockopt	5	live	sys_setsockopt(regs)	ipc.c	direct:ipc.c;required-headless	
-55	getsockopt	5	live	sys_getsockopt(regs)	ipc.c,perm_probe.c	direct:ipc.c,perm_probe.c;required-headless	
+55	getsockopt	5	live	sys_getsockopt(regs)	ipc.c,perm_probe.c,socket_poll_probe.c	direct:ipc.c,perm_probe.c,socket_poll_probe.c;required-headless	
 56	clone	5	live	sys_clone(regs)	process.c	direct:process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
 57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0, false) }	-	-	
 58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0, false) }	-	-	

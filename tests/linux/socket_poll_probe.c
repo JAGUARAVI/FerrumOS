@@ -27,6 +27,32 @@ int main(int argc, char **argv) {
         perror("socket");
         return 3;
     }
+
+    // SO_RCVBUF/SO_SNDBUF must report the buffers the socket really has.
+    // They used to be a hardcoded 8192 for both, while the receive ring is
+    // 96 KiB and the TCP send queue is 24 KiB, so a caller sizing its reads
+    // from getsockopt(SO_RCVBUF) under-read by more than 10x.
+    {
+        int rcv = 0, snd = 0;
+        socklen_t rl = sizeof(rcv), sl = sizeof(snd);
+        if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, &rl) != 0) {
+            printf("SOCKPOLL-FAIL getsockopt SO_RCVBUF errno=%d\n", errno);
+            return 30;
+        }
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, &sl) != 0) {
+            printf("SOCKPOLL-FAIL getsockopt SO_SNDBUF errno=%d\n", errno);
+            return 31;
+        }
+        if (rcv <= 65536) {
+            printf("SOCKPOLL-FAIL SO_RCVBUF=%d, not the real 96 KiB ring\n", rcv);
+            return 32;
+        }
+        if (snd < 8192 || snd > (1 << 20)) {
+            printf("SOCKPOLL-FAIL SO_SNDBUF=%d, not the real send queue\n", snd);
+            return 33;
+        }
+        printf("SOCKPOLL-BUF-Ok rcv=%d snd=%d\n", rcv, snd);
+    }
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;

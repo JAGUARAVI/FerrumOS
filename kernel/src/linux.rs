@@ -11782,8 +11782,19 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                 }
                 SO_LINGER => 8,
                 SO_RCVTIMEO | SO_SNDTIMEO => 16,
-                SO_SNDBUF | SO_RCVBUF => {
-                    out[0..4].copy_from_slice(&8192i32.to_le_bytes());
+                // Report the buffers the socket really has.  This used to be a
+                // hardcoded 8192 for both, while the receive ring is 96 KiB and
+                // the TCP send queue 24 KiB, so a caller sizing its reads from
+                // `getsockopt(SO_RCVBUF)` under-read by an order of magnitude.
+                // Linux doubles these values to account for per-buffer
+                // bookkeeping; a program that compares them only needs the
+                // real figure, so report it directly.
+                SO_SNDBUF => {
+                    out[0..4].copy_from_slice(&(crate::net::TCP_SNDBUF as i32).to_le_bytes());
+                    4
+                }
+                SO_RCVBUF => {
+                    out[0..4].copy_from_slice(&(crate::net::SOCK_RX as i32).to_le_bytes());
                     4
                 }
                 _ => return ENOPROTOOPT as i64,
