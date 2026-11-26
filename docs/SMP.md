@@ -198,8 +198,12 @@ Evidence: `kernel/src/smp.rs` (`PerCpu`, `this_cpu`, `set_gs_base`,
 
 The data structures are shared by all CPUs:
 
-- `TASKS[128]` is a static array. A slot is recycled after `reap`; the slot
-  index is the PID.
+- `TASKS[320]` is a static array (~480 KiB of `.bss`; 1536 bytes per slot).
+  A slot is recycled after `reap`; the slot index is the PID for native and
+  kernel tasks, and a Linux thread's TID is a separate counter above
+  `MAX_TASKS` so it cannot collide with a recycled slot. `vmm::MAX_TASKS` is
+  an alias of `sched::MAX_TASKS` and sizes `PCID_SLOTS` and the kernel-stack
+  window; the two must always move together.
 - One global run queue: 32 priority FIFO lists plus a 32-bit ready bitmap.
   Every online CPU may take any task it is eligible to run.
 - `Task.pinned_cpu`: `-1` = any CPU (kernel threads), otherwise a fixed CPU.
@@ -246,6 +250,59 @@ CPU is online: `t` = timer interrupts observed, `w` = interrupts while a
 non-idle task was current, `s` = completed context switches, `p` = last PID
 selected. It also prints cumulative TLB shootdowns/acks/timeouts and the ready
 queue depth.
+
+### Zombie reclamation and reparenting
+
+A scheduler slot is only recyclable once no task can observe it. Two rules
+ensure a zombie does not outlive that point:
+
+- **Reparenting.** When the last thread of a process exits — normal
+  `exit_group`, a fatal signal, `kill`, or `terminate` — `sched` moves every
+  child whose `parent` names that process to the boot reaper (`ksh`, recorded
+  in `REAPER_SLOT` when `init` creates it). The child's `orphaned` flag is set.
+  Live children keep running; they simply acquire a new `ppid`. The parent
+  identity is `(slot, parent_gen)`, not the slot alone: `parent_gen` is the
+  parent's `group_gen` at spawn time, so a task that lands in a recycled slot
+  never inherits another process's zombies. Before this, a dying parent left
+  its children pointing at a slot that would later hold an unrelated task, and
+  nothing collected them — the leak that filled the 128-slot table during a
+  Firefox session (124 live, highest PID 127, content process `state=5`).
+- **A periodic sweep.** `on_tick` sets `SWEEP_DUE` at most every
+  `SWEEP_INTERVAL_MS` (250 ms). The pass itself runs in `schedule()`
+  (`run_due_sweep`), never in the timer interrupt and never from the shell
+  prompt, because `reap` tears down page tables and runs a TLB shootdown.
+  Each pass releases at most `SWEEP_BATCH = 32` slots, so the code is bounded
+  at the interrupt-adjacent boundary and the sustained drain rate is
+  128 slots/s.
+
+The sweep releases a zombie only when **no live parent can still `wait4` it**:
+`orphaned == 0` and a matching live `(parent, parent_gen)` means the zombie is
+skipped, however old it is (Linux semantics — a parent may wait arbitrarily
+late and must see the real exit status). Otherwise the slot is uncollectable:
+its parent exited, was SIGKILLed, or its slot was recycled. Such a zombie is
+held for `ORPHAN_GRACE_MS` (10 s) so a late `ps` still sees it, and released
+immediately once the table is ≥75% full (`SWEEP_PRESSURE_PCT`). Spawn paths
+also call `reclaim_for_spawn` before taking `SCHED_LOCK`, so a fast fork storm
+cannot be refused while the table holds only uncollectable zombies. Every
+release prints one line:
+
+```text
+sched: zombie sweep reclaimed 32 slot(s) (used=208 max=320 swept=32 alloc-fail=0)
+```
+
+A failed allocation names its cause instead of surfacing as a bare `ENOMEM`:
+
+```text
+sched: no free task slot (native fork: used=320 max=320 swept=0 orphans=0 fail=1)
+```
+
+Only the group leader is waitable, so `CLONE_THREAD` siblings are excluded
+from the sweep; `reap_dead_threads` owns those slots. `wait4` semantics are
+unchanged: the sweep never touches a zombie a live parent can still collect,
+and `finalize_reap` (the `exited (-1)` regression guard) is not on this path.
+
+Evidence: `kernel/src/sched.rs` (`reparent_children`, `sweep_zombies_once`,
+`run_due_sweep`, `reclaim_for_spawn`, `report_slot_exhaustion`).
 
 ### Kernel-stack reuse
 
@@ -392,6 +449,21 @@ Evidence: `Makefile` (`test-smp`, `SMP_CPUS`, `SMP_REGRESS`),
   INIT/SIPI timeout is adequate. No physical-hardware validation is claimed.
 - **The shell's `cpuinfo` trailer is stale:** it ends with `scheduler online:
   1 BSP`; the boot `scheduler: ... N CPU(s) online` line and `smp: t=` are authoritative.
+- **The task table is a fixed 320-slot `.bss` array, not RAM-derived.** Linux
+  derives `threads-max` from memory; FerrumOS does not, so one application
+  with hundreds of threads can still starve every other one. The sweep bounds
+  the *zombie* half of that pressure, not the live half. `SYS_PS` and
+  `SysInfo.tasks` also cap their snapshot at 64/128 entries, so a `ps` on a
+  full table shows a truncated view (the kernel log has the real counts).
+- **Orphan reclamation assumes the reaper never exits.** `ksh` is the boot
+  reaper and is not killable (`kill` rejects `id <= 1`, the shell is pinned,
+  and there is no `exec` of it). If a future init could exit, its zombies
+  would need a reaper chain.
+- **`ORPHAN_GRACE_MS` is policy, not a POSIX guarantee.** A zombie whose
+  parent is alive is never swept; an orphan is readable for 10 s (or less
+  under ≥75% pressure). Linux keeps orphans until `wait4`; here only the
+  boot reaper could ever collect them, and it does not `wait4` arbitrary
+  children.
 
 Evidence: `kernel/src/smp.rs` (`MAX_APS`, `init`, `ap_main`),
 `kernel/src/apic.rs`, `kernel/src/ioapic.rs`, `kernel/src/sched.rs`

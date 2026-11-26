@@ -28,6 +28,63 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// `ALIAS_BASE`.
 pub const MAX_TASKS: usize = 320;
 
+/// Scheduler slot of the boot reaper.  A task whose parent exits is
+/// reparented here, so no zombie is ever stranded behind a dead parent.
+///
+/// This is *not* hardcoded to slot 1: with SMP the first four slots are the
+/// per-CPU idle tasks, so the boot shell lands in slot 4 on a 4-CPU guest.
+/// `sched::init` records the slot of `ksh` here after creating it; `0` means
+/// no reaper yet (before `init`, no user task can exist).
+pub const NO_REAPER: u32 = 0;
+static REAPER_SLOT: AtomicU32 = AtomicU32::new(NO_REAPER);
+
+/// The current boot reaper slot, or `NO_REAPER`.
+pub fn reaper_pid() -> u32 {
+    REAPER_SLOT.load(Ordering::Acquire)
+}
+
+/// How long an uncollectable zombie stays waitable before the sweep releases
+/// its slot.
+///
+/// This is a policy bound, not a `wait4` timeout: a zombie whose parent is
+/// alive and matches it is *never* swept, however old it is, because that
+/// parent may still call `wait4` and must see the real exit status.  The
+/// value only bounds how long a slot that no task can ever collect is kept so
+/// a late `ps`/diagnostic can still read the status.  Under slot pressure the
+/// grace collapses to zero (`SWEEP_PRESSURE_PCT`) so the table cannot fill
+/// with uncollectable zombies at any orphan rate.
+pub const ORPHAN_GRACE_MS: u64 = 10_000;
+
+/// Slot occupancy at which the sweep stops honouring `ORPHAN_GRACE_MS` and
+/// reclaims every uncollectable zombie it finds: `used * 100 >= max * 75`.
+/// Percent, so the comparison stays integer-only.
+const SWEEP_PRESSURE_PCT: usize = 75;
+
+/// Sweep cadence.  One pass every 250 ms, each releasing at most
+/// `SWEEP_BATCH` slots: a sustained drain of 128 slots/s.  That is
+/// deliberately faster than the observed leak (the 128-slot table took a
+/// whole Firefox session to fill), so occupancy cannot ratchet upward even
+/// while the shell is blocked inside a long `run`.
+const SWEEP_INTERVAL_MS: u32 = 250;
+const SWEEP_BATCH: usize = 32;
+
+/// Enables the periodic sweep.  Set by `init` once the task table and PIT are
+/// usable, so a tick during early boot cannot walk a half-initialised table.
+static SWEEP_ENABLED: AtomicBool = AtomicBool::new(false);
+/// PIT milliseconds of the last completed sweep pass (0 = never).
+static LAST_SWEEP_MS: AtomicU32 = AtomicU32::new(0);
+/// Set by the timer tick when a pass is due; consumed by `schedule`.
+static SWEEP_DUE: AtomicBool = AtomicBool::new(false);
+/// Cumulative zombies reclaimed by the periodic sweep since boot.
+static SWEEP_RECLAIMED: AtomicU32 = AtomicU32::new(0);
+/// Cumulative sweep reclaims whose parent identity was gone (a strict subset
+/// of `SWEEP_RECLAIMED`, split so both causes are observable).
+static SWEEP_ORPHANS: AtomicU32 = AtomicU32::new(0);
+/// Set while a pass runs so a second CPU cannot duplicate it.
+static SWEEP_BUSY: AtomicBool = AtomicBool::new(false);
+/// Number of failed slot allocations since boot (diagnostics).
+static SLOT_FAILURES: AtomicU32 = AtomicU32::new(0);
+
 // The descriptor table lives in its own file but is declared here so the
 // scheduler owns the task-side lifecycle helpers (`task_fdtable`,
 // `share_fd_table`, `inherit_fd_table`, `close_task_fds`).
@@ -253,6 +310,11 @@ pub struct Task {
     /// POSIX session id (0 for kernel/native tasks; a Linux task spawned by
     /// the shell starts in its own session).
     pub session: u32,
+    /// `group_gen` of the parent slot at spawn time.  A slot id alone is not
+    /// a parent identity: the slot is recycled after `reap`, and without this
+    /// value a new task that landed in the old parent's slot would inherit
+    /// zombie children it never created (and never wait for).
+    pub parent_gen: u32,
     /// Signal that stopped this task (0 while running).
     pub stop_sig: u8,
     /// 1 until the stopped state has been reported to the parent by wait4.
@@ -260,7 +322,16 @@ pub struct Task {
     /// 1 once the task resumed from SIGCONT and the parent has not yet seen
     /// the WIFCONTINUED event.
     pub cont_unreported: u8,
+    /// 1 when this task's real parent exited and it was reparented to the
+    /// boot reaper (`REAPER_PID`).  Such a zombie has no collector, so the
+    /// periodic sweep may release its slot after `ORPHAN_GRACE_MS`.  A real
+    /// child of pid 1 keeps 0 and is never swept.
+    pub orphaned: u8,
     pub _pad7: u8,
+    /// PIT milliseconds when this task became `TASK_ZOMBIE` (0 while live).
+    /// The sweep uses it for the bounded "nobody ever collected this" grace
+    /// period; it is also the observable age reported by `ps`.
+    pub zombie_since: u64,
     /// UNIX DAC credentials (uid/gid families, supplementary groups, umask).
     pub cred: crate::cred::Cred,
     /// Linux termination signal, 0 when the task exited normally.
@@ -353,10 +424,13 @@ impl Task {
             group_gen: 0,
             pgid: 0,
             session: 0,
+            parent_gen: 0,
             stop_sig: 0,
             stop_unreported: 0,
             cont_unreported: 0,
+            orphaned: 0,
             _pad7: 0,
+            zombie_since: 0,
             cred: crate::cred::Cred::ROOT,
             exit_sig: 0,
             vfork_done: 0,
@@ -921,6 +995,11 @@ pub unsafe fn schedule() {
     // PTY hangup events are produced from descriptor teardown, which may run
     // under SCHED_LOCK.  Deliver the SIGHUP/SIGCONT work here, outside it.
     crate::linux::drain_pty_events();
+    // Reclaim zombies whose parent can never collect them.  This runs at a
+    // schedulable safe point next to `reap_dead_threads`, never from the shell
+    // prompt, so a browser's orphaned children cannot pin the table while the
+    // shell is blocked inside `run`.  One bounded batch per pass.
+    run_due_sweep();
     let flags = cpu::save_and_disable();
     if !ready() {
         cpu::restore_flags(flags);
@@ -1144,6 +1223,11 @@ fn wake_sleepers() {
 pub fn on_tick(frame: &mut TrapFrame) {
     drain_deferred_wakes();
     wake_sleepers();
+    // Arm the periodic zombie sweep.  This only sets a flag; the pass runs at
+    // the next `schedule()` safe point because releasing a slot tears down
+    // page tables and runs a TLB shootdown, which must not happen in the timer
+    // interrupt with the interrupted task's locks still held.
+    request_sweep_if_due();
     if !ready() {
         return;
     }
@@ -1182,6 +1266,43 @@ unsafe fn alloc_slot() -> Option<usize> {
         }
     }
     None
+}
+
+/// `alloc_slot` with a diagnostic on failure.
+///
+/// Every user-visible spawn goes through this: a bare `None` used to surface
+/// only as ENOMEM, which is how the Firefox content process died with 1.5 GiB
+/// free and no kernel message.  Printing here covers the Linux fork, clone,
+/// native fork, native thread and native spawn paths without each having to
+/// remember to report.
+unsafe fn alloc_slot_or_report(what: &str) -> Option<usize> {
+    match alloc_slot() {
+        Some(s) => Some(s),
+        None => {
+            let used = TASKS.iter().filter(|t| t.used != 0).count();
+            report_slot_exhaustion(what, used);
+            None
+        }
+    }
+}
+
+/// `alloc_kstack` with a diagnostic on failure.  A slot without a stack is
+/// still a failed spawn; report it separately from table exhaustion so the
+/// log names the real resource.
+unsafe fn alloc_kstack_or_report(what: &str) -> Option<(usize, u64)> {
+    match alloc_kstack() {
+        Some(v) => Some(v),
+        None => {
+            let used = TASKS.iter().filter(|t| t.used != 0).count();
+            crate::kprintln!(
+                "sched: no free kernel stack ({}: used={} max={})",
+                what,
+                used,
+                MAX_TASKS
+            );
+            None
+        }
+    }
 }
 
 unsafe fn alloc_kstack() -> Option<(usize, u64)> {
@@ -1304,6 +1425,14 @@ unsafe fn init_task(
     (*t).cwd = 0;
     (*t).cwd_gen = 0;
     (*t).parent = parent;
+    (*t).parent_gen = 0;
+    if parent != 0 {
+        if let Some(p) = task_mut(parent) {
+            (*t).parent_gen = (*p).group_gen;
+        }
+    }
+    (*t).orphaned = 0;
+    (*t).zombie_since = 0;
     (*t).kill = 0;
     (*t).used = 1;
     (*t).ticks_left = quantum;
@@ -1665,11 +1794,12 @@ pub unsafe fn create_kernel_on(
     quantum: u32,
     cpu: i8,
 ) -> Option<u32> {
+    reclaim_for_spawn();
     let slot;
     {
         let _g = SCHED_LOCK.lock();
-        slot = alloc_slot()?;
-        let (kslot, top) = alloc_kstack()?;
+        slot = alloc_slot_or_report("kernel task")?;
+        let (kslot, top) = alloc_kstack_or_report("kernel task")?;
         let t = init_task(slot, name, priority, quantum, 0, false);
         (*t).kstack_slot = kslot as u16;
         (*t).kernel_stack_top = top;
@@ -1704,11 +1834,12 @@ pub unsafe fn create_user(
     argc: u64,
     argv: u64,
 ) -> Option<u32> {
+    reclaim_for_spawn();
     let slot;
     {
         let _g = SCHED_LOCK.lock();
-        slot = alloc_slot()?;
-        let (kslot, top) = alloc_kstack()?;
+        slot = alloc_slot_or_report("native spawn")?;
+        let (kslot, top) = alloc_kstack_or_report("native spawn")?;
         // Shared CLONE_VM address spaces bump the PCID refcount; a new PML4
         // gets a fresh nonzero tag.  A failure is a resource limit.
         let Some(pcid) = vmm::pcid_assign(pml4) else {
@@ -1819,11 +1950,12 @@ pub unsafe fn create_user_frame(
     quantum: u32,
     parent: u32,
 ) -> Option<u32> {
+    reclaim_for_spawn();
     let slot;
     {
     let _g = SCHED_LOCK.lock();
-    slot = alloc_slot()?;
-    let (kslot, top) = alloc_kstack()?;
+    slot = alloc_slot_or_report("fork")?;
+    let (kslot, top) = alloc_kstack_or_report("fork")?;
     let Some(pcid) = vmm::pcid_assign(pml4) else {
         discard_kstack(kslot);
         return None;
@@ -1948,15 +2080,19 @@ pub unsafe fn create_native_fork(
         fdtable::copy_for_fork((*src).fdtable)
     };
     let table = table?;
+    // Reclaim uncollectable zombies before taking the lock, so a fork storm
+    // cannot be refused while the table is full of orphans a dead parent
+    // already abandoned.  Must run outside `SCHED_LOCK`.
+    reclaim_for_spawn();
     let slot;
     {
         let _g = SCHED_LOCK.lock();
-        let Some(s) = alloc_slot() else {
+        let Some(s) = alloc_slot_or_report("native fork") else {
             fdtable::put(table);
             return None;
         };
         slot = s;
-        let Some((kslot, top)) = alloc_kstack() else {
+        let Some((kslot, top)) = alloc_kstack_or_report("native fork") else {
             fdtable::put(table);
             return None;
         };
@@ -2033,16 +2169,17 @@ pub unsafe fn create_native_thread(
         Some(t)
     };
     let table = table?;
+    reclaim_for_spawn();
     let slot;
     let tid;
     {
         let _g = SCHED_LOCK.lock();
-        let Some(s) = alloc_slot() else {
+        let Some(s) = alloc_slot_or_report("native thread") else {
             fdtable::put(table);
             return None;
         };
         slot = s;
-        let Some((kslot, top)) = alloc_kstack() else {
+        let Some((kslot, top)) = alloc_kstack_or_report("native thread") else {
             fdtable::put(table);
             return None;
         };
@@ -2176,8 +2313,17 @@ pub unsafe fn init() {
     // The shell manipulates VFS/console/driver state that is not generally
     // SMP-safe, so it is BSP-pinned.  Only the explicit SMP stress workers
     // (created below) are allowed to run on application processors.
-    let _ = create_kernel_on("ksh", crate::shell::run, 5, 10, 0)
+    let shell_pid = create_kernel_on("ksh", crate::shell::run, 5, 10, 0)
         .expect("shell task");
+    // The shell is the boot reaper (pid 1 on a single-CPU guest, a later slot
+    // with SMP because idle tasks occupy the first slots).  Record the pid
+    // `create_kernel_on` returned: `current_pid()` here is the *idle* task,
+    // which is not the reaper.  An exiting process reparents its children
+    // here instead of leaving them pointing at a dead slot.
+    REAPER_SLOT.store(shell_pid, Ordering::Release);
+    // Zombie reclamation is armed only now: before this point tasks cannot
+    // exit and a sweep would walk a table that is still being filled in.
+    SWEEP_ENABLED.store(true, Ordering::Release);
     // Low-priority, BSP-pinned polled network task: RX drain, TX reclaim,
     // 250 ms link sampling/debounce and the post-boot link-up DHCP hook.
     if crate::net::present() {
@@ -2359,9 +2505,15 @@ pub unsafe fn task_exit(code: i32) -> ! {
         (*t).exit_code = code;
         (*t).wait_kind = WAIT_NONE;
         (*t).vfork_done = 1;
+        stamp_zombie(t);
     }
     if (*t).thread == 0 {
         let parent = (*t).parent;
+        // POSIX reparenting: this process is gone, so its children belong to
+        // the boot reaper.  This runs *before* the parent is woken: once it
+        // wakes, `wait4` may reap this slot and hand it to a new task, and any
+        // child still pointing here would then name an unrelated process.
+        reparent_children((*t).tgid, (*t).group_gen);
         wake_parent(parent);
     } else if (*t).abi == 0 {
         // Wake the group leader if it is blocked in SYS_THREAD_JOIN.
@@ -2480,12 +2632,14 @@ pub fn kill_current(code: i32) -> ! {
             (*t).state = TASK_ZOMBIE;
             (*t).exit_code = code;
             (*t).wait_kind = WAIT_NONE;
+            stamp_zombie(t);
             if (*t).thread != 0 && (*t).abi == 0 {
                 (*t).detached = 1;
                 DEAD_THREADS.store(true, Ordering::Relaxed);
             }
         }
         if (*t).thread == 0 {
+            reparent_children((*t).tgid, (*t).group_gen);
             wake_parent((*t).parent);
         } else if (*t).abi == 0 {
             let _ = wake_sleeper((*t).tgid);
@@ -2560,6 +2714,7 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
             (*t).exit_code = code;
             (*t).exit_sig = sig;
             (*t).vfork_done = 1;
+            stamp_zombie(t);
             parent = (*t).parent;
         }
         if let Some((tgid, sid, thread)) = hook {
@@ -2567,6 +2722,10 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
         }
         if (*t).abi == 0 && (*t).thread != 0 {
             wake_join_waiter((*t).id);
+        } else if (*t).thread == 0 {
+            // The process is gone; its children move to the reaper so no
+            // zombie is left pointing at a dead parent slot.
+            reparent_children((*t).tgid, (*t).group_gen);
         }
         wake_parent(parent);
         return true;
@@ -3238,12 +3397,16 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
     let t = &mut TASKS[pid as usize] as *mut Task;
     let parent;
     let mut hook: Option<(u32, u32, u8)> = None;
+    let mut reparent: Option<(u32, u32)> = None;
     {
         let _g = SCHED_LOCK.lock();
         if (*t).used == 0 || (*t).state == TASK_ZOMBIE || t == current() {
             return false;
         }
         let tgid = (*t).tgid;
+        if (*t).thread == 0 {
+            reparent = Some((tgid, (*t).group_gen));
+        }
         if (*t).abi == crate::linux::ABI_LINUX && (*t).thread == 0 {
             hook = Some((tgid, (*t).session, 0));
         }
@@ -3263,6 +3426,7 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
             (*c).exit_sig = sig;
             (*c).wait_kind = WAIT_NONE;
             (*c).vfork_done = 1;
+            stamp_zombie(c);
             crate::linux::futex_forget_task((*c).id);
             crate::pipe::forget_task((*c).id);
             if (*c).thread != 0 {
@@ -3278,6 +3442,13 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
     // A killed task never runs `task_exit`, so revoke its native credential
     // rows here (after SCHED_LOCK is dropped).  Linux tasks are a no-op.
     unsafe { crate::cred::release_task(pid) };
+    if let Some((tgid, gen)) = reparent {
+        // A SIGKILLed process is gone: its children now belong to the reaper,
+        // exactly as for a normal exit.  Without this a kill of a Firefox
+        // content process stranded every child behind a dead parent slot.
+        // Reparent before the wake so a waiter cannot reap the slot first.
+        reparent_children(tgid, gen);
+    }
     wake_parent(parent);
     true
 }
@@ -3326,6 +3497,324 @@ pub fn exit_code_of(pid: u32) -> Option<i32> {
             Some(TASKS[pid as usize].exit_code)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Orphan reparenting and the periodic zombie sweep
+// ---------------------------------------------------------------------------
+//
+// History: `reap_zombies(parent)` collects only zombies whose `parent` is the
+// caller or 0, and its only caller was the shell prompt loop.  A zombie whose
+// parent exited (or never called `wait4`) therefore held its slot until that
+// parent died, and if the parent *had* died, nothing reparented the children
+// at all: they kept pointing at the dead slot forever.  That is the leak that
+// filled the 128-entry table with 124 live slots plus zombies during a
+// Firefox session (highest PID 127 = MAX_TASKS-1, content process state=5).
+//
+// Two mechanisms fix it:
+//   1. `reparent_children` runs when a process's last thread exits and moves
+//      its children to the boot reaper, with `orphaned = 1` so the sweep knows
+//      no parent will ever collect them.
+//   2. `sweep_zombies` runs from `schedule()` (driven by the PIT tick) and
+//      releases uncollectable zombies, batched and rate-limited.  It never
+//      touches a zombie whose recorded parent slot still holds that parent
+//      (`parent_gen` match), so a real `wait4` still sees the real status.
+
+/// True when `parent` names a live task and, if `gen` is known, the same
+/// incarnation that created the child.  A recycled slot has a new
+/// `group_gen`, so it does not inherit a dead parent's zombies.
+unsafe fn parent_alive(parent: u32, gen: u32) -> bool {
+    if parent == NO_REAPER {
+        return false;
+    }
+    match task_mut(parent) {
+        None => false,
+        Some(p) => {
+            if (*p).state == TASK_ZOMBIE || (*p).state == TASK_UNUSED {
+                return false;
+            }
+            gen == 0 || (*p).group_gen == gen
+        }
+    }
+}
+
+/// Move every child of the dying task `pid` to the boot reaper.
+///
+/// Returns the number of children reparented.  Called with `SCHED_LOCK` held
+/// from the last-thread exit paths.  Live children keep running; their
+/// `parent` now names the reaper so `getppid`/SIGCHLD cannot target a slot
+/// that is about to be reused.  Zombie children are also moved (and marked
+/// `orphaned`) so the sweep can release their slots instead of waiting for a
+/// parent that no longer exists.
+unsafe fn reparent_children_locked(pid: u32, gen: u32) -> usize {
+    let reaper = reaper_pid();
+    if reaper == NO_REAPER || reaper == pid {
+        return 0;
+    }
+    let reaper_gen = match task_mut(reaper) {
+        Some(r) if (*r).used != 0 => (*r).group_gen,
+        _ => return 0,
+    };
+    let mut n = 0;
+    for i in 0..MAX_TASKS {
+        let c = &mut TASKS[i] as *mut Task;
+        if (*c).used == 0 || (*c).id == pid {
+            continue;
+        }
+        if (*c).parent != pid {
+            continue;
+        }
+        // A slot can be reused between the child's spawn and now; the
+        // generation pins the identity.  A mismatch means the child belongs
+        // to a *previous* task in this slot that already exited, which is
+        // itself an orphan.
+        if gen != 0 && (*c).parent_gen != 0 && (*c).parent_gen != gen {
+            continue;
+        }
+        (*c).parent = reaper;
+        (*c).parent_gen = reaper_gen;
+        (*c).orphaned = 1;
+        if (*c).state == TASK_ZOMBIE && (*c).zombie_since == 0 {
+            (*c).zombie_since = crate::pit::uptime_ms();
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Reparent the children of an exiting process.  `tgid`/`gen` identify the
+/// process; only the last thread calls this.  Must not hold `SCHED_LOCK`.
+pub unsafe fn reparent_children(tgid: u32, gen: u32) -> usize {
+    let _g = SCHED_LOCK.lock();
+    reparent_children_locked(tgid, gen)
+}
+
+/// One bounded sweep pass.  Returns the number of slots released.
+///
+/// The whole decision is made under `SCHED_LOCK`, so occupancy, `parent_alive`
+/// and the victim list cannot disagree with a concurrent spawn or `wait4`.
+///
+/// Rules, in order:
+///   * only `TASK_ZOMBIE` entries are considered.  A live or stopped task is
+///     never released, and neither is a `CLONE_THREAD` sibling (its leader is
+///     the waitable object; `reap_dead_threads` owns those slots);
+///   * a zombie that still has its **real** parent (`orphaned == 0`) is
+///     skipped while that parent incarnation is alive.  That parent may still
+///     call `wait4` and must observe the true exit status, however old the
+///     zombie is.  This is the rule that preserves `wait4` semantics;
+///   * anything else is uncollectable: the parent exited, or the parent slot
+///     was recycled (`parent_gen` mismatch).  It is released immediately once
+///     the table is 75% full, otherwise after `ORPHAN_GRACE_MS`.
+///
+/// Only the group leader is waitable, so threads are excluded explicitly.
+unsafe fn sweep_zombies_once() -> usize {
+    let now = crate::pit::uptime_ms();
+    let mut victims = [0u32; SWEEP_BATCH];
+    let mut n = 0usize;
+    let mut used = 0usize;
+    let mut freed = 0usize;
+    let mut orphans = 0usize;
+    {
+        let _g = SCHED_LOCK.lock();
+        let me = current();
+        for t in TASKS.iter() {
+            if t.used != 0 {
+                used += 1;
+            }
+        }
+        for i in 0..MAX_TASKS {
+            if n >= SWEEP_BATCH {
+                break;
+            }
+            let t = &mut TASKS[i] as *mut Task;
+            if (*t).used == 0
+                || (*t).state != TASK_ZOMBIE
+                || t == me
+                || (*t).on_cpu >= 0
+                || is_idle_task(t)
+                || (*t).thread != 0
+            {
+                continue;
+            }
+            let real_parent = if (*t).orphaned == 0 {
+                parent_alive((*t).parent, (*t).parent_gen)
+            } else {
+                false
+            };
+            if real_parent {
+                continue;
+            }
+            let pressure = used.saturating_mul(100) >= MAX_TASKS * SWEEP_PRESSURE_PCT;
+            let age = now.saturating_sub((*t).zombie_since);
+            let old_enough = (*t).zombie_since != 0 && age >= ORPHAN_GRACE_MS;
+            if !pressure && !old_enough {
+                continue;
+            }
+            victims[n] = i as u32;
+            n += 1;
+            if (*t).parent != NO_REAPER {
+                orphans += 1;
+            }
+        }
+    }
+    for &slot in victims[..n].iter() {
+        // `reap` refuses a slot that stopped being a zombie, so a racer that
+        // collected it first only costs this pass a wasted iteration.
+        if reap(slot) {
+            freed += 1;
+        }
+    }
+    if freed != 0 {
+        SWEEP_ORPHANS.fetch_add(orphans as u32, Ordering::Relaxed);
+        let total = SWEEP_RECLAIMED.fetch_add(freed as u32, Ordering::Relaxed) + freed as u32;
+        // One line per pass, not per slot: a batch of 32 is still one event.
+        crate::kprintln!(
+            "sched: zombie sweep reclaimed {} slot(s) \
+             (used={} max={} swept={} alloc-fail={})",
+            freed,
+            used.saturating_sub(freed),
+            MAX_TASKS,
+            total,
+            SLOT_FAILURES.load(Ordering::Relaxed)
+        );
+    }
+    freed
+}
+
+/// Occupancy and counters, read under `SCHED_LOCK`.
+pub fn slot_stats() -> (usize, u32, u32, u32) {
+    let used = unsafe {
+        let _g = SCHED_LOCK.lock();
+        TASKS.iter().filter(|t| t.used != 0).count()
+    };
+    (
+        used,
+        SWEEP_RECLAIMED.load(Ordering::Relaxed),
+        SWEEP_ORPHANS.load(Ordering::Relaxed),
+        SLOT_FAILURES.load(Ordering::Relaxed),
+    )
+}
+
+/// Ask for a sweep pass when one is due.  Called from the timer interrupt, so
+/// it is pure atomics: no lock and no scan of the task table.  250 ms is the
+/// worst-case delay for reclaiming a slot; each pass can release
+/// `SWEEP_BATCH` (32) slots, so the drain rate is 128 slots/s.
+pub fn request_sweep_if_due() {
+    if !SWEEP_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = crate::pit::uptime_ms() as u32;
+    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+    if now.wrapping_sub(last) < SWEEP_INTERVAL_MS {
+        return;
+    }
+    SWEEP_DUE.store(true, Ordering::Release);
+}
+
+/// Occupancy and counters as a best-effort snapshot.  Does **not** take
+/// `SCHED_LOCK`, so it is safe from paths that already hold it and from the
+/// allocation fast path, where taking the lock twice would deadlock.
+fn slot_stats_nolock() -> (usize, u32, u32, u32) {
+    let mut used = 0;
+    unsafe {
+        for t in TASKS.iter() {
+            if t.used != 0 {
+                used += 1;
+            }
+        }
+    }
+    (
+        used,
+        SWEEP_RECLAIMED.load(Ordering::Relaxed),
+        SWEEP_ORPHANS.load(Ordering::Relaxed),
+        SLOT_FAILURES.load(Ordering::Relaxed),
+    )
+}
+
+/// Number of free slots at or below which a spawn path runs a synchronous
+/// reclaim before trying to allocate.  Two slots of headroom means a fork and
+/// its immediate child both fit without paying the cost.
+const SPAWN_RECLAIM_FREE: usize = 2;
+
+/// Reclaim uncollectable zombies when the table is about to be exhausted.
+///
+/// The periodic pass alone is not enough: a fork storm can create hundreds of
+/// orphans inside one 250 ms sweep interval (a cold `fork()` under TCG takes a
+/// few milliseconds, and a dying process may leave dozens of children).  This
+/// runs one synchronous batch at the start of the spawn path — before
+/// `SCHED_LOCK` is taken, so `reap` can take it itself.
+///
+/// The trigger is deliberately "less than three slots free", **not** a
+/// percentage: the reclaim tears down page tables and can run a TLB
+/// shootdown, so it must only be paid when an allocation would otherwise
+/// fail.  A normal spawn walks two atomics and a byte scan.
+///
+/// Must be called without `SCHED_LOCK` held.
+pub unsafe fn reclaim_for_spawn() {
+    if !SWEEP_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let used = slot_stats_nolock().0;
+    if used + SPAWN_RECLAIM_FREE < MAX_TASKS {
+        return;
+    }
+    // The sweep ignores the grace period under pressure, so this releases
+    // every zombie whose parent can never collect it.
+    sweep_zombies_once();
+}
+
+/// Run a due sweep pass.  Called from `schedule()`, which never holds
+/// `SCHED_LOCK` and runs on the task's own kernel stack, so `reap`'s page-table
+/// teardown and TLB shootdown are safe here.  A second CPU returns at once;
+/// the pass is bounded to `SWEEP_BATCH` reaps.
+pub fn run_due_sweep() {
+    if !SWEEP_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !SWEEP_DUE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if SWEEP_BUSY.swap(true, Ordering::AcqRel) {
+        // Another CPU is sweeping; re-arm so this pass is not lost.
+        SWEEP_DUE.store(true, Ordering::Release);
+        return;
+    }
+    unsafe {
+        sweep_zombies_once();
+    }
+    LAST_SWEEP_MS.store(crate::pit::uptime_ms() as u32, Ordering::Relaxed);
+    SWEEP_BUSY.store(false, Ordering::Release);
+}
+
+/// Stamp the moment a task became a zombie.  Called from every path that
+/// stores `TASK_ZOMBIE` for a task that can become a waitable object.
+unsafe fn stamp_zombie(t: *mut Task) {
+    if (*t).zombie_since == 0 {
+        (*t).zombie_since = crate::pit::uptime_ms();
+    }
+}
+
+/// Name a failed task-slot allocation on the serial log.
+///
+/// The pre-merge code returned a bare ENOMEM/`None`; the Firefox failure had
+/// to be reconstructed from `ps` output (124 used, highest PID 127).  The
+/// first failure and then every 64th are printed, so a dying browser cannot
+/// flood the console while the cause stays visible.  `used` is captured by the
+/// caller while it holds `SCHED_LOCK`.
+pub fn report_slot_exhaustion(what: &str, used: usize) {
+    let n = SLOT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n != 1 && n % 64 != 0 {
+        return;
+    }
+    crate::kprintln!(
+        "sched: no free task slot ({}: used={} max={} swept={} orphans={} fail={})",
+        what,
+        used,
+        MAX_TASKS,
+        SWEEP_RECLAIMED.load(Ordering::Relaxed),
+        SWEEP_ORPHANS.load(Ordering::Relaxed),
+        n
+    );
 }
 
 pub fn reap_zombies(parent: u32) -> usize {
