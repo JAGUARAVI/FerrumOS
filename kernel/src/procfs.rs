@@ -64,6 +64,8 @@ const K_NET_TCP6: u8 = 28;
 const K_NET_UDP: u8 = 29;
 const K_NET_UDP6: u8 = 30;
 const K_NET_UNIX: u8 = 31;
+const K_DISKSTATS: u8 = 32;
+const K_PARTITIONS: u8 = 33;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -190,6 +192,8 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/filesystems" => return Some(Entry::new(K_FILESYSTEMS, 0)),
         "/proc/stat" => return Some(Entry::new(K_PROC_STAT, 0)),
         "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
+        "/proc/diskstats" => return Some(Entry::new(K_DISKSTATS, 0)),
+        "/proc/partitions" => return Some(Entry::new(K_PARTITIONS, 0)),
         "/proc/net" => return Some(Entry::new(K_NET_DIR, 0)),
         "/proc/net/dev" => return Some(Entry::new(K_NET_DEV, 0)),
         "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
@@ -1571,6 +1575,97 @@ fn emit_net_unix(out: &mut Sink) {
 /// in Linux's little-endian hex columns.  This stack has no routing table
 /// beyond per-interface destination/gateway, so the two rows are the honest
 /// content; there is no policy routing to report.
+/// `/proc/partitions`: Linux's `major minor #blocks name` table, read by
+/// `fdisk`, `sfdisk`, `lsblk` fallbacks and partitioning scripts.
+///
+/// Minor numbering is `240:<block device index>` for whole disks and
+/// `240:<MAX_DEVICES + volume index>` for partitions, which is the same
+/// device-number scheme `sysfs` publishes, so a tool that cross-references
+/// `/proc/partitions` with `/sys/dev/block` sees one device, not two.  Sizes
+/// are 1 KiB blocks like Linux.
+fn emit_partitions(out: &mut Sink) {
+    const BLOCK_MAJOR: u16 = 240;
+    out.put(b"major minor  #blocks  name\n");
+    let ndev = crate::block::device_count();
+    for di in 0..ndev {
+        let Some(d) = crate::block::device(di) else { continue };
+        let kib = (d.sectors as u128)
+            .saturating_mul(d.sector_size as u128)
+            .saturating_div(1024);
+        out.line(format_args!(
+            "{:>4} {:>5} {:>9} {}\n",
+            BLOCK_MAJOR,
+            di,
+            kib.min(u64::MAX as u128) as u64,
+            d.name_str()
+        ));
+        // Partitions of this disk, numbered the way Linux does: `<disk>N`.
+        for vi in 0..crate::block::volume_count() {
+            let Some(v) = crate::block::volume(vi) else { continue };
+            if v.dev as usize != di || v.part == 0 {
+                continue;
+            }
+            let pkib = (v.sectors as u128)
+                .saturating_mul(d.sector_size as u128)
+                .saturating_div(1024);
+            out.line(format_args!(
+                "{:>4} {:>5} {:>9} {}{}\n",
+                BLOCK_MAJOR,
+                crate::block::MAX_DEVICES + vi,
+                pkib.min(u64::MAX as u128) as u64,
+                d.name_str(),
+                v.part,
+            ));
+        }
+    }
+}
+
+/// `/proc/diskstats`: Linux's per-device I/O counter table.
+///
+/// The columns are `major minor name reads reads_merged sectors_read
+/// ms_reading writes writes_merged sectors_written ms_writing ios_in_progress
+/// ms_io weighted_ms_io`.  This layer performs one synchronous extent per
+/// call with no request queue, so the merge, in-progress and timing columns
+/// are honestly zero rather than invented; the read/write counts and sector
+/// totals come from `block::io_stats`, which counts completed requests only.
+fn emit_diskstats(out: &mut Sink) {
+    const BLOCK_MAJOR: u16 = 240;
+    let ndev = crate::block::device_count();
+    for di in 0..ndev {
+        let Some(d) = crate::block::device(di) else { continue };
+        let Some(s) = crate::block::io_stats(di) else { continue };
+        // Linux reports sectors in 512-byte units regardless of the device's
+        // logical sector size; `io_stats` counts logical sectors.
+        let scale = (d.sector_size as u64) / 512;
+        out.line(format_args!(
+            "{:>4} {:>5} {} {} 0 {} 0 {} 0 {} 0 0 0 0\n",
+            BLOCK_MAJOR,
+            di,
+            d.name_str(),
+            s.reads,
+            s.sectors_read.saturating_mul(scale),
+            s.writes,
+            s.sectors_written.saturating_mul(scale),
+        ));
+        for vi in 0..crate::block::volume_count() {
+            let Some(v) = crate::block::volume(vi) else { continue };
+            if v.dev as usize != di || v.part == 0 {
+                continue;
+            }
+            // Per-partition counters are not tracked separately; reporting the
+            // whole-disk figures here would be a fabrication, so a partition
+            // row carries zeros and says so by construction.
+            out.line(format_args!(
+                "{:>4} {:>5} {}{} 0 0 0 0 0 0 0 0 0 0 0\n",
+                BLOCK_MAJOR,
+                crate::block::MAX_DEVICES + vi,
+                d.name_str(),
+                v.part,
+            ));
+        }
+    }
+}
+
 fn emit_net_route(out: &mut Sink) {
     out.put(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
     let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
@@ -1701,6 +1796,14 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_NET_UNIX => {
             emit_net_unix(out);
+            Ok(())
+        }
+        K_DISKSTATS => {
+            emit_diskstats(out);
+            Ok(())
+        }
+        K_PARTITIONS => {
+            emit_partitions(out);
             Ok(())
         }
         K_NET_ROUTE => {

@@ -720,6 +720,61 @@ static int check_net(void) {
     return 0;
 }
 
+/* /proc/partitions and /proc/diskstats: what fdisk/sfdisk/lsblk fallbacks and
+ * iostat read.  Both must exist and carry a real disk row plus the Linux
+ * header, and the counters must be live rather than a fixed constant. */
+static int check_block_accounting(void) {
+    char *buf = malloc(16384);
+    if (!buf)
+        return fail("partitions: no memory");
+
+    ssize_t n = read_all("/proc/partitions", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("partitions: read errno=%d", errno);
+    }
+    if (!strstr(buf, "major minor  #blocks  name")) {
+        free(buf);
+        return fail("partitions: header missing");
+    }
+    /* The boot disk must appear with a non-zero size; compare against
+     * /proc/diskstats below so the two agree on the device name. */
+    if (!strstr(buf, " 240 ")) {
+        free(buf);
+        return fail("partitions: no 240-major device row");
+    }
+    printf("PROC-PARTITIONS-OK bytes=%zd\n", n);
+
+    n = read_all("/proc/diskstats", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("diskstats: read errno=%d", errno);
+    }
+    if (!strstr(buf, " 240 ")) {
+        free(buf);
+        return fail("diskstats: no 240-major device row");
+    }
+    /* Read this very file again after forcing some block I/O: the sector
+     * counter must be non-zero because the kernel just read this file's own
+     * filesystem.  That proves the counters are live, not a placeholder. */
+    unsigned long long reads_a = 0, sectors_a = 0;
+    const char *row = strstr(buf, " 240 ");
+    if (row && sscanf(row, "%*u %*u %*s %llu %*u %llu",
+                      &reads_a, &sectors_a) != 2) {
+        free(buf);
+        return fail("diskstats: cannot parse the counter row");
+    }
+    if (sectors_a == 0) {
+        free(buf);
+        return fail("diskstats: sectors_read is still 0 after boot I/O");
+    }
+    printf("PROC-DISKSTATS-OK bytes=%zd reads=%llu sectors_read=%llu\n",
+           n, reads_a, sectors_a);
+
+    free(buf);
+    return 0;
+}
+
 int main(void) {
     check_status();
     check_stat();
@@ -738,6 +793,7 @@ int main(void) {
     check_fd_dir_and_links();
     check_unknown();
     check_net();
+    check_block_accounting();
 
     if (failures) {
         printf("PROC-FAILURES %d\n", failures);

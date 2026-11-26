@@ -1122,6 +1122,8 @@ def main() -> int:
                 b"PROC-NET-TCP-OK", b"PROC-NET-IFINET6-OK",
                 b"PROC-NET-UDP-OK", b"PROC-NET-UDP6-OK",
                 b"PROC-NET-UNIX-OK",
+                # /proc/partitions + /proc/diskstats block accounting.
+                b"PROC-PARTITIONS-OK", b"PROC-DISKSTATS-OK",
             ):
                 if marker not in out_proc:
                     failures.append(

@@ -14,6 +14,7 @@
 //! on 4Kn volumes, while FAT32 needs a matching 4K BPB.
 
 use crate::ata::{Ata, SECTOR_SIZE};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Largest logical sector accepted by the block layer and filesystem drivers.
 pub const MAX_SECTOR_SIZE: usize = 4096;
@@ -216,6 +217,52 @@ static mut DEVICE_COUNT: usize = 0;
 static mut VOLUME_COUNT: usize = 0;
 static mut INITIALIZED: bool = false;
 static INIT_LOCK: IrqSpinLock = IrqSpinLock::new();
+
+/// Per-device I/O counters for `/proc/diskstats`.
+///
+/// Linux reports completed requests, merged requests, sectors and time spent
+/// per device.  This layer has no request merging (every call is one
+/// synchronous extent) and no per-request completion timestamps, so those two
+/// columns are honestly zero; the counts below are the real call counts.  The
+/// arrays are indexed by block-device index and sized to `MAX_DEVICES`, so no
+/// heap or lock is needed on the read path.
+static IO_READS: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_WRITES: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_SECTORS_READ: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_SECTORS_WRITTEN: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+
+/// One device's counters, as `/proc/diskstats` needs them.
+#[derive(Clone, Copy, Default)]
+pub struct IoStats {
+    pub reads: u64,
+    pub writes: u64,
+    pub sectors_read: u64,
+    pub sectors_written: u64,
+}
+
+/// Live I/O counters for block device `di`, or `None` when the slot is unused.
+pub fn io_stats(di: usize) -> Option<IoStats> {
+    if di >= MAX_DEVICES || !unsafe { DEVICES[di].used } {
+        return None;
+    }
+    Some(IoStats {
+        reads: IO_READS[di].load(Ordering::Relaxed),
+        writes: IO_WRITES[di].load(Ordering::Relaxed),
+        sectors_read: IO_SECTORS_READ[di].load(Ordering::Relaxed),
+        sectors_written: IO_SECTORS_WRITTEN[di].load(Ordering::Relaxed),
+    })
+}
+
+/// Device index for a 240-major block minor, matching `sysfs::block_by_minor`.
+/// `/proc/partitions` and `sysfs` must agree on the numbering or a tool that
+/// cross-references them sees two different devices.
+pub fn device_for_minor(minor: u16) -> Option<usize> {
+    let di = minor as usize;
+    if di >= MAX_DEVICES {
+        return None;
+    }
+    if unsafe { DEVICES[di].used } { Some(di) } else { None }
+}
 
 /// Return a 64-byte-aligned sub-slice of `raw` for an NVMe PRP.
 ///
@@ -1236,7 +1283,17 @@ pub fn read_sectors(
         return Err(BlockError::OutOfRange);
     }
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
-    dev.read_extent(base, count, &mut out[..bytes])
+    let r = dev.read_extent(base, count, &mut out[..bytes]);
+    if r.is_ok() {
+        // Count completed requests and logical sectors, like Linux's
+        // /proc/diskstats.  A failed request is not counted.
+        let di = v.dev as usize;
+        if di < MAX_DEVICES {
+            IO_READS[di].fetch_add(1, Ordering::Relaxed);
+            IO_SECTORS_READ[di].fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+    r
 }
 
 pub fn write_sectors(
@@ -1263,7 +1320,15 @@ pub fn write_sectors(
         return Err(BlockError::OutOfRange);
     }
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
-    dev.write_extent(base, count, &data[..bytes])
+    let r = dev.write_extent(base, count, &data[..bytes]);
+    if r.is_ok() {
+        let di = v.dev as usize;
+        if di < MAX_DEVICES {
+            IO_WRITES[di].fetch_add(1, Ordering::Relaxed);
+            IO_SECTORS_WRITTEN[di].fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+    r
 }
 
 pub fn flush(volume_index: usize) -> Result<(), BlockError> {
