@@ -55,7 +55,12 @@ pub const BODY_W: i32 = 660;
 pub const BODY_H: i32 = 480;
 
 const OS_NAME: &str = "FerrumOS";
-const OS_VERSION: &str = "0.1.0-alpha.1";
+/// Must track `tools/alpha_release.py`'s `RELEASE_VERSION`.  This is a second
+/// copy of the product version (the Settings About pane runs in the native
+/// desktop, not through any build-time substitution), so a release bump has to
+/// update it too — the 0.1.1 bump missed it and the Settings GUI gate failed
+/// on the stale `0.1.0-alpha.1` string.
+const OS_VERSION: &str = "0.1.1";
 const ABI_TEXT: &str = "native ABI v2 (syscall)";
 const STORE_PATH: &str = "/disk/etc/ferrum/settings.conf";
 

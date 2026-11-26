@@ -427,7 +427,7 @@ def run_gui(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         click_marker(s, win, last_rect(s, "appearance", "tab-about"), out_w, out_h,
                      b"DESKTOP-SETTINGS-TAB tab=about")
         d.expect(s, b"DESKTOP-SETTINGS-TAB tab=about", about_start, 30)
-        d.expect(s, b"DESKTOP-SETTINGS-ABOUT name=FerrumOS version=0.1.0-alpha.1 "
+        d.expect(s, b"DESKTOP-SETTINGS-ABOUT name=FerrumOS version=0.1.1 "
                     b"abi=native security=root-not-a-boundary", about_start, 30)
         d.wait_commit(s, ssid, about_start, 30)
         sw, sh, px = d.shot(s, "settings-about")

@@ -878,7 +878,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 MOCK_RESPONSES = {
     "help": "commands: help uname cpuinfo mem ls cat run ps selftest shutdown",
-    "uname": "FerrumOS 0.1.0 x86_64",
+    "uname": "FerrumOS 0.1.1 x86_64",
     "cpuinfo": "vendor: GenuineIntel\nmodel: QEMU Virtual CPU\ncores: 1",
     "mem": "total: 1024 MiB\nused : 12 MiB\nfree : 1012 MiB",
     "run /bin/hello": "Hello from FerrumOS userland!",
@@ -895,7 +895,7 @@ MOCK_RESPONSES = {
     "run /bin/hostname": "ferrum",
     "run /bin/uptime": "up 0:00:03, 3 tasks, 1 CPU",
     "run /bin/mount": "on /disk type ffs2 (rw)",
-    "run /bin/wc /etc/version": "1 3 24 /etc/version",
+    "run /bin/wc /etc/version": "1 3 27 /etc/version",
     "run /bin/head -n 1 /etc/version": "FerrumOS 0.1",
     "run /bin/grep FerrumOS /etc/os-release": "NAME=\"FerrumOS\"",
     "run /bin/cat /etc/version": "FerrumOS 0.1",
