@@ -828,6 +828,72 @@ pub fn readiness(id: u16) -> Option<Readiness> {
     })
 }
 
+/// One AF_UNIX endpoint, as `/proc/net/unix` reports it.
+#[derive(Clone, Copy)]
+pub struct UnixSockInfo {
+    pub slot: u16,
+    pub sock_type: u8,
+    pub listening: bool,
+    pub connected: bool,
+    /// Bytes queued on this endpoint's receive queue (`tx_queue`/`rx_queue`
+    /// in the Linux layout are both this value: the stack has one queue).
+    pub queued: u32,
+    /// Bound path name length and bytes.  An abstract name keeps its leading
+    /// NUL here, which is how a reader tells it apart from a filesystem path.
+    pub namelen: u8,
+    pub name: [u8; NAME_MAX],
+    pub pid: u32,
+}
+
+impl UnixSockInfo {
+    pub const fn zeroed() -> Self {
+        UnixSockInfo {
+            slot: 0,
+            sock_type: 0,
+            listening: false,
+            connected: false,
+            queued: 0,
+            namelen: 0,
+            name: [0; NAME_MAX],
+            pid: 0,
+        }
+    }
+}
+
+/// Copy live AF_UNIX endpoints into `out`, starting at `start`.
+///
+/// Paged by slot so `/proc/net/unix` can cover the whole 2048-slot table
+/// without the caller holding a table-sized stack array.
+pub fn unix_sock_snapshot_from(start: usize, out: &mut [UnixSockInfo]) -> (usize, usize) {
+    let _g = SOCK_LOCK.lock();
+    let mut count = 0usize;
+    let mut i = start;
+    while i < MAX_ENDPOINTS && count < out.len() {
+        let slot = unsafe { ENDPOINTS.get(i) };
+        i += 1;
+        let Some(Some(e)) = slot else { continue };
+        if !e.used {
+            continue;
+        }
+        let queued = e.rq.iter().map(|s| s.data.len()).sum::<usize>() as u32;
+        out[count] = UnixSockInfo {
+            slot: (i - 1) as u16,
+            sock_type: e.sock_type,
+            listening: e.listening,
+            connected: e.connected,
+            queued,
+            namelen: e.namelen,
+            name: e.name,
+            pid: e.pid,
+        };
+        count += 1;
+    }
+    if count == 0 {
+        i = MAX_ENDPOINTS;
+    }
+    (count, i)
+}
+
 pub fn readable_count(id: u16) -> usize {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {

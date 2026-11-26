@@ -680,6 +680,42 @@ static int check_net(void) {
     }
     printf("PROC-NET-IFINET6-OK bytes=%zd\n", n);
 
+    // /proc/net/udp, udp6 and unix: the remaining views ss/netstat read.  Each
+    // must carry its Linux header; a body is not required when nothing is
+    // bound, which is the default in this test.
+    n = read_all("/proc/net/udp", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/udp: read errno=%d", errno);
+    }
+    if (!strstr(buf, "local_address") || !strstr(buf, "rx_queue")) {
+        free(buf);
+        return fail("net/udp: header missing");
+    }
+    printf("PROC-NET-UDP-OK bytes=%zd\n", n);
+
+    n = read_all("/proc/net/udp6", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/udp6: read errno=%d", errno);
+    }
+    if (!strstr(buf, "local_address")) {
+        free(buf);
+        return fail("net/udp6: header missing");
+    }
+    printf("PROC-NET-UDP6-OK bytes=%zd\n", n);
+
+    n = read_all("/proc/net/unix", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("net/unix: read errno=%d", errno);
+    }
+    if (!strstr(buf, "RefCount") || !strstr(buf, "Inode Path")) {
+        free(buf);
+        return fail("net/unix: header missing");
+    }
+    printf("PROC-NET-UNIX-OK bytes=%zd\n", n);
+
     free(buf);
     return 0;
 }

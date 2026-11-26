@@ -61,6 +61,9 @@ const K_NET_ROUTE: u8 = 25;
 const K_NET_ARP: u8 = 26;
 const K_NET_DIR: u8 = 27;
 const K_NET_TCP6: u8 = 28;
+const K_NET_UDP: u8 = 29;
+const K_NET_UDP6: u8 = 30;
+const K_NET_UNIX: u8 = 31;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -192,6 +195,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
         "/proc/net/tcp" => return Some(Entry::new(K_NET_TCP, 0)),
         "/proc/net/tcp6" => return Some(Entry::new(K_NET_TCP6, 0)),
+        "/proc/net/udp" => return Some(Entry::new(K_NET_UDP, 0)),
+        "/proc/net/udp6" => return Some(Entry::new(K_NET_UDP6, 0)),
+        "/proc/net/unix" => return Some(Entry::new(K_NET_UNIX, 0)),
         "/proc/net/route" => return Some(Entry::new(K_NET_ROUTE, 0)),
         "/proc/net/arp" => return Some(Entry::new(K_NET_ARP, 0)),
         _ => {}
@@ -1440,6 +1446,127 @@ fn emit_net_tcp(out: &mut Sink, want_v6: bool) {
     }
 }
 
+/// `/proc/net/udp` (and `udp6`).  Linux's column layout: the local and remote
+/// addresses carry no state traffic here, so the timer/retransmit columns are
+/// zero and the state column is `07` (TCP_CLOSE) exactly as Linux prints an
+/// unconnected UDP socket.
+fn emit_net_udp(out: &mut Sink, want_v6: bool) {
+    out.put(b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+    const BATCH: usize = 16;
+    let mut rows = [crate::net::UdpSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    let mut sl = 0usize;
+    loop {
+        let (n, next) = crate::net::udp_sock_snapshot_from(start, &mut rows);
+        for r in rows[..n].iter() {
+            let is_v6 = r.family == crate::net::AF_INET6;
+            if is_v6 != want_v6 {
+                sl += 1;
+                continue;
+            }
+            if is_v6 {
+                let (lh, ll) = ipv6_hex(&r.local_ip6);
+                let (rh, rl) = ipv6_hex(&r.remote_ip6);
+                out.line(format_args!(
+                    "{:>4}: {}{:04X} {}{:04X} 07 {:08X}:00000000 00:00000000 00000000 0 0 0 2 0 0\n",
+                    sl,
+                    core::str::from_utf8(&lh[..ll]).unwrap_or(""),
+                    r.local_port,
+                    core::str::from_utf8(&rh[..rl]).unwrap_or(""),
+                    r.remote_port,
+                    r.rx_count,
+                ));
+            } else {
+                out.line(format_args!(
+                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} 07 {:08X}:00000000 00:00000000 00000000 0 0 0 2 0 0\n",
+                    sl,
+                    r.local_ip.swap_bytes(),
+                    r.local_port,
+                    r.remote_ip.swap_bytes(),
+                    r.remote_port,
+                    r.rx_count,
+                ));
+            }
+            sl += 1;
+        }
+        if n == 0 {
+            break;
+        }
+        start = next;
+    }
+}
+
+/// `/proc/net/unix`.  Linux's layout is `Num RefCount Protocol Flags Type St
+/// Inode Path`.  This stack has no inode for a socket, so the inode column is
+/// `0`; the flags column reports the two state bits Linux uses there
+/// (`0x00010000` = ACC, `0x00020000` = W, both set for a listening endpoint)
+/// and the path is the bound name, or a lone `@` for an unbound socket.
+fn emit_net_unix(out: &mut Sink) {
+    out.put(b"Num       RefCount Protocol Flags    Type St Inode Path\n");
+    const BATCH: usize = 16;
+    let mut rows = [crate::unix_socket::UnixSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    loop {
+        let (n, next) = crate::unix_socket::unix_sock_snapshot_from(start, &mut rows);
+        for r in rows[..n].iter() {
+            let flags = if r.listening { 0x0001_0000u32 } else { 0 };
+            // Linux's St column is SS_UNCONNECTED (01), SS_CONNECTING (02),
+            // SS_CONNECTED (03) or SS_DISCONNECTING (04).
+            let st = if r.connected {
+                3u32
+            } else if r.listening {
+                1u32
+            } else {
+                1u32
+            };
+            if r.namelen == 0 {
+                out.line(format_args!(
+                    "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 @\n",
+                    r.slot,
+                    2u32,
+                    0u32,
+                    flags,
+                    r.sock_type as u32,
+                    st,
+                ));
+            } else {
+                let nl = (r.namelen as usize).min(r.name.len());
+                let name = core::str::from_utf8(&r.name[..nl]).unwrap_or("");
+                // An abstract name starts with NUL; Linux prints it with an
+                // `@` prefix.  A NUL inside a printable name is not possible
+                // for a filesystem path, so the first byte is authoritative.
+                if r.name[0] == 0 {
+                    out.line(format_args!(
+                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 @{}\n",
+                        r.slot,
+                        2u32,
+                        0u32,
+                        flags,
+                        r.sock_type as u32,
+                        st,
+                        &name[1..],
+                    ));
+                } else {
+                    out.line(format_args!(
+                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 {}\n",
+                        r.slot,
+                        2u32,
+                        0u32,
+                        flags,
+                        r.sock_type as u32,
+                        st,
+                        name,
+                    ));
+                }
+            }
+        }
+        if n == 0 || next >= crate::unix_socket::MAX_ENDPOINTS {
+            break;
+        }
+        start = next;
+    }
+}
+
 /// `/proc/net/route`: the per-interface on-link route plus the default route,
 /// in Linux's little-endian hex columns.  This stack has no routing table
 /// beyond per-interface destination/gateway, so the two rows are the honest
@@ -1564,6 +1691,18 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             emit_net_tcp(out, true);
             Ok(())
         }
+        K_NET_UDP => {
+            emit_net_udp(out, false);
+            Ok(())
+        }
+        K_NET_UDP6 => {
+            emit_net_udp(out, true);
+            Ok(())
+        }
+        K_NET_UNIX => {
+            emit_net_unix(out);
+            Ok(())
+        }
         K_NET_ROUTE => {
             emit_net_route(out);
             Ok(())
@@ -1636,6 +1775,9 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 (&b"if_inet6"[..], K_NET_IF_INET6),
                 (&b"tcp"[..], K_NET_TCP),
                 (&b"tcp6"[..], K_NET_TCP6),
+                (&b"udp"[..], K_NET_UDP),
+                (&b"udp6"[..], K_NET_UDP6),
+                (&b"unix"[..], K_NET_UNIX),
                 (&b"route"[..], K_NET_ROUTE),
                 (&b"arp"[..], K_NET_ARP),
             ] {

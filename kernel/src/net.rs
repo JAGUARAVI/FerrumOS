@@ -8677,6 +8677,76 @@ pub fn tcp_sock_snapshot_from(start: usize, out: &mut [TcpSockInfo]) -> (usize, 
     })
 }
 
+/// One UDP socket, as `/proc/net/udp` and `/proc/net/udp6` report it.
+#[derive(Clone, Copy)]
+pub struct UdpSockInfo {
+    pub slot: u16,
+    pub family: u8,
+    pub local_ip: u32,
+    pub local_ip6: [u8; 16],
+    pub local_port: u16,
+    pub remote_ip: u32,
+    pub remote_ip6: [u8; 16],
+    pub remote_port: u16,
+    /// Bytes queued in the receive ring (`rx_queue` in the Linux layout).
+    pub rx_count: u32,
+    /// True once `connect(2)` installed a fixed peer.
+    pub connected: bool,
+}
+
+impl UdpSockInfo {
+    pub const fn zeroed() -> Self {
+        UdpSockInfo {
+            slot: 0,
+            family: AF_INET,
+            local_ip: 0,
+            local_ip6: IPV6_UNSPECIFIED,
+            local_port: 0,
+            remote_ip: 0,
+            remote_ip6: IPV6_UNSPECIFIED,
+            remote_port: 0,
+            rx_count: 0,
+            connected: false,
+        }
+    }
+}
+
+/// Copy live UDP sockets into `out`, starting at table slot `start`.
+///
+/// Paged by slot for the same reason as `tcp_sock_snapshot_from`: `/proc/net/udp`
+/// must cover all 1024 slots without a table-sized stack array in the caller.
+pub fn udp_sock_snapshot_from(start: usize, out: &mut [UdpSockInfo]) -> (usize, usize) {
+    poll();
+    with_net(|n| {
+        let mut count = 0usize;
+        let mut i = start;
+        while i < n.sockets.len() && count < out.len() {
+            let s = &n.sockets[i];
+            i += 1;
+            if !s.used || s.proto != SOCK_UDP {
+                continue;
+            }
+            out[count] = UdpSockInfo {
+                slot: (i - 1) as u16,
+                family: s.family,
+                local_ip: s.local_ip,
+                local_ip6: s.local_ip6,
+                local_port: s.local_port,
+                remote_ip: s.remote_ip,
+                remote_ip6: s.remote_ip6,
+                remote_port: s.remote_port,
+                rx_count: s.rx_count,
+                connected: s.remote_port != 0,
+            };
+            count += 1;
+        }
+        if count == 0 {
+            i = n.sockets.len();
+        }
+        (count, i)
+    })
+}
+
 pub fn socket_is_eof(id: u16) -> bool {
     with_net(|n| {
         (id as usize) < MAX_SOCKETS

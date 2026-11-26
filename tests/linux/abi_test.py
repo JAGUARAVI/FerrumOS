@@ -1120,6 +1120,8 @@ def main() -> int:
                 # /proc/net: the network views Linux tools and Firefox read.
                 b"PROC-NET-DEV-OK", b"PROC-NET-ROUTE-OK", b"PROC-NET-ARP-OK",
                 b"PROC-NET-TCP-OK", b"PROC-NET-IFINET6-OK",
+                b"PROC-NET-UDP-OK", b"PROC-NET-UDP6-OK",
+                b"PROC-NET-UNIX-OK",
             ):
                 if marker not in out_proc:
                     failures.append(
