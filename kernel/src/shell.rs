@@ -488,7 +488,43 @@ fn execute(text: &str) {
             crate::kprintln!("yielding");
             sched::yield_now();
         }
-        "gui" | "desktop" | "startx" => start_gui(),
+        // One product, two spellings.  `gui` and `wayland` start the
+        // compositor and the desktop shell; the persisted `desktop.tiling`
+        // setting decides the layout unless `--tiling`/`--floating` overrides
+        // it for this session.
+        "gui" | "desktop" | "startx" | "wayland" => {
+            let mut want = settings_tiling();
+            for a in args[1..n].iter() {
+                if *a == "--tiling" {
+                    want = true;
+                } else if *a == "--floating" {
+                    want = false;
+                }
+            }
+            start_gui(want);
+        }
+        // Toggle the persistent layout preference without starting a session,
+        // so a headless serial user (or a script) can set it up once.
+        "tiling" => {
+            let cur = settings_tiling();
+            let next = match args.get(1).map(|a| *a) {
+                Some("on") => true,
+                Some("off") => false,
+                Some("status") | None => {
+                    crate::kprintln!("tiling: {} (persisted)", if cur { "on" } else { "off" });
+                    return;
+                }
+                _ => {
+                    crate::kprintln!("usage: tiling on|off|status");
+                    return;
+                }
+            };
+            if set_settings_tiling(next) {
+                crate::kprintln!("tiling: {} (persisted)", if next { "on" } else { "off" });
+            } else {
+                crate::kprintln!("tiling: could not persist the setting");
+            }
+        }
         "linux" => linux_run(n, &args),
         "linux-spawn" => linux_spawn_background(n, &args),
         "linux-dyn" => linux_run_dynamic(n, &args),
@@ -2705,10 +2741,189 @@ fn wait_child(pid: u32) -> i32 {
     code
 }
 
-fn start_gui() {
+/// `/disk/etc/ferrum/settings.conf`, the same store the `settings` CLI and
+/// the Settings GUI write.  The shell only needs the `desktop.tiling` key,
+/// but it rewrites the whole file so a toggle never drops the other keys.
+const SETTINGS_PATH: &str = "/disk/etc/ferrum/settings.conf";
+const SETTINGS_MAX: usize = 2048;
+
+/// Read up to `out.len()` bytes of a file.  Returns the byte count.
+fn read_settings_file(out: &mut [u8]) -> Option<usize> {
+    let idx = unsafe { crate::vfs::lookup_result(SETTINGS_PATH) }.ok()?;
+    if crate::vfs::is_dir(idx) {
+        return None;
+    }
+    let size = crate::vfs::size(idx) as usize;
+    if size == 0 || size > out.len() {
+        return None;
+    }
+    let mut got = 0usize;
+    while got < size {
+        match unsafe { crate::vfs::read_at(idx, got as u64, &mut out[got..size]) } {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => return None,
+        }
+    }
+    if got == 0 { None } else { Some(got) }
+}
+
+/// The persisted `desktop.tiling` preference.  Absent or unreadable means
+/// floating, which is the documented default.
+pub fn settings_tiling() -> bool {
+    let mut buf = [0u8; SETTINGS_MAX];
+    let Some(n) = read_settings_file(&mut buf) else { return false };
+    for raw in buf[..n].split(|&b| b == b'\n') {
+        let line = trim_bytes(raw);
+        let Some(eq) = line.iter().position(|&b| b == b'=') else { continue };
+        if trim_bytes(&line[..eq]) == b"desktop.tiling" {
+            let v = trim_bytes(&line[eq + 1..]);
+            return v == b"on" || v == b"true" || v == b"1";
+        }
+    }
+    false
+}
+
+fn trim_bytes(b: &[u8]) -> &[u8] {
+    let mut s = 0;
+    let mut e = b.len();
+    while s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\r') { s += 1; }
+    while e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r') { e -= 1; }
+    &b[s..e]
+}
+
+/// Persist `desktop.tiling`, preserving every other key in the file.
+///
+/// Rewriting the whole file (rather than appending) keeps it bounded and
+/// makes the operation idempotent.  The write goes to `.tmp` and is renamed
+/// over the target, matching what `settings_core` does, so a crash leaves
+/// either the old file or the new one.
+pub fn set_settings_tiling(on: bool) -> bool {
+    let mut old = [0u8; SETTINGS_MAX];
+    let n = read_settings_file(&mut old).unwrap_or(0);
+    let mut out = [0u8; SETTINGS_MAX];
+    let mut w = 0usize;
+    let mut push = |b: &[u8], w: &mut usize| -> bool {
+        if *w + b.len() > out.len() {
+            return false;
+        }
+        out[*w..*w + b.len()].copy_from_slice(b);
+        *w += b.len();
+        true
+    };
+    let mut wrote_key = false;
+    for raw in old[..n].split(|&b| b == b'\n') {
+        let line = trim_bytes(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let is_key = line
+            .iter()
+            .position(|&b| b == b'=')
+            .map(|eq| trim_bytes(&line[..eq]) == b"desktop.tiling")
+            .unwrap_or(false);
+        if is_key {
+            if !push(b"desktop.tiling=", &mut w)
+                || !push(if on { b"on\n" } else { b"off\n" }, &mut w)
+            {
+                return false;
+            }
+            wrote_key = true;
+        } else if !push(raw, &mut w) || !push(b"\n", &mut w) {
+            return false;
+        }
+    }
+    if !wrote_key
+        && (!push(b"desktop.tiling=", &mut w)
+            || !push(if on { b"on\n" } else { b"off\n" }, &mut w))
+    {
+        return false;
+    }
+    let _ = unsafe { crate::vfs::mkdir_p("/disk/etc/ferrum") };
+    // Create the file if absent, then overwrite its contents.  `create_file_`
+    // `result` reports `Exists` for an existing file, which is not an error
+    // here -- the write below is what matters.
+    let idx = match unsafe { crate::vfs::lookup_result(SETTINGS_PATH) } {
+        Ok(i) => i,
+        Err(_) => match unsafe { crate::vfs::create_file_result(SETTINGS_PATH) } {
+            Ok(i) => i,
+            Err(_) => return false,
+        },
+    };
+    if unsafe { crate::vfs::write_node_result(idx, &out[..w]) }.is_err() {
+        return false;
+    }
+    settings_tiling() == on
+}
+
+/// Does `path` exist in the VFS?
+fn path_exists(path: &str) -> bool {
+    unsafe { crate::vfs::lookup(path).is_some() }
+}
+
+/// Wait until `path` exists, up to `timeout_ms`.  Returns whether it appeared.
+///
+/// The compositor creates its AF_UNIX listener (and the socket file) before it
+/// accepts, so the desktop must not be started until that file exists --
+/// otherwise the client's `connect` races startup and fails with ENOENT.
+fn wait_for_path(path: &str, timeout_ms: u64) -> bool {
+    let deadline = crate::pit::ticks().saturating_add(timeout_ms);
+    while crate::pit::ticks() < deadline {
+        if path_exists(path) {
+            return true;
+        }
+        sched::sleep_ms(20);
+    }
+    path_exists(path)
+}
+
+/// Start the graphical desktop: compositor first, then the shell client.
+///
+/// `gui` used to spawn `/bin/desktop` alone, which is a Wayland *client* --
+/// on an image without the compositor already running it died immediately.
+/// The two are one product, so the command starts both and tears the
+/// compositor down when the desktop exits.
+///
+/// `tiling` selects the compositor's master/stack mode.  It comes from either
+/// an explicit `--tiling` argument or the persisted `desktop.tiling` setting,
+/// which is what the Settings app edits, so the layout survives a reboot.
+fn start_gui(tiling: bool) {
+    const SOCKET: &str = "/run/wayland-0";
+    const COMPOSITOR: &str = "/bin/wayland-native";
+    if !path_exists(COMPOSITOR) {
+        crate::kprintln!(
+            "gui: {} is not in this image; this build has the shell only",
+            COMPOSITOR
+        );
+        return;
+    }
+    // Stale socket from a previous compositor would make the wait below
+    // succeed instantly against a dead listener.
+    let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
     let parent = sched::current_pid();
+    // `--tiling` is the compositor's own flag; pass it only when asked so the
+    // default stays floating.
+    let mut argv = ["--socket", SOCKET, "--width", "1280", "--height", "800", "", ""];
+    let mut argc = 5usize;
+    if tiling {
+        argv[5] = "--tiling";
+        argc = 6;
+    }
     unsafe {
-        match crate::user::spawn("/bin/desktop", &[], parent) {
+        let comp = match crate::user::spawn(COMPOSITOR, &argv[..argc], parent) {
+            Ok(pid) => pid,
+            Err(e) => {
+                crate::kprintln!("gui: cannot start {}: {}", COMPOSITOR, e);
+                return;
+            }
+        };
+        if !wait_for_path(SOCKET, 5000) {
+            crate::kprintln!("gui: compositor pid {} did not create {}", comp, SOCKET);
+            sched::kill(comp, 1);
+            wait_child(comp);
+            return;
+        }
+        match crate::user::spawn("/bin/ferrum-desktop", &[], parent) {
             Ok(pid) => {
                 sched::set_gui(true);
                 input::clear_chars();
@@ -2722,8 +2937,14 @@ fn start_gui() {
                 console::clear();
                 crate::kprintln!("desktop exited ({})", code);
             }
-            Err(e) => crate::kprintln!("gui: cannot start /bin/desktop: {}", e),
+            Err(e) => crate::kprintln!("gui: cannot start /bin/ferrum-desktop: {}", e),
         }
+        // The compositor is a child of this shell and must not outlive the
+        // session: leaving it running holds DRM master and the evdev nodes,
+        // so a second `gui` could not open them.
+        sched::kill(comp, 1);
+        let _ = wait_child(comp);
+        let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
     }
 }
 

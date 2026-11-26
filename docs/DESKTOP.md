@@ -437,6 +437,41 @@ The compositor owns a small policy layer; no private protocol was added.
   are currently emitted on commit before the once-per-poll composition; correct
   after-composite ordering and flip completion are the next frame-pacing work.
 
+### Starting the desktop
+
+The base image boots to the **text console**.  Two ways to get to Wayland:
+
+```sh
+# 1. One command: starts the compositor, waits for its socket, then the shell.
+gui                      # same as `wayland` / `desktop` / `startx`
+
+# 2. Compositor only / explicit control.
+spawn /bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+run /bin/desktop
+```
+
+`gui` is a single product command: it spawns `/bin/wayland-native`, waits up to
+5 s for `/run/wayland-0` to appear, then spawns `/bin/desktop`, and kills the
+compositor when the desktop exits (a leaked compositor would hold DRM master
+and the evdev nodes, so a second session could not open them).  Both binaries
+are in the base initrd -- no test-image injection is needed.
+
+The layout is a **persisted setting**, not a command-line flag:
+
+```sh
+tiling on                # next `gui` starts in master/stack
+tiling off               # next `gui` starts floating (default)
+tiling status            # what is stored
+gui --tiling             # override for this session only
+gui --floating           # override for this session only
+```
+
+`tiling` writes `desktop.tiling` in `/disk/etc/ferrum/settings.conf`, the same
+store the Settings app edits; `settings desktop tiling on|off` and the
+Appearance pane's *Tiling* button are equivalent front ends for it.  The shell
+reads it at `gui` time, so the preference survives a reboot without typing
+`--tiling`.
+
 ### Opt-in tiling M1
 
 `wayland-native` and the Linux-ABI `wayland` accept `--tiling`, which turns on

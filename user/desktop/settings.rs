@@ -117,6 +117,10 @@ enum Focus {
     Gw,
     Dns,
     Theme(usize),
+    /// Compositor layout toggle on the Appearance pane: master/stack tiling
+    /// versus floating.  Persisted to `desktop.tiling` so the compositor
+    /// starts in the chosen mode without a hand-typed `--tiling`.
+    Tiling,
     Apply,
     Revert,
 }
@@ -231,6 +235,8 @@ struct Layout {
     gw: Rect,
     dns: Rect,
     themes: [Rect; 2],
+    /// Master/stack tiling toggle on the Appearance pane.
+    tiling: Rect,
     apply: Rect,
     revert: Rect,
 }
@@ -265,6 +271,8 @@ impl Layout {
                 Rect::new(rx, clip.y + 64, rw, 56),
                 Rect::new(rx, clip.y + 128, rw, 56),
             ],
+            // Below the two palette cards, above the status line.
+            tiling: Rect::new(rx, clip.y + 204, rw, 32),
             apply: Rect::new(rx, btn_y, 104, 26),
             revert: Rect::new(rx + 112, btn_y, 104, 26),
         }
@@ -446,6 +454,7 @@ impl SettingsApp {
             Tab::Appearance => {
                 log_rect(tab, "theme-ferrum", l.themes[0]);
                 log_rect(tab, "theme-ember", l.themes[1]);
+                log_rect(tab, "toggle-tiling", l.tiling);
             }
             Tab::About => {}
         }
@@ -502,7 +511,12 @@ impl SettingsApp {
                 Focus::Apply,
                 Focus::Revert,
             ],
-            Tab::Appearance => &[Focus::Theme(0), Focus::Theme(1), Focus::Revert],
+            Tab::Appearance => &[
+                Focus::Theme(0),
+                Focus::Theme(1),
+                Focus::Tiling,
+                Focus::Revert,
+            ],
             Tab::About => &[],
         };
         for f in extra {
@@ -619,6 +633,7 @@ impl SettingsApp {
             Focus::ModeStatic => self.set_mode(crate::NET_MODE_STATIC),
             Focus::Ip | Focus::Prefix | Focus::Gw | Focus::Dns => self.apply_network(),
             Focus::Theme(i) => self.apply_theme(i),
+            Focus::Tiling => self.toggle_tiling(),
             Focus::Apply => match self.tab {
                 Tab::System => self.apply_hostname(),
                 Tab::Network => self.apply_network(),
@@ -710,6 +725,10 @@ impl SettingsApp {
                 }
                 if l.themes[1].contains(x, y) {
                     return self.apply_theme(1);
+                }
+                if l.tiling.contains(x, y) {
+                    self.focus = Focus::Tiling;
+                    return self.toggle_tiling();
                 }
                 if l.revert.contains(x, y) {
                     self.focus = Focus::Revert;
@@ -913,6 +932,52 @@ impl SettingsApp {
             field,
             reason,
             value.text()
+        );
+        Outcome::Repaint
+    }
+
+    /// Flip the compositor layout between master/stack tiling and floating.
+    ///
+    /// The setting is persisted, not just applied: the compositor is a
+    /// separate process started by the shell, so the only way this choice can
+    /// survive a session is for the next `gui` to read it back.  Saving first
+    /// and reporting a partial on failure matches `apply_theme` -- there is no
+    /// runtime compositor to reconfigure from inside the GUI, and pretending
+    /// the current session changed would be false.
+    fn toggle_tiling(&mut self) -> Outcome {
+        let next = !self.store.desktop_tiling;
+        let mut cand = crate::load_settings().settings;
+        let key: &[u8] = if next { b"on" } else { b"off" };
+        if !cand.set(b"desktop.tiling", key) {
+            self.set_status(StatusKind::Err, "Tiling rejected by settings_core");
+            return Outcome::Repaint;
+        }
+        let se = crate::save_settings(&cand);
+        if se < 0 {
+            self.set_status(
+                StatusKind::Err,
+                &format!("Layout not saved (errno {}); unchanged", se),
+            );
+            crate::dlog!(
+                "DESKTOP-SETTINGS-APPLY kind=tiling value=\"{}\" runtime=na store=err errno={}",
+                if next { "on" } else { "off" },
+                se
+            );
+            return Outcome::Repaint;
+        }
+        self.store = cand;
+        self.store_found = true;
+        self.set_status(
+            StatusKind::Ok,
+            if next {
+                "Tiling saved: the next session starts in master/stack"
+            } else {
+                "Floating saved: the next session starts floating"
+            },
+        );
+        crate::dlog!(
+            "DESKTOP-SETTINGS-APPLY kind=tiling value=\"{}\" runtime=na store=ok",
+            if next { "on" } else { "off" }
         );
         Outcome::Repaint
     }
@@ -1124,6 +1189,7 @@ fn focus_name(f: Focus) -> &'static str {
         Focus::Dns => "field-dns",
         Focus::Theme(0) => "theme-ferrum",
         Focus::Theme(_) => "theme-ember",
+        Focus::Tiling => "tiling",
         Focus::Apply => "btn-apply",
         Focus::Revert => "btn-revert",
     }
@@ -1523,6 +1589,26 @@ impl SettingsApp {
             l.rx,
             y + 72,
             "window accents immediately. Store write follows the runtime.",
+            l.rw,
+            color::FAINT,
+            1,
+        );
+        // Compositor layout toggle.  Drawn as a button whose label states the
+        // action, with the stored value underneath so the file and the UI
+        // cannot disagree silently.
+        let on = self.store.desktop_tiling;
+        draw_button(
+            c,
+            l.tiling,
+            if on { "Tiling: on (click for floating)" } else { "Tiling: off (click for master/stack)" },
+            on,
+            self.focus == Focus::Tiling,
+        );
+        c.text_clipped(
+            l.rx,
+            l.tiling.bottom() + 10,
+            "Master/stack layout for the next desktop session; the compositor \
+reads desktop.tiling at startup.",
             l.rw,
             color::FAINT,
             1,

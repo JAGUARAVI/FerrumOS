@@ -422,6 +422,23 @@ def run_gui(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         transcript.append(bytes(s.serial.all)[app_start:])
         print(f"  PASS Ember palette live: top bar {before} -> {after} (QMP pixels)")
 
+        # ---- 5b. Tiling toggle persists desktop.tiling -----------------
+        # The toggle is a real settings write, not a visual: the compositor is
+        # a separate process, so the only way the choice survives is the store.
+        tile_start = len(s.serial.all)
+        click_marker(s, win, last_rect(s, "appearance", "toggle-tiling"), out_w,
+                     out_h, b"DESKTOP-SETTINGS-APPLY kind=tiling", timeout=60)
+        d.expect(s, b'DESKTOP-SETTINGS-APPLY kind=tiling value="on" '
+                    b"runtime=na store=ok", tile_start, 60)
+        print("  PASS Tiling toggle saved desktop.tiling=on")
+        tile2 = len(s.serial.all)
+        click_marker(s, win, last_rect(s, "appearance", "toggle-tiling"), out_w,
+                     out_h, b'DESKTOP-SETTINGS-APPLY kind=tiling value="off"',
+                     timeout=60)
+        d.expect(s, b'DESKTOP-SETTINGS-APPLY kind=tiling value="off" '
+                    b"runtime=na store=ok", tile2, 60)
+        print("  PASS Tiling toggle saved desktop.tiling=off")
+
         # ---- 6. About pane and Esc close -------------------------------
         about_start = len(s.serial.all)
         click_marker(s, win, last_rect(s, "appearance", "tab-about"), out_w, out_h,

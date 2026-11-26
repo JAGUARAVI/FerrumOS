@@ -125,7 +125,12 @@ WINDOW_PAGE_ROW_FRACTION = 0.20
 WINDOW_PAGE_BAND_WHITE = 0.70
 WINDOW_PAGE_TEXT_MIN = 200
 WINDOW_PAGE_TEXT_MAX = 96
-WINDOW_PAGE_SETTLE = 180.0
+# How long the page proof waits for the frame to converge.  Overridable so a
+# TCG run can distinguish "the page never paints" from "the page has not
+# painted yet": a very slow host needs longer than the default, and a run that
+# succeeds only when the window is extended is evidence about startup cost,
+# not a pass.  The gate's default stays 180 s.
+WINDOW_PAGE_SETTLE = float(os.environ.get("FERRUM_FIREFOX_PAGE_SETTLE", "180"))
 
 
 def sha256(data: bytes) -> str:

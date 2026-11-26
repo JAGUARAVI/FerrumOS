@@ -103,9 +103,11 @@ fn usage() -> i32 {
     println!("       settings net dhcp");
     println!("       settings net static <ip/prefix> <gw> [dns]");
     println!("       settings theme <name>");
+    println!("       settings desktop tiling on|off");
     println!("       settings about");
     println!("       settings apply");
     println!("keys: hostname net.mode net.ip net.prefix net.gw net.dns theme");
+    println!("      desktop.tiling");
     1
 }
 
@@ -140,6 +142,9 @@ fn cmd_show() -> i32 {
     println!();
     print!("theme=");
     write_all(1, s.theme());
+    println!();
+    print!("desktop.tiling=");
+    write_all(1, if s.desktop_tiling { b"on" } else { b"off" });
     println!();
     let mut hn = [0u8; 64];
     let n = live_hostname(&mut hn);
@@ -441,6 +446,17 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
         b"theme" if argc == 3 => {
             cmd_theme(unsafe { argv_get(argc, argv, 2) }.unwrap_or(b""))
+        }
+        // `settings desktop tiling on|off` -- the same key the Appearance
+        // pane toggles, so a serial-only session can set it without a GUI.
+        b"desktop" if argc == 4 => {
+            let what = unsafe { argv_get(argc, argv, 2) }.unwrap_or(b"");
+            let val = unsafe { argv_get(argc, argv, 3) }.unwrap_or(b"");
+            if what != b"tiling" {
+                usage()
+            } else {
+                cmd_set(b"desktop.tiling", val)
+            }
         }
         b"about" if argc == 2 => cmd_about(),
         b"apply" if argc == 2 => cmd_apply(),

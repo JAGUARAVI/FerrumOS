@@ -35,7 +35,7 @@ const fn cstr<const N: usize>(src: &[u8]) -> [u8; N] {
 
 /// Stable key list (order is the serialization order); the GUI can render
 /// these rows directly.
-pub const SETTINGS_KEYS: [&[u8]; 7] = [
+pub const SETTINGS_KEYS: [&[u8]; 8] = [
     b"hostname",
     b"net.mode",
     b"net.ip",
@@ -43,6 +43,7 @@ pub const SETTINGS_KEYS: [&[u8]; 7] = [
     b"net.gw",
     b"net.dns",
     b"theme",
+    b"desktop.tiling",
 ];
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,11 @@ pub struct Settings {
     pub dns: u32,
     pub theme: [u8; 32],
     pub theme_len: usize,
+    /// Compositor layout mode the desktop asks for at startup: `false` is the
+    /// floating default, `true` starts the compositor in master/stack tiling.
+    /// Persisted so the layout survives a reboot instead of needing
+    /// `--tiling` on a hand-typed command line.
+    pub desktop_tiling: bool,
 }
 
 impl Settings {
@@ -72,6 +78,7 @@ impl Settings {
             dns: 0x0a00_0203,
             theme: cstr::<32>(SETTINGS_DEFAULT_THEME),
             theme_len: 6,
+            desktop_tiling: false,
         }
     }
 
@@ -143,6 +150,17 @@ impl Settings {
                 }
                 None => false,
             },
+            b"desktop.tiling" => {
+                if value == b"on" || value == b"true" || value == b"1" {
+                    self.desktop_tiling = true;
+                    true
+                } else if value == b"off" || value == b"false" || value == b"0" {
+                    self.desktop_tiling = false;
+                    true
+                } else {
+                    false
+                }
+            }
             b"theme" => {
                 if !valid_theme(value) {
                     return false;
@@ -167,6 +185,7 @@ impl Settings {
             b"net.gw" => Some(format_ip(self.gw, out)),
             b"net.dns" => Some(format_ip(self.dns, out)),
             b"theme" => copy_out(self.theme(), out),
+            b"desktop.tiling" => copy_out(if self.desktop_tiling { b"on" } else { b"off" }, out),
             _ => None,
         }
     }
@@ -287,6 +306,8 @@ pub fn serialize_settings(s: &Settings, out: &mut [u8]) -> Option<usize> {
     n += format_ip(s.dns, &mut out[n..]);
     put!(b"\ntheme=");
     put!(s.theme());
+    put!(b"\ndesktop.tiling=");
+    put!(if s.desktop_tiling { b"on" } else { b"off" });
     put!(b"\n");
     Some(n)
 }

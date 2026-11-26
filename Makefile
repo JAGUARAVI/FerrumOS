@@ -206,7 +206,25 @@ $(MMAPARENA_ELF): tests/mm/mmaparena.rs user/userlib.rs user/user.ld
 	    tests/mm/mmaparena.rs -o $@
 	@echo "  mmaparena.elf     $$(stat -c %s $@) bytes"
 
-$(INITRD): $(USER_STAMP) tools/mkinitrd.py
+# The desktop is one product: a Wayland *client* (`ferrum-desktop`) and the
+# compositor it connects to (`wayland-native`).  Both ship in the base initrd
+# so a plain `gui` works on a fresh image; the desktop tests inject the same
+# two binaries from build/diskbin, so these staged copies are the shipping
+# path only.  mkinitrd packs every build/user/*.elf, which is why they are
+# copied there rather than referenced.
+GUI_IMAGE_ELVES := $(BUILD)/user/wayland-native.elf $(BUILD)/user/ferrum-desktop.elf
+
+$(BUILD)/user/wayland-native.elf: $(WAYLAND_NATIVE_ELF)
+	@mkdir -p $(BUILD)/user
+	@cp $< $@
+	@echo "  wayland-native.elf $$(stat -c %s $@) bytes (shipped in initrd)"
+
+$(BUILD)/user/ferrum-desktop.elf: $(WL_DESKTOP_ELF)
+	@mkdir -p $(BUILD)/user
+	@cp $< $@
+	@echo "  ferrum-desktop.elf $$(stat -c %s $@) bytes (shipped in initrd)"
+
+$(INITRD): $(USER_STAMP) $(GUI_IMAGE_ELVES) tools/mkinitrd.py
 	@mkdir -p $(BUILD)
 	@python3 tools/mkinitrd.py -o $@
 # ---- kernel --------------------------------------------------------------
