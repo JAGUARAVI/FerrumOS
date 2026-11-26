@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define IORING_OFF_SQ_RING 0ULL
@@ -29,12 +31,50 @@
 #define IORING_OP_READ_FIXED 4
 #define IORING_OP_WRITE_FIXED 5
 #define IORING_OP_POLL_ADD 6
+#define IORING_OP_POLL_REMOVE 7
 #define IOSQE_FIXED_FILE (1U << 0)
 
 #define IORING_REGISTER_BUFFERS 0
 #define IORING_UNREGISTER_BUFFERS 1
 #define IORING_REGISTER_FILES 2
 #define IORING_UNREGISTER_FILES 3
+#define IORING_REGISTER_FILES_UPDATE 6
+#define IORING_REGISTER_FILES_UPDATE2 14
+
+#define IORING_ENTER_EXT_ARG (1U << 3)
+#define IORING_ENTER_REGISTERED_RING (1U << 4)
+#define IORING_ENTER_ABS_TIMER (1U << 5)
+
+struct getevents_arg {
+    uint64_t sigmask;
+    uint32_t sigmask_sz;
+    uint32_t min_wait_usec;
+    uint64_t ts;
+};
+
+struct files_update {
+    uint32_t offset;
+    uint32_t resv;
+    uint64_t fds;
+};
+
+struct rsrc_update2 {
+    uint32_t offset;
+    uint32_t resv;
+    uint64_t data;
+    uint64_t tags;
+    uint32_t nr;
+    uint32_t resv2;
+};
+
+struct kernel_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+_Static_assert(sizeof(struct getevents_arg) == 24, "io_uring_getevents_arg ABI");
+_Static_assert(sizeof(struct files_update) == 16, "io_uring_files_update ABI");
+_Static_assert(sizeof(struct rsrc_update2) == 32, "io_uring_rsrc_update2 ABI");
 
 struct sqring_offsets {
     uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array;
@@ -198,6 +238,29 @@ static int enter_get(struct ring *r, uint32_t submit, uint32_t min) {
                         IORING_ENTER_GETEVENTS, NULL, 0);
 }
 
+/* Current time in milliseconds, from CLOCK_MONOTONIC. */
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Enter with IORING_ENTER_EXT_ARG: `ms` is a relative deadline, `sigmask`
+ * (or NULL) temporarily replaces the blocked set for the wait. */
+static long enter_ext(struct ring *r, uint32_t submit, uint32_t min,
+                      const struct kernel_timespec *ts, const sigset_t *sigmask) {
+    struct getevents_arg arg;
+    memset(&arg, 0, sizeof(arg));
+    if (sigmask) {
+        arg.sigmask = (uint64_t)(uintptr_t)sigmask;
+        arg.sigmask_sz = 8;
+    }
+    arg.ts = (uint64_t)(uintptr_t)ts;
+    return syscall(SYS_io_uring_enter, r->fd, submit, min,
+                   IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                   sizeof(arg));
+}
+
 static void test_setup_errors(void) {
     struct uring_params p;
     memset(&p, 0, sizeof(p));
@@ -343,7 +406,7 @@ static void test_file_io(struct ring *r) {
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = IORING_OP_READV;
     sqe.flags = IOSQE_FIXED_FILE;
-    sqe.file_index = 0;
+    sqe.fd = 0; /* with IOSQE_FIXED_FILE the slot comes from sqe->fd */
     sqe.off = 0;
     sqe.addr = (uintptr_t)riov;
     sqe.len = 1;
@@ -360,7 +423,7 @@ static void test_file_io(struct ring *r) {
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = IORING_OP_READV;
     sqe.flags = IOSQE_FIXED_FILE;
-    sqe.file_index = 0;
+    sqe.fd = 0; /* with IOSQE_FIXED_FILE the slot comes from sqe->fd */
     sqe.off = 0;
     sqe.addr = (uintptr_t)riov;
     sqe.len = 1;
@@ -430,6 +493,559 @@ static void test_poll(struct ring *r) {
     if (submit_one(r, &sqe) < 0) fail("poll-bad-enter", -1, 0);
     cqe_expect(r, "poll-bad", 0x4002, -EBADF);
     printf("URING-POLL-OK\n");
+}
+
+/// `IORING_ENTER_EXT_ARG`: the `ts` is a real relative deadline, the sigmask
+/// applies to the wait, and a pending-but-blocked signal must not cut the
+/// wait short.  Every expectation here was checked against Linux 7.0 first;
+/// note that `nsec >= 1e9` and a negative relative timeout are normalised,
+/// not rejected.
+static void test_ext_arg(void) {
+    struct ring r;
+    if (ring_init(&r, 8, 0) < 0) {
+        fail("ext-ring-init", r.fd, 0);
+        return;
+    }
+    /* No completions are possible: only the deadline can end the wait. */
+    struct kernel_timespec ts = {0, 100 * 1000000LL};
+    int64_t t0 = now_ms();
+    errno = 0;
+    long v = enter_ext(&r, 0, 1, &ts, NULL);
+    int64_t elapsed = now_ms() - t0;
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-timeout v=%ld errno=%d\n", v, errno);
+        failures++;
+    } else if (elapsed < 80 || elapsed > 3000) {
+        printf("URING-FAIL ext-timeout-elapsed ms=%lld\n", (long long)elapsed);
+        failures++;
+    } else {
+        printf("URING-EXTARG-TIMEOUT-OK ms=%lld\n", (long long)elapsed);
+    }
+
+    /* The struct size is part of the ABI: a wrong `argsz` is EINVAL. */
+    struct getevents_arg arg;
+    memset(&arg, 0, sizeof(arg));
+    expect_err("ext-bad-argsz",
+               syscall(SYS_io_uring_enter, r.fd, 0, 1,
+                       IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                       &arg, sizeof(arg) - 1), EINVAL);
+    /* A non-NULL sigmask whose size this kernel does not know is EINVAL. */
+    arg.sigmask = (uint64_t)(uintptr_t)&arg;
+    arg.sigmask_sz = 4;
+    expect_err("ext-bad-sigmask-sz",
+               syscall(SYS_io_uring_enter, r.fd, 0, 1,
+                       IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                       &arg, sizeof(arg)), EINVAL);
+    /* A NULL sigmask ignores `sigmask_sz`, exactly like `set_user_sigmask`:
+     * the wait still honours its deadline instead of failing. */
+    arg.sigmask = 0;
+    arg.sigmask_sz = 4;
+    arg.ts = (uint64_t)(uintptr_t)&ts;
+    v = syscall(SYS_io_uring_enter, r.fd, 0, 1,
+                IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                sizeof(arg));
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-null-sigmask v=%ld errno=%d\n", v, errno);
+        failures++;
+    }
+
+    /* A negative relative timeout is an already-expired deadline (verified
+     * on Linux: ETIME at once, not EINVAL). */
+    struct kernel_timespec bad = {-1, 0};
+    t0 = now_ms();
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &bad, NULL);
+    elapsed = now_ms() - t0;
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-negative-ts v=%ld errno=%d\n", v, errno);
+        failures++;
+    } else if (elapsed > 500) {
+        printf("URING-FAIL ext-negative-ts-slow ms=%lld\n", (long long)elapsed);
+        failures++;
+    }
+
+    /* `nsec >= 1e9` carries into seconds instead of being rejected: Linux
+     * waits the full second, so the deadline must not fire early. */
+    struct kernel_timespec carry = {0, 1000000000LL};
+    t0 = now_ms();
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &carry, NULL);
+    elapsed = now_ms() - t0;
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-nsec-carry v=%ld errno=%d\n", v, errno);
+        failures++;
+    } else if (elapsed < 900) {
+        printf("URING-FAIL ext-nsec-carry-early ms=%lld\n", (long long)elapsed);
+        failures++;
+    }
+
+    /* A pending, blocked SIGUSR1 does NOT interrupt the wait. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigset_t block, old, empty;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigemptyset(&empty);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    kill(getpid(), SIGUSR1);
+
+    struct kernel_timespec short_ts = {0, 100 * 1000000LL};
+    t0 = now_ms();
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &short_ts, NULL);
+    elapsed = now_ms() - t0;
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-blocked-signal v=%ld errno=%d\n", v, errno);
+        failures++;
+    } else if (elapsed < 80) {
+        printf("URING-FAIL ext-blocked-signal-early ms=%lld\n",
+               (long long)elapsed);
+        failures++;
+    } else {
+        printf("URING-EXTARG-BLOCKED-OK ms=%lld\n", (long long)elapsed);
+    }
+
+    /* The EXT_ARG sigmask *replaces* the blocked set for this wait.  Passing
+     * the empty set unblocks the pending SIGUSR1, so the wait must return
+     * EINTR immediately instead of sleeping out the 5 s deadline. */
+    struct kernel_timespec long_ts = {5, 0};
+    t0 = now_ms();
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &long_ts, &empty);
+    elapsed = now_ms() - t0;
+    if (v != -1 || errno != EINTR) {
+        printf("URING-FAIL ext-mask-unblocks v=%ld errno=%d\n", v, errno);
+        failures++;
+    } else if (elapsed > 2000) {
+        printf("URING-FAIL ext-mask-unblocks-late ms=%lld\n",
+               (long long)elapsed);
+        failures++;
+    } else {
+        printf("URING-EXTARG-MASK-OK ms=%lld\n", (long long)elapsed);
+    }
+    /* Passing the *blocking* set instead keeps it blocked, so the deadline
+     * is what ends the wait and the signal stays pending. */
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &short_ts, &block);
+    if (v != -1 || errno != ETIME) {
+        printf("URING-FAIL ext-mask-keeps-blocked v=%ld errno=%d\n", v, errno);
+        failures++;
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    /* Unblock so the signal is consumed instead of leaking into the rest of
+     * the probe.  Where exactly it is dequeued is deliberately not asserted:
+     * Linux dequeues it while interrupting the wait, this kernel defers
+     * delivery to the syscall exit, and both are valid. */
+    sigprocmask(SIG_UNBLOCK, &block, NULL);
+
+    /* `IORING_ENTER_ABS_TIMER` (bit 5) is not modelled: an app asking for an
+     * absolute deadline must be told, not silently given a relative one.
+     * `IORING_ENTER_REGISTERED_RING` (bit 4) is worse to ignore, because it
+     * reinterprets `fd` as a table index. */
+    memset(&arg, 0, sizeof(arg));
+    expect_err("ext-abs-timer",
+               syscall(SYS_io_uring_enter, r.fd, 0, 0,
+                       IORING_ENTER_ABS_TIMER, &arg, sizeof(arg)), EOPNOTSUPP);
+    expect_err("ext-registered-ring",
+               syscall(SYS_io_uring_enter, r.fd, 0, 0,
+                       IORING_ENTER_REGISTERED_RING, &arg, sizeof(arg)),
+               EOPNOTSUPP);
+    /* `min_wait_usec` (bytes 12..15, not padding) has no meaning without
+     * IORING_FEAT_MIN_TIMEOUT; refusing it beats returning early. */
+    memset(&arg, 0, sizeof(arg));
+    arg.min_wait_usec = 1000;
+    expect_err("ext-min-wait",
+               syscall(SYS_io_uring_enter, r.fd, 0, 1,
+                       IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                       sizeof(arg)), EOPNOTSUPP);
+
+    /* A timeout that a real completion beats: the wait returns 0 and the
+     * CQE is available, not ETIME. */
+    struct uring_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_NOP;
+    sqe.user_data = 0x6101;
+    if (submit_one(&r, &sqe) < 0) fail("ext-satisfied-enter", -1, 0);
+    struct kernel_timespec generous = {5, 0};
+    errno = 0;
+    v = enter_ext(&r, 0, 1, &generous, NULL);
+    if (v != 0) {
+        printf("URING-FAIL ext-satisfied v=%ld errno=%d\n", v, errno);
+        failures++;
+    }
+    cqe_expect(&r, "ext-satisfied", 0x6101, 0);
+
+    ring_destroy(&r);
+    printf("URING-EXTARG-OK\n");
+}
+
+/// Submit one fixed-file READV against slot `idx` and return its CQE result.
+static long read_fixed_slot(struct ring *r, uint32_t idx, char *buf, uint64_t ud) {
+    struct iovec iov = {buf, 4};
+    struct uring_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_READV;
+    sqe.flags = IOSQE_FIXED_FILE;
+    /* With IOSQE_FIXED_FILE, Linux reads the slot from `sqe->fd`. */
+    sqe.fd = (int32_t)idx;
+    sqe.off = 0;
+    sqe.addr = (uintptr_t)&iov;
+    sqe.len = 1;
+    sqe.user_data = ud;
+    if (submit_one(r, &sqe) < 0) return -9999;
+    /* Several phases share one ring.  Drain any completion that does not
+     * belong to this request (Linux posts deferred resource-release CQEs after
+     * a tagged `FILES_UPDATE2`) and return the matching one. */
+    for (unsigned spin = 0; spin < 64; spin++) {
+        struct uring_cqe cqe;
+        if (wait_cqe(r, &cqe) < 0) return -9998;
+        if (cqe.user_data == ud) return cqe.res;
+    }
+    return -9997;
+}
+
+/// `IORING_REGISTER_FILES_UPDATE`/`_UPDATE2`: replace fixed-file slots in
+/// place.  Every expectation was verified against Linux first: `-2` skips,
+/// `-1` clears, a bad fd clears its slot and stops the update with a partial
+/// success count, and an unregistered ring reports ENXIO.
+static void test_files_update(void) {
+    struct ring r;
+    if (ring_init(&r, 8, 0) < 0) {
+        fail("upd-ring-init", r.fd, 0);
+        return;
+    }
+    char ta[] = "/tmp/uring-upd-a-XXXXXX";
+    char tb[] = "/tmp/uring-upd-b-XXXXXX";
+    char tc[] = "/tmp/uring-upd-c-XXXXXX";
+    int fa = mkstemp(ta);
+    int fb = mkstemp(tb);
+    int fc = mkstemp(tc);
+    if (fa < 0 || fb < 0 || fc < 0) {
+        fail("upd-mkstemp", -1, 0);
+        if (fa >= 0) { close(fa); unlink(ta); }
+        if (fb >= 0) { close(fb); unlink(tb); }
+        if (fc >= 0) { close(fc); unlink(tc); }
+        ring_destroy(&r);
+        return;
+    }
+    unlink(ta);
+    unlink(tb);
+    unlink(tc);
+    if (write(fa, "AAAA", 4) != 4) fail("upd-write-a", -1, 0);
+    if (write(fb, "BBBB", 4) != 4) fail("upd-write-b", -1, 0);
+    if (write(fc, "CCCC", 4) != 4) fail("upd-write-c", -1, 0);
+
+    int reg[3] = {fa, fb, fc};
+    expect_ok("upd-register",
+              syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES, reg, 3));
+
+    /* The fixed-file slot comes from `sqe->fd`, so index 1 must read "BBBB".
+     * Using `file_index` instead (all zeroes here) would read slot 0. */
+    char buf[8];
+    memset(buf, 0, sizeof(buf));
+    long got = read_fixed_slot(&r, 1, buf, 0x6001);
+    if (got != 4 || memcmp(buf, "BBBB", 4) != 0) {
+        printf("URING-FAIL upd-fixed-index res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    if (read_fixed_slot(&r, 3, buf, 0x6002) != -EBADF)
+        fail("upd-fixed-out-of-range", 0, -EBADF);
+
+    /* Replace slot 0 with file C through the legacy 16-byte struct; the
+     * return value is the number of entries processed, not 0. */
+    int only_c[1] = {fc};
+    struct files_update up;
+    memset(&up, 0, sizeof(up));
+    up.offset = 0;
+    up.fds = (uint64_t)(uintptr_t)only_c;
+    errno = 0;
+    long ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                       &up, 1);
+    if (ret != 1) {
+        printf("URING-FAIL upd-files-update ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x6003);
+    if (got != 4 || memcmp(buf, "CCCC", 4) != 0) {
+        printf("URING-FAIL upd-read-c res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+
+    /* `-2` leaves the slot alone, so the data must not change. */
+    int skip[1] = {-2};
+    up.fds = (uint64_t)(uintptr_t)skip;
+    errno = 0;
+    ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                  &up, 1);
+    if (ret != 1) {
+        printf("URING-FAIL upd-skip ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x6004);
+    if (got != 4 || memcmp(buf, "CCCC", 4) != 0) {
+        printf("URING-FAIL upd-skip-read res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+
+    /* `[valid, bad]` is a *partial* success on Linux: entry 0 is replaced,
+     * entry 1 is cleared, and the call returns 1 (the processed count). */
+    int part[2] = {fb, 9999};
+    up.offset = 0;
+    up.fds = (uint64_t)(uintptr_t)part;
+    errno = 0;
+    ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                  &up, 2);
+    if (ret != 1) {
+        printf("URING-FAIL upd-partial ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x6005);
+    if (got != 4 || memcmp(buf, "BBBB", 4) != 0) {
+        printf("URING-FAIL upd-partial-read0 res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+    if (read_fixed_slot(&r, 1, buf, 0x6006) != -EBADF)
+        fail("upd-partial-cleared", 0, -EBADF);
+
+    /* `-1` clears a slot; a fixed read on it then reports EBADF. */
+    int clear[1] = {-1};
+    up.offset = 0;
+    up.fds = (uint64_t)(uintptr_t)clear;
+    errno = 0;
+    ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                  &up, 1);
+    if (ret != 1) {
+        printf("URING-FAIL upd-clear ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    if (read_fixed_slot(&r, 0, buf, 0x6007) != -EBADF)
+        fail("upd-clear-read", 0, -EBADF);
+
+    /* Bounds: an update past the registered length is EINVAL, `nr_args == 0`
+     * is EINVAL, and a non-zero `resv` is EINVAL. */
+    up.offset = 2;
+    up.fds = (uint64_t)(uintptr_t)only_c;
+    expect_err("upd-past-end",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                       &up, 2), EINVAL);
+    up.offset = 0;
+    expect_err("upd-nr0",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                       &up, 0), EINVAL);
+    struct files_update bad_up;
+    memset(&bad_up, 0, sizeof(bad_up));
+    bad_up.resv = 1;
+    bad_up.fds = (uint64_t)(uintptr_t)only_c;
+    expect_err("upd-resv",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                       &bad_up, 1), EINVAL);
+
+    /* The 32-byte UPDATE2 form carries its own count. */
+    int two_c[2] = {fc, fb};
+    struct rsrc_update2 up2;
+    memset(&up2, 0, sizeof(up2));
+    up2.offset = 0;
+    up2.data = (uint64_t)(uintptr_t)two_c;
+    up2.nr = 2;
+    errno = 0;
+    ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE2,
+                  &up2, sizeof(up2));
+    if (ret != 2) {
+        printf("URING-FAIL upd-update2 ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x6008);
+    if (got != 4 || memcmp(buf, "CCCC", 4) != 0) {
+        printf("URING-FAIL upd-update2-read0 res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 1, buf, 0x6009);
+    if (got != 4 || memcmp(buf, "BBBB", 4) != 0) {
+        printf("URING-FAIL upd-update2-read1 res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+    /* `nr_args` must be exactly the 32-byte struct and `nr` non-zero. */
+    expect_err("upd-update2-size",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE2,
+                       &up2, 31), EINVAL);
+    up2.nr = 0;
+    expect_err("upd-update2-nr0",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE2,
+                       &up2, sizeof(up2)), EINVAL);
+    up2.nr = 2;
+    /* Tags are accepted (this model does not advertise IORING_FEAT_RSRC_TAGS
+     * and never reads them back), which is what Linux does as well.  Note
+     * that Linux queues the replaced files' release as task_work and posts
+     * those CQEs at a later ring operation, so a tagged update is only
+     * checked for its return value here; the ring stays usable either way. */
+    uint64_t tags[2] = {11, 12};
+    up2.tags = (uint64_t)(uintptr_t)tags;
+    errno = 0;
+    ret = syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE2,
+                  &up2, sizeof(up2));
+    if (ret != 2) {
+        printf("URING-FAIL upd-update2-tags ret=%ld errno=%d\n", ret, errno);
+        failures++;
+    }
+    up2.tags = 0;
+    /* The slots themselves are still the two files we just installed. */
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x600a);
+    if (got != 4 || memcmp(buf, "CCCC", 4) != 0) {
+        printf("URING-FAIL upd-update2-tags-read res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+
+    expect_ok("upd-unregister",
+              syscall(SYS_io_uring_register, r.fd, IORING_UNREGISTER_FILES, 0, 0));
+    /* Unregistering again with no table is ENXIO, like Linux. */
+    expect_err("upd-unregister-twice",
+               syscall(SYS_io_uring_register, r.fd, IORING_UNREGISTER_FILES, 0, 0),
+               ENXIO);
+    /* With no table registered an update is ENXIO, not EINVAL. */
+    up.offset = 0;
+    up.fds = (uint64_t)(uintptr_t)only_c;
+    expect_err("upd-unregistered",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES_UPDATE,
+                       &up, 1), ENXIO);
+
+    /* A sparse set: Linux accepts `-1` entries and leaves those slots empty
+     * (`io_sqe_files_register`: "allow sparse sets"), so registering it must
+     * succeed and a fixed read on the empty slot must be EBADF. */
+    int sparse[2] = {fc, -1};
+    expect_ok("upd-register-sparse",
+              syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES, sparse, 2));
+    /* A second table while one is registered is EBUSY, not a silent reset. */
+    expect_err("upd-register-twice",
+               syscall(SYS_io_uring_register, r.fd, IORING_REGISTER_FILES,
+                       sparse, 2), EBUSY);
+    memset(buf, 0, sizeof(buf));
+    got = read_fixed_slot(&r, 0, buf, 0x6010);
+    if (got != 4 || memcmp(buf, "CCCC", 4) != 0) {
+        printf("URING-FAIL upd-sparse-read0 res=%ld data=%.4s\n", got, buf);
+        failures++;
+    }
+    if (read_fixed_slot(&r, 1, buf, 0x6011) != -EBADF)
+        fail("upd-sparse-empty", 0, -EBADF);
+    expect_ok("upd-unregister-sparse",
+              syscall(SYS_io_uring_register, r.fd, IORING_UNREGISTER_FILES, 0, 0));
+
+    close(fa);
+    close(fb);
+    close(fc);
+    ring_destroy(&r);
+    printf("URING-FILES-UPDATE-OK\n");
+}
+
+/// `IORING_OP_POLL_REMOVE`: disarm a queued poll by its `user_data`.  Linux
+/// completes the remove itself with 0 *first*, then the cancelled poll with
+/// -ECANCELED; an unknown target is -ENOENT and malformed update fields are
+/// -EINVAL.  Verified against Linux before being encoded here.
+static void test_poll_remove(void) {
+    struct ring r;
+    if (ring_init(&r, 8, 0) < 0) {
+        fail("rm-ring-init", r.fd, 0);
+        return;
+    }
+    int p[2];
+    if (pipe(p) != 0) {
+        fail("rm-pipe", -1, 0);
+        ring_destroy(&r);
+        return;
+    }
+    struct uring_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_ADD;
+    sqe.fd = p[0];
+    sqe.op_flags = 0x1; /* POLLIN */
+    sqe.user_data = 0x7001;
+    if (submit_one(&r, &sqe) < 0) fail("rm-add-enter", -1, 0);
+    if (*r.cq_head != *r.cq_tail) fail("rm-add-early-cqe", 1, 0);
+
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7001; /* target poll's user_data */
+    sqe.user_data = 0x7002;
+    if (submit_one(&r, &sqe) < 0) fail("rm-enter", -1, 0);
+    /* The remove completes 0, then the cancelled poll completes -ECANCELED. */
+    cqe_expect(&r, "rm-result", 0x7002, 0);
+    cqe_expect(&r, "rm-cancelled", 0x7001, -ECANCELED);
+    if (*r.cq_head != *r.cq_tail) fail("rm-extra-cqe", (long)(*r.cq_tail - *r.cq_head), 0);
+
+    /* Nothing is queued for that user_data any more. */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7001;
+    sqe.user_data = 0x7003;
+    if (submit_one(&r, &sqe) < 0) fail("rm-missing-enter", -1, 0);
+    cqe_expect(&r, "rm-missing", 0x7003, -ENOENT);
+
+    /* A replacement user_data is only valid with IORING_POLL_UPDATE_USER_DATA,
+     * a replacement event mask only with IORING_POLL_UPDATE_EVENTS, and a
+     * non-zero buf_index is always invalid (Linux `io_poll_remove_prep`). */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7001;
+    sqe.off = 9;
+    sqe.user_data = 0x7004;
+    if (submit_one(&r, &sqe) < 0) fail("rm-off-enter", -1, 0);
+    cqe_expect(&r, "rm-off", 0x7004, -EINVAL);
+
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7001;
+    sqe.op_flags = 0x1;
+    sqe.user_data = 0x7005;
+    if (submit_one(&r, &sqe) < 0) fail("rm-events-enter", -1, 0);
+    cqe_expect(&r, "rm-events", 0x7005, -EINVAL);
+
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7001;
+    sqe.buf_index = 1;
+    sqe.user_data = 0x7006;
+    if (submit_one(&r, &sqe) < 0) fail("rm-bufidx-enter", -1, 0);
+    cqe_expect(&r, "rm-bufidx", 0x7006, -EINVAL);
+
+    /* Re-arming an armed poll with new events/user_data is a different
+     * request; this bounded model refuses it instead of silently turning it
+     * into a cancellation. */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_ADD;
+    sqe.fd = p[0];
+    sqe.op_flags = 0x1;
+    sqe.user_data = 0x7010;
+    if (submit_one(&r, &sqe) < 0) fail("rm-readd-enter", -1, 0);
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7010;
+    sqe.len = 1u << 2; /* IORING_POLL_UPDATE_USER_DATA */
+    sqe.off = 0x7011;
+    sqe.user_data = 0x7012;
+    if (submit_one(&r, &sqe) < 0) fail("rm-update-enter", -1, 0);
+    cqe_expect(&r, "rm-update", 0x7012, -EOPNOTSUPP);
+    /* The original poll is still armed, so a plain remove still disarms it. */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_POLL_REMOVE;
+    sqe.addr = 0x7010;
+    sqe.user_data = 0x7013;
+    if (submit_one(&r, &sqe) < 0) fail("rm-readd-rm-enter", -1, 0);
+    cqe_expect(&r, "rm-readd-result", 0x7013, 0);
+    cqe_expect(&r, "rm-readd-cancelled", 0x7010, -ECANCELED);
+
+    close(p[1]);
+    close(p[0]);
+    ring_destroy(&r);
+    printf("URING-POLL-REMOVE-OK\n");
 }
 
 static void test_errors(struct ring *r) {
@@ -636,6 +1252,10 @@ int main(int argc, char **argv) {
     test_poll(&r);
     test_errors(&r);
     ring_destroy(&r);
+    /* Each new phase gets its own ring so a failure cannot cascade. */
+    test_ext_arg();
+    test_files_update();
+    test_poll_remove();
     test_threads();
     test_exec_teardown();
     test_teardown();
