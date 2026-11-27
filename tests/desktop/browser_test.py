@@ -278,6 +278,40 @@ def run(disk: str, keep: bool = False) -> None:
             dt.fail(f"PageDown did not visibly scroll the page (diff={diff})")
         print(f"  PASS keyboard PageDown scrolls the page ({diff} changed samples)")
 
+        # --- key translation: every letter must arrive as itself ---------
+        # Regression: `translate_key` treated the z-row as contiguous evdev
+        # codes, so x/c/v/b/n/m became {,|,},~,DEL,0x80.  Type the alphabet into
+        # the focused URL bar (Ctrl+L) and require the browser's own evdev->
+        # character log to equal the typed text, which proves the whole path
+        # compositor -> wl_keyboard.key -> translate_key.
+        letters = "qwertyuiopasdfghjklzxcvbnm"
+        key_text_start = len(s.serial.all)
+        dt.combo(s, ["ctrl"], "l")
+        time.sleep(0.4)
+        codes = {}
+        for ch in letters:
+            s.qmp.key(ch)
+            time.sleep(0.22)
+        time.sleep(0.6)
+        log = bytes(s.serial.all)[key_text_start:].decode("latin-1", "replace")
+        transcript.append(bytes(s.serial.all)[key_text_start:])
+        for m in re.finditer(r"\[browserwl\] key evdev=(\d+) code=(\d+) mods=", log):
+            codes[int(m.group(2))] = True
+        expected = {ord(c) for c in letters}
+        missing = sorted(chr(c) for c in expected if c not in codes)
+        if missing:
+            dt.fail(f"letters missing from the browser key log: {missing}; "
+                    f"got {sorted(chr(c) for c in codes)}")
+        # The compositor's own record proves the wire value is raw evdev: `a`
+        # is 30 and `q` is 16, not 38/24 as the +8 hypothesis would require.
+        comp = bytes(s.serial.all).decode("latin-1", "replace")
+        for name, code in (("a", 30), ("q", 16), ("z", 44), ("m", 50)):
+            pat = rb"WAYLAND-INPUT key client=\d+ code=%d state=1" % code
+            if not re.search(pat, bytes(s.serial.all)):
+                dt.fail(f"compositor never sent evdev {code} for {name!r}")
+        print(f"  PASS wl_keyboard.key is raw evdev (a=30 z=44) and all 26 "
+              f"letters translate to themselves")
+
         # Esc is the compositor's close policy for the focused toplevel.
         close_start = len(s.serial.all)
         s.qmp.key("esc")

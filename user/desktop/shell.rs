@@ -955,6 +955,8 @@ impl Shell {
                 t.cols,
                 t.rows,
                 t.pid(),
+                t.scroll_indicator(),
+                t.scrolled(),
             )
         });
         let (clock, date) = clock_parts();
@@ -1008,7 +1010,7 @@ impl Shell {
                     c.fill(clip, color::TEXT_BG);
                     let status = Rect::new(clip.x, clip.bottom() - 24, clip.w, 24);
                     match term_view.as_ref() {
-                        Some((rows, (cx, cy), cur_vis, exited, at_bottom, cols, nrows, pid)) => {
+                        Some((rows, (cx, cy), cur_vis, exited, at_bottom, cols, nrows, pid, indicator, scrolled)) => {
                             let x0 = clip.x + 8;
                             let y0 = clip.y + 8;
                             for (ry, row) in rows.iter().enumerate() {
@@ -1063,11 +1065,24 @@ impl Shell {
                                 Some(st) => format!("sh exited status={}  |  Enter respawns", st),
                                 None => format!("sh pid={}  |  {}x{}  |  native PTY", pid, cols, nrows),
                             };
-                            c.text_clipped(status.x + 10, status.y + 4, &label, status.w - 130, color::GREEN, 1);
+                            c.text_clipped(status.x + 10, status.y + 4, &label, status.w - 190, color::GREEN, 1);
+                            // The position indicator is the only cue that the
+                            // viewport has left the prompt; draw it in the
+                            // accent colour so a scrolled-back terminal is
+                            // unmistakable next to the live screen.
+                            if *scrolled {
+                                c.text(
+                                    status.right() - 168,
+                                    status.y + 4,
+                                    indicator,
+                                    color::ACCENT,
+                                    1,
+                                );
+                            }
                             c.text(
-                                status.right() - 112,
+                                status.right() - 52,
                                 status.y + 4,
-                                if *at_bottom { "live" } else { "scrollback" },
+                                if *at_bottom { "live" } else { "history" },
                                 color::MUTED,
                                 1,
                             );
@@ -1773,15 +1788,34 @@ impl Shell {
     /// Route a key to the real PTY.  Returns true when the shell received
     /// bytes (so the caller repaints).  Nothing is echoed locally: the kernel
     /// PTY line discipline and the shell produce the output we parse.
+    ///
+    /// Scrollback keys are handled before translation:
+    ///   * PageUp/PageDown scroll our history when the application has not
+    ///     taken the alternate screen (a plain prompt is not a pager, so the
+    ///     keys would otherwise just print `~` from `\e[5~` in `sh`);
+    ///   * Shift+PageUp/Down always scrolls our history, including under a
+    ///     full-screen application, so the user can reach shell output `vim`
+    ///     has parked;
+    ///   * any other input snaps back to the live edge first.
     fn term_key(&mut self, id: usize, key: u32, mods: u32) -> bool {
         let shift = mods & MOD_SHIFT != 0;
-        // Shift+PageUp/PageDown browse our scrollback instead of the app.
-        if shift && (key == KEY_PAGEUP || key == KEY_PAGEDOWN) {
+        let ctrl = mods & MOD_CTRL != 0;
+        let alt = mods & MOD_ALT != 0;
+        let plain = !shift && !ctrl && !alt;
+        let is_page = key == KEY_PAGEUP || key == KEY_PAGEDOWN;
+        let scroll_ours = is_page && (shift || plain);
+        if scroll_ours {
             let Some(model) = self.model_mut(id) else { return false };
             let Some(t) = model.term.as_mut() else { return false };
-            let delta = if key == KEY_PAGEUP { t.rows as i32 } else { -(t.rows as i32) };
-            t.scroll_view(delta);
-            return true;
+            // Shift+PageUp/Down always belongs to the terminal's own history.
+            // Plain PageUp/PageDown belongs to an application on the
+            // alternate screen (`less`, `vim`); forward those to the PTY.
+            if shift || !t.alt_active() {
+                let step = t.rows.saturating_sub(1).max(1) as i32;
+                let delta = if key == KEY_PAGEUP { step } else { -step };
+                t.scroll_view(delta);
+                return true;
+            }
         }
         let mut buf = [0u8; 8];
         let n = term_key_bytes(key, mods, &mut buf);
@@ -1793,6 +1827,11 @@ impl Shell {
         if t.exited.is_some() {
             return false;
         }
+        // A keystroke means the user is done reading history: snap forward
+        // before the bytes reach the PTY so the echo lands on the live row
+        // they can actually see.  Do this even if the write later fails;
+        // the intent to type is the signal, not the write result.
+        t.snap_live("input");
         crate::dlog!("DESKTOP-TERM-KEY-TRY id={} key={} mods={} n={}", id, key, mods, n);
         let ok = t.write_input(&buf[..n]);
         if !ok {
@@ -2174,6 +2213,24 @@ impl Shell {
                         }
                     }
                 }
+            }
+            Event::Axis { window, steps } => {
+                // The wheel over a terminal scrolls its history: three rows
+                // per notch, the common terminal convention.  Wayland's axis
+                // sign is positive for "wheel down" (towards the live edge),
+                // while `scroll_view` is positive towards older rows.  The
+                // compositor encodes one notch as 15 fixed-point steps, so
+                // divide before scaling and always move at least one notch.
+                let Some(id) = window else { return };
+                if self.model(id).map(|m| m.kind) != Some(Kind::Text) {
+                    return;
+                }
+                let Some(model) = self.model_mut(id) else { return };
+                let Some(t) = model.term.as_mut() else { return };
+                let notches = (steps.abs() / 15).max(1);
+                let rows = notches.saturating_mul(3);
+                t.scroll_view(if steps > 0 { -rows } else { rows });
+                self.render_window(id);
             }
             Event::Key { key, pressed, mods } => {
                 if !pressed {
