@@ -1892,7 +1892,7 @@ fn lifecycle_census_tick() {
             // pending mask is the difference between "idle" and "doomed".
             let (pending, blocked) = if (*t).sig_state != 0 {
                 let st = &*((*t).sig_state as *const SigState);
-                (st.pending, st.blocked)
+                (st.pending, (*t).sig_blocked)
             } else {
                 (0, 0)
             };
@@ -18373,39 +18373,13 @@ static mut SECCOMP_TRAPS: [SeccompTrap; sched::MAX_TASKS] =
 static SECCOMP_TRAP_PENDING: [AtomicBool; sched::MAX_TASKS] =
     [const { AtomicBool::new(false) }; sched::MAX_TASKS];
 
-/// Whether the *thread in this slot* has SIGSYS blocked.
-///
-/// Linux keeps the blocked mask per thread, so `pthread_create`'s temporary
-/// `sigfillset` in the parent cannot make a worker's seccomp trap look
-/// blocked.  This kernel keeps one mask per thread group, and glibc's
-/// `pthread_create` really does block every signal on the shared mask around
-/// `clone`; a worker that traps inside that window would then be treated as
-/// having blocked SIGSYS and `force_sig_info` semantics would make it fatal.
-/// Track the per-thread intent separately so only a thread that itself
-/// blocked SIGSYS gets the fatal treatment.
-static SECCOMP_SIGSYS_BLOCKED: [AtomicBool; sched::MAX_TASKS] =
-    [const { AtomicBool::new(false) }; sched::MAX_TASKS];
-
-/// Record this thread's current SIGSYS-blocked intent from the shared mask.
-/// Called after any operation that can change the mask for the current slot.
-unsafe fn seccomp_note_sigsys_mask(st: &SigState) {
-    let t = sched::current();
-    if t.is_null() {
-        return;
-    }
-    let slot = (*t).id as usize;
-    if slot < sched::MAX_TASKS {
-        SECCOMP_SIGSYS_BLOCKED[slot]
-            .store(st.blocked & sig_bit(SIGSYS) != 0, Ordering::Release);
-    }
-}
-
 /// Queue the pending `SECCOMP_RET_TRAP` of the current thread as a real
 /// `SYS_SECCOMP` SIGSYS and force it through the blocked mask.
 ///
-/// Linux's `force_sig_info` also resets an ignored handler to `SIG_DFL` and
-/// unblocks a blocked one; both paths then take the default fatal action, so
-/// they are reproduced here.
+/// Linux's `force_sig_info` resets an ignored handler to `SIG_DFL`, and for
+/// `HANDLER_CURRENT` it also resets a SIGSYS blocked in the *trapping thread*
+/// and unblocks it; both paths then take the default fatal action.  A SIGSYS
+/// blocked only in a sibling is irrelevant now that the mask is per thread.
 unsafe fn seccomp_deliver_trap() {
     let t = sched::current();
     if t.is_null() {
@@ -18417,38 +18391,17 @@ unsafe fn seccomp_deliver_trap() {
     }
     let Some(st) = current_sig() else { return };
     let idx = SIGSYS as usize;
-    // Linux `force_sig_info_to_task(..., HANDLER_CURRENT)`: an *ignored* SIGSYS
-    // is reset to `SIG_DFL`, and so is one the *trapping thread* has blocked --
-    // both then take the fatal default action, so a process cannot opt out of
-    // trap delivery with `SIG_IGN` or its own mask.
-    //
-    // The mask is per thread group here, so consult this thread's own recorded
-    // intent rather than the shared bit: glibc's `pthread_create` blocks every
-    // signal on the shared mask around `clone`, and a worker that traps inside
-    // that window must not be killed for a block it never asked for.
-    // A `SIG_IGN` disposition is reset to `SIG_DFL`, as Linux's
-    // `force_sig_info` does, so a sandbox cannot opt out of trap delivery.
-    //
-    // A *blocked* SIGSYS is deliberately **not** treated as fatal here, which
-    // diverges from Linux and is the honest consequence of this kernel keeping
-    // one signal mask per thread group instead of one per thread.  glibc's
-    // `pthread_create` blocks every signal on the shared mask around `clone`
-    // and restores it afterwards; a worker that traps inside that window, or
-    // whose `rt_sigprocmask` restore races a sibling's, would be killed for a
-    // block it never asked for -- observed as `thread_blocked=true,
-    // blocked=0xfffffffe7ffbfeff` on a worker that had installed a handler.
-    // Force-delivering to the handler keeps concurrent traps working and
-    // matches the only behaviour a seccomp consumer can rely on (the handler
-    // must run to emulate the call).  A trap raised inside a trap handler
-    // therefore recurses instead of dying; that is the cost of the group-wide
-    // mask and is recorded in `docs/LINUX_ABI.md`.
-    if st.actions[idx].handler == 1 {
+    // Linux `force_sig_info_to_task(..., current, HANDLER_CURRENT)`:
+    // `SIG_IGN` is reset to `SIG_DFL`, and so is a SIGSYS that the trapping
+    // thread itself blocks; the signal is unblocked in that thread either way,
+    // so the default action (fatal) is what runs.  A sandbox cannot opt out of
+    // trap delivery with `SIG_IGN` or its own mask, and a worker's mask cannot
+    // make another thread's trap fatal.
+    let blocked_here = (*t).sig_blocked & sig_bit(SIGSYS) != 0;
+    if st.actions[idx].handler == 1 || blocked_here {
         st.actions[idx].handler = 0;
         st.actions[idx].flags = 0;
-        st.blocked &= !sig_bit(SIGSYS);
-        if slot < sched::MAX_TASKS {
-            SECCOMP_SIGSYS_BLOCKED[slot].store(false, Ordering::Release);
-        }
+        (*t).sig_blocked &= !sig_bit(SIGSYS);
     }
     // Linux `force_sig_info_to_task(..., current, HANDLER_CURRENT)` queues the
     // trap on the *trapping task's* pending set (`PIDTYPE_PID`), never on the
@@ -18535,7 +18488,7 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
                 let bit = sig_bit(SIGSYS);
                 let st = if (*t).sig_state != 0 {
                     let st = &*((*t).sig_state as *const SigState);
-                    (st.pending, st.blocked)
+                    (st.pending, (*t).sig_blocked)
                 } else {
                     (0, 0)
                 };
@@ -20684,13 +20637,9 @@ pub const CLD_CONTINUED: i32 = 6;
 pub struct SigState {
     pub actions: [KSigAction; SIG_MAX],
     pub pending: u64,
-    pub blocked: u64,
     pub alt_sp: u64,
     pub alt_size: u64,
     pub alt_flags: u32,
-    /// Signals made deliverable by `rt_sigsuspend` even though the caller's
-    /// restored mask blocks them (consumed once by `deliver_pending`).
-    pub force: u64,
     pub queue: [SigInfo; SIGQ_MAX],
 }
 
@@ -20699,11 +20648,9 @@ impl SigState {
         SigState {
             actions: [KSigAction::new(); SIG_MAX],
             pending: 0,
-            blocked: 0,
             alt_sp: 0,
             alt_size: 0,
             alt_flags: 0,
-            force: 0,
             queue: [SigInfo::none(); SIGQ_MAX],
         }
     }
@@ -20786,7 +20733,6 @@ unsafe fn sig_queue_has(st: &SigState, signo: u64) -> bool {
 
 unsafe fn sig_queue_clear(st: &mut SigState) {
     st.pending = 0;
-    st.force = 0;
     for e in st.queue.iter_mut() {
         *e = SigInfo::none();
     }
@@ -20859,7 +20805,7 @@ unsafe fn signal_interrupts(st: &SigState, sig: u64) -> bool {
 unsafe fn interruptible_signal() -> bool {
     match current_sig() {
         Some(st) => {
-            let ready = st.pending & !st.blocked;
+            let ready = st.pending & !current_blocked();
             let mut m = ready;
             while m != 0 {
                 let sig = m.trailing_zeros() as u64 + 1;
@@ -20896,7 +20842,6 @@ unsafe fn clone_sig_state(src: u64) -> u64 {
         let s = &*(src as *const SigState);
         let d = &mut *(dst as *mut SigState);
         d.actions = s.actions;
-        d.blocked = s.blocked;
         d.alt_sp = s.alt_sp;
         d.alt_size = s.alt_size;
         d.alt_flags = s.alt_flags;
@@ -20923,6 +20868,25 @@ unsafe fn current_sig() -> Option<&'static mut SigState> {
         None
     } else {
         Some(&mut *(p as *mut SigState))
+    }
+}
+
+/// The current thread's blocked-signal mask.  Linux keeps `blocked` in the
+/// task, not in the thread-group signal state: a worker's `pthread_sigmask`
+/// must never disarm the group leader's seccomp-trap handler.
+pub unsafe fn current_blocked() -> u64 {
+    let t = sched::current();
+    if t.is_null() {
+        0
+    } else {
+        (*t).sig_blocked
+    }
+}
+
+pub unsafe fn set_current_blocked(mask: u64) {
+    let t = sched::current();
+    if !t.is_null() {
+        (*t).sig_blocked = mask;
     }
 }
 
@@ -21005,7 +20969,7 @@ pub unsafe fn on_child_exit(parent: u32) {
 pub fn signal_pending() -> bool {
     unsafe {
         match current_sig() {
-            Some(s) => s.pending & !s.blocked != 0,
+            Some(s) => s.pending & !current_blocked() != 0,
             None => false,
         }
     }
@@ -21074,7 +21038,7 @@ fn pty_background_gate(id: u16, is_write: bool) -> i64 {
             let p = (*owner).sig_state;
             if p != 0 {
                 let st = &*(p as *const SigState);
-                let blocked = st.blocked & sig_bit(sig) != 0;
+                let blocked = current_blocked() & sig_bit(sig) != 0;
                 let handler = st.actions[sig as usize].handler;
                 if blocked || handler == 1 {
                     return if is_write { 0 } else { EIO as i64 };
@@ -21280,7 +21244,7 @@ unsafe fn build_sig_frame(
     if act.restorer == 0 || act.handler <= 1 {
         return Err(EINVAL);
     }
-    let old_mask = st.blocked;
+    let old_mask = (*sched::current()).sig_blocked;
     // Red zone: nothing of the interrupted frame below `%rsp` may be touched,
     // so the whole sigframe lives at least 128 bytes lower.
     let top = regs.user_rsp.saturating_sub(128);
@@ -21377,19 +21341,17 @@ unsafe fn build_sig_frame(
     write_user(pml4, frame + SIGFRAME_UC + SIGFRAME_UC_SIZE - 8,
                &old_mask.to_le_bytes())?;
 
-    st.blocked |= act.mask;
-    // A `SECCOMP_RET_TRAP` SIGSYS is thread-directed and synchronous.  Linux
-    // blocks it in the *trapping thread's* mask for the duration of the
-    // handler, so a sibling's handler never makes another thread's trap look
-    // blocked.  This kernel keeps one mask per thread group, so doing the same
-    // here would make a second thread's concurrent trap appear blocked and
-    // force it fatal (`seccomp_deliver_trap` treats a blocked SIGSYS as
-    // `force_sig_info` does).  Leave the group mask alone for a trap; a trap
-    // raised *inside* a trap handler therefore recurses instead of dying,
-    // which is the honest cost of the group-wide mask and is preferable to
-    // killing an unrelated thread's legitimate trap.
-    if act.flags & SA_NODEFER_FLAG == 0 && info.code != SYS_SECCOMP {
-        st.blocked |= sig_bit(sig);
+    // The handler's mask is applied to the *current thread*, exactly as
+    // Linux's `setup_rt_frame` updates `current->blocked`; the shared
+    // `SigState` no longer carries a mask.
+    (*cur).sig_blocked |= act.mask;
+    // A `SECCOMP_RET_TRAP` SIGSYS is thread-directed and synchronous.  Now
+    // that the mask is per thread, Linux's ordinary rule applies unchanged:
+    // block the delivered signal in the trapping thread for the duration of
+    // the handler unless `SA_NODEFER` asks for reentrancy.  A sibling's mask
+    // can no longer make this trap look blocked.
+    if act.flags & SA_NODEFER_FLAG == 0 {
+        (*cur).sig_blocked |= sig_bit(sig);
     }
     if act.flags & SA_RESETHAND_FLAG != 0 {
         st.actions[sig as usize].handler = 0;
@@ -21453,10 +21415,10 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
             info.syscall = tr.syscall;
             info.arch = AUDIT_ARCH_X86_64;
         } else {
-            let mut ready = st.pending & !st.blocked;
-            if st.force != 0 {
-                ready |= st.force & st.pending;
-                st.force = 0;
+            let mut ready = st.pending & !(*t).sig_blocked;
+            if (*t).sig_force != 0 {
+                ready |= (*t).sig_force & st.pending;
+                (*t).sig_force = 0;
             }
             if ready == 0 {
                 return None;
@@ -22379,9 +22341,13 @@ fn sys_rt_sigprocmask(r: &LinuxRegs) -> i64 {
         return EINVAL as i64;
     }
     unsafe {
-        let Some(st) = current_sig() else { return 0 };
-        let pml4 = (*sched::current()).pml4;
-        let old = st.blocked;
+        // The mask belongs to the calling thread; `current_sig()` only
+        // supplies the shared actions/pending state and proves the task has
+        // signal state at all.
+        let t = sched::current();
+        let Some(_st) = current_sig() else { return 0 };
+        let pml4 = (*t).pml4;
+        let old = (*t).sig_blocked;
         if r.rsi != 0 {
             let mut b = [0u8; 8];
             if copy_from_user(pml4, r.rsi, &mut b).is_err() {
@@ -22389,21 +22355,16 @@ fn sys_rt_sigprocmask(r: &LinuxRegs) -> i64 {
             }
             let set = u64::from_le_bytes(b);
             let set = set & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-            match r.rdi {
-                0 => st.blocked |= set,
-                1 => st.blocked &= !set,
-                2 => st.blocked = set,
+            (*t).sig_blocked = match r.rdi {
+                0 => old | set,     // SIG_BLOCK
+                1 => old & !set,    // SIG_UNBLOCK
+                2 => set,           // SIG_SETMASK
                 _ => return EINVAL as i64,
-            }
+            };
         }
         if r.rdx != 0 && write_user(pml4, r.rdx, &old.to_le_bytes()).is_err() {
             return EFAULT as i64;
         }
-        // The mask is shared per thread group in this kernel, but the *intent*
-        // to block SIGSYS is per thread: remember this thread's own view so a
-        // sibling's temporary block (glibc's `pthread_create`) cannot make this
-        // thread's seccomp trap fatal.
-        seccomp_note_sigsys_mask(st);
     }
     0
 }
@@ -22425,12 +22386,10 @@ fn sys_rt_sigreturn(r: &mut LinuxRegs) -> i64 {
         if copy_from_user(pml4, uc + SIGFRAME_UC_SIZE - 8, &mut maskb).is_err() {
             terminate_current(SIGSEGV);
         }
-        if let Some(st) = current_sig() {
-            st.blocked = u64::from_le_bytes(maskb);
-            // `rt_sigreturn` restores the mask the handler ran with; refresh
-            // this thread's SIGSYS-blocked intent from it.
-            seccomp_note_sigsys_mask(st);
-        }
+        // The mask restored by `rt_sigreturn` belongs to this thread, exactly
+        // like the one `build_sig_frame` saved in `uc_sigmask`.
+        (*t).sig_blocked = u64::from_le_bytes(maskb)
+            & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
         // `struct sigcontext` at `uc + 40`.
         let mut sc = [0u8; 256];
         if copy_from_user(pml4, uc + 40, &mut sc).is_err() {
@@ -22593,9 +22552,10 @@ fn sys_rt_sigpending(r: &LinuxRegs) -> i64 {
         return EINVAL as i64;
     }
     unsafe {
+        let t = sched::current();
         let Some(st) = current_sig() else { return 0 };
-        let set = st.pending & st.blocked;
-        let pml4 = (*sched::current()).pml4;
+        let set = st.pending & (*t).sig_blocked;
+        let pml4 = (*t).pml4;
         if r.rsi > 0 {
             if r.rdi == 0 {
                 return EFAULT as i64;
@@ -22642,7 +22602,7 @@ fn sys_rt_sigtimedwait(r: &LinuxRegs) -> i64 {
             }
             // A deliverable signal outside the requested set interrupts the
             // wait (Linux returns EINTR), but blocked or ignored ones do not.
-            let other = st.pending & !st.blocked & !set;
+            let other = st.pending & !(*sched::current()).sig_blocked & !set;
             let mut m = other;
             while m != 0 {
                 let sig = m.trailing_zeros() as u64 + 1;
@@ -22667,12 +22627,13 @@ fn sys_rt_sigsuspend(r: &LinuxRegs) -> i64 {
     }
     let set = u64::from_le_bytes(b) & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
     unsafe {
+        let t = sched::current();
         let Some(st) = current_sig() else { return EINTR as i64 };
-        let saved = st.blocked;
-        st.blocked = set;
+        let saved = (*t).sig_blocked;
+        (*t).sig_blocked = set;
         let mut woke = 0u64;
         loop {
-            let ready = st.pending & !st.blocked;
+            let ready = st.pending & !(*t).sig_blocked;
             let mut m = ready;
             while m != 0 {
                 let sig = m.trailing_zeros() as u64 + 1;
@@ -22688,11 +22649,12 @@ fn sys_rt_sigsuspend(r: &LinuxRegs) -> i64 {
             sched::sleep_ms(2);
         }
         // Restore the caller's mask, but let this one signal through so the
-        // handler runs: `deliver_pending` merges `force` into its deliverable
-        // set once.  Linux keeps the temporary mask until the handler
-        // returns; that needs restart-block state this kernel does not have.
-        st.blocked = saved;
-        st.force |= sig_bit(woke);
+        // handler runs: `deliver_pending` merges this thread's `sig_force`
+        // into its deliverable set once.  Linux keeps the temporary mask
+        // until the handler returns; that needs restart-block state this
+        // kernel does not have.
+        (*t).sig_blocked = saved;
+        (*t).sig_force |= sig_bit(woke);
     }
     EINTR as i64
 }
@@ -23134,7 +23096,10 @@ unsafe fn queue_signal_info(
         return 0;
     }
     let st = &mut *(p as *mut SigState);
-    let blocked = st.blocked & sig_bit(sig) != 0;
+    // The blocked mask belongs to the target thread (`t`), not to the group
+    // leader: `tgkill` may address a worker whose mask differs from its
+    // leader's, and a stop signal blocked there stays pending.
+    let blocked = (*t).sig_blocked & sig_bit(sig) != 0;
     let traced = tracee_tracer(leader) != 0;
     // A traced task receives every signal as a signal-delivery stop before
     // the action runs.  Do not apply job-control side effects in the sender's
@@ -23812,6 +23777,10 @@ unsafe fn do_fork(
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        // fork/vfork inherit the calling thread's blocked mask, not the
+        // leader's; pending force-delivery is syscall-local and never copied.
+        (*c).sig_blocked = (*cur).sig_blocked;
+        (*c).sig_force = 0;
         if clear_sighand && (*c).sig_state != 0 {
             let st = &mut *((*c).sig_state as *mut SigState);
             st.actions = [KSigAction::new(); SIG_MAX];
@@ -23911,6 +23880,10 @@ unsafe fn do_vfork(
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        // fork/vfork inherit the calling thread's blocked mask, not the
+        // leader's; pending force-delivery is syscall-local and never copied.
+        (*c).sig_blocked = (*cur).sig_blocked;
+        (*c).sig_force = 0;
         if clear_sighand && (*c).sig_state != 0 {
             let st = &mut *((*c).sig_state as *mut SigState);
             st.actions = [KSigAction::new(); SIG_MAX];
@@ -24428,6 +24401,9 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         }
         sig_queue_clear(st);
     }
+    // The blocked mask is preserved across exec (POSIX); a `rt_sigsuspend`
+    // force-delivery belongs to the replaced image and must not leak.
+    (*cur).sig_force = 0;
     // POSIX: a successful exec clears the registered robust futex list.
     ROBUST_HEADS[(*cur).id as usize] = 0;
     crate::sched::install_pml4(img.pml4, new_pcid);
@@ -24640,8 +24616,12 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     let mut pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
-    // Linux `wait4(pid, status, options, rusage)`: the fourth syscall argument
-    // is in `r10` (the syscall instruction clobbers `rcx`), not `r8`.
+    // Linux `wait4(pid, status, options, rusage)`: the fourth argument is the
+    // child's usage.  It used to be ignored, so a shell or `time(1)` measuring
+    // a child through wait4 saw zero CPU time even though RUSAGE_CHILDREN was
+    // maintained at reap time.  The fourth syscall argument is `%r10`, not
+    // `%r8` (the fifth); reading `%r8` made glibc's `waitpid` return EFAULT
+    // whenever the caller happened to leave a stale non-NULL value there.
     let rusage_ptr = r.r10;
     unsafe {
         let me = sched::current();
@@ -24915,6 +24895,12 @@ fn sys_clone_common(
             (*child).cred = (*cur).cred;
             (*child).nnp = (*cur).nnp;
             (*child).dumpable = (*cur).dumpable;
+            // The blocked mask is per thread: a CLONE_THREAD sibling starts
+            // with the *calling* thread's mask (glibc's pthread_create
+            // blocks every signal around clone, and that block must not leak
+            // into the parent).  Pending force-delivery is not inherited.
+            (*child).sig_blocked = (*cur).sig_blocked;
+            (*child).sig_force = 0;
             // A CLONE_THREAD sibling belongs to the same image, so its
             // command line and environment are the leader's.
             sched::inherit_exec_args(pid, (*cur).id);
@@ -25150,7 +25136,6 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     if ((*t).id as usize) < sched::MAX_TASKS {
         SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
         SECCOMP_TRAPS[(*t).id as usize].active = false;
-        SECCOMP_SIGSYS_BLOCKED[(*t).id as usize].store(false, Ordering::Release);
     }
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;

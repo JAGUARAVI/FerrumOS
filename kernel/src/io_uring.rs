@@ -1591,17 +1591,18 @@ unsafe fn apply_wait_sigmask(pml4: u64, sigmask: u64, sigmask_sz: u32) -> Result
     super::copy_from_user(pml4, sigmask, &mut b)?;
     let unblockable = super::sig_bit(super::SIGKILL) | super::sig_bit(super::SIGSTOP);
     let set = u64::from_le_bytes(b) & !unblockable;
-    let Some(st) = super::current_sig() else { return Ok(None) };
-    let old = st.blocked;
-    st.blocked = set;
+    // The blocked mask is per thread, not in the shared `SigState`.
+    if super::current_sig().is_none() {
+        return Ok(None);
+    }
+    let old = super::current_blocked();
+    super::set_current_blocked(set);
     Ok(Some(old))
 }
 
 unsafe fn restore_wait_sigmask(old: Option<u64>) {
     if let Some(old) = old {
-        if let Some(st) = super::current_sig() {
-            st.blocked = old;
-        }
+        super::set_current_blocked(old);
     }
 }
 
