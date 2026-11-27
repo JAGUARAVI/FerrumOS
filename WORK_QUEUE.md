@@ -48,12 +48,31 @@ Today the SDK says these are "not available, by design":
   a program from the guest shell with no host toolchain involved.
 - The evidence is gate output from a guest boot, not a host-side build.
 
-## 2. Native Wayland terminal scrolling — **TODO**
+## 2. Native Wayland terminal scrolling — **DONE (`33c6a14a`)**
 
-`user/desktop/term.rs` keeps a `scroll` buffer but the terminal does not scroll
-it. Acceptance: wheel/PageUp-PageDown move the viewport over scrollback, the
-prompt returns to the live edge, and a gate proves it with pixel or log
-evidence.
+Two real defects, both fixed. `scroll_view` computed `view - delta` while every
+caller meant "positive = older", so each request clamped to 0; and
+`user/desktop/toolkit.rs` parsed `wl_pointer.axis` then discarded it, so the
+wheel never reached the shell. Wheel (3 rows/notch), PageUp/PageDown
+(`rows - 1`), Shift+PageUp/Down scroll; plain PageUp/PageDown is forwarded
+when an app holds the alternate screen; any other key snaps to the live edge
+before bytes reach the PTY; new output grows the offset. Status bar paints
+`SCROLL n/m`.
+
+Evidence (`make test-desktop`, 5 new assertions): `PASS wheel-up scrollback:
+view=3/46 indicator=SCROLL 3/46 top='SCROLL-LINE-040'`, `PASS SCROLL indicator
+painted in the status bar (249 samples)`, `PASS PageUp scrolls back: view=20`,
+`PASS PageDown returns to the live edge`, `PASS typing while scrolled back
+snaps to the live edge and runs`. Reproduced twice, including after the
+commit.
+
+The accompanying keyboard report **refuted** its own hypothesis: `wl_keyboard.key`
+is raw evdev on both sides (`a=30 q=16 z=44`). The mistyping was
+`translate_key` assuming a contiguous z row; evdev is z=44 x=45 c=46 v=47 b=48
+n=49 m=50. Fixed with an explicit table; `make test-browser-desktop` PASS with
+all 26 letters decoding to themselves.
+
+Not covered: scrollback search, copy mode, history beyond 200 rows.
 
 ## 3. Defect fixes from the review patch — **DONE (committed, one gap found)**
 
@@ -128,7 +147,18 @@ level 3 still on, e10s on, and no single-process fallback in the passing path.
 a guest run fetches and renders a live external page over HTTPS with a
 screenshot, and DNS + TLS + HTTP are all exercised.
 
-## 8. `ping` must accept domain names — **TODO**
+## 8. `ping` must accept domain names — **DONE (`c73ba99c`)**
+
+`ping google.com` now resolves in userland on the existing socket ABI (no
+syscall added or changed): numeric literal -> `/etc/hosts` -> one A/AAAA query
+to the DNS server from `SYS_NETINFO` over connected UDP with a bounded
+2 x 1200 ms poll. NXDOMAIN, "no IPv4 record (AAAA-only ...)" and "link down"
+are now three distinct messages instead of one "no reply".
+
+Gate: `make test-ping` PASS, exit 0, BIOS/e1000. The same branch found that
+**`make test-ping` had never passed on main** — it died on a missing
+`args.nic_device` before QEMU started, invoked `/bin/ping` instead of `run
+/bin/ping`, and its regexes lacked `re.MULTILINE`. All three fixed; 12 cases.
 
 `ping <hostname>` currently refuses and says "no userland resolver". It must
 resolve through DNS and then echo. Acceptance: `ping google.com` resolves and
