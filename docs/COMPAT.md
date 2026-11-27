@@ -397,27 +397,47 @@ this further and **retract "the content process is idle and blocked"**:
   cannot be made to build its own list, and it does complete the handshake
   anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
 
-**Decisive measurement (2026-11-26): the navigation never reaches any content
-process.**  With both diagnostics armed, the harvested Gecko logs answer the
-question directly rather than by inference from silence:
+**CORRECTION (2026-11-27): the "navigation never reaches a content process"
+claim above was a log-clipping artifact, not a measurement.**  The harvested
+per-process Gecko logs are truncated by the harness, and the truncation cut
+out exactly the navigation-evidence lines.  The unclipped serial log shows the
+real chain, and it exonerates the parent entirely:
 
-* The **parent** log (`gfx--main.*`) contains **zero** occurrences of both
-  `file:///disk/window-page.html` and `window-page`.  The UI process never
-  logs the URL at all.
-* The **content** log (`gfx--child.*`) creates `DocumentChannel` objects only
-  for `moz-extension://<uuid>/_generated_background_page.html` — the four
-  built-in extension background pages.  It never sees the `file://` URI, so
-  it never opens the fixture, never builds a document, and never paints one.
-  Its `PresShell::Paint, first paint` belongs to its initial `about:blank`.
-* `nsStreamPump` and `nsPipe` appear **zero** times, so the abort is not in
-  the async-copy stage; there is no stream to copy.
+```
+DocumentLoadListener OpenDocument uri=file:///disk/window-page.html
+ProcessIsolation MaybeTriggerProcessSwitch ... browserid=9
+ProcessIsolation Using IsolationBehavior File for file:///disk/window-page.html
+DocumentLoadListener TriggerRedirectToRealChannel
+RedirectToRealChannelFinished aRv=80004005
+```
 
-So the earlier phrasing "the content process renders and ships a display
-list but the parent never composites it" was wrong in its first half: the
-content process never gets the document.  The failure is in the **parent's
-process-selection / document-channel creation path**, upstream of both the
-renderer and the compositor.  That also explains why every fix aimed at the
-child (viewport size, fonts, sync IPC, shared memory) changed nothing.
+and in the real `file:// Content` child (its own process, `processType:
+"file"`, `Seccomp: 2`, e10s on):
+
+```
+DocumentChannel DocumentChannel ctor   uri=file:///disk/window-page.html
+DocumentChannelChild RecvRedirectToRealChannel uri=file:///disk/window-page.html
+DocumentChannelChild OnRedirectVerifyCallback aRv=0x00000000    <- child ACCEPTS
+#DebugDoContentSecurityCheck Begin ... End                     <- CSM passes
+DocumentChannel ShutdownListeners status=80004005
+DocLoader OnStopRequest status=0x80004005 NS_ERROR_FAILURE
+```
+
+`nsStreamPump`/`nsPipe` still never fire **in that child**, so its channel
+pipeline never starts — but the child *does* receive the document, accepts the
+redirect and passes the content-security check.  The failure is inside the
+child's replacement-channel setup after `OnRedirectVerifyCallback`, in
+`redirectChannel->AsyncOpen()` (`DocumentChannelChild.cpp`,
+`netwerk/base/nsBaseChannel.cpp::AsyncOpen` -> `BeginPumpingData`), not in
+parent navigation, session restore, `-url` handling, process isolation or
+remote-type selection.  `nsFileChannel` never appears in the log at all, and no
+`StreamTrans`/pump work is ever queued for the fixture.
+
+Two earlier conclusions in this section were wrong for the same reason (a
+clipped log): the parent does mention the URL, and the content log is not
+limited to the extension background pages.  The parent-side candidates below
+were still correctly eliminated, but for the record the failure is
+child-side.
 
 Two parent-side candidates were tested and **eliminated** by A/B:
 
@@ -429,6 +449,30 @@ Two parent-side candidates were tested and **eliminated** by A/B:
   same 0 red pixels, so Places is a symptom of the profile staging, not the
   cause of the blank frame.  (The pref file is kept as
   `tests/firefox/window-prefs-no-places.js` for the record.)
+
+  The staging defect itself is now fixed and measured.  The staged profile
+  shipped no `places.sqlite`, so Firefox created one in the guest, and every
+  SQLite file the guest creates stayed **0 bytes** — including
+  `permissions.sqlite`, `cookies.sqlite` and `storage.sqlite`, while
+  `prefs.js` (a plain `write(2)` path) grew normally.  The cause is
+  `pwrite64`: it returned `ESPIPE` for every regular file while `pwritev`
+  worked, and SQLite lives in its own library here (`libmozsqlite3.so`) and
+  writes its pages with `pwrite64`.  `kernel/src/linux.rs` now routes
+  `pwrite64` through the same `write_at_user` primitive as `pwritev`
+  (`tests/linux/pwrite_probe.c`, wired into `make test-linux`).
+
+  `compat/firefox/stage-profile.py` now has the pinned binary build the real
+  Places schema and stages it (1 703 936 bytes after `VACUUM`, 20 tables,
+  `PRAGMA user_version` 88, 2 default bookmarks, `quick_check` ok).  Measured
+  A/B on the same kernel and harness, differing only in whether the profile
+  ships that file: without it the run logs the `executeBeforeShutdown`
+  `TypeError` once (`PlacesUtils.sys.mjs:1633`) and the guest's
+  `places.sqlite` is 0 bytes; with it the `TypeError` occurs **zero** times
+  and the guest's database is still valid after the run (`quick_check` ok,
+  `user_version` 88, a `moz_bookmarks`-`moz_places` join returns its rows).
+  Places therefore now opens cleanly, and the pixel proof is unchanged: the
+  same 0 red/green/blue pixels with a mapped 1128x752 toplevel.  Places is
+  fixed and is **not** the cause of the blank frame.
 * **A missing or unopenable file.**  The content process's failed `openat`
   calls are only benign ENOENTs: `/proc/self/cgroup`,
   `/sys/devices/system/cpu/{possible,present}`,
