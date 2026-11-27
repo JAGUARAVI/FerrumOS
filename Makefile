@@ -124,7 +124,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
-        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
+        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -1011,6 +1011,13 @@ test-browser-css: $(BIOS_IMG) hostfs
 test-browser-tls: $(BIOS_IMG)
 	@echo "== browser HTTPS/TLS test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/tls_test.py
+
+# Loads a real public page (https://example.com/) through QEMU slirp: DNS,
+# TCP, TLS 1.3, ALPN h2, HTTP/2 and paint.  Skips with the failing layer when
+# the host itself has no outbound network; never passes without pixels.
+test-browser-external: $(BIOS_IMG)
+	@echo "== browser external-site test (BIOS, e1000, QEMU slirp, TCG)"
+	@set -eu; python3 tests/browser/external_test.py
 
 test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
 	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
