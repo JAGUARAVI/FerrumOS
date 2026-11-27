@@ -480,6 +480,16 @@ A kernel-side contributor was found and fixed on the way: `prctl` rejected
 the exact code the load aborts with.  Implementing it did not make the gate
 pass, so it is merged on its own merit, not as the fix.
 
+A **harness** contributor was also found and fixed: the shared Firefox bundle
+cache (`compat/firefox/cache`) is written by every live run, and a running
+Firefox creates its update-staging directory `updated/` (a full second copy of
+the bundle) plus `updates/`, `.parentlock`, `active-update.xml` and
+`updates.xml` inside it.  `make_image.py`'s bundle walk picked those up, so the
+window image grew a duplicate `/firefox` and the build aborted with a racing
+`FileNotFoundError` when a file vanished mid-walk.  The walk now prunes exactly
+that runtime state and is verified to yield **exactly** the pinned tarball's 51
+files; `tests/firefox/bundle_walk_test.py` is the host regression test.
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
