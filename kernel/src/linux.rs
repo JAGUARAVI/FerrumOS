@@ -391,6 +391,12 @@ static IPC_TRACE_SEND: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_RECV: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_POLL: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
+/// Content-process opens after the fixture latched, for the abort window.
+static IPC_TRACE_OPEN_ANY: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_OPEN_ANY_MAX: u32 = 120;
+/// Content-process failed syscalls after the fixture latched.
+static IPC_TRACE_FAIL: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_FAIL_MAX: u32 = 120;
 static IPC_TRACE_PAYLOAD: AtomicU32 = AtomicU32::new(0);
 /// The payload class is the point of this diagnostic, so it gets a budget
 /// large enough to cover a boot's worth of text/descriptor messages.
@@ -420,6 +426,8 @@ const IPC_CHAN_MAX_LINES: u32 = 400;
 /// Messages after the fixture send to keep tracing even when the channel
 /// budget is spent: not needed, the budget is per channel-window line.
 static IPC_CHAN_LATCHED: AtomicBool = AtomicBool::new(false);
+/// One-shot full dump of the first fixture-bearing message.
+static IPC_FX_FULL_DUMPED: AtomicBool = AtomicBool::new(false);
 
 /// The Firefox UI process's thread-group id, recorded when the diagnostic is
 /// armed (the execve that carries `FERRUM_LINUX_IPC_DIAG=1` happens in the
@@ -544,7 +552,32 @@ fn ipc_dump_fixture_table() {
 /// that is never opened cannot be laid out, so a navigation that is lost
 /// before the read looks exactly like an idle renderer from the kernel side.
 fn ipc_diag_open_trace(path: &str) {
-    if !ipc_diag_enabled() || !path.starts_with("/disk/") || !path.ends_with(".html") {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    // Two classes, two budgets:
+    //
+    //  * any `.html` under /disk is the document itself (the old class);
+    //  * after the content channel is latched, *every* open in that process is
+    //    traced for a bounded window.  A replacement channel that has to ask
+    //    for something - a descriptor, a MIME type, a permission, a URI - asks
+    //    through the file layer, so the opens after the redirect are the
+    //    syscall-level footprint of the child's attempt to open its document.
+    let fixture = path.starts_with("/disk/") && path.ends_with(".html");
+    if !fixture {
+        if !ipc_diag_is_content() || IPC_CHAN_LATCHED.load(Ordering::Relaxed) == false {
+            return;
+        }
+        let n = IPC_TRACE_OPEN_ANY.fetch_add(1, Ordering::Relaxed);
+        if n >= IPC_TRACE_OPEN_ANY_MAX {
+            if n == IPC_TRACE_OPEN_ANY_MAX {
+                crate::kprintln!(
+                    "ipc-diag: content open trace limit reached; further opens suppressed");
+            }
+            return;
+        }
+        let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+        crate::kprintln!("ipc-diag copen pid={} tgid={} path={}", pid, tgid, path);
         return;
     }
     if ipc_trace_slot(&IPC_TRACE_OPEN).is_none() {
@@ -753,6 +786,28 @@ fn ipc_diag_scan_payload(data: &[u8], direction: &str, sock: u16) {
         "ipc-diag fx payload {} role={} pid={} tgid={} sock={} bytes={} hits:{} text=\"{}\"",
         direction, role, pid, tgid, sock, data.len(), hits,
         ipc_payload_prefix_past(data, b"window-page"));
+    // Dump the first fixture-bearing message whole (ASCII and a hex head).
+    // A release Gecko pickle carries no message-name string, so the *fields*
+    // are how the message gets identified: the ASCII view shows the URI and
+    // the neighbouring serialized strings, and the hex head shows the routing
+    // header.  Once per boot is enough — every later line is the same shape.
+    if IPC_FX_FULL_DUMPED.swap(true, Ordering::Relaxed) == false {
+        let mut ascii = alloc::string::String::new();
+        for &b in data.iter().take(480) {
+            if b == 0 { ascii.push('.') }
+            else if b.is_ascii_graphic() || b == b' ' { ascii.push(b as char) }
+            else { ascii.push('.') }
+        }
+        crate::kprintln!("ipc-diag fxdump {} bytes={} ascii=\"{}\"",
+                         direction, data.len(), ascii);
+        let mut hex = alloc::string::String::new();
+        for (i, &b) in data.iter().take(48).enumerate() {
+            if i % 16 == 0 && i != 0 { hex.push(' '); }
+            let _ = core::fmt::write(&mut hex, format_args!("{:02x}", b));
+        }
+        crate::kprintln!("ipc-diag fxhex {} bytes={} hex=\"{}\"",
+                         direction, data.len().min(48), hex);
+    }
 }
 
 /// Print the printable window around the first `window-page` occurrence, plus
@@ -29818,6 +29873,28 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // offending syscall can be identified from the serial log.
     if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
         ipc_note_failure(regs.nr as u32, (-ret) as u32);
+        // After the content channel latches, every failure in the content
+        // process is printed in order with its syscall number and errno: the
+        // abort is a bare 0x80004005, so the sequence of failed calls in that
+        // window is what names the step behind it.
+        if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+            let n = IPC_TRACE_FAIL.fetch_add(1, Ordering::Relaxed);
+            if n < IPC_TRACE_FAIL_MAX {
+                unsafe {
+                    let t = sched::current();
+                    if !t.is_null() {
+                        crate::kprintln!(
+                            "ipc-diag cfail pid={} tgid={} comm={} nr={} errno={}",
+                            (*t).id, (*t).tgid,
+                            core::str::from_utf8(&(*t).name).unwrap_or("?")
+                                .trim_end_matches('\0'),
+                            regs.nr, -ret);
+                    }
+                }
+            } else if n == IPC_TRACE_FAIL_MAX {
+                crate::kprintln!("ipc-diag: content failure trace closed");
+            }
+        }
     }
     // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
     // signal before the syscall returns to user space.
