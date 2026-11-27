@@ -502,6 +502,14 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         lines.append(f"- `{name}` — {desc}")
     lines += [
         "",
+        "The BIOS and UEFI images have **identical SHA-256**.  That is by",
+        "design, not a packaging bug: each is the same hybrid disk carrying",
+        "both an MBR stage1/stage2 loader and a FAT32 ESP, built from the same",
+        "inputs by the same deterministic command (`Makefile`, the two image",
+        "rules).  Download one; you do not need both.",
+    ]
+    lines += [
+        "",
         "## What is in this build",
         "",
         "- Native shell, coreutils-style tools, **edit** TUI editor and pager,",
