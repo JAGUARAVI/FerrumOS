@@ -18,12 +18,14 @@ kernel's own idea of what it wrote.  Three images are attached:
 The guest mounts each read-only, runs `/bin/ext4probe`, and the test then
 compares the guest's `EXT4PROBE-STATFS` totals against `dumpe2fs`.  Every
 mutator (unlink/rmdir/mkdir/rename/link/symlink/chmod/chown/open-for-write/
-write_file) must return the exact `EROFS` errno, and a writable mount request
-must be refused before the mount entry exists.  The boot image's sha256 is
-checked before and after to prove the test never wrote it.
+write_file) must return the exact `EROFS` errno, and a second mount of the same
+live volume is refused.  The boot image's sha256 is checked before and after to
+prove the test never wrote it.  Writable ext4 is covered by the separate
+`tests/ext4/ext4_rw_test.py` gate, which builds fresh unjournaled images.
 
-Non-claims: no journal replay (`RECOVER` volumes are refused), no write path,
-no xattrs/ACLs, no htree index use, no inline data, no bigalloc, no
+Non-claims: no journal replay (`RECOVER` volumes are refused), no write path in
+this read-only gate, no xattrs/ACLs, no htree index use, no inline data, no
+bigalloc, no
 encrypted/casefolded volumes.
 """
 
@@ -409,11 +411,14 @@ def main() -> int:
                         f"ext4 free_bytes {m.group(1)} implausible against "
                         f"dumpe2fs {want_free}")
 
-            # A writable request must be refused before a mount entry exists.
+            # A second mount of the same volume is refused (Busy) because the
+            # first read-only mount is still live; writable ext4 behaviour is
+            # covered by tests/ext4/ext4_rw_test.py, which builds fresh
+            # unjournaled images.
             out = cmd("mount ext4 ata0s /mnt/ext4rw rw")
-            if "ro" in out and "ext4, rw" in out:
-                failures.append(f"writable ext4 mount was accepted:\n{out[-500:]}")
-            expect(failures, out, "ReadOnly", "writable ext4 mount refusal")
+            if "ext4, rw" in out:
+                failures.append(f"second mount of a live ext4 volume was accepted:\n{out[-500:]}")
+            expect(failures, out, "already mounted", "second mount refusal")
 
             # ---- ext2 (1 KiB blocks, indirect map) ------------------------
             out = cmd("mount ata1m /mnt/ext2 ro")   # auto-detect, no -t

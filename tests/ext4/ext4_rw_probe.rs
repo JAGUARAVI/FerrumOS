@@ -324,10 +324,16 @@ fn run_basic(base: &[u8]) -> Result<(), isize> {
     if r < 0 {
         return Err(fail(b"mkdir-dir2", r));
     }
+    // The file is still in `base` as /moved.txt; move it into /dir2.
+    let mut src = [0u8; 220];
+    let sn = join(base, b"/moved.txt", &mut src).unwrap();
     let n2 = join(base, b"/dir2/moved.txt", &mut q).unwrap();
-    let r = rename(&q[..n2 - 10], &q[..n2]);
+    let r = rename(&src[..sn], &q[..n2]);
     if r < 0 {
         return Err(fail(b"rename-cross-dir", r));
+    }
+    if exists(&src[..sn]) {
+        return Err(fail(b"rename-cross-old-remains", -1));
     }
     if expect_at(&q[..n2], 0, RENAMED).is_err() {
         return Err(fail(b"rename-cross-bytes", -1));
@@ -346,19 +352,21 @@ fn run_basic(base: &[u8]) -> Result<(), isize> {
     }
     let mut target = [0u8; 64];
     let r = readlink(&p[..n], &mut target);
-    if r != 13 || &target[..13] != b"dir2/moved.txt" {
+    if r != 14 || &target[..14] != b"dir2/moved.txt" {
         return Err(fail(b"readlink", r));
     }
     let n2 = join(base, b"/hard.txt", &mut q).unwrap();
-    let r = link(&q[..join(base, b"/dir2/moved.txt", &mut q).unwrap()], &p[..n2]);
+    let mut t = [0u8; 220];
+    let tn = join(base, b"/dir2/moved.txt", &mut t).unwrap();
+    let r = link(&t[..tn], &q[..n2]);
     if r < 0 {
         return Err(fail(b"hard-link", r));
     }
-    if expect_at(&p[..n2], 0, RENAMED).is_err() {
+    if expect_at(&q[..n2], 0, RENAMED).is_err() {
         return Err(fail(b"hard-link-bytes", -1));
     }
     let mut m = FsMeta::zeroed();
-    if stat_meta(&p[..n2], &mut m) < 0 || m.nlink != 2 {
+    if stat_meta(&q[..n2], &mut m) < 0 || m.nlink != 2 {
         return Err(fail(b"hard-link-nlink", -1));
     }
     println!("EXT4RW-OK links");
@@ -597,10 +605,13 @@ fn run_fill(base: &[u8]) -> Result<(), isize> {
             }
             return Err(fail(b"fill-open", fd));
         }
+        // Each file is 64 KiB (16 blocks) so a small volume reaches ENOSPC
+        // well inside the 512-name loop even at 4 KiB blocks.
+        let total = bs * 16;
         let mut r = 0isize;
         let mut off = 0usize;
-        while off < bs {
-            r = write(fd as usize, &buf[off..bs]);
+        while off < total {
+            r = write(fd as usize, &buf[..bs]);
             if r <= 0 {
                 break;
             }
@@ -616,7 +627,7 @@ fn run_fill(base: &[u8]) -> Result<(), isize> {
             }
             return Err(fail(b"fill-write", r));
         }
-        if off < bs {
+        if off < total {
             hit_enospc = true;
             break;
         }
@@ -741,7 +752,7 @@ fn run_persist(base: &[u8]) -> Result<(), isize> {
     tick(61);
     let n = join(base, b"/persist.txt", &mut p).unwrap();
     let r = create_write(&p[..n], b"persisted across remount\n");
-    if r != 26 {
+    if r != 25 {
         return Err(fail(b"persist-write", r));
     }
     let n = join(base, b"/big-persist.bin", &mut p).unwrap();

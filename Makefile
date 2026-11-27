@@ -1422,7 +1422,7 @@ help:
 	@echo "  make test-ffs2-snap FerrumFS2 persistent snapshot test"
 	@echo "  make test-ffs2-perf FFS2 1.5 GiB commit-latency benchmark (opt-in)"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
-	@echo "  make test-ext4     ext2/ext3/ext4 read-only mount (e2fsprogs fixtures)"
+	@echo "  make test-ext4     ext2/ext3/ext4 read-only + read-write (e2fsck/debugfs)"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-fat12-16 read-only FAT12/FAT16 (512-byte and 4Kn, BIOS+UEFI)"
 	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"

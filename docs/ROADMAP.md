@@ -182,6 +182,11 @@ prototypes and recommended this order:
   full crash consistency are absent.  Bare `mount` auto-detect recognises all
   three widths (FAT12/16 mount read-only and a `rw` request is refused), so no
   explicit type is needed.
+- ext2/ext3/ext4 are read/write only for unjournaled volumes with `metadata_csum`
+  (CRC32C) or no checksum.  Journal replay/commit, crc16 `uninit_bg`, htree
+  maintenance beyond linearizing a depth-0 tree, xattrs/ACLs, quotas, fsck/repair
+  and physical-media validation are still absent; crash consistency is ordered
+  writes, not transactions.
 - VFS: node indices are `u32` and the cache grows to 262,144, but 64-byte
   names and fixed per-path limits remain; the page cache is bounded at
   32 MiB.
