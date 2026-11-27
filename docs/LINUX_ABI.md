@@ -241,9 +241,9 @@ frame.
 must be 8; `SFD_NONBLOCK`/`SFD_CLOEXEC` are the only flags; signal 0, `SIGKILL` and `SIGSTOP` bits
 are cleared from the mask. A read requires a buffer of at least 128 bytes and returns exactly one
 `struct signalfd_siginfo`; the record carries `SI_USER`/`SI_TKILL`/`SI_QUEUE` payloads and `SIGCHLD`
-`CLD_*` status. `ssi_addr`/`ssi_syscall`/`ssi_arch` stay zero because page faults and seccomp do not
-queue a detailed record. Nonblocking empty reads are `EAGAIN`; blocking reads sleep and can return
-`EINTR`; `poll`/`select`/`epoll` report readability from the fd mask.
+`CLD_*` status. A `SECCOMP_RET_TRAP` SIGSYS is a synchronous, thread-directed force-delivery, so
+its `SYS_SECCOMP` record is delivered through the signal frame described in section 9 rather than
+read back from `signalfd`; page faults still queue no detailed record.
 
 ### 3.4 ptrace subset
 
@@ -826,6 +826,22 @@ real 80/24/64-byte structure sizes. `LOG` and `SPEC_ALLOW` are accepted as hints
 Evidence: `kernel/src/linux.rs:14438-15160`, `tests/linux/seccomp_probe.c`
 (`SECCOMP-*` markers), `tests/linux/sec_probe.c` (`SEC-SECCOMP-OK`), `tests/linux/secabi_test.py`.
 
+`SECCOMP_RET_TRAP` is Linux-compatible, which is what a real sandbox needs. The kernel builds a
+Linux x86_64 `rt_sigframe` (8-byte `pretcode`, the 304-byte kernel `ucontext` with its 256-byte
+`sigcontext`, a 128-byte `siginfo_t`, and a 512-byte legacy FXSAVE `_fpstate`) below the interrupted
+`%rsp`, aligned so handler entry sees `%rsp % 16 == 8`. `siginfo_t` carries `si_code = SYS_SECCOMP`,
+the filter's 16-bit `RET_DATA` in `si_errno`, and `si_call_addr` / `si_syscall` / `si_arch =
+AUDIT_ARCH_X86_64`; `sigcontext.REG_RAX` holds the trapped syscall number and `REG_RIP` equals
+`si_call_addr`. The handler runs with `%rax = 0` (Linux `x64_setup_rt_frame`) and rewrites
+`sigcontext.REG_RAX` to emulate the call; `rt_sigreturn` restores the whole register file, the
+`uc_sigmask` and the FXSAVE image, and that rewrite is what the interrupted syscall returns.
+Delivery is `force_sig_info`-style: a blocked or `SIG_IGN` SIGSYS is reset to `SIG_DFL`, unblocked,
+and therefore fatal, so a sandbox cannot opt out of trap delivery. This is what Gecko's
+`sandbox::Trap::SigSys` validates before it will emulate a brokered `openat`/`stat`.
+
+Evidence: `kernel/src/linux.rs` (`seccomp_deliver_trap`, `build_sig_frame`, `sys_rt_sigreturn`),
+`tests/linux/seccomp_sigsys_probe.c` (`SECCOMP-SIGSYS-*`), `tests/linux/abi_test.py`.
+
 ## 10. Time, timers and administrative calls
 
 Wall time comes from the CMOS RTC, cached at first use and advanced by the 1 ms PIT;
@@ -973,8 +989,11 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    seize, single-step, regsets, hardware breakpoints or fork/clone events), and there is no
    `perf_event_open`.
 4. **Signals.** No `SA_RESTART`/restart blocks, partial `SA_ONSTACK`, no `SI_TIMER` or
-   page-fault/seccomp detail in `siginfo`, thread-directed sends share one process queue, and
-   `sigaltstack` is stored but only partially used. `PR_SET_PDEATHSIG` is a no-op.
+   page-fault detail in `siginfo`, thread-directed sends share one process queue, and
+   `sigaltstack` is stored but only partially used. `SECCOMP_RET_TRAP` now delivers the full
+   Linux `SYS_SECCOMP` `siginfo` plus a real `ucontext_t`/FXSAVE frame (section 9), but the FPU
+   area is the 512-byte legacy image only: no `UC_FP_XSTATE`/XSAVE extended area, so a handler
+   written for AVX-512 `xstate` would see the legacy subset. `PR_SET_PDEATHSIG` is a no-op.
 5. **Scheduling.** Ring-3 tasks are BSP-pinned to CPU 0; no RT/deadline scheduler, no full CFS
    weight, no cross-CPU balancing or Linux-task SMP. `nice` maps to a coarse bucket.
 6. **IPC bounds.** Every IPC object table is a fixed machine-wide array rather than a

@@ -493,13 +493,38 @@ files; `tests/firefox/bundle_walk_test.py` is the host regression test.
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
-document-`open` traces and the per-thread syscall park record; off by
-default), `tests/firefox/evidence-2026-11-26/`,
+document-`open` traces, the per-thread syscall park record, and the bounded
+replacement-channel syscall ring described next; off by default),
+`tests/firefox/evidence-2026-11-26/`,
 `tests/firefox/evidence-2026-11-26-http-ab/` (the `file://` vs `http://` and
 `separateFileUriProcess` A/B pair), and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's
 exact `EPOLLIN|EPOLLRDHUP|EPOLLET` AF_UNIX registration does wake correctly in
 this kernel.
+
+#### Bounded replacement-channel syscall ring
+
+The local-page abort is a *window*, not a rate: the `file://` content child
+accepts the parent's document redirect (`OnRedirectVerifyCallback aRv=0`) and
+a few thousand instructions later shuts the channel down with bare
+`NS_ERROR_FAILURE` (`0x80004005`).  A failure histogram cannot show that
+order, so with `FERRUM_LINUX_IPC_DIAG=1` the kernel keeps the **last 48
+completed syscalls** of every thread in the `file://` content group --
+number, arguments 0..3, return value, `errno`, and the first 40 bytes of any
+pathname argument -- and dumps it at three points: when a
+`SECCOMP_RET_TRAP` filter fires in that group (the exact failure point),
+when the process exits, and from the periodic blocked snapshot if the group
+moved within the last 5 s.  Path capture is a read-only peek that never
+faults a page in, so the diagnostic cannot change the behavior it observes.
+
+This is what names the failing resource rather than just its errno.  The
+trap dump is bounded to 64 dumps of 24 rows so a frequently-trapping process
+cannot stall the serial log; the exit dump prints all 48 rows.  Off by
+default; `moz-launch --ferrum-ipcdiag` sets it and nothing else does.
+
+Evidence: `kernel/src/linux.rs` (`IpcRingRow`, `ipc_ring_record`,
+`ipc_ring_dump_n`, `ipc_ring_dump_trap`), `tests/firefox/firefox_test.py`
+(`FERRUM_FIREFOX_PAGE_IPCDIAG`).
 
 Evidence: `compat/firefox/stage-profile.py`, `compat/firefox/make_image.py`,
 `tests/firefox/firefox_test.py` (`nss` stage, `host_firefox_nss_proof`),
