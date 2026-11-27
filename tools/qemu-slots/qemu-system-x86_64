@@ -29,6 +29,12 @@ def add_accel(args):
         return args
     if any("accel=" in a for a in args):
         return args
+    # Opt-in hardware acceleration for a host with /dev/kvm.  The default stays
+    # TCG so a test never silently changes its emulation; `FERRUM_QEMU_ACCEL=kvm`
+    # makes every slot-wrapper caller (SDK, Wayland, browser, ...) use KVM.
+    accel = os.environ.get("FERRUM_QEMU_ACCEL", "").strip()
+    if accel:
+        return ["-accel", accel] + args
     return ["-accel", "tcg,tb-size=256"] + args
 
 
