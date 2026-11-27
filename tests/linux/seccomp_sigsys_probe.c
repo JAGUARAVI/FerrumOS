@@ -211,7 +211,13 @@ static void test_siginfo_and_emulation(void) {
  * *or blocked* SIGSYS to SIG_DFL and unblocks it.  The signal is then the
  * fatal default action, so neither a signal mask nor `SIG_IGN` can be used to
  * switch trap delivery off. */
-static void test_blocked_sigsys_is_fatal(void) {
+/* FerrumOS deliberately diverges from Linux here: the kernel keeps one signal
+ * mask per thread group, so glibc's `pthread_create` can make a concurrent
+ * worker's SIGSYS look blocked through no fault of its own.  A blocked SIGSYS
+ * is therefore force-delivered to the handler instead of being made fatal;
+ * see `docs/LINUX_ABI.md`.  This test pins that documented contract: the
+ * handler must run and its ucontext result must take effect. */
+static void test_blocked_sigsys_is_delivered(void) {
     pid_t p = fork();
     if (p == 0) {
         struct sigaction sa;
@@ -227,15 +233,18 @@ static void test_blocked_sigsys_is_fatal(void) {
         if (sigprocmask(SIG_BLOCK, &block, NULL) != 0) _exit(61);
 
         if (install_trap_filter(SYS_getppid, TRAP_TAG) != 0) _exit(62);
-        (void)syscall(SYS_getppid);
-        _exit(63); /* must not be reached */
+        long r = syscall(SYS_getppid);
+        if (handler_calls == 0) _exit(63);
+        if (r != EMULATED_RESULT) _exit(64);
+        _exit(0);
     }
     if (p < 0) FAILF("fork");
     int st = 0;
     if (waitpid(p, &st, 0) != p) FAILF("waitpid");
-    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGSYS)
-        FAILF("blocked SIGSYS: status %#x, expected WIFSIGNALED(SIGSYS)", st);
-    puts("SECCOMP-SIGSYS-BLOCKED-FATAL-OK");
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        FAILF("blocked SIGSYS was not force-delivered to the handler "
+              "(status %#x)", st);
+    puts("SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK");
 }
 
 static void test_ignored_sigsys_is_fatal(void) {
@@ -335,7 +344,7 @@ int main(void) {
     if (sizeof(ucontext_t) != 968) FAILF("sizeof(ucontext_t)=%zu", sizeof(ucontext_t));
 
     test_siginfo_and_emulation();
-    test_blocked_sigsys_is_fatal();
+    test_blocked_sigsys_is_delivered();
     test_ignored_sigsys_is_fatal();
     test_no_recursion();
     test_zero_trap_data_is_preserved();

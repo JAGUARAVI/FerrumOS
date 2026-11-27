@@ -1157,7 +1157,7 @@ def main() -> int:
             transcript.append(out_sigsys)
             for marker in (b"SECCOMP-SIGSYS-INFO-OK",
                            b"SECCOMP-SIGSYS-EMULATE-OK",
-                           b"SECCOMP-SIGSYS-BLOCKED-FATAL-OK",
+                           b"SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK",
                            b"SECCOMP-SIGSYS-IGNORED-FATAL-OK",
                            b"SECCOMP-SIGSYS-REPEAT-OK",
                            b"SECCOMP-SIGSYS-ZERODATA-OK",

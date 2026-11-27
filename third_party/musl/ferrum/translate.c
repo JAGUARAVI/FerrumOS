@@ -475,6 +475,15 @@ long __ferrum_translate(long n, long a1, long a2, long a3, long a4, long a5,
 		 * The port keeps the mapping in ferrum/clone.c. */
 		__ferrum_ctid_register((int)N0(FERRUM_SYS_GETTID), (int *)a1);
 		return N0(FERRUM_SYS_GETTID);
+	case SYS_rt_sigaction:
+		/* musl has already converted the public sigaction into the
+		 * kernel struct k_sigaction (handler, flags, restorer,
+		 * mask[2]) and set SA_RESTORER, so the native 32-byte layout
+		 * is the same.  The fourth Linux argument is _NSIG/8. */
+		return ret(N3(FERRUM_SYS_SIGACTION, a1, a2, a3));
+	case SYS_rt_sigprocmask:
+		/* Same 8-byte mask, without the trailing sigsetsize. */
+		return ret(N3(FERRUM_SYS_SIGPROCMASK, a1, a2, a3));
 	case SYS_getpid:   return ret(N0(FERRUM_SYS_GETPID));
 	case SYS_getppid:  return ret(N0(FERRUM_SYS_GETPPID));
 	case SYS_gettid:   return ret(N0(FERRUM_SYS_GETTID));
