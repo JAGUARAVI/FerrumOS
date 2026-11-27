@@ -397,27 +397,76 @@ this further and **retract "the content process is idle and blocked"**:
   cannot be made to build its own list, and it does complete the handshake
   anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
 
-**Decisive measurement (2026-11-26): the navigation never reaches any content
-process.**  With both diagnostics armed, the harvested Gecko logs answer the
-question directly rather than by inference from silence:
+**Correction (2026-11-27): the navigation *does* reach the content process.**
+An earlier version of this section claimed "the parent log contains zero
+occurrences of `window-page`, so the UI process never logs the URL".  That
+claim was a **measurement error in this harness, not a fact about Firefox**,
+and it is retracted.  `harvest_gfx_logs()` keeps only the head
+(`GFX_LOG_HEAD_CHARS` = 400 KB) and tail (`GFX_LOG_TAIL_CHARS` = 40 KB) of
+each per-process `MOZ_LOG`, and the run that produced the claim had a
+2.65 MB parent log whose URL-bearing middle was inside the omitted 2.2 MB.
+Reading the *raw serial transcript* (which carries the same `cat` output
+without the report-side clip) shows the URL and the whole chain.
 
-* The **parent** log (`gfx--main.*`) contains **zero** occurrences of both
-  `file:///disk/window-page.html` and `window-page`.  The UI process never
-  logs the URL at all.
-* The **content** log (`gfx--child.*`) creates `DocumentChannel` objects only
-  for `moz-extension://<uuid>/_generated_background_page.html` — the four
-  built-in extension background pages.  It never sees the `file://` URI, so
-  it never opens the fixture, never builds a document, and never paints one.
-  Its `PresShell::Paint, first paint` belongs to its initial `about:blank`.
-* `nsStreamPump` and `nsPipe` appear **zero** times, so the abort is not in
-  the async-copy stage; there is no stream to copy.
+Measured chain from the unclipped transcript, default sandboxed e10s launch
+(`Seccomp: 2`, `NoNewPrivs: 1`, `MOZ_DISABLE_CONTENT_SANDBOX` unset):
 
-So the earlier phrasing "the content process renders and ships a display
-list but the parent never composites it" was wrong in its first half: the
-content process never gets the document.  The failure is in the **parent's
-process-selection / document-channel creation path**, upstream of both the
-renderer and the compositor.  That also explains why every fix aimed at the
-child (viewport size, fonts, sync IPC, shared memory) changed nothing.
+* **Parent (pid 3)**:
+  `DocumentLoadListener OpenDocument [uri=file:///disk/window-page.html]` →
+  `MaybeTriggerProcessSwitch ... browserid=9` (`IsolationBehavior File`) →
+  `TriggerRedirectToRealChannel` → `RedirectToRealChannelFinished
+  aRv=80004005`.
+* **`file:// Content` child**: `DocumentChannelChild RecvRedirectToRealChannel
+  [uri=file:///disk/window-page.html]` → `OnRedirectVerifyCallback
+  aRv=0x00000000` (the child *accepts* the redirect) → the channel's
+  `doContentSecurityCheck` logs its full `CSMLog` block for that URI →
+  `DocumentChannel ShutdownListeners [status=80004005]` → `DocLoader
+  OnStopRequest status=2147500037`.
+
+So the break is **inside the child's replacement-channel `AsyncOpen`**, not in
+parent process selection, session restore or `-url` handling.  `0x80004005` is
+bare `NS_ERROR_FAILURE`; `nsBaseChannel::AsyncOpen` propagates it after
+`doContentSecurityCheck` has already logged and returned.
+
+Per-process stream accounting from the same run (full `nsPipe`/`nsStreamPump`
+logging enabled) locates the break precisely:
+
+| process | `nsPipe` lines | `nsStreamPump` lines |
+|---|---|---|
+| Parent 3 | 8,734 | 2,094 |
+| `Web Content` child | 198 | 114 |
+| `file:// Content` child | **0** | **0** |
+
+The parent even opens the fixture itself, on a stream thread:
+`ipc-diag open pid=101 tgid=3 name=StreamT~ns #104
+path=/disk/window-page.html`.  The `file://` child creates its
+`StreamTransport` pool (`thread limit [25]`, `idle thread limit [4]`) but
+never spawns a thread from it and never creates a pipe, so its channel fails
+**before** `nsInputStreamPump::AsyncRead` reaches
+`nsStreamTransportService::CreateInputTransport`.  That is the same place the
+`CSMLog` block ends, which is why the remaining candidates are all inside
+`nsFileChannel::OpenContentStream` / `MakeFileInputStream` and the few
+`nsBaseChannel::AsyncOpen` statements before `BeginPumpingData`.
+
+Two hypotheses are now **excluded by measurement**, not by argument:
+
+* The sandbox is not denying the fixture.  `SandboxBrokerPolicyFactory::
+  GetContentPolicy()` gives a `file://` content process
+  `RemoveAllDenyRules()` + `AddTree(rdonly, "/")` at level 3, and the broker
+  log records no denial.  The `[3] Sandbox: policy for
+  /disk/window-page.html: 1 -> 3` line is the parent's broker policy, not a
+  child denial.
+* The failure is not one of the content-security checks.  Every pre-early-
+  return check in `doContentSecurityCheck` that can fail returns
+  `NS_ERROR_CONTENT_BLOCKED` (`0x804b0002`) or `NS_ERROR_UNEXPECTED`, not
+  bare `NS_ERROR_FAILURE`; the observed status is exactly `0x80004005`.
+
+The one call on that path that can turn a *syscall* result into bare
+`NS_ERROR_FAILURE` is `nsLocalFile::StatFile()` → `NSRESULT_FOR_ERRNO()` →
+`nsresultForErrno()`, whose `default:` returns `NS_ERROR_FAILURE` for any
+errno outside its table (`ENOSYS`, `EIO`, `EINVAL`, `ENODEV`, `EFAULT`, …).
+That is why the kernel-side failed-syscall attribution below matters: the
+errno names the failing call only if the table is not saturated.
 
 Two parent-side candidates were tested and **eliminated** by A/B:
 

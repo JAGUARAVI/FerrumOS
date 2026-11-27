@@ -468,6 +468,23 @@ harvester therefore matches `gfx-*.moz_log` instead of an anchored
 in the echoed command line and the compositor keeps printing
 `WAYLAND-COMMIT` lines from another task.
 
+`gfx_logs` in the report is clipped to a 400 KB head plus a 40 KB tail; the
+middle is replaced with a `...[harness: N bytes omitted]...` marker.  When a
+body is longer than that, the harvester also writes the **unclipped** body to
+`build/<tag>-mozlog-<file>.txt` and records the path under `gfx_log_files`.
+Always grep those files, not the clipped JSON: an earlier analysis read only
+the clipped blob and wrongly concluded that the parent process never logged
+the fixture URL (see `docs/COMPAT.md`, "Correction (2026-11-27)").
+
+With `FERRUM_FIREFOX_PAGE_IPCDIAG=1` the kernel also prints three bounded,
+opt-in traces to the serial console (none is used by a gate):
+
+| Trace | Meaning |
+|---|---|
+| `ipc-diag fail nr=<n> errno=<e> count=<c>` | per-`(syscall, errno)` histogram for content processes, direct-mapped over 64 slots with an `ipc-diag fail dropped=<n>` line if a collision displaced an entry.  The old 8-entry "first seen" list saturated with benign startup failures and then silently dropped every later pair. |
+| `ipc-diag fail-trace nr=<n> errno=<e> name=<thread> path=<p>` | ordered trace of failing content-process syscalls, with the path decoded for path-taking calls.  Polling noise (`futex`/`recvmsg`/`epoll_wait` `EAGAIN`/`ETIMEDOUT`) is filtered, and the dedicated `file:// Content` process gets its own 96-line budget so the `Web Content` child cannot consume it. |
+| `ipc-diag page-probe nr=<n> ret=<r> name=<thread> path=<p>` | every content-process syscall that *names the gate fixture*, success included.  Zero lines prove no content process ever resolved the fixture; a line with `ret=0` proves the child read it and failed afterwards. |
+
 Committed evidence: `tests/firefox/evidence-2026-11-25/window-page.{png,log,json}`.
 
 | file | bytes | sha256 |

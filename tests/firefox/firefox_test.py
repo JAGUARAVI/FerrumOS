@@ -887,6 +887,7 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
     listing = q.read_until(b"GFX-LS-END", 30)
     serial += listing
     logs = {}
+    full_paths = {}
     for i, raw in enumerate(gfx_log_names(listing)[:6]):
         name = raw.decode("ascii", "replace")
         end = b"GFX-LOG-END-%d" % i
@@ -902,6 +903,27 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
         body = "\n".join(kept)
         if len(body) > 32:
             logs[name] = clip_log(body)
+            if len(body) > GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS:
+                # Persist the *unclipped* body next to the report.  The
+                # head+tail clip below silently dropped 2.2 MB of the middle
+                # of a 2.65 MB parent log, and an analysis that grepped only
+                # the clipped `gfx_logs` blob concluded "the parent never
+                # logged the URL".  That was a measurement error in this
+                # harness, not a fact about Firefox; keeping the full body on
+                # the host makes that class of mistake impossible to repeat.
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[-60:]
+                full = os.path.join(
+                    BUILD,
+                    f"{report.get('tag') or 'window-page'}"
+                    f"-mozlog-{safe}.txt")
+                try:
+                    with open(full, "w") as f:
+                        f.write(body)
+                    full_paths[name] = full
+                except OSError:
+                    pass
+    if full_paths:
+        report["gfx_log_files"] = full_paths
     if logs:
         report["gfx_logs"] = logs
         # Keep the legacy single-file key for the largest log too.
