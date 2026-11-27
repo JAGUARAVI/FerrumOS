@@ -416,6 +416,13 @@ def main() -> int:
              "-o", seccompprobe],
             check=True,
         )
+        sigsysprobe = os.path.join(work, "sigsysprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "seccomp_sigsys_probe.c"),
+             "-o", sigsysprobe],
+            check=True,
+        )
         secprobe = os.path.join(work, "secprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -530,6 +537,7 @@ def main() -> int:
             (nss_files, "/lib/libnss_files.so.2"),
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
+            (sigsysprobe, "/bin/sigsysprobe"),
             (secprobe, "/bin/secprobe"),
             (timerprobe, "/bin/timerprobe"),
             (adminprobe, "/bin/adminprobe"),
@@ -1120,6 +1128,30 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec):
                 failures.append("seccomp probe did not exit 0")
 
+            # The `SECCOMP_RET_TRAP` SIGSYS ABI Gecko's sandbox depends on:
+            # SYS_SECCOMP siginfo, a real ucontext_t and REG_RAX emulation.
+            q.send("linux /disk/bin/sigsysprobe")
+            out_sigsys = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_sigsys)
+            for marker in (b"SECCOMP-SIGSYS-INFO-OK",
+                           b"SECCOMP-SIGSYS-EMULATE-OK",
+                           b"SECCOMP-SIGSYS-BLOCKED-FATAL-OK",
+                           b"SECCOMP-SIGSYS-IGNORED-FATAL-OK",
+                           b"SECCOMP-SIGSYS-REPEAT-OK",
+                           b"SECCOMP-SIGSYS-ZERODATA-OK",
+                           b"SECCOMP-SIGSYS-OK"):
+                if marker not in out_sigsys:
+                    failures.append(
+                        "seccomp SIGSYS probe: " + marker.decode()
+                        + " missing; got:\n"
+                        + out_sigsys.decode("utf-8", "replace")[-2400:])
+            if b"SECCOMP-SIGSYS-FAIL" in out_sigsys:
+                failures.append(
+                    "seccomp SIGSYS probe reported a failure; got:\n"
+                    + out_sigsys.decode("utf-8", "replace")[-2400:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sigsys):
+                failures.append("seccomp SIGSYS probe did not exit 0")
+
             # Credentials, capabilities, keyrings and the honest errors for
             # facilities this kernel does not implement.
             q.send("linux /disk/bin/secprobe")
@@ -1544,6 +1576,7 @@ def main() -> int:
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  PASS seccomp: no_new_privs/CAP_SYS_ADMIN gate, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC group install + diverged-TID")
+    print("  PASS seccomp SIGSYS ABI: SYS_SECCOMP siginfo (si_code/si_errno/si_call_addr/si_syscall/si_arch), real ucontext_t with the trapped syscall in REG_RAX, REG_RAX emulation of the trapped call, blocked/ignored force-fatal, repeat delivery, raw RET_DATA pass-through")
     print("  PASS security ABI: setfsuid/setfsgid VFS effect, capget/capset + bounding/ambient sets, keyring permissions/quota/cleanup, honest ENOSYS/EOPNOTSUPP for perf/bpf/userfaultfd/pkey/landlock/lsm/mseal/memfd_secret")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS administrative: getitimer/alarm/setitimer, times, clock discipline/adjtimex, syslog reads, quotactl/quotactl_fd ABI, reboot errno/permission, chroot, ioprio, statmount/listmount, documented ENOSYS facilities")

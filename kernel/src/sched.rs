@@ -4491,6 +4491,33 @@ pub fn handle_nm() {
     }
 }
 
+/// Capture `t`'s live x87/SSE/AVX state into its task slot, if it owns the
+/// live registers on this CPU.  Used by signal delivery to fill the
+/// `_fpstate` area of a `rt_sigframe`; a task that has not touched the FPU
+/// leaves its slot untouched, and the caller can then emit the
+/// arquitecturally initial image instead.
+pub unsafe fn save_live_fpu(t: *mut Task) {
+    if t.is_null() || (*t).fpu_active == 0 {
+        return;
+    }
+    fpu_save(&mut (*t).fpu);
+    (*t).fpu_live = 1;
+}
+
+/// Copy the task's saved 512-byte legacy FXSAVE image into `out`.  Returns
+/// false when the task has never used the FPU, so the caller can supply the
+/// architectural initial state instead of a stale one.
+pub unsafe fn fpu_image(t: *mut Task, out: &mut [u8; 512]) -> bool {
+    if t.is_null() || (*t).fpu_live == 0 {
+        return false;
+    }
+    let src = core::ptr::addr_of!((*t).fpu.0) as *const u8;
+    for i in 0..512 {
+        out[i] = *src.add(i);
+    }
+    true
+}
+
 /// A clone/fork/vfork child inherits the caller's x87/SSE state.  Capture
 /// live registers first; the caller keeps using them after the syscall.
 pub unsafe fn copy_fpu_state(dst: *mut Task, src: *mut Task) {
