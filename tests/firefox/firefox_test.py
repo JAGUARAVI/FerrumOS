@@ -1058,7 +1058,12 @@ def gfx_log_navigation_summary(text: str) -> dict:
 # serial transcript on PASS *and* FAIL: "some content process is alive" is not
 # the same statement as "the content process the parent handed the document to
 # is alive", and only pid/tgid continuity across a census answers it.
-LIFECYCLE_RE = re.compile(r"(?m)^lt-diag t=(\d+) ([a-z-]+) (.*)$")
+# Both serial formats must stay readable.  The `t=<ticks>` prefix was added
+# after the first lifecycle run, so transcripts recorded before it exist in
+# evidence directories; a parser that only matched the new shape silently
+# reported zero records for an old log instead of failing loudly.
+LIFECYCLE_RE = re.compile(
+    r"(?m)^lt-diag (?:t=(?P<t>\d+) )?(?P<kind>[a-z-]+) (?P<rest>.*)$")
 
 
 def parse_lifecycle(blob: bytes) -> dict:
@@ -1069,13 +1074,18 @@ def parse_lifecycle(blob: bytes) -> dict:
         "exits": [], "signals": [], "kills": [], "reaps": [],
         "census": [], "others": [],
     }
-    for uptime, kind, rest in LIFECYCLE_RE.findall(
-            blob.decode("utf-8", "replace")):
+    for m in LIFECYCLE_RE.finditer(blob.decode("utf-8", "replace")):
+        kind, rest, uptime = m.group("kind"), m.group("rest"), m.group("t")
         # Names contain spaces ("Web Content", "file:// Content"), so a field
         # value runs until the next ` key=` token rather than to whitespace.
         fields = dict(re.findall(r"(\w+)=([^=]*?)(?=\s+\w+=|$)", rest))
-        fields["t"] = int(uptime)
-        fields["_raw"] = f"lt-diag t={uptime} {kind} {rest}"
+        if uptime is not None:
+            fields["t"] = int(uptime)
+        elif "t" in fields and not fields["t"].isdigit():
+            # Census rows on the pre-prefix format carry an inline `t=`
+            # followed by the rest of the record; keep only a numeric one.
+            del fields["t"]
+        fields["_raw"] = m.group(0)
         fields["_kind"] = kind
         if kind == "spawn":
             out["spawns"].append(fields)
@@ -1264,7 +1274,12 @@ def lifecycle_content_pids(blob: bytes) -> list[dict]:
                                     if fields.get("tgid") else None,
                                     "first_t": None, "lines": 0})
         rec["lines"] += 1
+        # New format carries the uptime in a `lt-diag t=` prefix; the older
+        # one put an inline `t=` on census rows only.
         t_m = re.match(r"lt-diag t=(\d+) ", line)
+        if not t_m:
+            inline = re.search(r"(?:^|\s)t=(\d+)(?=\s|$)", line)
+            t_m = inline
         if t_m and rec["first_t"] is None:
             rec["first_t"] = int(t_m.group(1))
     return sorted(seen.values(), key=lambda r: r["pid"])
