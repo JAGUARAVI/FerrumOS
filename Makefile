@@ -1278,9 +1278,11 @@ test-fs-ahci: $(BIOS_IMG) hostfs
 # ext2/ext3/ext4 read-only mount.  Every expected value comes from host
 # mke2fs/debugfs/dumpe2fs, and every mutator must return the exact EROFS
 # errno; see docs/FILESYSTEM.md.
-test-ext4: $(BIOS_IMG)
+test-ext4: $(BIOS_IMG) ffs2-tools
 	@echo "== ext2/ext3/ext4 read-only mount test (ATA, e2fsprogs fixtures)"
 	@set -eu; python3 tests/fs/ext4_ro_test.py
+	@echo "== ext2/ext3/ext4 read-write test (e2fsck + debugfs verified)"
+	@set -eu; python3 tests/ext4/ext4_rw_test.py
 
 test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"

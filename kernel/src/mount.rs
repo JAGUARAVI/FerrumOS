@@ -139,6 +139,11 @@ impl From<ext4::Error> for Error {
             ext4::Error::ReadOnly => Error::ReadOnly,
             ext4::Error::InvalidName => Error::InvalidName,
             ext4::Error::TooLarge => Error::TooLarge,
+            ext4::Error::NoSpace => Error::NoSpace,
+            ext4::Error::Exists => Error::Exists,
+            ext4::Error::NotEmpty => Error::NotEmpty,
+            ext4::Error::Busy => Error::Busy,
+            ext4::Error::Invalid => Error::Invalid,
         }
     }
 }
@@ -719,9 +724,6 @@ pub fn create_flagged(
         None
     };
     let fat_read_only = matches!(fat_kind, Some(k) if k != fat32::FatKind::Fat32);
-    if fs_kind == FsKind::Ext4 && rw {
-        return Err(Error::ReadOnly);
-    }
     if fat_read_only && rw {
         // Refuse before a mount entry exists, naming the width so the caller
         // knows why: FAT12/16 has no write path in this driver.
@@ -731,7 +733,7 @@ pub fn create_flagged(
         );
         return Err(Error::ReadOnly);
     }
-    let effective_rw = rw && fs_kind != FsKind::Ext4 && !fat_read_only;
+    let effective_rw = rw && !fat_read_only;
 
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -774,7 +776,7 @@ pub fn create_flagged(
                 (FsImpl::Ffs2(fs), root)
             }
             FsKind::Ext4 => {
-                let mut fs = Ext4::mount(dev)?;
+                let mut fs = Ext4::mount(dev, effective_rw)?;
                 // The root directory has to be a directory; an inode 2 that is
                 // not one means the metadata is not the tree the VFS assumes.
                 let root_id = fs.root_id();
@@ -1100,8 +1102,7 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                 match &mut m.fs {
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Ffs2(fs) => fs.sync()?,
-                    // ext4 is never mounted writable, so nothing can be dirty.
-                    FsImpl::Ext(_) => {}
+                    FsImpl::Ext(fs) => fs.unmount().map_err(Error::from)?,
                     FsImpl::None => {}
                 }
             }
@@ -1399,7 +1400,10 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
                 // VFS `write_file` replaces the file content at offset 0.
                 fs.replace_file(id, data)?;
             }
-            FsImpl::Ext(_) => return Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => {
+                fs.truncate(ext4_id(id)?, 0)?;
+                fs.write_at(ext4_id(id)?, 0, data)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1412,7 +1416,7 @@ pub fn supports_write_at(mount: u8) -> bool {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         match mnt_get(mount as usize) {
-            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_)),
+            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_) | FsImpl::Ext(_)),
             _ => false,
         }
     }
@@ -1431,7 +1435,10 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.write_at(id, offset, data),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => fs
+                .write_at(ext4_id(id)?, offset, data)
+                .map(|_| ())
+                .map_err(Error::from),
             _ => Err(Error::Unsupported),
         }
     }
@@ -1449,6 +1456,7 @@ pub fn truncate_file(mount: u8, id: u64, size: u64) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.truncate(id, size),
+            FsImpl::Ext(fs) => fs.truncate(ext4_id(id)?, size).map_err(Error::from),
             _ => Err(Error::Unsupported),
         }
     }
@@ -1563,7 +1571,12 @@ pub fn create_entry(
                 Ok(fat_id(id))
             }
             FsImpl::Ffs2(fs) => fs.create_entry(parent, name, is_dir, mode as u32, uid, gid),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => {
+                let id = fs
+                    .create(ext4_id(parent)?, name, is_dir, mode, uid, gid)
+                    .map_err(Error::from)?;
+                Ok(id.0 as u64)
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1593,7 +1606,13 @@ pub fn create_symlink(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.symlink_entry(parent, name, target, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => {
+                let id = fs
+                    .symlink(ext4_id(parent)?, name, target, uid, gid)
+                    .map_err(Error::from)?;
+                let _ = mode;
+                Ok(id.0 as u64)
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1618,7 +1637,9 @@ pub fn hard_link(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.link_inode(dst_parent, dst_name, src_id),
             FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => fs
+                .link(ext4_id(dst_parent)?, dst_name, ext4_id(src_id)?)
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1639,7 +1660,9 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => fs
+                .set_meta(ext4_id(id)?, mode, uid, gid)
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1738,8 +1761,9 @@ pub fn xattr_set(
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
-            FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            // ext4 xattrs are stored in inode/file-ACL blocks this driver
+            // does not encode; a setxattr must say so, not pretend.
+            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1758,8 +1782,7 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
-            FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1803,7 +1826,11 @@ pub fn set_times(
                 // FAT32 has no atime/ctime fields.
                 Ok(())
             }
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => {
+                let a = atime.resolve(now).map(|s| s.min(u32::MAX as u64) as u32);
+                let mt = mtime.resolve(now).map(|s| s.min(u32::MAX as u64) as u32);
+                fs.set_times(ext4_id(id)?, a, mt).map_err(Error::from)
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1825,9 +1852,7 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                 fs.sync().map_err(Error::from)?;
             }
             FsImpl::Ffs2(fs) => fs.remove_entry(parent, name)?,
-            // Unreachable: ext4 mounts are always read-only and the `!m.rw`
-            // check above returns first.
-            FsImpl::Ext(_) => return Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => fs.unlink(ext4_id(parent)?, name).map_err(Error::from)?,
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1864,7 +1889,14 @@ pub fn rename(
             FsImpl::Ffs2(fs) => {
                 fs.rename(src_parent, src_name, dst_parent, dst_name)?;
             }
-            FsImpl::Ext(_) => return Err(Error::ReadOnly),
+            FsImpl::Ext(fs) => fs
+                .rename(
+                    ext4_id(src_parent)?,
+                    src_name,
+                    ext4_id(dst_parent)?,
+                    dst_name,
+                )
+                .map_err(Error::from)?,
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1951,7 +1983,7 @@ pub fn sync(mount: u8) -> Result<(), Error> {
         match &mut m.fs {
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.sync(),
-            FsImpl::Ext(_) => Ok(()),
+            FsImpl::Ext(fs) => fs.sync().map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
