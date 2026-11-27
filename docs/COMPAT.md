@@ -526,6 +526,34 @@ variable needs changing.  The remaining candidate is inside the child's own
 `doContentSecurityCheck` returns OK — a Firefox-side channel-construction
 issue on this kernel, not a FerrumOS environment gap that the harness can
 paper over.
+
+#### Measured compositor contribution: none, and the guest did not reach it
+
+The xdg-shell v5 work was kept and verified on its own terms, but it is not
+on the failing path and no pixel claim is made:
+
+* **The real browser accepts the new compositor.**  Running the *same*
+  Firefox 160.0.1 bundle against `build/diskbin/wayland` on the host (the
+  Linux-ABI compositor runs headless there) connects and maps a toplevel:
+  `WAYLAND-CAPABILITIES ... bits=[1,2,3]`, `WAYLAND-SURFACE-ENTER`, and
+  `WAYLAND-MAP ... 1024x768`.  So advertising v5, sending
+  `configure_bounds`/`wm_capabilities`, and sending `wl_surface.enter` are
+  compatible with the shipped browser, not merely with the test client.
+* **In the guest the browser never connects.**  After `execve` the guest
+  serial has no `WAYLAND-CLIENT` accept and no Gecko output; the QMP monitor
+  sample puts the CPU in the kernel at `ahci::Port::issue`
+  (`kernel/src/ahci.rs:319`) with no AHCI timeout log.  The browser is still
+  being paged in from the polled AHCI disk when the harness times out, so
+  the window-page gate does not exercise the compositor at all in this run.
+* **The first two gate attempts were blocked by this lane's harness change,
+  not by Firefox.**
+  `moz_launch.c` briefly `stat()`ed the resolved Wayland socket and aborted
+  with `MOZ-LAUNCH-WAYLAND-MISSING` when it was not a filesystem object.  On
+  FerrumOS an AF_UNIX socket is a kernel object, not a VFS inode, so
+  `stat("/run/wayland-0")` returns ENOENT while `connect()` succeeds.  The
+  preflight is removed; only the inherited-`WAYLAND_DISPLAY` improvement
+  remains (a desktop-launched Firefox keeps its parent's compositor socket).
+
 * **A missing or unopenable file.**  The content process's failed `openat`
   calls are only benign ENOENTs: `/proc/self/cgroup`,
   `/sys/devices/system/cpu/{possible,present}`,
