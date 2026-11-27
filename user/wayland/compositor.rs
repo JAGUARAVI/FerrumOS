@@ -794,6 +794,11 @@ pub struct Server {
     pending_commits: Vec<(usize, u32)>,
     damage: Damage,
     drm_presented: bool,
+    /// Frames actually transferred to the scanout.  Logged as
+    /// `WAYLAND-FRAME n=N` so a test can wait for presentation instead of
+    /// sleeping a fixed time (the compositor logs a commit when it *accepts*
+    /// the buffer, before the pixels reach the display).
+    present_count: u64,
     headless_reported: bool,
     selection: Option<Selection>,
     selection_gen: u32,
@@ -878,6 +883,7 @@ impl Server {
             pending_commits: Vec::new(),
             damage: Damage::NONE,
             drm_presented: false,
+            present_count: 0,
             headless_reported: false,
             selection: None,
             selection_gen: 0,
@@ -6327,8 +6333,15 @@ impl Server {
             self.drm_presented = true;
             logline!("WAYLAND-PRESENT mode=dirtyfb {}x{}", width, height);
         }
-        if let Err(e) = kms.dirty() {
-            logline!("WAYLAND-PRESENT-ERROR {}", e);
+        match kms.dirty() {
+            Ok(()) => {
+                // The pixels are on the scanout now.  A per-frame marker lets
+                // a QMP test wait for the frame it just triggered instead of
+                // racing a fixed sleep against the software composite.
+                self.present_count = self.present_count.wrapping_add(1);
+                logline!("WAYLAND-FRAME n={}", self.present_count);
+            }
+            Err(e) => logline!("WAYLAND-PRESENT-ERROR {}", e),
         }
     }
 

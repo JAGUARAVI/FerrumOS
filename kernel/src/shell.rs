@@ -2950,7 +2950,11 @@ fn start_gui(tiling: bool) {
                 sched::set_gui(true);
                 input::clear_chars();
                 input::clear_events();
-                console::clear();
+                // Do not wipe the text console here.  The compositor's first
+                // commit replaces the scanout (`text_console_scanout_taken`),
+                // and until then the boot log/shell prompt must stay visible:
+                // clearing now would blank the screen before the first desktop
+                // paint, and leave it blank if the desktop never maps.
                 crate::kprintln!("desktop: pid {} (Ctrl+Q in a window exits)", pid);
                 let code = wait_child(pid);
                 sched::set_gui(false);

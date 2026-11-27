@@ -205,7 +205,7 @@ layout is a `repr(C)` `NativeVdso` (160 bytes used of the page):
 struct NativeVdso {
     u64 magic_version;        /* 0x0000_0003_4653_5246 ("FRSF", v3) */
     u32 pid, ppid, uid, gid;
-    u64 uptime_ms;            /* PIT milliseconds at refresh */
+    u64 uptime_ms;            /* monotonic ms (TSC after calibration) */
     u64 ticks;                /* PIT ticks, HZ = 1000 */
     u64 tsc_hz;
     u64 tsc_at_update;
@@ -240,7 +240,7 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 3 | `getpid` | — | pid |
 | 4 | `yield` | — | 0 |
 | 5 | `sleep` | milliseconds | 0 |
-| 6 | `uptime` | — | PIT milliseconds |
+| 6 | `uptime` | — | monotonic milliseconds |
 | 7 | `brk` | new break (0 = query) | current break |
 | 8 | `open` | path, len, flags | fd >= 3 |
 | 9 | `close` | fd | 0 |

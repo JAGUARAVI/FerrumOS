@@ -214,10 +214,32 @@ def wait_commit_dims(s, width: int, height: int, start: int,
     end = time.time() + timeout
     pat = rb"WAYLAND-COMMIT client=\d+ surface=\d+ buffer=\d+ %dx%d " % (width, height)
     while time.time() < end:
-        if re.search(pat, all_text(s)[start:]):
+        m = re.search(pat, all_text(s)[start:])
+        if m:
+            wait_frame(s, start + m.start(), timeout)
             return
         drain(s, 0.2)
     raise w.Fail(f"no {width}x{height} layer commit after {start}: "
+                 f"{all_text(s)[start:][-1500:]!r}")
+
+
+FRAME_RE = rb"WAYLAND-FRAME n=\d+"
+
+
+def wait_frame(s, start: int, timeout: float = 20) -> None:
+    """Wait for the compositor to *present* a frame after byte offset `start`.
+
+    `WAYLAND-COMMIT` is logged when the compositor accepts a client buffer;
+    the pixels reach the scanout only after the following `kms.dirty()`.
+    Screendumping before `WAYLAND-FRAME` can read the previous frame, which
+    is why a fixed `sleep()` before every screenshot is not a reliable sync.
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        if re.search(FRAME_RE, all_text(s)[start:]):
+            return
+        drain(s, 0.2)
+    raise w.Fail(f"no WAYLAND-FRAME after {start}: "
                  f"{all_text(s)[start:][-1500:]!r}")
 
 
@@ -225,7 +247,9 @@ def wait_commit(s, sid: int, start: int, timeout: float = 20) -> None:
     end = time.time() + timeout
     pat = rb"WAYLAND-COMMIT client=\d+ surface=%d buffer=\d+ " % sid
     while time.time() < end:
-        if re.search(pat, all_text(s)[start:]):
+        m = re.search(pat, all_text(s)[start:])
+        if m:
+            wait_frame(s, start + m.start(), timeout)
             return
         drain(s, 0.2)
     raise w.Fail(f"no commit for surface {sid} after {start}: "
@@ -238,7 +262,9 @@ def wait_commit_size(s, sid: int, width: int, height: int, start: int,
     pat = (rb"WAYLAND-COMMIT client=\d+ surface=%d buffer=\d+ %dx%d "
            % (sid, width, height))
     while time.time() < end:
-        if re.search(pat, all_text(s)[start:]):
+        m = re.search(pat, all_text(s)[start:])
+        if m:
+            wait_frame(s, start + m.start(), timeout)
             return
         drain(s, 0.2)
     raise w.Fail(f"no {width}x{height} commit for surface {sid}: "

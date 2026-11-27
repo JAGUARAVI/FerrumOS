@@ -541,10 +541,24 @@ pub fn clock_monotonic_ns() -> u64 {
     }
     let p = vdso_ptr();
     unsafe {
-        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_V2
-        {
+        let magic = core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version));
+        if magic == VDSO_MAGIC_V2 {
             return core::ptr::read_volatile(core::ptr::addr_of!((*p).mono_ns_at_update));
+        }
+        if magic == VDSO_MAGIC_VERSION {
+            // The ring-3 extrapolation window is exhausted.  `SYS_CLOCK_GETTIME`
+            // re-anchors the page and returns the same anchor + TSC delta the
+            // fast path computes, so take that trap.  Do not fall through to
+            // `tsc_delta_ns(SYS_TICKS, hz)`: that treats the absolute TSC as a
+            // delta, i.e. time since CPU reset rather than since boot, which on
+            // a machine whose TSC has been running for hours reports hours of
+            // uptime (the reported "hours where seconds expected").
+            let mut ts = Timespec::zeroed();
+            if clock_gettime(CLOCK_MONOTONIC, &mut ts) == 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
         }
         let hz = core::ptr::read_volatile(core::ptr::addr_of!((*p).tsc_hz));
         tsc_delta_ns(syscall0(SYS_TICKS) as u64, hz)

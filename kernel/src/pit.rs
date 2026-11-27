@@ -25,8 +25,29 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// Milliseconds since boot on a monotonic time base.
+///
+/// `TICKS` counts *delivered* IRQ0 interrupts.  The 8254 keeps pulsing while
+/// the PIC already has the previous edge pending, so an IRQ that is not
+/// serviced before the next period is lost permanently.  Under QEMU TCG the
+/// tick handler is slow enough for that to happen constantly: measuring the
+/// panel/`/bin/uptime` (this function) against host wall showed 0.54x real
+/// time while the TSC extrapolation kept 0.92x, which is why the Settings
+/// pane (vDSO monotonic) and the panel (this clock) disagreed by tens of
+/// seconds in the same frame.
+///
+/// Once the TSC is calibrated, derive uptime from it and keep the tick count
+/// only as the pre-calibration base.  The anchor is the PIT value at the
+/// calibration sample, so the switch from ticks to TSC is continuous and
+/// nothing that stored an earlier value sees the clock jump.
 pub fn uptime_ms() -> u64 {
-    TICKS.load(Ordering::Relaxed) * (1000 / HZ)
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return TICKS.load(Ordering::Relaxed) * (1000 / HZ);
+    }
+    let base = TSC_AT_START.load(Ordering::Relaxed) * (1000 / HZ);
+    let dt = unsafe { crate::cpu::read_tsc() }.wrapping_sub(TSC_START.load(Ordering::Relaxed));
+    base.saturating_add((dt as u128 * 1000 / hz as u128) as u64)
 }
 
 pub fn on_irq(frame: &mut TrapFrame) {
