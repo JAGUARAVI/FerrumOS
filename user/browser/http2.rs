@@ -123,9 +123,16 @@ pub struct Response {
     pub location: [u8; 512],
     pub location_len: usize,
     pub content_length: Option<usize>,
+    /// Content coding named by the response, if any.
+    pub content_encoding: u8,
     pub body_len: usize,
     pub truncated: bool,
 }
+
+/// `Response::content_encoding` values.
+pub const CODING_NONE: u8 = 0;
+pub const CODING_GZIP: u8 = 1;
+pub const CODING_DEFLATE: u8 = 2;
 
 impl Response {
     fn new() -> Self {
@@ -136,6 +143,7 @@ impl Response {
             location: [0; 512],
             location_len: 0,
             content_length: None,
+            content_encoding: CODING_NONE,
             body_len: 0,
             truncated: false,
         }
@@ -326,7 +334,7 @@ fn request_block(host: &[u8], port: u16, path: &[u8], secure: bool) -> Vec<u8> {
     // user-agent (58), accept (19), accept-encoding (16)
     put_literal(&mut b, 58, b"FerrumBrowser/1.0");
     put_literal(&mut b, 19, b"text/html,text/plain,*/*");
-    put_literal(&mut b, 16, b"identity");
+    put_literal(&mut b, 16, b"gzip, deflate, identity");
     b
 }
 
@@ -771,6 +779,13 @@ fn decode_block(block: &[u8], hp: &mut Hpack, resp: &mut Response) -> R<()> {
                             b"invalid or oversized HTTP/2 content-length",
                         ));
                     }
+                }
+                b"content-encoding" => {
+                    resp.content_encoding = match crate::gzip::coding_from_token(&value) {
+                        Some(crate::gzip::Coding::Gzip) => CODING_GZIP,
+                        Some(crate::gzip::Coding::Deflate) => CODING_DEFLATE,
+                        None => CODING_NONE,
+                    };
                 }
                 b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
                 | b"upgrade" => {
@@ -1277,9 +1292,33 @@ fn get_inner(
     if !s.got_headers || !s.body_done {
         return Err(Failure::new(E_PROTOCOL, b"incomplete HTTP/2 response"));
     }
+    // Content-Length describes the *encoded* body.  Decode first, then the
+    // length rule is checked against the wire size as RFC 9110 requires.
     if let Some(cl) = s.resp.content_length {
         if cl != s.resp.body_len {
             return Err(Failure::new(E_PROTOCOL, b"HTTP/2 content-length mismatch"));
+        }
+    }
+    if s.resp.body_len > 0 {
+        let coding = match s.resp.content_encoding {
+            CODING_GZIP => Some(crate::gzip::Coding::Gzip),
+            CODING_DEFLATE => Some(crate::gzip::Coding::Deflate),
+            _ => None,
+        };
+        if let Some(coding) = coding {
+            match crate::gzip::decode_body(coding, &out[..s.resp.body_len]) {
+                Ok(plain) => {
+                    let n = plain.len().min(out.len());
+                    out[..n].copy_from_slice(&plain[..n]);
+                    if n < plain.len() {
+                        s.resp.truncated = true;
+                    }
+                    s.resp.body_len = n;
+                }
+                Err(_) => {
+                    return Err(Failure::new(E_PROTOCOL, b"HTTP/2 content-encoding decode failed"))
+                }
+            }
         }
     }
     if s.resp.status == 204 || s.resp.status == 304 {

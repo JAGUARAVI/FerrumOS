@@ -35,6 +35,19 @@ mod net {
     pub const PROTO_H2: u8 = 2;
 }
 
+// http2.rs decodes `content-encoding` through the shared gzip module.  Supply
+// the same bounded scratch-mmap shim the real browser exports at crate root.
+#[path = "../../../user/browser/gzip.rs"]
+mod gzip;
+
+static mut GZ_ARENA: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+
+#[allow(dead_code)]
+fn mmap(len: usize, _p: u32) -> isize {
+    assert!(len <= unsafe { GZ_ARENA.len() });
+    unsafe { core::ptr::addr_of_mut!(GZ_ARENA) as isize }
+}
+
 #[path = "../../../user/browser/hpack_tables.rs"]
 mod hpack_tables;
 

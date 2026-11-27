@@ -101,6 +101,8 @@ mod tls;
 mod fs;
 #[path = "png.rs"]
 mod png;
+#[path = "gzip.rs"]
+mod gzip;
 #[path = "image.rs"]
 mod image;
 #[path = "wayland.rs"]

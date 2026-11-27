@@ -125,7 +125,31 @@ pub unsafe fn syscall5(n: usize, a: usize, b: usize, c: usize, d: usize, e: usiz
 }
 
 pub fn write(fd: usize, buf: &[u8]) -> isize {
-    unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) }
+    let r = unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) };
+    if r > 0 && fd <= 2 {
+        notify_write();
+    }
+    r
+}
+
+/// A console write paints the kernel text console onto the framebuffer.  A
+/// full-screen GUI program that also writes diagnostics therefore erases the
+/// pixels it just blitted.  The browser installs a hook here so the frame loop
+/// knows to re-present its backbuffer; without this the page stays buried under
+/// the log text until some unrelated event happens to damage the whole screen.
+static mut WRITE_HOOK: Option<fn()> = None;
+
+pub fn set_write_hook(f: fn()) {
+    unsafe { WRITE_HOOK = Some(f) }
+}
+
+#[inline]
+fn notify_write() {
+    unsafe {
+        if let Some(f) = WRITE_HOOK {
+            f();
+        }
+    }
 }
 
 pub fn write_all(fd: usize, mut buf: &[u8]) -> usize {

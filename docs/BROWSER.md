@@ -154,12 +154,13 @@ software composition on an x86_64 test bench, not GPU or hardware evidence.
 |---|---|
 | Schemes / built-ins | `about:`, `file://`, `http://`, `https://`; `about:ferrum`/`about:home` plus `about:blank` |
 | Limits | URL 512 bytes; 24 history entries; 5 redirects; 1,200,000-byte HTML input; 1 MiB HTTP body |
-| HTTP request | `GET`, `Connection: close`, `Accept-Encoding: identity` |
+| HTTP request | `GET`, `Connection: close`, `Accept-Encoding: gzip, deflate, identity` |
+| Content coding | gzip, zlib (`deflate`) and raw DEFLATE decoded after de-chunking; 1 MiB plaintext cap |
 | Redirect policy | HTTP-to-HTTPS allowed; HTTPS-to-HTTP refused (`E_DOWNGRADE`), target never contacted |
 
-Links resolve relative to the current page for `file://` and `http://`; an
-HTTPS page must use absolute URLs (relative-reference resolution for an HTTPS
-base is not implemented).  `//host/path` is treated as `http://host/path`.  Plain text (`text/plain` or a
+Links and subresources resolve relative to the current page for `file://`,
+`http://` and `https://`; scheme-relative `//host/path` inherits the page
+scheme (https pages stay on https).  Plain text (`text/plain` or a
 non-HTML file) is wrapped into a minimal HTML page with the file or URL stem as
 the title.  A failed load never panics: it renders a dedicated error page for
 file, network, TLS, HTTP/2 or downgrade failures.  The serial log carries a
@@ -408,15 +409,17 @@ layer:
 Certificate verification is always on: no `dangerous()` verifier, no UI
 "proceed anyway" path and no plaintext fallback.  Requests send SNI for DNS
 names, `Host` (including a non-default port), ALPN, `Connection: close` and
-`Accept-Encoding: identity`.  `Content-Length` and chunked responses are
-decoded; bodies over 1 MiB are truncated with the status indicator.  HTTPS
-images use the same client.  A TLS failure renders "TLS connection failed" with
-the rustls reason; an HTTPS-to-HTTP redirect renders "TLS downgrade blocked" and
-the plaintext URL is never contacted.
+`Accept-Encoding: gzip, deflate, identity`.  `Content-Length` and chunked
+responses are decoded, then gzip/zlib/raw-DEFLATE bodies are expanded into a
+bounded scratch arena (1 MiB plaintext); bodies over 1 MiB are truncated with
+the status indicator.  HTTP/2 checks `content-length` against the encoded wire
+size before decoding.  HTTPS images use the same client.  A TLS failure renders
+"TLS connection failed" with the rustls reason; an HTTPS-to-HTTP redirect
+renders "TLS downgrade blocked" and the plaintext URL is never contacted.
 
 Gaps: no OCSP, CRL, certificate transparency or revocation check; no client
 certificates, session resumption/tickets, ECH, pinning, HSTS, proxy or HTTP
-authentication; no gzip/deflate/br decoding.  The crypto provider is pre-release,
+authentication; no `br` (Brotli) decoding.  The crypto provider is pre-release,
 upstream warns it is incomplete and not for production, and it is not
 FIPS-certified.  `make test-browser-tls` is integration and negative-case
 coverage, not an independent security audit.
@@ -499,8 +502,9 @@ CRC32 chunk values and the zlib Adler-32 are **not** verified; this is a
 correctness gap against the PNG specification, not a security claim.
 
 `image.rs` accepts absolute `http://`, `https://` and `file://` sources and
-resolves relative `src` against a `file://` or `http://` page; an HTTPS page
-needs an absolute image URL.  Other schemes show the placeholder.  It caches at
+resolves relative `src` against a `file://`, `http://` or `https://` page
+(scheme-relative `//host/x` inherits the page scheme).  Other schemes show the
+placeholder.  It caches at
 most 8 decoded images in a 16 MiB anonymous-mmap arena plus a 4 MiB compressed
 fetch buffer.  A repeated URL on the same page is a cache hit; scrolling never
 refetches.  The cache never evicts pixels that an earlier display-list command
@@ -554,6 +558,10 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 `make test-browser` covers `about:ferrum`, `file://`, Back, PageDown, a clean
 HTTPS failure, an HTTP 200 page and Ctrl+Q.  `make test-browser-css` checks a
 synchronous external `<link rel=stylesheet>` fetch and cascade.
+`make test-browser-external` boots BIOS + QEMU slirp and loads the live
+`https://example.com/` (DNS, TCP, TLS 1.3, ALPN h2, HTTP/2, paint) and asserts
+QMP pixels; it skips with the failing host layer when this machine has no
+outbound network.
 `make test-browser-native` runs the 71-check DOM/HTML/CSS/JS suite plus timers,
 a real click and flex pixels, and
 `make test-browser-native-abi` checks the static ELF.  `make test-browser-boa`
@@ -566,6 +574,53 @@ and `make test-nativejs` cover native Boa and the DOM dump bridge;
 `python3 tests/browser/js_test.py` and `make test-blitz*` are the standalone JS
 and Blitz checks.  All guest targets use QEMU TCG without `/dev/kvm`; no
 physical-hardware browser validation is claimed.
+
+## Live external sites (2026-11-27, BIOS + QEMU TCG + slirp)
+
+Guest outbound networking works through QEMU user-mode networking
+(`-nic user,model=e1000`): the guest resolves through slirp's DNS at
+`10.0.2.3`, opens TCP to the public Internet and completes real TLS
+handshakes.  No certificate check is relaxed and no `--ca` anchor is used;
+the `webpki-roots` bundle (114 anchors) verifies the sites.
+
+| URL | Result (serial) | Guest-measured paint |
+|---|---|---|
+| `http://example.com/` | 200, `title=Example Domain` | renders |
+| `https://example.com/` | TLS 1.3, ALPN h2, 200, 577 B, `title=Example Domain` | viewport 686,080 px, 4 colours, dominant `#0d1117`, 0.54% non-background, 3,681 bright px; body region 7.99% non-background |
+| `https://www.google.com/` | TLS 1.3, ALPN h2, 200, 89,530 B, `title=Google`, `js=10/0/6/0` | 92 colours, 145,657 bright px; Google logo PNG decoded (100,096 B cache) |
+| `https://en.wikipedia.org/wiki/Main_Page` | TLS 1.3, ALPN h2, 200, 267,300 B, `title=Wikipedia, the free encyclopedia`, `js=4/0/0/2` | PNG thumbnails decode, SVG/JPEG rejected (`err=signature`); first paint not captured inside 300 s under this host's TCG load (16 synchronous image fetches plus page scripts) |
+| `https://en.wikipedia.org/wiki/Ferrum` | TLS 1.3, ALPN h2, 200, 61,698 B, `title=Ferrum - Wikipedia`, `js=5/0/2/2` | 47 colours, page bar `3668 px`; frame captured at +178 s |
+
+`make test-browser-external` is the gate for the `https://example.com/` row:
+`RESULT: PASS`, 16/16 checks, evidence in
+`tests/browser/evidence-2026-11-27/browser-external-example-com.png`.
+Per-site frames from the same build are in the same directory
+(`browser-external-google-com.png`, `browser-external-wikipedia.png`, the
+latter being the `wiki/Ferrum` article because `Main_Page` did not finish
+painting inside the capture window).
+
+Two userland fixes were needed for these pages and are now part of the
+client:
+
+* HTTPS subresource resolution: `/static/x`, `//host/x` and relative paths
+  now resolve against an `https://` base (they previously logged
+  `[browserimg] error ... err=url` for every image and stylesheet).
+* Framebuffer restore: fd 1 is the kernel text console, which paints and
+  scrolls the whole framebuffer, so each diagnostic line buried the composed
+  page until an unrelated full-damage event.  The browser now re-presents its
+  backbuffer from a write hook once the first frame has been shown, so the
+  page is on screen as soon as the first composed frame exists instead of
+  waiting for a later input/clock event.
+
+Limits of this evidence: it is not layout parity.  Google's home page renders
+as unstyled text columns (the CSS subset has no full flex/grid/custom
+properties), Wikipedia's Vector 2022 theme is flattened, non-Latin text has no
+font fallback (glyphs print as `?`), and SVG/JPEG/GIF/WebP images stay
+placeholders.  The page load is synchronous, so a page with many images (for
+example Wikipedia) opens one TLS connection per image and its first paint can
+take minutes under TCG; wall-clock timing varies with host CPU load.  This is
+live-Internet reachability and paint evidence, not a modern-web compatibility
+claim.
 
 ## Real-page evidence and its limits
 

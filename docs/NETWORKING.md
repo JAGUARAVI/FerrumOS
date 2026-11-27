@@ -360,6 +360,16 @@ target. glibc `getaddrinfo` works through Linux AF_INET sockets for
 `/etc/hosts` and DNS A; `make test-net-sockets` requires both `localhost` and
 `example.com` to resolve.
 
+Outbound Internet use from a guest is exercised end to end by
+`make test-browser-external`: BIOS + `-nic user,model=e1000` (slirp), a native
+browser load of `https://example.com/` through the configured resolver
+(`10.0.2.3`), TCP, TLS 1.3 and ALPN h2, then a QMP pixel check of the painted
+page.  The same guest boot also loaded `https://www.google.com/` and
+`https://en.wikipedia.org/wiki/Main_Page` (both TLS 1.3 + h2 + 200).  The gate
+skips, naming the failing layer, when the *host* has no outbound DNS/TCP;
+slirp forwards guest connections through the host, so a host network policy is
+reported rather than mislabelled as a browser failure.
+
 Evidence: `kernel/src/net.rs` (`resolve`, `parse_dns_a`, `ntp_sync`),
 `kernel/src/linux.rs` socket paths, `tests/net/socket_poll_test.py`,
 `tests/linux/getaddrinfo_probe.c`, `tests/net/ntp_test.py`.
