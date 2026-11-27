@@ -2908,6 +2908,11 @@ fn wait_for_path(path: &str, timeout_ms: u64) -> bool {
 /// `tiling` selects the compositor's master/stack mode.  It comes from either
 /// an explicit `--tiling` argument or the persisted `desktop.tiling` setting,
 /// which is what the Settings app edits, so the layout survives a reboot.
+///
+/// The session is interactive: it returns to the prompt when the desktop exits
+/// (Meta+Q, Ctrl+Q in a window, or a closed session).  A scripted caller that
+/// must not block should use `spawn` plus its own readiness check; the
+/// `make test-gui-shell` gate does exactly that and drives the same command.
 fn start_gui(tiling: bool) {
     const SOCKET: &str = "/run/wayland-0";
     const COMPOSITOR: &str = "/bin/wayland-native";
@@ -2927,6 +2932,10 @@ fn start_gui(tiling: bool) {
     // so it exits before binding anything.  `argc` must equal the number of
     // non-empty entries actually passed: six real arguments plus argv[0] is
     // 7, or 8 with `--tiling`.
+    //
+    // The width/height are only a fallback: the compositor adopts the mode of
+    // whatever scanout it opens (a DRM connector mode, or the firmware
+    // framebuffer the text console is already using).
     let mut argv = [
         COMPOSITOR,
         "--socket", SOCKET,
@@ -2955,7 +2964,6 @@ fn start_gui(tiling: bool) {
                 return;
             }
         };
-        let _ = &mut argv;
         crate::kprintln!("gui: waiting for {}", SOCKET);
         if !wait_for_socket(SOCKET, 5000) {
             crate::kprintln!("gui: compositor pid {} never bound {}", comp, SOCKET);
@@ -2963,18 +2971,39 @@ fn start_gui(tiling: bool) {
             wait_child(comp);
             return;
         }
+        // Wipe the text console *before* the desktop paints its first frame.
+        // Doing this after the spawn would race the first full redraw and can
+        // leave text glyphs on top of the wallpaper on a firmware-framebuffer
+        // scanout.
+        console::clear_force();
         // argv[0] for the desktop too: a client that inspects its own name
         // should see it, and passing an empty vector is simply wrong.
         crate::kprintln!("gui: socket bound, starting /bin/ferrum-desktop");
         match crate::user::spawn("/bin/ferrum-desktop", &["ferrum-desktop"], parent) {
             Ok(pid) => {
-                sched::set_gui(true);
+                // `console::clear_force()` above already wiped the old text.
+                // The compositor owns the scanout from its own `SYS_GUI(true)`
+                // (it calls that before serving clients), so the shell must
+                // not add a second claim here: it has no matching release on
+                // the error path and would keep the console suppressed after
+                // a failed session.
                 input::clear_chars();
                 input::clear_events();
-                console::clear();
-                crate::kprintln!("desktop: pid {} (Ctrl+Q in a window exits)", pid);
+                crate::kprintln!("desktop: pid {} (Meta+Q or Ctrl+Q in a window exits)", pid);
                 let code = wait_child(pid);
-                sched::set_gui(false);
+                // The desktop releases its own claim as it exits, but the
+                // compositor is still alive at that instant and still owns
+                // the pixels.  Keep the console quiesced until it is gone.
+                console::set_fb_owned(true);
+                // Tear the compositor down *before* returning the framebuffer
+                // to the text console.
+                sched::kill(comp, 1);
+                let _ = wait_child(comp);
+                // The compositor's `SYS_GUI(false)` normally runs on its way
+                // out; a SIGKILL never reaches it.  Clear the claim state
+                // rather than leaving the console suppressed forever.
+                sched::reset_gui_claims();
+                console::set_fb_owned(false);
                 input::clear_chars();
                 input::clear_events();
                 console::clear();
@@ -2984,7 +3013,8 @@ fn start_gui(tiling: bool) {
         }
         // The compositor is a child of this shell and must not outlive the
         // session: leaving it running holds DRM master and the evdev nodes,
-        // so a second `gui` could not open them.
+        // so a second `gui` could not open them.  `wait_child` above already
+        // reaped it on the normal path; this is the error path.
         sched::kill(comp, 1);
         let _ = wait_child(comp);
         let _ = unsafe { crate::vfs::unlink_result(SOCKET) };

@@ -969,11 +969,15 @@ pub unsafe fn map_phys_range(pml4: u64, va: u64, pa: u64, size: u64) -> Result<(
     let end = (va + size + 0xfff) & !0xfff;
     let mut off = 0;
     while start + off < end {
+        // PCD: a linear framebuffer is scanned out by the display engine, not
+        // read through the CPU cache.  The kernel console maps its own view
+        // uncached for the same reason; a write-back user alias could leave
+        // the last pixels in cache and the screen a frame behind.
         if !vmm::map_page(
             pml4,
             start + off,
             (pa & !0xfff) + off,
-            vmm::PRESENT | vmm::USER | vmm::WRITE | vmm::NX,
+            vmm::PRESENT | vmm::USER | vmm::WRITE | vmm::PCD | vmm::NX,
             || pmm::alloc_zeroed_page(),
         ) {
             return Err(ENOMEM);

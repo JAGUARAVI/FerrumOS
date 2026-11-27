@@ -21,8 +21,8 @@ xdg_positioner grab/dismiss stages, subsurface input-region inheritance,
 wp_viewporter/fractional-scale pixels and the wl_touch no-device honesty
 probe through the same native core.
 
-A second boot with `-vga std` and no virtio-gpu proves the existing no-DRM
-headless fallback in the native binary.
+A second boot with `-vga std` and no virtio-gpu proves the native binary
+presents through the firmware framebuffer instead of going headless.
 
 This is still a minimal wl_shm/xdg-shell core, not Weston/Sway/Hyprland/GTK.
 
@@ -299,25 +299,37 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
 
 def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None:
+    """No virtio-gpu: the compositor must use the firmware framebuffer.
+
+    `/dev/dri/card0` is absent, so there is no KMS page-flip path.  The
+    compositor's fallback is the boot framebuffer the text console uses, and
+    a client's commit must reach it -- the historical `WAYLAND-HEADLESS-COMMIT`
+    log-only path is now a failure on a machine with a usable framebuffer.
+    """
     s = w.Session(disk, virtio=False, keep=keep)
-    shot = os.path.join(BUILD, "wayland-native-headless.ppm")
+    shot = os.path.join(BUILD, "wayland-native-fbscanout.ppm")
     try:
         s.start()
         boot = s.serial.read_until(b"ferrum:/# ", 150)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
-            fail("headless: kernel did not boot")
+            fail("no-DRM: kernel did not boot")
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
         ready = s.serial.read_until(b"WAYLAND-READY", 180)
         transcript.append(ready)
         tail = s.serial.read_until(b"ferrum:/# ", 30)
         transcript.append(tail)
         allready = ready + tail
-        if b"WAYLAND-NODRM" not in allready:
-            fail("headless: missing WAYLAND-NODRM fallback marker")
+        if b"WAYLAND-NODRM" in allready:
+            fail("no-DRM: compositor reported no display despite a usable "
+                 "firmware framebuffer: " + repr(allready[-1500:]))
         if b"drm=0" not in allready:
-            fail("headless: WAYLAND-READY did not report drm=0")
-        print("  PASS native no-DRM fallback selected headless scanout")
+            fail("no-DRM: WAYLAND-READY did not report drm=0")
+        if b"scanout=fb" not in allready:
+            fail("no-DRM: compositor did not select the firmware framebuffer")
+        if b"WAYLAND-FBSCANOUT" not in allready:
+            fail("no-DRM: missing WAYLAND-FBSCANOUT geometry line")
+        print("  PASS native compositor presents on the firmware framebuffer")
 
         s.serial.send("run /disk/bin/wlclient-native --socket /run/wayland-0 --brief")
         out = s.serial.read_until(b"WL-NATIVE-DONE", 45)
@@ -325,24 +337,24 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
         out += s.serial.read_until(b"ferrum:/# ", 20)
         transcript.append(out)
         if b"WL-BUFFER-RELEASE" not in out:
-            fail("headless: native client got no buffer release")
-        if b"WAYLAND-HEADLESS-COMMIT" not in out:
-            fail("headless: compositor did not report headless commit")
+            fail("no-DRM: native client got no buffer release")
+        if b"WAYLAND-HEADLESS-COMMIT" in out:
+            fail("no-DRM: compositor fell back to headless commits")
+        if b"WAYLAND-PRESENT mode=fb " not in out and b"WAYLAND-PRESENT mode=fb " not in allready:
+            fail("no-DRM: no WAYLAND-PRESENT for the firmware framebuffer")
         if not re.search(rb"run: pid \d+ exited \(0\)", out):
-            fail("headless: native client did not exit 0")
-        print("  PASS native headless configure/commit/release, exit 0")
+            fail("no-DRM: native client did not exit 0")
+        print("  PASS native configure/commit/release on the fb scanout, exit 0")
 
         s.qmp.screendump(shot)
         sw, sh, px = w.read_ppm(shot)
         if sw < 640 or sh < 480:
-            fail(f"headless: VBE screendump {sw}x{sh} too small")
-        nonblack = sum(1 for i in range(0, len(px), 3 * 97)
-                       if px[i] or px[i + 1] or px[i + 2])
-        if nonblack == 0:
-            fail("headless: VBE console screenshot is black")
-        print(f"  PASS VBE console still renders without DRM ({sw}x{sh})")
+            fail(f"no-DRM: VBE screendump {sw}x{sh} too small")
+        if len({px[i:i + 3] for i in range(0, min(len(px), 3 * 200000), 3 * 97)}) < 3:
+            fail("no-DRM: VBE framebuffer has no desktop colour variation")
+        print(f"  PASS firmware framebuffer carries the composited output ({sw}x{sh})")
         if b"kernel panic" in bytes(s.serial.all).lower():
-            fail("headless: kernel panic in transcript")
+            fail("no-DRM: kernel panic in transcript")
     finally:
         s.stop()
 
@@ -366,11 +378,11 @@ def main() -> int:
             run_virtio(disk, transcript, args.keep)
         except Exception as exc:
             failures.append(f"virtio: {exc}")
-        print("== native no-DRM fallback ==")
+        print("== native no-DRM firmware-framebuffer scanout ==")
         try:
             run_headless(disk, transcript, args.keep)
         except Exception as exc:
-            failures.append(f"headless: {exc}")
+            failures.append(f"no-DRM: {exc}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
         try:

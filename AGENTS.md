@@ -23,7 +23,9 @@ The user's explicit steering for this repository:
   (toolkit, wallpaper, panel/clock, launcher, taskbar, live toplevels, drag/
   focus/raise/configure-snap resize/maximize, and a System/Network/Appearance/
   About Settings app), gated by `make test-desktop` and
-  `make test-settings-gui`.
+  `make test-settings-gui`; the `gui` shell command on the shipped image is
+  gated by `make test-gui-shell`, which boots with the default QEMU machine
+  (no virtio-gpu) and requires the desktop in QMP pixels.
   `user/wayland/` is a bounded **minimal `wl_shm`/xdg-shell compositor core**
   with native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev, a native Rust client and a
   real `libwayland-client` proof (`make test-wayland-native`).  An opt-in

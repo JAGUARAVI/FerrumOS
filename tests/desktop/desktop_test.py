@@ -17,8 +17,9 @@ It proves, with real QMP pixels and injected pointer/keyboard events:
   5. the keybind cheatsheet and the live SYS_INFO System Monitor surface;
   6. click focus/raise, taskbar remap raise, titlebar drag, close box,
      Meta shortcuts, maximize/unmaximize and clean exit 0;
-  7. a second boot with no virtio-gpu: `WAYLAND-NODRM`, headless commits and
-     `--self-test` exit 0.
+  7. a second boot with no virtio-gpu: the compositor presents to the
+     firmware framebuffer (`scanout=fb`, not headless) and `--self-test`
+     exits 0.
 
 QEMU is the test machine.  This is not a physical-hardware, GTK/Qt, X11,
 Hyprland, Waybar or wofi claim.
@@ -1009,39 +1010,56 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
 
 def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None:
+    """Second boot with no virtio-gpu.
+
+    `/dev/dri/card0` is absent, so the compositor cannot page-flip.  It must
+    still put the desktop on the only display the machine has: the firmware
+    framebuffer the text console uses.  The stage therefore requires
+    `scanout=fb` (and `drm=0`) plus a non-blank, non-console screendump, not
+    the historical headless log-only fallback.
+    """
     s = w.Session(disk, virtio=False, keep=keep)
     try:
         s.start()
         boot = s.serial.read_until(b"ferrum:/# ", 180)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
-            fail("headless: kernel did not boot")
+            fail("no-DRM: kernel did not boot")
         spawn_start = len(s.serial.all)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        expect(s, b"WAYLAND-READY", spawn_start, 180)
+        ready = expect(s, b"WAYLAND-READY", spawn_start, 180)
         expect(s, b"ferrum:/# ", spawn_start, 60)
         transcript.append(all_text(s)[spawn_start:])
         allready = all_text(s)[spawn_start:]
-        if b"WAYLAND-NODRM" not in allready or b"drm=0" not in allready:
-            fail("headless: compositor did not select the no-DRM fallback")
-        print("  PASS native compositor no-DRM fallback")
+        if b"WAYLAND-NODRM" in allready:
+            fail("no-DRM: compositor still has no display; the firmware "
+                 "framebuffer must be used: " + repr(allready[-1500:]))
+        if b"drm=0" not in allready:
+            fail("no-DRM: WAYLAND-READY did not report drm=0")
+        if b"scanout=fb" not in allready:
+            fail("no-DRM: compositor did not select the firmware framebuffer "
+                 "scanout: " + repr(allready[-1500:]))
+        if b"WAYLAND-FBSCANOUT" not in allready:
+            fail("no-DRM: no WAYLAND-FBSCANOUT geometry line")
+        print("  PASS native compositor uses the firmware framebuffer with no DRM")
 
         s.serial.send("run /disk/bin/ferrum-desktop --socket /run/wayland-0 --self-test")
         out = wait(s, b"DESKTOP-SELFTEST-OK", 60)
         transcript.append(out)
         rest = s.serial.read_until(b"ferrum:/# ", 30)
         transcript.append(rest)
-        if b"WAYLAND-HEADLESS-COMMIT" not in out + rest:
-            fail("headless: no WAYLAND-HEADLESS-COMMIT")
+        if b"WAYLAND-HEADLESS-COMMIT" in out + rest:
+            fail("no-DRM: compositor fell back to headless despite a usable "
+                 "firmware framebuffer")
         if b"dock=1" not in out:
-            fail("headless: self-test did not report the dock layer")
+            fail("no-DRM: self-test did not report the dock layer")
         if b"theme=ferrum-nocturne" not in out:
-            fail("headless: self-test did not report the named theme")
+            fail("no-DRM: self-test did not report the named theme")
         if not re.search(rb"run: pid \d+ exited \(0\)", out + rest):
-            fail("headless: desktop self-test did not exit 0")
+            fail("no-DRM: desktop self-test did not exit 0")
         print("  PASS desktop --self-test theme/dock/configure/commit/release, exit 0")
         if b"kernel panic" in all_text(s).lower():
-            fail("headless: kernel panic in transcript")
+            fail("no-DRM: kernel panic in transcript")
     finally:
         s.stop()
 
@@ -1068,7 +1086,7 @@ def main() -> int:
             except Exception as exc:
                 failures.append(f"virtio: {exc}")
         if not args.virtio_only:
-            print("== native desktop: no-DRM headless self-test ==")
+            print("== native desktop: no-DRM firmware-framebuffer scanout ==")
             try:
                 run_headless(disk, transcript, args.keep)
             except Exception as exc:
@@ -1091,7 +1109,7 @@ def main() -> int:
     print("  PASS workspace pills hide/restore real toplevels")
     print("  PASS launcher grid, About, cheatsheet, live System Monitor")
     print("  PASS focus/raise, taskbar remap, drag, close, maximize, clean exit 0")
-    print("  PASS no-DRM headless self-test")
+    print("  PASS no-DRM firmware-framebuffer scanout + self-test")
     print(f"  log: {LOG}")
     print("DESKTOP: PASS")
     return 0

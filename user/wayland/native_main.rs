@@ -172,26 +172,32 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         return 2;
     }
 
-    let kms = match drm::Kms::open() {
-        Ok(Some(k)) => {
-            width = k.width as i32;
-            height = k.height as i32;
-            logline!(
-                "WAYLAND-DRM card0 mode={}x{} pitch={} fb={}",
-                k.width,
-                k.height,
-                k.pitch,
-                k.fb_id
-            );
-            logline!(
-                "WAYLAND-DRM ids connector={} encoder={} crtc={}",
-                k.connector_id,
-                k.encoder_id,
-                k.crtc_id
-            );
+    let kms = match drm::Scanout::open() {
+        Ok((Some(k), kind)) => {
+            width = k.width() as i32;
+            height = k.height() as i32;
+            if kind == "drm" {
+                logline!(
+                    "WAYLAND-DRM card0 mode={}x{} pitch={}",
+                    k.width(),
+                    k.height(),
+                    k.pitch()
+                );
+                k.log_ids();
+            } else {
+                // Firmware framebuffer scanout: the display the text console
+                // already uses.  Distinct from `WAYLAND-DRM`, so nobody can
+                // mistake it for a KMS page-flip path.
+                logline!(
+                    "WAYLAND-FBSCANOUT mode={}x{} pitch={} source=boot-framebuffer",
+                    k.width(),
+                    k.height(),
+                    k.pitch()
+                );
+            }
             Some(k)
         }
-        Ok(None) => {
+        Ok((None, _)) => {
             logline!("WAYLAND-NODRM /dev/dri/card0 missing; headless scanout");
             None
         }
@@ -212,6 +218,15 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         has_touch,
     );
     server.set_tiling(tiling);
+
+    // Claim the display for the whole compositor lifetime.  `SYS_GUI` stops
+    // the kernel console from painting into the framebuffer we draw into
+    // (serial and the dmesg ring are unaffected), and it also routes input to
+    // evdev instead of the shell line editor.  Set it before the first client
+    // frame so no stray log line can land on the desktop.
+    if server.scanout_backend() != "none" {
+        let _ = crate::gui(true);
+    }
 
     let listener = crate::socket(
         crate::AF_UNIX,
@@ -237,11 +252,12 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         return 4;
     }
     logline!(
-        "WAYLAND-READY socket={} mode={}x{} abi=native drm={} keyboard={} pointer={} touch={}",
+        "WAYLAND-READY socket={} mode={}x{} abi=native drm={} scanout={} keyboard={} pointer={} touch={}",
         path_str(&path, path_len),
         width,
         height,
         if server.has_drm() { 1 } else { 0 },
+        server.scanout_backend(),
         has_keyboard as u8,
         has_pointer as u8,
         has_touch as u8
@@ -296,5 +312,6 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         server.reap_dead();
     }
     let _ = crate::close(listener);
+    let _ = crate::gui(false);
     0
 }

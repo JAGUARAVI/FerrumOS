@@ -180,6 +180,17 @@ pub fn is_missing_error(e: c_int) -> bool {
     e == 2 || e == 19 // ENOENT, ENODEV
 }
 
+/// The kernel boot framebuffer, as `(mapped_va, width, height, pitch, bpp,
+/// rmask, gmask, bmask)`.
+///
+/// The Linux-ABI build has no `SYS_FB_INFO`; its framebuffer access is the
+/// DRM node.  Returning `None` keeps the shared compositor honest: this build
+/// reports a headless scanout when `/dev/dri/card0` is absent, exactly as
+/// before.
+pub fn kernel_fb() -> Option<(usize, u32, u32, u32, u32, u32, u32, u32)> {
+    None
+}
+
 pub fn errno_str(e: c_int) -> &'static str {
     match e {
         1 => "EPERM",

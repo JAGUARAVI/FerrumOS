@@ -19,7 +19,7 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
-`test-desktop`, `test-browser-desktop`, `test-wayland`,
+`test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
 `test-wayland-native`, `test-wayland-clipboard`, `test-gtk`, `test-gui`,
 `test-gui-uefi`.
 
@@ -471,10 +471,19 @@ run /bin/desktop
 ```
 
 `gui` is a single product command: it spawns `/bin/wayland-native`, waits up to
-5 s for `/run/wayland-0` to appear, then spawns `/bin/desktop`, and kills the
-compositor when the desktop exits (a leaked compositor would hold DRM master
-and the evdev nodes, so a second session could not open them).  Both binaries
-are in the base initrd -- no test-image injection is needed.
+5 s for `/run/wayland-0` to appear, then spawns `/bin/ferrum-desktop`, and
+kills the compositor when the desktop exits (a leaked compositor would hold DRM
+master and the evdev nodes, so a second session could not open them).  Both
+binaries are in the base initrd -- no test-image injection is needed.  The
+session is interactive: the command returns to the prompt when the desktop
+exits (Meta+Q, or Ctrl+Q in a window).  A scripted caller that must not block
+waits for the desktop's own markers instead of the shell prompt.
+
+The compositor picks its scanout at startup: `/dev/dri/card0` when the machine
+has a DRM driver (KMS page flips), otherwise the firmware framebuffer the text
+console already uses.  That is why the same `gui` works under `make run`
+(no virtio-gpu), under `make test-desktop` (virtio-gpu KMS) and on UEFI
+(1280x800 GOP).
 
 The layout is a **persisted setting**, not a command-line flag:
 
@@ -575,11 +584,26 @@ software integer blends. There is no blur, EGL, GLES, Vulkan or dmabuf import
 in this path. The kernel's separate virgl/PRIME work is documented in
 [GRAPHICS.md](GRAPHICS.md) and is not used by the desktop.
 
-If `/dev/dri/card0` is absent or fails to initialize, the compositor selects a
-headless scanout: it logs `WAYLAND-NODRM`, accepts configure/commit/release
-and logs `WAYLAND-HEADLESS-COMMIT scanout=absent` instead of presenting. The
-VBE text console remains usable. `make test-desktop` and
-`make test-wayland-native` each include a no-DRM boot.
+If `/dev/dri/card0` is absent or fails to initialize, the compositor presents
+to the **firmware framebuffer** instead of going headless: the same linear
+32-bit VBE/GOP buffer the text console uses, mapped with `SYS_FB_INFO` /
+`SYS_FB_MAP` and written uncached (`PCD`).  It logs `WAYLAND-FBSCANOUT` and
+`WAYLAND-READY ... scanout=fb`, and the desktop is visible on a machine with no
+GPU driver at all.  This is what makes `gui` work on the default `make run`
+command line, which has no virtio-gpu.  The console is quiesced through
+`SYS_GUI` while a GUI process owns the framebuffer, so kernel/serial log text
+cannot paint over the desktop; COM1 and the dmesg ring keep recording.
+
+A truly headless boot (no DRM *and* no usable 32-bit firmware framebuffer)
+still falls back to `WAYLAND-NODRM` plus `WAYLAND-HEADLESS-COMMIT
+scanout=absent`, which lets clients configure/commit with no presentation.  The
+Linux-ABI `wayland` binary has no `SYS_FB_MAP` and always uses that path;
+`make test-wayland` covers it.
+
+`make test-desktop`, `make test-wayland-native` and `make test-gui-shell` each
+boot without a virtio-gpu: the first two require the firmware-framebuffer
+presentation, and `make test-gui-shell` is the end-to-end `gui` command gate
+described below.
 
 ### Input
 
@@ -651,14 +675,32 @@ FFS2 image; the default image does not contain `wayland`, `wayland-native` or
 
 ```sh
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
+make test-gui-shell        # shipped image + typed `gui` + QMP desktop pixels
 make test-desktop          # native shell + native compositor, BIOS q35
 make test-wayland-native   # native compositor + native/libwayland clients
 make test-wayland-tiling   # opt-in tiling mode + three clients + browser
 make test-gui              # framebuffer desktop, BIOS
 ```
 
-Manual launch: `spawn /disk/bin/wayland-native --socket /run/wayland-0`, then
-`run /disk/bin/ferrum-desktop --socket /run/wayland-0`.
+`make test-gui-shell` is the **end-to-end command gate**: it boots the shipped
+`build/ferrum-bios.img` unmodified (no FFS2 injection) with the default
+`make run` machine -- q35, firmware VGA, **no virtio-gpu** -- types `gui` at
+the text console, and requires `gui: starting` / `gui: compositor pid` /
+`gui: socket bound` / `desktop: pid`, a bound `/run/wayland-0`, a real
+`scanout=fb` (or `scanout=drm`), `DESKTOP-READY`, a mapped xdg_toplevel, and a
+QMP screendump containing the Ferrum Nocturne bar, workspace pills and dock.  A
+second boot does the same with `gui --tiling` and additionally requires the
+master/stack layout (`WAYLAND-TILING layout`, a tile-sized configure, and
+tiled content in the frame).  `make test-desktop` proves the pieces when a
+harness spawns them from `/disk/bin`; this gate proves the command a user
+types.  `gui` blocks until the desktop exits, so the gate waits for the
+desktop's markers and never waits for a shell prompt after the command.
+
+Manual launch: the shipped image already contains `/bin/wayland-native` and
+`/bin/ferrum-desktop`; `gui` starts both.  For explicit control use
+`spawn /bin/wayland-native --socket /run/wayland-0`, then
+`run /bin/ferrum-desktop --socket /run/wayland-0`.  The Wayland test suites
+still build and inject their own copies into a disposable FFS2 image.
 
 `ferrum-desktop` accepts `--socket PATH` (1..107 bytes) and `--self-test`.
 The self-test connects, creates the wallpaper/panel/dock and two toplevels,
@@ -667,7 +709,8 @@ and exits 0. The no-DRM boot uses this mode.
 
 | Gate | Machine and clients | What it proves |
 |---|---|---|
-| `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; wheel/PageUp scrollback with a painted `SCROLL n/m` indicator and input snap-live; no-DRM self-test. |
+| `make test-gui-shell` | BIOS q35, **firmware VGA / no virtio-gpu**, shipped image, typed `gui` | `gui` starts compositor+desktop; `/run/wayland-0` bound; `scanout=fb`; `DESKTOP-READY`; mapped toplevel; QMP bar/pill/dock pixels; `gui --tiling` master/stack layout + tile-sized configure. |
+| `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; wheel/PageUp scrollback with a painted `SCROLL n/m` indicator and input snap-live; no-DRM firmware-framebuffer presentation. |
 | `make test-settings-gui` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | `Super+,`/launcher Settings; four panes and title; hostname Apply then store; invalid hostname/IP rejection; DHCP/static and Revert; live Ember top-bar pixel; Esc/Meta+W close; CLI store/live read-back. |
 | `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; all 26 letters as raw evdev with correct characters; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |

@@ -401,6 +401,50 @@ impl Console {
         if !self.fb_mode || !self.grid_ok {
             return;
         }
+        if fb_owned() {
+            // A GUI program owns the scanout.  The text grid must stay
+            // consistent (the next console-mode flush blits it), but no pixels
+            // may be written.  Apply the pending scroll to the grid only, then
+            // drop the dirty spans instead of rendering them.
+            let pending = self.scroll_pending.min(self.rows);
+            self.scroll_pending = 0;
+            if pending > 0 {
+                if pending >= self.rows {
+                    let cell =
+                        (b' ' as u16) | ((Self::cell_attr(self.fg, self.bg) as u16) << 8);
+                    for y in 0..self.rows {
+                        let base = y * GRID_MAX_COLS;
+                        for x in 0..self.cols {
+                            unsafe { *grid_ptr().add(base + x) = cell };
+                        }
+                    }
+                } else {
+                    for y in pending..self.rows {
+                        let src = y * GRID_MAX_COLS;
+                        let dst = (y - pending) * GRID_MAX_COLS;
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                grid_ptr().add(src),
+                                grid_ptr().add(dst),
+                                self.cols,
+                            );
+                        }
+                    }
+                    let cell =
+                        (b' ' as u16) | ((Self::cell_attr(self.fg, self.bg) as u16) << 8);
+                    for y in self.rows - pending..self.rows {
+                        let base = y * GRID_MAX_COLS;
+                        for x in 0..self.cols {
+                            unsafe { *grid_ptr().add(base + x) = cell };
+                        }
+                    }
+                }
+            }
+            for y in 0..self.rows {
+                self.clear_dirty(y);
+            }
+            return;
+        }
         let pending = self.scroll_pending.min(self.rows);
         if pending > 0 {
             self.scroll_pending = 0;
@@ -882,6 +926,28 @@ impl Console {
         }
     }
 
+    /// Reset the cursor and the text shadow without touching the framebuffer.
+    ///
+    /// Used while a GUI program owns the scanout: the next console-mode
+    /// command must start at the top-left of a blank grid, but it must not
+    /// erase the desktop.  The grid is filled with spaces so the first
+    /// framebuffer repaint after GUI exit has no stale cells.
+    fn reset_text_state(&mut self) {
+        self.x = 0;
+        self.y = 0;
+        self.scroll_pending = 0;
+        if self.fb_mode && self.grid_ok {
+            let cell = (b' ' as u16) | ((Self::cell_attr(self.fg, self.bg) as u16) << 8);
+            for y in 0..self.rows {
+                let base = y * GRID_MAX_COLS;
+                for x in 0..self.cols {
+                    unsafe { *grid_ptr().add(base + x) = cell };
+                }
+                self.clear_dirty(y);
+            }
+        }
+    }
+
     fn write_str(&mut self, s: &str) {
         for &b in s.as_bytes() {
             self.write_byte(b);
@@ -1023,8 +1089,54 @@ pub fn write_byte(b: u8) {
     }
 }
 
+/// Quiesce the text console while a GUI program owns the framebuffer.
+///
+/// The compositor draws the desktop into the same linear framebuffer the text
+/// console uses.  Any kernel `kprintln!` after that point (the compositor's
+/// own `WAYLAND-*` log lines, a shell message, a driver notice) would paint
+/// glyphs over the desktop and corrupt the frame.  While this is set the
+/// console keeps mirroring to COM1 and the dmesg ring -- the serial transcript
+/// used by the tests is unchanged -- but leaves the framebuffer alone.
+///
+/// The flag is a plain atomic rather than part of `Console` because it is
+/// written from `SYS_GUI` and read from the console under `CONSOLE_LOCK`; the
+/// ordering that matters is only that a subsequent `console::clear()` observes
+/// it.
+static FB_OWNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_fb_owned(owned: bool) {
+    FB_OWNED.store(owned, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fb_owned() -> bool {
+    FB_OWNED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clear the framebuffer and the text grid, ignoring GUI ownership.
+///
+/// `gui` uses this *before* starting the compositor so a previous session's
+/// pixels cannot leak into the new one.
+pub fn clear_force() {
+    if !ready() {
+        return;
+    }
+    let _g = CONSOLE_LOCK.lock();
+    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).clear() };
+}
+
 pub fn clear() {
     if !ready() {
+        return;
+    }
+    if fb_owned() {
+        // A GUI program owns the pixels.  Reset the text cursor/grid so a
+        // later console-mode command starts clean, but do not paint.
+        let _g = CONSOLE_LOCK.lock();
+        unsafe {
+            let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+            c.reset_text_state();
+        }
         return;
     }
     let _g = CONSOLE_LOCK.lock();
