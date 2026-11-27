@@ -85,8 +85,26 @@ create/write/truncate/rename/unlink/mkdir on each format, verified with host
 
 ## 5. Firefox local-page rendering — **TODO, highest priority**
 
-The parent never hands the document to a content process. Evidence is in
-`docs/COMPAT.md`. Ten parallel investigations were commissioned. Acceptance:
+**Premise corrected (T98).** The parent *does* hand the document to a real
+`file:// Content` child, and the child *accepts* the redirect
+(`OnRedirectVerifyCallback aRv=0`), then its own replacement channel fails with
+bare `NS_ERROR_FAILURE` and no stream pump ever starts:
+
+```
+[Parent] OpenDocument uri=file:///disk/window-page.html
+[Parent] TriggerRedirectToRealChannel -> aRv=80004005
+[Child ] RecvRedirectToRealChannel; OnRedirectVerifyCallback aRv=0
+[Child ] ShutdownListeners 80004005; OnStopRequest NS_ERROR_FAILURE
+nsStreamPump/nsPipe: 11,194 in parent, 0 in the child
+```
+
+The earlier "the parent never mentions the URL" finding was **a bug in our own
+log clipping** (400 KB head + 40 KB tail over a 2.7 MB log), now fixed and
+pinned by `make test-firefox-log-evidence` (21/21).
+
+Leading hypothesis: `nsFileChannel::MakeFileInputStream`'s MIME-service lookup
+in the content process returns that bare error. Ten agents are aimed at the
+child side. Ten parallel investigations were commissioned. Acceptance:
 `make test-firefox-window-page` passes with real page pixels, content sandbox
 level 3 still on, e10s on, and no single-process fallback in the passing path.
 
