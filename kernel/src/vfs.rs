@@ -2835,7 +2835,7 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
             unlink_result(new)?;
         }
     }
-    mount::rename(
+    let new_file_id = mount::rename(
         sm,
         nodes_at![sp as usize].file_id,
         sname,
@@ -2846,6 +2846,13 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
     crate::inotify::notify(sp, crate::inotify::IN_MOVED_FROM, cookie, sname);
     let n = &mut nodes_at![idx as usize];
     n.parent = dp;
+    // FAT identifies an entry by its directory slot; a rename that needs a
+    // longer slot run moves it, so the node must adopt the new id or later
+    // lookups would create a second node for the same file (a ghost `ls`
+    // entry) and this node's reads would hit a deleted slot.
+    if let Some(id) = new_file_id {
+        n.file_id = id;
+    }
     n.name = [0; NAME_MAX];
     n.name[..dname.len()].copy_from_slice(dname);
     crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
@@ -2929,7 +2936,7 @@ unsafe fn exchange_entries(
     let ddir = nodes_at![dp as usize].file_id;
     // Step 1: park the destination under the scratch name.  `dname` is now
     // free and `scratch` names the destination node.
-    mount::rename(sm, ddir, dname, ddir, scratch)?;
+    let _ = mount::rename(sm, ddir, dname, ddir, scratch)?;
     // Step 2: move the source onto the destination's old name.
     if let Err(e) = mount::rename(sm, sdir, sname, ddir, dname) {
         // Nothing has moved to `dname` yet, so undoing is one rename: the
@@ -2957,11 +2964,25 @@ unsafe fn exchange_entries(
         }
         return Err(e);
     }
-    // Both nodes are now under the other's old name.
+    // Both nodes are now under the other's old name.  Re-resolve both ids:
+    // a filesystem that names an entry by its directory slot (FAT) may have
+    // relocated either entry during the swap.
     let a_parent = nodes_at![idx as usize].parent;
     let a_name = nodes_at![idx as usize].name;
     let b_parent = nodes_at![dst as usize].parent;
     let b_name = nodes_at![dst as usize].name;
+    let b_pid = nodes_at![b_parent as usize].file_id;
+    let a_pid = nodes_at![a_parent as usize].file_id;
+    let bn = name_field_len(&b_name);
+    let an = name_field_len(&a_name);
+    let new_a = mount::lookup(sm, b_pid, &b_name[..bn]).ok().map(|e| e.id);
+    let new_b = mount::lookup(sm, a_pid, &a_name[..an]).ok().map(|e| e.id);
+    if let Some(id) = new_a {
+        nodes_at![idx as usize].file_id = id;
+    }
+    if let Some(id) = new_b {
+        nodes_at![dst as usize].file_id = id;
+    }
     {
         let n = &mut nodes_at![idx as usize];
         n.parent = b_parent;

@@ -2275,13 +2275,17 @@ impl Fat32 {
         self.unlink(parent, name)
     }
 
+    /// Rename an entry and return its new [`FileId`].  A long name that does
+    /// not fit the old slot run moves the entry to another slot, so the caller
+    /// must re-key its node: the FAT file id *is* the directory-entry
+    /// location, unlike an inode number.
     pub fn rename(
         &mut self,
         src_parent: FileId,
         src_name: &[u8],
         dst_parent: FileId,
         dst_name: &[u8],
-    ) -> Result<(), FatError> {
+    ) -> Result<FileId, FatError> {
         self.writable()?;
         self.begin_mutation()?;
         for name in [src_name, dst_name] {
@@ -2296,7 +2300,7 @@ impl Fat32 {
         let spc = self.dir_cluster_of(src_parent)?;
         let dpc = self.dir_cluster_of(dst_parent)?;
         if spc == dpc && src.name_bytes() == dst_name {
-            return Ok(());
+            return Ok(src.id);
         }
         // The destination may resolve to the source itself (case-only rename
         // or an 8.3 alias); anything else is an existing entry.
@@ -2333,7 +2337,10 @@ impl Fat32 {
                 self.mark_free_slots(spc, src.slot_start + needed, old_slots - needed)?;
             }
             self.dirty = true;
-            return Ok(());
+            return Ok(FileId {
+                dir: self.slot_parent(spc),
+                index: src.slot_start + plan.lfn_count,
+            });
         }
 
         // New slot run or a different parent: create the destination entry
@@ -2382,7 +2389,10 @@ impl Fat32 {
             return Err(err);
         }
         self.dirty = true;
-        Ok(())
+        Ok(FileId {
+            dir: self.slot_parent(dpc),
+            index: start + plan.lfn_count,
+        })
     }
 
     /// First-cluster of a directory's `..` entry (0 at the root).

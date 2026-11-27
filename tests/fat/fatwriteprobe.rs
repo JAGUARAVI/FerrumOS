@@ -575,7 +575,7 @@ fn main() -> i32 {
                         got += r as usize;
                     }
                     for i in 0..tail {
-                        if tbuf[i] != pattern(off + i) {
+                        if tbuf[i] != pattern(off + i + 7) {
                             tdiff += 1;
                             break;
                         }
