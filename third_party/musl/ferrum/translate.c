@@ -428,6 +428,24 @@ static int ferrum_clock_gettime(clockid_t clk, struct timespec *ts)
 	return 0;
 }
 
+/* The native open call carries no mode: the kernel creates a file with its
+ * own default permissions.  Linux's open(2) applies the caller's mode, and
+ * a compiler's output file must be executable, so an O_CREAT open with an
+ * execute bit follows up with SYS_CHMOD. */
+static long ferrum_open_path(const char *path, int flags, int mode)
+{
+	size_t len = strlen(path);
+	long fd = ret(N3(FERRUM_SYS_OPEN, (uintptr_t)path, len,
+	                 ferrum_open_flags(flags)));
+	if (fd >= 0) {
+		if (flags & O_DIRECTORY)
+			dopen_record((int)fd, path);
+		if ((flags & O_CREAT) && (mode & 0777))
+			N3(FERRUM_SYS_CHMOD, (uintptr_t)path, len, mode & 0777);
+	}
+	return fd;
+}
+
 /* ------------------------------------------------------------------ */
 /* the translator                                                     */
 /* ------------------------------------------------------------------ */
@@ -549,17 +567,11 @@ long __ferrum_translate(long n, long a1, long a2, long a3, long a4, long a5,
 	}
 	case SYS_readv:    return ret(N3(FERRUM_SYS_READV, a1, a2, a3));
 	case SYS_writev:   return ret(N3(FERRUM_SYS_WRITEV, a1, a2, a3));
-	case SYS_open: {
-		long fd = ret(N3(FERRUM_SYS_OPEN, (uintptr_t)a1, strlen((char *)a1),
-		                 ferrum_open_flags(a2)));
-		if (fd >= 0 && (a2 & O_DIRECTORY))
-			dopen_record((int)fd, (const char *)a1);
-		return fd;
-	}
+	case SYS_open:
+		return ferrum_open_path((const char *)a1, (int)a2, (int)a3);
 	case SYS_openat:
 		if (a1 != AT_FDCWD) return -ENOTSUP;
-		return ret(N3(FERRUM_SYS_OPEN, (uintptr_t)a2, strlen((char *)a2),
-		              ferrum_open_flags(a3)));
+		return ferrum_open_path((const char *)a2, (int)a3, (int)a4);
 	case SYS_close:
 		__ferrum_dir_forget((int)a1);
 		dopen_forget((int)a1);

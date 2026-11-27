@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk test-sdk test-sdk-guest test-sdk-shipped \
+        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-full \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
@@ -467,6 +467,27 @@ test-sdk-shipped: $(BIOS_IMG) $(UEFI_IMG)
 test-sdk-guest: test-sdk $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 	@echo "== native SDK guest gate (BIOS + UEFI)"
 	@set -eu; python3 tests/sdk/sdk_guest.py --mode both
+
+# The full runtime: musl (ISO C11 + POSIX) and libc++ (exceptions, RTTI,
+# std::thread) built for the native ABI.  This is what a program links
+# against when it needs more than the in-tree subset.
+sdk-musl:
+	@echo "== full C/C++ runtime (musl + libc++)"
+	@set -eu; third_party/musl/build-ferrum.sh
+	@set -eu; third_party/musl/build-cxx.sh
+
+# The in-guest C compiler (TinyCC) and the sysroot it compiles against.
+sdk-tcc: sdk-musl
+	@echo "== in-guest C compiler (TinyCC)"
+	@set -eu; $(SDK_DIR)/tcc/build-guest-tcc.sh
+
+# Guest: the compiler itself runs inside FerrumOS and builds+runs C programs.
+test-sdk-cc: sdk-tcc $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
+	@echo "== in-guest C compiler gate (BIOS + UEFI)"
+	@set -eu; python3 tests/sdk/cc_guest.py --mode both
+
+# Everything: subset + full runtime + in-guest compiler.
+test-sdk-full: test-sdk test-sdk-guest test-sdk-cc
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -1473,6 +1494,10 @@ help:
 	@echo "  make sdk           build the native C/C++/Rust SDK sysroot + samples"
 	@echo "  make test-sdk      host SDK gate: ELF/ABI, syscall table, no Linux surface"
 	@echo "  make test-sdk-guest run SDK samples on BIOS + UEFI (native syscalls)"
+	@echo "  make sdk-musl      full ISO C/POSIX + libc++ runtime (musl port)"
+	@echo "  make sdk-tcc       build the in-guest C compiler (TinyCC)"
+	@echo "  make test-sdk-cc   compile and run C programs inside FerrumOS (BIOS+UEFI)"
+	@echo "  make test-sdk-full subset + full runtime + in-guest compiler"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
