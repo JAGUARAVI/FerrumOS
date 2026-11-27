@@ -2827,13 +2827,14 @@ static int probe_mode(struct client *c, const char *mode) {
         create_toplevel(c, 640, 480);
         int base = c->configure_count;
         int ok = 1;
-        /* The initial configure carries the xdg-shell v4 bounds and the v5
-           capability list.  Every xdg_wm_base ≥ v4 client must see both
-           before the first configure. */
+        /* create_toplevel already pumps and acks the first configure.  The
+           v4 bounds and v5 capability list are emitted immediately before
+           that configure, so they have been dispatched by now. */
         if (!(c->bounds_count > 0 && c->bounds_w > 0 && c->bounds_h > 0)) ok = 0;
         if (!(c->caps_count > 0 && (c->caps_bits & 2))) ok = 0;
         printf("WL-STATE bounds=%dx%d caps=%u bits=%u\n",
                c->bounds_w, c->bounds_h, c->caps_count, c->caps_bits);
+        base = c->configure_count;
         out_init(&o, c->toplevel, 9); /* set_maximized */
         send_out(c, &o);
         while (c->configure_count <= base) {

@@ -117,41 +117,17 @@ int main(int argc, char **argv)
      * WAYLAND_DISPLAY is a *name*, not a path: libwayland only prefixes
      * XDG_RUNTIME_DIR when the value is relative.  A leading '/' therefore
      * means the absolute socket path, which is what this harness stage uses.
-     * The check below turns a future mismatch (wrong socket, missing
-     * compositor) into a named launch failure instead of an opaque GTK
-     * "cannot open display" later. */
+     *
+     * Do not stat() the socket here to preflight it: on FerrumOS an AF_UNIX
+     * socket is a kernel object, not a VFS inode, so stat("/run/wayland-0")
+     * returns ENOENT even while connect() succeeds.  libwayland's own
+     * connect error is the correct diagnostic. */
     {
         const char *inherited = getenv("WAYLAND_DISPLAY");
         if (inherited == NULL || inherited[0] == '\0') {
             put("WAYLAND_DISPLAY", "/run/wayland-0");
         }
         /* already present in the environment; nothing to do */
-    }
-    {
-        const char *wd = getenv("WAYLAND_DISPLAY");
-        char sock[256];
-        struct stat st;
-        if (wd != NULL && wd[0] == '/') {
-            snprintf(sock, sizeof(sock), "%s", wd);
-        } else {
-            const char *rt = getenv("XDG_RUNTIME_DIR");
-            if (rt == NULL || rt[0] == '\0') rt = "/tmp";
-            snprintf(sock, sizeof(sock), "%s/%s", rt,
-                     (wd != NULL && wd[0] != '\0') ? wd : "wayland-0");
-        }
-        if (stat(sock, &st) != 0) {
-            fprintf(stderr,
-                    "MOZ-LAUNCH-WAYLAND-MISSING socket=%s errno=%d %s "
-                    "(start the compositor first)\n",
-                    sock, errno, strerror(errno));
-            return 126;
-        }
-        if (!S_ISSOCK(st.st_mode)) {
-            fprintf(stderr,
-                    "MOZ-LAUNCH-WAYLAND-NOT-SOCKET path=%s mode=%o\n",
-                    sock, (unsigned)st.st_mode);
-            return 126;
-        }
     }
     put("XDG_SESSION_TYPE", "wayland");
     put("MOZ_ENABLE_WAYLAND", "1");
