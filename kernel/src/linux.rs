@@ -606,8 +606,18 @@ fn ipc_diag_open_trace(path: &str) {
 /// endpoints are recorded (the sender's `id` and its peer) because the two
 /// directions use different ids and a one-sided match would miss half the
 /// conversation.
-fn ipc_diag_chan_latch(id: u16) {
+fn ipc_diag_chan_latch(id: u16, direction: &str) {
     if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Only a message the *parent sends* can be the document handoff.  A
+    // fixture-bearing message on an extension channel would otherwise latch the
+    // wrong socket pair, so the direction and the sender's role are both
+    // checked before the latch is taken.
+    if direction != "sendmsg" && direction != "write" && direction != "sendto" {
+        return;
+    }
+    if unsafe { sched::current_tgid() } as u64 != IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
         return;
     }
     let peer = match crate::unix_socket::peer_endpoint(id) {
@@ -759,7 +769,16 @@ fn ipc_diag_scan_payload(data: &[u8], direction: &str, sock: u16) {
     let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
     ipc_fx_note(tgid as u64, direction != "recv" && direction != "recvfrom"
                 && direction != "read", sock);
-    ipc_diag_chan_latch(sock);
+    ipc_diag_chan_latch(sock, direction);
+    // Fallback latch: if the parent's send path could not resolve the peer (a
+    // release race), the child's receive of the same message can still latch
+    // it.  A receive on a child endpoint whose payload names the fixture is
+    // unambiguous — no extension channel carries this URI.
+    if !IPC_CHAN_LATCHED.load(Ordering::Relaxed)
+        && matches!(direction, "recv" | "read" | "recvfrom")
+    {
+        ipc_diag_chan_latch(sock, "sendmsg");
+    }
     let n = IPC_TRACE_FIXTURE.fetch_add(1, Ordering::Relaxed);
     if n >= IPC_TRACE_FIXTURE_MAX {
         if n == IPC_TRACE_FIXTURE_MAX {
