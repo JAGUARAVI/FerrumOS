@@ -17090,7 +17090,32 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
         SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
         SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
         SECCOMP_RET_TRAP => {
-            let _ = queue_signal((*t).tgid, SIGSYS, false);
+            // Linux's `SECCOMP_RET_TRAP` arm (`kernel/seccomp.c`):
+            //   syscall_get_arguments() -> sd->args
+            //   sd->call_addr = instruction_pointer(regs) - 2   (after syscall)
+            //   sd->syscall   = syscall number
+            //   sd->arch      = AUDIT_ARCH_*
+            //   sd->data      = ret_data          (low 16 bits)
+            //   force_sig_info(SIGSYS, ...)
+            // `force_sig_info` copies `sd->data` into `si_errno`, sets
+            // `si_code = SYS_SECCOMP` and exposes the other three through
+            // `_sifields._sigsys`.  The handler *must* be told which trap it
+            // is servicing: Chromium's `Trap::SigSys` rejects anything with
+            // `si_errno <= 0` as an unexpected SIGSYS, and a brokered syscall
+            // (openat/fstatat in Gecko's content sandbox) then silently
+            // returns an errno the caller never expected.
+            //
+            // The signal is delivered by `deliver_pending` on the syscall
+            // return path, which overwrites RAX with the handler's chosen
+            // value through rt_sigreturn.  Return ENOSYS as the default so an
+            // unhandled trap still has Linux's "filtered out" shape.
+            let mut si = SigInfo::none();
+            si.code = SYS_SECCOMP;
+            si.errno = (best_ret & SECCOMP_RET_DATA) as i32;
+            si.sys_call_addr = r.user_rip;
+            si.sys_nr = r.nr as i32;
+            si.sys_arch = AUDIT_ARCH_X86_64;
+            let _ = queue_signal_info((*t).tgid, SIGSYS, false, Some(si), false);
             Some(ENOSYS as i64)
         }
         SECCOMP_RET_KILL_THREAD => {
@@ -19067,6 +19092,18 @@ pub struct SigInfo {
     pub value: u64,
     pub utime: u64,
     pub stime: u64,
+    /// `_sifields._sigsys` members, used only when `code == SYS_SECCOMP`.
+    ///
+    /// A `SECCOMP_RET_TRAP` filter installs a SIGSYS handler that Linux calls
+    /// with the *original* instruction pointer, the trapping syscall number
+    /// and `AUDIT_ARCH_*` in the siginfo, plus the filter's 16-bit payload in
+    /// `si_errno`.  Gecko's content sandbox (Chromium's `Trap::SigSys`) uses
+    /// `si_errno` as an index into its trap-handler table and refuses to act
+    /// unless all of these match; a zero `si_errno` makes it drop the trap and
+    /// the brokered syscall then appears to fail for no reason.
+    pub sys_call_addr: u64,
+    pub sys_nr: i32,
+    pub sys_arch: u32,
 }
 
 impl SigInfo {
@@ -19081,6 +19118,9 @@ impl SigInfo {
             value: 0,
             utime: 0,
             stime: 0,
+            sys_call_addr: 0,
+            sys_nr: 0,
+            sys_arch: 0,
         }
     }
 }
@@ -19089,6 +19129,8 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TKILL: i32 = -6;
+/// `si_code` for a signal produced by a seccomp filter's `SECCOMP_RET_TRAP`.
+pub const SYS_SECCOMP: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
@@ -19229,6 +19271,22 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     out[8..12].copy_from_slice(&si.code.to_le_bytes());
     out[16..20].copy_from_slice(&si.pid.to_le_bytes());
     out[20..24].copy_from_slice(&si.uid.to_le_bytes());
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` and
+    // `CLD_EXITED` are both 1, so the signal number has to select the union.
+    if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
+        // `_sifields._sigsys` on x86_64 starts at offset 16:
+        //   void *_call_addr  @ 16
+        //   int   _syscall    @ 24
+        //   uint  _arch       @ 28
+        // `si_errno` above carries the filter's 16-bit `SECCOMP_RET_DATA`
+        // payload, which is the only way the handler can tell *which*
+        // SECCOMP_RET_TRAP it is servicing (Chromium indexes its trap table
+        // with it, and rejects `si_errno == 0` outright).
+        out[16..24].copy_from_slice(&si.sys_call_addr.to_le_bytes());
+        out[24..28].copy_from_slice(&si.sys_nr.to_le_bytes());
+        out[28..32].copy_from_slice(&si.sys_arch.to_le_bytes());
+        return;
+    }
     match si.code {
         CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
             out[24..28].copy_from_slice(&si.status.to_le_bytes());
@@ -19598,10 +19656,36 @@ unsafe fn kill_thread_group_sig(tgid: u32, gen: u32, sig: u64) {
 }
 
 const SIG_MAGIC: u64 = 0x4645_5252_554D_5346; // "FERRUMSF"
-/// restorer slot + private 160-byte register frame + a 128-byte `siginfo_t`
-/// for `SA_SIGINFO` handlers.  All three live below the interrupted RSP.
-const SIG_FRAME_BYTES: u64 = 296;
+/// Layout of the x86_64 Linux signal frame this kernel builds, all below the
+/// interrupted RSP:
+///
+///   0    `rt_sigreturn` restorer address (the trampoline the handler `ret`s to)
+///   8    private 160-byte register frame (`SIG_MAGIC` + mask + 18 GPRs)
+///   168  128-byte `siginfo_t` for `SA_SIGINFO` handlers
+///   296  `ucontext_t` (968 bytes) -- the third handler argument
+///
+/// The private frame stays where it is (`sys_rt_sigreturn` and the native
+/// signal path already read it), but a Linux handler's third argument must be
+/// a real `ucontext_t`: Chromium's seccomp layer, glibc's `siglongjmp` and
+/// anything else that inspects `uc_mcontext.gregs` reads it by Linux offset.
+/// A private layout there makes `SECCOMP_RESULT(ctx)` and
+/// `SECCOMP_SYSCALL(ctx)` read unrelated bytes.
+const SIG_FRAME_BYTES: u64 = 1264;
 const SIG_FRAME_SIGINFO: u64 = 168;
+const SIG_FRAME_UCONTEXT: u64 = 296;
+/// `sizeof(ucontext_t)` and `offsetof(ucontext_t, uc_mcontext.gregs)` on
+/// x86_64 glibc; `REG_*` indices match the kernel's `struct user_regs_struct`
+/// order after `uc_flags`, `uc_link` and `uc_stack`.
+const UCONTEXT_BYTES: u64 = 968;
+const UCONTEXT_GREGS: u64 = 40;
+// `enum { REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+//         REG_RDI, REG_RSI, REG_RBP, REG_RBX, REG_RDX, REG_RAX, REG_RCX,
+//         REG_RSP, REG_RIP, REG_EFL, ... }` from <sys/ucontext.h>.
+const REG_RDI: u64 = 8;
+const REG_RAX: u64 = 13;
+const REG_RSP: u64 = 15;
+const REG_RIP: u64 = 16;
+const REG_EFL: u64 = 17;
 const SA_SIGINFO_FLAG: u64 = 0x4;
 
 unsafe fn build_sig_frame(
@@ -19620,8 +19704,19 @@ unsafe fn build_sig_frame(
     let mut buf = [0u8; 160];
     buf[0..8].copy_from_slice(&SIG_MAGIC.to_le_bytes());
     buf[8..16].copy_from_slice(&old_mask.to_le_bytes());
+    // At a `SECCOMP_RET_TRAP` delivery Linux hands the handler the *interrupted*
+    // register state, so RAX still holds the syscall number: that is exactly
+    // what Chromium's `SECCOMP_SYSCALL(ctx)` reads and compares against
+    // `siginfo.si_syscall`.  The handler then writes the replacement return
+    // value into RAX and `rt_sigreturn` installs it.  Every other signal is
+    // delivered after the syscall completed, so RAX is the result.
+    let rax_in_frame = if info.signo as u64 == SIGSYS && info.code == SYS_SECCOMP {
+        info.sys_nr as u64
+    } else {
+        ret as u64
+    };
     let vals: [u64; 18] = [
-        ret as u64,
+        rax_in_frame,
         regs.rbx,
         regs.user_rip,
         regs.rdx,
@@ -19649,9 +19744,44 @@ unsafe fn build_sig_frame(
     }
     let mut sib = [0u8; 128];
     encode_siginfo(info, &mut sib);
+
+    // Linux `ucontext_t`.  `uc_flags` 0, `uc_link` null, `uc_stack` zeroed
+    // (FerrumOS only reports a zeroed `sigaltstack`), the gregs block in the
+    // kernel's `struct user_regs_struct` order, and the interrupted mask at
+    // `uc_sigmask` (offset 296).
+    let mut uc = [0u8; UCONTEXT_BYTES as usize];
+    let gregs = UCONTEXT_GREGS as usize;
+    let put = |uc: &mut [u8; UCONTEXT_BYTES as usize], idx: u64, v: u64| {
+        let o = gregs + idx as usize * 8;
+        uc[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put(&mut uc, 0, regs.r8);
+    put(&mut uc, 1, regs.r9);
+    put(&mut uc, 2, regs.r10);
+    // REG_R11 and REG_RCX are the syscall instruction's clobbers.  `sysretq`
+    // restores RIP/RFLAGS from them, so the handler must see the interrupted
+    // values the entry stub saved in `user_rip`/`rflags`.
+    put(&mut uc, 3, regs.rflags);
+    put(&mut uc, 4, regs.r12);
+    put(&mut uc, 5, regs.r13);
+    put(&mut uc, 6, regs.r14);
+    put(&mut uc, 7, regs.r15);
+    put(&mut uc, REG_RDI, regs.rdi);
+    put(&mut uc, 9, regs.rsi);
+    put(&mut uc, 10, regs.rbp);
+    put(&mut uc, 11, regs.rbx);
+    put(&mut uc, 12, regs.rdx);
+    put(&mut uc, REG_RAX, rax_in_frame);
+    put(&mut uc, 14, regs.user_rip); // REG_RCX: interrupted RIP
+    put(&mut uc, REG_RSP, regs.user_rsp);
+    put(&mut uc, REG_RIP, regs.user_rip);
+    put(&mut uc, REG_EFL, regs.rflags);
+    uc[296..304].copy_from_slice(&old_mask.to_le_bytes());
+
     write_user(pml4, sp, &act.restorer.to_le_bytes())?;
     write_user(pml4, sp + 8, &buf)?;
     write_user(pml4, sp + SIG_FRAME_SIGINFO, &sib)?;
+    write_user(pml4, sp + SIG_FRAME_UCONTEXT, &uc)?;
     st.blocked |= act.mask | sig_bit(sig);
     regs.user_rsp = sp;
     regs.user_rip = act.handler;
@@ -19661,7 +19791,7 @@ unsafe fn build_sig_frame(
     } else {
         0
     };
-    regs.rdx = sp + 8;
+    regs.rdx = sp + SIG_FRAME_UCONTEXT;
     regs.r8 = 0;
     regs.r9 = 0;
     regs.r10 = 0;
