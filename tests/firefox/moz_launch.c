@@ -227,13 +227,46 @@ int main(int argc, char **argv)
          * missing: the run that identified BeginPumpingData did not enable
          * these three modules, and the SANDBOX-PROC thread snapshot in that
          * run is taken before the page load, so it says nothing about which
-         * threads the file:// process had at failure time. */
+         * threads the file:// process had at failure time.
+         *
+         * What the `--ferrum-gfxlog` evidence already establishes, and what it
+         * does NOT:
+         *
+         * The command-line URI is *not* dropped.  Filtering the raw serial
+         * transcript of the 2026-11-26 docload run to `[Parent 3: ...]` lines
+         * gives a 1.53 MB parent log containing
+         *   DocumentLoadListener [..] OpenDocument [uri=file:///disk/window-page.html]
+         *   ProcessIsolation DocumentLoadListener MaybeTriggerProcessSwitch [...]
+         *   IsolationBehavior File ... Selecting specific remote type (file)
+         *   Process Switch Abort: type (file) is compatible
+         *   DocumentLoadListener::TriggerRedirectToRealChannel [...]
+         *   RedirectToRealChannelFinished [.., aRv=80004005]
+         * and, in the same run, a content process (81) that receives
+         *   DocumentChannelChild RecvRedirectToRealChannel [uri=file:///...]
+         *   OnRedirectVerifyCallback aRv=0x00000000
+         *   DocumentChannel ShutdownListeners [status=80004005]
+         *   DocLoader OnStopRequest status=2147500037 (== 0x80004005)
+         * So the load *starts*, process selection agrees (current `file`,
+         * target `file`, "compatible", no process switch), the redirect is
+         * accepted by the child (the verify callback returns NS_OK) and the
+         * replacement channel then fails with NS_ERROR_FAILURE before any
+         * nsStreamPump/nsPipe line appears.  A clipped head+tail slice of that
+         * same parent log contained none of those lines, which is why an
+         * earlier conclusion ("the parent never sees the URL") was wrong.
+         *
+         * The modules below therefore answer the remaining question -- where
+         * the replacement channel fails after a successful redirect -- and the
+         * `nsDocShell`/`DocLoader` pair names the document that is being
+         * replaced.  `--ferrum-navdiag` additionally records which startup
+         * path built the tab (see below), because a URL in the URL bar can be
+         * restored history just as easily as a fresh load. */
         put("MOZ_LOG",
             "WebRenderBridgeParent:5,fontlist:5,fontinit:5,textrun:5,"
             "nsDocShell:5,PresShell:5,nsRefreshDriver:5,"
             "DocumentChannel:5,DocLoader:5,ProcessIsolation:5,Process:5,"
             "ipc:4,BrowsingContext:5,CSMLog:5,"
-            "nsStreamPump:5,nsPipe:5,nsThreadPool:5,HelperAppService:5");
+            "nsStreamPump:5,nsPipe:5,nsThreadPool:5,HelperAppService:5,"
+            "URILoader:5");
         put("MOZ_LOG_FILE", "/tmp/cache/gfx-%PID%.log");
     }
     drop("MOZ_DISABLE_CONTENT_SANDBOX");

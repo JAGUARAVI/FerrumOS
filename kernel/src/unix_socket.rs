@@ -227,6 +227,29 @@ fn name_matches(e: &Endpoint, name: &[u8]) -> bool {
     e.namelen as usize == name.len() && e.name[..name.len()] == *name
 }
 
+/// True when some live endpoint is bound to `name`.
+///
+/// A bound AF_UNIX address is a registry entry, not a VFS node: `bind` records
+/// it in `ENDPOINTS` and nothing is created under `/run`.  A caller that waits
+/// for the socket file to appear therefore waits forever, which is how `gui`
+/// came to SIGKILL a perfectly healthy compositor.  This is the correct
+/// question to ask.  It takes the same `SOCK_LOCK` as `bind`, so the answer
+/// cannot disagree with the registry.
+pub fn name_bound(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let _g = SOCK_LOCK.lock();
+    for i in 0..MAX_ENDPOINTS {
+        if let Some(Some(e)) = unsafe { ENDPOINTS.get(i) } {
+            if e.used && e.namelen > 0 && name_matches(e, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn bind(id: u16, name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);

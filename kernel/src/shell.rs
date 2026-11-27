@@ -2863,6 +2863,25 @@ fn path_exists(path: &str) -> bool {
     unsafe { crate::vfs::lookup(path).is_some() }
 }
 
+/// Wait until some live AF_UNIX endpoint is bound to `name`.
+///
+/// This is *not* the same as waiting for a VFS path.  `bind` records the
+/// address in the socket registry and creates no node under `/run`, so
+/// `path_exists("/run/wayland-0")` is never true and a path wait always times
+/// out -- which is why `gui` used to kill a compositor whose own log already
+/// said `WAYLAND-READY`.
+fn wait_for_socket(name: &str, timeout_ms: u64) -> bool {
+    let bytes = name.as_bytes();
+    let deadline = crate::pit::ticks().saturating_add(timeout_ms);
+    while crate::pit::ticks() < deadline {
+        if crate::unix_socket::name_bound(bytes) {
+            return true;
+        }
+        sched::sleep_ms(20);
+    }
+    crate::unix_socket::name_bound(bytes)
+}
+
 /// Wait until `path` exists, up to `timeout_ms`.  Returns whether it appeared.
 ///
 /// The compositor creates its AF_UNIX listener (and the socket file) before it
@@ -2903,29 +2922,51 @@ fn start_gui(tiling: bool) {
     // succeed instantly against a dead listener.
     let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
     let parent = sched::current_pid();
-    // `--tiling` is the compositor's own flag; pass it only when asked so the
-    // default stays floating.
-    let mut argv = ["--socket", SOCKET, "--width", "1280", "--height", "800", "", ""];
-    let mut argc = 5usize;
+    // argv[0] is the program path.  Without it the compositor parses
+    // `--socket` as its own name and `/run/wayland-0` as an unknown argument,
+    // so it exits before binding anything.  `argc` must equal the number of
+    // non-empty entries actually passed: six real arguments plus argv[0] is
+    // 7, or 8 with `--tiling`.
+    let mut argv = [
+        COMPOSITOR,
+        "--socket", SOCKET,
+        "--width", "1280",
+        "--height", "800",
+        "--tiling",
+    ];
+    let mut argc = 7usize;
     if tiling {
-        argv[5] = "--tiling";
-        argc = 6;
+        argc = 8;
     }
     unsafe {
+        crate::kprintln!(
+            "gui: starting {} ({} args, tiling={})",
+            COMPOSITOR,
+            argc,
+            tiling
+        );
         let comp = match crate::user::spawn(COMPOSITOR, &argv[..argc], parent) {
-            Ok(pid) => pid,
+            Ok(pid) => {
+                crate::kprintln!("gui: compositor pid {}", pid);
+                pid
+            }
             Err(e) => {
                 crate::kprintln!("gui: cannot start {}: {}", COMPOSITOR, e);
                 return;
             }
         };
-        if !wait_for_path(SOCKET, 5000) {
-            crate::kprintln!("gui: compositor pid {} did not create {}", comp, SOCKET);
+        let _ = &mut argv;
+        crate::kprintln!("gui: waiting for {}", SOCKET);
+        if !wait_for_socket(SOCKET, 5000) {
+            crate::kprintln!("gui: compositor pid {} never bound {}", comp, SOCKET);
             sched::kill(comp, 1);
             wait_child(comp);
             return;
         }
-        match crate::user::spawn("/bin/ferrum-desktop", &[], parent) {
+        // argv[0] for the desktop too: a client that inspects its own name
+        // should see it, and passing an empty vector is simply wrong.
+        crate::kprintln!("gui: socket bound, starting /bin/ferrum-desktop");
+        match crate::user::spawn("/bin/ferrum-desktop", &["ferrum-desktop"], parent) {
             Ok(pid) => {
                 sched::set_gui(true);
                 input::clear_chars();
