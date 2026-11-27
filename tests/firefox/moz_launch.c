@@ -112,13 +112,45 @@ int main(int argc, char **argv)
      * passes FERRUM_WAYLAND / WAYLAND_DISPLAY) must win: hardcoding the
      * harness socket here would send Firefox to a different compositor than
      * the one it was launched from.  The window harness does not set it, so
-     * its historical /run/wayland-0 default is unchanged. */
+     * its historical /run/wayland-0 default is unchanged.
+     *
+     * WAYLAND_DISPLAY is a *name*, not a path: libwayland only prefixes
+     * XDG_RUNTIME_DIR when the value is relative.  A leading '/' therefore
+     * means the absolute socket path, which is what this harness stage uses.
+     * The check below turns a future mismatch (wrong socket, missing
+     * compositor) into a named launch failure instead of an opaque GTK
+     * "cannot open display" later. */
     {
         const char *inherited = getenv("WAYLAND_DISPLAY");
         if (inherited == NULL || inherited[0] == '\0') {
             put("WAYLAND_DISPLAY", "/run/wayland-0");
+        }
+        /* already present in the environment; nothing to do */
+    }
+    {
+        const char *wd = getenv("WAYLAND_DISPLAY");
+        char sock[256];
+        struct stat st;
+        if (wd != NULL && wd[0] == '/') {
+            snprintf(sock, sizeof(sock), "%s", wd);
         } else {
-            /* already present in the environment; nothing to do */
+            const char *rt = getenv("XDG_RUNTIME_DIR");
+            if (rt == NULL || rt[0] == '\0') rt = "/tmp";
+            snprintf(sock, sizeof(sock), "%s/%s", rt,
+                     (wd != NULL && wd[0] != '\0') ? wd : "wayland-0");
+        }
+        if (stat(sock, &st) != 0) {
+            fprintf(stderr,
+                    "MOZ-LAUNCH-WAYLAND-MISSING socket=%s errno=%d %s "
+                    "(start the compositor first)\n",
+                    sock, errno, strerror(errno));
+            return 126;
+        }
+        if (!S_ISSOCK(st.st_mode)) {
+            fprintf(stderr,
+                    "MOZ-LAUNCH-WAYLAND-NOT-SOCKET path=%s mode=%o\n",
+                    sock, (unsigned)st.st_mode);
+            return 126;
         }
     }
     put("XDG_SESSION_TYPE", "wayland");
