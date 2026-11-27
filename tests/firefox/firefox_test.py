@@ -296,6 +296,32 @@ def png_stats(data: bytes) -> dict:
 
 
 # ---- guest image helpers --------------------------------------------------
+def prune_dangling_bundle_links() -> None:
+    """Remove dangling symlinks inside the cached Firefox bundle.
+
+    A Firefox startup in the staging tree leaves `updated/lock` as a symlink
+    whose target is a Unix-socket name (e.g. `updated/lock -> 100.97.63.121:+3336502`).
+    That target never resolves, so `compat/firefox/make_image.py`'s
+    `os.path.getsize()` on it aborts the whole 2 GiB image build.  The link
+    carries no image content, so pruning it is safe and keeps an image build
+    from failing for a reason that has nothing to do with the test.
+    """
+    if not os.path.isdir(BUNDLE):
+        return
+    removed = 0
+    for dirpath, _dirnames, filenames in os.walk(BUNDLE):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) and not os.path.exists(path):
+                try:
+                    os.unlink(path)
+                    removed += 1
+                except OSError:
+                    pass
+    if removed:
+        print(f"firefox_test: pruned {removed} dangling bundle symlink(s)")
+
+
 def ensure_artifacts(skip_image_build: bool = False, force_image: bool = False) -> str:
     if not os.path.isfile(os.path.join(BUNDLE, "firefox-bin")):
         print(f"firefox_test: SKIP: no cached Firefox bundle at {BUNDLE}", file=sys.stderr)
@@ -304,6 +330,7 @@ def ensure_artifacts(skip_image_build: bool = False, force_image: bool = False) 
         print("firefox_test: then stage the host library closure:", file=sys.stderr)
         print("  python3 compat/firefox/stage-libs.py", file=sys.stderr)
         raise SystemExit(2)
+    prune_dangling_bundle_links()
 
     ld = os.path.join(STAGE, "lib64", "ld-linux-x86-64.so.2")
     if not os.path.isfile(ld):
@@ -906,6 +933,13 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
         report["gfx_logs"] = logs
         # Keep the legacy single-file key for the largest log too.
         report["gfx_log"] = max(logs.items(), key=lambda kv: len(kv[1]))[1]
+        # Say in the report what each process log actually witnessed.  The
+        # window-page investigation spent a whole run inferring "the parent
+        # never sees the URI" from a clipped blob; these counts make that
+        # question answerable without re-reading a megabyte of Gecko output.
+        report["gfx_navigation"] = {
+            name: gfx_log_navigation_summary(body)
+            for name, body in logs.items()}
 
 
 # The head is where startup decisions live: window creation, the command-line
@@ -913,18 +947,394 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
 # receives the document.  60 KB was not enough for the parent log on a
 # window-page run and the answer was cut out of the middle, so the head gets
 # the larger budget and the tail keeps enough for the final compositor state.
+#
+# A head+tail slice is still not safe on its own.  The parent's document-load
+# evidence is *late*, and the 2026-11-26 `--ferrum-gfxlog` run is the proof:
+# its stored `gfx--main` blob was 120,040 bytes (60,005 head + 60,035 tail,
+# "1473345 bytes omitted") and contained **zero** occurrences of
+# `window-page`, while the raw serial transcript of that same run -- every byte
+# Gecko's `cat` wrote -- contains 24.  The clipped report therefore read as
+# "the parent never mentions the URL", and that artefact produced a false
+# engineering conclusion ("the command-line URI is dropped before any
+# document load starts") that sent a whole investigation down the wrong path.
+# Filtering the transcript to `[Parent 3: ...]` lines and measuring the first
+# occurrence puts `OpenDocument [uri=file:///disk/window-page.html]` at about
+# byte 907,000 of a ~1.53 MB parent log, so no fixed head budget reaches it.
+#
+# So clipping keeps the head and tail *and* every navigation-evidence line from
+# the omitted middle.  That survives whatever position the step lands in, in a
+# bounded amount of report bytes.
 GFX_LOG_HEAD_CHARS = 400000
 GFX_LOG_TAIL_CHARS = 40000
 
+# Substrings of a Gecko log line that name a document-load / process-selection
+# step.  A line carrying one is never allowed to be clipped away.  Keep this to
+# tokens that really occur in the modules moz_launch arms: `PresShell`,
+# `DocLoader`, `DocumentChannel`, `ProcessIsolation`, `ipc` and `CSMLog`.
+GFX_LOG_EVIDENCE = (
+    "DocumentLoadListener",
+    "DocumentChannel",
+    "TriggerRedirectToRealChannel",
+    "RedirectToRealChannelFinished",
+    "FinishReplacementChannelSetup",
+    "OpenDocument",
+    "OnDocumentStartRequest",
+    "MaybeTriggerProcessSwitch",
+    "IsolationOptionsForNavigation",
+    "IsolationBehavior",
+    "Selecting specific remote type",
+    "Process Switch",
+    "OnStartRequest",
+    "OnStopRequest",
+    "OnLocationChange",
+    "ShutdownListeners",
+    "load begin",
+    "first paint",
+    "nsDocShell",
+    "window-page",
+    "GetNewOrUsedProcess",
+    "Launching new process",
+    "ContentParent::",
+)
+# Bounded so a pathological log cannot blow the report up.  800 lines is
+# ~240 KB worst case and far more than any single navigation needs.
+GFX_LOG_EVIDENCE_MAX = 800
+
+# One compiled alternation instead of 23 substring scans per line: the parent
+# log is ~1.5 MB and a pathological one can be tens of MB.
+_GFX_EVIDENCE_RE = re.compile("|".join(re.escape(t) for t in GFX_LOG_EVIDENCE))
+
+
+def gfx_log_evidence(text: str, limit: int = GFX_LOG_EVIDENCE_MAX) -> list:
+    """Return the navigation-evidence lines of `text`, in order, bounded.
+
+    Both ends of the evidence are kept.  A busy parent log can name a dozen
+    extension/`chrome://` document loads before the one being investigated, so
+    a plain first-N cap can exhaust the budget before the interesting URI
+    appears -- the exact failure mode this whole mechanism exists to prevent.
+    Keeping half from each end guarantees that the most recent navigation (the
+    page under test) is represented even when earlier ones were noisy.
+    """
+    hits = [ln for ln in text.splitlines() if _GFX_EVIDENCE_RE.search(ln)]
+    if len(hits) <= limit:
+        return hits
+    half = limit // 2
+    return hits[:half] + ["[harness: %d evidence lines omitted here]"
+                          % (len(hits) - limit)] + hits[-half:]
+
 
 def clip_log(body: str) -> str:
-    """Keep the head and the tail of a long per-process MOZ_LOG body."""
-    if len(body) <= GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS:
+    """Keep the head, the tail and every navigation-evidence line.
+
+    `FERRUM_FIREFOX_PAGE_LOGFULL=1` disables clipping entirely: a diagnostic
+    run that wants the complete per-process log pays for a larger JSON report.
+    """
+    if os.environ.get("FERRUM_FIREFOX_PAGE_LOGFULL") == "1":
         return body
-    omitted = len(body) - GFX_LOG_HEAD_CHARS - GFX_LOG_TAIL_CHARS
-    return (body[:GFX_LOG_HEAD_CHARS]
-            + f"\n...[harness: {omitted} bytes omitted]...\n"
-            + body[-GFX_LOG_TAIL_CHARS:])
+    budget = GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS
+    if len(body) <= budget:
+        return body
+    omitted = len(body) - budget
+    middle = body[GFX_LOG_HEAD_CHARS:len(body) - GFX_LOG_TAIL_CHARS]
+    ev = gfx_log_evidence(middle)
+    note = f"\n...[harness: {omitted} bytes omitted]...\n"
+    if ev:
+        note += ("...[harness: retained %d navigation-evidence lines from the "
+                 "omitted region]...\n" % len(ev))
+        note += "\n".join(ev) + "\n"
+    return body[:GFX_LOG_HEAD_CHARS] + note + body[-GFX_LOG_TAIL_CHARS:]
+
+
+def gfx_log_navigation_summary(text: str) -> dict:
+    """Summarise what a Gecko log says about the startup navigation.
+
+    Recorded in the report next to the log itself so the next reader does not
+    have to grep (or, worse, infer from a clip).  Every value here is a count
+    of real lines; `document_uris` is the set of URIs a parent-side
+    `OpenDocument` line actually named.
+    """
+    summary = {
+        "bytes": len(text),
+        "document_load_listener": text.count("DocumentLoadListener"),
+        "open_document": text.count("OpenDocument"),
+        "trigger_redirect": text.count("TriggerRedirectToRealChannel"),
+        "redirect_finished": text.count("RedirectToRealChannelFinished"),
+        "process_isolation": text.count("ProcessIsolation"),
+        "document_channel": text.count("DocumentChannel"),
+        "shutdown_listeners": text.count("ShutdownListeners"),
+        "first_paint": text.count("first paint"),
+    }
+    uris = []
+    for ln in text.splitlines():
+        if "OpenDocument [uri=" in ln:
+            uri = ln.split("OpenDocument [uri=", 1)[1]
+            uri = uri.rstrip("]\n")
+            if uri not in uris:
+                uris.append(uri)
+    summary["document_uris"] = uris
+    statuses = []
+    for ln in text.splitlines():
+        if "ShutdownListeners" in ln and "status=" in ln:
+            statuses.append(ln.split("status=", 1)[1].strip().rstrip("]"))
+    summary["shutdown_statuses"] = statuses
+    return summary
+
+
+# Kernel process-lifecycle trace lines (`FERRUM_LINUX_LIFECYCLE_DIAG=1`, or
+# the wider IPC diagnostic which arms it too).  They are parsed out of the
+# serial transcript on PASS *and* FAIL: "some content process is alive" is not
+# the same statement as "the content process the parent handed the document to
+# is alive", and only pid/tgid continuity across a census answers it.
+# Both serial formats must stay readable.  The `t=<ticks>` prefix was added
+# after the first lifecycle run, so transcripts recorded before it exist in
+# evidence directories; a parser that only matched the new shape silently
+# reported zero records for an old log instead of failing loudly.
+LIFECYCLE_RE = re.compile(
+    r"(?m)^lt-diag (?:t=(?P<t>\d+) )?(?P<kind>[a-z-]+) (?P<rest>.*)$")
+
+
+def parse_lifecycle(blob: bytes) -> dict:
+    """Turn `lt-diag` serial lines into a structured per-process history."""
+    out: dict = {
+        "armed": b"lt-diag: enabled" in blob,
+        "spawns": [], "forks": [], "execs": [], "renames": [],
+        "exits": [], "signals": [], "kills": [], "reaps": [],
+        "census": [], "others": [],
+    }
+    for m in LIFECYCLE_RE.finditer(blob.decode("utf-8", "replace")):
+        kind, rest, uptime = m.group("kind"), m.group("rest"), m.group("t")
+        # Names contain spaces ("Web Content", "file:// Content"), so a field
+        # value runs until the next ` key=` token rather than to whitespace.
+        fields = dict(re.findall(r"(\w+)=([^=]*?)(?=\s+\w+=|$)", rest))
+        if uptime is not None:
+            fields["t"] = int(uptime)
+        elif "t" in fields:
+            # Census rows on the pre-prefix format carry an inline `t=`; keep
+            # it as an integer when it really is one and drop the token when
+            # the greedy value ran into the rest of the record.
+            if fields["t"].isdigit():
+                fields["t"] = int(fields["t"])
+            else:
+                del fields["t"]
+        fields["_raw"] = m.group(0)
+        fields["_kind"] = kind
+        if kind == "spawn":
+            out["spawns"].append(fields)
+        elif kind == "fork":
+            out["forks"].append(fields)
+        elif kind == "exec":
+            out["execs"].append(fields)
+        elif kind == "rename":
+            out["renames"].append(fields)
+        elif kind == "exit":
+            out["exits"].append(fields)
+        elif kind in ("signal", "signal-handled", "fault-site",
+                      "group-kill", "group-exit"):
+            out["signals"].append(fields)
+        elif kind in ("kill", "kill-victim"):
+            out["kills"].append(fields)
+        elif kind == "reap":
+            out["reaps"].append(fields)
+        elif kind in ("census", "census-summary"):
+            out["census"].append(fields)
+        else:
+            out["others"].append(fields)
+    return out
+
+
+def lifecycle_summary(life: dict) -> list[str]:
+    """Human-readable lines: every exit with its code/signal, every kill."""
+    lines = []
+    for r in life["renames"]:
+        lines.append(f"t={r.get('t')} rename pid={r.get('pid')} "
+                      f"tgid={r.get('tgid')} tid={r.get('tid')} "
+                      f"from={r.get('from')} to={r.get('to')}")
+    for e in life["exits"]:
+        lines.append(f"t={e.get('t')} exit pid={e.get('pid')} "
+                      f"tgid={e.get('tgid')} name={e.get('name')} "
+                      f"code={e.get('code')} sig={e.get('sig')} "
+                      f"how={e.get('how')}")
+    for s in life["signals"]:
+        if s.get("_kind") == "fault-site":
+            lines.append(f"t={s.get('t')} fault-site ip={s.get('ip')} "
+                          f"pid={s.get('pid')} name={s.get('name')} "
+                          f"file={s.get('file')} "
+                          f"fileoff={s.get('fileoff')} "
+                          f"exec={'yes' if s.get('exec') == 'true' else 'no'}")
+        elif s.get("_kind") == "signal-handled":
+            lines.append(f"t={s.get('t')} signal-handled sig={s.get('sig')} "
+                          f"pid={s.get('pid')} name={s.get('name')} "
+                          f"handler={s.get('handler')} "
+                          f"interrupted_rip={s.get('interrupted_rip')}")
+        elif s.get("_kind") == "signal":
+            extra = ""
+            if s.get("kind") == "seccomp-trap":
+                extra = (f" kind=seccomp-trap syscall={s.get('syscall')}"
+                         f" pending={s.get('pending')}"
+                         f" blocked={s.get('blocked')}"
+                         f" deliverable={s.get('deliverable')}")
+            lines.append(f"t={s.get('t')} signal sig={s.get('sig')} "
+                          f"pid={s.get('pid')} name={s.get('name')} "
+                          f"rip={s.get('rip')} cr2={s.get('cr2')}{extra}")
+        else:
+            lines.append(f"t={s.get('t')} {s.get('_kind')} "
+                          f"sig={s.get('sig')} pid={s.get('pid')} "
+                          f"name={s.get('name')}")
+    for k in life["kills"]:
+        if "target" in k:
+            lines.append(f"t={k.get('t')} kill sig={k.get('sig')} "
+                          f"target={k.get('target')} name={k.get('name')} "
+                          f"from={k.get('from_name')}({k.get('from')})")
+        else:
+            lines.append(f"t={k.get('t')} kill-victim sig={k.get('sig')} "
+                          f"pid={k.get('pid')} name={k.get('name')}")
+    for r in life["reaps"]:
+        lines.append(f"t={r.get('t')} reap child={r.get('child')} "
+                      f"name={r.get('name')} code={r.get('code')} "
+                      f"sig={r.get('sig')}")
+    return lines
+
+
+def lifecycle_verdict(life: dict) -> list[str]:
+    """Answer the crash/hang questions directly from the trace.
+
+    A reader should not have to infer "no content process died" from an
+    absence of lines: this prints the *conclusion* and the count that
+    supports it, so a future run that does show a death is a visible
+    difference rather than a silent one.
+    """
+    if not life.get("armed"):
+        return []
+    out = []
+
+    def is_content(name: str) -> bool:
+        return "Content" in name
+
+    content_pids = sorted({
+        e.get("pid") for e in life["exits"] if e.get("pid")
+        and is_content(e.get("name", ""))})
+    content_kills = [k for k in life["kills"]
+                     if is_content(k.get("name", ""))]
+    content_sigs = [s for s in life["signals"]
+                    if is_content(s.get("name", "")) and
+                    s.get("_kind") in ("signal", "signal-handled")]
+    content_faults = [s for s in life["signals"]
+                      if is_content(s.get("name", "")) and
+                      s.get("_kind") == "fault-site"]
+    content_reaps = [r for r in life["reaps"]
+                     if is_content(r.get("name", ""))]
+
+    # 1. Did a content process exit, and was it signalled?
+    if not life["exits"]:
+        out.append("no process exit recorded at all")
+    elif content_pids:
+        for e in life["exits"]:
+            if e.get("pid") in content_pids:
+                out.append(f"CONTENT EXIT pid={e.get('pid')} "
+                           f"name={e.get('name')} sig={e.get('sig')} "
+                           f"how={e.get('how')} t={e.get('t')}")
+    else:
+        out.append(f"no content-process exit "
+                   f"({len(life['exits'])} exit record(s), all non-content)")
+
+    # 2. Was a content process killed, and by whom?
+    if content_kills:
+        for k in content_kills:
+            out.append(f"CONTENT KILL sig={k.get('sig')} "
+                       f"target={k.get('target')} name={k.get('name')} "
+                       f"from={k.get('from_name')}")
+    else:
+        out.append(f"no content-process kill "
+                   f"({len(life['kills'])} kill/kill-victim record(s))")
+
+    # 3. Did a content process take a signal or fault, contained or not?
+    if content_sigs:
+        for s in content_sigs:
+            out.append(f"CONTENT SIGNAL sig={s.get('sig')} "
+                       f"pid={s.get('pid')} name={s.get('name')} "
+                       f"kind={s.get('kind', s.get('_kind'))} "
+                       f"rip={s.get('rip', s.get('interrupted_rip'))}")
+    else:
+        out.append(f"no content-process signal "
+                   f"({len(life['signals'])} signal record(s) total)")
+    if content_faults:
+        for s in content_faults:
+            out.append(f"CONTENT FAULT ip={s.get('ip')} "
+                       f"file={s.get('file')} fileoff={s.get('fileoff')}")
+    else:
+        out.append("no content-process fault-site record")
+
+    # 4. Was the content process reaped, i.e. did the parent notice?
+    if content_reaps:
+        for r in content_reaps:
+            out.append(f"CONTENT REAP child={r.get('child')} "
+                       f"code={r.get('code')} sig={r.get('sig')}")
+    else:
+        out.append("no content-process reap (the parent never collected a "
+                   "dead content child)")
+    return out
+
+
+def lifecycle_content_pids(blob: bytes) -> list[dict]:
+    """Every content-process leader pid that ever appears in the transcript.
+
+    A `Content` name in any line (spawn, census, sandbox probe) is recorded
+    with the first guest-uptime tick seen, so a *replacement* content process
+    shows up as a second pid rather than being invisible.
+
+    Identity is the **pid**, not `(pid, name)`: the same content process
+    renames itself `Web Content` -> `file:// Content` at document handoff, and
+    keying on the pair split one process into two "pids" and doubled every
+    content row in the report.  `names` keeps every name observed for that pid
+    so the rename is still visible.
+
+    The `t=` field is anchored to a `lt-diag t=<digits>` prefix.  A generic
+    `key=value` scan reads `t=130780 census` on a census line (the census
+    carries both the `t=` prefix and its own `ts=`), which silently left
+    `first_t` empty and would have hidden *when* a replacement appeared.
+    """
+    seen: dict[int, dict] = {}
+    for line in blob.decode("utf-8", "replace").splitlines():
+        # Scalar fields only: `pid=83` never runs into the next token.
+        fields = dict(re.findall(r"(?:^|[\s(])(\w+)=(\d+)(?=\s|$)", line))
+        name_m = re.search(r"(?:^|\s)name=([^=]*?)(?=\s+\w+=|\s*$)", line)
+        name = name_m.group(1) if name_m else ""
+        if not name:
+            # A `rename` record names the process with `to=` instead of
+            # `name=`.  Without this a content leader that appears only in its
+            # rename line (a respawn followed immediately by handoff) would be
+            # invisible to the pid census.
+            to_m = re.search(r"(?:^|\s)to=([^=]*?)(?=\s+\w+=|\s*$)", line)
+            if to_m:
+                name = to_m.group(1)
+        if "Content" not in name:
+            continue
+        # SANDBOX-PROC lines use the same `pid=`/`tgid=`/`name=` shape.
+        pid = fields.get("pid")
+        if not pid:
+            continue
+        pid = int(pid)
+        rec = seen.setdefault(pid, {"pid": pid, "name": name,
+                                    "tgid": int(fields["tgid"])
+                                    if fields.get("tgid") else None,
+                                    "names": [], "first_t": None, "lines": 0})
+        if name not in rec["names"]:
+            rec["names"].append(name)
+        # Report the most specific name observed, so a replaced process that
+        # kept `Web Content` is described the same way as a `file:// Content`
+        # one.  The first name is the pre-handoff one.
+        if name != rec["name"]:
+            rec["name"] = name
+        rec["lines"] += 1
+        # New format carries the uptime in a `lt-diag t=` prefix; the older
+        # one put an inline `t=` on census rows only.
+        t_m = re.match(r"lt-diag t=(\d+) ", line)
+        if not t_m:
+            inline = re.search(r"(?:^|\s)t=(\d+)(?=\s|$)", line)
+            t_m = inline
+        if t_m and rec["first_t"] is None:
+            rec["first_t"] = int(t_m.group(1))
+    return sorted(seen.values(), key=lambda r: r["pid"])
 
 
 def window_launch_cmd(url: str, singleprocess: bool = False,
@@ -1684,6 +2094,7 @@ def run_window_stage(image: str, timeout: float,
              nic=("user,model=e1000" if page and "://" in WINDOW_PAGE_URL
                   and not WINDOW_PAGE_URL.startswith("file://") else "none"))
     serial = bytearray()
+    lifecycle: dict = {}
     try:
         q.start()
         boot = q.read_until(SHELL_PROMPT, 600)
@@ -1828,6 +2239,25 @@ def run_window_stage(image: str, timeout: float,
         blob += sandbox_out
         report["sandbox_status"] = sandbox_out[-8000:].decode(
             "utf-8", "replace")
+        # Diagnostic-only kernel IPC evidence: the process inventory, the
+        # payload-marker totals and the per-tgid fixture table are the answer
+        # to "did any process ever put the fixture URL on a socket?".  They are
+        # captured only when the opt-in trace was armed, so a gate run's JSON
+        # stays free of diagnostic state.
+        if diag_ipcdiag:
+            proc_lines = re.findall(rb"(?m)^ipc-diag proc [^\r\n]*", bytes(blob))
+            needle_lines = re.findall(rb"(?m)^ipc-diag needles [^\r\n]*", bytes(blob))
+            fx_lines = re.findall(rb"(?m)^ipc-diag fx tgid=[^\r\n]*", bytes(blob))
+            fx_payload = re.findall(rb"(?m)^ipc-diag fx payload [^\r\n]*", bytes(blob))
+            sendx = re.findall(rb"(?m)^ipc-diag sendx [^\r\n]*", bytes(blob))
+            report["ipc_diag"] = {
+                "processes": [ln.decode("utf-8", "replace") for ln in proc_lines],
+                "needles": [ln.decode("utf-8", "replace") for ln in needle_lines],
+                "fixture_table": [ln.decode("utf-8", "replace") for ln in fx_lines],
+                "fixture_payloads": [ln.decode("utf-8", "replace")
+                                     for ln in fx_payload],
+                "sends": [ln.decode("utf-8", "replace") for ln in sendx],
+            }
         if diag_single and page:
             sandbox = report["sandbox"]
         else:
@@ -1835,6 +2265,14 @@ def run_window_stage(image: str, timeout: float,
             report["sandbox"] = sandbox
         report["sandbox_content_pids"] = [p["pid"] for p in
                                           sandbox.get("content_processes", [])]
+        # Kernel process-lifecycle history (`lt-diag`), collected on PASS and
+        # FAIL alike.  A content process that exited and was replaced gives a
+        # second pid here and an `exit`/`kill` record, even though the park
+        # snapshot's "a content process is alive" stays true throughout.
+        lifecycle = parse_lifecycle(bytes(blob))
+        report["lifecycle"] = lifecycle
+        report["lifecycle_summary"] = lifecycle_summary(lifecycle)
+        report["content_pids_seen"] = lifecycle_content_pids(bytes(blob))
         if page:
             denied = [ln for ln in sandbox.get("broker_denials", [])
                       if WINDOW_PAGE_DENIAL.decode() in ln]
@@ -1972,6 +2410,13 @@ def run_window_stage(image: str, timeout: float,
                 harvest_gfx_logs(q, serial, report)
             except Exception as log_fail:  # noqa: BLE001
                 report["gfx_log_error"] = str(log_fail)
+        # The lifecycle trace is cheap and is the whole point of a diagnostic
+        # run, so parse whatever the failure path collected too.
+        life = parse_lifecycle(bytes(blob) + bytes(serial))
+        report["lifecycle"] = life
+        report["lifecycle_summary"] = lifecycle_summary(life)
+        report["content_pids_seen"] = lifecycle_content_pids(
+            bytes(blob) + bytes(serial))
         try:
             regs = q.hmp("info registers")
             report["monitor"] = regs
@@ -2077,6 +2522,31 @@ def window_main(a) -> int:
     print()
     print("Firefox Wayland window (M1: "
           + ("local page content)" if page else "blank xdg_toplevel)"))
+    # Process-lifecycle evidence, printed in both outcomes: a content process
+    # that exited or was killed and replaced is invisible to a "some content
+    # process is alive" check, but it is exactly what the per-pid census and
+    # exit records show.
+    life = report.get("lifecycle", {})
+    if life.get("armed"):
+        print(f"  lifecycle: {len(life['spawns'])} spawn, "
+              f"{len(life['forks'])} fork, {len(life['execs'])} exec, "
+              f"{len(life['renames'])} rename, "
+              f"{len(life['exits'])} exit, {len(life['signals'])} signal, "
+              f"{len(life['kills'])} kill, {len(life['reaps'])} reap, "
+              f"{len(life['census'])} census line(s)")
+        for line in report.get("lifecycle_summary", [])[:40]:
+            print(f"        {line}")
+        pids = report.get("content_pids_seen", [])
+        if pids:
+            print("        content-process pids seen: " + ", ".join(
+                f"{p['pid']}({p['name']})" for p in pids))
+        census = [c for c in life["census"] if c.get("pid")]
+        if census:
+            print("        census rows: " + ", ".join(
+                f"t={c['t']} pid={c.get('pid')} {c.get('name')}"
+                for c in census[-12:]))
+        for line in lifecycle_verdict(life):
+            print(f"        verdict: {line}")
     if ok:
         top = report["toplevel"]
         px = report["pixels"]

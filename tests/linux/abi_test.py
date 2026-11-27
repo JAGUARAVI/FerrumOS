@@ -1123,6 +1123,7 @@ def main() -> int:
                            b"SECCOMP-FILTER-ARCH-OK",
                            b"SECCOMP-FILTER-KILL-OK",
                            b"SECCOMP-FILTER-TRAP-OK",
+                           b"SECCOMP-FILTER-TRAP-PAYLOAD-OK",
                            b"SECCOMP-FILTER-INHERIT-OK",
                            b"SECCOMP-FILTER-EXEC-OK",
                            b"SECCOMP-FILTER-STACK-OK",

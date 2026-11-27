@@ -391,6 +391,160 @@ static IPC_TRACE_SEND: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_RECV: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_POLL: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
+/// Content-process opens after the fixture latched, for the abort window.
+static IPC_TRACE_OPEN_ANY: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_OPEN_ANY_MAX: u32 = 120;
+/// Content-process failed syscalls after the fixture latched.
+static IPC_TRACE_FAIL: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_FAIL_MAX: u32 = 120;
+static IPC_TRACE_PAYLOAD: AtomicU32 = AtomicU32::new(0);
+/// The payload class is the point of this diagnostic, so it gets a budget
+/// large enough to cover a boot's worth of text/descriptor messages.
+const IPC_TRACE_PAYLOAD_MAX: u32 = 256;
+/// Fixture-bearing payloads have their own budget: 20 lines are enough to
+/// show both directions of the handoff, and a separate counter keeps the
+/// `about:blank`/extension chatter from spending it.
+static IPC_TRACE_FIXTURE: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_FIXTURE_MAX: u32 = 32;
+
+/// The content-process channel, latched by the first fixture-bearing message.
+///
+/// When the parent's replacement channel sends the document URI, the send
+/// path records both endpoint ids here (the sender's and its peer's).  From
+/// then on *every* message on either endpoint is traced for a bounded window,
+/// in both directions, without any class budget competing with it.  That is
+/// what makes the child's side of the abort answerable: the redirect has
+/// already happened by the time the fixture appears, so the interesting
+/// messages are the ones the child sends next, and a boot-wide budget would
+/// reach them only after thousands of unrelated extension/`about:blank` calls.
+static IPC_CHAN_A: AtomicU64 = AtomicU64::new(u64::MAX);
+static IPC_CHAN_B: AtomicU64 = AtomicU64::new(u64::MAX);
+static IPC_CHAN_LINES: AtomicU32 = AtomicU32::new(0);
+/// A Gecko IPC channel carries a few hundred messages in the abort window;
+/// 400 lines covers both directions with the payload text.
+const IPC_CHAN_MAX_LINES: u32 = 400;
+/// Messages after the fixture send to keep tracing even when the channel
+/// budget is spent: not needed, the budget is per channel-window line.
+static IPC_CHAN_LATCHED: AtomicBool = AtomicBool::new(false);
+/// One-shot full dump of the first fixture-bearing message.
+static IPC_FX_FULL_DUMPED: AtomicBool = AtomicBool::new(false);
+
+/// The Firefox UI process's thread-group id, recorded when the diagnostic is
+/// armed (the execve that carries `FERRUM_LINUX_IPC_DIAG=1` happens in the
+/// process that becomes the browser parent).  "Parent" in the payload trace
+/// below means this thread group; every other Linux group is a child.  Zero
+/// means the diagnostic has not been armed yet.
+static IPC_DIAG_ROOT_TGID: AtomicU64 = AtomicU64::new(0);
+
+/// Total parent sends observed while armed and the subset whose payload was
+/// printable text.  The ratio is what tells "the parent only exchanged binary
+/// control messages" apart from "the parent sent strings and none of them
+/// named the document".
+static IPC_PARENT_SENDS: AtomicU64 = AtomicU64::new(0);
+static IPC_PARENT_TEXT: AtomicU64 = AtomicU64::new(0);
+static IPC_PARENT_SENDS_FDS: AtomicU64 = AtomicU64::new(0);
+
+/// Marker needles looked for in every AF_UNIX payload while armed.  A hit is
+/// the IPC-level proof that a named constructor or URI crossed a socket; a
+/// zero count for `window-page` is the evidence that no message ever carried
+/// the fixture.
+const IPC_NEEDLES: [&[u8]; 8] = [
+    b"window-page",
+    b"file://",
+    b"PBrowser",
+    b"PContent",
+    b"DocumentChannel",
+    b"OpenDocument",
+    b"about:blank",
+    b"moz-extension",
+];
+static IPC_NEEDLE_HITS: [AtomicU64; IPC_NEEDLES.len()] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Per-thread-group counts of fixture-bearing (`window-page`) messages, split
+/// by direction.  This is the compact answer at the end of a run: which
+/// processes ever held the fixture URI in a socket message, and in which
+/// direction.  A `file:// Content` tgid with `recv>0` means the document URL
+/// was actually delivered to the content process; `recv=0` means it was not.
+const IPC_FX_SLOTS: usize = 16;
+struct IpcFixtureSlot {
+    tgid: AtomicU64,
+    sent: AtomicU64,
+    recv: AtomicU64,
+    /// Endpoint id of the first fixture send/receive per direction, so a
+    /// reader can tell one channel from several.
+    send_sock: AtomicU64,
+    recv_sock: AtomicU64,
+}
+static IPC_FX: [IpcFixtureSlot; IPC_FX_SLOTS] = {
+    [const {
+        IpcFixtureSlot {
+            tgid: AtomicU64::new(u64::MAX),
+            sent: AtomicU64::new(0),
+            recv: AtomicU64::new(0),
+            send_sock: AtomicU64::new(u64::MAX),
+            recv_sock: AtomicU64::new(u64::MAX),
+        }
+    }; IPC_FX_SLOTS]
+};
+
+fn ipc_fx_note(tgid: u64, sent: bool, sock: u16) {
+    for slot in IPC_FX.iter() {
+        let cur = slot.tgid.load(Ordering::Relaxed);
+        if cur == tgid {
+            if sent {
+                slot.sent.fetch_add(1, Ordering::Relaxed);
+                let _ = slot.send_sock.compare_exchange(
+                    u64::MAX, sock as u64, Ordering::Relaxed, Ordering::Relaxed);
+            } else {
+                slot.recv.fetch_add(1, Ordering::Relaxed);
+                let _ = slot.recv_sock.compare_exchange(
+                    u64::MAX, sock as u64, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            return;
+        }
+        if cur == u64::MAX
+            && slot.tgid.compare_exchange(u64::MAX, tgid,
+                                          Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            if sent {
+                slot.sent.fetch_add(1, Ordering::Relaxed);
+                slot.send_sock.store(sock as u64, Ordering::Relaxed);
+            } else {
+                slot.recv.fetch_add(1, Ordering::Relaxed);
+                slot.recv_sock.store(sock as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
+}
+
+fn ipc_dump_fixture_table() {
+    for slot in IPC_FX.iter() {
+        let tgid = slot.tgid.load(Ordering::Relaxed);
+        if tgid == u64::MAX {
+            continue;
+        }
+        let sent = slot.sent.load(Ordering::Relaxed);
+        let recv = slot.recv.load(Ordering::Relaxed);
+        if sent == 0 && recv == 0 {
+            continue;
+        }
+        crate::kprintln!(
+            "ipc-diag fx tgid={} sent={} recv={} send_sock={} recv_sock={}",
+            tgid, sent, recv,
+            slot.send_sock.load(Ordering::Relaxed) as i64,
+            slot.recv_sock.load(Ordering::Relaxed) as i64);
+    }
+}
 
 /// Trace `open`/`openat` of a document under `/disk` while the diagnostic is
 /// armed.  This answers the question the IPC counters cannot: did the browser
@@ -398,7 +552,32 @@ static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
 /// that is never opened cannot be laid out, so a navigation that is lost
 /// before the read looks exactly like an idle renderer from the kernel side.
 fn ipc_diag_open_trace(path: &str) {
-    if !ipc_diag_enabled() || !path.starts_with("/disk/") || !path.ends_with(".html") {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    // Two classes, two budgets:
+    //
+    //  * any `.html` under /disk is the document itself (the old class);
+    //  * after the content channel is latched, *every* open in that process is
+    //    traced for a bounded window.  A replacement channel that has to ask
+    //    for something - a descriptor, a MIME type, a permission, a URI - asks
+    //    through the file layer, so the opens after the redirect are the
+    //    syscall-level footprint of the child's attempt to open its document.
+    let fixture = path.starts_with("/disk/") && path.ends_with(".html");
+    if !fixture {
+        if !ipc_diag_is_content() || IPC_CHAN_LATCHED.load(Ordering::Relaxed) == false {
+            return;
+        }
+        let n = IPC_TRACE_OPEN_ANY.fetch_add(1, Ordering::Relaxed);
+        if n >= IPC_TRACE_OPEN_ANY_MAX {
+            if n == IPC_TRACE_OPEN_ANY_MAX {
+                crate::kprintln!(
+                    "ipc-diag: content open trace limit reached; further opens suppressed");
+            }
+            return;
+        }
+        let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+        crate::kprintln!("ipc-diag copen pid={} tgid={} path={}", pid, tgid, path);
         return;
     }
     if ipc_trace_slot(&IPC_TRACE_OPEN).is_none() {
@@ -416,6 +595,363 @@ fn ipc_diag_open_trace(path: &str) {
                      pid, tgid,
                      core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
                      path);
+}
+
+/// Latch the content-process channel when the fixture URI first crosses it, and
+/// dump every later message on either endpoint for a bounded window.
+///
+/// This is the only trace that can answer "what does the child send after it
+/// accepts the redirect?": the fixture URI is the last thing the parent sends
+/// before the child takes over, so the redirect window starts there.  Both
+/// endpoints are recorded (the sender's `id` and its peer) because the two
+/// directions use different ids and a one-sided match would miss half the
+/// conversation.
+fn ipc_diag_chan_latch(id: u16, direction: &str) {
+    if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Only a message the *parent sends* can be the document handoff.  A
+    // fixture-bearing message on an extension channel would otherwise latch the
+    // wrong socket pair, so the direction and the sender's role are both
+    // checked before the latch is taken.
+    if direction != "sendmsg" && direction != "write" && direction != "sendto" {
+        return;
+    }
+    if unsafe { sched::current_tgid() } as u64 != IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        return;
+    }
+    let peer = match crate::unix_socket::peer_endpoint(id) {
+        Some(p) => p,
+        None => return,
+    };
+    if IPC_CHAN_LATCHED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    IPC_CHAN_A.store(id as u64, Ordering::Relaxed);
+    IPC_CHAN_B.store(peer as u64, Ordering::Relaxed);
+    crate::kprintln!(
+        "ipc-diag chan latch a={} b={} (content channel, both directions traced)",
+        id, peer);
+}
+
+fn ipc_diag_chan_is(sock: u16) -> bool {
+    let a = IPC_CHAN_A.load(Ordering::Relaxed);
+    if a == u64::MAX {
+        return false;
+    }
+    let s = sock as u64;
+    s == a || s == IPC_CHAN_B.load(Ordering::Relaxed)
+}
+
+/// One line per message on the latched content channel, either direction.
+/// Payload text is printed whole up to 96 printable bytes: Gecko's small
+/// control messages carry their string argument inline, and the actor name in
+/// the pickle header names what the child is asking for.  Binary frame/display
+/// messages print their length and `fds` only, so a 1 MB display list cannot
+/// flood the serial log.
+fn ipc_diag_chan_trace(data: &[u8], direction: &str, sock: u16, fds: usize) {
+    if !ipc_diag_enabled() || !ipc_diag_chan_is(sock) {
+        return;
+    }
+    let n = IPC_CHAN_LINES.fetch_add(1, Ordering::Relaxed);
+    if n >= IPC_CHAN_MAX_LINES {
+        if n == IPC_CHAN_MAX_LINES {
+            crate::kprintln!("ipc-diag chan window closed after {} lines", n);
+        }
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    let role = if tgid as u64 == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        "parent"
+    } else {
+        "child"
+    };
+    crate::kprintln!(
+        "ipc-diag chan[{}] dir={} role={} pid={} tgid={} sock={} bytes={} fds={} text=\"{}\"",
+        n, direction, role, pid, tgid, sock, data.len(), fds,
+        ipc_payload_prefix_n(data, 96));
+}
+
+/// Printable prefix of `data`, `n` characters at most, with NUL rendered as a
+/// space (Gecko's pickles NUL-separate adjacent strings, so a NUL-flattened
+/// view shows the actor/argument names in order).
+fn ipc_payload_prefix_n(data: &[u8], n: usize) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for &b in data.iter().take(n) {
+        if out.len() >= n {
+            break;
+        }
+        if b == 0 {
+            out.push(' ');
+        } else if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// True when `b` is safe to print verbatim in a serial line: printable ASCII
+/// plus tab/newline, no quotes.  Gecko's IPC payloads are mostly binary
+/// (pickled C++ headers), so "printable" is a strong discriminator: a run of
+/// 32+ such bytes is a string that some actor deliberately serialised.
+fn ipc_payload_is_text(data: &[u8]) -> bool {
+    if data.len() < 16 {
+        return false;
+    }
+    let mut printable = 0usize;
+    for &b in data.iter().take(64) {
+        if b == 0 {
+            break;
+        }
+        if b.is_ascii_graphic() || b == b' ' || b == b'\t' {
+            printable += 1;
+        } else {
+            return false;
+        }
+    }
+    printable >= 16
+}
+
+/// Print the first printable run of a payload (at most 48 bytes), so a hash or
+/// a length cannot hide the token that names a constructor or a document.
+fn ipc_payload_prefix(data: &[u8]) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for &b in data.iter().take(64) {
+        if b == 0 || out.len() >= 48 {
+            break;
+        }
+        if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// Count every marker needle occurrence in one AF_UNIX payload, and trace the
+/// fixture-bearing ones.  This is the direct answer to "did the parent ever
+/// send the fixture URL or a PBrowser constructor to a content process?": the
+/// needles are searched in the bytes the kernel actually copies into a
+/// peer's receive queue, not in a log the sender chose to write.
+///
+/// `sock` is the endpoint id, so a send line and the matching receive line
+/// carry the same value and a reader can pair them to name both ends
+/// (`role=parent tgid=3` sent what `role=child tgid=72` received).
+fn ipc_diag_scan_payload(data: &[u8], direction: &str, sock: u16) {
+    if !ipc_diag_enabled() || data.is_empty() {
+        return;
+    }
+    // Bound the scan: a large display-list message would otherwise cost 8
+    // substring passes over its whole body under TCG.  Every message header,
+    // actor name and URI lives near the front of the pickled payload, so the
+    // first 64 KiB is the region that can plausibly contain a marker.
+    let scan = &data[..data.len().min(64 * 1024)];
+    let mut any = false;
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        if scan.windows(needle.len()).any(|w| w == *needle) {
+            IPC_NEEDLE_HITS[i].fetch_add(1, Ordering::Relaxed);
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    // Fixture-bearing messages get their own budget: the extension channel
+    // produces hundreds of URL-bearing messages at startup, and a shared
+    // budget would spend every line on them before the navigation begins.
+    // Non-fixture hits are still counted by the `ipc-diag needles` totals.
+    if !scan.windows(b"window-page".len()).any(|w| w == b"window-page") {
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    ipc_fx_note(tgid as u64, direction != "recv" && direction != "recvfrom"
+                && direction != "read", sock);
+    ipc_diag_chan_latch(sock, direction);
+    // Fallback latch: if the parent's send path could not resolve the peer (a
+    // release race), the child's receive of the same message can still latch
+    // it.  A receive on a child endpoint whose payload names the fixture is
+    // unambiguous — no extension channel carries this URI.
+    if !IPC_CHAN_LATCHED.load(Ordering::Relaxed)
+        && matches!(direction, "recv" | "read" | "recvfrom")
+    {
+        ipc_diag_chan_latch(sock, "sendmsg");
+    }
+    let n = IPC_TRACE_FIXTURE.fetch_add(1, Ordering::Relaxed);
+    if n >= IPC_TRACE_FIXTURE_MAX {
+        if n == IPC_TRACE_FIXTURE_MAX {
+            crate::kprintln!(
+                "ipc-diag: fixture payload trace limit reached; further lines suppressed");
+        }
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    let role = if tgid as u64 == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        "parent"
+    } else {
+        "child"
+    };
+    let mut hits = alloc::string::String::new();
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        let c = IPC_NEEDLE_HITS[i].load(Ordering::Relaxed);
+        if c != 0 {
+            let _ = core::fmt::write(&mut hits,
+                format_args!(" {}={}", core::str::from_utf8(needle).unwrap_or("?"), c));
+        }
+    }
+    crate::kprintln!(
+        "ipc-diag fx payload {} role={} pid={} tgid={} sock={} bytes={} hits:{} text=\"{}\"",
+        direction, role, pid, tgid, sock, data.len(), hits,
+        ipc_payload_prefix_past(data, b"window-page"));
+    // Dump the first fixture-bearing message whole (ASCII and a hex head).
+    // A release Gecko pickle carries no message-name string, so the *fields*
+    // are how the message gets identified: the ASCII view shows the URI and
+    // the neighbouring serialized strings, and the hex head shows the routing
+    // header.  Once per boot is enough — every later line is the same shape.
+    if IPC_FX_FULL_DUMPED.swap(true, Ordering::Relaxed) == false {
+        let mut ascii = alloc::string::String::new();
+        for &b in data.iter().take(480) {
+            if b == 0 { ascii.push('.') }
+            else if b.is_ascii_graphic() || b == b' ' { ascii.push(b as char) }
+            else { ascii.push('.') }
+        }
+        crate::kprintln!("ipc-diag fxdump {} bytes={} ascii=\"{}\"",
+                         direction, data.len(), ascii);
+        let mut hex = alloc::string::String::new();
+        for (i, &b) in data.iter().take(48).enumerate() {
+            if i % 16 == 0 && i != 0 { hex.push(' '); }
+            let _ = core::fmt::write(&mut hex, format_args!("{:02x}", b));
+        }
+        crate::kprintln!("ipc-diag fxhex {} bytes={} hex=\"{}\"",
+                         direction, data.len().min(48), hex);
+    }
+}
+
+/// Print the printable window around the first `window-page` occurrence, plus
+/// the 48 bytes that precede it.  The generic head of a Gecko IPC payload is a
+/// binary pickle header and a message name; the URI lives later, so a head-only
+/// dump would show `....` for exactly the message that matters.
+fn ipc_payload_prefix_past(data: &[u8], needle: &[u8]) -> alloc::string::String {
+    let at = match data.windows(needle.len()).position(|w| w == needle) {
+        Some(p) => p,
+        None => return ipc_payload_prefix(data),
+    };
+    let start = at.saturating_sub(48);
+    let end = data.len().min(at + 96);
+    let mut out = alloc::string::String::new();
+    for &b in &data[start..end] {
+        if b == 0 || out.len() >= 96 {
+            out.push('.');
+        } else if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// One line per AF_UNIX send while armed: who, how big, whether it carried
+/// descriptors, whether the payload is printable, and its first
+/// `ipc_payload_prefix` bytes when it is.  Binary pickles print `text=0` so a
+/// line count alone cannot be mistaken for a string handshake.  The
+/// `parent_sends`/`parent_text_sends` totals count only the browser UI
+/// thread group (`IPC_DIAG_ROOT_TGID`); child traffic is traced but not
+/// summed into them, so the totals answer "did the parent talk?" exactly.
+fn ipc_diag_trace_parent_send(data: &[u8], sock: u16, fds: usize, ret: i64) {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    unsafe {
+        let tgid = sched::current_tgid() as u64;
+        let is_parent = tgid == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed);
+        if is_parent {
+            IPC_PARENT_SENDS.fetch_add(1, Ordering::Relaxed);
+            if fds > 0 {
+                IPC_PARENT_SENDS_FDS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let text = ipc_payload_is_text(data);
+        if is_parent && text {
+            IPC_PARENT_TEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        // Only the parent's sends and descriptor-bearing messages (the frame /
+        // SharedMap handoff, which can come from either side) are worth a
+        // line; child control chatter and pure binary pickles are counted by
+        // the totals and the needle table instead.
+        if !is_parent && fds == 0 {
+            return;
+        }
+        if !text && fds == 0 {
+            return;
+        }
+        let n = IPC_TRACE_PAYLOAD.fetch_add(1, Ordering::Relaxed);
+        if n >= IPC_TRACE_PAYLOAD_MAX {
+            if n == IPC_TRACE_PAYLOAD_MAX {
+                crate::kprintln!(
+                    "ipc-diag: payload trace limit reached; further lines suppressed");
+            }
+            return;
+        }
+        crate::kprintln!(
+            "ipc-diag sendx role={} pid={} tgid={} sock={} bytes={} fds={} ret={} text={} \"{}\"",
+            if is_parent { "parent" } else { "child" },
+            sched::current_pid(), tgid, sock, data.len(), fds, ret,
+            if text { 1 } else { 0 }, ipc_payload_prefix(data));
+    }
+}
+
+/// Per-thread-group process inventory: one line per live Linux thread group
+/// with its leader name (which is Gecko's remote type: "file:// Content",
+/// "Web Content", "Privileged Content", ...), the thread count, the group's
+/// `comm`, and the first bytes of its recorded argv (which names
+/// `-contentproc` and the remote-type argument).  Printed by the periodic
+/// report so a serial log has a process table even when the run fails.
+fn ipc_diag_dump_processes() {
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).abi != ABI_LINUX || (*t).used == 0 {
+                continue;
+            }
+            if (*t).tid != (*t).tgid {
+                continue;
+            }
+            let tgid = (*t).tgid;
+            let mut threads = 0u32;
+            for j in 0..sched::MAX_TASKS {
+                let Some(p) = sched::task_mut(j as u32) else { continue };
+                if (*p).used != 0 && (*p).tgid == tgid {
+                    threads += 1;
+                }
+            }
+            let name = core::str::from_utf8(&(*t).name).unwrap_or("?")
+                .trim_end_matches('\0');
+            let args = sched::exec_args((*t).id);
+            let argv = args.argv();
+            // First 40 and last 40 bytes of the NUL-separated argv, rendered
+            // printable: the head names the binary and `-contentproc`, the
+            // tail carries the arguments Firefox appends last (parent pid and
+            // remote type), so together they identify the process role.
+            let render = |slice: &[u8]| {
+                let mut s = alloc::string::String::new();
+                for &b in slice {
+                    if b == 0 { s.push(' '); }
+                    else if b.is_ascii_graphic() || b == b' ' { s.push(b as char); }
+                    else { s.push('.'); }
+                }
+                s
+            };
+            let head = render(&argv[..argv.len().min(40)]);
+            let tail_start = argv.len().saturating_sub(40);
+            let tail = render(&argv[tail_start..]);
+            crate::kprintln!(
+                "ipc-diag proc tgid={} leader={} name={} threads={} argv_head=\"{}\" argv_tail=\"{}\"",
+                tgid, (*t).id, name, threads, head, tail);
+        }
+    }
 }
 
 /// Per-thread syscall-entry records, indexed by task slot.  The aggregate
@@ -731,17 +1267,229 @@ fn ipc_trace_slot(counter: &AtomicU32) -> Option<u32> {
 /// `pipewait`; no launcher or test gate sets it, so the gates run with the
 /// tracing compiled in but never enabled.  The variable is read from the
 /// envp the caller already passed, so it costs one prefix compare per exec.
+///
+/// `FERRUM_LINUX_LIFECYCLE_DIAG=1` arms only the process lifecycle trace
+/// (spawn/fork/exec/exit/signal/kill/reap/census).  It answers "did a process
+/// die and get replaced?" without the IPC volume.  The wider IPC switch arms
+/// both, because the lifecycle trace is what turns "a content process is
+/// alive" into "which content process is alive".
 fn arm_ipc_diag_env(envp: &[alloc::vec::Vec<u8>]) {
     const WANT: &[u8] = b"FERRUM_LINUX_IPC_DIAG=1";
+    const WANT_LIFECYCLE: &[u8] = b"FERRUM_LINUX_LIFECYCLE_DIAG=1";
+    let mut ipc = false;
+    let mut lifecycle = false;
     for e in envp {
         if e.as_slice() == WANT {
-            if !ipc_diag_enabled() {
-                ipc_diag_set(true);
-                crate::kprintln!("ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1");
-            }
-            return;
+            ipc = true;
+            lifecycle = true;
+        } else if e.as_slice() == WANT_LIFECYCLE {
+            lifecycle = true;
         }
     }
+    if ipc && !ipc_diag_enabled() {
+        ipc_diag_set(true);
+        // The execve that arms the trace is the launcher that becomes the
+        // browser UI process (moz-launch -> firefox-bin).  Record its thread
+        // group so every later message can be labelled "parent" (the UI
+        // process) or "child" (a content/utility process) without guessing
+        // from task names.
+        let tgid = unsafe { sched::current_tgid() } as u64;
+        IPC_DIAG_ROOT_TGID.store(tgid, Ordering::Relaxed);
+        crate::kprintln!(
+            "ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1 root_tgid={}", tgid);
+    }
+    if lifecycle && !lifecycle_diag_enabled() {
+        lifecycle_diag_set(true);
+        crate::kprintln!("lt-diag: enabled by environment");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gated Linux process-lifecycle diagnostics
+// ---------------------------------------------------------------------------
+//
+// The local-page blocker's remaining shape is "the frame is missing but the
+// process is healthy".  A content process that *exits and is replaced* looks
+// exactly like that from a 20 s park snapshot: some content process is alive,
+// its IPC channel is connected, and no frame arrives.  These traces answer
+// the lifecycle question directly, per task slot, instead of inferring it
+// from a sampled state:
+//
+//   lt-diag spawn        a new Linux process was created (pid/tgid/path/ppid)
+//   lt-diag fork         a Linux fork or vfork child was created
+//   lt-diag exec         a Linux task replaced its image
+//   lt-diag rename       `prctl(PR_SET_NAME)` changed a task's name; a content
+//                        process's `Web Content` -> `file:// Content` rename is
+//                        the in-guest timestamp for the document handoff
+//   lt-diag exit         a Linux task slot became a zombie (code/signal/why)
+//   lt-diag signal       a SIGSEGV/SIGILL/SIGFPE/SIGBUS fault, or a seccomp
+//                        TRAP verdict (SIGSYS, with the refused syscall)
+//   lt-diag fault-site   the file path + byte offset containing the faulting
+//                        instruction (resolvable against the shipped binary)
+//   lt-diag signal-handled  a fatal-by-default signal delivered to a handler
+//                        the process installed, i.e. a *contained* fault; the
+//                        only kernel-visible trace of a fault that Gecko
+//                        converts into NS_ERROR_FAILURE instead of crashing
+//   lt-diag group-kill   a fatal signal stamped a whole thread group
+//   lt-diag kill         SIGKILL took a thread group (sender + target)
+//   lt-diag reap         a parent collected a child and its wait status
+//   lt-diag census       every live Linux task slot at a 20 s snapshot
+//
+// Every line is a bounded integer/string record, so a serial transcript can
+// be read offline without the kernel changing behaviour.  Off unless armed;
+// with the switch off the cost is one relaxed load on the exit, kill, fork
+// and reap paths.
+static LIFECYCLE_DIAG: AtomicBool = AtomicBool::new(false);
+const LIFECYCLE_MAX_LINES: u32 = 4096;
+static LIFECYCLE_LINES: AtomicU32 = AtomicU32::new(0);
+
+pub fn lifecycle_diag_enabled() -> bool {
+    LIFECYCLE_DIAG.load(Ordering::Relaxed)
+}
+
+pub fn lifecycle_diag_set(on: bool) {
+    LIFECYCLE_DIAG.store(on, Ordering::Relaxed);
+}
+
+fn lt_diag(args: core::fmt::Arguments) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let n = LIFECYCLE_LINES.fetch_add(1, Ordering::Relaxed);
+    if n >= LIFECYCLE_MAX_LINES {
+        if n == LIFECYCLE_MAX_LINES {
+            crate::kprintln!("lt-diag: line budget exhausted; further lines suppressed");
+        }
+        return;
+    }
+    // Prefix every record with guest uptime in PIT ticks (1 kHz).  Without it
+    // the transcript cannot say whether a fault preceded a fork, whether a
+    // child died before or after its replacement spawned, or how a window of
+    // interest lines up with the Wayland/IPC lines interleaved from other
+    // tasks.  The census keeps its own explicit `t=` for grep compatibility.
+    crate::kprintln!("lt-diag t={} {}", crate::pit::ticks(), args);
+}
+
+/// Task name with the trailing NULs clipped, for a lifecycle line.
+unsafe fn lt_comm(t: *mut sched::Task) -> &'static str {
+    if t.is_null() {
+        return "?";
+    }
+    core::str::from_utf8(&(*t).name)
+        .unwrap_or("?")
+        .trim_end_matches('\0')
+}
+
+/// Log every live thread of a Linux thread group.  Called just before a
+/// fatal signal stamps them all, so the transcript names the exact slots a
+/// group kill removes rather than only the leader.
+unsafe fn lt_group_slots(tgid: u32, gen: u32, what: &str, sig: u64) {
+    for i in 0..sched::MAX_TASKS {
+        let Some(p) = sched::task_mut(i as u32) else { continue };
+        if (*p).used == 0 || (*p).tgid != tgid || (*p).group_gen != gen {
+            continue;
+        }
+        lt_diag(format_args!(
+            "group {} sig={} pid={} tgid={} name={} state={} thread={}",
+            what, sig, (*p).id, (*p).tgid, lt_comm(p), (*p).state,
+            (*p).thread));
+    }
+}
+
+/// A per-process lifecycle record for a spawn or exec that has succeeded.
+pub unsafe fn lifecycle_note_image(what: &str, pid: u32, path: &str) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let (tgid, parent, name) = match sched::task_mut(pid) {
+        Some(t) => ((*t).tgid, (*t).parent, lt_comm(t)),
+        None => (pid, 0, "?"),
+    };
+    lt_diag(format_args!(
+        "{} pid={} tgid={} ppid={} name={} path={}",
+        what, pid, tgid, parent, name, path));
+}
+
+/// A parent collected a child.  `via` is the syscall that reaped it and the
+/// status is the encoded `wait4`/`waitid` value the parent will observe, so
+/// "did the parent lose a child it did not expect?" is answerable from the
+/// transcript without reconstructing signal semantics.
+pub unsafe fn lifecycle_note_reap(parent: u32, child: u32, code: i32, sig: u8, via: &str) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let (tgid, name) = match sched::task_mut(child) {
+        Some(t) => ((*t).tgid, lt_comm(t)),
+        None => (child, "?"),
+    };
+    let status = if sig != 0 {
+        (sig as i32) & 0x7f
+    } else {
+        (code & 0xff) << 8
+    };
+    lt_diag(format_args!(
+        "reap parent={} via={} child={} tgid={} name={} code={} sig={} status={:#x}",
+        parent, via, child, tgid, name, code, sig, status));
+}
+
+/// One line per live Linux process at each 20 s census: pids change when a
+/// content process is replaced, so an unchanged pid across two censuses is
+/// the difference between "still the same child" and "a new one".
+static LIFECYCLE_NEXT_CENSUS: AtomicU64 = AtomicU64::new(0);
+
+fn lifecycle_census_tick() {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let now = crate::pit::ticks();
+    let next = LIFECYCLE_NEXT_CENSUS.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    LIFECYCLE_NEXT_CENSUS.store(now.saturating_add(20_000), Ordering::Relaxed);
+    let mut procs = 0u32;
+    let mut threads = 0u32;
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0 || (*t).abi != ABI_LINUX {
+                continue;
+            }
+            if (*t).thread != 0 {
+                threads += 1;
+                continue;
+            }
+            procs += 1;
+            let mut ntasks = 0u32;
+            let mut group_ticks = 0u64;
+            for j in 0..sched::MAX_TASKS {
+                let Some(s) = sched::task_mut(j as u32) else { continue };
+                if (*s).used == 0 || (*s).tgid != (*t).tgid {
+                    continue;
+                }
+                ntasks += 1;
+                group_ticks = group_ticks.saturating_add((*s).cpu_ticks);
+            }
+            // A fatal signal can be *pending but never delivered*: the kernel
+            // only builds the signal frame on the way back to user mode, so a
+            // task parked in a blocking syscall with SIGSEGV pending looks
+            // alive to every sampled check while it can never run again.  The
+            // pending mask is the difference between "idle" and "doomed".
+            let (pending, blocked) = if (*t).sig_state != 0 {
+                let st = &*((*t).sig_state as *const SigState);
+                (st.pending, st.blocked)
+            } else {
+                (0, 0)
+            };
+            lt_diag(format_args!(
+                "census ts={} pid={} tgid={} tid={} ppid={} name={} state={} threads={} cpu_ticks={} pending={:#x} blocked={:#x}",
+                now, (*t).id, (*t).tgid, (*t).tid, (*t).parent, lt_comm(t),
+                (*t).state, ntasks, group_ticks, pending, blocked));
+        }
+    }
+    lt_diag(format_args!(
+        "census-summary ts={} procs={} threads={}",
+        now, procs, threads));
 }
 
 /// Bounded "who is parked and what are they watching" snapshots.  Once the
@@ -892,6 +1640,36 @@ pub fn ipc_diag_report() {
     // bare NS_ERROR_FAILURE, so it is printed with every totals line rather
     // than only from the richer snapshot path.
     ipc_dump_failures();
+    // Payload-marker totals: the count of AF_UNIX messages (either direction)
+    // whose bytes contained each needle.  Printed with every report so even a
+    // run that never exits answers "did the fixture URI or a PBrowser
+    // constructor ever cross a socket?".
+    let mut hits = alloc::string::String::new();
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        let _ = core::fmt::write(&mut hits, format_args!(" {}={}", 
+            core::str::from_utf8(needle).unwrap_or("?"),
+            IPC_NEEDLE_HITS[i].load(Ordering::Relaxed)));
+    }
+    crate::kprintln!(
+        "ipc-diag needles hits:{} parent_sends={} parent_text_sends={} parent_fd_sends={} root_tgid={}",
+        hits,
+        IPC_PARENT_SENDS.load(Ordering::Relaxed),
+        IPC_PARENT_TEXT.load(Ordering::Relaxed),
+        IPC_PARENT_SENDS_FDS.load(Ordering::Relaxed),
+        IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed));
+    ipc_dump_fixture_table();
+    // The latched content channel: how many messages each side carried after
+    // the fixture URI crossed it, split by direction.  A lopsided count is the
+    // compact statement of "the child sent N requests and the parent answered
+    // M", which is the whole question for the replacement-channel abort.
+    if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+        crate::kprintln!(
+            "ipc-diag chan totals a={} b={} lines={}",
+            IPC_CHAN_A.load(Ordering::Relaxed) as i64,
+            IPC_CHAN_B.load(Ordering::Relaxed) as i64,
+            IPC_CHAN_LINES.load(Ordering::Relaxed));
+    }
+    ipc_diag_dump_processes();
 }
 
 /// Dump one task's descriptor table with the readiness each description
@@ -1850,6 +2628,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         record_exe_path(name);
     }
     cpu::restore_flags(flags);
+    lifecycle_note_image("spawn", pid, name);
     Ok(pid)
 }
 
@@ -1966,6 +2745,7 @@ unsafe fn create_linux_task(
         let _ = sched::reap(pid);
         return Err(e);
     }
+    lifecycle_note_image("spawn", pid, name);
     Ok(pid)
 }
 
@@ -2553,6 +3333,12 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
             let mut nofds: alloc::vec::Vec<*mut fdtable::OpenFile> = alloc::vec::Vec::new();
             let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
             let r = crate::unix_socket::send(id, None, &data, &mut nofds, nb);
+            if ipc_diag_enabled() {
+                let ret = match &r { Ok(v) => *v as i64, Err(e) => *e as i64 };
+                ipc_diag_scan_payload(&data, "write", id);
+                ipc_diag_chan_trace(&data, "write", id, 0);
+                ipc_diag_trace_parent_send(&data, id, 0, ret);
+            }
             if ipc_diag_enabled() && len >= 4096 {
                 if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
                     crate::kprintln!("ipc-diag write pid={} sock={} bytes={} nb={} -> {:?}",
@@ -2870,6 +3656,10 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
             let want = len.min(64 * 1024);
             match unix_recv(id, want, nb) {
                 Ok(Some(seg)) => {
+                    if ipc_diag_enabled() {
+                        ipc_diag_scan_payload(&seg.data, "read", id);
+                        ipc_diag_chan_trace(&seg.data, "read", id, seg.fds.len());
+                    }
                     // Descriptors received through read(2) are closed.
                     for passed in seg.fds {
                         fdtable::open_put(passed);
@@ -11449,6 +12239,11 @@ fn sys_sendto(r: &LinuxRegs) -> i64 {
             Ok(n) => n as i64,
             Err(e) => e as i64,
         };
+        if ipc_diag_enabled() {
+            ipc_diag_scan_payload(&data, "sendto", (*open).pipe);
+            ipc_diag_chan_trace(&data, "sendto", (*open).pipe, 0);
+            ipc_diag_trace_parent_send(&data, (*open).pipe, 0, ret);
+        }
         fdtable::open_put(open);
         ret
     };
@@ -11513,6 +12308,10 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
         let pml4 = (*sched::current()).pml4;
         let ret = match unix_recv(id, len, nb) {
             Ok(Some(seg)) => {
+                if ipc_diag_enabled() {
+                    ipc_diag_scan_payload(&seg.data, "recvfrom", id);
+                    ipc_diag_chan_trace(&seg.data, "recvfrom", id, seg.fds.len());
+                }
                 for passed in seg.fds {
                     fdtable::open_put(passed);
                 }
@@ -11892,6 +12691,11 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
                 IPC_SEND_FDS.fetch_add(nfds_in as u64, Ordering::Relaxed);
                 // fd-bearing messages are the frame/SharedMap handoff, so
                 // trace those from every process, content or UI.
+                if ipc_diag_enabled() {
+                    ipc_diag_scan_payload(&data, "sendmsg", id);
+                    ipc_diag_chan_trace(&data, "sendmsg", id, nfds_in);
+                    ipc_diag_trace_parent_send(&data, id, nfds_in, n as i64);
+                }
                 if ipc_diag_enabled() && (ipc_diag_is_content() || nfds_in > 0) {
                     if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
                         crate::kprintln!(
@@ -12143,6 +12947,10 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
         IPC_RECV_FDS.fetch_add(seg.fds.len() as u64, Ordering::Relaxed);
         // Every message with a frame-sized payload is the display-list / frame
         // handoff, so trace those from any process, not only content.
+        if ipc_diag_enabled() {
+            ipc_diag_scan_payload(&seg.data, "recv", id);
+            ipc_diag_chan_trace(&seg.data, "recv", id, seg.fds.len());
+        }
         if ipc_diag_enabled() && (ipc_diag_is_content() || seg.data.len() >= 4096) {
             if let Some(_) = ipc_trace_slot(&IPC_TRACE_RECV) {
                 crate::kprintln!(
@@ -14798,10 +15606,34 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
                 return EFAULT as i64;
             }
             unsafe {
+                // Snapshot the old name: `lt_comm` borrows the task's live
+                // `name` field, which the rename below overwrites.
+                let mut old_buf = [0u8; 32];
+                let mut old_n = 0usize;
+                while old_n < 31 && (*task).name[old_n] != 0 {
+                    old_buf[old_n] = (*task).name[old_n];
+                    old_n += 1;
+                }
                 (*task).name = [0; 32];
                 let n = name.iter().position(|&b| b == 0).unwrap_or(16).min(31);
                 for i in 0..n {
                     (*task).name[i] = name[i];
+                }
+                // A content process renames itself `Web Content` ->
+                // `file:// Content` (or `http:// Content`) at the moment the
+                // parent hands it the document.  That rename is the only
+                // in-guest timestamp for the window between the redirect
+                // being accepted and the replacement channel failing, so it
+                // is worth one line when the lifecycle trace is armed.
+                if lifecycle_diag_enabled() {
+                    let old = core::str::from_utf8(&old_buf[..old_n])
+                        .unwrap_or("?");
+                    if old != lt_comm(task) {
+                        lt_diag(format_args!(
+                            "rename pid={} tgid={} tid={} from={} to={}",
+                            (*task).id, (*task).tgid, (*task).tid, old,
+                            lt_comm(task)));
+                    }
                 }
             }
             0
@@ -17117,7 +17949,59 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
         SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
         SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
         SECCOMP_RET_TRAP => {
-            let _ = queue_signal((*t).tgid, SIGSYS, false);
+            // Linux's `SECCOMP_RET_TRAP` arm (`kernel/seccomp.c`):
+            //   syscall_get_arguments() -> sd->args
+            //   sd->call_addr = instruction_pointer(regs) - 2   (after syscall)
+            //   sd->syscall   = syscall number
+            //   sd->arch      = AUDIT_ARCH_*
+            //   sd->data      = ret_data          (low 16 bits)
+            //   force_sig_info(SIGSYS, ...)
+            // `force_sig_info` copies `sd->data` into `si_errno`, sets
+            // `si_code = SYS_SECCOMP` and exposes the other three through
+            // `_sifields._sigsys`.  The handler *must* be told which trap it
+            // is servicing: Chromium's `Trap::SigSys` rejects anything with
+            // `si_errno <= 0` as an unexpected SIGSYS, and a brokered syscall
+            // (openat/fstatat in Gecko's content sandbox) then silently
+            // returns an errno the caller never expected.
+            //
+            // The signal is delivered by `deliver_pending` on the syscall
+            // return path, which overwrites RAX with the handler's chosen
+            // value through rt_sigreturn.  Return ENOSYS as the default so an
+            // unhandled trap still has Linux's "filtered out" shape.
+            let mut si = SigInfo::none();
+            si.code = SYS_SECCOMP;
+            si.errno = (best_ret & SECCOMP_RET_DATA) as i32;
+            si.sys_call_addr = r.user_rip;
+            si.sys_nr = r.nr as i32;
+            si.sys_arch = AUDIT_ARCH_X86_64;
+            let _ = queue_signal_info((*t).tgid, SIGSYS, false, Some(si), false);
+            // A sandbox verdict, not a hardware fault, but the observable
+            // shape is close: the syscall returns a generic error and the
+            // task is handed SIGSYS.  Record the verdict, the syscall that got
+            // it, and -- because Linux delivers this signal *forcibly* to the
+            // calling thread while this kernel routes it through the group
+            // leader's normal pending mask -- whether the leader actually has
+            // an unblocked, deliverable SIGSYS afterwards.  A blocked,
+            // never-delivered bit is a silently swallowed sandbox verdict.
+            if lifecycle_diag_enabled() {
+                let leader = sched::task_mut((*t).tgid).unwrap_or(t);
+                let (lpending, lblocked) = if (*leader).sig_state != 0 {
+                    let st = &*((*leader).sig_state as *const SigState);
+                    (st.pending, st.blocked)
+                } else {
+                    (0, 0)
+                };
+                let bit = sig_bit(SIGSYS);
+                lt_diag(format_args!(
+                    "signal sig={} pid={} tgid={} name={} rip={:#x} kind=seccomp-trap syscall={} caller_tid={} caller_name={} target={} pending={} blocked={} deliverable={}",
+                    SIGSYS, (*t).id, (*t).tgid, lt_comm(t), r.user_rip, r.nr,
+                    (*t).tid, lt_comm(t), (*leader).id,
+                    lpending & bit != 0, lblocked & bit != 0,
+                    lpending & bit != 0 && lblocked & bit == 0));
+                // The trapped instruction is a `syscall` in libxul; naming its
+                // file offset says which call site the sandbox refused.
+                lt_note_fault_site(t, r.user_rip);
+            }
             Some(ENOSYS as i64)
         }
         SECCOMP_RET_KILL_THREAD => {
@@ -19094,6 +19978,18 @@ pub struct SigInfo {
     pub value: u64,
     pub utime: u64,
     pub stime: u64,
+    /// `_sifields._sigsys` members, used only when `code == SYS_SECCOMP`.
+    ///
+    /// A `SECCOMP_RET_TRAP` filter installs a SIGSYS handler that Linux calls
+    /// with the *original* instruction pointer, the trapping syscall number
+    /// and `AUDIT_ARCH_*` in the siginfo, plus the filter's 16-bit payload in
+    /// `si_errno`.  Gecko's content sandbox (Chromium's `Trap::SigSys`) uses
+    /// `si_errno` as an index into its trap-handler table and refuses to act
+    /// unless all of these match; a zero `si_errno` makes it drop the trap and
+    /// the brokered syscall then appears to fail for no reason.
+    pub sys_call_addr: u64,
+    pub sys_nr: i32,
+    pub sys_arch: u32,
 }
 
 impl SigInfo {
@@ -19108,6 +20004,9 @@ impl SigInfo {
             value: 0,
             utime: 0,
             stime: 0,
+            sys_call_addr: 0,
+            sys_nr: 0,
+            sys_arch: 0,
         }
     }
 }
@@ -19116,6 +20015,8 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TKILL: i32 = -6;
+/// `si_code` for a signal produced by a seccomp filter's `SECCOMP_RET_TRAP`.
+pub const SYS_SECCOMP: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
@@ -19256,6 +20157,22 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     out[8..12].copy_from_slice(&si.code.to_le_bytes());
     out[16..20].copy_from_slice(&si.pid.to_le_bytes());
     out[20..24].copy_from_slice(&si.uid.to_le_bytes());
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` and
+    // `CLD_EXITED` are both 1, so the signal number has to select the union.
+    if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
+        // `_sifields._sigsys` on x86_64 starts at offset 16:
+        //   void *_call_addr  @ 16
+        //   int   _syscall    @ 24
+        //   uint  _arch       @ 28
+        // `si_errno` above carries the filter's 16-bit `SECCOMP_RET_DATA`
+        // payload, which is the only way the handler can tell *which*
+        // SECCOMP_RET_TRAP it is servicing (Chromium indexes its trap table
+        // with it, and rejects `si_errno == 0` outright).
+        out[16..24].copy_from_slice(&si.sys_call_addr.to_le_bytes());
+        out[24..28].copy_from_slice(&si.sys_nr.to_le_bytes());
+        out[28..32].copy_from_slice(&si.sys_arch.to_le_bytes());
+        return;
+    }
     match si.code {
         CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
             out[24..28].copy_from_slice(&si.status.to_le_bytes());
@@ -19534,6 +20451,7 @@ pub fn drain_pty_events() {
         }
     }
     ipc_diag_tick();
+    lifecycle_census_tick();
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -19600,6 +20518,12 @@ unsafe fn terminate_current(sig: u64) -> ! {
             sig, (*t).id, (*t).tgid,
             core::str::from_utf8(&(*t).name).unwrap_or("?"));
     }
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "exit pid={} tgid={} name={} code=0 sig={} how=fatal-signal",
+            (*t).id, (*t).tgid, lt_comm(t), sig));
+        lt_group_slots((*t).tgid, (*t).group_gen, "group-kill", sig);
+    }
     let tgid = (*t).tgid;
     let gen = (*t).group_gen;
     kill_thread_group_sig(tgid, gen, sig);
@@ -19625,10 +20549,36 @@ unsafe fn kill_thread_group_sig(tgid: u32, gen: u32, sig: u64) {
 }
 
 const SIG_MAGIC: u64 = 0x4645_5252_554D_5346; // "FERRUMSF"
-/// restorer slot + private 160-byte register frame + a 128-byte `siginfo_t`
-/// for `SA_SIGINFO` handlers.  All three live below the interrupted RSP.
-const SIG_FRAME_BYTES: u64 = 296;
+/// Layout of the x86_64 Linux signal frame this kernel builds, all below the
+/// interrupted RSP:
+///
+///   0    `rt_sigreturn` restorer address (the trampoline the handler `ret`s to)
+///   8    private 160-byte register frame (`SIG_MAGIC` + mask + 18 GPRs)
+///   168  128-byte `siginfo_t` for `SA_SIGINFO` handlers
+///   296  `ucontext_t` (968 bytes) -- the third handler argument
+///
+/// The private frame stays where it is (`sys_rt_sigreturn` and the native
+/// signal path already read it), but a Linux handler's third argument must be
+/// a real `ucontext_t`: Chromium's seccomp layer, glibc's `siglongjmp` and
+/// anything else that inspects `uc_mcontext.gregs` reads it by Linux offset.
+/// A private layout there makes `SECCOMP_RESULT(ctx)` and
+/// `SECCOMP_SYSCALL(ctx)` read unrelated bytes.
+const SIG_FRAME_BYTES: u64 = 1264;
 const SIG_FRAME_SIGINFO: u64 = 168;
+const SIG_FRAME_UCONTEXT: u64 = 296;
+/// `sizeof(ucontext_t)` and `offsetof(ucontext_t, uc_mcontext.gregs)` on
+/// x86_64 glibc; `REG_*` indices match the kernel's `struct user_regs_struct`
+/// order after `uc_flags`, `uc_link` and `uc_stack`.
+const UCONTEXT_BYTES: u64 = 968;
+const UCONTEXT_GREGS: u64 = 40;
+// `enum { REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+//         REG_RDI, REG_RSI, REG_RBP, REG_RBX, REG_RDX, REG_RAX, REG_RCX,
+//         REG_RSP, REG_RIP, REG_EFL, ... }` from <sys/ucontext.h>.
+const REG_RDI: u64 = 8;
+const REG_RAX: u64 = 13;
+const REG_RSP: u64 = 15;
+const REG_RIP: u64 = 16;
+const REG_EFL: u64 = 17;
 const SA_SIGINFO_FLAG: u64 = 0x4;
 
 unsafe fn build_sig_frame(
@@ -19647,8 +20597,19 @@ unsafe fn build_sig_frame(
     let mut buf = [0u8; 160];
     buf[0..8].copy_from_slice(&SIG_MAGIC.to_le_bytes());
     buf[8..16].copy_from_slice(&old_mask.to_le_bytes());
+    // At a `SECCOMP_RET_TRAP` delivery Linux hands the handler the *interrupted*
+    // register state, so RAX still holds the syscall number: that is exactly
+    // what Chromium's `SECCOMP_SYSCALL(ctx)` reads and compares against
+    // `siginfo.si_syscall`.  The handler then writes the replacement return
+    // value into RAX and `rt_sigreturn` installs it.  Every other signal is
+    // delivered after the syscall completed, so RAX is the result.
+    let rax_in_frame = if info.signo as u64 == SIGSYS && info.code == SYS_SECCOMP {
+        info.sys_nr as u64
+    } else {
+        ret as u64
+    };
     let vals: [u64; 18] = [
-        ret as u64,
+        rax_in_frame,
         regs.rbx,
         regs.user_rip,
         regs.rdx,
@@ -19676,9 +20637,44 @@ unsafe fn build_sig_frame(
     }
     let mut sib = [0u8; 128];
     encode_siginfo(info, &mut sib);
+
+    // Linux `ucontext_t`.  `uc_flags` 0, `uc_link` null, `uc_stack` zeroed
+    // (FerrumOS only reports a zeroed `sigaltstack`), the gregs block in the
+    // kernel's `struct user_regs_struct` order, and the interrupted mask at
+    // `uc_sigmask` (offset 296).
+    let mut uc = [0u8; UCONTEXT_BYTES as usize];
+    let gregs = UCONTEXT_GREGS as usize;
+    let put = |uc: &mut [u8; UCONTEXT_BYTES as usize], idx: u64, v: u64| {
+        let o = gregs + idx as usize * 8;
+        uc[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put(&mut uc, 0, regs.r8);
+    put(&mut uc, 1, regs.r9);
+    put(&mut uc, 2, regs.r10);
+    // REG_R11 and REG_RCX are the syscall instruction's clobbers.  `sysretq`
+    // restores RIP/RFLAGS from them, so the handler must see the interrupted
+    // values the entry stub saved in `user_rip`/`rflags`.
+    put(&mut uc, 3, regs.rflags);
+    put(&mut uc, 4, regs.r12);
+    put(&mut uc, 5, regs.r13);
+    put(&mut uc, 6, regs.r14);
+    put(&mut uc, 7, regs.r15);
+    put(&mut uc, REG_RDI, regs.rdi);
+    put(&mut uc, 9, regs.rsi);
+    put(&mut uc, 10, regs.rbp);
+    put(&mut uc, 11, regs.rbx);
+    put(&mut uc, 12, regs.rdx);
+    put(&mut uc, REG_RAX, rax_in_frame);
+    put(&mut uc, 14, regs.user_rip); // REG_RCX: interrupted RIP
+    put(&mut uc, REG_RSP, regs.user_rsp);
+    put(&mut uc, REG_RIP, regs.user_rip);
+    put(&mut uc, REG_EFL, regs.rflags);
+    uc[296..304].copy_from_slice(&old_mask.to_le_bytes());
+
     write_user(pml4, sp, &act.restorer.to_le_bytes())?;
     write_user(pml4, sp + 8, &buf)?;
     write_user(pml4, sp + SIG_FRAME_SIGINFO, &sib)?;
+    write_user(pml4, sp + SIG_FRAME_UCONTEXT, &uc)?;
     st.blocked |= act.mask | sig_bit(sig);
     regs.user_rsp = sp;
     regs.user_rip = act.handler;
@@ -19688,7 +20684,7 @@ unsafe fn build_sig_frame(
     } else {
         0
     };
-    regs.rdx = sp + 8;
+    regs.rdx = sp + SIG_FRAME_UCONTEXT;
     regs.r8 = 0;
     regs.r9 = 0;
     regs.r10 = 0;
@@ -19745,6 +20741,13 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
             if sig == SIGKILL || sig_is_fatal_default(sig) {
                 terminate_current(sig);
             }
+        }
+        // Reached only when the process installed a handler (or the default is
+        // ignore): this is a *contained* signal.  A fault inside libxul that
+        // Gecko turns into NS_ERROR_FAILURE lands here and nowhere else.
+        if act.handler > 1 {
+            lifecycle_note_handled_signal(sig, act.handler, regs.user_rip,
+                                          info.code as i32);
         }
         match build_sig_frame(pml4, regs, st, sig, &act, &info, ret) {
             Ok(()) => return Some(0),
@@ -19808,12 +20811,86 @@ pub fn deliver_user_fault(f: &mut crate::idt::TrapFrame, sig: u64) -> bool {
         if cur.is_null() || (*cur).abi != ABI_LINUX {
             return false;
         }
+        if lifecycle_diag_enabled() {
+            // The fault itself is the interesting event: a content process
+            // that dies at document handoff never reaches a `wait4` the
+            // parent treats as a crash, so the kernel record is the only
+            // place the signal and the faulting instruction appear together.
+            lt_diag(format_args!(
+                "signal sig={} pid={} tgid={} name={} rip={:#x} err={:#x} cr2={:#x}",
+                sig, (*cur).id, (*cur).tgid, lt_comm(cur), f.rip, f.error,
+                crate::cpu::read_cr2()));
+            lt_note_fault_site(cur, f.rip);
+        }
         match current_sig() {
             Some(st) => st.pending |= sig_bit(sig),
             None => return false,
         }
     }
     deliver_pending_trap(f)
+}
+
+/// Name the mapping a faulting instruction lives in: path + byte offset into
+/// the file.  This is the difference between "SIGSEGV somewhere in libxul" and
+/// "libxul file offset 0x6f1e... ", which can be resolved against the shipped
+/// binary on the host even though the guest has no symbols.
+unsafe fn lt_note_fault_site(t: *mut sched::Task, ip: u64) {
+    if t.is_null() || ip == 0 {
+        return;
+    }
+    let pml4 = (*t).pml4;
+    // Carry the identity on every row: a file offset with no pid cannot be
+    // attributed to the content process under investigation, and the whole
+    // point of the record is "was it the child, and where in libxul?".
+    let (id, tgid, name) = ((*t).id, (*t).tgid, lt_comm(t));
+    let Some(v) = vma_find(pml4, ip) else {
+        lt_diag(format_args!(
+            "fault-site ip={:#x} pid={} tgid={} name={} unmapped=true",
+            ip, id, tgid, name));
+        return;
+    };
+    let mut pb = [0u8; 192];
+    let n = if v.kind == VMA_FILE {
+        crate::vfs::path_string(v.node, &mut pb)
+    } else {
+        0
+    };
+    let path = if v.kind == VMA_FILE {
+        core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?")
+    } else if v.kind == VMA_ANON_SHARED {
+        "[anon-shared]"
+    } else if v.kind == VMA_URING {
+        "[io_uring]"
+    } else {
+        "[anon]"
+    };
+    lt_diag(format_args!(
+        "fault-site ip={:#x} pid={} tgid={} name={} file={} fileoff={:#x} vma=[{:#x},{:#x}) read={} write={} exec={}",
+        ip, id, tgid, name, path, v.file_off + (ip - v.start), v.start, v.end,
+        v.readable, v.writable, v.exec));
+}
+
+/// A signal whose default action is to die is about to be delivered to a
+/// handler the process installed.  A contained fault — NSS/Gecko converting
+/// `SIGSEGV` into a channel error — never becomes a process exit, so this is
+/// the only kernel-visible evidence that the child faulted at all.
+pub unsafe fn lifecycle_note_handled_signal(sig: u64, handler: u64, rip: u64, code: i32) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return;
+    }
+    // Honest about what this is: the faulting address is gone by now (the
+    // handler entry has its own registers), so record the interrupted RIP the
+    // signal frame will resume at and the `si_code` that says whether the
+    // kernel raised it (SEGV_MAPERR/ACCERR, BUS_*) or a thread sent it
+    // (SI_TKILL/SI_USER), plus the handler, and let the caller correlate with
+    // the preceding `lt-diag signal`/`fault-site` line.
+    lt_diag(format_args!(
+        "signal-handled sig={} pid={} tgid={} name={} handler={:#x} interrupted_rip={:#x} code={} note=contained",
+        sig, (*t).id, (*t).tgid, lt_comm(t), handler, rip, code));
 }
 
 // ---------------------------------------------------------------------------
@@ -21248,6 +22325,26 @@ unsafe fn queue_signal_info(
     if sig == SIGKILL || kill_now {
         robust_list_cleanup(leader);
         ptrace_tracer_gone((*leader).tgid);
+        if lifecycle_diag_enabled() {
+            // SIGKILL is the one signal with no handler and no delivery
+            // record, so the sender is the only witness.  Log who asked for
+            // it and every slot about to die: a hang monitor or a failed
+            // channel that kills a content process appears here and nowhere
+            // else in the kernel's output.
+            let (from_pid, from_tgid, from_name) = {
+                let me = sched::current();
+                if me.is_null() {
+                    (0, 0, "?")
+                } else {
+                    ((*me).id, (*me).tgid, lt_comm(me))
+                }
+            };
+            lt_diag(format_args!(
+                "kill sig={} target={} tgid={} name={} from={} from_tgid={} from_name={}",
+                sig, (*leader).id, (*leader).tgid, lt_comm(leader),
+                from_pid, from_tgid, from_name));
+            lt_group_slots((*leader).tgid, (*leader).group_gen, "kill-victim", sig);
+        }
         if leader == sched::current() {
             ptrace_tracee_dead((*leader).id);
             terminate_current(sig);
@@ -21968,6 +23065,11 @@ unsafe fn do_fork(
         }
     }
     cpu::restore_flags(flags);
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "fork how=fork parent={} child={} name={}",
+            (*cur).tgid, pid, lt_comm(sched::task_mut(pid).unwrap_or(core::ptr::null_mut()))));
+    }
     caller_pid as i64
 }
 
@@ -22075,6 +23177,11 @@ unsafe fn do_vfork(
             }
             sched::sleep_ms(2);
         }
+    }
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "fork how=vfork parent={} child={} name={}",
+            (*cur).tgid, pid, lt_comm(sched::task_mut(pid).unwrap_or(core::ptr::null_mut()))));
     }
     caller_pid as i64
 }
@@ -22573,6 +23680,14 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         (*cur).vfork_done = 1;
         sched::wake_sleeper((*cur).parent);
     }
+    if lifecycle_diag_enabled() {
+        // execve keeps the slot, so a content process that re-execs itself is
+        // invisible in pid/tgid terms; this line is what makes it visible.
+        lt_diag(format_args!(
+            "exec pid={} tgid={} name={} path={} entry={:#x} secure={}",
+            (*cur).id, (*cur).tgid, lt_comm(cur), path_str, img.entry,
+            secure));
+    }
     // A traced exec reports a SIGTRAP stop (PTRACE_EVENT_EXEC when the
     // TRACEEXEC option is set, otherwise a plain signal-delivery stop).
     if tracee_tracer(cur) != 0 {
@@ -22678,6 +23793,8 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
                     if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT && options & WNOWAIT == 0 {
+                    lifecycle_note_reap(tgid, ev.pid as u32, ev.code as i32,
+                                        ev.sig, "waitid");
                     sched::reap(ev.pid);
                 }
                 return 0;
@@ -22756,6 +23873,8 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT {
                     let local = ns_raw_to_local_pid(ev.pid as u32);
+                    lifecycle_note_reap(tgid, ev.pid as u32, ev.code as i32,
+                                        ev.sig, "wait4");
                     // Fold the child's final accounting into the process
                     // leader before the slot is released: `RUSAGE_CHILDREN`
                     // and `times(2)`'s cutime/cstime are otherwise
@@ -23179,6 +24298,18 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     let t = sched::current();
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;
+    if lifecycle_diag_enabled() && (*t).exit_sig == 0 {
+        // A fatal-signal exit already logged itself in `terminate_current`;
+        // `exit_sig != 0` is that record's marker, so this cannot attribute
+        // one crash twice.
+        lt_diag(format_args!(
+            "exit pid={} tgid={} tid={} name={} code={} sig=0 how={}",
+            (*t).id, (*t).tgid, (*t).tid, lt_comm(t), code,
+            if group { "exit_group" } else { "exit" }));
+    }
+    if group && lifecycle_diag_enabled() {
+        lt_group_slots((*t).tgid, (*t).group_gen, "group-exit", 0);
+    }
     // Robust futexes owned by this thread must be marked FUTEX_OWNER_DIED
     // while its address space is still live.
     robust_list_cleanup(t);
@@ -29317,6 +30448,28 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // offending syscall can be identified from the serial log.
     if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
         ipc_note_failure(regs.nr as u32, (-ret) as u32);
+        // After the content channel latches, every failure in the content
+        // process is printed in order with its syscall number and errno: the
+        // abort is a bare 0x80004005, so the sequence of failed calls in that
+        // window is what names the step behind it.
+        if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+            let n = IPC_TRACE_FAIL.fetch_add(1, Ordering::Relaxed);
+            if n < IPC_TRACE_FAIL_MAX {
+                unsafe {
+                    let t = sched::current();
+                    if !t.is_null() {
+                        crate::kprintln!(
+                            "ipc-diag cfail pid={} tgid={} comm={} nr={} errno={}",
+                            (*t).id, (*t).tgid,
+                            core::str::from_utf8(&(*t).name).unwrap_or("?")
+                                .trim_end_matches('\0'),
+                            regs.nr, -ret);
+                    }
+                }
+            } else if n == IPC_TRACE_FAIL_MAX {
+                crate::kprintln!("ipc-diag: content failure trace closed");
+            }
+        }
     }
     // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
     // signal before the syscall returns to user space.

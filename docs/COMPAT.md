@@ -27,7 +27,7 @@ claimed.
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
-| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
+| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The command line is **not** the blocker: with the log clip fixed, the parent logs `OpenDocument [uri=file:///disk/window-page.html]` → `TriggerRedirectToRealChannel`, and the `file` content process accepts the redirect (`OnRedirectVerifyCallback aRv=0`) before its replacement channel fails with bare `NS_ERROR_FAILURE` (`ShutdownListeners status=80004005`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -397,47 +397,58 @@ this further and **retract "the content process is idle and blocked"**:
   cannot be made to build its own list, and it does complete the handshake
   anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
 
-**CORRECTION (2026-11-27): the "navigation never reaches a content process"
-claim above was a log-clipping artifact, not a measurement.**  The harvested
-per-process Gecko logs are truncated by the harness, and the truncation cut
-out exactly the navigation-evidence lines.  The unclipped serial log shows the
-real chain, and it exonerates the parent entirely:
+**Decisive measurement (2026-11-26, corrected 2026-11-27): the navigation DOES
+reach the content process, and the failure is in the child's replacement-channel
+setup after a successful redirect.**  An earlier revision of this section said
+"the parent log contains zero occurrences of the URL, so the navigation never
+reaches any content process".  That was a **harness artefact, not a
+measurement**: `clip_log()` in `tests/firefox/firefox_test.py` kept only a
+400 KB head and a 40 KB tail of each per-process `MOZ_LOG` body, and the
+parent's document-load lines sit at about byte 907,000 of a ~1.53 MB log, so
+the clip deleted exactly the lines being looked for.  The raw serial
+transcript from that same run — every byte Gecko's `cat` wrote — contains 24
+occurrences of `window-page`, 9 `OpenDocument` lines and 70
+`DocumentLoadListener` lines.  `clip_log()` now retains every
+navigation-evidence line from the omitted middle (see `GFX_LOG_EVIDENCE`), and
+the report records per-process counters under `gfx_navigation`;
+`tests/firefox/log_evidence_test.py` locks both in on the host.
 
-```
-DocumentLoadListener OpenDocument uri=file:///disk/window-page.html
-ProcessIsolation MaybeTriggerProcessSwitch ... browserid=9
-ProcessIsolation Using IsolationBehavior File for file:///disk/window-page.html
-DocumentLoadListener TriggerRedirectToRealChannel
-RedirectToRealChannelFinished aRv=80004005
-```
+With the unclipped transcript, the parent-side chain is complete and correct:
 
-and in the real `file:// Content` child (its own process, `processType:
-"file"`, `Seccomp: 2`, e10s on):
+* `DocumentLoadListener [..] OpenDocument [uri=file:///disk/window-page.html]`
+* `ProcessIsolation DocumentLoadListener MaybeTriggerProcessSwitch [.. uri=file:///disk/window-page.html ...]`
+* `IsolationBehavior File` / `Selecting specific remote type (file)` /
+  `Process Switch Abort: type (file) is compatible` — the tab is already in a
+  `file` content process, so no process switch is needed.
+* `DocumentLoadListener::TriggerRedirectToRealChannel [.. aDestinationBrowsingContext=a aDestinationProcess=-1]`
+* `DocumentLoadListener RedirectToRealChannelFinished [.. aRv=80004005]`
 
-```
-DocumentChannel DocumentChannel ctor   uri=file:///disk/window-page.html
-DocumentChannelChild RecvRedirectToRealChannel uri=file:///disk/window-page.html
-DocumentChannelChild OnRedirectVerifyCallback aRv=0x00000000    <- child ACCEPTS
-#DebugDoContentSecurityCheck Begin ... End                     <- CSM passes
-DocumentChannel ShutdownListeners status=80004005
-DocLoader OnStopRequest status=0x80004005 NS_ERROR_FAILURE
-```
+and the child (a real `file:// Content` process, `Seccomp: 2`) receives it:
 
-`nsStreamPump`/`nsPipe` still never fire **in that child**, so its channel
-pipeline never starts — but the child *does* receive the document, accepts the
-redirect and passes the content-security check.  The failure is inside the
-child's replacement-channel setup after `OnRedirectVerifyCallback`, in
-`redirectChannel->AsyncOpen()` (`DocumentChannelChild.cpp`,
-`netwerk/base/nsBaseChannel.cpp::AsyncOpen` -> `BeginPumpingData`), not in
-parent navigation, session restore, `-url` handling, process isolation or
-remote-type selection.  `nsFileChannel` never appears in the log at all, and no
-`StreamTrans`/pump work is ever queued for the fixture.
+* `DocumentChannel ctor [.. uri=file:///disk/window-page.html]`
+* `DocumentChannelChild RecvRedirectToRealChannel [.. uri=file:///disk/window-page.html]`
+* `DocumentChannelChild OnRedirectVerifyCallback [.. aRv=0x00000000]` — the
+  redirect verify callback **succeeds**.
+* `DocumentChannel ShutdownListeners [.. status=80004005]`
+* `DocLoader OnStopRequest[..](documentchannel:file:///disk/window-page.html) status=2147500037`
+  (`2147500037 == 0x80004005`, `NS_ERROR_FAILURE`),
+  `mDocumentOpenedButNotLoaded=false`.
 
-Two earlier conclusions in this section were wrong for the same reason (a
-clipped log): the parent does mention the URL, and the content log is not
-limited to the extension background pages.  The parent-side candidates below
-were still correctly eliminated, but for the record the failure is
-child-side.
+So the command line/tab-creation path is **not** the blocker: the URI is
+parsed, the tab is created from it, process selection agrees, and the child
+accepts the redirect.  The failure is the child's *replacement* channel — the
+real `nsIChannel` opened after `RecvRedirectToRealChannel` — which returns bare
+`NS_ERROR_FAILURE` before any `nsStreamPump`/`nsPipe` line (both are still
+zero), i.e. inside `BeginPumpingData`/`OpenContentStream` rather than in the
+async-copy stage.  The kernel `open` trace agrees: the only process that ever
+opened `/disk/window-page.html` in the traced run is the **parent's**
+`StreamT~ns` thread (`ipc-diag open pid=58 tgid=3 name=StreamT~ns #125
+path=/disk/window-page.html`), never the content process, so the child's
+replacement channel fails before it reaches the file.
+
+That also explains why every fix aimed at the child's *renderer* (viewport
+size, fonts, sync IPC, shared memory) changed nothing: the child never gets a
+document to render.
 
 Two parent-side candidates were tested and **eliminated** by A/B:
 
@@ -473,6 +484,14 @@ Two parent-side candidates were tested and **eliminated** by A/B:
   Places therefore now opens cleanly, and the pixel proof is unchanged: the
   same 0 red/green/blue pixels with a mapped 1128x752 toplevel.  Places is
   fixed and is **not** the cause of the blank frame.
+* **Session restore supplying the tab.**  The staged profile has no
+  `sessionstore.jsonlz4`/`recovery.jsonlz4` (only a `.keep`), sets
+  `browser.sessionstore.resume_from_crash=false` and `browser.startup.page=0`,
+  and the unclipped transcript shows the tab's document load naming the
+  fixture URI directly in `DocumentLoadListener OpenDocument`, so the startup
+  tab comes from the command line, not from restored history.  This matters
+  because a URL visible in the URL bar is otherwise ambiguous between "a fresh
+  load was requested" and "restored history is being shown".
 * **A missing or unopenable file.**  The content process's failed `openat`
   calls are only benign ENOENTs: `/proc/self/cgroup`,
   `/sys/devices/system/cpu/{possible,present}`,
@@ -485,11 +504,227 @@ A kernel-side contributor was found and fixed on the way: `prctl` rejected
 the exact code the load aborts with.  Implementing it did not make the gate
 pass, so it is merged on its own merit, not as the fix.
 
+#### The child's side of the replacement channel (kernel IPC trace)
+
+The Gecko log names the abort but not what the child did about it, because
+`MessageChannel` logs only send/receive sequence numbers.  The payload-marker
+and channel-window trace in `kernel/src/linux.rs` answer it at the syscall
+level (opt-in: `FERRUM_FIREFOX_PAGE_IPCDIAG=1` -> `FERRUM_LINUX_IPC_DIAG=1`;
+off by default, set by no gate).
+
+Process inventory for a failing multi-process run (`ipc-diag proc`, one line
+per live Linux thread group, leader `comm` is Gecko's remote type):
+
+| tgid | leader name | threads | role |
+|---|---|---|---|
+| 2 | `/disk/bin/wayland-shipped` | 1 | compositor |
+| 3 | `/disk/bin/moz-launch` (argv tail `file:///disk/window-page.html`) | 60 | browser parent |
+| 41 | `WebExtensions` | 26 | extension content process |
+| 46 | `Socket Process` | 5 | socket process |
+| 53 | `forkserver` | 1 | forkserver |
+| 65 | `RDD Process` | 3 | RDD |
+| **73** | **`file:// Content`** | **17** | **the document's content process, `Seccomp: 2`, `NoNewPrivs: 1`** |
+| 115 | `MainThread` | 6 | late utility |
+
+So the parent **does** construct the browser child for the `file://` remote
+type and the URI **does** cross the channel.  Counted in the bytes the kernel
+copies into the peer's receive queue (`ipc-diag needles`, whole run, both
+directions): `window-page=20`, `file://=37`, `about:blank=84`,
+`moz-extension=167`.  Per thread group (`ipc-diag fx`): parent `tgid=3`
+sent 3 / received 7, content `tgid=73` sent 7 / received 3, on the same
+endpoint pair (`send_sock=26 recv_sock=26` in the parent's table,
+`send_sock=27 recv_sock=27` in the child's — the two ends of one socketpair).
+
+The first fixture message is the document handoff:
+
+```
+ipc-diag fx payload sendmsg role=parent pid=3  tgid=3  sock=26 bytes=596
+    hits: window-page=1 file://=7 ... text="...file:///disk/window-page.html..."
+ipc-diag fx payload recv    role=child  pid=77 tgid=73 sock=27 bytes=596
+    hits: window-page=2 ...      text="...file:///disk/window-page.html..."
+```
+
+What the child sends back in the abort window is the decisive measurement.
+Between `RecvRedirectToRealChannel` / `OnRedirectVerifyCallback aRv=0x00000000`
+(child **accepts**) and `ShutdownListeners status=80004005`, the child sends
+**zero** messages and receives **zero** messages beyond the redirect itself.
+Its entire run contains two synchronous sends, both before the navigation and
+both answered:
+
+```
+Child 73: D/ipc Send seqno=-3 ... Got reply msgName=PWebRenderBridge::Msg_EnsureConnected latency=147ms
+Child 73: D/ipc Send seqno=-9 ... Got reply msgName=PCompositorBridge::Msg_FlushRendering  latency=225ms
+```
+
+There is no request for a file descriptor, a MIME registration, a permission
+or a URI, no pending sync message and no reply that fails to arrive.  The
+child's failed-syscall histogram in that window is empty of anything related
+to the document (`ipc-diag cfail`; the pre-existing benign ENOENT set is
+`/proc/self/cgroup`, `/sys/devices/system/cpu/{possible,present}`,
+`gdk-pixbuf` loaders cache, `/dev/shm/dummy`), and the child never opens
+`/disk/window-page.html` at all — `nsStreamPump` and `nsPipe` are zero in the
+child, 11,194 lines in the parent.
+
+That combination localises the failure precisely: the child accepts the
+redirect, then fails *synchronously and locally* while constructing its
+replacement `nsIChannel` — before it issues any IPC and before it opens the
+file.  It is not waiting for the parent, and the parent is not withholding
+anything.
+
+**The failing step, named from the interaction of the two processes' logs.**
+`DocumentChannel` logging is enabled at five modules, and the parent-side
+`DocumentLoadListener` lines for the fixture are:
+
+```
+61589 RedirectToRealChannel  (this=7eeea002b8c0)
+61598 TriggerRedirectToRealChannel aDestinationBrowsingContext=a aDestinationProcess=-1
+61600 RedirectToRealChannel [this=7eeea002b8c0] aRedirectFlags=4, aLoadFlags=3d0004
+62278 RedirectToRealChannelFinished [aRv=80004005]
+62279 FinishReplacementChannelSetup [aResult=80004005]
+```
+
+and the child reports the same status at line **19835**, i.e. ~42,000 parent
+log lines *before* the parent learns it.  The status therefore originates in
+the child and travels back over the channel; the parent's
+`RedirectToRealChannelFinished aRv` is a received result, not a local failure.
+
+The distinguishing difference from the eight redirects that succeed in the
+same run is mechanical and exact:
+
+| Redirect | `FinishReplacementChannelSetup` | `ResumeSuspendedChannel` |
+|---|---|---|
+| 8 extension `moz-extension://` pages | `aResult=0` | called, 1:1 |
+| 1 `file:///disk/window-page.html` | `aResult=80004005` | **never called** |
+
+and for the fixture only, a `RemoteLzyStream` actor is created
+(`Parent 3: RemoteLzyStream` appears at 61604–61608, immediately after
+`RedirectToRealChannel` at 61600) while the parent's `nsInputStreamPump` is
+resumed at 61603 — i.e. the parent is ready to feed the replacement channel —
+and then nothing further happens on that listener until the child's error
+arrives.  So the parent had already set up the remote-stream half of
+`FinishReplacementChannelSetup` and then had no document bytes to deliver
+until the error completed the load.  (That the parent is *blocked on a child
+reply* is the consistent reading of this sequence, not a separately measured
+fact: the reply itself is not logged.)
+
+The remaining defect is inside the child's own channel setup
+(`DocumentChannelChild::RecvRedirectToRealChannel` ->
+`FinishReplacementChannelSetup` -> first `AsyncOpen`), which is where a
+`nsIFileChannel`/`nsFileChannel` construction or a `LoadInfo`/`nsresult`
+mapping would return a bare `0x80004005`.  A child-side diagnostic (not
+another parent-side routing A/B) is what the next attempt needs; the kernel
+trace already rules out the parent, the channel's existence, the sandbox, and
+a syscall/errno cause in the child's abort window.
+
+The single-process diagnostic (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, never a
+gate pass) paints the same fixture (47,388 red / 47,256 green / 62,728 blue
+pixels, committed in `tests/firefox/evidence-2026-11-25-sandbox/`).  In that
+configuration there is **no content process at all** (`SANDBOX-PROC` count 0,
+`MOZ-LAUNCH-SANDBOX content=disabled e10s=disabled`), so no replacement
+channel, no cross-process redirect and no `DocumentChannelChild` exist: the
+document channel runs in the parent, where its `nsFileChannel` construction
+succeeds.  That is why the same code path paints in-process and dies
+out-of-process, and it means a child-side diagnostic (not another parent-side
+routing A/B) is what the next attempt needs.
+
+A **harness** contributor was also found and fixed: the shared Firefox bundle
+cache (`compat/firefox/cache`) is written by every live run, and a running
+Firefox creates its update-staging directory `updated/` (a full second copy of
+the bundle) plus `updates/`, `.parentlock`, `active-update.xml` and
+`updates.xml` inside it.  `make_image.py`'s bundle walk picked those up, so the
+window image grew a duplicate `/firefox` and the build aborted with a racing
+`FileNotFoundError` when a file vanished mid-walk.  The walk now prunes exactly
+that runtime state and is verified to yield **exactly** the pinned tarball's 51
+files; `tests/firefox/bundle_walk_test.py` is the host regression test.
+
+**Lifecycle/crash measurement (2026-11-27): no content process faults, is
+killed, exits or is respawned in the handoff window.**  The parent and child
+document-channel chain above leaves one possibility open that no sampled
+descriptor probe can rule out: the `file:// Content` child accepts the redirect,
+then fails its replacement channel with bare `NS_ERROR_FAILURE` and never pumps
+a stream — exactly the observable shape of *contained* fault (a `SIGSEGV`/
+`SIGBUS`/`SIGILL` that Gecko's own handler converts into a channel error
+instead of a crash) or of a hang monitor killing and replacing the child.  Both
+were tested directly.
+
+A bounded kernel lifecycle trace (`FERRUM_LINUX_LIFECYCLE_DIAG=1`, or the wider
+`FERRUM_LINUX_IPC_DIAG=1` which arms it as a superset;
+`kernel/src/linux.rs`, off by default, no gate sets it) records spawn/fork/exec/
+`PR_SET_NAME` rename/exit/signal/fault-site/kill/reap and a 20 s per-process
+census.  Measured on the default multi-process, level-3 launch over the full
+page window (`FERRUM_FIREFOX_PAGE_IPCDIAG=1`, ~231 s of guest uptime,
+`/tmp/ffx2-crash/build/firefox-window-page-bios.log`):
+
+| Question | Measured answer |
+|---|---|
+| content leader pid over the whole run | **one** pid (83), first seen `t=130780` as `Web Content`, renamed `file:// Content`, still the same pid at the last census `t=230795` |
+| content-process `exit` records | **none** (every `exit` record names a thread of the UI, socket, RDD or forkserver groups, or `linux-vfork`; none names a `Content` leader) |
+| content-process `kill` / `kill-victim` records | **none** (only non-content groups appear) |
+| content-process `reap` records | **none** — the parent never collected a dead content child, so it had nothing to notice |
+| content-process `signal` / `fault-site` records | **none** |
+| fault records anywhere in the window | one `SIGSEGV` (`t≈150782`) in **`WebExtensions`** (pid 33), `rip=0x7effc3e2ce45`, `#PF error=0x7` `cr2=0x0`, `libxul.so` fileoff `0x6f1de45` |
+| hang monitor | `ProcessHangMon` threads exist in both the UI (`pid=79 tgid=33`) and content (`pid=99 tgid=83`) groups, both `seccomp=2 nnp=1`, but no kill or replacement followed |
+| content group CPU across censuses | 3,736 → 9,718 → 9,782 → 10,907 → 10,918 → 12,112 ticks (idle-with-timeouts, matching the retracted "spinner" reading) |
+
+That single `SIGSEGV` is the known **noise** fault, not the page-gate cause: it
+is `MOZ_CRASH_UNSAFE` on the "unable to find a usable font" path
+(`gfxFontGroup::GetDefaultFont`), it occurs in `WebExtensions` in **PASS** runs
+as well (`tests/firefox/evidence-2026-11-25-sandbox/window-map.log`), and the
+shipped binary resolves the instruction unambiguously.  `objdump` on
+`compat/firefox/cache/firefox/libxul.so` (`.text` vaddr `0x33a8c80` / file
+offset `0x33a7c80`, so `fileoff = vaddr - 0x1000`) puts fileoff `0x6f1de45` at
+vaddr `0x6f1ee45`, the last instruction before `call abort@plt` in the function
+spanning vaddr `0x6f1ea10..0x6f1ee4e` (fileoff `0x6f1da10..0x6f1de4e`, from the
+`.eh_frame` FDE table — the bundle ships no symtab):
+
+```
+6f1ee36: mov 0x44de1db(%rip),%rax      # b3fd018
+6f1ee3d: mov %r14,(%rax)
+6f1ee40: mov $0x928,%eax
+6f1ee45: mov %rax,(%r12)               <-- #PF here, %r12=0 (cr2=0)
+6f1ee49: call ae8af00 <abort@plt>
+```
+
+with the format string at vaddr `0xe452e5` = `"unable to find a usable font
+(%.220s)"`.  The kernel's pre-existing `[user fault]` dump independently
+confirms it (`r12=0x0`, `cr2=0x0`), so this is a null store in `MOZ_CRASH`, and
+it happens in the extension process, not the renderer.
+
+Limits of this measurement, stated plainly: the trace proves *absence of
+kernel-visible* delivery, exit, kill and reap.  It cannot prove the absence of
+a fault that a user-mode guard page or a signal handler never surfaces to the
+kernel at all (no hardware watchpoints were used), and `SIGSEGV` blocked in the
+census masks shows the process's *blocked* mask, not a delivered one.  What it
+does establish is the negative the investigation needed: the child that
+accepted the document was **not** crashed, killed, replaced, or reaped, and the
+parent had no child death to notice — so the `NS_ERROR_FAILURE` is returned by
+the child's own code path, not produced by the kernel tearing the process down.
+
+One adjacent observation, recorded so it is not mistaken for the cause: the
+final census (`t=230795`, after the 180 s pixel deadline had already expired
+and the harness was collecting evidence) shows the content leader with
+`pending=0x40000000` = a **blocked** `SIGSYS`, i.e. a seccomp `TRAP` verdict
+raised in software and never delivered because the group's mask blocks it.
+Its `blocked` mask also evolved during the run (`0xfffffffe3ffbfeff` →
+`0xfffffffefffbfeff` at `t=150782` → `0xfffffffe7ffbfeff` at the end), which is
+Gecko's own sandbox thread bookkeeping.  This is *not* the handoff cause: it
+appears only in the last sample, long after the page proof failed, and no
+content fault, exit or channel error precedes it.  It is a real gap in the way
+this kernel reports seccomp traps (Linux raises `SIGSYS` on the trapping
+thread regardless of that thread's mask; here it is queued to the leader where
+a blocked bit can sit undelivered), but it belongs to a separate lane.
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
 document-`open` traces and the per-thread syscall park record; off by
-default), `tests/firefox/evidence-2026-11-26/`,
+default), the kernel process-lifecycle trace
+(`FERRUM_LINUX_LIFECYCLE_DIAG=1`: spawn/fork/exec/`PR_SET_NAME`/exit/signal/
+fault-site/kill/reap plus a 20 s per-process census, off by default; parsed by
+`tests/firefox/firefox_test.py` into `report["lifecycle"]`,
+`report["lifecycle_summary"]`, `report["content_pids_seen"]` and
+`report["lifecycle_verdict"]` on PASS and FAIL alike),
+`tests/firefox/evidence-2026-11-26/`,
 `tests/firefox/evidence-2026-11-26-http-ab/` (the `file://` vs `http://` and
 `separateFileUriProcess` A/B pair), and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's

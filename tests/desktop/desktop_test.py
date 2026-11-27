@@ -89,6 +89,14 @@ def make_disk(work: str) -> str:
 
     put(COMPOSITOR, "/bin/wayland-native")
     put(DESKTOP, "/bin/ferrum-desktop")
+    # Scrollback fixture: enough distinct numbered rows to fill the terminal's
+    # history well past one screenful.  `cat` of this file is typed with the
+    # real keyboard path, so the rows are produced by a real PTY application.
+    fixture = os.path.join(work, "scroll.txt")
+    with open(fixture, "w", encoding="ascii") as f:
+        for i in range(60):
+            f.write(f"SCROLL-LINE-{i:03d}\n")
+    put(fixture, "/scroll.txt")
     disk = os.path.join(work, "disk.img")
     r = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -638,6 +646,122 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         check(px, sw, sh, fx + 250, fy + 16, TITLE_ON, "terminal focused titlebar")
         check(px, sw, sh, cx + 250, cy + 16, TEXT_BG, "terminal raised above Clock")
         print("  PASS click focus/raise + real PTY shell command/output (QMP pixels)")
+
+        # --- terminal scrollback: wheel + PageUp/PageDown + snap-live ------
+        # Produce a known 60-row history *through the real PTY* (`cat` of a
+        # fixture injected by hostfs) so the expected rows are exact.  The
+        # parser's per-row log stops after 64 rows for the terminal's whole
+        # lifetime, so only the first fixture rows are asserted there; the
+        # scroll record's `top=` and `live_top=` are rebuilt from the real
+        # grid and carry the proof for the rows that scrolled into history.
+        scroll_start = len(s.serial.all)
+        type_text(s, "cat /disk/scroll.txt")
+        key_down(s, "ret")
+        key_up(s, "ret")
+        expect(s, b'text="SCROLL-LINE-005"', scroll_start, 240)
+        # 55 more rows are microseconds of PTY output but the desktop drains
+        # the master in 64 KiB polls; give the parser a couple of polls.
+        drain(s, 4.0)
+        hist = all_text(s)[scroll_start:]
+        transcript.append(hist)
+        if not re.search(rb'text="SCROLL-LINE-0', hist):
+            fail("terminal never parsed the fixture rows: " + repr(hist[-1500:]))
+
+        # Wheel up over the terminal body: the viewport must leave the prompt.
+        fx0, fy0, fw0, fh0 = fx, fy, fw, fh
+        body_x = fx0 + 60
+        body_y = fy0 + 80
+        s.activate_tablet()
+        s.tablet(body_x, body_y, out_w, out_h)
+        sleep(0.4)
+        wheel_start = len(s.serial.all)
+        s.monitor.command("mouse_move 0 0 3")
+        expect(s, b"DESKTOP-TERM-SCROLL", wheel_start, 30)
+        chunk = all_text(s)[wheel_start:]
+        mm = re.search(rb"DESKTOP-TERM-SCROLL view=(\d+) max=(\d+) at_bottom=(\d+) "
+                       rb'indicator="([^"]*)" top="([^"]*)" live_top="([^"]*)"', chunk)
+        if not mm:
+            fail("wheel did not log a scroll record: " + repr(chunk[-1200:]))
+        view, vmax, at_bottom, indicator, top, live_top = mm.groups()
+        view, vmax, at_bottom = int(view), int(vmax), int(at_bottom)
+        if view <= 0 or at_bottom != 0:
+            fail(f"wheel-up did not leave the live edge: view={view} "
+                 f"at_bottom={at_bottom}")
+        if not indicator.startswith(b"SCROLL "):
+            fail(f"scroll indicator is not a SCROLL position: {indicator!r}")
+        if b"SCROLL-LINE-0" not in top:
+            fail(f"scrollback top row is not fixture output: {top!r} "
+                 f"(live_top={live_top!r})")
+        print(f"  PASS wheel-up scrollback: view={view}/{vmax} "
+              f"indicator={indicator.decode()} top={top.decode()[:32]!r}")
+
+        # The status bar must paint the indicator, not just log it: the accent
+        # coloured `SCROLL n/m` text and the `history` tag replace the muted
+        # `live` tag, so the right-hand status strip must change pixels.
+        wait_commit(s, fsid, wheel_start, timeout=60)
+        sleep(0.3)
+        sw, sh, px_scroll = shot(s, "scroll-history")
+        changed = 0
+        for yy in range(fy0 + fh0 - 32, fy0 + fh0 - 6):
+            for xx in range(fx0 + fw0 - 200, fx0 + fw0 - 8, 2):
+                if w.pixel(px, sw, xx, yy) != w.pixel(px_scroll, sw, xx, yy):
+                    changed += 1
+        if changed == 0:
+            fail("scrolled status strip is identical to the live frame; "
+                 "SCROLL indicator was not painted")
+        print(f"  PASS SCROLL indicator painted in the status bar ({changed} samples)")
+
+        # PageUp must move further back and PageDown must return towards live.
+        pg_start = len(s.serial.all)
+        key_down(s, "pgup")
+        key_up(s, "pgup")
+        expect(s, b"DESKTOP-TERM-SCROLL", pg_start, 30)
+        mm = re.search(rb"DESKTOP-TERM-SCROLL view=(\d+) max=(\d+) at_bottom=(\d+)",
+                       all_text(s)[pg_start:])
+        if not mm:
+            fail("PageUp did not log a scroll record")
+        pg_view = int(mm.group(1))
+        if pg_view <= view:
+            fail(f"PageUp did not scroll further back ({pg_view} <= {view})")
+        print(f"  PASS PageUp scrolls back: view={pg_view} (> {view})")
+
+        # Six page-downs at `rows - 1` each must overshoot the position and
+        # clamp at the live edge, not stop short of it.
+        return_start = len(s.serial.all)
+        for _ in range(6):
+            key_down(s, "pgdn")
+            key_up(s, "pgdn")
+            sleep(0.15)
+        expect(s, b"DESKTOP-TERM-SCROLL view=0 ", return_start, 30)
+        chunk = all_text(s)[return_start:]
+        mm = re.search(rb'DESKTOP-TERM-SCROLL view=0 max=\d+ at_bottom=1 '
+                       rb'indicator="live"', chunk)
+        if not mm:
+            fail("PageDown did not return to the live edge: " + repr(chunk[-1200:]))
+        print("  PASS PageDown returns to the live edge (indicator=live)")
+
+        # Scrolled back, typing must snap forward so the user sees the echo.
+        snap_wheel = len(s.serial.all)
+        s.monitor.command("mouse_move 0 0 3")
+        expect(s, b"DESKTOP-TERM-SCROLL view=", snap_wheel, 30)
+        sleep(0.4)
+        snap_start = len(s.serial.all)
+        type_text(s, "echo snaptop")
+        key_down(s, "ret")
+        key_up(s, "ret")
+        expect(s, b"DESKTOP-TERM-LIVE reason=input", snap_start, 60)
+        expect(s, b"DESKTOP-TERM-OUT", snap_start, 60)
+        chunk = all_text(s)[snap_wheel:]
+        transcript.append(chunk)
+        if not re.search(rb"DESKTOP-TERM-SCROLL view=\d+ max=\d+ at_bottom=0", chunk):
+            fail("did not scroll back before the snap-live assertion: "
+                 + repr(chunk[-1500:]))
+        if b"DESKTOP-TERM-LIVE reason=input view=" not in chunk:
+            fail("typing while scrolled back did not snap to live: "
+                 + repr(chunk[-1500:]))
+        if b"snaptop" not in chunk:
+            fail("typed command after scrollback did not run: " + repr(chunk[-1500:]))
+        print("  PASS typing while scrolled back snaps to the live edge and runs")
 
         # --- taskbar remap raise ----------------------------------------
         start = len(s.serial.all)

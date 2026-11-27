@@ -7364,6 +7364,15 @@ impl Server {
             }
             let time = self.now_ms();
             let mut w = Writer::new(kb, 3); // wl_keyboard.key
+            // Convention: `wl_keyboard.key` is the evdev keycode, exactly as
+            // the kernel reports it in `struct input_event.code` (see
+            // `kernel/src/evdev.rs` and `user/wayland/input.rs`, which
+            // forwards `InputEvent.code` unchanged).  It is *not* the X11/XKB
+            // keycode, which is evdev + 8; the +8 offset exists only in
+            // X11/XKB clients such as libxkbcommon, which this compositor does
+            // not use.  Clients must therefore match raw numbers: `a` is 30,
+            // `q` is 16, `z` is 44.  The browser's `translate_key` is the only
+            // consumer and documents the same table.
             w.u32(serial)
                 .u32(time)
                 .u32(code as u32)

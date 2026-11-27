@@ -227,6 +227,29 @@ fn name_matches(e: &Endpoint, name: &[u8]) -> bool {
     e.namelen as usize == name.len() && e.name[..name.len()] == *name
 }
 
+/// True when some live endpoint is bound to `name`.
+///
+/// A bound AF_UNIX address is a registry entry, not a VFS node: `bind` records
+/// it in `ENDPOINTS` and nothing is created under `/run`.  A caller that waits
+/// for the socket file to appear therefore waits forever, which is how `gui`
+/// came to SIGKILL a perfectly healthy compositor.  This is the correct
+/// question to ask.  It takes the same `SOCK_LOCK` as `bind`, so the answer
+/// cannot disagree with the registry.
+pub fn name_bound(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let _g = SOCK_LOCK.lock();
+    for i in 0..MAX_ENDPOINTS {
+        if let Some(Some(e)) = unsafe { ENDPOINTS.get(i) } {
+            if e.used && e.namelen > 0 && name_matches(e, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn bind(id: u16, name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
@@ -515,6 +538,26 @@ pub fn shutdown(id: u16, how: i32) -> Result<(), i32> {
 }
 
 /// Copy of an endpoint's bound name (raw `sun_path` bytes).
+/// The endpoint id on the other side of this connection, or `None` when the
+/// socket has no peer (unconnected, or the peer has been released).  Used by
+/// the gated IPC diagnostic to trace both directions of one channel without
+/// guessing the peer's descriptor number.
+pub fn peer_endpoint(id: u16) -> Option<u16> {
+    let _g = SOCK_LOCK.lock();
+    let e = match unsafe { ENDPOINTS.get(id as usize) } {
+        Some(Some(e)) if e.used => e,
+        _ => return None,
+    };
+    let peer = if e.peer != NONE { e.peer } else { e.dgram_peer };
+    if peer == NONE {
+        return None;
+    }
+    match unsafe { ENDPOINTS.get(peer as usize) } {
+        Some(Some(p)) if p.used => Some(peer),
+        _ => None,
+    }
+}
+
 pub fn get_name(id: u16) -> Option<([u8; NAME_MAX], u8)> {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {

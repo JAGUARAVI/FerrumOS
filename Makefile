@@ -131,7 +131,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk test-sdk test-sdk-guest test-sdk-shipped \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal
 
 # ---- primary targets -----------------------------------------------------
@@ -1085,13 +1085,26 @@ test-firefox-window: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_B
 	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
 	    --evidence-dir "$${FIREFOX_WINDOW_EVIDENCE:-}"
 
+# Host-only regression test for the Gecko-log evidence pipeline used by the two
+# window stages above.  No kernel, image or QEMU: it proves that a per-process
+# MOZ_LOG clipped for the report still contains the navigation lines the
+# harness draws its conclusions from.  Cheap enough to run on every change to
+# tests/firefox/firefox_test.py.
+test-firefox-log-evidence:
+	@echo "== Firefox Gecko-log evidence pipeline (host, no QEMU)"
+	@python3 tests/firefox/log_evidence_test.py
+	@echo "== Firefox lifecycle trace parser (host, no QEMU)"
+	@python3 tests/firefox/lifecycle_test.py
+	@echo "== Firefox bundle walk (host, skips live update state)"
+	@python3 tests/firefox/bundle_walk_test.py
+
 # Opt-in local-page stage: the same non-headless Wayland path loads
 # file:///disk/window-page.html (tests/firefox/window-page.html) instead of
 # about:blank.  PASS additionally requires the three large red/green/blue
 # page blocks, the white band and dark text pixels inside the QMP-visible
 # toplevel; the chrome-only blank proof is not relaxed.  BIOS-only in this
 # milestone.  `make test-firefox-window` remains the about:blank gate.
-test-firefox-window-page: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
+test-firefox-window-page: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
 	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
 	    echo "== Firefox Wayland window page (Linux ABI): SKIP"; \
 	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
@@ -1455,6 +1468,7 @@ help:
 	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
+	@echo "  make test-firefox-log-evidence  Gecko-log evidence pipeline (host, no QEMU)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"

@@ -52,13 +52,21 @@ def build_hostfs() -> str:
     return HOSTFS
 
 
-# Directories the browser creates for itself at runtime.  They are never part
-# of the pinned tarball, but a bundle directory that has been used (or that
-# auto-updated) accumulates them: the shared cache here grew a 519 MiB
-# `updated/` staging tree, which `walk_files` injected verbatim, filled the
-# 1.5 GiB FFS2 partition and made Firefox die at startup with ENOSPC
-# (580 MiB free instead of 1124 MiB).  Ship the pinned program, not a previous
-# run's state.
+# Firefox update-staging and runtime state.  A *live* Firefox run in the shared
+# bundle (the release gate, a manual `run /disk/firefox/firefox-bin`, a parallel
+# test) creates `updated/` as a full second copy of the bundle, plus `updates/`,
+# `.parentlock`, `active-update.xml` and `updates.xml`.  None of them are in the
+# pinned tarball (checked byte-for-byte: the tarball has 51 files; these five
+# are extra), none of them belong in the image, and walking `updated/` while the
+# run is still writing duplicated ~278 MiB into `/firefox` and aborted the build
+# with a racing `FileNotFoundError` on a file that vanished mid-walk.
+# `update-settings.ini` is *shipped* and must stay.
+#
+# The same applies to the caches the browser fills in its own directory.  The
+# shared cache here once grew a 519 MiB `updated/` staging tree, which
+# `walk_files` injected verbatim, filled the 1.5 GiB FFS2 partition and made
+# Firefox die at startup with ENOSPC (580 MiB free instead of 1124 MiB).  Ship
+# the pinned program, not a previous run's state.
 BUNDLE_SKIP_DIRS = {
     "updated",          # application-update staging (full second copy)
     "updates",          # staged update archives
@@ -69,6 +77,7 @@ BUNDLE_SKIP_DIRS = {
     "startupCache",
     "__pycache__",
 }
+BUNDLE_SKIP_FILES = {".parentlock", "active-update.xml", "updates.xml"}
 
 
 def walk_files(root: str):
@@ -76,13 +85,22 @@ def walk_files(root: str):
         # Prune runtime state so a used/auto-updated cache cannot silently
         # change what the image contains.
         dirnames[:] = sorted(d for d in dirnames if d not in BUNDLE_SKIP_DIRS)
-        for name in filenames:
+        for name in sorted(filenames):
+            if name in BUNDLE_SKIP_FILES:
+                continue
             host = os.path.join(dirpath, name)
-            if os.path.islink(host):
+            link = os.path.join(dirpath, name)
+            if os.path.islink(link):
                 # Resolve symlinks (Firefox bundle has none today; libs may).
-                host = os.path.realpath(host)
-            rel = os.path.relpath(host if not os.path.islink(os.path.join(dirpath, name))
-                                  else os.path.join(dirpath, name), root)
+                host = os.path.realpath(link)
+                rel = os.path.relpath(link, root)
+            else:
+                rel = os.path.relpath(host, root)
+            # A concurrent Firefox run can delete or create a file between the
+            # directory read and the stat.  Skipping a vanished entry keeps the
+            # image build deterministic instead of aborting on a transient.
+            if not os.path.isfile(host):
+                continue
             yield host, rel
 
 
@@ -211,7 +229,14 @@ def main() -> int:
     for host, rel in walk_files(a.bundle):
         guest = "/firefox/" + rel.replace(os.sep, "/")
         inject(hostfs, fs, puts, host, guest)
-        total += os.path.getsize(host)
+        try:
+            total += os.path.getsize(host)
+        except OSError:
+            # Vanished between walk_files() and here (a concurrent live Firefox
+            # run mutated the shared bundle).  The entry was already skipped by
+            # walk_files if it was missing at yield time; this only guards the
+            # narrow window after it, and must not abort the image build.
+            pass
         n += 1
     print(f"make_image: injected Firefox bundle ({n} files, {total / 1048576:.1f} MiB)")
 

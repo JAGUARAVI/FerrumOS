@@ -591,6 +591,25 @@ impl Client {
         });
     }
 
+    /// Translate one `wl_keyboard.key` value into the browser's internal
+    /// `InputEvent`.
+    ///
+    /// Convention: the Wayland protocol defines `wl_keyboard.key` as the
+    /// **evdev keycode**, the value the kernel reports in `struct
+    /// input_event.code` -- *not* the X11/XKB `keycode`, which is evdev + 8.
+    /// `user/wayland/compositor.rs` (`keyboard_event`, the `wl_keyboard.key`
+    /// writer) forwards the kernel evdev code unchanged and logs it as
+    /// `WAYLAND-INPUT key ... code=`, and the kernel produces those values in
+    /// `kernel/src/evdev.rs` (`ps2_keycode`/`hid_keycode`).  So there is no
+    /// offset to remove here; what was wrong was the letter table below,
+    /// which assumed contiguous evdev ranges that do not exist:
+    ///   * the q-row really is 16..=25 (q w e r t y u i o p);
+    ///   * the a-row really is 30..=38 (a s d f g h j k l), but it stops at
+    ///     `l`; `; ' \`` are 39/40/41 and must not be shifted into it;
+    ///   * the z-row is **not** contiguous: z=44, x=45, c=46, v=47, b=48,
+    ///     n=49, m=50.  `44 + (k - 44)` produced `x`->`{`, `c`->`|`,
+    ///     `v`->`}`, `b`->`~`, `n`->DEL, `m`->0x80 (an internal arrow code),
+    ///     which is the reported "mistyped letters".
     fn translate_key(&mut self, evdev: u8) -> Option<crate::InputEvent> {
         let shift = self.mods & MOD_SHIFT != 0;
         let ctrl = self.mods & MOD_CTRL != 0;
@@ -611,26 +630,25 @@ impl Client {
             102 => { code = 0; scancode = 0x47; } // Home
             107 => { code = 0; scancode = 0x4f; } // End
             k => {
+                // Explicit per-key evdev -> US-layout character table.  Only
+                // the letters/digits/punctuation a URL or form field needs are
+                // listed; anything else (F-keys, keypad, media keys) returns
+                // None rather than inventing a character.
                 let (plain, shifted) = match k {
                     2 => ('1', '!'), 3 => ('2', '@'), 4 => ('3', '#'), 5 => ('4', '$'),
                     6 => ('5', '%'), 7 => ('6', '^'), 8 => ('7', '&'), 9 => ('8', '*'),
                     10 => ('9', '('), 11 => ('0', ')'),
                     12 => ('-', '_'), 13 => ('=', '+'),
-                    16..=25 => {
-                        let c = (b'q' + (k - 16)) as char;
-                        (c, c.to_ascii_uppercase())
-                    }
+                    16 => ('q', 'Q'), 17 => ('w', 'W'), 18 => ('e', 'E'), 19 => ('r', 'R'),
+                    20 => ('t', 'T'), 21 => ('y', 'Y'), 22 => ('u', 'U'), 23 => ('i', 'I'),
+                    24 => ('o', 'O'), 25 => ('p', 'P'),
                     26 => ('[', '{'), 27 => (']', '}'),
-                    30..=38 => {
-                        let c = (b'a' + (k - 30)) as char;
-                        (c, c.to_ascii_uppercase())
-                    }
-                    39 => (';', ':'), 40 => ('\'', '"'), 41 => ('`', '~'),
-                    43 => ('\\', '|'),
-                    44..=50 => {
-                        let c = (b'z' + (k - 44)) as char;
-                        (c, c.to_ascii_uppercase())
-                    }
+                    30 => ('a', 'A'), 31 => ('s', 'S'), 32 => ('d', 'D'), 33 => ('f', 'F'),
+                    34 => ('g', 'G'), 35 => ('h', 'H'), 36 => ('j', 'J'), 37 => ('k', 'K'),
+                    38 => ('l', 'L'),
+                    39 => (';', ':'), 40 => ('\'', '"'), 41 => ('`', '~'), 43 => ('\\', '|'),
+                    44 => ('z', 'Z'), 45 => ('x', 'X'), 46 => ('c', 'C'), 47 => ('v', 'V'),
+                    48 => ('b', 'B'), 49 => ('n', 'N'), 50 => ('m', 'M'),
                     51 => (',', '<'), 52 => ('.', '>'), 53 => ('/', '?'),
                     _ => return None,
                 };
@@ -648,6 +666,7 @@ impl Client {
             push_u32(&mut s, code as u32);
             s.push_str(" mods=");
             push_u32(&mut s, self.mods);
+            s.push_str(" conv=evdev");
             s
         }.into_bytes());
         Some(crate::InputEvent {
