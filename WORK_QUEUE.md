@@ -190,10 +190,17 @@ setup failure** (`docs/COMPAT.md` carries the transcripts):
    `wm_capabilities` and `wl_surface.enter/leave` are implemented and gated;
    recorded as protocol progress, not as a Firefox fix.
 
-Remaining target: the child's own `RecvRedirectToRealChannel` →
-`FinishReplacementChannelSetup` → first `AsyncOpen`, before any IPC. Ten parallel investigations were commissioned. Acceptance:
-`make test-firefox-window-page` passes with real page pixels, content sandbox
-level 3 still on, e10s on, and no single-process fallback in the passing path.
+**Current state (T104/T105 merged).** The named root cause is fixed: the
+`SECCOMP_RET_TRAP` frame is now a real Linux `rt_sigframe` with a
+`ucontext_t`, `encode_siginfo` writes the `_sigsys` union selected by signal
+(not `si_code`, where `SYS_SECCOMP == CLD_EXITED == 1` collided), and a trap
+is delivered to the trapping thread with a per-thread SIGSYS intent. The host
+oracle and the guest `make test-seccomp-thread` gate pass. The pixel gate has
+**not yet produced a verdict on the merged tree**: one run was killed by host
+memory pressure during the image build, and the independent Firefox lane is
+running its own gate. The decisive command remains
+`make test-firefox-window-page` with real page pixels, content sandbox level 3
+still on, e10s on, and no single-process fallback in the passing path.
 
 ## 6. Known problems the reviewer did not fix — **TODO**
 
