@@ -1089,7 +1089,13 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         if b"WL-CALLBACK" not in first:
             raise Fail("client one did not receive frame callback")
         # wl_surface.enter must reach a mapped surface, naming the wl_output
-        # object the client bound.
+        # object the client bound.  The event is emitted from the compositor's
+        # map path and the client prints it as soon as it is dispatched, which
+        # can land just after the shell prompt; read forward for it instead of
+        # depending on how the serial reads happen to batch.
+        if b"WL-SURFACE-ENTER output=" not in first:
+            first += s.serial.read_until(b"WL-SURFACE-ENTER", 60)
+            transcript.append(first)
         if b"WL-SURFACE-ENTER output=" not in first:
             raise Fail("client one did not receive wl_surface.enter")
         out_obj = re.search(rb"WAYLAND-BIND client=0 name=\d+ "

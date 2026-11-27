@@ -2935,6 +2935,15 @@ static int probe_mode(struct client *c, const char *mode) {
             out_init(&o, pid, 9); /* set_parent_configure */
             put32(&o, 7); /* any serial; the compositor records it */
             send_out(c, &o);
+            /* Printing OK immediately would only prove the bytes left this
+               process.  A sync roundtrip proves the compositor read all three
+               requests and processed them without raising a protocol error
+               (a rejection closes the connection, so the roundtrip fails). */
+            if (roundtrip(c) != 0) {
+                printf("WL-POSITIONER-V3-FAIL no sync after v3 requests\n");
+                fflush(stdout);
+                return 4;
+            }
             printf("WL-POSITIONER-V3-OK\n");
             fflush(stdout);
             return 0;
