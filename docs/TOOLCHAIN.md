@@ -40,6 +40,7 @@ make sdk-tcc                 # the in-guest C compiler and its guest sysroot
 make test-sdk                # host: subset ELF/ABI + syscall table
 make test-sdk-guest          # BIOS+UEFI: subset samples
 make test-sdk-cc             # BIOS+UEFI: compile and run C inside the guest
+make test-sdk-full-runtime   # BIOS+UEFI: musl C/POSIX, libc++ exceptions/RTTI, pthreads
 make test-sdk-rust-std       # BIOS+UEFI: Rust std program
 make test-sdk-full           # all of the above
 ```
@@ -325,6 +326,7 @@ sources and binaries for `int $0x80`, `ld-linux`, `libc.so` and `std` symbols.
 | `make test-sdk` | host: 9 subset programs + 2 probes build, pass the guard and `validate.sh`; 7 malformed images rejected; syscall table matches the kernel |
 | `make test-sdk-guest` | BIOS+UEFI: the 9 subset programs + Linux-number negative control |
 | `make sdk-musl` | musl + libc++/libc++abi/libunwind built for the native ABI |
+| `make test-sdk-full-runtime` | BIOS+UEFI: ISO C/POSIX probe, libc++ exceptions+RTTI+containers, 4 pthreads, 4 `std::thread` |
 | `make test-sdk-cc` | BIOS+UEFI: TinyCC compiles and runs C inside the guest (3 compile+run cases, multi-file, `-c` + object link) |
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
