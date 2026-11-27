@@ -225,7 +225,9 @@ fn execute(text: &str) {
             crate::kprintln!("  chown <uid>[:<gid>] <path>  change owner (root)");
             crate::kprintln!("  write <path> <text>  write a file");
             crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
-            crate::kprintln!("  gui | desktop        start the graphical desktop");
+            crate::kprintln!("  gui | wayland        start the Wayland compositor + desktop");
+            crate::kprintln!("  gui --tiling         one-session master/stack override");
+            crate::kprintln!("  tiling on|off|status persisted layout (desktop.tiling)");
             crate::kprintln!("  run <path> [args]    run an ELF in ring 3 and wait");
             crate::kprintln!("  linux <path> [args]  run a Linux-ABI ELF and wait");
             crate::kprintln!("  linux-spawn <path> [args]  run a Linux-ABI ELF in the background");
