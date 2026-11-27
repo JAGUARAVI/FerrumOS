@@ -355,15 +355,20 @@ The user's explicit steering for this repository:
   `-fno-exceptions -fno-rtti`; Rust uses the `x86_64-ferrum.json` target
   (`panic=abort`, no red zone, large code model) and the `no_std`+`alloc`
   `ferrum` crate.  `elfguard.py` rejects anything that is not static native
-  ET_EXEC and requires every `syscall` to live in the SDK stubs.  Gates:
-  `make sdk`, `make test-sdk` (host), `make test-sdk-guest` (BIOS+UEFI).
-  The **full runtime** (`make sdk-musl`) builds musl (ISO C11/POSIX) and
-  libc++/libc++abi/libunwind against the native ABI, with exceptions, RTTI,
-  pthreads and C++ `std::thread`; **TinyCC runs inside the guest** at
-  `/disk/bin/tcc` (native ET_EXEC) with a guest sysroot at `/disk/sdkcc`, and
-  `make test-sdk-cc` compiles and runs C from the guest shell.  Non-claims:
-  Rust `std`, an in-guest C++/Rust compiler, dynamic linking/`dlopen`,
-  package-repo integration or physical-hardware validation.  The SDK's TLS sample found and fixed a
+  ET_EXEC and requires every `syscall` to live in the SDK stubs.  The **full
+  runtime** (`make sdk-musl`) vendors musl 1.2.5 (ISO C11 + POSIX) and LLVM
+  18.1.3 libc++/libc++abi/libunwind, ported to the native ABI: exceptions,
+  RTTI, pthreads, `std::thread`, `std::vector`/`string`/`map` all run on the
+  guest.  **TinyCC 0.9.28rc runs inside the guest** at `/disk/bin/tcc` (523 KB
+  static native ET_EXEC) with a guest sysroot at `/disk/lib/tcc`;
+  `make test-sdk-cc` compiles and runs C from the guest shell on BIOS + UEFI.
+  **Rust `std`** builds for a second `os=linux, env=musl` cfg target whose
+  libc calls still land in the musl port (`make test-sdk-rust-std`).  Gates:
+  `make sdk`, `make test-sdk` (host), `make test-sdk-guest` (BIOS+UEFI),
+  `make sdk-musl`, `make test-sdk-cc`, `make test-sdk-rust-std`,
+  `make test-sdk-full`.  Non-claims: an in-guest C++/Rust compiler, dynamic
+  linking/`dlopen` for the musl runtime, package-repo integration or
+  physical-hardware validation.  The SDK's TLS sample found and fixed a
   kernel gap: `map_tls` left the thread-pointer page itself unmapped, which
   broke `mov %fs:0`-style TLS access (clang large code model).  See
   `docs/TOOLCHAIN.md`.

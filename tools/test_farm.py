@@ -271,6 +271,14 @@ def sync_remote(host: Host, image: Path) -> None:
          f"{host.ssh}:{work}/build/"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode != 0:
+        # Some filesystems return ENODATA for a sparse hole when rsync uses
+        # SEEK_HOLE.  Retry without --sparse: it reads the holes as zeroes and
+        # still transfers the same image.
+        p = subprocess.run(
+            ["rsync", "-az", "--checksum", str(image),
+             f"{host.ssh}:{work}/build/"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
         raise RuntimeError(f"rsync {image} failed: {p.stderr.strip()[-300:]}")
 
 
