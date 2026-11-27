@@ -17,7 +17,14 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
+
+/* `SECCOMP_RET_TRAP` payload coverage needs REG_* and `siginfo_t.si_call_addr`
+ * (glibc >= 2.17).  Both come from <ucontext.h>/<signal.h> with _GNU_SOURCE. */
+#ifndef AUDIT_ARCH_X86_64
+#define AUDIT_ARCH_X86_64 0xC000003Eu
+#endif
 
 #ifndef SYS_seccomp
 #define SYS_seccomp 317
@@ -538,6 +545,87 @@ static void sigsys_handler(int sig) {
     trap_seen = 1;
 }
 
+static volatile int trap_code = -1, trap_errno = -1, trap_syscall = -1;
+static volatile unsigned trap_arch;
+static volatile unsigned long trap_call_addr, trap_uc_ip;
+static volatile int trap_uc_nr = -1;
+
+/*
+ * The trap that matters: a `SECCOMP_RET_TRAP` filter carries a 16-bit
+ * `SECCOMP_RET_DATA` payload, and Linux delivers it as `si_errno` together
+ * with `si_code = SYS_SECCOMP` and `_sifields._sigsys = {call_addr, syscall,
+ * arch}`.  Gecko's content sandbox (Chromium's `Trap::SigSys`) rejects a
+ * SIGSYS whose `si_errno` is not a positive trap id, so a kernel that only
+ * raises the signal without the payload silently turns every brokered
+ * syscall into an errno the caller cannot interpret -- in Gecko's case bare
+ * `NS_ERROR_FAILURE` (0x80004005), which is what a `file://` document load
+ * dies with.
+ *
+ * The older check above (plain `sa_handler`, no `SA_SIGINFO`) could not see
+ * any of that, so it passed on a kernel that never filled the payload in.
+ */
+static void sigsys_info_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    trap_seen = 1;
+    trap_code = info->si_code;
+    trap_errno = info->si_errno;
+    trap_syscall = info->si_syscall;
+    trap_arch = info->si_arch;
+    trap_call_addr = (unsigned long)info->si_call_addr;
+    if (ctx) {
+        ucontext_t *uc = (ucontext_t *)ctx;
+        trap_uc_ip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+        trap_uc_nr = (int)uc->uc_mcontext.gregs[REG_RAX];
+    }
+}
+
+/* Chromium numbers its traps from 1; 7 is representative and non-zero. */
+#define TRAP_PAYLOAD 7u
+
+static void test_filter_trap_payload(void) {
+    pid_t p = fork();
+    if (p == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sigsys_info_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSYS, &sa, NULL) != 0) _exit(85);
+        static const struct sock_filter f[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | TRAP_PAYLOAD),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        if (install_filter(f, 4) != 0) _exit(86);
+        errno = 0;
+        (void)syscall(SYS_getpid);
+        if (!trap_seen) _exit(87);
+        /* Linux: si_errno carries the filter's SECCOMP_RET_DATA. */
+        if (trap_errno != (int)TRAP_PAYLOAD) _exit(88);
+        if (trap_code != 1 /* SYS_SECCOMP */) _exit(89);
+        if (trap_syscall != SYS_getpid) _exit(90);
+        if (trap_arch != AUDIT_ARCH_X86_64) _exit(91);
+        /* The siginfo and the ucontext must describe the same syscall. */
+        if (trap_call_addr == 0 || trap_call_addr != trap_uc_ip) _exit(92);
+        if (trap_uc_nr != SYS_getpid) _exit(93);
+        _exit(0);
+    }
+    CHECK(p > 0, "trap payload fork");
+    if (p > 0) {
+        int st = 0;
+        CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+              "SECCOMP_RET_TRAP siginfo carries the filter payload");
+        if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+            printf("     trap payload child exit=%d "
+                   "code=%d errno=%d syscall=%d arch=0x%x\n",
+                   WEXITSTATUS(st), trap_code, trap_errno, trap_syscall,
+                   trap_arch);
+        }
+    }
+    puts("SECCOMP-FILTER-TRAP-PAYLOAD-OK");
+}
+
 static void test_filter_trap(void) {
     pid_t p = fork();
     if (p == 0) {
@@ -554,7 +642,17 @@ static void test_filter_trap(void) {
         };
         if (install_filter(f, 4) != 0) _exit(81);
         errno = 0;
-        if (syscall(SYS_getpid) != -1 || errno != ENOSYS) _exit(82);
+        long rc = syscall(SYS_getpid);
+        /*
+         * Linux hands the trap handler the interrupted register state, so the
+         * syscall never returns: RAX still holds the syscall number at handler
+         * entry, and only the handler's `rt_sigreturn` value becomes the
+         * result.  This probe's handler is a plain `sa_handler` and does not
+         * touch the ucontext, so the syscall stays "not performed" and the
+         * observable result is the syscall number itself (NOT -ENOSYS, which
+         * only an `errno` filter or a handler that writes RAX produces).
+         */
+        if (rc != (long)SYS_getpid) _exit(82);
         if (!trap_seen) _exit(83);
         static const char msg[] = "SECCOMP-FILTER-TRAP-OK\n";
         long w = syscall(SYS_write, 2, msg, sizeof(msg) - 1);
@@ -564,7 +662,7 @@ static void test_filter_trap(void) {
     if (p > 0) {
         int st = 0;
         CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "SECCOMP_RET_TRAP delivers SIGSYS and returns ENOSYS");
+              "SECCOMP_RET_TRAP delivers SIGSYS with the syscall still pending");
     }
     puts("SECCOMP-FILTER-TRAP-OK");
 }
@@ -723,6 +821,7 @@ int main(int argc, char **argv) {
     test_filter_arch();
     test_filter_kill();
     test_filter_trap();
+    test_filter_trap_payload();
     test_filter_inherit();
     test_filter_exec();
     test_filter_stack();
