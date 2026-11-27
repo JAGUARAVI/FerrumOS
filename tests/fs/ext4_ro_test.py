@@ -18,13 +18,18 @@ kernel's own idea of what it wrote.  Three images are attached:
 The guest mounts each read-only, runs `/bin/ext4probe`, and the test then
 compares the guest's `EXT4PROBE-STATFS` totals against `dumpe2fs`.  Every
 mutator (unlink/rmdir/mkdir/rename/link/symlink/chmod/chown/open-for-write/
-write_file) must return the exact `EROFS` errno, and a writable mount request
-must be refused before the mount entry exists.  The boot image's sha256 is
-checked before and after to prove the test never wrote it.
+write_file) must return the exact `EROFS` errno while the mount is read-only.
+The boot image's sha256 is checked before and after to prove the test never
+wrote it.
 
-Non-claims: no journal replay (`RECOVER` volumes are refused), no write path,
-no xattrs/ACLs, no htree index use, no inline data, no bigalloc, no
-encrypted/casefolded volumes.
+ext4 itself has a write path since T109, so this gate also mounts the fixture
+read-write once and back to read-only; the full write matrix (create/write/
+truncate/rename/unlink/mkdir, ENOSPC, `e2fsck`/`debugfs` oracles) is covered by
+`tests/ext4/ext4_rw_test.py`.
+
+Non-claims: no journal replay (journaled/`RECOVER` volumes are refused for a
+writable mount), no xattrs/ACLs, no htree index use, no inline data, no
+bigalloc, no encrypted/casefolded volumes.
 """
 
 import hashlib
@@ -409,11 +414,19 @@ def main() -> int:
                         f"ext4 free_bytes {m.group(1)} implausible against "
                         f"dumpe2fs {want_free}")
 
-            # A writable request must be refused before a mount entry exists.
+            # ext4 has a write path now (T109), so a writable mount must be
+            # accepted rather than refused.  Exercise it and hand the mount
+            # back read-only for the read checks below; the full write matrix
+            # (create/write/truncate/rename/unlink/mkdir, ENOSPC, e2fsck and
+            # debugfs oracles) is covered by tests/ext4/ext4_rw_test.py.
+            out = cmd("umount /mnt/ext4")
+            expect(failures, out, "unmounted", "ext4 unmount before rw mount")
             out = cmd("mount ext4 ata0s /mnt/ext4rw rw")
-            if "ro" in out and "ext4, rw" in out:
-                failures.append(f"writable ext4 mount was accepted:\n{out[-500:]}")
-            expect(failures, out, "ReadOnly", "writable ext4 mount refusal")
+            expect(failures, out, "ext4, rw", "writable ext4 mount accepted")
+            out = cmd("umount /mnt/ext4rw")
+            expect(failures, out, "unmounted", "writable ext4 unmount")
+            out = cmd("mount ext4 ata0s /mnt/ext4 ro")
+            expect(failures, out, "ext4, ro", "ext4 remounted read-only")
 
             # ---- ext2 (1 KiB blocks, indirect map) ------------------------
             out = cmd("mount ata1m /mnt/ext2 ro")   # auto-detect, no -t
