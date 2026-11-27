@@ -613,11 +613,94 @@ window image grew a duplicate `/firefox` and the build aborted with a racing
 that runtime state and is verified to yield **exactly** the pinned tarball's 51
 files; `tests/firefox/bundle_walk_test.py` is the host regression test.
 
+**Lifecycle/crash measurement (2026-11-27): no content process faults, is
+killed, exits or is respawned in the handoff window.**  The parent and child
+document-channel chain above leaves one possibility open that no sampled
+descriptor probe can rule out: the `file:// Content` child accepts the redirect,
+then fails its replacement channel with bare `NS_ERROR_FAILURE` and never pumps
+a stream — exactly the observable shape of *contained* fault (a `SIGSEGV`/
+`SIGBUS`/`SIGILL` that Gecko's own handler converts into a channel error
+instead of a crash) or of a hang monitor killing and replacing the child.  Both
+were tested directly.
+
+A bounded kernel lifecycle trace (`FERRUM_LINUX_LIFECYCLE_DIAG=1`, or the wider
+`FERRUM_LINUX_IPC_DIAG=1` which arms it as a superset;
+`kernel/src/linux.rs`, off by default, no gate sets it) records spawn/fork/exec/
+`PR_SET_NAME` rename/exit/signal/fault-site/kill/reap and a 20 s per-process
+census.  Measured on the default multi-process, level-3 launch over the full
+page window (`FERRUM_FIREFOX_PAGE_IPCDIAG=1`, ~231 s of guest uptime,
+`/tmp/ffx2-crash/build/firefox-window-page-bios.log`):
+
+| Question | Measured answer |
+|---|---|
+| content leader pid over the whole run | **one** pid (83), first seen `t=130780` as `Web Content`, renamed `file:// Content`, still the same pid at the last census `t=230795` |
+| content-process `exit` records | **none** (every `exit` record names a thread of the UI, socket, RDD or forkserver groups, or `linux-vfork`; none names a `Content` leader) |
+| content-process `kill` / `kill-victim` records | **none** (only non-content groups appear) |
+| content-process `reap` records | **none** — the parent never collected a dead content child, so it had nothing to notice |
+| content-process `signal` / `fault-site` records | **none** |
+| fault records anywhere in the window | one `SIGSEGV` (`t≈150782`) in **`WebExtensions`** (pid 33), `rip=0x7effc3e2ce45`, `#PF error=0x7` `cr2=0x0`, `libxul.so` fileoff `0x6f1de45` |
+| hang monitor | `ProcessHangMon` threads exist in both the UI (`pid=79 tgid=33`) and content (`pid=99 tgid=83`) groups, both `seccomp=2 nnp=1`, but no kill or replacement followed |
+| content group CPU across censuses | 3,736 → 9,718 → 9,782 → 10,907 → 10,918 → 12,112 ticks (idle-with-timeouts, matching the retracted "spinner" reading) |
+
+That single `SIGSEGV` is the known **noise** fault, not the page-gate cause: it
+is `MOZ_CRASH_UNSAFE` on the "unable to find a usable font" path
+(`gfxFontGroup::GetDefaultFont`), it occurs in `WebExtensions` in **PASS** runs
+as well (`tests/firefox/evidence-2026-11-25-sandbox/window-map.log`), and the
+shipped binary resolves the instruction unambiguously.  `objdump` on
+`compat/firefox/cache/firefox/libxul.so` (`.text` vaddr `0x33a8c80` / file
+offset `0x33a7c80`, so `fileoff = vaddr - 0x1000`) puts fileoff `0x6f1de45` at
+vaddr `0x6f1ee45`, the last instruction before `call abort@plt` in the function
+spanning vaddr `0x6f1ea10..0x6f1ee4e` (fileoff `0x6f1da10..0x6f1de4e`, from the
+`.eh_frame` FDE table — the bundle ships no symtab):
+
+```
+6f1ee36: mov 0x44de1db(%rip),%rax      # b3fd018
+6f1ee3d: mov %r14,(%rax)
+6f1ee40: mov $0x928,%eax
+6f1ee45: mov %rax,(%r12)               <-- #PF here, %r12=0 (cr2=0)
+6f1ee49: call ae8af00 <abort@plt>
+```
+
+with the format string at vaddr `0xe452e5` = `"unable to find a usable font
+(%.220s)"`.  The kernel's pre-existing `[user fault]` dump independently
+confirms it (`r12=0x0`, `cr2=0x0`), so this is a null store in `MOZ_CRASH`, and
+it happens in the extension process, not the renderer.
+
+Limits of this measurement, stated plainly: the trace proves *absence of
+kernel-visible* delivery, exit, kill and reap.  It cannot prove the absence of
+a fault that a user-mode guard page or a signal handler never surfaces to the
+kernel at all (no hardware watchpoints were used), and `SIGSEGV` blocked in the
+census masks shows the process's *blocked* mask, not a delivered one.  What it
+does establish is the negative the investigation needed: the child that
+accepted the document was **not** crashed, killed, replaced, or reaped, and the
+parent had no child death to notice — so the `NS_ERROR_FAILURE` is returned by
+the child's own code path, not produced by the kernel tearing the process down.
+
+One adjacent observation, recorded so it is not mistaken for the cause: the
+final census (`t=230795`, after the 180 s pixel deadline had already expired
+and the harness was collecting evidence) shows the content leader with
+`pending=0x40000000` = a **blocked** `SIGSYS`, i.e. a seccomp `TRAP` verdict
+raised in software and never delivered because the group's mask blocks it.
+Its `blocked` mask also evolved during the run (`0xfffffffe3ffbfeff` →
+`0xfffffffefffbfeff` at `t=150782` → `0xfffffffe7ffbfeff` at the end), which is
+Gecko's own sandbox thread bookkeeping.  This is *not* the handoff cause: it
+appears only in the last sample, long after the page proof failed, and no
+content fault, exit or channel error precedes it.  It is a real gap in the way
+this kernel reports seccomp traps (Linux raises `SIGSYS` on the trapping
+thread regardless of that thread's mask; here it is queued to the leader where
+a blocked bit can sit undelivered), but it belongs to a separate lane.
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
 document-`open` traces and the per-thread syscall park record; off by
-default), `tests/firefox/evidence-2026-11-26/`,
+default), the kernel process-lifecycle trace
+(`FERRUM_LINUX_LIFECYCLE_DIAG=1`: spawn/fork/exec/`PR_SET_NAME`/exit/signal/
+fault-site/kill/reap plus a 20 s per-process census, off by default; parsed by
+`tests/firefox/firefox_test.py` into `report["lifecycle"]`,
+`report["lifecycle_summary"]`, `report["content_pids_seen"]` and
+`report["lifecycle_verdict"]` on PASS and FAIL alike),
+`tests/firefox/evidence-2026-11-26/`,
 `tests/firefox/evidence-2026-11-26-http-ab/` (the `file://` vs `http://` and
 `separateFileUriProcess` A/B pair), and
 `tests/linux/ipc_et_test.py` (`make test-linux-ipc-et`), which proves Gecko's

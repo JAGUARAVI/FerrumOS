@@ -1093,6 +1093,8 @@ test-firefox-window: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_B
 test-firefox-log-evidence:
 	@echo "== Firefox Gecko-log evidence pipeline (host, no QEMU)"
 	@python3 tests/firefox/log_evidence_test.py
+	@echo "== Firefox lifecycle trace parser (host, no QEMU)"
+	@python3 tests/firefox/lifecycle_test.py
 	@echo "== Firefox bundle walk (host, skips live update state)"
 	@python3 tests/firefox/bundle_walk_test.py
 

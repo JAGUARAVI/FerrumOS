@@ -1267,25 +1267,229 @@ fn ipc_trace_slot(counter: &AtomicU32) -> Option<u32> {
 /// `pipewait`; no launcher or test gate sets it, so the gates run with the
 /// tracing compiled in but never enabled.  The variable is read from the
 /// envp the caller already passed, so it costs one prefix compare per exec.
+///
+/// `FERRUM_LINUX_LIFECYCLE_DIAG=1` arms only the process lifecycle trace
+/// (spawn/fork/exec/exit/signal/kill/reap/census).  It answers "did a process
+/// die and get replaced?" without the IPC volume.  The wider IPC switch arms
+/// both, because the lifecycle trace is what turns "a content process is
+/// alive" into "which content process is alive".
 fn arm_ipc_diag_env(envp: &[alloc::vec::Vec<u8>]) {
     const WANT: &[u8] = b"FERRUM_LINUX_IPC_DIAG=1";
+    const WANT_LIFECYCLE: &[u8] = b"FERRUM_LINUX_LIFECYCLE_DIAG=1";
+    let mut ipc = false;
+    let mut lifecycle = false;
     for e in envp {
         if e.as_slice() == WANT {
-            if !ipc_diag_enabled() {
-                ipc_diag_set(true);
-                // The execve that arms the trace is the launcher that becomes
-                // the browser UI process (moz-launch -> firefox-bin).  Record
-                // its thread group so every later message can be labelled
-                // "parent" (the UI process) or "child" (a content/utility
-                // process) without guessing from task names.
-                let tgid = unsafe { sched::current_tgid() } as u64;
-                IPC_DIAG_ROOT_TGID.store(tgid, Ordering::Relaxed);
-                crate::kprintln!(
-                    "ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1 root_tgid={}", tgid);
-            }
-            return;
+            ipc = true;
+            lifecycle = true;
+        } else if e.as_slice() == WANT_LIFECYCLE {
+            lifecycle = true;
         }
     }
+    if ipc && !ipc_diag_enabled() {
+        ipc_diag_set(true);
+        // The execve that arms the trace is the launcher that becomes the
+        // browser UI process (moz-launch -> firefox-bin).  Record its thread
+        // group so every later message can be labelled "parent" (the UI
+        // process) or "child" (a content/utility process) without guessing
+        // from task names.
+        let tgid = unsafe { sched::current_tgid() } as u64;
+        IPC_DIAG_ROOT_TGID.store(tgid, Ordering::Relaxed);
+        crate::kprintln!(
+            "ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1 root_tgid={}", tgid);
+    }
+    if lifecycle && !lifecycle_diag_enabled() {
+        lifecycle_diag_set(true);
+        crate::kprintln!("lt-diag: enabled by environment");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gated Linux process-lifecycle diagnostics
+// ---------------------------------------------------------------------------
+//
+// The local-page blocker's remaining shape is "the frame is missing but the
+// process is healthy".  A content process that *exits and is replaced* looks
+// exactly like that from a 20 s park snapshot: some content process is alive,
+// its IPC channel is connected, and no frame arrives.  These traces answer
+// the lifecycle question directly, per task slot, instead of inferring it
+// from a sampled state:
+//
+//   lt-diag spawn        a new Linux process was created (pid/tgid/path/ppid)
+//   lt-diag fork         a Linux fork or vfork child was created
+//   lt-diag exec         a Linux task replaced its image
+//   lt-diag rename       `prctl(PR_SET_NAME)` changed a task's name; a content
+//                        process's `Web Content` -> `file:// Content` rename is
+//                        the in-guest timestamp for the document handoff
+//   lt-diag exit         a Linux task slot became a zombie (code/signal/why)
+//   lt-diag signal       a SIGSEGV/SIGILL/SIGFPE/SIGBUS fault, or a seccomp
+//                        TRAP verdict (SIGSYS, with the refused syscall)
+//   lt-diag fault-site   the file path + byte offset containing the faulting
+//                        instruction (resolvable against the shipped binary)
+//   lt-diag signal-handled  a fatal-by-default signal delivered to a handler
+//                        the process installed, i.e. a *contained* fault; the
+//                        only kernel-visible trace of a fault that Gecko
+//                        converts into NS_ERROR_FAILURE instead of crashing
+//   lt-diag group-kill   a fatal signal stamped a whole thread group
+//   lt-diag kill         SIGKILL took a thread group (sender + target)
+//   lt-diag reap         a parent collected a child and its wait status
+//   lt-diag census       every live Linux task slot at a 20 s snapshot
+//
+// Every line is a bounded integer/string record, so a serial transcript can
+// be read offline without the kernel changing behaviour.  Off unless armed;
+// with the switch off the cost is one relaxed load on the exit, kill, fork
+// and reap paths.
+static LIFECYCLE_DIAG: AtomicBool = AtomicBool::new(false);
+const LIFECYCLE_MAX_LINES: u32 = 4096;
+static LIFECYCLE_LINES: AtomicU32 = AtomicU32::new(0);
+
+pub fn lifecycle_diag_enabled() -> bool {
+    LIFECYCLE_DIAG.load(Ordering::Relaxed)
+}
+
+pub fn lifecycle_diag_set(on: bool) {
+    LIFECYCLE_DIAG.store(on, Ordering::Relaxed);
+}
+
+fn lt_diag(args: core::fmt::Arguments) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let n = LIFECYCLE_LINES.fetch_add(1, Ordering::Relaxed);
+    if n >= LIFECYCLE_MAX_LINES {
+        if n == LIFECYCLE_MAX_LINES {
+            crate::kprintln!("lt-diag: line budget exhausted; further lines suppressed");
+        }
+        return;
+    }
+    // Prefix every record with guest uptime in PIT ticks (1 kHz).  Without it
+    // the transcript cannot say whether a fault preceded a fork, whether a
+    // child died before or after its replacement spawned, or how a window of
+    // interest lines up with the Wayland/IPC lines interleaved from other
+    // tasks.  The census keeps its own explicit `t=` for grep compatibility.
+    crate::kprintln!("lt-diag t={} {}", crate::pit::ticks(), args);
+}
+
+/// Task name with the trailing NULs clipped, for a lifecycle line.
+unsafe fn lt_comm(t: *mut sched::Task) -> &'static str {
+    if t.is_null() {
+        return "?";
+    }
+    core::str::from_utf8(&(*t).name)
+        .unwrap_or("?")
+        .trim_end_matches('\0')
+}
+
+/// Log every live thread of a Linux thread group.  Called just before a
+/// fatal signal stamps them all, so the transcript names the exact slots a
+/// group kill removes rather than only the leader.
+unsafe fn lt_group_slots(tgid: u32, gen: u32, what: &str, sig: u64) {
+    for i in 0..sched::MAX_TASKS {
+        let Some(p) = sched::task_mut(i as u32) else { continue };
+        if (*p).used == 0 || (*p).tgid != tgid || (*p).group_gen != gen {
+            continue;
+        }
+        lt_diag(format_args!(
+            "group {} sig={} pid={} tgid={} name={} state={} thread={}",
+            what, sig, (*p).id, (*p).tgid, lt_comm(p), (*p).state,
+            (*p).thread));
+    }
+}
+
+/// A per-process lifecycle record for a spawn or exec that has succeeded.
+pub unsafe fn lifecycle_note_image(what: &str, pid: u32, path: &str) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let (tgid, parent, name) = match sched::task_mut(pid) {
+        Some(t) => ((*t).tgid, (*t).parent, lt_comm(t)),
+        None => (pid, 0, "?"),
+    };
+    lt_diag(format_args!(
+        "{} pid={} tgid={} ppid={} name={} path={}",
+        what, pid, tgid, parent, name, path));
+}
+
+/// A parent collected a child.  `via` is the syscall that reaped it and the
+/// status is the encoded `wait4`/`waitid` value the parent will observe, so
+/// "did the parent lose a child it did not expect?" is answerable from the
+/// transcript without reconstructing signal semantics.
+pub unsafe fn lifecycle_note_reap(parent: u32, child: u32, code: i32, sig: u8, via: &str) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let (tgid, name) = match sched::task_mut(child) {
+        Some(t) => ((*t).tgid, lt_comm(t)),
+        None => (child, "?"),
+    };
+    let status = if sig != 0 {
+        (sig as i32) & 0x7f
+    } else {
+        (code & 0xff) << 8
+    };
+    lt_diag(format_args!(
+        "reap parent={} via={} child={} tgid={} name={} code={} sig={} status={:#x}",
+        parent, via, child, tgid, name, code, sig, status));
+}
+
+/// One line per live Linux process at each 20 s census: pids change when a
+/// content process is replaced, so an unchanged pid across two censuses is
+/// the difference between "still the same child" and "a new one".
+static LIFECYCLE_NEXT_CENSUS: AtomicU64 = AtomicU64::new(0);
+
+fn lifecycle_census_tick() {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let now = crate::pit::ticks();
+    let next = LIFECYCLE_NEXT_CENSUS.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    LIFECYCLE_NEXT_CENSUS.store(now.saturating_add(20_000), Ordering::Relaxed);
+    let mut procs = 0u32;
+    let mut threads = 0u32;
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0 || (*t).abi != ABI_LINUX {
+                continue;
+            }
+            if (*t).thread != 0 {
+                threads += 1;
+                continue;
+            }
+            procs += 1;
+            let mut ntasks = 0u32;
+            let mut group_ticks = 0u64;
+            for j in 0..sched::MAX_TASKS {
+                let Some(s) = sched::task_mut(j as u32) else { continue };
+                if (*s).used == 0 || (*s).tgid != (*t).tgid {
+                    continue;
+                }
+                ntasks += 1;
+                group_ticks = group_ticks.saturating_add((*s).cpu_ticks);
+            }
+            // A fatal signal can be *pending but never delivered*: the kernel
+            // only builds the signal frame on the way back to user mode, so a
+            // task parked in a blocking syscall with SIGSEGV pending looks
+            // alive to every sampled check while it can never run again.  The
+            // pending mask is the difference between "idle" and "doomed".
+            let (pending, blocked) = if (*t).sig_state != 0 {
+                let st = &*((*t).sig_state as *const SigState);
+                (st.pending, st.blocked)
+            } else {
+                (0, 0)
+            };
+            lt_diag(format_args!(
+                "census ts={} pid={} tgid={} tid={} ppid={} name={} state={} threads={} cpu_ticks={} pending={:#x} blocked={:#x}",
+                now, (*t).id, (*t).tgid, (*t).tid, (*t).parent, lt_comm(t),
+                (*t).state, ntasks, group_ticks, pending, blocked));
+        }
+    }
+    lt_diag(format_args!(
+        "census-summary ts={} procs={} threads={}",
+        now, procs, threads));
 }
 
 /// Bounded "who is parked and what are they watching" snapshots.  Once the
@@ -2424,6 +2628,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         record_exe_path(name);
     }
     cpu::restore_flags(flags);
+    lifecycle_note_image("spawn", pid, name);
     Ok(pid)
 }
 
@@ -2540,6 +2745,7 @@ unsafe fn create_linux_task(
         let _ = sched::reap(pid);
         return Err(e);
     }
+    lifecycle_note_image("spawn", pid, name);
     Ok(pid)
 }
 
@@ -15373,10 +15579,34 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
                 return EFAULT as i64;
             }
             unsafe {
+                // Snapshot the old name: `lt_comm` borrows the task's live
+                // `name` field, which the rename below overwrites.
+                let mut old_buf = [0u8; 32];
+                let mut old_n = 0usize;
+                while old_n < 31 && (*task).name[old_n] != 0 {
+                    old_buf[old_n] = (*task).name[old_n];
+                    old_n += 1;
+                }
                 (*task).name = [0; 32];
                 let n = name.iter().position(|&b| b == 0).unwrap_or(16).min(31);
                 for i in 0..n {
                     (*task).name[i] = name[i];
+                }
+                // A content process renames itself `Web Content` ->
+                // `file:// Content` (or `http:// Content`) at the moment the
+                // parent hands it the document.  That rename is the only
+                // in-guest timestamp for the window between the redirect
+                // being accepted and the replacement channel failing, so it
+                // is worth one line when the lifecycle trace is armed.
+                if lifecycle_diag_enabled() {
+                    let old = core::str::from_utf8(&old_buf[..old_n])
+                        .unwrap_or("?");
+                    if old != lt_comm(task) {
+                        lt_diag(format_args!(
+                            "rename pid={} tgid={} tid={} from={} to={}",
+                            (*task).id, (*task).tgid, (*task).tid, old,
+                            lt_comm(task)));
+                    }
                 }
             }
             0
@@ -17718,6 +17948,33 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
             si.sys_nr = r.nr as i32;
             si.sys_arch = AUDIT_ARCH_X86_64;
             let _ = queue_signal_info((*t).tgid, SIGSYS, false, Some(si), false);
+            // A sandbox verdict, not a hardware fault, but the observable
+            // shape is close: the syscall returns a generic error and the
+            // task is handed SIGSYS.  Record the verdict, the syscall that got
+            // it, and -- because Linux delivers this signal *forcibly* to the
+            // calling thread while this kernel routes it through the group
+            // leader's normal pending mask -- whether the leader actually has
+            // an unblocked, deliverable SIGSYS afterwards.  A blocked,
+            // never-delivered bit is a silently swallowed sandbox verdict.
+            if lifecycle_diag_enabled() {
+                let leader = sched::task_mut((*t).tgid).unwrap_or(t);
+                let (lpending, lblocked) = if (*leader).sig_state != 0 {
+                    let st = &*((*leader).sig_state as *const SigState);
+                    (st.pending, st.blocked)
+                } else {
+                    (0, 0)
+                };
+                let bit = sig_bit(SIGSYS);
+                lt_diag(format_args!(
+                    "signal sig={} pid={} tgid={} name={} rip={:#x} kind=seccomp-trap syscall={} caller_tid={} caller_name={} target={} pending={} blocked={} deliverable={}",
+                    SIGSYS, (*t).id, (*t).tgid, lt_comm(t), r.user_rip, r.nr,
+                    (*t).tid, lt_comm(t), (*leader).id,
+                    lpending & bit != 0, lblocked & bit != 0,
+                    lpending & bit != 0 && lblocked & bit == 0));
+                // The trapped instruction is a `syscall` in libxul; naming its
+                // file offset says which call site the sandbox refused.
+                lt_note_fault_site(t, r.user_rip);
+            }
             Some(ENOSYS as i64)
         }
         SECCOMP_RET_KILL_THREAD => {
@@ -20167,6 +20424,7 @@ pub fn drain_pty_events() {
         }
     }
     ipc_diag_tick();
+    lifecycle_census_tick();
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -20232,6 +20490,12 @@ unsafe fn terminate_current(sig: u64) -> ! {
             "ipc-diag fatal sig={} pid={} tgid={} comm={} group_exit",
             sig, (*t).id, (*t).tgid,
             core::str::from_utf8(&(*t).name).unwrap_or("?"));
+    }
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "exit pid={} tgid={} name={} code=0 sig={} how=fatal-signal",
+            (*t).id, (*t).tgid, lt_comm(t), sig));
+        lt_group_slots((*t).tgid, (*t).group_gen, "group-kill", sig);
     }
     let tgid = (*t).tgid;
     let gen = (*t).group_gen;
@@ -20451,6 +20715,13 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
                 terminate_current(sig);
             }
         }
+        // Reached only when the process installed a handler (or the default is
+        // ignore): this is a *contained* signal.  A fault inside libxul that
+        // Gecko turns into NS_ERROR_FAILURE lands here and nowhere else.
+        if act.handler > 1 {
+            lifecycle_note_handled_signal(sig, act.handler, regs.user_rip,
+                                          info.code as i32);
+        }
         match build_sig_frame(pml4, regs, st, sig, &act, &info, ret) {
             Ok(()) => return Some(0),
             Err(_) => terminate_current(sig),
@@ -20513,12 +20784,86 @@ pub fn deliver_user_fault(f: &mut crate::idt::TrapFrame, sig: u64) -> bool {
         if cur.is_null() || (*cur).abi != ABI_LINUX {
             return false;
         }
+        if lifecycle_diag_enabled() {
+            // The fault itself is the interesting event: a content process
+            // that dies at document handoff never reaches a `wait4` the
+            // parent treats as a crash, so the kernel record is the only
+            // place the signal and the faulting instruction appear together.
+            lt_diag(format_args!(
+                "signal sig={} pid={} tgid={} name={} rip={:#x} err={:#x} cr2={:#x}",
+                sig, (*cur).id, (*cur).tgid, lt_comm(cur), f.rip, f.error,
+                crate::cpu::read_cr2()));
+            lt_note_fault_site(cur, f.rip);
+        }
         match current_sig() {
             Some(st) => st.pending |= sig_bit(sig),
             None => return false,
         }
     }
     deliver_pending_trap(f)
+}
+
+/// Name the mapping a faulting instruction lives in: path + byte offset into
+/// the file.  This is the difference between "SIGSEGV somewhere in libxul" and
+/// "libxul file offset 0x6f1e... ", which can be resolved against the shipped
+/// binary on the host even though the guest has no symbols.
+unsafe fn lt_note_fault_site(t: *mut sched::Task, ip: u64) {
+    if t.is_null() || ip == 0 {
+        return;
+    }
+    let pml4 = (*t).pml4;
+    // Carry the identity on every row: a file offset with no pid cannot be
+    // attributed to the content process under investigation, and the whole
+    // point of the record is "was it the child, and where in libxul?".
+    let (id, tgid, name) = ((*t).id, (*t).tgid, lt_comm(t));
+    let Some(v) = vma_find(pml4, ip) else {
+        lt_diag(format_args!(
+            "fault-site ip={:#x} pid={} tgid={} name={} unmapped=true",
+            ip, id, tgid, name));
+        return;
+    };
+    let mut pb = [0u8; 192];
+    let n = if v.kind == VMA_FILE {
+        crate::vfs::path_string(v.node, &mut pb)
+    } else {
+        0
+    };
+    let path = if v.kind == VMA_FILE {
+        core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?")
+    } else if v.kind == VMA_ANON_SHARED {
+        "[anon-shared]"
+    } else if v.kind == VMA_URING {
+        "[io_uring]"
+    } else {
+        "[anon]"
+    };
+    lt_diag(format_args!(
+        "fault-site ip={:#x} pid={} tgid={} name={} file={} fileoff={:#x} vma=[{:#x},{:#x}) read={} write={} exec={}",
+        ip, id, tgid, name, path, v.file_off + (ip - v.start), v.start, v.end,
+        v.readable, v.writable, v.exec));
+}
+
+/// A signal whose default action is to die is about to be delivered to a
+/// handler the process installed.  A contained fault — NSS/Gecko converting
+/// `SIGSEGV` into a channel error — never becomes a process exit, so this is
+/// the only kernel-visible evidence that the child faulted at all.
+pub unsafe fn lifecycle_note_handled_signal(sig: u64, handler: u64, rip: u64, code: i32) {
+    if !lifecycle_diag_enabled() {
+        return;
+    }
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return;
+    }
+    // Honest about what this is: the faulting address is gone by now (the
+    // handler entry has its own registers), so record the interrupted RIP the
+    // signal frame will resume at and the `si_code` that says whether the
+    // kernel raised it (SEGV_MAPERR/ACCERR, BUS_*) or a thread sent it
+    // (SI_TKILL/SI_USER), plus the handler, and let the caller correlate with
+    // the preceding `lt-diag signal`/`fault-site` line.
+    lt_diag(format_args!(
+        "signal-handled sig={} pid={} tgid={} name={} handler={:#x} interrupted_rip={:#x} code={} note=contained",
+        sig, (*t).id, (*t).tgid, lt_comm(t), handler, rip, code));
 }
 
 // ---------------------------------------------------------------------------
@@ -21953,6 +22298,26 @@ unsafe fn queue_signal_info(
     if sig == SIGKILL || kill_now {
         robust_list_cleanup(leader);
         ptrace_tracer_gone((*leader).tgid);
+        if lifecycle_diag_enabled() {
+            // SIGKILL is the one signal with no handler and no delivery
+            // record, so the sender is the only witness.  Log who asked for
+            // it and every slot about to die: a hang monitor or a failed
+            // channel that kills a content process appears here and nowhere
+            // else in the kernel's output.
+            let (from_pid, from_tgid, from_name) = {
+                let me = sched::current();
+                if me.is_null() {
+                    (0, 0, "?")
+                } else {
+                    ((*me).id, (*me).tgid, lt_comm(me))
+                }
+            };
+            lt_diag(format_args!(
+                "kill sig={} target={} tgid={} name={} from={} from_tgid={} from_name={}",
+                sig, (*leader).id, (*leader).tgid, lt_comm(leader),
+                from_pid, from_tgid, from_name));
+            lt_group_slots((*leader).tgid, (*leader).group_gen, "kill-victim", sig);
+        }
         if leader == sched::current() {
             ptrace_tracee_dead((*leader).id);
             terminate_current(sig);
@@ -22673,6 +23038,11 @@ unsafe fn do_fork(
         }
     }
     cpu::restore_flags(flags);
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "fork how=fork parent={} child={} name={}",
+            (*cur).tgid, pid, lt_comm(sched::task_mut(pid).unwrap_or(core::ptr::null_mut()))));
+    }
     caller_pid as i64
 }
 
@@ -22780,6 +23150,11 @@ unsafe fn do_vfork(
             }
             sched::sleep_ms(2);
         }
+    }
+    if lifecycle_diag_enabled() {
+        lt_diag(format_args!(
+            "fork how=vfork parent={} child={} name={}",
+            (*cur).tgid, pid, lt_comm(sched::task_mut(pid).unwrap_or(core::ptr::null_mut()))));
     }
     caller_pid as i64
 }
@@ -23278,6 +23653,14 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         (*cur).vfork_done = 1;
         sched::wake_sleeper((*cur).parent);
     }
+    if lifecycle_diag_enabled() {
+        // execve keeps the slot, so a content process that re-execs itself is
+        // invisible in pid/tgid terms; this line is what makes it visible.
+        lt_diag(format_args!(
+            "exec pid={} tgid={} name={} path={} entry={:#x} secure={}",
+            (*cur).id, (*cur).tgid, lt_comm(cur), path_str, img.entry,
+            secure));
+    }
     // A traced exec reports a SIGTRAP stop (PTRACE_EVENT_EXEC when the
     // TRACEEXEC option is set, otherwise a plain signal-delivery stop).
     if tracee_tracer(cur) != 0 {
@@ -23383,6 +23766,8 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
                     if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT && options & WNOWAIT == 0 {
+                    lifecycle_note_reap(tgid, ev.pid as u32, ev.code as i32,
+                                        ev.sig, "waitid");
                     sched::reap(ev.pid);
                 }
                 return 0;
@@ -23461,6 +23846,8 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT {
                     let local = ns_raw_to_local_pid(ev.pid as u32);
+                    lifecycle_note_reap(tgid, ev.pid as u32, ev.code as i32,
+                                        ev.sig, "wait4");
                     // Fold the child's final accounting into the process
                     // leader before the slot is released: `RUSAGE_CHILDREN`
                     // and `times(2)`'s cutime/cstime are otherwise
@@ -23884,6 +24271,18 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     let t = sched::current();
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;
+    if lifecycle_diag_enabled() && (*t).exit_sig == 0 {
+        // A fatal-signal exit already logged itself in `terminate_current`;
+        // `exit_sig != 0` is that record's marker, so this cannot attribute
+        // one crash twice.
+        lt_diag(format_args!(
+            "exit pid={} tgid={} tid={} name={} code={} sig=0 how={}",
+            (*t).id, (*t).tgid, (*t).tid, lt_comm(t), code,
+            if group { "exit_group" } else { "exit" }));
+    }
+    if group && lifecycle_diag_enabled() {
+        lt_group_slots((*t).tgid, (*t).group_gen, "group-exit", 0);
+    }
     // Robust futexes owned by this thread must be marked FUTEX_OWNER_DIED
     // while its address space is still live.
     robust_list_cleanup(t);
