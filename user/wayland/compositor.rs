@@ -50,7 +50,21 @@ const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
 const SEAT_VERSION: u32 = 5;
 const OUTPUT_VERSION: u32 = 3;
-const XDG_VERSION: u32 = 1;
+/// xdg-shell stable version advertised to clients.
+///
+/// The implementation is protocol-complete through v5:
+///   * v2 tiled/suspended configure states are not emitted (this compositor
+///     has no adjacent-edge tiling surface to report) but are legal to omit;
+///   * v3 `xdg_positioner.set_reactive`/`set_parent_size`/
+///     `set_parent_configure` are accepted, and `xdg_popup.reposition` emits
+///     `repositioned` + `xdg_popup.configure` + `xdg_surface.configure`;
+///   * v4 `xdg_toplevel.configure_bounds` is sent before each configure;
+///   * v5 `xdg_toplevel.wm_capabilities` is sent once before the first
+///     configure for a toplevel.
+/// v6 (`suspended`) and v7 (constrained edges) add states this compositor
+/// does not generate, so advertising them would only promise more than the
+/// implementation reports.
+const XDG_VERSION: u32 = 5;
 const SUBCOMPOSITOR_VERSION: u32 = 1;
 const VIEWPORTER_VERSION: u32 = 1;
 const FRACTIONAL_SCALE_VERSION: u32 = 1;
@@ -110,6 +124,21 @@ const SEAT_TOUCH: u32 = 4;
 // xdg_toplevel state bits
 const XDG_STATE_MAXIMIZED: u32 = 1;
 const XDG_STATE_FULLSCREEN: u32 = 2;
+const XDG_STATE_ACTIVATED: u32 = 4;
+
+// xdg_toplevel.wm_capabilities bits (since xdg-shell v5)
+const XDG_CAP_WINDOW_MENU: u32 = 1;
+const XDG_CAP_MAXIMIZE: u32 = 2;
+const XDG_CAP_FULLSCREEN: u32 = 3;
+const XDG_CAPABILITIES: [u32; 3] = [XDG_CAP_WINDOW_MENU, XDG_CAP_MAXIMIZE, XDG_CAP_FULLSCREEN];
+
+/// Logical pixels reserved at the top of the output for the shell panel.
+///
+/// This is the same 48 px strip the floating placement policy has always
+/// reserved (the first toplevel lands at y=48).  Tiling mode uses its own
+/// configurable `tiling.top`; the floating work area keeps this constant so a
+/// client that maps larger than the screen still gets a usable size.
+const PANEL_STRIP: i32 = 48;
 
 // wl_data_device_manager dnd_action bits
 const DND_ACTION_COPY: u32 = 1;
@@ -185,6 +214,10 @@ struct Surface {
     popup: Option<u32>,
     dnd_icon: bool,
     damaged: bool,
+    /// `wl_output` object ids this client already received
+    /// `wl_surface.enter` for.  `wl_surface.enter`/`leave` are per output
+    /// *object*, so each bind gets its own enter.
+    entered_outputs: Vec<u32>,
     subsurface: Option<SubsurfaceState>,
     sub_stack: Vec<u32>,
     sub_stack_pending: Option<Vec<u32>>,
@@ -219,6 +252,7 @@ impl Default for Surface {
             popup: None,
             dnd_icon: false,
             damaged: false,
+            entered_outputs: Vec::new(),
             subsurface: None,
             sub_stack: Vec::new(),
             sub_stack_pending: None,
@@ -300,8 +334,17 @@ struct XdgSurface {
     pending_serials: Vec<u32>,
     configured: bool,
     acked: bool,
+    /// Version of the `xdg_wm_base` this surface was created from.  Every
+    /// xdg-shell object inherits the version of its parent object, so this
+    /// gates the v4 `configure_bounds` and v5 `wm_capabilities` events.
+    version: u32,
+    /// The last `configure_bounds` width/height sent for this surface's
+    /// toplevel, if any.
+    bounds_sent: Option<(i32, i32)>,
+    /// `wm_capabilities` is required exactly once, before the first
+    /// `xdg_surface.configure` of the toplevel.
+    caps_sent: bool,
 }
-
 /// Server-side tiling/snapping state for one xdg_toplevel.  A toplevel is in
 /// at most one state; `Maximized` is used when Super+Up drives the
 /// output-filling configure.  `snap_saved` keeps the floating geometry to
@@ -393,6 +436,9 @@ struct XdgToplevel {
     tile_seq: u64,
     tile: Option<TileRect>,
     float_saved: Option<SavedGeometry>,
+    /// A real work-area configure was already sent because the client's
+    /// chosen size exceeded the work area.
+    constrained: bool,
 }
 
 /// Copied `xdg_positioner` rules.  `create_positioner` copies nothing; the
@@ -407,6 +453,16 @@ struct Positioner {
     gravity: u32,
     constraint: u32,
     offset: (i32, i32),
+    /// v3 `set_reactive`: re-run constraint adjustment when the parent moves
+    /// or resizes.  Recorded for protocol completeness; the compositor
+    /// re-places every popup on each commit and parent move anyway.
+    reactive: bool,
+    /// v3 `set_parent_size`: the parent geometry the positioner was built
+    /// against.
+    parent_size: Option<(i32, i32)>,
+    /// v3 `set_parent_configure`: the configure serial of the parent that
+    /// the positioner is a response to.
+    parent_configure: Option<u32>,
 }
 
 struct XdgPopup {
@@ -545,7 +601,7 @@ enum Obj {
     Keyboard,
     Touch,
     Output,
-    XdgWmBase,
+    XdgWmBase { version: u32 },
     XdgSurface(XdgSurface),
     XdgToplevel(XdgToplevel),
     XdgPopup(XdgPopup),
@@ -580,7 +636,7 @@ impl Obj {
             Obj::Keyboard => ObjKind::Keyboard,
             Obj::Touch => ObjKind::Touch,
             Obj::Output => ObjKind::Output,
-            Obj::XdgWmBase => ObjKind::XdgWmBase,
+            Obj::XdgWmBase { .. } => ObjKind::XdgWmBase,
             Obj::XdgSurface(_) => ObjKind::XdgSurface,
             Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
             Obj::XdgPopup(_) => ObjKind::XdgPopup,
@@ -3653,6 +3709,10 @@ impl Server {
                 }
                 self.add_object(ci, new_id, Obj::Output)?;
                 self.send_output_info(ci, new_id, version);
+                // A client that binds wl_output after its surfaces are already
+                // mapped must still receive wl_surface.enter for the new
+                // output object (wl_surface.enter is per output object).
+                self.refresh_client_outputs(ci);
             }
             GLOBAL_DATA_DEVICE if interface == "wl_data_device_manager" => {
                 if version > 3 {
@@ -3664,7 +3724,7 @@ impl Server {
                 if version > XDG_VERSION {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_wm_base version too high"));
                 }
-                self.add_object(ci, new_id, Obj::XdgWmBase)?;
+                self.add_object(ci, new_id, Obj::XdgWmBase { version })?;
             }
             GLOBAL_SUBCOMPOSITOR if interface == "wl_subcompositor" => {
                 if version > SUBCOMPOSITOR_VERSION {
@@ -3734,6 +3794,142 @@ impl Server {
             self.has_keyboard,
             self.has_touch
         );
+    }
+
+    /// `wl_surface.enter` for every `wl_output` object this client has bound
+    /// but whose enter this surface has not received.
+    ///
+    /// A surface shows on an output when it is mapped (and, in tiling mode,
+    /// on the active workspace).  `wl_surface.enter` carries the output
+    /// object, and a client may bind `wl_output` more than once; each object
+    /// gets its own enter, exactly once until a matching leave.
+    fn surface_enter_outputs(&mut self, ci: usize, sid: u32) {
+        let outputs: Vec<u32> = match self.clients.get(ci).and_then(|c| c.as_ref()) {
+            Some(client) => client
+                .objects
+                .iter()
+                .filter_map(|(id, o)| if matches!(o, Obj::Output) { Some(*id) } else { None })
+                .collect(),
+            None => return,
+        };
+        if outputs.is_empty() {
+            return;
+        }
+        let pending: Vec<u32> = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => outputs
+                .into_iter()
+                .filter(|o| !s.entered_outputs.contains(o))
+                .collect(),
+            _ => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for out in &pending {
+            let mut w = Writer::new(sid, 1); // wl_surface.enter
+            w.u32(*out);
+            self.emit(ci, &mut w);
+            logline!(
+                "WAYLAND-SURFACE-ENTER client={} surface={} output={}",
+                ci,
+                sid,
+                out
+            );
+        }
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            s.entered_outputs.extend(pending);
+        }
+    }
+
+    /// `wl_surface.leave` for every output this surface is currently on.
+    fn surface_leave_outputs(&mut self, ci: usize, sid: u32) {
+        let entered: Vec<u32> = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => s.entered_outputs.clone(),
+            _ => return,
+        };
+        if entered.is_empty() {
+            return;
+        }
+        for out in &entered {
+            let mut w = Writer::new(sid, 2); // wl_surface.leave
+            w.u32(*out);
+            self.emit(ci, &mut w);
+            logline!(
+                "WAYLAND-SURFACE-LEAVE client={} surface={} output={}",
+                ci,
+                sid,
+                out
+            );
+        }
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            s.entered_outputs.clear();
+        }
+    }
+
+    /// Reconcile `wl_surface.enter`/`leave` for one surface from its current
+    /// mapped/workspace state.  A freshly bound `wl_output` also calls this
+    /// for every surface of the client so the enter follows the new object.
+    fn refresh_surface_outputs(&mut self, ci: usize, sid: u32) {
+        let visible = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => s.mapped && self.surface_visible_workspace(ci, sid),
+            _ => return,
+        };
+        if visible {
+            self.surface_enter_outputs(ci, sid);
+        } else {
+            self.surface_leave_outputs(ci, sid);
+        }
+    }
+
+    fn refresh_client_outputs(&mut self, ci: usize) {
+        let surfaces: Vec<u32> = match self.clients.get(ci).and_then(|c| c.as_ref()) {
+            Some(client) => client
+                .objects
+                .iter()
+                .filter_map(|(id, o)| if matches!(o, Obj::Surface(_)) { Some(*id) } else { None })
+                .collect(),
+            None => return,
+        };
+        for sid in surfaces {
+            self.refresh_surface_outputs(ci, sid);
+        }
+    }
+
+    /// Reconcile enter/leave for every surface of every client.  Tiling
+    /// workspace switches change the visible set without any commit.
+    fn refresh_all_outputs(&mut self) {
+        let clients = self.clients.len();
+        for ci in 0..clients {
+            if self.clients.get(ci).and_then(|c| c.as_ref()).is_none() {
+                continue;
+            }
+            self.refresh_client_outputs(ci);
+        }
     }
 
     fn send_output_info(&mut self, ci: usize, id: u32, version: u32) {
@@ -4529,17 +4725,29 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_positioner trailing data"));
                 }
+                let version = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&id))
+                {
+                    Some(Obj::XdgWmBase { version }) => *version,
+                    _ => 1,
+                };
                 self.add_object(
                     ci,
                     new_id,
                     Obj::XdgPositioner(Positioner {
-                        version: XDG_VERSION,
+                        version,
                         size: None,
                         anchor_rect: None,
                         anchor: 0,
                         gravity: 0,
                         constraint: 0,
                         offset: (0, 0),
+                        reactive: false,
+                        parent_size: None,
+                        parent_configure: None,
                     }),
                 )?;
                 Ok(true)
@@ -4558,6 +4766,15 @@ impl Server {
                 if !role_free {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without a role-free wl_surface"));
                 }
+                let version = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&id))
+                {
+                    Some(Obj::XdgWmBase { version }) => *version,
+                    _ => 1,
+                };
                 self.add_object(
                     ci,
                     new_id,
@@ -4569,6 +4786,9 @@ impl Server {
                         pending_serials: Vec::new(),
                         configured: false,
                         acked: false,
+                        version,
+                        bounds_sent: None,
+                        caps_sent: false,
                     }),
                 )?;
                 if let Some(Obj::Surface(s)) = self
@@ -4666,6 +4886,7 @@ impl Server {
                         tile_seq: 0,
                         tile: None,
                         float_saved: None,
+                        constrained: false,
                     }),
                 )?;
                 if let Some(Obj::Surface(s)) = self
@@ -4947,7 +5168,9 @@ impl Server {
                 } else {
                     // A managed tiled toplevel is retiled by
                     // tiling_refresh after this request returns; a floating
-                    // toplevel keeps the historical 0,0 configure.
+                    // toplevel keeps the historical 0,0 configure so the
+                    // client returns to its own base size.  The usable
+                    // maximum is already stated by configure_bounds (v4).
                     (0, 0, Vec::new())
                 };
                 if top.fullscreen || top.maximized || !(self.tiling.enabled && top.tiled) {
@@ -5073,15 +5296,64 @@ impl Server {
                 Ok(true)
             }
             7 | 8 | 9 => {
-                // set_reactive / set_parent_size / set_parent_configure are
-                // version 3 requests.  The advertised xdg_wm_base version is 1,
-                // so a compliant client cannot send them; reject rather than
-                // silently accepting state that is never applied.
-                Err(ProtoError::new(
-                    id,
-                    DISPLAY_INVALID_METHOD,
-                    "xdg_positioner request requires version 3",
-                ))
+                // set_reactive (7), set_parent_size (8) and
+                // set_parent_configure (9) are version 3 requests.  A client
+                // that bound xdg_wm_base below v3 cannot send them; the
+                // positioner copies the wm_base version.  The placement code
+                // is reactive on every commit/parent move already, and
+                // `set_parent_size`/`set_parent_configure` are size hints for
+                // the constraint solver, so the arguments are validated and
+                // recorded and the popup is re-placed from the current
+                // positioner rules.
+                if pos.version < 3 {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_INVALID_METHOD,
+                        "xdg_positioner request requires version 3",
+                    ));
+                }
+                match opcode {
+                    7 => {
+                        let reactive = r.i32()?;
+                        if !r.done() {
+                            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_reactive trailing data"));
+                        }
+                        // A negative reactive is invalid; xdg_positioner has
+                        // no dedicated error enum entry for it, so treat it
+                        // as invalid input.
+                        if reactive < 0 {
+                            return Err(ProtoError::new(
+                                id,
+                                XDG_POSITIONER_INVALID_INPUT,
+                                "set_reactive expects a non-negative value",
+                            ));
+                        }
+                        pos.reactive = reactive != 0;
+                    }
+                    8 => {
+                        let pw = r.i32()?;
+                        let ph = r.i32()?;
+                        if !r.done() {
+                            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_parent_size trailing data"));
+                        }
+                        if pw < 0 || ph < 0 {
+                            return Err(ProtoError::new(
+                                id,
+                                XDG_POSITIONER_INVALID_INPUT,
+                                "set_parent_size expects non-negative dimensions",
+                            ));
+                        }
+                        pos.parent_size = Some((pw, ph));
+                    }
+                    _ => {
+                        let serial = r.u32()?;
+                        if !r.done() {
+                            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_parent_configure trailing data"));
+                        }
+                        pos.parent_configure = Some(serial);
+                    }
+                }
+                Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_positioner request")),
         }
@@ -5090,12 +5362,26 @@ impl Server {
     fn xdg_base_id(&self, ci: usize) -> u32 {
         if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
             for (id, obj) in client.objects.iter() {
-                if matches!(obj, Obj::XdgWmBase) {
+                if matches!(obj, Obj::XdgWmBase { .. }) {
                     return *id;
                 }
             }
         }
         0
+    }
+
+    /// Version of the `xdg_wm_base` behind an xdg-shell object.  All
+    /// xdg-surface/toplevel/popup/positioner objects inherit the wm_base
+    /// version, so callers gate versioned events on this.
+    fn xdg_base_version(&self, ci: usize) -> u32 {
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (_, obj) in client.objects.iter() {
+                if let Obj::XdgWmBase { version } = obj {
+                    return *version;
+                }
+            }
+        }
+        1
     }
 
     fn surface_attach(&self, ci: usize, sid: u32) -> (i32, i32) {
@@ -5694,13 +5980,130 @@ impl Server {
                 Ok(true)
             }
             2 => {
-                // xdg_popup.reposition is since version 3; the advertised
-                // xdg_wm_base/xdg_popup version is 1.
-                Err(ProtoError::new(
+                // xdg_popup.reposition(positioner, token) since v3.  The new
+                // positioner rules replace the previous ones; the compositor
+                // emits `repositioned(token)` followed by xdg_popup.configure
+                // and xdg_surface.configure.
+                if popup.version < 3 {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_INVALID_METHOD,
+                        "xdg_popup.reposition requires version 3",
+                    ));
+                }
+                let positioner = r.u32()?;
+                let token = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "popup reposition trailing data"));
+                }
+                let rules = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&positioner))
+                {
+                    Some(Obj::XdgPositioner(p)) => p.clone(),
+                    _ => {
+                        let base = self.xdg_base_id(ci);
+                        return Err(ProtoError::new(
+                            if base != 0 { base } else { id },
+                            XDG_WM_INVALID_POSITIONER,
+                            "popup reposition without a valid xdg_positioner",
+                        ));
+                    }
+                };
+                let Some(size) = rules.size else {
+                    let base = self.xdg_base_id(ci);
+                    return Err(ProtoError::new(
+                        if base != 0 { base } else { id },
+                        XDG_WM_INVALID_POSITIONER,
+                        "popup reposition positioner is missing set_size",
+                    ));
+                };
+                if popup.done || !popup.mapped {
+                    // Repositioning a popup that is already dismissed is not
+                    // a protocol error, it is stale input.  Ignore it.
+                    logline!(
+                        "WAYLAND-POPUP-REPOSITION client={} popup={} token={} ignored=dismissed",
+                        ci,
+                        id,
+                        token
+                    );
+                    return Ok(true);
+                }
+                let parent_surface = popup.parent_surface;
+                let (pax, pay) = self
+                    .surface_abs_origin(ci, parent_surface)
+                    .unwrap_or((0, 0));
+                let (atx, aty) = self.surface_attach(ci, parent_surface);
+                let parent_visible = (pax.saturating_add(atx), pay.saturating_add(aty));
+                let (x, y, w, h) = place_popup(&rules, size, parent_visible, self.width, self.height);
+                popup.rules = rules;
+                popup.x = x;
+                popup.y = y;
+                popup.width = w;
+                popup.height = h;
+                popup.configured = true;
+                let surface = popup.surface;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.pos_x = parent_visible.0.saturating_add(x);
+                    s.pos_y = parent_visible.1.saturating_add(y);
+                }
+                let mut rp = Writer::new(id, 2); // xdg_popup.repositioned
+                rp.u32(token);
+                self.emit(ci, &mut rp);
+                // The configure pair goes to the popup's *own* xdg_surface,
+                // which is the xdg_surface of `popup.surface` (the parent's
+                // xdg_surface configures the parent, not the popup).
+                let Some(popup_xdg) = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&surface))
+                    .and_then(|o| match o {
+                        Obj::Surface(s) => s.xdg_surface,
+                        _ => None,
+                    })
+                else {
+                    return Ok(true);
+                };
+                let serial = self.next_serial();
+                let mut pw = Writer::new(id, 0); // xdg_popup.configure
+                pw.i32(x).i32(y).i32(w).i32(h);
+                self.emit(ci, &mut pw);
+                let mut xw = Writer::new(popup_xdg, 0); // xdg_surface.configure
+                xw.u32(serial);
+                self.emit(ci, &mut xw);
+                if let Some(Obj::XdgSurface(xs)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&popup_xdg))
+                {
+                    xs.configure_serial = serial;
+                    if xs.pending_serials.len() >= 8 {
+                        xs.pending_serials.remove(0);
+                    }
+                    xs.pending_serials.push(serial);
+                    xs.configured = true;
+                    xs.acked = false;
+                }
+                logline!(
+                    "WAYLAND-POPUP-REPOSITION client={} popup={} token={} x={} y={} {}x{}",
+                    ci,
                     id,
-                    DISPLAY_INVALID_METHOD,
-                    "xdg_popup.reposition requires version 3",
-                ))
+                    token,
+                    x,
+                    y,
+                    w,
+                    h
+                );
+                Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_popup request")),
         }
@@ -5773,6 +6176,19 @@ impl Server {
         }
     }
 
+    /// Logical work area for a floating toplevel: the output minus the shell
+    /// panel strip, inset so a cascaded window does not sit on the panel.
+    ///
+    /// xdg-shell leaves the initial toplevel size to the compositor.  This
+    /// compositor has always reserved `PANEL_STRIP` logical pixels at the top
+    /// for the shell panel, so the usable floating area is the output below
+    /// that strip.
+    fn floating_work_area(&self) -> (i32, i32) {
+        let w = self.width.max(1);
+        let h = (self.height - PANEL_STRIP).max(1);
+        (w, h)
+    }
+
     fn send_configure_for_toplevel(
         &mut self,
         ci: usize,
@@ -5793,6 +6209,43 @@ impl Server {
             }
         }
         let Some(xdg_id) = xdg_id else { return };
+        let (version, bounds_sent, caps_sent) = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&xdg_id))
+        {
+            Some(Obj::XdgSurface(xs)) => (xs.version, xs.bounds_sent, xs.caps_sent),
+            _ => return,
+        };
+        // xdg-shell v5: `wm_capabilities` is mandatory exactly once and must
+        // precede the first xdg_surface.configure for a toplevel.  Advertise
+        // the requests this compositor implements.
+        if version >= 5 && !caps_sent {
+            let mut caps = Vec::new();
+            for c in XDG_CAPABILITIES {
+                caps.extend_from_slice(&c.to_le_bytes());
+            }
+            let mut cw = Writer::new(toplevel, 3); // xdg_toplevel.wm_capabilities
+            cw.array(&caps);
+            self.emit(ci, &mut cw);
+        }
+        // xdg-shell v4: `configure_bounds` states the size the window geometry
+        // is recommended to stay within.  It is only meaningful for a
+        // floating window: maximized/fullscreen windows are exactly the
+        // output size.  Send it before a configure whenever the bounds change.
+        let bounds = if version >= 4 && !states.iter().any(|s| *s == XDG_STATE_MAXIMIZED || *s == XDG_STATE_FULLSCREEN) {
+            Some(self.floating_work_area())
+        } else {
+            None
+        };
+        if let Some((bw, bh)) = bounds {
+            if bounds_sent != Some((bw, bh)) {
+                let mut b = Writer::new(toplevel, 2); // xdg_toplevel.configure_bounds
+                b.i32(bw).i32(bh);
+                self.emit(ci, &mut b);
+            }
+        }
         let serial = self.next_serial();
         let mut w = Writer::new(toplevel, 0); // xdg_toplevel.configure
         w.i32(width).i32(height);
@@ -5818,6 +6271,12 @@ impl Server {
             xs.pending_serials.push(serial);
             xs.configured = true;
             xs.acked = false;
+            if version >= 4 {
+                xs.bounds_sent = bounds;
+            }
+            if version >= 5 {
+                xs.caps_sent = true;
+            }
         }
         logline!(
             "WAYLAND-CONFIGURE client={} toplevel={} xdg={} serial={} {}x{} states={:?}",
@@ -5921,12 +6380,113 @@ impl Server {
                 states.push(XDG_STATE_FULLSCREEN);
             }
         }
-        let (w, h) = if states.is_empty() {
-            (0, 0)
-        } else {
+        // A managed tiled toplevel is configured by the tiling layout after
+        // the commit batch; the floating path must not race it.
+        let tiled = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&top_id))
+        {
+            Some(Obj::XdgToplevel(t)) => self.tiling.enabled && t.tiled,
+            _ => false,
+        };
+        if tiled {
+            return;
+        }
+        // This is the first configure for the toplevel (`configured` was
+        // false above) and the surface is about to be mapped, at which point
+        // `commit_surface` gives it keyboard focus.  Report the window as
+        // activated so a CSD client paints active chrome from the start.
+        // Focus changes after the first map do not update this state (that
+        // would need a focus-driven configure, which this M1 does not do).
+        if states.is_empty() {
+            states.push(XDG_STATE_ACTIVATED);
+        }
+        // The initial configure is `0,0` ("client chooses") for a floating
+        // window: the native desktop toolkit uses that to select its own
+        // design size, and a client with a coherent base size should not be
+        // forced to fill the screen.  What the client could not know before
+        // is the *bound*; xdg-shell v4 `configure_bounds` (sent just above)
+        // states the work area.  A client whose chosen size then exceeds
+        // that bound is constrained at map time by
+        // `constrain_oversized_toplevel`, which sends a real work-area size.
+        let (w, h) = if states.iter().any(|s| *s == XDG_STATE_MAXIMIZED || *s == XDG_STATE_FULLSCREEN) {
             (self.width, self.height)
+        } else {
+            (0, 0)
         };
         self.send_configure_for_toplevel(ci, top_id, w, h, &states);
+    }
+
+    /// Constrain a floating toplevel whose mapped surface is larger than the
+    /// floating work area.
+    ///
+    /// `0,0` in a configure means "the client chooses", and a client is free
+    /// to choose a window bigger than the screen.  A mature compositor does
+    /// not silently leave part of the window off-screen: it sends a configure
+    /// naming the work area (a real size, not "you choose"), once, and the
+    /// client acks and resizes.  This is a no-op for a window that already
+    /// fits, which keeps client design sizes intact.
+    fn constrain_oversized_toplevel(&mut self, ci: usize, sid: u32) {
+        let (top_id, w, h, tiled, busy) = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => {
+                let Some(top_id) = s.toplevel else { return };
+                match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&top_id))
+                {
+                    Some(Obj::XdgToplevel(t)) => (
+                        top_id,
+                        s.width.max(0),
+                        s.height.max(0),
+                        self.tiling.enabled && t.tiled,
+                        t.maximized || t.fullscreen || t.constrained,
+                    ),
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        if busy || tiled || w <= 0 || h <= 0 {
+            return;
+        }
+        // Opt-in tiling owns every window's geometry; the layout configures
+        // a tiled toplevel to its cell right after the commit batch.
+        if self.tiling.enabled {
+            return;
+        }
+        let (ww, wh) = self.floating_work_area();
+        if w <= ww && h <= wh {
+            return;
+        }
+        if let Some(Obj::XdgToplevel(t)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&top_id))
+        {
+            t.constrained = true;
+        }
+        logline!(
+            "WAYLAND-CONSTRAIN client={} toplevel={} surface={} mapped={}x{} work={}x{}",
+            ci,
+            top_id,
+            sid,
+            w,
+            h,
+            ww,
+            wh
+        );
+        self.send_configure_for_toplevel(ci, top_id, ww, wh, &[]);
+        self.redraw_full();
     }
 
     // ---- commit / presentation ------------------------------------------
@@ -5996,8 +6556,10 @@ impl Server {
             }
             if was_mapped {
                 // An unmap (attach NULL + commit, or a closed menu layer)
-                // must remove the old pixels immediately.
+                // must remove the old pixels immediately, and the surface
+                // leaves its outputs.
                 self.redraw_full();
+                self.surface_leave_outputs(ci, sid);
             }
             if surface.xdg_surface.is_some() {
                 self.maybe_configure_surface(ci, sid);
@@ -6074,6 +6636,19 @@ impl Server {
         }
         if surface.xdg_surface.is_some() {
             self.maybe_configure_surface(ci, sid);
+        }
+        // wl_surface.enter tells the client which output its surface is on.
+        // Send it on the mapping commit, before the buffer release and frame
+        // callbacks, so a client that ran its first commit already knows the
+        // output (scale/refresh users read this).
+        if !was_mapped {
+            self.refresh_surface_outputs(ci, sid);
+        }
+        if !was_mapped && surface.toplevel.is_some() {
+            // A floating toplevel that chose a size larger than the work area
+            // is given one real configure naming the work area.  A window
+            // that fits is left alone.
+            self.constrain_oversized_toplevel(ci, sid);
         }
         if !was_mapped && surface.toplevel.is_some() {
             // A newly mapped toplevel receives keyboard focus.  The shell
@@ -7545,6 +8120,11 @@ impl Server {
                 (g.x.max(0), g.y.max(0), 0, 0)
             }
         });
+        // A saved rectangle with a real size restores it exactly.  When the
+        // pre-snap size was unknown (the client was client-maximized or
+        // fullscreen before the snap) the historical `0,0` ("client
+        // chooses") configure is kept, which restores the client's own base
+        // size.
         let (x, y, w, h) = restore.unwrap_or((0, 0, 0, 0));
         if saved.is_none() {
             // Keep the historical maximize/unmaximize position restore.  The
@@ -7970,6 +8550,9 @@ impl Server {
             ws,
             previous
         );
+        // Workspace switching changes which surfaces are on screen, so the
+        // wl_surface.enter/leave set follows the new output membership.
+        self.refresh_all_outputs();
         self.tiling_refresh("workspace");
         self.tiling_focus_top();
         self.redraw_full();

@@ -478,6 +478,9 @@ def run(disk: str, keep: bool = False) -> None:
         combo(s, ["meta_l"], "2")
         expect(s, b"WAYLAND-TILING action=workspace ws=2 previous=1", ws_start, 60)
         expect(s, b"WAYLAND-INPUT keyboard-focus none", ws_start, 30)
+        # Hidden tiled surfaces leave the output: wl_surface.leave must reach
+        # the client before its toplevel is removed from the visible set.
+        expect(s, b"WAYLAND-SURFACE-LEAVE", ws_start, 30)
         time.sleep(0.6)
         sw, sh, px = shot(s, "ws2-empty")
         w.check_rgb(px, sw, sh, resized[0][1][0] + 20,
@@ -489,6 +492,8 @@ def run(disk: str, keep: bool = False) -> None:
         ws1_start = len(s.serial.all)
         combo(s, ["meta_l"], "1")
         expect(s, b"WAYLAND-TILING action=workspace ws=1 previous=2", ws1_start, 60)
+        # Returning to workspace 1 re-enters the output.
+        expect(s, b"WAYLAND-SURFACE-ENTER", ws1_start, 30)
         time.sleep(0.4)
         mv_start = len(s.serial.all)
         combo(s, ["meta_l", "shift"], "2")

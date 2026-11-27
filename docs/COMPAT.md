@@ -515,6 +515,64 @@ Two parent-side candidates were tested and **eliminated** by A/B:
   tab comes from the command line, not from restored history.  This matters
   because a URL visible in the URL bar is otherwise ambiguous between "a fresh
   load was requested" and "restored history is being shown".
+
+#### Environment and compositor contributions: measured, not involved
+
+The environment the content process runs under was checked directly, because
+a missing service or a wrong path at the *system* level would look exactly
+like a channel failure.
+
+* **The environment is complete, not inherited by accident.**
+  `/disk/bin/moz-launch` is spawned with `envc=0` (`linux: build_stack enter
+  argc=20 envc=0` in the traced transcript), so every variable Firefox sees is
+  set explicitly by `tests/firefox/moz_launch.c`.  `XDG_RUNTIME_DIR=/tmp/xdg`,
+  `HOME=/tmp/home`, `TMPDIR=/tmp`, the `XDG_*_HOME`/`XDG_DATA_DIRS`,
+  `FONTCONFIG_*`, `GCONV_PATH`, `XKB_CONFIG_ROOT`, `GSETTINGS_*`,
+  `GDK_BACKEND=wayland`, `WAYLAND_DISPLAY=/run/wayland-0` and
+  `MOZ_ENABLE_WAYLAND=1` are all present, and `MOZ_HEADLESS`,
+  `MOZ_DEFAULT_PREFS` and `DISPLAY` are unset.  `envc=54` on the Firefox exec
+  is that full set plus the kernel's Linux-task additions.
+* **`WAYLAND_DISPLAY` is a display name, not a filesystem path.**  The
+  hardcoded `/run/wayland-0` is correct: the protocol resolves it against
+  `XDG_RUNTIME_DIR` only when it is *relative*.  A leading `/` makes libwayland
+  connect to that absolute socket, which is where the shipped compositor
+  listens (`WAYLAND-READY socket=/run/wayland-0`).  The toplevel maps, so the
+  socket is proven good; nothing on the content-channel path consults it.
+* **`XDG_RUNTIME_DIR=/tmp/xdg` is 0700 and writable** (`mkdir`+`chmod` in the
+  launcher), which is what GLib requires; a bad value would have aborted GTK
+  before the window existed.
+* **The MIME database is staged and reachable where Firefox looks.**
+  `make_image.py`/`window_image.py` copy the host `shared-mime-info` tree to
+  `/share/mime`; `/disk` is the FFS2 mount root and `XDG_DATA_DIRS` starts with
+  `/disk/share`, so `/disk/share/mime` is the live database.  The `file`
+  remote type additionally gets `AddTree(rdonly, "/")` from
+  `SandboxBrokerPolicyFactory::GetContentPolicy`, so the content process can
+  read it even though the explicit whitelist does not name it.
+* **No sandbox denial exists on the failing path.**  The level-3 policy log
+  for the `file://` child lists `/disk/window-page.html` as readable
+  (`Sandbox: policy for /disk/window-page.html: 1 -> 3`), the
+  `SANDBOX-PROC` snapshot shows the child's real content threads (`gmain`,
+  `HTML5 Parser`, `JS Watchdog`, `RemVidChild`, `Worker Launcher`), and the
+  transcript contains **zero** `SandboxBroker: denied` lines in every recorded
+  run.  A broker denial would also be logged before the failure, and there is
+  none.
+* **The compositor is not on this path.**  The `file` child never created a
+  `StreamTrans` thread (`SANDBOX-PROC` has none for tgid 70, while the
+  extension child tgid 28 has five), so it never reached
+  `NS_MakeAsyncNonBlockingInputStream`, which is where an `wl_shm`/memfd
+  dependency would live.  Its Wayland state is irrelevant: the toplevel and
+  its buffers are created by the **parent** (`client=0`, `WAYLAND-TOPLEVEL`,
+  `WAYLAND-MAP` 1128x861), which is also the process that opened the fixture.
+  Upgrading the compositor to xdg-shell v5 and adding `wl_surface.enter`
+  therefore changes nothing here, as predicted once the corrected chain was
+  known.
+
+So the environment contributes **nothing** to this failure, and no harness
+variable needs changing.  The remaining candidate is inside the child's own
+`CreateRealChannelForDocument`/`BeginPumpingData`, after
+`doContentSecurityCheck` returns OK — a Firefox-side channel-construction
+issue on this kernel, not a FerrumOS environment gap that the harness can
+paper over.
 * **A missing or unopenable file.**  The content process's failed `openat`
   calls are only benign ENOENTs: `/proc/self/cgroup`,
   `/sys/devices/system/cpu/{possible,present}`,
@@ -842,6 +900,17 @@ bounded multi-serial `xdg_surface.ack_configure`.  GTK3's cairo path only needs
 `wl_shm`, xdg-shell and those globals; no EGL/GBM/GL is required for this
 window.  GTK4 binds the data-device manager to satisfy its required-global
 check; the GTK probes do not exchange clipboard payloads.
+
+`xdg_wm_base` is advertised at **v5**: `xdg_toplevel.configure_bounds` (v4)
+states the floating work area before a floating configure,
+`xdg_toplevel.wm_capabilities` (v5) advertises window-menu/maximize/fullscreen
+before the first configure, the v3 positioner requests are accepted,
+`xdg_popup.reposition` emits `repositioned`, and mapped surfaces receive
+`wl_surface.enter`/`leave` for each bound `wl_output`.  Floating windows are
+still configured `0,0` ("client chooses") so a toolkit's own base size wins;
+a window that commits larger than the work area is then given one real
+work-area configure.  This is protocol completeness, not a rendering or
+GTK-desktop parity claim.
 
 ### Limits
 

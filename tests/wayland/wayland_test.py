@@ -1018,7 +1018,35 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
             raise Fail(f"xdg max/fullscreen state probe failed: {state_out[-1200:]!r}")
         if b"WL-STATE-FAIL" in state_out:
             raise Fail("xdg max/fullscreen state probe reported failure")
-        print("  PASS xdg maximize/unmaximize/fullscreen configure states")
+        # xdg-shell v4/v5: the initial configure is preceded by
+        # configure_bounds (the floating work area) and wm_capabilities.
+        m = re.search(rb"WL-STATE bounds=(\d+)x(\d+) caps=(\d+) bits=(\d+)",
+                      state_out)
+        if not m:
+            raise Fail("xdg-states probe did not report configure_bounds/"
+                       f"wm_capabilities: {state_out[-1200:]!r}")
+        bw, bh, ncaps, caps = (int(x) for x in m.groups())
+        if bw <= 0 or bh <= 0 or bw > out_w or bh > out_h:
+            raise Fail(f"configure_bounds {bw}x{bh} outside the {out_w}x{out_h} "
+                       "output")
+        if ncaps < 1 or caps & 2 == 0:
+            raise Fail(f"wm_capabilities n={ncaps} bits={caps} lacks maximize")
+        print(f"  PASS xdg maximize/unmaximize/fullscreen configure states, "
+              f"configure_bounds {bw}x{bh}, wm_capabilities bits={caps}")
+
+        # xdg-shell v3 positive path: a v5 client may set the reactive /
+        # parent-size / parent-configure hints and must not get an error.
+        s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 "
+                      "--probe positioner-v3-ok")
+        v3_out = wait_prompt(s, 120)
+        transcript.append(v3_out)
+        if b"WL-POSITIONER-V3-OK" not in v3_out:
+            raise Fail(f"v3 positioner requests were rejected: "
+                       f"{v3_out[-1200:]!r}")
+        if b"WL-PROTOCOL-ERROR" in v3_out:
+            raise Fail("v3 positioner requests raised a protocol error")
+        print("  PASS xdg_positioner v3 set_reactive/set_parent_size/"
+              "set_parent_configure accepted")
 
         run_data_device(s, out_w, out_h, transcript)
         run_subsurface(s, out_w, out_h, transcript)
@@ -1060,6 +1088,24 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
             raise Fail("client one did not receive wl_buffer.release")
         if b"WL-CALLBACK" not in first:
             raise Fail("client one did not receive frame callback")
+        # wl_surface.enter must reach a mapped surface, naming the wl_output
+        # object the client bound.  The event is emitted from the compositor's
+        # map path and the client prints it as soon as it is dispatched, which
+        # can land just after the shell prompt; read forward for it instead of
+        # depending on how the serial reads happen to batch.
+        if b"WL-SURFACE-ENTER output=" not in first:
+            first += s.serial.read_until(b"WL-SURFACE-ENTER", 60)
+            transcript.append(first)
+        if b"WL-SURFACE-ENTER output=" not in first:
+            raise Fail("client one did not receive wl_surface.enter")
+        out_obj = re.search(rb"WAYLAND-BIND client=0 name=\d+ "
+                            rb"interface=wl_output version=\d+ id=(\d+)", first)
+        enter_obj = re.search(rb"WL-SURFACE-ENTER output=(\d+)", first)
+        if not out_obj or not enter_obj:
+            raise Fail("wl_surface.enter has no matching wl_output bind")
+        if out_obj.group(1) != enter_obj.group(1):
+            raise Fail(f"wl_surface.enter output={enter_obj.group(1).decode()} "
+                       f"!= bound wl_output id={out_obj.group(1).decode()}")
         map1 = parse_map(first, 0)
         x1, y1, w1, h1 = map1
         print(f"  client one map: {x1},{y1} {w1}x{h1}")

@@ -423,6 +423,23 @@ text-input, accessibility and multi-output.
 
 The compositor owns a small policy layer; no private protocol was added.
 
+* **xdg-shell version**: `xdg_wm_base` is advertised at **v5**. The
+  implementation is complete through v5: v3 `xdg_positioner.set_reactive`/
+  `set_parent_size`/`set_parent_configure` are accepted and
+  `xdg_popup.reposition` emits `repositioned` + `xdg_popup.configure` +
+  `xdg_surface.configure`; v4 `xdg_toplevel.configure_bounds` is sent before
+  a floating configure with the work area (output minus the 48 px panel
+  strip); v5 `xdg_toplevel.wm_capabilities` is sent once per toplevel before
+  its first configure, advertising window-menu, maximize and fullscreen
+  (`set_minimized` is accepted but not advertised because there is no
+  minimize state). v6 `suspended` and v7 constrained-edge states are not
+  generated, so they are not advertised.
+* **Output membership**: a mapping surface receives `wl_surface.enter` for
+  every `wl_output` object its client has bound (one enter per output object,
+  once), and `wl_surface.leave` when it unmaps or leaves the active tiling
+  workspace. Binding `wl_output` after a surface is already mapped re-sends
+  the enter for the new object. Clients that care about scale/refresh/output
+  identity use this.
 * **Stable z-order and raise**: a commit of an already-mapped surface keeps
   its z; only a new map or an explicit raise assigns a new z. A left press
   raises the hit xdg toplevel (and its popup tree), never a role-less
@@ -442,8 +459,15 @@ The compositor owns a small policy layer; no private protocol was added.
 * **Maximize/fullscreen**: `set_maximized`/`set_fullscreen` save the floating
   position, move to `(0,0)`, and send `xdg_toplevel.configure(width, height,
   [state])` plus `xdg_surface.configure(serial)`. Unset restores the saved
-  position and sends `configure(0, 0, [])`. The client acknowledges and
-  resizes its shm buffer. The shell exposes maximize only.
+  position and sends `configure(0, 0, [])`, which tells the client to return
+  to its own base size; the usable maximum is stated by
+  `configure_bounds`. The client acknowledges and resizes its shm buffer. The
+  shell exposes maximize only.
+* **Oversized floating windows**: a floating toplevel that commits a surface
+  larger than the work area receives one `configure(work_w, work_h, [])` (a
+  real size, not `0,0`) after the mapping commit, so no part of a window is
+  silently left off-screen. A window that fits is never reconfigured by this
+  path.
 * **Unmap**: attach-NULL plus commit unmaps and redraws immediately;
   destroying an attached buffer or resetting a surface also removes pixels.
   This is required for close boxes, workspace hiding and the launcher.

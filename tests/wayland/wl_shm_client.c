@@ -184,6 +184,17 @@ struct client {
     int seat_caps;
     int touch_seen;
 
+    /* xdg-shell v4/v5 and wl_surface output state. */
+    int surface_enter_count;
+    int surface_leave_count;
+    uint32_t surface_enter_output;
+    int bounds_count;
+    int32_t bounds_w, bounds_h;
+    int caps_count;
+    uint32_t caps_bits;
+    int repositioned_count;
+    uint32_t repositioned_token;
+
     /* Tiling M1 client state: service post-map configure/ack/resize cycles
        and drive maximize/fullscreen from F11/F10. */
     int tiling_test;
@@ -480,6 +491,18 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             printf("WL-GLOBAL name=%u interface=%s version=%u\n", a, s1, b);
         }
         break;
+    case OT_SURFACE:
+        if (op == 1 && rd_u32(&r, &a) == 0) {
+            c->surface_enter_count++;
+            c->surface_enter_output = a;
+            printf("WL-SURFACE-ENTER output=%u\n", a);
+            fflush(stdout);
+        } else if (op == 2 && rd_u32(&r, &a) == 0) {
+            c->surface_leave_count++;
+            printf("WL-SURFACE-LEAVE output=%u\n", a);
+            fflush(stdout);
+        }
+        break;
     case OT_CALLBACK:
         if (op == 0 && rd_u32(&r, &a) == 0) {
             printf("WL-CALLBACK id=%u serial=%u\n", obj, a);
@@ -743,6 +766,13 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             if (c->popup_test) {
                 popup_after_done(c);
             }
+        } else if (op == 2 && rd_u32(&r, &a) == 0) {
+            /* xdg_popup.repositioned (since v3) */
+            c->repositioned_count++;
+            c->repositioned_token = a;
+            printf("WL-POPUP-REPOSITIONED name=%s token=%u\n",
+                   popup_stage_name(c->popup_stage), a);
+            fflush(stdout);
         }
         break;
     case OT_XDG_TOPLEVEL:
@@ -765,6 +795,27 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             c->close_requested = 1;
             printf("WL-CLOSE\n");
             fflush(stdout);
+        } else if (op == 2) {
+            /* xdg_toplevel.configure_bounds (since v4) */
+            if (rd_i32(&r, &ia) == 0 && rd_i32(&r, &ib) == 0) {
+                c->bounds_count++;
+                c->bounds_w = ia;
+                c->bounds_h = ib;
+                printf("WL-TOPLEVEL-BOUNDS %dx%d\n", ia, ib);
+                fflush(stdout);
+            }
+        } else if (op == 3) {
+            /* xdg_toplevel.wm_capabilities (since v5) */
+            uint32_t alen = 0, vals[8];
+            if (rd_array_u32(&r, vals, 8, &alen) == 0) {
+                c->caps_bits = 0;
+                for (uint32_t i = 0; i < alen && i < 8; i++) {
+                    c->caps_bits |= vals[i];
+                }
+                c->caps_count++;
+                printf("WL-TOPLEVEL-CAPS n=%u bits=%u\n", alen, c->caps_bits);
+                fflush(stdout);
+            }
         }
         break;
     case OT_DATA_MGR:
@@ -1115,12 +1166,18 @@ static void initial_registry(struct client *c) {
     }
 }
 
+static void bind_core_version(struct client *c, int with_input, uint32_t xdg_version);
+
 static void bind_core(struct client *c, int with_input) {
+    bind_core_version(c, with_input, 5);
+}
+
+static void bind_core_version(struct client *c, int with_input, uint32_t xdg_version) {
     bind_global(c, "wl_compositor", 4, OT_COMPOSITOR, &c->compositor);
     bind_global(c, "wl_shm", 1, OT_SHM, &c->shm);
     bind_global(c, "wl_seat", 5, OT_SEAT, &c->seat);
     bind_global(c, "wl_output", 3, OT_OUTPUT, &c->output);
-    bind_global(c, "xdg_wm_base", 1, OT_XDG_BASE, &c->xdg);
+    bind_global(c, "xdg_wm_base", xdg_version, OT_XDG_BASE, &c->xdg);
     if (with_input) {
         uint32_t id = alloc_id(c);
         struct out o;
@@ -2770,6 +2827,13 @@ static int probe_mode(struct client *c, const char *mode) {
         create_toplevel(c, 640, 480);
         int base = c->configure_count;
         int ok = 1;
+        /* The initial configure carries the xdg-shell v4 bounds and the v5
+           capability list.  Every xdg_wm_base ≥ v4 client must see both
+           before the first configure. */
+        if (!(c->bounds_count > 0 && c->bounds_w > 0 && c->bounds_h > 0)) ok = 0;
+        if (!(c->caps_count > 0 && (c->caps_bits & 2))) ok = 0;
+        printf("WL-STATE bounds=%dx%d caps=%u bits=%u\n",
+               c->bounds_w, c->bounds_h, c->caps_count, c->caps_bits);
         out_init(&o, c->toplevel, 9); /* set_maximized */
         send_out(c, &o);
         while (c->configure_count <= base) {
@@ -2818,6 +2882,7 @@ static int probe_mode(struct client *c, const char *mode) {
         send_out(c, &so);
     } else if (strncmp(mode, "popup-", 6) == 0 ||
                strcmp(mode, "positioner-v3") == 0 ||
+               strcmp(mode, "positioner-v3-ok") == 0 ||
                strncmp(mode, "viewport-", 9) == 0 ||
                strcmp(mode, "fractional-exists") == 0 ||
                strcmp(mode, "touch-request") == 0 ||
@@ -2846,10 +2911,42 @@ static int probe_mode(struct client *c, const char *mode) {
             send_out(c, &o);
         } else if (strcmp(mode, "positioner-v3") == 0) {
             initial_registry(c);
-            bind_core(c, 0);
+            /* The default core bind is xdg_wm_base v5, which accepts the
+               v3 positioner requests.  This probe asserts the *lower*
+               bound: a client that deliberately binds v1 must still be
+               refused a v3-only request, so it rebinds the base at 1. */
+            bind_core_version(c, 0, 1);
             uint32_t pid = make_positioner(c, &rule);
             out_init(&o, pid, 7); /* set_reactive is version 3 */
             send_out(c, &o);
+        } else if (strcmp(mode, "positioner-v3-ok") == 0) {
+            /* Positive counterpart: a v5 client may send the v3 positioner
+               requests and create/map a popup from the updated rules. */
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t pid = make_positioner(c, &rule);
+            out_init(&o, pid, 7); /* set_reactive */
+            put32(&o, 1);
+            send_out(c, &o);
+            out_init(&o, pid, 8); /* set_parent_size */
+            put32(&o, 640);
+            put32(&o, 480);
+            send_out(c, &o);
+            out_init(&o, pid, 9); /* set_parent_configure */
+            put32(&o, 7); /* any serial; the compositor records it */
+            send_out(c, &o);
+            /* Printing OK immediately would only prove the bytes left this
+               process.  A sync roundtrip proves the compositor read all three
+               requests and processed them without raising a protocol error
+               (a rejection closes the connection, so the roundtrip fails). */
+            if (roundtrip(c) != 0) {
+                printf("WL-POSITIONER-V3-FAIL no sync after v3 requests\n");
+                fflush(stdout);
+                return 4;
+            }
+            printf("WL-POSITIONER-V3-OK\n");
+            fflush(stdout);
+            return 0;
         } else if (strcmp(mode, "popup-incomplete") == 0) {
             initial_registry(c);
             bind_core(c, 0);
