@@ -41,6 +41,11 @@ pub const E_DOWNGRADE: u8 = 10;
 
 pub const MAX_BODY: usize = 1024 * 1024;
 
+/// Compressed responses are decoded into a separate bounded scratch arena.
+/// The wire cap is lower than `MAX_BODY` because a 1 MiB DEFLATE stream can
+/// legitimately expand far past 1 MiB; `gzip::MAX_OUTPUT` is the real bound.
+pub const MAX_WIRE_BODY: usize = 1024 * 1024;
+
 /// Application protocol actually used for the last response.  Plain HTTP is
 /// always HTTP/1.1; HTTPS reflects the ALPN result.  There is no h2c.
 pub const PROTO_NONE: u8 = 0;
@@ -925,7 +930,7 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
         req.push_bytes(parsed.path());
         req.push_str(" HTTP/1.1\r\nHost: ");
         parsed.host_header(&mut req);
-        req.push_str("\r\nUser-Agent: FerrumBrowser/1.0\r\nAccept: text/html,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        req.push_str("\r\nUser-Agent: FerrumBrowser/1.0\r\nAccept: text/html,text/plain,*/*\r\nAccept-Encoding: gzip, deflate, identity\r\nConnection: close\r\n\r\n");
         if !conn.send_all(req.as_bytes()) {
             let te = conn.take_tls_error();
             conn.shutdown();
@@ -943,6 +948,7 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
         let mut header_end: Option<usize> = None;
         let mut content_len: Option<usize> = None;
         let mut chunked = false;
+        let mut coding: Option<crate::gzip::Coding> = None;
         let mut status: u16 = 0;
         let mut closed = false;
         let mut timeouts = 0u32;
@@ -995,6 +1001,9 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
                         }
                         if let Some(te) = header_value(head, b"transfer-encoding") {
                             chunked = find_ci(te, b"chunked").is_some();
+                        }
+                        if let Some(ce) = header_value(head, b"content-encoding") {
+                            coding = crate::gzip::coding_from_token(ce);
                         }
                         if let Some(ct) = header_value(head, b"content-type") {
                             let ct = ct.split(|&b| b == b';').next().unwrap_or(ct);
@@ -1143,6 +1152,31 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
         }
         if body_len > 0 && he != 0 {
             out.copy_within(he..he + body_len, 0);
+        }
+        // A compressed body is expanded into the decoder's own scratch arena
+        // and its plaintext then replaces the response bytes.  This happens
+        // after de-chunking and before the caller reads `out[0..body_len]`, so
+        // every consumer (HTML, CSS, JS, PNG) sees plaintext.  A decode
+        // failure is reported rather than rendering binary as a page.
+        if body_len > 0 {
+            if let Some(coding) = coding {
+                match crate::gzip::decode_body(coding, &out[..body_len]) {
+                    Ok(plain) => {
+                        let n = plain.len().min(out.len()).min(MAX_BODY);
+                        out[..n].copy_from_slice(&plain[..n]);
+                        if n < plain.len() {
+                            result.truncated = true;
+                        }
+                        body_len = n;
+                    }
+                    Err(_) => {
+                        result.err = E_PROTOCOL;
+                        result.body_len = 0;
+                        result.truncated = false;
+                        return result;
+                    }
+                }
+            }
         }
         result.body_len = body_len;
         if closed && body_len == 0 && status >= 200 && status < 300 {

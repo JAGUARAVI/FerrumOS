@@ -114,6 +114,7 @@ for name in "${programs[@]}"; do
         mkdir -p "$ROOT/build/diskbin"
         elf="$ROOT/build/diskbin/js"
         extra=(
+            --cfg ferrum_std_program
             --extern boa_engine="$boa/libboa_engine.rlib"
             --extern std="$(cat "$boa/std.rlib")"
             -L dependency="$boa/deps"

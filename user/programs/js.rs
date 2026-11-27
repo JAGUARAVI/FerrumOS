@@ -26,6 +26,8 @@ mod dom;
 // no-allocation helpers.  They only depend on these syscall symbols.
 #[path = "../browser/util.rs"]
 mod util;
+#[path = "../browser/gzip.rs"]
+mod gzip;
 #[path = "../browser/net.rs"]
 mod net;
 pub use rt::{close, syscall2, syscall3, syscall4};
