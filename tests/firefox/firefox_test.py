@@ -296,6 +296,32 @@ def png_stats(data: bytes) -> dict:
 
 
 # ---- guest image helpers --------------------------------------------------
+def prune_dangling_bundle_links() -> None:
+    """Remove dangling symlinks inside the cached Firefox bundle.
+
+    A Firefox startup in the staging tree leaves `updated/lock` as a symlink
+    whose target is a Unix-socket name (e.g. `updated/lock -> 100.97.63.121:+3336502`).
+    That target never resolves, so `compat/firefox/make_image.py`'s
+    `os.path.getsize()` on it aborts the whole 2 GiB image build.  The link
+    carries no image content, so pruning it is safe and keeps an image build
+    from failing for a reason that has nothing to do with the test.
+    """
+    if not os.path.isdir(BUNDLE):
+        return
+    removed = 0
+    for dirpath, _dirnames, filenames in os.walk(BUNDLE):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) and not os.path.exists(path):
+                try:
+                    os.unlink(path)
+                    removed += 1
+                except OSError:
+                    pass
+    if removed:
+        print(f"firefox_test: pruned {removed} dangling bundle symlink(s)")
+
+
 def ensure_artifacts(skip_image_build: bool = False, force_image: bool = False) -> str:
     if not os.path.isfile(os.path.join(BUNDLE, "firefox-bin")):
         print(f"firefox_test: SKIP: no cached Firefox bundle at {BUNDLE}", file=sys.stderr)
@@ -304,6 +330,7 @@ def ensure_artifacts(skip_image_build: bool = False, force_image: bool = False) 
         print("firefox_test: then stage the host library closure:", file=sys.stderr)
         print("  python3 compat/firefox/stage-libs.py", file=sys.stderr)
         raise SystemExit(2)
+    prune_dangling_bundle_links()
 
     ld = os.path.join(STAGE, "lib64", "ld-linux-x86-64.so.2")
     if not os.path.isfile(ld):
@@ -1816,6 +1843,25 @@ def run_window_stage(image: str, timeout: float,
         blob += sandbox_out
         report["sandbox_status"] = sandbox_out[-8000:].decode(
             "utf-8", "replace")
+        # Diagnostic-only kernel IPC evidence: the process inventory, the
+        # payload-marker totals and the per-tgid fixture table are the answer
+        # to "did any process ever put the fixture URL on a socket?".  They are
+        # captured only when the opt-in trace was armed, so a gate run's JSON
+        # stays free of diagnostic state.
+        if diag_ipcdiag:
+            proc_lines = re.findall(rb"(?m)^ipc-diag proc [^\r\n]*", bytes(blob))
+            needle_lines = re.findall(rb"(?m)^ipc-diag needles [^\r\n]*", bytes(blob))
+            fx_lines = re.findall(rb"(?m)^ipc-diag fx tgid=[^\r\n]*", bytes(blob))
+            fx_payload = re.findall(rb"(?m)^ipc-diag fx payload [^\r\n]*", bytes(blob))
+            sendx = re.findall(rb"(?m)^ipc-diag sendx [^\r\n]*", bytes(blob))
+            report["ipc_diag"] = {
+                "processes": [ln.decode("utf-8", "replace") for ln in proc_lines],
+                "needles": [ln.decode("utf-8", "replace") for ln in needle_lines],
+                "fixture_table": [ln.decode("utf-8", "replace") for ln in fx_lines],
+                "fixture_payloads": [ln.decode("utf-8", "replace")
+                                     for ln in fx_payload],
+                "sends": [ln.decode("utf-8", "replace") for ln in sendx],
+            }
         if diag_single and page:
             sandbox = report["sandbox"]
         else:
