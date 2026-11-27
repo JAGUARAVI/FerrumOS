@@ -357,9 +357,13 @@ The user's explicit steering for this repository:
   `ferrum` crate.  `elfguard.py` rejects anything that is not static native
   ET_EXEC and requires every `syscall` to live in the SDK stubs.  Gates:
   `make sdk`, `make test-sdk` (host), `make test-sdk-guest` (BIOS+UEFI).
-  Non-claims: no full ISO C/C++, libc++/libstdc++, Rust `std`, exceptions,
-  RTTI, threads, dynamic linking, in-guest compiler, package-repo integration
-  or physical-hardware validation.  The SDK's TLS sample found and fixed a
+  The **full runtime** (`make sdk-musl`) builds musl (ISO C11/POSIX) and
+  libc++/libc++abi/libunwind against the native ABI, with exceptions, RTTI,
+  pthreads and C++ `std::thread`; **TinyCC runs inside the guest** at
+  `/disk/bin/tcc` (native ET_EXEC) with a guest sysroot at `/disk/sdkcc`, and
+  `make test-sdk-cc` compiles and runs C from the guest shell.  Non-claims:
+  Rust `std`, an in-guest C++/Rust compiler, dynamic linking/`dlopen`,
+  package-repo integration or physical-hardware validation.  The SDK's TLS sample found and fixed a
   kernel gap: `map_tls` left the thread-pointer page itself unmapped, which
   broke `mov %fs:0`-style TLS access (clang large code model).  See
   `docs/TOOLCHAIN.md`.
