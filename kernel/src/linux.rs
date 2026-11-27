@@ -20813,6 +20813,7 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     out[8..12].copy_from_slice(&si.code.to_le_bytes());
     out[16..20].copy_from_slice(&si.pid.to_le_bytes());
     out[20..24].copy_from_slice(&si.uid.to_le_bytes());
+<<<<<<< HEAD
     // `si_code` values are only unique *within a signal*: `SYS_SECCOMP` and
     // `CLD_EXITED` are both 1, so the signal number must select the union
     // before `si_code` is matched.  Without this guard a `SYS_SECCOMP` SIGSYS
@@ -20822,6 +20823,16 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
         // `struct { void *_call_addr; int _syscall; unsigned _arch; }` starts
         // at byte 16 of the 32-byte `_sifields` union.
+=======
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` and
+    // `CLD_EXITED` are *both* 1, so `si_code` alone cannot select the union.
+    // A plain `match si.code` also puts the `CLD_*` arm first, which turned a
+    // seccomp `si_syscall` into a child `si_status` (observed on the guest as
+    // `si_syscall=0`).  The signal number must select the union.
+    if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
+        // `struct { void *_call_addr; int _syscall; unsigned _arch; }`
+        // starts at byte 16 of the 32-byte `_sifields` union.
+>>>>>>> merge-ffxkern
         out[16..24].copy_from_slice(&si.call_addr.to_le_bytes());
         out[24..28].copy_from_slice(&si.syscall.to_le_bytes());
         out[28..32].copy_from_slice(&si.arch.to_le_bytes());
@@ -20832,13 +20843,6 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
             out[24..28].copy_from_slice(&si.status.to_le_bytes());
             out[32..40].copy_from_slice(&si.utime.to_le_bytes());
             out[40..48].copy_from_slice(&si.stime.to_le_bytes());
-        }
-        SYS_SECCOMP => {
-            // `struct { void *_call_addr; int _syscall; unsigned _arch; }`
-            // starts at byte 16 of the 32-byte `_sifields` union.
-            out[16..24].copy_from_slice(&si.call_addr.to_le_bytes());
-            out[24..28].copy_from_slice(&si.syscall.to_le_bytes());
-            out[28..32].copy_from_slice(&si.arch.to_le_bytes());
         }
         _ => {
             // `sigval_t` / SI_QUEUE payload.

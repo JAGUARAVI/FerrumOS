@@ -110,6 +110,15 @@ static volatile unsigned long long seen_gregs_ok;
  * what took effect. */
 #define EMULATED_RESULT 0x5eed1234L
 
+/* Markers must survive `_exit()` in a forked child: `_exit` does not flush
+ * stdio, so `puts()` there can be discarded before the parent's harness ever
+ * sees it.  Write straight to the unbuffered stderr stream instead. */
+static void say(const char *s) {
+    size_t n = strlen(s);
+    if (write(2, s, n) < 0) { /* marker is best-effort */ }
+    if (write(2, "\n", 1) < 0) { /* marker is best-effort */ }
+}
+
 static void sigsys_handler(int sig, siginfo_t *si, void *vctx) {
     (void)sig;
     ucontext_t *uc = (ucontext_t *)vctx;
@@ -192,8 +201,8 @@ static void test_siginfo_and_emulation(void) {
                   "handler's REG_RAX value %ld - the ucontext rewrite was lost",
                   r, errno, EMULATED_RESULT);
 
-        puts("SECCOMP-SIGSYS-INFO-OK");
-        puts("SECCOMP-SIGSYS-EMULATE-OK");
+        say("SECCOMP-SIGSYS-INFO-OK");
+        say("SECCOMP-SIGSYS-EMULATE-OK");
         _exit(0);
     }
     if (p < 0) FAILF("fork");
@@ -244,7 +253,7 @@ static void test_blocked_sigsys_is_delivered(void) {
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
         FAILF("blocked SIGSYS was not force-delivered to the handler "
               "(status %#x)", st);
-    puts("SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK");
+    say("SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK");
 }
 
 static void test_ignored_sigsys_is_fatal(void) {
@@ -264,7 +273,7 @@ static void test_ignored_sigsys_is_fatal(void) {
     if (waitpid(p, &st, 0) != p) FAILF("waitpid");
     if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGSYS)
         FAILF("ignored SIGSYS: status %#x, expected WIFSIGNALED(SIGSYS)", st);
-    puts("SECCOMP-SIGSYS-IGNORED-FATAL-OK");
+    say("SECCOMP-SIGSYS-IGNORED-FATAL-OK");
 }
 
 /* ------------------------------------------------------------------ */
@@ -288,7 +297,7 @@ static void test_no_recursion(void) {
             if ((long)r != EMULATED_RESULT) _exit(72);
         }
         if (handler_calls != 4) _exit(73);
-        puts("SECCOMP-SIGSYS-REPEAT-OK");
+        say("SECCOMP-SIGSYS-REPEAT-OK");
         _exit(0);
     }
     if (p < 0) FAILF("fork");
@@ -327,7 +336,7 @@ static void test_zero_trap_data_is_preserved(void) {
         if (zero_data_calls != 1)
             FAILF("si_errno for RET_DATA 0 was %d, expected 0",
                   zero_data_calls - 1);
-        puts("SECCOMP-SIGSYS-ZERODATA-OK");
+        say("SECCOMP-SIGSYS-ZERODATA-OK");
         _exit(0);
     }
     if (p < 0) FAILF("fork");
@@ -348,6 +357,6 @@ int main(void) {
     test_ignored_sigsys_is_fatal();
     test_no_recursion();
     test_zero_trap_data_is_preserved();
-    puts("SECCOMP-SIGSYS-OK");
+    say("SECCOMP-SIGSYS-OK");
     return 0;
 }
