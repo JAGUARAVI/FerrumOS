@@ -7,6 +7,16 @@ output instead. Prose claims are not evidence.
 
 Status legend: **TODO** / **WIP** / **DONE (evidence)**.
 
+**Active delegation (17 agents):** Firefox rendering streams A–J (parent nav
+trace, profile/startup, pref matrix, kernel syscall surface, Gecko source
+analysis, minimal repro, IPC channel audit, compositor toplevel, crash/hang,
+filesystem/fonts); plus terminal scrollback + keyboard, ext4 write, FAT write,
+ping DNS, full on-guest SDK, external websites in the browser, console→DRM
+handoff, and a dedicated `gui` end-to-end fixer.
+
+Standing policy: **subagents have no file-scope restrictions** — any file, any
+new file, any refactor, for the best outcome.
+
 ---
 
 ## 1. Full SDK, running on the guest — **TODO**
@@ -45,7 +55,12 @@ it. Acceptance: wheel/PageUp-PageDown move the viewport over scrollback, the
 prompt returns to the live edge, and a gate proves it with pixel or log
 evidence.
 
-## 3. Defect fixes from the review patch — **WIP**
+## 3. Defect fixes from the review patch — **DONE (committed, one gap found)**
+
+All five applied in `571e977a` and the kernel builds clean. `make test-desktop`
+PASSES (27 checks, exit 0). **But a serial `gui` run hangs**, so the command
+itself does not yet work end to end; a dedicated agent plus a missing
+`make test-gui-shell` acceptance test are in progress.
 
 Applied by hand (patch file was not on disk):
 
