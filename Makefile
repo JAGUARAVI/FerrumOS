@@ -131,13 +131,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk test-sdk test-sdk-guest test-sdk-shipped \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-<<<<<<< HEAD
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal
-=======
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
->>>>>>> merge-console
 
 # ---- primary targets -----------------------------------------------------
 
@@ -725,7 +720,6 @@ test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
 
-<<<<<<< HEAD
 # The user's headline path: boot the shipped image to a text console, type
 # `gui`, and get the desktop on the screen.  test-desktop spawns the pair from
 # /disk/bin with a virtio-gpu; this gate uses the unmodified shipped image and
@@ -735,7 +729,7 @@ test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(
 test-gui-shell: $(BIOS_IMG)
 	@echo "== gui from a CLI-only boot: compositor + desktop + QMP pixels (BIOS, no virtio-gpu)"
 	@set -eu; python3 tests/desktop/gui_shell_test.py
-=======
+
 # Console -> DRM handoff: with `-vga none -device virtio-gpu-pci` the kernel
 # text console renders into a DRM dumb buffer, so boot text and the shell
 # prompt are visible before `gui`; `gui` then hands that same scanout to the
@@ -752,7 +746,6 @@ test-console-drm: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF
 test-uptime: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== desktop uptime (panel + Settings) vs kernel clock (q35, QMP)"
 	@set -eu; python3 tests/desktop/uptime_test.py
->>>>>>> merge-console
 
 # Launcher-cycle regression: 20 open/close cycles plus 10 Clock and 10
 # Terminal create/destroy cycles must leave the native mmap arena bounded, keep
@@ -1565,12 +1558,9 @@ help:
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
-<<<<<<< HEAD
 	@echo "  make test-gui-shell  boot shipped image, type gui, require desktop pixels (BIOS)"
-=======
 	@echo "  make test-console-drm  console text on the virtio-gpu scanout + gui handoff (BIOS)"
 	@echo "  make test-uptime   panel + Settings uptime vs the kernel clock (BIOS)"
->>>>>>> merge-console
 	@echo "  make test-launcher-cycles desktop launcher-cycle arena regression (BIOS)"
 	@echo "  make test-settings-gui native Settings window: store/netctl apply + QMP (BIOS)"
 	@echo "  make test-browser-desktop  desktop-launched native browser xdg_toplevel (BIOS)"
