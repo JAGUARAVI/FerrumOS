@@ -1081,10 +1081,14 @@ def parse_lifecycle(blob: bytes) -> dict:
         fields = dict(re.findall(r"(\w+)=([^=]*?)(?=\s+\w+=|$)", rest))
         if uptime is not None:
             fields["t"] = int(uptime)
-        elif "t" in fields and not fields["t"].isdigit():
-            # Census rows on the pre-prefix format carry an inline `t=`
-            # followed by the rest of the record; keep only a numeric one.
-            del fields["t"]
+        elif "t" in fields:
+            # Census rows on the pre-prefix format carry an inline `t=`; keep
+            # it as an integer when it really is one and drop the token when
+            # the greedy value ran into the rest of the record.
+            if fields["t"].isdigit():
+                fields["t"] = int(fields["t"])
+            else:
+                del fields["t"]
         fields["_raw"] = m.group(0)
         fields["_kind"] = kind
         if kind == "spawn":
@@ -1251,28 +1255,49 @@ def lifecycle_content_pids(blob: bytes) -> list[dict]:
     with the first guest-uptime tick seen, so a *replacement* content process
     shows up as a second pid rather than being invisible.
 
+    Identity is the **pid**, not `(pid, name)`: the same content process
+    renames itself `Web Content` -> `file:// Content` at document handoff, and
+    keying on the pair split one process into two "pids" and doubled every
+    content row in the report.  `names` keeps every name observed for that pid
+    so the rename is still visible.
+
     The `t=` field is anchored to a `lt-diag t=<digits>` prefix.  A generic
     `key=value` scan reads `t=130780 census` on a census line (the census
     carries both the `t=` prefix and its own `ts=`), which silently left
     `first_t` empty and would have hidden *when* a replacement appeared.
     """
-    seen: dict[tuple, dict] = {}
+    seen: dict[int, dict] = {}
     for line in blob.decode("utf-8", "replace").splitlines():
         # Scalar fields only: `pid=83` never runs into the next token.
         fields = dict(re.findall(r"(?:^|[\s(])(\w+)=(\d+)(?=\s|$)", line))
         name_m = re.search(r"(?:^|\s)name=([^=]*?)(?=\s+\w+=|\s*$)", line)
         name = name_m.group(1) if name_m else ""
+        if not name:
+            # A `rename` record names the process with `to=` instead of
+            # `name=`.  Without this a content leader that appears only in its
+            # rename line (a respawn followed immediately by handoff) would be
+            # invisible to the pid census.
+            to_m = re.search(r"(?:^|\s)to=([^=]*?)(?=\s+\w+=|\s*$)", line)
+            if to_m:
+                name = to_m.group(1)
         if "Content" not in name:
             continue
         # SANDBOX-PROC lines use the same `pid=`/`tgid=`/`name=` shape.
         pid = fields.get("pid")
         if not pid:
             continue
-        key = (pid, name)
-        rec = seen.setdefault(key, {"pid": int(pid), "name": name,
+        pid = int(pid)
+        rec = seen.setdefault(pid, {"pid": pid, "name": name,
                                     "tgid": int(fields["tgid"])
                                     if fields.get("tgid") else None,
-                                    "first_t": None, "lines": 0})
+                                    "names": [], "first_t": None, "lines": 0})
+        if name not in rec["names"]:
+            rec["names"].append(name)
+        # Report the most specific name observed, so a replaced process that
+        # kept `Web Content` is described the same way as a `file:// Content`
+        # one.  The first name is the pre-handoff one.
+        if name != rec["name"]:
+            rec["name"] = name
         rec["lines"] += 1
         # New format carries the uptime in a `lt-diag t=` prefix; the older
         # one put an inline `t=` on census rows only.
