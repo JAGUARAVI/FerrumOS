@@ -18289,8 +18289,6 @@ unsafe fn seccomp_deliver_trap() {
     if slot >= sched::MAX_TASKS || !SECCOMP_TRAPS[slot].active {
         return;
     }
-    let tr = SECCOMP_TRAPS[slot];
-    SECCOMP_TRAPS[slot].active = false;
     let Some(st) = current_sig() else { return };
     let idx = SIGSYS as usize;
     // Linux `force_sig_info_to_task(..., HANDLER_CURRENT)`: a blocked *or*
@@ -18302,17 +18300,20 @@ unsafe fn seccomp_deliver_trap() {
         st.actions[idx].flags = 0;
         st.blocked &= !sig_bit(SIGSYS);
     }
-    let mut si = SigInfo::none();
-    si.signo = SIGSYS as u8;
-    si.code = SYS_SECCOMP;
-    // Linux `force_sig_seccomp()` passes the filter's 16-bit `RET_DATA`
-    // through as `si_errno` unchanged, including 0.
-    si.errno = tr.trap_data;
-    si.call_addr = tr.call_addr;
-    si.syscall = tr.syscall;
-    si.arch = AUDIT_ARCH_X86_64;
+    // Linux `force_sig_info_to_task(..., current, HANDLER_CURRENT)` queues the
+    // trap on the *trapping task's* pending set (`PIDTYPE_PID`), never on the
+    // thread group's.  This kernel has one `SigState` per thread group, so
+    // putting the trap in `st.pending` strands the bit whenever the trapping
+    // thread does not itself return through `deliver_pending`: a sibling masks
+    // SIGSYS out (it is not `trap_mine`), the leader never dequeues it, and the
+    // census then shows a blocked, never-delivered SIGSYS (`pending=0x40000000`)
+    // even though the trapped call already returned.
+    //
+    // Keep the record in the per-slot array instead.  `deliver_pending`
+    // synthesises the `SYS_SECCOMP` signal from it on this thread's own return
+    // path, so delivery is genuinely thread-directed and no shared pending bit
+    // is ever set.
     SECCOMP_TRAP_PENDING[slot].store(true, Ordering::Release);
-    let _ = sig_queue_push(st, si);
 }
 
 /// Evaluate every filter in the current task's chain.  Linux selects the
@@ -20551,8 +20552,20 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     out[8..12].copy_from_slice(&si.code.to_le_bytes());
     out[16..20].copy_from_slice(&si.pid.to_le_bytes());
     out[20..24].copy_from_slice(&si.uid.to_le_bytes());
-    // `si_code` values are only unique within a signal: `SYS_SECCOMP` and
-    // `CLD_EXITED` are both 1, so `si_code` alone does not select the union.
+    // `si_code` values are only unique *within a signal*: `SYS_SECCOMP` and
+    // `CLD_EXITED` are both 1, so the signal number must select the union
+    // before `si_code` is matched.  Without this guard a `SYS_SECCOMP` SIGSYS
+    // takes the `CLD_*` arm and the `_sigsys` payload (call_addr, syscall,
+    // arch) is never written -- the handler then sees `si_syscall == 0` and a
+    // sandbox that validates it refuses to emulate the trapped call.
+    if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
+        // `struct { void *_call_addr; int _syscall; unsigned _arch; }` starts
+        // at byte 16 of the 32-byte `_sifields` union.
+        out[16..24].copy_from_slice(&si.call_addr.to_le_bytes());
+        out[24..28].copy_from_slice(&si.syscall.to_le_bytes());
+        out[28..32].copy_from_slice(&si.arch.to_le_bytes());
+        return;
+    }
     match si.code {
         CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
             out[24..28].copy_from_slice(&si.status.to_le_bytes());
@@ -21148,31 +21161,44 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
     // the wrong context and lose the trap.  This kernel keeps one `pending`
     // set per thread group, so gate the SIGSYS bit on this thread's identity.
     let mine = (*t).id as usize;
-    let trap_mine = mine < sched::MAX_TASKS
-        && SECCOMP_TRAP_PENDING[mine].load(Ordering::Acquire);
+    // A `SECCOMP_RET_TRAP` verdict is thread-directed: Linux queues it on the
+    // trapping task with `force_sig_info_to_task(..., current, HANDLER_CURRENT)`
+    // (`PIDTYPE_PID`), never on the thread group.  Deliver it from this slot's
+    // own record so a sibling can never consume it, and so it cannot be
+    // stranded in the group's shared pending set if this thread exits or is
+    // descheduled before it returns here.
+    let mut trap_ready = mine < sched::MAX_TASKS
+        && SECCOMP_TRAP_PENDING[mine].load(Ordering::Acquire)
+        && SECCOMP_TRAPS[mine].active;
     loop {
-        let mut ready = st.pending & !st.blocked;
-        if trap_mine {
-            ready &= !sig_bit(SIGSYS);
-            if st.pending & sig_bit(SIGSYS) != 0 {
-                ready |= sig_bit(SIGSYS);
-            }
+        let mut sig: u64;
+        let mut info: SigInfo;
+        if trap_ready {
+            trap_ready = false;
+            SECCOMP_TRAP_PENDING[mine].store(false, Ordering::Release);
+            let tr = SECCOMP_TRAPS[mine];
+            SECCOMP_TRAPS[mine].active = false;
+            sig = SIGSYS;
+            info = SigInfo::none();
+            info.signo = SIGSYS as u8;
+            info.code = SYS_SECCOMP;
+            // Linux `force_sig_seccomp()` passes the filter's 16-bit
+            // `RET_DATA` through as `si_errno` unchanged, including 0.
+            info.errno = tr.trap_data;
+            info.call_addr = tr.call_addr;
+            info.syscall = tr.syscall;
+            info.arch = AUDIT_ARCH_X86_64;
         } else {
-            ready &= !sig_bit(SIGSYS);
-        }
-        if st.force != 0 {
-            ready |= st.force & st.pending;
-            st.force = 0;
-        }
-        if ready == 0 {
-            return None;
-        }
-        let mut sig = ready.trailing_zeros() as u64 + 1;
-        let mut info = sig_queue_pop(st, sig);
-        if sig == SIGSYS && info.code == SYS_SECCOMP {
-            if ((*t).id as usize) < sched::MAX_TASKS {
-                SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
+            let mut ready = st.pending & !st.blocked;
+            if st.force != 0 {
+                ready |= st.force & st.pending;
+                st.force = 0;
             }
+            if ready == 0 {
+                return None;
+            }
+            sig = ready.trailing_zeros() as u64 + 1;
+            info = sig_queue_pop(st, sig);
         }
         // A traced task stops before every signal action.  The tracer can
         // suppress the signal (PTRACE_CONT signal 0) or inject another one.
@@ -24780,10 +24806,12 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     }
     // A `SYS_SECCOMP` SIGSYS is thread-directed.  If the trapping thread dies
     // before its syscall return delivers the signal, no sibling may pick it
-    // up (the frame would describe the wrong thread), so drop the pending
-    // flag with the slot.
+    // up (the frame would describe the wrong thread), so drop both the pending
+    // flag and the record with the slot.  Linux behaves the same way: a task's
+    // pending signals die with the task.
     if ((*t).id as usize) < sched::MAX_TASKS {
         SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
+        SECCOMP_TRAPS[(*t).id as usize].active = false;
     }
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;

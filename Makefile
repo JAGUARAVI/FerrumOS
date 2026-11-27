@@ -516,6 +516,17 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
 
+# Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
+# `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it
+# belongs to the thread that executed the trapped syscall, never to the thread
+# group.  A group-queued trap still passes every single-threaded test but can
+# run the handler on a sibling (with another thread's siginfo) or strand the
+# bit in the group's pending set -- the `pending=0x40000000` state seen in a
+# live Firefox run.  The probe passes on real Linux as the host oracle.
+test-seccomp-thread: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN)
+	@echo "== thread-directed SECCOMP_RET_TRAP delivery (BIOS, Linux ABI)"
+	@set -eu; python3 tests/linux/seccomp_thread_test.py
+
 # Cross-process shared memory: memfd + SCM_RIGHTS + MAP_SHARED between two
 # real processes (fork+exec, separate fd tables and page tables).  This is the
 # path Firefox's multi-process compositor uses to hand a content-process frame
