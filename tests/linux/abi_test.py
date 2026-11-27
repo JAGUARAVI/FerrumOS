@@ -342,6 +342,13 @@ def main() -> int:
              "-o", lockprobe],
             check=True,
         )
+        pwrite_probe = os.path.join(work, "pwriteprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "pwrite_probe.c"),
+             "-o", pwrite_probe],
+            check=True,
+        )
         statfsprobe = os.path.join(work, "statfsprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -520,6 +527,7 @@ def main() -> int:
             (randomprobe, "/bin/randomprobe"),
             (statfsprobe, "/bin/statfsprobe"),
             (lockprobe, "/bin/lockprobe"),
+            (pwrite_probe, "/bin/pwriteprobe"),
             (cwdprobe, "/bin/cwdprobe"),
             (inotifyprobe, "/bin/inotifyprobe"),
             (permprobe, "/bin/permprobe"),
@@ -984,6 +992,16 @@ def main() -> int:
                     + out_lock.decode("utf-8", "replace")[-900:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_lock):
                 failures.append("lock probe did not exit 0")
+
+            q.send("linux /disk/bin/pwriteprobe")
+            out_pwrite = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_pwrite)
+            if b"PWRITE-OK" not in out_pwrite:
+                failures.append(
+                    "pwrite probe: PWRITE-OK missing; got:\n"
+                    + out_pwrite.decode("utf-8", "replace")[-900:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_pwrite):
+                failures.append("pwrite probe did not exit 0")
 
             q.send("linux /disk/bin/statfsprobe")
             out_sfs = q.read_until(rb"ferrum:/# ", 120)
