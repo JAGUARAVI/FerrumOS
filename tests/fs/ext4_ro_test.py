@@ -420,11 +420,11 @@ def main() -> int:
             # (create/write/truncate/rename/unlink/mkdir, ENOSPC, e2fsck and
             # debugfs oracles) is covered by tests/ext4/ext4_rw_test.py.
             out = cmd("umount /mnt/ext4")
-            expect(failures, out, "unmounted", "ext4 unmount before rw mount")
+            expect(failures, out, "detached", "ext4 unmount before rw mount")
             out = cmd("mount ext4 ata0s /mnt/ext4rw rw")
             expect(failures, out, "ext4, rw", "writable ext4 mount accepted")
             out = cmd("umount /mnt/ext4rw")
-            expect(failures, out, "unmounted", "writable ext4 unmount")
+            expect(failures, out, "detached", "writable ext4 unmount")
             out = cmd("mount ext4 ata0s /mnt/ext4 ro")
             expect(failures, out, "ext4, ro", "ext4 remounted read-only")
 
