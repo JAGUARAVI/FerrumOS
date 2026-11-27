@@ -61,6 +61,17 @@ pub struct Console {
     legacy: bool,
     // Benchmark-only switch: do not mirror to COM1 or the dmesg ring.
     quiet: bool,
+    /// This console renders into a DRM dumb buffer instead of firmware VGA.
+    /// `fb` then points at the resource's attached backing pages, so every
+    /// glyph store is already in the memory the device reads; the scanout
+    /// only needs a TRANSFER_TO_HOST_2D + RESOURCE_FLUSH for the rows that
+    /// changed (see `drm::text_console_flush`).
+    drm_text: bool,
+    /// Pixel-row range [drm_lo, drm_hi) awaiting a virtio transfer.  A single
+    /// coalesced range keeps a scrolling boot log to one transfer per flush.
+    drm_dirty_rows: u8,
+    drm_lo: u32,
+    drm_hi: u32,
 }
 
 const PALETTE: [u32; 16] = [
@@ -147,6 +158,10 @@ impl Console {
             scroll_pending: 0,
             legacy: false,
             quiet: false,
+            drm_text: false,
+            drm_dirty_rows: 0,
+            drm_lo: 0,
+            drm_hi: 0,
         }
     }
 
@@ -232,6 +247,38 @@ impl Console {
             self.pal[i] = self.pack(PALETTE[i]);
         }
         self.grid_ok = self.cols <= GRID_MAX_COLS && self.rows <= GRID_MAX_ROWS;
+        self.fb_mode = true;
+    }
+
+    /// Adopt a DRM dumb-buffer backing page as the drawing surface.  The
+    /// buffer is XRGB8888 with `pitch == width * 4`, the same layout the
+    /// firmware framebuffer path already assumes, so all the glyph code is
+    /// shared; only the commit step differs (a virtio transfer instead of a
+    /// CPU-visible scanout).
+    fn init_drm_text(&mut self, pa: u64, width: u32, height: u32, pitch: u32) {
+        if pa == 0 || width == 0 || height == 0 || pitch < width * 4 {
+            self.fb_mode = false;
+            return;
+        }
+        self.fb = pa;
+        self.width = width;
+        self.height = height;
+        self.pitch = pitch;
+        // XRGB8888: blue in the low byte, then green, then red.
+        self.red_mask = 0x00ff_0000;
+        self.green_mask = 0x0000_ff00;
+        self.blue_mask = 0x0000_00ff;
+        self.cols = (width as usize) / FONT_WIDTH;
+        self.rows = (height as usize) / FONT_HEIGHT;
+        if self.cols == 0 || self.rows == 0 {
+            self.fb_mode = false;
+            return;
+        }
+        for i in 0..PALETTE.len() {
+            self.pal[i] = self.pack(PALETTE[i]);
+        }
+        self.grid_ok = self.cols <= GRID_MAX_COLS && self.rows <= GRID_MAX_ROWS;
+        self.drm_text = true;
         self.fb_mode = true;
     }
 
@@ -445,6 +492,12 @@ impl Console {
             }
             return;
         }
+        // A DRM text surface has no CPU-visible scanout: retry a range that a
+        // previous flush could not push (the DRM lock was busy, or the
+        // device transiently failed) before drawing anything new.
+        if self.drm_text {
+            self.drm_retry_pending();
+        }
         let pending = self.scroll_pending.min(self.rows);
         if pending > 0 {
             self.scroll_pending = 0;
@@ -480,6 +533,10 @@ impl Console {
                 for y in self.rows - pending..self.rows {
                     self.mark_row_dirty(y);
                 }
+                if self.drm_text {
+                    // The blit moved real pixels, not just text cells.
+                    self.drm_mark_px(0, self.height as usize);
+                }
             }
         }
         for y in 0..self.rows {
@@ -500,6 +557,57 @@ impl Console {
                 self.render_cell_fast(cell as u8, x, y, attr & 0x0f, attr >> 4);
             }
             self.clear_dirty(y);
+            if self.drm_text {
+                self.drm_mark_px(
+                    y * FONT_HEIGHT,
+                    (y + 1) * FONT_HEIGHT,
+                );
+            }
+        }
+        if self.drm_text {
+            self.drm_push_pending();
+        }
+    }
+
+    /// Pixel rows the DRM text surface still owes the device.
+    fn drm_mark_px(&mut self, lo: usize, hi: usize) {
+        let lo = lo.min(self.height as usize) as u32;
+        let hi = hi.min(self.height as usize) as u32;
+        if lo >= hi {
+            return;
+        }
+        if self.drm_dirty_rows == 0 {
+            self.drm_lo = lo;
+            self.drm_hi = hi;
+        } else {
+            self.drm_lo = self.drm_lo.min(lo);
+            self.drm_hi = self.drm_hi.max(hi);
+        }
+        self.drm_dirty_rows = 1;
+    }
+
+    fn drm_push_pending(&mut self) {
+        if self.drm_dirty_rows == 0 {
+            return;
+        }
+        let lo = self.drm_lo;
+        let hi = self.drm_hi;
+        if crate::drm::text_console_flush(lo, hi - lo) {
+            self.drm_dirty_rows = 0;
+        }
+        // Otherwise the range stays pending; the next flush retries it.
+    }
+
+    fn drm_retry_pending(&mut self) {
+        if self.drm_dirty_rows == 0 {
+            return;
+        }
+        // Do not spin: a DRM ioctl holder may itself be printing.  One
+        // non-blocking attempt per flush is enough.
+        let lo = self.drm_lo;
+        let hi = self.drm_hi;
+        if crate::drm::text_console_flush(lo, hi - lo) {
+            self.drm_dirty_rows = 0;
         }
     }
 
@@ -520,6 +628,10 @@ impl Console {
                     }
                     self.clear_dirty(y);
                 }
+            }
+            if self.drm_text {
+                self.drm_mark_px(0, self.height as usize);
+                self.drm_push_pending();
             }
         } else {
             let attr = ((self.bg & 0x0f) << 4) | (self.fg & 0x0f);
@@ -1039,6 +1151,90 @@ pub fn init(bi: &BootInfo) {
 
 pub fn ready() -> bool {
     unsafe { READY }
+}
+
+/// Re-render the kernel text console into the DRM scanout surface the DRM
+/// layer just allocated, replaying the buffered boot log so the screen is not
+/// blank.  Called from `drm::init` after the device is usable and only when
+/// firmware supplied no linear framebuffer.
+pub fn adopt_drm_text(pa: u64, width: u32, height: u32, pitch: u32) {
+    if !ready() {
+        return;
+    }
+    let flags = unsafe { cpu::save_and_disable() };
+    {
+        let _g = CONSOLE_LOCK.lock();
+        unsafe {
+            let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+            c.init_drm_text(pa, width, height, pitch);
+            if c.drm_text {
+                // Replay the ring so the boot log is on the display, then
+                // paint the grid.  The log is plain text; CR/LF/tab are
+                // enough.  Reads stay inside the ring, so no 16 KiB stack
+                // copy is needed.
+                c.clear();
+                let n = c.log_len;
+                let start = if n == LOG_SIZE { c.log_head } else { 0 };
+                for i in 0..n {
+                    let b = c.log[(start + i) % LOG_SIZE];
+                    match b {
+                        b'\n' => c.newline(),
+                        b'\r' => {
+                            c.x = 0;
+                        }
+                        0x09 => {
+                            c.x = ((c.x / 8) + 1) * 8;
+                            if c.x >= c.cols {
+                                c.x = c.cols - 1;
+                            }
+                        }
+                        0x20..=0x7e => {
+                            c.draw_cell(b, c.x, c.y, c.fg, c.bg);
+                            c.x += 1;
+                            if c.x >= c.cols {
+                                c.newline();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                c.flush();
+            }
+        }
+    }
+    unsafe { cpu::restore_flags(flags) };
+}
+
+/// Re-take the DRM scanout for the text console after the desktop exits and
+/// repaint the current text grid.  No-op when the console was never on DRM.
+///
+/// The DRM lock is taken *before* the console lock: `kprintln!` may run while
+/// `drm::init`/`setup` holds `DRM_LOCK`, and the console's own transfers only
+/// ever `try_lock` it, so this direction cannot deadlock.
+pub fn resume_drm_text() {
+    if !ready() {
+        return;
+    }
+    if !crate::drm::text_console_resume() {
+        return;
+    }
+    let flags = unsafe { cpu::save_and_disable() };
+    {
+        let _g = CONSOLE_LOCK.lock();
+        unsafe {
+            let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+            if !c.drm_text {
+                return;
+            }
+            // The text grid survived the desktop session, so repainting it
+            // does not need a replay of the ring.
+            for y in 0..c.rows {
+                c.mark_row_dirty(y);
+            }
+            c.flush();
+        }
+    }
+    unsafe { cpu::restore_flags(flags) };
 }
 
 pub fn _print(args: fmt::Arguments) {

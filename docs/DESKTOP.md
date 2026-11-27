@@ -471,7 +471,7 @@ run /bin/desktop
 ```
 
 `gui` is a single product command: it spawns `/bin/wayland-native`, waits up to
-5 s for `/run/wayland-0` to appear, then spawns `/bin/ferrum-desktop`, and
+5 s for `/run/wayland-0` to be bound and listening, then spawns `/bin/ferrum-desktop`, and
 kills the compositor when the desktop exits (a leaked compositor would hold DRM
 master and the evdev nodes, so a second session could not open them).  Both
 binaries are in the base initrd -- no test-image injection is needed.  The
@@ -484,6 +484,18 @@ has a DRM driver (KMS page flips), otherwise the firmware framebuffer the text
 console already uses.  That is why the same `gui` works under `make run`
 (no virtio-gpu), under `make test-desktop` (virtio-gpu KMS) and on UEFI
 (1280x800 GOP).
+
+Two launch defects were found and fixed while adding
+`make test-console-drm` (both meant `gui` only ever worked when a compositor
+had already been started by hand):
+
+* the argv handed to `spawn` omitted `argv[0]`, so the compositor's first
+  argument was the `--socket` *value*; it printed usage and exited;
+* the ready-wait used `vfs::lookup("/run/wayland-0")`, but this kernel's
+  AF_UNIX `bind` does not create a VFS node, so the path never appeared and
+  the wait always timed out.  `shell::path_exists` now also asks
+  `unix_socket::listening_name_exists`, i.e. it waits for a bound, listening
+  endpoint with that name.
 
 The layout is a **persisted setting**, not a command-line flag:
 
@@ -604,6 +616,81 @@ Linux-ABI `wayland` binary has no `SYS_FB_MAP` and always uses that path;
 boot without a virtio-gpu: the first two require the firmware-framebuffer
 presentation, and `make test-gui-shell` is the end-to-end `gui` command gate
 described below.
+
+### Kernel text console on the DRM scanout
+
+The kernel console normally draws into the firmware's linear framebuffer
+(VBE on BIOS, GOP on UEFI).  With `-vga none -device virtio-gpu-pci` there is
+no such surface: before this work the boot log and the shell prompt had
+nowhere to display and the screen stayed blank until `gui` started a
+compositor.  `drm::init` now closes that gap.
+
+The mechanism is a real, if deliberately narrow, handoff rather than two
+independent surfaces:
+
+1. After `virtio-gpu` is usable, `drm::init` queries the console's
+   `fb_geometry()`.  When `present == 0` (no firmware framebuffer) it calls
+   `drm::text_console_attach`, which allocates one physically contiguous
+   `pitch x height x 4` run from the PMM, creates a 2D XRGB8888 resource, with
+   `RESOURCE_CREATE_2D` and `RESOURCE_ATTACH_BACKING`, and sets it as
+   scanout 0.
+2. `console::adopt_drm_text` adopts that backing page as the console's
+   drawing surface.  Every glyph store lands directly in the memory the
+   device DMAs from, using the same Spleen 8x16 renderer, palette and dirty-
+   row grid as the framebuffer path.  `flush()` coalesces the dirty text rows
+   into one pixel-row range and calls `drm::text_console_flush`, which sends
+   `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` for exactly those rows.  The
+   boot log ring is replayed through the same renderer, so the screen already
+   shows the log at the moment the handoff happens.
+3. `gui` starts the compositor, whose `MODE_SETCRTC` on its own dumb buffer
+   becomes the active scanout.  The kernel marks the text surface off-screen
+   in `commit_buffer`; console transfers stop (`text_console_flush` becomes a
+   no-op) and the two paths never fight over the device.
+4. When the desktop exits, `start_gui` kills the compositor first (so its
+   `DESTROY_DUMB` cannot race the re-take) and then calls
+   `console::resume_drm_text`, which re-issues `SET_SCANOUT` for the kernel's
+   text resource and repaints the retained text grid.  The shell prompt
+   returns to the same physical display.
+
+The console sink is bounded and non-blocking by construction: it uses
+`IrqSpinLock::try_lock` on `DRM_LOCK`, so a print that lands while another
+context holds the DRM lock leaves its row range pending and retries on the
+next flush instead of spinning behind a virtio control-queue wait.  It does
+not replace a general kernel framebuffer console, does not support
+scrolling beyond 96x256 text cells at the same speed as the shadowed VBE
+path, and does not exist on a boot that has a firmware framebuffer.
+
+`SYS_FB_INFO`/`SYS_FB_MAP` still report the firmware framebuffer geometry, so
+the direct-framebuffer desktop `/bin/desktop` is unchanged.  The DRM text
+surface is kernel-internal; userland reaches the display through the
+compositor.
+
+Which surface the user sees:
+
+| Boot command line | Before `gui` | During `gui` | After the desktop exits |
+|---|---|---|---|
+| `make run` / `make run-uefi` (`-vga none -device virtio-gpu-pci`) | Kernel text console on the virtio-gpu scanout (boot log + `ferrum:/#`) | Compositor desktop, same scanout | Kernel text console again, repainted |
+| `-vga std` (or a firmware GOP framebuffer) | Firmware framebuffer console | Compositor desktop on the virtio-gpu scanout if one is present, otherwise `WAYLAND-NODRM` headless | Firmware framebuffer console |
+| `-vga none` **without** virtio-gpu | COM1 serial only (no graphical console) | `WAYLAND-NODRM` headless | COM1 serial only |
+
+The default `make run`/`make run-uefi` configuration was changed to
+`-vga none -device virtio-gpu-pci` for exactly this reason: it is now a
+single-display configuration in which both the console and the desktop are
+visible, instead of a `-vga std` window that shows only the VGA console
+while the compositor draws to a device that has no window.
+
+`make test-console-drm` is the gate: with `-vga none` it decodes Spleen 8x16
+glyph cells out of a QMP screendump to prove the boot banner
+(`FerrumOS`), the shell welcome line and the `ferrum:/#` prompt are really
+drawn on the 1280x800 scanout; it then runs `gui`, proves the compositor's
+palette owns the scanout and the boot banner is gone, and proves Meta+Q
+returns the text console with `desktop exited (0)` on screen.  A second
+`-vga std` boot proves the firmware framebuffer path is unchanged.
+
+Evidence: `kernel/src/drm.rs` (`text_console_attach/flush/resume`,
+`commit_buffer`), `kernel/src/console.rs` (`init_drm_text`,
+`adopt_drm_text`, `resume_drm_text`, `drm_push_pending`),
+`kernel/src/shell.rs` (`start_gui`), `tests/desktop/console_drm_test.py`.
 
 ### Input
 

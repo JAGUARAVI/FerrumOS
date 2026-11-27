@@ -1979,8 +1979,11 @@ pub fn init() {
         if dev.class != 0x03 {
             continue;
         }
-        let _g = DRM_LOCK.lock();
-        match unsafe { setup(dev) } {
+        let outcome = {
+            let _g = DRM_LOCK.lock();
+            unsafe { setup(dev) }
+        };
+        match outcome {
             Ok(()) => {
                 let g = unsafe { &*ptr::addr_of!(GPU) };
                 PRESENT.store(true, Ordering::Release);
@@ -2001,6 +2004,26 @@ pub fn init() {
                     g.display_w,
                     g.display_h
                 );
+                // Console -> DRM handoff.  When firmware gave us no linear
+                // framebuffer (no VGA device, or a GOP-less UEFI boot), the
+                // kernel text console renders straight into a DRM dumb
+                // buffer and scans it out.  The boot log is replayed so the
+                // screen the user is looking at is not blank.
+                let (_, _, _, _, _, _, _, _, fb_present) = crate::console::fb_geometry();
+                if fb_present == 0 {
+                    if let Some((pa, w, h, pitch)) = text_console_attach() {
+                        crate::console::adopt_drm_text(pa, w, h, pitch);
+                        crate::kprintln!(
+                            "  console: text on virtio-gpu scanout {}x{} (no linear framebuffer)",
+                            w,
+                            h
+                        );
+                    } else {
+                        crate::kprintln!(
+                            "  console: no linear framebuffer and no DRM text buffer; text stays on COM1"
+                        );
+                    }
+                }
                 return;
             }
             Err(e) => {
@@ -2014,6 +2037,236 @@ pub fn init() {
                 );
             }
         }
+    }
+}
+
+// ---- Kernel text console on the DRM scanout -------------------------------
+//
+// The kernel console normally draws into the firmware's linear framebuffer.
+// With `-vga none -device virtio-gpu-pci` there is no such surface, so the
+// console would be invisible until `gui` started a compositor.  Instead the
+// console adopts a DRM 2D resource as its drawing surface: glyph stores land
+// in the attached backing pages, and each dirty run of pixel rows is pushed
+// with TRANSFER_TO_HOST_2D + RESOURCE_FLUSH.  The compositor's first
+// SETCRTC/PAGE_FLIP replaces the scanout, which is the handoff; the kernel
+// keeps the buffer and can re-take the scanout when the desktop exits.
+
+/// Resource id reserved for the kernel text console.  Client dumb buffers use
+/// `0x100 + slot` and GEM uses `0x4000 + n`, so this cannot collide.
+const TEXT_CONSOLE_RESOURCE: u32 = 0x00c0_ffee;
+
+struct TextConsole {
+    attached: bool,
+    /// True while this resource is the active scanout.  A userland modeset
+    /// clears it; `text_console_resume` sets it again.
+    on_screen: bool,
+    pa: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    pages: usize,
+}
+
+impl TextConsole {
+    const fn empty() -> Self {
+        TextConsole {
+            attached: false,
+            on_screen: false,
+            pa: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            pages: 0,
+        }
+    }
+}
+
+static mut TEXT_CONSOLE: TextConsole = TextConsole::empty();
+
+unsafe fn text_console_release(resource_live: bool, pa: u64, pages: usize) {
+    if resource_live {
+        let _ = resource_unref(TEXT_CONSOLE_RESOURCE);
+    }
+    if pa != 0 && pages != 0 {
+        pmm::free_pages(pa, pages);
+    }
+}
+
+/// Allocate the console's 2D resource and scan it out.  Returns the backing
+/// physical address and geometry, or `None` when the device has no usable
+/// mode or the allocation failed.
+///
+/// The surface is the full display mode when a contiguous allocation
+/// succeeds.  Backing must be one physically contiguous run because
+/// `RESOURCE_ATTACH_BACKING` is issued with a single entry, so a fragmented
+/// PMM falls back to 1024x768 and then 800x600 rather than failing outright;
+/// a smaller scanout still shows every glyph, just not edge to edge.
+pub fn text_console_attach() -> Option<(u64, u32, u32, u32)> {
+    if !present() {
+        return None;
+    }
+    let (dw, dh) = {
+        let g = unsafe { &*ptr::addr_of!(GPU) };
+        (g.display_w, g.display_h)
+    };
+    // Candidate surfaces: the real mode first, then two classic text sizes.
+    let mut candidates = [(0u32, 0u32); 3];
+    let mut n = 0usize;
+    candidates[n] = (dw, dh);
+    n += 1;
+    for (w, h) in [(1024u32, 768u32), (800u32, 600u32)] {
+        if text_console_mode_fits_grid(w, h) {
+            candidates[n] = (w, h);
+            n += 1;
+        }
+    }
+    for &(w, h) in candidates[..n].iter() {
+        if let Some(v) = text_console_attach_mode(w, h) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// A DRM text surface must fit the console's dirty-row shadow grid (256x96
+/// cells, i.e. 2048x1536 pixels).  Larger modes are not supported: the
+/// console would have no cell shadow and would never flush a transfer.
+fn text_console_mode_fits_grid(w: u32, h: u32) -> bool {
+    let cols = (w as usize) / crate::font::FONT_WIDTH;
+    let rows = (h as usize) / crate::font::FONT_HEIGHT;
+    cols > 0 && rows > 0 && cols <= 256 && rows <= 96
+}
+
+fn text_console_attach_mode(w: u32, h: u32) -> Option<(u64, u32, u32, u32)> {
+    if w < 16 || h < 16 || w > MAX_DUMB_DIM || h > MAX_DUMB_DIM {
+        return None;
+    }
+    if !text_console_mode_fits_grid(w, h) {
+        return None;
+    }
+    let _g = DRM_LOCK.lock();
+    unsafe {
+        let tc = &mut *ptr::addr_of_mut!(TEXT_CONSOLE);
+        if tc.attached {
+            return None;
+        }
+        let pitch = w.checked_mul(4)?;
+        let size = (pitch as u64).checked_mul(h as u64)?;
+        if size == 0 || size > MAX_DUMB_BYTES {
+            return None;
+        }
+        let pages = size.div_ceil(4096) as usize;
+        // ATTACH_BACKING takes one entry and the device DMAs it, so the
+        // backing must be one physically contiguous run.
+        let pa = pmm::alloc_contig(pages)?;
+        ptr::write_bytes(pa as *mut u8, 0, pages * 4096);
+        if resource_create_2d(TEXT_CONSOLE_RESOURCE, w, h).is_err() {
+            pmm::free_pages(pa, pages);
+            return None;
+        }
+        if resource_attach(TEXT_CONSOLE_RESOURCE, pa, size).is_err() {
+            text_console_release(true, pa, pages);
+            return None;
+        }
+        if set_scanout(TEXT_CONSOLE_RESOURCE, w, h).is_err() {
+            text_console_release(true, pa, pages);
+            return None;
+        }
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.active_handle = 0;
+        *tc = TextConsole {
+            attached: true,
+            on_screen: true,
+            pa,
+            width: w,
+            height: h,
+            pitch,
+            pages,
+        };
+        Some((pa, w, h, pitch))
+    }
+}
+
+/// Push pixel rows `[y, y + rows)` of the console surface to the device.
+/// Returns false when the update was skipped (DRM lock busy or device error);
+/// the console keeps the range pending and retries on the next print.
+pub fn text_console_flush(y: u32, rows: u32) -> bool {
+    let Some(_g) = DRM_LOCK.try_lock() else {
+        return false;
+    };
+    unsafe {
+        let tc = &*ptr::addr_of!(TEXT_CONSOLE);
+        if !tc.attached || !tc.on_screen {
+            return true;
+        }
+        if y >= tc.height || rows == 0 {
+            return true;
+        }
+        let h = rows.min(tc.height - y);
+        let r = Rect {
+            x: 0,
+            y,
+            width: tc.width,
+            height: h,
+        };
+        let mut cmd = TransferToHost2D {
+            hdr: CtrlHdr::default(),
+            r,
+            offset: y as u64 * tc.pitch as u64,
+            resource_id: TEXT_CONSOLE_RESOURCE,
+            padding: 0,
+        };
+        cmd.hdr.type_ = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+        if send(&cmd, VIRTIO_GPU_RESP_OK_NODATA).is_err() {
+            return false;
+        }
+        let mut fl = ResourceFlush {
+            hdr: CtrlHdr::default(),
+            r,
+            resource_id: TEXT_CONSOLE_RESOURCE,
+            padding: 0,
+        };
+        fl.hdr.type_ = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+        send(&fl, VIRTIO_GPU_RESP_OK_NODATA).is_ok()
+    }
+}
+
+/// Give the scanout back to the kernel text console.  Called when the desktop
+/// exits so the shell prompt returns to the same physical display.
+pub fn text_console_resume() -> bool {
+    if !present() {
+        return false;
+    }
+    let _g = DRM_LOCK.lock();
+    unsafe {
+        let tc = &mut *ptr::addr_of_mut!(TEXT_CONSOLE);
+        if !tc.attached {
+            return false;
+        }
+        if set_scanout(TEXT_CONSOLE_RESOURCE, tc.width, tc.height).is_err() {
+            return false;
+        }
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.active_handle = 0;
+        tc.on_screen = true;
+        true
+    }
+}
+
+/// True when the kernel text console owns a DRM scanout surface.
+pub fn text_console_is_on_screen() -> bool {
+    unsafe {
+        let tc = &*ptr::addr_of!(TEXT_CONSOLE);
+        tc.attached && tc.on_screen
+    }
+}
+
+/// Called from the KMS commit paths: a userland buffer became the scanout, so
+/// the console is no longer visible and must not transfer frames.
+unsafe fn text_console_scanout_taken() {
+    let tc = &mut *ptr::addr_of_mut!(TEXT_CONSOLE);
+    if tc.attached {
+        tc.on_screen = false;
     }
 }
 
@@ -2142,6 +2395,9 @@ unsafe fn commit_buffer(index: usize) -> Result<(), i32> {
     if g.active_handle != buf.handle {
         set_scanout(buf.resource_id, buf.width, buf.height)?;
         g.active_handle = buf.handle;
+        // The scanout now shows a userland buffer: the kernel text console
+        // must stop transferring frames until it is resumed.
+        text_console_scanout_taken();
     }
     Ok(())
 }
@@ -3517,6 +3773,7 @@ fn ioctl_destroy_dumb(pml4: u64, arg: u64) -> i64 {
         if g.active_handle == buf.handle {
             let _ = set_scanout(0, 0, 0);
             g.active_handle = 0;
+            text_console_scanout_taken();
         }
         if buf.attached {
             let _ = resource_unref(buf.resource_id);
@@ -3564,6 +3821,7 @@ fn ioctl_setcrtc(pml4: u64, arg: u64) -> i64 {
             let r = set_scanout(0, 0, 0);
             if r.is_ok() {
                 g.active_handle = 0;
+                text_console_scanout_taken();
             }
             return match r {
                 Ok(()) => 0,

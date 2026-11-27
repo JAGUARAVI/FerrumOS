@@ -2858,9 +2858,16 @@ pub fn set_settings_tiling(on: bool) -> bool {
     settings_tiling() == on
 }
 
-/// Does `path` exist in the VFS?
+/// Does `path` exist in the VFS, or is it a bound+listening AF_UNIX socket?
 fn path_exists(path: &str) -> bool {
-    unsafe { crate::vfs::lookup(path).is_some() }
+    if unsafe { crate::vfs::lookup(path).is_some() } {
+        return true;
+    }
+    // AF_UNIX `bind` is not a file create in this kernel: a compositor's
+    // `/run/wayland-0` never appears through `lookup()`.  Treat a bound,
+    // listening endpoint with that name as present so `gui` waits for the
+    // real listener instead of spinning until the timeout.
+    crate::unix_socket::listening_name_exists(path.as_bytes())
 }
 
 /// Wait until some live AF_UNIX endpoint is bound to `name`.
@@ -3006,8 +3013,20 @@ fn start_gui(tiling: bool) {
                 console::set_fb_owned(false);
                 input::clear_chars();
                 input::clear_events();
-                console::clear();
+                // The compositor is a child of this shell and must not outlive
+                // the session: leaving it running holds DRM master and the
+                // evdev nodes, so a second `gui` could not open them.  Kill it
+                // before repainting so its DESTROY_DUMB cannot race the
+                // console's re-take of the scanout.
+                sched::kill(comp, 1);
+                let _ = wait_child(comp);
+                let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
+                // A direct-framebuffer desktop ends on the surface the console
+                // already draws into; a Wayland desktop owned the DRM scanout,
+                // so take it back and repaint the retained text grid.
+                console::resume_drm_text();
                 crate::kprintln!("desktop exited ({})", code);
+                return;
             }
             Err(e) => crate::kprintln!("gui: cannot start /bin/ferrum-desktop: {}", e),
         }
