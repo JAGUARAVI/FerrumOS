@@ -23,7 +23,7 @@ use crate::pmm;
 use crate::sched;
 use crate::sched::fdtable;
 use crate::vmm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 #[path = "io_uring.rs"]
 pub mod io_uring;
@@ -1212,6 +1212,349 @@ fn ipc_dump_failures() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded per-process syscall ring: the replacement-channel window
+//
+// The local-page failure is a *window*, not a rate: the `file://` child
+// accepts the parent's document redirect and then dies with bare
+// `NS_ERROR_FAILURE` a few thousand instructions later.  A histogram cannot
+// show that order of events, and an unbounded trace would drown the serial
+// log for tens of seconds of unrelated work.  This ring keeps the last
+// `IPC_RING_SLOTS` syscalls of the file/content process -- number, the first
+// four arguments, the return value and the negated errno -- and dumps it when
+// the process exits, so the log carries the exact call sequence around the
+// abort and nothing else.
+//
+// Trace-armed only (`FERRUM_LINUX_IPC_DIAG=1`), relaxed atomics, one branch
+// per syscall when disarmed.
+const IPC_RING_SLOTS: usize = 48;
+/// Bytes of pathname kept for a file syscall.  A raw `nr`/`a0` pair cannot
+/// say *which* NSS or MIME resource failed, which is exactly the question the
+/// local-page abort poses.
+const IPC_RING_PATH: usize = 40;
+
+struct IpcRingRow {
+    /// Syscall number, or `u32::MAX` when the row is unused.
+    nr: AtomicU32,
+    /// Return value.  Negative values are failures; `errno` is then `-ret`.
+    ret: AtomicU64,
+    errno: AtomicU32,
+    a0: AtomicU64,
+    a1: AtomicU64,
+    a2: AtomicU64,
+    a3: AtomicU64,
+    /// First `IPC_RING_PATH` bytes of the pathname argument, when the call
+    /// takes one.  `path_len` 0 means "no pathname captured".
+    path_len: AtomicU32,
+    path: [AtomicU8; IPC_RING_PATH],
+    /// Task id and PIT tick, so the dump can be ordered and attributed.
+    tid: AtomicU32,
+    tick: AtomicU64,
+}
+
+impl IpcRingRow {
+    const fn new() -> Self {
+        IpcRingRow {
+            nr: AtomicU32::new(u32::MAX),
+            ret: AtomicU64::new(0),
+            errno: AtomicU32::new(0),
+            a0: AtomicU64::new(0),
+            a1: AtomicU64::new(0),
+            a2: AtomicU64::new(0),
+            a3: AtomicU64::new(0),
+            path_len: AtomicU32::new(0),
+            path: [const { AtomicU8::new(0) }; IPC_RING_PATH],
+            tid: AtomicU32::new(0),
+            tick: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The pathname argument of a syscall that takes one, in its ABI position.
+/// `None` for everything else, so the ring stores no buffer for pure numerics.
+fn ipc_ring_path_arg(nr: u64, a0: u64, a1: u64) -> Option<u64> {
+    match nr {
+        // open, stat, lstat, access, chdir, rename, mkdir, rmdir, unlink,
+        // readlink, chmod, chown, utime -- all pathname-in-`a0`.
+        2 | 4 | 6 | 21 | 80 | 82 | 83 | 84 | 87 | 89 | 90 | 92 | 132 => Some(a0),
+        // The `*at` family carries the pathname in `a1`.
+        257 | 262 | 267 | 268 | 269 | 437 | 452 => Some(a1),
+        _ => None,
+    }
+}
+
+/// One ring per scheduler slot, so a dump can be produced from the exiting
+/// task without any locking and without cross-process interference.
+static IPC_RING: [[IpcRingRow; IPC_RING_SLOTS]; sched::MAX_TASKS] =
+    [const { [const { IpcRingRow::new() }; IPC_RING_SLOTS] }; sched::MAX_TASKS];
+/// Next write index per slot.  Never reset: the dump interprets it modulo the
+/// ring length, so a slot reused by a later task still yields a coherent,
+/// if stale, window rather than a gap.
+static IPC_RING_HEAD: [AtomicU32; sched::MAX_TASKS] =
+    [const { AtomicU32::new(0) }; sched::MAX_TASKS];
+static IPC_RING_DUMPED: [AtomicBool; sched::MAX_TASKS] =
+    [const { AtomicBool::new(false) }; sched::MAX_TASKS];
+
+/// True when `t` is a `file://` document child: the thread-group leader whose
+/// comm names the local remote type.  The redirect that fails is delivered to
+/// exactly this process; tracing every content process only adds noise.
+unsafe fn ipc_ring_target(t: *mut sched::Task) -> bool {
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return false;
+    }
+    if (*t).tid != (*t).tgid {
+        return false;
+    }
+    let name = core::str::from_utf8(&(*t).name).unwrap_or("");
+    name.contains("file://")
+}
+
+/// Best-effort read of a user pathname for the diagnostic ring.  Unlike
+/// `copy_from_user` this never faults a page in: a diagnostic must not change
+/// the behavior it observes by populating a mapping or reading a file the
+/// process would otherwise not touch.  Returns 0 when the first byte is not
+/// already resident.
+unsafe fn ipc_ring_peek_path(pml4: u64, va: u64, out: &mut [u8; IPC_RING_PATH]) -> usize {
+    let mut n = 0usize;
+    while n < IPC_RING_PATH {
+        let cur = match va.checked_add(n as u64) {
+            Some(v) => v,
+            None => break,
+        };
+        let pa = match user_pa(pml4, cur) {
+            Some(p) => p,
+            None => break,
+        };
+        let b = core::ptr::read_volatile(pa as *const u8);
+        if b == 0 {
+            break;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    n
+}
+
+/// Record one completed syscall for the current task.
+fn ipc_ring_record(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, ret: i64) {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return;
+        }
+        let slot = (*t).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return;
+        }
+        let head = IPC_RING_HEAD[slot].fetch_add(1, Ordering::Relaxed) as usize;
+        let row = &IPC_RING[slot][head % IPC_RING_SLOTS];
+        // A pathname is captured before the row is published, so a dump never
+        // pairs one call's numbers with another call's string.
+        row.path_len.store(0, Ordering::Relaxed);
+        if let Some(ptr) = ipc_ring_path_arg(nr, a0, a1) {
+            let mut buf = [0u8; IPC_RING_PATH];
+            let n = ipc_ring_peek_path((*t).pml4, ptr, &mut buf);
+            for i in 0..n {
+                row.path[i].store(buf[i], Ordering::Relaxed);
+            }
+            row.path_len.store(n as u32, Ordering::Relaxed);
+        }
+        row.a0.store(a0, Ordering::Relaxed);
+        row.a1.store(a1, Ordering::Relaxed);
+        row.a2.store(a2, Ordering::Relaxed);
+        row.a3.store(a3, Ordering::Relaxed);
+        row.ret.store(ret as u64, Ordering::Relaxed);
+        row.errno.store(if ret < 0 { (-ret) as u32 } else { 0 }, Ordering::Relaxed);
+        row.tick.store(crate::pit::ticks(), Ordering::Relaxed);
+        row.tid.store((*t).id, Ordering::Relaxed);
+        // Publish last: a dump that sees the number sees the whole row.
+        row.nr.store(nr as u32, Ordering::Release);
+    }
+}
+
+/// True when `t` belongs to the `file://` document child's thread group.
+/// Every thread of the group is recorded, not just the leader: the redirect
+/// is accepted on the main thread but the file open can be issued from the
+/// IPC thread, and the abort follows whichever one failed.
+///
+/// A thread-group leader's id equals its tgid (the same invariant
+/// `ipc_diag_dump_blocked` relies on), so this is one array lookup rather than
+/// a scan of every task slot on the syscall fast path.
+unsafe fn ipc_ring_in_target_group(t: *mut sched::Task) -> bool {
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return false;
+    }
+    let leader = match sched::task_mut((*t).tgid) {
+        Some(p) => p,
+        None => return false,
+    };
+    let name = core::str::from_utf8(&(*leader).name).unwrap_or("");
+    name.contains("file://")
+}
+
+/// Dumps produced by `ipc_ring_dump_trap`, bounded separately from the
+/// blocked-process snapshots because the two fire at different times.
+static IPC_TRAP_DUMPS: AtomicU32 = AtomicU32::new(0);
+
+/// Record a syscall only when the caller belongs to a traced document
+/// process.  Kept separate from `ipc_ring_record` so the common path costs
+/// one relaxed load and one group lookup.
+fn ipc_ring_maybe(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, ret: i64) {
+    unsafe {
+        let t = sched::current();
+        if ipc_ring_in_target_group(t) {
+            ipc_ring_record(nr, a0, a1, a2, a3, ret);
+        }
+    }
+}
+
+/// Dump the ring of `slot` oldest-first.  Called from the task's exit path, at
+/// a seccomp trap, and from the periodic snapshot for a task that is still
+/// alive.  `max_rows` bounds the tail printed, so a frequently-trapping
+/// process cannot turn the diagnostic into tens of seconds of serial output.
+unsafe fn ipc_ring_dump_n(t: *mut sched::Task, why: &str, max_rows: usize) {
+    if t.is_null() {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return;
+    }
+    let head = IPC_RING_HEAD[slot].load(Ordering::Relaxed) as usize;
+    let n = head.min(IPC_RING_SLOTS);
+    if n == 0 {
+        return;
+    }
+    let shown = n.min(max_rows.max(1));
+    let name = core::str::from_utf8(&(*t).name).unwrap_or("?");
+    crate::kprintln!(
+        "ipc-ring dump why={} pid={} tgid={} comm={} n={} shown={} head={}",
+        why, (*t).id, (*t).tgid,
+        name.trim_end_matches('\0'), n, shown, head);
+    let start = head - shown;
+    for i in start..head {
+        let row = &IPC_RING[slot][i % IPC_RING_SLOTS];
+        let nr = row.nr.load(Ordering::Acquire);
+        if nr == u32::MAX {
+            continue;
+        }
+        let ret = row.ret.load(Ordering::Relaxed) as i64;
+        let errno = row.errno.load(Ordering::Relaxed);
+        let len = row.path_len.load(Ordering::Relaxed).min(IPC_RING_PATH as u32) as usize;
+        let mut path = [0u8; IPC_RING_PATH];
+        for k in 0..len {
+            path[k] = row.path[k].load(Ordering::Relaxed);
+        }
+        let path = core::str::from_utf8(&path[..len]).unwrap_or("?");
+        if len > 0 {
+            if errno != 0 {
+                crate::kprintln!(
+                    "ipc-ring  [{}] tid={} nr={} path=\"{}\" a0={:#x} a1={:#x} a2={:#x} a3={:#x} ret={} errno={}",
+                    i, row.tid.load(Ordering::Relaxed), nr, path,
+                    row.a0.load(Ordering::Relaxed), row.a1.load(Ordering::Relaxed),
+                    row.a2.load(Ordering::Relaxed), row.a3.load(Ordering::Relaxed),
+                    ret, -(errno as i32));
+            } else {
+                crate::kprintln!(
+                    "ipc-ring  [{}] tid={} nr={} path=\"{}\" a0={:#x} a1={:#x} a2={:#x} a3={:#x} ret={}",
+                    i, row.tid.load(Ordering::Relaxed), nr, path,
+                    row.a0.load(Ordering::Relaxed), row.a1.load(Ordering::Relaxed),
+                    row.a2.load(Ordering::Relaxed), row.a3.load(Ordering::Relaxed), ret);
+            }
+        } else if errno != 0 {
+            crate::kprintln!(
+                "ipc-ring  [{}] tid={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ret={} errno={}",
+                i, row.tid.load(Ordering::Relaxed), nr,
+                row.a0.load(Ordering::Relaxed), row.a1.load(Ordering::Relaxed),
+                row.a2.load(Ordering::Relaxed), row.a3.load(Ordering::Relaxed),
+                ret, -(errno as i32));
+        } else {
+            crate::kprintln!(
+                "ipc-ring  [{}] tid={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ret={}",
+                i, row.tid.load(Ordering::Relaxed), nr,
+                row.a0.load(Ordering::Relaxed), row.a1.load(Ordering::Relaxed),
+                row.a2.load(Ordering::Relaxed), row.a3.load(Ordering::Relaxed), ret);
+        }
+    }
+}
+
+/// Wall-clock milliseconds when the ring for `slot` last advanced, or `None`
+/// if it never has.  The periodic snapshot uses this to skip groups that have
+/// been idle, whose last 48 calls say nothing about the current stall.
+unsafe fn ipc_ring_idle_ms(t: *mut sched::Task) -> Option<u64> {
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return None;
+    }
+    if IPC_RING_HEAD[slot].load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let head = IPC_RING_HEAD[slot].load(Ordering::Relaxed) as usize;
+    let row = &IPC_RING[slot][(head - 1) % IPC_RING_SLOTS];
+    let tick = row.tick.load(Ordering::Relaxed);
+    Some(crate::pit::ticks().saturating_sub(tick))
+}
+
+/// Dump the current task's ring once, at exit.  `ipc_diag_enabled()` gates it
+/// so a normal boot never pays for the dump.
+unsafe fn ipc_ring_dump_exit(t: *mut sched::Task) {
+    if t.is_null() {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return;
+    }
+    if IPC_RING_DUMPED[slot].swap(true, Ordering::Relaxed) {
+        return;
+    }
+    ipc_ring_dump_n(t, "exit", IPC_RING_SLOTS);
+}
+
+/// Dump the ring of the trapped task when a `SECCOMP_RET_TRAP` filter fires.
+///
+/// This is the exact failure point.  Gecko's content sandbox traps the file
+/// calls it brokers; the replacement channel's `AsyncOpen` runs `stat`, which
+/// the filter traps, and the handler then either emulates it or (as the
+/// un-fixed kernel did) leaves the call at `ENOSYS` and aborts the channel
+/// with a bare `NS_ERROR_FAILURE`.  The trap is the last thing the process
+/// does before it decides, so its ring names the failing resource.  Unlike
+/// the exit dump this is not one-shot per slot: a sandbox traps many calls
+/// and the interesting one is whichever precedes the abort, which the
+/// serial log reveals by ending there.
+unsafe fn ipc_ring_dump_trap(t: *mut sched::Task, nr: i32, data: i32) {
+    if t.is_null() {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return;
+    }
+    if IPC_RING_HEAD[slot].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // A trap budget is separate from the blocked-snapshot budget: the trap
+    // fires while the process is alive and running, which the snapshot never
+    // observes.  Firefox's content process traps dozens of file calls during
+    // startup, so the budget is generous enough to include the replacement
+    // channel; the log is still bounded and says so once it stops.
+    let n = IPC_TRAP_DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n >= IPC_TRAP_MAX_DUMPS {
+        if n == IPC_TRAP_MAX_DUMPS {
+            crate::kprintln!("ipc-ring trap budget exhausted");
+        }
+        return;
+    }
+    crate::kprintln!(
+        "ipc-ring trap pid={} tgid={} nr={} data={}",
+        (*t).id, (*t).tgid, nr, data);
+    // The last two dozen calls are the window that led to this trap; the full
+    // 48 only matters at exit.
+    ipc_ring_dump_n(t, "trap", 24);
+}
+
+const IPC_TRAP_MAX_DUMPS: u32 = 64;
+
 /// `clock_gettime` clock-id histogram for content processes.  A renderer that
 /// never produces a frame still samples the clock at ~500 Hz; the id it asks
 /// for says whether that is a vsync/idle heuristic or a timer.
@@ -1605,6 +1948,16 @@ unsafe fn ipc_diag_dump_one(t: *mut sched::Task) {
                      (*t).id, (*t).tgid, name, state, (*t).wake_tick, (*t).cpu_ticks);
     ipc_diag_dump_park(t);
     ipc_diag_dump_fds(t);
+    // A child that fails the replacement channel can stay alive with a dead
+    // channel, so the ring must also be readable while the process is still
+    // blocked.  Periodic snapshots dump it once (`IPC_RING_DUMPED`), and only
+    // for groups that moved recently: a group idle for minutes is not the
+    // window that failed.
+    if ipc_ring_target(t) {
+        if ipc_ring_idle_ms(t).is_none_or(|d| d < 5_000) {
+            ipc_ring_dump_exit(t);
+        }
+    }
     IPC_DIAG_DUMPS.fetch_add(1, Ordering::Relaxed);
     if IPC_DIAG_DUMPS.load(Ordering::Relaxed) >= IPC_DIAG_MAX_DUMPS {
         crate::kprintln!("ipc-diag snapshot budget exhausted");
@@ -17884,6 +18237,84 @@ unsafe fn seccomp_install(prog: *mut SeccompProg) -> Result<(), i32> {
     Ok(())
 }
 
+/// A `SECCOMP_RET_TRAP` event belongs to the thread that executed the
+/// trapped syscall.  Linux delivers it with `force_sig_info`, i.e. to that
+/// thread, not to an arbitrary member of the group; Chromium's (and Gecko's)
+/// handler then rewrites the saved `REG_RAX` to emulate the call.  The
+/// group's `siginfo` queue is shared, so the register image cannot travel
+/// through it: keep a per-slot record and consume it on this thread's
+/// syscall exit.
+#[derive(Clone, Copy)]
+struct SeccompTrap {
+    active: bool,
+    call_addr: u64,
+    syscall: i32,
+    trap_data: i32,
+}
+
+impl SeccompTrap {
+    const fn new() -> Self {
+        SeccompTrap { active: false, call_addr: 0, syscall: 0, trap_data: 0 }
+    }
+}
+
+static mut SECCOMP_TRAPS: [SeccompTrap; sched::MAX_TASKS] =
+    [const { SeccompTrap::new() }; sched::MAX_TASKS];
+
+/// Scheduler id of the thread a pending `SYS_SECCOMP` SIGSYS belongs to.
+/// `u32::MAX` means none.  Linux sends the trap with `PIDTYPE_PID`, i.e. to
+/// the thread that ran the trapped syscall; this kernel's signal state is
+/// per thread group, so the identity has to be recorded explicitly.
+///
+/// The flag is per slot, not one global: the trapping thread is the only one
+/// that can consume its own trap (it runs the syscall-return path that frames
+/// the signal), so a trap in one thread can never be stranded by a later trap
+/// in another.  A thread executes one trapped syscall at a time by
+/// construction, so one slot bit is enough.
+static SECCOMP_TRAP_PENDING: [AtomicBool; sched::MAX_TASKS] =
+    [const { AtomicBool::new(false) }; sched::MAX_TASKS];
+
+/// Queue the pending `SECCOMP_RET_TRAP` of the current thread as a real
+/// `SYS_SECCOMP` SIGSYS and force it through the blocked mask.
+///
+/// Linux's `force_sig_info` also resets an ignored handler to `SIG_DFL` and
+/// unblocks a blocked one; both paths then take the default fatal action, so
+/// they are reproduced here.
+unsafe fn seccomp_deliver_trap() {
+    let t = sched::current();
+    if t.is_null() {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS || !SECCOMP_TRAPS[slot].active {
+        return;
+    }
+    let tr = SECCOMP_TRAPS[slot];
+    SECCOMP_TRAPS[slot].active = false;
+    let Some(st) = current_sig() else { return };
+    let idx = SIGSYS as usize;
+    // Linux `force_sig_info_to_task(..., HANDLER_CURRENT)`: a blocked *or*
+    // ignored SIGSYS is reset to `SIG_DFL` and unblocked, which makes it the
+    // fatal default action.  A process must not be able to opt out of trap
+    // delivery with a signal mask or `SIG_IGN`.
+    if st.blocked & sig_bit(SIGSYS) != 0 || st.actions[idx].handler == 1 {
+        st.actions[idx].handler = 0;
+        st.actions[idx].flags = 0;
+        st.blocked &= !sig_bit(SIGSYS);
+    }
+    let mut si = SigInfo::none();
+    si.signo = SIGSYS as u8;
+    si.code = SYS_SECCOMP;
+    // Linux `force_sig_seccomp()` passes the filter's 16-bit `RET_DATA`
+    // through as `si_errno` unchanged, including 0.
+    si.errno = tr.trap_data;
+    si.call_addr = tr.call_addr;
+    si.syscall = tr.syscall;
+    si.arch = AUDIT_ARCH_X86_64;
+    SECCOMP_TRAP_PENDING[slot].store(true, Ordering::Release);
+    let _ = sig_queue_push(st, si);
+}
+
 /// Evaluate every filter in the current task's chain.  Linux selects the
 /// most restrictive action with a signed comparison of the action field, so
 /// KILL_PROCESS (0x80000000, INT_MIN) wins over KILL_THREAD and the rest.
@@ -17919,60 +18350,49 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
     }
     match best_ret & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
+        // `SECCOMP_RET_ERRNO` reports `-errno` to the caller.  A zero data
+        // field is `-0`, i.e. success, exactly as the kernel's
+        // `syscall_set_return_value(current, ..., 0, 0)` does.
         SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
         SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
         SECCOMP_RET_TRAP => {
-            // Linux's `SECCOMP_RET_TRAP` arm (`kernel/seccomp.c`):
-            //   syscall_get_arguments() -> sd->args
-            //   sd->call_addr = instruction_pointer(regs) - 2   (after syscall)
-            //   sd->syscall   = syscall number
-            //   sd->arch      = AUDIT_ARCH_*
-            //   sd->data      = ret_data          (low 16 bits)
-            //   force_sig_info(SIGSYS, ...)
-            // `force_sig_info` copies `sd->data` into `si_errno`, sets
-            // `si_code = SYS_SECCOMP` and exposes the other three through
-            // `_sifields._sigsys`.  The handler *must* be told which trap it
-            // is servicing: Chromium's `Trap::SigSys` rejects anything with
-            // `si_errno <= 0` as an unexpected SIGSYS, and a brokered syscall
-            // (openat/fstatat in Gecko's content sandbox) then silently
-            // returns an errno the caller never expected.
-            //
-            // The signal is delivered by `deliver_pending` on the syscall
-            // return path, which overwrites RAX with the handler's chosen
-            // value through rt_sigreturn.  Return ENOSYS as the default so an
-            // unhandled trap still has Linux's "filtered out" shape.
-            let mut si = SigInfo::none();
-            si.code = SYS_SECCOMP;
-            si.errno = (best_ret & SECCOMP_RET_DATA) as i32;
-            si.sys_call_addr = r.user_rip;
-            si.sys_nr = r.nr as i32;
-            si.sys_arch = AUDIT_ARCH_X86_64;
-            let _ = queue_signal_info((*t).tgid, SIGSYS, false, Some(si), false);
-            // A sandbox verdict, not a hardware fault, but the observable
-            // shape is close: the syscall returns a generic error and the
-            // task is handed SIGSYS.  Record the verdict, the syscall that got
-            // it, and -- because Linux delivers this signal *forcibly* to the
-            // calling thread while this kernel routes it through the group
-            // leader's normal pending mask -- whether the leader actually has
-            // an unblocked, deliverable SIGSYS afterwards.  A blocked,
-            // never-delivered bit is a silently swallowed sandbox verdict.
+            // Linux synthesises `SYS_SECCOMP` `siginfo` (user RIP, syscall
+            // number, ABI arch, and the filter's 16-bit data as `si_errno`)
+            // and installs it as the syscall's result so the handler can
+            // emulate the call by rewriting `REG_RAX`.
+            let slot = (*t).id as usize;
+            if slot < sched::MAX_TASKS {
+                SECCOMP_TRAPS[slot] = SeccompTrap {
+                    active: true,
+                    call_addr: r.user_rip,
+                    syscall: r.nr as i32,
+                    trap_data: (best_ret & SECCOMP_RET_DATA) as i32,
+                };
+            }
+            // The window that fails is here: dump the last calls of the
+            // trapped process before the handler decides, so the log names
+            // the resource and the errno in order.
+            if ipc_diag_enabled() && ipc_ring_in_target_group(t) {
+                ipc_ring_dump_trap(t, r.nr as i32, (best_ret & SECCOMP_RET_DATA) as i32);
+            }
+            seccomp_deliver_trap();
+            // Until a handler emulates it, the trapped syscall fails ENOSYS.
+            // A sandbox verdict is not a hardware fault, but record it in the
+            // lifecycle trace too: the verdict, the syscall that got it, and
+            // whether the trapped thread can actually take the signal.
             if lifecycle_diag_enabled() {
-                let leader = sched::task_mut((*t).tgid).unwrap_or(t);
-                let (lpending, lblocked) = if (*leader).sig_state != 0 {
-                    let st = &*((*leader).sig_state as *const SigState);
+                let bit = sig_bit(SIGSYS);
+                let st = if (*t).sig_state != 0 {
+                    let st = &*((*t).sig_state as *const SigState);
                     (st.pending, st.blocked)
                 } else {
                     (0, 0)
                 };
-                let bit = sig_bit(SIGSYS);
                 lt_diag(format_args!(
-                    "signal sig={} pid={} tgid={} name={} rip={:#x} kind=seccomp-trap syscall={} caller_tid={} caller_name={} target={} pending={} blocked={} deliverable={}",
+                    "signal sig={} pid={} tgid={} name={} rip={:#x} kind=seccomp-trap syscall={} trap_data={} pending={} blocked={} deliverable={}",
                     SIGSYS, (*t).id, (*t).tgid, lt_comm(t), r.user_rip, r.nr,
-                    (*t).tid, lt_comm(t), (*leader).id,
-                    lpending & bit != 0, lblocked & bit != 0,
-                    lpending & bit != 0 && lblocked & bit == 0));
-                // The trapped instruction is a `syscall` in libxul; naming its
-                // file offset says which call site the sandbox refused.
+                    (best_ret & SECCOMP_RET_DATA) as i32,
+                    st.0 & bit != 0, st.1 & bit != 0, st.0 & bit != 0 && st.1 & bit == 0));
                 lt_note_fault_site(t, r.user_rip);
             }
             Some(ENOSYS as i64)
@@ -19951,18 +20371,19 @@ pub struct SigInfo {
     pub value: u64,
     pub utime: u64,
     pub stime: u64,
-    /// `_sifields._sigsys` members, used only when `code == SYS_SECCOMP`.
+    /// `SYS_SECCOMP` payload (`siginfo_t::_sigsys`): the user instruction
+    /// pointer, the trapped syscall number and its `AUDIT_ARCH_*`.
     ///
-    /// A `SECCOMP_RET_TRAP` filter installs a SIGSYS handler that Linux calls
-    /// with the *original* instruction pointer, the trapping syscall number
-    /// and `AUDIT_ARCH_*` in the siginfo, plus the filter's 16-bit payload in
-    /// `si_errno`.  Gecko's content sandbox (Chromium's `Trap::SigSys`) uses
-    /// `si_errno` as an index into its trap-handler table and refuses to act
-    /// unless all of these match; a zero `si_errno` makes it drop the trap and
-    /// the brokered syscall then appears to fail for no reason.
-    pub sys_call_addr: u64,
-    pub sys_nr: i32,
-    pub sys_arch: u32,
+    /// These three fields are what a `SECCOMP_RET_TRAP` consumer validates
+    /// before it will run the trap handler.  Chromium's (and therefore
+    /// Gecko's) `Trap::SigSys` rejects a SIGSYS whose `si_code` is not
+    /// `SYS_SECCOMP`, then cross-checks `si_call_addr` against `REG_RIP`,
+    /// `si_syscall` against `REG_RAX` and `si_arch` against the compiled-in
+    /// architecture.  A bare `SI_USER` SIGSYS makes the handler bail out and
+    /// the trapped syscall can never be emulated.
+    pub call_addr: u64,
+    pub syscall: i32,
+    pub arch: u32,
 }
 
 impl SigInfo {
@@ -19977,9 +20398,9 @@ impl SigInfo {
             value: 0,
             utime: 0,
             stime: 0,
-            sys_call_addr: 0,
-            sys_nr: 0,
-            sys_arch: 0,
+            call_addr: 0,
+            syscall: 0,
+            arch: 0,
         }
     }
 }
@@ -19988,7 +20409,7 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TKILL: i32 = -6;
-/// `si_code` for a signal produced by a seccomp filter's `SECCOMP_RET_TRAP`.
+/// `siginfo_t.si_code` for a SIGSYS raised by a `SECCOMP_RET_TRAP` filter.
 pub const SYS_SECCOMP: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
@@ -20131,26 +20552,19 @@ fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
     out[16..20].copy_from_slice(&si.pid.to_le_bytes());
     out[20..24].copy_from_slice(&si.uid.to_le_bytes());
     // `si_code` values are only unique within a signal: `SYS_SECCOMP` and
-    // `CLD_EXITED` are both 1, so the signal number has to select the union.
-    if si.signo as u64 == SIGSYS && si.code == SYS_SECCOMP {
-        // `_sifields._sigsys` on x86_64 starts at offset 16:
-        //   void *_call_addr  @ 16
-        //   int   _syscall    @ 24
-        //   uint  _arch       @ 28
-        // `si_errno` above carries the filter's 16-bit `SECCOMP_RET_DATA`
-        // payload, which is the only way the handler can tell *which*
-        // SECCOMP_RET_TRAP it is servicing (Chromium indexes its trap table
-        // with it, and rejects `si_errno == 0` outright).
-        out[16..24].copy_from_slice(&si.sys_call_addr.to_le_bytes());
-        out[24..28].copy_from_slice(&si.sys_nr.to_le_bytes());
-        out[28..32].copy_from_slice(&si.sys_arch.to_le_bytes());
-        return;
-    }
+    // `CLD_EXITED` are both 1, so `si_code` alone does not select the union.
     match si.code {
         CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
             out[24..28].copy_from_slice(&si.status.to_le_bytes());
             out[32..40].copy_from_slice(&si.utime.to_le_bytes());
             out[40..48].copy_from_slice(&si.stime.to_le_bytes());
+        }
+        SYS_SECCOMP => {
+            // `struct { void *_call_addr; int _syscall; unsigned _arch; }`
+            // starts at byte 16 of the 32-byte `_sifields` union.
+            out[16..24].copy_from_slice(&si.call_addr.to_le_bytes());
+            out[24..28].copy_from_slice(&si.syscall.to_le_bytes());
+            out[28..32].copy_from_slice(&si.arch.to_le_bytes());
         }
         _ => {
             // `sigval_t` / SI_QUEUE payload.
@@ -20521,39 +20935,72 @@ unsafe fn kill_thread_group_sig(tgid: u32, gen: u32, sig: u64) {
     }
 }
 
-const SIG_MAGIC: u64 = 0x4645_5252_554D_5346; // "FERRUMSF"
-/// Layout of the x86_64 Linux signal frame this kernel builds, all below the
-/// interrupted RSP:
+/// Linux x86_64 `rt_sigframe` layout.
 ///
-///   0    `rt_sigreturn` restorer address (the trampoline the handler `ret`s to)
-///   8    private 160-byte register frame (`SIG_MAGIC` + mask + 18 GPRs)
-///   168  128-byte `siginfo_t` for `SA_SIGINFO` handlers
-///   296  `ucontext_t` (968 bytes) -- the third handler argument
+/// `struct rt_sigframe { char *pretcode; struct ucontext uc; struct siginfo
+/// info; struct _fpstate fpstate; }`, where the kernel's `struct ucontext` is
+/// 304 bytes (`uc_mcontext` is the 256-byte `sigcontext`, `uc_sigmask` is the
+/// kernel's 8-byte `sigset_t`) and `_fpstate` is the 512-byte legacy FXSAVE
+/// image.  Nothing here is private to FerrumOS: Gecko's sandbox SIGSYS
+/// handler casts the third handler argument to `ucontext_t *` and rewrites
+/// `REG_RAX`/`REG_RIP` through `sigcontext`, so the frame must be the ABI
+/// Linux actually delivers.
 ///
-/// The private frame stays where it is (`sys_rt_sigreturn` and the native
-/// signal path already read it), but a Linux handler's third argument must be
-/// a real `ucontext_t`: Chromium's seccomp layer, glibc's `siglongjmp` and
-/// anything else that inspects `uc_mcontext.gregs` reads it by Linux offset.
-/// A private layout there makes `SECCOMP_RESULT(ctx)` and
-/// `SECCOMP_SYSCALL(ctx)` read unrelated bytes.
-const SIG_FRAME_BYTES: u64 = 1264;
-const SIG_FRAME_SIGINFO: u64 = 168;
-const SIG_FRAME_UCONTEXT: u64 = 296;
-/// `sizeof(ucontext_t)` and `offsetof(ucontext_t, uc_mcontext.gregs)` on
-/// x86_64 glibc; `REG_*` indices match the kernel's `struct user_regs_struct`
-/// order after `uc_flags`, `uc_link` and `uc_stack`.
-const UCONTEXT_BYTES: u64 = 968;
-const UCONTEXT_GREGS: u64 = 40;
-// `enum { REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
-//         REG_RDI, REG_RSI, REG_RBP, REG_RBX, REG_RDX, REG_RAX, REG_RCX,
-//         REG_RSP, REG_RIP, REG_EFL, ... }` from <sys/ucontext.h>.
-const REG_RDI: u64 = 8;
-const REG_RAX: u64 = 13;
-const REG_RSP: u64 = 15;
-const REG_RIP: u64 = 16;
-const REG_EFL: u64 = 17;
-const SA_SIGINFO_FLAG: u64 = 0x4;
+/// The frame is placed so that `%rsp` at handler entry is 8 mod 16, matching
+/// Linux's `align_sigframe` (`(sp - 8) & -16`).  The handler's `ret` pops
+/// `pretcode`, which is why `%rsp` at `rt_sigreturn` entry points at `uc`.
+const SIGFRAME_PRETCODE: u64 = 0;
+const SIGFRAME_UC: u64 = 8;
+const SIGFRAME_UC_SIZE: u64 = 8 + 8 + 24 + 256 + 8;
+/// `uc_mcontext` (`sigcontext`) inside the kernel `ucontext`.
+const SIGFRAME_MCONTEXT: u64 = SIGFRAME_UC + 40;
+const SIGFRAME_INFO: u64 = SIGFRAME_UC + SIGFRAME_UC_SIZE;
+const SIGFRAME_INFO_SIZE: u64 = 128;
+/// `_fpstate` follows `info`, 16-byte aligned; Linux measured this at
+/// `uc + 448`, which is `frame + 456`.
+const SIGFRAME_FPSTATE: u64 = SIGFRAME_UC + 448;
+const SIGFRAME_FPSTATE_SIZE: u64 = 512;
+const SIGFRAME_BYTES: u64 = SIGFRAME_FPSTATE + SIGFRAME_FPSTATE_SIZE;
 
+/// `struct sigcontext` field offsets (the `gregset_t` at the front is what
+/// `ucontext_t::uc_mcontext.gregs[]` exposes).
+const SC_R8: u64 = 0;
+const SC_R9: u64 = 8;
+const SC_R10: u64 = 16;
+const SC_R11: u64 = 24;
+const SC_R12: u64 = 32;
+const SC_R13: u64 = 40;
+const SC_R14: u64 = 48;
+const SC_R15: u64 = 56;
+const SC_RDI: u64 = 64;
+const SC_RSI: u64 = 72;
+const SC_RBP: u64 = 80;
+const SC_RBX: u64 = 88;
+const SC_RDX: u64 = 96;
+const SC_RAX: u64 = 104;
+const SC_RCX: u64 = 112;
+const SC_RSP: u64 = 120;
+const SC_RIP: u64 = 128;
+const SC_EFLAGS: u64 = 136;
+const SC_CS: u64 = 144;
+const SC_GS: u64 = 146;
+const SC_FS: u64 = 148;
+const SC_SS: u64 = 150;
+const SC_ERR: u64 = 152;
+const SC_TRAPNO: u64 = 160;
+const SC_OLDMASK: u64 = 168;
+const SC_CR2: u64 = 176;
+const SC_FPSTATE: u64 = 184;
+
+const SA_SIGINFO_FLAG: u64 = 0x4;
+const SA_NODEFER_FLAG: u64 = 0x4000_0000;
+const SA_RESETHAND_FLAG: u64 = 0x8000_0000;
+
+/// Build a Linux `rt_sigframe` below the interrupted stack pointer and point
+/// the task at the handler.  Returns the value the handler must see in `%rax`
+/// (`%rax` is not part of the handler call sequence, but Linux leaves the
+/// interrupted syscall's result there, and a `SECCOMP_RET_TRAP` handler must
+/// see the trapped syscall number).
 unsafe fn build_sig_frame(
     pml4: u64,
     regs: &mut LinuxRegs,
@@ -20562,107 +21009,128 @@ unsafe fn build_sig_frame(
     act: &KSigAction,
     info: &SigInfo,
     ret: i64,
-) -> Result<(), i32> {
+) -> Result<u64, i32> {
     if act.restorer == 0 || act.handler <= 1 {
         return Err(EINVAL);
     }
     let old_mask = st.blocked;
-    let mut buf = [0u8; 160];
-    buf[0..8].copy_from_slice(&SIG_MAGIC.to_le_bytes());
-    buf[8..16].copy_from_slice(&old_mask.to_le_bytes());
-    // At a `SECCOMP_RET_TRAP` delivery Linux hands the handler the *interrupted*
-    // register state, so RAX still holds the syscall number: that is exactly
-    // what Chromium's `SECCOMP_SYSCALL(ctx)` reads and compares against
-    // `siginfo.si_syscall`.  The handler then writes the replacement return
-    // value into RAX and `rt_sigreturn` installs it.  Every other signal is
-    // delivered after the syscall completed, so RAX is the result.
-    let rax_in_frame = if info.signo as u64 == SIGSYS && info.code == SYS_SECCOMP {
-        info.sys_nr as u64
+    // Red zone: nothing of the interrupted frame below `%rsp` may be touched,
+    // so the whole sigframe lives at least 128 bytes lower.
+    let top = regs.user_rsp.saturating_sub(128);
+    if top < SIGFRAME_BYTES + 8 {
+        return Err(EFAULT);
+    }
+    let frame = (top - SIGFRAME_BYTES) & !15u64;
+    let frame = frame.wrapping_sub(8); // Linux `align_sigframe`: 8 mod 16
+    if frame < 0x1_0000 {
+        return Err(EFAULT);
+    }
+    // A `SECCOMP_RET_TRAP` handler must see the trapped syscall number in
+    // the saved `%rax` of the `ucontext`, because Linux calls
+    // `syscall_rollback()` (which restores `orig_ax`) before it builds the
+    // frame.  Chromium's `Trap::SigSys` cross-checks exactly that value
+    // against `si_syscall`.  Every other signal leaves the interrupted
+    // syscall's result there.  The handler *body* runs with `%rax == 0`
+    // (Linux's `x64_setup_rt_frame`), not with this value.
+    let saved_ax = if info.code == SYS_SECCOMP {
+        info.syscall as u64
     } else {
         ret as u64
     };
-    let vals: [u64; 18] = [
-        rax_in_frame,
-        regs.rbx,
-        regs.user_rip,
-        regs.rdx,
-        regs.rsi,
-        regs.rdi,
-        regs.rbp,
-        regs.r8,
-        regs.r9,
-        regs.r10,
-        regs.rflags,
-        regs.r12,
-        regs.r13,
-        regs.r14,
-        regs.r15,
-        regs.user_rip,
-        regs.user_rsp,
-        regs.rflags,
+
+    // `pretcode` + a zeroed frame.  `uc_flags` is `UC_FP_XSTATE`-free: the
+    // frame carries a legacy 512-byte FXSAVE image in `_fpstate` and points
+    // `sigcontext.fpstate` at it, which is the x86_64 `FSAVE`-style subset
+    // every consumer (including `setcontext` out of a handler) understands.
+    let mut zero = [0u8; 8];
+    write_user(pml4, frame + SIGFRAME_PRETCODE, &act.restorer.to_le_bytes())?;
+    let mut off = SIGFRAME_UC;
+    while off < SIGFRAME_FPSTATE {
+        let n = (SIGFRAME_FPSTATE - off).min(8);
+        write_user(pml4, frame + off, &zero[..n as usize])?;
+        off += n;
+    }
+
+    // `struct sigcontext`: the register file the handler may rewrite.
+    let sc = frame + SIGFRAME_MCONTEXT;
+    let regs_out: [(u64, u64); 18] = [
+        (SC_R8, regs.r8),
+        (SC_R9, regs.r9),
+        (SC_R10, regs.r10),
+        (SC_R11, 0),
+        (SC_R12, regs.r12),
+        (SC_R13, regs.r13),
+        (SC_R14, regs.r14),
+        (SC_R15, regs.r15),
+        (SC_RDI, regs.rdi),
+        (SC_RSI, regs.rsi),
+        (SC_RBP, regs.rbp),
+        (SC_RBX, regs.rbx),
+        (SC_RDX, regs.rdx),
+        (SC_RAX, saved_ax),
+        (SC_RCX, 0),
+        (SC_RSP, regs.user_rsp),
+        (SC_RIP, regs.user_rip),
+        (SC_EFLAGS, (regs.rflags | 0x200) & !0x400),
     ];
-    for (i, v) in vals.iter().enumerate() {
-        buf[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
+    for (o, v) in regs_out {
+        write_user(pml4, sc + o, &v.to_le_bytes())?;
     }
-    let sp = (regs.user_rsp.saturating_sub(SIG_FRAME_BYTES)) & !15;
-    if sp < 0x1_0000 {
-        return Err(EFAULT);
-    }
+    // Segment selectors: user data for ss/fs/gs, user code for cs.
+    write_user(pml4, sc + SC_CS, &(crate::gdt::USER_CS).to_le_bytes())?;
+    write_user(pml4, sc + SC_SS, &(crate::gdt::USER_DS).to_le_bytes())?;
+
+    // `_fpstate` pointer.  A NULL would make `FXRSTOR`-on-return a no-op and
+    // `setcontext()` from a handler would drop the FPU state, so point at the
+    // image written below.
+    write_user(pml4, sc + SC_FPSTATE, &(frame + SIGFRAME_FPSTATE).to_le_bytes())?;
+
+    // `siginfo_t`, including the `_sigsys` payload that makes a seccomp trap
+    // usable by Chromium's/Gecko's handler.
     let mut sib = [0u8; 128];
     encode_siginfo(info, &mut sib);
+    write_user(pml4, frame + SIGFRAME_INFO, &sib)?;
 
-    // Linux `ucontext_t`.  `uc_flags` 0, `uc_link` null, `uc_stack` zeroed
-    // (FerrumOS only reports a zeroed `sigaltstack`), the gregs block in the
-    // kernel's `struct user_regs_struct` order, and the interrupted mask at
-    // `uc_sigmask` (offset 296).
-    let mut uc = [0u8; UCONTEXT_BYTES as usize];
-    let gregs = UCONTEXT_GREGS as usize;
-    let put = |uc: &mut [u8; UCONTEXT_BYTES as usize], idx: u64, v: u64| {
-        let o = gregs + idx as usize * 8;
-        uc[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    };
-    put(&mut uc, 0, regs.r8);
-    put(&mut uc, 1, regs.r9);
-    put(&mut uc, 2, regs.r10);
-    // REG_R11 and REG_RCX are the syscall instruction's clobbers.  `sysretq`
-    // restores RIP/RFLAGS from them, so the handler must see the interrupted
-    // values the entry stub saved in `user_rip`/`rflags`.
-    put(&mut uc, 3, regs.rflags);
-    put(&mut uc, 4, regs.r12);
-    put(&mut uc, 5, regs.r13);
-    put(&mut uc, 6, regs.r14);
-    put(&mut uc, 7, regs.r15);
-    put(&mut uc, REG_RDI, regs.rdi);
-    put(&mut uc, 9, regs.rsi);
-    put(&mut uc, 10, regs.rbp);
-    put(&mut uc, 11, regs.rbx);
-    put(&mut uc, 12, regs.rdx);
-    put(&mut uc, REG_RAX, rax_in_frame);
-    put(&mut uc, 14, regs.user_rip); // REG_RCX: interrupted RIP
-    put(&mut uc, REG_RSP, regs.user_rsp);
-    put(&mut uc, REG_RIP, regs.user_rip);
-    put(&mut uc, REG_EFL, regs.rflags);
-    uc[296..304].copy_from_slice(&old_mask.to_le_bytes());
+    // `_fpstate`: the legacy 512-byte FXSAVE image.  A sandbox handler that
+    // `setcontext()`s or `longjmp()`s out of the signal runs `FXRSTOR` over
+    // this area, so it must hold the interrupted task's real state; leaving
+    // it zeroed would fault or silently corrupt x87/SSE state.  A task that
+    // has never used the FPU gets the architectural initial image.
+    let cur = sched::current();
+    sched::save_live_fpu(cur);
+    let mut fpu = [0u8; SIGFRAME_FPSTATE_SIZE as usize];
+    if !sched::fpu_image(cur, (&mut fpu[..512]).try_into().unwrap()) {
+        // Initial x87 control/status words and MXCSR, as `finit` sets them.
+        fpu[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        fpu[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    }
+    write_user(pml4, frame + SIGFRAME_FPSTATE, &fpu)?;
 
-    write_user(pml4, sp, &act.restorer.to_le_bytes())?;
-    write_user(pml4, sp + 8, &buf)?;
-    write_user(pml4, sp + SIG_FRAME_SIGINFO, &sib)?;
-    write_user(pml4, sp + SIG_FRAME_UCONTEXT, &uc)?;
-    st.blocked |= act.mask | sig_bit(sig);
-    regs.user_rsp = sp;
+    // `ucontext.uc_sigmask` is the mask to restore on `rt_sigreturn`.
+    write_user(pml4, frame + SIGFRAME_UC + SIGFRAME_UC_SIZE - 8,
+               &old_mask.to_le_bytes())?;
+
+    st.blocked |= act.mask;
+    if act.flags & SA_NODEFER_FLAG == 0 {
+        st.blocked |= sig_bit(sig);
+    }
+    if act.flags & SA_RESETHAND_FLAG != 0 {
+        st.actions[sig as usize].handler = 0;
+    }
+    regs.user_rsp = frame;
     regs.user_rip = act.handler;
     regs.rdi = sig;
-    regs.rsi = if act.flags & SA_SIGINFO_FLAG != 0 {
-        sp + SIG_FRAME_SIGINFO
-    } else {
-        0
-    };
-    regs.rdx = sp + SIG_FRAME_UCONTEXT;
+    regs.rsi = frame + SIGFRAME_INFO;
+    regs.rdx = frame + SIGFRAME_UC;
     regs.r8 = 0;
     regs.r9 = 0;
     regs.r10 = 0;
     regs.rflags = (regs.rflags | 0x200) & !0x400;
-    Ok(())
+    // Linux's `x64_setup_rt_frame` sets `regs->ax = 0` before entering the
+    // handler ("in case the signal handler was declared without prototypes").
+    // The trapped syscall number lives in the saved `sigcontext` instead,
+    // which is where Chromium reads it from.
+    Ok(0)
 }
 
 unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
@@ -20672,8 +21140,26 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
     }
     let pml4 = (*t).pml4;
     let st = current_sig()?;
+    // Linux `force_sig_info_to_task(..., current)` sends a seccomp trap with
+    // `PIDTYPE_PID`: it is delivered to the thread that executed the trapped
+    // syscall, not to whichever thread dequeues from the shared queue first.
+    // The trap is synchronous and its `siginfo` describes *this* thread's
+    // `REG_RIP`/`REG_RAX`, so letting a sibling deliver it would both frame
+    // the wrong context and lose the trap.  This kernel keeps one `pending`
+    // set per thread group, so gate the SIGSYS bit on this thread's identity.
+    let mine = (*t).id as usize;
+    let trap_mine = mine < sched::MAX_TASKS
+        && SECCOMP_TRAP_PENDING[mine].load(Ordering::Acquire);
     loop {
         let mut ready = st.pending & !st.blocked;
+        if trap_mine {
+            ready &= !sig_bit(SIGSYS);
+            if st.pending & sig_bit(SIGSYS) != 0 {
+                ready |= sig_bit(SIGSYS);
+            }
+        } else {
+            ready &= !sig_bit(SIGSYS);
+        }
         if st.force != 0 {
             ready |= st.force & st.pending;
             st.force = 0;
@@ -20683,6 +21169,11 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
         }
         let mut sig = ready.trailing_zeros() as u64 + 1;
         let mut info = sig_queue_pop(st, sig);
+        if sig == SIGSYS && info.code == SYS_SECCOMP {
+            if ((*t).id as usize) < sched::MAX_TASKS {
+                SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
+            }
+        }
         // A traced task stops before every signal action.  The tracer can
         // suppress the signal (PTRACE_CONT signal 0) or inject another one.
         if sig != SIGKILL && tracee_tracer(t) != 0 {
@@ -20723,7 +21214,7 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
                                           info.code as i32);
         }
         match build_sig_frame(pml4, regs, st, sig, &act, &info, ret) {
-            Ok(()) => return Some(0),
+            Ok(_) => return Some(0),
             Err(_) => terminate_current(sig),
         }
     }
@@ -21622,40 +22113,52 @@ fn sys_rt_sigprocmask(r: &LinuxRegs) -> i64 {
     0
 }
 
+/// `rt_sigreturn`: undo a Linux `rt_sigframe`.
+///
+/// The restorer `ret`s into this syscall, so `%rsp` points at `ucontext`
+/// (`frame + 8`), matching `Linux's frame = regs->sp - sizeof(long)`.
+/// The value in `REG_RAX` of the restored `sigcontext` becomes the syscall
+/// result, which is how a `SECCOMP_RET_TRAP` handler emulates the trapped
+/// call.
 fn sys_rt_sigreturn(r: &mut LinuxRegs) -> i64 {
     unsafe {
         let t = sched::current();
         let pml4 = (*t).pml4;
-        let mut b = [0u8; 160];
-        if copy_from_user(pml4, r.user_rsp, &mut b).is_err() {
-            terminate_current(SIGSEGV);
-        }
-        if u64::from_le_bytes(b[0..8].try_into().unwrap()) != SIG_MAGIC {
+        let uc = r.user_rsp;
+        // `uc_sigmask` is the last 8 bytes of the kernel `ucontext`.
+        let mut maskb = [0u8; 8];
+        if copy_from_user(pml4, uc + SIGFRAME_UC_SIZE - 8, &mut maskb).is_err() {
             terminate_current(SIGSEGV);
         }
         if let Some(st) = current_sig() {
-            st.blocked = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            st.blocked = u64::from_le_bytes(maskb);
         }
-        let mut v = [0u64; 18];
-        for i in 0..18 {
-            v[i] = u64::from_le_bytes(b[16 + i * 8..24 + i * 8].try_into().unwrap());
+        // `struct sigcontext` at `uc + 40`.
+        let mut sc = [0u8; 256];
+        if copy_from_user(pml4, uc + 40, &mut sc).is_err() {
+            terminate_current(SIGSEGV);
         }
-        r.rbx = v[1];
-        r.rdx = v[3];
-        r.rsi = v[4];
-        r.rdi = v[5];
-        r.rbp = v[6];
-        r.r8 = v[7];
-        r.r9 = v[8];
-        r.r10 = v[9];
-        r.r12 = v[11];
-        r.r13 = v[12];
-        r.r14 = v[13];
-        r.r15 = v[14];
-        r.user_rip = v[15];
-        r.user_rsp = v[16];
-        r.rflags = (v[17] | 0x200) & !0x400;
-        v[0] as i64
+        let g = |o: u64| u64::from_le_bytes(sc[o as usize..o as usize + 8].try_into().unwrap());
+        r.r8 = g(SC_R8);
+        r.r9 = g(SC_R9);
+        r.r10 = g(SC_R10);
+        r.r12 = g(SC_R12);
+        r.r13 = g(SC_R13);
+        r.r14 = g(SC_R14);
+        r.r15 = g(SC_R15);
+        r.rdi = g(SC_RDI);
+        r.rsi = g(SC_RSI);
+        r.rbp = g(SC_RBP);
+        r.rbx = g(SC_RBX);
+        r.rdx = g(SC_RDX);
+        // `%rcx` is not part of `LinuxRegs`: the `syscall` instruction
+        // clobbers it with the return RIP, so the entry stub restores it from
+        // its own saved copy and the sigcontext value is never observable to
+        // user code that follows the ABI.
+        r.user_rsp = g(SC_RSP);
+        r.user_rip = g(SC_RIP);
+        r.rflags = (g(SC_EFLAGS) | 0x200) & !0x400;
+        g(SC_RAX) as i64
     }
 }
 
@@ -24269,6 +24772,19 @@ unsafe fn fd_table_shared_by_other(table: *mut fdtable::FdTable, me: *mut sched:
 
 unsafe fn exit_current(code: i32, group: bool) -> ! {
     let t = sched::current();
+    // The bounded syscall ring is only meaningful while the process is still
+    // alive; dump it here so the serial log carries the window that led to the
+    // exit regardless of whether the process exited or was killed.
+    if ipc_diag_enabled() && ipc_ring_target(t) {
+        ipc_ring_dump_exit(t);
+    }
+    // A `SYS_SECCOMP` SIGSYS is thread-directed.  If the trapping thread dies
+    // before its syscall return delivers the signal, no sibling may pick it
+    // up (the frame would describe the wrong thread), so drop the pending
+    // flag with the slot.
+    if ((*t).id as usize) < sched::MAX_TASKS {
+        SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
+    }
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;
     if lifecycle_diag_enabled() && (*t).exit_sig == 0 {
@@ -30443,6 +30959,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
                 crate::kprintln!("ipc-diag: content failure trace closed");
             }
         }
+    }
+    // The replacement-channel window: keep the last completed calls of the
+    // local-document child so a failure can be read in order.  Exit, execve
+    // and sigreturn never return here, so a dying process keeps its window.
+    if ipc_diag_enabled()
+        && !matches!(regs.nr, 15 | 59 | 60 | 231)
+    {
+        ipc_ring_maybe(regs.nr, regs.rdi, regs.rsi, regs.rdx, regs.r10, ret);
     }
     // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
     // signal before the syscall returns to user space.
