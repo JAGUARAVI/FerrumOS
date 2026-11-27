@@ -973,6 +973,10 @@ GFX_LOG_EVIDENCE = (
 # ~240 KB worst case and far more than any single navigation needs.
 GFX_LOG_EVIDENCE_MAX = 800
 
+# One compiled alternation instead of 23 substring scans per line: the parent
+# log is ~1.5 MB and a pathological one can be tens of MB.
+_GFX_EVIDENCE_RE = re.compile("|".join(re.escape(t) for t in GFX_LOG_EVIDENCE))
+
 
 def gfx_log_evidence(text: str, limit: int = GFX_LOG_EVIDENCE_MAX) -> list:
     """Return the navigation-evidence lines of `text`, in order, bounded.
@@ -984,8 +988,7 @@ def gfx_log_evidence(text: str, limit: int = GFX_LOG_EVIDENCE_MAX) -> list:
     Keeping half from each end guarantees that the most recent navigation (the
     page under test) is represented even when earlier ones were noisy.
     """
-    hits = [ln for ln in text.splitlines()
-            if any(tok in ln for tok in GFX_LOG_EVIDENCE)]
+    hits = [ln for ln in text.splitlines() if _GFX_EVIDENCE_RE.search(ln)]
     if len(hits) <= limit:
         return hits
     half = limit // 2
