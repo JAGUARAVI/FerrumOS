@@ -177,16 +177,12 @@ prototypes and recommended this order:
   verified snapshot fsck and encryption.
 - Access-ACL enforcement across every VFS operation and every filesystem, with
   a POSIX ACL test matrix; default ACL inheritance on all create paths.
-- FAT12/FAT16/32 share one mutator set: the width-aware FAT writer, the
-  fixed-root slot writer for FAT12/16, partial writes, FSInfo and the clean
-  shutdown bit are implemented and the FAT12/16 write gate is the evidence
-  (T110).  exFAT, non-ASCII LFN creation and full crash consistency remain
-  absent.  Bare `mount` auto-detect recognises all three widths.
-- ext2/ext3/ext4 are read/write only for unjournaled volumes with `metadata_csum`
-  (CRC32C) or no checksum.  Journal replay/commit, crc16 `uninit_bg`, htree
-  maintenance beyond linearizing a depth-0 tree, xattrs/ACLs, quotas, fsck/repair
-  and physical-media validation are still absent; crash consistency is ordered
-  writes, not transactions.
+- FAT12/FAT16/FAT32 are read/write (fixed root, 12/16-bit FAT encode, LFN,
+  arbitrary-offset reads and writes, FSInfo and clean-shutdown maintenance).
+  Still absent: exFAT, non-ASCII LFN creation/UTF-16, a growing FAT12/16 fixed
+  root, a journal (a crash between the two FAT copies needs `fsck.vfat`),
+  multi-LUN USB and hardware validation.  Bare `mount` auto-detects all three
+  widths and mounts read-write; add `ro` for read-only.
 - VFS: node indices are `u32` and the cache grows to 262,144, but 64-byte
   names and fixed per-path limits remain; the page cache is bounded at
   32 MiB.

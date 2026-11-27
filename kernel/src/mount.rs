@@ -1868,13 +1868,17 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// Rename an entry.  Returns the entry's new filesystem id when the rename
+/// moved it (FAT names the entry by its directory slot, so a longer name can
+/// relocate it); the VFS must re-key its node.  `None` means the id is
+/// unchanged.
 pub fn rename(
     mount: u8,
     src_parent: u64,
     src_name: &[u8],
     dst_parent: u64,
     dst_name: &[u8],
-) -> Result<(), Error> {
+) -> Result<Option<u64>, Error> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
@@ -1886,14 +1890,16 @@ pub fn rename(
         }
         match &mut m.fs {
             FsImpl::Fat(fs) => {
-                fs.rename(
-                    from_fat_id(src_parent),
-                    src_name,
-                    from_fat_id(dst_parent),
-                    dst_name,
-                )
-                .map_err(Error::from)?;
+                let id = fs
+                    .rename(
+                        from_fat_id(src_parent),
+                        src_name,
+                        from_fat_id(dst_parent),
+                        dst_name,
+                    )
+                    .map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
+                return Ok(Some(fat_id(id)));
             }
             FsImpl::Ffs2(fs) => {
                 fs.rename(src_parent, src_name, dst_parent, dst_name)?;
@@ -1908,7 +1914,7 @@ pub fn rename(
                 .map_err(Error::from)?,
             FsImpl::None => return Err(Error::NotMounted),
         }
-        Ok(())
+        Ok(None)
     }
 }
 

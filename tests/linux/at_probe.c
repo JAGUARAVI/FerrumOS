@@ -13,6 +13,8 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* renameat2(2) and its flags are glibc 2.28+ / _GNU_SOURCE territory; the
@@ -334,6 +336,53 @@ int main(void) {
         if (cpu_us < 0) {
             printf("RUSAGE-FAIL negative cpu time\n");
             fail++;
+        }
+    }
+
+    // wait4's fourth argument must report the child's usage, not zeros.  A
+    // shell or time(1) that measures a child through wait4 otherwise sees a
+    // process that used no CPU.
+    {
+        pid_t w = fork();
+        if (w == 0) {
+            struct timespec t0, t;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            do {
+                clock_gettime(CLOCK_MONOTONIC, &t);
+            } while ((t.tv_sec - t0.tv_sec) * 1000000000L +
+                     (t.tv_nsec - t0.tv_nsec) < 50000000L);
+            _exit(7);
+        }
+        if (w < 0) {
+            perror("fork wait4");
+            fail++;
+        } else {
+            int st = 0;
+            struct rusage cru;
+            memset(&cru, 0xff, sizeof(cru));   /* prove it is written */
+            pid_t r = wait4(w, &st, 0, &cru);
+            if (r != w) {
+                printf("WAIT4-RUSAGE-FAIL wait4=%ld errno=%d\n", (long)r, errno);
+                fail++;
+            } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 7) {
+                printf("WAIT4-RUSAGE-FAIL status=%x\n", st);
+                fail++;
+            } else {
+                long long us = (long long)cru.ru_utime.tv_sec * 1000000
+                             + cru.ru_utime.tv_usec
+                             + (long long)cru.ru_stime.tv_sec * 1000000
+                             + cru.ru_stime.tv_usec;
+                printf("WAIT4-RUSAGE-OK cpu_us=%lld maxrss=%ld\n", us,
+                       (long)cru.ru_maxrss);
+                if (us <= 0) {
+                    printf("WAIT4-RUSAGE-FAIL cpu_us=%lld, expected > 0\n", us);
+                    fail++;
+                }
+                if (cru.ru_maxrss <= 0) {
+                    printf("WAIT4-RUSAGE-FAIL maxrss=%ld\n", (long)cru.ru_maxrss);
+                    fail++;
+                }
+            }
         }
     }
 

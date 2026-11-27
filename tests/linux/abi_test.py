@@ -898,6 +898,7 @@ def main() -> int:
             out_at = q.read_until(rb"ferrum:/# ", 120)
             transcript.append(out_at)
             for marker in (b"DIR-OK", b"AT-OK", b"PRCTL-OK", b"RUSAGE-OK",
+                           b"WAIT4-RUSAGE-OK",
                            b"RUSAGE-CPU", b"RUSAGE-CHILDREN-OK",
                            b"SYSINFO-OK", b"SYSINFO-LOADS-OK",
                            b"RENAME2-OK noreplace=EEXIST",
@@ -946,8 +947,10 @@ def main() -> int:
             q.send("linux-dyn /disk/bin/statxprobe")
             out_statx = q.read_until(rb"ferrum:/# ", 90)
             transcript.append(out_statx)
-            for marker in (b"STATX-OK", b"CPU-OK", b"MEMBARRIER-QUERY=",
-                           b"AFFINITY-OK", b"STATX-PROBE-OK"):
+            for marker in (b"STATX-OK", b"STATX-EMPTY-OK",
+                           b"STATX-EMPTY-PROBE-OK", b"CPU-OK",
+                           b"MEMBARRIER-QUERY=", b"AFFINITY-OK",
+                           b"STATX-PROBE-OK"):
                 if marker not in out_statx:
                     failures.append(
                         f"statx probe: {marker.decode()} missing; got:\n"

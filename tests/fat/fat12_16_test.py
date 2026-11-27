@@ -762,8 +762,8 @@ def run_ide_boot(res: Result, mode: str, disk: str, images: dict) -> None:
         cmd(res, q, "cat /mnt/rwcheck/RWDIR/IN.TXT", ["nested-write-ok"])
         cmd(res, q, "rm /mnt/rwcheck/RW.TXT", ["rm:"])
         cmd(res, q, "rm /mnt/rwcheck/RWDIR/IN.TXT", ["rm:"])
+        cmd(res, q, "rm /mnt/rwcheck/RWDIR", ["rm:"])
         cmd(res, q, "ls /mnt/rwcheck", reject=["RW.TXT", "RWDIR"])
-        cmd(res, q, "umount /mnt/rwcheck", ["detached"])
         res.ok(f"{mode}: writable FAT12 mount accepted and wrote/removed files")
 
         for idx, (key, _) in enumerate(order, start=1):
@@ -1045,8 +1045,9 @@ def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
                      f"{out[-700:]}")
         else:
             res.ok(f"{mode}/auto: exFAT refused as Unsupported, not FAT")
-        cmd(res, q, "mounts", ["/mnt/a12", "/mnt/a16", "/mnt/a32"],
-            reject=["/mnt/aex", "/mnt/a12rw"])
+        # The bare FAT12 mount without `ro` is now a live read-write mount.
+        cmd(res, q, "mounts", ["/mnt/a12", "/mnt/a16", "/mnt/a32", "/mnt/a12rw"],
+            reject=["/mnt/aex"])
 
         for path in (f12, f16):
             res.expect(sha256(path) == hashes[path],

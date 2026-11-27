@@ -18987,7 +18987,24 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
 
 fn sys_statx(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rdx & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL as i64;
+    }
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    // `read_at_path` rejects an empty path with ENOENT before the caller can
+    // see AT_EMPTY_PATH, so peek at the raw string first.  An empty path with
+    // AT_EMPTY_PATH stats the object behind the dirfd; without the flag Linux
+    // returns ENOENT.
+    let peek = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if peek == 0 {
+        if r.rdx & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        return unsafe { statx_from_fd(pml4, r.rdi as i32, r.r8) };
+    }
     let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
         Ok(n) => n,
         Err(e) => return e,
@@ -18996,9 +19013,6 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if r.rdx & !AT_SYMLINK_NOFOLLOW != 0 {
-        return EINVAL as i64;
-    }
     if crate::procfs::is_proc_path(path) {
         let Some(entry) = crate::procfs::resolve(path) else {
             return ENOENT as i64;
@@ -19024,9 +19038,25 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
     let Some(info) = crate::vfs::stat_info(idx) else {
         return ENOENT as i64;
     };
+    let mnt_id = crate::vfs::node(idx).map(|n| n.mount_id as u64).unwrap_or(0);
     let mut stx = [0u8; 256];
-    // STATX_BASIC_STATS: TYPE|MODE|NLINK|UID|GID|ATIME|MTIME|CTIME|INO|SIZE|BLOCKS
-    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    fill_statx_info(&mut stx, &info, mnt_id);
+    if unsafe { write_user(pml4, r.r8, &stx) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+/// Fill a `struct statx` image from a VFS `StatInfo`.
+///
+/// `STATX_BASIC_STATS` covers TYPE|MODE|NLINK|UID|GID|ATIME|MTIME|CTIME|INO|
+/// SIZE|BLOCKS.  Birth time (offset 80) stays zero and is not advertised: no
+/// FerrumOS filesystem stores it in a form POSIX can report, and
+/// `STATX_BASIC_STATS` omits `STATX_BTIME`.
+fn fill_statx_info(stx: &mut [u8; 256], info: &crate::mount::StatInfo, mnt_id: u64) {
+    // STATX_BASIC_STATS plus STATX_MNT_ID (0x1000): modern toolkits and
+    // service managers use the mount id to group files by mount.
+    stx[0..4].copy_from_slice(&(0x7ffu32 | 0x1000).to_le_bytes());
     stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
     stx[16..20].copy_from_slice(&info.nlink.max(1).to_le_bytes());
     stx[20..24].copy_from_slice(&info.uid.to_le_bytes());
@@ -19040,14 +19070,95 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
         (info.size + 511) / 512
     };
     stx[48..56].copy_from_slice(&blocks.to_le_bytes());
-    // stx_atime at 64, stx_ctime at 96, stx_mtime at 112.  Birth time
-    // (offset 80) stays zero and is not advertised: no FerrumOS filesystem
-    // stores it in a form POSIX can report, and STATX_BASIC_STATS omits
-    // STATX_BTIME.
     stx[64..72].copy_from_slice(&(info.atime as i64).to_le_bytes());
     stx[96..104].copy_from_slice(&(info.ctime as i64).to_le_bytes());
     stx[112..120].copy_from_slice(&(info.mtime as i64).to_le_bytes());
-    if unsafe { write_user(pml4, r.r8, &stx) }.is_err() {
+    stx[144..152].copy_from_slice(&mnt_id.to_le_bytes());
+}
+
+/// `statx(fd, "", AT_EMPTY_PATH, ...)`: stat the object behind an open fd.
+unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
+    let open = fdtable::acquire(fd_table_peek(), fd);
+    let mut stx = [0u8; 256];
+    let mut mnt_id = 0u64;
+    if !open.is_null() {
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        let mut info = crate::mount::StatInfo {
+            id: id as u64,
+            is_dir: false,
+            size: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            mode: 0o020666,
+            uid: 0,
+            gid: 0,
+            blocks: 0,
+            nlink: 1,
+        };
+        match kind {
+            crate::pipe::FD_FILE => {
+                if !fdtable::file_node_valid(open) {
+                    fdtable::open_put(open);
+                    return ESTALE as i64;
+                }
+                let node = (*open).node;
+                let Some(si) = crate::vfs::stat_info(node) else {
+                    fdtable::open_put(open);
+                    return ENOENT as i64;
+                };
+                info = si;
+                mnt_id = crate::vfs::node(node)
+                    .map(|n| n.mount_id as u64)
+                    .unwrap_or(0);
+            }
+            crate::pipe::FD_MEMFD => {
+                info.size = crate::memfd::size(id);
+                info.mode = 0o100755;
+            }
+            crate::pipe::FD_DMABUF => {
+                info.size = crate::drm::dmabuf_size(id);
+                info.mode = 0o100600;
+            }
+            crate::pipe::FD_UNIX => info.mode = 0o140777,
+            crate::pipe::FD_PIPE_READ | crate::pipe::FD_PIPE_WRITE => info.mode = 0o010600,
+            crate::pipe::FD_INOTIFY => info.mode = 0o010600,
+            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => info.mode = 0o020620,
+            crate::pipe::FD_DEV => {
+                let Some(d) = crate::devfs::info(id) else {
+                    fdtable::open_put(open);
+                    return ENODEV as i64;
+                };
+                info.mode = d.mode as u16;
+                info.id = 0x2000 + id as u64;
+            }
+            FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_SIGNALFD => {
+                info.mode = 0o020600
+            }
+            _ => info.mode = 0o020666,
+        }
+        fill_statx_info(&mut stx, &info, mnt_id);
+        fdtable::open_put(open);
+    } else if fd < 0 || fd > 2 {
+        return EBADF as i64;
+    } else {
+        let info = crate::mount::StatInfo {
+            id: 0,
+            is_dir: false,
+            size: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            mode: 0o020666,
+            uid: 0,
+            gid: 0,
+            blocks: 0,
+            nlink: 1,
+        };
+        fill_statx_info(&mut stx, &info, 0);
+    }
+    if write_user(pml4, out, &stx).is_err() {
         return EFAULT as i64;
     }
     0
@@ -24481,6 +24592,54 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
     }
 }
 
+/// Fill a `struct rusage` image for a child thread group about to be reaped.
+///
+/// `wait4`'s fourth argument reports the child's usage.  The accounting is
+/// summed across the child's threads before `sched::reap` releases the slots,
+/// and `ru_maxrss` samples the live page tables while they still exist.
+unsafe fn child_rusage_image(child: u32) -> [u8; RUSAGE_BYTES] {
+    let mut ru = [0u8; RUSAGE_BYTES];
+    let Some(lead) = sched::task_mut(child) else {
+        return ru;
+    };
+    if (*lead).used == 0 || (*lead).abi != ABI_LINUX {
+        return ru;
+    }
+    let tgid = (*lead).tgid;
+    let (mut ut, mut st) = (0u64, 0u64);
+    let (mut minf, mut majf) = (0u64, 0u64);
+    let (mut nv, mut niv) = (0u64, 0u64);
+    let mut maxrss = 0u64;
+    for i in 0..sched::MAX_TASKS {
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).tgid != tgid {
+            continue;
+        }
+        ut = ut.saturating_add((*t).user_ticks);
+        st = st.saturating_add((*t).sys_ticks);
+        minf = minf.saturating_add((*t).min_flt);
+        majf = majf.saturating_add((*t).maj_flt);
+        nv = nv.saturating_add((*t).nvcsw);
+        niv = niv.saturating_add((*t).nivcsw);
+        maxrss = maxrss.max((*t).max_rss_pages);
+    }
+    if (*lead).pml4 != 0 {
+        let live = crate::procfs::count_user_pages((*lead).pml4);
+        if live > maxrss {
+            maxrss = live;
+        }
+    }
+    rusage_put_timeval(&mut ru, RUSAGE_UTIME, ut);
+    rusage_put_timeval(&mut ru, RUSAGE_STIME, st);
+    let rss = maxrss * (crate::pmm::PAGE / 1024);
+    ru[RUSAGE_MAXRSS..RUSAGE_MAXRSS + 8].copy_from_slice(&(rss as i64).to_le_bytes());
+    ru[RUSAGE_MINFLT..RUSAGE_MINFLT + 8].copy_from_slice(&(minf as i64).to_le_bytes());
+    ru[RUSAGE_MAJFLT..RUSAGE_MAJFLT + 8].copy_from_slice(&(majf as i64).to_le_bytes());
+    ru[RUSAGE_NVCSW..RUSAGE_NVCSW + 8].copy_from_slice(&(nv as i64).to_le_bytes());
+    ru[RUSAGE_NIVCSW..RUSAGE_NIVCSW + 8].copy_from_slice(&(niv as i64).to_le_bytes());
+    ru
+}
+
 fn sys_wait4(r: &LinuxRegs) -> i64 {
     const WNOHANG: u64 = 1;
     const WUNTRACED: u64 = 2;
@@ -24488,6 +24647,11 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     let mut pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
+    // Linux `wait4(pid, status, options, rusage)`: the fourth argument is the
+    // child's usage.  It used to be ignored, so a shell or `time(1)` measuring
+    // a child through wait4 saw zero CPU time even though RUSAGE_CHILDREN was
+    // maintained at reap time.
+    let rusage_ptr = r.r8;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
@@ -24518,6 +24682,11 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                         return EFAULT as i64;
                     }
                 }
+                if rusage_ptr != 0
+                    && write_user(pml4, rusage_ptr, &[0u8; RUSAGE_BYTES]).is_err()
+                {
+                    return EFAULT as i64;
+                }
                 return ns_raw_to_local_pid(slot) as i64;
             }
             if let Some(ev) = sched::find_child_event(
@@ -24538,6 +24707,16 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                         }
                     };
                     if write_user(pml4, status_ptr, &status.to_le_bytes()).is_err() {
+                        return EFAULT as i64;
+                    }
+                }
+                if rusage_ptr != 0 {
+                    let ru = if ev.kind == sched::WAIT_EVENT_EXIT {
+                        child_rusage_image(ev.pid as u32)
+                    } else {
+                        [0u8; RUSAGE_BYTES]
+                    };
+                    if write_user(pml4, rusage_ptr, &ru).is_err() {
                         return EFAULT as i64;
                     }
                 }

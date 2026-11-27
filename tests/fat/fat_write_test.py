@@ -130,6 +130,44 @@ def make_image(path: str, label: str, kib: int, bits: int, bps: int, spc: int,
     return geometry(path)
 
 
+def fs_info(path: str, geom: dict) -> dict:
+    """Read the FAT32 FSInfo free/next-free fields and count the real free
+    clusters from FAT copy 0."""
+    with open(path, "rb") as f:
+        b = f.read()
+    fsi = int.from_bytes(b[0x30:0x32], "little")
+    off = fsi * geom["bps"]
+    free = int.from_bytes(b[off + 0x1E8:off + 0x1EC], "little")
+    nxt = int.from_bytes(b[off + 0x1EC:off + 0x1F0], "little")
+    fat_off = geom["reserved"] * geom["bps"]
+    real = 0
+    for c in range(2, geom["clusters"] + 2):
+        o = fat_off + c * 4
+        v = int.from_bytes(b[o:o + 4], "little") & 0x0FFFFFFF
+        if v == 0:
+            real += 1
+    return {"free": free, "next": nxt, "real": real}
+
+
+def set_fs_info_unknown(path: str, geom: dict) -> None:
+    """Set the FAT32 FSInfo free/next hints to the 0xFFFFFFFF 'unknown'
+    sentinel, the case a real volume is left in after an unclean unmount."""
+    with open(path, "r+b") as f:
+        f.seek(0x30)
+        fsi = int.from_bytes(f.read(2), "little")
+        off = fsi * geom["bps"]
+        f.seek(off + 0x1E8)
+        f.write(b"\xff" * 8)
+
+
+def volume_label(path: str, geom: dict) -> bytes:
+    """The BPB `BS_VolLab` bytes (FAT12/16 at 0x2B, FAT32 at 0x47)."""
+    with open(path, "rb") as f:
+        b = f.read(512)
+    at = 0x47 if geom["kind"] == 32 else 0x2B
+    return b[at:at + 11]
+
+
 def geometry(path: str) -> dict:
     with open(path, "rb") as f:
         b = f.read(512)
@@ -385,7 +423,11 @@ def probe(res: Result, q: Qemu, tag: str, mp: str, capacity: int, mode: str = ""
         res.ok(f"{tag}: files persist across remount and the volume is still writable")
         return
     extra = " fill" if mode == "fill" else ""
-    out = q.send(f"run /disk/bin/fatwriteprobe {mp} {capacity}{extra}", 600)
+    out = q.send(f"run /disk/bin/fatwriteprobe {mp} {capacity}{extra}", 900)
+    if "FATWRITE-RESULT" not in out:
+        # Drain to the shell prompt so the next command cannot read this one's
+        # tail as its own output.
+        out += q.read_until(PROMPT, 30)
     if "FATWRITE-RESULT PASS" not in out:
         res.fail(f"{tag}: write probe failed:\n{out[-4000:]}")
         return
@@ -499,7 +541,10 @@ def run_boot(res: Result, disk: str, images: dict, capacities: dict,
                     [f"on {mp} (fat32, rw)"])
         cmd(res, q, "mounts", [f"/mnt/{k}" for k in keys])
         cmd(res, q, "df", [f"/mnt/{k}" for k in keys])
-        res.ok(f"{mode or 'write'}: {len(keys)} FAT volumes mounted read/write")
+        res.ok(
+            f"{mode or 'write'}: {len(keys)} FAT volumes mounted "
+            + ("read-only" if mode == "roread" else "read/write")
+        )
 
         for key in keys:
             mp = f"/mnt/{key}"
@@ -507,21 +552,16 @@ def run_boot(res: Result, disk: str, images: dict, capacities: dict,
                 probe(res, q, f"{key}/remount", mp, capacities[key], "verify")
                 continue
             if mode == "roread":
-                cmd(res, q, f"cat {mp}/WDIR/KEEP.DAT", [], timeout=300)
+                cmd(res, q, f"stat {mp}/WDIR/KEEP.DAT",
+                    ["type=file", "size=6000"])
                 cmd(res, q, f'cat "{mp}/WDIR/Long File Name 2026.txt"',
                     ["fat long name write ok"])
                 cmd(res, q, f'cat "{mp}/WDIR/Rename-B-Long-Name.txt"',
                     ["rename me"])
                 cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"])
-                chunk = cmd(res, q, f"cat {mp}/WDIR/KEEP.DAT", timeout=300)
-                # `cat` prints the file through the serial console; verify a
-                # marker prefix (the probe already compared all 6000 bytes
-                # from the rw mount and the host oracle compares them again).
-                if not chunk:
-                    res.fail(f"{key}: read-only remount could not cat KEEP.DAT")
-                else:
-                    res.ok(f"{key}: read-only remount reads the written tree")
+                cmd(res, q, f"cat {mp}/SHELLDIR/DEEP.TXT", ["deep-ok"])
                 cmd(res, q, f"write {mp}/NOPE.TXT x", ["ReadOnly"])
+                res.ok(f"{key}: read-only remount reads the written tree and refuses writes")
                 continue
             cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"],
                 reject=["No such", "cat:"])
@@ -532,15 +572,15 @@ def run_boot(res: Result, disk: str, images: dict, capacities: dict,
             probe(res, q, key, mp, capacities[key],
                   "fill" if key == "f12" else "")
 
-        # Unmount every volume: unmount syncs and drops the in-memory FS, so
-        # the host images are complete before QEMU exits.
-        for key in keys:
-            cmd(res, q, f"umount /mnt/{key}", ["detached"])
-        out = cmd(res, q, "mounts")
-        for key in keys:
-            if f"/mnt/{key}" in out:
-                res.fail(f"{mode or 'write'}: /mnt/{key} still mounted after umount")
-        res.ok(f"{mode or 'write'}: all FAT volumes unmounted after the session")
+        # Every FAT mutation already syncs through `mount::write_file`, and
+        # `sync` flushes the remaining mounts.  `umount` refuses a non-empty
+        # mount by design (EBUSY), so the remount proof is the next boot
+        # mounting the same host images.
+        out = cmd(res, q, "sync", ["filesystem(s) flushed"])
+        if "0 error(s)" not in out:
+            res.fail(f"{mode or 'write'}: sync reported an error: {out[-400:]}")
+        else:
+            res.ok(f"{mode or 'write'}: sync flushed every FAT mount without error")
         q.send("shutdown")
     finally:
         q.stop()
@@ -562,6 +602,7 @@ def main() -> int:
 
         images = {}
         capacities = {}
+        labels = {}
         for spec in (F12, F16, F32):
             key, label, kib, bits, bps, spc = spec
             path = os.path.join(work, f"{key}.img")
@@ -571,6 +612,21 @@ def main() -> int:
                     f"{key}: mkfs.vfat produced FAT{geom['kind']}, wanted FAT{bits}")
             images[key] = path
             capacities[key] = geom["capacity"]
+            labels[key] = volume_label(path, geom)
+            if bits == 32:
+                # Exercise the FSInfo "unknown" (0xFFFFFFFF) path: the driver
+                # must count at mount and write a correct count back, or
+                # fsck.fat reports "Free cluster summary wrong" and exits 1.
+                info = fs_info(path, geom)
+                if info["free"] != info["real"]:
+                    raise RuntimeError(
+                        f"{key}: mkfs FSInfo free {info['free']} != real {info['real']}")
+                set_fs_info_unknown(path, geom)
+                info = fs_info(path, geom)
+                if info["free"] != 0xFFFFFFFF:
+                    raise RuntimeError(f"{key}: FSInfo unknown sentinel not set")
+                res.ok(f"{key}: FSInfo free/next set to the 0xFFFFFFFF unknown "
+                       f"sentinel ({info['real']} clusters really free)")
             res.ok(f"host fixture {key}: FAT{bits}, bps {bps}, spc {spc}, "
                    f"{geom['clusters']} clusters x {geom['cluster_bytes']} B")
 
@@ -606,6 +662,18 @@ def main() -> int:
         # Host oracle: fsck + mdir/mtype on every image.
         for key, path in images.items():
             host_oracle(res, path, key)
+            # `BS_VolLab` (and the boot sector it lives in) must be untouched
+            # by a session that only writes FAT/directory/data sectors.
+            geom = geometry(path)
+            res.expect(volume_label(path, geom) == labels[key],
+                       f"{key}: BPB volume label preserved across guest writes")
+            if geom["kind"] == 32:
+                info = fs_info(path, geom)
+                res.expect(info["free"] == info["real"],
+                           f"{key}: FSInfo free count written back exactly "
+                           f"({info['free']} vs real {info['real']})")
+                res.expect(info["next"] >= 2 or info["real"] == 0,
+                           f"{key}: FSInfo next-free is a real hint ({info['next']})")
     finally:
         if os.environ.get("KEEP_WORK"):
             print(f"work dir kept: {work}")

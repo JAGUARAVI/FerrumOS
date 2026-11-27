@@ -16,8 +16,8 @@ implemented.
 | FFS2 kernel COW writes, create/mkdir/unlink/rmdir/rename/link/symlink | **Implemented** |
 | FFS2 persistent snapshots | **Implemented**, bounded slice |
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
-| FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
-| FAT12/FAT16 read/write (fixed root, width-aware FAT) | **Implemented**; the write gate is `make test-fat12-16` |
+| FAT12/FAT16/FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
+| FAT12/FAT16 fixed root, 12/16-bit FAT write | **Implemented**, fixed root cannot grow |
 | ext2/ext3/ext4 read/write (unjournaled subset) | **Implemented**, bounded; journaled/crc16 volumes read-only |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
@@ -512,14 +512,11 @@ and `ffs2-read cat` prints inline targets but does not copy an extent-backed ext
 `link_inode`), `kernel/src/ffs2_rw/ops.rs`, `kernel/src/fat32.rs`, `tests/fs/links_test.py`,
 `tests/linux/link_probe.c`.
 
-## 10. FAT family (FAT32/FAT16/FAT12 read/write)
+## 10. FAT family (FAT12/FAT16/FAT32 read/write)
 
-The FAT driver is read/write for all three widths with VFAT long names.  It
-serves the ESP (mounted read-only at `/esp`) and interchange media.  One driver
-handles all three widths so directory, LFN, read and write paths are identical;
-only FAT decoding, the width-aware FAT setter and the fixed root layout differ.
-FAT12/16 allocate entries in the fixed root region instead of extending a root
-chain, and maintain the FSInfo free hints where the width has them.
+The FAT driver is read/write for all three widths with VFAT long names.  It serves the ESP (mounted
+read-only at `/esp`) and interchange media.  One driver handles all three widths so directory, LFN, read
+and write paths are identical; only FAT entry encoding and root layout differ.
 
 * Boot signature `55 AA`; `bytes_per_sector` must be 512 or 4096 and equal the device logical sector size.  A
   512-byte BPB on 4Kn is refused with a diagnostic naming both sizes, never reinterpreted.  exFAT (OEM
@@ -542,23 +539,47 @@ chain, and maintain the FSInfo free hints where the width has them.
   validated before publication, so a cyclic chain, out-of-range start cluster or nonsense zero-cluster file is
   rejected at mount.
 
-FAT12/16 are **read-only** in this driver.  The fixed root region is addressed internally as parent `0`
-(no real cluster is 0) and its entries get `dir = u32::MAX`, so their ids never alias the root id `{0,0}`.
-`Fat32::mount` refuses a read-write mount of a FAT12/16 volume when the device is writable, returning
-`ReadOnly`; callers must mount with `ro`, which makes the mount table and `df` report `ro`.  Independently,
-every mutating entry point (`create`, `write_file`/`truncate`, `set_times`, `unlink`, `rename`,
-`mkdir`/`rmdir`, and the internal FAT/slot writers) returns `ReadOnly` for a non-FAT32 kind, so no allocation
-or directory write can start even if a caller bypassed the mount flag.  Reads (`list`, `lookup`, `stat`,
-`read_at` at any offset) are fully supported, including nested directories, `.`/`..` and LFNs.
+FAT12/16 write into the **fixed root region**, which cannot grow: a full root is `ENOSPC`, not a chain
+extension.  The region is addressed internally as parent `0` (no real cluster is 0) and its entries get
+`dir = u32::MAX` (`FIXED_ROOT`), so their ids never alias the root id `{0,0}`.  `Fat32::mount` accepts a
+writable mount of any width when the device is writable and reports the width and mode.  The driver keeps its
+own `writable()` gate, so a caller that bypassed the mount table's `ro` flag still gets `EROFS` from every
+mutating entry point.  Reads (`list`, `lookup`, `stat`, `read_at` at any offset) are unchanged.
+
+Every width shares one set of mutators.  `fat_set` merges a FAT12 entry against the neighbouring nibble of
+the packed 12-bit pair (including an entry whose second byte lives in the next BPB sector), writes FAT16 as a
+16-bit word, preserves the four reserved high bits of a FAT32 slot, updates every FAT copy and reads the
+primary back before reporting success.  `alloc_cluster` zeroes the cluster it returns, `free_chain` is
+width-aware, and a one-entry chain cache keeps an append O(1) instead of re-walking the FAT.  A free slot run
+is contiguous in *directory order*: a run that starts at the `0x00` end marker and continues into a newly
+allocated cluster keeps the first slot as its start, so new entries never land behind an end marker that
+would hide them from another FAT reader.  `create`, `mkdir` (with `.` and `..`; root-child `..` is cluster
+0), `unlink`/`rmdir` (directories only when empty), `rename` (same- and cross-directory, LFN slot
+growth/shrink, directory `..` update) and `set_times` all work for FAT12, FAT16 and FAT32.
+
+Writes are real partial writes: `write_at(offset, data)` extends the chain, zero-fills a hole, writes only
+the affected sectors, and publishes the new first cluster/size only after the data is on the medium.  A
+failed extension is rolled back (the old chain is re-terminated and the new clusters freed), so a write that
+fails with `ENOSPC` leaves the target's previous bytes and size intact.  `truncate_to(size)` shrinks by
+publishing the smaller size before freeing the tail, and grows by extending and zero-filling (FAT has no
+holes).  The VFS routes FAT through `write_file_at`/`truncate_file`, so there is no whole-file
+read-modify-replace and no 256 MiB cap.
+
+FAT32 FSInfo is maintained exactly: a valid free-count hint is used at mount, the `0xFFFFFFFF` "unknown"
+sentinel (or an out-of-range value) triggers a full FAT count, and `sync` writes the counted free/next-free
+values back to the primary and (when present) backup FSInfo.  The `fsck.fat` clean-shutdown bit in FAT[1] is
+cleared on the first mutation and set again only after every data/FAT/directory write has been issued and
+flushed; FAT[0]/FAT[1] keep their reserved bits.  FAT12's FAT[1] is left untouched because `fsck.fat` does
+not check a clean bit for that width.  FAT has no journal: the two FAT copies are written sequentially, so a
+crash between them can leave them divergent and `fsck.vfat` is the repair tool.
 
 Bare `mount <src> <mnt>` auto-detects all three widths.  `fat32::Fat32::probe` parses the boot sector with
 the same `Geometry::parse` the driver's own `mount` uses and reports the width it computes, so the probe can
 only claim a volume the mount path accepts; a FAT-shaped BPB it refuses is reported as
 `BadBpb`/`Corrupt`/`Unsupported` through the bare form too, never detected and then failed at mount.  The
 explicit form (`mount fat32|fat|vfat <src> <mnt>`) still works and resolves the same width from the same BPB;
-the type name covers the whole family because `FsKind` has one FAT variant.  A bare FAT12/16 mount must ask
-for `ro`: requesting `rw` is refused with `ReadOnly` and the detected width named, before a mount entry
-exists, and a bare FAT32 mount stays read-write.  exFAT is never claimed by any form.
+the type name covers the whole family because `FsKind` has one FAT variant.  A bare mount of any width is
+read-write; add `ro` to mount read-only.  exFAT is never claimed by any form.
 
 Entries support 8.3 names with NT lowercase flags, VFAT LFN runs with checksum/sequence validation, volume
 labels (skipped), deleted `0xE5` and the `0x00` end marker.  Lookup is ASCII case-insensitive and accepts
@@ -567,16 +588,15 @@ an LFN run.  The SFN+LFN run must fit one cluster, otherwise `ENAMETOOLONG`; wit
 bounds a long name well below 255 bytes.  Non-ASCII LFN bytes are stored verbatim but decoded as `?`, so
 non-ASCII names do not round-trip; there is no UTF-16.
 
-Read follows the cluster chain.  Create, truncate/write, mkdir (with `.` and `..`; root-child `..` is
-cluster 0), unlink (directories only when empty), cluster allocation/freeing and both FAT copies are
-implemented.  The driver has no partial-write primitive, so the VFS read-modify-replaces through a
-whole-file buffer capped at 256 MiB.  The on-disk `u32` size field allows 4 GiB, but the VFS path cannot
-write a FAT file above 256 MiB.  Reads above `u32::MAX` offset return EOF.  Those write paths exist only for
-FAT32.
+Read follows the cluster chain.  The on-disk `u32` size field allows 4 GiB; `write_at`/`truncate_to` reject
+offsets or sizes above `u32::MAX` with `EFBIG` (`TooLarge`).  Reads above `u32::MAX` offset return EOF.
 
-Rename handles same-directory and cross-directory moves, LFN slot growth/shrink, directory `..` updates and
+Rename returns the entry's new `FileId`: a longer name can need more slots than the old run and the entry
+moves, so the VFS re-keys its node to the new directory-entry location (the FAT file id *is* the slot).  It
+handles same-directory and cross-directory moves, LFN slot growth/shrink, directory `..` updates and
 non-directory destination replacement; the VFS removes a non-directory destination first, so that
-replacement is not atomic.  `tests/fs/fat_rename_test.py` exists but is not wired into a Makefile target.
+replacement is not atomic.  `tests/fs/fat_rename_test.py` exists but is not wired into a Makefile target;
+`make test-fat12-16` now covers rename on all three widths.
 
 FAT has no hard links, symlinks, mode/uid/gid, xattrs, ACLs or per-entry `fsync`.  `stat` reports 0755 for
 directories, 0644 for files, uid/gid 0, and one DOS write timestamp for atime/mtime/ctime.  That timestamp
@@ -585,10 +605,15 @@ RTC value captured when the filesystem was mounted, not at each write; `utimensa
 entry's write time.  There is no journal; FAT copies are written sequentially, so a crash between copies can
 leave them divergent and `fsck.vfat` is the repair tool.
 
-**Evidence:** `kernel/src/fat32.rs` (`mount`, `validate_root`, `load_fsinfo`, `write_fsinfo`, `scan_dir`,
-`scan_root`, `fat12_get`/`fat16_get`, `name_plan`, `write_file`, `rename`), `kernel/src/mount.rs`,
+**Evidence:** `kernel/src/fat32.rs` (`mount`, `validate_root`, `load_fsinfo`, `write_fsinfo`,
+`load_reserved_fat`, `fat_get_copy`/`fat_set`, `find_free_run`, `write_slot`, `ensure_chain`,
+`write_at_raw`, `truncate_to`, `create`, `unlink`, `rename`), `kernel/src/mount.rs`,
 `tests/fs/mount_fat_test.py`, `tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`,
-`tests/fs/4kn_test.py`, `tests/fat/fat12_16_test.py` (`make test-fat12-16`, BIOS + UEFI).
+`tests/fs/4kn_test.py`, `tests/fat/fat12_16_test.py` and `tests/fat/fat_write_test.py`
+(`make test-fat12-16`, BIOS + UEFI for the read matrix and BIOS for the write matrix).  The write gate
+builds real `mkfs.vfat` FAT12/FAT16/FAT32 images, drives create/write/append/offset-write/multi-cluster/
+truncate/LFN/rename/mkdir/rmdir/unlink and an ENOSPC fill in the guest, reboots to re-read and re-write,
+and requires host `fsck.vfat -n` 0 errors plus `mdir`/`mtype` byte equality.
 
 ## 10a. ext2/ext3/ext4 (read/write subset)
 
