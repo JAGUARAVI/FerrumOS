@@ -38,6 +38,19 @@ SECTIONS
         *(.ltext .ltext.*)
     } :text
 
+    /* DWARF call-frame information for the C++ exception unwinder.
+     * `_Unwind_RaiseException` walks it at run time via __gxx_personality_v0.
+     * `.eh_frame` is SHT_X86_64_UNWIND, which a wildcard inside `.rodata`
+     * does not reliably capture, so it has its own output section; the
+     * runtime registers the range with __register_frame at startup (there is
+     * no AT_PHDR in this static ET_EXEC for libunwind to scan). */
+    .eh_frame : {
+        __eh_frame_start = .;
+        KEEP(*(.eh_frame))
+        KEEP(*(.eh_frame.*))
+        __eh_frame_end = .;
+    } :text
+
     /* Read-only data shares the executable segment: the kernel maps each
      * PT_LOAD with one permission set and the native image contract has no
      * third "R only" segment. */
@@ -102,7 +115,6 @@ SECTIONS
      * these sections is the second line of defence after the wrapper flags;
      * `elfguard.py` checks the produced file. */
     /DISCARD/ : {
-        *(.eh_frame .eh_frame.*)
         *(.eh_frame_hdr)
         *(.comment)
         *(.note .note.*)

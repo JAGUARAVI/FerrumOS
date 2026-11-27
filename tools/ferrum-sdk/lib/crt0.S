@@ -23,6 +23,7 @@ _start:
     movq %rsp, %rdi          /* stack copy: [argc][argv...] authoritative */
     xorl %ebp, %ebp
     andq $-16, %rsp
+    call __ferrum_register_eh_frame
     call __ferrum_start
     ud2
     .cfi_endproc
