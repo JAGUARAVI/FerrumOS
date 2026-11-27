@@ -2939,14 +2939,24 @@ fn start_gui(tiling: bool) {
         argc = 8;
     }
     unsafe {
+        crate::kprintln!(
+            "gui: starting {} ({} args, tiling={})",
+            COMPOSITOR,
+            argc,
+            tiling
+        );
         let comp = match crate::user::spawn(COMPOSITOR, &argv[..argc], parent) {
-            Ok(pid) => pid,
+            Ok(pid) => {
+                crate::kprintln!("gui: compositor pid {}", pid);
+                pid
+            }
             Err(e) => {
                 crate::kprintln!("gui: cannot start {}: {}", COMPOSITOR, e);
                 return;
             }
         };
         let _ = &mut argv;
+        crate::kprintln!("gui: waiting for {}", SOCKET);
         if !wait_for_socket(SOCKET, 5000) {
             crate::kprintln!("gui: compositor pid {} never bound {}", comp, SOCKET);
             sched::kill(comp, 1);
@@ -2955,6 +2965,7 @@ fn start_gui(tiling: bool) {
         }
         // argv[0] for the desktop too: a client that inspects its own name
         // should see it, and passing an empty vector is simply wrong.
+        crate::kprintln!("gui: socket bound, starting /bin/ferrum-desktop");
         match crate::user::spawn("/bin/ferrum-desktop", &["ferrum-desktop"], parent) {
             Ok(pid) => {
                 sched::set_gui(true);
