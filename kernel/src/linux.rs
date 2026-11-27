@@ -4431,6 +4431,33 @@ fn sys_pwrite64(r: &LinuxRegs) -> i64 {
                 r.rsi,
                 r.rdx as usize,
             )
+        } else if (*open).kind == crate::pipe::FD_FILE {
+            // A regular file supports positioned writes.  Returned ESPIPE
+            // before, which broke every SQLite database in the guest: SQLite
+            // writes its pages with pwrite(2), so a profile's places.sqlite,
+            // permissions.sqlite and cookies.sqlite stayed 0 bytes while
+            // plain write(2) paths (prefs.js) worked.  `write_at_user` is the
+            // same primitive pwritev(2) already uses, so both positioned
+            // entry points now agree.
+            //
+            // O_APPEND is honoured by Linux's pwrite(2) even though POSIX says
+            // it should be ignored; this kernel targets the Linux ABI, so the
+            // write lands at EOF on an O_APPEND descriptor.  pwrite never
+            // moves the descriptor offset either way.
+            if (*open).flags & fdtable::O_ACCMODE == 0 {
+                EBADF as i64
+            } else if r.rdx > LINUX_MAX_RW_COUNT {
+                EINVAL as i64
+            } else {
+                write_at_user(
+                    open,
+                    (*sched::current()).pml4,
+                    r.rsi,
+                    r.rdx as usize,
+                    Some(r.r10),
+                    (*open).flags & fdtable::O_APPEND != 0,
+                )
+            }
         } else if (*open).kind != crate::pipe::FD_MEMFD {
             ESPIPE as i64
         } else {

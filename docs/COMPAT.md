@@ -507,6 +507,30 @@ Two parent-side candidates were tested and **eliminated** by A/B:
   same 0 red pixels, so Places is a symptom of the profile staging, not the
   cause of the blank frame.  (The pref file is kept as
   `tests/firefox/window-prefs-no-places.js` for the record.)
+
+  The staging defect itself is now fixed and measured.  The staged profile
+  shipped no `places.sqlite`, so Firefox created one in the guest, and every
+  SQLite file the guest creates stayed **0 bytes** — including
+  `permissions.sqlite`, `cookies.sqlite` and `storage.sqlite`, while
+  `prefs.js` (a plain `write(2)` path) grew normally.  The cause is
+  `pwrite64`: it returned `ESPIPE` for every regular file while `pwritev`
+  worked, and SQLite lives in its own library here (`libmozsqlite3.so`) and
+  writes its pages with `pwrite64`.  `kernel/src/linux.rs` now routes
+  `pwrite64` through the same `write_at_user` primitive as `pwritev`
+  (`tests/linux/pwrite_probe.c`, wired into `make test-linux`).
+
+  `compat/firefox/stage-profile.py` now has the pinned binary build the real
+  Places schema and stages it (1 703 936 bytes after `VACUUM`, 20 tables,
+  `PRAGMA user_version` 88, 2 default bookmarks, `quick_check` ok).  Measured
+  A/B on the same kernel and harness, differing only in whether the profile
+  ships that file: without it the run logs the `executeBeforeShutdown`
+  `TypeError` once (`PlacesUtils.sys.mjs:1633`) and the guest's
+  `places.sqlite` is 0 bytes; with it the `TypeError` occurs **zero** times
+  and the guest's database is still valid after the run (`quick_check` ok,
+  `user_version` 88, a `moz_bookmarks`-`moz_places` join returns its rows).
+  Places therefore now opens cleanly, and the pixel proof is unchanged: the
+  same 0 red/green/blue pixels with a mapped 1128x752 toplevel.  Places is
+  fixed and is **not** the cause of the blank frame.
 * **Session restore supplying the tab.**  The staged profile has no
   `sessionstore.jsonlz4`/`recovery.jsonlz4` (only a `.keep`), sets
   `browser.sessionstore.resume_from_crash=false` and `browser.startup.page=0`,

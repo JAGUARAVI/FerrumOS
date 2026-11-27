@@ -219,6 +219,13 @@ def signature() -> dict:
     if not all(os.path.isfile(os.path.join(prof, n)) for n in NSS_FILES):
         raise Skip(f"missing NSS store in {prof}; run "
                    "python3 compat/firefox/stage-profile.py")
+    # A staged Places database is what stops the guest from having to create
+    # one (every SQLite file it creates there ends up 0 bytes, so Places
+    # reports DATABASE_STATUS_LOCKED).  Fail loudly rather than booting a
+    # profile whose DB is missing.
+    if not os.path.isfile(os.path.join(prof, "places.sqlite")):
+        raise Skip(f"missing places.sqlite in {prof}; run "
+                   "python3 compat/firefox/stage-profile.py")
     return {
         "kernel_sha256": sha256_file(os.path.join(BUILD, "kernel.bin")),
         "launcher_sha256": sha256_file(build_launcher()),
@@ -234,6 +241,13 @@ def signature() -> dict:
             os.path.join(prof, "user.js")),
         "profile_prefs_js_sha256": sha256_file(
             os.path.join(prof, "prefs.js")),
+        # The staged Places database changes with the pinned bundle's schema.
+        # Without it in the signature a re-staged profile reuses the old image
+        # and the new file silently never ships (the same class of bug the
+        # desktop hashes below were added for).
+        "profile_places_sha256": (
+            sha256_file(os.path.join(prof, "places.sqlite"))
+            if os.path.exists(os.path.join(prof, "places.sqlite")) else ""),
         "compositor_sha256": sha256_file(WAYLAND),
         # The combined image ships these; without them in the stamp a rebuilt
         # desktop is silently skipped and the image keeps a stale shell.

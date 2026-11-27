@@ -52,21 +52,38 @@ def build_hostfs() -> str:
     return HOSTFS
 
 
-# Firefox update-staging state.  A *live* Firefox run in the shared bundle (the
-# release gate, a manual `run /disk/firefox/firefox-bin`, a parallel test)
-# creates `updated/` as a full second copy of the bundle, plus `updates/`,
+# Firefox update-staging and runtime state.  A *live* Firefox run in the shared
+# bundle (the release gate, a manual `run /disk/firefox/firefox-bin`, a parallel
+# test) creates `updated/` as a full second copy of the bundle, plus `updates/`,
 # `.parentlock`, `active-update.xml` and `updates.xml`.  None of them are in the
 # pinned tarball (checked byte-for-byte: the tarball has 51 files; these five
 # are extra), none of them belong in the image, and walking `updated/` while the
 # run is still writing duplicated ~278 MiB into `/firefox` and aborted the build
 # with a racing `FileNotFoundError` on a file that vanished mid-walk.
 # `update-settings.ini` is *shipped* and must stay.
-BUNDLE_SKIP_DIRS = {"updated", "updates"}
+#
+# The same applies to the caches the browser fills in its own directory.  The
+# shared cache here once grew a 519 MiB `updated/` staging tree, which
+# `walk_files` injected verbatim, filled the 1.5 GiB FFS2 partition and made
+# Firefox die at startup with ENOSPC (580 MiB free instead of 1124 MiB).  Ship
+# the pinned program, not a previous run's state.
+BUNDLE_SKIP_DIRS = {
+    "updated",          # application-update staging (full second copy)
+    "updates",          # staged update archives
+    "Crash Reports",
+    "minidumps",
+    "crashes",
+    "cache2",
+    "startupCache",
+    "__pycache__",
+}
 BUNDLE_SKIP_FILES = {".parentlock", "active-update.xml", "updates.xml"}
 
 
 def walk_files(root: str):
     for dirpath, dirnames, filenames in os.walk(root):
+        # Prune runtime state so a used/auto-updated cache cannot silently
+        # change what the image contains.
         dirnames[:] = sorted(d for d in dirnames if d not in BUNDLE_SKIP_DIRS)
         for name in sorted(filenames):
             if name in BUNDLE_SKIP_FILES:

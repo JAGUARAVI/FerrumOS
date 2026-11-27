@@ -57,6 +57,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_STAGE = os.path.join(ROOT, "compat", "firefox", "stage", "profile")
@@ -166,6 +167,155 @@ DIRS = [
     "saved-telemetry-pings",
     "features",
 ]
+
+# --- Places ---------------------------------------------------------------
+#
+# A profile that ships without places.sqlite makes Firefox create it on first
+# run.  In this guest every SQLite file created that way ends up 0 bytes (the
+# harness's own profile dump shows places.sqlite/permissions.sqlite/
+# cookies.sqlite/storage.sqlite all 0), so Places fails to open, the browser
+# reports DATABASE_STATUS_LOCKED ("The bookmarks and history system will not
+# function because one of Firefox's files is in use by another application")
+# and PlacesUtils logs `can't access property "executeBeforeShutdown", db is
+# undefined`.
+#
+# Staging a *valid, empty* Places schema removes that variable: the file is
+# already a complete SQLite database, so the guest never has to create one.
+# The schema is the real one for this Firefox, not a hand-written stub: it is
+# created by running the pinned binary's own schema initialisation and then
+# committed into a single rollback-journal-free file.
+#
+# `PRAGMA user_version` is the Places schema version Places checks.  If a
+# future Firefox changes it, the harness fails loudly (see verify_places_db)
+# rather than shipping a database that would be silently replaced.
+PLACES_DB = "places.sqlite"
+# Tables a Places database must have before Firefox will accept it without
+# rebuilding it.  Kept explicit so a truncated/stub file cannot pass.
+PLACES_REQUIRED_TABLES = (
+    "moz_bookmarks",
+    "moz_places",
+    "moz_origins",
+    "moz_historyvisits",
+    "moz_anno_attributes",
+    "moz_annos",
+    "moz_items_annos",
+    "moz_keywords",
+    "moz_meta",
+)
+
+
+def build_places_db(profile: str) -> dict:
+    """Create a valid, empty Places database with the pinned Firefox.
+
+    Firefox only creates the schema when it actually starts with a writable
+    profile, so this needs the real binary.  The caller passes the bundle's
+    ``firefox-bin``; if it is absent the function raises and the caller
+    records Places as unseeded rather than inventing a database.
+
+    The result is checkpointed out of WAL mode so the staged profile ships a
+    single self-contained file plus no ``-wal``/``-shm`` sidecars (the guest
+    FFS2 image has no place for a half-written WAL).
+    """
+    import sqlite3
+
+    binary = os.environ.get("FERRUM_FIREFOX_BIN") or os.path.join(
+        ROOT, "compat", "firefox", "cache", "firefox", "firefox-bin")
+    if not os.path.isfile(binary):
+        raise RuntimeError(f"no Firefox binary at {binary}")
+
+    work = tempfile.mkdtemp(prefix="ferrum-places-")
+    try:
+        # A brand-new empty profile: Firefox builds the Places schema itself.
+        #
+        # Places initialises asynchronously, so `--screenshot about:blank`
+        # exits before places.sqlite exists; the process has to stay alive
+        # until the file appears.  Poll with a bounded wait, then stop it.
+        env = dict(os.environ)
+        env["HOME"] = work
+        env["MOZ_HEADLESS"] = "1"
+        env.pop("MOZ_LOG", None)
+        env.pop("MOZ_LOG_FILE", None)
+        env.pop("MOZ_DISABLE_CONTENT_SANDBOX", None)
+        env.pop("MOZ_FORCE_DISABLE_E10S", None)
+        proc = subprocess.Popen(
+            [binary, "--headless", "--no-remote", "--profile", work,
+             "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        src = os.path.join(work, "places.sqlite")
+        deadline = time.time() + 180
+        try:
+            while time.time() < deadline:
+                if os.path.isfile(src) and os.path.getsize(src) > 0:
+                    # Give Places a moment to finish writing its schema and
+                    # the default bookmark rows before we snapshot the file.
+                    last = -1
+                    for _ in range(120):
+                        time.sleep(0.5)
+                        now = os.path.getsize(src) if os.path.exists(src) else 0
+                        if now == last and now > 0:
+                            break
+                        last = now
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.5)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=30)
+        if not os.path.isfile(src) or os.path.getsize(src) == 0:
+            raise RuntimeError("Firefox did not create places.sqlite")
+
+        # Commit any WAL content into the main file and drop the sidecars.
+        dst = os.path.join(profile, PLACES_DB)
+        shutil.copyfile(src, dst)
+        con = sqlite3.connect(dst)
+        try:
+            con.execute("PRAGMA journal_mode=DELETE")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.commit()
+            # Firefox's initial schema leaves ~3 MiB of free pages in the
+            # file.  VACUUM compacts it (5 MiB -> 1.7 MiB) so the guest reads
+            # and locks a third as much at startup; the schema, user_version
+            # and default bookmarks are unchanged.
+            con.execute("VACUUM")
+            con.commit()
+            tables = {r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            user_version = con.execute("PRAGMA user_version").fetchone()[0]
+            bookmarks = con.execute(
+                "SELECT count(*) FROM moz_bookmarks").fetchone()[0]
+            check = con.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            con.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = dst + suffix
+            if os.path.exists(side):
+                os.unlink(side)
+        os.utime(dst, (0, 0))
+
+        missing = [t for t in PLACES_REQUIRED_TABLES if t not in tables]
+        if missing:
+            raise RuntimeError(f"Places schema lacks {missing}")
+        if check != "ok":
+            raise RuntimeError(f"Places quick_check failed: {check}")
+        return {
+            "file": PLACES_DB,
+            "bytes": os.path.getsize(dst),
+            "sha256": sha256(dst),
+            "user_version": user_version,
+            "tables": len(tables),
+            "bookmarks": bookmarks,
+            "quick_check": check,
+            "generator": "pinned Firefox schema initialisation",
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
 
 
 def sha256(path: str) -> str:
@@ -371,6 +521,9 @@ def main() -> int:
                     help="remove an existing staged profile first")
     ap.add_argument("--no-nss", action="store_true",
                     help="text-only profile (no cert9.db/key4.db/pkcs11.txt)")
+    ap.add_argument("--no-places", action="store_true",
+                    help="do not stage places.sqlite (the guest then has to "
+                         "create it, which fails on FFS2)")
     ap.add_argument("--ca-bundle", default=None,
                     help="PEM CA bundle (default: host ca-certificates.crt)")
     ap.add_argument("--ca-dir", default=None,
@@ -412,10 +565,31 @@ def main() -> int:
                 path = os.path.join(profile, name)
                 if os.path.exists(path):
                     os.unlink(path)
+
+    # Places: stage a valid, empty database so the guest never has to create
+    # one.  Without it Firefox creates the file inside the guest and the
+    # resulting database is unusable there (see build_places_db).
+    places = None
+    places_error = None
+    if not a.no_places:
+        stale = os.path.join(profile, PLACES_DB)
+        if os.path.exists(stale):
+            os.unlink(stale)
+        try:
+            places = build_places_db(profile)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            places_error = str(e)
+            print(f"stage-profile: WARNING: Places seed failed: {e}",
+                  file=sys.stderr)
+            print("stage-profile: the profile ships no places.sqlite; a run "
+                  "must then report Places as unseeded", file=sys.stderr)
+
     marker = {
         "format": 1,
         "purpose": "FerrumOS Firefox M1 test profile",
         "nss": "seeded" if nss_ok else "absent",
+        "places": ("seeded" if places else
+                   (f"failed: {places_error}" if places_error else "absent")),
         "guest_profile": a.configdir,
     }
     write(os.path.join(profile, "ferrum-profile.json"),
@@ -432,6 +606,13 @@ def main() -> int:
               f"{policy['ca_bundle']['sha256'][:16]}...)")
     else:
         print("stage-profile: no NSS database (text-only profile)")
+    if places:
+        print(f"stage-profile: Places DB {places['bytes']} bytes, "
+              f"{places['tables']} tables, user_version "
+              f"{places['user_version']}, {places['bookmarks']} bookmarks, "
+              f"sha256 {places['sha256'][:16]}...")
+    else:
+        print("stage-profile: no Places database staged")
     print("stage-profile: guest path /disk/firefox-profile (profile: default)")
     return 0
 

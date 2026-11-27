@@ -2151,6 +2151,18 @@ def run_window_stage(image: str, timeout: float,
             raise Fail("window: expected the proven Linux content sandbox "
                        f"level 3, profile asks for "
                        f"{report['content_sandbox_level']}")
+        # The staged profile must ship a real Places database.  Without one
+        # the guest has to create it, every SQLite file it creates there ends
+        # up 0 bytes, and Firefox reports Places as locked
+        # ("The bookmarks and history system will not be functional...")
+        # plus `PlacesUtils... executeBeforeShutdown, db is undefined`.
+        # This is recorded for the report; the pixel proof below is unchanged.
+        q.send(f"ls -l {PROFILE}/places.sqlite")
+        places_out = q.read_until(SHELL_PROMPT, 60)
+        serial += places_out
+        m = re.search(rb"places\.sqlite\s+(\d+) bytes", places_out)
+        report["places_sqlite_bytes"] = int(m.group(1)) if m else 0
+        report["places_staged"] = bool(m and int(m.group(1)) > 0)
         q.send(WINDOW_COMPOSITOR_CMD)
         ready = q.read_until(b"WAYLAND-READY socket=/run/wayland-0", 600)
         serial += ready
