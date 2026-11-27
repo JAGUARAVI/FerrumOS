@@ -14,7 +14,7 @@ layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree ar
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
 | FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
 | FAT12/FAT16 read-only (fixed root, 12/16-bit FAT) | **Implemented**, read-only |
-| ext2/ext3/ext4 read-only mount | **Implemented**, read-only; no journal replay |
+| ext2/ext3/ext4 read/write (unjournaled subset) | **Implemented**, bounded; journaled/crc16 volumes read-only |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
 | Writable snapshots, rollback, kernel reflink, preallocation | **Not implemented** |
@@ -583,13 +583,27 @@ leave them divergent and `fsck.vfat` is the repair tool.
 `tests/fs/mount_fat_test.py`, `tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`,
 `tests/fs/4kn_test.py`, `tests/fat/fat12_16_test.py` (`make test-fat12-16`, BIOS + UEFI).
 
-## 10a. ext2/ext3/ext4 (read-only)
+## 10a. ext2/ext3/ext4 (read/write subset)
 
 Every Linux-installed volume is ext4, so this is the format that matters for interchange.  The driver
-reads ext2, ext3 and ext4 and never writes: a writable mount request is refused with `EROFS` **before** a
-mount entry exists, and every mutator (`unlink`, `rmdir`, `mkdir`, `rename`, `link`, `symlink`, `chmod`,
-`chown`, `open` for write, `write_file`, `set_times`, xattr set/remove) returns the exact `EROFS` errno
-rather than an "unsupported" catch-all.
+reads ext2, ext3 and ext4 and writes the unjournaled subset it can keep consistent.  A writable mount is
+accepted only when:
+
+* the volume has **no journal** (`HAS_JOURNAL`) and no `RECOVER`; this driver has no journal replay or
+  commit, so a journaled volume is refused with `EROFS` **before** a mount entry exists and stays
+  available read-only;
+* the checksum scheme is one the writer can maintain: `metadata_csum`/`metadata_csum_seed` (CRC32C) or no
+  checksum at all.  A crc16 `uninit_bg`/`gdt_csum` volume is refused for writes rather than mounted and
+  corrupted later;
+* the superblock is marked clean.  A crash leaves the volume dirty and the next writable mount refuses it
+  until the host runs `e2fsck`.
+
+The writable path covers block and inode allocation with real `ENOSPC`, extent-tree and classic indirect
+block mapping, `write`/append/partial overwrite, `truncate` (including a partial trailing block and sparse
+extension), create/`mkdir`/`symlink`/`link`, `unlink`/`rmdir`, `rename` within one mounted volume, and
+`chmod`/`chown`/`utimes`.  Directory inserts split a record when it has no slack and append a block when
+the block is full; deletes merge into the previous record.  A depth-0 htree directory is linearized before
+its first write; a deeper tree is refused rather than losing its index nodes.
 
 | Piece | Supported |
 |---|---|
@@ -598,17 +612,29 @@ rather than an "unsupported" catch-all.
 | Descriptors | 32-byte, plus the 64BIT high words and META_BG placement |
 | Feature bits accepted | `FILETYPE`, `META_BG`, `EXTENTS`, `64BIT`, `MMP`, `FLEX_BG`, `CSUM_SEED` |
 | Feature bits refused by name | `RECOVER`, `INLINE_DATA`, `BIGALLOC`, `ENCRYPT`, `CASEFOLD`, `COMPRESSION`, `JOURNAL_DEV`, `EA_INODE`, `DIRDATA`, `LARGEDIR`, and any unknown incompatible bit |
+| Writable feature set | unjournaled, `metadata_csum` (CRC32C) or no checksum; `HAS_JOURNAL`, `RECOVER`, `GDT_CSUM`/`uninit_bg` refused |
 | File mapping | Extent trees to depth 5, written and unwritten (`ee_len > 0x8000`) extents; classic 12-direct / single / double / triple indirect map for ext2 inodes |
+| Allocation | Per-group block/inode bitmaps with real `ENOSPC`, `bg_free_blocks`/`bg_free_inodes`/`bg_used_dirs`/`bg_itable_unused` maintenance and superblock counter recomputation |
+| Checksums | Superblock, group descriptor, inode, directory tail, extent block and both bitmap CRC32C values written with e2fsprogs' raw-register convention (no final XOR) |
 | Names | `ext4_dir_entry_2` with and without `FILETYPE`, 4-byte alignment, deletion markers, metadata-checksum tail; up to 255 bytes |
-| Links | Fast symlinks (`i_size <= 60`, no data blocks) and slow symlinks; hard links share the on-disk inode and report its `i_links_count` |
+| Links | Fast symlinks (`i_size <= 60`, no data blocks), slow symlinks (direct pointers), hard links sharing the inode and its `i_links_count` |
 | Other inodes | Block/char/fifo/socket reported as "other" with the real `st_mode` |
+| Crash ordering | Data, inode, bitmap, group descriptors, superblock, with device flushes; freed blocks/inodes are deferred until the inode that referenced them is durable |
 
 A volume with `RECOVER` set is refused: this driver never replays a journal, so a filesystem whose committed
-metadata still depends on one is not the tree the VFS assumes.  Metadata checksums are not verified,
-`DIR_INDEX` leaves are walked linearly (the htree root lives in the record padding and is skipped by the
-normal walk), and there are no xattrs or ACLs — `xattr_get` reports the attribute absent rather than
-guessing.  Every on-disk length, index, block number and record is bounded against the superblock, so a
-malformed image returns an error and never panics, loops or addresses outside the volume.
+metadata still depends on one is not the tree the VFS assumes.  Metadata checksums are written but not
+verified on read; `DIR_INDEX` leaves are walked linearly (the htree root lives in the record padding and is
+skipped by the normal walk), and there are no xattrs or ACLs — `xattr_get` reports the attribute absent and
+`setxattr` returns `EOPNOTSUPP` rather than guessing.  Every on-disk length, index, block number and record
+is bounded against the superblock, so a malformed image returns an error and never panics, loops or
+addresses outside the volume.
+
+Without a journal the guarantee is ordered writes, not atomic transactions: an interrupted mutation can
+leak an allocated block or an inode that no directory references (which `e2fsck` repairs), but it cannot
+leave a live pointer to a block that is marked free or free a block an inode still uses.  The mount clears
+`VALID_FS` before its first change; `sync` and `unmount` set it again once everything is durable, so a
+cleanly synced image passes `e2fsck -fn`.  `sync` is a real durability point for the deferred frees and
+the clean state; every mutation already committed its bitmaps, descriptors and superblock.
 
 Node keying is `(mount_id, file_id(u32))`, so equal inode numbers on two different mounts stay distinct.
 Hard links produce distinct VFS nodes that share the inode number and report the inode's `nlink`.
@@ -618,18 +644,19 @@ Auto-detection probes FFS2 first, then the whole FAT family through `fat32::Fat3
 formats and a FAT12/16 volume is found by its BPB.  `MountInfo.kind` is `5`, and `statfs` reports
 `EXT2_SUPER_MAGIC` (`0xEF53`) with the real block totals.
 
-**Evidence:** `kernel/src/ext4.rs`, `kernel/src/mount.rs`, `user/programs/ext4probe.rs`,
-`tests/fs/ext4_ro_test.py`, `make test-ext4`.  The gate builds three images with host `mke2fs`/`debugfs` and
-compares the guest's results against `dumpe2fs`: a 256 MiB ext4 volume with 4 KiB blocks and 256-byte
-inodes (fast/slow symlinks, a 70 MiB sparse file with markers at 0/8M/50M, an unwritten extent, a
-320-entry directory, a hard-link pair, block/char/fifo inodes), a 64 MiB ext2 volume with 1 KiB blocks
-exercising the classic indirect map, and a 64 MiB ext4 volume with 1 KiB blocks whose punched-out odd/third
-blocks force a walk through a real depth-2 extent tree (`debugfs stat` shows `ETB0`/`ETB1` index blocks).
-`RESULT: PASS`, host facts cross-checked with `dumpe2fs`, guest `total_bytes` equals
-`block_count × block_size`, and the boot image sha256 is unchanged afterwards.
-
-Non-claims: no journal replay, no write path, no xattrs/ACLs, no htree index use, no inline data, no
-bigalloc, no encryption or casefolding, no physical-media validation.
+**Evidence:** `kernel/src/ext4.rs`, `kernel/src/mount.rs`, `tests/fs/ext4_ro_test.py`,
+`tests/ext4/ext4_rw_test.py`, `make test-ext4`.  The read gate builds three images with host
+`mke2fs`/`debugfs` and compares the guest's results against `dumpe2fs` (a 256 MiB ext4 with 4 KiB blocks,
+a 64 MiB ext2 with 1 KiB blocks and indirect mapping, and a 64 MiB ext4 with 1 KiB blocks and depth-2
+extent trees).  The write gate builds fresh unjournaled images with `mke2fs`, injects a native probe into
+the boot image's FFS2 partition, has the guest create/write/append/truncate/rename/unlink/mkdir/rmdir and
+split a directory past one block on 4 KiB ext4, 1 KiB ext2 and 1 KiB ext4, then checks with independent
+host tools: `e2fsck -fn` exit 0 with no "Fix?" lines, `debugfs` exact sizes/contents/300-entry directory,
+`dumpe2fs` header free counters equal to the group sums, a second boot reads the persisted bytes, a 4 MiB
+volume reaches `ENOSPC` and is cleanly unmounted (`state=clean`), and a journaled control is refused
+read-write, mounts read-only and stays byte-identical.  Non-claims: no journal replay/commit, no htree
+index maintenance beyond linearizing a depth-0 tree, no xattrs/ACLs, no inline data, no bigalloc, no
+encryption/casefolding, no quotas, no physical-media validation.
 
 ## 11. 4Kn storage
 
@@ -833,7 +860,10 @@ Known gaps:
   partition rescan.
 * **4Kn has an untested AHCI path here.**  QEMU 8.2 cannot create a 4096-byte-LBA `ide-hd`; only NVMe is
   machine-tested.  USB BOT 4Kn is rejected.
-* **`ext2` is not implemented.**  Its magic is detected and reported unsupported, not misidentified.
+* **ext4 writes are a bounded subset.**  Only unjournaled volumes with `metadata_csum`
+  (CRC32C) or no checksum are writable; journal replay/commit, htree maintenance beyond
+  linearizing a depth-0 tree, xattrs/ACLs, quotas and physical-media validation remain
+  absent.  Crash consistency is ordered writes, not transactions.
 * **Host editor boundaries.**  `hostfs` has no `readlink`, snapshot creation, directory removal or
   mode-preserving extraction; `ffs2-read --snapshot` supports only `ls`, `cat` and `stat`.
 

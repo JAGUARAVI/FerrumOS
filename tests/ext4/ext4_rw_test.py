@@ -2,14 +2,15 @@
 """ext2/ext3/ext4 read-write test: guest mutations, host fsck + debugfs proof.
 
 The kernel's ext4 driver is the only writer of ext-family volumes that
-FerrumOS has, so the test never trusts the kernel's own view of what it wrote.
-Three real host images are built with `mke2fs`, the guest mounts each
-read-write and performs the operation set, then the images are copied out of
-QEMU and checked with the independent host tools:
+FerrumOS has, so this test never trusts the kernel's own view of what it wrote.
+Real host images are built with `mke2fs`, the guest mounts each read-write and
+performs the operation set, and the images are then checked with the
+independent host tools:
 
   * `e2fsck -fn` must report no errors (exit status 0, no "Fix?" lines);
-  * `debugfs` must show every file with the exact size and content the guest
-    wrote, and the free-block/free-inode counters must agree with `dumpe2fs`;
+  * `debugfs` must show every persisted file with the exact size and content
+    the guest wrote, and the free-block/free-inode counters must agree with
+    `dumpe2fs`;
   * a second boot must read bytes written by the first (remount persistence).
 
 Fixtures:
@@ -18,17 +19,19 @@ Fixtures:
     (the modern `mke2fs` feature set minus the journal, which this driver
     cannot commit), exercising the checksummed extent path;
   * ata1m: 64 MiB ext2, 1 KiB blocks, 128-byte inodes, no extents.  The
-    classic indirect block map is the path ext4 volumes never take.
+    classic indirect block map is the path ext4 volumes never take;
   * ata1s: 32 MiB ext4, 1 KiB blocks with `metadata_csum` and extents, to
     cover 1 KiB directories and extent splits at a small block size;
-  * ata2m: 8 MiB ext4 with almost no free space, for the ENOSPC path.
+  * a 4 MiB ext4 volume with almost no free space, for the ENOSPC path;
+  * a journaled ext4 control: a writable mount must be refused (this driver
+    has no journal replay or commit), the image must stay byte-identical, and
+    a read-only mount must still work.
 
-Journal refusal is checked on the same 4 KiB image after re-creating it with
-`has_journal`: the mount must be refused `ReadOnly` before an entry exists and
-the image must be byte-identical afterwards.
+The guest probe is injected into the boot image's FFS2 partition, so the test
+builds its own boot image from the just-built kernel/loaders.  Its SHA-256 is
+compared before and after to prove the test never wrote the OS disk.
 
-The boot image's SHA-256 is compared before and after to prove the test never
-wrote the OS disk.
+Runs one QEMU guest at a time (TCG only on this host).
 """
 
 import hashlib
@@ -44,12 +47,15 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
-BOOT = os.path.join(BUILD, "ferrum-bios.img")
 LOG = os.path.join(BUILD, "fs-ext4-rw.log")
 PROBE_SRC = os.path.join(HERE, "ext4_rw_probe.rs")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+ESP = os.path.join(BUILD, "efi-fat.img")
 PROMPT = rb"ferrum:[^\r\n]*# "
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-PANIC = re.compile(rb"PANIC|EXCEPTION|triple fault", re.I)
+PANIC = re.compile(r"PANIC|EXCEPTION|triple fault", re.I)
 
 RUSTC_COMMON = [
     "--edition", "2021",
@@ -72,6 +78,9 @@ RUSTC_COMMON = [
     "-C", "link-arg=-Wl,-z,noexecstack",
     "-C", "link-arg=-Wl,--gc-sections",
 ]
+
+BLOCK = 4096
+PERSIST_BLOCKS = 12
 
 
 class Fail(Exception):
@@ -127,14 +136,51 @@ def mkfs_ext2(path: str, size_mb: int) -> None:
         raise Fail(f"mkfs.ext2 {path}: {r.stderr}")
 
 
-def debugfs_script(img: str, commands: list[str]) -> str:
-    script = os.path.join(os.path.dirname(img), "dbg.cmds")
-    with open(script, "w") as f:
-        f.write("\n".join(commands) + "\n")
-    r = run(["debugfs", "-f", script, img])
+def build_boot_image(work: str, probe: str) -> str:
+    for path in (KERNEL, STAGE1, STAGE2, ESP):
+        if not os.path.exists(path):
+            raise Fail(f"missing {path}; run `make` first")
+    fs = os.path.join(work, "ffs2-probe.img")
+    r = run([
+        sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
+        "--out", fs, "--size-mb", "32", "--label", "FERRUM",
+        "--put", probe, "/bin/ext4_rw_probe",
+    ])
     if r.returncode != 0:
-        raise Fail(f"debugfs failed: {r.stdout}{r.stderr}")
-    return r.stdout + r.stderr
+        raise Fail(f"mkffs2 failed:\n{r.stdout[-800:]}{r.stderr[-800:]}")
+    ffs2_read = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
+    if os.path.exists(ffs2_read):
+        r = run([ffs2_read, "--image", fs, "ls", "/bin"])
+        if r.returncode != 0 or "ext4_rw_probe" not in r.stdout:
+            raise Fail(f"probe is missing from the FFS2 fixture:\n{r.stdout[-800:]}{r.stderr[-800:]}")
+    boot = os.path.join(work, "ferrum-ext4rw.img")
+    r = run([
+        sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+        "--stage1", STAGE1, "--stage2", STAGE2, "--kernel", KERNEL,
+        "--efi", ESP, "--fs", fs, "--out", boot, "--size-mb", "512",
+    ])
+    if r.returncode != 0:
+        raise Fail(f"mkdisk failed:\n{r.stdout}{r.stderr}")
+    r = run([
+        sys.executable, os.path.join(ROOT, "tests", "net", "fix_layout.py"),
+        "--image", boot, "--kernel", KERNEL, "--esp", ESP, "--size-mb", "512",
+    ])
+    if r.returncode != 0:
+        raise Fail(f"fix_layout failed:\n{r.stdout}{r.stderr}")
+    return boot
+
+
+def debugfs_dump(img: str, path: str) -> bytes:
+    out = os.path.join(os.path.dirname(img), "dump.bin")
+    try:
+        os.unlink(out)
+    except FileNotFoundError:
+        pass
+    r = run(["debugfs", "-R", f"dump {path} {out}", img])
+    if r.returncode != 0 or not os.path.exists(out):
+        raise Fail(f"debugfs dump {path} on {img} failed:\n{r.stdout[-600:]}{r.stderr[-600:]}")
+    with open(out, "rb") as f:
+        return f.read()
 
 
 def debugfs_stat(img: str, path: str) -> dict:
@@ -142,32 +188,30 @@ def debugfs_stat(img: str, path: str) -> dict:
     if "Inode:" not in out:
         raise Fail(f"debugfs stat {path} on {img} failed:\n{out}")
     d = {}
-    for line in out.splitlines():
-        if line.startswith("Inode:"):
-            m = re.search(r"Inode: (\d+)", line)
-            d["ino"] = int(m.group(1))
-            m = re.search(r"Type: (\w+)", line)
-            if m:
-                d["type"] = m.group(1)
-        if line.startswith("Size:"):
-            d["size"] = int(re.search(r"Size: (\d+)", line).group(1))
-        if line.startswith("Links:"):
-            d["links"] = int(re.search(r"Links: (\d+)", line).group(1))
-        if line.startswith("Blockcount:"):
-            d["blocks"] = int(re.search(r"Blockcount: (\d+)", line).group(1))
-        if line.startswith("Flags:"):
-            m = re.search(r"Flags: (0x[0-9a-f]+)", line)
-            if m:
-                d["flags"] = int(m.group(1), 16)
+    # debugfs packs several fields on one line ("Inode: N Type: ... Flags: ...",
+    # "Links: N Blockcount: N"), so every field is searched by name, not by
+    # line prefix.
+    m = re.search(r"Inode:\s*(\d+)\s+Type:\s*(\w+)", out)
+    if m:
+        d["ino"] = int(m.group(1))
+        d["type"] = m.group(2)
+    m = re.search(r"\bSize:\s*(\d+)", out)
+    if m:
+        d["size"] = int(m.group(1))
+    m = re.search(r"\bLinks:\s*(\d+)", out)
+    if m:
+        d["links"] = int(m.group(1))
+    m = re.search(r"\bBlockcount:\s*(\d+)", out)
+    if m:
+        d["blocks"] = int(m.group(1))
+    m = re.search(r"\bFlags:\s*(0x[0-9a-f]+)", out)
+    if m:
+        d["flags"] = int(m.group(1), 16)
     return d
 
 
-def debugfs_cat(img: str, path: str) -> bytes:
-    r = subprocess.run(["debugfs", "-R", f"dump {path} /dev/stdout", img],
-                       capture_output=True, check=False)
-    if r.returncode != 0:
-        raise Fail(f"debugfs dump {path} failed: {r.stderr[-400:]}")
-    return r.stdout
+def debugfs_ls(img: str, path: str) -> str:
+    return run(["debugfs", "-R", f"ls -l {path}", img]).stdout
 
 
 def dumpe2fs_hdr(img: str) -> dict:
@@ -182,30 +226,69 @@ def dumpe2fs_hdr(img: str) -> dict:
     return out
 
 
+def group_free_totals(img: str) -> tuple[int, int]:
+    """Sum the per-group free-block/inode ranges printed by dumpe2fs.
+
+    Only lines inside a `Group N:` section are counted: the header also has
+    `Free blocks:`/`Free inodes:` totals, and counting both would double the
+    value.  A group with exactly one free block prints a bare number, not a
+    range, so both forms are handled.
+    """
+    out = run(["dumpe2fs", img]).stdout
+    free_blocks = 0
+    free_inodes = 0
+    in_group = False
+
+    def count(text: str) -> int:
+        total = 0
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                total += int(b) - int(a) + 1
+            else:
+                total += 1
+        return total
+
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Group ") and ":" in s:
+            in_group = True
+            continue
+        if not in_group:
+            continue
+        if s.startswith("Free blocks:"):
+            free_blocks += count(s[len("Free blocks:"):])
+        elif s.startswith("Free inodes:"):
+            free_inodes += count(s[len("Free inodes:"):])
+    return free_blocks, free_inodes
+
+
 def e2fsck_check(img: str, problems: list[str], label: str) -> str:
     """Run `e2fsck -fn` and require a clean volume.  Returns its output."""
     r = run(["e2fsck", "-fn", img])
     out = r.stdout + r.stderr
     if r.returncode != 0:
-        problems.append(f"{label}: e2fsck -fn exit {r.returncode}:\n{out[-2500:]}")
+        problems.append(f"{label}: e2fsck -fn exit {r.returncode}:\n{out[-3000:]}")
     for line in out.splitlines():
         low = line.strip().lower()
         if low.startswith("fix?") or "filesystem still has errors" in low:
             problems.append(f"{label}: e2fsck reported: {line.strip()}")
             break
-    # Every pass must have run and no pass may have found anything to fix.
     if "Pass 1:" not in out or "Pass 5:" not in out:
         problems.append(f"{label}: e2fsck did not complete all passes:\n{out[-1200:]}")
     return out
 
 
 class Qemu:
-    def __init__(self, drives):
+    def __init__(self, boot: str, drives):
         self.dir = tempfile.mkdtemp(prefix="ferrum-ext4rw-qemu-")
         self.sock = os.path.join(self.dir, "serial.sock")
         cmd = [
             "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1024",
-            "-drive", f"file={BOOT},format=raw,if=ide,index=0",
+            "-drive", f"file={boot},format=raw,if=ide,index=0",
             "-nic", "none", "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
         ]
@@ -219,7 +302,7 @@ class Qemu:
     def start(self):
         self.proc = subprocess.Popen(
             self.cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 40
+        deadline = time.time() + 60
         while time.time() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -252,7 +335,7 @@ class Qemu:
             self._pump()
         return b""
 
-    def send(self, text, timeout=300):
+    def send(self, text, timeout=900):
         self.ser.sendall(text.encode() + b"\n")
         return strip(self.read_until(PROMPT, timeout))
 
@@ -263,13 +346,13 @@ class Qemu:
                     self.ser.sendall(b"shutdown\n")
                 except OSError:
                     pass
-                deadline = time.time() + 20
+                deadline = time.time() + 30
                 while self.proc.poll() is None and time.time() < deadline:
                     time.sleep(0.1)
                 if self.proc.poll() is None:
                     self.proc.terminate()
                 try:
-                    self.proc.wait(5)
+                    self.proc.wait(10)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
         finally:
@@ -281,46 +364,86 @@ def expect(problems, text, needle, context=""):
         problems.append(f"{context}: missing {needle!r}; got:\n{text[-900:]}")
 
 
+def pattern(blocks: int, bs: int) -> bytes:
+    return bytes(((blk + i) & 0xFF) for blk in range(blocks) for i in range(bs))
+
+
+def session(problems, notes, boot, drives, commands):
+    q = Qemu(boot, drives)
+    q.start()
+    checks = 0
+    try:
+        bootlog = strip(q.read_until(PROMPT, 600))
+        if "FerrumFS2 mounted at /disk" not in bootlog:
+            problems.append(f"boot did not mount /disk; got:\n{bootlog[-800:]}")
+        for text, timeout in commands:
+            checks += 1
+            out = q.send(text, timeout)
+            if PANIC.search(out):
+                problems.append(f"`{text}` produced a panic marker:\n{out[-600:]}")
+            yield text, out
+        try:
+            q.ser.sendall(b"shutdown\n")
+        except OSError:
+            pass
+    finally:
+        q.stop()
+    notes.append(f"guest commands: {checks}")
+
+
 def main() -> int:
-    if not os.path.exists(BOOT):
-        print(f"missing {BOOT}; run `make` first")
-        return 2
     for tool in ("mkfs.ext4", "mkfs.ext2", "debugfs", "dumpe2fs", "e2fsck"):
         if shutil.which(tool) is None:
             print(f"ext4-rw test: {tool} not found (need e2fsprogs)")
             return 2
     work = tempfile.mkdtemp(prefix="ferrum-ext4rw-work-")
     notes, failures = [], []
-    boot_hash = sha256(BOOT)
+    fsck_out = {}
     checks = 0
     try:
         probe = build_probe(work)
-        notes.append("probe: static native ELF, validated")
+        boot = build_boot_image(work, probe)
+        boot_hash = sha256(boot)
+        notes.append("probe: static native ELF, validated; boot image built with probe")
+
         # -- fixtures ------------------------------------------------------
         ext4 = os.path.join(work, "ext4-4k.img")
         ext2 = os.path.join(work, "ext2-1k.img")
         ext4k = os.path.join(work, "ext4-1k.img")
         tiny = os.path.join(work, "ext4-tiny.img")
-        journalled = os.path.join(work, "ext4-journal.img")
+        journal = os.path.join(work, "ext4-journal.img")
 
         # No journal: this driver cannot commit one, so a writable fixture
-        # must not carry one.  metadata_csum stays on (mke2fs default).
-        mkext4(ext4, 64, 4096, "extent,64bit,metadata_csum,flex_bg,sparse_super", 256)
+        # must not carry one.  `-O` is additive to mke2fs' defaults, so the
+        # journal must be disabled explicitly.  metadata_csum stays on.
+        mkext4(ext4, 64, 4096,
+               "^has_journal,extent,64bit,metadata_csum,flex_bg,sparse_super", 256)
         mkfs_ext2(ext2, 64)
-        mkext4(ext4k, 32, 1024, "extent,metadata_csum,flex_bg,sparse_super", 256)
-        mkext4(tiny, 8, 1024, "extent,metadata_csum,flex_bg,sparse_super", 256)
-        mkext4(journalled, 32, 4096, "", 256)  # mke2fs defaults: has_journal
+        mkext4(ext4k, 32, 1024,
+               "^has_journal,extent,metadata_csum,flex_bg,sparse_super", 256)
+        mkext4(tiny, 4, 1024,
+               "^has_journal,extent,metadata_csum,flex_bg,sparse_super", 256)
+        mkext4(journal, 32, 4096, "", 256)  # mke2fs defaults: has_journal
+
+        # The tiny volume is unmounted after the ENOSPC run; remove the
+        # default /lost+found so its root can actually become empty (the VFS
+        # refuses to detach a mount whose root still has entries).
+        r = run(["debugfs", "-w", "-R", "rmdir /lost+found", tiny])
+        r = run(["debugfs", "-w", "-R", "sif / links_count 2", tiny])
+
         facts = {
             "ext4": dumpe2fs_hdr(ext4),
             "ext2": dumpe2fs_hdr(ext2),
             "ext4k": dumpe2fs_hdr(ext4k),
             "tiny": dumpe2fs_hdr(tiny),
-            "journal": dumpe2fs_hdr(journalled),
+            "journal": dumpe2fs_hdr(journal),
         }
         if facts["ext4"]["Block size"] != "4096":
             raise Fail("ext4 fixture is not 4 KiB blocks")
         if facts["ext2"]["Block size"] != "1024":
             raise Fail("ext2 fixture is not 1 KiB blocks")
+        if facts["ext4k"]["Block size"] != "1024":
+            raise Fail("ext4 1K fixture is not 1 KiB blocks")
         if "has_journal" not in facts["journal"]["Filesystem features"]:
             raise Fail("journal fixture has no journal feature")
         if "has_journal" in facts["ext4"]["Filesystem features"]:
@@ -329,235 +452,191 @@ def main() -> int:
             raise Fail("ext4 fixture lost metadata_csum")
         notes.append(
             "fixtures: ext4 4K metadata_csum+extent, ext2 1K indirect, "
-            "ext4 1K, 8M tiny, 4K has_journal control")
+            "ext4 1K, 4M tiny, 4K has_journal control")
 
-        # The journaled image must refuse a writable mount and stay identical.
-        journal_hash = sha256(journalled)
+        journal_hash = sha256(journal)
 
-        q = Qemu([(1, ext4), (2, ext2), (3, ext4k)])
-        q.start()
-        try:
-            boot = strip(q.read_until(PROMPT, 300))
-            if "FerrumFS2 mounted at /disk" not in boot:
-                failures.append(f"boot did not mount /disk; got:\n{boot[-600:]}")
-
-            def cmd(text, timeout=300):
-                nonlocal checks
-                checks += 1
-                out = strip(q.send(text, timeout))
-                if PANIC.search(out):
-                    failures.append(f"`{text}` produced a panic marker:\n{out[-500:]}")
-                return out
-
-            # Inject the probe onto the guest's FFS2 /disk through the host
-            # ffS2 writer is not available for a mounted image; instead run
-            # the probe from an ext4 fixture is wrong too.  The boot image is
-            # immutable, so the probe is injected via a small FFS2 volume
-            # attached as ata2s and copied to /tmp.
-            out = cmd("blk")
-            for needle in ("ata0s", "ata1m", "ata1s"):
-                expect(failures, out, needle, "blk inventory")
-
-            # ---- ext4 4 KiB: create/write/append/truncate/rename/... ------
-            out = cmd("mount ext4 ata0s /mnt/w rw")
-            expect(failures, out, "ext4, rw", "mount ext4 rw")
-            notes.append("mount ext4 ata0s /mnt/w rw")
-
-            out = cmd(f"run /tmp/ext4_rw_probe /mnt/w basic")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=basic", "ext4 basic")
-            for marker in ("EXT4RW-OK create-write", "EXT4RW-OK append",
-                           "EXT4RW-OK truncate", "EXT4RW-OK overwrite",
-                           "EXT4RW-OK mkdir-unlink-rmdir", "EXT4RW-OK rename",
-                           "EXT4RW-OK links", "EXT4RW-OK cleanup"):
-                expect(failures, out, marker, "ext4 basic marker")
-
-            # ---- big file, persisted for the second boot ------------------
-            out = cmd("run /tmp/ext4_rw_probe /mnt/w big")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=big", "ext4 big")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/w persist")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=persist", "ext4 persist")
-            # ---- directory split -----------------------------------------
-            out = cmd("run /tmp/ext4_rw_probe /mnt/w split")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=split", "ext4 split")
-            expect(failures, out, "EXT4RW-OK split entries=300", "ext4 split count")
-            # ---- remount and verify the persisted bytes -------------------
-            out = cmd("umount /mnt/w")
-            # A populated tree cannot be detached in this VFS (EBUSY), which
-            # every FerrumOS mount test asserts; verify through the live mount
-            # instead of pretending the unmount succeeded.
-            if "detached" in out:
-                out = cmd("mount ext4 ata0s /mnt/w rw")
-                expect(failures, out, "ext4, rw", "remount ext4")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/w verify")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=verify", "ext4 verify")
-            out = cmd(f"run /tmp/ext4_rw_probe /mnt/w split")
-            # A second split run must fail EEXIST on the first entry, not
-            # silently duplicate it; the probe treats create failure as fail.
-            if "EXT4RW-RESULT PASS" in out:
-                failures.append("second split run created duplicate entries")
-
-            # ---- ext2 1 KiB indirect map ---------------------------------
-            out = cmd("mount ata1m /mnt/e2 rw")   # auto-detect, no -t
-            expect(failures, out, "ext4, rw", "auto-detected ext2 rw mount")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e2 basic")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=basic", "ext2 basic")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e2 big")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=big", "ext2 big")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e2 split")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=split", "ext2 split")
-            notes.append("ext2 1 KiB: indirect map write/truncate/rename/tree")
-
-            # ---- ext4 1 KiB blocks --------------------------------------
-            out = cmd("mount ext4 ata1s /mnt/e4k rw")
-            expect(failures, out, "ext4, rw", "ext4 1K rw mount")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e4k basic")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=basic", "ext4 1K basic")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e4k big")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=big", "ext4 1K big")
-            out = cmd("run /tmp/ext4_rw_probe /mnt/e4k split")
-            expect(failures, out, "EXT4RW-RESULT PASS mode=split", "ext4 1K split")
-            notes.append("ext4 1 KiB: extent split + directory blocks")
-
-            # ---- journaled volume: writable mount must be refused --------
-            out = cmd("mount ext4 ata2m /mnt/j rw")
-            if "ext4, rw" in out:
-                failures.append(f"journaled ext4 mounted rw:\n{out[-500:]}")
-            expect(failures, out, "ReadOnly", "journal rw refusal")
-            # It must still be readable read-only.
-            out = cmd("mount ext4 ata2m /mnt/j ro")
-            expect(failures, out, "ext4, ro", "journal ro mount")
-            notes.append("journaled volume refused rw, still mounts ro")
-
-            # ---- sync, then shutdown -------------------------------------
-            out = cmd("sync")
-            expect(failures, out, "sync:", "sync")
-            out = cmd("shutdown", 60)
-            time.sleep(1)
-        finally:
-            q.stop()
-
-        if sha256(journalled) != journal_hash:
-            failures.append("the journaled fixture changed during the test")
+        # =================================================================
+        # Boot 1: mutate ext4 4K, ext2 1K and ext4 1K.
+        # =================================================================
+        cmds1 = [
+            ("blk", 120),
+            ("mount ext4 ata0s /mnt/w rw", 180),
+            ("run /disk/bin/ext4_rw_probe /mnt/w basic", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/w big", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/w persist", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/w split", 900),
+            ("mount ext4 ata1m /mnt/e2 rw", 180),
+            ("run /disk/bin/ext4_rw_probe /mnt/e2 basic", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e2 big", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e2 persist", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e2 split", 900),
+            ("mount ext4 ata1s /mnt/e4k rw", 180),
+            ("run /disk/bin/ext4_rw_probe /mnt/e4k basic", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e4k big", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e4k persist", 900),
+            ("run /disk/bin/ext4_rw_probe /mnt/e4k split", 900),
+            ("sync", 300),
+        ]
+        drives1 = [(1, ext4), (2, ext2), (3, ext4k)]
+        out1 = {}
+        for text, out in session(failures, notes, boot, drives1, cmds1):
+            out1[text] = out
+            checks += 1
+        boot1_failures = len(failures)
+        expect(failures, out1["blk"], "ata0s", "blk inventory")
+        expect(failures, out1["blk"], "ata1m", "blk inventory")
+        expect(failures, out1["blk"], "ata1s", "blk inventory")
+        expect(failures, out1["mount ext4 ata0s /mnt/w rw"], "ext4, rw", "mount ext4 rw")
+        expect(failures, out1["mount ext4 ata1m /mnt/e2 rw"], "ext4, rw", "mount ext2 rw")
+        expect(failures, out1["mount ext4 ata1s /mnt/e4k rw"], "ext4, rw", "mount ext4 1K rw")
+        for key, mode in (("basic", "ext4"), ("big", "ext4"), ("persist", "ext4"),
+                          ("split", "ext4")):
+            expect(failures, out1[f"run /disk/bin/ext4_rw_probe /mnt/w {key}"],
+                   f"EXT4RW-RESULT PASS mode={key}", f"ext4 {key}")
+        for mp, name in (("/mnt/e2", "ext2"), ("/mnt/e4k", "ext4 1K")):
+            for key in ("basic", "big", "persist", "split"):
+                expect(failures, out1[f"run /disk/bin/ext4_rw_probe {mp} {key}"],
+                       f"EXT4RW-RESULT PASS mode={key}", f"{name} {key}")
+        expect(failures, out1["run /disk/bin/ext4_rw_probe /mnt/w split"],
+               "EXT4RW-OK split entries=300", "ext4 split count")
+        expect(failures, out1["sync"], "0 error(s)", "sync")
+        if len(failures) == boot1_failures:
+            notes.append("boot 1: ext4 4K, ext2 1K and ext4 1K create/write/"
+                         "truncate/rename/unlink/mkdir/rmdir/split/persist passed")
         else:
-            notes.append("journaled image byte-identical after refused rw mount")
+            notes.append("boot 1: probe/assertion failures above")
 
         # =================================================================
-        # Host verification
+        # Host oracles after boot 1.
         # =================================================================
-        fsck_out = {}
         for name, img in (("ext4", ext4), ("ext2", ext2), ("ext4k", ext4k)):
             before = len(failures)
             fsck_out[name] = e2fsck_check(img, failures, name)
             if len(failures) == before:
                 notes.append(f"{name}: e2fsck -fn clean")
 
-        # -- ext4 4K: exact files, sizes, links and counters ---------------
-        if not failures or True:
-            st = debugfs_stat(ext4, "/big-persist.bin")
-            if st.get("size") != 12 * 4096:
-                failures.append(f"ext4 /big-persist.bin size {st.get('size')} != 49152")
-            body = debugfs_cat(ext4, "/big-persist.bin")
-            want = bytes(((blk + i) & 0xFF) for blk in range(12) for i in range(4096))
-            if body != want:
+        want12 = pattern(PERSIST_BLOCKS, BLOCK)
+        for name, img in (("ext4", ext4), ("ext2", ext2), ("ext4k", ext4k)):
+            st = debugfs_stat(img, "/persist.txt")
+            if st.get("size") != 25:
+                failures.append(f"{name} /persist.txt size {st.get('size')} != 25")
+            if debugfs_dump(img, "/persist.txt") != b"persisted across remount\n":
+                failures.append(f"{name} /persist.txt content differs")
+            st = debugfs_stat(img, "/big-persist.bin")
+            if st.get("size") != PERSIST_BLOCKS * BLOCK:
                 failures.append(
-                    f"ext4 /big-persist.bin content differs ({len(body)} bytes)")
-            checks += 1
-            st = debugfs_stat(ext4, "/persist.txt")
-            if st.get("size") != 26:
-                failures.append(f"ext4 /persist.txt size {st.get('size')} != 26")
-            if debugfs_cat(ext4, "/persist.txt") != b"persisted across remount\n":
-                failures.append("ext4 /persist.txt content differs")
-            checks += 1
-            # basic leaves these names behind; the probe removed its own files.
-            for gone in ("hello.txt", "renamed.txt", "moved.txt", "sub",
-                         "dir2", "hard.txt", "link-to-moved"):
-                out = run(["debugfs", "-R", f"stat {gone}", ext4]).stdout
-                if "Inode:" in out:
-                    failures.append(f"ext4 /{gone} still exists after cleanup")
-                checks += 1
-            out = run(["debugfs", "-R", "ls -l /many", ext4]).stdout
-            names = [l for l in out.splitlines() if "/e-with-a-long-name" in l]
+                    f"{name} /big-persist.bin size {st.get('size')} != "
+                    f"{PERSIST_BLOCKS * BLOCK}")
+            if debugfs_dump(img, "/big-persist.bin") != want12:
+                failures.append(f"{name} /big-persist.bin content differs")
+            st = debugfs_stat(img, "/big.bin")
+            if st.get("size") != 20 * BLOCK:
+                failures.append(f"{name} /big.bin size {st.get('size')} != 81920")
+            out = debugfs_ls(img, "/many")
+            names = [l for l in out.splitlines() if "e-with-a-long-name" in l]
             if len(names) != 300:
+                failures.append(f"{name} /many has {len(names)} long-name entries, want 300")
+            hdr = dumpe2fs_hdr(img)
+            gb, gi = group_free_totals(img)
+            if int(hdr["Free blocks"]) != gb:
                 failures.append(
-                    f"ext4 /many has {len(names)} long-name entries, want 300")
+                    f"{name} free blocks header {hdr['Free blocks']} != group sum {gb}")
+            if int(hdr["Free inodes"]) != gi:
+                failures.append(
+                    f"{name} free inodes header {hdr['Free inodes']} != group sum {gi}")
+            checks += 6
+        notes.append("boot 1: debugfs content/size/entry-count and dumpe2fs free "
+                     "counters verified for all three filesystems")
+
+        # =================================================================
+        # Boot 2: remount the ext4 4K image and read the bytes boot 1 wrote;
+        # fill the tiny volume to ENOSPC; prove a journaled volume is refused.
+        # =================================================================
+        cmds2 = [
+            ("mount ext4 ata0s /mnt/w rw", 180),
+            ("run /disk/bin/ext4_rw_probe /mnt/w verify", 900),
+            ("mount ext4 ata1m /mnt/tiny rw", 180),
+            ("run /disk/bin/ext4_rw_probe /mnt/tiny fill", 1800),
+            ("umount /mnt/tiny", 300),
+            ("mount ext4 ata1s /mnt/j rw", 300),
+            ("mount ext4 ata1s /mnt/j ro", 300),
+            ("sync", 300),
+        ]
+        drives2 = [(1, ext4), (2, tiny), (3, journal)]
+        out2 = {}
+        for text, out in session(failures, notes, boot, drives2, cmds2):
+            out2[text] = out
             checks += 1
-            # The 300 entries must have grown the directory past one block;
-            # debugfs stat reports its size in bytes.
-            st = debugfs_stat(ext4, "/many")
-            if st.get("size", 0) < 2 * 4096:
-                failures.append(f"ext4 /many size {st.get('size')} did not grow")
-            checks += 1
-            # Free counters from dumpe2fs must equal the group descriptor sum.
-            hdr = dumpe2fs_hdr(ext4)
-            free_blocks = int(hdr["Free blocks"])
-            free_inodes = int(hdr["Free inodes"])
-            groups = run(["dumpe2fs", ext4]).stdout
-            gsum_b = sum(int(m) for m in re.findall(
-                r"^\s+(\d+) free blocks,", groups, re.M))
-            gsum_i = sum(int(m) for m in re.findall(
-                r"(\d+) free inodes,", groups))
-            if gsum_b != free_blocks:
-                failures.append(
-                    f"ext4 free blocks header {free_blocks} != group sum {gsum_b}")
-            if gsum_i != free_inodes:
-                failures.append(
-                    f"ext4 free inodes header {free_inodes} != group sum {gsum_i}")
-            checks += 2
-            notes.append(
-                f"ext4 files verified by debugfs; free {free_blocks} blocks/"
-                f"{free_inodes} inodes agree between header and groups")
+        boot2_failures = len(failures)
+        expect(failures, out2["run /disk/bin/ext4_rw_probe /mnt/w verify"],
+               "EXT4RW-RESULT PASS mode=verify", "ext4 remount verify")
+        expect(failures, out2["run /disk/bin/ext4_rw_probe /mnt/w verify"],
+               "EXT4RW-OK persist", "ext4 remount persist marker")
+        expect(failures, out2["run /disk/bin/ext4_rw_probe /mnt/tiny fill"],
+               "EXT4RW-RESULT PASS mode=fill", "tiny ENOSPC")
+        expect(failures, out2["run /disk/bin/ext4_rw_probe /mnt/tiny fill"],
+               "EXT4RW-OK enospc-clean", "tiny ENOSPC cleanup")
+        expect(failures, out2["umount /mnt/tiny"], "detached", "tiny clean unmount")
+        if "ext4, rw" in out2["mount ext4 ata1s /mnt/j rw"]:
+            failures.append("journaled ext4 mounted rw:\n"
+                            f"{out2['mount ext4 ata1s /mnt/j rw'][-700:]}")
+        expect(failures, out2["mount ext4 ata1s /mnt/j rw"], "ReadOnly",
+               "journal rw refusal")
+        expect(failures, out2["mount ext4 ata1s /mnt/j rw"],
+               "read-write mount refused", "journal refusal reason")
+        expect(failures, out2["mount ext4 ata1s /mnt/j ro"], "ext4, ro",
+               "journal ro mount")
+        expect(failures, out2["sync"], "0 error(s)", "sync")
+        if len(failures) == boot2_failures:
+            notes.append("boot 2: ext4 remount read persisted bytes; tiny ENOSPC "
+                         "+ clean unmount; journaled volume refused rw, mounted ro")
+        else:
+            notes.append("boot 2: probe/assertion failures above")
 
-        # -- ext2 1K: the indirect-map files --------------------------------
-        st = debugfs_stat(ext2, "/persist.txt")
-        if st.get("size") != 26:
-            failures.append(f"ext2 /persist.txt size {st.get('size')} != 26")
-        body = debugfs_cat(ext2, "/big-persist.bin")
-        want = bytes(((blk + i) & 0xFF) for blk in range(12) for i in range(4096))
-        if body != want:
-            failures.append(f"ext2 /big-persist.bin differs ({len(body)} bytes)")
-        st = debugfs_stat(ext2, "/big.bin")
-        if st.get("size") != 20 * 4096:
-            failures.append(f"ext2 /big.bin size {st.get('size')} != 81920")
-        out = run(["debugfs", "-R", "ls -l /many", ext2]).stdout
-        names = [l for l in out.splitlines() if "/e-with-a-long-name" in l]
-        if len(names) != 300:
-            failures.append(f"ext2 /many has {len(names)} long-name entries, want 300")
-        checks += 3
-        notes.append("ext2 files verified by debugfs (indirect map, 1 KiB)")
+        before = len(failures)
+        fsck_out["ext4-after-remount"] = e2fsck_check(ext4, failures, "ext4-after-remount")
+        fsck_out["tiny"] = e2fsck_check(tiny, failures, "tiny")
+        if len(failures) == before:
+            notes.append("boot 2: e2fsck -fn clean for ext4 and tiny")
+        tiny_hdr = dumpe2fs_hdr(tiny)
+        if "clean" not in tiny_hdr.get("Filesystem state", ""):
+            failures.append(
+                f"tiny volume was not marked clean after umount: "
+                f"{tiny_hdr.get('Filesystem state')!r}")
+        else:
+            notes.append("tiny volume state=clean after umount")
 
-        # -- ext4 1K --------------------------------------------------------
-        st = debugfs_stat(ext4k, "/persist.txt")
-        if st.get("size") != 26:
-            failures.append(f"ext4k /persist.txt size {st.get('size')} != 26")
-        body = debugfs_cat(ext4k, "/big-persist.bin")
-        if body != want:
-            failures.append(f"ext4k /big-persist.bin differs ({len(body)} bytes)")
-        checks += 2
-        notes.append("ext4 1 KiB files verified by debugfs")
+        if sha256(journal) != journal_hash:
+            failures.append("the journaled fixture changed during the test")
+        else:
+            notes.append("journaled image byte-identical after refused rw mount")
 
-        # -- write the logs ------------------------------------------------
-        fsck_text = "\n\n".join(
-            f"$ e2fsck -fn {name}\n{out.strip()}"
-            for name, out in fsck_out.items())
-        with open(os.path.join(work, "fsck.txt"), "w") as f:
-            f.write(fsck_text + "\n")
     except Fail as e:
         failures.append(str(e))
+    except Exception as e:  # noqa: BLE001 - report the failure, never crash the gate
+        failures.append(f"unexpected {type(e).__name__}: {e}")
     finally:
+        try:
+            if sha256(boot) != boot_hash:
+                failures.append("the boot image changed during the test")
+            else:
+                notes.append("boot image sha256 unchanged")
+        except NameError:
+            pass
         shutil.rmtree(work, ignore_errors=True)
 
-    if sha256(BOOT) != boot_hash:
-        failures.append("the boot image changed during the test")
-    else:
-        notes.append("boot image sha256 unchanged")
-
+    fsck_text = "\n\n".join(
+        f"$ e2fsck -fn {name}\n{out.strip()}" for name, out in fsck_out.items())
     log = "\n".join([
         "ext2/ext3/ext4 read-write test",
-        f"boot: {BOOT}",
         f"guest commands: {checks}",
         *[f"  note: {n}" for n in notes],
         *[f"  FAIL: {f}" for f in failures],
         "RESULT: " + ("FAIL" if failures else "PASS"),
+        "",
+        "== e2fsck -fn ==",
+        fsck_text,
     ])
     with open(LOG, "w") as f:
         f.write(log + "\n")

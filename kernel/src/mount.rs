@@ -36,7 +36,9 @@ pub enum FsKind {
     Fat32,
     FerrumFs2,
     Devtmpfs,
-    /// ext2/ext3/ext4, read-only (inode 2 is the root; see `ext4.rs`).
+    /// ext2/ext3/ext4 (inode 2 is the root; see `ext4.rs`).  A writable mount
+    /// is accepted only for an unjournaled volume whose checksum scheme the
+    /// driver can maintain.
     Ext4,
 }
 
@@ -152,6 +154,10 @@ impl From<ext4::MountError> for Error {
     fn from(e: ext4::MountError) -> Self {
         match e {
             ext4::MountError::Io => Error::Io,
+            // A volume this driver can only read (a journal, or a checksum
+            // scheme it cannot maintain) answers a writable request with
+            // EROFS, not a generic unsupported-feature error.
+            ext4::MountError::Refused(ext4::Refusal::WriteRefused(_)) => Error::ReadOnly,
             ext4::MountError::Refused(_) => Error::Unsupported,
         }
     }
@@ -1843,7 +1849,19 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                 fs.sync().map_err(Error::from)?;
             }
             FsImpl::Ffs2(fs) => fs.remove_entry(parent, name)?,
-            FsImpl::Ext(fs) => fs.unlink(ext4_id(parent)?, name).map_err(Error::from)?,
+            FsImpl::Ext(fs) => {
+                // The VFS uses one remove entry point for both unlink(2) and
+                // rmdir(2); the ext4 driver picks the right operation from the
+                // target inode's type.
+                let parent = ext4_id(parent)?;
+                match fs.lookup(parent, name).map_err(Error::from)? {
+                    Some(e) if e.is_dir() => {
+                        fs.rmdir(parent, name).map_err(Error::from)?
+                    }
+                    Some(_) => fs.unlink(parent, name).map_err(Error::from)?,
+                    None => return Err(Error::NotFound),
+                }
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())

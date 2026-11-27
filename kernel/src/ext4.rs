@@ -27,22 +27,23 @@
 //!   `FLEX_BG` and `CSUM_SEED` in `s_feature_incompat`; compatible and
 //!   read-only-compatible bits are ignored for reads (a `HAS_JOURNAL` volume
 //!   is read without replaying or writing its journal, `DIR_INDEX` leaves are
-//!   walked linearly, metadata checksums are verified and written,
-//!   `BIGALLOC` is refused because its cluster bitmaps change the block
-//!   accounting).
-//! * Extent trees (`EXTENT_MAGIC 0xF30A`) at depth 0..=5 with both written
-//!   and unwritten (`ee_len > 0x8000`) extents, plus the classic indirect map
-//!   (12 direct pointers, single, double and triple indirect blocks) for
-//!   ext2 inodes.  A write inserts an extent, splits a full leaf by promoting
-//!   the inode root to depth 1, and grows the tree another level when the
-//!   root itself is full.
+//!   walked linearly, `metadata_csum` checksums are written but not verified
+//!   on read, `BIGALLOC` is refused because its cluster bitmaps change the
+//!   block accounting).
+//! * Extent trees (`EXTENT_MAGIC 0xF30A`) at depth 0..=5 with both written and
+//!   unwritten (`ee_len > 0x8000`) extents, plus the classic indirect map
+//!   (12 direct pointers, single, double and triple indirect blocks) for ext2
+//!   inodes.  A write inserts an extent and rebuilds a canonical tree,
+//!   promoting the inode root to index levels as needed; a tree deeper than
+//!   the format's five levels is refused rather than built wrong.
 //! * `ext4_dir_entry_2` records (`name_len`/`file_type` with `FILETYPE`, the
 //!   old 16-bit `name_len` layout without it), 4-byte record alignment,
 //!   `inode == 0` deletion markers and the metadata-checksum directory tail.
 //!   `rec_len` is validated on every record: a corrupt directory is an error,
-//!   never a loop.  An insert splits a record when it has no slack, appends a
-//!   block when the last block is full, invalidates a `DIR_INDEX` hash tree
-//!   rather than leaving it stale, and never writes into a full directory.
+//!   never a loop.  An insert splits a record when it has no slack and appends
+//!   a block when the last block is full.  A depth-0 `DIR_INDEX` hash tree is
+//!   linearized before it is modified; a deeper tree is refused rather than
+//!   losing index nodes.
 //! * Fast symlinks (`i_size <= 60` and no data blocks) and slow symlinks,
 //!   regular files, directories, and block/char/fifo/socket inodes reported as
 //!   "other" nodes, with `i_links_count` as `nlink`.
@@ -56,27 +57,31 @@
 //! * `RECOVER` (`needs_recovery`): this driver never replays a journal, so a
 //!   volume whose committed metadata still depends on the journal is refused
 //!   instead of being read as if it were consistent.
-//! * Read-write mounts of a `HAS_JOURNAL` volume, a `metadata_csum` volume
-//!   whose checksums this driver cannot recompute correctly, and inodes using
-//!   `EA_INODE` block-mapped extended attributes.  The mount reports the
-//!   exact reason; reads stay available.
+//! * Read-write mounts of a `HAS_JOURNAL`/`RECOVER` volume, or one using the
+//!   crc16 `uninit_bg`/`gdt_csum` scheme (only `metadata_csum` CRC32C or no
+//!   checksum is written), and inodes using `EA_INODE` block-mapped extended
+//!   attributes.  The mount reports the exact reason; reads stay available.
 //! * Block sizes above 4096 bytes (the block layer's scratch sector is 4 KiB;
 //!   1/2/4 KiB are the tested sizes).
 //!
 //! Limits: group count <= 65536, directory <= 256 MiB, file size <= 2^60,
-//! extent depth <= 5, at most 255-byte names, no xattrs/ACLs (reported
-//! absent, never guessed), no htree index use or maintenance (a write to an
-//! indexed directory clears `EXT4_INDEX_FL` and rewrites its first block as a
-//! linear directory), no journal replay, no sparse file preallocation beyond
-//! block-granular holes.  Every on-disk length, index, block number and record
-//! is bounded against the superblock, so a malformed image returns an error and
-//! never panics, loops or addresses outside the volume.
+//! extent depth <= 5, at most 255-byte names, no
+//! xattrs/ACLs (reported absent, never guessed), no htree index maintenance
+//! beyond linearizing a depth-0 tree, no journal replay, no sparse file
+//! preallocation beyond block-granular holes.  Every on-disk length, index,
+//! block number and record is bounded against the superblock, so a malformed
+//! image returns an error and never panics, loops or addresses outside the
+//! volume.
 //!
 //! Crash ordering for every metadata change: data blocks, then inode updates,
-//! then the group descriptor counters, then the superblock, with a device
-//! `flush()` before the superblock and one after it.  An interrupted change
-//! can leak an allocated block or a linked-but-unreachable inode; it cannot
-//! make a live inode point at a block that is marked free.
+//! then the bitmap blocks, then the group descriptor counters, then the
+//! superblock, with a device `flush()` before the superblock and one after.
+//! An interrupted change can leak an allocated block or a linked-but-
+//! unreachable inode (which `e2fsck` repairs); it cannot make a live inode
+//! point at a block that is marked free or free a block an inode still uses.
+//! The `VALID_FS` bit is cleared before the first change of a mutation and set
+//! again by `sync`/`unmount` once everything is durable, so a cleanly synced
+//! image passes `e2fsck -fn`.
 //!
 //! Node keying: a VFS node is one directory entry name for a 32-bit ext inode
 //! number (`FileId(u32)`), with the root at inode 2.  Hard links therefore
@@ -251,6 +256,7 @@ const FT_BLK: u8 = 4;
 const FT_FIFO: u8 = 5;
 const FT_SOCK: u8 = 6;
 const FT_SYMLINK: u8 = 7;
+const FT_DIR_CSUM: u8 = 0xDE;
 
 const DIR_ENTRY_HEADER: usize = 8;
 const DIR_MAX_NAME: usize = 255;
@@ -1132,7 +1138,7 @@ impl Ext4 {
         }
         let mut uid = get_u16(&raw, INODE_UID_LO) as u32;
         let mut gid = get_u16(&raw, INODE_GID_LO) as u32;
-        if self.rev_level >= 1 && size >= INODE_GID_HI + 2 {
+        if size > 128 {
             uid |= (get_u16(&raw, INODE_UID_HI) as u32) << 16;
             gid |= (get_u16(&raw, INODE_GID_HI) as u32) << 16;
         }
@@ -1148,7 +1154,7 @@ impl Ext4 {
         }
         let mut blocks = get_u32(&raw, INODE_BLOCKS_LO) as u64;
         let mut file_acl = get_u32(&raw, INODE_FILE_ACL_LO) as u64;
-        if size >= INODE_FILE_ACL_HI + 2 {
+        if size > 128 {
             blocks |= (get_u16(&raw, INODE_BLOCKS_HI) as u64) << 32;
             file_acl |= (get_u16(&raw, INODE_FILE_ACL_HI) as u64) << 32;
         }
@@ -1613,6 +1619,21 @@ impl Ext4 {
         Ok(())
     }
 
+    /// Mark the volume dirty before the first change of a mutation.  `sync`
+    /// and `unmount` set the clean bit again once everything is durable, so a
+    /// cleanly synced image passes `e2fsck` without `-p`; the next mutation
+    /// clears it again before touching anything.
+    fn begin_mutation(&mut self) -> Result<(), Error> {
+        self.require_writable()?;
+        if self.state & 1 != 0 {
+            self.state &= !1;
+            put_u16(&mut self.sb, SB_STATE, self.state);
+            self.write_superblock()?;
+            self.flush_dev()?;
+        }
+        Ok(())
+    }
+
     fn now_secs() -> u32 {
         crate::rtc::unix_seconds().min(u32::MAX as u64) as u32
     }
@@ -1636,9 +1657,13 @@ impl Ext4 {
         let off = self.block_off(block)?;
         let ss = self.dev.sector_size();
         if ss != 0 && bs % ss == 0 {
-            self.dev
-                .write_sectors(off / ss as u64, (bs / ss) as u32, &data[..bs])
-                .map_err(Error::from)
+            match self.dev.write_sectors(off / ss as u64, (bs / ss) as u32, &data[..bs]) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.write_failed = true;
+                    Err(Error::from(e))
+                }
+            }
         } else {
             self.write_bytes(off, &data[..bs])
         }
@@ -1657,16 +1682,20 @@ impl Ext4 {
             let lba = at / ss as u64;
             let within = (at % ss as u64) as usize;
             let n = (ss - within).min(data.len() - pos);
-            if within == 0 && n == ss {
-                self.dev
-                    .write_sectors(lba, 1, &data[pos..pos + n])
-                    .map_err(Error::from)?;
+            let r = if within == 0 && n == ss {
+                self.dev.write_sectors(lba, 1, &data[pos..pos + n])
             } else {
-                self.dev.read_sectors(lba, 1, &mut sector).map_err(Error::from)?;
-                sector[within..within + n].copy_from_slice(&data[pos..pos + n]);
-                self.dev
-                    .write_sectors(lba, 1, &sector)
-                    .map_err(Error::from)?;
+                match self.dev.read_sectors(lba, 1, &mut sector) {
+                    Ok(()) => {
+                        sector[within..within + n].copy_from_slice(&data[pos..pos + n]);
+                        self.dev.write_sectors(lba, 1, &sector)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = r {
+                self.write_failed = true;
+                return Err(Error::from(e));
             }
             pos += n;
         }
@@ -1674,7 +1703,13 @@ impl Ext4 {
     }
 
     fn flush_dev(&mut self) -> Result<(), Error> {
-        self.dev.flush().map_err(Error::from)
+        match self.dev.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.write_failed = true;
+                Err(Error::from(e))
+            }
+        }
     }
 
     /// CRC32C over `data` starting from `seed`, exactly as `ext2fs_crc32c_le`
@@ -1899,6 +1934,13 @@ impl Ext4 {
     }
 
     fn set_gd_itable_unused(&mut self, group: u32, value: u32) {
+        // `bg_itable_unused` only exists with a group-descriptor checksum
+        // (`GDT_CSUM`/`metadata_csum`).  On an ext2 volume without one,
+        // e2fsck reads a nonzero value as "group marked uninitialized
+        // without feature set", so the field must stay zero there.
+        if self.checksum_seed.is_none() {
+            return;
+        }
         let has_hi = self.has_64bit && self.desc_size as usize >= GD_ITABLE_UNUSED_HI + 2;
         let gd = self.gd_mut(group);
         put_u16(gd, GD_ITABLE_UNUSED, value as u16);
@@ -2170,12 +2212,17 @@ impl Ext4 {
             self.set_gd_flags(group, flags);
             // `bg_itable_unused` may not claim more trailing free inodes than
             // the materialized bitmap actually has.
-            let used_dirs = self.gd_used_dirs(group);
-            let _ = used_dirs;
-            let trailing = self
-                .gd_itable_unused(group)
-                .min(self.group_inode_count(group));
-            self.set_gd_itable_unused(group, trailing);
+            let count = self.group_inode_count(group) as usize;
+            let mut trailing = 0u32;
+            while (trailing as usize) < count {
+                let bit = count - 1 - trailing as usize;
+                if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+                    break;
+                }
+                trailing += 1;
+            }
+            let old = self.gd_itable_unused(group);
+            self.set_gd_itable_unused(group, old.min(trailing));
             self.ino_bitmap_dirty = true;
         } else {
             self.read_block_into(block, &mut bitmap)?;
@@ -2241,7 +2288,6 @@ impl Ext4 {
         if flags & GD_FLAG_BLOCK_UNINIT != 0 {
             flags &= !GD_FLAG_BLOCK_UNINIT;
         }
-        flags &= !GD_FLAG_INODE_ZEROED;
         self.set_gd_flags(group, flags);
         Ok(first + index as u64)
     }
@@ -2304,6 +2350,9 @@ impl Ext4 {
     fn free_block(&mut self, block: u64) -> Result<(), Error> {
         if block < self.first_data_block as u64 || block >= self.blocks_count {
             return Err(Error::Corrupt);
+        }
+        if self.leaf_block == Some(block) {
+            self.leaf_block = None;
         }
         let group = self.group_of_block(block);
         self.load_block_bitmap(group)?;
@@ -2388,7 +2437,6 @@ impl Ext4 {
             self.free_inodes = self.free_inodes.saturating_sub(1);
             let mut flags = self.gd_flags(group);
             flags &= !GD_FLAG_INODE_UNINIT;
-            flags &= !GD_FLAG_INODE_ZEROED;
             self.set_gd_flags(group, flags);
             // `bg_itable_unused` must stay <= the trailing free run.
             let unused = self.gd_itable_unused(group);
@@ -2410,15 +2458,21 @@ impl Ext4 {
     }
 
     fn free_inode(&mut self, ino: u32) -> Result<(), Error> {
+        let was_dir = {
+            let raw = self.read_inode_raw(ino)?;
+            get_u16(&raw, INODE_MODE) & S_IFMT == S_IFDIR
+        };
+        self.free_inode_raw(ino, was_dir)
+    }
+
+    /// Free an inode bitmap slot and update the group counters.  `is_dir`
+    /// carries the type because a rollback may have zeroed the slot already.
+    fn free_inode_raw(&mut self, ino: u32, is_dir: bool) -> Result<(), Error> {
         if ino < self.first_ino || ino > self.inodes_count {
             return Err(Error::Corrupt);
         }
         let group = (ino - 1) / self.inodes_per_group;
         let index = (ino - 1) % self.inodes_per_group;
-        let was_dir = {
-            let inode = self.read_inode(ino)?;
-            inode.is_dir()
-        };
         self.load_inode_bitmap(group)?;
         if self.ino_bitmap[index as usize / 8] & (1 << (index % 8)) == 0 {
             return Err(Error::Corrupt);
@@ -2428,14 +2482,20 @@ impl Ext4 {
         let free = self.gd_free_inodes(group) + 1;
         self.set_gd_free_inodes(group, free);
         self.free_inodes = self.free_inodes.saturating_add(1);
-        let count = self.group_inode_count(group);
-        let trailing = count - index - 1;
-        let unused = self.gd_itable_unused(group);
-        if index + 1 == count {
-            // Freeing the last inode extends the trailing-free run.
-            self.set_gd_itable_unused(group, unused.max(1));
+        // `bg_itable_unused` is the exact trailing free run; recomputing it
+        // keeps every value e2fsck accepts (it rejects a hint that covers a
+        // used inode or exceeds the free count).
+        let count = self.group_inode_count(group) as usize;
+        let mut trailing = 0u32;
+        while trailing < count as u32 {
+            let bit = count - 1 - trailing as usize;
+            if self.ino_bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+                break;
+            }
+            trailing += 1;
         }
-        if was_dir {
+        self.set_gd_itable_unused(group, trailing);
+        if is_dir {
             let dirs = self.gd_used_dirs(group).saturating_sub(1);
             self.set_gd_used_dirs(group, dirs);
         }
@@ -2452,11 +2512,11 @@ impl Ext4 {
         self.read_bytes(off, &mut raw[..isz])?;
         put_u16(&mut raw, INODE_MODE, inode.mode);
         put_u16(&mut raw, INODE_UID_LO, inode.uid as u16);
-        if self.rev_level >= 1 && isz >= INODE_UID_HI + 2 {
+        if self.inode_size > 128 {
             put_u16(&mut raw, INODE_UID_HI, (inode.uid >> 16) as u16);
         }
         put_u16(&mut raw, INODE_GID_LO, inode.gid as u16);
-        if self.rev_level >= 1 && isz >= INODE_GID_HI + 2 {
+        if self.inode_size > 128 {
             put_u16(&mut raw, INODE_GID_HI, (inode.gid >> 16) as u16);
         }
         // `Inode::blocks` is always normalised to 512-byte units.  i_blocks_lo
@@ -2474,7 +2534,7 @@ impl Ext4 {
         put_u32(&mut raw, INODE_DTIME, inode.dtime);
         put_u16(&mut raw, INODE_LINKS, inode.nlink);
         put_u32(&mut raw, INODE_BLOCKS_LO, sectors as u32);
-        if isz >= INODE_BLOCKS_HI + 2 {
+        if self.inode_size > 128 {
             put_u16(&mut raw, INODE_BLOCKS_HI, (sectors >> 32) as u16);
         }
         put_u32(&mut raw, INODE_FLAGS, inode.flags);
@@ -2557,11 +2617,11 @@ impl Ext4 {
         {
             return Err(Error::InvalidName);
         }
-        let existing = self.read_inode(dir_ino)?;
-        if self.find_dir_slot(&existing, name)?.is_some() {
+        let mut inode = self.read_inode(dir_ino)?;
+        self.linearize_dir(&mut inode)?;
+        if self.find_dir_slot(&inode, name)?.is_some() {
             return Err(Error::Exists);
         }
-        let mut inode = existing;
         let bs = self.block_size as usize;
         let checksum_tail = if self.checksum_seed.is_some() { 12 } else { 0 };
         let need = (DIR_ENTRY_HEADER + name.len()).div_ceil(4) * 4;
@@ -2592,12 +2652,13 @@ impl Ext4 {
                 };
                 if ino != 0 && used + need <= usable {
                     // Split the live record: shrink it and put the new entry
-                    // in the remaining space.
+                    // in the remaining space.  The new record ends where the
+                    // old one did; a checksum tail stays a separate record.
                     put_u16(&mut buf, off + 4, used as u16);
                     let noff = off + used;
                     let nrec = usable - used;
                     put_u32(&mut buf, noff, target);
-                    put_u16(&mut buf, noff + 4, (if is_tail { nrec + checksum_tail } else { nrec }) as u16);
+                    put_u16(&mut buf, noff + 4, nrec as u16);
                     if self.has_filetype {
                         buf[noff + 6] = name.len() as u8;
                         buf[noff + 7] = file_type;
@@ -2607,20 +2668,19 @@ impl Ext4 {
                     buf[noff + DIR_ENTRY_HEADER..noff + DIR_ENTRY_HEADER + name.len()]
                         .copy_from_slice(name);
                     // Zero the remainder of the new record's name padding.
-                    for b in &mut buf[noff + DIR_ENTRY_HEADER + name.len()..off + rec_len] {
+                    for b in &mut buf[noff + DIR_ENTRY_HEADER + name.len()..noff + nrec] {
                         *b = 0;
                     }
                     if is_tail && checksum_tail != 0 {
-                        // Move the tail marker after the new record.
-                        let tail = off + rec_len - checksum_tail;
-                        put_u32(&mut buf, tail, 0);
-                        put_u16(&mut buf, tail + 4, 12);
-                        buf[tail + 6] = 0;
+                        put_dir_tail(&mut buf, bs - checksum_tail);
                     }
                     self.write_dir_block(dir_ino, block, &mut buf)?;
+                    inode.mtime = Self::now_secs();
+                    inode.ctime = inode.mtime;
+                    self.write_inode(&inode)?;
                     return Ok(());
                 }
-                if ino == 0 && used == 0 && usable >= need {
+                if ino == 0 && usable >= need {
                     // A deleted record can be reused whole.
                     put_u32(&mut buf, off, target);
                     if self.has_filetype {
@@ -2632,16 +2692,17 @@ impl Ext4 {
                     buf[off + DIR_ENTRY_HEADER..off + DIR_ENTRY_HEADER + name.len()]
                         .copy_from_slice(name);
                     // Keep the record's rec_len; zero the name padding.
-                    for b in &mut buf[off + DIR_ENTRY_HEADER + name.len()..off + rec_len] {
+                    for b in &mut buf[off + DIR_ENTRY_HEADER + name.len()..off + usable] {
                         *b = 0;
                     }
                     if is_tail && checksum_tail != 0 {
-                        let tail = off + rec_len - checksum_tail;
-                        put_u32(&mut buf, tail, 0);
-                        put_u16(&mut buf, tail + 4, 12);
-                        buf[tail + 6] = 0;
+                        put_u16(&mut buf, off + 4, usable as u16);
+                        put_dir_tail(&mut buf, bs - checksum_tail);
                     }
                     self.write_dir_block(dir_ino, block, &mut buf)?;
+                    inode.mtime = Self::now_secs();
+                    inode.ctime = inode.mtime;
+                    self.write_inode(&inode)?;
                     return Ok(());
                 }
                 // If the record is live but too small, leave it alone.
@@ -2666,21 +2727,94 @@ impl Ext4 {
         }
         nb[DIR_ENTRY_HEADER..DIR_ENTRY_HEADER + name.len()].copy_from_slice(name);
         if checksum_tail != 0 {
-            put_u32(&mut nb, usable, 0);
-            put_u16(&mut nb, usable + 4, 12);
-            nb[usable + 6] = 0;
+            put_dir_tail(&mut nb, usable);
         }
         let raw_inode = self.read_inode_raw(dir_ino)?;
         if let Some(crc) = self.dir_block_checksum(dir_ino, &raw_inode, &nb) {
             nb[bs - 4..].copy_from_slice(&crc.to_le_bytes());
         }
-        self.map_insert(&mut inode, logical, block, 1)?;
+        if let Err(e) = self.write_block(block, &nb) {
+            let _ = self.free_block(block);
+            return Err(e);
+        }
         inode.size = (logical + 1) * self.block_size as u64;
-        inode.blocks += (self.block_size / 512) as u64;
+        inode.blocks = inode
+            .blocks
+            .saturating_add((self.block_size / 512) as u64);
         inode.mtime = Self::now_secs();
         inode.ctime = inode.mtime;
-        self.write_block(block, &nb)?;
+        if let Err(e) = self.map_insert(&mut inode, logical, block, 1) {
+            let _ = self.free_block(block);
+            return Err(e);
+        }
+        // `map_insert` writes the inode itself on the extent path and when it
+        // allocates an indirect root, but not when it fills a slot in an
+        // existing indirect block.  The new size/block count must still be
+        // durable, or the next walk sees a short directory and collides.
         self.write_inode(&inode)?;
+        Ok(())
+    }
+
+    /// Convert an htree-indexed directory (depth 0) into a linear directory.
+    /// The root block is rewritten as `.`, `..` and a checksum tail; the leaf
+    /// blocks already contain ordinary entries.  Deeper trees are refused
+    /// rather than silently losing their index nodes.
+    fn linearize_dir(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        if inode.flags & EXT4_INDEX_FL == 0 {
+            return Ok(());
+        }
+        let bs = self.block_size as usize;
+        let Some(block) = self.map_logical(inode, 0)? else {
+            return Err(Error::Corrupt);
+        };
+        let old = self.read_block(block)?;
+        if get_u32(&old, 0) != inode.ino
+            || get_u16(&old, 4) != 12
+            || old[6] != 1
+            || old[8] != b'.'
+            || get_u32(&old, 24) != 0
+        {
+            return Err(Error::Corrupt);
+        }
+        let hash_version = old[28];
+        let info_length = old[29];
+        let levels = old[30];
+        if !(1..=3).contains(&hash_version) || info_length < 8 {
+            return Err(Error::Corrupt);
+        }
+        if levels != 0 {
+            return Err(Error::Unsupported);
+        }
+        let dot_ino = get_u32(&old, 0);
+        let dotdot_ino = get_u32(&old, 12);
+        let checksum_tail = if self.checksum_seed.is_some() { 12 } else { 0 };
+        let mut buf = vec![0u8; bs];
+        put_u32(&mut buf, 0, dot_ino);
+        put_u16(&mut buf, 4, 12);
+        if self.has_filetype {
+            buf[6] = 1;
+            buf[7] = FT_DIR;
+        } else {
+            put_u16(&mut buf, 6, 1);
+        }
+        buf[8] = b'.';
+        put_u32(&mut buf, 12, dotdot_ino);
+        let usable = bs - checksum_tail;
+        put_u16(&mut buf, 16, (usable - 12) as u16);
+        if self.has_filetype {
+            buf[18] = 2;
+            buf[19] = FT_DIR;
+        } else {
+            put_u16(&mut buf, 18, 2);
+        }
+        buf[20] = b'.';
+        buf[21] = b'.';
+        if checksum_tail != 0 {
+            put_dir_tail(&mut buf, usable);
+        }
+        self.write_dir_block(inode.ino, block, &mut buf)?;
+        inode.flags &= !EXT4_INDEX_FL;
+        self.write_inode(inode)?;
         Ok(())
     }
 
@@ -2688,8 +2822,8 @@ impl Ext4 {
     /// one.  Returns the removed inode number.
     fn dir_remove(&mut self, dir_ino: u32, name: &[u8]) -> Result<u32, Error> {
         let mut inode = self.read_inode(dir_ino)?;
+        self.linearize_dir(&mut inode)?;
         let bs = self.block_size as usize;
-        let checksum_tail = if self.checksum_seed.is_some() { 12 } else { 0 };
         let nblocks = inode.size.div_ceil(self.block_size as u64);
         let mut buf = vec![0u8; bs];
         for logical in 0..nblocks {
@@ -2736,12 +2870,11 @@ impl Ext4 {
                         return Ok(removed);
                     }
                 }
-                if ino != 0 {
-                    prev = Some(off);
-                }
+                // Every record is contiguous, so the immediately previous
+                // record (live or deleted) is the only safe merge target.
+                prev = Some(off);
                 off += rec_len;
             }
-            let _ = checksum_tail;
         }
         Err(Error::NotFound)
     }
@@ -2911,62 +3044,158 @@ impl Ext4 {
     }
 
     fn write_extent_tree(&mut self, inode: &mut Inode, items: &[ExtentItem]) -> Result<(), Error> {
+        // The tree is about to be rebuilt; a cached leaf may be freed or
+        // rewritten below.
+        self.leaf_block = None;
         let max_root = self.extent_node_capacity();
-        let max_leaf = self.extent_leaf_capacity();
-        let mut inode_raw = self.read_inode_raw(inode.ino)?;
-        if items.len() <= max_root {
-            // Depth 0: everything in i_block.  Free any old tree blocks.
-            let old_children = self.extent_tree_blocks(inode)?;
-            let mut buf = [0u8; I_BLOCK_BYTES];
-            write_extent_header(&mut buf, items.len() as u16, max_root as u16, 0);
-            for (i, item) in items.iter().enumerate() {
-                write_extent_entry(&mut buf, EXT_HEADER + i * EXT_ENTRY, item);
+        let max_node = self.extent_leaf_capacity();
+        let sectors = (self.block_size / 512) as u64;
+        let inode_raw = self.read_inode_raw(inode.ino)?;
+        let old_children = self.extent_tree_blocks(inode)?;
+
+        // Plan the height before allocating anything: a tree whose extents fit
+        // in the inode root is depth 0.  Building a leaf for them is valid but
+        // non-canonical (e2fsck's "extent tree could be shorter") and wastes a
+        // block.  Otherwise leaves hold `max_node` extents, each index level
+        // groups `max_node` children, and the inode root holds `max_root`.
+        let depth = if items.len() <= max_root {
+            0u16
+        } else {
+            let leaf_count = items.len().div_ceil(max_node);
+            let mut levels = 0usize;
+            let mut count = leaf_count;
+            while count > max_root {
+                count = count.div_ceil(max_node);
+                levels += 1;
+                if levels >= EXT_MAX_DEPTH as usize {
+                    return Err(Error::TooLarge);
+                }
             }
-            inode.i_block = buf;
-            for child in old_children {
-                self.pending_free_blocks.push(child);
-            }
-            self.write_inode(inode)?;
-            return Ok(());
-        }
-        // Depth 1: root index entries point at leaf blocks.  When a leaf is
-        // full the root is rebuilt with one index per leaf; when the root
-        // itself overflows, a third level is added.
-        let leaves: Vec<&[ExtentItem]> = items.chunks(max_leaf).collect();
-        let root_capacity = max_root;
-        if leaves.len() <= root_capacity {
-            let old_children = self.extent_tree_blocks(inode)?;
-            let mut children = Vec::new();
-            for chunk in leaves {
-                let block = self.alloc_block(self.group_of_block(
-                    chunk[0].physical,
-                ))?;
-                let mut buf = vec![0u8; self.block_size as usize];
-                write_extent_header(&mut buf, chunk.len() as u16, max_leaf as u16, 0);
+            (levels + 1) as u16
+        };
+
+        let mut allocated: Vec<u64> = Vec::new();
+        let mut children: Vec<(u32, u64)> = Vec::new();
+
+        if depth == 0 {
+            // Everything fits in i_block.
+        } else {
+            // Leaves.
+            for chunk in items.chunks(max_node) {
+                let hint = self.group_of_block(chunk[0].physical);
+                let block = match self.alloc_block(hint) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for b in allocated {
+                            let _ = self.free_block(b);
+                        }
+                        return Err(e);
+                    }
+                };
+                allocated.push(block);
+                let bs = self.block_size as usize;
+                let mut buf = vec![0u8; bs];
+                write_extent_header(&mut buf, chunk.len() as u16, max_node as u16, 0);
                 for (i, item) in chunk.iter().enumerate() {
                     write_extent_entry(&mut buf, EXT_HEADER + i * EXT_ENTRY, item);
                 }
                 if let Some(crc) = self.extent_block_checksum(inode.ino, &inode_raw, &buf) {
-                    let bs = self.block_size as usize;
                     buf[bs - 4..].copy_from_slice(&crc.to_le_bytes());
                 }
-                self.write_block(block, &buf)?;
+                if let Err(e) = self.write_block(block, &buf) {
+                    for b in allocated {
+                        let _ = self.free_block(b);
+                    }
+                    return Err(e);
+                }
                 children.push((chunk[0].logical as u32, block));
             }
-            let mut buf = [0u8; I_BLOCK_BYTES];
-            write_extent_header(&mut buf, children.len() as u16, max_root as u16, 1);
-            for (i, &(logical, block)) in children.iter().enumerate() {
-                write_extent_index(&mut buf, EXT_HEADER + i * EXT_ENTRY, logical, block);
+            // Index levels, bottom-up.  `level` is the depth of the index
+            // blocks written in this pass.
+            let mut level = 1u16;
+            while children.len() > max_root {
+                let mut next: Vec<(u32, u64)> = Vec::new();
+                for group in children.chunks(max_node) {
+                    let hint = self.group_of_block(group[0].1);
+                    let block = match self.alloc_block(hint) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            for b in allocated {
+                                let _ = self.free_block(b);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    allocated.push(block);
+                    let bs = self.block_size as usize;
+                    let mut buf = vec![0u8; bs];
+                    write_extent_header(&mut buf, group.len() as u16, max_node as u16, level);
+                    for (i, &(logical, child)) in group.iter().enumerate() {
+                        write_extent_index(
+                            &mut buf,
+                            EXT_HEADER + i * EXT_ENTRY,
+                            logical,
+                            child,
+                        );
+                    }
+                    if let Some(crc) =
+                        self.extent_block_checksum(inode.ino, &inode_raw, &buf)
+                    {
+                        buf[bs - 4..].copy_from_slice(&crc.to_le_bytes());
+                    }
+                    if let Err(e) = self.write_block(block, &buf) {
+                        for b in allocated {
+                            let _ = self.free_block(b);
+                        }
+                        return Err(e);
+                    }
+                    next.push((group[0].0, block));
+                }
+                children = next;
+                level += 1;
             }
-            inode.i_block = buf;
-            inode.flags |= EXT4_EXTENTS_FL;
-            for child in old_children {
-                self.pending_free_blocks.push(child);
-            }
-            self.write_inode(inode)?;
-            return Ok(());
+            debug_assert!(level == depth);
         }
-        Err(Error::TooLarge)
+
+        let mut buf = [0u8; I_BLOCK_BYTES];
+        // A depth-0 tree stores the extents themselves in `i_block`; deeper
+        // trees store one index entry per child.  The header count must match.
+        let root_entries = if depth == 0 {
+            items.len()
+        } else {
+            children.len()
+        };
+        write_extent_header(&mut buf, root_entries as u16, max_root as u16, depth);
+        for (i, &(logical, block)) in children.iter().enumerate() {
+            write_extent_index(&mut buf, EXT_HEADER + i * EXT_ENTRY, logical, block);
+        }
+        if depth == 0 {
+            for (i, item) in items.iter().enumerate() {
+                write_extent_entry(&mut buf, EXT_HEADER + i * EXT_ENTRY, item);
+            }
+        }
+        inode.i_block = buf;
+        inode.flags |= EXT4_EXTENTS_FL;
+
+        // i_blocks counts data and index blocks; the caller adds the data
+        // blocks it inserted, so only the tree delta is applied here.
+        let old_tree = old_children.len() as u64;
+        let new_tree = allocated.len() as u64;
+        if new_tree >= old_tree {
+            inode.blocks = inode
+                .blocks
+                .saturating_add((new_tree - old_tree) * sectors);
+        } else {
+            inode.blocks = inode
+                .blocks
+                .saturating_sub((old_tree - new_tree) * sectors);
+        }
+
+        self.write_inode(inode)?;
+        for child in old_children {
+            self.pending_free_blocks.push(child);
+        }
+        Ok(())
     }
 
     /// Physical blocks used by the inode's extent tree indices (not data).
@@ -2974,12 +3203,31 @@ impl Ext4 {
         let mut out = Vec::new();
         let root = inode.i_block;
         let (entries, _, depth) = extent_header(&root)?;
+        if depth > EXT_MAX_DEPTH {
+            return Err(Error::Corrupt);
+        }
+        self.collect_extent_index_blocks(&root, entries, depth, &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_extent_index_blocks(
+        &mut self,
+        node: &[u8],
+        entries: u16,
+        depth: u16,
+        out: &mut Vec<u64>,
+    ) -> Result<(), Error> {
         if depth == 0 {
-            return Ok(out);
+            return Ok(());
+        }
+        let capacity = (node.len() - EXT_HEADER) / EXT_ENTRY;
+        if entries as usize > capacity {
+            return Err(Error::Corrupt);
         }
         for i in 0..entries as usize {
             let off = EXT_HEADER + i * EXT_ENTRY;
-            let child = (get_u32(&root, off + 4) as u64) | ((get_u16(&root, off + 8) as u64) << 32);
+            let child =
+                (get_u32(node, off + 4) as u64) | ((get_u16(node, off + 8) as u64) << 32);
             if child == 0 || child >= self.blocks_count {
                 return Err(Error::Corrupt);
             }
@@ -2990,18 +3238,10 @@ impl Ext4 {
                 if d2 + 1 != depth {
                     return Err(Error::Corrupt);
                 }
-                for j in 0..e2 as usize {
-                    let o2 = EXT_HEADER + j * EXT_ENTRY;
-                    let c2 = (get_u32(&data, o2 + 4) as u64)
-                        | ((get_u16(&data, o2 + 8) as u64) << 32);
-                    if c2 == 0 || c2 >= self.blocks_count {
-                        return Err(Error::Corrupt);
-                    }
-                    out.push(c2);
-                }
+                self.collect_extent_index_blocks(&data, e2, d2, out)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     // -- block mapping: classic indirect map -------------------------------
@@ -3017,76 +3257,54 @@ impl Ext4 {
         if ptrs == 0 {
             return Err(Error::Corrupt);
         }
+        let sectors = (self.block_size / 512) as u64;
         let hint = self.group_of_block(physical);
-        let mut raw = self.read_inode_raw(inode.ino)?;
         if logical < 12 {
             let off = logical as usize * 4;
-            let old = get_u32(&raw, INODE_BLOCK + off);
-            if old != 0 {
-                self.pending_free_blocks.push(old as u64);
+            if get_u32(&inode.i_block, off) != 0 {
+                return Err(Error::Corrupt);
             }
-            put_u32(&mut raw, INODE_BLOCK + off, physical as u32);
-            inode.i_block[off..off + 4].copy_from_slice(&physical.to_le_bytes()[..4]);
-            let off = self.inode_offset(inode.ino)?;
-            let isz = self.inode_size as usize;
-            let copy = raw[..isz].to_vec();
-            self.write_bytes(off, &copy)?;
+            put_u32(&mut inode.i_block, off, physical as u32);
+            self.write_inode(inode)?;
             return Ok(());
         }
-        let (levels, mut indices) = indirect_path(logical - 12, ptrs)?;
+        let (levels, indices) = indirect_path(logical - 12, ptrs)?;
         // Walk from the inode root pointer, allocating missing indirect blocks.
+        // The root pointer is made durable before any child that needs it, and
+        // each newly allocated index block is counted in i_blocks.
         let root_index = 12 + levels - 1;
-        let mut block = get_u32(&raw, INODE_BLOCK + root_index * 4) as u64;
-        let mut created = Vec::new();
+        let mut block = get_u32(&inode.i_block, root_index * 4) as u64;
+        if block == 0 {
+            block = self.alloc_block(hint)?;
+            put_u32(&mut inode.i_block, root_index * 4, block as u32);
+            inode.blocks = inode.blocks.saturating_add(sectors);
+            self.write_inode(inode)?;
+        }
         for level in 0..levels {
-            let index = indices[level];
-            if block == 0 {
-                block = self.alloc_block(hint)?;
-                created.push(block);
-                if level == 0 {
-                    put_u32(&mut raw, INODE_BLOCK + root_index * 4, block as u32);
-                } else {
-                    // Write the parent's pointer to this new child.
-                    let parent = created[level - 1];
-                    let mut pb = self.read_block(parent)?;
-                    put_u32(&mut pb, indices[level - 1] as usize * 4, block as u32);
-                    self.write_block(parent, &pb)?;
-                }
-            }
-            if block >= self.blocks_count {
+            if block == 0 || block >= self.blocks_count {
                 return Err(Error::Corrupt);
             }
             let mut data = self.read_block(block)?;
+            let index = indices[level] as usize;
             if level + 1 == levels {
-                let old = get_u32(&data, index as usize * 4);
-                if old != 0 {
-                    self.pending_free_blocks.push(old as u64);
+                if get_u32(&data, index * 4) != 0 {
+                    return Err(Error::Corrupt);
                 }
-                put_u32(&mut data, index as usize * 4, physical as u32);
+                put_u32(&mut data, index * 4, physical as u32);
                 self.write_block(block, &data)?;
-                if !created.is_empty() {
-                    let off = self.inode_offset(inode.ino)?;
-                    let isz = self.inode_size as usize;
-                    let copy = raw[..isz].to_vec();
-                    self.write_bytes(off, &copy)?;
-                }
-                for i in 0..12 {
-                    inode.i_block[i * 4..i * 4 + 4]
-                        .copy_from_slice(&raw[INODE_BLOCK + i * 4..INODE_BLOCK + i * 4 + 4]);
-                }
                 return Ok(());
             }
-            let next = get_u32(&data, index as usize * 4) as u64;
+            let next = get_u32(&data, index * 4) as u64;
             if next == 0 {
                 let new = self.alloc_block(hint)?;
-                created.push(new);
-                put_u32(&mut data, index as usize * 4, new as u32);
+                put_u32(&mut data, index * 4, new as u32);
                 self.write_block(block, &data)?;
+                inode.blocks = inode.blocks.saturating_add(sectors);
+                self.write_inode(inode)?;
                 block = new;
             } else {
                 block = next;
             }
-            indices[level + 1] = indices[level + 1];
         }
         Err(Error::Corrupt)
     }
@@ -3094,11 +3312,11 @@ impl Ext4 {
     // -- truncate ----------------------------------------------------------
 
     /// Free every data block from `keep_blocks` (logical) onward and drop the
-    /// mapping.  `truncate` then rewrites the inode.
+    /// mapping.  `truncate` then rewrites the inode; freeing is deferred until
+    /// the inode that referenced those blocks is durable.
     fn truncate_blocks(&mut self, inode: &mut Inode, keep_blocks: u64) -> Result<(), Error> {
         if inode.flags & EXT4_EXTENTS_FL != 0 {
             let items = self.extent_items(inode)?;
-            let tree = self.extent_tree_blocks(inode)?;
             let mut keep = Vec::new();
             for item in items {
                 let last = item.logical + item.len as u64;
@@ -3119,31 +3337,19 @@ impl Ext4 {
                     keep.push(item);
                 }
             }
-            for b in tree {
-                self.pending_free_blocks.push(b);
-            }
-            let mut buf = [0u8; I_BLOCK_BYTES];
-            if keep.len() <= self.extent_node_capacity() {
-                write_extent_header(&mut buf, keep.len() as u16, self.extent_node_capacity() as u16, 0);
-                for (i, item) in keep.iter().enumerate() {
-                    write_extent_entry(&mut buf, EXT_HEADER + i * EXT_ENTRY, item);
-                }
-                inode.i_block = buf;
-                inode.flags |= EXT4_EXTENTS_FL;
-                self.write_inode(inode)?;
-            } else {
-                self.write_extent_tree(inode, &keep)?;
-            }
+            // `write_extent_tree` frees the old index blocks itself and keeps
+            // the tree component of i_blocks accurate.
+            self.write_extent_tree(inode, &keep)?;
         } else {
             let bs = self.block_size as u64;
             let ptrs = bs / 4;
-            let mut raw = self.read_inode_raw(inode.ino)?;
             for i in 0..12usize {
                 if (i as u64) >= keep_blocks {
-                    let b = get_u32(&raw, INODE_BLOCK + i * 4);
+                    let off = i * 4;
+                    let b = get_u32(&inode.i_block, off);
                     if b != 0 {
                         self.pending_free_blocks.push(b as u64);
-                        put_u32(&mut raw, INODE_BLOCK + i * 4, 0);
+                        put_u32(&mut inode.i_block, off, 0);
                     }
                 }
             }
@@ -3166,35 +3372,75 @@ impl Ext4 {
                     } else {
                         ptrs * ptrs * ptrs
                     };
+                    let off = root_index * 4;
+                    let root = get_u32(&inode.i_block, off) as u64;
                     if keep_blocks <= start {
-                        let root = get_u32(&raw, INODE_BLOCK + root_index * 4) as u64;
                         if root != 0 {
                             self.free_indirect_tree(root, level)?;
-                            put_u32(&mut raw, INODE_BLOCK + root_index * 4, 0);
+                            put_u32(&mut inode.i_block, off, 0);
                         }
-                    } else if keep_blocks < start + span {
-                        let root = get_u32(&raw, INODE_BLOCK + root_index * 4) as u64;
-                        if root != 0 {
-                            let keep_local = keep_blocks - start;
-                            let freed =
-                                self.trim_indirect_tree(root, level, keep_local)?;
-                            for b in freed {
-                                self.pending_free_blocks.push(b);
-                            }
+                    } else if keep_blocks < start + span && root != 0 {
+                        let keep_local = keep_blocks - start;
+                        let freed = self.trim_indirect_tree(root, level, keep_local)?;
+                        for b in freed {
+                            self.pending_free_blocks.push(b);
                         }
                     }
                 }
             }
-            let off = self.inode_offset(inode.ino)?;
-            let isz = self.inode_size as usize;
-            let copy = raw[..isz].to_vec();
-            self.write_bytes(off, &copy)?;
-            for i in 0..12usize {
-                inode.i_block[i * 4..i * 4 + 4]
-                    .copy_from_slice(&raw[INODE_BLOCK + i * 4..INODE_BLOCK + i * 4 + 4]);
-            }
         }
         Ok(())
+    }
+
+    /// Total allocated blocks (data + index) described by the inode, in
+    /// 512-byte units, computed from the on-disk mapping rather than from a
+    /// running counter.
+    fn mapped_blocks(&mut self, inode: &Inode) -> Result<u64, Error> {
+        let sectors = (self.block_size / 512) as u64;
+        let mut blocks = 0u64;
+        if inode.flags & EXT4_EXTENTS_FL != 0 {
+            for item in self.extent_items(inode)? {
+                blocks += item.len as u64;
+            }
+            blocks += self.extent_tree_blocks(inode)?.len() as u64;
+        } else {
+            for i in 0..12usize {
+                if get_u32(&inode.i_block, i * 4) != 0 {
+                    blocks += 1;
+                }
+            }
+            for level in 1..=3usize {
+                let root = get_u32(&inode.i_block, (12 + level - 1) * 4) as u64;
+                if root != 0 {
+                    blocks += self.count_indirect_tree(root, level)?;
+                }
+            }
+        }
+        Ok(blocks * sectors)
+    }
+
+    /// Number of blocks in an indirect subtree rooted at `block`, including
+    /// the index block itself.  `level` is the number of pointer levels below
+    /// (1 = pointers to data blocks).
+    fn count_indirect_tree(&mut self, block: u64, level: usize) -> Result<u64, Error> {
+        if block == 0 || block >= self.blocks_count {
+            return Err(Error::Corrupt);
+        }
+        let data = self.read_block(block)?;
+        let ptrs = self.block_size as usize / 4;
+        let mut count = 1u64;
+        for i in 0..ptrs {
+            let child = get_u32(&data, i * 4) as u64;
+            if child == 0 {
+                continue;
+            }
+            if level == 1 {
+                count += 1;
+            } else {
+                count += self.count_indirect_tree(child, level - 1)?;
+            }
+        }
+        Ok(count)
     }
 
     /// Free an indirect subtree rooted at `block`, including the root block
@@ -3287,7 +3533,7 @@ impl Ext4 {
     /// Write `data` at `offset`, extending the file and filling holes with
     /// zero blocks.  Returns the number of bytes written.
     pub fn write_at(&mut self, id: FileId, offset: u64, data: &[u8]) -> Result<usize, Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -3311,26 +3557,64 @@ impl Ext4 {
             return Err(Error::TooLarge);
         }
         let mut done = 0usize;
+        // Zero the stale tail of the block that held the old EOF: bytes
+        // between the old size and the new write are part of the file once
+        // the size grows and must read as zeros.
+        if offset > inode.size && inode.size % bs != 0 {
+            if let Some(b) = self.map_logical(&inode, inode.size / bs)? {
+                let mut buf = self.read_block(b)?;
+                for x in &mut buf[(inode.size % bs) as usize..] {
+                    *x = 0;
+                }
+                self.write_block(b, &buf)?;
+            }
+        }
+        let mut error: Option<Error> = None;
         while done < data.len() {
             let pos = offset + done as u64;
             let logical = pos / bs;
             let within = (pos % bs) as usize;
             let take = ((bs - within as u64) as usize).min(data.len() - done);
-            let block = match self.map_logical(&inode, logical)? {
+            let existing = self.map_logical(&inode, logical)?;
+            let block = match existing {
                 Some(b) => b,
                 None => {
                     let hint = self
                         .map_logical(&inode, logical.saturating_sub(1))?
                         .map(|b| self.group_of_block(b))
                         .unwrap_or_else(|| self.group_of_block(self.first_data_block as u64));
-                    let b = self.alloc_block(hint)?;
-                    // `alloc_block` zeroed it; insert the mapping and write
-                    // the inode so a crash cannot leave an allocated block
-                    // that no inode claims.
-                    self.map_insert(&mut inode, logical, b, 1)?;
-                    inode.blocks += (self.block_size / 512) as u64;
-                    inode.size = inode.size.max((logical + 1) * bs);
-                    b
+                    let b = match self.alloc_block(hint) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    };
+                    // Write the data before the inode points at the block; a
+                    // crash can leak the allocation but never exposes a live
+                    // pointer to unwritten bytes.
+                    let mut buf = vec![0u8; bs as usize];
+                    buf[within..within + take].copy_from_slice(&data[done..done + take]);
+                    if let Err(e) = self.write_block(b, &buf) {
+                        let _ = self.free_block(b);
+                        error = Some(e);
+                        break;
+                    }
+                    let old_size = inode.size;
+                    let old_blocks = inode.blocks;
+                    inode.size = inode.size.max(pos + take as u64);
+                    inode.blocks = inode
+                        .blocks
+                        .saturating_add((self.block_size / 512) as u64);
+                    if let Err(e) = self.map_insert(&mut inode, logical, b, 1) {
+                        inode.size = old_size;
+                        inode.blocks = old_blocks;
+                        let _ = self.free_block(b);
+                        error = Some(e);
+                        break;
+                    }
+                    done += take;
+                    continue;
                 }
             };
             if within == 0 && take == self.block_size as usize {
@@ -3340,10 +3624,8 @@ impl Ext4 {
                 buf[within..within + take].copy_from_slice(&data[done..done + take]);
                 self.write_block(block, &buf)?;
             }
+            inode.size = inode.size.max(pos + take as u64);
             done += take;
-        }
-        if end > inode.size {
-            inode.size = end;
         }
         inode.mtime = Self::now_secs();
         inode.ctime = inode.mtime;
@@ -3355,7 +3637,10 @@ impl Ext4 {
         if !self.pending_free_blocks.is_empty() {
             self.commit_metadata()?;
         }
-        Ok(data.len())
+        match error {
+            Some(e) => Err(e),
+            None => Ok(data.len()),
+        }
     }
 
     /// Truncate to `size`.  Shrinking frees the tail (including a partial
@@ -3363,7 +3648,7 @@ impl Ext4 {
     /// updated before the freed blocks are returned to the bitmap, so a
     /// crash leaks blocks instead of freeing a live one.
     pub fn truncate(&mut self, id: FileId, size: u64) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let mut inode = self.read_inode(id.0)?;
         if inode.is_dir() {
             return Err(Error::IsDirectory);
@@ -3395,24 +3680,10 @@ impl Ext4 {
                     self.write_block(block, &buf)?;
                 }
             }
-            // Recompute the block count from the surviving mapping.
-            let mut blocks = 0u64;
-            let mut logical = 0u64;
-            while logical < keep {
-                if self.map_logical(&inode, logical)?.is_some() {
-                    blocks += 1;
-                }
-                logical += 1;
-            }
-            if inode.flags & EXT4_EXTENTS_FL != 0 {
-                // Extent length in blocks is i_blocks/2 at 4 KiB; recompute.
-                let mut total = 0u64;
-                for item in self.extent_items(&inode)? {
-                    total += item.len as u64;
-                }
-                blocks = total;
-            }
-            inode.blocks = blocks * (self.block_size / 512) as u64;
+            // Recompute i_blocks from the surviving data *and* the index
+            // blocks that still describe it; e2fsck compares the field to the
+            // whole tree, not just the data extents.
+            inode.blocks = self.mapped_blocks(&inode)?;
         } else if size > inode.size {
             // A sparse extension: no blocks are allocated here.
         }
@@ -3438,7 +3709,7 @@ impl Ext4 {
         uid: u32,
         gid: u32,
     ) -> Result<FileId, Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         if name.is_empty() || name.len() > DIR_MAX_NAME || name.contains(&b'/') || name.contains(&0)
         {
             return Err(Error::InvalidName);
@@ -3456,13 +3727,13 @@ impl Ext4 {
         }
         let ino = self.alloc_inode(is_dir)?;
         let now = Self::now_secs();
-        let mut raw = [0u8; INODE_MAX_SIZE];
         let isz = self.inode_size as usize;
+        let mut raw = [0u8; INODE_MAX_SIZE];
         let full_mode = if is_dir { mode | S_IFDIR } else { mode | S_IFREG };
         put_u16(&mut raw, INODE_MODE, full_mode);
         put_u16(&mut raw, INODE_UID_LO, uid as u16);
         put_u16(&mut raw, INODE_GID_LO, gid as u16);
-        if self.rev_level >= 1 && isz >= INODE_UID_HI + 2 {
+        if self.inode_size > 128 {
             put_u16(&mut raw, INODE_UID_HI, (uid >> 16) as u16);
             put_u16(&mut raw, INODE_GID_HI, (gid >> 16) as u16);
         }
@@ -3475,16 +3746,34 @@ impl Ext4 {
         if isz >= 0x84 {
             put_u16(&mut raw, INODE_EXTRA_ISIZE, (isz - INODE_MIN_SIZE).min(32) as u16);
         }
-        if is_dir || self.has_extents {
+        if self.has_extents {
+            // An empty inode must still carry a valid extent header: e2fsck
+            // rejects `EXTENTS_FL` with an all-zero i_block as a corrupt
+            // extent header even when the file has no data.
             put_u32(&mut raw, INODE_FLAGS, EXT4_EXTENTS_FL);
+            let max_root = self.extent_node_capacity() as u16;
+            write_extent_header(&mut raw[INODE_BLOCK..], 0, max_root, 0);
         }
         self.apply_inode_checksum(ino, &mut raw);
         let off = self.inode_offset(ino)?;
-        self.write_bytes(off, &raw[..isz])?;
+        if let Err(e) = self.write_bytes(off, &raw[..isz]) {
+            self.rollback_new_inode(ino, None, false);
+            return Err(e);
+        }
+
+        let mut dir_block = None;
         if is_dir {
-            // A fresh directory: `.` and `..` in one block.
+            // A fresh directory: `.` and `..` in one block.  The block is
+            // written before the inode points at it.
             let hint = self.group_of_block(parent_inode.i_block_physical_or(0));
-            let block = self.alloc_block(hint)?;
+            let block = match self.alloc_block(hint) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.rollback_new_inode(ino, None, true);
+                    return Err(e);
+                }
+            };
+            dir_block = Some(block);
             let mut buf = vec![0u8; self.block_size as usize];
             let bs = self.block_size as usize;
             let checksum_tail = if self.checksum_seed.is_some() { 12 } else { 0 };
@@ -3509,21 +3798,34 @@ impl Ext4 {
             buf[20] = b'.';
             buf[21] = b'.';
             if checksum_tail != 0 {
-                put_u32(&mut buf, usable, 0);
-                put_u16(&mut buf, usable + 4, 12);
-                buf[usable + 6] = 0;
+                put_dir_tail(&mut buf, usable);
             }
             if let Some(crc) = self.dir_block_checksum(ino, &raw, &buf) {
                 buf[bs - 4..].copy_from_slice(&crc.to_le_bytes());
             }
-            let mut inode = self.read_inode(ino)?;
-            self.map_insert(&mut inode, 0, block, 1)?;
+            if let Err(e) = self.write_block(block, &buf) {
+                self.rollback_new_inode(ino, dir_block, true);
+                return Err(e);
+            }
+            let mut inode = match self.read_inode(ino) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.rollback_new_inode(ino, dir_block, true);
+                    return Err(e);
+                }
+            };
             inode.size = self.block_size as u64;
             inode.blocks = (self.block_size / 512) as u64;
-            self.write_inode(&inode)?;
-            self.write_block(block, &buf)?;
+            if let Err(e) = self.map_insert(&mut inode, 0, block, 1) {
+                self.rollback_new_inode(ino, dir_block, true);
+                return Err(e);
+            }
         }
-        self.dir_insert(parent.0, name, ino, if is_dir { FT_DIR } else { FT_REG })?;
+
+        if let Err(e) = self.dir_insert(parent.0, name, ino, if is_dir { FT_DIR } else { FT_REG }) {
+            self.rollback_new_inode(ino, dir_block, is_dir);
+            return Err(e);
+        }
         if is_dir {
             // `..` of the new directory points at the parent, which gains a
             // link from it.
@@ -3535,6 +3837,24 @@ impl Ext4 {
         self.commit_metadata()?;
         self.flush_pending_frees()?;
         Ok(FileId(ino))
+    }
+
+    /// Undo a partially created inode after a failed create: free the data
+    /// block it may own, zero the inode slot, and return both allocations to
+    /// the bitmaps so a clean image never carries an unreferenced inode.
+    fn rollback_new_inode(&mut self, ino: u32, block: Option<u64>, is_dir: bool) {
+        if let Some(b) = block {
+            let _ = self.free_block(b);
+        }
+        let isz = self.inode_size as usize;
+        let mut raw = [0u8; INODE_MAX_SIZE];
+        self.apply_inode_checksum(ino, &mut raw);
+        if let Ok(off) = self.inode_offset(ino) {
+            let _ = self.write_bytes(off, &raw[..isz]);
+        }
+        let _ = self.free_inode_raw(ino, is_dir);
+        let _ = self.commit_metadata();
+        let _ = self.flush_pending_frees();
     }
 
     /// Create a directory (`mkdir`).
@@ -3559,7 +3879,7 @@ impl Ext4 {
         uid: u32,
         gid: u32,
     ) -> Result<FileId, Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         if target.is_empty() || target.len() > SYMLINK_MAX as usize || target.contains(&0) {
             return Err(Error::InvalidName);
         }
@@ -3577,7 +3897,7 @@ impl Ext4 {
         put_u16(&mut raw, INODE_MODE, S_IFLNK | 0o777);
         put_u16(&mut raw, INODE_UID_LO, uid as u16);
         put_u16(&mut raw, INODE_GID_LO, gid as u16);
-        if self.rev_level >= 1 && isz >= INODE_UID_HI + 2 {
+        if self.inode_size > 128 {
             put_u16(&mut raw, INODE_UID_HI, (uid >> 16) as u16);
             put_u16(&mut raw, INODE_GID_HI, (gid >> 16) as u16);
         }
@@ -3589,26 +3909,66 @@ impl Ext4 {
         if isz >= 0x84 {
             put_u16(&mut raw, INODE_EXTRA_ISIZE, (isz - INODE_MIN_SIZE).min(32) as u16);
         }
-        let mut slow_block = None;
+        let mut slow_blocks: Vec<u64> = Vec::new();
         if target.len() as u64 <= FAST_SYMLINK_MAX {
             raw[INODE_BLOCK..INODE_BLOCK + target.len()].copy_from_slice(target);
         } else {
-            let block = self.alloc_block(self.group_of_block(parent_inode.i_block_physical_or(0)))?;
-            let mut buf = vec![0u8; self.block_size as usize];
-            buf[..target.len()].copy_from_slice(target);
-            self.write_block(block, &buf)?;
-            put_u32(&mut raw, INODE_BLOCK, block as u32);
-            put_u32(&mut raw, INODE_BLOCKS_LO, (self.block_size / 512) as u32);
-            slow_block = Some(block);
-            // A slow symlink is not extent-mapped in ext2/3/4; it always
-            // uses the classic direct pointer, so EXTENTS_FL stays clear.
+            // A slow symlink uses classic direct pointers even on an extents
+            // filesystem; up to 12 blocks (12 KiB at 1 KiB) cover SYMLINK_MAX.
+            let bs = self.block_size as usize;
+            let need = target.len().div_ceil(bs);
+            if need > 12 {
+                self.rollback_new_inode(ino, None, false);
+                return Err(Error::TooLarge);
+            }
+            let hint = self.group_of_block(parent_inode.i_block_physical_or(0));
+            for i in 0..need {
+                let block = match self.alloc_block(hint) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for b in slow_blocks {
+                            let _ = self.free_block(b);
+                        }
+                        self.rollback_new_inode(ino, None, false);
+                        return Err(e);
+                    }
+                };
+                slow_blocks.push(block);
+                let mut buf = vec![0u8; bs];
+                let start = i * bs;
+                let end = (start + bs).min(target.len());
+                buf[..end - start].copy_from_slice(&target[start..end]);
+                if let Err(e) = self.write_block(block, &buf) {
+                    for b in slow_blocks {
+                        let _ = self.free_block(b);
+                    }
+                    self.rollback_new_inode(ino, None, false);
+                    return Err(e);
+                }
+                put_u32(&mut raw, INODE_BLOCK + i * 4, block as u32);
+            }
+            put_u32(
+                &mut raw,
+                INODE_BLOCKS_LO,
+                (need * (self.block_size as usize / 512)) as u32,
+            );
         }
         self.apply_inode_checksum(ino, &mut raw);
         let off = self.inode_offset(ino)?;
-        let copy = raw[..isz].to_vec();
-        self.write_bytes(off, &copy)?;
-        let _ = slow_block;
-        self.dir_insert(parent.0, name, ino, FT_SYMLINK)?;
+        if let Err(e) = self.write_bytes(off, &raw[..isz]) {
+            for b in slow_blocks {
+                let _ = self.free_block(b);
+            }
+            self.rollback_new_inode(ino, None, false);
+            return Err(e);
+        }
+        if let Err(e) = self.dir_insert(parent.0, name, ino, FT_SYMLINK) {
+            for b in slow_blocks {
+                let _ = self.free_block(b);
+            }
+            self.rollback_new_inode(ino, None, false);
+            return Err(e);
+        }
         self.commit_metadata()?;
         self.flush_pending_frees()?;
         Ok(FileId(ino))
@@ -3617,7 +3977,7 @@ impl Ext4 {
     /// Remove a directory entry.  A regular file loses its last link and has
     /// its blocks released; an empty directory is removed by [`Self::rmdir`].
     pub fn unlink(&mut self, parent: FileId, name: &[u8]) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let entry = self
             .lookup(parent, name)?
             .ok_or(Error::NotFound)?;
@@ -3639,12 +3999,13 @@ impl Ext4 {
             let is_fast = inode.is_fast_symlink();
             if !is_fast {
                 self.truncate_blocks(&mut inode, 0)?;
+            } else {
+                inode.i_block = [0u8; I_BLOCK_BYTES];
             }
             inode.nlink = 0;
             inode.dtime = Self::now_secs();
             inode.size = 0;
             inode.blocks = 0;
-            inode.i_block = [0u8; I_BLOCK_BYTES];
             inode.mode = inode.mode & S_IFMT;
             self.write_inode(&inode)?;
             self.pending_free_inodes.push(inode.ino);
@@ -3659,17 +4020,17 @@ impl Ext4 {
 
     /// Remove an empty directory (`rmdir`).
     pub fn rmdir(&mut self, parent: FileId, name: &[u8]) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let entry = self.lookup(parent, name)?.ok_or(Error::NotFound)?;
         let mut inode = self.read_inode(entry.id.0)?;
         if !inode.is_dir() {
             return Err(Error::NotDirectory);
         }
+        // An indexed directory is converted to a linear one before the
+        // emptiness walk so a depth-0 htree cannot hide entries.
+        self.linearize_dir(&mut inode)?;
         if !self.dir_is_empty(entry.id)? {
             return Err(Error::NotEmpty);
-        }
-        if inode.nlink <= 2 {
-            // The parent's link from this directory disappears.
         }
         self.dir_remove(parent.0, name)?;
         self.truncate_blocks(&mut inode, 0)?;
@@ -3677,7 +4038,6 @@ impl Ext4 {
         inode.dtime = Self::now_secs();
         inode.size = 0;
         inode.blocks = 0;
-        inode.i_block = [0u8; I_BLOCK_BYTES];
         inode.mode = inode.mode & S_IFMT;
         self.write_inode(&inode)?;
         self.pending_free_inodes.push(inode.ino);
@@ -3705,7 +4065,7 @@ impl Ext4 {
         dst_parent: FileId,
         dst_name: &[u8],
     ) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         if dst_name.is_empty()
             || dst_name.len() > DIR_MAX_NAME
             || dst_name.contains(&b'/')
@@ -3734,6 +4094,7 @@ impl Ext4 {
         }
         // A directory destination must be empty to be replaced; a file
         // destination is unlinked first, exactly like the Linux VFS.
+        let mut replaced_dir = false;
         if let Some(d) = &dst {
             let d_inode = self.read_inode(d.id.0)?;
             if d_inode.is_dir() {
@@ -3744,6 +4105,7 @@ impl Ext4 {
                     return Err(Error::NotEmpty);
                 }
                 self.rmdir(dst_parent, dst_name)?;
+                replaced_dir = true;
             } else {
                 if src_inode.is_dir() {
                     return Err(Error::NotDirectory);
@@ -3753,19 +4115,38 @@ impl Ext4 {
         }
         self.dir_insert(dst_parent.0, dst_name, src.id.0, src.file_type)?;
         self.dir_remove(src_parent.0, src_name)?;
-        if src_inode.is_dir() && src_parent.0 != dst_parent.0 {
-            // The moved directory's `..` and both parents' link counts change.
-            self.update_dotdot(src.id.0, dst_parent.0)?;
-            let mut sp = self.read_inode(src_parent.0)?;
-            sp.nlink = sp.nlink.saturating_sub(1);
-            sp.mtime = Self::now_secs();
-            sp.ctime = sp.mtime;
-            self.write_inode(&sp)?;
-            let mut dp = self.read_inode(dst_parent.0)?;
-            dp.nlink = dp.nlink.saturating_add(1);
-            dp.mtime = Self::now_secs();
-            dp.ctime = dp.mtime;
-            self.write_inode(&dp)?;
+        if src_inode.is_dir() {
+            if src_parent.0 != dst_parent.0 {
+                // The moved directory's `..` and both parents' link counts
+                // change.
+                self.update_dotdot(src.id.0, dst_parent.0)?;
+                let mut sp = self.read_inode(src_parent.0)?;
+                sp.nlink = sp.nlink.saturating_sub(1);
+                sp.mtime = Self::now_secs();
+                sp.ctime = sp.mtime;
+                self.write_inode(&sp)?;
+                let mut dp = self.read_inode(dst_parent.0)?;
+                dp.nlink = dp.nlink.saturating_add(1);
+                dp.mtime = Self::now_secs();
+                dp.ctime = dp.mtime;
+                self.write_inode(&dp)?;
+            } else if replaced_dir {
+                // The destination directory was removed from the same parent
+                // and the source directory takes its place, so the parent
+                // regains the `..` link it lost in rmdir.
+                let mut dp = self.read_inode(dst_parent.0)?;
+                dp.nlink = dp.nlink.saturating_add(1);
+                dp.mtime = Self::now_secs();
+                dp.ctime = dp.mtime;
+                self.write_inode(&dp)?;
+            }
+            let mut moved = self.read_inode(src.id.0)?;
+            moved.ctime = Self::now_secs();
+            self.write_inode(&moved)?;
+        } else {
+            let mut moved = self.read_inode(src.id.0)?;
+            moved.ctime = Self::now_secs();
+            self.write_inode(&moved)?;
         }
         self.commit_metadata()?;
         self.flush_pending_frees()?;
@@ -3774,7 +4155,7 @@ impl Ext4 {
 
     fn is_descendant(&mut self, candidate: u32, ancestor: u32) -> Result<bool, Error> {
         let mut cur = candidate;
-        for _ in 0..64 {
+        for _ in 0..4096 {
             if cur == ancestor {
                 return Ok(true);
             }
@@ -3820,7 +4201,8 @@ impl Ext4 {
     }
 
     fn update_dotdot(&mut self, dir: u32, new_parent: u32) -> Result<(), Error> {
-        let inode = self.read_inode(dir)?;
+        let mut inode = self.read_inode(dir)?;
+        self.linearize_dir(&mut inode)?;
         let Some(block) = self.map_logical(&inode, 0)? else {
             return Err(Error::Corrupt);
         };
@@ -3841,6 +4223,8 @@ impl Ext4 {
             if ino != 0 && name_len == 2 && &data[off + 8..off + 10] == b".." {
                 put_u32(&mut data, off, new_parent);
                 self.write_dir_block(dir, block, &mut data)?;
+                inode.ctime = Self::now_secs();
+                self.write_inode(&inode)?;
                 return Ok(());
             }
             off += rec_len;
@@ -3850,7 +4234,7 @@ impl Ext4 {
 
     /// Create a hard link to an existing non-directory inode.
     pub fn link(&mut self, parent: FileId, name: &[u8], target: FileId) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let mut inode = self.read_inode(target.0)?;
         if inode.is_dir() {
             return Err(Error::ReadOnly);
@@ -3873,7 +4257,7 @@ impl Ext4 {
     /// Change mode/ownership.  A full on-disk inode rewrite keeps the
     /// checksum valid; the type bits are preserved.
     pub fn set_meta(&mut self, id: FileId, mode: u16, uid: u32, gid: u32) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let mut inode = self.read_inode(id.0)?;
         inode.mode = (inode.mode & S_IFMT) | (mode & 0o7777);
         inode.uid = uid;
@@ -3891,7 +4275,7 @@ impl Ext4 {
         atime: Option<u32>,
         mtime: Option<u32>,
     ) -> Result<(), Error> {
-        self.require_writable()?;
+        self.begin_mutation()?;
         let mut inode = self.read_inode(id.0)?;
         if let Some(t) = atime {
             inode.atime = t;
@@ -3905,14 +4289,23 @@ impl Ext4 {
         Ok(())
     }
 
-    /// `fsync`/`syncfs`: every mutation already committed, so this is a
-    /// device flush for durability, not a write-back of cached state.
+    /// `fsync`/`syncfs`: every mutation already committed its data and
+    /// metadata; flush the pending frees and record the volume clean.  The
+    /// clean bit is truthful because nothing is in flight after this call;
+    /// the next mutation clears it again before changing anything.
     pub fn sync(&mut self) -> Result<(), Error> {
         if !self.rw {
             return Ok(());
         }
+        if self.write_failed {
+            return Err(Error::Io);
+        }
         self.store_block_bitmap()?;
         self.store_inode_bitmap()?;
+        self.flush_pending_frees()?;
+        let now = Self::now_secs();
+        self.last_write = now;
+        self.state |= 0x1;
         self.commit_metadata()
     }
 
@@ -3922,6 +4315,9 @@ impl Ext4 {
     pub fn unmount(&mut self) -> Result<(), Error> {
         if !self.rw {
             return Ok(());
+        }
+        if self.write_failed {
+            return Err(Error::Io);
         }
         self.store_block_bitmap()?;
         self.store_inode_bitmap()?;
@@ -4143,6 +4539,17 @@ fn put_u16(buf: &mut [u8], off: usize, value: u16) {
 
 fn put_u32(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Write the metadata-checksum tail record at `off` (the last 12 bytes of a
+/// checksummed directory block).  e2fsck identifies it by `det_reserved_ft ==
+/// EXT4_FT_DIR_CSUM`; a zero file type makes it report "directory has no
+/// checksum".
+fn put_dir_tail(buf: &mut [u8], off: usize) {
+    put_u32(buf, off, 0);
+    put_u16(buf, off + 4, 12);
+    buf[off + 6] = 0;
+    buf[off + 7] = FT_DIR_CSUM;
 }
 
 /// CRC32C with e2fsprogs' convention: start from `seed`, no final XOR.

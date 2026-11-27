@@ -23,7 +23,10 @@ _start:
     movq %rsp, %rdi          /* stack copy: [argc][argv...] authoritative */
     xorl %ebp, %ebp
     andq $-16, %rsp
-    call __ferrum_register_eh_frame
+    /* The minimal runtime has no libunwind FDE cache, so there is nothing to
+     * register here.  The musl/libc++ runtime has its own crt0
+     * (third_party/musl/ferrum/crt0.S) and registers .eh_frame from a
+     * constructor, after __libc_start_main has installed the thread pointer. */
     call __ferrum_start
     ud2
     .cfi_endproc

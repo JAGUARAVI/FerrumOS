@@ -18,18 +18,15 @@ kernel's own idea of what it wrote.  Three images are attached:
 The guest mounts each read-only, runs `/bin/ext4probe`, and the test then
 compares the guest's `EXT4PROBE-STATFS` totals against `dumpe2fs`.  Every
 mutator (unlink/rmdir/mkdir/rename/link/symlink/chmod/chown/open-for-write/
-write_file) must return the exact `EROFS` errno while the mount is read-only.
-The boot image's sha256 is checked before and after to prove the test never
-wrote it.
+write_file) must return the exact `EROFS` errno, and a second mount of the same
+live volume is refused.  The boot image's sha256 is checked before and after to
+prove the test never wrote it.  Writable ext4 is covered by the separate
+`tests/ext4/ext4_rw_test.py` gate, which builds fresh unjournaled images.
 
-ext4 itself has a write path since T109, so this gate also mounts the fixture
-read-write once and back to read-only; the full write matrix (create/write/
-truncate/rename/unlink/mkdir, ENOSPC, `e2fsck`/`debugfs` oracles) is covered by
-`tests/ext4/ext4_rw_test.py`.
-
-Non-claims: no journal replay (journaled/`RECOVER` volumes are refused for a
-writable mount), no xattrs/ACLs, no htree index use, no inline data, no
-bigalloc, no encrypted/casefolded volumes.
+Non-claims: no journal replay (`RECOVER` volumes are refused), no write path in
+this read-only gate, no xattrs/ACLs, no htree index use, no inline data, no
+bigalloc, no
+encrypted/casefolded volumes.
 """
 
 import hashlib
@@ -414,19 +411,14 @@ def main() -> int:
                         f"ext4 free_bytes {m.group(1)} implausible against "
                         f"dumpe2fs {want_free}")
 
-            # ext4 has a write path now (T109), so a writable mount must be
-            # accepted rather than refused.  Exercise it and hand the mount
-            # back read-only for the read checks below; the full write matrix
-            # (create/write/truncate/rename/unlink/mkdir, ENOSPC, e2fsck and
-            # debugfs oracles) is covered by tests/ext4/ext4_rw_test.py.
-            out = cmd("umount /mnt/ext4")
-            expect(failures, out, "detached", "ext4 unmount before rw mount")
+            # A second mount of the same volume is refused (Busy) because the
+            # first read-only mount is still live; writable ext4 behaviour is
+            # covered by tests/ext4/ext4_rw_test.py, which builds fresh
+            # unjournaled images.
             out = cmd("mount ext4 ata0s /mnt/ext4rw rw")
-            expect(failures, out, "ext4, rw", "writable ext4 mount accepted")
-            out = cmd("umount /mnt/ext4rw")
-            expect(failures, out, "detached", "writable ext4 unmount")
-            out = cmd("mount ext4 ata0s /mnt/ext4 ro")
-            expect(failures, out, "ext4, ro", "ext4 remounted read-only")
+            if "ext4, rw" in out:
+                failures.append(f"second mount of a live ext4 volume was accepted:\n{out[-500:]}")
+            expect(failures, out, "already mounted", "second mount refusal")
 
             # ---- ext2 (1 KiB blocks, indirect map) ------------------------
             out = cmd("mount ata1m /mnt/ext2 ro")   # auto-detect, no -t
