@@ -130,6 +130,33 @@ pub fn is_missing_error(e: c_int) -> bool {
     e == -2 || e == -3 || e == -19
 }
 
+/// The kernel boot framebuffer as `(mapped_va, width, height, pitch, bpp,
+/// rmask, gmask, bmask)`, or `None` when the kernel has none.
+///
+/// This is the last-resort scanout on boots without a DRM card.  `SYS_FB_MAP`
+/// maps the physical framebuffer into the calling address space and returns
+/// its user VA; `SYS_FB_INFO` reports geometry and channel masks.
+pub fn kernel_fb() -> Option<(usize, u32, u32, u32, u32, u32, u32, u32)> {
+    let mut info = crate::FbInfo::zeroed();
+    if crate::fb_info(&mut info) < 0 || info.present == 0 {
+        return None;
+    }
+    let base = crate::fb_map();
+    if base < 0 {
+        return None;
+    }
+    Some((
+        base as usize,
+        info.width,
+        info.height,
+        info.pitch,
+        info.bpp,
+        info.red_mask,
+        info.green_mask,
+        info.blue_mask,
+    ))
+}
+
 pub fn errno_str(e: c_int) -> &'static str {
     match e {
         -1 => "EINVAL",

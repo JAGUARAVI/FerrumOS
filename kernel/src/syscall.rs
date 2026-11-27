@@ -815,6 +815,14 @@ unsafe fn dispatch_raw(
                     crate::input::clear_events();
                 }
                 sched::set_gui(a != 0);
+                // The GUI program draws into the same linear framebuffer the
+                // text console uses.  Quiesce the console while *any* GUI
+                // process owns the pixels; `gui_active()` is reference-counted
+                // across the compositor and the desktop, so the desktop's exit
+                // cannot hand the scanout back while the compositor is alive.
+                // Serial/dmesg keep working, so the harness transcript is
+                // unchanged.
+                crate::console::set_fb_owned(sched::gui_active());
                 0
             }
             SYS_PS => sys_ps(a, b as usize),

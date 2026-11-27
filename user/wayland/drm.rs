@@ -363,6 +363,19 @@ impl Kms {
     pub fn pixels(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.map, self.map_len) }
     }
+
+    /// Log the connector/encoder/CRTC the mode was bound to.
+    ///
+    /// The compositor's `Scanout` wrapper hides the KMS fields, so the
+    /// hardware identity is emitted here where they are still in scope.
+    pub fn log_ids(&self) {
+        crate::logline!(
+            "WAYLAND-DRM ids connector={} encoder={} crtc={}",
+            self.connector_id,
+            self.encoder_id,
+            self.crtc_id
+        );
+    }
 }
 
 impl Drop for Kms {
@@ -378,5 +391,137 @@ impl Drop for Kms {
             &mut d as *mut DrmModeDestroyDumb as usize,
         );
         crate::sys::close(self.fd);
+    }
+}
+
+/// Scanout backed by the kernel's boot framebuffer (`SYS_FB_INFO`/`SYS_FB_MAP`).
+///
+/// The firmware (VBE on BIOS, GOP on UEFI) leaves a linear 32-bit framebuffer
+/// that the text console already draws into.  On a machine with no DRM device
+/// -- the default `make run` command line, most physical hardware without a
+/// virtio-gpu, and every pre-KMS setup -- that buffer is the only display the
+/// compositor can reach.  Presenting into it is what turns `gui` from a
+/// headless log into a visible desktop; the console is quiesced by `SYS_GUI`
+/// while the GUI owns the pixels.
+pub struct FbScanout {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    map: *mut u8,
+    map_len: usize,
+}
+
+impl FbScanout {
+    /// `Ok(None)` means the kernel exposes no usable 32-bit framebuffer.
+    pub fn open() -> Result<Option<FbScanout>, String> {
+        let Some((base, width, height, pitch, bpp, rm, gm, bm)) = crate::sys::kernel_fb() else {
+            return Ok(None);
+        };
+        if base == 0 || width == 0 || height == 0 || bpp != 32 {
+            return Ok(None);
+        }
+        if pitch < width * 4 {
+            return Ok(None);
+        }
+        // The compositor composites in native-endian XRGB8888, exactly like the
+        // DRM dumb buffer.  A framebuffer whose masks are not the canonical
+        // 0xff0000/0xff00/0xff order would render with swapped channels, so
+        // reject it rather than paint wrong colours.
+        if rm != 0x00ff_0000 || gm != 0x0000_ff00 || bm != 0x0000_00ff {
+            return Ok(None);
+        }
+        let len = pitch as usize * height as usize;
+        Ok(Some(FbScanout {
+            width,
+            height,
+            pitch,
+            map: base as *mut u8,
+            map_len: len,
+        }))
+    }
+
+    /// Raw scanout bytes; caller must respect `pitch`.
+    pub fn pixels(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.map, self.map_len) }
+    }
+
+    /// Nothing to flush: the framebuffer is uncached MMIO that the display
+    /// engine scans out continuously.  The call exists so present code is the
+    /// same for both backends.
+    pub fn dirty(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The compositor's display: a real KMS card when one exists, otherwise the
+/// firmware framebuffer.  `Option` remains the last resort (truly headless
+/// boot, where the compositor still serves clients and logs its commits).
+pub enum Scanout {
+    Kms(Kms),
+    Fb(FbScanout),
+}
+
+impl Scanout {
+    /// Open the best available scanout.  DRM wins because it owns modesetting
+    /// and page flips; the firmware framebuffer is the fallback that makes the
+    /// shipped no-virtio-gpu boot visible.
+    pub fn open() -> Result<(Option<Scanout>, &'static str), String> {
+        match Kms::open()? {
+            Some(k) => Ok((Some(Scanout::Kms(k)), "drm")),
+            None => match FbScanout::open()? {
+                Some(f) => Ok((Some(Scanout::Fb(f)), "fb")),
+                None => Ok((None, "none")),
+            },
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Scanout::Kms(k) => k.width,
+            Scanout::Fb(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Scanout::Kms(k) => k.height,
+            Scanout::Fb(f) => f.height,
+        }
+    }
+
+    pub fn pitch(&self) -> u32 {
+        match self {
+            Scanout::Kms(k) => k.pitch,
+            Scanout::Fb(f) => f.pitch,
+        }
+    }
+
+    pub fn pixels(&mut self) -> &mut [u8] {
+        match self {
+            Scanout::Kms(k) => k.pixels(),
+            Scanout::Fb(f) => f.pixels(),
+        }
+    }
+
+    pub fn dirty(&self) -> Result<(), String> {
+        match self {
+            Scanout::Kms(k) => k.dirty(),
+            Scanout::Fb(f) => f.dirty(),
+        }
+    }
+
+    pub fn backend(&self) -> &'static str {
+        match self {
+            Scanout::Kms(_) => "drm",
+            Scanout::Fb(_) => "fb",
+        }
+    }
+
+    /// Log the KMS connector/encoder/CRTC identity (no-op for the firmware
+    /// framebuffer, which has no such ids).
+    pub fn log_ids(&self) {
+        if let Scanout::Kms(k) = self {
+            k.log_ids();
+        }
     }
 }

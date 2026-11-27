@@ -142,26 +142,29 @@ fn main() {
         std::process::exit(2);
     }
 
-    let kms = match drm::Kms::open() {
-        Ok(Some(k)) => {
-            width = k.width as i32;
-            height = k.height as i32;
-            logline!(
-                "WAYLAND-DRM card0 mode={}x{} pitch={} fb={}",
-                k.width,
-                k.height,
-                k.pitch,
-                k.fb_id
-            );
-            logline!(
-                "WAYLAND-DRM ids connector={} encoder={} crtc={}",
-                k.connector_id,
-                k.encoder_id,
-                k.crtc_id
-            );
+    let kms = match drm::Scanout::open() {
+        Ok((Some(k), kind)) => {
+            width = k.width() as i32;
+            height = k.height() as i32;
+            if kind == "drm" {
+                logline!(
+                    "WAYLAND-DRM card0 mode={}x{} pitch={}",
+                    k.width(),
+                    k.height(),
+                    k.pitch()
+                );
+                k.log_ids();
+            } else {
+                logline!(
+                    "WAYLAND-FBSCANOUT mode={}x{} pitch={} source=boot-framebuffer",
+                    k.width(),
+                    k.height(),
+                    k.pitch()
+                );
+            }
             Some(k)
         }
-        Ok(None) => {
+        Ok((None, _)) => {
             logline!("WAYLAND-NODRM /dev/dri/card0 missing; headless scanout");
             None
         }
@@ -207,11 +210,12 @@ fn main() {
         std::process::exit(4);
     }
     logline!(
-        "WAYLAND-READY socket={} mode={}x{} drm={} keyboard={} pointer={} touch={}",
+        "WAYLAND-READY socket={} mode={}x{} drm={} scanout={} keyboard={} pointer={} touch={}",
         socket_path,
         width,
         height,
         if server.has_drm() { 1 } else { 0 },
+        server.scanout_backend(),
         has_keyboard as u8,
         has_pointer as u8,
         has_touch as u8

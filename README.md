@@ -84,9 +84,10 @@ ferrum:/# shutdown
 
 The kernel shell is the boot console and runs as root. User programs are
 normally started with `run <path>` or through `/bin/sh`; the `linux` command
-starts a Linux-ABI program. The native desktop is exercised by
-`make test-desktop`, which starts the compositor and
-`/disk/bin/ferrum-desktop`. See [docs/USERLAND.md](docs/USERLAND.md) and
+starts a Linux-ABI program. Typing `gui` at the text console starts the
+compositor and the native desktop; `make test-gui-shell` boots the shipped
+image with the default QEMU machine (no virtio-gpu), types `gui`, and requires
+the desktop in QMP pixels. See [docs/USERLAND.md](docs/USERLAND.md) and
 [docs/SHELL.md](docs/SHELL.md).
 
 ## Architecture at a glance
@@ -146,6 +147,7 @@ make test-net      # e1000, ping, HTTP, DNS
 make test-ipv4-frag # IPv4 fragment/reassembly self-test + slirp
 make test-smp      # AP bring-up and -smp 1/4
 make test-fonts    # console table, font licenses, families and aliases
+make test-gui-shell # boot shipped image, type gui, require desktop pixels
 make test-desktop  # desktop toolkit/shell, QMP pixels and input
 make test-browser  # browser HTML/CSS/links/scrolling/screenshot
 ```

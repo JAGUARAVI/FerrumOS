@@ -690,6 +690,15 @@ static mut QUEUE_TAIL: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS]
 static READY_BITMAP: AtomicU32 = AtomicU32::new(0);
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Number of live `SYS_GUI(true)` claims.
+///
+/// Ownership is reference-counted because the session has two GUI processes:
+/// the compositor claims the scanout for its whole lifetime, and the desktop
+/// claims the keyboard while it runs.  A single boolean would let the desktop
+/// hand the framebuffer back to the text console on exit while the compositor
+/// is still drawing -- the compositor's last frames would then be erased by a
+/// console clear.  `gui_active()` stays a boolean for the existing input gate.
+static GUI_CLAIMS: AtomicU32 = AtomicU32::new(0);
 /// Lazy FPU switching: save only tasks that own live FPU registers, restore
 /// only tasks with a saved state, and let a fresh task trap on first use.
 static FPU_LAZY: AtomicBool = AtomicBool::new(true);
@@ -783,11 +792,33 @@ pub fn ready() -> bool {
 }
 
 pub fn set_gui(active: bool) {
-    GUI_ACTIVE.store(active, Ordering::Relaxed);
+    // Reference-count the claims.  `gui_active()` remains the boolean the
+    // input path consumes: it is true while any GUI process still claims the
+    // display.
+    if active {
+        GUI_CLAIMS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _ = GUI_CLAIMS.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+    GUI_ACTIVE.store(GUI_CLAIMS.load(Ordering::Relaxed) > 0, Ordering::Relaxed);
 }
 
 pub fn gui_active() -> bool {
     GUI_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Drop every GUI claim.
+///
+/// The shell calls this after it has reaped the compositor.  A `SIGKILL`ed
+/// compositor never runs its `SYS_GUI(false)`, so without a reset the console
+/// would stay suppressed (and input routed to evdev) after the session ended.
+pub fn reset_gui_claims() {
+    GUI_CLAIMS.store(0, Ordering::Relaxed);
+    GUI_ACTIVE.store(false, Ordering::Relaxed);
 }
 
 /// True while context switches use the lazy FPU policy.

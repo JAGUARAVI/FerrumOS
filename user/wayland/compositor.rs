@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use crate::drm::{Kms, FORMAT_XRGB8888};
+use crate::drm::{Scanout, FORMAT_XRGB8888};
 use crate::input::{
     self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
     BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_1, KEY_2, KEY_3, KEY_4,
@@ -776,7 +776,7 @@ impl Damage {
 
 pub struct Server {
     clients: Vec<Option<Client>>,
-    kms: Option<Kms>,
+    kms: Option<Scanout>,
     width: i32,
     height: i32,
     serial: u32,
@@ -813,7 +813,7 @@ use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
 
 impl Server {
     pub fn new(
-        kms: Option<Kms>,
+        kms: Option<Scanout>,
         width: i32,
         height: i32,
         inputs: Vec<InputDevice>,
@@ -6267,7 +6267,8 @@ impl Server {
             }
             return;
         };
-        let pitch = kms.pitch as usize;
+        let backend = kms.backend();
+        let pitch = kms.pitch() as usize;
         let pixels = kms.pixels();
         // Opaque desktop background, only inside the damage rectangle.  The
         // checkerboard is constant per 32x32 cell, so fill whole cells.
@@ -6325,7 +6326,7 @@ impl Server {
         }
         if !self.drm_presented {
             self.drm_presented = true;
-            logline!("WAYLAND-PRESENT mode=dirtyfb {}x{}", width, height);
+            logline!("WAYLAND-PRESENT mode={} {}x{}", backend, width, height);
         }
         if let Err(e) = kms.dirty() {
             logline!("WAYLAND-PRESENT-ERROR {}", e);
@@ -8486,7 +8487,20 @@ impl Server {
     }
 
     pub fn has_drm(&self) -> bool {
+        matches!(self.kms, Some(Scanout::Kms(_)))
+    }
+
+    /// True when there is any scanout at all (KMS or firmware framebuffer).
+    pub fn has_scanout(&self) -> bool {
         self.kms.is_some()
+    }
+
+    /// The display backend actually in use: `"drm"`, `"fb"` or `"none"`.
+    pub fn scanout_backend(&self) -> &'static str {
+        match self.kms.as_ref() {
+            Some(k) => k.backend(),
+            None => "none",
+        }
     }
 
     pub fn client_count(&self) -> usize {
