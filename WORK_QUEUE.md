@@ -19,17 +19,20 @@ new file, any refactor, for the best outcome.
 
 ---
 
-## 1. Full SDK, running on the guest — **PARTIAL (`fff8c49e`)**
+## 1. Full SDK, running on the guest — **MOSTLY DONE (`fff8c49e`, `ce13cc7d`)**
 
-**Landed:** musl (full ISO C) and libc++/libc++abi/libunwind now build against
-the native ABI, so C11 and C++17 with `std::vector/string/map/function`,
-exceptions and RTTI compile and run. Guest-measured: five nested frames
-unwound with destructors, a typed catch, `typeid`/`dynamic_cast`,
-`std::sort`, `unique_ptr`, `CXX-FULL OK`, exit 0.
+**Landed:** musl (full ISO C11/POSIX) and libc++/libc++abi/libunwind build
+against the native ABI, so C++17 with `std::vector/string/map/function`,
+exceptions and RTTI compiles and runs. pthreads and C++ `std::thread`,
+`std::mutex`, `std::condition_variable` and `std::atomic` run on top of the
+translated futex. **TinyCC runs inside FerrumOS**: `/disk/bin/tcc` is a
+523,032-byte native ET_EXEC at `0x10000400000` with a guest sysroot at
+`/disk/sdkcc`, and `make test-sdk-cc` compiles and runs C programs from the
+guest shell. `make sdk-musl`, `make sdk-tcc`, `make test-sdk-cc` and
+`make test-sdk-full` are the new opt-in targets.
 
-**Still open:** the compiler runs on the **host**, not the guest. There is no
-in-guest compiler yet, and no Rust `std`, pthreads-in-SDK or DSO/`dlopen`
-evidence. The owner's "compiler runs on the guest" requirement is unmet.
+**Still open:** Rust `std` (the target has no `std` platform layer), an
+in-guest **C++/Rust** compiler (TinyCC is C-only), and DSO/`dlopen`.
 
 The owner's instruction, verbatim in substance: *"MAKE THE SDK FULL. FULL MEANS
 FULL. IT SHOULD COVER EVERYTHING SO ANY PROGRAM CAN BE COMPILED … ALSO I WANT
