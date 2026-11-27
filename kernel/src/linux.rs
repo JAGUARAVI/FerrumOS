@@ -396,7 +396,6 @@ static IPC_TRACE_OPEN_ANY: AtomicU32 = AtomicU32::new(0);
 const IPC_TRACE_OPEN_ANY_MAX: u32 = 120;
 /// Content-process failed syscalls after the fixture latched.
 static IPC_TRACE_FAIL: AtomicU32 = AtomicU32::new(0);
-const IPC_TRACE_FAIL_MAX: u32 = 120;
 static IPC_TRACE_PAYLOAD: AtomicU32 = AtomicU32::new(0);
 /// The payload class is the point of this diagnostic, so it gets a budget
 /// large enough to cover a boot's worth of text/descriptor messages.
@@ -545,6 +544,11 @@ fn ipc_dump_fixture_table() {
             slot.recv_sock.load(Ordering::Relaxed) as i64);
     }
 }
+/// Every content-process syscall that *names the gate fixture*, success or
+/// failure.  Zero lines prove the fixture was never resolved by any content
+/// process, which is a much stronger statement than "the Gecko log did not
+/// mention the stream layer".
+static IPC_TRACE_PAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Trace `open`/`openat` of a document under `/disk` while the diagnostic is
 /// armed.  This answers the question the IPC counters cannot: did the browser
@@ -1129,6 +1133,27 @@ fn ipc_diag_is_content() -> bool {
 }
 
 
+/// True when the current task belongs to the dedicated `file:// Content`
+/// process (the remote type the local-page gate loads into).
+fn ipc_diag_is_file_content() -> bool {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return false;
+        }
+        let group = (*t).tgid;
+        for i in 0..sched::MAX_TASKS {
+            let Some(p) = sched::task_mut(i as u32) else { continue };
+            if (*p).tgid != group || (*p).tid != group {
+                continue;
+            }
+            let name = core::str::from_utf8(&(*p).name).unwrap_or("?");
+            return name.starts_with("file://");
+        }
+        false
+    }
+}
+
 /// Content-process syscall histogram.  A content process that spins burns CPU
 /// in a small set of syscalls; the histogram names them.  Only maintained
 /// while the diagnostic is armed.
@@ -1169,34 +1194,53 @@ fn ipc_note_syscall(nr: u64) {
 /// (0x80004005), which is exactly the code the local-page load dies with.
 /// Recording the pair here names the syscall the errno came from, which the
 /// Gecko log cannot.
-const IPC_FAIL_SLOTS: usize = 8;
-static IPC_FAIL: [(AtomicU32, AtomicU32, AtomicU64); IPC_FAIL_SLOTS] = [
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-    (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)),
-];
+/// The table is direct-mapped over the (nr, errno) pair instead of being a
+/// fixed list of eight "first seen" entries.  The old fixed-list form filled
+/// up with benign startup failures (`openat` of `/proc/self/cgroup`, `statx`,
+/// `futex` timeouts, ...) and then silently dropped every later pair -- which
+/// is exactly the interesting window for a load that fails minutes into the
+/// boot.  A direct-mapped table can only lose an entry to a hash collision,
+/// and collisions are visible as a delta in `IPC_FAIL_DROPPED`.
+const IPC_FAIL_SLOTS: usize = 64;
+static IPC_FAIL: [(AtomicU32, AtomicU32, AtomicU64); IPC_FAIL_SLOTS] = {
+    // `const` repeat expression: one const row built at compile time, which
+    // is the only way to initialise a fixed array of atomics without a
+    // runtime loop (statics must be const-initialised).
+    [const { (AtomicU32::new(u32::MAX), AtomicU32::new(0), AtomicU64::new(0)) };
+     IPC_FAIL_SLOTS]
+};
+/// Collisions that displaced a different pair.  Non-zero means the dump is
+/// incomplete and the size has to grow; zero means the dump is exact.
+static IPC_FAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn ipc_fail_slot(nr: u32, errno: u32) -> usize {
+    // FNV-1a over the pair; `nr` and `errno` are both small, so mixing them
+    // this way spreads adjacent syscall numbers over the whole table.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in nr.to_le_bytes().iter().chain(errno.to_le_bytes().iter()) {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    (h as usize) & (IPC_FAIL_SLOTS - 1)
+}
 
 fn ipc_note_failure(nr: u32, errno: u32) {
-    for slot in IPC_FAIL.iter() {
-        let cur_nr = slot.0.load(Ordering::Relaxed);
-        let cur_e = slot.1.load(Ordering::Relaxed);
-        if cur_nr == nr && cur_e == errno {
-            slot.2.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if cur_nr == u32::MAX {
-            if slot.0.compare_exchange(u32::MAX, nr, Ordering::Relaxed,
-                                       Ordering::Relaxed).is_ok() {
-                slot.1.store(errno, Ordering::Relaxed);
-                slot.2.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        }
+    let slot = &IPC_FAIL[ipc_fail_slot(nr, errno)];
+    let cur_nr = slot.0.load(Ordering::Relaxed);
+    if cur_nr == nr && slot.1.load(Ordering::Relaxed) == errno {
+        slot.2.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if cur_nr != u32::MAX {
+        // A different pair already owns this slot; count it as displaced so
+        // an incomplete dump is never mistaken for "no such failure".
+        IPC_FAIL_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if slot.0.compare_exchange(u32::MAX, nr, Ordering::Relaxed,
+                               Ordering::Relaxed).is_ok() {
+        slot.1.store(errno, Ordering::Relaxed);
+        slot.2.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1209,6 +1253,10 @@ fn ipc_dump_failures() {
         let errno = slot.1.load(Ordering::Relaxed);
         let n = slot.2.load(Ordering::Relaxed);
         crate::kprintln!("ipc-diag fail nr={} errno={} count={}", nr, -((errno) as i32), n);
+    }
+    let dropped = IPC_FAIL_DROPPED.load(Ordering::Relaxed);
+    if dropped != 0 {
+        crate::kprintln!("ipc-diag fail dropped={}", dropped);
     }
 }
 
@@ -1599,6 +1647,30 @@ fn ipc_trace_slot(counter: &AtomicU32) -> Option<u32> {
     }
     if n == IPC_TRACE_MAX {
         crate::kprintln!("ipc-diag: trace limit reached for one class; further lines suppressed");
+    }
+    None
+}
+
+/// Same as `ipc_trace_slot`, but only for a *named* content process.
+///
+/// The generic `fail-trace` budget is shared by every content process, and the
+/// `Web Content` process fails far more syscalls (and much earlier) than the
+/// dedicated `file:// Content` process the local-page gate is about.  A shared
+/// counter is therefore exhausted by the wrong process before the interesting
+/// one starts.  This keeps a per-name budget so the `file://` child is traced
+/// from its first failure regardless of what the web-content child did.
+const IPC_TRACE_FAIL_PROC_MAX: u32 = 96;
+static IPC_TRACE_FAIL_FILE: AtomicU32 = AtomicU32::new(0);
+
+fn ipc_trace_slot_for_process(name: &str, counter: &AtomicU32,
+                              max: u32) -> Option<u32> {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    if n < max {
+        return Some(n);
+    }
+    if n == max {
+        crate::kprintln!("ipc-diag: fail-trace limit reached for {}; further lines suppressed",
+                         name);
     }
     None
 }
@@ -30958,6 +31030,47 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         _ => ENOSYS as i64,
         },
     };
+    // Positive path probe.  The failed-syscall trace below can only say
+    // "some call failed"; it cannot say whether the page fixture was ever
+    // touched.  A page whose path is never resolved cannot be laid out, so
+    // record every syscall that names the gate fixture, success or failure,
+    // with the calling process and result.  This is the measurement that
+    // separates "the child never reached the file" from "the child read the
+    // file and failed afterwards", which no Gecko log distinguishes.
+    if ipc_diag_enabled() && ipc_diag_is_content() {
+        const FIXTURE: &[u8] = b"window-page.html";
+        let path_arg = match regs.nr {
+            257 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 269 | 280
+            | 290 | 303 | 316 | 332 | 437 | 438 | 439 => Some(regs.rsi),
+            2 | 4 | 6 | 21 | 59 | 76 | 80 | 82 | 85 | 86 | 87 | 89 | 90
+            | 133 | 137 | 165 | 166 | 188 => Some(regs.rdi),
+            _ => None,
+        };
+        if let Some(ptr) = path_arg {
+            let mut name = [0u8; 32];
+            let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 160];
+            unsafe {
+                let t = sched::current();
+                if !t.is_null() {
+                    name = (*t).name;
+                    if let Ok(n) = read_cstr((*t).pml4, ptr, &mut buf) {
+                        let bytes = core::slice::from_raw_parts(
+                            buf.as_ptr() as *const u8, n);
+                        if bytes.windows(FIXTURE.len()).any(|w| w == FIXTURE)
+                            && ipc_trace_slot(&IPC_TRACE_PAGE).is_some()
+                        {
+                            crate::kprintln!(
+                                "ipc-diag page-probe nr={} ret={} name={} path={}",
+                                regs.nr, ret,
+                                core::str::from_utf8(&name).unwrap_or("?")
+                                    .trim_end_matches('\0'),
+                                core::str::from_utf8(bytes).unwrap_or("?"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Failed-syscall attribution for a content process.  The local-page gate
     // dies with a bare NS_ERROR_FAILURE, which is what Gecko reports when an
     // errno is not in its `nsresultForErrno` table -- so the errno alone
@@ -30965,28 +31078,86 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // offending syscall can be identified from the serial log.
     if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
         ipc_note_failure(regs.nr as u32, (-ret) as u32);
-        // After the content channel latches, every failure in the content
-        // process is printed in order with its syscall number and errno: the
-        // abort is a bare 0x80004005, so the sequence of failed calls in that
-        // window is what names the step behind it.
-        if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
-            let n = IPC_TRACE_FAIL.fetch_add(1, Ordering::Relaxed);
-            if n < IPC_TRACE_FAIL_MAX {
+        // Ordered trace: the histogram above says which pairs happened at
+        // all, but only an ordered trace says which one happened inside the
+        // page-load window.  The path (when the call takes one) is the
+        // argument that distinguishes "the sandbox denied the fixture" from
+        // any unrelated startup ENOENT.
+        //
+        // Two filters keep the trace informative:
+        //   * async-polling failures (`futex` timeouts, `recvmsg`/`sendmsg`
+        //     EAGAIN, `epoll_wait` timeouts) are normal traffic and would
+        //     swamp the 96-line budget with thousands of lines;
+        //   * the budget is per named process, because the `Web Content`
+        //     child fails hundreds of calls before the dedicated `file://
+        //     Content` child has even started.
+        let poll_noise = (regs.nr == 202 && -ret == 110)   // futex ETIMEDOUT
+            || (matches!(regs.nr, 0 | 44 | 45 | 46 | 47 | 48 | 232 | 281)
+                && matches!(-ret, 11 | 110 | 115))          // EAGAIN/ETIMEDOUT/EINPROGRESS
+            || (regs.nr == 19 && -ret == 11);               // readv EAGAIN
+        if !poll_noise {
+            let mut name = [0u8; 32];
+            unsafe {
+                let t = sched::current();
+                if !t.is_null() {
+                    name = (*t).name;
+                }
+            }
+            let is_file = ipc_diag_is_file_content();
+            let slot = if is_file {
+                ipc_trace_slot_for_process("file:// Content", &IPC_TRACE_FAIL_FILE,
+                                           IPC_TRACE_FAIL_PROC_MAX)
+            } else {
+                ipc_trace_slot(&IPC_TRACE_FAIL)
+            };
+            if slot.is_some() {
+                let mut pathbuf = [0u8; 160];
+                let mut pathlen = 0usize;
                 unsafe {
                     let t = sched::current();
                     if !t.is_null() {
-                        crate::kprintln!(
-                            "ipc-diag cfail pid={} tgid={} comm={} nr={} errno={}",
-                            (*t).id, (*t).tgid,
-                            core::str::from_utf8(&(*t).name).unwrap_or("?")
-                                .trim_end_matches('\0'),
-                            regs.nr, -ret);
+                        // Syscalls whose first argument is a pathname.
+                        // `openat`/`newfstatat` put it at rsi; the rest here
+                        // take it at rdi.  A decode failure leaves pathlen 0
+                        // and the line still names nr/errno.
+                        let pathptr = match regs.nr {
+                            257 | 262 | 263 | 264 | 265 | 266 | 267 | 268
+                            | 269 | 280 | 290 | 303 | 316 | 332 | 437 | 438
+                            | 439 => regs.rsi,
+                            _ => regs.rdi,
+                        };
+                        let has_path = matches!(regs.nr,
+                            2 | 4 | 6 | 21 | 59 | 76 | 80 | 82 | 85 | 86
+                            | 87 | 89 | 90 | 133 | 137 | 165 | 166 | 188
+                            | 257 | 258 | 260 | 261 | 262 | 263 | 264 | 265
+                            | 266 | 267 | 268 | 269 | 280 | 290 | 303 | 316
+                            | 332 | 437 | 438 | 439);
+                        if has_path {
+                            let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); 160];
+                            if let Ok(n) = read_cstr((*t).pml4, pathptr, &mut tmp) {
+                                for i in 0..n.min(pathbuf.len()) {
+                                    pathbuf[i] = tmp[i].assume_init();
+                                }
+                                pathlen = n.min(pathbuf.len());
+                            }
+                        }
                     }
                 }
-            } else if n == IPC_TRACE_FAIL_MAX {
-                crate::kprintln!("ipc-diag: content failure trace closed");
+                let who = core::str::from_utf8(&name)
+                    .unwrap_or("?").trim_end_matches('\0');
+                if pathlen > 0 {
+                    crate::kprintln!(
+                        "ipc-diag fail-trace nr={} errno={} name={} path={}",
+                        regs.nr, -ret, who,
+                        core::str::from_utf8(&pathbuf[..pathlen]).unwrap_or("?"));
+                } else {
+                    crate::kprintln!(
+                        "ipc-diag fail-trace nr={} errno={} name={} a0={:#x} a1={:#x}",
+                        regs.nr, -ret, who, regs.rdi, regs.rsi);
+                }
             }
         }
+
     }
     // The replacement-channel window: keep the last completed calls of the
     // local-document child so a failure can be read in order.  Exit, execve

@@ -483,6 +483,13 @@ grepping a truncated blob.  `tests/firefox/log_evidence_test.py` is the
 host-side regression test for both (`python3 tests/firefox/log_evidence_test.py`,
 no guest needed).
 
+The harvester also writes the **unclipped** body to
+`build/<tag>-mozlog-<file>.txt` whenever a body is longer than the clip and
+records the path under `gfx_log_files`.  Grep those files rather than the
+clipped JSON when a question needs the middle of a log: an earlier analysis
+read only the clipped blob and wrongly concluded that the parent never logged
+the fixture URL (see `docs/COMPAT.md`).
+
 Committed evidence: `tests/firefox/evidence-2026-11-25/window-page.{png,log,json}`.
 
 #### What the IPC trace says about the current page blocker

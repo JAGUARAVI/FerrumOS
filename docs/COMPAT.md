@@ -450,6 +450,53 @@ That also explains why every fix aimed at the child's *renderer* (viewport
 size, fonts, sync IPC, shared memory) changed nothing: the child never gets a
 document to render.
 
+Per-process stream accounting from the same run (full `nsPipe`/`nsStreamPump`
+logging enabled) locates the break precisely:
+
+| process | `nsPipe` lines | `nsStreamPump` lines |
+|---|---|---|
+| Parent 3 | 8,734 | 2,094 |
+| `Web Content` child | 198 | 114 |
+| `file:// Content` child | **0** | **0** |
+
+The `file://` child creates its `StreamTransport` pool (`thread limit [25]`,
+`idle thread limit [4]`) but never spawns a thread from it and never creates a
+pipe, so its channel fails **before**
+`nsInputStreamPump::AsyncRead` reaches
+`nsStreamTransportService::CreateInputTransport`.  That is the same place the
+`CSMLog` block ends, which is why the remaining candidates are all inside
+`nsFileChannel::OpenContentStream` / `MakeFileInputStream` and the few
+`nsBaseChannel::AsyncOpen` statements before `BeginPumpingData`.
+
+Two hypotheses are **excluded by measurement**, not by argument:
+
+* The sandbox is not denying the fixture.  `SandboxBrokerPolicyFactory::
+  GetContentPolicy()` gives a `file://` content process
+  `RemoveAllDenyRules()` + `AddTree(rdonly, "/")` at level 3, and the broker
+  log records no denial.  The `[3] Sandbox: policy for
+  /disk/window-page.html: 1 -> 3` line is the parent's broker policy, not a
+  child denial.
+* The failure is not one of the content-security checks.  Every pre-early-
+  return check in `doContentSecurityCheck` that can fail returns
+  `NS_ERROR_CONTENT_BLOCKED` (`0x804b0002`) or `NS_ERROR_UNEXPECTED`, not bare
+  `NS_ERROR_FAILURE`; the observed status is exactly `0x80004005`.
+
+The one call on that path that can turn a *syscall* result into bare
+`NS_ERROR_FAILURE` is `nsLocalFile::StatFile()` -> `NSRESULT_FOR_ERRNO()` ->
+`nsresultForErrno()`, whose `default:` returns `NS_ERROR_FAILURE` for any
+errno outside its table (`ENOSYS`, `EIO`, `EINVAL`, `ENODEV`, `EFAULT`, ...).
+That is exactly the `stat` the content sandbox routes through
+`SECCOMP_RET_TRAP`, which is the root cause fixed in T104/T105: the trap was
+not emulated, the `stat` returned `ENOSYS`, and `nsresultForErrno` turned it
+into the bare failure.
+
+The kernel-side failed-syscall histogram was itself defective until this
+branch: eight "first seen" slots were already full of benign pairs
+(`openat`/`newfstatat` `ENOENT`, `futex` `ETIMEDOUT`, `recvmsg` `EAGAIN`), so
+it silently dropped the late `ENOSYS` that was the answer.  It is now a
+64-slot direct-mapped table with an explicit `dropped` counter, plus an
+ordered `ipc-diag fail-trace` that decodes the path argument.
+
 Two parent-side candidates were tested and **eliminated** by A/B:
 
 * **Broken Places database.**  The run does log
