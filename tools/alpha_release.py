@@ -8,12 +8,12 @@ packages images that already exist or that it can build with `make`.
 
 Default output (build/release/<tag>/):
 
-  ferrum-0.1.1-bios.img.xz
-  ferrum-0.1.1-uefi.img.xz
-  ferrum-0.1.1-test-desktop.img.xz
-  ferrum-0.1.1-test-firefox-160.0.1.img.xz
-  ferrum-0.1.1-packages.tar.xz        (when --packages is supplied)
-  ferrum-0.1.1-host-tools.tar.xz
+  ferrum-0.1.2-bios.img.xz
+  ferrum-0.1.2-uefi.img.xz
+  ferrum-0.1.2-test-desktop.img.xz
+  ferrum-0.1.2-test-firefox-160.0.1.img.xz
+  ferrum-0.1.2-packages.tar.xz        (when --packages is supplied)
+  ferrum-0.1.2-host-tools.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
@@ -63,7 +63,7 @@ FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
 # version, repo base and default tag derives from these two strings; before
 # this they were spelled out by hand in ~20 places and a bump could silently
 # leave stale ones behind (the 0.1.0 -> 0.1.1 bump hit exactly that).
-RELEASE_VERSION = "0.1.1"
+RELEASE_VERSION = "0.1.2"
 RELEASE_TAG = f"v{RELEASE_VERSION}"
 RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — QEMU testing release"
 RELEASE_BASE = f"ferrum-{RELEASE_VERSION}"

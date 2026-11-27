@@ -272,7 +272,7 @@ fn execute(text: &str) {
         }
         "uname" | "about" => {
             crate::kprintln!("FerrumOS 0.1 x86_64  (monolithic Rust kernel)");
-            crate::kprintln!("kernel: ferrum 0.1.1  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
+            crate::kprintln!("kernel: ferrum 0.1.2  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
         }
         "cpuinfo" => cpuinfo(),
         "mem" => meminfo(),
