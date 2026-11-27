@@ -52,8 +52,30 @@ def build_hostfs() -> str:
     return HOSTFS
 
 
+# Directories the browser creates for itself at runtime.  They are never part
+# of the pinned tarball, but a bundle directory that has been used (or that
+# auto-updated) accumulates them: the shared cache here grew a 519 MiB
+# `updated/` staging tree, which `walk_files` injected verbatim, filled the
+# 1.5 GiB FFS2 partition and made Firefox die at startup with ENOSPC
+# (580 MiB free instead of 1124 MiB).  Ship the pinned program, not a previous
+# run's state.
+BUNDLE_SKIP_DIRS = {
+    "updated",          # application-update staging (full second copy)
+    "updates",          # staged update archives
+    "Crash Reports",
+    "minidumps",
+    "crashes",
+    "cache2",
+    "startupCache",
+    "__pycache__",
+}
+
+
 def walk_files(root: str):
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Prune runtime state so a used/auto-updated cache cannot silently
+        # change what the image contains.
+        dirnames[:] = sorted(d for d in dirnames if d not in BUNDLE_SKIP_DIRS)
         for name in filenames:
             host = os.path.join(dirpath, name)
             if os.path.islink(host):
