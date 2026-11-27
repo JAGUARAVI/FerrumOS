@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-full \
+        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
@@ -486,8 +486,14 @@ test-sdk-cc: sdk-tcc $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 	@echo "== in-guest C compiler gate (BIOS + UEFI)"
 	@set -eu; python3 tests/sdk/cc_guest.py --mode both
 
-# Everything: subset + full runtime + in-guest compiler.
-test-sdk-full: test-sdk test-sdk-guest test-sdk-cc
+# Rust `std` (Vec/String/HashMap/thread/fs/println!) on the native ABI.
+# Builds std with -Z build-std; the first run takes a few minutes.
+test-sdk-rust-std: sdk-musl $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
+	@echo "== Rust std guest gate (BIOS + UEFI)"
+	@set -eu; python3 tests/sdk/std_guest.py --mode both
+
+# Everything: subset + full runtime + in-guest compiler + Rust std.
+test-sdk-full: test-sdk test-sdk-guest test-sdk-cc test-sdk-rust-std
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -1497,7 +1503,8 @@ help:
 	@echo "  make sdk-musl      full ISO C/POSIX + libc++ runtime (musl port)"
 	@echo "  make sdk-tcc       build the in-guest C compiler (TinyCC)"
 	@echo "  make test-sdk-cc   compile and run C programs inside FerrumOS (BIOS+UEFI)"
-	@echo "  make test-sdk-full subset + full runtime + in-guest compiler"
+	@echo "  make test-sdk-rust-std Rust std (Vec/String/HashMap/thread/fs) in the guest"
+	@echo "  make test-sdk-full subset + full runtime + in-guest compiler + Rust std"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
