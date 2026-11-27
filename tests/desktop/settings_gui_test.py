@@ -128,14 +128,26 @@ def count_marker(s, pattern: bytes) -> int:
     return len(marker_re(s, pattern))
 
 
-def last_rect(s, tab: str, name: str):
+def last_rect(s, tab: str, name: str, timeout: float = 20.0):
+    """Latest logged rect for `tab/name`, waiting for the render that logs it.
+
+    The click marker is printed before `SettingsApp::render` runs
+    `log_geometry`, and a periodic repaint can satisfy a `wait_commit` that
+    started before the tab switch, so a single read can miss the new tab's
+    rects.  Poll instead; a real regression still times out.
+    """
     pat = (rb"DESKTOP-SETTINGS-RECT tab=%s name=%s "
            rb"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
            % (tab.encode(), name.encode()))
-    ms = marker_re(s, pat)
-    if not ms:
-        fail(f"no Settings rect {tab}/{name}; tail={bytes(s.serial.all)[-1800:]!r}")
-    return tuple(int(v) for v in ms[-1].groups())
+    end = time.time() + timeout
+    while True:
+        ms = marker_re(s, pat)
+        if ms:
+            return tuple(int(v) for v in ms[-1].groups())
+        if time.time() > end:
+            fail(f"no Settings rect {tab}/{name}; "
+                 f"tail={bytes(s.serial.all)[-1800:]!r}")
+        d.sleep(0.2)
 
 
 def click_rect(s, win, r, out_w: int, out_h: int, fx=0.5, fy=0.5):
@@ -168,19 +180,39 @@ def sample(s, win, r, fx: float, fy: float):
 
 
 def check_px(s, name: str, win, r, fx: float, fy: float, color, label,
-             tol: int = 0):
+             tol: int = 0, timeout: float = 20.0):
+    """Require `color` at the sampled point, polling while the UI catches up.
+
+    The guest may still be presenting an earlier frame when the assertion
+    runs (the compositor logs a commit before the pixels reach the scanout),
+    so a single screendump can read the previous tab.  The assertion is
+    unchanged: a real regression never matches and fails after `timeout`.
+    """
     x, y = sample(s, win, r, fx, fy)
-    sw, sh, px = d.shot(s, name)
-    rr, gg, bb = d.pixel(px, sw, x, y)
-    if abs(rr - color[0]) > tol or abs(gg - color[1]) > tol or abs(bb - color[2]) > tol:
-        fail(f"{label} at ({x},{y}) is ({rr},{gg},{bb}), want {color}")
+    end = time.time() + timeout
+    while True:
+        sw, sh, px = d.shot(s, name)
+        rr, gg, bb = d.pixel(px, sw, x, y)
+        if (abs(rr - color[0]) <= tol and abs(gg - color[1]) <= tol
+                and abs(bb - color[2]) <= tol):
+            return
+        if time.time() > end:
+            fail(f"{label} at ({x},{y}) is ({rr},{gg},{bb}), want {color}")
+        d.sleep(0.2)
 
 
-def check_abs(s, name: str, x: int, y: int, color, label, tol: int = 0):
-    sw, sh, px = d.shot(s, name)
-    rr, gg, bb = d.pixel(px, sw, x, y)
-    if abs(rr - color[0]) > tol or abs(gg - color[1]) > tol or abs(bb - color[2]) > tol:
-        fail(f"{label} at ({x},{y}) is ({rr},{gg},{bb}), want {color}")
+def check_abs(s, name: str, x: int, y: int, color, label, tol: int = 0,
+              timeout: float = 20.0):
+    end = time.time() + timeout
+    while True:
+        sw, sh, px = d.shot(s, name)
+        rr, gg, bb = d.pixel(px, sw, x, y)
+        if (abs(rr - color[0]) <= tol and abs(gg - color[1]) <= tol
+                and abs(bb - color[2]) <= tol):
+            return
+        if time.time() > end:
+            fail(f"{label} at ({x},{y}) is ({rr},{gg},{bb}), want {color}")
+        d.sleep(0.2)
 
 
 def ctrl_u(s) -> None:
@@ -470,6 +502,9 @@ def run_gui(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         d.click(s, launcher[0] + launcher[2] // 2, launcher[1] + launcher[3] // 2,
                 out_w, out_h)
         d.expect(s, b"DESKTOP-MENU open=1", menu_start, 60)
+        # `rect()` reads the serial once; the per-tile records are emitted
+        # right after the `open=1` line, so wait for the tile explicitly.
+        d.expect(s, b"DESKTOP-MENU-ITEM name=settings", menu_start, 60)
         item = d.rect(s, rb"DESKTOP-MENU-ITEM name=settings "
                           rb"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "settings tile")
         d.click(s, item[0] + item[2] // 2, item[1] + item[3] // 2, out_w, out_h)

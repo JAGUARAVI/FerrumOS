@@ -5,33 +5,42 @@ The reviewer reported `human_uptime` in `user/desktop/settings.rs` showing
 hours where seconds/minutes were expected.  This probe measures instead of
 guessing.
 
-Both `human_uptime` copies (`user/desktop/settings.rs:1213` and
-`user/desktop/shell.rs:349`) are the same arithmetic -- `ms / 1000` then
+Both `human_uptime` copies (`user/desktop/settings.rs` and
+`user/desktop/shell.rs`) are the same arithmetic -- `ms / 1000` then
 hours/minutes/seconds -- so the formatter cannot itself invent hours.  What
-the desktop *does* have is two different clock sources:
+the desktop had was two different clock sources:
 
   * `SYS_INFO.uptime_ms` -> `pit::uptime_ms()`: the panel `UP` chip, the
-    Clock window, the About/System windows and `/bin/uptime`;
-  * `crate::uptime()` -> the vDSO v3 monotonic clock (`clock_monotonic_ns`):
-    the Settings `Uptime` row only.
+    Clock/About/System windows and `/bin/uptime`;
+  * `crate::uptime()` -> the vDSO v3 monotonic clock: the Settings row.
 
-If those two diverge, one desktop frame shows two different uptimes and the
-larger one is what a user reads as "hours where minutes were expected".
+`pit::uptime_ms()` used to count delivered IRQ0 ticks.  The 8254 keeps
+pulsing while the PIC already has the previous edge pending, so every tick
+not serviced in time is lost; under QEMU TCG that was measured at 0.54x real
+time while the TSC extrapolation kept 0.92x.  One desktop frame then showed
+two different uptimes, and the larger one reads as "hours" once it crosses
+an hour.  `pit::uptime_ms()` now derives from the calibrated TSC, so every
+consumer shares one clock.
 
 Protocol:
 
-  1. `run /bin/uptime` -> kernel PIT uptime U0, host wall t0;
+  1. `run /bin/uptime` -> kernel uptime U0;
   2. start the desktop and open Settings once;
-  3. screendump A: decode the panel `UP` chip *and* the Settings `Uptime`
-     row from the same pixels, with the host wall time of the frame;
-  4. wait, screendump B: the same two decoders again;
-  5. quit and `run /bin/uptime` -> U1 at host wall t1.
+  3. screendump A: decode the panel `UP` chip and the Settings `Uptime` row
+     from the same pixels;
+  4. wait, screendump B: the same two decoders;
+  5. quit and `run /bin/uptime` -> U1.
 
-The host wall clock is only a referee for the *rate* of each source (TCG
-starves the PIT when it deschedules the vCPU, so absolute agreement with the
-host is not the contract).  The contract tested here is that the desktop
-presents one uptime: panel and Settings must agree, and Settings must agree
-with `/bin/uptime`.
+Contracts asserted:
+
+  * both widgets decode to a canonical `human_uptime` rendering (the
+    reported defect);
+  * panel and Settings agree in the same frame (one desktop, one uptime);
+  * both values lie between U0 and U1 (the same clock as `/bin/uptime`);
+  * neither value is a multiple of the true uptime (a ms/ns mix-up).
+
+Host wall time is only reported, not asserted: QEMU TCG starves the vCPU
+when the host is loaded, so guest time and host time genuinely differ.
 
 Usage: tests/desktop/uptime_test.py [--keep] [--gap SECONDS]
 """
@@ -88,12 +97,7 @@ def reverse_table() -> dict[str, tuple[int, ...]]:
 
 
 def _cell_bg(px, w, h, x0, y0):
-    """Dominant colour of an 8x16 cell.
-
-    The panel chips (`SURFACE1`), the bare bar (`SURFACE0`) and the Settings
-    body (`WINDOW`) differ, so the glyph background is measured per cell
-    instead of assumed.
-    """
+    """Dominant colour of an 8x16 cell (chip fill, bar fill or window body)."""
     tally: dict[bytes, int] = {}
     for r in range(16):
         off = (y0 + r) * w
@@ -105,7 +109,6 @@ def _cell_bg(px, w, h, x0, y0):
 
 
 def cell_bits(px, w, h, x0, y0, thresh=40):
-    """Exact 16-row bitmap of one 8x16 cell, or None if it leaves the image."""
     if x0 < 0 or x0 + 8 > w or y0 < 0 or y0 + 16 > h:
         return None
     bg = _cell_bg(px, w, h, x0, y0)
@@ -128,7 +131,7 @@ def glyph(px, w, h, x0, y0):
         return "?"
     if not any(bits):
         return " "
-    # Exact table hit only.  A near-match fallback is what turns `45` into
+    # Exact table hit only: a nearest-match fallback is what turns `45` into
     # `56` and would corrupt the measurement this probe exists to take.
     return font_table().get(bits, "?")
 
@@ -137,16 +140,15 @@ def text_at(px, w, h, x0, y0, cells):
     return "".join(glyph(px, w, h, x0 + i * 8, y0) for i in range(cells))
 
 
-def find_label(px, w, h, label, x0=0, y0=0, x1=None, y1=None):
-    """Locate `label` by whole-glyph matching.
+def find_label(px, w, h, label, x0, y0, x1, y1):
+    """Locate `label` by whole-glyph matching over a bounded region.
 
-    Glyphs advance 8 px but the run origin is not necessarily on an 8 px
-    boundary (chip positions are laid out from the right edge and lose 6 px
-    per neighbour), and the row baseline is not on the 16 px grid, so both
-    axes are scanned one pixel at a time.
+    Glyphs advance 8 px but a run origin is not necessarily on an 8 px
+    boundary (chip positions are laid out from the right edge), and the row
+    baseline is not on the 16 px grid, so both axes are scanned one pixel at
+    a time.  Callers pass a tight region: a full-window scan is minutes of
+    Python when the host is loaded.
     """
-    x1 = w if x1 is None else x1
-    y1 = h if y1 is None else y1
     rev = reverse_table()
     pats = []
     for ch in label:
@@ -172,12 +174,23 @@ def shot(s, name):
     return w.read_ppm(path)
 
 
-def parse_duration(text: str):
-    """Decode `human_uptime` output to seconds.
+def canonical_uptime(secs: int) -> str:
+    """Mirror of `human_uptime(ms)` in settings.rs/shell.rs.
 
-    The three shapes `user/desktop/settings.rs` can produce are `Ns`,
-    `Mm SSs` and `Hh MMm`.  Returns None for anything else, which is itself a
-    formatting defect."""
+    `ms / 1000`, then `Ns`, `Mm SSs` or `Hh MMm`.  Comparing the pixels with
+    this rendering is what catches the reported "hours where seconds were
+    expected" defect.
+    """
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def parse_duration(text: str):
     t = text.strip()
     m = re.fullmatch(r"(\d+)s", t)
     if m:
@@ -192,11 +205,11 @@ def parse_duration(text: str):
 
 
 def read_uptime(s):
-    """Run /bin/uptime (SYS_INFO -> PIT) and return (seconds, host wall)."""
+    """Run /bin/uptime (SYS_INFO -> kernel uptime) and return (seconds, wall)."""
     d.drain(s, 0.5)
     start = len(s.serial.all)
     s.serial.send("run /bin/uptime")
-    out = s.serial.read_until(b"ferrum:/# ", 90)
+    out = s.serial.read_until(b"ferrum:/# ", 120)
     t = time.time()
     m = re.search(rb"up\s+(\d+):(\d+):(\d+)", bytes(s.serial.all)[start:])
     if not m:
@@ -205,34 +218,20 @@ def read_uptime(s):
     return secs, t
 
 
-def canonical_uptime(secs: int) -> str:
-    """Mirror of `human_uptime(ms)` in settings.rs/shell.rs.
-
-    `human_uptime` divides ms by 1000 and then renders `Ns`, `Mm SSs` or
-    `Hh MMm`.  Reproducing it here lets the probe assert that the exact pixels
-    are the canonical rendering of the decoded second, which is what catches
-    the reported defect ("hours where seconds/minutes were expected").
-    """
-    h, rem = divmod(secs, 3600)
-    m, s = divmod(rem, 60)
-    if h > 0:
-        return f"{h}h {m:02d}m"
-    if m > 0:
-        return f"{m}m {s:02d}s"
-    return f"{s}s"
-
-
 def raw_panel(px, sw, sh) -> str:
-    up = find_label(px, sw, sh, "UP", x0=sw - 400, y1=44)
+    up = find_label(px, sw, sh, "UP", sw - 400, 0, sw - 8, 44)
     if up is None:
         return ""
     return text_at(px, sw, sh, up[0], up[1], 16)
 
 
 def raw_settings(px, sw, sh, win) -> str:
+    # Layout::new: label at clip.x + 164, value at label + 108; the Uptime row
+    # is clip.y + 172.  Search a generous band around the label column rather
+    # than the whole 660x480 body.
     sx, sy, swin, shin, _sid = win
-    lab = find_label(px, sw, sh, "Uptime", x0=sx, y0=sy,
-                     x1=sx + swin, y1=sy + shin)
+    lab = find_label(px, sw, sh, "Uptime", sx + 140, sy + 40,
+                     sx + 300, sy + shin - 20)
     if lab is None:
         return ""
     return text_at(px, sw, sh, lab[0] + 108, lab[1], 16).strip()
@@ -240,34 +239,68 @@ def raw_settings(px, sw, sh, win) -> str:
 
 def read_panel(raw: str):
     m = re.search(r"UP (\d+s|\d+m \d+s|\d+h \d+m)", raw)
-    return parse_duration(m.group(1)) if m else None
-
-
-def read_settings(raw: str):
-    return parse_duration(raw)
+    if not m:
+        return None, ""
+    return parse_duration(m.group(1)), m.group(0)
 
 
 def sample(s, win, name):
-    """One frame: host wall, panel UP (PIT) and Settings Uptime (vDSO)."""
     at = time.time()
     sw, sh, px = shot(s, name)
     panel_raw = raw_panel(px, sw, sh)
     settings_raw = raw_settings(px, sw, sh, win)
+    panel_s, panel_match = read_panel(panel_raw)
     return {
         "at": at,
         "panel_raw": panel_raw,
+        "panel_match": panel_match,
         "settings_raw": settings_raw,
-        "panel": read_panel(panel_raw),
-        "settings": read_settings(settings_raw),
+        "panel": panel_s,
+        "settings": parse_duration(settings_raw),
         "image": name,
     }
+
+
+def wait_marker(s, marker: bytes, start: int, timeout: float) -> bool:
+    """Non-raising `expect`: returns False on timeout."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if bytes(s.serial.all).find(marker, start) >= 0:
+            return True
+        d.drain(s, 0.2)
+    return False
+
+
+def open_settings(s) -> tuple[int, int, int, int, int]:
+    """Open the Settings toplevel from the launcher, retrying dropped input.
+
+    The evdev/tablet queue can drop an event while the guest is busy, and
+    `rect()` only reads the log once, so each step waits for its own marker.
+    """
+    launcher = d.rect(s, rb"DESKTOP-LAUNCHER x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+                      "launcher")
+    for _ in range(3):
+        kb = len(s.serial.all)
+        d.click(s, launcher[0] + launcher[2] // 2,
+                launcher[1] + launcher[3] // 2, 1280, 800)
+        if not wait_marker(s, b"DESKTOP-MENU open=1", kb, 90):
+            continue
+        if not wait_marker(s, b"DESKTOP-MENU-ITEM name=settings", kb, 30):
+            continue
+        item = d.rect(s, rb"DESKTOP-MENU-ITEM name=settings "
+                          rb"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+                      "settings tile")
+        d.click(s, item[0] + item[2] // 2, item[1] + item[3] // 2, 1280, 800)
+        if wait_marker(s, b"DESKTOP-SETTINGS open=1", kb, 90):
+            return d.wait_rect(s, "Settings", 60)
+    fail("could not open Settings from the launcher after 3 attempts")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--gap", type=float, default=60.0,
-                    help="seconds between the two samples (default 60)")
+    ap.add_argument("--gap", type=float, default=30.0,
+                    help="seconds between the two samples (default 30)")
     args = ap.parse_args()
 
     if not os.path.exists(os.path.join(BUILD, "ferrum-bios.img")):
@@ -281,37 +314,26 @@ def main() -> int:
         s = w.Session(disk, virtio=True, keep=args.keep)
         try:
             s.start()
-            boot = s.serial.read_until(b"ferrum:/# ", 240)
+            boot = s.serial.read_until(b"ferrum:/# ", 300)
             transcript.append(boot)
             if b"FerrumOS" not in boot:
                 fail("kernel did not boot")
 
             u0, t0 = read_uptime(s)
-            print(f"  U0: /bin/uptime (PIT) = {u0}s at host wall {t0:.1f}")
+            print(f"  U0: /bin/uptime = {u0}s at host wall {t0:.1f}")
 
             gui_start = len(s.serial.all)
             s.serial.send("gui")
-            d.expect(s, b"DESKTOP-READY", gui_start, 240)
-            d.expect(s, b"desktop: pid", gui_start, 60)
+            d.expect(s, b"DESKTOP-READY", gui_start, 300)
+            d.expect(s, b"desktop: pid", gui_start, 120)
             transcript.append(bytes(s.serial.all)[gui_start:])
 
-            # Open Settings once; it then repaints its live rows every second.
             kb = len(s.serial.all)
-            launcher = d.rect(s, rb"DESKTOP-LAUNCHER x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
-                              "launcher")
-            d.click(s, launcher[0] + launcher[2] // 2,
-                    launcher[1] + launcher[3] // 2, 1280, 800)
-            d.expect(s, b"DESKTOP-MENU open=1", kb, 60)
-            # The per-tile log lines follow the `open=1` line; waiting for the
-            # record is required because `rect()` reads the buffer once.
-            d.expect(s, b"DESKTOP-MENU-ITEM name=settings", kb, 60)
-            item = d.rect(s, rb"DESKTOP-MENU-ITEM name=settings "
-                              rb"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
-                          "settings tile")
-            d.click(s, item[0] + item[2] // 2, item[1] + item[3] // 2, 1280, 800)
-            d.expect(s, b"DESKTOP-SETTINGS open=1", kb, 90)
-            win = d.wait_rect(s, "Settings", 30)
-            d.sleep(1.2)
+            win = open_settings(s)
+            # `log_geometry` runs at the end of the System pane render, so this
+            # record proves the Uptime row has been drawn.
+            d.expect(s, b"DESKTOP-SETTINGS-RECT tab=system name=tab-system", kb, 120)
+            d.sleep(1.0)
 
             a = sample(s, win, "uptime-a")
             print(f"  A: panel UP = {a['panel']}s, Settings Uptime = "
@@ -325,14 +347,13 @@ def main() -> int:
 
             transcript.append(bytes(s.serial.all)[kb:])
 
-            # Quit and read the PIT clock again.
             quit_start = len(s.serial.all)
             d.combo(s, ["meta_l"], "q")
-            d.expect(s, b"DESKTOP-QUIT", quit_start, 60)
-            d.expect(s, b"desktop exited (0)", quit_start, 60)
-            d.expect(s, b"ferrum:/# ", quit_start, 30)
+            d.expect(s, b"DESKTOP-QUIT", quit_start, 90)
+            d.expect(s, b"desktop exited (0)", quit_start, 90)
+            d.expect(s, b"ferrum:/# ", quit_start, 60)
             u1, t1 = read_uptime(s)
-            print(f"  U1: /bin/uptime (PIT) = {u1}s at host wall {t1:.1f}")
+            print(f"  U1: /bin/uptime = {u1}s at host wall {t1:.1f}")
 
             if a["panel"] is None or b["panel"] is None:
                 failures.append("panel: no 'UP <duration>' chip decodable")
@@ -344,49 +365,70 @@ def main() -> int:
                 print("UPTIME: FAIL")
                 return 1
 
-            dt_host_ab = b["at"] - a["at"]
-            dt_host_0b = b["at"] - t0
-            dt_host_01 = t1 - t0
             print()
-            print(f"  {'source':34} {'A':>6} {'B':>6} {'rate vs host wall':>20}")
-            print(f"  {'/bin/uptime (PIT)':34} {u0:>6} {u1:>6} "
-                  f"{(u1 - u0) / dt_host_01:>19.3f}x")
-            print(f"  {'panel UP (PIT)':34} {a['panel']:>6} {b['panel']:>6} "
-                  f"{(b['panel'] - a['panel']) / dt_host_ab:>19.3f}x")
-            print(f"  {'Settings Uptime (vDSO)':34} {a['settings']:>6} "
-                  f"{b['settings']:>6} "
-                  f"{(b['settings'] - a['settings']) / dt_host_ab:>19.3f}x")
-            print(f"  {'Settings - panel':34} "
-                  f"{a['settings'] - a['panel']:>+6} "
-                  f"{b['settings'] - b['panel']:>+6} "
-                  f"{'same frame':>20}")
+            print(f"  {'frame':8} {'panel (SYS_INFO)':>18} "
+                  f"{'Settings (vDSO)':>16} {'host wall':>12}")
+            for tag, x in (("A", a), ("B", b)):
+                print(f"  {tag:8} {str(x['panel']) + 's':>18} "
+                      f"{str(x['settings']) + 's':>16} {x['at']:>12.1f}")
+            print(f"  kernel: /bin/uptime {u0}s -> {u1}s "
+                  f"({t1 - t0:.1f}s host wall)")
             print()
 
-            # 1. The desktop must not present two different uptimes.  One
-            #    frame is one instant, so 2 s allows only the 1 s quantum of
-            #    the two independently rendered widgets.
+            # 1. Both widgets must be the canonical rendering of their second.
+            for tag, x in (("A", a), ("B", b)):
+                want_panel = "UP " + canonical_uptime(x["panel"])
+                if x["panel_match"] != want_panel:
+                    failures.append(
+                        f"frame {tag}: panel pixels {x['panel_match']!r} "
+                        f"are not {want_panel!r}")
+                want_settings = canonical_uptime(x["settings"])
+                if x["settings_raw"] != want_settings:
+                    failures.append(
+                        f"frame {tag}: Settings pixels {x['settings_raw']!r} "
+                        f"are not {want_settings!r}")
+            if not any("pixels" in f for f in failures):
+                print("  PASS both widgets render canonical human_uptime text")
+
+            # 2. One desktop, one uptime: same frame, same value.
             for tag, x in (("A", a), ("B", b)):
                 delta = x["settings"] - x["panel"]
                 if abs(delta) > 2:
                     failures.append(
-                        f"frame {tag}: Settings says {x['settings']}s but the "
-                        f"panel says {x['panel']}s in the same frame "
-                        f"({delta:+d}s): two clock sources")
+                        f"frame {tag}: Settings {x['settings']}s vs panel "
+                        f"{x['panel']}s in the same frame ({delta:+d}s)")
                 else:
                     print(f"  PASS frame {tag}: panel {x['panel']}s and "
-                          f"Settings {x['settings']}s agree (same frame)")
+                          f"Settings {x['settings']}s agree")
 
-            # 2. Settings must agree with the kernel's own uptime command.
-            for tag, x, ref in (("A", a, u0), ("B", b, u1)):
-                if abs(x["settings"] - ref) > 8:
-                    failures.append(
-                        f"frame {tag}: Settings {x['settings']}s vs "
-                        f"/bin/uptime {ref}s ({x['settings'] - ref:+d}s)")
-                else:
-                    print(f"  PASS frame {tag}: Settings {x['settings']}s "
-                          f"matches /bin/uptime {ref}s")
+            # 3. Same clock as /bin/uptime: monotonic bracket U0 <= A <= B <= U1.
+            for tag, x in (("A", a), ("B", b)):
+                for name in ("panel", "settings"):
+                    v = x[name]
+                    if not (u0 <= v <= u1):
+                        failures.append(
+                            f"frame {tag}: {name} {v}s is outside "
+                            f"/bin/uptime [{u0}s, {u1}s]")
+            if not any("outside" in f for f in failures):
+                print(f"  PASS both frames lie inside /bin/uptime "
+                      f"[{u0}s, {u1}s]")
 
-            # 3. The reported signature: a value many times the true uptime,
+            # 4. Both must advance, and by the same amount.
+            adv_panel = b["panel"] - a["panel"]
+            adv_settings = b["settings"] - a["settings"]
+            if adv_panel <= 0 or adv_settings <= 0:
+                failures.append(
+                    f"uptime did not advance: panel {adv_panel:+d}s, "
+                    f"Settings {adv_settings:+d}s")
+            elif abs(adv_panel - adv_settings) > 2:
+                failures.append(
+                    f"clocks advanced differently: panel {adv_panel:+d}s, "
+                    f"Settings {adv_settings:+d}s")
+            else:
+                print(f"  PASS both clocks advanced together "
+                      f"(panel {adv_panel:+d}s, Settings {adv_settings:+d}s)")
+
+            # 5. The reported signature: a value many times the true uptime,
             #    i.e. a ms/ns unit mix-up that renders hours from seconds.
             for tag, x in (("A", a), ("B", b)):
                 for name in ("panel", "settings"):
@@ -394,6 +436,9 @@ def main() -> int:
                         failures.append(
                             f"frame {tag}: {name} reports {x[name]}s while "
                             f"kernel uptime is {u1}s: unit mix-up")
+            if not any("unit mix-up" in f for f in failures):
+                print("  PASS no unit mix-up (values are not multiples of "
+                      "the true uptime)")
         finally:
             s.stop()
     finally:

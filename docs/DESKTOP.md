@@ -675,6 +675,11 @@ independent surfaces:
    `console::resume_drm_text`, which re-issues `SET_SCANOUT` for the kernel's
    text resource and repaints the retained text grid.  The shell prompt
    returns to the same physical display.
+5. `gui` does **not** wipe the text console before the desktop paints.  The
+   compositor's first commit replaces the scanout anyway, and clearing first
+   would blank the screen before the first frame (and leave it blank if the
+   desktop never maps).  The retained grid is also what `resume_drm_text`
+   repaints, so the pre-`gui` shell history survives the session.
 
 The console sink is bounded and non-blocking by construction: it uses
 `IrqSpinLock::try_lock` on `DRM_LOCK`, so a print that lands while another
@@ -715,6 +720,39 @@ Evidence: `kernel/src/drm.rs` (`text_console_attach/flush/resume`,
 `commit_buffer`), `kernel/src/console.rs` (`init_drm_text`,
 `adopt_drm_text`, `resume_drm_text`, `drm_push_pending`),
 `kernel/src/shell.rs` (`start_gui`), `tests/desktop/console_drm_test.py`.
+
+### Uptime on the desktop
+
+Every uptime the desktop shows is the same number, from the same clock:
+
+| Surface | Source |
+|---|---|
+| panel `UP` chip, Clock, About, System Monitor | `SYS_INFO.uptime_ms` |
+| Settings System pane `Uptime` row | `crate::uptime()` (vDSO monotonic) |
+| `/bin/uptime`, `/proc/uptime` | `SYS_INFO.uptime_ms` / `pit::uptime_ms()` |
+
+This was not true before: `pit::uptime_ms()` counted **delivered IRQ0
+interrupts**, and the 8254 keeps pulsing while the PIC already has the
+previous edge pending, so any tick not serviced before the next period was
+lost for good.  Under QEMU TCG the tick handler is slow enough that the
+counter advanced at ~0.54x host wall while the TSC extrapolation kept
+~0.92x, so the Settings row (vDSO) read tens of seconds ahead of the panel
+(PIT) in the same frame.  Once that crosses an hour it reads as "hours where
+minutes were expected".
+
+`pit::uptime_ms()` now derives from the calibrated TSC, anchored to the PIT
+value at the calibration sample so the switch is continuous; the tick count
+is only the pre-calibration base.  The vDSO fallback in
+`user/userlib.rs::clock_monotonic_ns` also no longer treats the absolute TSC
+as a delta (which is time since CPU reset, not since boot); it takes the
+`SYS_CLOCK_GETTIME` trap, which re-anchors the page.
+
+`make test-uptime` decodes the panel chip and the Settings row from one
+screendump, twice, and asserts they are the canonical `human_uptime`
+rendering of the same second, lie between `/bin/uptime` sampled before and
+after the desktop, advance together, and are not a multiple of the true
+uptime.  `human_uptime` itself was always correct: it is `ms / 1000` and
+then `Ns`, `Mm SSs` or `Hh MMm`.
 
 ### Input
 

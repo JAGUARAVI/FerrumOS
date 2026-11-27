@@ -690,6 +690,7 @@ static mut QUEUE_TAIL: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS]
 static READY_BITMAP: AtomicU32 = AtomicU32::new(0);
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+<<<<<<< HEAD
 /// Number of live `SYS_GUI(true)` claims.
 ///
 /// Ownership is reference-counted because the session has two GUI processes:
@@ -699,6 +700,13 @@ static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// is still drawing -- the compositor's last frames would then be erased by a
 /// console clear.  `gui_active()` stays a boolean for the existing input gate.
 static GUI_CLAIMS: AtomicU32 = AtomicU32::new(0);
+=======
+/// Thread-group id that made the active `SYS_GUI` claim.  A user program that
+/// dies without calling `SYS_GUI(0)` must not leave the kernel console input
+/// path suppressed forever, so `task_exit` releases a claim owned by the
+/// exiting group.
+static GUI_OWNER: AtomicU32 = AtomicU32::new(0);
+>>>>>>> merge-console2
 /// Lazy FPU switching: save only tasks that own live FPU registers, restore
 /// only tasks with a saved state, and let a fresh task trap on first use.
 static FPU_LAZY: AtomicBool = AtomicBool::new(true);
@@ -792,6 +800,7 @@ pub fn ready() -> bool {
 }
 
 pub fn set_gui(active: bool) {
+<<<<<<< HEAD
     // Reference-count the claims.  `gui_active()` remains the boolean the
     // input path consumes: it is true while any GUI process still claims the
     // display.
@@ -805,6 +814,26 @@ pub fn set_gui(active: bool) {
         );
     }
     GUI_ACTIVE.store(GUI_CLAIMS.load(Ordering::Relaxed) > 0, Ordering::Relaxed);
+=======
+    GUI_ACTIVE.store(active, Ordering::Relaxed);
+    if active {
+        let t = unsafe { current() };
+        let owner = if t.is_null() { 0 } else { unsafe { (*t).tgid } };
+        GUI_OWNER.store(owner, Ordering::Relaxed);
+    } else {
+        GUI_OWNER.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Release a GUI claim left behind by a task group that is exiting.
+pub fn release_gui_for(tgid: u32) {
+    if GUI_ACTIVE.load(Ordering::Relaxed)
+        && GUI_OWNER.load(Ordering::Relaxed) == tgid
+    {
+        GUI_ACTIVE.store(false, Ordering::Relaxed);
+        GUI_OWNER.store(0, Ordering::Relaxed);
+    }
+>>>>>>> merge-console2
 }
 
 pub fn gui_active() -> bool {
@@ -2891,6 +2920,11 @@ unsafe fn abandon_native_group(tgid: u32, gen: u32, except: *mut Task, code: i32
 
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = current();
+    // A GUI program that dies without `SYS_GUI(0)` must not leave the console
+    // input path suppressed for the rest of the session.
+    if (*t).thread == 0 {
+        release_gui_for((*t).tgid);
+    }
     // A native process exit terminates its whole thread group.  This runs
     // before the leader's own descriptor-table reference is dropped so the
     // other threads can release theirs while the table still exists.
