@@ -330,7 +330,27 @@ one-second wait, verifies response ID, response bit, opcode, question count and
 question name, and returns the first A/IN record. It does **not** handle AAAA,
 CNAME chains (beyond skipping them), MX/PTR/SRV, EDNS, TCP fallback, search
 domains, `/etc/resolv.conf` or a resolver cache. Hostnames are limited to 200
-bytes and labels to 63.
+bytes and labels to 63. This kernel `resolve` (`SYS_RESOLVE` 37) is A-only and
+collapses "name does not exist", a server error and a timeout into one
+`ENOENT`; that is why `/bin/ping` does its own lookup in userland (below)
+instead of calling it.
+
+`/bin/ping` has a userland resolver in `user/userlib.rs` built on the native
+socket ABI (`SYS_SOCKET`/`CONNECT`/`SEND`/`RECV`/`POLL`), so no new syscall was
+added. Order: a numeric IPv4/IPv6 literal is used as-is with no lookup; a name
+is looked up in `/etc/hosts` (so `localhost` answers with no network at all);
+otherwise one A (or AAAA for `-6`/`ping6`) question goes to the live server
+reported by `SYS_NETINFO` (`netinfo().dns`, reflecting the DHCP lease or
+`net set`), with `/etc/resolv.conf` only as a fallback. The wait is bounded:
+`DNS_ATTEMPTS = 2` transmissions with `DNS_ATTEMPT_TIMEOUT_MS = 1200` ms of
+`poll` each, so a dead server cannot hang the tool. Replies are validated for
+response bit, opcode 0, QDCOUNT >= 1, matching question name and first
+A/AAAA of class IN; the result distinguishes `NxDomain` (rcode 3),
+`NoRecord` (rcode 0 with no answer of that type), `Rcode(n)`, `Truncated`,
+`Timeout`, `Unreachable` and `BadResponse`. A v4 request that gets `NoRecord`
+asks AAAA once more, so an AAAA-only name is reported as such
+(`no IPv4 address (AAAA-only: <addr>)`) rather than as a generic failure.
+Tests: `make test-ping` (see the test matrix).
 
 `ntp <server[:port]>` is a 48-byte SNTP client (mode 3, default port 123). It
 requires mode 4 or 5 and non-zero stratum, rejects timestamps before 1970, and
@@ -600,20 +620,26 @@ the native table has no `sendto`/`recvfrom`), so it issues one `SYS_PING`
 versioned structures; see [SYSCALL_ABI.md](SYSCALL_ABI.md#kernel-mediated-ping-probe-109).
 
 ```
-ping [-c count] [-s size] [-W timeout_ms] [-i interval_ms] [-6] HOST
+ping [-c count] [-s size] [-W timeout_ms] [-i interval_ms] [-4|-6] HOST
 ```
 
 Defaults: 4 probes, 32 data bytes, 1000 ms timeout, 1000 ms interval. HOST
-must be a numeric IPv4 or IPv6 literal — there is no userland resolver in
-this binary, and a hostname is rejected (`ping: no userland resolver`) with
-exit 2 rather than being guessed at. Exit status is 0 if at least one reply
-arrived, 1 if none did, and 2 for usage/ABI errors. A kernel `EINVAL` on a
-request this binary built itself is treated as an ABI mismatch (exit 2), not
-as packet loss.
+is a numeric IPv4/IPv6 literal or a hostname. A numeric literal is used as-is
+and never looks anything up; a name goes through the userland resolver above
+(`/etc/hosts`, then one bounded DNS A/AAAA question). A lookup failure prints
+`ping: cannot resolve '<host>': <reason>` plus one line saying no probe was
+sent, and exits 2 -- it is never reported as packet loss and the statistics
+line is not printed. `NXDOMAIN` is named explicitly; an AAAA-only name under a
+v4 request prints `no IPv4 address (AAAA-only: <addr>)`. Exit status is 0 if
+at least one reply arrived, 1 if none did, and 2 for usage/ABI/resolution
+errors. A kernel `EINVAL` on a request this binary built itself is treated as
+an ABI mismatch (exit 2), not as packet loss.
 
-The first line mirrors Linux's `PING host (host) data(icmp) bytes of data.`
+The first line mirrors Linux's `PING host (addr) data(icmp) bytes of data.`
 form and states the ICMP message size: 8 header bytes + payload for v4, and
-the 48-byte ICMPv6 envelope for v6.
+the 48-byte ICMPv6 envelope for v6. For a name the parenthesis holds the
+resolved address (`PING example.com (93.184.216.34) 32(60) ...`); for a
+numeric literal it repeats the literal, as before.
 
 Honest limits, and what the output does about each:
 
@@ -625,6 +651,7 @@ Honest limits, and what the output does about each:
 | No `-I` source pinning beyond what the route selects, no arbitrary payload, no `-f` flood, no broadcast/multicast (the stack refuses multicast transmit). | Stated in `ping --help`. |
 | IPv6 echo has no size parameter; its payload is fixed at 32 bytes. | `-6 -s N` with `N != 32` is a usage error, not a silently ignored size. |
 | The accepted reply is one global slot (`NetState::icmp_*`), shared with the kernel shell's `ping`; one probe at a time. | Not observable today (native tasks and the shell are BSP-pinned and the probe blocks inside the syscall), but it is a limit, not a guarantee. |
+| The userland resolver has no TCP fallback, search domains, cache, retry backoff or IPv6 nameserver; a truncated (TC) reply is reported, not retried over TCP. | `Truncated` is named in the diagnostic; `/etc/resolv.conf` is only read when `SYS_NETINFO` has no server. |
 
 `-s` up to 8192 rides the same IPv4 fragmentation path `make test-ipv4-frag`
 proves, so `ping -c 1 -s 4000 10.0.2.2` fragments the request and reassembles
@@ -884,7 +911,8 @@ firmware provenance) and `tests/wifi/wifi_boot_cases.txt` (serial selftest).
 | IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
 | TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
-| IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
+| IPv6 | no DHCPv6, RDNSS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
+| DNS | kernel `resolve` is A-only; the `/bin/ping` userland resolver adds A/AAAA with `NXDOMAIN`/`NoRecord`/rcode/timeout reporting, but has no TCP fallback (TC is reported, not retried), no search domains, no cache and no IPv6 nameserver |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
 | Driver | one queue per NIC (two NICs total), polled `netd` (250 ms link sampling); e1000e may use one shared MSI-X vector for notification only; IPv4 TCP/UDP checksum offload on e1000/e1000e; no per-queue vectors, TSO/LRO, RSS, multi-queue or hardware VLAN filtering; e1000/e1000e, modern virtio-net and RTL8139 only; AR9271 USB WiFi is an M0 scaffold with no scan, association, key installation, RF TX or netdev registration |
 | Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
@@ -902,6 +930,7 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 via explicit `-netdev user,id=net0 -device rtl8139,netdev=net0`: driver label, DHCP/ping/HTTP, native socket path, QEMU-monitor link down/up recovery and DHCP-on-link-up. |
 | `make test-net-link` | BIOS+UEFI e1000e and virtio-net: QMP `set_link` down/up transcript, debounced `link down`/`link up`, TX failure while down, DHCP recovery and 3/3 ping after up. |
 | `make test-settings` | BIOS e1000: one disposable image booted twice (defaults/GET/SET, hostname apply via `SYS_HOSTNAME`, bounded DHCP, static apply, invalid-argument exit statuses, store mode 0644/0755, reboot persistence and `netd` boot re-apply), a QMP carrier-down `ENETDOWN` check and a no-DHCP-server boot proving the `ETIMEDOUT` errno and fallback. |
+| `make test-ping` | BIOS e1000: `/bin/ping` reply/no-fabricated-TTL, 4000-byte fragmentation, bounded loss, `/etc/hosts` name resolution for `localhost` with no DNS, a real A lookup for `google.com` (or the specific lookup error when the sandbox has no host DNS), `NXDOMAIN` for a `.invalid` name with exit 2 and no statistics line, `::1` ICMPv6, and the numeric/`-6` usage paths. |
 | `make test-net-vlan` | BIOS+UEFI two e1000/e1000e NICs on separate user-net subnets: per-interface DHCP/ARP/ICMP/TCP/HTTP, `net route` on-link/default-gateway selection and n0-down failover, per-NIC filter-dump proof of zero cross-interface ARP. Second boot with one NIC on a QEMU socket netdev and a bounded Python L2 peer (DHCP/ARP/ICMP, untagged 10.0.9.0/24 + VID 100 10.0.100.0/24): tag insertion/stripping, per-VLAN DHCP/ARP/ping, 1480-byte tagged frame, 2 tagged-frame drops, 8-VLAN bound, and no reply to untagged-to-VLAN, tagged-to-untagged, VID 200 or VID 4095 probes. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |

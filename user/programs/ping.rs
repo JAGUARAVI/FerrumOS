@@ -1,9 +1,12 @@
 // ping: native ICMP/ICMPv6 reachability probe over SYS_PING (109).
 //
 // One syscall is one probe; this loop owns the retry count, the interval and
-// the statistics so Ctrl-C and `-i` stay visible.  HOST must be a numeric
-// IPv4 or IPv6 literal: no userland resolver is linked into this command, and
-// treating a name as an address would fabricate a destination.
+// the statistics so Ctrl-C and `-i` stay visible.  HOST may be a numeric
+// IPv4/IPv6 literal, which is used as-is with no lookup at all, or a
+// hostname.  A name goes through the userland resolver in `userlib.rs`:
+// `/etc/hosts` first (so `localhost` works without a network), then one
+// bounded UDP DNS question -- A normally, AAAA for `-6`/`ping6`.  Resolution
+// failure is reported before any probe and is never counted as packet loss.
 //
 // Honest limits, mirrored from the kernel ABI:
 //   * RTT resolution is 1 ms (the kernel clock is the 1 kHz PIT), so a fast
@@ -28,13 +31,22 @@ const DEFAULT_INTERVAL_MS: u32 = 1000;
 const MAX_INTERVAL_MS: u32 = 60_000;
 const MAX_COUNT: u32 = 65_535;
 
+/// Address family selection from `-4`, `-6`, `ping6` or the argument shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// No flag: a numeric literal decides; a name asks A first.
+    Auto,
+    V4,
+    V6,
+}
+
 struct Opts {
     count: u32,
     size: u16,
     size_explicit: bool,
     timeout_ms: u32,
     interval_ms: u32,
-    v6: bool,
+    family: Family,
     host: &'static [u8],
 }
 
@@ -48,11 +60,14 @@ fn usage() {
     println!("  -s size         ICMP data bytes (default 32, 8..=8192; IPv6 is fixed at 32)");
     println!("  -W timeout_ms   per-probe wait (default 1000; kernel clamps 50..=10000)");
     println!("  -i interval_ms  delay between probes (default 1000, 0..=60000)");
-    println!("  -6              ICMPv6; HOST must be an IPv6 literal");
+    println!("  -6              ICMPv6; a name is resolved with an AAAA question");
+    println!("  -4              ICMPv4; a name is resolved with an A question");
     println!("  -h, --help      this help");
     println!();
-    println!("HOST must be a numeric IPv4 or IPv6 literal: ping has no name resolver");
-    println!("and rejects a hostname instead of guessing an address.");
+    println!("HOST is a numeric IPv4/IPv6 literal or a hostname.  A numeric literal is");
+    println!("used as-is; a name goes through /etc/hosts and then one bounded UDP DNS");
+    println!("question (A, or AAAA with -6): {} attempts x {} ms.", Dec(DNS_ATTEMPTS as i64), Dec(DNS_ATTEMPT_TIMEOUT_MS as i64));
+    println!("A name that cannot be resolved exits 2 and is never reported as loss.");
     println!("RTT resolution is 1 ms (PIT HZ=1000): a fast reply prints time=0 ms and");
     println!("no sub-millisecond digits are ever printed.");
     println!("TTL/hop limit are not reported by this stack, so the reply line prints");
@@ -77,142 +92,6 @@ fn parse_u32(b: &[u8]) -> Option<u32> {
 
 fn looks_like_ipv4(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(|&c| c.is_ascii_digit() || c == b'.')
-}
-
-fn parse_ipv4(bytes: &[u8]) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut part = 0usize;
-    let mut value: u32 = 0;
-    let mut digits = 0usize;
-    for &b in bytes {
-        if b == b'.' {
-            if part >= 3 || digits == 0 || value > 255 {
-                return None;
-            }
-            out[part] = value as u8;
-            part += 1;
-            value = 0;
-            digits = 0;
-        } else if b.is_ascii_digit() {
-            value = value * 10 + (b - b'0') as u32;
-            digits += 1;
-            if digits > 3 || value > 255 {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    if part != 3 || digits == 0 || value > 255 {
-        return None;
-    }
-    out[3] = value as u8;
-    Some(out)
-}
-
-fn hex_group(tok: &[u8]) -> Option<u16> {
-    if tok.is_empty() || tok.len() > 4 {
-        return None;
-    }
-    let mut v: u16 = 0;
-    for &c in tok {
-        let d = match c {
-            b'0'..=b'9' => (c - b'0') as u16,
-            b'a'..=b'f' => (c - b'a' + 10) as u16,
-            b'A'..=b'F' => (c - b'A' + 10) as u16,
-            _ => return None,
-        };
-        v = (v << 4) | d;
-    }
-    Some(v)
-}
-
-fn parse_v6_part(part: &[u8], words: &mut [u16; 8], count: &mut usize) -> Option<()> {
-    if part.is_empty() {
-        return Some(());
-    }
-    let mut rest = part;
-    loop {
-        let mut end = rest.len();
-        for (i, &c) in rest.iter().enumerate() {
-            if c == b':' {
-                end = i;
-                break;
-            }
-        }
-        let tok = &rest[..end];
-        if tok.is_empty() {
-            return None;
-        }
-        if tok.iter().any(|&c| c == b'.') {
-            // An embedded IPv4 tail is legal only as the final component.
-            if end != rest.len() || *count + 2 > 8 {
-                return None;
-            }
-            let v4 = parse_ipv4(tok)?;
-            words[*count] = u16::from_be_bytes([v4[0], v4[1]]);
-            words[*count + 1] = u16::from_be_bytes([v4[2], v4[3]]);
-            *count += 2;
-        } else {
-            if *count >= 8 {
-                return None;
-            }
-            words[*count] = hex_group(tok)?;
-            *count += 1;
-        }
-        if end == rest.len() {
-            break;
-        }
-        rest = &rest[end + 1..];
-    }
-    Some(())
-}
-
-/// Parse an IPv6 literal.  Scope IDs (`%eth0`) are rejected: NDP uses the
-/// interface the route picks, and accepting a zone would be misleading.
-fn parse_ipv6(s: &[u8]) -> Option<[u8; 16]> {
-    if s.is_empty() || s.len() > 45 || s.contains(&b'%') {
-        return None;
-    }
-    let mut words = [0u16; 8];
-    let mut count = 0usize;
-    let mut double_colon = None;
-    let mut i = 0usize;
-    while i + 1 < s.len() {
-        if s[i] == b':' && s[i + 1] == b':' {
-            double_colon = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    if let Some(idx) = double_colon {
-        let tail = &s[idx + 2..];
-        if tail.windows(2).any(|w| w == b"::") {
-            return None;
-        }
-        let mut head_words = [0u16; 8];
-        let mut head_count = 0usize;
-        parse_v6_part(&s[..idx], &mut head_words, &mut head_count)?;
-        let mut tail_words = [0u16; 8];
-        let mut tail_count = 0usize;
-        parse_v6_part(tail, &mut tail_words, &mut tail_count)?;
-        // `::` must stand for at least one zero group.
-        if head_count + tail_count >= 8 {
-            return None;
-        }
-        words[..head_count].copy_from_slice(&head_words[..head_count]);
-        words[8 - tail_count..].copy_from_slice(&tail_words[..tail_count]);
-    } else {
-        parse_v6_part(s, &mut words, &mut count)?;
-        if count != 8 {
-            return None;
-        }
-    }
-    let mut out = [0u8; 16];
-    for (i, w) in words.iter().enumerate() {
-        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_be_bytes());
-    }
-    Some(out)
 }
 
 fn hex4(out: &mut [u8], pos: &mut usize, v: u16) {
@@ -317,16 +196,16 @@ fn parse_args(argc: usize, argv: *const *const u8) -> Option<Opts> {
     let mut timeout_ms = DEFAULT_TIMEOUT_MS;
     let mut interval_ms = DEFAULT_INTERVAL_MS;
     let prog = unsafe { argv_get(argc, argv, 0) }.unwrap_or(b"ping");
-    let mut v6 = prog.ends_with(b"ping6");
+    let mut family = if prog.ends_with(b"ping6") { Family::V6 } else { Family::Auto };
     let mut host: Option<&'static [u8]> = None;
     let mut i = 1usize;
     while i < argc {
         let a = unsafe { argv_get(argc, argv, i) }.unwrap_or(b"");
         i += 1;
         if a == b"-6" {
-            v6 = true;
+            family = Family::V6;
         } else if a == b"-4" {
-            v6 = false;
+            family = Family::V4;
         } else if a == b"-h" || a == b"--help" {
             usage();
             exit(0);
@@ -396,7 +275,7 @@ fn parse_args(argc: usize, argv: *const *const u8) -> Option<Opts> {
         size_explicit,
         timeout_ms,
         interval_ms,
-        v6,
+        family,
         host,
     })
 }
@@ -423,6 +302,35 @@ fn probe_line(is_v6: bool, addr: &str, resp: &PingResp, seq: u32) {
     }
 }
 
+/// Print the pre-probe diagnostic for a failed lookup.  This line is what
+/// separates "the name does not exist / DNS is down" from packet loss, so it
+/// spells out the DNS rcode instead of collapsing everything into one error.
+fn resolve_failure(host: &[u8], err: ResolveError) {
+    eprintln!("ping: cannot resolve '{}': {}", as_str(host), err.text());
+    match err {
+        ResolveError::NxDomain => {
+            eprintln!("ping: the name does not exist; no probe was sent");
+        }
+        ResolveError::NoRecord => {
+            eprintln!("ping: the name exists but has no record of the requested type");
+        }
+        ResolveError::Timeout | ResolveError::NoNetwork | ResolveError::NoServer
+        | ResolveError::Unreachable => {
+            eprintln!("ping: the lookup failed, not the probe; no probe was sent");
+        }
+        _ => {}
+    }
+}
+
+/// Format an address for the header and the reply/statistics lines.
+fn addr_text(is_v6: bool, addr4: &[u8; 4], addr6: &[u8; 16], out: &mut [u8; 48]) -> usize {
+    if is_v6 {
+        ipv6_text(addr6, out)
+    } else {
+        ipv4_text(addr4, out)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let Some(opts) = parse_args(argc, argv) else {
@@ -436,31 +344,74 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         return 2;
     }
 
-    let v4 = parse_ipv4(host);
-    let v6addr = parse_ipv6(host);
-    let (is_v6, addr4, addr6) = if opts.v6 {
-        let Some(a) = v6addr else {
-            eprintln!("ping: '{}' is not a valid IPv6 literal", as_str(host));
+    // Numeric literals never touch the resolver: they are the address.  A name
+    // goes through /etc/hosts and one bounded DNS question (A, or AAAA for
+    // -6/ping6), so a name is resolved or refused before the first probe.
+    // `-4`/`-6` also constrain a numeric literal: a v4 literal under -6 is a
+    // usage error, not a silent ICMPv6 probe of some other address.
+    let mut named = false;
+    let (is_v6, addr4, addr6) = if let Some(a) = parse_ipv6_literal(host) {
+        if opts.family == Family::V4 {
+            eprintln!("ping: '{}' is an IPv6 literal but -4 was given", as_str(host));
             return 2;
-        };
-        (true, [0u8; 4], a)
-    } else if let Some(a) = v4 {
-        (false, a, [0u8; 16])
-    } else if let Some(a) = v6addr {
-        (true, [0u8; 4], a)
-    } else {
-        if looks_like_ipv4(host) {
-            eprintln!("ping: '{}' is not a valid IPv4 address", as_str(host));
-        } else if host.contains(&b':') {
-            eprintln!("ping: '{}' is not a valid IPv6 literal", as_str(host));
-        } else {
-            eprintln!(
-                "ping: no userland resolver: '{}' is not a numeric address",
-                as_str(host)
-            );
-            eprintln!("ping: use a dotted-quad IPv4 or an IPv6 literal");
         }
+        (true, [0u8; 4], a)
+    } else if let Some(a) = parse_ipv4_literal(host) {
+        if opts.family == Family::V6 {
+            eprintln!("ping: '{}' is a numeric IPv4 address, not an IPv6 literal", as_str(host));
+            eprintln!("ping: use ::1 or an AAAA name for ICMPv6");
+            return 2;
+        }
+        (false, a, [0u8; 16])
+    } else if looks_like_ipv4(host) {
+        eprintln!("ping: '{}' is not a valid IPv4 address", as_str(host));
         return 2;
+    } else if host.contains(&b':') {
+        eprintln!("ping: '{}' is not a valid IPv6 literal", as_str(host));
+        return 2;
+    } else if opts.family == Family::V6 {
+        named = true;
+        match resolve_host_v6(host, DNS_ATTEMPT_TIMEOUT_MS) {
+            Ok(a) => (true, [0u8; 4], a),
+            Err(e) => {
+                resolve_failure(host, e);
+                return 2;
+            }
+        }
+    } else {
+        named = true;
+        match resolve_host_v4(host, DNS_ATTEMPT_TIMEOUT_MS) {
+            Ok(a) => (false, a, [0u8; 16]),
+            Err(ResolveError::NoRecord) => {
+                // The A question was answered with "no such record, name
+                // exists".  Ask AAAA once more so an AAAA-only name gets a
+                // specific message instead of a generic lookup failure.
+                match resolve_host_v6(host, DNS_ATTEMPT_TIMEOUT_MS) {
+                    Ok(a6) => {
+                        let mut buf = [0u8; 48];
+                        let n = ipv6_text(&a6, &mut buf);
+                        let text = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+                        eprintln!(
+                            "ping: cannot resolve '{}': no IPv4 address (AAAA-only: {})",
+                            as_str(host),
+                            text
+                        );
+                        eprintln!("ping: use -6 (or ping6) for the IPv6 address");
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "ping: cannot resolve '{}': no address record (neither A nor AAAA)",
+                            as_str(host)
+                        );
+                    }
+                }
+                return 2;
+            }
+            Err(e) => {
+                resolve_failure(host, e);
+                return 2;
+            }
+        }
     };
 
     let payload = if is_v6 {
@@ -481,19 +432,18 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     };
 
     let mut abuf = [0u8; 48];
-    let n = if is_v6 {
-        ipv6_text(&addr6, &mut abuf)
-    } else {
-        ipv4_text(&addr4, &mut abuf)
-    };
+    let n = addr_text(is_v6, &addr4, &addr6, &mut abuf);
     let addr = core::str::from_utf8(&abuf[..n]).unwrap_or("?");
     // Linux prints `PING host (host) data(header+data) bytes of data.`, where
     // the parenthesis is the ICMP message size: 8 header bytes + payload for
-    // v4, 8 header bytes + 40 fixed ICMPv6/v6 overhead for v6.
+    // v4, 8 header bytes + 40 fixed ICMPv6/v6 overhead for v6.  For a name the
+    // parenthesis holds the address the name resolved to, so the output says
+    // which address is actually being probed.
+    let title = if named { as_str(host) } else { addr };
     if is_v6 {
         println!(
             "PING6 {} ({}) {}({}) bytes of data.",
-            addr,
+            title,
             addr,
             Dec(payload as i64),
             Dec(payload as i64 + 48)
@@ -501,7 +451,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     } else {
         println!(
             "PING {} ({}) {}({}) bytes of data.",
-            addr,
+            title,
             addr,
             Dec(payload as i64),
             Dec(payload as i64 + 28)

@@ -2111,6 +2111,668 @@ pub fn netinfo(out: &mut NetInfo) -> isize {
 }
 
 // ---------------------------------------------------------------------------
+// Host name resolution: /etc/hosts, then a bounded DNS A/AAAA query
+// ---------------------------------------------------------------------------
+//
+// `SYS_RESOLVE` (37) is the kernel's A-only convenience lookup: it answers
+// "address or ENOENT", so a caller cannot tell NXDOMAIN from a timeout, and it
+// has no AAAA path.  A general-purpose tool needs both, and the native socket
+// ABI already exposes connected UDP sockets plus `poll`, so the resolver lives
+// in userland instead of adding a syscall:
+//
+//   1. a numeric IPv4/IPv6 literal is returned directly (no lookup at all),
+//   2. `/etc/hosts` answers a name with no network at all,
+//   3. otherwise one A or AAAA question is sent to the live DNS server
+//      (`SYS_NETINFO` reports the DHCP/static value) over a connected
+//      `SOCK_DGRAM` socket with a per-attempt `poll` timeout.
+//
+// This is the same "hosts file then DNS" order `/etc/nsswitch.conf` declares,
+// and no kernel entry point was added or changed.
+
+pub const DNS_PORT: u16 = 53;
+pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_AAAA: u16 = 28;
+pub const DNS_CLASS_IN: u16 = 1;
+/// Presentation-name bound shared with the kernel resolver.
+pub const DNS_NAME_MAX: usize = 200;
+/// One wait per transmission.  Two transmissions bound a dead-server lookup.
+pub const DNS_ATTEMPT_TIMEOUT_MS: u32 = 1200;
+pub const DNS_ATTEMPTS: u32 = 2;
+
+/// Why a name could not be turned into an address.  These are deliberately
+/// finer-grained than the kernel syscall's single ENOENT: `ping` must be able
+/// to print `NXDOMAIN` and must not present a lookup failure as packet loss.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResolveError {
+    InvalidName,
+    /// No NIC, no carrier, or the socket could not be created.
+    NoNetwork,
+    /// The stack has no DNS server configured at all.
+    NoServer,
+    /// The configured server could not be reached (no route / no ARP reply),
+    /// or the datagram could not be sent.
+    Unreachable,
+    /// DNS rcode 3.
+    NxDomain,
+    /// DNS rcode 0 with no answer record of the requested type.
+    NoRecord,
+    /// Any other non-zero rcode (1 FORMERR, 2 SERVFAIL, 4 NOTIMP, 5 REFUSED).
+    Rcode(u8),
+    /// TC bit set; this client has no TCP fallback.
+    Truncated,
+    /// No reply to any transmission.
+    Timeout,
+    /// The reply failed ID/question/section validation.
+    BadResponse,
+}
+
+impl ResolveError {
+    pub fn text(self) -> &'static str {
+        match self {
+            ResolveError::InvalidName => "invalid hostname",
+            ResolveError::NoNetwork => "network link is down",
+            ResolveError::NoServer => "no DNS server configured",
+            ResolveError::Unreachable => "DNS server unreachable (no route or ARP reply)",
+            ResolveError::NxDomain => "NXDOMAIN (no such host)",
+            ResolveError::NoRecord => "no address record",
+            ResolveError::Rcode(1) => "FORMERR (DNS server could not parse the query)",
+            ResolveError::Rcode(2) => "SERVFAIL (DNS server failure)",
+            ResolveError::Rcode(4) => "NOTIMP (DNS server does not implement the query)",
+            ResolveError::Rcode(5) => "REFUSED (DNS server refused the query)",
+            ResolveError::Rcode(_) => "DNS server returned an error",
+            ResolveError::Truncated => "truncated DNS response (no TCP fallback)",
+            ResolveError::Timeout => "DNS query timed out",
+            ResolveError::BadResponse => "malformed DNS response",
+        }
+    }
+
+    pub fn rcode(self) -> Option<u8> {
+        match self {
+            ResolveError::Rcode(rcode) => Some(rcode),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a strict dotted-quad IPv4 literal.  No lookup is performed.
+pub fn parse_ipv4_literal(bytes: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut part = 0usize;
+    let mut value: u32 = 0;
+    let mut digits = 0usize;
+    for &b in bytes {
+        if b == b'.' {
+            if part >= 3 || digits == 0 || value > 255 {
+                return None;
+            }
+            out[part] = value as u8;
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else if b.is_ascii_digit() {
+            value = value * 10 + (b - b'0') as u32;
+            digits += 1;
+            if digits > 3 || value > 255 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if part != 3 || digits == 0 || value > 255 {
+        return None;
+    }
+    out[3] = value as u8;
+    Some(out)
+}
+
+fn hex_group(tok: &[u8]) -> Option<u16> {
+    if tok.is_empty() || tok.len() > 4 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &c in tok {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u16,
+            b'a'..=b'f' => (c - b'a' + 10) as u16,
+            b'A'..=b'F' => (c - b'A' + 10) as u16,
+            _ => return None,
+        };
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
+fn parse_v6_part(part: &[u8], words: &mut [u16; 8], count: &mut usize) -> Option<()> {
+    if part.is_empty() {
+        return Some(());
+    }
+    let mut rest = part;
+    loop {
+        let mut end = rest.len();
+        for (i, &c) in rest.iter().enumerate() {
+            if c == b':' {
+                end = i;
+                break;
+            }
+        }
+        let tok = &rest[..end];
+        if tok.is_empty() {
+            return None;
+        }
+        if tok.iter().any(|&c| c == b'.') {
+            // An embedded IPv4 tail is legal only as the final component.
+            if end != rest.len() || *count + 2 > 8 {
+                return None;
+            }
+            let v4 = parse_ipv4_literal(tok)?;
+            words[*count] = u16::from_be_bytes([v4[0], v4[1]]);
+            words[*count + 1] = u16::from_be_bytes([v4[2], v4[3]]);
+            *count += 2;
+        } else {
+            if *count >= 8 {
+                return None;
+            }
+            words[*count] = hex_group(tok)?;
+            *count += 1;
+        }
+        if end == rest.len() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    Some(())
+}
+
+/// Parse a strict IPv6 literal.  Scope IDs (`%eth0`) are rejected: there is no
+/// zone-aware lookup, and accepting one would silently ignore the zone.
+pub fn parse_ipv6_literal(s: &[u8]) -> Option<[u8; 16]> {
+    if s.is_empty() || s.len() > 45 || s.contains(&b'%') {
+        return None;
+    }
+    let mut words = [0u16; 8];
+    let mut count = 0usize;
+    let mut double_colon = None;
+    let mut i = 0usize;
+    while i + 1 < s.len() {
+        if s[i] == b':' && s[i + 1] == b':' {
+            double_colon = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    if let Some(idx) = double_colon {
+        let tail = &s[idx + 2..];
+        if tail.windows(2).any(|w| w == b"::") {
+            return None;
+        }
+        let mut head_words = [0u16; 8];
+        let mut head_count = 0usize;
+        parse_v6_part(&s[..idx], &mut head_words, &mut head_count)?;
+        let mut tail_words = [0u16; 8];
+        let mut tail_count = 0usize;
+        parse_v6_part(tail, &mut tail_words, &mut tail_count)?;
+        // `::` must stand for at least one zero group.
+        if head_count + tail_count >= 8 {
+            return None;
+        }
+        words[..head_count].copy_from_slice(&head_words[..head_count]);
+        words[8 - tail_count..].copy_from_slice(&tail_words[..tail_count]);
+    } else {
+        parse_v6_part(s, &mut words, &mut count)?;
+        if count != 8 {
+            return None;
+        }
+    }
+    let mut out = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn be16(buf: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([buf[off], buf[off + 1]])
+}
+
+fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
+}
+
+/// Strip one trailing root dot so `example.com.` and `example.com` are the
+/// same name (the DNS wire form treats the dot as implicit).
+fn trim_root_dot(name: &[u8]) -> &[u8] {
+    if name.len() > 1 && name[name.len() - 1] == b'.' {
+        &name[..name.len() - 1]
+    } else {
+        name
+    }
+}
+
+fn valid_dns_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > DNS_NAME_MAX {
+        return false;
+    }
+    let mut labels = 0usize;
+    for label in name.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        for &c in label {
+            if !(c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+                return false;
+            }
+        }
+        labels += 1;
+    }
+    labels != 0
+}
+
+fn read_small_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let fd = open(path, O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    loop {
+        if total == buf.len() {
+            break;
+        }
+        let n = read(fd as usize, &mut buf[total..]);
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    close(fd as usize);
+    Some(total)
+}
+
+/// Look `name` up in `/etc/hosts`.  The file is the standard
+/// `address name [alias ...]` table with `#` comments; a name that has only a
+/// record of the other family is not a hit (DNS may still answer it).
+fn hosts_lookup(name: &[u8], want_v6: bool, out: &mut [u8; 16]) -> bool {
+    let mut buf = [0u8; 4096];
+    let Some(len) = read_small_file(b"/etc/hosts", &mut buf) else {
+        return false;
+    };
+    let mut pos = 0usize;
+    while pos < len {
+        let end = match buf[pos..len].iter().position(|&b| b == b'\n') {
+            Some(i) => pos + i,
+            None => len,
+        };
+        let mut line = &buf[pos..end];
+        pos = end + 1;
+        if let Some(hash) = line.iter().position(|&b| b == b'#') {
+            line = &line[..hash];
+        }
+        let mut addr_token: Option<&[u8]> = None;
+        let mut matched = false;
+        let mut field = 0usize;
+        let mut start = 0usize;
+        while start < line.len() {
+            while start < line.len() && (line[start] == b' ' || line[start] == b'\t' || line[start] == b'\r') {
+                start += 1;
+            }
+            let mut stop = start;
+            while stop < line.len() && line[stop] != b' ' && line[stop] != b'\t' && line[stop] != b'\r' {
+                stop += 1;
+            }
+            if stop > start {
+                let tok = &line[start..stop];
+                if field == 0 {
+                    addr_token = Some(tok);
+                } else if eq_ignore_ascii_case(tok, name) {
+                    matched = true;
+                }
+                field += 1;
+            }
+            start = stop;
+        }
+        if !matched {
+            continue;
+        }
+        let Some(addr) = addr_token else { continue };
+        if want_v6 {
+            if let Some(v6) = parse_ipv6_literal(addr) {
+                *out = v6;
+                return true;
+            }
+        } else if let Some(v4) = parse_ipv4_literal(addr) {
+            out[..4].copy_from_slice(&v4);
+            return true;
+        }
+    }
+    false
+}
+
+/// The live DNS server, taken from `SYS_NETINFO` (which reflects the current
+/// DHCP lease or `net set`), with `/etc/resolv.conf` only as a fallback.
+fn dns_server() -> Result<[u8; 4], ResolveError> {
+    let mut info = NetInfo::zeroed();
+    let have_info = netinfo(&mut info) == 0;
+    if have_info && info.link == 0 {
+        // No NIC, or the link is down: report that before consulting
+        // resolv.conf, otherwise a configured-but-unreachable server would be
+        // diagnosed as an ARP/timeout problem.
+        return Err(ResolveError::NoNetwork);
+    }
+    if have_info && info.dns != 0 {
+        return Ok(info.dns_octets());
+    }
+    let mut buf = [0u8; 512];
+    if let Some(len) = read_small_file(b"/etc/resolv.conf", &mut buf) {
+        let mut pos = 0usize;
+        while pos < len {
+            let end = match buf[pos..len].iter().position(|&b| b == b'\n') {
+                Some(i) => pos + i,
+                None => len,
+            };
+            let mut line = &buf[pos..end];
+            pos = end + 1;
+            if let Some(hash) = line.iter().position(|&b| b == b'#') {
+                line = &line[..hash];
+            }
+            let mut fields = line.split(|&b| b == b' ' || b == b'\t' || b == b'\r');
+            if let Some(kw) = fields.next() {
+                if eq_ignore_ascii_case(kw, b"nameserver") {
+                    if let Some(addr) = fields.find(|f| !f.is_empty()) {
+                        if let Some(v4) = parse_ipv4_literal(addr) {
+                            return Ok(v4);
+                        }
+                    }
+                }
+            }
+        }
+        // A nameserver line may exist as the first token of the line only if
+        // there is no leading whitespace; the loop above handles that.
+    }
+    if !have_info {
+        Err(ResolveError::NoNetwork)
+    } else {
+        Err(ResolveError::NoServer)
+    }
+}
+
+fn dns_build_query(host: &[u8], qtype: u16, id: u16, out: &mut [u8; 512]) -> Result<usize, ResolveError> {
+    if !valid_dns_name(host) {
+        return Err(ResolveError::InvalidName);
+    }
+    for b in out.iter_mut() {
+        *b = 0;
+    }
+    out[0..2].copy_from_slice(&id.to_be_bytes());
+    out[2] = 0x01; // recursion desired
+    out[3] = 0x00;
+    out[5] = 1; // QDCOUNT
+    let mut pos = 12usize;
+    for label in host.split(|&b| b == b'.') {
+        out[pos] = label.len() as u8;
+        pos += 1;
+        out[pos..pos + label.len()].copy_from_slice(label);
+        pos += label.len();
+    }
+    out[pos] = 0;
+    pos += 1;
+    out[pos..pos + 2].copy_from_slice(&qtype.to_be_bytes());
+    pos += 2;
+    out[pos..pos + 2].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pos += 2;
+    Ok(pos)
+}
+
+/// Skip one possibly-compressed name.  Answer records are only skipped here,
+/// so a compression pointer ends the name at that point.
+fn dns_skip_name(pkt: &[u8], pos: &mut usize) -> Result<(), ResolveError> {
+    loop {
+        if *pos >= pkt.len() {
+            return Err(ResolveError::BadResponse);
+        }
+        let l = pkt[*pos];
+        if l & 0xc0 == 0xc0 {
+            *pos += 2;
+            return if *pos <= pkt.len() {
+                Ok(())
+            } else {
+                Err(ResolveError::BadResponse)
+            };
+        }
+        if l & 0xc0 != 0 {
+            return Err(ResolveError::BadResponse);
+        }
+        *pos += 1;
+        if l == 0 {
+            return Ok(());
+        }
+        *pos += l as usize;
+        if *pos > pkt.len() {
+            return Err(ResolveError::BadResponse);
+        }
+    }
+}
+
+fn dns_question_matches(pkt: &[u8], host: &[u8]) -> bool {
+    if pkt.len() < 12 {
+        return false;
+    }
+    let mut pos = 12usize;
+    for label in host.split(|&b| b == b'.') {
+        if pos >= pkt.len() {
+            return false;
+        }
+        let n = pkt[pos] as usize;
+        if n != label.len() || pos + 1 + n > pkt.len() {
+            return false;
+        }
+        for (a, b) in pkt[pos + 1..pos + 1 + n].iter().zip(label.iter()) {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
+        }
+        pos += 1 + n;
+    }
+    pos < pkt.len() && pkt[pos] == 0 && pos + 5 <= pkt.len()
+}
+
+/// Extract the first A or AAAA record from the answer section.
+fn dns_parse_reply(
+    pkt: &[u8],
+    host: &[u8],
+    qtype: u16,
+    out: &mut [u8; 16],
+) -> Result<(), ResolveError> {
+    if pkt.len() < 12 {
+        return Err(ResolveError::BadResponse);
+    }
+    let flags = be16(pkt, 2);
+    if flags & 0x8000 == 0 || (flags >> 11) & 0x0f != 0 {
+        // Not a response, or an opcode this client never sends.
+        return Err(ResolveError::BadResponse);
+    }
+    let qdcount = be16(pkt, 4);
+    let ancount = be16(pkt, 6);
+    if qdcount == 0 || !dns_question_matches(pkt, host) {
+        return Err(ResolveError::BadResponse);
+    }
+    if flags & 0x0200 != 0 {
+        return Err(ResolveError::Truncated);
+    }
+    let rcode = (flags & 0x0f) as u8;
+    if rcode != 0 {
+        return if rcode == 3 {
+            Err(ResolveError::NxDomain)
+        } else {
+            Err(ResolveError::Rcode(rcode))
+        };
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        dns_skip_name(pkt, &mut pos)?;
+        if pos + 4 > pkt.len() {
+            return Err(ResolveError::BadResponse);
+        }
+        let typ = be16(pkt, pos);
+        let class = be16(pkt, pos + 2);
+        pos += 4;
+        if typ != qtype || class != DNS_CLASS_IN {
+            return Err(ResolveError::BadResponse);
+        }
+    }
+    for _ in 0..ancount {
+        dns_skip_name(pkt, &mut pos)?;
+        if pos + 10 > pkt.len() {
+            return Err(ResolveError::BadResponse);
+        }
+        let typ = be16(pkt, pos);
+        let class = be16(pkt, pos + 2);
+        let rdlen = be16(pkt, pos + 8) as usize;
+        pos += 10;
+        if pos + rdlen > pkt.len() {
+            return Err(ResolveError::BadResponse);
+        }
+        if class == DNS_CLASS_IN {
+            if typ == qtype {
+                let want = if qtype == DNS_TYPE_AAAA { 16 } else { 4 };
+                if rdlen == want {
+                    out[..want].copy_from_slice(&pkt[pos..pos + want]);
+                    return Ok(());
+                }
+            }
+        }
+        pos += rdlen;
+    }
+    Err(ResolveError::NoRecord)
+}
+
+/// One bounded DNS exchange: send the question up to `DNS_ATTEMPTS` times and
+/// wait at most `per_attempt_ms` for each reply through `poll`.
+fn dns_exchange(
+    host: &[u8],
+    qtype: u16,
+    server: [u8; 4],
+    per_attempt_ms: u32,
+    out: &mut [u8; 16],
+) -> Result<(), ResolveError> {
+    let fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if fd < 3 {
+        return Err(ResolveError::NoNetwork);
+    }
+    let fd = fd as usize;
+    let addr = SockAddrIn::new(server, DNS_PORT);
+    if connect(fd, &addr) != 0 {
+        close(fd);
+        // UDP connect resolves the next-hop MAC, so a failure here means no
+        // route/ARP for the server, not necessarily a downed link.
+        return Err(ResolveError::Unreachable);
+    }
+    let mut id_bytes = [0u8; 2];
+    let mut id = 0u16;
+    if random(&mut id_bytes) == 2 {
+        id = u16::from_be_bytes(id_bytes);
+    }
+    if id == 0 {
+        // A zero ID is legal, but deriving one from the clock keeps retries
+        // distinguishable if SYS_RANDOM is unavailable.
+        id = (uptime() as u16).wrapping_mul(40503) ^ 0x5a5a;
+    }
+    let mut query = [0u8; 512];
+    let qlen = match dns_build_query(host, qtype, id, &mut query) {
+        Ok(n) => n,
+        Err(e) => {
+            close(fd);
+            return Err(e);
+        }
+    };
+    let mut reply = [0u8; 512];
+    let mut result = Err(ResolveError::Timeout);
+    for _ in 0..DNS_ATTEMPTS {
+        let sent = send(fd, &query[..qlen], 0);
+        if sent != qlen as isize {
+            result = Err(ResolveError::Unreachable);
+            break;
+        }
+        let mut pfd = [PollFd::new(fd as i32, POLLIN)];
+        let ready = poll(&mut pfd, per_attempt_ms as i64);
+        if ready < 0 {
+            result = Err(ResolveError::BadResponse);
+            break;
+        }
+        if ready == 0 || pfd[0].revents & POLLIN == 0 {
+            continue;
+        }
+        let n = recv(fd, &mut reply, 0);
+        if n <= 0 {
+            continue;
+        }
+        let n = n as usize;
+        if n < 12 || be16(&reply, 0) != id {
+            // A stale/unrelated datagram: keep waiting for a matching one.
+            continue;
+        }
+        result = dns_parse_reply(&reply[..n], host, qtype, out);
+        break;
+    }
+    close(fd);
+    result
+}
+
+fn resolve_host(host: &[u8], want_v6: bool, timeout_ms: u32) -> Result<[u8; 16], ResolveError> {
+    let name = trim_root_dot(host);
+    if name.is_empty() || name.len() > DNS_NAME_MAX {
+        return Err(ResolveError::InvalidName);
+    }
+    let mut out = [0u8; 16];
+    if hosts_lookup(name, want_v6, &mut out) {
+        return Ok(out);
+    }
+    let server = dns_server()?;
+    // Clamp the caller's per-attempt wait: a lookup must stay bounded even if
+    // a caller passes 0 or a very large value.
+    let per_attempt = if timeout_ms == 0 {
+        DNS_ATTEMPT_TIMEOUT_MS
+    } else {
+        timeout_ms.min(10_000)
+    };
+    dns_exchange(
+        name,
+        if want_v6 { DNS_TYPE_AAAA } else { DNS_TYPE_A },
+        server,
+        per_attempt,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Resolve `host` to IPv4 (`/etc/hosts`, then DNS A).  Numeric literals are
+/// returned immediately and never touch the network or the hosts file.
+pub fn resolve_host_v4(host: &[u8], timeout_ms: u32) -> Result<[u8; 4], ResolveError> {
+    if let Some(ip) = parse_ipv4_literal(host) {
+        return Ok(ip);
+    }
+    if parse_ipv6_literal(host).is_some() {
+        return Err(ResolveError::InvalidName);
+    }
+    let bytes = resolve_host(host, false, timeout_ms)?;
+    Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Resolve `host` to IPv6 (`/etc/hosts`, then DNS AAAA).  Numeric literals are
+/// returned immediately and never touch the network or the hosts file.
+pub fn resolve_host_v6(host: &[u8], timeout_ms: u32) -> Result<[u8; 16], ResolveError> {
+    if let Some(ip) = parse_ipv6_literal(host) {
+        return Ok(ip);
+    }
+    if parse_ipv4_literal(host).is_some() {
+        return Err(ResolveError::InvalidName);
+    }
+    resolve_host(host, true, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
 // Network control (SYS_NETCTL 102) and UTS hostname (SYS_HOSTNAME 103)
 // ---------------------------------------------------------------------------
 //
