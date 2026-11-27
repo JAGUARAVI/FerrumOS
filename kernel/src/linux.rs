@@ -391,6 +391,160 @@ static IPC_TRACE_SEND: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_RECV: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_POLL: AtomicU32 = AtomicU32::new(0);
 static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
+/// Content-process opens after the fixture latched, for the abort window.
+static IPC_TRACE_OPEN_ANY: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_OPEN_ANY_MAX: u32 = 120;
+/// Content-process failed syscalls after the fixture latched.
+static IPC_TRACE_FAIL: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_FAIL_MAX: u32 = 120;
+static IPC_TRACE_PAYLOAD: AtomicU32 = AtomicU32::new(0);
+/// The payload class is the point of this diagnostic, so it gets a budget
+/// large enough to cover a boot's worth of text/descriptor messages.
+const IPC_TRACE_PAYLOAD_MAX: u32 = 256;
+/// Fixture-bearing payloads have their own budget: 20 lines are enough to
+/// show both directions of the handoff, and a separate counter keeps the
+/// `about:blank`/extension chatter from spending it.
+static IPC_TRACE_FIXTURE: AtomicU32 = AtomicU32::new(0);
+const IPC_TRACE_FIXTURE_MAX: u32 = 32;
+
+/// The content-process channel, latched by the first fixture-bearing message.
+///
+/// When the parent's replacement channel sends the document URI, the send
+/// path records both endpoint ids here (the sender's and its peer's).  From
+/// then on *every* message on either endpoint is traced for a bounded window,
+/// in both directions, without any class budget competing with it.  That is
+/// what makes the child's side of the abort answerable: the redirect has
+/// already happened by the time the fixture appears, so the interesting
+/// messages are the ones the child sends next, and a boot-wide budget would
+/// reach them only after thousands of unrelated extension/`about:blank` calls.
+static IPC_CHAN_A: AtomicU64 = AtomicU64::new(u64::MAX);
+static IPC_CHAN_B: AtomicU64 = AtomicU64::new(u64::MAX);
+static IPC_CHAN_LINES: AtomicU32 = AtomicU32::new(0);
+/// A Gecko IPC channel carries a few hundred messages in the abort window;
+/// 400 lines covers both directions with the payload text.
+const IPC_CHAN_MAX_LINES: u32 = 400;
+/// Messages after the fixture send to keep tracing even when the channel
+/// budget is spent: not needed, the budget is per channel-window line.
+static IPC_CHAN_LATCHED: AtomicBool = AtomicBool::new(false);
+/// One-shot full dump of the first fixture-bearing message.
+static IPC_FX_FULL_DUMPED: AtomicBool = AtomicBool::new(false);
+
+/// The Firefox UI process's thread-group id, recorded when the diagnostic is
+/// armed (the execve that carries `FERRUM_LINUX_IPC_DIAG=1` happens in the
+/// process that becomes the browser parent).  "Parent" in the payload trace
+/// below means this thread group; every other Linux group is a child.  Zero
+/// means the diagnostic has not been armed yet.
+static IPC_DIAG_ROOT_TGID: AtomicU64 = AtomicU64::new(0);
+
+/// Total parent sends observed while armed and the subset whose payload was
+/// printable text.  The ratio is what tells "the parent only exchanged binary
+/// control messages" apart from "the parent sent strings and none of them
+/// named the document".
+static IPC_PARENT_SENDS: AtomicU64 = AtomicU64::new(0);
+static IPC_PARENT_TEXT: AtomicU64 = AtomicU64::new(0);
+static IPC_PARENT_SENDS_FDS: AtomicU64 = AtomicU64::new(0);
+
+/// Marker needles looked for in every AF_UNIX payload while armed.  A hit is
+/// the IPC-level proof that a named constructor or URI crossed a socket; a
+/// zero count for `window-page` is the evidence that no message ever carried
+/// the fixture.
+const IPC_NEEDLES: [&[u8]; 8] = [
+    b"window-page",
+    b"file://",
+    b"PBrowser",
+    b"PContent",
+    b"DocumentChannel",
+    b"OpenDocument",
+    b"about:blank",
+    b"moz-extension",
+];
+static IPC_NEEDLE_HITS: [AtomicU64; IPC_NEEDLES.len()] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Per-thread-group counts of fixture-bearing (`window-page`) messages, split
+/// by direction.  This is the compact answer at the end of a run: which
+/// processes ever held the fixture URI in a socket message, and in which
+/// direction.  A `file:// Content` tgid with `recv>0` means the document URL
+/// was actually delivered to the content process; `recv=0` means it was not.
+const IPC_FX_SLOTS: usize = 16;
+struct IpcFixtureSlot {
+    tgid: AtomicU64,
+    sent: AtomicU64,
+    recv: AtomicU64,
+    /// Endpoint id of the first fixture send/receive per direction, so a
+    /// reader can tell one channel from several.
+    send_sock: AtomicU64,
+    recv_sock: AtomicU64,
+}
+static IPC_FX: [IpcFixtureSlot; IPC_FX_SLOTS] = {
+    [const {
+        IpcFixtureSlot {
+            tgid: AtomicU64::new(u64::MAX),
+            sent: AtomicU64::new(0),
+            recv: AtomicU64::new(0),
+            send_sock: AtomicU64::new(u64::MAX),
+            recv_sock: AtomicU64::new(u64::MAX),
+        }
+    }; IPC_FX_SLOTS]
+};
+
+fn ipc_fx_note(tgid: u64, sent: bool, sock: u16) {
+    for slot in IPC_FX.iter() {
+        let cur = slot.tgid.load(Ordering::Relaxed);
+        if cur == tgid {
+            if sent {
+                slot.sent.fetch_add(1, Ordering::Relaxed);
+                let _ = slot.send_sock.compare_exchange(
+                    u64::MAX, sock as u64, Ordering::Relaxed, Ordering::Relaxed);
+            } else {
+                slot.recv.fetch_add(1, Ordering::Relaxed);
+                let _ = slot.recv_sock.compare_exchange(
+                    u64::MAX, sock as u64, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            return;
+        }
+        if cur == u64::MAX
+            && slot.tgid.compare_exchange(u64::MAX, tgid,
+                                          Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            if sent {
+                slot.sent.fetch_add(1, Ordering::Relaxed);
+                slot.send_sock.store(sock as u64, Ordering::Relaxed);
+            } else {
+                slot.recv.fetch_add(1, Ordering::Relaxed);
+                slot.recv_sock.store(sock as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
+}
+
+fn ipc_dump_fixture_table() {
+    for slot in IPC_FX.iter() {
+        let tgid = slot.tgid.load(Ordering::Relaxed);
+        if tgid == u64::MAX {
+            continue;
+        }
+        let sent = slot.sent.load(Ordering::Relaxed);
+        let recv = slot.recv.load(Ordering::Relaxed);
+        if sent == 0 && recv == 0 {
+            continue;
+        }
+        crate::kprintln!(
+            "ipc-diag fx tgid={} sent={} recv={} send_sock={} recv_sock={}",
+            tgid, sent, recv,
+            slot.send_sock.load(Ordering::Relaxed) as i64,
+            slot.recv_sock.load(Ordering::Relaxed) as i64);
+    }
+}
 
 /// Trace `open`/`openat` of a document under `/disk` while the diagnostic is
 /// armed.  This answers the question the IPC counters cannot: did the browser
@@ -398,7 +552,32 @@ static IPC_TRACE_OPEN: AtomicU32 = AtomicU32::new(0);
 /// that is never opened cannot be laid out, so a navigation that is lost
 /// before the read looks exactly like an idle renderer from the kernel side.
 fn ipc_diag_open_trace(path: &str) {
-    if !ipc_diag_enabled() || !path.starts_with("/disk/") || !path.ends_with(".html") {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    // Two classes, two budgets:
+    //
+    //  * any `.html` under /disk is the document itself (the old class);
+    //  * after the content channel is latched, *every* open in that process is
+    //    traced for a bounded window.  A replacement channel that has to ask
+    //    for something - a descriptor, a MIME type, a permission, a URI - asks
+    //    through the file layer, so the opens after the redirect are the
+    //    syscall-level footprint of the child's attempt to open its document.
+    let fixture = path.starts_with("/disk/") && path.ends_with(".html");
+    if !fixture {
+        if !ipc_diag_is_content() || IPC_CHAN_LATCHED.load(Ordering::Relaxed) == false {
+            return;
+        }
+        let n = IPC_TRACE_OPEN_ANY.fetch_add(1, Ordering::Relaxed);
+        if n >= IPC_TRACE_OPEN_ANY_MAX {
+            if n == IPC_TRACE_OPEN_ANY_MAX {
+                crate::kprintln!(
+                    "ipc-diag: content open trace limit reached; further opens suppressed");
+            }
+            return;
+        }
+        let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+        crate::kprintln!("ipc-diag copen pid={} tgid={} path={}", pid, tgid, path);
         return;
     }
     if ipc_trace_slot(&IPC_TRACE_OPEN).is_none() {
@@ -416,6 +595,363 @@ fn ipc_diag_open_trace(path: &str) {
                      pid, tgid,
                      core::str::from_utf8(&name).unwrap_or("?").trim_end_matches('\0'),
                      path);
+}
+
+/// Latch the content-process channel when the fixture URI first crosses it, and
+/// dump every later message on either endpoint for a bounded window.
+///
+/// This is the only trace that can answer "what does the child send after it
+/// accepts the redirect?": the fixture URI is the last thing the parent sends
+/// before the child takes over, so the redirect window starts there.  Both
+/// endpoints are recorded (the sender's `id` and its peer) because the two
+/// directions use different ids and a one-sided match would miss half the
+/// conversation.
+fn ipc_diag_chan_latch(id: u16, direction: &str) {
+    if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Only a message the *parent sends* can be the document handoff.  A
+    // fixture-bearing message on an extension channel would otherwise latch the
+    // wrong socket pair, so the direction and the sender's role are both
+    // checked before the latch is taken.
+    if direction != "sendmsg" && direction != "write" && direction != "sendto" {
+        return;
+    }
+    if unsafe { sched::current_tgid() } as u64 != IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        return;
+    }
+    let peer = match crate::unix_socket::peer_endpoint(id) {
+        Some(p) => p,
+        None => return,
+    };
+    if IPC_CHAN_LATCHED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    IPC_CHAN_A.store(id as u64, Ordering::Relaxed);
+    IPC_CHAN_B.store(peer as u64, Ordering::Relaxed);
+    crate::kprintln!(
+        "ipc-diag chan latch a={} b={} (content channel, both directions traced)",
+        id, peer);
+}
+
+fn ipc_diag_chan_is(sock: u16) -> bool {
+    let a = IPC_CHAN_A.load(Ordering::Relaxed);
+    if a == u64::MAX {
+        return false;
+    }
+    let s = sock as u64;
+    s == a || s == IPC_CHAN_B.load(Ordering::Relaxed)
+}
+
+/// One line per message on the latched content channel, either direction.
+/// Payload text is printed whole up to 96 printable bytes: Gecko's small
+/// control messages carry their string argument inline, and the actor name in
+/// the pickle header names what the child is asking for.  Binary frame/display
+/// messages print their length and `fds` only, so a 1 MB display list cannot
+/// flood the serial log.
+fn ipc_diag_chan_trace(data: &[u8], direction: &str, sock: u16, fds: usize) {
+    if !ipc_diag_enabled() || !ipc_diag_chan_is(sock) {
+        return;
+    }
+    let n = IPC_CHAN_LINES.fetch_add(1, Ordering::Relaxed);
+    if n >= IPC_CHAN_MAX_LINES {
+        if n == IPC_CHAN_MAX_LINES {
+            crate::kprintln!("ipc-diag chan window closed after {} lines", n);
+        }
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    let role = if tgid as u64 == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        "parent"
+    } else {
+        "child"
+    };
+    crate::kprintln!(
+        "ipc-diag chan[{}] dir={} role={} pid={} tgid={} sock={} bytes={} fds={} text=\"{}\"",
+        n, direction, role, pid, tgid, sock, data.len(), fds,
+        ipc_payload_prefix_n(data, 96));
+}
+
+/// Printable prefix of `data`, `n` characters at most, with NUL rendered as a
+/// space (Gecko's pickles NUL-separate adjacent strings, so a NUL-flattened
+/// view shows the actor/argument names in order).
+fn ipc_payload_prefix_n(data: &[u8], n: usize) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for &b in data.iter().take(n) {
+        if out.len() >= n {
+            break;
+        }
+        if b == 0 {
+            out.push(' ');
+        } else if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// True when `b` is safe to print verbatim in a serial line: printable ASCII
+/// plus tab/newline, no quotes.  Gecko's IPC payloads are mostly binary
+/// (pickled C++ headers), so "printable" is a strong discriminator: a run of
+/// 32+ such bytes is a string that some actor deliberately serialised.
+fn ipc_payload_is_text(data: &[u8]) -> bool {
+    if data.len() < 16 {
+        return false;
+    }
+    let mut printable = 0usize;
+    for &b in data.iter().take(64) {
+        if b == 0 {
+            break;
+        }
+        if b.is_ascii_graphic() || b == b' ' || b == b'\t' {
+            printable += 1;
+        } else {
+            return false;
+        }
+    }
+    printable >= 16
+}
+
+/// Print the first printable run of a payload (at most 48 bytes), so a hash or
+/// a length cannot hide the token that names a constructor or a document.
+fn ipc_payload_prefix(data: &[u8]) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for &b in data.iter().take(64) {
+        if b == 0 || out.len() >= 48 {
+            break;
+        }
+        if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// Count every marker needle occurrence in one AF_UNIX payload, and trace the
+/// fixture-bearing ones.  This is the direct answer to "did the parent ever
+/// send the fixture URL or a PBrowser constructor to a content process?": the
+/// needles are searched in the bytes the kernel actually copies into a
+/// peer's receive queue, not in a log the sender chose to write.
+///
+/// `sock` is the endpoint id, so a send line and the matching receive line
+/// carry the same value and a reader can pair them to name both ends
+/// (`role=parent tgid=3` sent what `role=child tgid=72` received).
+fn ipc_diag_scan_payload(data: &[u8], direction: &str, sock: u16) {
+    if !ipc_diag_enabled() || data.is_empty() {
+        return;
+    }
+    // Bound the scan: a large display-list message would otherwise cost 8
+    // substring passes over its whole body under TCG.  Every message header,
+    // actor name and URI lives near the front of the pickled payload, so the
+    // first 64 KiB is the region that can plausibly contain a marker.
+    let scan = &data[..data.len().min(64 * 1024)];
+    let mut any = false;
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        if scan.windows(needle.len()).any(|w| w == *needle) {
+            IPC_NEEDLE_HITS[i].fetch_add(1, Ordering::Relaxed);
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    // Fixture-bearing messages get their own budget: the extension channel
+    // produces hundreds of URL-bearing messages at startup, and a shared
+    // budget would spend every line on them before the navigation begins.
+    // Non-fixture hits are still counted by the `ipc-diag needles` totals.
+    if !scan.windows(b"window-page".len()).any(|w| w == b"window-page") {
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    ipc_fx_note(tgid as u64, direction != "recv" && direction != "recvfrom"
+                && direction != "read", sock);
+    ipc_diag_chan_latch(sock, direction);
+    // Fallback latch: if the parent's send path could not resolve the peer (a
+    // release race), the child's receive of the same message can still latch
+    // it.  A receive on a child endpoint whose payload names the fixture is
+    // unambiguous — no extension channel carries this URI.
+    if !IPC_CHAN_LATCHED.load(Ordering::Relaxed)
+        && matches!(direction, "recv" | "read" | "recvfrom")
+    {
+        ipc_diag_chan_latch(sock, "sendmsg");
+    }
+    let n = IPC_TRACE_FIXTURE.fetch_add(1, Ordering::Relaxed);
+    if n >= IPC_TRACE_FIXTURE_MAX {
+        if n == IPC_TRACE_FIXTURE_MAX {
+            crate::kprintln!(
+                "ipc-diag: fixture payload trace limit reached; further lines suppressed");
+        }
+        return;
+    }
+    let (pid, tgid) = unsafe { (sched::current_pid(), sched::current_tgid()) };
+    let role = if tgid as u64 == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed) {
+        "parent"
+    } else {
+        "child"
+    };
+    let mut hits = alloc::string::String::new();
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        let c = IPC_NEEDLE_HITS[i].load(Ordering::Relaxed);
+        if c != 0 {
+            let _ = core::fmt::write(&mut hits,
+                format_args!(" {}={}", core::str::from_utf8(needle).unwrap_or("?"), c));
+        }
+    }
+    crate::kprintln!(
+        "ipc-diag fx payload {} role={} pid={} tgid={} sock={} bytes={} hits:{} text=\"{}\"",
+        direction, role, pid, tgid, sock, data.len(), hits,
+        ipc_payload_prefix_past(data, b"window-page"));
+    // Dump the first fixture-bearing message whole (ASCII and a hex head).
+    // A release Gecko pickle carries no message-name string, so the *fields*
+    // are how the message gets identified: the ASCII view shows the URI and
+    // the neighbouring serialized strings, and the hex head shows the routing
+    // header.  Once per boot is enough — every later line is the same shape.
+    if IPC_FX_FULL_DUMPED.swap(true, Ordering::Relaxed) == false {
+        let mut ascii = alloc::string::String::new();
+        for &b in data.iter().take(480) {
+            if b == 0 { ascii.push('.') }
+            else if b.is_ascii_graphic() || b == b' ' { ascii.push(b as char) }
+            else { ascii.push('.') }
+        }
+        crate::kprintln!("ipc-diag fxdump {} bytes={} ascii=\"{}\"",
+                         direction, data.len(), ascii);
+        let mut hex = alloc::string::String::new();
+        for (i, &b) in data.iter().take(48).enumerate() {
+            if i % 16 == 0 && i != 0 { hex.push(' '); }
+            let _ = core::fmt::write(&mut hex, format_args!("{:02x}", b));
+        }
+        crate::kprintln!("ipc-diag fxhex {} bytes={} hex=\"{}\"",
+                         direction, data.len().min(48), hex);
+    }
+}
+
+/// Print the printable window around the first `window-page` occurrence, plus
+/// the 48 bytes that precede it.  The generic head of a Gecko IPC payload is a
+/// binary pickle header and a message name; the URI lives later, so a head-only
+/// dump would show `....` for exactly the message that matters.
+fn ipc_payload_prefix_past(data: &[u8], needle: &[u8]) -> alloc::string::String {
+    let at = match data.windows(needle.len()).position(|w| w == needle) {
+        Some(p) => p,
+        None => return ipc_payload_prefix(data),
+    };
+    let start = at.saturating_sub(48);
+    let end = data.len().min(at + 96);
+    let mut out = alloc::string::String::new();
+    for &b in &data[start..end] {
+        if b == 0 || out.len() >= 96 {
+            out.push('.');
+        } else if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// One line per AF_UNIX send while armed: who, how big, whether it carried
+/// descriptors, whether the payload is printable, and its first
+/// `ipc_payload_prefix` bytes when it is.  Binary pickles print `text=0` so a
+/// line count alone cannot be mistaken for a string handshake.  The
+/// `parent_sends`/`parent_text_sends` totals count only the browser UI
+/// thread group (`IPC_DIAG_ROOT_TGID`); child traffic is traced but not
+/// summed into them, so the totals answer "did the parent talk?" exactly.
+fn ipc_diag_trace_parent_send(data: &[u8], sock: u16, fds: usize, ret: i64) {
+    if !ipc_diag_enabled() {
+        return;
+    }
+    unsafe {
+        let tgid = sched::current_tgid() as u64;
+        let is_parent = tgid == IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed);
+        if is_parent {
+            IPC_PARENT_SENDS.fetch_add(1, Ordering::Relaxed);
+            if fds > 0 {
+                IPC_PARENT_SENDS_FDS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let text = ipc_payload_is_text(data);
+        if is_parent && text {
+            IPC_PARENT_TEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        // Only the parent's sends and descriptor-bearing messages (the frame /
+        // SharedMap handoff, which can come from either side) are worth a
+        // line; child control chatter and pure binary pickles are counted by
+        // the totals and the needle table instead.
+        if !is_parent && fds == 0 {
+            return;
+        }
+        if !text && fds == 0 {
+            return;
+        }
+        let n = IPC_TRACE_PAYLOAD.fetch_add(1, Ordering::Relaxed);
+        if n >= IPC_TRACE_PAYLOAD_MAX {
+            if n == IPC_TRACE_PAYLOAD_MAX {
+                crate::kprintln!(
+                    "ipc-diag: payload trace limit reached; further lines suppressed");
+            }
+            return;
+        }
+        crate::kprintln!(
+            "ipc-diag sendx role={} pid={} tgid={} sock={} bytes={} fds={} ret={} text={} \"{}\"",
+            if is_parent { "parent" } else { "child" },
+            sched::current_pid(), tgid, sock, data.len(), fds, ret,
+            if text { 1 } else { 0 }, ipc_payload_prefix(data));
+    }
+}
+
+/// Per-thread-group process inventory: one line per live Linux thread group
+/// with its leader name (which is Gecko's remote type: "file:// Content",
+/// "Web Content", "Privileged Content", ...), the thread count, the group's
+/// `comm`, and the first bytes of its recorded argv (which names
+/// `-contentproc` and the remote-type argument).  Printed by the periodic
+/// report so a serial log has a process table even when the run fails.
+fn ipc_diag_dump_processes() {
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).abi != ABI_LINUX || (*t).used == 0 {
+                continue;
+            }
+            if (*t).tid != (*t).tgid {
+                continue;
+            }
+            let tgid = (*t).tgid;
+            let mut threads = 0u32;
+            for j in 0..sched::MAX_TASKS {
+                let Some(p) = sched::task_mut(j as u32) else { continue };
+                if (*p).used != 0 && (*p).tgid == tgid {
+                    threads += 1;
+                }
+            }
+            let name = core::str::from_utf8(&(*t).name).unwrap_or("?")
+                .trim_end_matches('\0');
+            let args = sched::exec_args((*t).id);
+            let argv = args.argv();
+            // First 40 and last 40 bytes of the NUL-separated argv, rendered
+            // printable: the head names the binary and `-contentproc`, the
+            // tail carries the arguments Firefox appends last (parent pid and
+            // remote type), so together they identify the process role.
+            let render = |slice: &[u8]| {
+                let mut s = alloc::string::String::new();
+                for &b in slice {
+                    if b == 0 { s.push(' '); }
+                    else if b.is_ascii_graphic() || b == b' ' { s.push(b as char); }
+                    else { s.push('.'); }
+                }
+                s
+            };
+            let head = render(&argv[..argv.len().min(40)]);
+            let tail_start = argv.len().saturating_sub(40);
+            let tail = render(&argv[tail_start..]);
+            crate::kprintln!(
+                "ipc-diag proc tgid={} leader={} name={} threads={} argv_head=\"{}\" argv_tail=\"{}\"",
+                tgid, (*t).id, name, threads, head, tail);
+        }
+    }
 }
 
 /// Per-thread syscall-entry records, indexed by task slot.  The aggregate
@@ -737,7 +1273,15 @@ fn arm_ipc_diag_env(envp: &[alloc::vec::Vec<u8>]) {
         if e.as_slice() == WANT {
             if !ipc_diag_enabled() {
                 ipc_diag_set(true);
-                crate::kprintln!("ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1");
+                // The execve that arms the trace is the launcher that becomes
+                // the browser UI process (moz-launch -> firefox-bin).  Record
+                // its thread group so every later message can be labelled
+                // "parent" (the UI process) or "child" (a content/utility
+                // process) without guessing from task names.
+                let tgid = unsafe { sched::current_tgid() } as u64;
+                IPC_DIAG_ROOT_TGID.store(tgid, Ordering::Relaxed);
+                crate::kprintln!(
+                    "ipc-diag: enabled by FERRUM_LINUX_IPC_DIAG=1 root_tgid={}", tgid);
             }
             return;
         }
@@ -892,6 +1436,36 @@ pub fn ipc_diag_report() {
     // bare NS_ERROR_FAILURE, so it is printed with every totals line rather
     // than only from the richer snapshot path.
     ipc_dump_failures();
+    // Payload-marker totals: the count of AF_UNIX messages (either direction)
+    // whose bytes contained each needle.  Printed with every report so even a
+    // run that never exits answers "did the fixture URI or a PBrowser
+    // constructor ever cross a socket?".
+    let mut hits = alloc::string::String::new();
+    for (i, needle) in IPC_NEEDLES.iter().enumerate() {
+        let _ = core::fmt::write(&mut hits, format_args!(" {}={}", 
+            core::str::from_utf8(needle).unwrap_or("?"),
+            IPC_NEEDLE_HITS[i].load(Ordering::Relaxed)));
+    }
+    crate::kprintln!(
+        "ipc-diag needles hits:{} parent_sends={} parent_text_sends={} parent_fd_sends={} root_tgid={}",
+        hits,
+        IPC_PARENT_SENDS.load(Ordering::Relaxed),
+        IPC_PARENT_TEXT.load(Ordering::Relaxed),
+        IPC_PARENT_SENDS_FDS.load(Ordering::Relaxed),
+        IPC_DIAG_ROOT_TGID.load(Ordering::Relaxed));
+    ipc_dump_fixture_table();
+    // The latched content channel: how many messages each side carried after
+    // the fixture URI crossed it, split by direction.  A lopsided count is the
+    // compact statement of "the child sent N requests and the parent answered
+    // M", which is the whole question for the replacement-channel abort.
+    if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+        crate::kprintln!(
+            "ipc-diag chan totals a={} b={} lines={}",
+            IPC_CHAN_A.load(Ordering::Relaxed) as i64,
+            IPC_CHAN_B.load(Ordering::Relaxed) as i64,
+            IPC_CHAN_LINES.load(Ordering::Relaxed));
+    }
+    ipc_diag_dump_processes();
 }
 
 /// Dump one task's descriptor table with the readiness each description
@@ -2553,6 +3127,12 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
             let mut nofds: alloc::vec::Vec<*mut fdtable::OpenFile> = alloc::vec::Vec::new();
             let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
             let r = crate::unix_socket::send(id, None, &data, &mut nofds, nb);
+            if ipc_diag_enabled() {
+                let ret = match &r { Ok(v) => *v as i64, Err(e) => *e as i64 };
+                ipc_diag_scan_payload(&data, "write", id);
+                ipc_diag_chan_trace(&data, "write", id, 0);
+                ipc_diag_trace_parent_send(&data, id, 0, ret);
+            }
             if ipc_diag_enabled() && len >= 4096 {
                 if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
                     crate::kprintln!("ipc-diag write pid={} sock={} bytes={} nb={} -> {:?}",
@@ -2870,6 +3450,10 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
             let want = len.min(64 * 1024);
             match unix_recv(id, want, nb) {
                 Ok(Some(seg)) => {
+                    if ipc_diag_enabled() {
+                        ipc_diag_scan_payload(&seg.data, "read", id);
+                        ipc_diag_chan_trace(&seg.data, "read", id, seg.fds.len());
+                    }
                     // Descriptors received through read(2) are closed.
                     for passed in seg.fds {
                         fdtable::open_put(passed);
@@ -11422,6 +12006,11 @@ fn sys_sendto(r: &LinuxRegs) -> i64 {
             Ok(n) => n as i64,
             Err(e) => e as i64,
         };
+        if ipc_diag_enabled() {
+            ipc_diag_scan_payload(&data, "sendto", (*open).pipe);
+            ipc_diag_chan_trace(&data, "sendto", (*open).pipe, 0);
+            ipc_diag_trace_parent_send(&data, (*open).pipe, 0, ret);
+        }
         fdtable::open_put(open);
         ret
     };
@@ -11486,6 +12075,10 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
         let pml4 = (*sched::current()).pml4;
         let ret = match unix_recv(id, len, nb) {
             Ok(Some(seg)) => {
+                if ipc_diag_enabled() {
+                    ipc_diag_scan_payload(&seg.data, "recvfrom", id);
+                    ipc_diag_chan_trace(&seg.data, "recvfrom", id, seg.fds.len());
+                }
                 for passed in seg.fds {
                     fdtable::open_put(passed);
                 }
@@ -11865,6 +12458,11 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
                 IPC_SEND_FDS.fetch_add(nfds_in as u64, Ordering::Relaxed);
                 // fd-bearing messages are the frame/SharedMap handoff, so
                 // trace those from every process, content or UI.
+                if ipc_diag_enabled() {
+                    ipc_diag_scan_payload(&data, "sendmsg", id);
+                    ipc_diag_chan_trace(&data, "sendmsg", id, nfds_in);
+                    ipc_diag_trace_parent_send(&data, id, nfds_in, n as i64);
+                }
                 if ipc_diag_enabled() && (ipc_diag_is_content() || nfds_in > 0) {
                     if let Some(_) = ipc_trace_slot(&IPC_TRACE_SEND) {
                         crate::kprintln!(
@@ -12116,6 +12714,10 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
         IPC_RECV_FDS.fetch_add(seg.fds.len() as u64, Ordering::Relaxed);
         // Every message with a frame-sized payload is the display-list / frame
         // handoff, so trace those from any process, not only content.
+        if ipc_diag_enabled() {
+            ipc_diag_scan_payload(&seg.data, "recv", id);
+            ipc_diag_chan_trace(&seg.data, "recv", id, seg.fds.len());
+        }
         if ipc_diag_enabled() && (ipc_diag_is_content() || seg.data.len() >= 4096) {
             if let Some(_) = ipc_trace_slot(&IPC_TRACE_RECV) {
                 crate::kprintln!(
@@ -29420,6 +30022,28 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // offending syscall can be identified from the serial log.
     if ret < 0 && ipc_diag_enabled() && ipc_diag_is_content() {
         ipc_note_failure(regs.nr as u32, (-ret) as u32);
+        // After the content channel latches, every failure in the content
+        // process is printed in order with its syscall number and errno: the
+        // abort is a bare 0x80004005, so the sequence of failed calls in that
+        // window is what names the step behind it.
+        if IPC_CHAN_LATCHED.load(Ordering::Relaxed) {
+            let n = IPC_TRACE_FAIL.fetch_add(1, Ordering::Relaxed);
+            if n < IPC_TRACE_FAIL_MAX {
+                unsafe {
+                    let t = sched::current();
+                    if !t.is_null() {
+                        crate::kprintln!(
+                            "ipc-diag cfail pid={} tgid={} comm={} nr={} errno={}",
+                            (*t).id, (*t).tgid,
+                            core::str::from_utf8(&(*t).name).unwrap_or("?")
+                                .trim_end_matches('\0'),
+                            regs.nr, -ret);
+                    }
+                }
+            } else if n == IPC_TRACE_FAIL_MAX {
+                crate::kprintln!("ipc-diag: content failure trace closed");
+            }
+        }
     }
     // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
     // signal before the syscall returns to user space.

@@ -538,6 +538,26 @@ pub fn shutdown(id: u16, how: i32) -> Result<(), i32> {
 }
 
 /// Copy of an endpoint's bound name (raw `sun_path` bytes).
+/// The endpoint id on the other side of this connection, or `None` when the
+/// socket has no peer (unconnected, or the peer has been released).  Used by
+/// the gated IPC diagnostic to trace both directions of one channel without
+/// guessing the peer's descriptor number.
+pub fn peer_endpoint(id: u16) -> Option<u16> {
+    let _g = SOCK_LOCK.lock();
+    let e = match unsafe { ENDPOINTS.get(id as usize) } {
+        Some(Some(e)) if e.used => e,
+        _ => return None,
+    };
+    let peer = if e.peer != NONE { e.peer } else { e.dgram_peer };
+    if peer == NONE {
+        return None;
+    }
+    match unsafe { ENDPOINTS.get(peer as usize) } {
+        Some(Some(p)) if p.used => Some(peer),
+        _ => None,
+    }
+}
+
 pub fn get_name(id: u16) -> Option<([u8; NAME_MAX], u8)> {
     let _g = SOCK_LOCK.lock();
     match unsafe { ENDPOINTS.get(id as usize) } {

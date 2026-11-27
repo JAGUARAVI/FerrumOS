@@ -480,6 +480,129 @@ A kernel-side contributor was found and fixed on the way: `prctl` rejected
 the exact code the load aborts with.  Implementing it did not make the gate
 pass, so it is merged on its own merit, not as the fix.
 
+#### The child's side of the replacement channel (kernel IPC trace)
+
+The Gecko log names the abort but not what the child did about it, because
+`MessageChannel` logs only send/receive sequence numbers.  The payload-marker
+and channel-window trace in `kernel/src/linux.rs` answer it at the syscall
+level (opt-in: `FERRUM_FIREFOX_PAGE_IPCDIAG=1` -> `FERRUM_LINUX_IPC_DIAG=1`;
+off by default, set by no gate).
+
+Process inventory for a failing multi-process run (`ipc-diag proc`, one line
+per live Linux thread group, leader `comm` is Gecko's remote type):
+
+| tgid | leader name | threads | role |
+|---|---|---|---|
+| 2 | `/disk/bin/wayland-shipped` | 1 | compositor |
+| 3 | `/disk/bin/moz-launch` (argv tail `file:///disk/window-page.html`) | 60 | browser parent |
+| 41 | `WebExtensions` | 26 | extension content process |
+| 46 | `Socket Process` | 5 | socket process |
+| 53 | `forkserver` | 1 | forkserver |
+| 65 | `RDD Process` | 3 | RDD |
+| **73** | **`file:// Content`** | **17** | **the document's content process, `Seccomp: 2`, `NoNewPrivs: 1`** |
+| 115 | `MainThread` | 6 | late utility |
+
+So the parent **does** construct the browser child for the `file://` remote
+type and the URI **does** cross the channel.  Counted in the bytes the kernel
+copies into the peer's receive queue (`ipc-diag needles`, whole run, both
+directions): `window-page=20`, `file://=37`, `about:blank=84`,
+`moz-extension=167`.  Per thread group (`ipc-diag fx`): parent `tgid=3`
+sent 3 / received 7, content `tgid=73` sent 7 / received 3, on the same
+endpoint pair (`send_sock=26 recv_sock=26` in the parent's table,
+`send_sock=27 recv_sock=27` in the child's — the two ends of one socketpair).
+
+The first fixture message is the document handoff:
+
+```
+ipc-diag fx payload sendmsg role=parent pid=3  tgid=3  sock=26 bytes=596
+    hits: window-page=1 file://=7 ... text="...file:///disk/window-page.html..."
+ipc-diag fx payload recv    role=child  pid=77 tgid=73 sock=27 bytes=596
+    hits: window-page=2 ...      text="...file:///disk/window-page.html..."
+```
+
+What the child sends back in the abort window is the decisive measurement.
+Between `RecvRedirectToRealChannel` / `OnRedirectVerifyCallback aRv=0x00000000`
+(child **accepts**) and `ShutdownListeners status=80004005`, the child sends
+**zero** messages and receives **zero** messages beyond the redirect itself.
+Its entire run contains two synchronous sends, both before the navigation and
+both answered:
+
+```
+Child 73: D/ipc Send seqno=-3 ... Got reply msgName=PWebRenderBridge::Msg_EnsureConnected latency=147ms
+Child 73: D/ipc Send seqno=-9 ... Got reply msgName=PCompositorBridge::Msg_FlushRendering  latency=225ms
+```
+
+There is no request for a file descriptor, a MIME registration, a permission
+or a URI, no pending sync message and no reply that fails to arrive.  The
+child's failed-syscall histogram in that window is empty of anything related
+to the document (`ipc-diag cfail`; the pre-existing benign ENOENT set is
+`/proc/self/cgroup`, `/sys/devices/system/cpu/{possible,present}`,
+`gdk-pixbuf` loaders cache, `/dev/shm/dummy`), and the child never opens
+`/disk/window-page.html` at all — `nsStreamPump` and `nsPipe` are zero in the
+child, 11,194 lines in the parent.
+
+That combination localises the failure precisely: the child accepts the
+redirect, then fails *synchronously and locally* while constructing its
+replacement `nsIChannel` — before it issues any IPC and before it opens the
+file.  It is not waiting for the parent, and the parent is not withholding
+anything.
+
+**The failing step, named from the interaction of the two processes' logs.**
+`DocumentChannel` logging is enabled at five modules, and the parent-side
+`DocumentLoadListener` lines for the fixture are:
+
+```
+61589 RedirectToRealChannel  (this=7eeea002b8c0)
+61598 TriggerRedirectToRealChannel aDestinationBrowsingContext=a aDestinationProcess=-1
+61600 RedirectToRealChannel [this=7eeea002b8c0] aRedirectFlags=4, aLoadFlags=3d0004
+62278 RedirectToRealChannelFinished [aRv=80004005]
+62279 FinishReplacementChannelSetup [aResult=80004005]
+```
+
+and the child reports the same status at line **19835**, i.e. ~42,000 parent
+log lines *before* the parent learns it.  The status therefore originates in
+the child and travels back over the channel; the parent's
+`RedirectToRealChannelFinished aRv` is a received result, not a local failure.
+
+The distinguishing difference from the eight redirects that succeed in the
+same run is mechanical and exact:
+
+| Redirect | `FinishReplacementChannelSetup` | `ResumeSuspendedChannel` |
+|---|---|---|
+| 8 extension `moz-extension://` pages | `aResult=0` | called, 1:1 |
+| 1 `file:///disk/window-page.html` | `aResult=80004005` | **never called** |
+
+and for the fixture only, a `RemoteLzyStream` actor is created
+(`Parent 3: RemoteLzyStream` appears at 61604–61608, immediately after
+`RedirectToRealChannel` at 61600) while the parent's `nsInputStreamPump` is
+resumed at 61603 — i.e. the parent is ready to feed the replacement channel —
+and then nothing further happens on that listener until the child's error
+arrives.  So the parent had already set up the remote-stream half of
+`FinishReplacementChannelSetup` and then had no document bytes to deliver
+until the error completed the load.  (That the parent is *blocked on a child
+reply* is the consistent reading of this sequence, not a separately measured
+fact: the reply itself is not logged.)
+
+The remaining defect is inside the child's own channel setup
+(`DocumentChannelChild::RecvRedirectToRealChannel` ->
+`FinishReplacementChannelSetup` -> first `AsyncOpen`), which is where a
+`nsIFileChannel`/`nsFileChannel` construction or a `LoadInfo`/`nsresult`
+mapping would return a bare `0x80004005`.  A child-side diagnostic (not
+another parent-side routing A/B) is what the next attempt needs; the kernel
+trace already rules out the parent, the channel's existence, the sandbox, and
+a syscall/errno cause in the child's abort window.
+
+The single-process diagnostic (`FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1`, never a
+gate pass) paints the same fixture (47,388 red / 47,256 green / 62,728 blue
+pixels, committed in `tests/firefox/evidence-2026-11-25-sandbox/`).  In that
+configuration there is **no content process at all** (`SANDBOX-PROC` count 0,
+`MOZ-LAUNCH-SANDBOX content=disabled e10s=disabled`), so no replacement
+channel, no cross-process redirect and no `DocumentChannelChild` exist: the
+document channel runs in the parent, where its `nsFileChannel` construction
+succeeds.  That is why the same code path paints in-process and dies
+out-of-process, and it means a child-side diagnostic (not another parent-side
+routing A/B) is what the next attempt needs.
+
 A **harness** contributor was also found and fixed: the shared Firefox bundle
 cache (`compat/firefox/cache`) is written by every live run, and a running
 Firefox creates its update-staging directory `updated/` (a full second copy of

@@ -452,7 +452,7 @@ All three are opt-in and none is used by a gate:
 | Variable | Effect |
 |---|---|
 | `FERRUM_FIREFOX_PAGE_GFXLOG=1` | `moz-launch --ferrum-gfxlog` sets Gecko `MOZ_LOG` (`WebRenderBridgeParent`, `fontlist`, `fontinit`, `textrun`, `nsDocShell`, `PresShell`, `nsRefreshDriver`, `DocumentChannel`, `DocLoader`, `ProcessIsolation`, `Process`, `ipc`, `BrowsingContext`, `CSMLog`, `nsStreamPump`, `nsPipe`, `nsThreadPool`, `HelperAppService`, `URILoader`) and `MOZ_LOG_FILE=/tmp/cache/gfx-%PID%.log`; the harness harvests the per-process files on PASS *and* FAIL.  `DocumentLoad`, `Navigation` and `BrowserChild` are not registered module names in this build and were replaced by the real ones above |
-| `FERRUM_FIREFOX_PAGE_IPCDIAG=1` | `moz-launch --ferrum-ipcdiag` arms the kernel's bounded `FERRUM_LINUX_IPC_DIAG` tracing |
+| `FERRUM_FIREFOX_PAGE_IPCDIAG=1` | `moz-launch --ferrum-ipcdiag` arms the kernel's bounded `FERRUM_LINUX_IPC_DIAG` tracing.  The serial log then carries `ipc-diag proc` (one line per live Linux thread group with Gecko's remote type and argv), `ipc-diag needles` (per-needle counts of `window-page`/`file://`/`PBrowser`/`PContent`/`DocumentChannel`/`OpenDocument`/`about:blank`/`moz-extension` in AF_UNIX payloads), `ipc-diag fx` (per-tgid sent/recv counts of fixture-bearing messages and their endpoint ids), `ipc-diag fxdump`/`fxhex` (one-shot full dump of the handoff message), and `ipc-diag chan[N]` (every message on the content channel after the fixture URI latches it, both directions, bounded).  The report JSON records the same lines under `ipc_diag` |
 | `FERRUM_FIREFOX_PAGE_SINGLEPROCESS=1` / `_NOSANDBOX=1` / `_MINIMAL=1` / `_NOTEXT=1` | the A/B launches in the table above; never a gate pass |
 | `FERRUM_FIREFOX_PAGE_URL=<url>` | replace the window-page URL (e.g. `http://10.0.2.2:8765/window-page.html`); the window stage attaches `-nic user,model=e1000` for non-`file://` URLs.  Same pixel checker; a test-input override, not a relaxation |
 | `FERRUM_FIREFOX_PAGE_TAG=<name>` | keep a per-run copy `build/firefox-window-page-bios-<name>.{json,log,png}` so an A/B pair does not overwrite one JSON |
@@ -484,6 +484,32 @@ host-side regression test for both (`python3 tests/firefox/log_evidence_test.py`
 no guest needed).
 
 Committed evidence: `tests/firefox/evidence-2026-11-25/window-page.{png,log,json}`.
+
+#### What the IPC trace says about the current page blocker
+
+The page stage is currently **FAIL** on the default multi-process launch (the
+2026-11-25 PASS above predates the gate and used the single-process
+environment).  The one current, reproducible fact worth recording here is what
+the kernel trace proves about the abort window, because it removes a whole
+class of hypotheses:
+
+* The browser **does** construct a `file:// Content` content process and **does**
+  hand it the URI.  `ipc-diag fx` counts parent `tgid=3` sent 3 / received 7
+  and content `tgid=73` sent 7 / received 3 on one endpoint pair, and the
+  596-byte handoff payload reads `...file:///disk/window-page.html...`.
+* In the abort window (after the child's `OnRedirectVerifyCallback aRv=0` and
+  before `ShutdownListeners status=80004005`) the child sends **zero**
+  messages, has **no** failed syscall naming the document and never opens
+  `/disk/window-page.html`.  It is not waiting for a parent reply.
+* Of the nine `DocumentChannel` redirects in that run, the eight that succeed
+  log `FinishReplacementChannelSetup aResult=0` followed by
+  `ResumeSuspendedChannel`; the fixture's single redirect logs
+  `aResult=80004005` and never reaches `ResumeSuspendedChannel`.
+
+So the defect is the child's own replacement-channel setup, and a child-side
+diagnostic (not another parent-side routing A/B) is what the next attempt
+needs.  Full narrative and line numbers: `docs/COMPAT.md`, "The child's side
+of the replacement channel".
 
 | file | bytes | sha256 |
 |---|---:|---|
