@@ -112,6 +112,10 @@ UNW_FLAGS=(
     -D_GNU_SOURCE
     -D_LIBUNWIND_HAS_NO_THREADS=0
     -D_LIBUNWIND_IS_NATIVE_ONLY
+    # A static native image: .eh_frame is found through the linker symbols
+    # __eh_frame_start/__eh_frame_end, not dl_iterate_phdr (there is no
+    # AT_PHDR for an ET_EXEC whose header is outside a PT_LOAD).
+    -D_LIBUNWIND_IS_BAREMETAL
 )
 unw_objs=()
 for src in "${UNW_SRC[@]}"; do

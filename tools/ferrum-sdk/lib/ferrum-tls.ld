@@ -52,6 +52,13 @@ SECTIONS
         __eh_frame_end = .;
     } :text
 
+    /* libunwind's bare-metal static configuration looks the EH table up by
+     * these symbols instead of dl_iterate_phdr (which needs AT_PHDR, absent
+     * for a static ET_EXEC at this base).  No .eh_frame_hdr index is built,
+     * so the unwinder does a bounded linear scan of .eh_frame. */
+    __eh_frame_hdr_start = 0;
+    __eh_frame_hdr_end = 0;
+
     /* Read-only data shares the executable segment: the kernel maps each
      * PT_LOAD with one permission set and the native image contract has no
      * third "R only" segment. */
