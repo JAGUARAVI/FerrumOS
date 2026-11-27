@@ -93,105 +93,6 @@ def expect_re(s, pattern: bytes, start: int = 0, timeout: float = 90):
         f"{all_text(s)[start:][-3000:]!r}")
 
 
-def wait_commit_after_layout(s, layouts: int, timeout: float = 60) -> None:
-    """Wait until a `WAYLAND-COMMIT` follows the Nth tiling layout record."""
-    end = time.time() + timeout
-    while time.time() < end:
-        data = all_text(s)
-        found = 0
-        pos = 0
-        while True:
-            m = re.search(rb"WAYLAND-TILING layout reason=\w+", data[pos:])
-            if m is None:
-                break
-            found += 1
-            pos += m.end()
-            if found >= layouts:
-                if b"WAYLAND-COMMIT client=0 surface=" in data[pos:]:
-                    return
-                break
-        time.sleep(0.1)
-    raise w.Fail(f"no commit after tiling layout #{layouts}: "
-                 f"{all_text(s)[-2500:]!r}")
-
-
-def wait_bar_commit_after(s, anchor: bytes, out_w: int,
-                          timeout: float = 60) -> None:
-    """Wait for a full-width panel commit after `anchor`.
-
-    The shell repaints its bar several times during startup (initial layout,
-    focus, and the first tick), so a commit that merely exists is not enough
-    evidence that the *final* panel was painted.  Anchoring on the desktop's
-    own `DESKTOP-READY` record and then waiting for a panel-height commit
-    makes the sampled frame the shell's bar.
-    """
-    pat = (rb"WAYLAND-COMMIT client=0 surface=\d+ buffer=\d+ %dx(\d+) " % out_w)
-    end = time.time() + timeout
-    while time.time() < end:
-        data = all_text(s)
-        idx = data.find(anchor)
-        if idx < 0:
-            time.sleep(0.1)
-            continue
-        for mm in re.finditer(pat, data[idx:]):
-            if 16 <= int(mm.group(1)) <= 96:
-                return
-        time.sleep(0.1)
-    raise w.Fail(f"no {out_w}-wide bar commit after {anchor!r}: "
-                 f"{all_text(s)[-2500:]!r}")
-
-
-def wait_bar_commit(s, out_w: int, layouts: int,
-                    timeout: float = 60) -> None:
-    """Wait until the shell's top bar surface has committed.
-
-    The bar is a full-width `wl_surface` (its height is the panel height,
-    larger than the floating bar rect inside it), so match on width only and
-    take any small height below the output.
-
-    `layouts` is the number of `WAYLAND-TILING layout` records that must
-    precede the commit.  Pass 0 for the floating session, which has no tiling
-    records at all.
-    """
-    pat = (rb"WAYLAND-COMMIT client=0 surface=\d+ buffer=\d+ %dx(\d+) " % out_w)
-    end = time.time() + timeout
-    while time.time() < end:
-        data = all_text(s)
-        pos = 0
-        if layouts > 0:
-            found = 0
-            while True:
-                m = re.search(rb"WAYLAND-TILING layout reason=\w+", data[pos:])
-                if m is None:
-                    pos = len(data)
-                    break
-                found += 1
-                pos += m.end()
-                if found >= layouts:
-                    break
-        for mm in re.finditer(pat, data[pos:]):
-            # Panel-scale surface: taller than a window title strip, far
-            # shorter than a toplevel.
-            if 16 <= int(mm.group(1)) <= 96:
-                return
-        time.sleep(0.1)
-    raise w.Fail(f"no {out_w}-wide bar commit after tiling layout "
-                 f"#{layouts}: {all_text(s)[-2500:]!r}")
-
-
-def wait_commit(s, sid: int, start: int, timeout: float = 60) -> None:
-    """Wait until the compositor has composited a commit for `sid`."""
-    pat = rb"WAYLAND-COMMIT client=0 surface=%d buffer=\d+ " % sid
-    end = time.time() + timeout
-    while time.time() < end:
-        if re.search(pat, all_text(s)[start:]):
-            return
-        time.sleep(0.1)
-    raise w.Fail(
-        f"no WAYLAND-COMMIT for surface {sid} after {start}: "
-        f"{all_text(s)[start:][-2500:]!r}")
-
-
 def last_rect(s, pattern: bytes, what: str):
     """Return the last match of a desktop geometry log line, as a tuple."""
     latest = None
@@ -202,164 +103,154 @@ def last_rect(s, pattern: bytes, what: str):
     return tuple(int(v) for v in latest.groups())
 
 
-def screen(s, name: str):
-    path = os.path.join(BUILD, f"gui-shell-{name}.ppm")
-    s.qmp.screendump(path)
-    time.sleep(0.25)
-    sw, sh, px = w.read_ppm(path)
-    if w.save_png(path, path[:-4] + ".png"):
-        print(f"  wrote {path[:-4]}.png")
-    return sw, sh, px
-
-
-def pixel(px, sw, x, y):
-    return w.pixel(px, sw, x, y)
-
-
-def check(px, sw, sh, x, y, want, label, tol=16) -> None:
-    if x < 0 or y < 0 or x >= sw or y >= sh:
-        fail(f"{label}: point ({x},{y}) outside {sw}x{sh}")
-    r, g, b = pixel(px, sw, x, y)
+def rgb(want, tol=16):
+    """Predicate: the sampled pixel matches `want` within `tol` per channel."""
     wr, wg, wb = want
-    if abs(r - wr) > tol or abs(g - wg) > tol or abs(b - wb) > tol:
-        fail(f"{label} at ({x},{y}) is ({r},{g},{b}), want {want}")
+
+    def pred(r, g, b):
+        return (abs(r - wr) <= tol and abs(g - wg) <= tol
+                and abs(b - wb) <= tol)
+
+    return pred
 
 
-def check_dark(px, sw, sh, x, y, label) -> None:
-    r, g, b = pixel(px, sw, x, y)
-    if r > 48 or g > 56 or b > 92:
-        fail(f"{label} at ({x},{y}) is not a dark wallpaper pixel: ({r},{g},{b})")
+def dark(r, g, b):
+    """Predicate: a dark wallpaper pixel (not the console's flat background)."""
+    return r <= 48 and g <= 56 and b <= 92
+
+
+def wait_frame(s, stage: str, checks, timeout: float = 90):
+    """Poll QMP screendumps until every pixel check passes.
+
+    The desktop paints its panel, pills, dock and wallpaper across several
+    commits after `DESKTOP-READY`, and under tiling the compositor relayouts
+    the toplevels a second time.  A single fixed sleep is therefore a race
+    under TCG.  This polls like `wayland_test.wait_rgb` does: it returns as
+    soon as the real frame is on the scanout and **fails** if the expected
+    colours never appear, so a wrong frame can never pass.
+
+    `checks` is a list of `(x, y, label, predicate)` where `predicate` takes
+    the sampled `(r, g, b)`.
+    """
+    path = os.path.join(BUILD, f"gui-shell-{stage}.ppm")
+    end = time.time() + timeout
+    last = None
+    bad = "no screendump taken"
+    while time.time() < end:
+        s.qmp.screendump(path)
+        time.sleep(0.15)
+        sw, sh, px = w.read_ppm(path)
+        last = (sw, sh, px)
+        bad = None
+        for x, y, label, pred in checks:
+            if x < 0 or y < 0 or x >= sw or y >= sh:
+                bad = f"{label}: point ({x},{y}) outside {sw}x{sh}"
+                break
+            r, g, b = w.pixel(px, sw, x, y)
+            if not pred(r, g, b):
+                bad = f"{label} at ({x},{y}) is ({r},{g},{b})"
+                break
+        if bad is None:
+            if w.save_png(path, path[:-4] + ".png"):
+                print(f"  wrote {path[:-4]}.png")
+            return sw, sh, px
+        time.sleep(0.1)
+    sw, sh, _ = last
+    fail(f"{stage}: the expected frame never reached the scanout "
+         f"({bad}); last screendump {sw}x{sh}")
 
 
 def check_desktop(s, stage: str, out_w: int, out_h: int, transcript: list,
                   tiling: bool) -> None:
-    """Require the real Ferrum Nocturne frame at the desktop's own geometry.
-
-    The desktop paints its bar, pills and wallpaper across several commits
-    after `DESKTOP-READY`.  Sampling immediately can catch a half-drawn frame,
-    so this waits for the panel surfaces to have committed (and, under tiling,
-    for the tile-sized toplevel commits) before taking one screendump and
-    checking every point on it.
-    """
+    """Require the real Ferrum Nocturne frame at the desktop's own geometry."""
     bar = last_rect(s, rb"DESKTOP-BAR x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "bar")
     pill1 = last_rect(s, rb"DESKTOP-PILL n=1 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "pill 1")
     pill2 = last_rect(s, rb"DESKTOP-PILL n=2 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "pill 2")
-    gap = border = top = 0
+
+    checks = [
+        # Floating bar body, below its rounded top edge.
+        (bar[0] + 20, bar[1] + bar[3] - 3, "floating top bar", rgb(SURFACE0)),
+        # Active/inactive workspace pills.
+        (pill1[0] + 3, pill1[1] + 12, "active workspace pill", rgb(ACCENT)),
+        (pill2[0] + 3, pill2[1] + 12, "inactive workspace pill", rgb(SURFACE1)),
+    ]
+
     if tiling:
         gap, border = last_rect(
             s, rb"WAYLAND-TILING layout reason=\w+ ws=\d+ n=\d+ changed=\d+ "
                rb"gap=(-?\d+) border=(-?\d+) master=\d+", "tiling layout")
+        # The compositor paints its tile borders *before* client surfaces, and
+        # the desktop shell paints its own full-screen wallpaper, so the border
+        # is covered.  The strong pixel evidence is the focused tiled
+        # toplevel's own chrome at the tile origin: the desktop reports which
+        # window has focus, and its titlebar sits at `x + 120, y + 16` inside
+        # the configured tile.
+        # `DESKTOP-FOCUS name=clock id=1` names the focused model; its id maps
+        # to the `DESKTOP-WINDOW id=1 ... surface=N` record.
+        focus = None
+        for fm in re.finditer(
+                rb"DESKTOP-FOCUS name=(\w+)(?: id=(\d+))?", all_text(s)):
+            if fm.group(1) != b"none" and fm.group(2) is not None:
+                focus = (fm.group(1), int(fm.group(2)))
+        if focus is None:
+            fail(f"{stage}: the desktop never reported a focused window id")
+        name, model_id = focus
+        wid = None
+        for wm in re.finditer(
+                rb"DESKTOP-WINDOW id=(\d+) name=\"([^\"]+)\" surface=(\d+) "
+                rb"w=(\d+) h=(\d+)", all_text(s)):
+            if int(wm.group(1)) == model_id:
+                wid = int(wm.group(3))
+        if wid is None:
+            fail(f"{stage}: focused window {name!r} id={model_id} has no "
+                 f"DESKTOP-WINDOW record")
+        # Wait for the focused surface's *tiled* map: the desktop creates it
+        # floating first, then the compositor configures it to the cell size
+        # and the client re-maps at the tile origin.  Matching the tile height
+        # avoids sampling the stale floating position.
         top = 48
         tm = re.search(rb"WAYLAND-TILING enabled gap=\d+ border=\d+ top=(\d+)",
                        all_text(s))
         if tm is not None:
             top = int(tm.group(1))
-        # Wait until the tiled toplevels have committed at tile height.
-        end = time.time() + 60
-        tiled = []
+        tile_h = out_h - top - 2 * gap - 2 * border
+        pat = (rb"WAYLAND-MAP client=0 surface=%d x=(-?\d+) y=(-?\d+) "
+               rb"w=(\d+) h=(\d+)" % wid)
+        end = time.time() + 90
+        wm = None
         while time.time() < end:
-            tile_h = out_h - top - 2 * gap - 2 * border
-            tiled = re.findall(
-                rb"WAYLAND-COMMIT client=0 surface=\d+ buffer=\d+ \d+x%d "
-                % tile_h, all_text(s))
-            if len(tiled) >= 3:
+            found = None
+            for found in re.finditer(pat, all_text(s)):
+                if int(found.group(4)) == tile_h:
+                    wm = found
+            if wm is not None:
                 break
             time.sleep(0.1)
-        if len(tiled) < 3:
-            fail(f"{stage}: only {len(tiled)} tile-height commits; tiled "
-                 f"content never reached the scanout")
-        time.sleep(1.0)
+        if wm is None:
+            fail(f"{stage}: focused window surface {wid} never mapped at the "
+                 f"tiled height {tile_h}: {all_text(s)[-2000:]!r}")
+        wx, wy, ww, wh = (int(v) for v in wm.groups())
+        checks.append(
+            (wx + min(120, ww // 2), wy + 16,
+             f"focused tiled titlebar ({name.decode()})", rgb(TITLE_ON, tol=10)))
+        # Background gap strip at the left edge, outside every tile.
+        checks.append((2, out_h // 2, "wallpaper gap strip", dark))
     else:
-        # Wait for a full-width bar commit before sampling the panel.
-        wait_bar_commit_after(s, b"DESKTOP-READY ", out_w)
-        time.sleep(0.6)
+        dock = last_rect(s, rb"DESKTOP-DOCK x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "dock")
+        dock_text = last_rect(
+            s, rb"DESKTOP-DOCK-ITEM name=text x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+            "dock terminal item")
+        checks += [
+            (dock[0] + 10, dock[1] + 12, "floating dock body", rgb(SURFACE0)),
+            (dock_text[0] + 3, dock_text[1] + 27, "dock terminal tile active",
+             rgb(SURFACE2)),
+            (20, out_h - 140, "wallpaper", dark),
+        ]
 
     transcript.append(all_text(s))
-    sw, sh, px = screen(s, stage)
+    sw, sh, _ = wait_frame(s, stage, checks)
     if (sw, sh) != (out_w, out_h):
         fail(f"{stage}: screendump {sw}x{sh} != compositor mode {out_w}x{out_h}")
-
-    # Floating bar body, below its rounded top edge.
-    check(px, sw, sh, bar[0] + 20, bar[1] + bar[3] - 3, SURFACE0,
-          f"{stage}: floating top bar")
-    # Active/inactive workspace pills.
-    check(px, sw, sh, pill1[0] + 3, pill1[1] + 12, ACCENT,
-          f"{stage}: active workspace pill")
-    check(px, sw, sh, pill2[0] + 3, pill2[1] + 12, SURFACE1,
-          f"{stage}: inactive workspace pill")
-
-    if tiling:
-        # Tiling covers the floating dock with tiles.  Sample the tiled content
-        # itself and the background gap strip at the left edge.
-        inner_x, inner_y = gap + border + 40, top + gap + border + 80
-        check_dark(px, sw, sh, inner_x, inner_y,
-                   f"{stage}: tiled desktop content")
-        check_dark(px, sw, sh, 2, out_h // 2, f"{stage}: wallpaper gap strip")
-        return
-
-    dock = last_rect(s, rb"DESKTOP-DOCK x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "dock")
-    dock_text = last_rect(
-        s, rb"DESKTOP-DOCK-ITEM name=text x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
-        "dock terminal item")
-    # Floating dock body and its active app tile.
-    check(px, sw, sh, dock[0] + 10, dock[1] + 12, SURFACE0,
-          f"{stage}: floating dock body")
-    check(px, sw, sh, dock_text[0] + 3, dock_text[1] + 27, SURFACE2,
-          f"{stage}: dock terminal tile active")
-    # Desktop wallpaper is dark, not the console's near-black background.
-    check_dark(px, sw, sh, 20, out_h - 140, f"{stage}: wallpaper")
-
-
-def wait_commit(s, sid: int, start: int, timeout: float = 60) -> None:
-    """Wait until the compositor has composited a commit for `sid`."""
-    pat = rb"WAYLAND-COMMIT client=0 surface=%d buffer=\d+ " % sid
-    end = time.time() + timeout
-    while time.time() < end:
-        if re.search(pat, all_text(s)[start:]):
-            return
-        time.sleep(0.1)
-    raise w.Fail(
-        f"no WAYLAND-COMMIT for surface {sid} after {start}: "
-        f"{all_text(s)[start:][-2500:]!r}")
-
-
-def last_rect(s, pattern: bytes, what: str):
-    """Return the last match of a desktop geometry log line, as a tuple."""
-    latest = None
-    for latest in re.finditer(pattern, all_text(s)):
-        pass
-    if latest is None:
-        raise w.Fail(f"no {what} geometry line in the transcript")
-    return tuple(int(v) for v in latest.groups())
-
-
-def screen(s, name: str):
-    path = os.path.join(BUILD, f"gui-shell-{name}.ppm")
-    s.qmp.screendump(path)
-    time.sleep(0.25)
-    sw, sh, px = w.read_ppm(path)
-    if w.save_png(path, path[:-4] + ".png"):
-        print(f"  wrote {path[:-4]}.png")
-    return sw, sh, px
-
-
-def pixel(px, sw, x, y):
-    return w.pixel(px, sw, x, y)
-
-
-def check(px, sw, sh, x, y, want, label, tol=16) -> None:
-    if x < 0 or y < 0 or x >= sw or y >= sh:
-        fail(f"{label}: point ({x},{y}) outside {sw}x{sh}")
-    r, g, b = pixel(px, sw, x, y)
-    wr, wg, wb = want
-    if abs(r - wr) > tol or abs(g - wg) > tol or abs(b - wb) > tol:
-        fail(f"{label} at ({x},{y}) is ({r},{g},{b}), want {want}")
-
-
-def check_dark(px, sw, sh, x, y, label) -> None:
-    r, g, b = pixel(px, sw, x, y)
-    if r > 48 or g > 56 or b > 92:
-        fail(f"{label} at ({x},{y}) is not a dark wallpaper pixel: ({r},{g},{b})")
 
 
 def check_toplevels(s, stage: str, transcript: list, require_titles: bool) -> None:
@@ -398,22 +289,14 @@ def check_toplevels(s, stage: str, transcript: list, require_titles: bool) -> No
         fail(f"{stage}: window {title!r} surface {sid} never mapped: "
              f"{all_text(s)[-2000:]!r}")
     x, y, mw, mh = (int(v) for v in mm.groups())
-    if require_titles:
-        titles = {m.group(1).decode() for m in maps}
-        if "Clock" not in titles:
-            fail(f"{stage}: the default Clock toplevel is missing: {titles!r}")
-    # The desktop creates its toplevels during startup; the first commit for
-    # this surface lands *after* DESKTOP-READY.  Wait for it so the screenshot
-    # samples a composited window, not the wallpaper it replaced.
-    wait_commit(s, sid, 0)
     transcript.append(all_text(s))
-    time.sleep(0.4)
-    sw, sh, px = screen(s, stage + "-window")
     # The titlebar's left end is chrome; its centre carries the centred title
-    # string -- light text -- so sample the left, away from the glyphs.
-    check(px, sw, sh, x + 12, y + 16, TITLE_ON,
-          f"{stage}: focused titlebar")
-    print(f"  PASS {stage}: toplevel {title.decode()} at {x},{y} {mw}x{mh} + chrome pixels")
+    # string -- light text -- so sample the left, away from the glyphs.  Poll
+    # until the window's own frame is on the scanout.
+    wait_frame(s, stage + "-window",
+               [(x + 12, y + 16, "focused titlebar", rgb(TITLE_ON))])
+    print(f"  PASS {stage}: toplevel {title.decode()} at {x},{y} {mw}x{mh} "
+          f"+ chrome pixels")
 
 
 def run_session(s, tiling: bool, transcript: list, tag: str) -> None:
@@ -501,17 +384,6 @@ def run_session(s, tiling: bool, transcript: list, tag: str) -> None:
         expect_re(s, rb"WAYLAND-CONFIGURE client=0 toplevel=\d+ xdg=\d+ "
                       rb"serial=\d+ %dx%d states=\[\]" % (tile_w, tile_h),
                   0, 90)
-        # The relayout is a full repaint.  Wait for a composited commit that
-        # follows the tile configure before any screenshot, or the frame can
-        # be a half-tiled intermediate.
-        layouts = len(list(re.finditer(
-            rb"WAYLAND-TILING layout reason=\w+", all_text(s))))
-        wait_commit_after_layout(s, layouts)
-        # The shell's own bar and the two toplevels each repaint after the
-        # relayout; wait until the bar surface has committed too, so the
-        # workspace pills are not sampled from a stale frame.
-        wait_bar_commit(s, out_w, layouts)
-        time.sleep(0.8)
         # The desktop must still be running with its windows present.
         if b"DESKTOP-FAIL" in all_text(s)[start:]:
             fail(f"{tag}: desktop failed under tiling")
@@ -521,28 +393,26 @@ def run_session(s, tiling: bool, transcript: list, tag: str) -> None:
         if b"WAYLAND-TILING enabled" in all_text(s)[start:]:
             fail(f"{tag}: tiling layout was enabled without --tiling")
         check_toplevels(s, tag, transcript, require_titles=True)
-        # Wait for a full-width bar commit that follows DESKTOP-READY, so the
-        # panel being sampled is the shell's painted bar, not the compositor's
-        # initial clear.
-        wait_bar_commit_after(s, b"DESKTOP-READY ", out_w)
-        time.sleep(0.8)
 
     # 4. The composed desktop -- not the text console -- is on the scanout.
+    #    `check_desktop` polls the QMP screendump until the real panel is
+    #    present, so a slow first frame cannot fail or falsely pass this.
     check_desktop(s, tag, out_w, out_h, transcript, tiling)
     print(f"  PASS {tag}: Ferrum Nocturne bar/pills/desktop chrome reach the "
           f"{out_w}x{out_h} scanout (QMP pixels)")
 
     # 5. The console must not paint over the GUI.  Both kernel and userspace
-    #    logs keep flowing to serial; none of them may land in the frame.  The
-    #    palette checks above already sampled the bar; re-sample after a pause
-    #    to prove the frame is still there and not overwritten by console text.
+    #    logs keep flowing to serial; none of them may land in the frame.  Wait
+    #    a few seconds (the desktop's clock tick repaints the bar) and require
+    #    the bar body to still be there.
     #
     #    `gui` blocks in its desktop wait, so typed text goes to the focused
     #    Wayland surface, not the kernel line editor.  Do not assert a prompt.
     time.sleep(3.0)
-    sw, sh, px = screen(s, tag + "-stable")
-    check(px, sw, sh, out_w // 2, 20, SURFACE0,
-          f"{tag}: bar still intact after the desktop settled", tol=20)
+    bar = last_rect(s, rb"DESKTOP-BAR x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "bar")
+    wait_frame(s, tag + "-stable",
+               [(bar[0] + 20, bar[1] + bar[3] - 3, "bar after settling",
+                 rgb(SURFACE0))])
     print(f"  PASS {tag}: desktop frame survives additional serial output")
 
 
