@@ -1337,7 +1337,7 @@ impl Server {
             ObjKind::Keyboard => self.req_keyboard(ci, id, opcode, r),
             ObjKind::Touch => self.req_touch(ci, id, opcode, r),
             ObjKind::Output => self.req_output(ci, id, opcode, r),
-            ObjKind::XdgWmBase => self.req_xdg_wm_base(ci, id, opcode, r),
+            ObjKind::XdgWmBase => self.req_xdg_wm_base(ci, id, opcode, r, obj),
             ObjKind::XdgSurface => self.req_xdg_surface(ci, id, opcode, r, obj),
             ObjKind::XdgToplevel => self.req_xdg_toplevel(ci, id, opcode, r, obj),
             ObjKind::XdgPopup => self.req_xdg_popup(ci, id, opcode, r, obj),
@@ -3237,6 +3237,15 @@ impl Server {
             };
             if let Some(tid) = s.toplevel {
                 if let Some(Obj::XdgToplevel(t)) = client.objects.get(&tid) {
+                    // `tile_seq == 0` means the toplevel has not joined the
+                    // tiling model yet.  The mapping commit reconciles
+                    // wl_surface.enter before tiling_adopt runs, so reporting
+                    // the zero-initialised workspace here would make a
+                    // just-mapped window look like it lives on workspace 0 and
+                    // suppress its initial enter.
+                    if t.tile_seq == 0 {
+                        return None;
+                    }
                     return Some(t.workspace);
                 }
             }
@@ -4694,7 +4703,14 @@ impl Server {
     }
 
     // ---- xdg_wm_base -----------------------------------------------------
-    fn req_xdg_wm_base(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_xdg_wm_base(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
         match opcode {
             0 => {
                 if !r.done() {
@@ -4725,13 +4741,12 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_positioner trailing data"));
                 }
-                let version = match self
-                    .clients
-                    .get(ci)
-                    .and_then(|c| c.as_ref())
-                    .and_then(|c| c.objects.get(&id))
-                {
-                    Some(Obj::XdgWmBase { version }) => *version,
+                // `dispatch` takes the target object out of the table before
+                // calling this handler, so the parent xdg_wm_base cannot be
+                // looked up by id here; read the version from the object that
+                // is being dispatched.
+                let version = match obj {
+                    Obj::XdgWmBase { version } => *version,
                     _ => 1,
                 };
                 self.add_object(
@@ -4766,13 +4781,12 @@ impl Server {
                 if !role_free {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without a role-free wl_surface"));
                 }
-                let version = match self
-                    .clients
-                    .get(ci)
-                    .and_then(|c| c.as_ref())
-                    .and_then(|c| c.objects.get(&id))
-                {
-                    Some(Obj::XdgWmBase { version }) => *version,
+                // `dispatch` takes the target object out of the table before
+                // calling this handler, so the parent xdg_wm_base cannot be
+                // looked up by id here; read the version from the object that
+                // is being dispatched.
+                let version = match obj {
+                    Obj::XdgWmBase { version } => *version,
                     _ => 1,
                 };
                 self.add_object(
@@ -6229,6 +6243,12 @@ impl Server {
             let mut cw = Writer::new(toplevel, 3); // xdg_toplevel.wm_capabilities
             cw.array(&caps);
             self.emit(ci, &mut cw);
+            logline!(
+                "WAYLAND-CAPABILITIES client={} toplevel={} bits={:?}",
+                ci,
+                toplevel,
+                XDG_CAPABILITIES
+            );
         }
         // xdg-shell v4: `configure_bounds` states the size the window geometry
         // is recommended to stay within.  It is only meaningful for a
@@ -6244,6 +6264,13 @@ impl Server {
                 let mut b = Writer::new(toplevel, 2); // xdg_toplevel.configure_bounds
                 b.i32(bw).i32(bh);
                 self.emit(ci, &mut b);
+                logline!(
+                    "WAYLAND-CONFIGURE-BOUNDS client={} toplevel={} {}x{}",
+                    ci,
+                    toplevel,
+                    bw,
+                    bh
+                );
             }
         }
         let serial = self.next_serial();
