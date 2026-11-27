@@ -24640,11 +24640,9 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     let mut pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
-    // Linux `wait4(pid, status, options, rusage)`: the fourth argument is the
-    // child's usage.  It used to be ignored, so a shell or `time(1)` measuring
-    // a child through wait4 saw zero CPU time even though RUSAGE_CHILDREN was
-    // maintained at reap time.
-    let rusage_ptr = r.r8;
+    // Linux `wait4(pid, status, options, rusage)`: the fourth syscall argument
+    // is in `r10` (the syscall instruction clobbers `rcx`), not `r8`.
+    let rusage_ptr = r.r10;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
