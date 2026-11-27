@@ -58,6 +58,34 @@ At the tree used for this consolidation:
 These are test-machine results under QEMU TCG. They are not physical-hardware
 validation.
 
+## Current blocker lanes (2026-11-27)
+
+Each lane runs in an isolated worktree and is merged only with a guest gate.
+The status is the measured state, not a completion claim.
+
+| Blocker | Lane | Current work |
+|---|---|---|
+| X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor (or a native X server subset); gate `make test-x11` |
+| ALSA/PulseAudio | `audio-full` | `/dev/snd` PCM/control + libasound/HDA path; gate `make test-audio-alsa` |
+| GPU/EGL | `gpu-full` | DRM render node + GEM + GBM + Mesa llvmpipe EGL/GLES; gate `make test-egl` |
+| D-Bus services | `dbus-full` | bus daemon + libdbus client + activation + Properties/Introspectable/ObjectManager + notifications; gate `make test-dbus-full` |
+| libpam + login manager | `pam-dm` | libpam ABI + `pam_unix`/`permit`/`deny`/`limits` + a graphical greeter and session launcher; gates `make test-pam`/`make test-dm` |
+| /proc, /sys, 47 ENOSYS | `abi47` | live proc/sys files and real syscall semantics; `tests/linux/syscall_matrix.py --check` |
+| GCC/LLVM, Python, Node | `toolchain-full` | pinned Clang/GCC and runtimes through the ABI (owner-approved) or a native LLVM port; gate `make test-toolchain` |
+| Hyprland/GNOME and DEs | `de-full` | session/`.desktop` abstraction + a real third-party compositor/DE; gate `make test-de` |
+| per-thread SIGSYS mask | `sigmask-fix` | `Task.sig_blocked`, Linux force_sig_info semantics; probe `tests/linux/sigmask_probe.c`; the measured Firefox local-page root cause |
+| exFAT | `exfat-m1` | read/write driver with `mkfs.exfat`/`fsck.exfat`; gate `make test-exfat` |
+| NTFS | `ntfs-m1` | read-only `$MFT`/attributes/runlists/index; gate `make test-ntfs` |
+| package repository M1 | `pkg-m1` | guest `index.json` client, SHA-256 verify, version resolver, lock/free-space; gate `make test-pkg-repo` |
+
+Infrastructure landed on main: `tools/test_farm.py` (load/core + free-memory +
+KVM + learned-runtime host scoring), `make kernel-remote` (39.8 s incremental
+kernel build on the KVM host), and `FERRUM_QEMU_ACCEL=kvm` for every slot-wrapper
+caller.  Verified on the 16-core KVM host: BIOS and UEFI 36/36; the in-guest
+TinyCC gate (5.4 s/5.5 s), the full musl/libc++/pthreads gate (3.4 s/4.8 s) and
+the Rust `std` gate (3.5 s/4.9 s); and the focused `statx`/`wait4`/seccomp
+probes.
+
 ## P0 — keep the baseline green
 
 1. Re-run the combined gate before large merges: `make test`, `make verify`,
