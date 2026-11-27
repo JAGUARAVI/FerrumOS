@@ -182,6 +182,30 @@ fn blank_row(cols: usize) -> Vec<Cell> {
     alloc::vec![Cell::BLANK; cols]
 }
 
+/// Trim a cell row to its last non-blank cell and decode it with the same
+/// character mapping the parser logs, for the scroll indicator/debug lines.
+fn cells_text(row: &[Cell]) -> String {
+    let mut last = 0usize;
+    for (i, cell) in row.iter().enumerate() {
+        if cell.ch != b' ' {
+            last = i + 1;
+        }
+    }
+    let mut s = String::new();
+    for cell in row.iter().take(last) {
+        let c = match cell.ch {
+            0xc4 => '─', 0xb3 => '│', 0xda => '┌', 0xbf => '┐', 0xc0 => '└', 0xd9 => '┘',
+            b if b.is_ascii_graphic() || b == b' ' => b as char,
+            _ => '?',
+        };
+        s.push(c);
+        if s.len() >= 160 {
+            break;
+        }
+    }
+    s
+}
+
 fn push_bytes(buf: &mut [u8], n: &mut usize, data: &[u8]) {
     for &b in data {
         if *n < buf.len() {
@@ -494,6 +518,10 @@ impl Term {
             screen.push(row);
         }
         self.screen = screen;
+        // Scrollback rows are painted through the same cell/colour path as
+        // the live grid, so they must carry the new width (a narrower window
+        // would otherwise index past the row end, a wider one would leave a
+        // ragged right edge when the user scrolls back).
         for row in self.scroll.iter_mut() {
             row.resize(cols, Cell::BLANK);
         }
@@ -520,7 +548,10 @@ impl Term {
         self.cy = self.cy.min(rows - 1);
         self.top = 0;
         self.bottom = rows - 1;
-        self.view = 0;
+        // Keep the reader's position across a resize: the history rows above
+        // were reflowed with the live grid, so the distance from the live edge
+        // is still meaningful; only a shrinking ring can invalidate it.
+        self.view = self.view.min(self.scroll.len());
         let ws = crate::Winsize {
             ws_row: rows as u16,
             ws_col: cols as u16,
@@ -532,15 +563,78 @@ impl Term {
         crate::dlog!("DESKTOP-TERM-RESIZE pid={} cols={} rows={}", self.pid, cols, rows);
     }
 
-    /// Scroll the scrollback view.  Negative delta goes back in history.
+    /// Scroll the scrollback view.  Positive delta goes back in history
+    /// (towards the oldest retained row), negative delta towards the live
+    /// edge.  `view` counts rows above the live screen, so `0` is the live
+    /// edge and `scroll.len()` is the oldest retained row.
     pub fn scroll_view(&mut self, delta: i32) {
         let max = self.scroll.len() as i32;
         let cur = self.view as i32;
-        let next = (cur - delta).clamp(0, max);
-        if next != cur {
-            self.view = next as usize;
-            self.dirty = true;
+        let next = (cur + delta).clamp(0, max);
+        if next == cur {
+            return;
         }
+        self.view = next as usize;
+        self.dirty = true;
+        crate::dlog!(
+            "DESKTOP-TERM-SCROLL view={} max={} at_bottom={} indicator=\"{}\" top=\"{}\" live_top=\"{}\"",
+            self.view,
+            self.scroll.len(),
+            self.at_bottom() as u8,
+            self.scroll_indicator(),
+            self.view_top_text(),
+            self.row_text(0)
+        );
+    }
+
+    /// True while the application holds the alternate screen (`vim`, `less`,
+    /// `top`).  PageUp/PageDown belong to those applications, not to our
+    /// scrollback: they must reach the PTY.
+    pub fn alt_active(&self) -> bool {
+        self.alt_saved.is_some()
+    }
+
+    /// True when the viewport is showing history rather than the live screen.
+    pub fn scrolled(&self) -> bool {
+        self.view != 0
+    }
+
+    /// Human-readable viewport position.  The same string is drawn in the
+    /// status bar, so the gate can assert the pixels and the log together.
+    pub fn scroll_indicator(&self) -> String {
+        if self.view == 0 {
+            String::from("live")
+        } else {
+            alloc::format!("SCROLL {}/{}", self.view, self.scroll.len())
+        }
+    }
+
+    /// Return to the live edge.  Returns true when the view changed.
+    ///
+    /// Any input calls this before writing to the PTY: a user who starts
+    /// typing while scrolled back must see the echo and the prompt, never a
+    /// screen that silently consumes their keystrokes.
+    pub fn snap_live(&mut self, reason: &str) -> bool {
+        if self.view == 0 {
+            return false;
+        }
+        let old = self.view;
+        self.view = 0;
+        self.dirty = true;
+        crate::dlog!("DESKTOP-TERM-LIVE reason={} view={}->0", reason, old);
+        true
+    }
+
+    /// Top row of the viewport (oldest visible row) as text.
+    fn view_top_text(&self) -> String {
+        self.visible()
+            .first()
+            .map(|row| cells_text(row))
+            .unwrap_or_default()
+    }
+
+    fn row_text(&self, y: usize) -> String {
+        self.screen.get(y).map(|row| cells_text(row)).unwrap_or_default()
     }
 
     pub fn close(&mut self) {
@@ -721,7 +815,11 @@ impl Term {
         } else {
             self.cx += 1;
         }
-        self.view = 0;
+        // Note: output does not move the viewport.  A user reading scrollback
+        // keeps their place while a background job prints; `scroll_up` grows
+        // `view` so the same rows stay under the cursor.  Only input
+        // (`snap_live`) and an explicit scroll-to-bottom return to the live
+        // edge.
     }
 
     fn line_feed(&mut self) {
@@ -787,8 +885,14 @@ impl Term {
             }
             self.screen.insert(self.bottom, blank_row(self.cols));
         }
+        // New output grows the buffer below the viewport.  A reader who is
+        // scrolled back must stay on the same lines, so the distance from the
+        // live edge grows with the appended rows; clamping at the retained
+        // length keeps them on the oldest row once the ring starts dropping.
+        // (Moving `view` down here would drag the viewport towards the prompt
+        // at exactly the speed output arrives.)
         if self.view > 0 {
-            self.view = self.view.saturating_sub(n).min(self.scroll.len());
+            self.view = (self.view + n).min(self.scroll.len());
         }
     }
 

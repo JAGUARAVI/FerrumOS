@@ -170,6 +170,10 @@ pub enum RawEvent {
     PointerLeave { surface: u32 },
     PointerMotion { surface: u32, x: i32, y: i32 },
     PointerButton { surface: u32, surface_local_x: i32, surface_local_y: i32, button: u32, serial: u32, pressed: bool },
+    /// `wl_pointer.axis` vertical wheel notification, in input steps with the
+    /// Wayland sign (positive = content up / wheel down).  The shell uses it
+    /// for terminal scrollback; ordinary apps do not consume it.
+    PointerAxis { surface: u32, steps: i32 },
     Key { key: u32, pressed: bool, mods: u32, serial: u32 },
     KeyboardEnter { surface: u32 },
     KeyboardLeave { surface: u32 },
@@ -658,7 +662,19 @@ impl Conn {
                     }
                 }
                 4 => {
-                    let _ = (r.u32(), r.u32(), r.i32());
+                    // wl_pointer.axis(time, axis, value).  Value is fixed
+                    // point 1/256; positive is the conventional "wheel down"
+                    // (content moves up).  Convert to whole steps here and let
+                    // the shell decide whether the terminal consumes it.
+                    if let (Ok(_time), Ok(_axis), Ok(value)) = (r.u32(), r.u32(), r.i32()) {
+                        let steps = value / 256;
+                        if steps != 0 {
+                            self.push_event(RawEvent::PointerAxis {
+                                surface: self.pointer_surface,
+                                steps,
+                            });
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -1544,6 +1560,9 @@ pub enum Event {
     MenuButton { x: i32, y: i32, pressed: bool },
     BackgroundButton { x: i32, y: i32, pressed: bool },
     Key { key: u32, pressed: bool, mods: u32 },
+    /// Vertical wheel steps over a surface; positive means "wheel down"
+    /// (towards newer content), matching `wl_pointer.axis`.
+    Axis { window: Option<usize>, steps: i32 },
     Focus { window: Option<usize> },
     Configure { window: usize, width: i32, height: i32, states: u32 },
     Maximize { window: usize },
@@ -2311,6 +2330,10 @@ impl Desktop {
                         });
                     }
                 }
+            }
+            RawEvent::PointerAxis { surface, steps } => {
+                let wid = self.window_index_for_surface(surface).map(|i| self.windows[i].id);
+                self.push(Event::Axis { window: wid, steps });
             }
             RawEvent::Key { key, pressed, mods, serial } => {
                 self.mods = mods;

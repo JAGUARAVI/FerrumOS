@@ -284,11 +284,31 @@ Pointer reporting is forwarded to the PTY when the application enables DEC
 1000/1002 (1006 selects SGR encoding, otherwise the x10 form is used), so a
 TUI such as `/bin/edit` receives real press/drag/release reports; the
 terminal still has no mouse-aware widget of its own.
-Not implemented: alternate screen buffer, bracketed paste,
+
+The scrollback is live, not decorative: `scroll` keeps the last 200 rows that
+scrolled off the primary screen and `view` counts how many of them are shown
+above the live grid. Wheel notches (`wl_pointer.axis` -> `Event::Axis`, three
+rows per notch), PageUp/PageDown (one screenful less a row) and
+Shift+PageUp/Down move the viewport; plain PageUp/PageDown is forwarded to an
+application holding the alternate screen so `less`/`vim` keep their own paging.
+The status bar replaces the muted `live` tag with an accent `SCROLL n/m` and a
+`history` tag, so a scrolled-back terminal is unmistakable. Any other key snaps
+to the live edge before the bytes reach the PTY (`DESKTOP-TERM-LIVE
+reason=input`), because a shell that consumes keystrokes while showing old
+output looks frozen. New output while scrolled back grows `view` so the reader
+keeps the same rows instead of being dragged along by a background job; a
+resize reflows history rows with the live grid and re-clamps the position.
+Every scroll transition logs `DESKTOP-TERM-SCROLL view= max= at_bottom=
+indicator="..." top="..."`.
+
+Not implemented: bracketed paste,
 sixel/graphics, 256-colour and truecolour SGR (mapped to 16), and application
-cursor-key mode. Shift+PageUp/PageDown browse scrollback. The gate types
-`echo termok` and verifies both the parsed output and a device pixel; it is
-not a terminal-emulator conformance suite.
+cursor-key mode. There are no scrollback search/copy-mode keybindings and no
+unbounded history: 200 rows is the cap. The gate types `echo termok`, then
+`cat /disk/scroll.txt`, wheels up, pages with PageUp/PageDown, and requires an
+older fixture row, the `SCROLL n/m` indicator in both the log and status-bar
+pixels, and a typed command to snap back to live and run; it is not a
+terminal-emulator conformance suite.
 
 Evidence: `user/desktop/shell.rs` (fixed `Kind` set and app bodies),
 `user/desktop/term.rs`, `user/gui/*`, `user/programs/desktop.rs`,
@@ -574,6 +594,17 @@ gate stages a 64,756-byte keymap there) and falls back to `/dev/null`
 NO_KEYMAP otherwise. The native shell ignores the keymap and uses raw evdev
 codes.
 
+`wl_keyboard.key` carries the **evdev keycode**, exactly the value the kernel
+reports in `struct input_event.code`, not the X11/XKB keycode (which is
+evdev + 8). The compositor forwards `InputEvent.code` unchanged from
+`keyboard_event`; `user/browser/wayland.rs:translate_key` and the shell's
+`term_key_bytes` both match raw numbers (`q`=16, `a`=30, `z`=44, `m`=50).
+The browser's table is explicit per key because evdev's z-row is not
+contiguous: z/x/c/v/b/n/m are 44/45/46/47/48/49/50. The regression gate types
+all 26 letters and requires the browser's `key evdev=N code=ch` log to decode
+each to itself, plus the compositor's `WAYLAND-INPUT key ... code=30` record
+for `a`; +8 translation is not applied on either side.
+
 Kernel input sources are PS/2 keyboard and mouse, the polled virtio-tablet
 driver, and USB HID keyboard/pointer/tablet. The kernel evdev layer gives each
 device a 64-event ring, independent per-open cursors and
@@ -636,9 +667,9 @@ and exits 0. The no-DRM boot uses this mode.
 
 | Gate | Machine and clients | What it proves |
 |---|---|---|
-| `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; no-DRM self-test. |
+| `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; wheel/PageUp scrollback with a painted `SCROLL n/m` indicator and input snap-live; no-DRM self-test. |
 | `make test-settings-gui` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | `Super+,`/launcher Settings; four panes and title; hostname Apply then store; invalid hostname/IP rejection; DHCP/static and Revert; live Ember top-bar pixel; Esc/Meta+W close; CLI store/live read-back. |
-| `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
+| `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; all 26 letters as raw evdev with correct characters; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
 | `make test-wayland-native` | BIOS, native compositor + native Rust client + real libwayland client | Native ABI compositor serves both client kinds, plus data-device, subsurface, popup, input-region, viewporter and touch probes. |
 | `make test-wayland-tiling` | BIOS q35, virtio-gpu + virtio-tablet, native compositor `--tiling`, three Linux-ABI `wl_shm` clients + initrd browser | Master/stack rectangles, 8 px gaps, 2 px focus/idle borders, focus/raise, layout move and master resize, two workspaces, floating toggle/move/resize, F11/F10 maximize/fullscreen restore and browser tile/maximize/restore/close. QMP pixels at every stage. |
