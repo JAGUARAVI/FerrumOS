@@ -171,6 +171,30 @@ pub struct Browser {
     pub quit: bool,
 }
 
+/// Set by the console-write hook; read and cleared by the frame loop.
+static mut CONSOLE_DAMAGED: bool = false;
+/// Set once the first composed frame has reached the front buffer.
+static mut FRAME_PRESENTED: bool = false;
+
+/// Called from `os::write` after every console diagnostic.  The kernel text
+/// console paints (and scrolls) the whole framebuffer for each line, so a
+/// full-screen GUI program would otherwise leave its page buried under the
+/// log.  Once a frame has been presented the composed page lives in the
+/// backbuffer, so restoring it is one bounded blit; before that, the loop
+/// paints normally.
+fn mark_console_damaged() {
+    unsafe {
+        CONSOLE_DAMAGED = true;
+        // Only the direct framebuffer path can restore itself here: the
+        // backbuffer holds the last composed scene and the console write did
+        // not change any browser state.  The Wayland path must not touch the
+        // shm front buffer outside a frame; it redraws on the next poll.
+        if FRAME_PRESENTED && !wayland::active() && gfx::ready() {
+            gfx::blit_rect(gfx::Damage::full());
+        }
+    }
+}
+
 impl Browser {
     pub const fn new() -> Self {
         Browser {
@@ -237,6 +261,11 @@ impl Browser {
         self.cy = sh / 2;
         self.dom = Some(Dom::new());
         self.tick_clock(true);
+        // Any console write paints text over the framebuffer.  In a
+        // full-screen run that destroys the page, so the frame loop re-blits
+        // its backbuffer after diagnostics.  The hook only sets a flag; the
+        // repaint happens in `run()` where the whole scene can be composed.
+        crate::set_write_hook(mark_console_damaged);
         let url: &[u8] = if initial.is_empty() { b"about:ferrum" } else { initial };
         self.navigate(url, true);
         self.log_geometry();
@@ -281,7 +310,12 @@ impl Browser {
             // latency, not pointer latency.  A pending frame is drained and
             // drawn first: under TCG the 500 ms idle wait can stretch well
             // past its deadline, and the first paint must not wait for it.
+            let console_damaged = unsafe { CONSOLE_DAMAGED };
+            if console_damaged {
+                unsafe { CONSOLE_DAMAGED = false };
+            }
             let frame_due = self.dirty
+                || console_damaged
                 || !self.partial.is_empty()
                 || self.cx != self.presented_cx
                 || self.cy != self.presented_cy;
@@ -316,7 +350,7 @@ impl Browser {
             if js::take_dirty() {
                 self.relayout();
             }
-            if self.dirty {
+            if self.dirty || console_damaged {
                 dmg = gfx::Damage::full();
                 self.dirty = false;
                 self.partial = gfx::Damage::NONE;
@@ -339,6 +373,7 @@ impl Browser {
                         }
                         self.draw(dmg);
                         wayland::present(dmg);
+                        unsafe { FRAME_PRESENTED = true };
                     } else {
                         // Both shm buffers are still owned by the compositor.
                         // Keep the scene dirty and retry after its release.
@@ -346,6 +381,7 @@ impl Browser {
                     }
                 } else {
                     self.draw(dmg);
+                    unsafe { FRAME_PRESENTED = true };
                 }
             }
             self.presented_cx = self.cx;
@@ -1590,8 +1626,15 @@ impl Browser {
         if href.is_empty() || href[0] == b'#' {
             return false;
         }
+        let base = &self.current[..self.current_len];
         if href.len() >= 2 && &href[..2] == b"//" {
-            out.push_str("http:");
+            if prefix_ci(base, b"https://") {
+                out.push_str("https:");
+            } else if prefix_ci(base, b"file://") {
+                out.push_str("file:");
+            } else {
+                out.push_str("http:");
+            }
             out.push_bytes(href);
             return out.n < 511;
         }
@@ -1603,22 +1646,23 @@ impl Browser {
             out.push_bytes(href);
             return out.n < 511;
         }
-        if prefix_ci(&self.current[..self.current_len], b"file://") {
+        if prefix_ci(base, b"file://") {
             if href[0] == b'/' {
                 out.push_str("file://");
                 out.push_bytes(href);
                 return true;
             }
-            let base = &self.current[..self.current_len];
             let cut = base.iter().rposition(|&b| b == b'/').map(|i| i + 1).unwrap_or(base.len());
             out.push_bytes(&base[..cut]);
             out.push_bytes(href);
             return out.n < 511;
         }
-        if prefix_ci(&self.current[..self.current_len], b"http://") {
-            let base = &self.current[..self.current_len];
+        if prefix_ci(base, b"http://") || prefix_ci(base, b"https://") {
             if href[0] == b'/' {
-                let host_end = base[7..].iter().position(|&b| b == b'/').map(|i| i + 7).unwrap_or(base.len());
+                let host_end = http_origin_end(base);
+                if host_end == 0 {
+                    return false;
+                }
                 out.push_bytes(&base[..host_end]);
                 out.push_bytes(href);
                 return out.n < 511;
@@ -2233,9 +2277,23 @@ fn prefix_ci(s: &[u8], p: &[u8]) -> bool {
 }
 
 fn http_origin_end(base: &[u8]) -> usize {
-    let rest = &base[7..];
+    // Skip "http://" (7) or "https://" (8) and return the index just past the
+    // authority, i.e. the first '/' of the path (or the end of the URL).
+    let scheme = if prefix_ci(base, b"https://") {
+        8
+    } else if prefix_ci(base, b"http://") {
+        7
+    } else if prefix_ci(base, b"file://") {
+        7
+    } else {
+        return 0;
+    };
+    if base.len() <= scheme {
+        return 0;
+    }
+    let rest = &base[scheme..];
     match rest.iter().position(|&b| b == b'/') {
-        Some(i) => 7 + i,
+        Some(i) => scheme + i,
         None => base.len(),
     }
 }
@@ -2287,6 +2345,11 @@ fn resolve_image_url(base: &[u8], src: &[u8], out: &mut Buf<512>) -> bool {
             out.push_bytes(src);
             return out.n < 512;
         }
+        if prefix_ci(base, b"https://") {
+            out.push_str("https:");
+            out.push_bytes(src);
+            return out.n < 512;
+        }
         if prefix_ci(base, b"file://") {
             out.push_str("file:");
             out.push_bytes(src);
@@ -2295,20 +2358,15 @@ fn resolve_image_url(base: &[u8], src: &[u8], out: &mut Buf<512>) -> bool {
         return false;
     }
     if src[0] == b'/' {
-        if prefix_ci(base, b"http://") {
+        if prefix_ci(base, b"http://") || prefix_ci(base, b"https://") || prefix_ci(base, b"file://") {
             let p = http_origin_end(base);
             out.push_bytes(&base[..p]);
             out.push_bytes(src);
             return out.n < 512;
         }
-        if prefix_ci(base, b"file://") {
-            out.push_str("file://");
-            out.push_bytes(src);
-            return out.n < 512;
-        }
         return false;
     }
-    if prefix_ci(base, b"http://") {
+    if prefix_ci(base, b"http://") || prefix_ci(base, b"https://") {
         let mut arr = [0u8; 512];
         let mut tls = false;
         let n = crate::net::resolve_location(base, src, &mut arr, &mut tls);
