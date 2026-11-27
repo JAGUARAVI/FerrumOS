@@ -20,8 +20,11 @@ Honesty rules that shape the code below:
   * `-Zjson-target-spec` is required by *cargo* when `--target` is a `.json`
     path (rustc's own `--target <json>` only needs `-Zunstable-options`), so
     it is passed to the `cargo build-std` invocation and nowhere else.
-  * The sysroot now builds `core`, `alloc`, `std` and `compiler_builtins`;
-    the guest compiler path uses the same rlibs.
+  * The sysroot builds `core`, `alloc` and `compiler_builtins` for the
+    `x86_64-ferrum` target.  `std` is **not** built: the target spec is
+    `os: none` with `metadata.std: false`, so Rust's `std` has no platform
+    layer to compile against.  A `std` port needs a FerrumOS `sys` module
+    (threads, fs, time, net) and is tracked as open work, not claimed here.
 """
 
 from __future__ import annotations
