@@ -496,3 +496,17 @@ binaries, the ESP, the FFS2 image and both disk images while keeping logs;
 `make distclean` also removes `kernel/target/` and `build/`. Git ignores
 `build/`, all `target/` directories and UEFI probe objects; build outputs
 should not be committed.
+
+### Stale FFS2 state can fail a clean suite
+
+`build/ffs2.img` is git-ignored and persists between runs.  Several suites
+(`test-settings`, `test-net`, `test-ping`, `test-vfs-dynamic`) boot a
+*temporary copy* of `build/ferrum-bios.img`, so they do not modify the build
+image themselves -- but any manual guest session that writes to `/disk/etc`
+(a `settings ...` set, a `tiling on`, an auth change) dirties that copy's
+source and a later suite can then see a store that already exists.  The
+symptom is a defaults assertion failing with `store: loaded`.
+
+If a suite that asserts fresh defaults fails this way, delete
+`build/ffs2.img` and both hybrid images and rebuild.  A freshly built image
+has no `/disk/etc/ferrum/settings.conf`; the store is created on first write.
