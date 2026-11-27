@@ -121,9 +121,31 @@ The earlier "the parent never mentions the URL" finding was **a bug in our own
 log clipping** (400 KB head + 40 KB tail over a 2.7 MB log), now fixed and
 pinned by `make test-firefox-log-evidence` (21/21).
 
-Leading hypothesis: `nsFileChannel::MakeFileInputStream`'s MIME-service lookup
-in the content process returns that bare error. Ten agents are aimed at the
-child side. Ten parallel investigations were commissioned. Acceptance:
+**Since then, four measured steps narrow it to a synchronous in-child channel
+setup failure** (`docs/COMPAT.md` carries the transcripts):
+
+1. **T101 (kernel IPC trace).** In the abort window — between
+   `OnRedirectVerifyCallback aRv=0` and `ShutdownListeners 80004005` — the child
+   sends **zero** messages and receives **zero** beyond the redirect. Its whole
+   run has two synchronous sends, both compositor ones, both answered. It never
+   opens `/disk/window-page.html` and no document-related syscall fails. So the
+   child is not waiting for the parent, and the parent withholds nothing.
+2. **T103 (kernel lifecycle trace).** One content leader pid for the whole run,
+   zero content exit/kill/reap/signal/fault records, no hang-monitor kill. The
+   only SIGSEGV is the known WebExtensions font MOZ_CRASH that also occurs in
+   PASS runs. There was never a dead content child to notice.
+3. **T100 (`SECCOMP_RET_TRAP` ABI).** Fixed on its own merit: the kernel raised
+   a bare SIGSYS with no filter payload and passed a private register frame
+   instead of a `ucontext_t`, which makes Chromium's `Trap::SigSys` drop a
+   brokered syscall and surfaces as bare `NS_ERROR_FAILURE`. Merged with a host
+   Linux oracle and a 1-minute guest probe; the Firefox gate is being re-run
+   under it.
+4. **Compositor/protocol.** `xdg_wm_base` v5, `configure_bounds`,
+   `wm_capabilities` and `wl_surface.enter/leave` are implemented and gated;
+   recorded as protocol progress, not as a Firefox fix.
+
+Remaining target: the child's own `RecvRedirectToRealChannel` →
+`FinishReplacementChannelSetup` → first `AsyncOpen`, before any IPC. Ten parallel investigations were commissioned. Acceptance:
 `make test-firefox-window-page` passes with real page pixels, content sandbox
 level 3 still on, e10s on, and no single-process fallback in the passing path.
 
