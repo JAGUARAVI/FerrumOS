@@ -245,6 +245,17 @@ are cleared from the mask. A read requires a buffer of at least 128 bytes and re
 its `SYS_SECCOMP` record is delivered through the signal frame described in section 9 rather than
 read back from `signalfd`; page faults still queue no detailed record.
 
+A `SECCOMP_RET_TRAP` SIGSYS is delivered to the **trapping thread**, not to the thread group: it
+is kept in a per-slot record and synthesised on that thread's own syscall-return path, so a sibling
+can never consume it and a thread that exits cannot strand a pending bit. `SIG_IGN` is reset to
+`SIG_DFL` (fatal), matching `force_sig_info`. One divergence is deliberate and recorded here: this
+kernel keeps **one blocked mask per thread group**, not one per thread, and glibc's
+`pthread_create` blocks every signal on that shared mask around `clone`. A *blocked* SIGSYS is
+therefore still force-delivered to the handler rather than made fatal, because the alternative is
+to kill a worker for a block it never requested (observed as a concurrent-trap failure with
+`blocked=0xfffffffe7ffbfeff` on a thread that had installed a handler). The cost is that a trap
+raised *inside* a trap handler recurses instead of dying.
+
 ### 3.4 ptrace subset
 
 `ptrace` supports `TRACEME`, `ATTACH`, `CONT`, `SYSCALL`, `KILL`, `DETACH`, `PEEKTEXT`, `PEEKDATA`,

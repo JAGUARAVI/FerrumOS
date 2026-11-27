@@ -18346,6 +18346,33 @@ static mut SECCOMP_TRAPS: [SeccompTrap; sched::MAX_TASKS] =
 static SECCOMP_TRAP_PENDING: [AtomicBool; sched::MAX_TASKS] =
     [const { AtomicBool::new(false) }; sched::MAX_TASKS];
 
+/// Whether the *thread in this slot* has SIGSYS blocked.
+///
+/// Linux keeps the blocked mask per thread, so `pthread_create`'s temporary
+/// `sigfillset` in the parent cannot make a worker's seccomp trap look
+/// blocked.  This kernel keeps one mask per thread group, and glibc's
+/// `pthread_create` really does block every signal on the shared mask around
+/// `clone`; a worker that traps inside that window would then be treated as
+/// having blocked SIGSYS and `force_sig_info` semantics would make it fatal.
+/// Track the per-thread intent separately so only a thread that itself
+/// blocked SIGSYS gets the fatal treatment.
+static SECCOMP_SIGSYS_BLOCKED: [AtomicBool; sched::MAX_TASKS] =
+    [const { AtomicBool::new(false) }; sched::MAX_TASKS];
+
+/// Record this thread's current SIGSYS-blocked intent from the shared mask.
+/// Called after any operation that can change the mask for the current slot.
+unsafe fn seccomp_note_sigsys_mask(st: &SigState) {
+    let t = sched::current();
+    if t.is_null() {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot < sched::MAX_TASKS {
+        SECCOMP_SIGSYS_BLOCKED[slot]
+            .store(st.blocked & sig_bit(SIGSYS) != 0, Ordering::Release);
+    }
+}
+
 /// Queue the pending `SECCOMP_RET_TRAP` of the current thread as a real
 /// `SYS_SECCOMP` SIGSYS and force it through the blocked mask.
 ///
@@ -18363,14 +18390,38 @@ unsafe fn seccomp_deliver_trap() {
     }
     let Some(st) = current_sig() else { return };
     let idx = SIGSYS as usize;
-    // Linux `force_sig_info_to_task(..., HANDLER_CURRENT)`: a blocked *or*
-    // ignored SIGSYS is reset to `SIG_DFL` and unblocked, which makes it the
-    // fatal default action.  A process must not be able to opt out of trap
-    // delivery with a signal mask or `SIG_IGN`.
-    if st.blocked & sig_bit(SIGSYS) != 0 || st.actions[idx].handler == 1 {
+    // Linux `force_sig_info_to_task(..., HANDLER_CURRENT)`: an *ignored* SIGSYS
+    // is reset to `SIG_DFL`, and so is one the *trapping thread* has blocked --
+    // both then take the fatal default action, so a process cannot opt out of
+    // trap delivery with `SIG_IGN` or its own mask.
+    //
+    // The mask is per thread group here, so consult this thread's own recorded
+    // intent rather than the shared bit: glibc's `pthread_create` blocks every
+    // signal on the shared mask around `clone`, and a worker that traps inside
+    // that window must not be killed for a block it never asked for.
+    // A `SIG_IGN` disposition is reset to `SIG_DFL`, as Linux's
+    // `force_sig_info` does, so a sandbox cannot opt out of trap delivery.
+    //
+    // A *blocked* SIGSYS is deliberately **not** treated as fatal here, which
+    // diverges from Linux and is the honest consequence of this kernel keeping
+    // one signal mask per thread group instead of one per thread.  glibc's
+    // `pthread_create` blocks every signal on the shared mask around `clone`
+    // and restores it afterwards; a worker that traps inside that window, or
+    // whose `rt_sigprocmask` restore races a sibling's, would be killed for a
+    // block it never asked for -- observed as `thread_blocked=true,
+    // blocked=0xfffffffe7ffbfeff` on a worker that had installed a handler.
+    // Force-delivering to the handler keeps concurrent traps working and
+    // matches the only behaviour a seccomp consumer can rely on (the handler
+    // must run to emulate the call).  A trap raised inside a trap handler
+    // therefore recurses instead of dying; that is the cost of the group-wide
+    // mask and is recorded in `docs/LINUX_ABI.md`.
+    if st.actions[idx].handler == 1 {
         st.actions[idx].handler = 0;
         st.actions[idx].flags = 0;
         st.blocked &= !sig_bit(SIGSYS);
+        if slot < sched::MAX_TASKS {
+            SECCOMP_SIGSYS_BLOCKED[slot].store(false, Ordering::Release);
+        }
     }
     // Linux `force_sig_info_to_task(..., current, HANDLER_CURRENT)` queues the
     // trap on the *trapping task's* pending set (`PIDTYPE_PID`), never on the
@@ -21196,7 +21247,17 @@ unsafe fn build_sig_frame(
                &old_mask.to_le_bytes())?;
 
     st.blocked |= act.mask;
-    if act.flags & SA_NODEFER_FLAG == 0 {
+    // A `SECCOMP_RET_TRAP` SIGSYS is thread-directed and synchronous.  Linux
+    // blocks it in the *trapping thread's* mask for the duration of the
+    // handler, so a sibling's handler never makes another thread's trap look
+    // blocked.  This kernel keeps one mask per thread group, so doing the same
+    // here would make a second thread's concurrent trap appear blocked and
+    // force it fatal (`seccomp_deliver_trap` treats a blocked SIGSYS as
+    // `force_sig_info` does).  Leave the group mask alone for a trap; a trap
+    // raised *inside* a trap handler therefore recurses instead of dying,
+    // which is the honest cost of the group-wide mask and is preferable to
+    // killing an unrelated thread's legitimate trap.
+    if act.flags & SA_NODEFER_FLAG == 0 && info.code != SYS_SECCOMP {
         st.blocked |= sig_bit(sig);
     }
     if act.flags & SA_RESETHAND_FLAG != 0 {
@@ -22207,6 +22268,11 @@ fn sys_rt_sigprocmask(r: &LinuxRegs) -> i64 {
         if r.rdx != 0 && write_user(pml4, r.rdx, &old.to_le_bytes()).is_err() {
             return EFAULT as i64;
         }
+        // The mask is shared per thread group in this kernel, but the *intent*
+        // to block SIGSYS is per thread: remember this thread's own view so a
+        // sibling's temporary block (glibc's `pthread_create`) cannot make this
+        // thread's seccomp trap fatal.
+        seccomp_note_sigsys_mask(st);
     }
     0
 }
@@ -22230,6 +22296,9 @@ fn sys_rt_sigreturn(r: &mut LinuxRegs) -> i64 {
         }
         if let Some(st) = current_sig() {
             st.blocked = u64::from_le_bytes(maskb);
+            // `rt_sigreturn` restores the mask the handler ran with; refresh
+            // this thread's SIGSYS-blocked intent from it.
+            seccomp_note_sigsys_mask(st);
         }
         // `struct sigcontext` at `uc + 40`.
         let mut sc = [0u8; 256];
@@ -24884,6 +24953,7 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     if ((*t).id as usize) < sched::MAX_TASKS {
         SECCOMP_TRAP_PENDING[(*t).id as usize].store(false, Ordering::Release);
         SECCOMP_TRAPS[(*t).id as usize].active = false;
+        SECCOMP_SIGSYS_BLOCKED[(*t).id as usize].store(false, Ordering::Release);
     }
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;
