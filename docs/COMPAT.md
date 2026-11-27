@@ -516,6 +516,17 @@ bounded multi-serial `xdg_surface.ack_configure`.  GTK3's cairo path only needs
 window.  GTK4 binds the data-device manager to satisfy its required-global
 check; the GTK probes do not exchange clipboard payloads.
 
+`xdg_wm_base` is advertised at **v5**: `xdg_toplevel.configure_bounds` (v4)
+states the floating work area before a floating configure,
+`xdg_toplevel.wm_capabilities` (v5) advertises window-menu/maximize/fullscreen
+before the first configure, the v3 positioner requests are accepted,
+`xdg_popup.reposition` emits `repositioned`, and mapped surfaces receive
+`wl_surface.enter`/`leave` for each bound `wl_output`.  Floating windows are
+still configured `0,0` ("client chooses") so a toolkit's own base size wins;
+a window that commits larger than the work area is then given one real
+work-area configure.  This is protocol completeness, not a rendering or
+GTK-desktop parity claim.
+
 ### Limits
 
 The proven window is 480x240 on a 1280x800 scanout.  There is no resize,
