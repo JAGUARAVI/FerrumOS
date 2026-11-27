@@ -17,8 +17,9 @@ Honesty rules that shape the code below:
     custom target (`-Z build-std`) and reading a JSON target spec are unstable
     features on stable rustc.  The driver sets it *only for the sysroot build
     and the program compile*, and prints the rustc version it used.
-  * `-Zjson-target-spec` is required for cargo/rustc to accept a `.json`
-    target, and `-Zunstable-options` for the spec itself.
+  * A `.json` target is passed directly to `--target`; the old
+    `-Zjson-target-spec` flag no longer exists in current rustc and is a hard
+    error, so it is not passed.
   * The resulting binary is `no_std`; `std` is not available and is not
     claimed.
 """
@@ -119,7 +120,10 @@ def build_core_sysroot(rustc: str, cargo: str, lib_src: str) -> None:
         cargo, "build", "--release", "--offline",
         "-Z", "build-std=core,alloc",
         "-Z", "build-std-features=",
-        "-Zjson-target-spec",
+        # A `.json` target is passed directly to `--target`; the old
+        # `-Zjson-target-spec` flag no longer exists and is a hard error on
+        # current rustc (verified on 1.94 where it fails with
+        # "unknown -Z flag specified").
         "--target", TARGET_JSON,
     ], "cargo build-std", env=env, quiet=False, cwd=work)
 
