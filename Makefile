@@ -128,7 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full test-farm \
+        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full test-farm kernel-remote \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
@@ -244,6 +244,13 @@ $(KERNEL_BIN): $(INITRD) $(KERNEL_SRCS) $(LINUX_FIXTURE)
 	@printf '      %s %s bytes\n' "$@" "$$(stat -c%s $@)"
 
 kernel: $(KERNEL_BIN)
+
+# Build the kernel on the KVM host and copy build/kernel.bin back.  The
+# remote target/ cache makes an incremental kernel build take well under a
+# minute; the local host is the slow path.
+kernel-remote:
+	@echo "[remote] kernel on the KVM host"
+	@set -eu; tools/remote_kernel_build.sh
 
 # ---- boot loaders --------------------------------------------------------
 # BIOS: 512-byte MBR + 64-sector stage2, built with gcc/ld/objcopy (32-bit).
