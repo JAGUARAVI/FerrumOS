@@ -1,8 +1,12 @@
 # Filesystems, mount table and block devices
 
-FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus the FAT family (FAT32 read/write,
-FAT12/FAT16 read-only) for the UEFI System Partition and interchange media.  Both mount through a small VFS and a fixed-size mount table over a logical-sector block
-layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree are volatile VFS objects.
+FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus the FAT family
+(FAT32/FAT16/FAT12 share one read/write driver) for the UEFI System Partition
+and interchange media, and ext2/ext3/ext4 for Linux volumes.  All mount through
+a small VFS and a fixed-size mount table over a logical-sector block layer.
+The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree are
+volatile VFS objects.  exFAT and NTFS are active workstreams, not yet
+implemented.
 
 | Area | Status |
 |---|---|
@@ -13,7 +17,7 @@ layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree ar
 | FFS2 persistent snapshots | **Implemented**, bounded slice |
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
 | FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
-| FAT12/FAT16 read-only (fixed root, 12/16-bit FAT) | **Implemented**, read-only |
+| FAT12/FAT16 read/write (fixed root, width-aware FAT) | **Implemented**; the write gate is `make test-fat12-16` |
 | ext2/ext3/ext4 read/write (unjournaled subset) | **Implemented**, bounded; journaled/crc16 volumes read-only |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
@@ -508,11 +512,14 @@ and `ffs2-read cat` prints inline targets but does not copy an extent-backed ext
 `link_inode`), `kernel/src/ffs2_rw/ops.rs`, `kernel/src/fat32.rs`, `tests/fs/links_test.py`,
 `tests/linux/link_probe.c`.
 
-## 10. FAT family (FAT32 read/write, FAT12/FAT16 read-only)
+## 10. FAT family (FAT32/FAT16/FAT12 read/write)
 
-The FAT driver is read/write for FAT32 with VFAT long names and read-only for FAT12 and FAT16.  It serves the
-ESP (mounted read-only at `/esp`) and interchange media.  One driver handles all three widths so directory,
-LFN and read paths are identical; only FAT decoding and root layout differ.
+The FAT driver is read/write for all three widths with VFAT long names.  It
+serves the ESP (mounted read-only at `/esp`) and interchange media.  One driver
+handles all three widths so directory, LFN, read and write paths are identical;
+only FAT decoding, the width-aware FAT setter and the fixed root layout differ.
+FAT12/16 allocate entries in the fixed root region instead of extending a root
+chain, and maintain the FSInfo free hints where the width has them.
 
 * Boot signature `55 AA`; `bytes_per_sector` must be 512 or 4096 and equal the device logical sector size.  A
   512-byte BPB on 4Kn is refused with a diagnostic naming both sizes, never reinterpreted.  exFAT (OEM
