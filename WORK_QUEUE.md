@@ -121,22 +121,32 @@ Applied by hand (patch file was not on disk):
 Still required for this row: rebuild, `make verify`, `make test`, and a GUI
 proof showing the desktop actually comes up.
 
-## 4. Filesystem write support — **MERGED, GATES PENDING (`5f4807dd`, `d28553ed`)**
+## 4. Filesystem write support — **ext4 PASS; FAT12/16 gate pending; exFAT/NTFS started**
 
-ext2/ext3/ext4 write support (block/inode allocation, extents and indirect
-maps, directory insert/split/remove, create/unlink/rename/link/symlink/mkdir/
-rmdir/truncate, `metadata_csum`, ordered commit; journaled and crc16
-`gdt_csum` volumes refused) and FAT12/FAT16 write support (width-aware FAT
-set, fixed-root slot writer, partial writes, FSInfo and clean-shutdown bit)
-are both merged with host-built fixtures and host `e2fsck`/`debugfs`/
-`fsck.vfat`/`mdir` oracles in their tests. **Neither write gate has been green
-on the merged tree yet**; `make test-ext4` and `make test-fat12-16` are the
-evidence, and until they pass this is unverified.
+**ext2/ext3/ext4 write support is merged and gated** (`7ce362d3`, T117):
+`make test-ext4` passes both the read-only and the read-write matrix, with
+`e2fsck -fn` clean on all five fixtures and `debugfs`/`dumpe2fs` oracles.
+Three real bugs were found and fixed by the gate (indirect directory append
+lost `i_size`; depth-0 extent rewrite wrote `eh_entries=0`; ext2 group
+descriptor wrote a nonzero `bg_itable_unused`).
 
-Write paths for **ext2/ext3/ext4** and **FAT12/FAT16/FAT32**. The FAT32 driver
-is already read-write; ext4 is read-only and FAT12/16 are read-only. Acceptance:
-create/write/truncate/rename/unlink/mkdir on each format, verified with host
-`fsck`, `e2fsck`/`debugfs` oracles, and a clean unmount.
+**FAT12/FAT16 write support is merged; its gate is running** (`make
+test-fat12-16`). The shared FAT mutators, width-aware FAT writer, fixed-root
+slot writer, partial writes, FSInfo and clean-shutdown bit are in.
+
+**Priority correction (owner's question):** FAT12/16 was incremental
+completion of the existing FAT family, but it is not what people plug in
+today. **exFAT** (SDXC cards, most USB drives) and **NTFS** (Windows-formatted
+disks) had zero support and are now the active filesystem workstreams, each in
+an isolated worktree with a real driver and a guest gate:
+- exFAT M1: read-only first, then create/write/unlink/mkdir/rename; fixtures
+  from `mkfs.exfat` (1.2.2 installed) with `fsck.exfat -n` as the oracle.
+- NTFS M1: read-only ($MFT, attributes, runlists, `$INDEX_ROOT`/
+  `$INDEX_ALLOCATION`); fixtures from `mkfs.ntfs` with `ntfscat`/`ntfsls`/
+  `ntfsinfo` as oracles; dirty volumes refused or read-only with a diagnostic.
+Acceptance for each: exact contents/sizes/modes from a guest serial
+transcript, a host oracle, and the boot image sha256 unchanged. Write support
+is exFAT's stretch goal and explicitly out of scope for NTFS M1.
 
 ## 5. Firefox local-page rendering — **TODO, highest priority**
 
