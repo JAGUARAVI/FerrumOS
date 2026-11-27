@@ -50,6 +50,47 @@ palette. A text
   absent. `make test-drm` and `make test-gpu` assert that the VBE console
   still renders text in the no-GPU boots.
 
+### Text console on the virtio-gpu scanout
+
+A machine can have **no** linear framebuffer and a virtio-gpu at the same
+time: `qemu -vga none -device virtio-gpu-pci`, or a UEFI boot where GOP
+selection fails.  The console then has no CPU-visible scanout, and before
+this work the display stayed blank until a userland compositor mapped a
+buffer.
+
+`drm::init` now detects that combination (`console::fb_geometry().8 == 0`
+after the device is usable) and allocates a text surface through the KMS
+path it already owns:
+
+* `text_console_attach` allocates one contiguous `width * height * 4` run
+  from the PMM, issues `RESOURCE_CREATE_2D` (XRGB8888), `RESOURCE_ATTACH_BACKING`
+  and `SET_SCANOUT` for resource `0x00c0ffee` on scanout 0, and returns the
+  backing physical address.  The resource id is reserved: client dumb buffers
+  use `0x100 + slot` and GEM uses `0x4000 + n`.
+* `console::init_drm_text` adopts that page as `Console.fb` with XRGB8888
+  masks, so the existing glyph/scroll/dirty-row renderer draws into device
+  memory unchanged.  `Console::flush` sends `TRANSFER_TO_HOST_2D` and
+  `RESOURCE_FLUSH` for the coalesced dirty pixel-row range on every batch;
+  `clear` and the scroll blit mark their whole range.  A transfer that loses
+  `DRM_LOCK.try_lock()` stays pending and is retried at the next flush, so
+  console output never spins behind a DRM ioctl that is itself waiting on the
+  virtio control queue.
+* `commit_buffer`/`PAGE_FLIP`/`SETCRTC` mark the text surface off-screen when
+  a client buffer becomes the scanout, and `text_console_resume` (called by
+  `gui` after the desktop exits) re-takes scanout 0 and repaints the retained
+  text grid.
+
+This is a console *sink*, not a general DRM framebuffer console: there is no
+double buffering, no damage tracking beyond the text grid, no mode-set from
+the console and no interaction with GEM/PRIME.  It also does not change
+`SYS_FB_INFO`/`SYS_FB_MAP`, which keep reporting only a firmware
+framebuffer.  `make test-console-drm` proves the pixels.
+
+Evidence: `kernel/src/drm.rs` (`text_console_attach`,
+`text_console_flush`, `text_console_resume`), `kernel/src/console.rs`
+(`init_drm_text`, `adopt_drm_text`, `resume_drm_text`),
+`kernel/src/shell.rs` (`start_gui`), `tests/desktop/console_drm_test.py`.
+
 Evidence: `boot/stage2.S`, `boot/uefi/loader.c`, `kernel/src/console.rs`
 (`fb_dimensions_ok`, `init_fb`, `fb_geometry`), `kernel/src/syscall.rs`
 (`sys_fb_info`, `sys_fb_map`), `kernel/src/user.rs` (`USER_FB_BASE`).

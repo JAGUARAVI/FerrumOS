@@ -2858,9 +2858,16 @@ pub fn set_settings_tiling(on: bool) -> bool {
     settings_tiling() == on
 }
 
-/// Does `path` exist in the VFS?
+/// Does `path` exist in the VFS, or is it a bound+listening AF_UNIX socket?
 fn path_exists(path: &str) -> bool {
-    unsafe { crate::vfs::lookup(path).is_some() }
+    if unsafe { crate::vfs::lookup(path).is_some() } {
+        return true;
+    }
+    // AF_UNIX `bind` is not a file create in this kernel: a compositor's
+    // `/run/wayland-0` never appears through `lookup()`.  Treat a bound,
+    // listening endpoint with that name as present so `gui` waits for the
+    // real listener instead of spinning until the timeout.
+    crate::unix_socket::listening_name_exists(path.as_bytes())
 }
 
 /// Wait until `path` exists, up to `timeout_ms`.  Returns whether it appeared.
@@ -2904,12 +2911,25 @@ fn start_gui(tiling: bool) {
     let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
     let parent = sched::current_pid();
     // `--tiling` is the compositor's own flag; pass it only when asked so the
-    // default stays floating.
-    let mut argv = ["--socket", SOCKET, "--width", "1280", "--height", "800", "", ""];
-    let mut argc = 5usize;
+    // default stays floating.  argv[0] must be the program name: `spawn` hands
+    // the slice to userland verbatim and the compositor starts parsing at
+    // argv[1], so omitting it made `--socket`'s value the first "argument" and
+    // the compositor printed usage and exited -- `gui` could only work when a
+    // compositor was already running from the shell.
+    let mut argv = [
+        "wayland-native",
+        "--socket",
+        SOCKET,
+        "--width",
+        "1280",
+        "--height",
+        "800",
+        "",
+    ];
+    let mut argc = 7usize;
     if tiling {
-        argv[5] = "--tiling";
-        argc = 6;
+        argv[7] = "--tiling";
+        argc = 8usize;
     }
     unsafe {
         let comp = match crate::user::spawn(COMPOSITOR, &argv[..argc], parent) {
@@ -2936,14 +2956,23 @@ fn start_gui(tiling: bool) {
                 sched::set_gui(false);
                 input::clear_chars();
                 input::clear_events();
-                console::clear();
+                // The compositor is a child of this shell and must not outlive
+                // the session: leaving it running holds DRM master and the
+                // evdev nodes, so a second `gui` could not open them.  Kill it
+                // before repainting so its DESTROY_DUMB cannot race the
+                // console's re-take of the scanout.
+                sched::kill(comp, 1);
+                let _ = wait_child(comp);
+                let _ = unsafe { crate::vfs::unlink_result(SOCKET) };
+                // A direct-framebuffer desktop ends on the surface the console
+                // already draws into; a Wayland desktop owned the DRM scanout,
+                // so take it back and repaint the retained text grid.
+                console::resume_drm_text();
                 crate::kprintln!("desktop exited ({})", code);
+                return;
             }
             Err(e) => crate::kprintln!("gui: cannot start /bin/ferrum-desktop: {}", e),
         }
-        // The compositor is a child of this shell and must not outlive the
-        // session: leaving it running holds DRM master and the evdev nodes,
-        // so a second `gui` could not open them.
         sched::kill(comp, 1);
         let _ = wait_child(comp);
         let _ = unsafe { crate::vfs::unlink_result(SOCKET) };

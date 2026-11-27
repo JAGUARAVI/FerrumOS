@@ -319,6 +319,18 @@ pub fn listen(id: u16, backlog: u32) -> Result<(), i32> {
     }
 }
 
+/// True when some live AF_UNIX endpoint has bound `name` and is listening.
+/// The native VFS has no socket inodes (a bind is not a file create), so a
+/// launcher cannot wait for a socket path with `lookup()`.  This is the
+/// kernel-side equivalent for `gui`'s compositor-ready wait.
+pub fn listening_name_exists(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return false;
+    }
+    let _g = SOCK_LOCK.lock();
+    unsafe { find_bound(name, true) != u16::MAX }
+}
+
 fn find_bound(name: &[u8], listening_only: bool) -> u16 {
     for i in 0..MAX_ENDPOINTS {
         if let Some(Some(e)) = unsafe { ENDPOINTS.get(i) } {

@@ -47,6 +47,24 @@ impl IrqSpinLock {
         }
     }
 
+    /// Try to take the lock without blocking.  Returns `None` when another
+    /// context holds it.  The console's DRM text sink uses this: a virtio
+    /// transfer may wait on the control queue, and the console must never
+    /// spin behind a DRM ioctl holder that may itself be printing.
+    pub fn try_lock(&self) -> Option<IrqGuard<'_>> {
+        let flags = unsafe { cpu::save_and_disable() };
+        match self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => Some(IrqGuard { lock: self, flags }),
+            Err(_) => {
+                unsafe { cpu::restore_flags(flags) };
+                None
+            }
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)
     }
