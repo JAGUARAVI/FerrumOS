@@ -200,9 +200,31 @@ def main() -> int:
     if shutil.which("gcc") is None:
         print("linux-abi: gcc not found; cannot build the glibc probes")
         return 2
-    ld_so = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
-    libc = "/lib/x86_64-linux-gnu/libc.so.6"
-    if not os.path.exists(ld_so) or not os.path.exists(libc):
+    # Debian puts the loader in /lib64 and libc in /lib/x86_64-linux-gnu;
+    # Arch/Fedora use /usr/lib.  Accept an explicit override so a CI host can
+    # point at a staged glibc, then probe the common layouts.
+    def _first(cands, env):
+        v = os.environ.get(env)
+        if v:
+            return os.path.realpath(v)
+        for c in cands:
+            if os.path.exists(c):
+                return os.path.realpath(c)
+        return None
+
+    ld_so = _first([
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "/usr/lib64/ld-linux-x86-64.so.2",
+    ], "FERRUM_LD_SO")
+    libc = _first([
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib64/libc.so.6",
+        "/usr/lib64/libc.so.6",
+    ], "FERRUM_LIBC")
+    if not ld_so or not libc:
         print("linux-abi: host ld-linux/libc.so.6 not found (need glibc dev/runtime)")
         return 2
     nss_files = None
