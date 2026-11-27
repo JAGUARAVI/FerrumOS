@@ -833,19 +833,37 @@ accepted the document was **not** crashed, killed, replaced, or reaped, and the
 parent had no child death to notice — so the `NS_ERROR_FAILURE` is returned by
 the child's own code path, not produced by the kernel tearing the process down.
 
-One adjacent observation, recorded so it is not mistaken for the cause: the
-final census (`t=230795`, after the 180 s pixel deadline had already expired
-and the harness was collecting evidence) shows the content leader with
-`pending=0x40000000` = a **blocked** `SIGSYS`, i.e. a seccomp `TRAP` verdict
-raised in software and never delivered because the group's mask blocks it.
-Its `blocked` mask also evolved during the run (`0xfffffffe3ffbfeff` →
-`0xfffffffefffbfeff` at `t=150782` → `0xfffffffe7ffbfeff` at the end), which is
-Gecko's own sandbox thread bookkeeping.  This is *not* the handoff cause: it
-appears only in the last sample, long after the page proof failed, and no
-content fault, exit or channel error precedes it.  It is a real gap in the way
-this kernel reports seccomp traps (Linux raises `SIGSYS` on the trapping
-thread regardless of that thread's mask; here it is queued to the leader where
-a blocked bit can sit undelivered), but it belongs to a separate lane.
+**Measured root cause (2026-11-27, `ffx2-fs`).**  The "adjacent" observation
+above was the cause.  This kernel keeps `blocked` in the per-thread-group
+`SigState` (`sig_owner()` redirects every thread to the leader), so a worker's
+`pthread_sigmask(SIG_BLOCK, {SIGSYS})` disarms the main thread.  A
+`SECCOMP_RET_TRAP` then sees SIGSYS blocked, `force_sig_info` resets the
+handler to `SIG_DFL`, and the content process dies at the first trapped
+`openat` instead of reaching the broker.  Run 8 (`tag=trapfix2`, kernel
+`ce480718`, content pid 82, sandbox level 3):
+
+```
+ipc-ring trap pid=82 tgid=82 nr=257 data=21
+lt-diag ... kind=seccomp-trap syscall=257 trap_data=21 pending=true
+          blocked=false deliverable=true
+ipc-diag cfail pid=82 tgid=82 comm=file:// Content nr=257 errno=38
+lt-diag ... exit pid=82 tgid=82 code=0 sig=31 how=fatal-signal
+```
+
+There is no `signal-handled` line for pid 82 and no child
+`nsStreamPump`/`nsPipe`; the child is killed at the open.  The census shows the
+idle main thread's mask gaining SIGSYS after `ProcessHangMon`/`ProfilerChild`
+start (`0xfffffffe3ffbfeff` -> `0xfffffffefffbfeff`), which is exactly the
+worker's block leaking through the group mask.
+
+The two-thread probe `tests/linux/sigmask_probe.c` reproduces it without
+Firefox: the control case prints `SIGMASK-CONTROL-OK`; the worker-block case
+is killed by SIGSYS (`SIGMASK-THREAD-BLOCK-FATAL`) where Linux runs the
+handler.  The fix is a **per-thread blocked mask** (`blocked` moves from
+`SigState` to `Task`; actions, pending and the queue stay shared), with
+Linux's rule that a SIGSYS blocked in the *trapping* thread is reset to
+`SIG_DFL` and is fatal, while a sibling's block is irrelevant.  The probe is
+the regression gate.
 
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
