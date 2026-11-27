@@ -700,38 +700,14 @@ pub fn create_flagged(
     }
     // The mount table records the requested mode.  A filesystem that cannot
     // support it fails the mount instead of silently downgrading; reads still
-    // work through a separate read-only mount.  ext4 has no write path at all,
-    // and FAT12/16 has no write path in this driver, so a writable request
-    // must be refused here rather than accepted and failing at the first write.
-    // The FAT width is only known from the BPB, so it is read once for both
-    // the auto-detected and the explicit `fat32` form: the shell's type name
-    // covers the whole FAT family.
-    let fat_kind = if fs_kind == FsKind::Fat32 {
-        match detected.and_then(|d| d.fat_kind) {
-            Some(k) => Some(k),
-            None => fat32::Fat32::probe_volume_width(
-                volume,
-                devinfo.sector_size,
-                vol.sectors,
-            ),
-        }
-    } else {
-        None
-    };
-    let fat_read_only = matches!(fat_kind, Some(k) if k != fat32::FatKind::Fat32);
+    // work through a separate read-only mount.  ext4 has no write path at all.
+    // The whole FAT family is read/write now (FAT12/FAT16 fill their fixed
+    // root region instead of extending a root chain), so the width only
+    // matters for the diagnostic the mount prints.
     if fs_kind == FsKind::Ext4 && rw {
         return Err(Error::ReadOnly);
     }
-    if fat_read_only && rw {
-        // Refuse before a mount entry exists, naming the width so the caller
-        // knows why: FAT12/16 has no write path in this driver.
-        crate::kprintln!(
-            "fat: {} is read-only in this build; mount it with `ro`",
-            fat_kind.map(|k| k.name()).unwrap_or("fat")
-        );
-        return Err(Error::ReadOnly);
-    }
-    let effective_rw = rw && fs_kind != FsKind::Ext4 && !fat_read_only;
+    let effective_rw = rw && fs_kind != FsKind::Ext4;
 
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -1406,13 +1382,14 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
     }
 }
 
-/// True when the mount has a native partial-write primitive.  FFS2 does;
-/// FAT32 does not, so the VFS falls back to read-modify-replace there.
+/// True when the mount has a native partial-write primitive.  FFS2 and the
+/// whole FAT family do; the VFS uses it directly instead of the bounded
+/// read-modify-replace fallback.
 pub fn supports_write_at(mount: u8) -> bool {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         match mnt_get(mount as usize) {
-            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_)),
+            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_) | FsImpl::Fat(_)),
             _ => false,
         }
     }
@@ -1430,10 +1407,15 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ffs2(fs) => fs.write_at(id, offset, data),
-            FsImpl::Ext(_) => Err(Error::ReadOnly),
-            _ => Err(Error::Unsupported),
+            FsImpl::Fat(fs) => {
+                fs.write_at(from_fat_id(id), offset, data)?;
+                fs.sync()?;
+            }
+            FsImpl::Ffs2(fs) => fs.write_at(id, offset, data)?,
+            FsImpl::Ext(_) => return Err(Error::ReadOnly),
+            FsImpl::None => return Err(Error::NotMounted),
         }
+        Ok(())
     }
 }
 
@@ -1448,9 +1430,15 @@ pub fn truncate_file(mount: u8, id: u64, size: u64) -> Result<(), Error> {
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ffs2(fs) => fs.truncate(id, size),
-            _ => Err(Error::Unsupported),
+            FsImpl::Fat(fs) => {
+                fs.truncate_to(from_fat_id(id), size)?;
+                fs.sync()?;
+            }
+            FsImpl::Ffs2(fs) => fs.truncate(id, size)?,
+            FsImpl::Ext(_) => return Err(Error::ReadOnly),
+            FsImpl::None => return Err(Error::NotMounted),
         }
+        Ok(())
     }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only FAT12/FAT16 driver gate (BIOS and UEFI).
+"""FAT12/FAT16 read gate plus writable-mount smoke checks (BIOS and UEFI).
 
 Builds real host-created FAT12/FAT16 images with `mkfs.vfat`, drives the
 FerrumOS shell and a native-ABI probe over the serial console, and checks the
@@ -11,7 +11,7 @@ Boot A -- 512-byte IDE volumes (five scratch ports):
   * FAT16, 16 MiB, 512-byte BPB sectors, 4 sectors/cluster,
   * FAT32 64 MiB control image (regression guard for the untouched path; it
     stays read-write and is written to),
-  * a spare FAT12 image for the writable-mount refusal.
+  * a spare FAT12 image for the writable-mount smoke check.
 
 Boot B -- 4Kn NVMe disk with MBR partitions:
   * part 1: FAT12, 4 MiB, 4096-byte BPB sectors, 1 sector/cluster,
@@ -36,7 +36,8 @@ readable volume the guest must:
   * read exact bytes whole and at non-zero offsets across cluster boundaries,
   * report exact `stat`/`stat_meta` sizes and file/directory kinds,
   * enumerate the 200+ entry directory completely through `readdir`,
-  * refuse create/truncate/unlink/mkdir/rename/chmod/rmdir with EROFS.
+  * refuse create/truncate/unlink/mkdir/rename/chmod/rmdir with EROFS when
+    the mount is read-only.
 
 The images are SHA-256 compared before and after: a read-only mount must not
 change one byte, and `fsck.vfat -n` must stay clean.
@@ -748,16 +749,22 @@ def run_ide_boot(res: Result, mode: str, disk: str, images: dict) -> None:
         res.ok(f"{mode}: four FAT volumes mounted read-only simultaneously")
         cmd(res, q, "df", ["/mnt/f12_512_1", "/mnt/f16_512_4", "/mnt/f32_512"])
 
-        # A writable mount of a FAT12/16 volume must be refused, not silently
-        # downgraded behind the mount table's back.
+        # A writable mount of a FAT12 volume is supported and must be
+        # advertised rw by the mount table (the full write matrix lives in
+        # tests/fat/fat_write_test.py; this is the read-test's smoke check).
         cmd(res, q, "mkdir /mnt/rwcheck", ["mkdir:"])
-        out = cmd(res, q, "mount fat32 ahci5 /mnt/rwcheck", timeout=240)
-        if "on /mnt/rwcheck" in out:
-            res.fail(f"{mode}: writable FAT12 mount was accepted: {out[-600:]}")
-        elif "ReadOnly" not in out:
-            res.fail(f"{mode}: writable FAT12 mount did not report ReadOnly: {out[-600:]}")
-        else:
-            res.ok(f"{mode}: writable FAT12 mount refused with ReadOnly")
+        cmd(res, q, "mount fat32 ahci5 /mnt/rwcheck",
+            ["on /mnt/rwcheck (fat32, rw)"])
+        cmd(res, q, "write /mnt/rwcheck/RW.TXT fat12-rw-ok", ["write:"])
+        cmd(res, q, "cat /mnt/rwcheck/RW.TXT", ["fat12-rw-ok"])
+        cmd(res, q, "mkdir /mnt/rwcheck/RWDIR", ["mkdir:"])
+        cmd(res, q, "write /mnt/rwcheck/RWDIR/IN.TXT nested-write-ok", ["write:"])
+        cmd(res, q, "cat /mnt/rwcheck/RWDIR/IN.TXT", ["nested-write-ok"])
+        cmd(res, q, "rm /mnt/rwcheck/RW.TXT", ["rm:"])
+        cmd(res, q, "rm /mnt/rwcheck/RWDIR/IN.TXT", ["rm:"])
+        cmd(res, q, "ls /mnt/rwcheck", reject=["RW.TXT", "RWDIR"])
+        cmd(res, q, "umount /mnt/rwcheck", ["detached"])
+        res.ok(f"{mode}: writable FAT12 mount accepted and wrote/removed files")
 
         for idx, (key, _) in enumerate(order, start=1):
             if key == "rwcheck":
@@ -781,11 +788,13 @@ def run_ide_boot(res: Result, mode: str, disk: str, images: dict) -> None:
         res.ok(f"{mode}: FAT32 read/write regression (create/read/nested) passed")
 
         for key, _ in order:
-            if key == "f32_512":
-                # The FAT32 control is deliberately written to; it must still
-                # be a valid FAT32 image after the guest wrote files.
-                res.expect(run(["fsck.vfat", "-n", images[key]]).returncode == 0,
-                           f"{mode}: FAT32 control passes fsck.vfat after writes")
+            if key in ("f32_512", "rwcheck"):
+                # These two are deliberately written to; they must still be
+                # valid FAT images after the guest wrote files.
+                r = run(["fsck.vfat", "-n", images[key]])
+                res.expect(r.returncode == 0,
+                           f"{mode}: {key} passes fsck.vfat after writes "
+                           f"({(r.stdout + r.stderr).decode('utf-8', 'replace').strip()})")
                 continue
             res.expect(sha256(images[key]) == hashes[key],
                        f"{mode}: {key} image byte-identical after the session")
@@ -951,11 +960,11 @@ def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
 
       ahci1  FAT12 (1.44 MiB, spc 1)  -- bare mount, ro, byte-exact read
       ahci2  FAT16 (16 MiB, spc 4)    -- bare mount, ro, byte-exact read
-      ahci3  FAT12 (spare)            -- bare mount *without* ro: ReadOnly
+      ahci3  FAT12 (spare)            -- bare mount *without* ro: rw, writable
       ahci4  FAT32 (64 MiB)           -- bare mount stays read-write
       ahci5  exFAT                    -- must not be claimed by the FAT driver
 
-    The contradictory-geometry image is booted separately so the ReadOnly case
+    The contradictory-geometry image is booted separately so the writable case
     is not tangled with a refusal case sharing the five scratch ports.
     """
     f12 = images["f12_512_1"]
@@ -1002,28 +1011,22 @@ def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
         cmd(res, q, "stat /mnt/a16/BIG.BIN", ["type=file", f"size={BIG_BYTES}"])
         res.ok(f"{mode}/auto: auto-detected FAT12/FAT16 read byte-exactly")
 
-        # 4) A bare mount with no `ro` must be refused with the read-only
-        #    message, before any mount entry exists -- not crash, not a wrong
-        #    filesystem, not a silent downgrade.
+        # 4) A bare mount with no `ro` must mount FAT12 read/write (the whole
+        #    family is writable now) and actually accept a write.
         cmd(res, q, "mkdir /mnt/a12rw", ["mkdir:"])
         out = cmd(res, q, "mount ahci3 /mnt/a12rw", timeout=240)
-        if "on /mnt/a12rw" in out:
-            res.fail(f"{mode}/auto: bare writable FAT12 mount was accepted: "
+        if "on /mnt/a12rw (fat32, rw)" not in out:
+            res.fail(f"{mode}/auto: bare writable FAT12 mount did not report rw: "
                      f"{out[-700:]}")
-        elif "ReadOnly" not in out:
-            res.fail(f"{mode}/auto: bare writable FAT12 mount did not report "
-                     f"ReadOnly: {out[-700:]}")
         elif "fat12" not in out:
-            res.fail(f"{mode}/auto: read-only refusal did not name fat12: "
+            res.fail(f"{mode}/auto: bare FAT12 mount did not name fat12: "
                      f"{out[-700:]}")
         else:
-            res.ok(f"{mode}/auto: bare writable FAT12 mount refused with "
-                   "ReadOnly naming fat12")
-        out = cmd(res, q, "mounts", [], timeout=240)
-        if "/mnt/a12rw" in out:
-            res.fail(f"{mode}/auto: refused writable mount left a mount entry")
-        else:
-            res.ok(f"{mode}/auto: refused writable mount left no mount entry")
+            res.ok(f"{mode}/auto: bare writable FAT12 mount accepted, rw, "
+                   "naming fat12")
+        cmd(res, q, "write /mnt/a12rw/BARE.TXT bare-rw-ok", ["write:"])
+        cmd(res, q, "cat /mnt/a12rw/BARE.TXT", ["bare-rw-ok"])
+        res.ok(f"{mode}/auto: bare-mounted FAT12 volume accepted a write")
 
         # 5) FAT32 must still auto-detect read-write.
         cmd(res, q, "mkdir /mnt/a32", ["mkdir:"])
@@ -1045,9 +1048,13 @@ def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
         cmd(res, q, "mounts", ["/mnt/a12", "/mnt/a16", "/mnt/a32"],
             reject=["/mnt/aex", "/mnt/a12rw"])
 
-        for path in (f12, f16, rwspare):
+        for path in (f12, f16):
             res.expect(sha256(path) == hashes[path],
                        f"{mode}/auto: {os.path.basename(path)} unchanged")
+        res.expect(sha256(rwspare) != hashes[rwspare],
+                   f"{mode}/auto: the rw-mounted FAT12 image actually changed")
+        res.expect(run(["fsck.vfat", "-n", rwspare]).returncode == 0,
+                   f"{mode}/auto: the rw-written FAT12 image passes fsck.vfat")
         res.expect(run(["fsck.vfat", "-n", f32]).returncode == 0,
                    f"{mode}/auto: auto-mounted FAT32 passes fsck.vfat after writes")
         q.send("shutdown")
@@ -1179,7 +1186,7 @@ def main() -> int:
     for mode, res in all_results:
         log = os.path.join(BUILD, f"fs-fat12-16-{mode}.log")
         with open(log, "w") as f:
-            f.write(f"FerrumOS read-only FAT12/FAT16 test ({mode})\n")
+            f.write(f"FerrumOS FAT12/FAT16 read test ({mode})\n")
             for n in res.notes:
                 f.write(n + "\n")
             f.write("RESULT: FAIL\n" if res.failures else "RESULT: PASS\n")
@@ -1189,10 +1196,10 @@ def main() -> int:
         total_fail += len(res.failures)
 
     if total_fail:
-        print(f"\nFAT12/16: FAIL ({total_fail} failure(s))")
+        print(f"\nFAT12/16 read: FAIL ({total_fail} failure(s))")
         return 1
     print("\nFAT12/16: PASS (BIOS and UEFI; 512-byte and 4Kn FAT12/FAT16, "
-          "read-only, host fsck/mdir/mtype oracles)")
+          "read matrix + writable-mount smoke, host fsck/mdir/mtype oracles)")
     return 0
 
 
