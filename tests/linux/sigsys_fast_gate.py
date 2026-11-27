@@ -25,7 +25,8 @@ import abi_test  # noqa: E402
 MARKERS = [
     b"SECCOMP-SIGSYS-INFO-OK",
     b"SECCOMP-SIGSYS-EMULATE-OK",
-    b"SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK",
+    b"SECCOMP-SIGSYS-BLOCKED-FATAL-OK",
+    b"SECCOMP-SIGSYS-SIBLING-BLOCK-OK",
     b"SECCOMP-SIGSYS-IGNORED-FATAL-OK",
     b"SECCOMP-SIGSYS-REPEAT-OK",
     b"SECCOMP-SIGSYS-ZERODATA-OK",
@@ -75,7 +76,7 @@ def main() -> int:
     try:
         probe = os.path.join(work, "sigsysprobe")
         subprocess.run(
-            ["gcc", "-static", "-O2", "-no-pie",
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
              os.path.join(ROOT, "tests", "linux", "seccomp_sigsys_probe.c"),
              "-o", probe],
             check=True,

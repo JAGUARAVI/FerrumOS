@@ -17,13 +17,17 @@
  *      `REG_RIP` == `si_call_addr`.
  *   5. Rewriting `REG_RAX` in the handler changes the trapped syscall's
  *      return value, which is the whole point of the mechanism.
- *   6. A blocked SIGSYS is still delivered (Linux `force_sig_info`), so a
- *      sandbox cannot be defeated by masking the signal.
+ *   6. A SIGSYS blocked in the *trapping thread* is reset to SIG_DFL by
+ *      `force_sig_info` and is fatal; a SIGSYS blocked only in a sibling
+ *      leaves the trapping thread's handler working.  (The blocked mask is
+ *      per thread on Linux.)
  *
  * Any failure prints `SECCOMP-SIGSYS-FAIL: ...` and exits non-zero.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -213,20 +217,15 @@ static void test_siginfo_and_emulation(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 2. A blocked or ignored SIGSYS is forced to SIG_DFL, i.e. fatal.   */
+/* 2. A SIGSYS blocked in the trapping thread is forced to SIG_DFL.   */
 /* ------------------------------------------------------------------ */
 /* Linux `force_sig_seccomp()` calls
  * `force_sig_info_to_task(..., HANDLER_CURRENT)`, which resets an ignored
  * *or blocked* SIGSYS to SIG_DFL and unblocks it.  The signal is then the
  * fatal default action, so neither a signal mask nor `SIG_IGN` can be used to
- * switch trap delivery off. */
-/* FerrumOS deliberately diverges from Linux here: the kernel keeps one signal
- * mask per thread group, so glibc's `pthread_create` can make a concurrent
- * worker's SIGSYS look blocked through no fault of its own.  A blocked SIGSYS
- * is therefore force-delivered to the handler instead of being made fatal;
- * see `docs/LINUX_ABI.md`.  This test pins that documented contract: the
- * handler must run and its ucontext result must take effect. */
-static void test_blocked_sigsys_is_delivered(void) {
+ * switch trap delivery off.  The mask consulted is the *trapping thread's*:
+ * Linux keeps `blocked` per task, so a sibling's mask cannot disarm it. */
+static void test_blocked_sigsys_is_fatal(void) {
     pid_t p = fork();
     if (p == 0) {
         struct sigaction sa;
@@ -242,18 +241,67 @@ static void test_blocked_sigsys_is_delivered(void) {
         if (sigprocmask(SIG_BLOCK, &block, NULL) != 0) _exit(61);
 
         if (install_trap_filter(SYS_getppid, TRAP_TAG) != 0) _exit(62);
+        (void)syscall(SYS_getppid);
+        _exit(0); /* not reached: the default action is fatal */
+    }
+    if (p < 0) FAILF("fork");
+    int st = 0;
+    if (waitpid(p, &st, 0) != p) FAILF("waitpid");
+    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGSYS)
+        FAILF("SIGSYS blocked in the trapping thread: status %#x, "
+              "expected WIFSIGNALED(SIGSYS)", st);
+    say("SECCOMP-SIGSYS-BLOCKED-FATAL-OK");
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. A sibling's block must not disarm the trapping thread.           */
+/* ------------------------------------------------------------------ */
+/* This is the Firefox content-process shape: glibc's `pthread_create`
+ * blocks every signal in the *creating thread* around `clone`, and a worker
+ * may block SIGSYS itself.  Linux delivers the seccomp trap to the thread
+ * that executed the syscall, whose own mask is clear, so the handler must
+ * run.  A group-wide mask turns that sibling block into a fatal SIGSYS. */
+static volatile int sibling_ready;
+static void *blocking_sibling(void *arg) {
+    (void)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSYS);
+    if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) _exit(71);
+    __atomic_store_n(&sibling_ready, 1, __ATOMIC_RELEASE);
+    for (;;) pause();
+    return NULL;
+}
+
+static void test_sibling_block_does_not_disarm(void) {
+    pid_t p = fork();
+    if (p == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sigsys_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSYS, &sa, NULL) != 0) _exit(70);
+
+        pthread_t th;
+        if (pthread_create(&th, NULL, blocking_sibling, NULL) != 0)
+            _exit(71);
+        while (!__atomic_load_n(&sibling_ready, __ATOMIC_ACQUIRE)) sched_yield();
+
+        if (install_trap_filter(SYS_getppid, TRAP_TAG) != 0) _exit(72);
+        handler_calls = 0;
         long r = syscall(SYS_getppid);
-        if (handler_calls == 0) _exit(63);
-        if (r != EMULATED_RESULT) _exit(64);
+        if (handler_calls != 1) _exit(73);
+        if (r != EMULATED_RESULT) _exit(74);
+        say("SECCOMP-SIGSYS-SIBLING-BLOCK-OK");
         _exit(0);
     }
     if (p < 0) FAILF("fork");
     int st = 0;
     if (waitpid(p, &st, 0) != p) FAILF("waitpid");
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-        FAILF("blocked SIGSYS was not force-delivered to the handler "
+        FAILF("a sibling's SIGSYS block disarmed the trapping thread "
               "(status %#x)", st);
-    say("SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK");
 }
 
 static void test_ignored_sigsys_is_fatal(void) {
@@ -277,7 +325,7 @@ static void test_ignored_sigsys_is_fatal(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 3. A trap inside the handler must not recurse unboundedly.         */
+/* 4. A trap inside the handler must not recurse unboundedly.         */
 /* ------------------------------------------------------------------ */
 static void test_no_recursion(void) {
     pid_t p = fork();
@@ -308,7 +356,7 @@ static void test_no_recursion(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 4. The 16-bit RET_DATA is passed through unchanged, including 0.   */
+/* 5. The 16-bit RET_DATA is passed through unchanged, including 0.   */
 /* ------------------------------------------------------------------ */
 /* Linux `force_sig_seccomp()` copies `data & SECCOMP_RET_DATA` into
  * `si_errno` with no substitution.  A consumer that requires a nonzero value
@@ -353,7 +401,8 @@ int main(void) {
     if (sizeof(ucontext_t) != 968) FAILF("sizeof(ucontext_t)=%zu", sizeof(ucontext_t));
 
     test_siginfo_and_emulation();
-    test_blocked_sigsys_is_delivered();
+    test_blocked_sigsys_is_fatal();
+    test_sibling_block_does_not_disarm();
     test_ignored_sigsys_is_fatal();
     test_no_recursion();
     test_zero_trap_data_is_preserved();

@@ -546,7 +546,20 @@ pub struct Task {
     pub cwd: u32,
     pub cwd_gen: u32,
     /// Heap pointer to the Linux signal state (linux::SigState), 0 none.
+    /// The state is shared by a thread group (actions, pending bits and the
+    /// siginfo queue); the blocked mask below is not.
     pub sig_state: u64,
+    /// Per-thread blocked-signal mask (Linux `task_struct.blocked`).
+    ///
+    /// POSIX and Linux make the blocked mask a thread attribute: a worker's
+    /// `pthread_sigmask` must not change what the group leader can receive.
+    /// Keeping it here is also what makes `force_sig_info`'s blocked-SIGSYS
+    /// rule apply to the thread that actually trapped, not to a sibling.
+    pub sig_blocked: u64,
+    /// One-shot deliverable set used by `rt_sigsuspend`: the caller restores
+    /// its mask on return but still needs the signal that woke it delivered.
+    /// Per thread for the same reason as `sig_blocked`.
+    pub sig_force: u64,
     pub name: [u8; 32],
     pub next: *mut Task,
     /// Shared, refcounted descriptor table; null until the first fd operation.
@@ -651,6 +664,8 @@ impl Task {
             cwd: 0,
             cwd_gen: 0,
             sig_state: 0,
+            sig_blocked: 0,
+            sig_force: 0,
             name: [0; 32],
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
@@ -1878,6 +1893,8 @@ unsafe fn init_task(
     (*t).seccomp = 0;
     (*t).seccomp_filter = 0;
     (*t).sig_state = 0;
+    (*t).sig_blocked = 0;
+    (*t).sig_force = 0;
     // A recycled slot must not inherit the previous owner's command line.
     set_exec_args(slot as u32, &[], &[]);
     // Task slots are recycled, so every per-task field must be reset here: a
@@ -2509,12 +2526,13 @@ unsafe fn write_user_regs_frame(top: u64, regs: &UserRegs) -> u64 {
     sp
 }
 
-/// Clone the native signal state for a fork child or new thread: actions,
-/// blocked mask and alternate-stack fields are inherited, pending signals and
-/// the siginfo queue are not.  A caller without its own state borrows the
-/// group leader's dispositions (workers normally resolve there).  Returns
-/// `Some(0)` for "no state" and `None` when the state exists but cannot be
-/// allocated.
+/// Clone the native signal state for a fork child or new thread: actions
+/// and alternate-stack fields are inherited, pending signals and the siginfo
+/// queue are not.  The blocked mask is per thread (`Task.sig_blocked`) and is
+/// copied by `create_native_fork`/`create_native_thread` from the caller.  A
+/// caller without its own state borrows the group leader's dispositions
+/// (workers normally resolve there).  Returns `Some(0)` for "no state" and
+/// `None` when the state exists but cannot be allocated.
 pub unsafe fn clone_native_sig_state(src: *mut Task) -> Option<u64> {
     if src.is_null() {
         return Some(0);
@@ -2535,7 +2553,6 @@ pub unsafe fn clone_native_sig_state(src: *mut Task) -> Option<u64> {
     let s = &*(state as *const crate::linux::SigState);
     let d = &mut *(dst as *mut crate::linux::SigState);
     d.actions = s.actions;
-    d.blocked = s.blocked;
     d.alt_sp = s.alt_sp;
     d.alt_size = s.alt_size;
     d.alt_flags = s.alt_flags;
@@ -2605,8 +2622,11 @@ pub unsafe fn create_native_fork(
         (*t).pgid = (*proc).pgid;
         (*t).session = (*proc).session;
         // POSIX fork inherits dispositions and the blocked mask; pending
-        // signals are per-process and are cleared in the clone.
+        // signals are per-process and are cleared in the clone.  The mask is
+        // the *calling thread's*, not the group leader's.
         (*t).sig_state = sig_state;
+        (*t).sig_blocked = (*src).sig_blocked;
+        (*t).sig_force = 0;
         // The caller's TLS/FPU/register image, not the leader's.
         (*t).fs_base = (*src).fs_base;
         (*t).gs_base = (*src).gs_base;
@@ -2708,6 +2728,11 @@ pub unsafe fn create_native_thread(
         (*t).pgid = (*proc).pgid;
         (*t).session = (*proc).session;
         (*t).sig_state = sig_state;
+        // A new thread starts with the calling thread's blocked mask and no
+        // pending force-delivery.  Actions live in the cloned `sig_state`
+        // snapshot this ABI already keeps per native thread.
+        (*t).sig_blocked = (*src).sig_blocked;
+        (*t).sig_force = 0;
         // A new thread starts with the caller-supplied TLS base and a fresh
         // x87/SSE context; it shares the process address space and fd table.
         (*t).fs_base = tls_base;

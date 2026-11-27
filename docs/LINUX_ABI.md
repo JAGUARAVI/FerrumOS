@@ -220,8 +220,10 @@ stale `waitid(P_PIDFD)` returns `ECHILD`.
 
 ### 3.3 Signals
 
-The per-process `SigState` carries 64 `sigaction` entries (signals 1..64), a pending mask, a blocked
-mask, an alternate-stack record and a fixed 256-entry `siginfo` queue (`SIGQ_MAX`). Standard signals
+The per-process `SigState` carries 64 `sigaction` entries (signals 1..64), a pending mask, an
+alternate-stack record and a fixed 256-entry `siginfo` queue (`SIGQ_MAX`). The blocked mask is
+**per thread** (`Task.sig_blocked`), as on Linux: `rt_sigprocmask` changes only the calling thread,
+and `fork`/`clone` copy the calling thread's mask into the child. Standard signals
 coalesce (the newest record replaces the old one and one pending bit is kept); real-time signals
 32..64 queue separately and return `EAGAIN` when the queue is full. `kill`/`tgkill` queue
 `SI_USER`/`SI_TKILL` sender records; `rt_sigqueueinfo`/`rt_tgsigqueueinfo` validate the 128-byte
@@ -248,13 +250,13 @@ read back from `signalfd`; page faults still queue no detailed record.
 A `SECCOMP_RET_TRAP` SIGSYS is delivered to the **trapping thread**, not to the thread group: it
 is kept in a per-slot record and synthesised on that thread's own syscall-return path, so a sibling
 can never consume it and a thread that exits cannot strand a pending bit. `SIG_IGN` is reset to
-`SIG_DFL` (fatal), matching `force_sig_info`. One divergence is deliberate and recorded here: this
-kernel keeps **one blocked mask per thread group**, not one per thread, and glibc's
-`pthread_create` blocks every signal on that shared mask around `clone`. A *blocked* SIGSYS is
-therefore still force-delivered to the handler rather than made fatal, because the alternative is
-to kill a worker for a block it never requested (observed as a concurrent-trap failure with
-`blocked=0xfffffffe7ffbfeff` on a thread that had installed a handler). The cost is that a trap
-raised *inside* a trap handler recurses instead of dying.
+`SIG_DFL` (fatal), matching `force_sig_info`. The blocked mask is per thread, so the
+`force_sig_info` rule is applied to the **trapping thread's** mask: a SIGSYS that thread blocks is
+reset to `SIG_DFL` and unblocked, and is therefore fatal, while a SIGSYS blocked only in a sibling
+has no effect on the trap. This is the Linux contract a sandbox (Gecko's `Trap::SigSys`) relies on;
+a group-wide mask made a worker's `pthread_sigmask(SIG_BLOCK, SIGSYS)` disarm the leader's handler
+and killed the process at the first trapped `openat`. `tests/linux/sigmask_probe.c` pins the
+sibling case and `tests/linux/seccomp_sigsys_probe.c` pins the trapping-thread fatal case.
 
 ### 3.4 ptrace subset
 
@@ -846,12 +848,14 @@ AUDIT_ARCH_X86_64`; `sigcontext.REG_RAX` holds the trapped syscall number and `R
 `si_call_addr`. The handler runs with `%rax = 0` (Linux `x64_setup_rt_frame`) and rewrites
 `sigcontext.REG_RAX` to emulate the call; `rt_sigreturn` restores the whole register file, the
 `uc_sigmask` and the FXSAVE image, and that rewrite is what the interrupted syscall returns.
-Delivery is `force_sig_info`-style: a blocked or `SIG_IGN` SIGSYS is reset to `SIG_DFL`, unblocked,
-and therefore fatal, so a sandbox cannot opt out of trap delivery. This is what Gecko's
-`sandbox::Trap::SigSys` validates before it will emulate a brokered `openat`/`stat`.
+Delivery is `force_sig_info`-style: a SIGSYS that the **trapping thread** blocks or ignores is
+reset to `SIG_DFL`, unblocked, and therefore fatal, so a sandbox cannot opt out of trap delivery.
+A SIGSYS blocked only in a sibling is irrelevant because the mask is per thread. This is what
+Gecko's `sandbox::Trap::SigSys` validates before it will emulate a brokered `openat`/`stat`.
 
 Evidence: `kernel/src/linux.rs` (`seccomp_deliver_trap`, `build_sig_frame`, `sys_rt_sigreturn`),
-`tests/linux/seccomp_sigsys_probe.c` (`SECCOMP-SIGSYS-*`), `tests/linux/abi_test.py`.
+`tests/linux/seccomp_sigsys_probe.c` (`SECCOMP-SIGSYS-*`), `tests/linux/sigmask_probe.c`
+(`SIGMASK-*`), `tests/linux/abi_test.py`.
 
 ## 10. Time, timers and administrative calls
 

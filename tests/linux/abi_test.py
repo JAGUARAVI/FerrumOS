@@ -454,9 +454,16 @@ def main() -> int:
         )
         sigsysprobe = os.path.join(work, "sigsysprobe")
         subprocess.run(
-            ["gcc", "-static", "-O2", "-no-pie",
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
              os.path.join(ROOT, "tests", "linux", "seccomp_sigsys_probe.c"),
              "-o", sigsysprobe],
+            check=True,
+        )
+        sigmaskprobe = os.path.join(work, "sigmaskprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "sigmask_probe.c"),
+             "-o", sigmaskprobe],
             check=True,
         )
         secprobe = os.path.join(work, "secprobe")
@@ -575,6 +582,7 @@ def main() -> int:
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
             (sigsysprobe, "/bin/sigsysprobe"),
+            (sigmaskprobe, "/bin/sigmaskprobe"),
             (secprobe, "/bin/secprobe"),
             (timerprobe, "/bin/timerprobe"),
             (adminprobe, "/bin/adminprobe"),
@@ -1186,7 +1194,8 @@ def main() -> int:
             transcript.append(out_sigsys)
             for marker in (b"SECCOMP-SIGSYS-INFO-OK",
                            b"SECCOMP-SIGSYS-EMULATE-OK",
-                           b"SECCOMP-SIGSYS-BLOCKED-DELIVERED-OK",
+                           b"SECCOMP-SIGSYS-BLOCKED-FATAL-OK",
+                           b"SECCOMP-SIGSYS-SIBLING-BLOCK-OK",
                            b"SECCOMP-SIGSYS-IGNORED-FATAL-OK",
                            b"SECCOMP-SIGSYS-REPEAT-OK",
                            b"SECCOMP-SIGSYS-ZERODATA-OK",
@@ -1202,6 +1211,26 @@ def main() -> int:
                     + out_sigsys.decode("utf-8", "replace")[-2400:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sigsys):
                 failures.append("seccomp SIGSYS probe did not exit 0")
+
+            # Per-thread blocked mask: a worker's `pthread_sigmask(SIG_BLOCK,
+            # SIGSYS)` must not disarm the leader's seccomp-trap handler.
+            q.send("linux /disk/bin/sigmaskprobe")
+            out_sigmask = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_sigmask)
+            for marker in (b"SIGMASK-CONTROL-OK",
+                           b"SIGMASK-THREAD-BLOCK-OK",
+                           b"SIGMASK-OK"):
+                if marker not in out_sigmask:
+                    failures.append(
+                        "per-thread sigmask probe: " + marker.decode()
+                        + " missing; got:\n"
+                        + out_sigmask.decode("utf-8", "replace")[-2400:])
+            if b"SIGMASK-FAIL" in out_sigmask:
+                failures.append(
+                    "per-thread sigmask probe reported a failure; got:\n"
+                    + out_sigmask.decode("utf-8", "replace")[-2400:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sigmask):
+                failures.append("per-thread sigmask probe did not exit 0")
 
             # Credentials, capabilities, keyrings and the honest errors for
             # facilities this kernel does not implement.

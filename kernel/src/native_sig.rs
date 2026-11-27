@@ -1,7 +1,7 @@
 //! Native (`abi = 0`) signal delivery, job-control stops and terminal gates.
 //!
 //! Native signals share the per-task `linux::SigState` storage (actions,
-//! pending and blocked masks) but never share the Linux delivery path: a
+//! pending mask and siginfo queue; the blocked mask lives in the task record) but never share the Linux delivery path: a
 //! native trap frame is a `syscall::NativeRegs` saved by the `syscall` /
 //! `int 0x80` entries, and the user-visible frame format is documented in
 //! `docs/SHELL.md`.
@@ -194,7 +194,7 @@ pub fn queue(pid: u32, sig: u64) -> i64 {
         if handler == SIG_DFL && default_ignored(sig) {
             return 0;
         }
-        let blocked = st.blocked & sig_bit(sig) != 0;
+        let blocked = (*t).sig_blocked & sig_bit(sig) != 0;
         // A default stop is queued and applied on the syscall-return /
         // preemption path.  That makes an interrupted read return EINTR and
         // lets SIGCONT resume it, instead of leaving the task asleep inside a
@@ -256,7 +256,9 @@ pub fn background_gate(id: u16, is_write: bool) -> i64 {
         let sig = if is_write { SIGTTOU } else { SIGTTIN };
         unsafe {
             if let Some(st) = state_mut(pid) {
-                let blocked = st.blocked & sig_bit(sig) != 0;
+                let blocked = sched::task_mut(pid)
+                    .map(|t| (*t).sig_blocked & sig_bit(sig) != 0)
+                    .unwrap_or(false);
                 let handler = st.actions[sig as usize].handler;
                 if blocked || handler == SIG_IGN {
                     return if is_write { 0 } else { -5 }; // EIO
@@ -271,10 +273,10 @@ pub fn background_gate(id: u16, is_write: bool) -> i64 {
     }
 }
 
-fn write_sigframe(pml4: u64, sp: u64, st: &SigState, saved: &NativeRegs) -> bool {
+fn write_sigframe(pml4: u64, sp: u64, blocked: u64, saved: &NativeRegs) -> bool {
     let mut buf = [0u8; SIG_FRAME_BYTES as usize];
     buf[0..8].copy_from_slice(&SIG_MAGIC.to_le_bytes());
-    buf[8..16].copy_from_slice(&st.blocked.to_le_bytes());
+    buf[8..16].copy_from_slice(&blocked.to_le_bytes());
     let vals: [u64; 18] = [
         saved.rax,
         saved.rdi,
@@ -312,7 +314,7 @@ pub unsafe fn deliver(frame: &mut NativeRegs) -> bool {
     let pml4 = (*t).pml4;
     let st = &mut *((*t).sig_state as *mut SigState);
     loop {
-        let ready = st.pending & !st.blocked;
+        let ready = st.pending & !(*t).sig_blocked;
         if ready == 0 {
             return false;
         }
@@ -341,13 +343,14 @@ pub unsafe fn deliver(frame: &mut NativeRegs) -> bool {
         if sp < 0x1_0000 {
             sched::kill_current_sig(SIGSEGV as u8);
         }
-        if !write_sigframe(pml4, sp, st, &saved) {
+        if !write_sigframe(pml4, sp, (*t).sig_blocked, &saved) {
             sched::kill_current_sig(SIGSEGV as u8);
         }
         if crate::user::copy_to_user(pml4, sp, &act.restorer.to_le_bytes()).is_err() {
             sched::kill_current_sig(SIGSEGV as u8);
         }
-        st.blocked |= (act.mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP))) | sig_bit(sig);
+        (*t).sig_blocked |=
+            (act.mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP))) | sig_bit(sig);
         frame.user_rsp = sp;
         frame.user_rip = act.handler;
         frame.rdi = sig;
@@ -469,7 +472,7 @@ pub unsafe fn sigprocmask(how: u64, set_ptr: u64, old_ptr: u64, pml4: u64) -> i6
     let pid = sched::current_pid();
     if set_ptr == 0 {
         if old_ptr != 0 {
-            let old = state_mut(pid).map(|s| s.blocked).unwrap_or(0);
+            let old = sched::task_mut(pid).map(|t| (*t).sig_blocked).unwrap_or(0);
             if crate::user::copy_to_user(pml4, old_ptr, &old.to_le_bytes()).is_err() {
                 return EFAULT;
             }
@@ -481,16 +484,19 @@ pub unsafe fn sigprocmask(how: u64, set_ptr: u64, old_ptr: u64, pml4: u64) -> i6
         return EFAULT;
     }
     let set = u64::from_le_bytes(b) & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    let Some(st) = ensure_state(pid) else {
+    let Some(_st) = ensure_state(pid) else {
         return ENOMEM;
     };
-    let old = st.blocked;
-    match how {
-        0 => st.blocked |= set,    // SIG_BLOCK
-        1 => st.blocked &= !set,   // SIG_UNBLOCK
-        2 => st.blocked = set,     // SIG_SETMASK
+    let Some(t) = sched::task_mut(pid) else {
+        return ENOENT;
+    };
+    let old = (*t).sig_blocked;
+    (*t).sig_blocked = match how {
+        0 => old | set,     // SIG_BLOCK
+        1 => old & !set,    // SIG_UNBLOCK
+        2 => set,           // SIG_SETMASK
         _ => return EINVAL,
-    }
+    };
     if old_ptr != 0 && crate::user::copy_to_user(pml4, old_ptr, &old.to_le_bytes()).is_err() {
         return EFAULT;
     }
@@ -511,8 +517,8 @@ pub unsafe fn sigreturn(frame: &mut NativeRegs) -> i64 {
     }
     let blocked = u64::from_le_bytes(b[8..16].try_into().unwrap())
         & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    if let Some(st) = state_mut(sched::current_pid()) {
-        st.blocked = blocked;
+    if let Some(t) = sched::task_mut(sched::current_pid()) {
+        (*t).sig_blocked = blocked;
     }
     let mut v = [0u64; 18];
     for i in 0..18 {

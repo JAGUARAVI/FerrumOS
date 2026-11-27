@@ -583,6 +583,14 @@ test-seccomp-thread: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN)
 	@echo "== thread-directed SECCOMP_RET_TRAP delivery (BIOS, Linux ABI)"
 	@set -eu; python3 tests/linux/seccomp_thread_test.py
 
+# Per-thread blocked signal mask (`rt_sigprocmask`).  A worker's
+# `pthread_sigmask(SIG_BLOCK, SIGSYS)` must not disarm the leader's seccomp
+# trap handler; Linux keeps `blocked` in `task_struct`, and a group-wide mask
+# made Firefox's content process die at the first trapped `openat`.
+test-linux-sigmask: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN)
+	@echo "== per-thread blocked signal mask (BIOS, Linux ABI)"
+	@set -eu; python3 tests/linux/sigmask_test.py
+
 # Cross-process shared memory: memfd + SCM_RIGHTS + MAP_SHARED between two
 # real processes (fork+exec, separate fd tables and page tables).  This is the
 # path Firefox's multi-process compositor uses to hand a content-process frame
