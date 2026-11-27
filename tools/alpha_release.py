@@ -502,13 +502,6 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         lines.append(f"- `{name}` — {desc}")
     lines += [
         "",
-        "The BIOS and UEFI images have **identical SHA-256**: one hybrid image",
-        "carries both the MBR stage1/stage2 loader and the FAT32 ESP, so the",
-        "UEFI asset is the same bytes served under the name a UEFI boot flow",
-        "expects.  Download one of them; you do not need both.",
-    ]
-    lines += [
-        "",
         "## What is in this build",
         "",
         "- Native shell, coreutils-style tools, **edit** TUI editor and pager,",
