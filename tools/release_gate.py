@@ -90,6 +90,12 @@ TARGETS = [
     # every other suite stayed green.
     ("sdk", "test-sdk", True, 1800, "native C/C++/Rust SDK host gate"),
     ("sdk-shipped", "test-sdk-shipped", True, 1800, "SDK samples staged in /bin"),
+    # The SDK's headline claim is that programs compile *inside* FerrumOS.
+    # test-sdk-full runs the host gate, the BIOS+UEFI guest gate, the in-guest
+    # TinyCC gate, the musl/libc++/pthreads runtime gate and the Rust std
+    # gate, so a release cannot ship a broken in-guest compiler.
+    ("sdk-full", "test-sdk-full", True, 5400,
+     "full SDK: in-guest TinyCC, musl/libc++/pthreads, Rust std (BIOS+UEFI)"),
     ("fonts", "test-fonts", True, 600, "system fonts, fontconfig aliases, licenses"),
     ("name-max", "test-name-max", True, 2400, "255-byte VFS names listed and read"),
     ("vfs-dynamic", "test-vfs-dynamic", True, 1800, "growable node cache / mount table"),
