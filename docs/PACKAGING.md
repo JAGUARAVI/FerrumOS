@@ -441,6 +441,28 @@ Published set (2026-11-25, `7c25d4e3`, xz -6): the base images are
 verified **8/8** hash entries.  The Firefox asset is far below the 2 GiB
 limit.
 
+### Published `v0.1.1` (2026-11-27, `138d857a`)
+
+Measured on the tree that was actually uploaded; `gh release download` plus
+`sha256sum -c` verified all 7 hash entries, and the BIOS asset re-verified
+byte-for-byte through an authenticated download.
+
+| Asset | Logical bytes | Measured bytes | SHA-256 (prefix) |
+|---|---:|---:|---|
+| `ferrum-0.1.1-bios.img.xz` | 536,870,912 | 28,477,248 | `c502a4b0…` |
+| `ferrum-0.1.1-uefi.img.xz` | 536,870,912 | 28,477,248 | `c502a4b0…` |
+| `ferrum-0.1.1-test-desktop-firefox.img.xz` | 2,147,483,648 | 141,436,064 | `da764473…` |
+| `ferrum-0.1.1-packages.tar.xz` | n/a | 228,408 | `afa99090…` |
+| `ferrum-0.1.1-host-tools.tar.xz` | n/a | 561,400 | `7c88e9a6…` |
+
+The BIOS and UEFI assets share a hash **by design**: both image rules run the
+same `mkdisk.py` command over the same kernel, ESP and FFS2 inputs, so each is
+the same hybrid disk and boots either way.
+
+Known red at publish: `make test-firefox-window-page` fails, so it is an
+**optional** target in this release, with the limitation stated in
+`RELEASE-NOTES.md` and `docs/COMPAT.md`.  All 60 required targets passed.
+
 The desktop image xz figure uses `xz -6 -T2`; the commands below use the same
 setting.  The Firefox image is exactly 2 GiB as a file, and GitHub requires a
 release asset to be **under** 2 GiB, so the raw image must never be uploaded.
