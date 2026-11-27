@@ -91,8 +91,10 @@ int main(void) {
         return 6;
     }
 
-    unsigned long mask = 1UL;
-    if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(0, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
         perror("sched_setaffinity");
         return 7;
     }
