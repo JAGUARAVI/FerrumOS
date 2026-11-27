@@ -2495,9 +2495,10 @@ pub unsafe fn write_node_at_result(
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
-    // FAT32 has no partial-write primitive.  Read-modify-replace
-    // the whole file through the normal COW/permission path.  Bounded by the
-    // 256 MiB native whole-file fallback cap used by ftruncate.
+    // A filesystem with no partial-write primitive falls back to a bounded
+    // whole-file read-modify-replace.  Every mounted filesystem implements
+    // `write_at` today, so this path is dead; it is kept as the safety net for
+    // a future driver without one.
     if mount_id != 0 && !mount::supports_write_at(mount_id) {
         if offset > u32::MAX as u64 || end > 256 * 1024 * 1024 {
             return Err(Error::TooLarge);

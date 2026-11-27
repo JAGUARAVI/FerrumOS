@@ -1288,13 +1288,20 @@ test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
 
-# Read-only FAT12/FAT16: real mkfs.vfat images at 512-byte and 4096-byte BPB
-# sectors, host fsck.vfat/mdir/mtype oracles, a >=200-entry directory, LFN,
-# non-zero-offset reads, EROFS on every mutation, corrupt-geometry negatives,
-# and a FAT32 control.  BIOS and UEFI, 512-byte IDE + 4Kn NVMe.
+# FAT12/FAT16 read matrix plus the full write matrix for all three FAT
+# widths.  The read half builds real mkfs.vfat images at 512-byte and
+# 4096-byte BPB sectors, host fsck.vfat/mdir/mtype oracles, a >=200-entry
+# directory, LFN, non-zero-offset reads, EROFS on read-only mounts,
+# corrupt-geometry negatives and a FAT32 control (BIOS + UEFI, 512-byte IDE
+# + 4Kn NVMe).  The write half creates/writes/appends/truncates/LFNs/
+# renames/mkdirs/rmdirs/unlinks and fills a FAT12 volume to ENOSPC on FAT12,
+# FAT16 and FAT32, remounts each image to prove persistence, and requires
+# host `fsck.vfat -n` 0 errors plus `mdir`/`mtype` byte checks.
 test-fat12-16: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools
-	@echo "== read-only FAT12/FAT16 (BIOS + UEFI, 512-byte and 4Kn)"
+	@echo "== FAT12/FAT16 read matrix (BIOS + UEFI, 512-byte and 4Kn)"
 	@set -eu; python3 tests/fat/fat12_16_test.py
+	@echo "== FAT12/FAT16/FAT32 write matrix (BIOS, host fsck/mdir/mtype)"
+	@set -eu; python3 tests/fat/fat_write_test.py
 
 # VFS dynamic limits: the node cache grows past its 1024-entry initial
 # allocation, and the mount table admits more than the old 8 simultaneous
@@ -1465,7 +1472,7 @@ help:
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-ext4     ext2/ext3/ext4 read-only mount (e2fsprogs fixtures)"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
-	@echo "  make test-fat12-16 read-only FAT12/FAT16 (512-byte and 4Kn, BIOS+UEFI)"
+	@echo "  make test-fat12-16 FAT12/FAT16 read + all-width write matrix (BIOS+UEFI)"
 	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
