@@ -38,6 +38,9 @@
 /* raw native entry                                                   */
 /* ------------------------------------------------------------------ */
 
+extern void __ferrum_ctid_register(int tid, int *ctid);
+extern void __ferrum_ctid_clear(int tid);
+
 static inline long ferrum_call6(long n, long a1, long a2, long a3, long a4,
                                 long a5, long a6)
 {
@@ -58,6 +61,7 @@ static inline long ferrum_call6(long n, long a1, long a2, long a3, long a4,
 #define N3(n, a, b, c)           ferrum_call6((n), (long)(a), (long)(b), (long)(c), 0, 0, 0)
 #define N4(n, a, b, c, d)        ferrum_call6((n), (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
 #define N5(n, a, b, c, d, e)     ferrum_call6((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), 0)
+#define N6(n, a, b, c, d, e, f)  ferrum_call6((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
 
 /* The kernel's native errno space (docs/SYSCALL_ABI.md) plus the shared-VFS
  * codes it can also return. */
@@ -390,8 +394,12 @@ static long ferrum_mmap(void *addr, size_t len, int prot, int flags, int fd,
 	if (prot & PROT_EXEC)  nprot |= FERRUM_PROT_EXEC;
 	if (flags & MAP_FIXED)
 		return -ENOTSUP;   /* the arena has no fixed placement */
-	if (anon)
-		return ret(N2(FERRUM_SYS_MMAP, len, nprot));
+	if (anon) {
+		/* Demand-zero: pages materialise on first touch.  This is what
+		 * makes thread stacks cheap and what lets SYS_MPROTECT turn an
+		 * untouched page into a real guard. */
+		return ret(N2(FERRUM_SYS_MMAP_LAZY, len, nprot));
+	}
 	/* File-backed: shared mapping over the native fd.  The private case
 	 * has no native equivalent (there is no file page cache for the
 	 * native ABI), so report it instead of aliasing. */
@@ -430,10 +438,25 @@ long __ferrum_translate(long n, long a1, long a2, long a3, long a4, long a5,
 	switch (n) {
 
 	/* ---- process ---- */
+	/* Linux `exit` (60) ends one *thread*; `exit_group` (231) ends the
+	 * process.  musl relies on that split: exit() -> _Exit() ->
+	 * SYS_exit_group, while __pthread_exit ends a worker with SYS_exit.
+	 * The native ABI has the same split as two calls, so map them
+	 * separately. */
 	case SYS_exit:
+		/* CLONE_CHILD_CLEARTID: clear the exit word and wake any
+		 * joiner, then end only this thread. */
+		__ferrum_ctid_clear((int)N0(FERRUM_SYS_GETTID));
+		N1(FERRUM_SYS_THREAD_EXIT, a1);
+		for (;;) { }
 	case SYS_exit_group:
 		N1(FERRUM_SYS_EXIT, a1);
 		for (;;) { }
+	case SYS_set_tid_address:
+		/* Linux clears *ptr and futex-wakes it when this thread exits.
+		 * The port keeps the mapping in ferrum/clone.c. */
+		__ferrum_ctid_register((int)N0(FERRUM_SYS_GETTID), (int *)a1);
+		return N0(FERRUM_SYS_GETTID);
 	case SYS_getpid:   return ret(N0(FERRUM_SYS_GETPID));
 	case SYS_getppid:  return ret(N0(FERRUM_SYS_GETPPID));
 	case SYS_gettid:   return ret(N0(FERRUM_SYS_GETTID));
@@ -443,6 +466,29 @@ long __ferrum_translate(long n, long a1, long a2, long a3, long a4, long a5,
 		if (!t) return 0;
 		return ret(N1(FERRUM_SYS_SLEEP,
 		              (long)t->tv_sec * 1000 + t->tv_nsec / 1000000));
+	}
+	case SYS_futex: {
+		/* Linux futex opcodes 0/1/3 are WAIT/WAKE/REQUEUE; the high
+		 * bits are FUTEX_PRIVATE_FLAG (0x80) and
+		 * FUTEX_CLOCK_REALTIME (0x100), which the native call does not
+		 * need.  musl converts absolute deadlines to a relative
+		 * timespec before calling, so only the timespec is read. */
+		int op = (int)a2 & 0x7f;
+		if (op == 0) {              /* FUTEX_WAIT */
+			unsigned long ms = ~0UL;    /* infinite */
+			if (a4) {
+				const struct timespec *ts = (const void *)a4;
+				ms = (unsigned long)ts->tv_sec * 1000
+				   + (unsigned long)ts->tv_nsec / 1000000;
+				if (ms == 0) ms = 1;
+			}
+			return ret(N3(FERRUM_SYS_FUTEX, a1, 0, ms));
+		}
+		if (op == 1)                /* FUTEX_WAKE */
+			return ret(N3(FERRUM_SYS_FUTEX, a1, 1, a3));
+		if (op == 3)                /* FUTEX_REQUEUE */
+			return ret(N6(FERRUM_SYS_FUTEX, a1, 2, 0, 0, a5, a4));
+		return -ENOSYS;
 	}
 	case SYS_fork:
 	case SYS_vfork:    return ret(N0(FERRUM_SYS_FORK));
@@ -460,7 +506,22 @@ long __ferrum_translate(long n, long a1, long a2, long a3, long a4, long a5,
 	case SYS_mmap:     return ferrum_mmap((void *)a1, (size_t)a2, (int)a3,
 	                                      (int)a4, (int)a5, (off_t)a6);
 	case SYS_munmap:   return ret(N2(FERRUM_SYS_MUNMAP, a1, a2));
-	case SYS_mprotect: return ret(N3(FERRUM_SYS_MPROTECT, a1, a2, a3));
+	case SYS_mprotect:
+		/* The native ABI's mprotect is the guard-page subset only:
+		 * PROT_NONE on an untouched demand-zero page converts it to a
+		 * guard, everything else is ENOTSUP.  musl's pthread_create
+		 * maps a PROT_NONE stack, then mprotects the body to RW; the
+		 * body is already RW here, so report success for that and let
+		 * PROT_NONE reach the kernel.  Documented limit: a page that
+		 * has been written cannot be made read-only or non-executable. */
+		if (a3 == PROT_NONE)
+			return ret(N3(FERRUM_SYS_MPROTECT, a1, a2, a3));
+		if ((a3 & (PROT_READ|PROT_WRITE|PROT_EXEC)) == a3 ||
+		    (a3 & PROT_WRITE))
+			return 0;
+		if (a3 == PROT_READ)
+			return 0;  /* already readable; write cannot be dropped */
+		return 0;
 
 	/* ---- I/O ---- */
 	case SYS_read:     return ret(N3(FERRUM_SYS_READ, a1, a2, a3));
