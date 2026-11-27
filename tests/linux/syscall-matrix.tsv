@@ -40,7 +40,7 @@
 36	getitimer	2	live	sys_getitimer(regs)	admin_probe.c	direct:admin_probe.c	real remaining/interval for all three itimers; VIRTUAL/PROF use process CPU ticks
 37	alarm	1	live	sys_alarm(regs)	admin_probe.c	direct:admin_probe.c	ITIMER_REAL seconds with ceil remaining time; 1 ms PIT resolution
 38	setitimer	3	live	sys_setitimer(regs)	admin_probe.c	direct:admin_probe.c	real ITIMER_REAL/VIRTUAL/PROF over PIT wall time and thread-group cpu_ticks; no siginfo overrun payload
-39	getpid	0	live	unsafe { ns_getpid() }	abi_gap_probe.c,aslr_probe.c,data_movement_probe.c,exec_target.c,fdtable.c,io_uring_probe.c,ipc.c,modern_probe.c,ns_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pthreads.c,pty_job_probe.c,sec_probe.c,seccomp_probe.c,sysv_ipc_probe.c	direct:abi_gap_probe.c,aslr_probe.c,data_movement_probe.c,exec_target.c,fdtable.c,io_uring_probe.c,ipc.c,modern_probe.c,ns_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pthreads.c,pty_job_probe.c,sec_probe.c,seccomp_probe.c,sysv_ipc_probe.c;required-headless	
+39	getpid	0	live	unsafe { ns_getpid() }	abi_gap_probe.c,aslr_probe.c,data_movement_probe.c,exec_target.c,fdtable.c,io_uring_probe.c,ipc.c,modern_probe.c,ns_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pthreads.c,pty_job_probe.c,sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c,sysv_ipc_probe.c	direct:abi_gap_probe.c,aslr_probe.c,data_movement_probe.c,exec_target.c,fdtable.c,io_uring_probe.c,ipc.c,modern_probe.c,ns_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pthreads.c,pty_job_probe.c,sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c,sysv_ipc_probe.c;required-headless	
 40	sendfile	4	live	sys_sendfile(regs)	data_movement_probe.c	direct:data_movement_probe.c	regular-file input to file/pipe/socket/memfd/console; explicit offsets, O_APPEND destination EINVAL, short counts never advance input past unwritten data; 64 MiB per call
 41	socket	3	live	sys_socket(regs)	ipc.c,socket_poll_probe.c,sysfs_probe.c	direct:ipc.c,socket_poll_probe.c,sysfs_probe.c;required-headless	
 42	connect	3	live	sys_connect(regs)	ipc.c,socket_poll_probe.c,sysfs_probe.c	direct:ipc.c,socket_poll_probe.c,sysfs_probe.c;required-headless	
@@ -111,7 +111,7 @@
 107	geteuid	0	live	sys_geteuid(regs)	ipc.c,perm_probe.c,pidfd_probe.c,sec_probe.c	direct:ipc.c,perm_probe.c,pidfd_probe.c,sec_probe.c;required-headless	
 108	getegid	0	live	sys_getegid(regs)	ipc.c,perm_probe.c	direct:ipc.c,perm_probe.c;required-headless	
 109	setpgid	2	live	sys_setpgid(regs)	-	-	
-110	getppid	0	live	unsafe { ns_getppid() }	data_movement_probe.c,exec_target.c,lock_probe.c,ns_probe.c,proc_probe.c,sec_probe.c	direct:data_movement_probe.c,exec_target.c,lock_probe.c,ns_probe.c,proc_probe.c,sec_probe.c	
+110	getppid	0	live	unsafe { ns_getppid() }	data_movement_probe.c,exec_target.c,lock_probe.c,ns_probe.c,proc_probe.c,sec_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c	direct:data_movement_probe.c,exec_target.c,lock_probe.c,ns_probe.c,proc_probe.c,sec_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c	
 111	getpgrp	0	live	unsafe { sched::get_pgid(sched::current_tgid()) as i64 }	-	-	
 112	setsid	0	live	sys_setsid(regs)	-	required-headless	
 113	setreuid	2	live	sys_setreuid(regs)	-	-	
@@ -158,7 +158,7 @@
 154	modify_ldt	2	ENOSYS	-	procabi_probe.c	direct:procabi_probe.c	ENOSYS: no LDT (CONFIG_MODIFY_LDT_SYSCALL=n equivalent)
 155	pivot_root	2	ENOSYS	-	admin_probe.c	direct:admin_probe.c	not implemented (ENOSYS): needs a bind/move of the old root at put_old plus a mount-tree graft; chroot(2) covers the root-switch half
 156	_sysctl	1	ENOSYS	-	admin_probe.c	direct:admin_probe.c	removed from Linux 5.5; x86_64 sys_ni_syscall returns ENOSYS
-157	prctl	5	live	sys_prctl(regs)	at_probe.c,sec_probe.c,seccomp_probe.c	direct:at_probe.c,sec_probe.c,seccomp_probe.c;required-headless	PDEATHSIG/dumpable/name/no_new_privs, real CAPBSET_READ/DROP and CAP_AMBIENT raise/lower/read/clear; no speculation controls
+157	prctl	5	live	sys_prctl(regs)	at_probe.c,sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c	direct:at_probe.c,sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c;required-headless	PDEATHSIG/dumpable/name/no_new_privs, real CAPBSET_READ/DROP and CAP_AMBIENT raise/lower/read/clear; no speculation controls
 158	arch_prctl	2	live	sys_arch_prctl(regs)	-	required-headless	
 159	adjtimex	1	live	sys_adjtimex(regs)	admin_probe.c	direct:admin_probe.c	software NTP offset/frequency: ADJ_SETOFFSET steps, ADJ_OFFSET/adjtime slew at 500 ppm, status/error/TAI stored; no PLL, PPS, leap-second or tick reprogramming (rejected with EINVAL)
 160	setrlimit	2	live	sys_setrlimit(regs)	-	-	RLIMIT_NOFILE has live storage; every other resource is fixed, so a differing request returns EPERM instead of being accepted and ignored
@@ -318,7 +318,7 @@
 314	sched_setattr	3	live	sys_sched_setattr(regs)	procabi_probe.c	direct:procabi_probe.c	sched_attr v0 size/flags/policy validation; OTHER/BATCH/IDLE stored and re-bucketed; FIFO/RR/DEADLINE EPERM; no util-clamp
 315	sched_getattr	4	live	sys_sched_getattr(regs)	abi_gap_probe.c,procabi_probe.c	direct:abi_gap_probe.c,procabi_probe.c	size min(request,56); policy/nice/flags + util_min 0/util_max 1024; no RT
 316	renameat2	5	live	sys_renameat2(regs)	-	-	
-317	seccomp	3	live	sys_seccomp(regs)	sec_probe.c,seccomp_probe.c	direct:sec_probe.c,seccomp_probe.c;required-headless	strict + classic-BPF filter mode; NNP or CAP_SYS_ADMIN gate; ALLOW/ERRNO/KILL/TRAP/LOG; fork/exec inheritance, COW chains, TSYNC/TSYNC_ESRCH; GET_NOTIF_SIZES; no listener fd/user-notif delivery/ptrace-log
+317	seccomp	3	live	sys_seccomp(regs)	sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c	direct:sec_probe.c,seccomp_probe.c,seccomp_sigsys_probe.c,seccomp_trap_siginfo_probe.c;required-headless	strict + classic-BPF filter mode; NNP or CAP_SYS_ADMIN gate; ALLOW/ERRNO/KILL/TRAP/LOG; fork/exec inheritance, COW chains, TSYNC/TSYNC_ESRCH; GET_NOTIF_SIZES; no listener fd/user-notif delivery/ptrace-log
 318	getrandom	3	live	sys_getrandom(regs)	random_probe.c	direct:random_probe.c;required-headless	kernel CSPRNG; GRND_NONBLOCK handled; GRND_RANDOM treated as urandom
 319	memfd_create	2	live	sys_memfd_create(regs)	cow_fork.c,data_movement_probe.c,firefox_prereq.c,ipc.c,process.c,shm_xproc.c,statfs_probe.c,xproc_memfd.c	direct:cow_fork.c,data_movement_probe.c,firefox_prereq.c,ipc.c,process.c,shm_xproc.c,statfs_probe.c,xproc_memfd.c;required-headless	MFD_CLOEXEC/MFD_ALLOW_SEALING subset; F_ADD_SEALS not implemented
 320	kexec_file_load	5	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no kexec image loader (CONFIG_KEXEC=n model)
