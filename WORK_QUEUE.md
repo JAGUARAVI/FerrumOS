@@ -19,7 +19,17 @@ new file, any refactor, for the best outcome.
 
 ---
 
-## 1. Full SDK, running on the guest — **TODO**
+## 1. Full SDK, running on the guest — **PARTIAL (`fff8c49e`)**
+
+**Landed:** musl (full ISO C) and libc++/libc++abi/libunwind now build against
+the native ABI, so C11 and C++17 with `std::vector/string/map/function`,
+exceptions and RTTI compile and run. Guest-measured: five nested frames
+unwound with destructors, a typed catch, `typeid`/`dynamic_cast`,
+`std::sort`, `unique_ptr`, `CXX-FULL OK`, exit 0.
+
+**Still open:** the compiler runs on the **host**, not the guest. There is no
+in-guest compiler yet, and no Rust `std`, pthreads-in-SDK or DSO/`dlopen`
+evidence. The owner's "compiler runs on the guest" requirement is unmet.
 
 The owner's instruction, verbatim in substance: *"MAKE THE SDK FULL. FULL MEANS
 FULL. IT SHOULD COVER EVERYTHING SO ANY PROGRAM CAN BE COMPILED … ALSO I WANT
@@ -108,7 +118,17 @@ Applied by hand (patch file was not on disk):
 Still required for this row: rebuild, `make verify`, `make test`, and a GUI
 proof showing the desktop actually comes up.
 
-## 4. Filesystem write support — **TODO**
+## 4. Filesystem write support — **MERGED, GATES PENDING (`5f4807dd`, `d28553ed`)**
+
+ext2/ext3/ext4 write support (block/inode allocation, extents and indirect
+maps, directory insert/split/remove, create/unlink/rename/link/symlink/mkdir/
+rmdir/truncate, `metadata_csum`, ordered commit; journaled and crc16
+`gdt_csum` volumes refused) and FAT12/FAT16 write support (width-aware FAT
+set, fixed-root slot writer, partial writes, FSInfo and clean-shutdown bit)
+are both merged with host-built fixtures and host `e2fsck`/`debugfs`/
+`fsck.vfat`/`mdir` oracles in their tests. **Neither write gate has been green
+on the merged tree yet**; `make test-ext4` and `make test-fat12-16` are the
+evidence, and until they pass this is unverified.
 
 Write paths for **ext2/ext3/ext4** and **FAT12/FAT16/FAT32**. The FAT32 driver
 is already read-write; ext4 is read-only and FAT12/16 are read-only. Acceptance:
@@ -176,7 +196,16 @@ level 3 still on, e10s on, and no single-process fallback in the passing path.
 4. **No Firefox image on a plain `make` tree.** Document or automate building
    it; the base image browser is `/bin/browser`, never Firefox.
 
-## 7. External websites in the native browser — **TODO**
+## 7. External websites in the native browser — **DONE (`c0e69b7e`)**
+
+`https://example.com/` loads and paints in `/bin/browser` (TLS 1.3, h2, 200,
+title `Example Domain`, non-blank pixels), and by hand `https://www.google.com/`
+(92 colours, 145k bright px) and `https://en.wikipedia.org/wiki/Ferrum` (47
+colours). The missing pieces were HTTPS subresource resolution, a gzip/deflate
+decoder, and a console-write frame restore. `make test-browser-external` PASS
+15/15, re-confirmed on the merged tree. Limits: synchronous loads (a
+subresource-heavy page can miss its first paint under TCG), no layout parity,
+no non-Latin fallback, no SVG/JPEG/GIF/WebP, no `br`, no async subresources.
 
 `/bin/browser` must open real external sites such as `google.com`. Acceptance:
 a guest run fetches and renders a live external page over HTTPS with a
