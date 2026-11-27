@@ -24,7 +24,12 @@ cargo build --locked --offline --release \
 
 rm -rf "$OUT"
 mkdir -p "$OUT/deps"
-find "$CARGO_TARGET_DIR" -name '*.rlib' \
+# `-L` follows a symlinked `target/`: GNU find does not descend into a start
+# point that is itself a symlink, and this tree points every `target/` at
+# /dev/shm to keep the nearly-full root filesystem out of the build.  Without
+# -L only the `.so` files (copied by the rules below) land in deps and the
+# browser fails to link `ferrum_tls`.
+find -L "$CARGO_TARGET_DIR" -name '*.rlib' \
     -exec cp -n {} "$OUT/deps/" \;
 find "$CARGO_TARGET_DIR" -path '*/build/*/out/*.so' \
     -exec cp -n {} "$OUT/deps/" \;
