@@ -39,7 +39,6 @@ int main(int argc, char **argv)
     int nosandbox = 0;
     int gfxlog = 0;
     int ipcdiag = 0;
-    int navdiag = 0;
     /* Diagnostic-only render fallback.  The about:blank and local-page gates
      * both use the default multi-process, sandboxed path; the page gate fails
      * if this flag is present because it must prove the live content-process
