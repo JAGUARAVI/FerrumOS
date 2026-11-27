@@ -177,11 +177,11 @@ prototypes and recommended this order:
   verified snapshot fsck and encryption.
 - Access-ACL enforcement across every VFS operation and every filesystem, with
   a POSIX ACL test matrix; default ACL inheritance on all create paths.
-- FAT12/FAT16 are read-only (fixed root, 12/16-bit FAT decode, LFN and
-  arbitrary-offset reads); write support, exFAT, non-ASCII LFN creation and
-  full crash consistency are absent.  Bare `mount` auto-detect recognises all
-  three widths (FAT12/16 mount read-only and a `rw` request is refused), so no
-  explicit type is needed.
+- FAT12/FAT16/32 share one mutator set: the width-aware FAT writer, the
+  fixed-root slot writer for FAT12/16, partial writes, FSInfo and the clean
+  shutdown bit are implemented and the FAT12/16 write gate is the evidence
+  (T110).  exFAT, non-ASCII LFN creation and full crash consistency remain
+  absent.  Bare `mount` auto-detect recognises all three widths.
 - ext2/ext3/ext4 are read/write only for unjournaled volumes with `metadata_csum`
   (CRC32C) or no checksum.  Journal replay/commit, crc16 `uninit_bg`, htree
   maintenance beyond linearizing a depth-0 tree, xattrs/ACLs, quotas, fsck/repair
@@ -276,11 +276,14 @@ prototypes and recommended this order:
   index/sidecar consumption, remote repositories, signatures, version
   constraints and dependency solving are absent.
 - Native C/C++/Rust SDK (post-alpha): host cross-toolchain and bounded guest
-  wrappers that emit native-ABI ELFs linked with the FerrumOS sysroot, plus a
-  syscall-backed minimal libc/C++ runtime and a `ferrum` Rust crate. The
-  generated program must use native syscalls, not the Linux ABI; full libc/
-  libc++/Rust std, exceptions, in-guest self-hosting and dynamic linking are
-  later milestones and not claimed.  M1 is static `ET_EXEC` with no
+  wrappers that emit native-ABI ELFs linked with the FerrumOS sysroot.  The
+  full runtime (`make sdk-musl`) now provides musl (ISO C11/POSIX) and
+  libc++/libc++abi/libunwind with exceptions, RTTI, pthreads and
+  `std::thread`; **TinyCC runs inside the guest** (`/disk/bin/tcc`, native
+  ET_EXEC) and `make test-sdk-cc` compiles and runs C programs from the guest
+  shell.  Still open: Rust `std`, an in-guest C++/Rust compiler, and dynamic
+  linking/`dlopen`.  The generated program must use native syscalls, not the
+  Linux ABI.  M1 is static `ET_EXEC` with no
   `PT_INTERP`/`NEEDED` and must add `.init_array`/`.fini_array` + crt0 (C/C++
   static constructors), the minimal libc/C++ runtime and the Rust shim.  GNU
   hash, SONAME/RPATH, DSO TLS, `PT_GNU_RELRO`, symbol versioning and IFUNC
