@@ -27,7 +27,7 @@ claimed.
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
-| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
+| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The command line is **not** the blocker: with the log clip fixed, the parent logs `OpenDocument [uri=file:///disk/window-page.html]` → `TriggerRedirectToRealChannel`, and the `file` content process accepts the redirect (`OnRedirectVerifyCallback aRv=0`) before its replacement channel fails with bare `NS_ERROR_FAILURE` (`ShutdownListeners status=80004005`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -397,27 +397,58 @@ this further and **retract "the content process is idle and blocked"**:
   cannot be made to build its own list, and it does complete the handshake
   anyway (it logs `fontinit` and reaches `PresShell::Paint, first paint`).
 
-**Decisive measurement (2026-11-26): the navigation never reaches any content
-process.**  With both diagnostics armed, the harvested Gecko logs answer the
-question directly rather than by inference from silence:
+**Decisive measurement (2026-11-26, corrected 2026-11-27): the navigation DOES
+reach the content process, and the failure is in the child's replacement-channel
+setup after a successful redirect.**  An earlier revision of this section said
+"the parent log contains zero occurrences of the URL, so the navigation never
+reaches any content process".  That was a **harness artefact, not a
+measurement**: `clip_log()` in `tests/firefox/firefox_test.py` kept only a
+400 KB head and a 40 KB tail of each per-process `MOZ_LOG` body, and the
+parent's document-load lines sit at about byte 907,000 of a ~1.53 MB log, so
+the clip deleted exactly the lines being looked for.  The raw serial
+transcript from that same run — every byte Gecko's `cat` wrote — contains 24
+occurrences of `window-page`, 9 `OpenDocument` lines and 70
+`DocumentLoadListener` lines.  `clip_log()` now retains every
+navigation-evidence line from the omitted middle (see `GFX_LOG_EVIDENCE`), and
+the report records per-process counters under `gfx_navigation`;
+`tests/firefox/log_evidence_test.py` locks both in on the host.
 
-* The **parent** log (`gfx--main.*`) contains **zero** occurrences of both
-  `file:///disk/window-page.html` and `window-page`.  The UI process never
-  logs the URL at all.
-* The **content** log (`gfx--child.*`) creates `DocumentChannel` objects only
-  for `moz-extension://<uuid>/_generated_background_page.html` — the four
-  built-in extension background pages.  It never sees the `file://` URI, so
-  it never opens the fixture, never builds a document, and never paints one.
-  Its `PresShell::Paint, first paint` belongs to its initial `about:blank`.
-* `nsStreamPump` and `nsPipe` appear **zero** times, so the abort is not in
-  the async-copy stage; there is no stream to copy.
+With the unclipped transcript, the parent-side chain is complete and correct:
 
-So the earlier phrasing "the content process renders and ships a display
-list but the parent never composites it" was wrong in its first half: the
-content process never gets the document.  The failure is in the **parent's
-process-selection / document-channel creation path**, upstream of both the
-renderer and the compositor.  That also explains why every fix aimed at the
-child (viewport size, fonts, sync IPC, shared memory) changed nothing.
+* `DocumentLoadListener [..] OpenDocument [uri=file:///disk/window-page.html]`
+* `ProcessIsolation DocumentLoadListener MaybeTriggerProcessSwitch [.. uri=file:///disk/window-page.html ...]`
+* `IsolationBehavior File` / `Selecting specific remote type (file)` /
+  `Process Switch Abort: type (file) is compatible` — the tab is already in a
+  `file` content process, so no process switch is needed.
+* `DocumentLoadListener::TriggerRedirectToRealChannel [.. aDestinationBrowsingContext=a aDestinationProcess=-1]`
+* `DocumentLoadListener RedirectToRealChannelFinished [.. aRv=80004005]`
+
+and the child (a real `file:// Content` process, `Seccomp: 2`) receives it:
+
+* `DocumentChannel ctor [.. uri=file:///disk/window-page.html]`
+* `DocumentChannelChild RecvRedirectToRealChannel [.. uri=file:///disk/window-page.html]`
+* `DocumentChannelChild OnRedirectVerifyCallback [.. aRv=0x00000000]` — the
+  redirect verify callback **succeeds**.
+* `DocumentChannel ShutdownListeners [.. status=80004005]`
+* `DocLoader OnStopRequest[..](documentchannel:file:///disk/window-page.html) status=2147500037`
+  (`2147500037 == 0x80004005`, `NS_ERROR_FAILURE`),
+  `mDocumentOpenedButNotLoaded=false`.
+
+So the command line/tab-creation path is **not** the blocker: the URI is
+parsed, the tab is created from it, process selection agrees, and the child
+accepts the redirect.  The failure is the child's *replacement* channel — the
+real `nsIChannel` opened after `RecvRedirectToRealChannel` — which returns bare
+`NS_ERROR_FAILURE` before any `nsStreamPump`/`nsPipe` line (both are still
+zero), i.e. inside `BeginPumpingData`/`OpenContentStream` rather than in the
+async-copy stage.  The kernel `open` trace agrees: the only process that ever
+opened `/disk/window-page.html` in the traced run is the **parent's**
+`StreamT~ns` thread (`ipc-diag open pid=58 tgid=3 name=StreamT~ns #125
+path=/disk/window-page.html`), never the content process, so the child's
+replacement channel fails before it reaches the file.
+
+That also explains why every fix aimed at the child's *renderer* (viewport
+size, fonts, sync IPC, shared memory) changed nothing: the child never gets a
+document to render.
 
 Two parent-side candidates were tested and **eliminated** by A/B:
 
@@ -429,6 +460,14 @@ Two parent-side candidates were tested and **eliminated** by A/B:
   same 0 red pixels, so Places is a symptom of the profile staging, not the
   cause of the blank frame.  (The pref file is kept as
   `tests/firefox/window-prefs-no-places.js` for the record.)
+* **Session restore supplying the tab.**  The staged profile has no
+  `sessionstore.jsonlz4`/`recovery.jsonlz4` (only a `.keep`), sets
+  `browser.sessionstore.resume_from_crash=false` and `browser.startup.page=0`,
+  and the unclipped transcript shows the tab's document load naming the
+  fixture URI directly in `DocumentLoadListener OpenDocument`, so the startup
+  tab comes from the command line, not from restored history.  This matters
+  because a URL visible in the URL bar is otherwise ambiguous between "a fresh
+  load was requested" and "restored history is being shown".
 * **A missing or unopenable file.**  The content process's failed `openat`
   calls are only benign ENOENTs: `/proc/self/cgroup`,
   `/sys/devices/system/cpu/{possible,present}`,

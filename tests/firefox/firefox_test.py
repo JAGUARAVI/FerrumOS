@@ -906,6 +906,13 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
         report["gfx_logs"] = logs
         # Keep the legacy single-file key for the largest log too.
         report["gfx_log"] = max(logs.items(), key=lambda kv: len(kv[1]))[1]
+        # Say in the report what each process log actually witnessed.  The
+        # window-page investigation spent a whole run inferring "the parent
+        # never sees the URI" from a clipped blob; these counts make that
+        # question answerable without re-reading a megabyte of Gecko output.
+        report["gfx_navigation"] = {
+            name: gfx_log_navigation_summary(body)
+            for name, body in logs.items()}
 
 
 # The head is where startup decisions live: window creation, the command-line
@@ -913,18 +920,134 @@ def harvest_gfx_logs(q, serial: bytearray, report: dict) -> None:
 # receives the document.  60 KB was not enough for the parent log on a
 # window-page run and the answer was cut out of the middle, so the head gets
 # the larger budget and the tail keeps enough for the final compositor state.
+#
+# A head+tail slice is still not safe on its own.  The parent's document-load
+# evidence is *late*, and the 2026-11-26 `--ferrum-gfxlog` run is the proof:
+# its stored `gfx--main` blob was 120,040 bytes (60,005 head + 60,035 tail,
+# "1473345 bytes omitted") and contained **zero** occurrences of
+# `window-page`, while the raw serial transcript of that same run -- every byte
+# Gecko's `cat` wrote -- contains 24.  The clipped report therefore read as
+# "the parent never mentions the URL", and that artefact produced a false
+# engineering conclusion ("the command-line URI is dropped before any
+# document load starts") that sent a whole investigation down the wrong path.
+# Filtering the transcript to `[Parent 3: ...]` lines and measuring the first
+# occurrence puts `OpenDocument [uri=file:///disk/window-page.html]` at about
+# byte 907,000 of a ~1.53 MB parent log, so no fixed head budget reaches it.
+#
+# So clipping keeps the head and tail *and* every navigation-evidence line from
+# the omitted middle.  That survives whatever position the step lands in, in a
+# bounded amount of report bytes.
 GFX_LOG_HEAD_CHARS = 400000
 GFX_LOG_TAIL_CHARS = 40000
 
+# Substrings of a Gecko log line that name a document-load / process-selection
+# step.  A line carrying one is never allowed to be clipped away.  Keep this to
+# tokens that really occur in the modules moz_launch arms: `PresShell`,
+# `DocLoader`, `DocumentChannel`, `ProcessIsolation`, `ipc` and `CSMLog`.
+GFX_LOG_EVIDENCE = (
+    "DocumentLoadListener",
+    "DocumentChannel",
+    "TriggerRedirectToRealChannel",
+    "RedirectToRealChannelFinished",
+    "FinishReplacementChannelSetup",
+    "OpenDocument",
+    "OnDocumentStartRequest",
+    "MaybeTriggerProcessSwitch",
+    "IsolationOptionsForNavigation",
+    "IsolationBehavior",
+    "Selecting specific remote type",
+    "Process Switch",
+    "OnStartRequest",
+    "OnStopRequest",
+    "OnLocationChange",
+    "ShutdownListeners",
+    "load begin",
+    "first paint",
+    "nsDocShell",
+    "window-page",
+    "GetNewOrUsedProcess",
+    "Launching new process",
+    "ContentParent::",
+)
+# Bounded so a pathological log cannot blow the report up.  800 lines is
+# ~240 KB worst case and far more than any single navigation needs.
+GFX_LOG_EVIDENCE_MAX = 800
+
+
+def gfx_log_evidence(text: str, limit: int = GFX_LOG_EVIDENCE_MAX) -> list:
+    """Return the navigation-evidence lines of `text`, in order, bounded.
+
+    Both ends of the evidence are kept.  A busy parent log can name a dozen
+    extension/`chrome://` document loads before the one being investigated, so
+    a plain first-N cap can exhaust the budget before the interesting URI
+    appears -- the exact failure mode this whole mechanism exists to prevent.
+    Keeping half from each end guarantees that the most recent navigation (the
+    page under test) is represented even when earlier ones were noisy.
+    """
+    hits = [ln for ln in text.splitlines()
+            if any(tok in ln for tok in GFX_LOG_EVIDENCE)]
+    if len(hits) <= limit:
+        return hits
+    half = limit // 2
+    return hits[:half] + ["[harness: %d evidence lines omitted here]"
+                          % (len(hits) - limit)] + hits[-half:]
+
 
 def clip_log(body: str) -> str:
-    """Keep the head and the tail of a long per-process MOZ_LOG body."""
-    if len(body) <= GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS:
+    """Keep the head, the tail and every navigation-evidence line.
+
+    `FERRUM_FIREFOX_PAGE_LOGFULL=1` disables clipping entirely: a diagnostic
+    run that wants the complete per-process log pays for a larger JSON report.
+    """
+    if os.environ.get("FERRUM_FIREFOX_PAGE_LOGFULL") == "1":
         return body
-    omitted = len(body) - GFX_LOG_HEAD_CHARS - GFX_LOG_TAIL_CHARS
-    return (body[:GFX_LOG_HEAD_CHARS]
-            + f"\n...[harness: {omitted} bytes omitted]...\n"
-            + body[-GFX_LOG_TAIL_CHARS:])
+    budget = GFX_LOG_HEAD_CHARS + GFX_LOG_TAIL_CHARS
+    if len(body) <= budget:
+        return body
+    omitted = len(body) - budget
+    middle = body[GFX_LOG_HEAD_CHARS:len(body) - GFX_LOG_TAIL_CHARS]
+    ev = gfx_log_evidence(middle)
+    note = f"\n...[harness: {omitted} bytes omitted]...\n"
+    if ev:
+        note += ("...[harness: retained %d navigation-evidence lines from the "
+                 "omitted region]...\n" % len(ev))
+        note += "\n".join(ev) + "\n"
+    return body[:GFX_LOG_HEAD_CHARS] + note + body[-GFX_LOG_TAIL_CHARS:]
+
+
+def gfx_log_navigation_summary(text: str) -> dict:
+    """Summarise what a Gecko log says about the startup navigation.
+
+    Recorded in the report next to the log itself so the next reader does not
+    have to grep (or, worse, infer from a clip).  Every value here is a count
+    of real lines; `document_uris` is the set of URIs a parent-side
+    `OpenDocument` line actually named.
+    """
+    summary = {
+        "bytes": len(text),
+        "document_load_listener": text.count("DocumentLoadListener"),
+        "open_document": text.count("OpenDocument"),
+        "trigger_redirect": text.count("TriggerRedirectToRealChannel"),
+        "redirect_finished": text.count("RedirectToRealChannelFinished"),
+        "process_isolation": text.count("ProcessIsolation"),
+        "document_channel": text.count("DocumentChannel"),
+        "shutdown_listeners": text.count("ShutdownListeners"),
+        "first_paint": text.count("first paint"),
+    }
+    uris = []
+    for ln in text.splitlines():
+        if "OpenDocument [uri=" in ln:
+            uri = ln.split("OpenDocument [uri=", 1)[1]
+            uri = uri.rstrip("]\n")
+            if uri not in uris:
+                uris.append(uri)
+    summary["document_uris"] = uris
+    statuses = []
+    for ln in text.splitlines():
+        if "ShutdownListeners" in ln and "status=" in ln:
+            statuses.append(ln.split("status=", 1)[1].strip().rstrip("]"))
+    summary["shutdown_statuses"] = statuses
+    return summary
 
 
 def window_launch_cmd(url: str, singleprocess: bool = False,
