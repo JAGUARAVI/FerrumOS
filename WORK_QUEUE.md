@@ -74,12 +74,25 @@ all 26 letters decoding to themselves.
 
 Not covered: scrollback search, copy mode, history beyond 200 rows.
 
-## 3. Defect fixes from the review patch — **DONE (committed, one gap found)**
+## 3. Defect fixes from the review patch — **DONE (`794e15a0`)**
 
-All five applied in `571e977a` and the kernel builds clean. `make test-desktop`
-PASSES (27 checks, exit 0). **But a serial `gui` run hangs**, so the command
-itself does not yet work end to end; a dedicated agent plus a missing
-`make test-gui-shell` acceptance test are in progress.
+All five applied in `571e977a`. The follow-up gap is closed: `gui` now works
+from a **CLI-only boot on the shipped image with the default machine (no
+virtio-gpu)**. The real defect was that the shipped boot has no
+`/dev/dri/card0`, so the compositor took its headless path and never touched
+the firmware framebuffer the text console was using. A `Scanout` enum now
+prefers KMS and falls back to the boot framebuffer (`SYS_FB_INFO`/`SYS_FB_MAP`,
+`WAYLAND-FBSCANOUT`, `scanout=fb`), console framebuffer painting stops while a
+GUI process owns the pixels (reference-counted, reset after a SIGKILLed
+compositor), and `gui` clears the console before the first frame and tears the
+compositor down before returning the scanout.
+
+New gate `make test-gui-shell` boots the unmodified image with no virtio-gpu,
+types `gui`, and requires `WAYLAND-READY scanout=fb`, `DESKTOP-READY`, a mapped
+Clock toplevel and QMP pixels for bar/pills/dock; a second boot proves
+`gui --tiling`. Evidence: `GUI-SHELL: PASS` (14 PASS lines, four consecutive
+runs), `DESKTOP: PASS`, plus `test-wayland*`, `test-launcher-cycles`,
+`test-settings-gui` and `make test` 36/36 BIOS+UEFI.
 
 Applied by hand (patch file was not on disk):
 
