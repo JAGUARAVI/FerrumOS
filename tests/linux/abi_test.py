@@ -227,14 +227,21 @@ def main() -> int:
     if not ld_so or not libc:
         print("linux-abi: host ld-linux/libc.so.6 not found (need glibc dev/runtime)")
         return 2
-    nss_files = None
-    for cand in (
-        "/lib/x86_64-linux-gnu/libnss_files.so.2",
-        "/usr/lib/x86_64-linux-gnu/libnss_files.so.2",
-    ):
-        if os.path.exists(cand):
-            nss_files = cand
-            break
+    nss_files = os.environ.get("FERRUM_LIBNSS_FILES")
+    if nss_files:
+        nss_files = os.path.realpath(nss_files)
+    else:
+        nss_files = None
+        for cand in (
+            "/lib/x86_64-linux-gnu/libnss_files.so.2",
+            "/usr/lib/x86_64-linux-gnu/libnss_files.so.2",
+            "/usr/lib/libnss_files.so.2",
+            "/lib64/libnss_files.so.2",
+            "/usr/lib64/libnss_files.so.2",
+        ):
+            if os.path.exists(cand):
+                nss_files = cand
+                break
     if nss_files is None:
         print("linux-abi: host libnss_files.so.2 not found (needed for getpwuid)")
         return 2
