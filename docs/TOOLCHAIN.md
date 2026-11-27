@@ -12,10 +12,14 @@ native-ABI FerrumOS executables**.  Every program it produces is:
   from `kernel/src/syscall.rs` (`syscall` with `rax` = native number), never a
   Linux number.
 
-The compiler runs on the host.  **The host is not the target**: nothing from
-the host's libc, crt, dynamic loader or `std` is linked into the output.  This
-is a host cross-toolchain, not a self-hosted compiler — there is no in-guest
-compiler in M1.
+The default drivers run on the host and cross-compile.  **The host is not the
+target**: nothing from the host's libc, crt, dynamic loader or `std` is linked
+into the output.  A compiler also runs **inside FerrumOS**: TinyCC is built for
+the native ABI and staged at `/disk/bin/tcc` with its own guest sysroot, so a
+user can boot the image and compile a C program from the guest shell with no
+host toolchain in the path.  See "In-guest compiler" below.  The host drivers
+remain the default because the guest compiler is C-only and does not replace
+the C++/Rust drivers.
 
 ```sh
 make sdk                     # build the sysroot + archives  (tools/ferrum-sdk/sysroot)
@@ -29,8 +33,12 @@ Each driver links `crt0`, the appropriate runtime archive, and validates the
 result with `elfguard.py` and `user/validate.sh --mode static` before it exits.
 A failed guard is a non-zero exit, not a warning.
 
-**Status:** Implemented and tested for the subset below on BIOS and UEFI under
-QEMU TCG.  This is not ISO C/C++, libc++ or Rust `std`.
+**Status:** The default subset is implemented and tested on BIOS and UEFI
+under QEMU TCG.  The **full runtime** (musl for ISO C11/POSIX and
+libc++/libc++abi/libunwind for C++17 with exceptions and RTTI) and the
+**in-guest TinyCC compiler** are opt-in targets: `make sdk-musl`,
+`make sdk-tcc`, `make test-sdk-cc`, `make test-sdk-full`.  Rust `std` is still
+not available (the target has no `std` platform layer).
 
 ## Host requirements
 
@@ -313,31 +321,76 @@ two-segment layout (see the report in the commit message).
   attribute; the driver already sets the variable for the custom target, so
   it works, but it is not a stable-Rust feature and the SDK does not claim it
   is.
-* **No thread API in the SDK.** The kernel has `SYS_THREAD_CREATE` /
-  `SYS_FUTEX` and the in-tree runtime uses them, but the SDK does not wrap
-  them: there is no `pthread_create`, no Rust `std::thread`.  `sync::Mutex` is
-  documented as a single-threaded no-op.
-* **No signals from the SDK.** `SYS_SIGACTION` exists in the kernel; the SDK
-  does not expose it.  A C++ program that needs a destructor to run must
-  return from `main`, not rely on a signal handler.
-* **No exceptions, no RTTI.** `throw`, `try`, `catch`, `typeid` and
-  `dynamic_cast` do not compile or link in the SDK's C++ mode.
+* **Threads: subset no, full runtime yes.** The default `libferrumc.a` has no
+  `pthread_create` and `sync::Mutex` is a single-threaded no-op.  The musl
+  runtime (`make sdk-musl`) does have pthreads: `pthread_create` over
+  `SYS_THREAD_CREATE`, `SYS_futex` translated to native `SYS_FUTEX` (92) for
+  mutexes, condition variables and joins, and C++ `std::thread`,
+  `std::mutex`, `std::lock_guard`, `std::unique_lock`,
+  `std::condition_variable` and `std::atomic` on top.  Guest-measured: four
+  pthreads with a shared mutex and 4000 atomic increments, and a C++
+  condition-variable predicate.  Rust `std::thread` remains unavailable with
+  `std`.
+* **No signals from the SDK.** `SYS_SIGACTION` exists in the kernel; neither
+  the subset nor the full runtime exposes a C signal API.  A C++ program that
+  needs a destructor to run must return from `main`, not rely on a signal
+  handler.
+* **Exceptions and RTTI: subset no, libc++ yes.** The default
+  `libferrumcxx.a` is built `-fno-exceptions -fno-rtti`.  The full runtime
+  (`make sdk-musl`) builds libc++/libc++abi/libunwind with exceptions and
+  RTTI: five nested frames unwind with destructors, a typed catch,
+  `typeid`/`dynamic_cast`, `std::vector/string/map`, `std::function` and
+  `std::sort` run.  libunwind is built `-D_LIBUNWIND_IS_BAREMETAL` because a
+  static native ET_EXEC has no `AT_PHDR` for its `dl_iterate_phdr` path; the
+  FDE table is registered from a constructor after the thread pointer exists.
 
 ## Known limits and non-claims
 
 These are deliberate M1 boundaries, not oversights:
 
-* No full ISO C library, no POSIX layer, no libc++/libstdc++, no Rust `std`.
+* The **default** subset has no full ISO C library and no libc++; those are
+  available through the opt-in full runtime (`make sdk-musl`).  Rust `std` is
+  not available in either.
 * No dynamic linking, no shared objects, no `PT_INTERP`, no `dlopen`.
-* No compiler inside the guest; this is a host cross-toolchain.
-* No floating-point `printf`, no `scanf`, no locale, no timezone database,
-  no `qsort`/`bsearch`.
-* No threads, no TLS in DSOs (there are no DSOs), no per-thread runtime.
+* The in-guest compiler is **C only** (TinyCC).  There is no in-guest C++ or
+  Rust compiler.
+* The default subset has no floating-point `printf`, no `scanf`, no locale, no
+  timezone database, no `qsort`/`bsearch`; the musl runtime supplies the C
+  library versions.
+* The default subset has no threads; the musl runtime has pthreads and C++
+  `std::thread`.  There is no TLS in DSOs (there are no DSOs).
 * No package-repository integration: `make sdk` writes a local sysroot only.
 * No physical-hardware validation: all guest evidence is QEMU TCG, BIOS and
   UEFI.
 * The SDK headers are a compatibility surface for the native ABI, not a
   promise that any particular POSIX program compiles.
+
+## In-guest compiler
+
+`make sdk-tcc` builds **TinyCC 0.9.28rc** (upstream `772dc70`, vendored
+unmodified at `third_party/tinycc`, LGPL-2.1-or-later) for the native ABI
+against the musl port, and stages it at `/disk/bin/tcc` together with a guest
+sysroot (`/disk/sdkcc`: musl crt0, crti/crtn, `libc.a`, headers and
+`libtcc1.a`).  The binary is static, 523,032 bytes, ET_EXEC at
+`0x10000400000`, with no interpreter and no Linux ABI.
+
+From the guest shell:
+
+```sh
+run /disk/bin/tcc /disk/sdkcc/hello.c -o /disk/sdkcc/hello
+run /disk/sdkcc/hello
+```
+
+Two target edits are applied to a scratch copy so the vendored tree stays
+pristine: `ELF_START_ADDR` changes from `0x400000` to `0x10000400000` in
+`x86_64-link.c`, and `tcc_new()` defaults to static linking in `libtcc.c`.
+Native `open(O_CREAT)` with an execute bit follows up with `SYS_CHMOD` because
+the native open call carries no mode, so a compiler's output is executable.
+
+`make test-sdk-cc` boots BIOS and UEFI and proves three compile-and-run cases,
+`-c` compilation and a two-file link, all executed inside the guest.  The
+compiler is C only; it cannot compile C++ or Rust, and it does not replace the
+host drivers for those.
 
 ## Tests
 
@@ -346,6 +399,10 @@ These are deliberate M1 boundaries, not oversights:
 | `make sdk` | builds the sysroot, both archives and `crt0` |
 | `make test-sdk` | host: seven samples + two conformance probes build, pass the ELF/ABI guard and `user/validate.sh`, seven malformed images are rejected, the syscall table matches the kernel, no Linux ABI surface |
 | `make test-sdk-guest` | BIOS + UEFI: hello, file I/O, malloc/printf, C TLS, C++ constructors + new/delete, Rust alloc/file/print, Rust TLS, the printf/errno/mmap/clock probe, an allocator alignment/realloc stress test, plus a Linux-syscall-number negative control that must get `ENOSYS` |
+| `make sdk-musl` | builds the full runtime: musl (ISO C11/POSIX), libunwind, libc++abi and libc++ for the native ABI |
+| `make sdk-tcc` | builds the in-guest TinyCC binary and the `/disk/sdkcc` guest sysroot |
+| `make test-sdk-cc` | BIOS + UEFI: TinyCC runs **inside the guest** and compiles+runs three C programs, `-c` objects and a two-file link |
+| `make test-sdk-full` | union: subset host/guest gates plus the in-guest compiler gate |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.
