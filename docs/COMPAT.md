@@ -553,6 +553,20 @@ accepted the document was **not** crashed, killed, replaced, or reaped, and the
 parent had no child death to notice — so the `NS_ERROR_FAILURE` is returned by
 the child's own code path, not produced by the kernel tearing the process down.
 
+One adjacent observation, recorded so it is not mistaken for the cause: the
+final census (`t=230795`, after the 180 s pixel deadline had already expired
+and the harness was collecting evidence) shows the content leader with
+`pending=0x40000000` = a **blocked** `SIGSYS`, i.e. a seccomp `TRAP` verdict
+raised in software and never delivered because the group's mask blocks it.
+Its `blocked` mask also evolved during the run (`0xfffffffe3ffbfeff` →
+`0xfffffffefffbfeff` at `t=150782` → `0xfffffffe7ffbfeff` at the end), which is
+Gecko's own sandbox thread bookkeeping.  This is *not* the handoff cause: it
+appears only in the last sample, long after the page proof failed, and no
+content fault, exit or channel error precedes it.  It is a real gap in the way
+this kernel reports seccomp traps (Linux raises `SIGSYS` on the trapping
+thread regardless of that thread's mask; here it is queued to the leader where
+a blocked bit can sit undelivered), but it belongs to a separate lane.
+
 Supported by: kernel `FERRUM_LINUX_IPC_DIAG=1` tracing
 (`kernel/src/linux.rs`: bounded `sendmsg`/`recvmsg`/`epoll_wait`/`memfd_create`
 traces, per-content syscall and clock histograms, a stalled-content fd dump,
