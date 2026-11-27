@@ -59,11 +59,19 @@ def build() -> None:
     env["CARGO_TARGET_X86_64_FERRUM_STD_LINKER"] = LINKER
     if not os.path.exists(os.path.join(SDK, "build", "musl", "libc.a")):
         raise Fail("musl runtime missing; run `make sdk-musl`")
+    cmd = ["cargo", "build", "--release", "-Z", "build-std=std,panic_abort",
+           "-Zjson-target-spec", "--target", TARGET]
     proc = subprocess.run(
-        ["cargo", "build", "--release", "-Z", "build-std=std,panic_abort",
-         "-Zjson-target-spec", "--target", TARGET],
-        cwd=APP, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cmd, cwd=APP, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True)
+    if proc.returncode != 0 and "unknown `-Z` flag specified: json-target-spec" in proc.stdout:
+        # Cargo gained -Zjson-target-spec in a later nightly; older releases
+        # accept a .json --target directly.  Retry without it so the same gate
+        # runs on both toolchains.
+        cmd.remove("-Zjson-target-spec")
+        proc = subprocess.run(
+            cmd, cwd=APP, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True)
     if proc.returncode != 0:
         raise Fail("cargo build-std failed:\n" + proc.stdout[-4000:])
     if not os.path.exists(BIN):
