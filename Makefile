@@ -1660,7 +1660,6 @@ help:
 	@echo "  make test-sdk-full-runtime musl ISO C/POSIX + libc++ + pthreads in the guest"
 	@echo "  make test-sdk-rust-std Rust std (Vec/String/HashMap/thread/fs) in the guest"
 	@echo "  make test-sdk-full subset + full runtime + in-guest compiler + Rust std"
-	@echo "  make test-sdk-full subset + full runtime + in-guest compiler"
 	@echo "  make toolchain-image stage Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest C/C++17/LLVM IR/Python/Node/Rust (BIOS)"
 	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
