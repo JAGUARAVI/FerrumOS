@@ -30,14 +30,37 @@ pub const MAX_SECTOR_SIZE: usize = 4096;
 /// wake, so keep the architectural pause.
 #[inline]
 pub fn poll_yield() {
+    static POLL_HITS: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    let n = POLL_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if crate::cpu::interrupts_enabled() {
-        static POLL_HITS: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-        let n = POLL_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n & 0xff == 0xff {
             unsafe { crate::cpu::halt() };
             return;
         }
+        unsafe { crate::cpu::pause() };
+        return;
+    }
+    // Interrupts are off.  That is normal inside an exception gate (a user
+    // page fault filling a file-backed page) or inside `mount::read_at`'s
+    // IrqSpinLock.  A plain `pause` poll still starves QEMU TCG's main-loop
+    // bottom half, which is what completes the AHCI/NVMe block AIO: the
+    // command then looks like a multi-second device timeout and a 100 MiB
+    // shared library can wedge the guest.
+    //
+    // Open the interrupt window for one `hlt` once per 256 polls.  The PIT
+    // wakes the CPU within a tick.  The caller's spinlock is still held and
+    // the timer only sets `need_resched`; the scheduler's preemption point
+    // runs on return to user mode, so no other task can observe the lock.
+    // The guard keeps early boot (before a current task exists) on `pause`,
+    // where no interrupt source is guaranteed.
+    if n & 0xff == 0xff && crate::sched::ready() {
+        unsafe {
+            // One asm block: `sti` has a one-instruction shadow, and `hlt`
+            // must be the instruction that follows it.
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+        return;
     }
     unsafe { crate::cpu::pause() };
 }

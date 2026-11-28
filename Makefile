@@ -129,6 +129,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-full \
+        toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
@@ -496,6 +497,26 @@ test-sdk-cc: sdk-tcc $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 
 # Everything: subset + full runtime + in-guest compiler.
 test-sdk-full: test-sdk test-sdk-guest test-sdk-cc
+
+# ---- full in-guest toolchain (Linux ABI) ---------------------------------
+# The image carries pinned Clang/LLVM/lld 18.1.3, libstdc++ 13, CPython 3.12,
+# Node 18.19 and rustc 1.100.  The host only copies binaries and headers; the
+# guest compiles C, C++17, LLVM IR and Rust and runs Python/Node.  See
+# docs/TOOLCHAIN.md and tests/toolchain/guest_toolchain_test.py.
+TOOLCHAIN_IMAGE := $(BUILD)/toolchain-bios.img
+TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
+
+toolchain-image:
+	@echo "== in-guest toolchain image (Clang/LLVM, Python, Node, Rust)"
+	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE)
+
+test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
+	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG)"
+	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
+
+toolchain-pkg: $(HOSTFS_BIN)
+	@echo "== .fpkg wrapper/manifest package for the toolchain"
+	@set -eu; python3 tools/toolchain/make_pkg.py
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
