@@ -341,14 +341,25 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             transcript += out
             text = out.decode("utf-8", "replace")
             if "clang" not in text:
-                cmd = "mount ffs2 ahci1:1 /disk"
-                s.serial.send(cmd)
-                out = s.serial.read_until(PROMPT, 300)
-                transcript += out
-                text = out.decode("utf-8", "replace")
-                if "mount: ahci1:1 on /disk (ferrumfs2, rw)" not in text:
-                    raise Fail(f"volume setup failed: {cmd}\n{text[-1200:]}")
-                print(f">>> {cmd}: mounted", flush=True)
+                # The separate toolchain volume is a raw FFS2 image (no MBR),
+                # so `ahci1:1` need not exist.  Try the partition, the
+                # whole-disk spelling and the bare device; the first one the
+                # block layer resolves is the toolchain volume.
+                mounted = False
+                for src in ("ahci1:1", "ahci1:0", "ahci1"):
+                    cmd = f"mount ffs2 {src} /disk"
+                    s.serial.send(cmd)
+                    out = s.serial.read_until(PROMPT, 300)
+                    transcript += out
+                    text = out.decode("utf-8", "replace")
+                    if "on /disk (ferrumfs2" in text:
+                        print(f">>> {cmd}: mounted", flush=True)
+                        mounted = True
+                        break
+                if not mounted:
+                    raise Fail(
+                        "volume setup failed; tried ahci1:1/ahci1:0/ahci1\n"
+                        + text[-1200:])
             else:
                 print(">>> toolchain volume already mounted at /disk", flush=True)
         if node_fs:
