@@ -53,6 +53,7 @@ mod ioapic;
 mod irq;
 mod keyboard;
 mod mount;
+mod mountapi;
 mod msi;
 mod mouse;
 mod net;

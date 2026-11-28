@@ -160,6 +160,59 @@ const K_MODULE: u8 = 115;
 const K_POWER: u8 = 116;
 const K_POWER_STATE: u8 = 117;
 const K_POWER_DISK: u8 = 118;
+// Sound class (ALSA nodes and the card that owns them).
+const K_CLASS_SOUND: u8 = 130;
+const K_SOUND_CARD_DIR: u8 = 131;
+const K_SOUND_CARD_NUMBER: u8 = 132;
+const K_SOUND_CARD_UEVENT: u8 = 133;
+// USB bus and devices (xHCI topology).
+const K_BUS_USB: u8 = 134;
+const K_USB_DEVICES: u8 = 135;
+const K_USB_DEV_LINK: u8 = 136;
+const K_USB_DEV_DIR: u8 = 137;
+const K_USB_ID_VENDOR: u8 = 138;
+const K_USB_ID_PRODUCT: u8 = 139;
+const K_USB_BDEVICE_CLASS: u8 = 140;
+const K_USB_BDEVICE_SUBCLASS: u8 = 141;
+const K_USB_BDEVICE_PROTOCOL: u8 = 142;
+const K_USB_SPEED: u8 = 143;
+const K_USB_VERSION: u8 = 144;
+const K_USB_BNUM_PORTS: u8 = 145;
+const K_USB_BUSNUM: u8 = 146;
+const K_USB_DEVNUM: u8 = 147;
+const K_USB_PORT_NUMBER: u8 = 148;
+const K_USB_UEVENT: u8 = 149;
+// System memory blocks and the single NUMA node.
+const K_DEVICES_SYSTEM_MEMORY: u8 = 150;
+const K_MEMORY_BLOCK_SIZE: u8 = 151;
+const K_MEMORY_DIR: u8 = 152;
+const K_MEMORY_ONLINE: u8 = 153;
+const K_MEMORY_STATE: u8 = 154;
+const K_MEMORY_PHYS_INDEX: u8 = 155;
+const K_DEVICES_SYSTEM_NODE: u8 = 156;
+const K_NODE_POSSIBLE: u8 = 157;
+const K_NODE_ONLINE: u8 = 158;
+const K_NODE_DIR: u8 = 159;
+const K_NODE_MEMINFO: u8 = 160;
+const K_NODE_CPULIST: u8 = 161;
+const K_NODE_CPUMAP: u8 = 162;
+const K_NODE_DISTANCE: u8 = 163;
+// Kernel identity and memory-policy attributes.
+const K_KERNEL_VERSION: u8 = 164;
+const K_KERNEL_HOSTNAME: u8 = 165;
+const K_KERNEL_MM_DIR: u8 = 166;
+const K_THP_ENABLED: u8 = 167;
+const K_THP_DEFRAG: u8 = 168;
+// Per-interface carrier state.
+const K_NET_CARRIER: u8 = 169;
+/// Root-hub device index used by the USB resolver; `usb::device_slots()` is
+/// below this, so the two ranges cannot alias.
+const USB_ROOT: u16 = 0xffff;
+const K_DEVICES_VIRTUAL_USB: u8 = 170;
+const K_KERNEL_MM_THP_DIR: u8 = 171;
+/// Linux's memory-block size (128 MiB).  This kernel has no memory hotplug,
+/// so the block size is a fixed presentation granularity.
+const MEMORY_BLOCK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// A resolved synthetic sysfs object.  `arg` is an interface/block/devtmpfs
 /// index for directory and attribute entries, zero otherwise.
@@ -365,6 +418,102 @@ fn char_major10_name(id: u8) -> Option<&'static str> {
     if d.major == 10 { Some(d.name) } else { None }
 }
 
+/// devfs id of a live ALSA node (major 116), or `None` when the HDA driver
+/// never registered one.
+fn sound_dev_by_name(name: &str) -> Option<u8> {
+    for id in 0..=u8::MAX {
+        if !char_visible_unique(id) {
+            continue;
+        }
+        if let Some(d) = devfs::info(id as u16) {
+            if d.major == 116 && d.name == name {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn sound_present() -> bool {
+    crate::hda::present() && sound_dev_by_name("controlC0").is_some()
+}
+
+/// USB sysfs device name for a controller slot into `out`, or `None` when the
+/// slot is not live.  `USB_ROOT` is the root hub ("usb1").
+fn usb_name(index: u16, out: &mut [u8; 16]) -> Option<usize> {
+    if !crate::usb::present() {
+        return None;
+    }
+    if index == USB_ROOT {
+        out[..4].copy_from_slice(b"usb1");
+        return Some(4);
+    }
+    crate::usb::device_name(index as usize, out)
+}
+
+fn usb_by_name(name: &str) -> Option<u16> {
+    if !crate::usb::present() {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    if usb_name(USB_ROOT, &mut buf).and_then(|n| core::str::from_utf8(&buf[..n]).ok()) == Some(name) {
+        return Some(USB_ROOT);
+    }
+    for i in 0..crate::usb::device_slots() {
+        if let Some(n) = usb_name(i as u16, &mut buf) {
+            if core::str::from_utf8(&buf[..n]).ok() == Some(name) {
+                return Some(i as u16);
+            }
+        }
+    }
+    None
+}
+
+fn usb_speed_mbps(speed: u8) -> u32 {
+    match speed {
+        1 => 12,
+        2 => 1,
+        3 => 480,
+        4 => 5000,
+        5 => 10000,
+        _ => 0,
+    }
+}
+
+/// Number of 128 MiB memory blocks that overlap usable RAM.  The PMM exposes
+/// `overlaps_usable` for exactly this kind of presentation query.
+fn memory_block_count() -> u32 {
+    let top = crate::pmm::max_phys();
+    if top == 0 {
+        return 0;
+    }
+    let mut n = 0u32;
+    let blocks = top.div_ceil(MEMORY_BLOCK_BYTES).min(u32::MAX as u64) as u32;
+    for i in 0..blocks {
+        let start = i as u64 * MEMORY_BLOCK_BYTES;
+        let end = start + MEMORY_BLOCK_BYTES;
+        if crate::pmm::overlaps_usable(start, end) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn memory_block_present(index: u32) -> bool {
+    let start = index as u64 * MEMORY_BLOCK_BYTES;
+    let end = start + MEMORY_BLOCK_BYTES;
+    crate::pmm::overlaps_usable(start, end)
+}
+
+fn memory_block_index(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("memory")?;
+    let n: u32 = parse_u16(digits)? as u32;
+    if !memory_block_present(n) {
+        return None;
+    }
+    Some(n)
+}
+
 fn ino_of(kind: u8, arg: u16) -> u64 {
     stable_ino(Entry::new(kind, arg))
 }
@@ -389,6 +538,7 @@ fn resolve_net(rest: &str, dir_kind: u8) -> Option<Entry> {
     let entry = match tail {
         None => Entry::new(dir_kind, iface),
         Some("address") => Entry::new(K_NET_ADDRESS, iface),
+        Some("carrier") => Entry::new(K_NET_CARRIER, iface),
         Some("operstate") => Entry::new(K_NET_OPERSTATE, iface),
         Some("ifindex") => Entry::new(K_NET_IFINDEX, iface),
         Some("type") => Entry::new(K_NET_TYPE, iface),
@@ -512,6 +662,58 @@ fn resolve_dev_block(rest: &str) -> Option<Entry> {
     Some(entry)
 }
 
+fn resolve_usb(rest: &str, dir_kind: u8) -> Option<Entry> {
+    let (name, tail) = match rest.split_once('/') {
+        Some((n, t)) => (n, Some(t)),
+        None => (rest, None),
+    };
+    let index = usb_by_name(name)?;
+    let root = index == USB_ROOT;
+    let info = if root {
+        None
+    } else {
+        Some(crate::usb::device_info(index as usize)?)
+    };
+    let entry = match tail {
+        None => Entry::new(dir_kind, index),
+        Some("idVendor") if !root => Entry::new(K_USB_ID_VENDOR, index),
+        Some("idProduct") if !root => Entry::new(K_USB_ID_PRODUCT, index),
+        Some("bDeviceClass") if !root => Entry::new(K_USB_BDEVICE_CLASS, index),
+        Some("bDeviceSubClass") if !root => Entry::new(K_USB_BDEVICE_SUBCLASS, index),
+        Some("bDeviceProtocol") if !root => Entry::new(K_USB_BDEVICE_PROTOCOL, index),
+        Some("speed") => Entry::new(K_USB_SPEED, index),
+        Some("version") if !root => Entry::new(K_USB_VERSION, index),
+        Some("bNumPorts") if root || info.map_or(false, |d| d.is_hub) => {
+            Entry::new(K_USB_BNUM_PORTS, index)
+        }
+        Some("busnum") => Entry::new(K_USB_BUSNUM, index),
+        Some("devnum") => Entry::new(K_USB_DEVNUM, index),
+        Some("port_number") => Entry::new(K_USB_PORT_NUMBER, index),
+        Some("uevent") => Entry::new(K_USB_UEVENT, index),
+        Some(_) => return None,
+    };
+    Some(entry)
+}
+
+fn resolve_memory(rest: &str) -> Option<Entry> {
+    if rest == "block_size_bytes" {
+        return Some(Entry::new(K_MEMORY_BLOCK_SIZE, 0));
+    }
+    let (name, tail) = match rest.split_once('/') {
+        Some((n, t)) => (n, Some(t)),
+        None => (rest, None),
+    };
+    let index = memory_block_index(name)?;
+    let entry = match tail {
+        None => Entry::new(K_MEMORY_DIR, index as u16),
+        Some("online") => Entry::new(K_MEMORY_ONLINE, index as u16),
+        Some("state") => Entry::new(K_MEMORY_STATE, index as u16),
+        Some("phys_index") => Entry::new(K_MEMORY_PHYS_INDEX, index as u16),
+        Some(_) => return None,
+    };
+    Some(entry)
+}
+
 fn resolve_cpu(rest: &str) -> Option<Entry> {
     let (name, tail) = match rest.split_once('/') {
         Some((n, t)) => (n, Some(t)),
@@ -580,12 +782,26 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/sys/class/misc" => return Some(dir_entry(K_CLASS_MISC, 0)),
         "/sys/class/tty" => return Some(dir_entry(K_CLASS_TTY, 0)),
         "/sys/class/input" => return Some(dir_entry(K_CLASS_INPUT, 0)),
+        "/sys/class/sound" if sound_present() => return Some(dir_entry(K_CLASS_SOUND, 0)),
+        "/sys/class/sound/card0" if sound_present() => {
+            return Some(dir_entry(K_SOUND_CARD_DIR, 0))
+        }
+        "/sys/class/sound/card0/number" if sound_present() => {
+            return Some(Entry::new(K_SOUND_CARD_NUMBER, 0))
+        }
+        "/sys/class/sound/card0/uevent" if sound_present() => {
+            return Some(Entry::new(K_SOUND_CARD_UEVENT, 0))
+        }
         "/sys/class/drm" if crate::drm::present() => return Some(dir_entry(K_CLASS_DRM, 0)),
         "/sys/block" => return Some(dir_entry(K_BLOCK, 0)),
         "/sys/bus" => return Some(dir_entry(K_BUS, 0)),
         "/sys/bus/pci" => return Some(dir_entry(K_BUS_PCI, 0)),
         "/sys/bus/pci/devices" => return Some(dir_entry(K_PCI_DEVICES, 0)),
         "/sys/bus/pci/drivers" => return Some(dir_entry(K_PCI_DRIVERS, 0)),
+        "/sys/bus/usb" if crate::usb::present() => return Some(dir_entry(K_BUS_USB, 0)),
+        "/sys/bus/usb/devices" if crate::usb::present() => {
+            return Some(dir_entry(K_USB_DEVICES, 0))
+        }
         "/sys/fs" => return Some(dir_entry(K_FS, 0)),
         "/sys/module" => return Some(dir_entry(K_MODULE, 0)),
         "/sys/power" => return Some(dir_entry(K_POWER, 0)),
@@ -593,12 +809,46 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/sys/power/disk" => return Some(Entry::new(K_POWER_DISK, 0)),
         "/sys/kernel" => return Some(dir_entry(K_KERNEL, 0)),
         "/sys/kernel/osrelease" => return Some(Entry::new(K_OSRELEASE, 0)),
+        "/sys/kernel/version" => return Some(Entry::new(K_KERNEL_VERSION, 0)),
+        "/sys/kernel/hostname" => return Some(Entry::new(K_KERNEL_HOSTNAME, 0)),
+        "/sys/kernel/mm" => return Some(dir_entry(K_KERNEL_MM_DIR, 0)),
+        "/sys/kernel/mm/transparent_hugepage" => {
+            return Some(dir_entry(K_KERNEL_MM_THP_DIR, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/enabled" => {
+            return Some(Entry::new(K_THP_ENABLED, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/defrag" => {
+            return Some(Entry::new(K_THP_DEFRAG, 0))
+        }
         "/sys/dev" => return Some(dir_entry(K_DEV, 0)),
         "/sys/dev/char" => return Some(dir_entry(K_DEV_CHAR, 0)),
         "/sys/dev/block" => return Some(dir_entry(K_DEV_BLOCK, 0)),
         "/sys/devices" => return Some(dir_entry(K_DEVICES, 0)),
         "/sys/devices/system" => return Some(dir_entry(K_DEVICES_SYSTEM, 0)),
         "/sys/devices/system/cpu" => return Some(dir_entry(K_CPU_ROOT, 0)),
+        "/sys/devices/system/memory" => return Some(dir_entry(K_DEVICES_SYSTEM_MEMORY, 0)),
+        "/sys/devices/system/memory/block_size_bytes" => {
+            return Some(Entry::new(K_MEMORY_BLOCK_SIZE, 0))
+        }
+        "/sys/devices/system/node" => return Some(dir_entry(K_DEVICES_SYSTEM_NODE, 0)),
+        "/sys/devices/system/node/possible" => {
+            return Some(Entry::new(K_NODE_POSSIBLE, 0))
+        }
+        "/sys/devices/system/node/online" => return Some(Entry::new(K_NODE_ONLINE, 0)),
+        "/sys/devices/system/node/node0" => return Some(dir_entry(K_NODE_DIR, 0)),
+        "/sys/devices/system/node/node0/meminfo" => {
+            return Some(Entry::new(K_NODE_MEMINFO, 0))
+        }
+        "/sys/devices/system/node/node0/cpulist" => {
+            return Some(Entry::new(K_NODE_CPULIST, 0))
+        }
+        "/sys/devices/system/node/node0/cpumap" => {
+            return Some(Entry::new(K_NODE_CPUMAP, 0))
+        }
+        "/sys/devices/system/node/node0/distance" => {
+            return Some(Entry::new(K_NODE_DISTANCE, 0))
+        }
         "/sys/devices/system/cpu/possible" => return Some(Entry::new(K_CPU_POSSIBLE, 0)),
         "/sys/devices/system/cpu/present" => return Some(Entry::new(K_CPU_PRESENT, 0)),
         "/sys/devices/system/cpu/online" => return Some(Entry::new(K_CPU_ONLINE, 0)),
@@ -613,13 +863,13 @@ pub fn resolve(path: &str) -> Option<Entry> {
             return Some(dir_entry(K_DEVICES_VIRTUAL_DRM, 0))
         }
         "/sys/devices/virtual/char" => return Some(dir_entry(K_DEVICES_VIRTUAL_CHAR, 0)),
+        "/sys/devices/virtual/usb" if crate::usb::present() => {
+            return Some(dir_entry(K_DEVICES_VIRTUAL_USB, 0))
+        }
         _ => {}
     }
     if let Some(rest) = path.strip_prefix("/sys/class/net/") {
         return resolve_net(rest, K_NET_IFACE_LINK);
-    }
-    if let Some(rest) = path.strip_prefix("/sys/class/drm/") {
-        return resolve_drm_card(rest, K_DRM_CARD_LINK);
     }
     if let Some(rest) = path.strip_prefix("/sys/block/") {
         return resolve_block(rest, K_BLOCK_DEV_LINK);
@@ -646,32 +896,109 @@ pub fn resolve(path: &str) -> Option<Entry> {
         return resolve_block(rest, K_BLOCK_DEV_LINK);
     }
     if let Some(rest) = path.strip_prefix("/sys/class/misc/") {
-        let id = char_by_name(rest)?;
+        let (name, tail) = match rest.split_once('/') {
+            Some((n, t)) => (n, Some(t)),
+            None => (rest, None),
+        };
+        let id = char_by_name(name)?;
         let d = devfs::info(id as u16)?;
         if d.major != 10 {
             return None;
         }
-        return Some(Entry::new(K_DEV_CHAR_LINK, id as u16));
+        let entry = match tail {
+            None => Entry::new(K_DEV_CHAR_LINK, id as u16),
+            Some("dev") => Entry::new(K_CHAR_DEV, id as u16),
+            Some("uevent") => Entry::new(K_CHAR_UEVENT, id as u16),
+            Some(_) => return None,
+        };
+        return Some(entry);
     }
     if let Some(rest) = path.strip_prefix("/sys/class/tty/") {
-        if rest != "tty" && rest != "console" && rest != "ptmx" {
+        let (name, tail) = match rest.split_once('/') {
+            Some((n, t)) => (n, Some(t)),
+            None => (rest, None),
+        };
+        if name != "tty" && name != "console" && name != "ptmx" {
             return None;
         }
-        let id = char_by_name(rest)?;
-        return Some(Entry::new(K_DEV_CHAR_LINK, id as u16));
+        let id = char_by_name(name)?;
+        let entry = match tail {
+            None => Entry::new(K_DEV_CHAR_LINK, id as u16),
+            Some("dev") => Entry::new(K_CHAR_DEV, id as u16),
+            Some("uevent") => Entry::new(K_CHAR_UEVENT, id as u16),
+            Some(_) => return None,
+        };
+        return Some(entry);
     }
     if let Some(rest) = path.strip_prefix("/sys/class/input/") {
-        if !rest.starts_with("event") {
+        let (name, tail) = match rest.split_once('/') {
+            Some((n, t)) => (n, Some(t)),
+            None => (rest, None),
+        };
+        if !name.starts_with("event") {
             return None;
         }
-        let id = char_by_name(rest)?;
-        return Some(Entry::new(K_DEV_CHAR_LINK, id as u16));
+        let id = char_by_name(name)?;
+        let entry = match tail {
+            None => Entry::new(K_DEV_CHAR_LINK, id as u16),
+            Some("dev") => Entry::new(K_CHAR_DEV, id as u16),
+            Some("uevent") => Entry::new(K_CHAR_UEVENT, id as u16),
+            Some(_) => return None,
+        };
+        return Some(entry);
     }
     if let Some(rest) = path.strip_prefix("/sys/devices/system/cpu/") {
         return resolve_cpu(rest);
     }
     if let Some(rest) = path.strip_prefix("/sys/bus/pci/devices/") {
         return resolve_pci(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/bus/usb/devices/") {
+        return resolve_usb(rest, K_USB_DEV_LINK);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/devices/virtual/usb/") {
+        return resolve_usb(rest, K_USB_DEV_DIR);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/devices/system/memory/") {
+        return resolve_memory(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/class/sound/") {
+        // The class directory and every child must agree: if the HDA driver
+        // did not register the ALSA nodes, no child path resolves.
+        if !sound_present() {
+            return None;
+        }
+        if rest == "card0" {
+            return Some(dir_entry(K_SOUND_CARD_DIR, 0));
+        }
+        let (name, tail) = match rest.split_once('/') {
+            Some((n, t)) => (n, Some(t)),
+            None => (rest, None),
+        };
+        let id = sound_dev_by_name(name)?;
+        let entry = match tail {
+            None => Entry::new(K_DEV_CHAR_LINK, id as u16),
+            Some("dev") => Entry::new(K_CHAR_DEV, id as u16),
+            Some("uevent") => Entry::new(K_CHAR_UEVENT, id as u16),
+            Some(_) => return None,
+        };
+        return Some(entry);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/class/drm/") {
+        if let Some(tail) = rest.strip_prefix("renderD128") {
+            if !crate::drm::present() {
+                return None;
+            }
+            let id = char_by_name("renderD128")?;
+            let entry = match tail {
+                "" => Entry::new(K_DEV_CHAR_LINK, id as u16),
+                "/dev" => Entry::new(K_CHAR_DEV, id as u16),
+                "/uevent" => Entry::new(K_CHAR_UEVENT, id as u16),
+                _ => return None,
+            };
+            return Some(entry);
+        }
+        return resolve_drm_card(rest, K_DRM_CARD_LINK);
     }
     if let Some(rest) = path.strip_prefix("/sys/fs/") {
         return resolve_fs_name(rest);
@@ -694,6 +1021,7 @@ pub fn is_link(e: Entry) -> bool {
             | K_DRM_CARD_LINK
             | K_DEV_CHAR_LINK
             | K_DEV_BLOCK_LINK
+            | K_USB_DEV_LINK
     )
 }
 
@@ -738,6 +1066,18 @@ pub fn is_dir(e: Entry) -> bool {
             | K_FS_NAME
             | K_MODULE
             | K_POWER
+            | K_CLASS_SOUND
+            | K_SOUND_CARD_DIR
+            | K_BUS_USB
+            | K_USB_DEVICES
+            | K_USB_DEV_DIR
+            | K_DEVICES_SYSTEM_MEMORY
+            | K_MEMORY_DIR
+            | K_DEVICES_SYSTEM_NODE
+            | K_NODE_DIR
+            | K_KERNEL_MM_DIR
+            | K_KERNEL_MM_THP_DIR
+            | K_DEVICES_VIRTUAL_USB
     ) || is_link(e)
 }
 
@@ -751,6 +1091,7 @@ pub fn follow(e: Entry) -> Entry {
         K_DRM_CARD_LINK => Entry::new(K_DRM_CARD_DIR, e.arg),
         K_DEV_CHAR_LINK => Entry::new(K_CHAR_DEV_DIR, e.arg),
         K_DEV_BLOCK_LINK => Entry::new(K_BLOCK_DEV_DIR, e.arg),
+        K_USB_DEV_LINK => Entry::new(K_USB_DEV_DIR, e.arg),
         _ => e,
     }
 }
@@ -890,6 +1231,12 @@ pub fn link_target(e: Entry, out: &mut [u8]) -> Option<usize> {
             let name = core::str::from_utf8(&nb[..n]).ok()?;
             link_target_into(out, format_args!("../../devices/virtual/block/{}", name))
         }
+        K_USB_DEV_LINK => {
+            let mut nb = [0u8; 16];
+            let n = usb_name(e.arg, &mut nb)?;
+            let name = core::str::from_utf8(&nb[..n]).ok()?;
+            link_target_into(out, format_args!("../../devices/virtual/usb/{}", name))
+        }
         _ => None,
     }
 }
@@ -989,6 +1336,14 @@ fn emit_net(e: Entry, out: &mut Sink) -> Result<(), i64> {
                 "down"
             };
             out.line(format_args!("{}\n", state));
+        }
+        K_NET_CARRIER => {
+            let carrier = if iface == IFACE_LO {
+                1
+            } else {
+                (crate::net::netinfo().link != 0) as u8
+            };
+            out.line(format_args!("{}\n", carrier));
         }
         K_NET_IFINDEX => {
             let index = if iface == IFACE_ETH {
@@ -1237,6 +1592,148 @@ fn emit_simple(e: Entry, out: &mut Sink) -> Result<(), i64> {
     }
 }
 
+fn emit_usb(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    if !crate::usb::present() {
+        return Err(ENOENT);
+    }
+    let root = e.arg == USB_ROOT;
+    let info = if root {
+        None
+    } else {
+        Some(crate::usb::device_info(e.arg as usize).ok_or(ENOENT)?)
+    };
+    match e.kind {
+        K_USB_ID_VENDOR => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:04x}\n", d.vid));
+        }
+        K_USB_ID_PRODUCT => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:04x}\n", d.pid));
+        }
+        K_USB_BDEVICE_CLASS => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:02x}\n", d.class));
+        }
+        K_USB_BDEVICE_SUBCLASS => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:02x}\n", d.subclass));
+        }
+        K_USB_BDEVICE_PROTOCOL => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:02x}\n", d.protocol));
+        }
+        K_USB_SPEED => {
+            let mbps = if root {
+                0
+            } else {
+                usb_speed_mbps(info.map(|d| d.speed).unwrap_or(0))
+            };
+            out.line(format_args!("{}\n", mbps));
+        }
+        K_USB_VERSION => {
+            let d = info.ok_or(ENOENT)?;
+            out.line(format_args!("{:x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff));
+        }
+        K_USB_BNUM_PORTS => {
+            let ports = if root {
+                crate::usb::root_ports()
+            } else {
+                info.map(|d| d.hub_ports).unwrap_or(0)
+            };
+            out.line(format_args!("{}\n", ports));
+        }
+        K_USB_BUSNUM => out.line(format_args!("1\n")),
+        K_USB_DEVNUM => {
+            let n = if root {
+                1
+            } else {
+                info.map(|d| d.slot).unwrap_or(0) as u32
+            };
+            out.line(format_args!("{}\n", n));
+        }
+        K_USB_PORT_NUMBER => {
+            let n = if root {
+                0
+            } else {
+                info.map(|d| d.port).unwrap_or(0) as u32
+            };
+            out.line(format_args!("{}\n", n));
+        }
+        K_USB_UEVENT => {
+            // Identity keys only: this kernel does not create /dev/bus/usb
+            // nodes, so a DEVNAME here would name a path that does not exist.
+            out.line(format_args!("DEVTYPE=usb_device\nBUSNUM=1\nDEVNUM={}\n", if root {
+                1
+            } else {
+                info.map(|d| d.slot).unwrap_or(0) as u32
+            }));
+            if let Some(d) = info {
+                out.line(format_args!(
+                    "PRODUCT={:x}/{:x}/{:x}\nTYPE={}/{}/{}\n",
+                    d.vid, d.pid, d.bcd_usb, d.class, d.subclass, d.protocol
+                ));
+            }
+        }
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+fn emit_memory(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    match e.kind {
+        K_MEMORY_BLOCK_SIZE => out.line(format_args!("{:x}\n", MEMORY_BLOCK_BYTES)),
+        K_MEMORY_ONLINE => out.line(format_args!("1\n")),
+        K_MEMORY_STATE => out.line(format_args!("online\n")),
+        K_MEMORY_PHYS_INDEX => out.line(format_args!("{}\n", e.arg)),
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+fn emit_node(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    match e.kind {
+        K_NODE_POSSIBLE | K_NODE_ONLINE => out.line(format_args!("0\n")),
+        K_NODE_MEMINFO => {
+            let s = crate::pmm::stats();
+            out.line(format_args!("Node 0 MemTotal:       {} kB\n", s.total / 1024));
+            out.line(format_args!("Node 0 MemFree:        {} kB\n", s.free / 1024));
+            out.line(format_args!(
+                "Node 0 MemUsed:        {} kB\n",
+                s.used / 1024
+            ));
+        }
+        K_NODE_CPULIST => {
+            let n = crate::smp::online_count().max(1);
+            if n == 1 {
+                out.line(format_args!("0\n"));
+            } else {
+                out.line(format_args!("0-{}\n", n - 1));
+            }
+        }
+        K_NODE_CPUMAP => out.line(format_args!("{:x}\n", cpu_online_mask())),
+        // Linux prints the distance from each node to every other node; a
+        // single-node system has the conventional local distance 10.
+        K_NODE_DISTANCE => out.line(format_args!("10\n")),
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+fn emit_sound(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    if !sound_present() {
+        return Err(ENOENT);
+    }
+    match e.kind {
+        K_SOUND_CARD_NUMBER => out.line(format_args!("0\n")),
+        // No hotplug event exists for a built-in codec; the file is present
+        // and empty rather than carrying an invented uevent.
+        K_SOUND_CARD_UEVENT => {}
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
 fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
         K_OSRELEASE => out.line(format_args!("{}\n", crate::KERNEL_RELEASE)),
@@ -1248,7 +1745,7 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         | K_PCI_SUBSYS_VENDOR | K_PCI_SUBSYS_DEVICE | K_PCI_IRQ => emit_pci(e, out)?,
         K_POWER_STATE | K_POWER_DISK => emit_simple(e, out)?,
         K_NET_ADDRESS | K_NET_OPERSTATE | K_NET_IFINDEX | K_NET_TYPE | K_NET_MTU
-        | K_NET_UEVENT
+        | K_NET_UEVENT | K_NET_CARRIER
         // Per-interface statistics counters (`<iface>/statistics/*`).
         | K_NET_STAT_RX_BYTES | K_NET_STAT_RX_PACKETS | K_NET_STAT_RX_ERRORS
         | K_NET_STAT_RX_DROPPED | K_NET_STAT_TX_BYTES | K_NET_STAT_TX_PACKETS
@@ -1258,6 +1755,25 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT => emit_block(e, out)?,
         K_DRM_DEV | K_DRM_UEVENT | K_DRM_CONNECTOR_STATUS => emit_drm(e, out)?,
         K_CHAR_DEV | K_CHAR_UEVENT => emit_char(e, out)?,
+        K_USB_ID_VENDOR | K_USB_ID_PRODUCT | K_USB_BDEVICE_CLASS
+        | K_USB_BDEVICE_SUBCLASS | K_USB_BDEVICE_PROTOCOL | K_USB_SPEED
+        | K_USB_VERSION | K_USB_BNUM_PORTS | K_USB_BUSNUM | K_USB_DEVNUM
+        | K_USB_PORT_NUMBER | K_USB_UEVENT => emit_usb(e, out)?,
+        K_MEMORY_BLOCK_SIZE | K_MEMORY_ONLINE | K_MEMORY_STATE
+        | K_MEMORY_PHYS_INDEX => emit_memory(e, out)?,
+        K_NODE_POSSIBLE | K_NODE_ONLINE | K_NODE_MEMINFO | K_NODE_CPULIST
+        | K_NODE_CPUMAP | K_NODE_DISTANCE => emit_node(e, out)?,
+        K_SOUND_CARD_NUMBER | K_SOUND_CARD_UEVENT => emit_sound(e, out)?,
+        K_KERNEL_VERSION => out.line(format_args!("#1 SMP PREEMPT FerrumOS\n")),
+        K_KERNEL_HOSTNAME => {
+            let mut name = [0u8; 65];
+            let n = crate::linux::initial_hostname(&mut name);
+            out.put(&name[..n]);
+            out.put(b"\n");
+        }
+        // Transparent huge pages are not implemented; Linux prints the
+        // selected option in brackets, so `[never]` is the real state.
+        K_THP_ENABLED | K_THP_DEFRAG => out.line(format_args!("always madvise [never]\n")),
         _ if is_dir(e) => return Err(EISDIR),
         _ => return Err(EINVAL),
     }
@@ -1350,6 +1866,9 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"input", ino_of(K_CLASS_INPUT, 0), 4u8);
             emit!(b"misc", ino_of(K_CLASS_MISC, 0), 4u8);
             emit!(b"net", ino_of(K_CLASS_NET, 0), 4u8);
+            if sound_present() {
+                emit!(b"sound", ino_of(K_CLASS_SOUND, 0), 4u8);
+            }
             emit!(b"tty", ino_of(K_CLASS_TTY, 0), 4u8);
         }
         K_CLASS_NET => {
@@ -1366,6 +1885,9 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         K_CLASS_DRM => {
             if crate::drm::present() {
                 emit!(b"card0", ino_of(K_DRM_CARD_LINK, 0), 10u8);
+                if let Some(id) = char_by_name("renderD128") {
+                    emit!(b"renderD128", ino_of(K_DEV_CHAR_LINK, id as u16), 10u8);
+                }
             }
         }
         K_BLOCK => {
@@ -1379,7 +1901,21 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_KERNEL => {
+            emit!(b"hostname", ino_of(K_KERNEL_HOSTNAME, 0), 8u8);
+            emit!(b"mm", ino_of(K_KERNEL_MM_DIR, 0), 4u8);
             emit!(b"osrelease", ino_of(K_OSRELEASE, 0), 8u8);
+            emit!(b"version", ino_of(K_KERNEL_VERSION, 0), 8u8);
+        }
+        K_KERNEL_MM_DIR => {
+            emit!(
+                b"transparent_hugepage",
+                ino_of(K_KERNEL_MM_THP_DIR, 0),
+                4u8
+            );
+        }
+        K_KERNEL_MM_THP_DIR => {
+            emit!(b"defrag", ino_of(K_THP_DEFRAG, 0), 8u8);
+            emit!(b"enabled", ino_of(K_THP_ENABLED, 0), 8u8);
         }
         K_DEV => {
             emit!(b"block", ino_of(K_DEV_BLOCK, 0), 4u8);
@@ -1415,6 +1951,59 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         }
         K_DEVICES_SYSTEM => {
             emit!(b"cpu", ino_of(K_CPU_ROOT, 0), 4u8);
+            emit!(b"memory", ino_of(K_DEVICES_SYSTEM_MEMORY, 0), 4u8);
+            emit!(b"node", ino_of(K_DEVICES_SYSTEM_NODE, 0), 4u8);
+        }
+        K_DEVICES_SYSTEM_MEMORY => {
+            emit!(
+                b"block_size_bytes",
+                ino_of(K_MEMORY_BLOCK_SIZE, 0),
+                8u8
+            );
+            for i in 0..memory_block_count() {
+                if !memory_block_present(i) {
+                    continue;
+                }
+                let mut nb = [0u8; 16];
+                let n = format_into(&mut nb, format_args!("memory{}", i));
+                emit!(&nb[..n], ino_of(K_MEMORY_DIR, i as u16), 4u8);
+            }
+        }
+        K_MEMORY_DIR => {
+            if !memory_block_present(e.arg as u32) {
+                return Err(ENOENT);
+            }
+            emit!(b"online", ino_of(K_MEMORY_ONLINE, e.arg), 8u8);
+            emit!(b"phys_index", ino_of(K_MEMORY_PHYS_INDEX, e.arg), 8u8);
+            emit!(b"state", ino_of(K_MEMORY_STATE, e.arg), 8u8);
+        }
+        K_DEVICES_SYSTEM_NODE => {
+            emit!(b"node0", ino_of(K_NODE_DIR, 0), 4u8);
+            emit!(b"online", ino_of(K_NODE_ONLINE, 0), 8u8);
+            emit!(b"possible", ino_of(K_NODE_POSSIBLE, 0), 8u8);
+        }
+        K_NODE_DIR => {
+            emit!(b"cpulist", ino_of(K_NODE_CPULIST, 0), 8u8);
+            emit!(b"cpumap", ino_of(K_NODE_CPUMAP, 0), 8u8);
+            emit!(b"distance", ino_of(K_NODE_DISTANCE, 0), 8u8);
+            emit!(b"meminfo", ino_of(K_NODE_MEMINFO, 0), 8u8);
+        }
+        K_CLASS_SOUND => {
+            if sound_present() {
+                emit!(b"card0", ino_of(K_SOUND_CARD_DIR, 0), 4u8);
+                for name in ["controlC0", "pcmC0D0p", "timer"] {
+                    if let Some(id) = sound_dev_by_name(name) {
+                        emit!(name.as_bytes(), ino_of(K_DEV_CHAR_LINK, id as u16), 10u8);
+                    }
+                }
+            }
+        }
+        K_SOUND_CARD_DIR => {
+            if !sound_present() {
+                return Err(ENOENT);
+            }
+            emit!(b"number", ino_of(K_SOUND_CARD_NUMBER, 0), 8u8);
+            emit!(b"uevent", ino_of(K_SOUND_CARD_UEVENT, 0), 8u8);
         }
         K_DEVICES_VIRTUAL => {
             emit!(b"block", ino_of(K_DEVICES_VIRTUAL_BLOCK, 0), 4u8);
@@ -1423,6 +2012,22 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 emit!(b"drm", ino_of(K_DEVICES_VIRTUAL_DRM, 0), 4u8);
             }
             emit!(b"net", ino_of(K_DEVICES_VIRTUAL_NET, 0), 4u8);
+            if crate::usb::present() {
+                emit!(b"usb", ino_of(K_DEVICES_VIRTUAL_USB, 0), 4u8);
+            }
+        }
+        K_DEVICES_VIRTUAL_USB => {
+            if crate::usb::present() {
+                let mut nb = [0u8; 16];
+                if let Some(n) = usb_name(USB_ROOT, &mut nb) {
+                    emit!(&nb[..n], ino_of(K_USB_DEV_DIR, USB_ROOT), 4u8);
+                }
+                for i in 0..crate::usb::device_slots() {
+                    if let Some(n) = usb_name(i as u16, &mut nb) {
+                        emit!(&nb[..n], ino_of(K_USB_DEV_DIR, i as u16), 4u8);
+                    }
+                }
+            }
         }
         K_DEVICES_VIRTUAL_NET => {
             for iface in 0..iface_count() {
@@ -1470,6 +2075,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 return Err(ENOENT);
             }
             emit!(b"address", ino_of(K_NET_ADDRESS, e.arg), 8u8);
+            emit!(b"carrier", ino_of(K_NET_CARRIER, e.arg), 8u8);
             emit!(b"ifindex", ino_of(K_NET_IFINDEX, e.arg), 8u8);
             emit!(b"mtu", ino_of(K_NET_MTU, e.arg), 8u8);
             emit!(b"operstate", ino_of(K_NET_OPERSTATE, e.arg), 8u8);
@@ -1600,6 +2206,54 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         }
         K_BUS => {
             emit!(b"pci", ino_of(K_BUS_PCI, 0), 4u8);
+            if crate::usb::present() {
+                emit!(b"usb", ino_of(K_BUS_USB, 0), 4u8);
+            }
+        }
+        K_BUS_USB => {
+            emit!(b"devices", ino_of(K_USB_DEVICES, 0), 4u8);
+        }
+        K_USB_DEVICES => {
+            if crate::usb::present() {
+                let mut nb = [0u8; 16];
+                if let Some(n) = usb_name(USB_ROOT, &mut nb) {
+                    emit!(&nb[..n], ino_of(K_USB_DEV_LINK, USB_ROOT), 10u8);
+                }
+                for i in 0..crate::usb::device_slots() {
+                    if let Some(n) = usb_name(i as u16, &mut nb) {
+                        emit!(&nb[..n], ino_of(K_USB_DEV_LINK, i as u16), 10u8);
+                    }
+                }
+            }
+        }
+        K_USB_DEV_LINK | K_USB_DEV_DIR => {
+            let root = e.arg == USB_ROOT;
+            if root {
+                // Root hub: identity is the controller's, so only the port
+                // count and bus address are exposed.
+                emit!(b"bNumPorts", ino_of(K_USB_BNUM_PORTS, e.arg), 8u8);
+                emit!(b"busnum", ino_of(K_USB_BUSNUM, e.arg), 8u8);
+                emit!(b"devnum", ino_of(K_USB_DEVNUM, e.arg), 8u8);
+                emit!(b"uevent", ino_of(K_USB_UEVENT, e.arg), 8u8);
+                return Ok((used, idx));
+            }
+            let Some(info) = crate::usb::device_info(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            if info.is_hub {
+                emit!(b"bNumPorts", ino_of(K_USB_BNUM_PORTS, e.arg), 8u8);
+            }
+            emit!(b"bDeviceClass", ino_of(K_USB_BDEVICE_CLASS, e.arg), 8u8);
+            emit!(b"bDeviceProtocol", ino_of(K_USB_BDEVICE_PROTOCOL, e.arg), 8u8);
+            emit!(b"bDeviceSubClass", ino_of(K_USB_BDEVICE_SUBCLASS, e.arg), 8u8);
+            emit!(b"busnum", ino_of(K_USB_BUSNUM, e.arg), 8u8);
+            emit!(b"devnum", ino_of(K_USB_DEVNUM, e.arg), 8u8);
+            emit!(b"idProduct", ino_of(K_USB_ID_PRODUCT, e.arg), 8u8);
+            emit!(b"idVendor", ino_of(K_USB_ID_VENDOR, e.arg), 8u8);
+            emit!(b"port_number", ino_of(K_USB_PORT_NUMBER, e.arg), 8u8);
+            emit!(b"speed", ino_of(K_USB_SPEED, e.arg), 8u8);
+            emit!(b"uevent", ino_of(K_USB_UEVENT, e.arg), 8u8);
+            emit!(b"version", ino_of(K_USB_VERSION, e.arg), 8u8);
         }
         K_BUS_PCI => {
             emit!(b"devices", ino_of(K_PCI_DEVICES, 0), 4u8);
