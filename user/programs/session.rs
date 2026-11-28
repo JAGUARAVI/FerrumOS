@@ -111,6 +111,10 @@ struct Desktop {
     compositor_socket: String,
     runtime_dir: String,
     display: String,
+    x11: bool,
+    x11_server: String,
+    x11_wm: String,
+    x11_display: String,
     hidden: bool,
     no_display: bool,
     parse_error: String,
@@ -265,8 +269,18 @@ fn parse_desktop(path: &str, data: &[u8]) -> Desktop {
             "X-Ferrum-Compositor-Socket" => d.compositor_socket = value,
             "X-Ferrum-Runtime-Dir" => d.runtime_dir = value,
             "X-Ferrum-Wayland-Display" => d.display = value,
+            "X-Ferrum-X11" => d.x11 = value.eq_ignore_ascii_case("true") || value == "1",
+            "X-Ferrum-X11-Server" => d.x11_server = value,
+            "X-Ferrum-X11-WM" => d.x11_wm = value,
+            "X-Ferrum-X11-Display" => d.x11_display = value,
             _ => {}
         }
+    }
+    if d.x11_display.is_empty() {
+        d.x11_display = ":0".to_string();
+    }
+    if d.file.contains("/xsessions/") {
+        d.x11 = true;
     }
     if !saw_entry {
         d.parse_error = "missing [Desktop Entry]".to_string();
@@ -728,6 +742,120 @@ fn set_env(list: &mut Vec<String>, key: &str, value: &str) {
     list.insert(0, s);
 }
 
+fn x11_socket_path(display: &str) -> String {
+    // Rootless Xwayland uses the abstract/local socket /tmp/.X11-unix/XN.
+    let mut digits = String::new();
+    for c in display.chars().skip_while(|c| *c != ':').skip(1) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    let mut p = String::new();
+    p.push_str("/tmp/.X11-unix/X");
+    p.push_str(&digits);
+    p
+}
+
+/// X11 session through real rootless Xwayland.  The X server is a client of
+/// the display manager's Wayland compositor; the X window manager redirects
+/// root children (Xwayland rootless surfaces do not map without one) and the
+/// session's Exec is the X11 client.  This is the same transport `make
+/// test-x11` proves, reached through the .desktop session path.
+fn start_x11_session(
+    session: &Desktop,
+    env: &[String],
+    wayland_display: &str,
+    stdin_fd: isize,
+    out_fd: isize,
+    err_fd: isize,
+) -> i32 {
+    let _ = mkdir(b"/tmp/.X11-unix");
+    let _ = chmod(b"/tmp/.X11-unix", 0o1777);
+    let mut senv: Vec<String> = Vec::new();
+    for e in env {
+        senv.push(e.clone());
+    }
+    set_env(&mut senv, "XDG_SESSION_TYPE", "x11");
+    set_env(&mut senv, "WAYLAND_DISPLAY", wayland_display);
+    set_env(&mut senv, "DISPLAY", &session.x11_display);
+    if !session.runtime_dir.is_empty() {
+        set_env(&mut senv, "XDG_RUNTIME_DIR", &session.runtime_dir);
+    }
+    let server = if session.x11_server.is_empty() {
+        "/disk/bin/x11-launch xwayland".to_string()
+    } else {
+        session.x11_server.clone()
+    };
+    let wm = if session.x11_wm.is_empty() {
+        "/disk/bin/x11-launch wm".to_string()
+    } else {
+        session.x11_wm.clone()
+    };
+    let Some(server_pid) = spawn_component(
+        "X11-SERVER",
+        &server,
+        "linux",
+        &senv,
+        stdin_fd,
+        out_fd,
+        err_fd,
+    ) else {
+        return 5;
+    };
+    let sock = x11_socket_path(&session.x11_display);
+    if !wait_socket(&sock, WAIT_MS) {
+        println!("SESSION-ERROR X11 socket {} did not appear", sock);
+        kill_and_wait(server_pid);
+        return 5;
+    }
+    println!("SESSION-X11-SERVER-READY socket={}", sock);
+    let mut wenv: Vec<String> = Vec::new();
+    for e in &senv {
+        wenv.push(e.clone());
+    }
+    set_env(&mut wenv, "DISPLAY", &session.x11_display);
+    let wm_pid = spawn_component("X11-WM", &wm, "linux", &wenv,
+                                 stdin_fd, out_fd, err_fd).unwrap_or(0);
+    // The WM must install its SubstructureRedirect before the session client
+    // maps; a short settle is enough for the local X connection.
+    sleep(900);
+    let mut cenv: Vec<String> = Vec::new();
+    for e in &senv {
+        cenv.push(e.clone());
+    }
+    set_env(&mut cenv, "DISPLAY", &session.x11_display);
+    set_env(&mut cenv, "GDK_BACKEND", "x11");
+    set_env(&mut cenv, "QT_QPA_PLATFORM", "xcb");
+    let Some(client_pid) = spawn_component(
+        "CLIENT",
+        &session.exec,
+        &session.abi,
+        &cenv,
+        stdin_fd,
+        out_fd,
+        err_fd,
+    ) else {
+        if wm_pid != 0 {
+            kill_and_wait(wm_pid);
+        }
+        kill_and_wait(server_pid);
+        return 5;
+    };
+    let code = wait(client_pid);
+    println!("SESSION-CLIENT-EXIT pid={} status={}", client_pid, code);
+    if wm_pid != 0 {
+        kill_and_wait(wm_pid);
+    }
+    kill_and_wait(server_pid);
+    println!("SESSION-DONE id={} status={}", session.id, code);
+    if code == 0 { 0 } else { 5 }
+}
+
 fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compositor: bool,
                  inherit_display: bool, parent_display: &str, runtime_dir: &str,
                  extra_env: &[String]) -> i32 {
@@ -748,13 +876,6 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     if !ok {
         println!("SESSION-UNAVAILABLE id={} reason={}", session.id, why);
         return 4;
-    }
-    if session.file.contains("/xsessions/") {
-        println!(
-            "SESSION-UNSUPPORTED id={} type=x11 missing=X11/Xorg-server,Xwayland,libX11-client-transport",
-            session.id
-        );
-        return 3;
     }
     for d in ["/tmp/home", "/tmp/cache", "/tmp/config", "/tmp/share", "/tmp/xdg"] {
         let _ = mkdir(d.as_bytes());
@@ -807,16 +928,24 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         "/run/wayland-0".to_string()
     };
     println!(
-        "SESSION-START id={} name={} type=wayland display={} abi={}",
-        session.id, quote(&session.name), display, session.abi
+        "SESSION-START id={} name={} type={} display={} abi={}",
+        session.id,
+        quote(&session.name),
+        if session.x11 { "x11" } else { "wayland" },
+        if session.x11 { &session.x11_display } else { &display },
+        session.abi
     );
     if dry_run {
         for e in &env {
-            if e.starts_with("XDG_") || e.starts_with("WAYLAND_") || e.starts_with("LD_") {
+            if e.starts_with("XDG_") || e.starts_with("WAYLAND_") || e.starts_with("LD_")
+                || e.starts_with("DISPLAY=") {
                 println!("SESSION-ENV {}", e);
             }
         }
         return 0;
+    }
+    if session.x11 {
+        return start_x11_session(session, &env, &display, -1, 1, 2);
     }
 
     // Child output goes to a file so a dynamic-loader error is recoverable

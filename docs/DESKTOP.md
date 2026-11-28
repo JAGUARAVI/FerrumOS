@@ -936,13 +936,14 @@ existing AF_UNIX/`SO_PEERCRED` support.
   GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay, or GTK/Qt
   desktop session, portal, settings daemon or accessibility bus are absent.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
-  `dm-auth`) covers greeter -> PAM -> kernel session -> logind -> desktop ->
-  logout, with an opt-in `/disk/etc/ferrum/dm.enabled` boot service and the
-  `dm` shell command.  It is one seat/output and one shared compositor; the
-  greeter and desktop are separate unprivileged clients, but the compositor
-  itself still runs as root because devtmpfs DRM nodes are 0644.  There is no
-  lock screen, VT switching, a full X11 server, remote login, multi-session
-  chooser or compositor peer-credential sandbox.  The AF_UNIX socket path is
+  `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
+  installed session -> logout, with an opt-in
+  `/disk/etc/ferrum/dm.enabled` boot service and the `dm` shell command.  It
+  is one seat/output and one shared DM compositor; the greeter and session
+  clients are unprivileged, but the parent compositor still runs as root
+  because devtmpfs DRM nodes are 0644.  There is no lock screen, VT
+  switching, a full Xorg server, remote login, concurrent multi-user
+  sessions or compositor peer-credential sandbox.  The AF_UNIX socket path is
   the only Wayland access boundary.
 * The shell is one process; its taskbar and workspaces manage only its own
   toplevels. Raise/restore are unmap/remap, not `xdg_activation`. The
@@ -958,9 +959,12 @@ existing AF_UNIX/`SO_PEERCRED` support.
 
 1. dm (root) starts one `/bin/wayland-native` compositor and an
    unprivileged `/bin/greeter` (uid 999) over an inherited AF_UNIX socketpair.
-   The greeter draws a full-output Ferrum Nocturne login card: account list,
-   masked password field, session selector (Ferrum Desktop / Ferrum Browser), Sign in
-   button and error text.  It never reads `/disk/etc/shadow`.
+   The greeter draws a full-output Ferrum Nocturne login card with a typed
+   account field, masked password field, a chooser built from the installed
+   `/usr/share/wayland-sessions/*.desktop` and `/usr/share/xsessions/*.desktop`
+   entries (honouring `Hidden`, `NoDisplay`, `Type`, `TryExec`, and an
+   executable `Exec`), a Sign in button and error text.  It never reads
+   `/disk/etc/shadow` and has no account list to enumerate users.
 2. A submit is hex-encoded on the inherited socketpair.  dm spawns
    `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
    31 MiB Argon2id work area lives in a fresh address space rather than in
@@ -972,10 +976,13 @@ existing AF_UNIX/`SO_PEERCRED` support.
    applies the account uid/gid/groups/Principal before exec'ing
    `/bin/ferrum-session`.  The launcher supplies `XDG_RUNTIME_DIR`,
    `XDG_SESSION_*`, `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM
-   environment, then execs `/bin/ferrum-desktop`.
-4. The desktop runs as the account uid in the same compositor.  Meta+Q exits;
-   dm reaps the session leader, releases the logind session and starts a
-   fresh greeter.
+   environment, then execs `/bin/session` with the selected descriptor name.
+   `/bin/session` re-parses the installed descriptor and starts its real
+   nested compositor and client (the gate uses Sway 1.9 + a GTK3 client; the
+   native desktop and browser kiosk remain the first-party paths).
+4. When the installed session exits, the session leader exits, dm reaps it,
+   releases the logind session and starts a fresh greeter.  The Sway/GTK
+   gate logs out with the session's own `q` binding.
 
 Enable it on a writable image with either:
 
@@ -989,11 +996,43 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/auth/pam_test.py`, `make test-dm`, `make test-pam`.  The QMP gate
-drives real key events (Tab, the password, Enter, Meta+Q), requires greeter
-and desktop pixels, `DM-AUTH-OK`, `DM-LOGIND-SESSION`, `loginctl` count=1
-then count=0, and a second greeter frame.  It is not a GDM/SDDM, PAM binary,
-X11, VT, lock-screen or physical-hardware claim.
+`tests/desktop/sddm_test.py`, `tests/desktop/dm_image.py`,
+`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-sddm`,
+`make test-pam`.  `make test-dm` drives the native desktop path.  The
+SDDM-class gate was run on 2026-11-28 as:
+
+```text
+python3 tests/desktop/sddm_test.py --keep
+# equivalent Make target: make test-dm-sddm
+```
+
+It reached `SDDM: PASS (typed greeter -> PAM -> kernel/logind ->
+Sway/GTK -> QMP pixels/input -> logout; build/sddm-test.log)` with
+`EXIT=0`.  The serial log records `GREETER-READY ... sessions=4 uid=999`,
+`GREETER-CANVAS`, `DM-AUTH-FAIL` for the wrong password,
+`DM-AUTH-OK user=ferrum uid=1000`, `LOGIND-SESSION-NEW id=1`,
+`SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-6/wayland-1`,
+`DE-SESSION-MAP-OK`, `DE-SESSION-BUTTON button=1`, `DE-SESSION-KEY
+keyval=99`, `DE-SESSION-KEY keyval=113` (`q`), `LOGINCTL-SESSIONS count=1`,
+`SESSION-DONE id=sway status=0`, `DM-GREETER-RESTART`, a second
+`GREETER-READY`/`GREETER-CANVAS`, and `LOGINCTL-SESSIONS count=0`.  The
+QMP captures are [the typed greeter](screenshot-dm-greeter.png),
+[the Sway 1.9 + GTK3 session](screenshot-dm-sddm-sway.png), and
+[the greeter after logout](screenshot-dm-return.png); the gate also
+checks the red/yellow/white scanout pixels programmatically.
+
+The gate requires a real Sway 1.9 + GTK3 client, QMP pointer/keyboard
+markers inside that client, `loginctl` count=1, then the session's `q`
+logout, `SESSION-DONE`, `loginctl` count=0, and a second painted greeter.
+`make test-dm` (native desktop) also passed on the same tree.  It is not
+GDM/SDDM source or binary compatibility, a VT/lock-screen
+implementation, remote login, or physical-hardware validation, and the
+installed-session payload is extracted host-side for the gate
+(`make test-de` is the in-guest package-install gate).  The kernel
+`ftruncate`-after-`fchmod(fd, 0)` rule needed by wlroots' keymap shm file
+is covered by `tests/linux/fileabi_probe.c`
+(`FILEABI-OPEN-FTRUNCATE-OK`); the DM session cannot receive keyboard
+input without it.
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

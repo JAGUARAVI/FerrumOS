@@ -27,7 +27,10 @@ static GtkWidget *drawing;
 static GtkWidget *window;
 static int draws;
 static int state;
-static int hold_seconds = 6;
+/* No implicit self-exit: the display-manager gate ends the session with its
+ * own 'q' binding.  `DE_SESSION_HOLD=N` is an explicit safety bound for the
+ * standalone DE gate's first run, not a default session lifetime. */
+static int hold_seconds = 0;
 static guint quit_timer;
 static void on_settings_clicked(GtkButton *b, gpointer data);
 

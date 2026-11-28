@@ -46,10 +46,16 @@ use crate::theme::color;
 use crate::toolkit::{Desktop, Event};
 use crate::ui::{Canvas, Rect};
 
-const MAX_USERS: usize = 8;
+const MAX_SESSIONS: usize = 16;
 const MAX_NAME: usize = 64;
 const MAX_PASS: usize = 128;
 const MAX_CTL: usize = 512;
+const SESSION_DIRS: [&[u8]; 4] = [
+    b"/disk/usr/share/wayland-sessions",
+    b"/usr/share/wayland-sessions",
+    b"/disk/usr/share/xsessions",
+    b"/usr/share/xsessions",
+];
 
 const GK_ESC: u32 = 1;
 const GK_BACKSPACE: u32 = 14;
@@ -66,43 +72,45 @@ const MOD_ALT: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
-    Users,
+    Username,
     Password,
     Session,
     Button,
 }
 
 #[derive(Clone, Copy)]
-struct User {
-    name: [u8; MAX_NAME],
-    len: usize,
-    uid: u32,
-    gid: u32,
-    home: [u8; MAX_NAME],
-    home_len: usize,
+struct SessionEntry {
+    id: [u8; MAX_NAME],
+    id_len: usize,
+    label: [u8; MAX_NAME],
+    label_len: usize,
+    x11: bool,
 }
 
-impl User {
+impl SessionEntry {
     const fn empty() -> Self {
-        User {
-            name: [0; MAX_NAME],
-            len: 0,
-            uid: 0,
-            gid: 0,
-            home: [0; MAX_NAME],
-            home_len: 0,
+        SessionEntry {
+            id: [0; MAX_NAME],
+            id_len: 0,
+            label: [0; MAX_NAME],
+            label_len: 0,
+            x11: false,
         }
     }
-    fn name(&self) -> &[u8] {
-        &self.name[..self.len]
+    fn id(&self) -> &[u8] {
+        &self.id[..self.id_len]
+    }
+    fn label(&self) -> &[u8] {
+        &self.label[..self.label_len]
     }
 }
 
 struct Greeter {
-    users: [User; MAX_USERS],
-    nusers: usize,
+    username: [u8; MAX_NAME],
+    user_len: usize,
+    sessions: [SessionEntry; MAX_SESSIONS],
+    nsessions: usize,
     selected: usize,
-    session: usize,
     focus: Focus,
     password: [u8; MAX_PASS],
     pass_len: usize,
@@ -119,11 +127,12 @@ struct Greeter {
 impl Greeter {
     fn new(width: i32, height: i32) -> Self {
         Greeter {
-            users: [User::empty(); MAX_USERS],
-            nusers: 0,
+            username: [0; MAX_NAME],
+            user_len: 0,
+            sessions: [SessionEntry::empty(); MAX_SESSIONS],
+            nsessions: 0,
             selected: 0,
-            session: 0,
-            focus: Focus::Users,
+            focus: Focus::Username,
             password: [0; MAX_PASS],
             pass_len: 0,
             error: [0; 160],
@@ -136,11 +145,43 @@ impl Greeter {
             done: false,
         }
     }
-    fn session_name(&self) -> &'static [u8] {
-        if self.session == 1 { b"browser" } else { b"desktop" }
+    fn username_bytes(&self) -> &[u8] {
+        &self.username[..self.user_len]
     }
-    fn session_label(&self) -> &'static str {
-        if self.session == 1 { "Ferrum Browser" } else { "Ferrum Desktop" }
+    fn session_entry(&self) -> Option<&SessionEntry> {
+        if self.nsessions == 0 {
+            None
+        } else {
+            Some(&self.sessions[self.selected.min(self.nsessions - 1)])
+        }
+    }
+    fn session_name(&self) -> &[u8] {
+        match self.session_entry() {
+            Some(s) => s.id(),
+            None => b"desktop",
+        }
+    }
+    fn session_label(&self) -> &[u8] {
+        match self.session_entry() {
+            Some(s) => s.label(),
+            None => b"Ferrum Desktop",
+        }
+    }
+    fn cycle_session(&mut self, back: bool) {
+        if self.nsessions == 0 {
+            return;
+        }
+        self.selected = if back {
+            (self.selected + self.nsessions - 1) % self.nsessions
+        } else {
+            (self.selected + 1) % self.nsessions
+        };
+        dlog!(
+            "GREETER-SESSION-SELECT id={} label={} n={}",
+            core::str::from_utf8(self.session_name()).unwrap_or("?"),
+            core::str::from_utf8(self.session_label()).unwrap_or("?"),
+            self.selected
+        );
     }
     fn set_error(&mut self, msg: &[u8]) {
         let n = msg.len().min(self.error.len() - 1);
@@ -155,7 +196,7 @@ impl Greeter {
 }
 
 // ---------------------------------------------------------------------------
-// passwd parser (only public fields; no shadow access)
+// installed .desktop session parser (no shadow or secret access)
 // ---------------------------------------------------------------------------
 
 fn read_file(path: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -175,74 +216,206 @@ fn read_file(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if n == 0 { None } else { Some(n) }
 }
 
-fn parse_u32(s: &[u8]) -> Option<u32> {
-    if s.is_empty() {
-        return None;
+fn path_exists(p: &[u8]) -> bool {
+    if p.is_empty() {
+        return false;
     }
-    let mut v = 0u32;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
-    }
-    Some(v)
+    // userlib stat() returns the file size (>= 0) on success, not zero.
+    stat(p) >= 0
 }
 
-fn load_users(g: &mut Greeter) {
-    let mut buf = [0u8; 4096];
-    let Some(n) = read_file(b"/disk/etc/passwd", &mut buf)
-        .or_else(|| read_file(b"/etc/passwd", &mut buf))
-    else {
-        return;
-    };
-    let mut seen = 0usize;
-    for line in buf[..n].split(|&b| b == b'\n') {
+fn find_in_path(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name[0] == b'/' {
+        return path_exists(name);
+    }
+    for dir in [b"/disk/bin/".as_slice(), b"/bin/".as_slice(),
+                b"/disk/usr/bin/".as_slice(), b"/usr/bin/".as_slice()] {
+        let mut p = [0u8; 160];
+        let n = dir.len() + name.len();
+        if n >= p.len() {
+            continue;
+        }
+        p[..dir.len()].copy_from_slice(dir);
+        p[dir.len()..n].copy_from_slice(name);
+        if path_exists(&p[..n]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut b = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\r') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+fn first_token(s: &[u8]) -> &[u8] {
+    let t = trim(s);
+    let mut end = 0usize;
+    while end < t.len() && t[end] != b' ' && t[end] != b'\t' {
+        end += 1;
+    }
+    let mut tok = &t[..end];
+    if tok.len() >= 2 && tok[0] == b'"' && tok[tok.len() - 1] == b'"' {
+        tok = &tok[1..tok.len() - 1];
+    }
+    tok
+}
+
+fn copy_label(dst: &mut [u8; MAX_NAME], src: &[u8]) -> usize {
+    let mut n = 0usize;
+    for &b in src {
+        if n >= MAX_NAME - 1 {
+            break;
+        }
+        dst[n] = if b >= 0x20 && b < 0x7f { b } else { b'?' };
+        n += 1;
+    }
+    n
+}
+
+/// Parse the freedesktop fields the greeter needs.  `id` is the file stem,
+/// exactly what `ferrum-session --session ID` expects.
+fn parse_session(id: &[u8], x11: bool, data: &[u8]) -> Option<SessionEntry> {
+    let mut name: &[u8] = b"";
+    let mut exec: &[u8] = b"";
+    let mut try_exec: &[u8] = b"";
+    let mut ty: &[u8] = b"Application";
+    let mut hidden = false;
+    let mut no_display = false;
+    let mut in_entry = false;
+    for raw in data.split(|&b| b == b'\n') {
+        let line = trim(raw);
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        let mut f = line.split(|&b| b == b':');
-        let Some(name) = f.next() else { continue };
-        let _ = f.next();
-        let Some(uid) = f.next().and_then(parse_u32) else { continue };
-        let Some(gid) = f.next().and_then(parse_u32) else { continue };
-        let _ = f.next();
-        let home = f.next().unwrap_or(b"/");
-        // Hide system accounts and root; the display manager is for normal
-        // interactive accounts.  The fallback below keeps a recovery row if
-        // the passwd file has no uid >= 1000 entry at all.
-        if uid < 1000 {
+        if line[0] == b'[' && line[line.len() - 1] == b']' {
+            in_entry = line == b"[Desktop Entry]";
             continue;
         }
-        if name.is_empty() || name.len() >= MAX_NAME || g.nusers >= MAX_USERS {
+        if !in_entry {
             continue;
         }
-        let u = &mut g.users[g.nusers];
-        u.name = [0; MAX_NAME];
-        u.name[..name.len()].copy_from_slice(name);
-        u.len = name.len();
-        u.uid = uid;
-        u.gid = gid;
-        u.home = [0; MAX_NAME];
-        let hn = home.len().min(MAX_NAME - 1);
-        u.home[..hn].copy_from_slice(&home[..hn]);
-        u.home_len = hn;
-        g.nusers += 1;
-        seen += 1;
+        let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key = trim(&line[..eq]);
+        let value = trim(&line[eq + 1..]);
+        match key {
+            b"Name" => name = value,
+            b"Exec" => exec = value,
+            b"TryExec" => try_exec = value,
+            b"Type" => ty = value,
+            b"Hidden" => hidden = value.eq_ignore_ascii_case(b"true"),
+            b"NoDisplay" => no_display = value.eq_ignore_ascii_case(b"true"),
+            _ => {}
+        }
     }
-    if g.nusers == 0 {
-        let u = &mut g.users[0];
-        *u = User::empty();
-        u.name[..6].copy_from_slice(b"ferrum");
-        u.len = 6;
-        u.uid = 1000;
-        u.gid = 1000;
-        u.home[..5].copy_from_slice(b"/home");
-        u.home_len = 5;
-        g.nusers = 1;
-        seen = 1;
+    if hidden || no_display || ty != b"Application" {
+        return None;
     }
-    let _ = seen;
+    let cmd = first_token(exec);
+    if cmd.is_empty() || !find_in_path(cmd) {
+        return None;
+    }
+    if !try_exec.is_empty() && !find_in_path(first_token(try_exec)) {
+        return None;
+    }
+    let mut s = SessionEntry::empty();
+    let n = id.len().min(MAX_NAME - 1);
+    s.id[..n].copy_from_slice(&id[..n]);
+    s.id_len = n;
+    s.label_len = copy_label(&mut s.label, if name.is_empty() { id } else { name });
+    s.x11 = x11;
+    Some(s)
+}
+
+fn scan_sessions(g: &mut Greeter) {
+    dlog!("GREETER-SCAN-START");
+    for (di, dir) in SESSION_DIRS.iter().enumerate() {
+        let x11 = di >= 2;
+        let mut ents = [Dirent::zeroed(); MAX_SESSIONS];
+        let n = readdir(dir, &mut ents);
+        dlog!("GREETER-SCAN-DIR n={} idx={}", n, di);
+        if n <= 0 {
+            continue;
+        }
+        for e in &ents[..(n as usize).min(ents.len())] {
+            let name = e.name_bytes();
+            if name.len() <= 8 || !name.ends_with(b".desktop") {
+                continue;
+            }
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let id = &name[..name.len() - 8];
+            if id.is_empty() || id.len() >= MAX_NAME || g.nsessions >= MAX_SESSIONS {
+                continue;
+            }
+            let mut p = [0u8; 160];
+            let need = dir.len() + 1 + name.len();
+            if need >= p.len() {
+                continue;
+            }
+            p[..dir.len()].copy_from_slice(dir);
+            p[dir.len()] = b'/';
+            p[dir.len() + 1..need].copy_from_slice(name);
+            let mut buf = [0u8; 4096];
+            let Some(len) = read_file(&p[..need], &mut buf) else {
+                continue;
+            };
+            // The same stem can appear in both root and /disk; the first
+            // descriptor wins (the /disk data partition is the authority).
+            if g.sessions[..g.nsessions].iter().any(|s| s.id() == id) {
+                continue;
+            }
+            dlog!("GREETER-SCAN-FILE len={}", len);
+            if let Some(s) = parse_session(id, x11, &buf[..len]) {
+                dlog!(
+                    "GREETER-SESSION-ENTRY id={} label={} type={}",
+                    core::str::from_utf8(s.id()).unwrap_or("?"),
+                    core::str::from_utf8(s.label()).unwrap_or("?"),
+                    if s.x11 { "x11" } else { "wayland" }
+                );
+                g.sessions[g.nsessions] = s;
+                g.nsessions += 1;
+            }
+        }
+    }
+    // Deterministic order by id, independent of directory sibling order.
+    let mut i = 1usize;
+    while i < g.nsessions {
+        let mut j = i;
+        while j > 0 && g.sessions[j].id() < g.sessions[j - 1].id() {
+            g.sessions.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+    if g.nsessions == 0 {
+        // Recovery row: a display manager must still be able to start the
+        // first-party session when no .desktop file is installed yet.
+        let mut s = SessionEntry::empty();
+        s.id[..6].copy_from_slice(b"desktop");
+        s.id_len = 6;
+        s.label[..14].copy_from_slice(b"Ferrum Desktop");
+        s.label_len = 14;
+        g.sessions[0] = s;
+        g.nsessions = 1;
+        dlog!("GREETER-SESSION-FALLBACK id=desktop");
+    }
+    dlog!("GREETER-SCAN-END n={}", g.nsessions);
+    dlog!("GREETER-SESSIONS count={}", g.nsessions);
 }
 
 // ---------------------------------------------------------------------------
@@ -298,17 +471,19 @@ fn ctl_read_line(fd: i32, out: &mut [u8], block: bool) -> Option<usize> {
 }
 
 fn submit(g: &mut Greeter) -> bool {
-    if g.waiting || g.nusers == 0 {
+    if g.waiting || g.user_len == 0 || g.nsessions == 0 {
+        if g.user_len == 0 {
+            g.set_error(b"enter your account name");
+        }
         return false;
     }
-    let user = g.users[g.selected];
     let mut line = [0u8; MAX_CTL];
     let mut n = 0usize;
     for &b in b"AUTH " {
         line[n] = b;
         n += 1;
     }
-    let Some(hn) = hex_encode(user.name(), &mut line[n..]) else {
+    let Some(hn) = hex_encode(g.username_bytes(), &mut line[n..]) else {
         return false;
     };
     n += hn;
@@ -321,6 +496,9 @@ fn submit(g: &mut Greeter) -> bool {
     line[n] = b' ';
     n += 1;
     for &b in g.session_name() {
+        if n + 1 >= line.len() {
+            return false;
+        }
         line[n] = b;
         n += 1;
     }
@@ -328,7 +506,7 @@ fn submit(g: &mut Greeter) -> bool {
     n += 1;
     dlog!(
         "GREETER-SUBMIT user={} session={}",
-        core::str::from_utf8(user.name()).unwrap_or("?"),
+        core::str::from_utf8(g.username_bytes()).unwrap_or("?"),
         core::str::from_utf8(g.session_name()).unwrap_or("?")
     );
     if write_all(0, &line[..n]) != n {
@@ -354,6 +532,7 @@ fn submit(g: &mut Greeter) -> bool {
     g.waiting = false;
     g.pass_len = 0;
     g.password = [0; MAX_PASS];
+    g.focus = Focus::Password;
     if let Some(rest) = r.strip_prefix(b"FAIL ") {
         let mut it = rest.splitn(2, |&b| b == b' ');
         let code = it.next().unwrap_or(b"?");
@@ -378,7 +557,7 @@ fn submit(g: &mut Greeter) -> bool {
 #[derive(Clone, Copy)]
 struct Layout {
     card: Rect,
-    users: [Rect; MAX_USERS],
+    user: Rect,
     pass: Rect,
     session: Rect,
     button: Rect,
@@ -387,19 +566,15 @@ struct Layout {
 
 fn layout(w: i32, h: i32) -> Layout {
     let cw = 760.min(w - 40).max(420);
-    let ch = 560.min(h - 40).max(380);
+    let ch = 520.min(h - 40).max(380);
     let card = Rect::new((w - cw) / 2, (h - ch) / 2, cw, ch);
-    let mut users = [Rect::empty(); MAX_USERS];
-    for i in 0..MAX_USERS {
-        users[i] = Rect::new(card.x + 36, card.y + 174 + i as i32 * 52, 300, 44);
-    }
     Layout {
         card,
-        users,
-        pass: Rect::new(card.x + 380, card.y + 174, 340, 44),
-        session: Rect::new(card.x + 380, card.y + 264, 340, 44),
-        button: Rect::new(card.x + 380, card.y + 340, 180, 48),
-        error: Rect::new(card.x + 380, card.y + 404, 340, 70),
+        user: Rect::new(card.x + 36, card.y + 174, cw - 72, 44),
+        pass: Rect::new(card.x + 36, card.y + 264, 440, 44),
+        session: Rect::new(card.x + 500, card.y + 264, cw - 536, 44),
+        button: Rect::new(card.x + cw - 216, card.y + 350, 180, 48),
+        error: Rect::new(card.x + 36, card.y + 420, cw - 72, 64),
     }
 }
 
@@ -422,12 +597,8 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
         color::BASE,
         color::MANTLE,
     );
-    c.round_rect(
-        Rect::new(w / 2 - 380, h / 2 - 260, 760, 520),
-        22,
-        color::SURFACE0,
-    );
     let l = layout(w, h);
+    c.round_rect(l.card, 22, color::SURFACE0);
     // A slim accent strip gives the card a display-manager identity.
     c.fill(Rect::new(l.card.x + 36, l.card.y + 30, 96, 3), color::ACCENT);
     c.text(l.card.x + 36, l.card.y + 48, "FERRUMOS", color::TEXT, 3);
@@ -438,53 +609,21 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
         color::SUBTEXT,
         1,
     );
-    c.text(l.card.x + 36, l.card.y + 150, "ACCOUNT", color::MUTED, 1);
-    c.text(l.card.x + 380, l.card.y + 150, "PASSWORD", color::MUTED, 1);
-    c.text(l.card.x + 380, l.card.y + 240, "SESSION", color::MUTED, 1);
+    c.text(l.card.x + 36, l.card.y + 150, "USERNAME", color::MUTED, 1);
+    c.text(l.card.x + 36, l.card.y + 240, "PASSWORD", color::MUTED, 1);
+    c.text(l.card.x + 500, l.card.y + 240, "SESSION", color::MUTED, 1);
 
-    for i in 0..g.nusers.min(MAX_USERS) {
-        let r = l.users[i];
-        let selected = i == g.selected;
-        if selected {
-            c.round_rect(r, 8, color::SURFACE2);
-            c.fill(Rect::new(r.x, r.y + 8, 4, r.h - 16), color::ACCENT);
-        } else {
-            c.round_rect(r, 8, color::SURFACE1);
-        }
-        let u = &g.users[i];
-        let name = core::str::from_utf8(u.name()).unwrap_or("?");
-        c.text(r.x + 16, r.y + 14, name, if selected { color::TEXT } else { color::SUBTEXT }, 1);
-        // The account list shows the uid; it never shows the shadow hash.
-        let mut uidbuf = [0u8; 16];
-        let mut un = 0usize;
-        let mut v = u.uid;
-        if v == 0 {
-            uidbuf[0] = b'0';
-            un = 1;
-        } else {
-            let mut tmp = [0u8; 12];
-            let mut tn = 0usize;
-            while v > 0 {
-                tmp[tn] = b'0' + (v % 10) as u8;
-                v /= 10;
-                tn += 1;
-            }
-            while tn > 0 {
-                uidbuf[un] = tmp[tn - 1];
-                un += 1;
-                tn -= 1;
-            }
-        }
+    field(c, l.user, g.focus == Focus::Username, color::MANTLE);
+    if g.user_len == 0 {
+        c.text(l.user.x + 14, l.user.y + 14, "Enter username", color::FAINT, 1);
+    } else {
         c.text(
-            r.x + r.w - 16 - (un as i32 * 8),
-            r.y + 14,
-            core::str::from_utf8(&uidbuf[..un]).unwrap_or(""),
-            color::FAINT,
+            l.user.x + 14,
+            l.user.y + 14,
+            core::str::from_utf8(g.username_bytes()).unwrap_or("?"),
+            color::TEXT,
             1,
         );
-    }
-    if g.nusers == 0 {
-        c.text(l.card.x + 36, l.card.y + 190, "no local accounts", color::RED, 1);
     }
 
     field(c, l.pass, g.focus == Focus::Password, color::MANTLE);
@@ -506,8 +645,17 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
     }
 
     field(c, l.session, g.focus == Focus::Session, color::SURFACE1);
-    c.text(l.session.x + 14, l.session.y + 14, g.session_label(), color::TEXT, 1);
-    c.text(l.session.x + l.session.w - 30, l.session.y + 14, ">", color::ACCENT, 1);
+    let label = g.session_label();
+    let show = label.len().min(16);
+    c.text(l.session.x + 14, l.session.y + 14, core::str::from_utf8(&label[..show]).unwrap_or("?"), color::TEXT, 1);
+    c.text(l.session.x + l.session.w - 20, l.session.y + 14, ">", color::ACCENT, 1);
+    if g.nsessions > 0 {
+        let mut idx = [0u8; 8];
+        idx[0] = b'0' + ((g.selected + 1) % 10) as u8;
+        idx[1] = b'/';
+        idx[2] = b'0' + (g.nsessions % 10) as u8;
+        c.text(l.session.x + l.session.w - 62, l.session.y + 14, core::str::from_utf8(&idx[..3]).unwrap_or(""), color::FAINT, 1);
+    }
 
     let btn_bg = if g.focus == Focus::Button { color::ACCENT_HI } else { color::ACCENT };
     c.round_rect(l.button, 9, btn_bg);
@@ -527,7 +675,7 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
         c.text(
             l.error.x,
             l.error.y,
-            "Tab moves focus. Enter signs in. F12 quits the greeter.",
+            "Type your account, then Tab to password. Arrows choose the session.",
             color::FAINT,
             1,
         );
@@ -562,17 +710,21 @@ fn log_layout(g: &Greeter) {
         l.card.w,
         l.card.h
     );
-    for i in 0..g.nusers.min(MAX_USERS) {
-        let r = l.users[i];
+    dlog!(
+        "GREETER-USERNAME x={} y={} w={} h={}",
+        l.user.x,
+        l.user.y,
+        l.user.w,
+        l.user.h
+    );
+    for i in 0..g.nsessions.min(MAX_SESSIONS) {
         dlog!(
-            "GREETER-USER n={} name={} uid={} x={} y={} w={} h={}",
+            "GREETER-SESSION-ENTRY n={} id={} label={} type={} selected={}",
             i,
-            core::str::from_utf8(g.users[i].name()).unwrap_or("?"),
-            g.users[i].uid,
-            r.x,
-            r.y,
-            r.w,
-            r.h
+            core::str::from_utf8(g.sessions[i].id()).unwrap_or("?"),
+            core::str::from_utf8(g.sessions[i].label()).unwrap_or("?"),
+            if g.sessions[i].x11 { "x11" } else { "wayland" },
+            if i == g.selected { 1 } else { 0 }
         );
     }
     dlog!(
@@ -638,7 +790,7 @@ fn key_ascii(key: u32, mods: u32) -> Option<u8> {
 }
 
 fn cycle_focus(g: &mut Greeter, back: bool) {
-    let order = [Focus::Users, Focus::Password, Focus::Session, Focus::Button];
+    let order = [Focus::Username, Focus::Password, Focus::Session, Focus::Button];
     let idx = order.iter().position(|&f| f == g.focus).unwrap_or(0);
     let n = order.len();
     g.focus = if back { order[(idx + n - 1) % n] } else { order[(idx + 1) % n] };
@@ -647,6 +799,12 @@ fn cycle_focus(g: &mut Greeter, back: bool) {
 fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
     match key {
         GK_TAB => {
+            if g.focus == Focus::Username {
+                dlog!(
+                    "GREETER-USERNAME value={}",
+                    core::str::from_utf8(g.username_bytes()).unwrap_or("?")
+                );
+            }
             cycle_focus(g, mods & MOD_SHIFT != 0);
             true
         }
@@ -662,15 +820,8 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
         }
         GK_UP | GK_DOWN | GK_LEFT | GK_RIGHT => {
             let up = key == GK_UP || key == GK_LEFT;
-            if g.focus == Focus::Users && g.nusers > 0 {
-                if up {
-                    g.selected = (g.selected + g.nusers - 1) % g.nusers;
-                } else {
-                    g.selected = (g.selected + 1) % g.nusers;
-                }
-                true
-            } else if g.focus == Focus::Session {
-                g.session = if up { 1 } else { 0 };
+            if g.focus == Focus::Session {
+                g.cycle_session(up);
                 true
             } else {
                 false
@@ -682,6 +833,11 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
                 g.password[g.pass_len] = 0;
                 g.clear_error();
                 true
+            } else if g.focus == Focus::Username && g.user_len > 0 {
+                g.user_len -= 1;
+                g.username[g.user_len] = 0;
+                g.clear_error();
+                true
             } else {
                 false
             }
@@ -691,11 +847,22 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
             true
         }
         _ => {
-            if g.focus == Focus::Password {
-                if let Some(ch) = key_ascii(key, mods) {
+            if let Some(ch) = key_ascii(key, mods) {
+                if g.focus == Focus::Password {
                     if g.pass_len < MAX_PASS {
                         g.password[g.pass_len] = ch;
                         g.pass_len += 1;
+                        g.clear_error();
+                        return true;
+                    }
+                } else if g.focus == Focus::Username {
+                    // Account names are a single token: keep the field
+                    // unambiguous before it is hex-encoded to dm.
+                    if (ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-' || ch == b'.')
+                        && g.user_len < MAX_NAME - 1
+                    {
+                        g.username[g.user_len] = ch;
+                        g.user_len += 1;
                         g.clear_error();
                         return true;
                     }
@@ -708,12 +875,9 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
 
 fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     let l = layout(g.width, g.height);
-    for i in 0..g.nusers.min(MAX_USERS) {
-        if l.users[i].contains(x, y) {
-            g.selected = i;
-            g.focus = Focus::Users;
-            return true;
-        }
+    if l.user.contains(x, y) {
+        g.focus = Focus::Username;
+        return true;
     }
     if l.pass.contains(x, y) {
         g.focus = Focus::Password;
@@ -721,7 +885,7 @@ fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     }
     if l.session.contains(x, y) {
         g.focus = Focus::Session;
-        g.session = if g.session == 0 { 1 } else { 0 };
+        g.cycle_session(false);
         return true;
     }
     if l.button.contains(x, y) {
@@ -803,17 +967,20 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
     };
     let mut g = Greeter::new(d.width, d.height);
-    load_users(&mut g);
+    dlog!("GREETER-BEFORE-SCAN");
+    scan_sessions(&mut g);
+    dlog!("GREETER-BEFORE-DROP");
     let gid = if drop_gid != u32::MAX { drop_gid } else { drop_uid };
     let drop_rc = drop_to(drop_uid, gid);
     if drop_uid != u32::MAX && getuid() != drop_uid && drop_rc != 0 {
         println!("ferrum-greeter: cannot drop privileges ({})", Dec(drop_rc as i64));
         return 1;
     }
+    dlog!("GREETER-AFTER-DROP");
     dlog!(
-        "GREETER-READY socket={} users={} uid={} drop_rc={}",
+        "GREETER-READY socket={} sessions={} uid={} drop_rc={}",
         core::str::from_utf8(&path[..path_len]).unwrap_or("?"),
-        g.nusers,
+        g.nsessions,
         getuid(),
         Dec(drop_rc as i64)
     );

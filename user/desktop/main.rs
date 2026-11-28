@@ -76,6 +76,16 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut path = [0u8; 108];
     let mut path_len = DEFAULT_SOCKET.len();
     path[..path_len].copy_from_slice(DEFAULT_SOCKET);
+    // A display manager sets WAYLAND_DISPLAY for the session.  Honour it so
+    // the same binary works under /run/wayland-0, the DM's greeter socket, or
+    // a nested compositor without a --socket argument in the .desktop file.
+    if let Some(v) = env_lookup(b"WAYLAND_DISPLAY") {
+        if !v.is_empty() && v.len() <= MAX_SOCKET {
+            path = [0u8; 108];
+            path[..v.len()].copy_from_slice(v);
+            path_len = v.len();
+        }
+    }
     let mut self_test = false;
 
     let mut i = 1usize;
