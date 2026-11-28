@@ -29,6 +29,15 @@ static void put(const char *k, const char *v)
     }
 }
 
+/* A display manager already chose the parent Wayland socket and X display.
+ * Only fill defaults the caller did not provide. */
+static void put_if_unset(const char *k, const char *v)
+{
+    const char *old = getenv(k);
+    if (old == NULL || old[0] == '\0')
+        put(k, v);
+}
+
 static int copy_file(const char *src, const char *dst)
 {
     char buf[65536];
@@ -111,12 +120,12 @@ int main(int argc, char **argv)
     setup_dirs();
 
     put("LD_LIBRARY_PATH", "/disk/lib:/disk/lib64");
-    put("HOME", "/tmp/home");
-    put("TMPDIR", "/tmp");
-    put("XDG_RUNTIME_DIR", "/run");
-    put("WAYLAND_DISPLAY", "/run/wayland-0");
-    put("DISPLAY", ":0");
-    put("PATH", "/disk/bin:/bin");
+    put_if_unset("HOME", "/tmp/home");
+    put_if_unset("TMPDIR", "/tmp");
+    put_if_unset("XDG_RUNTIME_DIR", "/run");
+    put_if_unset("WAYLAND_DISPLAY", "/run/wayland-0");
+    put_if_unset("DISPLAY", ":0");
+    put_if_unset("PATH", "/disk/bin:/bin");
     put("XKB_CONFIG_ROOT", "/disk/share/xkb");
     put("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
     put("LANG", "C");
