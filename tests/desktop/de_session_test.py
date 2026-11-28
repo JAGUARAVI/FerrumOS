@@ -315,16 +315,14 @@ def main() -> int:
         out("  PASS Sway compositor + GTK3 client mapped")
 
         out("== input through Sway to the GTK client")
-        s.qmp.abs(640 * 32767 // 1279, 400 * 32767 // 799)
-        time.sleep(1.0)
-        for _ in range(2):
-            s.qmp.button(True)
-            s.qmp.button(False)
-            time.sleep(0.5)
-        time.sleep(1.0)
         r_all = b""
         for _ in range(4):
-            r_all += s.serial.read_until(b"DE-SESSION-BUTTON button=1", 30)
+            s.qmp.abs(640 * 32767 // 1279, 400 * 32767 // 799)
+            time.sleep(0.6)
+            s.qmp.button(True)
+            s.qmp.button(False)
+            time.sleep(1.0)
+            r_all += s.serial.read_until(b"DE-SESSION-BUTTON button=1", 20)
             if b"DE-SESSION-BUTTON button=1" in r_all:
                 break
         # TCG serial input can arrive before the nested Sway client has
