@@ -29,6 +29,33 @@ fn path_exists(p: &[u8]) -> bool {
     true
 }
 
+fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
+    let prefix: &[u8] = b"/tmp/ferrum-dm-session/run-";
+    let mut n = prefix.len();
+    out[..n].copy_from_slice(prefix);
+    let mut v = getpid() as u64;
+    let mut digits = [0u8; 20];
+    let mut d = 0usize;
+    if v == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while v > 0 {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        if n < out.len() {
+            out[n] = digits[d];
+            n += 1;
+        }
+    }
+    n
+}
+
 fn socket_exists(p: &[u8]) -> bool {
     let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
@@ -201,7 +228,6 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         copy_env(&mut env, &mut en, b"DESKTOP_SESSION", session);
         copy_env(&mut env, &mut en, b"XDG_RUNTIME_DIR", b"/tmp/ferrum-dm-session");
         copy_env(&mut env, &mut en, b"WAYLAND_DISPLAY", &socket[..socket_len]);
-        copy_env(&mut env, &mut en, b"WAYLAND_SOCKET", &socket[..socket_len]);
         copy_env(&mut env, &mut en, b"HOME", b"/");
         copy_env(&mut env, &mut en, b"USER", b"user");
         copy_env(&mut env, &mut en, b"LOGNAME", b"user");
@@ -219,6 +245,8 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             println!("ferrum-session: /disk/bin/session missing");
             return 1;
         }
+        let mut rdir = [0u8; 128];
+        let rlen = session_runtime_dir(&mut rdir);
         let args = [
             ExecString { ptr: sessbin.as_ptr() as usize, len: sessbin.len() },
             ExecString { ptr: b"start".as_ptr() as usize, len: 5 },
@@ -226,6 +254,8 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             ExecString { ptr: b"--no-parent".as_ptr() as usize, len: 11 },
             ExecString { ptr: b"--parent-display".as_ptr() as usize, len: 16 },
             ExecString { ptr: socket.as_ptr() as usize, len: socket_len },
+            ExecString { ptr: b"--runtime-dir".as_ptr() as usize, len: 13 },
+            ExecString { ptr: rdir.as_ptr() as usize, len: rlen },
             ExecString { ptr: b"--inherit-display".as_ptr() as usize, len: 17 },
         ];
         println!(
@@ -297,7 +327,6 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     copy_env(&mut env, &mut en, b"XDG_SESSION_ID", b"");
     copy_env(&mut env, &mut en, b"XDG_RUNTIME_DIR", b"/tmp/ferrum-dm-session");
     copy_env(&mut env, &mut en, b"WAYLAND_DISPLAY", &socket[..socket_len]);
-    copy_env(&mut env, &mut en, b"WAYLAND_SOCKET", &socket[..socket_len]);
     copy_env(&mut env, &mut en, b"HOME", b"/");
     copy_env(&mut env, &mut en, b"USER", b"user");
     copy_env(&mut env, &mut en, b"LOGNAME", b"user");
