@@ -723,7 +723,9 @@ pub fn may_access_node(idx: u32, c: &crate::cred::Cred, want: u8) -> bool {
 /// reports EROFS before ownership/DAC checks.
 fn mount_writable(idx: u32) -> Result<(), Error> {
     if let Some(n) = node(idx) {
-        if n.mount_id != 0 && mount::is_read_only(n.mount_id) {
+        // Mount 0 is the memfs root; a `mount_setattr(RDONLY)` on `/` must be
+        // enforced here just like a block-backed mount.
+        if mount::is_read_only(n.mount_id) {
             return Err(Error::ReadOnly);
         }
     }
@@ -753,7 +755,7 @@ pub fn check_exec(idx: u32) -> Result<(), Error> {
         return Err(Error::Access);
     }
     if let Some(n) = node(idx) {
-        if n.mount_id != 0 && mount::is_noexec(n.mount_id) {
+        if mount::is_noexec(n.mount_id) {
             return Err(Error::Access);
         }
     }
@@ -764,7 +766,6 @@ pub fn check_exec(idx: u32) -> Result<(), Error> {
 /// the Linux/native exec paths, not to path lookup).
 pub fn node_nosuid(idx: u32) -> bool {
     node(idx)
-        .filter(|n| n.mount_id != 0)
         .map(|n| mount::is_nosuid(n.mount_id))
         .unwrap_or(false)
 }

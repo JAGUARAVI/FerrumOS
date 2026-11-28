@@ -29,6 +29,12 @@ const MAX_MSG: usize = 16;
 const MAX_MSGSIZE: usize = 8192;
 const DEFAULT_MAXMSG: usize = 10;
 const DEFAULT_MSGSIZE: usize = 8192;
+
+/// POSIX message-queue limits enforced by this implementation.  Exposed so
+/// `/proc/sys/fs/mqueue/*` reports the values `mq_open`/`mq_send` really use.
+pub fn limits() -> (usize, usize, usize) {
+    (MAX_QUEUES, MAX_MSG, MAX_MSGSIZE)
+}
 const MQ_PRIO_MAX: u32 = 32768;
 
 const O_ACCMODE: u32 = 0o3;

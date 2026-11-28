@@ -4626,6 +4626,129 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed)
 }
 
+/// Read-only snapshot of one enumerated USB device, for the synthetic sysfs
+/// layer.  `index` is the controller's device slot (0..MAX_DEVS); the root hub
+/// is represented by the sysfs layer itself because it has no `UsbDev` entry.
+#[derive(Clone, Copy)]
+pub struct DevInfo {
+    pub slot: u8,
+    pub port: u8,
+    pub tier: u8,
+    pub speed: u8,
+    pub bcd_usb: u16,
+    pub vid: u16,
+    pub pid: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub is_hub: bool,
+    pub hub_ports: u8,
+    pub config_value: u8,
+    pub iface: u8,
+}
+
+pub fn device_info(index: usize) -> Option<DevInfo> {
+    if !present() || index >= MAX_DEVS {
+        return None;
+    }
+    let c = unsafe { &*core::ptr::addr_of!(CTRL) };
+    let d = c.devices[index];
+    if !d.used {
+        return None;
+    }
+    Some(DevInfo {
+        slot: d.slot,
+        port: d.port,
+        tier: d.tier,
+        speed: d.speed,
+        bcd_usb: d.bcd_usb,
+        vid: d.vid,
+        pid: d.pid,
+        class: d.class,
+        subclass: d.subclass,
+        protocol: d.protocol,
+        is_hub: d.is_hub,
+        hub_ports: d.hub_ports,
+        config_value: d.config_value,
+        iface: d.iface,
+    })
+}
+
+pub fn device_slots() -> usize {
+    MAX_DEVS
+}
+
+/// Number of root ports on the xHCI controller (the root hub's `bNumPorts`).
+pub fn root_ports() -> u8 {
+    if !present() {
+        return 0;
+    }
+    unsafe { (*core::ptr::addr_of!(CTRL)).max_ports }
+}
+
+/// Linux's sysfs device name for an enumerated device: `1-<rootport>` at tier
+/// one, and `parent.<downstream-port>` behind a hub.  The parent chain is the
+/// real topology recorded during enumeration.
+pub fn device_name(index: usize, out: &mut [u8]) -> Option<usize> {
+    if !present() || index >= MAX_DEVS {
+        return None;
+    }
+    let c = unsafe { &*core::ptr::addr_of!(CTRL) };
+    if !c.devices[index].used {
+        return None;
+    }
+    let mut tmp = [0u8; 64];
+    let n = unsafe { name_into(&*core::ptr::addr_of!(CTRL), index, &mut tmp, 0) }?;
+    let n = n.min(out.len());
+    out[..n].copy_from_slice(&tmp[..n]);
+    Some(n)
+}
+
+/// Recursive path builder.  `depth` is a hard recursion bound (the controller
+/// admits at most 7 tiers, and the table is fixed), so a corrupt parent link
+/// cannot loop forever.
+unsafe fn name_into(c: &Controller, index: usize, out: &mut [u8; 64], depth: u8) -> Option<usize> {
+    if depth > 7 || index >= MAX_DEVS {
+        return None;
+    }
+    let d = c.devices[index];
+    if !d.used {
+        return None;
+    }
+    if d.parent == ROOT_PARENT {
+        return Some(format_into(out, format_args!("1-{}", d.port)));
+    }
+    let n = name_into(c, d.parent as usize, out, depth + 1)?;
+    let mut tail = [0u8; 8];
+    let t = format_into(&mut tail, format_args!(".{}", d.parent_port));
+    if n + t > out.len() {
+        return None;
+    }
+    out[n..n + t].copy_from_slice(&tail[..t]);
+    Some(n + t)
+}
+
+/// Format into a fixed byte buffer without allocating (the kernel has no
+/// `format!`).
+fn format_into(out: &mut [u8], args: core::fmt::Arguments) -> usize {
+    struct W<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+    impl core::fmt::Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let room = self.buf.len().saturating_sub(self.len);
+            let n = room.min(s.len());
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    let mut w = W { buf: out, len: 0 };
+    let _ = core::fmt::write(&mut w, args);
+    w.len
+}
+
 /// True while an enumerated HID interface of `kind` exists.  Used by the
 /// devtmpfs/evdev layer to decide whether `/dev/input/eventN` should appear;
 /// hotplug therefore changes future `open` results but not an existing node.
