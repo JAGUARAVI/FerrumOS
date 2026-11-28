@@ -526,11 +526,32 @@ impl Fs2 {
         )
     }
 
+fn ffs2_op_name(op: u8) -> &'static str {
+    match op {
+        1 => "replace",
+        2 => "write",
+        3 => "truncate",
+        4 => "create",
+        5 => "symlink",
+        6 => "link",
+        7 => "link_inode",
+        8 => "set_meta",
+        9 => "xattr_set",
+        10 => "xattr_remove",
+        11 => "set_times",
+        12 => "remove",
+        13 => "rename",
+        14 => "snapshot_create",
+        15 => "snapshot_delete",
+        _ => "sync",
+    }
+}
+
     /// Run a mutation and commit it as one transaction.  On a pre-publication
     /// error the on-disk image is still the previous generation, so the writer
     /// state is reloaded from the published roots; after an I/O error during
     /// commit the mount refuses further writes.
-    fn with_writer<R, F>(&mut self, f: F) -> Result<R, Error>
+    fn with_writer<R, F>(&mut self, op: u8, f: F) -> Result<R, Error>
     where
         F: FnOnce(&mut Ffs2Writer, &mut Ffs2Dev) -> ffs2_rw::WResult<R>,
     {
@@ -554,7 +575,13 @@ impl Fs2 {
                     Ok(value)
                 }
                 Err(e) => {
-                    crate::kprintln!("ffs2: commit failed: {:?}", e);
+                    crate::kprintln!(
+                        "ffs2: commit failed: {:?} op={} ({}) step={} iter={} cs={} val={}",
+                        e, op, Self::ffs2_op_name(op),
+                        ffs2_rw::commit::commit_step(),
+                        ffs2_rw::commit::commit_iter(),
+                        ffs2_rw::commit::checksum_site(),
+                        ffs2_rw::state::validate_site());
                     let mapped = map_werror(e);
                     if e == WError::Io || e == WError::Corrupt {
                         // A failure after the first superblock byte could be
@@ -591,16 +618,16 @@ impl Fs2 {
 
     /// Replace a regular file's contents at offset 0 (VFS `write_file`).
     pub fn replace_file(&mut self, ino: u64, data: &[u8]) -> Result<(), Error> {
-        self.with_writer(|w, dev| w.replace(dev, ino, data))
+        self.with_writer(1, |w, dev| w.replace(dev, ino, data))
     }
 
     /// Write at an arbitrary offset, preserving bytes outside the range.
     pub fn write_at(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.with_writer(|w, dev| w.write(dev, ino, offset, data))
+        self.with_writer(2, |w, dev| w.write(dev, ino, offset, data))
     }
 
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), Error> {
-        self.with_writer(|w, dev| w.truncate(dev, ino, size))
+        self.with_writer(3, |w, dev| w.truncate(dev, ino, size))
     }
 
     pub fn create_entry(
@@ -612,7 +639,7 @@ impl Fs2 {
         uid: u32,
         gid: u32,
     ) -> Result<u64, Error> {
-        self.with_writer(|w, _dev| {
+        self.with_writer(4, |w, _dev| {
             // Linux default-ACL inheritance: when the parent has a default
             // ACL, the child's access ACL is that ACL clamped by the requested
             // mode, and a new directory also inherits the default ACL. This is
@@ -653,7 +680,7 @@ impl Fs2 {
         if target.len() >= crate::vfs::PATH_MAX {
             return Err(Error::NameTooLong);
         }
-        self.with_writer(|w, dev| {
+        self.with_writer(5, |w, dev| {
             let ino = w.symlink_meta(parent, name, target, mode, uid, gid)?;
             if target.len() > ffs2_core::inode::MAX_INLINE {
                 w.write(dev, ino, 0, target)?;
@@ -670,7 +697,7 @@ impl Fs2 {
         dst_parent: u64,
         dst_name: &[u8],
     ) -> Result<(), Error> {
-        self.with_writer(|w, _dev| {
+        self.with_writer(6, |w, _dev| {
             let ent = w.lookup_name(src_parent, src_name)?.ok_or(WError::NotFound)?;
             w.link_meta(dst_parent, dst_name, ent.ino)
         })
@@ -679,7 +706,7 @@ impl Fs2 {
     /// Add a hard link by inode id (`linkat` with AT_SYMLINK_FOLLOW resolves
     /// the source to an already-open inode before this call).
     pub fn link_inode(&mut self, dst_parent: u64, dst_name: &[u8], ino: u64) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.link_meta(dst_parent, dst_name, ino))
+        self.with_writer(7, |w, _dev| w.link_meta(dst_parent, dst_name, ino))
     }
 
     /// Change permission bits and ownership.  The writer rebuilds the inode
@@ -688,7 +715,7 @@ impl Fs2 {
     /// ACL is present, its user/group/other class (and mask) is updated with
     /// the mode in the same transaction, matching Linux `posix_acl_chmod`.
     pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> Result<(), Error> {
-        self.with_writer(|w, _dev| {
+        self.with_writer(8, |w, _dev| {
             let acl = acl_access_get(w, ino)?;
             w.set_meta(ino, mode, uid, gid)?;
             if let Some(acl) = acl {
@@ -816,11 +843,11 @@ impl Fs2 {
         value: &[u8],
         flags: u32,
     ) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.xattr_set(ino, namespace, name, value, flags))
+        self.with_writer(9, |w, _dev| w.xattr_set(ino, namespace, name, value, flags))
     }
 
     pub fn xattr_remove(&mut self, ino: u64, namespace: u8, name: &[u8]) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.xattr_remove(ino, namespace, name))
+        self.with_writer(10, |w, _dev| w.xattr_remove(ino, namespace, name))
     }
 
     /// Set atime/mtime (nanoseconds, `None` preserves the field) and stamp
@@ -833,11 +860,11 @@ impl Fs2 {
         atime_ns: Option<i64>,
         mtime_ns: Option<i64>,
     ) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.set_times(ino, atime_ns, mtime_ns))
+        self.with_writer(11, |w, _dev| w.set_times(ino, atime_ns, mtime_ns))
     }
 
     pub fn remove_entry(&mut self, parent: u64, name: &[u8]) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.remove(parent, name))
+        self.with_writer(12, |w, _dev| w.remove(parent, name))
     }
 
     /// Rename a file or directory within this FFS2 mount.
@@ -848,18 +875,18 @@ impl Fs2 {
         dst_parent: u64,
         dst_name: &[u8],
     ) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.rename(src_parent, src_name, dst_parent, dst_name))
+        self.with_writer(13, |w, _dev| w.rename(src_parent, src_name, dst_parent, dst_name))
     }
 
     /// Create a snapshot record.  The next commit publishes it; unchanged data
     /// and metadata blocks are pinned rather than copied.
     pub fn snapshot_create(&mut self, label: &[u8]) -> Result<SnapshotRecord, Error> {
-        self.with_writer(|w, dev| w.snapshot_create(dev, label))
+        self.with_writer(14, |w, dev| w.snapshot_create(dev, label))
     }
 
     /// Delete a snapshot by label and sweep blocks only it retained.
     pub fn snapshot_delete(&mut self, label: &[u8]) -> Result<u64, Error> {
-        self.with_writer(|w, dev| w.snapshot_delete(dev, label))
+        self.with_writer(15, |w, dev| w.snapshot_delete(dev, label))
     }
 
     /// List snapshots.  A writable mount uses the live writer state; a
@@ -900,7 +927,7 @@ impl Fs2 {
     /// Push any pending dirty state.  Operations already commit one
     /// transaction each; this exists for the mount-table sync path.
     pub fn sync(&mut self) -> Result<(), Error> {
-        self.with_writer(|_w, _dev| Ok(()))
+        self.with_writer(16, |_w, _dev| Ok(()))
     }
 
     pub fn total_blocks(&self) -> u64 {

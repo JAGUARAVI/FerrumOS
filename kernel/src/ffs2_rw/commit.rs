@@ -11,7 +11,7 @@
 //! are not allocatable until the commit barrier has returned.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
@@ -34,6 +34,16 @@ use super::{crash_point, CrashStage, WError, WResult};
 /// counted).  The hot path must not print a line per commit: at 115200 baud a
 /// single `ffs2: commit ...` line costs ~7 ms of the very latency it reports.
 pub const SLOW_COMMIT_MS: u64 = 250;
+
+/// Last high-level commit step, so a failed commit names the phase that
+/// rejected the transaction instead of only "Corrupt".
+pub static COMMIT_STEP: AtomicU32 = AtomicU32::new(0);
+pub static COMMIT_ITER: AtomicU32 = AtomicU32::new(0);
+pub static CHECKSUM_SITE: AtomicU32 = AtomicU32::new(0);
+
+pub fn commit_step() -> u32 { COMMIT_STEP.load(Ordering::Relaxed) }
+pub fn commit_iter() -> u32 { COMMIT_ITER.load(Ordering::Relaxed) }
+pub fn checksum_site() -> u32 { CHECKSUM_SITE.load(Ordering::Relaxed) }
 
 /// Per-boot commit telemetry.  Read by diagnostics and by the write-path
 /// benchmark; no per-commit console output.
@@ -70,12 +80,14 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         });
     }
     let started = crate::pit::tsc();
-    state.validate_light()?;
+    COMMIT_STEP.store(1, Ordering::Relaxed);
+    if let Err(e) = state.validate_light() { return Err(e); }
     if state.live_free() == 0 {
         return Err(WError::NoSpace);
     }
     let generation = state.commit_generation()?;
     let seed = state.seed();
+    COMMIT_STEP.store(2, Ordering::Relaxed);
     if state
         .free
         .merged_range_count(&state.pending_free)
@@ -91,6 +103,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     };
 
     // 1. Data barrier.
+    COMMIT_STEP.store(3, Ordering::Relaxed);
     crash_point(CrashStage::PreData, generation, state.sb.sequence);
     dev.flush().map_err(|_| WError::Io)?;
     crash_point(CrashStage::PostDataFlush, generation, state.sb.sequence);
@@ -109,6 +122,12 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         if sorted.is_empty() {
             continue;
         }
+        COMMIT_STEP.store(match id {
+            TREE_INODE => 4,
+            TREE_EXTENT => 5,
+            TREE_DIRECTORY => 6,
+            _ => 4,
+        }, Ordering::Relaxed);
         let mut ops = StateOps {
             state,
             allocated: 0,
@@ -126,7 +145,9 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         }
     }
 
-    // 3. Xattr tree (tree 4) is optional. A first xattr builds it from the
+    // 3. Xattr tree (tree 4) is optional.
+    COMMIT_STEP.store(7, Ordering::Relaxed);
+    // A first xattr builds it from the
     // whole in-memory item set; later changes path-copy it. Removing the last
     // xattr frees its nodes and drops the root entry.
     let xattr_changes = state.xattr_changes()?;
@@ -186,7 +207,9 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         state.tree_blocks.insert(TREE_XATTR, blocks);
     }
 
-    // 4. Snapshot tree (tree 8) is path-copied like the other live trees.  The
+    // 4. Snapshot tree (tree 8) is path-copied like the other live trees.
+    COMMIT_STEP.store(8, Ordering::Relaxed);
+    // The
     // first snapshot builds the tree from the dirty record set.  When the last
     // record is deleted the tree and its root-tree entry are removed together
     // with the old nodes so an empty snapshot tree does not linger.
@@ -248,7 +271,9 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         state.tree_blocks.insert(TREE_SNAPSHOT, blocks);
     }
 
-    // 4. Free the old nodes of every tree still rebuilt from scratch.  The
+    // 4. Free the old nodes of every tree still rebuilt from scratch.
+    COMMIT_STEP.store(9, Ordering::Relaxed);
+    // The
     //    checksum tree is now path-copied, so its replaced nodes are freed by
     //    `apply_changes` (through `StateOps::free_node`) instead.
     for id in [TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
@@ -259,6 +284,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     }
 
     // 4b. Recompute the packed checksum item list for the dirty windows, then
+    COMMIT_STEP.store(10, Ordering::Relaxed);
     //     either path-copy only the leaves whose key/value changed or rebuild
     //     the tree from scratch for a large change.  A 1-byte write on a
     //     99k-block volume changes one checksum window out of ~6k; rebuilding
@@ -347,6 +373,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     //    per iteration, and ran an extra post-loop pass.
     let mut ref_blocks: Vec<u64> = Vec::new();
     let mut free_blocks_vec: Vec<u64> = Vec::new();
+    COMMIT_STEP.store(11, Ordering::Relaxed);
     let mut ref_items: Option<Vec<Item>> = None;
     let mut ref_items_rev = u64::MAX;
     let mut ref_nodes = 0usize;
@@ -354,7 +381,20 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     let mut free_items_rev = u64::MAX;
     let mut free_nodes = 0usize;
     let mut converged = false;
-    for _ in 0..64 {
+    for iter in 0..64 {
+        COMMIT_ITER.store(iter, Ordering::Relaxed);
+        if iter >= 60 {
+            crate::kprintln!(
+                "ffs2: fixpoint iter={} ref={}/{} items={} free={}/{} items={}",
+                iter,
+                ref_nodes,
+                ref_blocks.len(),
+                ref_items.as_ref().map(|v| v.len()).unwrap_or(0),
+                free_nodes,
+                free_blocks_vec.len(),
+                free_items.as_ref().map(|v| v.len()).unwrap_or(0)
+            );
+        }
         if ref_items_rev != state.refs_rev {
             let items = refcount_items(&state.ref_runs)?;
             ref_nodes = tree::required_nodes(&items)?;
@@ -415,6 +455,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     state.roots.checksum = cs_root;
 
     // 7. Rebuild the root tree with every tree's new root/generation.
+    COMMIT_STEP.store(12, Ordering::Relaxed);
     let mut root_entries: Vec<Item> = Vec::new();
     for id in REQUIRED_TREES {
         let root = state.roots.get(id).ok_or(WError::Corrupt)?;
@@ -461,6 +502,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     )?;
 
     // 8. Metadata barrier, then publish the next superblock generation.
+    COMMIT_STEP.store(13, Ordering::Relaxed);
     dev.flush().map_err(|_| WError::Io)?;
     crash_point(CrashStage::PostMetaFlush, generation, state.sb.sequence);
     let mut sb = state.sb;
@@ -500,7 +542,8 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     state.free.merge(&state.pending_free);
     state.pending_free = FreeSpaceMap::new();
     state.clear_dirty();
-    state.validate_light()?;
+    COMMIT_STEP.store(14, Ordering::Relaxed);
+    if let Err(e) = state.validate_light() { return Err(e); }
     stats.free_blocks = state.live_free();
     stats.latency_ms = if crate::pit::tsc_hz() > 0 {
         crate::pit::tsc()
@@ -545,13 +588,22 @@ fn adjust_meta(
     stats: &mut CommitStats,
 ) -> WResult<()> {
     while blocks.len() < target {
-        let b = state.alloc_meta_one()?;
-        stats.meta_allocated += 1;
-        blocks.push(b);
+        // Reserve the delta as one contiguous run.  One-by-one BestFit
+        // allocations consumed singleton free extents, which changed the
+        // free-tree item count and made the coupled fixed point flip between
+        // one and three nodes forever on a profile-fragmented volume.
+        let need = target - blocks.len();
+        let got = state.alloc_meta(need as u64)?;
+        stats.meta_allocated += got.len() as u64;
+        blocks.extend(got);
     }
     while blocks.len() > target {
-        let b = blocks.pop().ok_or(WError::Corrupt)?;
-        state.release_meta(b)?;
+        let extra = blocks.len() - target;
+        let start = blocks.len() - extra;
+        for b in blocks[start..].iter().copied() {
+            state.release_meta(b)?;
+        }
+        blocks.truncate(start);
     }
     Ok(())
 }
@@ -638,11 +690,13 @@ where
             first
         };
         if start < LOW_RESERVED_BLOCKS || start + CHECKSUM_BLOCKS as u64 > backup_start {
+            CHECKSUM_SITE.store(1, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
         let mut crcs = [0u32; CHECKSUM_BLOCKS];
         let mut bitmap = 0u16;
         if first < start || first >= start + CHECKSUM_BLOCKS as u64 {
+            CHECKSUM_SITE.store(2, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
         let bit = (first - start) as usize;
@@ -650,6 +704,7 @@ where
         bitmap |= 1 << bit;
         while let Some(&(&b, &crc)) = iter.peek() {
             if b < start {
+                CHECKSUM_SITE.store(3, Ordering::Relaxed);
                 return Err(WError::Corrupt);
             }
             if b >= start + CHECKSUM_BLOCKS as u64 {
@@ -661,6 +716,7 @@ where
             iter.next();
         }
         if bitmap == 0 {
+            CHECKSUM_SITE.store(4, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
         let item = ChecksumItem::new(start, bitmap, crcs)?;
@@ -800,6 +856,49 @@ fn local_checksum_update(state: &mut Writer) -> WResult<Option<Vec<Change>>> {
             }
             _ => ranges.push((lo, hi)),
         }
+    }
+
+    // Window starts are not 16-block aligned, so the repacked tail of a range
+    // can extend past the next published window start and absorb its first
+    // key(s).  Keep `hi` correct by extending it until the last recomputed
+    // window ends at or before the next kept window start; when that crosses
+    // a later cluster range, merge it and repack.  Without this, a dirty
+    // block that shifts a window left leaves the next published window (and
+    // its keys) in place: two overlapping windows, or a freed block whose
+    // stale checksum entry survives.
+    let mut i = 0usize;
+    while i < ranges.len() {
+        let lo = ranges[i].0;
+        let mut hi = ranges[i].1;
+        loop {
+            let items = checksum_windows(state.checksums.range(lo..hi), backup_start)?;
+            let tail_end = match items.last() {
+                Some(last) => checksum_item_start(&last.0)?
+                    .checked_add(CHECKSUM_BLOCKS as u64)
+                    .ok_or(WError::Corrupt)?,
+                None => break,
+            };
+            let next = match first_start_ge(&state.published_checksums, hi)? {
+                Some(next) if tail_end > next => next,
+                _ => break,
+            };
+            let after = match first_start_ge(&state.published_checksums, next + 1)? {
+                Some(after) => after,
+                None => backup_start,
+            };
+            // The next published start is strictly greater than `next`, so
+            // `after > hi`; refuse to spin if that invariant ever breaks.
+            if after <= hi {
+                return Ok(None);
+            }
+            hi = after;
+            while i + 1 < ranges.len() && ranges[i + 1].0 <= hi {
+                hi = hi.max(ranges[i + 1].1);
+                ranges.remove(i + 1);
+            }
+        }
+        ranges[i].1 = hi;
+        i += 1;
     }
 
     let mut changes: Vec<Change> = Vec::new();

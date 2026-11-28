@@ -20,6 +20,12 @@ pub enum AllocPolicy {
     BestFit,
     /// Lowest-address free extent that can satisfy the request.
     FirstFit,
+    /// Largest free extent that can satisfy the request.  Metadata
+    /// reservations use this: carving from a large extent keeps the free
+    /// extent count (and therefore the free-tree node target) stable, while
+    /// BestFit consumes singleton extents and can make the reservation fixed
+    /// point oscillate across a leaf-capacity boundary.
+    LargestFit,
 }
 
 pub fn group_of(block: u64) -> u32 {
@@ -120,6 +126,13 @@ impl FreeSpaceMap {
                         }
                     }
                     AllocPolicy::FirstFit => Some((bs, bl)),
+                    AllocPolicy::LargestFit => {
+                        if len > bl || (len == bl && start < bs) {
+                            Some((start, len))
+                        } else {
+                            Some((bs, bl))
+                        }
+                    }
                 },
             };
             if policy == AllocPolicy::FirstFit {
