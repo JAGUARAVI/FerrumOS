@@ -8,6 +8,7 @@
 //! and the directory node that hosts it so `umount` can restore that node.
 
 use crate::block::{self, VolumeDevice};
+use crate::exfat::{self, Exfat};
 use crate::ext4::{self, Ext4};
 use crate::fat32::{self, Fat32, FileId};
 use crate::ffs2::Fs2;
@@ -40,6 +41,11 @@ pub enum FsKind {
     /// is accepted only for an unjournaled volume whose checksum scheme the
     /// driver can maintain.
     Ext4,
+    /// exFAT (cluster heap + allocation bitmap + up-case table; see
+    /// `exfat.rs`).  Writable mounts maintain the bitmap, FAT, entry-set
+    /// checksums and the volume dirty flag; TexFAT and dirty volumes are
+    /// refused for write.
+    Exfat,
 }
 
 impl FsKind {
@@ -50,6 +56,7 @@ impl FsKind {
             FsKind::FerrumFs2 => "ferrumfs2",
             FsKind::Devtmpfs => "devtmpfs",
             FsKind::Ext4 => "ext4",
+            FsKind::Exfat => "exfat",
         }
     }
 }
@@ -163,6 +170,26 @@ impl From<ext4::MountError> for Error {
     }
 }
 
+impl From<exfat::Error> for Error {
+    fn from(e: exfat::Error) -> Self {
+        match e {
+            exfat::Error::Io => Error::Io,
+            exfat::Error::BadBpb | exfat::Error::Corrupt => Error::Corrupt,
+            exfat::Error::Unsupported => Error::Unsupported,
+            exfat::Error::NotFound => Error::NotFound,
+            exfat::Error::Exists => Error::Exists,
+            exfat::Error::NotDirectory => Error::NotDirectory,
+            exfat::Error::IsDirectory => Error::IsDirectory,
+            exfat::Error::NoSpace => Error::NoSpace,
+            exfat::Error::ReadOnly | exfat::Error::Dirty => Error::ReadOnly,
+            exfat::Error::InvalidName => Error::InvalidName,
+            exfat::Error::NameTooLong => Error::NameTooLong,
+            exfat::Error::NotEmpty => Error::NotEmpty,
+            exfat::Error::TooLarge => Error::TooLarge,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct StatInfo {
     pub id: u64,
@@ -271,6 +298,7 @@ impl FsKind {
             FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
             FsKind::Devtmpfs => 0x6465_7674,  // "devt"
             FsKind::Ext4 => 0x0000_EF53,      // EXT2_SUPER_MAGIC
+            FsKind::Exfat => 0x2011_BAB0,     // EXFAT_SUPER_MAGIC
         }
     }
 }
@@ -313,6 +341,7 @@ enum FsImpl {
     Fat(Fat32),
     Ffs2(Fs2),
     Ext(Ext4),
+    Exfat(Exfat),
 }
 
 struct Mount {
@@ -474,6 +503,21 @@ fn detect(volume: usize) -> Result<Detection, Error> {
     if &b[0..8] == b"FFS2\r\n\0\0" {
         return Ok(Detection { kind: FsKind::FerrumFs2, fat_kind: None });
     }
+    // exFAT advertises `EXFAT   ` at offset 3.  Its probe reads and checks the
+    // full 11-sector boot region (including the checksum) and the backup
+    // region, so auto-detection never claims a volume `Exfat::mount` refuses.
+    // A rejected exFAT boot region is remembered so the bare `mount` form can
+    // report the driver's own reason instead of a generic "unsupported".
+    let mut exfat_refusal = None;
+    if &b[3..11] == b"EXFAT   " {
+        match exfat::probe_volume(volume, ss, v.sectors) {
+            exfat::Probe::Mountable => {
+                return Ok(Detection { kind: FsKind::Exfat, fat_kind: None })
+            }
+            exfat::Probe::Rejected(e) => exfat_refusal = Some(Error::from(e)),
+            exfat::Probe::NotExfat => {}
+        }
+    }
     // The FAT driver's own BPB parser decides the width (FAT12/FAT16/FAT32
     // from the computed cluster count, not the BS_FilSysType label) and
     // rejects a geometry it would not mount.  `FsKind::Fat32` is the FAT
@@ -502,7 +546,9 @@ fn detect(volume: usize) -> Result<Detection, Error> {
             return Ok(Detection { kind: FsKind::Ext4, fat_kind: None });
         }
     }
-    Err(fat_refusal.unwrap_or(Error::Unsupported))
+    Err(exfat_refusal
+        .or(fat_refusal)
+        .unwrap_or(Error::Unsupported))
 }
 
 fn fat_id(id: FileId) -> u64 {
@@ -557,6 +603,48 @@ fn fill_entry_ext(e: &ext4::Entry) -> EntryInfo {
     };
     info.name[..n].copy_from_slice(&e.name[..n]);
     info
+}
+
+/// exFAT ids pack `(parent first cluster, parent NoFatChain, primary entry
+/// offset)`.  The offset is 31 bits so the NoFatChain bit fits without
+/// overflowing the 64-bit mount id.
+fn exfat_id(id: exfat::FileId) -> u64 {
+    ((id.dir as u64) << 32)
+        | ((id.dir_nofat as u64) << 31)
+        | (id.off as u64 & 0x7FFF_FFFF)
+}
+
+fn from_exfat_id(id: u64) -> exfat::FileId {
+    exfat::FileId {
+        dir: (id >> 32) as u32,
+        dir_nofat: (id >> 31) & 1 != 0,
+        off: (id as u32) & 0x7FFF_FFFF,
+    }
+}
+
+/// Convert an exFAT UTF-16 name to the VFS's byte string.  A name that does
+/// not fit `NAME_BUF` is reported as `NameTooLong` rather than truncated; the
+/// listing callback in `list` skips such entries and `lookup` refuses them.
+fn exfat_name_bytes(e: &exfat::Entry, out: &mut [u8; NAME_BUF]) -> Result<usize, Error> {
+    let n = exfat::utf16_name_to_utf8(&e.name[..e.name_len as usize], out)
+        .map_err(Error::from)?;
+    Ok(n)
+}
+
+fn fill_entry_exfat(e: &exfat::Entry) -> Result<EntryInfo, Error> {
+    let mut name = [0u8; NAME_BUF];
+    let n = exfat_name_bytes(e, &mut name)?;
+    Ok(EntryInfo {
+        id: exfat_id(e.id),
+        name,
+        name_len: n as u16,
+        is_dir: e.is_dir(),
+        size: e.data_length,
+        mtime: exfat::entry_mtime(e),
+        mode: if e.is_dir() { 0o040755 } else { 0o100644 },
+        uid: 0,
+        gid: 0,
+    })
 }
 
 fn now_datetime() -> Option<(u16, u8, u8, u8, u8, u8)> {
@@ -767,6 +855,11 @@ pub fn create_flagged(
                     return Err(Error::Corrupt);
                 }
                 (FsImpl::Ext(fs), root_id.0 as u64)
+            }
+            FsKind::Exfat => {
+                let fs = Exfat::mount(dev, effective_rw)?;
+                let root = exfat_id(fs.root_id());
+                (FsImpl::Exfat(fs), root)
             }
             FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
         };
@@ -1086,6 +1179,7 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Ffs2(fs) => fs.sync()?,
                     FsImpl::Ext(fs) => fs.unmount().map_err(Error::from)?,
+                    FsImpl::Exfat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::None => {}
                 }
             }
@@ -1116,6 +1210,7 @@ pub fn summary(mount: u8) -> Option<Summary> {
                 fs.free_blocks() * fs.block_size() as u64,
                 fs.total_blocks() * fs.block_size() as u64,
             ),
+            FsImpl::Exfat(fs) => (fs.free_bytes(), fs.total_bytes()),
             FsImpl::None => (0, 0),
         };
         Some(Summary {
@@ -1154,6 +1249,11 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
                 fs.block_size(),
                 fs.total_blocks(),
                 fs.free_blocks(),
+            ),
+            FsImpl::Exfat(fs) => (
+                fs.cluster_size(),
+                fs.cluster_count() as u64,
+                fs.free_clusters() as u64,
             ),
             FsImpl::None => (4096u32, 0, 0),
         };
@@ -1268,6 +1368,22 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     nlink: (st.nlink as u32).max(1),
                 })
             }
+            FsImpl::Exfat(fs) => {
+                let e = fs.stat(from_exfat_id(id)).map_err(Error::from)?;
+                Ok(StatInfo {
+                    id,
+                    is_dir: e.is_dir(),
+                    size: e.data_length,
+                    atime: exfat::entry_atime(&e),
+                    mtime: exfat::entry_mtime(&e),
+                    ctime: exfat::entry_ctime(&e),
+                    mode: if e.is_dir() { 0o040755 } else { 0o100644 },
+                    uid: 0,
+                    gid: 0,
+                    blocks: 0,
+                    nlink: 1,
+                })
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1308,6 +1424,12 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                 info.name[..n].copy_from_slice(&name[..n]);
                 Ok(info)
             }
+            FsImpl::Exfat(fs) => {
+                let e = fs
+                    .lookup(from_exfat_id(dir), name)
+                    .map_err(Error::from)?;
+                fill_entry_exfat(&e)
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1329,6 +1451,9 @@ pub fn read_at(mount: u8, id: u64, offset: u64, out: &mut [u8]) -> Result<usize,
             }
             FsImpl::Ffs2(fs) => fs.read_at(id, offset, out),
             FsImpl::Ext(fs) => fs.read_at(ext4_id(id)?, offset, out).map_err(Error::from),
+            FsImpl::Exfat(fs) => fs
+                .read_at(from_exfat_id(id), offset, out)
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1359,6 +1484,7 @@ pub fn read_link(mount: u8, id: u64, out: &mut [u8]) -> Result<usize, Error> {
                 fs.read_link(ext4_id(id)?, out).map_err(Error::from)
             }
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1387,6 +1513,12 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
                 fs.truncate(ext4_id(id)?, 0)?;
                 fs.write_at(ext4_id(id)?, 0, data)?;
             }
+            FsImpl::Exfat(fs) => {
+                fs.truncate_to(from_exfat_id(id), 0).map_err(Error::from)?;
+                fs.write_at(from_exfat_id(id), 0, data)
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1402,7 +1534,7 @@ pub fn supports_write_at(mount: u8) -> bool {
         match mnt_get(mount as usize) {
             Some(m) if m.used => matches!(
                 m.fs,
-                FsImpl::Ffs2(_) | FsImpl::Ext(_) | FsImpl::Fat(_)
+                FsImpl::Ffs2(_) | FsImpl::Ext(_) | FsImpl::Fat(_) | FsImpl::Exfat(_)
             ),
             _ => false,
         }
@@ -1430,6 +1562,11 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
                 fs.write_at(from_fat_id(id), offset, data)?;
                 fs.sync()?;
             }
+            FsImpl::Exfat(fs) => {
+                fs.write_at(from_exfat_id(id), offset, data)
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1452,6 +1589,11 @@ pub fn truncate_file(mount: u8, id: u64, size: u64) -> Result<(), Error> {
             FsImpl::Fat(fs) => {
                 fs.truncate_to(from_fat_id(id), size)?;
                 fs.sync()?;
+            }
+            FsImpl::Exfat(fs) => {
+                fs.truncate_to(from_exfat_id(id), size)
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
             }
             FsImpl::None => return Err(Error::NotMounted),
         }
@@ -1574,6 +1716,16 @@ pub fn create_entry(
                     .map_err(Error::from)?;
                 Ok(id.0 as u64)
             }
+            FsImpl::Exfat(fs) => {
+                let id = if is_dir {
+                    fs.create_dir(from_exfat_id(parent), name)
+                } else {
+                    fs.create_file(from_exfat_id(parent), name)
+                }
+                .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+                Ok(exfat_id(id))
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1603,6 +1755,7 @@ pub fn create_symlink(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.symlink_entry(parent, name, target, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::Ext(fs) => {
                 let id = fs
                     .symlink(ext4_id(parent)?, name, target, uid, gid)
@@ -1634,6 +1787,7 @@ pub fn hard_link(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.link_inode(dst_parent, dst_name, src_id),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::Ext(fs) => fs
                 .link(ext4_id(dst_parent)?, dst_name, ext4_id(src_id)?)
                 .map_err(Error::from),
@@ -1657,6 +1811,7 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::Ext(fs) => fs
                 .set_meta(ext4_id(id)?, mode, uid, gid)
                 .map_err(Error::from),
@@ -1687,6 +1842,7 @@ pub fn xattr_get(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_get(id, namespace, name, out),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             // ext2/3/4 xattrs live in inode/file-ACL blocks this driver does
             // not decode; reading them would be a guess, so report absent.
             FsImpl::Ext(_) => Ok(None),
@@ -1730,6 +1886,7 @@ where
                 Ok(n)
             }
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::Ext(_) => Ok(0),
             FsImpl::None => Err(Error::NotMounted),
         }
@@ -1760,7 +1917,7 @@ pub fn xattr_set(
             FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
             // ext4 xattrs are stored in inode/file-ACL blocks this driver
             // does not encode; a setxattr must say so, not pretend.
-            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) | FsImpl::Ext(_) | FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1779,7 +1936,7 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
-            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) | FsImpl::Ext(_) | FsImpl::Exfat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1828,6 +1985,11 @@ pub fn set_times(
                 let mt = mtime.resolve(now).map(|s| s.min(u32::MAX as u64) as u32);
                 fs.set_times(ext4_id(id)?, a, mt).map_err(Error::from)
             }
+            FsImpl::Exfat(fs) => {
+                fs.set_times(from_exfat_id(id), atime.resolve(now), mtime.resolve(now))
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1849,6 +2011,11 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                 fs.sync().map_err(Error::from)?;
             }
             FsImpl::Ffs2(fs) => fs.remove_entry(parent, name)?,
+            FsImpl::Exfat(fs) => {
+                fs.unlink(from_exfat_id(parent), name)
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
             FsImpl::Ext(fs) => {
                 // The VFS uses one remove entry point for both unlink(2) and
                 // rmdir(2); the ext4 driver picks the right operation from the
@@ -1906,6 +2073,16 @@ pub fn rename(
                     dst_name,
                 )
                 .map_err(Error::from)?,
+            FsImpl::Exfat(fs) => {
+                fs.rename(
+                    from_exfat_id(src_parent),
+                    src_name,
+                    from_exfat_id(dst_parent),
+                    dst_name,
+                )
+                .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1958,6 +2135,23 @@ where
             FsImpl::Ext(fs) => fs
                 .list(ext4_id(dir)?, |e| cb(&fill_entry_ext(e)))
                 .map_err(Error::from),
+            FsImpl::Exfat(fs) => {
+                let mut err = None;
+                fs.list(from_exfat_id(dir), |e| {
+                    match fill_entry_exfat(e) {
+                        Ok(info) => cb(&info),
+                        // A UTF-8 encoding longer than the VFS name buffer is
+                        // skipped and reported, never truncated to a name that
+                        // could then be opened as a different file.
+                        Err(x) => err = Some(x),
+                    }
+                })
+                .map_err(Error::from)?;
+                match err {
+                    Some(x) => Err(x),
+                    None => Ok(()),
+                }
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1974,6 +2168,9 @@ pub fn dir_is_empty(mount: u8, dir: u64) -> Result<bool, Error> {
             FsImpl::Fat(fs) => fs.dir_is_empty(from_fat_id(dir)).map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.dir_is_empty(dir),
             FsImpl::Ext(fs) => fs.dir_is_empty(ext4_id(dir)?).map_err(Error::from),
+            FsImpl::Exfat(fs) => fs
+                .dir_is_empty(from_exfat_id(dir))
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1993,6 +2190,7 @@ pub fn sync(mount: u8) -> Result<(), Error> {
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.sync(),
             FsImpl::Ext(fs) => fs.sync().map_err(Error::from),
+            FsImpl::Exfat(fs) => fs.sync().map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }

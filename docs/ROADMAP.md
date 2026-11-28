@@ -180,8 +180,14 @@ prototypes and recommended this order:
 - FAT12/FAT16/32 share one mutator set: the width-aware FAT writer, the
   fixed-root slot writer for FAT12/16, partial writes, FSInfo and the clean
   shutdown bit are implemented and the FAT12/16 write gate is the evidence
-  (T110).  exFAT, non-ASCII LFN creation and full crash consistency remain
-  absent.  Bare `mount` auto-detect recognises all three widths.
+  (T110).  Non-ASCII LFN creation and full crash consistency remain absent.
+  Bare `mount` auto-detect recognises all three widths.
+- exFAT read/write M1 is implemented (`kernel/src/exfat.rs`): boot-region and
+  backup checksums, allocation bitmap, up-case table, UTF-16 names,
+  `NoFatChain` and FAT chains, VDL zero fill, create/write/append/truncate/
+  unlink/mkdir/rmdir/rename and the volume dirty flag.  TexFAT, 4Kn fixtures,
+  crash consistency beyond the dirty flag, POSIX metadata and physical media
+  remain absent; see `docs/FILESYSTEM.md` §10b and `make test-exfat`.
 - ext2/ext3/ext4 are read/write only for unjournaled volumes with `metadata_csum`
   (CRC32C) or no checksum.  Journal replay/commit, crc16 `uninit_bg`, htree
   maintenance beyond linearizing a depth-0 tree, xattrs/ACLs, quotas, fsck/repair

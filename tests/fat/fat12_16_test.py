@@ -372,10 +372,12 @@ def build_mbr4k(out: str, parts: list[tuple[str, int]]) -> dict:
     return {"disk_lbas": disk_lbas, "parts": entries}
 
 
-# A minimal exFAT boot sector.  exFAT writes a 53-byte boot sector with an
-# "EXFAT   " OEM name and deliberately *no* 0x55AA signature at 510, so it can
-# never be mistaken for FAT12/16/32.  `mkfs.exfat` is not installed on every
-# host, so the fields are written here directly.
+# A minimal exFAT-shaped boot sector.  exFAT writes an "EXFAT   " OEM name
+# and 0x55AA at 510, so the FAT driver must reject it by name before parsing a
+# BPB.  The image has no boot checksum sector, backup boot region or root
+# metadata, so the exFAT driver refuses it by name too; this fixture proves
+# neither driver claims a malformed volume.  `mkfs.exfat` is not installed on
+# every host, so the fields are written here directly.
 def make_exfat(path: str) -> None:
     total = 4096                      # 2 MiB of 512-byte LPBs
     fat_off = 24
@@ -1035,16 +1037,19 @@ def run_autodetect_boot(res: Result, mode: str, disk: str, images: dict,
         cmd(res, q, "cat /mnt/a32/AUTO.TXT", ["bare-autodetect-rw"])
         res.ok(f"{mode}/auto: FAT32 auto-detected read-write and kept rw")
 
-        # 6) exFAT must be refused, never claimed.
+        # 6) exFAT must be refused, never claimed by the FAT driver.  The
+        # fixture is exFAT-shaped but incomplete (no boot checksum/backup/root
+        # metadata), so the exFAT driver refuses it by name; a bare mount must
+        # report that reason rather than a bogus FAT BPB or a successful mount.
         cmd(res, q, "mkdir /mnt/aex", ["mkdir:"])
         out = cmd(res, q, "mount ahci5 /mnt/aex ro", timeout=240)
         if "on /mnt/aex" in out:
             res.fail(f"{mode}/auto: exFAT volume was mounted: {out[-700:]}")
-        elif "Unsupported" not in out:
-            res.fail(f"{mode}/auto: exFAT refusal did not say Unsupported: "
+        elif "exfat:" not in out and "Unsupported" not in out:
+            res.fail(f"{mode}/auto: exFAT refusal did not name exFAT/Unsupported: "
                      f"{out[-700:]}")
         else:
-            res.ok(f"{mode}/auto: exFAT refused as Unsupported, not FAT")
+            res.ok(f"{mode}/auto: exFAT-shaped volume refused by the exFAT driver, not FAT")
         cmd(res, q, "mounts", ["/mnt/a12", "/mnt/a16", "/mnt/a32"],
             reject=["/mnt/aex", "/mnt/a12rw"])
 
