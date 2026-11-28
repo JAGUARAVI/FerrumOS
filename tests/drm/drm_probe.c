@@ -192,6 +192,82 @@ static uint32_t paint_color(int x, int y, uint32_t w, uint32_t h) {
     return 0x00ffffffu;     /* white */
 }
 
+static int read_text(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = 0;
+    return (int)n;
+}
+
+/* The DRM node's sysfs device topology is what libdrm/Xwayland walk to bind
+   the render node to its PCI function.  Every path here is derived from the
+   live PCI configuration, not a synthetic class alias. */
+static int check_sysfs_drm(uint32_t w, uint32_t h) {
+    struct stat st;
+    char buf[512], path[256];
+    if (stat("/sys/class/drm/card0/device", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "DRM-FAIL sysfs card0/device not a dir errno=%d\n", errno);
+        return 1;
+    }
+    if (read_text("/sys/class/drm/card0/device/uevent", buf, sizeof(buf)) <= 0 ||
+        strstr(buf, "PCI_ID=1AF4:") == NULL ||
+        strstr(buf, "PCI_SLOT_NAME=") == NULL) {
+        fprintf(stderr, "DRM-FAIL sysfs device uevent '%s'\n", buf);
+        return 1;
+    }
+    ssize_t n = readlink("/sys/dev/char/226:0/device/subsystem", buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        fprintf(stderr, "DRM-FAIL sysfs subsystem readlink errno=%d\n", errno);
+        return 1;
+    }
+    buf[n] = 0;
+    if (strcmp(buf, "/sys/bus/pci") != 0) {
+        fprintf(stderr, "DRM-FAIL sysfs subsystem '%s'\n", buf);
+        return 1;
+    }
+    if (stat("/sys/dev/char/226:0/device/drm/card0", &st) != 0 ||
+        !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "DRM-FAIL sysfs device/drm/card0 errno=%d\n", errno);
+        return 1;
+    }
+    if (read_text("/sys/dev/char/226:0/device/drm/card0/dev", buf, sizeof(buf)) <= 0 ||
+        strcmp(buf, "226:0\n") != 0) {
+        fprintf(stderr, "DRM-FAIL sysfs card dev '%s'\n", buf);
+        return 1;
+    }
+    if (read_text("/sys/dev/char/226:128/device/drm/renderD128/dev", buf,
+                  sizeof(buf)) <= 0 ||
+        strcmp(buf, "226:128\n") != 0) {
+        fprintf(stderr, "DRM-FAIL sysfs render dev '%s'\n", buf);
+        return 1;
+    }
+    snprintf(path, sizeof(path), "/sys/class/drm/card0/card0-Virtual-1/modes");
+    snprintf(buf, sizeof(buf), "%ux%u\n", w, h);
+    {
+        char got[128];
+        if (read_text(path, got, sizeof(got)) <= 0 || strcmp(got, buf) != 0) {
+            fprintf(stderr, "DRM-FAIL sysfs modes '%s' want '%s'\n", got, buf);
+            return 1;
+        }
+    }
+    if (read_text("/sys/class/drm/card0/card0-Virtual-1/enabled", buf,
+                  sizeof(buf)) <= 0 ||
+        strcmp(buf, "enabled\n") != 0) {
+        fprintf(stderr, "DRM-FAIL sysfs connector enabled '%s'\n", buf);
+        return 1;
+    }
+    if (stat("/sys/class/drm/renderD128", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "DRM-FAIL sysfs renderD128 class entry errno=%d\n", errno);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int absent = argc > 1 && strcmp(argv[1], "--absent") == 0;
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -319,6 +395,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("DRM-MODE %ux%u\n", mode.hdisplay, mode.vdisplay);
+    if (check_sysfs_drm(mode.hdisplay, mode.vdisplay) == 0)
+        printf("DRM-SYSFS-OK card0=226:0 renderD128=226:128 modes=%ux%u\n",
+               mode.hdisplay, mode.vdisplay);
+    else
+        failures++;
     fflush(stdout);
 
     struct drm_mode_get_encoder enc;

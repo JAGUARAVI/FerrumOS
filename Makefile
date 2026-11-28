@@ -637,8 +637,8 @@ test-linux: $(BIOS_IMG) ffs2-tools
 
 # Focused /proc and /sys live-invariant gate.  The same probe runs inside
 # `make test-linux`; this target skips the other ABI probes while iterating.
-test-procsys: $(BIOS_IMG) ffs2-tools hostfs
-	@echo "== /proc and /sys live-invariant gate (BIOS, Linux ABI)"
+test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
 
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with

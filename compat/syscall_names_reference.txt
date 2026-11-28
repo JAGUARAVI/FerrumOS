@@ -1,6 +1,6 @@
-# Linux 6.13 x86_64 syscall_64.tbl (common + 64), names only.
-# Source: https://raw.githubusercontent.com/torvalds/linux/v6.13/arch/x86/entry/syscalls/syscall_64.tbl
-# sha256: a25d490b97e98fa2ad7912f229555e1c8f0e5ba70960f508ae4c324b2439aa04
+# Linux 7.3 x86_64 syscall names (x64 table, extension of 6.13).
+# Source: https://syscall.sh/x64 (Linux 7.3), verified 2026-11-28.
+# 336 uprobe and 467..472 are the additions after the 6.13 snapshot.
 # Format: <nr> <name>
 0 read
 1 write
@@ -338,6 +338,7 @@
 333 io_pgetevents
 334 rseq
 335 uretprobe
+336 uprobe
 424 pidfd_send_signal
 425 io_uring_setup
 426 io_uring_enter
@@ -381,3 +382,9 @@
 464 getxattrat
 465 listxattrat
 466 removexattrat
+467 open_tree_attr
+468 file_getattr
+469 file_setattr
+470 listns
+471 rseq_slice_yield
+472 fchroot

@@ -722,6 +722,7 @@ static int check_block_views(void) {
 
 static int check_sysfs_cpu(void) {
     char buf[256];
+    struct stat st;
     if (read_all("/sys/devices/system/cpu/possible", buf, sizeof(buf)) <= 0)
         return fail("syscpu: possible read errno=%d", errno);
     if (buf[0] != '0')
@@ -740,6 +741,37 @@ static int check_sysfs_cpu(void) {
         return fail("syscpu: cpu0 online=%s", buf);
     if (read_all("/sys/devices/system/cpu/cpu0/topology/core_id", buf, sizeof(buf)) <= 0)
         return fail("syscpu: core_id errno=%d", errno);
+    if (read_all("/sys/devices/system/cpu/cpu0/topology/core_cpus", buf, sizeof(buf)) <= 0)
+        return fail("syscpu: core_cpus errno=%d", errno);
+    unsigned long long core_cpus = strtoull(buf, NULL, 16);
+    if ((core_cpus & 1ull) == 0)
+        return fail("syscpu: core_cpus=%s missing cpu0", buf);
+    if (read_all("/sys/devices/system/cpu/cpu0/topology/core_cpus_list", buf, sizeof(buf)) <= 0)
+        return fail("syscpu: core_cpus_list errno=%d", errno);
+    if (buf[0] != '0')
+        return fail("syscpu: core_cpus_list='%s'", buf);
+    /* CPUID leaf 4 is optional: a CPU model without deterministic-cache
+       information (QEMU TCG's `-cpu max` is one) has no cache directory on
+       Linux either.  When the kernel publishes it, its values must be real. */
+    if (stat("/sys/devices/system/cpu/cpu0/cache/index0", &st) == 0) {
+        if (!S_ISDIR(st.st_mode))
+            return fail("syscpu: cache/index0 is not a dir");
+        if (read_all("/sys/devices/system/cpu/cpu0/cache/index0/size", buf,
+                     sizeof(buf)) <= 0)
+            return fail("syscpu: cache/index0/size errno=%d", errno);
+        if (strchr(buf, 'K') == NULL || strtoul(buf, NULL, 10) == 0)
+            return fail("syscpu: cache size='%s'", buf);
+        if (read_all("/sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_map",
+                     buf, sizeof(buf)) <= 0)
+            return fail("syscpu: cache shared_cpu_map errno=%d", errno);
+        if ((strtoull(buf, NULL, 16) & 1ull) == 0)
+            return fail("syscpu: cache shared_cpu_map='%s' missing cpu0", buf);
+        printf("PROCSYS-SYSCACHE-OK\n");
+    } else if (errno == ENOENT) {
+        printf("PROCSYS-SYSCACHE-SKIP\n");
+    } else {
+        return fail("syscpu: cache stat errno=%d", errno);
+    }
     if (read_all("/sys/devices/system/cpu/kernel_max", buf, sizeof(buf)) <= 0)
         return fail("syscpu: kernel_max errno=%d", errno);
     printf("PROCSYS-SYSCPU-OK online=%s kernel_max=%s\n",
@@ -795,6 +827,18 @@ static int check_sysfs_misc(void) {
         return fail("sysfs: power/state should be empty, got '%s'", buf);
     if (!dir_has("/sys/class/tty", "console"))
         return fail("sysfs: class/tty/console missing");
+    if (read_all("/sys/class/net/lo/addr_len", buf, sizeof(buf)) <= 0 ||
+        atoi(buf) != 6)
+        return fail("sysfs: lo addr_len='%s' errno=%d", buf, errno);
+    if (read_all("/sys/class/net/lo/broadcast", buf, sizeof(buf)) <= 0 ||
+        strncmp(buf, "00:00:00:00:00:00", 17) != 0)
+        return fail("sysfs: lo broadcast='%s'", buf);
+    if (read_all("/sys/class/net/lo/flags", buf, sizeof(buf)) <= 0 ||
+        strtoul(buf, NULL, 0) != 0x9)
+        return fail("sysfs: lo flags='%s' want 0x9", buf);
+    if (read_all("/sys/class/net/lo/carrier_changes", buf, sizeof(buf)) <= 0 ||
+        atoi(buf) != 0)
+        return fail("sysfs: lo carrier_changes='%s'", buf);
     struct utsname u;
     if (uname(&u) != 0)
         return fail("sysfs: uname errno=%d", errno);
@@ -1348,6 +1392,220 @@ static int check_sysfs_extra(void) {
 /* ------------------------------------------------------------------ */
 /* Lifetime and negative lookups                                     */
 /* ------------------------------------------------------------------ */
+/* auxv/personality/oom_score_adj/comm and their lifetimes           */
+/* ------------------------------------------------------------------ */
+
+#ifndef ADDR_NO_RANDOMIZE
+#define ADDR_NO_RANDOMIZE 0x00040000
+#endif
+#ifndef SYS_personality
+#define SYS_personality 135
+#endif
+
+static int write_all_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = write(fd, text, strlen(text));
+    int e = errno;
+    close(fd);
+    errno = e;
+    return (int)n;
+}
+
+static int check_task_files(void) {
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    char *buf = malloc(4096);
+    if (!buf)
+        return fail("taskfiles: no memory");
+
+    /* Linux modes: auxv/io/environ/personality are 0400, comm and
+       oom_score_adj are 0644, status is 0444. */
+    if (stat("/proc/self/status", &st) != 0 || (st.st_mode & 0777) != 0444)
+        fail("taskfiles: status mode %o", st.st_mode & 0777);
+    if (stat("/proc/self/auxv", &st) != 0 || (st.st_mode & 0777) != 0400)
+        fail("taskfiles: auxv mode %o errno=%d", st.st_mode & 0777, errno);
+    if (stat("/proc/self/io", &st) != 0 || (st.st_mode & 0777) != 0400)
+        fail("taskfiles: io mode %o errno=%d", st.st_mode & 0777, errno);
+    if (stat("/proc/self/environ", &st) != 0 || (st.st_mode & 0777) != 0400)
+        fail("taskfiles: environ mode %o", st.st_mode & 0777);
+    if (stat("/proc/self/personality", &st) != 0 ||
+        (st.st_mode & 0777) != 0400)
+        fail("taskfiles: personality mode %o", st.st_mode & 0777);
+    if (stat("/proc/self/comm", &st) != 0 || (st.st_mode & 0777) != 0644)
+        fail("taskfiles: comm mode %o", st.st_mode & 0777);
+    if (stat("/proc/self/oom_score_adj", &st) != 0 ||
+        (st.st_mode & 0777) != 0644)
+        fail("taskfiles: oom_score_adj mode %o", st.st_mode & 0777);
+
+    /* auxv must be the real initial vector: 16-byte pairs terminated by
+       AT_NULL, AT_PAGESZ=4096 and AT_CLKTCK=100. */
+    ssize_t n = read_all("/proc/self/auxv", buf, 4096);
+    if (n <= 0 || (n % 16) != 0)
+        fail("taskfiles: auxv read n=%zd errno=%d", n, errno);
+    int saw_pagesz = 0, saw_clktck = 0, saw_null = 0;
+    for (ssize_t off = 0; off + 16 <= n; off += 16) {
+        unsigned long long k = 0, v = 0;
+        memcpy(&k, buf + off, 8);
+        memcpy(&v, buf + off + 8, 8);
+        if (k == 6 && v == 4096)
+            saw_pagesz = 1;
+        if (k == 17 && v == 100)
+            saw_clktck = 1;
+        if (k == 0) {
+            saw_null = 1;
+            break;
+        }
+    }
+    if (!saw_pagesz || !saw_clktck || !saw_null)
+        fail("taskfiles: auxv keys pagesz=%d clktck=%d null=%d",
+             saw_pagesz, saw_clktck, saw_null);
+    /* It must be a live per-process vector, not a shared constant: a child
+       forked from this process has its own copy at a different address. */
+    pid_t child = fork();
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    if (child > 0) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/auxv", (int)child);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0)
+            fail("taskfiles: child auxv open errno=%d", errno);
+        else {
+            ssize_t cn = read(fd, buf, 4096);
+            if (cn != n)
+                fail("taskfiles: child auxv n=%zd want %zd", cn, n);
+            close(fd);
+        }
+        /* An open proc file pins the task: after death Linux returns ESRCH,
+           and a fresh open is ENOENT. */
+        snprintf(path, sizeof(path), "/proc/%d/status", (int)child);
+        fd = open(path, O_RDONLY);
+        if (fd < 0)
+            fail("taskfiles: child status open errno=%d", errno);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        if (fd >= 0) {
+            errno = 0;
+            ssize_t r = read(fd, buf, 16);
+            if (r != -1 || errno != ESRCH)
+                fail("taskfiles: dead status read r=%zd errno=%d want ESRCH",
+                     r, errno);
+            close(fd);
+        }
+        errno = 0;
+        if (open(path, O_RDONLY) != -1 || errno != ENOENT)
+            fail("taskfiles: dead status reopen errno=%d want ENOENT", errno);
+    } else {
+        fail("taskfiles: fork errno=%d", errno);
+    }
+
+    /* personality is the live word personality(2) stores. */
+    long old = syscall(SYS_personality, 0xffffffffUL);
+    if (old < 0)
+        fail("taskfiles: personality get errno=%d", errno);
+    n = read_all("/proc/self/personality", buf, 4096);
+    if (n <= 0 || strtoul(buf, NULL, 16) != (unsigned long)old)
+        fail("taskfiles: personality=%s want %lx", n > 0 ? buf : "?", old);
+    if (syscall(SYS_personality, (unsigned long)old | ADDR_NO_RANDOMIZE) < 0)
+        fail("taskfiles: personality set errno=%d", errno);
+    n = read_all("/proc/self/personality", buf, 4096);
+    if (n <= 0 ||
+        strtoul(buf, NULL, 16) != ((unsigned long)old | ADDR_NO_RANDOMIZE))
+        fail("taskfiles: personality after set=%s", n > 0 ? buf : "?");
+    syscall(SYS_personality, (unsigned long)old);
+
+    /* oom_score_adj: live readback, Linux range/parse errors. */
+    n = read_all("/proc/self/oom_score_adj", buf, 4096);
+    if (n <= 0 || strtol(buf, NULL, 10) != 0)
+        fail("taskfiles: oom_score_adj initial=%s", n > 0 ? buf : "?");
+    if (write_all_file("/proc/self/oom_score_adj", "500\n") < 0)
+        fail("taskfiles: oom_score_adj write errno=%d", errno);
+    n = read_all("/proc/self/oom_score_adj", buf, 4096);
+    if (n <= 0 || strtol(buf, NULL, 10) != 500)
+        fail("taskfiles: oom_score_adj after write=%s", n > 0 ? buf : "?");
+    errno = 0;
+    if (write_all_file("/proc/self/oom_score_adj", "-1001\n") != -1 ||
+        errno != EINVAL)
+        fail("taskfiles: oom_score_adj -1001 errno=%d want EINVAL", errno);
+    errno = 0;
+    if (write_all_file("/proc/self/oom_score_adj", "nonsense\n") != -1 ||
+        errno != EINVAL)
+        fail("taskfiles: oom_score_adj garbage errno=%d want EINVAL", errno);
+    if (write_all_file("/proc/self/oom_score_adj", "0\n") < 0)
+        fail("taskfiles: oom_score_adj restore errno=%d", errno);
+
+    /* comm is writable for the caller's own thread group. */
+    n = read_all("/proc/self/comm", buf, 4096);
+    if (n <= 0)
+        fail("taskfiles: comm read errno=%d", errno);
+    if (write_all_file("/proc/self/comm", "procsysgate\n") < 0)
+        fail("taskfiles: comm write errno=%d", errno);
+    n = read_all("/proc/self/comm", buf, 4096);
+    if (n <= 0 || strncmp(buf, "procsysgate", 11) != 0)
+        fail("taskfiles: comm after write=%s", n > 0 ? buf : "?");
+
+    if (stat("/proc/sys/kernel/cap_last_cap", &st) != 0 ||
+        (st.st_mode & 0777) != 0444)
+        fail("taskfiles: cap_last_cap mode errno=%d", errno);
+    n = read_all("/proc/sys/kernel/cap_last_cap", buf, 4096);
+    if (n <= 0 || strtol(buf, NULL, 10) != 40)
+        fail("taskfiles: cap_last_cap=%s want 40", n > 0 ? buf : "?");
+
+    printf("PROCSYS-TASKFILES-OK\n");
+    free(buf);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+
+static int check_sysfs_input(void) {
+    char buf[512], path[128];
+    if (!dir_has("/sys/class/input", "event0")) {
+        /* No evdev node on a machine without a keyboard controller. */
+        printf("PROCSYS-SYSINPUT-SKIP\n");
+        return 0;
+    }
+    if (read_all("/sys/class/input/event0/device/name", buf, sizeof(buf)) <= 0)
+        return fail("sysinput: name errno=%d", errno);
+    if (buf[0] == 0)
+        return fail("sysinput: empty name");
+    if (read_all("/sys/class/input/event0/device/id/bustype", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysinput: bustype errno=%d", errno);
+    if (strtoul(buf, NULL, 16) == 0)
+        return fail("sysinput: bustype=0");
+    if (read_all("/sys/class/input/event0/device/capabilities/ev", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysinput: caps/ev errno=%d", errno);
+    if (strtoull(buf, NULL, 16) == 0)
+        return fail("sysinput: caps/ev=0");
+    if (read_all("/sys/class/input/event0/device/capabilities/key", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysinput: caps/key errno=%d", errno);
+    if (strtoull(buf, NULL, 16) == 0)
+        return fail("sysinput: caps/key=0");
+    ssize_t n = readlink("/sys/class/input/event0/device", path,
+                         sizeof(path) - 1);
+    if (n <= 0)
+        return fail("sysinput: device readlink errno=%d", errno);
+    path[n] = 0;
+    if (strcmp(path, "/sys/devices/virtual/input/input0") != 0)
+        return fail("sysinput: device link '%s'", path);
+    struct stat st;
+    if (stat("/sys/class/input/input0", &st) != 0 || !S_ISDIR(st.st_mode))
+        return fail("sysinput: input0 not a dir errno=%d", errno);
+    if (read_all("/sys/devices/virtual/input/input0/name", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysinput: virtual input name errno=%d", errno);
+    printf("PROCSYS-SYSINPUT-OK name=%s", buf);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 
 static int check_negative_lifetime(void) {
     struct stat st;
@@ -1408,6 +1666,8 @@ int main(void) {
     check_interrupts();
     check_sysctls();
     check_sysfs_extra();
+    check_sysfs_input();
+    check_task_files();
     check_negative_lifetime();
     if (failures == 0) {
         printf("PROCSYS-OK\n");

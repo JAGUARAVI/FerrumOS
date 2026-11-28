@@ -2906,6 +2906,19 @@ unsafe fn build_stack(
     Ok(sp)
 }
 
+/// Number of `(AT_*, value)` pairs `build_stack` writes, including `AT_NULL`.
+const INITIAL_AUXV_PAIRS: u32 = 22;
+
+/// Address of the auxv vector from the final `%rsp` and the vector counts.
+///
+/// `build_stack` lays out `argc, argv[], NULL, envp[], NULL, auxv[]`; its
+/// optional alignment word sits *above* the auxv, so it does not affect the
+/// distance.  `argc`/`envc` must be the values after `MAX_EXEC_ARGS` is
+/// applied, which is what the builder installed.
+fn initial_auxv_addr(sp: u64, argc: usize, envc: usize) -> u64 {
+    sp + 8 * (argc as u64 + envc as u64 + 3)
+}
+
 // ---------------------------------------------------------------------------
 // Task creation / teardown
 // ---------------------------------------------------------------------------
@@ -3082,6 +3095,8 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         // thread stacks and TLS blocks fit comfortably there.
         (*t).mmap_next = mmap_next;
         (*t).brk_limit = BRK_LIMIT;
+        (*t).auxv_addr = initial_auxv_addr(rsp, argc, 0);
+        (*t).auxv_pairs = INITIAL_AUXV_PAIRS;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -3196,6 +3211,8 @@ unsafe fn create_linux_task(
         inherit_linux_parent(t, parent_task);
         (*t).mmap_next = img.mmap_next;
         (*t).brk_limit = img.brk_limit;
+        (*t).auxv_addr = img.auxv_addr;
+        (*t).auxv_pairs = img.auxv_pairs;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -3393,6 +3410,12 @@ pub unsafe fn spawn_dynamic_ex(
         inherit_linux_parent(t, src);
         (*t).mmap_next = mmap_next;
         (*t).brk_limit = ld_base - 0x1000;
+        (*t).auxv_addr = initial_auxv_addr(
+            rsp,
+            argv.len().min(MAX_EXEC_ARGS),
+            use_env.len().min(MAX_EXEC_ARGS),
+        );
+        (*t).auxv_pairs = INITIAL_AUXV_PAIRS;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -3938,6 +3961,7 @@ unsafe fn write_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_TIMERFD | FD_EPOLL | crate::pipe::FD_PIDFD => EINVAL as i64,
+            crate::procfs::FD_PROCFS => write_proc_open(open, pml4, ptr, len),
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -4224,6 +4248,14 @@ unsafe fn read_proc_open(
     if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
         return EBADF as i64;
     }
+    // An open proc file pins the task it named.  If the slot now holds a
+    // different process, Linux's task reference would still name the old one;
+    // this bounded table has no object refcount, so ESRCH is the safe answer.
+    if (*open).node_gen != 0
+        && crate::procfs::task_generation((*open).node) != Some((*open).node_gen)
+    {
+        return ESRCH as i64;
+    }
     let want = len.min(crate::procfs::read_limit());
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 8192];
     let off = explicit_offset.unwrap_or((*open).offset);
@@ -4245,6 +4277,37 @@ unsafe fn read_proc_open(
         }
     }
     n as i64
+}
+
+/// Write a synthetic `/proc` attribute.  Only `comm` and `oom_score_adj` are
+/// writable; both handlers ignore the descriptor offset, like Linux.
+unsafe fn write_proc_open(
+    open: *mut fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    if (*open).flags & fdtable::O_ACCMODE == 0 {
+        return EBADF as i64;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if (*open).node_gen != 0
+        && crate::procfs::task_generation((*open).node) != Some((*open).node_gen)
+    {
+        return ESRCH as i64;
+    }
+    let mut buf = [0u8; 64];
+    let want = len.min(buf.len());
+    if copy_from_user(pml4, ptr, &mut buf[..want]).is_err() {
+        return EFAULT as i64;
+    }
+    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+    match crate::procfs::write(entry, (*open).offset, &buf[..want]) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
 }
 
 /// Read a synthetic `/sys` attribute through a bounded stack buffer.  Each
@@ -8732,16 +8795,26 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {   
             ENOENT as i64
         });
     }
-    let access = (flags as u32) & fdtable::O_ACCMODE;
-    if access != 0 {
+    let acc = (flags as u32) & fdtable::O_ACCMODE;
+    let want = match acc {
+        0 => 4u8,
+        1 => 2u8,
+        2 => 6u8,
+        _ => return Some(EINVAL as i64),
+    };
+    if crate::procfs::access(entry, want) != 0 {
+        return Some(EACCES as i64);
+    }
+    if acc != 0 && !crate::procfs::writable(entry) {
+        // Synthetic proc files are read-only except comm/oom_score_adj.
         return Some(EACCES as i64);
     }
     if flags & O_DIRECTORY != 0 && !crate::procfs::is_dir(entry) {
         return Some(ENOTDIR as i64);
     }
     if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
-        // Proc entries are synthetic and read-only; they are never created or
-        // truncated through open(2).
+        // Proc entries are synthetic; they are never created or truncated
+        // through open(2).
         return Some(EACCES as i64);
     }
     // The proc pid now rides in the u32 `OpenFile::node` word; the old
@@ -8759,6 +8832,11 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {   
     );
     if open.is_null() {
         return Some(ENOMEM as i64);
+    }
+    // Pin the task-slot generation so a later read of an open file cannot
+    // observe a different process that reused the slot.
+    if let Some(gen) = crate::procfs::task_generation(entry.pid) {
+        (*open).node_gen = gen;
     }
     let cloexec = if flags & O_CLOEXEC != 0 {
         fdtable::FD_CLOEXEC
@@ -24955,6 +25033,10 @@ unsafe fn do_fork(
         (*c).brk = (*group).brk;
         (*c).brk_limit = (*group).brk_limit;
         (*c).mmap_next = (*group).mmap_next;
+        (*c).auxv_addr = (*group).auxv_addr;
+        (*c).auxv_pairs = (*group).auxv_pairs;
+        (*c).oom_score_adj = (*group).oom_score_adj;
+        (*c).oom_score_adj_min = (*group).oom_score_adj_min;
         (*c).pgid = (*group).pgid;
         (*c).session = (*group).session;
         (*c).cwd = (*cur).cwd;
@@ -25059,6 +25141,10 @@ unsafe fn do_vfork(
         (*c).brk = (*group).brk;
         (*c).brk_limit = (*group).brk_limit;
         (*c).mmap_next = (*group).mmap_next;
+        (*c).auxv_addr = (*group).auxv_addr;
+        (*c).auxv_pairs = (*group).auxv_pairs;
+        (*c).oom_score_adj = (*group).oom_score_adj;
+        (*c).oom_score_adj_min = (*group).oom_score_adj_min;
         (*c).pgid = (*group).pgid;
         (*c).session = (*group).session;
         (*c).cwd = (*cur).cwd;
@@ -25232,6 +25318,9 @@ struct NewImage {
     brk: u64,
     brk_limit: u64,
     mmap_next: u64,
+    /// Initial-stack auxv address and pair count, for `/proc/<pid>/auxv`.
+    auxv_addr: u64,
+    auxv_pairs: u32,
     /// Bounded copy of the argument vector and environment `build_stack`
     /// installed on the new stack, so the creator can publish them to
     /// `/proc/<pid>/{cmdline,environ}` on the same task record.  It travels
@@ -25405,6 +25494,12 @@ unsafe fn build_exec_image(
                 brk,
                 brk_limit,
                 mmap_next,
+                auxv_addr: initial_auxv_addr(
+                    rsp,
+                    av.len().min(MAX_EXEC_ARGS),
+                    ev.len().min(MAX_EXEC_ARGS),
+                ),
+                auxv_pairs: INITIAL_AUXV_PAIRS,
                 args: sched::ExecArgs::pack(&av, &ev),
             })
         }
@@ -25567,6 +25662,8 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).brk = img.brk;
     (*cur).brk_limit = img.brk_limit;
     (*cur).mmap_next = img.mmap_next;
+    (*cur).auxv_addr = img.auxv_addr;
+    (*cur).auxv_pairs = img.auxv_pairs;
     // exec replaces the whole image, so the command line and environment are
     // the new ones, not the predecessor's.  Publishing here (after every
     // fallible step) keeps a failed exec from rewriting the record.
@@ -26118,6 +26215,10 @@ fn sys_clone_common(
             (*child).pgid = (*group).pgid;
             (*child).session = (*group).session;
             (*child).mmap_next = (*group).mmap_next;
+            (*child).auxv_addr = (*group).auxv_addr;
+            (*child).auxv_pairs = (*group).auxv_pairs;
+            (*child).oom_score_adj = (*group).oom_score_adj;
+            (*child).oom_score_adj_min = (*group).oom_score_adj_min;
             (*child).cwd = (*cur).cwd;
             (*child).cwd_gen = (*cur).cwd_gen;
             (*child).cred = (*cur).cred;
@@ -29836,6 +29937,81 @@ unsafe fn inherit_personality(child: u32, parent: u32) {
     if c < sched::MAX_TASKS && p < sched::MAX_TASKS {
         PERSONALITY[c] = PERSONALITY[p];
     }
+}
+
+// ---- /proc/<pid>/{personality,auxv,oom_score_adj,comm} -------------------
+//
+// These files expose state the kernel already keeps.  They live here because
+// the tables (`PERSONALITY`, the initial-stack fields) are owned by this
+// module; `procfs.rs` formats and bounds the user copy.
+
+/// Live `personality(2)` word for a proc target.  `pid` is the scheduler slot
+/// id used by the `/proc` resolver.
+pub unsafe fn proc_personality(pid: u32) -> u32 {
+    PERSONALITY.get(pid as usize).copied().unwrap_or(0)
+}
+
+/// Live `/proc/<pid>/oom_score_adj`.  Linux stores it in the thread-group
+/// `signal_struct`, so every thread of a process reports the leader's value.
+pub unsafe fn proc_oom_score_adj(pid: u32) -> i16 {
+    let Some(t) = sched::task_mut(pid) else {
+        return 0;
+    };
+    let leader = sched::task_mut((*t).tgid).unwrap_or(t);
+    (*leader).oom_score_adj
+}
+
+/// Write `/proc/<pid>/oom_score_adj`.  Linux's `__set_oom_adj` allows any
+/// value in `-1000..=1000`, but lowering the group below `oom_score_adj_min`
+/// requires `CAP_SYS_RESOURCE`; a privileged write also raises the minimum.
+/// Returns bytes consumed on success.
+pub unsafe fn proc_write_oom_score_adj(pid: u32, value: i32) -> i64 {
+    const EINVAL: i64 = -22;
+    const EACCES: i64 = -13;
+    const ESRCH: i64 = -3;
+    if !(-1000..=1000).contains(&value) {
+        return EINVAL;
+    }
+    let Some(t) = sched::task_mut(pid) else {
+        return ESRCH;
+    };
+    let leader = sched::task_mut((*t).tgid).unwrap_or(t);
+    let privileged = cap_effective(sched::current(), caps::CAP_SYS_RESOURCE);
+    if (value as i16) < (*leader).oom_score_adj_min && !privileged {
+        return EACCES;
+    }
+    (*leader).oom_score_adj = value as i16;
+    if privileged {
+        (*leader).oom_score_adj_min = value as i16;
+    }
+    0
+}
+
+/// Write `/proc/<pid>/comm`.  Linux's `comm_write` only accepts a target in
+/// the caller's own thread group (anything else is `EINVAL`) and truncates to
+/// `TASK_COMM_LEN - 1` bytes.  The trailing newline a shell writes is part of
+/// the input; Linux's `set_task_comm` stores it unless the caller strips it,
+/// and `/proc/self/comm` readers commonly write `name\\n`, so strip one
+/// trailing newline exactly as `prctl(PR_SET_NAME)` callers do.
+pub unsafe fn proc_write_comm(pid: u32, bytes: &[u8]) -> i64 {
+    const EINVAL: i64 = -22;
+    const ESRCH: i64 = -3;
+    let Some(t) = sched::task_mut(pid) else {
+        return ESRCH;
+    };
+    let cur = sched::current();
+    if cur.is_null() || (*cur).tgid != (*t).tgid {
+        return EINVAL;
+    }
+    let mut data = &bytes[..bytes.len().min(15)];
+    while data.last() == Some(&b'\n') {
+        data = &data[..data.len() - 1];
+    }
+    let n = data.len().min((*t).name.len() - 1);
+    let name_ptr = core::ptr::addr_of_mut!((*t).name) as *mut u8;
+    core::ptr::write_bytes(name_ptr, 0, 32);
+    core::ptr::copy_nonoverlapping(data.as_ptr(), name_ptr, n);
+    n as i64
 }
 
 unsafe fn read_user_u64(pml4: u64, va: u64) -> Option<u64> {

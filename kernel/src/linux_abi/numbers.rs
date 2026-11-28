@@ -1,10 +1,11 @@
 //! Linux x86_64 system-call numbers and names.
 //!
-//! The table is a snapshot of the x86_64 (not x32, not i386) syscall ABI.
-//! Numbers `0..=335` are the classic table (335 is `uretprobe`, added in
-//! Linux 6.13); `424..=466` are the modern additions that glibc, Rust's
-//! standard library and Firefox may use.  `336..=423` are intentionally
-//! unassigned.  `463..=466` are the xattrat family merged for Linux 6.13.
+//! The table is a snapshot of the x86_64 (not x32, not i386) syscall ABI,
+//! extended through Linux 7.3: `0..=336` are the classic table (`335`
+//! `uretprobe`, `336` `uprobe`); `424..=472` are the post-5.0 additions
+//! (`467` `open_tree_attr`, `468`/`469` `file_getattr`/`file_setattr`, `470`
+//! `listns`, `471` `rseq_slice_yield`, `472` `fchroot`).  `337..=423` are
+//! unassigned.
 //!
 //! A syscall shim must never invent numbers.  When glibc calls an unknown
 //! number it expects `-ENOSYS` and falls back; returning `-EINVAL` instead
@@ -371,6 +372,7 @@ pub static SYSCALLS: &[SyscallInfo] = &[
     sc!(333, "io_pgetevents", 6),
     sc!(334, "rseq", 4),
     sc!(335, "uretprobe", 0),
+    sc!(336, "uprobe", 0),
     sc!(424, "pidfd_send_signal", 4),
     sc!(425, "io_uring_setup", 2),
     sc!(426, "io_uring_enter", 6),
@@ -414,6 +416,12 @@ pub static SYSCALLS: &[SyscallInfo] = &[
     sc!(464, "getxattrat", 6),
     sc!(465, "listxattrat", 5),
     sc!(466, "removexattrat", 4),
+    sc!(467, "open_tree_attr", 5),
+    sc!(468, "file_getattr", 5),
+    sc!(469, "file_setattr", 5),
+    sc!(470, "listns", 4),
+    sc!(471, "rseq_slice_yield", 0),
+    sc!(472, "fchroot", 2),
 ];
 
 /// Binary search by number.  The table is sorted; invalid numbers yield
