@@ -411,8 +411,9 @@ Consequences:
 filename, `.fpkg` manifest version, repo `--base` and default `--tag`/`--title`
 reads those constants.  The `0.1.2` asset names are therefore
 `ferrum-0.1.2-bios.img.xz`, `ferrum-0.1.2-uefi.img.xz`,
-`ferrum-0.1.2-test-desktop-firefox.img.xz`, `ferrum-0.1.2-packages.tar.xz`
-and `ferrum-0.1.2-host-tools.tar.xz`; there is no `-alpha.N` infix.
+`ferrum-0.1.2-test-desktop-firefox.img.xz`, `ferrum-0.1.2-packages.tar.xz`,
+`ferrum-0.1.2-toolchain.tar.xz`, `ferrum-0.1.2-sdk.tar.xz` and
+`ferrum-0.1.2-host-tools.tar.xz`; there is no `-alpha.N` infix.
 
 Everything in §6.1 and §6.2 below that names a **version in a command** has been
 updated to the current identity.  The measured-size table in §6.2 and the
@@ -449,6 +450,29 @@ Published set (2026-11-25, `7c25d4e3`, xz -6): the base images are
 **561,400 B** (`7c88e9a6…`).  `gh release download` plus `sha256sum -c`
 verified **8/8** hash entries.  The Firefox asset is far below the 2 GiB
 limit.
+
+### Planned `v0.1.2` asset set
+
+The 0.1.2 release is not published until `tools/release_gate.py` passes every
+required row.  The asset set is:
+
+| Asset | Contents |
+|---|---|
+| `ferrum-0.1.2-bios.img.xz`, `ferrum-0.1.2-uefi.img.xz` | base hybrid image: native userland, Linux ABI, PAM/DM (`dm`, `greeter`, `ferrum-session`, `libpam.so.0` + six modules), D-Bus broker, ALSA `/dev/snd`, DRM/EGL/GBM softpipe, NTFS/exFAT, FFS2, package client, SDK samples |
+| `ferrum-0.1.2-test-desktop-firefox.img.xz` | 2 GiB test image: native desktop + Sway/GTK session + real Firefox 160.0.1; not the base product |
+| `ferrum-0.1.2-toolchain.tar.xz` | `boot.img`, `ffs2.img`, `node.img`, README: in-guest Clang/LLVM 18.1.3, CPython 3.12.3, Node 18.19.1, rustc 1.100.0 through the Linux ABI |
+| `ferrum-0.1.2-packages.tar.xz` | local `.fpkg` repository: real DE/session payloads, PAM/DM, toolchain metadata and the unsigned v2 index |
+| `ferrum-0.1.2-sdk.tar.xz` | relocatable native C/C++/Rust SDK: `ferrum-cc`, `ferrum-c++`, `ferrum-rustc`, sysroot, musl/libc++ runtime, `elfguard.py` |
+| `ferrum-0.1.2-host-tools.tar.xz` | `hostfs`, `ffs2-read`, `ffs2-write`, `fsck.ffs2` |
+| `SHA256SUMS`, `RELEASE-NOTES.md`, `README-alpha.md` | integrity and instructions |
+
+The toolchain boot image must be built from a kernel whose initrd was made
+with `mkinitrd.py --no-dbus` (the Node builtin volume mounts at `/usr`); the
+release command accepts prebuilt volumes with `--toolchain-boot/--toolchain-fs/
+--toolchain-node`.  `make test-toolchain` is the gate that proves the set is
+coherent, and `make test-sdk-full` proves the host SDK.  The package tarball is
+built from the same real DE payloads the desktop gate installs; it is not a
+descriptor-only repository.
 
 ### Published `v0.1.1` (2026-11-27, `138d857a`)
 

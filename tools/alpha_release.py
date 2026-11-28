@@ -73,6 +73,17 @@ ALPHA_REPO = os.path.join(BUILD, "alpha-repo")
 MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
 MKPKGINDEX = os.path.join(ROOT, "tools", "mkpkgindex.py")
 WL_CLIENT_NATIVE = os.path.join(BUILD, "diskbin", "wlclient-native")
+# In-guest compiler/runtime volumes (Clang/LLVM, Python, Node, rustc).  The
+# boot image is deliberately separate from the 1.4 GiB FFS2 so it can be
+# rebuilt and attached to a second AHCI port.  The toolchain boot image must
+# be built from a kernel whose initrd was produced with `mkinitrd --no-dbus`
+# (the Node builtin volume mounts at /usr); `make test-toolchain` is the gate
+# that proves the supplied set is coherent.
+TOOLCHAIN_BOOT = os.path.join(BUILD, "toolchain-boot.img")
+TOOLCHAIN_FS = os.path.join(BUILD, "toolchain-ffs2.img")
+TOOLCHAIN_NODE = os.path.join(BUILD, "toolchain-node.img")
+TOOLCHAIN_BUILDER = os.path.join(ROOT, "tools", "toolchain", "build_image.py")
+SDK_DIR = os.path.join(ROOT, "tools", "ferrum-sdk")
 
 
 def log(msg: str) -> None:
@@ -440,6 +451,111 @@ def build_alpha_repo(dry_run: bool) -> str:
     return ALPHA_REPO
 
 
+def build_toolchain(dry_run: bool, boot: str | None, fs: str | None,
+                    node: str | None) -> tuple[str, str, str]:
+    """Return the three toolchain volume paths, building them if needed.
+
+    The builder writes the boot image from the current `build/kernel.bin`.
+    A release boot image must use a no-D-Bus initrd (the Node support volume
+    mounts at /usr); pass `--toolchain-boot` for an image built by the
+    toolchain lane, or rebuild the kernel with `mkinitrd --no-dbus` first.
+    `make test-toolchain` is the release gate that proves the set.
+    """
+    boot = boot or TOOLCHAIN_BOOT
+    fs = fs or TOOLCHAIN_FS
+    node = node or TOOLCHAIN_NODE
+    missing = [p for p in (boot, fs, node) if not os.path.isfile(p)]
+    if missing:
+        if dry_run:
+            log("would build the toolchain volumes with " + TOOLCHAIN_BUILDER)
+            return boot, fs, node
+        require_file(TOOLCHAIN_BUILDER, "toolchain image builder")
+        log("toolchain volumes missing; building " + TOOLCHAIN_BUILDER)
+        run([sys.executable, TOOLCHAIN_BUILDER,
+             "--out", boot, "--fs-out", fs, "--size-mb", "1536"])
+        if node != TOOLCHAIN_NODE and os.path.isfile(TOOLCHAIN_NODE):
+            shutil.copy2(TOOLCHAIN_NODE, node)
+    for p, why in ((boot, "toolchain boot image"),
+                   (fs, "toolchain FFS2 volume"),
+                   (node, "Node support FFS2 volume")):
+        require_file(p, why)
+    return boot, fs, node
+
+
+def build_sdk(dry_run: bool) -> str:
+    """Stage the self-contained native SDK (drivers, sysroot, musl/libc++).
+
+    The SDK tree is relocatable: the drivers resolve `sysroot`, `lib`, `rust`
+    and `build` relative to their own directory.  The stage keeps that layout
+    and drops only object/intermediate directories.
+    """
+    need = [os.path.join(SDK_DIR, "sysroot"),
+            os.path.join(SDK_DIR, "lib"),
+            os.path.join(SDK_DIR, "build", "musl"),
+            os.path.join(SDK_DIR, "build", "cxx"),
+            os.path.join(SDK_DIR, "build", "libferrum.rlib")]
+    for p in need:
+        if not os.path.exists(p):
+            die(f"missing SDK artifact {p}; run `make sdk sdk-musl`")
+    if dry_run:
+        log("would stage the native SDK tarball")
+        return ""
+    tmp = tempfile.mkdtemp(prefix="ferrum-sdk-stage-")
+    stage = os.path.join(tmp, "ferrum-sdk")
+    os.makedirs(stage)
+    for name in ("ferrum-cc", "ferrum-c++", "ferrum-rustc",
+                 "ferrum-cc.py", "ferrum-rustc.py", "elfguard.py",
+                 "install.sh", "build-libs.sh", "lib", "rust", "sysroot"):
+        src = os.path.join(SDK_DIR, name)
+        if not os.path.exists(src):
+            shutil.rmtree(tmp, ignore_errors=True)
+            die(f"missing SDK file {src}")
+        dst = os.path.join(stage, name)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    os.makedirs(os.path.join(stage, "build"))
+    for name in ("musl", "cxx", "libferrum.rlib", "libferrumc.a",
+                 "libferrumcxx.a"):
+        src = os.path.join(SDK_DIR, "build", name)
+        if not os.path.exists(src):
+            shutil.rmtree(tmp, ignore_errors=True)
+            die(f"missing SDK runtime {src}")
+        dst = os.path.join(stage, "build", name)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    with open(os.path.join(stage, "README.md"), "w") as f:
+        f.write(
+            "# FerrumOS native SDK\n\n"
+            "This is the relocatable host-side native-ABI toolchain.\n\n"
+            "  ./ferrum-cc hello.c -o hello\n"
+            "  ./ferrum-c++ hello.cpp -o hello\n"
+            "  ./ferrum-rustc hello.rs -o hello\n\n"
+            "Every output is a static native FerrumOS ET_EXEC at\n"
+            "0x10000400000: no interpreter, no shared libraries and no Linux\n"
+            "syscalls.  `sysroot/` is the small C/C++ subset; `build/musl`\n"
+            "and `build/cxx` are the full ISO C11/POSIX and libc++ runtime.\n"
+            "Set `FERRUM_SYSROOT` to override the sysroot.  The guest-side\n"
+            "TinyCC and the Clang/LLVM/Python/Node/rustc volumes are separate\n"
+            "assets (see RELEASE-NOTES.md).\n")
+    log(f"staged SDK at {stage} ({human_size(_tree_size(stage))})")
+    return stage
+
+
+def _tree_size(root: str) -> int:
+    total = 0
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total
+
+
 def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> None:
     """entries: (host_path_or_dir, arcname).  Deterministic metadata."""
     if dry_run:
@@ -723,6 +839,16 @@ def main() -> int:
     ap.add_argument("--skip-firefox", action="store_true")
     ap.add_argument("--skip-packages", action="store_true")
     ap.add_argument("--skip-host-tools", action="store_true")
+    ap.add_argument("--skip-toolchain", action="store_true",
+                    help="do not bundle the in-guest Clang/Python/Node/rustc volumes")
+    ap.add_argument("--skip-sdk", action="store_true",
+                    help="do not bundle the native SDK tarball")
+    ap.add_argument("--toolchain-boot", default=None,
+                    help="prebuilt toolchain boot image (no-D-Bus initrd)")
+    ap.add_argument("--toolchain-fs", default=None,
+                    help="prebuilt toolchain FFS2 volume")
+    ap.add_argument("--toolchain-node", default=None,
+                    help="prebuilt Node support FFS2 volume")
     ap.add_argument("--packages", default=None,
                     help="directory of .fpkg files plus index.json")
     ap.add_argument("--tests", default=None,
@@ -819,6 +945,50 @@ def main() -> int:
             shutil.rmtree(tmp, ignore_errors=True)
         else:
             log("host tools not built; skipping host-tools asset")
+
+    if not a.skip_toolchain:
+        boot, tc_fs, tc_node = build_toolchain(
+            a.dry_run, a.toolchain_boot, a.toolchain_fs, a.toolchain_node)
+        tc_tmp = tempfile.mkdtemp(prefix="ferrum-toolchain-stage-")
+        tc_readme = os.path.join(tc_tmp, "README.md")
+        with open(tc_readme, "w") as f:
+            f.write(
+                "# FerrumOS in-guest toolchain volumes\n\n"
+                "Attach `ffs2.img` as the data disk (second AHCI port) and\n"
+                "`node.img` as the Node support volume at /usr.  The boot image\n"
+                "already contains a no-D-Bus initrd so /usr is empty for the\n"
+                "Node mount.  Boot with:\n\n"
+                "  qemu-system-x86_64 -M q35 -accel kvm -cpu host -m 1536 \\\n"
+                "    -drive file=boot.img,format=raw,if=ide \\\n"
+                "    -drive file=ffs2.img,format=raw,if=none,id=tc \\\n"
+                "    -device ahci,id=ahci1 -device ide-hd,drive=tc,bus=ahci1.0 \\\n"
+                "    -drive file=node.img,format=raw,if=none,id=nd \\\n"
+                "    -device ahci,id=ahci2 -device ide-hd,drive=nd,bus=ahci2.0\n\n"
+                "At the shell mount them (`mount ffs2 ahci1:0 /disk`,\n"
+                "`mount ffs2 ahci2:0 /usr ro`) and run `/disk/tc/wrap/clang`,\n"
+                "`python3`, `node` or `rustc`.  The full gate is\n"
+                "`make test-toolchain`.\n")
+        tc_name = RELEASE_PREFIX + "toolchain.tar.xz"
+        tc_dst = os.path.join(dist, tc_name)
+        write_tar_xz(tc_dst, [
+            (boot, "toolchain/boot.img"),
+            (tc_fs, "toolchain/ffs2.img"),
+            (tc_node, "toolchain/node.img"),
+            (tc_readme, "toolchain/README.md"),
+        ], a.dry_run)
+        assets.append((tc_name,
+                       "in-guest Clang/LLVM, Python, Node and rustc volumes"))
+        shutil.rmtree(tc_tmp, ignore_errors=True)
+
+    if not a.skip_sdk:
+        sdk_stage = build_sdk(a.dry_run)
+        if sdk_stage:
+            sdk_name = RELEASE_PREFIX + "sdk.tar.xz"
+            sdk_dst = os.path.join(dist, sdk_name)
+            write_tar_xz(sdk_dst, [(sdk_stage, "ferrum-sdk")], a.dry_run)
+            assets.append((sdk_name,
+                           "native C/C++/Rust SDK + musl/libc++ runtime"))
+            shutil.rmtree(os.path.dirname(sdk_stage), ignore_errors=True)
 
     notes = os.path.join(dist, "RELEASE-NOTES.md")
     readme = os.path.join(dist, "README-alpha.md")
