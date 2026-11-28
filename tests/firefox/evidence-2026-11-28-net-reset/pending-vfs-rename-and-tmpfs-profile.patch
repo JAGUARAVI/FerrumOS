@@ -1,0 +1,50 @@
+diff --git a/kernel/src/vfs.rs b/kernel/src/vfs.rs
+index 4bf47cf3..d906ebe8 100644
+--- a/kernel/src/vfs.rs
++++ b/kernel/src/vfs.rs
+@@ -2851,7 +2851,17 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
+         }
+         if let Some(dst) = find_child(dp, dname) {
+             if dst != idx {
+-                return Err(Error::Exists);
++                // POSIX rename(2) replaces a non-directory destination.  The
++                // memfs path previously returned EEXIST, which broke the
++                // atomic temp-file rename used by Firefox's profile stores.
++                if nodes_at![dst as usize].is_dir {
++                    return Err(Error::Exists);
++                }
++                crate::inotify::notify(
++                    dp, crate::inotify::IN_DELETE, 0, dname);
++                crate::inotify::delete_node(dst);
++                pagecache_invalidate_node(dst);
++                detach_node(dst);
+             }
+         }
+         let cookie = crate::inotify::next_cookie();
+diff --git a/tests/firefox/firefox_test.py b/tests/firefox/firefox_test.py
+index 8ae9142a..71dfc233 100644
+--- a/tests/firefox/firefox_test.py
++++ b/tests/firefox/firefox_test.py
+@@ -2424,6 +2424,22 @@ def run_window_stage(image: str, timeout: float,
+                        + ready.decode("utf-8", "replace")[-6000:])
+         prompt = q.read_until(SHELL_PROMPT, 30)
+         serial += prompt
++        # Diagnostic isolation for the FFS2 profile-write corruption: copy the
++        # staged profile into the writable, heap-backed /tmp and launch with
++        # that copy.  The shipped gate keeps /disk; this override exists so a
++        # network-window run can prove the Firefox network/TLS path while the
++        # FFS2 commit blocker is investigated separately.
++        if os.environ.get("FERRUM_FIREFOX_TMPFS_PROFILE") == "1":
++            q.send("run /bin/cp -r /disk/firefox-profile/default /tmp")
++            copy_out = q.read_until(SHELL_PROMPT, 120)
++            serial += copy_out
++            if re.search(SHELL_PROMPT, copy_out, re.M) is None:
++                raise Fail("window: tmpfs profile copy did not return:\n"
++                           + copy_out.decode("utf-8", "replace")[-4000:])
++            launch_cmd = launch_cmd.replace(
++                "--profile /disk/firefox-profile/default",
++                "--profile /tmp/default")
++            report["profile_tmpfs"] = "/tmp/default"
+         q.send(launch_cmd)
+ 
+         deadline = time.time() + timeout

@@ -1,0 +1,3 @@
+{"bad": 32837, "bad_cert": "/tmp/ferrum-mmapfix/build/firefox-net-certs/bad.pem", "cert": "/tmp/ferrum-mmapfix/build/firefox-net-certs/server.pem", "event": "ready", "http": 37137, "https": 44123, "t": 1795861866.686}
+{"bytes": 1442, "event": "request", "path": "/window-net.html", "scheme": "http", "status": 200, "t": 1795863082.356}
+{"event": "request", "path": "/favicon.ico", "scheme": "http", "status": 404, "t": 1795863220.206}

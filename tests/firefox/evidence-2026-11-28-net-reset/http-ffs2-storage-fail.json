@@ -1,0 +1,159 @@
+{
+ "bindings": {
+  "wl_compositor": [
+   3,
+   4,
+   3
+  ],
+  "wl_output": [
+   2,
+   3,
+   2
+  ],
+  "wl_seat": [
+   5,
+   5,
+   5
+  ],
+  "wl_shm": [
+   1,
+   1,
+   1
+  ],
+  "xdg_wm_base": [
+   5,
+   5,
+   5
+  ]
+ },
+ "boot_image": "build/firefox-window-net-final.img",
+ "boot_image_sha256": "a3762fad5d96e8b005dc6225c975ad2e5fd8a4ee636379acceb738ac25dba31a",
+ "boot_overlay": "qemu -snapshot",
+ "content_pids_seen": [],
+ "content_sandbox_level": 3,
+ "error": "Fail: window-net: toplevel title never became the expected URL 'FERRUM-NET http://10.0.2.2:34725/window-net.html'; last title 'Mozilla Firefox'",
+ "expected": {
+  "band_text_pixels_min": 200,
+  "band_white_pct_min": 70,
+  "blocks_rgb": {
+   "blue": [
+    0,
+    0,
+    208
+   ],
+   "green": [
+    0,
+    160,
+    0
+   ],
+   "red": [
+    208,
+    0,
+    0
+   ]
+  },
+  "colour_tolerance": 48,
+  "compositor": "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0",
+  "content_sandbox_level": 3,
+  "firefox": "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default http://10.0.2.2:34725/window-net.html",
+  "headless_allowed": false,
+  "nic": "user,model=virtio-net-pci",
+  "url": "http://10.0.2.2:34725/window-net.html",
+  "x11_fallback_allowed": false
+ },
+ "image": "build/firefox-window-net-final.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "a3762fad5d96e8b005dc6225c975ad2e5fd8a4ee636379acceb738ac25dba31a",
+ "launcher_marker": "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset",
+ "lifecycle": {
+  "armed": false,
+  "census": [],
+  "execs": [],
+  "exits": [],
+  "forks": [],
+  "kills": [],
+  "others": [],
+  "reaps": [],
+  "renames": [],
+  "signals": [],
+  "spawns": []
+ },
+ "lifecycle_summary": [],
+ "log": "/tmp/ferrum-mmapfix/build/firefox-window-net-http-bios.log",
+ "log_bytes": 95072,
+ "log_sha256": "2d5c65dbefb277b3d9d9b6c3f52eedcc1108d0d6bac26df228d844a6b23b6e72",
+ "mode": "bios",
+ "monitor": "iininfinfoinfo info rinfo reinfo reginfo regiinfo regisinfo registinfo registeinfo registerinfo registers\r\n\r\nCPU#0\r\nRAX=0000000000000000 RBX=0000000001c78a40 RCX=0000000000000006 RDX=0000000000000020\r\nRSI=0000000000000000 RDI=0000000001a72bc0 RBP=0000000000000001 RSP=00000000021367a0\r\nR8 =0000000000000001 R9 =0000000000000000 R10=0000000000000000 R11=0000000001a73170\r\nR12=00000000021368d8 R13=0000000000000001 R14=0000000000000206 R15=0000000001282701\r\nRIP=00000000011d6aa2 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1\r\nES =0000 0000000000000000 ffffffff 00cf1300\r\nCS =0008 0000000000000000 ffffffff 00af9a00 DPL=0 CS64 [-R-]\r\nSS =0010 0000000000000000 ffffffff 00cf9300 DPL=0 DS   [-WA]\r\nDS =0000 0000000000000000 ffffffff 00cf1300\r\nFS =0000 0000000000000000 ffffffff 00cf1300\r\nGS =0000 0000000001c78a40 ffffffff 00cf1300\r\nLDT=0000 0000000000000000 00000000 00008200 DPL=0 LDT\r\nTR =0028 0000000001607ab0 00002068 00008900 DPL=0 TSS64-avl\r\nGDT=     0000000001c72700 0000007f\r\nIDT=     0000000001c72fa8 00000fff\r\nCR0=8001001b CR2=00007efdff3f2a88 CR3=0000000001f66000 CR4=003406b0\r\nDR0=0000000000000000 DR1=0000000000000000 DR2=0000000000000000 DR3=0000000000000000 \r\nDR6=00000000ffff0ff0 DR7=0000000000000400\r\nEFER=0000000000000d01\r\nFCW=037f FSW=0000 [ST=0] FTW=00 MXCSR=00001fa5\r\nFPR0=0000000000000000 0000 FPR1=0000000000000000 0000\r\nFPR2=0000000000000000 0000 FPR3=0000000000000000 0000\r\nFPR4=0000000000000000 0000 FPR5=0000000000000000 0000\r\nFPR6=0000000000000000 0000 FPR7=0000000000000000 0000\r\nYMM00=0000000000000000 0000000000000000 e5e5e5e5e5e5e5e5 e5e5e5e5e5e5e5e5\r\nYMM01=0000000000000000 0000000000000000 ff00000000000000 0000000000000000\r\nYMM02=0000000000000000 0000000000000000 00706e5f656d616e 7465735f64616572\r\nYMM03=0000000000000000 0000000000000000 00000000006d616e 7465735f64616572\r\nYMM04=0000000000000000 0000000000000000 6b636f6c2d72656b 6e696c00706e5f65\r\nYMM05=0000000000000000 0000000000000000 00007efe00000041 00007ef1e2b10800\r\nYMM06=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM07=0000000000000000 0000000000000000 000000000000001d 00007ef1e28aeac0\r\nYMM08=0000000000000000 0000000000000000 0000000000000002 0000000000000000\r\nYMM09=0000000000000000 0000000000000000 251a1b329e8e79d1 02b572182ba8ff12\r\nYMM10=0000000000000000 0000000000000000 939bc345626a4b4b f958f7576749a7c2\r\nYMM11=0000000000000000 0000000000000000 b71bb51d14438dca 9eedebaa81cbafb5\r\nYMM12=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\nYMM13=0000000000000000 0000000000000000 4915012180808080 0202020202020202\r\nYMM14=0000000000000000 0000000000000000 01010101babaaee6 0101010101010101\r\nYMM15=0000000000000000 0000000000000000 0000000000000000 0000000000000000\r\n(qemu) ",
+ "places_sqlite_bytes": 1703936,
+ "places_staged": true,
+ "profile_user_js_lines": 86,
+ "profile_user_js_marker": true,
+ "qemu": {
+  "cmd": [
+   "/tmp/ferrum-mmapfix/tools/qemu-slots/qemu-system-x86_64",
+   "-M",
+   "q35",
+   "-accel",
+   "tcg,tb-size=256",
+   "-cpu",
+   "max",
+   "-m",
+   "2048",
+   "-smp",
+   "1",
+   "-display",
+   "none",
+   "-no-reboot",
+   "-vga",
+   "none",
+   "-device",
+   "virtio-gpu-pci",
+   "-device",
+   "virtio-tablet-pci",
+   "-nic",
+   "user,model=virtio-net-pci",
+   "-serial",
+   "unix:/tmp/ferrum-firefox-0s__gl4y/serial.sock,server=on,wait=on",
+   "-monitor",
+   "unix:/tmp/ferrum-firefox-0s__gl4y/monitor.sock,server=on,wait=off",
+   "-qmp",
+   "unix:/tmp/ferrum-firefox-0s__gl4y/qmp.sock,server=on,wait=off",
+   "-drive",
+   "file=build/firefox-window-net-final.img,format=raw,if=ide",
+   "-snapshot"
+  ],
+  "exit_status": null,
+  "log": "qemu-system-x86_64: -serial unix:/tmp/ferrum-firefox-0s__gl4y/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-firefox-0s__gl4y/serial.sock,server=on\n",
+  "monitor": "/tmp/ferrum-firefox-0s__gl4y/monitor.sock",
+  "monitor_exists": true,
+  "qmp": "/tmp/ferrum-firefox-0s__gl4y/qmp.sock",
+  "qmp_exists": true,
+  "qmp_status": {
+   "running": true,
+   "singlestep": false,
+   "status": "running"
+  },
+  "serial": "/tmp/ferrum-firefox-0s__gl4y/serial.sock",
+  "serial_exists": true
+ },
+ "qemu_log_tail": "qemu-system-x86_64: -serial unix:/tmp/ferrum-firefox-0s__gl4y/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-firefox-0s__gl4y/serial.sock,server=on\n",
+ "result": "FAIL",
+ "serial_excerpt_tail": "e] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::database::rkv] Could not clear store for lifetime Application: Error { kind: Rkv(IoError(Os { code: 17, kind: AlreadyExists, message: \"File exists\" })) }\r\nconsole.error: services.settings: \r\n  Message: RemoteSettingsWorkerError: NotReadableError: IndexedDB:  execute() The operation failed because the underlying storage containing the requested data could not be read.\r\n  Stack:\r\n    RemoteSettingsWorkerError@resource://services-settings/RemoteSettingsWorker.sys.mjs:34:5\r\n_onWorkerMessage@resource://services-settings/RemoteSettingsWorker.sys.mjs:102:14\r\n\r\nJavaScript error: , line 0: uncaught exception: store error: IoError(Os { code: 5, kind: Uncategorized, message: \"Input/output error\" })\r\nJavaScript error: , line 0: uncaught exception: store error: IoError(Os { code: 5, kind: Uncategorized, message: \"Input/output error\" })\r\nconsole.error: services.settings: \r\n  Message: RemoteSettingsWorkerError: NotReadableError: IndexedDB:  execute() The operation failed because the underlying storage containing the requested data could not be read.\r\n  Stack:\r\n    RemoteSettingsWorkerError@resource://services-settings/RemoteSettingsWorker.sys.mjs:34:5\r\n_onWorkerMessage@resource://services-settings/RemoteSettingsWorker.sys.mjs:102:14\r\n\r\n",
+ "stage": "window-net-http",
+ "title_proof": "Mozilla Firefox",
+ "toplevel": {
+  "app_id": "firefox",
+  "client": 0,
+  "rect": [
+   16,
+   48,
+   1128,
+   861
+  ],
+  "surface": 41,
+  "title": "Mozilla Firefox",
+  "toplevel_id": 46,
+  "x": 16,
+  "y": 48
+ }
+}
