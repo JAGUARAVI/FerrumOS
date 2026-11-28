@@ -52,22 +52,26 @@ int main(void) {
   printf("SHMPROBE-IMAGE %s\n", img ? "ok" : "null");
   if (!img) { shmdt(addr); shmctl(shmid, IPC_RMID, NULL); return 5; }
 
+  /* Put into a small offscreen pixmap: the attach/put path is what matters,
+   * and drawing to the root or a mapped window perturbs Xwayland's rootless
+   * surface state before the nested shell starts. */
+  Pixmap pm = XCreatePixmap(d, DefaultRootWindow(d), 64, 64,
+                            DefaultDepth(d, DefaultScreen(d)));
   for (int i = 0; i < 3; i++) {
     last_error = 0;
     Bool ok = XShmAttach(d, &info);
     XSync(d, False);
     printf("SHMPROBE-ATTACH n=%d ok=%d xerror=%d\n", i, ok, last_error);
     if (ok && last_error == 0) {
-      /* Draw to the root, not a mapped window: this keeps the preflight from
-       * creating an Xwayland surface before the nested shell's stage. */
-      XShmPutImage(d, DefaultRootWindow(d), DefaultGC(d, DefaultScreen(d)),
-                   img, 0, 0, 0, 0, 800, 600, False);
+      XShmPutImage(d, pm, DefaultGC(d, DefaultScreen(d)),
+                   img, 0, 0, 0, 0, 64, 64, False);
       XSync(d, False);
       printf("SHMPROBE-PUT n=%d xerror=%d\n", i, last_error);
       XShmDetach(d, &info);
       XSync(d, False);
     }
   }
+  XFreePixmap(d, pm);
   XDestroyImage(img);
   shmdt(addr);
   shmctl(shmid, IPC_RMID, NULL);

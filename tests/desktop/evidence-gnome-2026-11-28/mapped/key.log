@@ -1,0 +1,13 @@
+# KVM live run (jaguar, QEMU 11.1.2, /dev/kvm), 2026-11-28.
+# Source: /tmp/gnome-run/live2.log on jaguar; key serial lines quoted here.
+[  130.9] GOT b'X11-WM-READY'
+[  134.1] SEND linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/gnome-shell --nested --wayland --no-x11 --wayland-display=wayland-gnome
+libmutter-Message: 20:58:07.219: Running GNOME Shell (using mutter 46.2) as a Wayland display server
+WAYLAND-XWAYLAND-SURFACE client=0 id=22 surface=21 x=100 y=116
+WAYLAND-XWAYLAND-SERIAL client=0 id=22 surface=21 serial=000000000000000000000002
+WAYLAND-UNMAP client=0 surface=21 was_mapped=false
+WAYLAND-MAP client=0 surface=21 x=100 y=116 w=800 h=600 scale=1
+GNOME Shell-Message: 21:35:13.228: GNOME Shell started at Sat Nov 28 2026 21:22:54 GMT+0000 (Coordinated Universal Time)
+[  174.1] mapped=True started=True
+[  176.2] shot
+# grep -c Clutter-WARNING live2.log = 0

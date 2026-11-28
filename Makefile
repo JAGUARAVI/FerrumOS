@@ -1032,6 +1032,18 @@ test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
 	@echo "== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/dm_test.py
 
+# Real Ubuntu GNOME Shell 46 / Mutter 46.2 / GJS through the FerrumOS Linux
+# ABI, nested on the native wl_shm compositor with Xwayland and an X11 WM.
+# The stager copies the host GNOME/Mesa closure into a 1 GiB FFS2 image; the
+# gate starts the real shell and requires the mapped, painted GNOME top bar
+# and desktop in QMP pixels.  This is a nested development session, not a
+# full GNOME OS login: there is no gnome-session/system bus/gsd/colord/ibus
+# and no GPU acceleration.  See docs/DESKTOP.md.
+test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
+	@echo "== real GNOME Shell 46 nested via the Linux ABI (BIOS, virtio-gpu, QMP)"
+	@set -eu; python3 tests/desktop/gnome_stage.py
+	@set -eu; python3 tests/desktop/gnome_test.py
+
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
 	@set -eu; tests/auth/run.sh

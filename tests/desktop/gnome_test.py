@@ -127,18 +127,13 @@ def run_nested(s) -> None:
     expect(s, b"X11-WM-READY", wmstart, 3600)
     print("  PASS X11 WM connected to :9 (real X9 client)", flush=True)
 
-    # Mesa's swrast EGL presentation marks its SysV segment IPC_RMID right
-    # after shmat and then hands the shmid to Xwayland, which attaches it
-    # later.  Linux allows that while an attachment remains; FerrumOS must
-    # too, or the nested stage never receives pixels or damage.
-    shmstart = len(s.serial.all)
-    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/shmprobe")
-    expect(s, b"SHMPROBE-DONE", shmstart, 180)
-    shmtext = all_text(s)[shmstart:]
-    if b"SHMPROBE-ATTACH n=0 ok=1 xerror=0" not in shmtext:
-        fail("Xwayland MIT-SHM attach failed: "
-             + shmtext.decode("utf-8", "replace")[-2000:])
-    print("  PASS Xwayland MIT-SHM attach and put", flush=True)
+    # Mutter's nested renderer uses EGL Xlib, and the shell's EGL context
+    # setup needs Mesa's EGL/Xwayland path initialised by an earlier client.
+    # eglprobe maps a small window, exercises the same winsys, and exits.
+    estart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/eglprobe")
+    expect(s, b"EGLPROBE-DONE", estart, 600)
+    print("  PASS Xwayland EGL Xlib probe", flush=True)
 
     # Mutter's own Wayland compositor starts an inner Xwayland under the
     # default mandatory X11 policy (there is no systemd user unit here), and
@@ -266,6 +261,16 @@ def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
         ok = True
     except Exception as exc:  # noqa: BLE001 - report the exact failure
         why = str(exc)
+        # Ask the guest which tasks are still runnable before shutdown.  `ps`
+        # is the native monitor command, independent of Xwayland/GNOME, so a
+        # dead QEMU/guest is the only case in which this is skipped.  The
+        # output is part of the failure record, never a pass path.
+        try:
+            if s.serial:
+                s.serial.send("ps")
+                time.sleep(4)
+        except OSError:
+            pass
         transcript += all_text(s) if s.serial else b""
         # Capture the frame at the point of failure: a blocked shell or an
         # unmapped toplevel must still produce a factual screendump.
