@@ -15284,7 +15284,12 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
         crate::pipe::close_write(id);
         return rfd;
     }
-    let wfd = unsafe { install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status, ce) };
+    // The write end must report O_WRONLY through fcntl(F_GETFL): glibc's
+    // fdopen(fd, "w") rejects a descriptor whose access mode is O_RDONLY,
+    // which made Xwayland's Popen() return NULL for its xkbcomp pipe.
+    let wfd = unsafe {
+        install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status | fdtable::O_WRONLY, ce)
+    };
     if wfd < 0 {
         unsafe {
             let _ = fdtable::close(fd_table_peek(), rfd as i32);
@@ -21306,7 +21311,12 @@ unsafe fn build_sig_frame(
     // against `si_syscall`.  Every other signal leaves the interrupted
     // syscall's result there.  The handler *body* runs with `%rax == 0`
     // (Linux's `x64_setup_rt_frame`), not with this value.
-    let saved_ax = if info.code == SYS_SECCOMP {
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` is 1
+    // and SIGCHLD's `CLD_EXITED` is also 1.  Matching `code` alone made a
+    // normal SIGCHLD restore RAX=0 instead of the wait4 result, so a shell
+    // with a SIGCHLD handler saw wait4 return 0 and exited 255.
+    let is_seccomp = sig == SIGSYS as u64 && info.code == SYS_SECCOMP;
+    let saved_ax = if is_seccomp {
         info.syscall as u64
     } else {
         ret as u64
@@ -21395,7 +21405,7 @@ unsafe fn build_sig_frame(
     // raised *inside* a trap handler therefore recurses instead of dying,
     // which is the honest cost of the group-wide mask and is preferable to
     // killing an unrelated thread's legitimate trap.
-    if act.flags & SA_NODEFER_FLAG == 0 && info.code != SYS_SECCOMP {
+    if act.flags & SA_NODEFER_FLAG == 0 && !is_seccomp {
         st.blocked |= sig_bit(sig);
     }
     if act.flags & SA_RESETHAND_FLAG != 0 {
@@ -24648,10 +24658,12 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
     // Linux `wait4(pid, status, options, rusage)`: the fourth argument is the
-    // child's usage.  It used to be ignored, so a shell or `time(1)` measuring
-    // a child through wait4 saw zero CPU time even though RUSAGE_CHILDREN was
-    // maintained at reap time.
-    let rusage_ptr = r.r8;
+    // child's usage and the x86_64 syscall ABI passes it in R10, not R8.
+    // Reading R8 (the unused fifth slot) made glibc's wait4 wrapper's NULL
+    // rusage look like a random pointer, so the kernel returned EFAULT after
+    // writing the status and never reaped the child.  A shell then saw a
+    // failed wait and exited 255.
+    let rusage_ptr = r.r10;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;

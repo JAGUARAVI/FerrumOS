@@ -453,12 +453,46 @@ impl FbScanout {
     }
 }
 
+/// Scanout backed by an ordinary heap buffer.
+///
+/// This is the host-side development/test backend: it lets the same protocol
+/// and composite code run on a workstation without touching the host DRM
+/// master, and a caller can serialize the pixels to a PPM.  The shipped guest
+/// paths use KMS or the firmware framebuffer.
+pub struct MemScanout {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    data: alloc::vec::Vec<u8>,
+}
+
+impl MemScanout {
+    pub fn new(width: u32, height: u32) -> MemScanout {
+        let pitch = width.saturating_mul(4);
+        MemScanout {
+            width,
+            height,
+            pitch,
+            data: vec![0u8; pitch as usize * height as usize],
+        }
+    }
+
+    pub fn pixels(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
+    pub fn dirty(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// The compositor's display: a real KMS card when one exists, otherwise the
 /// firmware framebuffer.  `Option` remains the last resort (truly headless
 /// boot, where the compositor still serves clients and logs its commits).
 pub enum Scanout {
     Kms(Kms),
     Fb(FbScanout),
+    Mem(MemScanout),
 }
 
 impl Scanout {
@@ -475,10 +509,17 @@ impl Scanout {
         }
     }
 
+    /// Heap-backed scanout for host-side protocol tests (never selected by
+    /// `open`; the Linux frontend asks for it explicitly with `--headless`).
+    pub fn open_memory(width: u32, height: u32) -> Scanout {
+        Scanout::Mem(MemScanout::new(width, height))
+    }
+
     pub fn width(&self) -> u32 {
         match self {
             Scanout::Kms(k) => k.width,
             Scanout::Fb(f) => f.width,
+            Scanout::Mem(m) => m.width,
         }
     }
 
@@ -486,6 +527,7 @@ impl Scanout {
         match self {
             Scanout::Kms(k) => k.height,
             Scanout::Fb(f) => f.height,
+            Scanout::Mem(m) => m.height,
         }
     }
 
@@ -493,6 +535,7 @@ impl Scanout {
         match self {
             Scanout::Kms(k) => k.pitch,
             Scanout::Fb(f) => f.pitch,
+            Scanout::Mem(m) => m.pitch,
         }
     }
 
@@ -500,6 +543,7 @@ impl Scanout {
         match self {
             Scanout::Kms(k) => k.pixels(),
             Scanout::Fb(f) => f.pixels(),
+            Scanout::Mem(m) => m.pixels(),
         }
     }
 
@@ -507,6 +551,7 @@ impl Scanout {
         match self {
             Scanout::Kms(k) => k.dirty(),
             Scanout::Fb(f) => f.dirty(),
+            Scanout::Mem(m) => m.dirty(),
         }
     }
 
@@ -514,6 +559,7 @@ impl Scanout {
         match self {
             Scanout::Kms(_) => "drm",
             Scanout::Fb(_) => "fb",
+            Scanout::Mem(_) => "mem",
         }
     }
 

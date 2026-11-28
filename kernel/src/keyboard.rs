@@ -45,6 +45,19 @@ pub fn push(byte: u8) {
     crate::sched::wake_input_waiters();
 }
 
+/// Queue a key for the text console only when no GUI owns the display.
+///
+/// The compositor receives the same PS/2 make/break through evdev; without
+/// this gate every desktop keypress was also typed into the hidden shell line
+/// and the next shell command was prefixed with the stray character.  Serial
+/// input stays ungated so the harness and a serial login remain usable while
+/// a GUI session runs.
+fn push_console(byte: u8) {
+    if !crate::sched::gui_active() {
+        push(byte);
+    }
+}
+
 pub fn try_pop() -> Option<u8> {
     let _g = INPUT_LOCK.lock();
     unsafe {
@@ -135,6 +148,10 @@ fn handle_scancode(code: u8) {
         }
         let released = code & 0x80 != 0;
         let make = code & 0x7f;
+        // An evdev consumer (the Wayland/Xwayland compositor) owns the
+        // physical keyboard.  Keep feeding its ring, but do not also type
+        // into the serial shell's console queue.
+        let console = !crate::evdev::console_owned();
         let mut event_code = 0u8;
         if EXTENDED {
             EXTENDED = false;
@@ -147,27 +164,30 @@ fn handle_scancode(code: u8) {
                 );
                 crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
             }
+            if !console {
+                return;
+            }
             if !released {
                 match make {
                     0x48 => {
                         event_code = KEY_UP;
-                        push(KEY_UP)
+                        push_console(KEY_UP)
                     }
                     0x50 => {
                         event_code = KEY_DOWN;
-                        push(KEY_DOWN)
+                        push_console(KEY_DOWN)
                     }
                     0x4B => {
                         event_code = KEY_LEFT;
-                        push(KEY_LEFT)
+                        push_console(KEY_LEFT)
                     }
                     0x4D => {
                         event_code = KEY_RIGHT;
-                        push(KEY_RIGHT)
+                        push_console(KEY_RIGHT)
                     }
                     0x53 => {
                         event_code = 0x7f;
-                        push(0x7f)
+                        push_console(0x7f)
                     }
                     _ => {}
                 }
@@ -185,6 +205,9 @@ fn handle_scancode(code: u8) {
                 if released { 0 } else { 1 },
             );
             crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
+        }
+        if !console {
+            return;
         }
         match make {
             0x2A | 0x36 => {
@@ -226,11 +249,11 @@ fn handle_scancode(code: u8) {
         if CTRL {
             match ch {
                 b'c' | b'C' => {
-                    push(0x03);
+                    push_console(0x03);
                     return;
                 }
                 b'l' | b'L' => {
-                    push(0x0c);
+                    push_console(0x0c);
                     return;
                 }
                 _ => {}
@@ -246,6 +269,6 @@ fn handle_scancode(code: u8) {
             other => other,
         };
         crate::input::push_event(crate::input::InputEvent::key(event_code, make, !released));
-        push(ch);
+        push_console(ch);
     }
 }

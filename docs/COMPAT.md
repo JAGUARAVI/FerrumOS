@@ -35,7 +35,7 @@ claimed.
 | QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
 | Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |
 | Blitz headless renderer | Prototype, test-gated reference path | `make test-blitz` / `test-blitz-uefi` |
-| X11, XWayland or Broadway server | Not present; the Firefox Wayland window M1 (blank and local-page stages) is the only window proof | none |
+| X11 via Xwayland 24.1.6 (rootless) | Guest-proven with a real `libX11` probe and `xeyes` on the `wl_shm` compositor; Broadway absent; no Xorg/XWM property bridge/GLX/EGL/GBM | `make test-x11` |
 | EGL/GBM/GLES/Vulkan for Firefox or WebKit | Not present | none |
 | Firefox, Zen, WebKitGTK as supported browsers | Not supported | — |
 
@@ -52,7 +52,7 @@ All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; 
 | Writable state | FFS2 `/disk` is writable; `/tmp` is heap-backed; `/dev/shm`, memfd, `SCM_RIGHTS` and file-backed `mmap` exist |
 | Threads | glibc pthreads, clone/futex/TLS and timed waits are implemented |
 | Security | classic-BPF seccomp filters and no-new-privs exist; there is no `bpf(2)` verifier/map and no user or network namespace |
-| Display | The shipped Wayland `wl_shm`/xdg-shell compositor and DRM/KMS exist; X11, EGL/GBM/GLES and Vulkan WSI do not |
+| Display | The shipped Wayland `wl_shm`/xdg-shell compositor and DRM/KMS exist; X11 runs as real rootless Xwayland 24.1.6 (`make test-x11`); EGL/GBM/GLES and Vulkan WSI do not |
 | IPC | Native D-Bus broker/client and AF_UNIX/SCM_RIGHTS exist; there is no GLib/libdbus session bus, logind or portal service |
 | Fonts | `system/fonts/` is staged at `/disk/fonts` with `/disk/etc/fonts/fonts.conf` (DejaVu, Noto, Droid Sans Fallback); the native browser/console use the Spleen 8x16 bitmap instead of fontconfig |
 | Test machine | QEMU TCG; the bundled test paths do not use KVM |
@@ -1069,7 +1069,7 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | pthreads, futex, TLS | implemented | GTK/glibc threading works; `make test-threads` |
 | AF_UNIX/SCM_RIGHTS/memfd/epoll/eventfd/timerfd | implemented | Wayland and GTK event loops work |
 | Wayland `wl_shm`/xdg-shell client | implemented | GTK3/GTK4 windows; not a full desktop for Firefox |
-| X11/XWayland or Broadway server | not implemented | `GDK_BACKEND=x11`/`broadway` cannot connect |
+| X11/XWayland or Broadway server | Xwayland 24.1.6 rootless (M1) with a real Xlib probe/xeyes; Broadway absent | `GDK_BACKEND=x11` can connect to `:0`; `broadway` cannot |
 | D-Bus session/logind/portals | not implemented (native broker only) | GTK runs with the bus disabled; Firefox desktop integration blocked |
 | EGL/GBM/GLES, Vulkan WSI | not implemented | GTK cairo software path only; WebKit/Firefox GPU paths blocked |
 | DRM/KMS + virtio-gpu | implemented | 1280x800 scanout and dumb buffers |

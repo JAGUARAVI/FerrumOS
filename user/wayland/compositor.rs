@@ -45,6 +45,7 @@ const GLOBAL_DATA_DEVICE: u32 = 6;
 const GLOBAL_SUBCOMPOSITOR: u32 = 7;
 const GLOBAL_VIEWPORTER: u32 = 8;
 const GLOBAL_FRACTIONAL_SCALE: u32 = 9;
+const GLOBAL_XWAYLAND_SHELL: u32 = 10;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -68,6 +69,12 @@ const XDG_VERSION: u32 = 5;
 const SUBCOMPOSITOR_VERSION: u32 = 1;
 const VIEWPORTER_VERSION: u32 = 1;
 const FRACTIONAL_SCALE_VERSION: u32 = 1;
+const XWAYLAND_SHELL_VERSION: u32 = 1;
+
+// xwayland_shell_v1 / xwayland_surface_v1 error codes
+const XWAYLAND_SHELL_ROLE: u32 = 0;
+const XWAYLAND_SURFACE_ALREADY_ASSOCIATED: u32 = 0;
+const XWAYLAND_SURFACE_INVALID_SERIAL: u32 = 1;
 
 // wl_display error codes
 const DISPLAY_INVALID_OBJECT: u32 = 0;
@@ -189,6 +196,13 @@ struct SubsurfaceState {
 #[derive(Clone)]
 struct Surface {
     buffer: Option<u32>,
+    /// Last committed buffer, retained by the compositor after
+    /// `wl_buffer.release`.  `Buffer` owns an `Arc<ShmMap>`, so the pixels
+    /// stay valid even if the client destroys the `wl_buffer` object and
+    /// closes its fd (Xwayland recycles its shm pixmaps this way).  Redraws
+    /// that happen after the release must not depend on the client-side
+    /// object still existing.
+    retained: Option<Buffer>,
     attach_x: i32,
     attach_y: i32,
     scale: i32,
@@ -212,6 +226,15 @@ struct Surface {
     xdg_surface: Option<u32>,
     toplevel: Option<u32>,
     popup: Option<u32>,
+    /// `xwayland_surface_v1` role object, when this surface belongs to an
+    /// Xwayland window.  Rootless Xwayland creates one bare wl_surface per
+    /// X11 window and expects the compositor's XWM to create the toplevel;
+    /// the role is the compositor-side tag used for window placement, focus
+    /// and raise policy.
+    xwayland_surface: Option<u32>,
+    /// True for a surface that received the xwayland_surface role.  Kept
+    /// after the role object is destroyed so window policy survives.
+    xwayland: bool,
     dnd_icon: bool,
     damaged: bool,
     /// `wl_output` object ids this client already received
@@ -227,6 +250,7 @@ impl Default for Surface {
     fn default() -> Self {
         Surface {
             buffer: None,
+            retained: None,
             attach_x: 0,
             attach_y: 0,
             scale: 1,
@@ -250,6 +274,8 @@ impl Default for Surface {
             xdg_surface: None,
             toplevel: None,
             popup: None,
+            xwayland_surface: None,
+            xwayland: false,
             dnd_icon: false,
             damaged: false,
             entered_outputs: Vec::new(),
@@ -584,6 +610,8 @@ enum ObjKind {
     Viewport,
     FractionalScaleManager,
     FractionalScale,
+    XwaylandShell,
+    XwaylandSurface,
     Ignored,
 }
 
@@ -617,6 +645,13 @@ enum Obj {
     Viewport { surface: u32 },
     FractionalScaleManager,
     FractionalScale { surface: u32 },
+    XwaylandShell,
+    XwaylandSurface {
+        surface: u32,
+        serial_lo: u32,
+        serial_hi: u32,
+        associated: bool,
+    },
     Ignored,
 }
 
@@ -652,6 +687,8 @@ impl Obj {
             Obj::Viewport { .. } => ObjKind::Viewport,
             Obj::FractionalScaleManager => ObjKind::FractionalScaleManager,
             Obj::FractionalScale { .. } => ObjKind::FractionalScale,
+            Obj::XwaylandShell => ObjKind::XwaylandShell,
+            Obj::XwaylandSurface { .. } => ObjKind::XwaylandSurface,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -848,6 +885,16 @@ pub struct Server {
     keymap_fd: c_int,
     keymap_size: u32,
     pending_commits: Vec<(usize, u32)>,
+    /// Buffers whose pixels the compositor has consumed but whose
+    /// `wl_buffer.release` has not been sent yet.  A release is only valid
+    /// after the frame that reads the buffer has been composited; sending it
+    /// at commit time lets a client (Xwayland's shm window buffers, notably)
+    /// recycle or destroy the buffer before the CPU blit reads it.
+    pending_releases: Vec<(usize, u32, u32)>,
+    /// `wl_callback.done` events for committed frames, deferred until after
+    /// the composite for the same reason: a frame callback is the client's
+    /// signal that the frame it just committed has been presented.
+    pending_frame_callbacks: Vec<(usize, u32, u32)>,
     damage: Damage,
     drm_presented: bool,
     /// Frames actually transferred to the scanout.  Logged as
@@ -937,6 +984,8 @@ impl Server {
             keymap_fd,
             keymap_size,
             pending_commits: Vec::new(),
+            pending_releases: Vec::new(),
+            pending_frame_callbacks: Vec::new(),
             damage: Damage::NONE,
             drm_presented: false,
             present_count: 0,
@@ -1016,6 +1065,7 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_DATA_DEVICE, "wl_data_device_manager", 3);
         self.send_global(ci, registry, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", SUBCOMPOSITOR_VERSION);
         self.send_global(ci, registry, GLOBAL_VIEWPORTER, "wp_viewporter", VIEWPORTER_VERSION);
+        self.send_global(ci, registry, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", XWAYLAND_SHELL_VERSION);
         self.send_global(
             ci,
             registry,
@@ -1363,6 +1413,8 @@ impl Server {
                 self.req_fractional_scale_manager(ci, id, opcode, r)
             }
             ObjKind::FractionalScale => self.req_fractional_scale(ci, id, opcode, r, obj),
+            ObjKind::XwaylandShell => self.req_xwayland_shell(ci, id, opcode, r),
+            ObjKind::XwaylandSurface => self.req_xwayland_surface(ci, id, opcode, r, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
@@ -3633,6 +3685,160 @@ impl Server {
         Ok(false)
     }
 
+    // ---- xwayland_shell_v1 ----------------------------------------------
+    fn req_xwayland_shell(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+    ) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xwayland_shell destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_xwayland_surface trailing data"));
+                }
+                if new_id < 2 || self.object_exists(ci, new_id) {
+                    return Err(ProtoError::new(new_id, DISPLAY_INVALID_OBJECT, "bad xwayland_surface id"));
+                }
+                let role_free = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(s))
+                        if s.xdg_surface.is_none()
+                            && s.subsurface.is_none()
+                            && !s.dnd_icon
+                            && s.xwayland_surface.is_none()
+                );
+                if !role_free {
+                    return Err(ProtoError::new(
+                        id,
+                        XWAYLAND_SHELL_ROLE,
+                        "wl_surface already has a role",
+                    ));
+                }
+                // Xwayland's rootless surfaces are the X11 toplevels.  The
+                // compositor owns their placement; cascade them below the
+                // shell panel strip and give the new window focus when it
+                // maps.
+                let index = self.map_count;
+                self.map_count = self.map_count.wrapping_add(1);
+                let (px, py) = (64 + (index % 5) as i32 * 36, 80 + (index % 5) as i32 * 36);
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.xwayland_surface = Some(new_id);
+                    s.xwayland = true;
+                    s.pos_x = px;
+                    s.pos_y = py;
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XwaylandSurface {
+                        surface,
+                        serial_lo: 0,
+                        serial_hi: 0,
+                        associated: false,
+                    },
+                )?;
+                logline!(
+                    "WAYLAND-XWAYLAND-SURFACE client={} id={} surface={} x={} y={}",
+                    ci,
+                    new_id,
+                    surface,
+                    px,
+                    py
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xwayland_shell_v1 request")),
+        }
+    }
+
+    fn req_xwayland_surface(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::XwaylandSurface {
+            surface,
+            serial_lo,
+            serial_hi,
+            associated,
+        } = obj
+        else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                let lo = r.u32()?;
+                let hi = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_serial trailing data"));
+                }
+                if *associated {
+                    return Err(ProtoError::new(
+                        id,
+                        XWAYLAND_SURFACE_ALREADY_ASSOCIATED,
+                        "xwayland surface already associated",
+                    ));
+                }
+                if lo == 0 && hi == 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        XWAYLAND_SURFACE_INVALID_SERIAL,
+                        "zero xwayland serial",
+                    ));
+                }
+                *serial_lo = lo;
+                *serial_hi = hi;
+                *associated = true;
+                logline!(
+                    "WAYLAND-XWAYLAND-SERIAL client={} id={} surface={} serial={:016x}{:08x}",
+                    ci,
+                    id,
+                    surface,
+                    hi,
+                    lo
+                );
+                Ok(true)
+            }
+            1 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xwayland_surface destroy trailing data"));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(surface))
+                {
+                    s.xwayland_surface = None;
+                }
+                logline!("WAYLAND-XWAYLAND-DESTROY client={} id={} surface={}", ci, id, surface);
+                Ok(false)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xwayland_surface_v1 request")),
+        }
+    }
+
     // ---- wl_display ------------------------------------------------------
     fn req_display(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
@@ -3743,6 +3949,16 @@ impl Server {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wp_viewporter version too high"));
                 }
                 self.add_object(ci, new_id, Obj::Viewporter)?;
+            }
+            GLOBAL_XWAYLAND_SHELL if interface == "xwayland_shell_v1" => {
+                if version > XWAYLAND_SHELL_VERSION {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_IMPLEMENTATION,
+                        "xwayland_shell_v1 version too high",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::XwaylandShell)?;
             }
             GLOBAL_FRACTIONAL_SCALE if interface == "wp_fractional_scale_manager_v1" => {
                 if version > FRACTIONAL_SCALE_VERSION {
@@ -4109,6 +4325,8 @@ impl Server {
                 surface.buffer = if buffer == 0 { None } else { Some(buffer) };
                 surface.attach_x = x;
                 surface.attach_y = y;
+                logline!("WAYLAND-ATTACH client={} surface={} buffer={} x={} y={}",
+                         ci, id, buffer, x, y);
                 Ok(true)
             }
             2 | 9 => {
@@ -4132,6 +4350,8 @@ impl Server {
                 }
                 self.add_object(ci, new_id, Obj::Callback)?;
                 surface.frame_callbacks.push(new_id);
+                logline!("WAYLAND-FRAME-REQ client={} surface={} callback={}",
+                         ci, id, new_id);
                 Ok(true)
             }
             4 => {
@@ -4530,7 +4750,13 @@ impl Server {
             if let Obj::Surface(s) = obj {
                 if s.buffer == Some(buffer) {
                     s.buffer = None;
-                    if s.mapped {
+                    // The compositor retains the last committed pixels as an
+                    // Arc<ShmMap>.  Xwayland destroys its wl_buffer after
+                    // wl_buffer.release while the surface is still visible;
+                    // unmapping here made the next window's buffer recycling
+                    // erase an otherwise live X11 window from hit testing and
+                    // the render order.
+                    if s.mapped && s.retained.is_none() {
                         s.mapped = false;
                         redraw = true;
                     }
@@ -4767,7 +4993,7 @@ impl Server {
                 let role_free = matches!(
                     self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&surface)),
                     Some(Obj::Surface(s))
-                        if s.xdg_surface.is_none() && s.subsurface.is_none() && !s.dnd_icon
+                        if s.xdg_surface.is_none() && s.subsurface.is_none() && !s.dnd_icon && !s.xwayland
                 );
                 if !role_free {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without a role-free wl_surface"));
@@ -4859,7 +5085,7 @@ impl Server {
                         .get(ci)
                         .and_then(|c| c.as_ref())
                         .and_then(|c| c.objects.get(&xs.surface)),
-                    Some(Obj::Surface(s)) if s.subsurface.is_none() && !s.dnd_icon
+                    Some(Obj::Surface(s)) if s.subsurface.is_none() && !s.dnd_icon && !s.xwayland
                 );
                 if !surface_role_free {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_surface already has a role"));
@@ -5431,6 +5657,7 @@ impl Server {
                     && s.popup.is_none()
                     && s.subsurface.is_none()
                     && !s.dnd_icon
+                    && !s.xwayland
         );
         if !role_free {
             return Err(ProtoError::new(fail_obj, XDG_WM_ROLE, "wl_surface already has a role"));
@@ -6505,10 +6732,20 @@ impl Server {
         // returns without a configure or redraw, so the floating path and
         // steady-state tiling commits pay nothing.
         self.tiling_refresh("commits");
+        // Give mapped surfaces that requested a frame callback without a new
+        // commit their frame tick.  Xwayland renders accumulated damage on
+        // wl_callback.done; without this the compositor waits for a commit
+        // and Xwayland waits for the callback, so a key-driven repaint never
+        // reaches the scanout.
+        self.collect_idle_frame_callbacks();
         // One composite per poll iteration, limited to the union of the
         // committed surface rectangles.  Coalescing repeated commits of the
         // same surface is already done at request time.
         self.redraw();
+        // Only now may the client reuse or destroy the buffers, and only now
+        // has the frame it committed actually been presented.
+        self.flush_frame_callbacks();
+        self.flush_releases();
     }
 
     fn commit_surface(&mut self, ci: usize, sid: u32) {
@@ -6542,6 +6779,8 @@ impl Server {
         };
         let Some(buffer_id) = surface.buffer else {
             let was_mapped = surface.mapped;
+            logline!("WAYLAND-UNMAP client={} surface={} was_mapped={}",
+                     ci, sid, was_mapped);
             if let Some(Obj::Surface(s)) = self
                 .clients
                 .get_mut(ci)
@@ -6549,6 +6788,7 @@ impl Server {
                 .and_then(|c| c.objects.get_mut(&sid))
             {
                 s.mapped = false;
+                s.retained = None;
             }
             if let Some(pid) = surface.popup {
                 if let Some(Obj::XdgPopup(p)) = self
@@ -6607,6 +6847,7 @@ impl Server {
             s.mapped = true;
             s.z = z;
             s.damaged = false;
+            s.retained = Some(buf.clone());
             core::mem::take(&mut s.frame_callbacks)
         } else {
             return;
@@ -6656,9 +6897,10 @@ impl Server {
             // that fits is left alone.
             self.constrain_oversized_toplevel(ci, sid);
         }
-        if !was_mapped && surface.toplevel.is_some() {
-            // A newly mapped toplevel receives keyboard focus.  The shell
-            // uses wl_keyboard.enter for its active-window highlight.
+        if !was_mapped && (surface.toplevel.is_some() || surface.xwayland) {
+            // A newly mapped toplevel or Xwayland window receives keyboard
+            // focus.  The shell uses wl_keyboard.enter for its active-window
+            // highlight.
             self.set_keyboard_focus(Focus { client: ci, surface: sid });
             // Opt-in tiling joins the new toplevel to the active workspace.
             // The actual configure is emitted by tiling_refresh after the
@@ -6682,8 +6924,9 @@ impl Server {
             }
         }
         let serial = self.next_serial();
-        let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
-        self.emit(ci, &mut rel);
+        if !self.pending_releases.iter().any(|(c, b, _)| *c == ci && *b == buffer_id) {
+            self.pending_releases.push((ci, buffer_id, serial));
+        }
         logline!(
             "WAYLAND-COMMIT client={} surface={} buffer={} {}x{} attach={},{} pos={},{} z={} serial={}",
             ci,
@@ -6711,9 +6954,56 @@ impl Server {
             );
         }
         for cb in callbacks {
+            self.pending_frame_callbacks.push((ci, cb, serial));
+        }
+        self.apply_pending_subsurface_state(ci, sid, 0);
+    }
+
+    /// Deliver a frame tick to a mapped surface that requested
+    /// `wl_surface.frame` but has not committed a new buffer.  This is the
+    /// compositor side of Xwayland's damage-driven repaint: Xwayland renders
+    /// only when the previous frame callback fires, and its damage does not
+    /// itself arrive as a commit.
+    fn collect_idle_frame_callbacks(&mut self) {
+        let mut ready: Vec<(usize, Vec<u32>)> = Vec::new();
+        for (ci, client) in self.clients.iter_mut().enumerate() {
+            let Some(c) = client.as_mut() else { continue };
+            for obj in c.objects.values_mut() {
+                let Obj::Surface(s) = obj else { continue };
+                if s.mapped && s.retained.is_some() && !s.frame_callbacks.is_empty() {
+                    ready.push((ci, core::mem::take(&mut s.frame_callbacks)));
+                }
+            }
+        }
+        for (ci, cbs) in ready {
+            for cb in cbs {
+                let serial = self.next_serial();
+                logline!("WAYLAND-IDLE-FRAME client={} callback={}", ci, cb);
+                self.pending_frame_callbacks.push((ci, cb, serial));
+            }
+        }
+    }
+
+    /// Deliver frame callbacks and buffer releases for the frame just
+    /// composited, in that order.
+    fn flush_frame_callbacks(&mut self) {
+        let callbacks = core::mem::take(&mut self.pending_frame_callbacks);
+        for (ci, cb, serial) in callbacks {
+            let exists = matches!(
+                self.clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&cb)),
+                Some(Obj::Callback)
+            );
+            if !exists {
+                continue;
+            }
             let mut done = Writer::new(cb, 0); // wl_callback.done
             done.u32(serial);
             self.emit(ci, &mut done);
+            logline!("WAYLAND-CALLBACK-DONE client={} callback={} serial={}",
+                     ci, cb, serial);
             let mut del = Writer::new(1, 1); // wl_display.delete_id
             del.u32(cb);
             self.emit(ci, &mut del);
@@ -6721,8 +7011,30 @@ impl Server {
                 client.objects.remove(&cb);
             }
         }
-        logline!("WAYLAND-RELEASE client={} buffer={} serial={}", ci, buffer_id, serial);
-        self.apply_pending_subsurface_state(ci, sid, 0);
+    }
+
+    /// Send `wl_buffer.release` for every buffer the last composite consumed.
+    ///
+    /// `process_commits` calls this after `redraw()`; the client may then
+    /// reuse the storage.  A buffer destroyed by its client in the meantime
+    /// is skipped rather than addressed with a stale object id.
+    fn flush_releases(&mut self) {
+        let releases = core::mem::take(&mut self.pending_releases);
+        for (ci, buffer_id, serial) in releases {
+            let exists = matches!(
+                self.clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&buffer_id)),
+                Some(Obj::Buffer(_))
+            );
+            if !exists {
+                continue;
+            }
+            let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
+            self.emit(ci, &mut rel);
+            logline!("WAYLAND-RELEASE client={} buffer={} serial={}", ci, buffer_id, serial);
+        }
     }
 
     /// Repaint the whole output.  Used for stacking, mapping and move
@@ -6758,18 +7070,24 @@ impl Server {
             if !s.mapped {
                 continue;
             }
-            let Some(bid) = s.buffer else { continue };
-            let Some(buf) = self
-                .clients
-                .get(ci)
-                .and_then(|c| c.as_ref())
-                .and_then(|c| c.objects.get(&bid))
-                .and_then(|o| match o {
-                    Obj::Buffer(b) => Some(b.clone()),
-                    _ => None,
-                })
-            else {
-                continue;
+            let buf = match s.retained.clone() {
+                Some(b) => b,
+                None => {
+                    let Some(bid) = s.buffer else { continue };
+                    let Some(b) = self
+                        .clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&bid))
+                        .and_then(|o| match o {
+                            Obj::Buffer(b) => Some(b.clone()),
+                            _ => None,
+                        })
+                    else {
+                        continue;
+                    };
+                    b
+                }
             };
             let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
                 continue;
@@ -6801,11 +7119,14 @@ impl Server {
                 _ => return None,
             };
             let bid = s.buffer?;
-            let buf = match client.objects.get(&bid)? {
-                Obj::Buffer(b) => b,
-                _ => return None,
+            let buf = match s.retained.clone() {
+                Some(b) => b,
+                None => match client.objects.get(&bid)? {
+                    Obj::Buffer(b) => b.clone(),
+                    _ => return None,
+                },
             };
-            let (src_x, src_y, src_w, src_h, dst_w, dst_h) = surface_draw_rect(s, buf);
+            let (src_x, src_y, src_w, src_h, dst_w, dst_h) = surface_draw_rect(s, &buf);
             Some(DrawItem {
                 base: buf.map.ptr() as usize,
                 len: buf.map.len(),
@@ -6829,6 +7150,25 @@ impl Server {
         if let Some(item) = cursor_item {
             items.push(item);
         }
+        if let Some(d) = items.first() {
+            let p0 = unsafe { *((d.base + d.offset) as *const u32) };
+            let pm = unsafe {
+                *((d.base + d.offset
+                    + (d.height as usize / 2) * d.stride as usize
+                    + (d.width as usize / 2) * 4) as *const u32)
+            };
+            logline!(
+                "WAYLAND-DRAW items={} first={}x{} fmt={} at={},{} src0={:#010x} srcmid={:#010x}",
+                items.len(),
+                d.width,
+                d.height,
+                d.format,
+                d.x,
+                d.y,
+                p0,
+                pm
+            );
+        }
         // Tiling borders are computed before the mutable scanout borrow.
         let tile_cells = if self.tiling.enabled {
             self.tiling_cells()
@@ -6848,6 +7188,40 @@ impl Server {
             }
             return;
         };
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (id, obj) in client.objects.iter() {
+                if let Obj::Buffer(b) = obj {
+                    let p0 = if b.map.len() >= 4 {
+                        unsafe { *(b.map.ptr() as *const u32) }
+                    } else {
+                        0
+                    };
+                    let mid = if b.map.len() >= 4 {
+                        let off = b.offset as usize
+                            + (b.height as usize / 2) * b.stride as usize
+                            + (b.width as usize / 2) * 4;
+                        if off + 4 <= b.map.len() {
+                            unsafe { *(b.map.ptr().add(off) as *const u32) }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    logline!(
+                        "WAYLAND-BUF client={} id={} {}x{} fmt={} p0={:#010x} mid={:#010x}",
+                        ci,
+                        id,
+                        b.width,
+                        b.height,
+                        b.format,
+                        p0,
+                        mid
+                    );
+                }
+            }
+        }
         let backend = kms.backend();
         let pitch = kms.pitch() as usize;
         let pixels = kms.pixels();
@@ -7095,6 +7469,7 @@ impl Server {
                 _ => {}
             },
             EV_ABS if kind == DeviceKind::AbsolutePointer => {
+                logline!("WAYLAND-INPUT abs code={} value={}", ev.code, ev.value);
                 if ev.code == ABS_X || ev.code == ABS_Y {
                     let (nx, ny) = {
                         let d = &self.inputs[index];
@@ -7142,6 +7517,8 @@ impl Server {
                         slot.start = false;
                     }
                 } else if is_button(ev.code) {
+                    logline!("WAYLAND-INPUT button-raw code={} value={}",
+                             ev.code, ev.value);
                     self.pointer.buttons.push((ev.code, ev.value == 1 || ev.value == 2));
                 }
             }
@@ -7452,6 +7829,12 @@ impl Server {
             self.dnd_update_target();
         }
         let hit = self.hit_test(x, y);
+        logline!(
+            "WAYLAND-POINTER x={} y={} hit_client={} hit_surface={}",
+            x, y,
+            hit.map(|f| f.client as i64).unwrap_or(-1),
+            hit.map(|f| f.surface as i64).unwrap_or(0)
+        );
         let old = self.pointer.focus;
         if old.map(|f| (f.client, f.surface)) != hit.map(|f| (f.client, f.surface)) {
             if let Some(f) = old {
@@ -7577,7 +7960,7 @@ impl Server {
             else {
                 return false;
             };
-            if s.mapped && s.toplevel.is_some() {
+            if s.mapped && (s.toplevel.is_some() || s.xwayland) {
                 s.z = z;
                 true
             } else {
@@ -9093,6 +9476,19 @@ impl Server {
 
     pub fn has_drm(&self) -> bool {
         matches!(self.kms, Some(Scanout::Kms(_)))
+    }
+
+    /// Number of frames successfully presented to the scanout.
+    pub fn present_count(&self) -> u64 {
+        self.present_count
+    }
+
+    /// Snapshot of the current scanout pixels for host-side PPM capture:
+    /// `(pixels, width, height, pitch)`.  Guest paths use QMP screendumps.
+    pub fn scanout_image(&mut self) -> Option<(&[u8], u32, u32, u32)> {
+        let kms = self.kms.as_mut()?;
+        let (w, h, pitch) = (kms.width(), kms.height(), kms.pitch());
+        Some((kms.pixels(), w, h, pitch))
     }
 
     /// True when there is any scanout at all (KMS or firmware framebuffer).

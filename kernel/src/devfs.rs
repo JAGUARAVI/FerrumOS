@@ -99,6 +99,10 @@ pub fn open_desc(kind: u8, id: u16) -> Option<u64> {
     }
     match info(id).map(|d| d.role) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_open(),
+        Some(ROLE_EVDEV) => {
+            crate::evdev::consumer_open(info(id).unwrap().evdev);
+            Some(0)
+        }
         _ => Some(0),
     }
 }
@@ -111,6 +115,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
     }
     match info(id).map(|d| d.role) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         _ => {}
     }
 }
