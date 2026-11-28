@@ -220,7 +220,10 @@ def main() -> int:
     env.update({
         "QEMU_SLOTS": "1",
         "QEMU_SLOT_DIR": SLOTS,
-        "TEST_TMPDIR": "/tmp",
+        # Respect an explicit TEST_TMPDIR: a 16-core KVM host often has a
+        # small /tmp tmpfs but a large /dev/shm, and the Firefox/toolchain
+        # images need the space.
+        "TEST_TMPDIR": os.environ.get("TEST_TMPDIR", "/tmp"),
         "PATH": os.path.expanduser("~/.cargo/bin") + ":/usr/sbin:" + env.get("PATH", ""),
     })
     summary = {
