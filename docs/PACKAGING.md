@@ -522,9 +522,31 @@ make test
 make verify
 make test-pkg-host          # host builder/index tests, no QEMU
 make test-pkg               # guest install/upgrade/remove matrix
-xz -6 -T2 -c build/ferrum-bios.img > ferrum-0.1.1-bios.img.xz
-xz -6 -T2 -c build/ferrum-uefi.img > ferrum-0.1.1-uefi.img.xz
+xz -6 -T2 -c build/ferrum-bios.img > ferrum-0.1.2-bios.img.xz
+xz -6 -T2 -c build/ferrum-uefi.img > ferrum-0.1.2-uefi.img.xz
 ```
+
+0.1.2 also bundles the in-guest toolchain, the native SDK and the package
+repository.  The toolchain boot image must be built with a kernel whose initrd
+came from `mkinitrd.py --no-dbus` (the Node support volume mounts at `/usr`);
+pass the prebuilt volumes when they are already on the KVM host:
+
+```sh
+make toolchain-image                 # boot/ffs2/node volumes
+make test-toolchain                  # in-guest C/C++/LLVM/Python/Node/Rust
+make sdk sdk-musl                    # relocatable native C/C++/Rust SDK
+python3 tools/alpha_release.py --tag v0.1.2 \
+  --packages build/packages \
+  --toolchain-boot build/toolchain-boot.img \
+  --toolchain-fs build/toolchain-ffs2.img \
+  --toolchain-node build/toolchain-node.img \
+  --tests build/release-gate/summary.txt
+```
+
+`TEST_TMPDIR=/dev/shm` is required on a host whose `/tmp` tmpfs cannot hold
+the Firefox/toolchain images; the release gate honors that variable.  The
+Firefox image is 2 GiB as a file, so compress it and verify the xz is under
+GitHub's 2 GiB per-asset limit before publishing.
 
 Desktop test image (base FFS2 plus the optional Wayland/desktop binaries):
 
