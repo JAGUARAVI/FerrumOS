@@ -4,6 +4,12 @@ use crate::cpu;
 use crate::gdt;
 use crate::sync::IrqSpinLock;
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Bounds the raw fatal-exception COM1 dump.  Only kernel-mode fatal vectors
+/// (>= #GP) are dumped, and at most eight times per boot, so a user #PF/#NM
+/// storm cannot spam the console or distort timing.
+static FATAL_EXC_DUMPS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -278,7 +284,35 @@ pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
     }
 }
 
+fn raw_exc_hex(v: u64) {
+    crate::serial::write_str("0x");
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xf) as u8;
+        let c = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        crate::serial::write_byte(c);
+    }
+}
+
 fn exception(vector: u64, f: &mut TrapFrame) {
+    // Raw COM1 dump for kernel-mode fatal exceptions only (vector >= #GP),
+    // bounded to eight per boot.  A user page fault or lazy-FPU #NM is
+    // handled by the normal paths below and must not print here; a triple
+    // fault in the syscall/exec path otherwise leaves no serial evidence.
+    if vector >= 13 && f.cs & 3 == 0
+        && FATAL_EXC_DUMPS.fetch_add(1, Ordering::Relaxed) < 8
+    {
+        crate::serial::write_str("\n[EXC] vec=");
+        raw_exc_hex(vector);
+        crate::serial::write_str(" err=");
+        raw_exc_hex(f.error);
+        crate::serial::write_str(" rip=");
+        raw_exc_hex(f.rip);
+        crate::serial::write_str(" rsp=");
+        raw_exc_hex(f.rsp);
+        crate::serial::write_str(" cs=");
+        raw_exc_hex(f.cs);
+        crate::serial::write_str("\n");
+    }
     // #NM is the lazy-FPU handoff, not a fault: load the current task's state
     // and return so the x87/SSE instruction retries.  Valid in ring 0 too.
     if vector == 7 {
