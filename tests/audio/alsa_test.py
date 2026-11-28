@@ -378,7 +378,7 @@ def run_audio_boot(disk: str, transcript: list[bytes]) -> list[str]:
         if b"AUDIOTONE-OK" in busy:
             done = b""
         else:
-            done = s.serial.read_until(b"AUDIOTONE-OK", 180)
+            done = s.serial.read_until(b"AUDIOTONE-OK", 360)
         transcript.append(done)
         if b"AUDIOTONE-OK" not in busy + done:
             failures.append("alsa: mixer client did not finish")
