@@ -131,7 +131,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-full \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
 
 # ---- primary targets -----------------------------------------------------
@@ -1307,6 +1307,10 @@ test-largefile: $(BIOS_IMG) ffs2-tools
 # dedicated FFS2 disk and prove loader/ICD discovery + device enumeration under
 # the Linux ABI.  This is API/loader evidence only: no device, queue,
 # swapchain, shader, rendered pixel, GPU or Venus path is claimed.
+test-egl: $(KERNEL_BIN) ffs2-tools
+	@echo "== Mesa softpipe EGL/GLES2 + GBM + render node + Wayland shm (BIOS, TCG)"
+	@set -eu; python3 tests/gpu/egl_test.py
+
 test-vulkan: $(BIOS_IMG) ffs2-tools
 	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
 	@set -eu; python3 tests/vulkan/vk_test.py
@@ -1534,6 +1538,7 @@ help:
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
+	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"

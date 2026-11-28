@@ -6,19 +6,27 @@ mapped into native userland. The **virtio-gpu DRM/KMS** path is a separate,
 optional device exposed as `/dev/dri/card0` and `/dev/dri/renderD128`; the
 native Wayland compositor uses it for scanout.
 
-There is no hardware GPU driver, no GBM/EGL/GLES/OpenGL API, no Vulkan
-runtime and no GPU compute implementation. The only 3D operation is one
-measured virgl colour clear with fence and readback. The test machine is QEMU
-8.2.2 with TCG and no `/dev/kvm`; QEMU's virgl backend is software
-(virglrenderer + Mesa llvmpipe) and does not expose Venus.
+There is no hardware GPU driver, no Vulkan runtime and no GPU compute
+implementation.  A real Mesa **softpipe** EGL/GLES2 runtime now runs through
+the Linux ABI on top of the render node's GEM/GBM path; this is a CPU
+renderer, not llvmpipe/JIT, virgl 3D or hardware acceleration.  The only
+virtio-gpu 3D operation exercised on the test machine is one measured virgl
+colour clear with fence and readback; the new Linux virtgpu execbuffer UAPI is
+implemented but has no passing transcript in the 2D QEMU configuration.  The
+test machine is QEMU 8.2.2 with TCG and no `/dev/kvm`; QEMU's virgl backend is
+software (virglrenderer + Mesa llvmpipe) and does not expose Venus.
 
 Status: framebuffer console **Implemented**; virtio-gpu 2D KMS **Implemented,
 Bounded**; primary-node master/auth **Implemented, Bounded**; caps and
 read-only plane/property enumeration **Implemented, Bounded**;
-GEM/PRIME/syncobj **Implemented, Bounded**; virgl clear **Bounded**;
-Vulkan loader/ICD probe **Implemented via the Linux ABI**; Vulkan compute
-**Partial / not verified in this tree**; GBM/EGL/GLES, atomic KMS, vblank
-events, real GPU drivers, display hotplug and a Vulkan runtime **Not
+GEM/PRIME/syncobj **Implemented, Bounded**; render-node virtgpu UAPI
+**Implemented, Bounded**; Mesa softpipe EGL/GLES2 through the Linux ABI
+**Implemented, Bounded**; GBM linear BO create/map **Implemented, Bounded**;
+Wayland EGL-readback -> `wl_shm` presentation **Implemented, Bounded**; virgl
+clear **Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
+Vulkan compute **Partial / not verified in this tree**; GBM EGL platform,
+GBM PRIME export, dmabuf Wayland presentation, llvmpipe/JIT, atomic KMS,
+vblank events, real GPU drivers, display hotplug and a Vulkan runtime **Not
 implemented**.
 
 ## Framebuffer console
@@ -390,6 +398,103 @@ Evidence: `kernel/src/drm.rs` (`gem_create_locked`, `mmap_dmabuf`,
 `syncobj_*`, `SYNCOBJ_WAIT_MAX_NS`), `kernel/src/{pipe,fdtable,linux}.rs`
 (`FD_DMABUF`), `tests/gpu/gpu_probe.c`, `tests/gpu/gpu_test.py`.
 
+## Render-node virtgpu UAPI, Mesa EGL/GLES and Wayland shm
+
+This milestone closes the "no GBM/EGL/GLES" gap for a **software** Mesa
+client.  It is deliberately split into three layers so the hardware boundary
+stays visible.
+
+### Linux virtgpu UAPI on `renderD128`
+
+The render node accepts the Linux virtgpu command range
+(`DRM_COMMAND_BASE + 0x01..0x0b`):
+
+| Request | nr | Contract |
+|---|---|---|
+| `VIRTGPU_MAP` | `0x41` | maps a GEM handle to the synthetic `mmap` token; `mmap(MAP_SHARED)` uses the existing refcounted GEM object |
+| `VIRTGPU_EXECBUFFER` | `0x42` | bounded (4 KiB) opaque virgl command stream; every `bo_handles` entry is made a host 3D resource, attached to the one context, submitted with a fence, and waited synchronously |
+| `VIRTGPU_GETPARAM` | `0x43` | honest values: 3D features/context-init follow `VIRTIO_GPU_F_VIRGL` negotiation; blob/host-visible/cross-device are 0; supported-capset IDs is the downloaded set |
+| `VIRTGPU_RESOURCE_CREATE` | `0x44` | 2D texture target, linear `B8G8R8X8`/`B8G8R8A8`, one level/layer/sample; allocates a Ferrum GEM object when `bo_handle == 0` and creates/attaches the host 3D resource |
+| `VIRTGPU_RESOURCE_INFO` | `0x45` | `bo_handle`, host `res_handle`, size, `blob_mem = 0` |
+| `VIRTGPU_TRANSFER_FROM_HOST` / `TO_HOST` | `0x46`/`0x47` | bounded box/level/stride transfer through `TRANSFER_FROM/TO_HOST_3D` |
+| `VIRTGPU_WAIT` | `0x48` | validates the GEM handle; submissions are synchronous, so there is no outstanding fence to wait for |
+| `VIRTGPU_GET_CAPS` | `0x49` | copies one capset payload downloaded at probe time |
+| `VIRTGPU_CONTEXT_INIT` | `0x4b` | one context, capset id 1/2; duplicate init returns `EEXIST`; rings/poll-rings are rejected or no-op as appropriate |
+
+`DRM_IOCTL_VERSION` now follows Linux's `min(caller capacity, strlen + 1)`
+copy rule instead of requiring spare capacity; libdrm's two-call
+`drmGetVersion` path works.  Dumb-buffer create/map/destroy are allowed on
+the render node (matching Linux, and required by GBM's `kms_swrast`
+backend); primary/master/plane/atomic requests remain `EACCES` there.
+
+The execbuffer/resource/transfer path is real but **not verified on this
+host's 2D QEMU model**: `virtio-gpu-pci` offers no `VIRTIO_GPU_F_VIRGL`, so
+`VIRTGPU_GETPARAM(3D_FEATURES)` is 0 and `make test-egl` records that value.
+The existing `make test-gpu` virgl leg remains the only executed 3D clear.
+
+### Mesa softpipe EGL/GLES2
+
+`tests/gpu/stage_mesa.py` stages the host Ubuntu Mesa
+`25.2.8-0ubuntu0.24.04.5` EGL/GLES/GBM runtime (Mesa is MIT; provenance and
+per-file SHA-256 are written to `build/mesa-host/provenance.json`).  The
+gate forces `GALLIUM_DRIVER=softpipe`; the staged `libLLVM.so.20.1` is a
+symbol-complete versioned **stub** generated from libgallium's undefined
+`LLVM_20.1` symbols because softpipe never calls LLVM, while loading the real
+143 MiB LLVM over TCG/FFS2 costs many minutes.  This is not an LLVM runtime
+and llvmpipe must not be selected with it; the gate asserts
+`renderer=softpipe`.
+
+`tests/gpu/egl_probe.c` is a dynamic Linux-ABI client that:
+
+* queries render-node VERSION/GET_CAP/GETPARAM/GET_CAPS and the Ferrum GPU
+  info;
+* creates, maps, PRIME-exports/imports and closes a Ferrum GEM object;
+* creates an EGL surfaceless pbuffer, a GLES2 context, compiles a real
+  vertex/fragment shader, draws a two-triangle full-screen quad and reads
+  back five exact pixels (blue/white/red/green quadrants and magenta centre);
+* writes `/disk/egl-SURFACELESS.ppm`;
+* creates a GBM device on `renderD128`, creates a linear XRGB8888 BO through
+  the dumb path, maps it and writes a gradient, then tries PRIME export and
+  an EGL GBM-platform pbuffer;
+* copies the EGL readback into a card0 dumb buffer, `DIRTYFB`s it, and
+  prints the geometry so QMP can verify the same five pixels on the
+  virtio-gpu scanout.
+
+The GBM **linear BO map** succeeds.  GBM **PRIME export** of a dumb buffer
+fails with `ENOENT` (dumb buffers are not GEM objects in this driver), and
+the EGL **GBM platform** has no pbuffer config (`EGL_BAD_CONFIG`); the gate
+records both failures instead of hiding them.  The working EGL platform is
+`EGL_PLATFORM_SURFACELESS_MESA`.
+
+### Wayland presentation
+
+`tests/gpu/egl_wl_client.c` is a real `libwayland-client` + xdg-shell client.
+It renders the same GLES2 pattern through EGL, reads it back, copies it into
+a `wl_shm` memfd buffer and commits an xdg_toplevel.  The in-tree native
+compositor presents it on card0.  This is the explicit **EGL readback +
+wl_shm** path; the compositor has no dmabuf import, so no dmabuf path is
+claimed.
+
+### Evidence and gate
+
+`make test-egl` builds both clients, stages Mesa, creates a 256 MiB FFS2 data
+disk over virtio-blk (DMA; IDE PIO is too slow under TCG), boots a
+kernel-only BIOS image, runs the probe, captures QMP pixels, starts the
+compositor and runs the EGL Wayland client.  It writes:
+
+* `build/egl-test.log` — full serial transcript;
+* `build/egl-serial.log` — raw serial bytes;
+* `build/egl-SURFACELESS.ppm` / `.png` — offscreen EGL readback;
+* `build/egl-qmp.ppm` / `.png` — QMP scanout of the KMS-presented EGL frame;
+* `build/egl-wl.ppm` / `.png` — QMP scanout of the compositor presenting the
+  EGL -> `wl_shm` client.
+
+The passing transcript shows `renderer=softpipe`, five exact offscreen
+pixels, `EGL-PROBE-KMS-PRESENT`, five exact QMP pixels at the centred KMS
+surface, `WAYLAND-MAP`, `EGL-WL-SHM-PIXELS`, `EGL-WL-PRESENT` and five exact
+QMP pixels inside the compositor surface.  This is software EGL/GLES2 on the
+FerrumOS Linux ABI, not a GPU or Firefox/WebGL claim.
+
 ## virgl feature probe and 3D clear
 
 When `VIRTIO_GPU_F_VIRGL` is offered and negotiated, the driver probes
@@ -542,9 +647,12 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   initialisation, no BAR resizing, no IOMMU, no power management, no physical
   GPU validation. QEMU TCG with software virglrenderer/Mesa llvmpipe is the
   only tested environment.
-* **No GBM, EGL, GLES, OpenGL, Vulkan or wgpu.** The "GBM-like" allocator is
-  a FerrumOS private buffer object that provides linear XRGB/ARGB memory and
-  CPU mapping only.
+* **EGL/GLES2 is software-only and Linux-ABI-only.** The gate runs Mesa
+  softpipe through the Linux ABI; there is no native-ABI EGL, no llvmpipe/JIT,
+  no GLES3+ claim, no desktop GL client proof, no EGL GBM platform, no GBM
+  PRIME export and no dmabuf Wayland path.  The "GBM-like" Ferrum allocator
+  remains a private linear buffer object; the tested GBM path is Mesa's
+  dumb-buffer fallback on the render node.
 * **No Vulkan runtime, driver, ICD or WSI.** V0 is Linux-ABI loader/ICD
   enumeration; V1 is an unverified compute probe. There is no offscreen
   graphics, windowed swapchain, WSI integration or GPU-backed Vulkan.
