@@ -1,0 +1,5 @@
+  booted
+  PASS native session D-Bus broker
+  PASS native wl_shm compositor
+  PASS Xwayland connected to the native compositor
+  PASS X11 WM connected to :9 (real X9 client)

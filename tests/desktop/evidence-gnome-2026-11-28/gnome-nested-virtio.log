@@ -1,0 +1,111 @@
+[    0.5] qemu
+[   22.5] boot 3677
+[   22.5] SEND mkdir /run/dbus
+[   23.6] SEND spawn /disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
+[   24.6] dbus True
+[   24.6] SEND spawn /disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+[   27.6] SEND linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/usr/share/X11/xkb -noreset -nolisten tcp -verbose
+linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/usr/share/X11/xkb -noreset -nolisten tcp -verbose
+linux: build_stack enter argc=13 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7ffff9cd8c60
+linux-spawn: pid 4 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT usr-links=14
+GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh
+GNOME-LAUNCH exec=/disk/bin/Xwayland pid=4 uid=0
+linux: build_stack enter argc=10 envc=36 argv0_len=18
+linux: build_stack exit sp=0x7fffff74f640
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=6
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=7
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=8
+WAYLAND-BIND client=0 name=10 interface=xwayland_shell_v1 version=1 id=9
+[  267.6] xwayland keymap phase done
+[  267.6] SEND linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm :9
+linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm :9
+linux: build_stack enter argc=5 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffd959acf0
+linux-spawn: pid 5 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH exec=/bin/x11-wm pid=5 uid=0
+linux: build_stack enter argc=2 envc=36 argv0_len=11
+linux: build_stack exit sp=0x7fffce43b6e0
+(II) IGLX: Loaded and initialized swrast
+(II) GLX: Initialized DRISWRAST GL provider for screen 0
+linux: build_stack enter argc=3 envc=36 argv0_len=2
+linux: build_stack exit sp=0x7ffffa886620
+linux: build_stack enter argc=13 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffddaac5c0
+The XKEYBOARD keymap compiler (xkbcomp) reports:
+> Warning:          Could not resolve keysym XF86CameraAccessEnable
+> Warning:          Could not resolve keysym XF86CameraAccessDisable
+> Warning:          Could not resolve keysym XF86CameraAccessToggle
+> Warning:          Could not resolve keysym XF86NextElement
+> Warning:          Could not resolve keysym XF86PreviousElement
+> Warning:          Could not resolve keysym XF86AutopilotEngageToggle
+> Warning:          Could not resolve keysym XF86MarkWaypoint
+> Warning:          Could not resolve keysym XF86Sos
+> Warning:          Could not resolve keysym XF86NavChart
+> Warning:          Could not resolve keysym XF86FishingChart
+> Warning:          Could not resolve keysym XF86SingleRangeRadar
+> Warning:          Could not resolve keysym XF86DualRangeRadar
+> Warning:          Could not resolve keysym XF86RadarOverlay
+> Warning:          Could not resolve keysym XF86TraditionalSonar
+> Warning:          Could not resolve keysym XF86ClearvuSonar
+> Warning:          Could not resolve keysym XF86SidevuSonar
+> Warning:          Could not resolve keysym XF86NavInfo
+Errors from xkbcomp are not fatal to the X server
+WAYLAND-POOL client=0 id=3 size=1024 mmap=4096
+WAYLAND-BUFFER client=0 id=11 pool=3 offset=0 16x16 stride=64 format=0
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=10
+WAYLAND-KEYMAP client=0 format=1 size=3687 fd=8
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-PRESENT mode=drm 1280x800
+WAYLAND-FRAME n=1
+linux: build_stack enter argc=3 envc=36 argv0_len=2
+linux: build_stack exit sp=0x7fffce154620
+linux: build_stack enter argc=13 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffcc05c5c0
+[  387.9] wm ready False
+[  387.9] SEND linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/gnome-shell --nested --wayland --wayland-display=wayland-gnome --no-x11
+linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/gnome-shell --nested --wayland --wayland-display=wayland-gnome --no-x11
+linux: build_stack enter argc=8 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffffb65c90
+linux-spawn: pid 6 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH exec=/disk/bin/gnome-shell pid=6 uid=0
+linux: build_stack enter argc=5 envc=36 argv0_len=21
+linux: build_stack exit sp=0x7fffd4099680
+DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+libmutter-Message: 12:41:39.460: Running GNOME Shell (using mutter 46.2) as a Wayland display server
+
+(gnome-shell:6): libmutter-WARNING **: 12:41:40.326: Could not create database of Wacom devices, expect tablets to misbehave
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SessionManager'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager',arg0='org.gnome.SessionManager'
+WAYLAND-POOL client=0 id=15 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=17 pool=15 offset=0 1x1 stride=4 format=0
+WAYLAND-POOL client=0 id=18 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=19 pool=18 offset=0 1x1 stride=4 format=0
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',path='/org/freedesktop/DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1
+libmutter-Message: 12:42:29.730: Using Wayland display name 'wayland-gnome'
+Window manager warning: Failed to set environment variable WAYLAND_DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+(gnome-shell:6): Gjs-CRITICAL **: 12:42:38.178: JS ERROR: Error: Requiring GjsPrivate, version none: Typelib file for namespace 'GjsPrivate' (any version) not found
+@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:5:18
+require@resource:///org/gnome/gjs/modules/esm/gi.js:16:28
+@gi://Gio:3:25
+
+Caused by: Error: No property 'Gio' in GI repository object (or it was not an object)
+** Message: 12:42:38.183: Execution of main.js threw exception: Module resource:///org/gnome/shell/ui/init.js threw an exception
+DBUSD-DISCONNECT unique=:1.0 reason=peer closed
+[ 3088.4] loop end started False
+[ 3098.4] shot
+[ 3098.4] SEND shutdown
+  kept session dir /tmp/ferrum-wayland-8qsij81x
+[ 3100.5] stopped
