@@ -607,7 +607,7 @@ identity window live at `0xFFFF_C000_0000_0000` upward, one PML4 slot per
 | virtio-blk/net | `virtio.rs`, `virtio_blk.rs`, `virtio_net.rs` | modern virtio 1.0 PCI transport | `make test-virtio` |
 | USB | `usb.rs`, `usb_hid.rs` | xHCI root ports and USB 2.0 hubs, boot HID, BOT storage | `make test-usb`, `test-usb-hub`, `test-usb-storage`; PIT-polled |
 | Network | `e1000.rs`, `virtio_net.rs`, `net.rs` | IPv4 (incl. bounded UDP/ICMP fragmentation/reassembly), ARP/ICMP/UDP/TCP/DNS/DHCP, IPv6 loopback/link-local/NDP/SLAAC with a bounded external slirp path, sockets | `make test-net`, `test-ipv6`, `test-ipv4-frag` |
-| Audio | `hda.rs` | Intel HDA playback, CORB/RIRB, 16-entry BDL, `/dev/audio` | `make test-audio`; no capture/mixer/hotplug |
+| Audio | `hda.rs`, `alsa.rs` | Intel HDA playback, CORB/RIRB, 16-entry BDL, `/dev/audio`, ALSA `/dev/snd` | `make test-audio`, `make test-audio-alsa`; no capture/mmap/PulseAudio |
 | Graphics | `drm.rs`, `virtio.rs` | virtio-gpu KMS/GEM/PRIME subset, framebuffer console | `make test-drm`; see [GRAPHICS.md](GRAPHICS.md) |
 | Input | `keyboard.rs`, `mouse.rs`, `usb_hid.rs`, `virtio_input.rs`, `evdev.rs` | PS/2 and USB HID, structured input events, evdev | `make test-usb`, browser/GUI tests |
 | Legacy timers | `pit.rs`, `pic.rs`, `rtc.rs` | 1000 Hz PIT, 8259 remap, CMOS clock | `make test` |

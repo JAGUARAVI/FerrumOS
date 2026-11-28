@@ -481,7 +481,7 @@ fn fill_ring_silence() {
 /// client is dry, a small silence cushion is maintained instead of padding a
 /// full ring (which would add hundreds of milliseconds of control latency).
 fn pump_locked(m: &mut Mixer) -> usize {
-    if !m.ready || !hda::present() {
+    if !m.ready || !hda::present() || hda::alsa_owned() {
         return 0;
     }
     if m.active() == 0 {
@@ -643,6 +643,12 @@ pub unsafe fn write_user(pml4: u64, ptr: u64, len: usize) -> i64 {
     }
     if !hda::present() {
         return ENODEV;
+    }
+    if hda::alsa_owned() {
+        // The ALSA PCM substream owns the hardware stream; the software mixer
+        // is quiesced until that client closes.  Do not accept samples that
+        // could never reach the DMA engine.
+        return EBUSY;
     }
     if !ready() {
         return ENOSPC;
@@ -1012,6 +1018,10 @@ unsafe fn audio_control_ioctl(cmd: u32, arg: u64, pml4: u64) -> i64 {
             m.master_left = left;
             m.master_right = right;
             m.master_mute = mute == 1;
+            // Keep the card-level ALSA Master element and the codec output
+            // amp in sync with the private mixer control.
+            drop(_g);
+            let _ = hda::set_master_volume(left, right);
             0
         }
         AUDIOCTL_IOC_SET_CLIENT => {
@@ -1068,6 +1078,9 @@ unsafe fn audio_control_ioctl(cmd: u32, arg: u64, pml4: u64) -> i64 {
             0
         }
         AUDIOCTL_IOC_FLUSH_SILENCE => {
+            if hda::alsa_owned() {
+                return EBUSY;
+            }
             // Wait, bounded, until the queued mixed audio has mostly played so
             // the replacement silence is not hundreds of milliseconds late.
             let start = crate::pit::ticks();
@@ -1119,5 +1132,46 @@ pub fn shutdown() {
             free_client(m, i);
         }
         m.silenced = true;
+    }
+}
+
+/// Number of live `/dev/audio` clients.  The ALSA PCM open path refuses to
+/// steal the hardware stream while a software-mixer client is active.
+pub fn active_clients() -> usize {
+    let _g = AUDIO_STATE.lock();
+    unsafe { mixer().active() }
+}
+
+/// Master gain in percent, left/right, and mute.  Shared by the private
+/// `/dev/audioctl` ABI and the ALSA Master Playback Volume element.
+pub fn master() -> (u32, u32, bool) {
+    let _g = AUDIO_STATE.lock();
+    unsafe {
+        let m = mixer();
+        (m.master_left, m.master_right, m.master_mute)
+    }
+}
+
+pub fn set_master(left: u32, right: u32, mute: bool) -> bool {
+    if left > 100 || right > 100 {
+        return false;
+    }
+    let _g = AUDIO_STATE.lock();
+    unsafe {
+        let m = mixer();
+        m.master_left = left;
+        m.master_right = right;
+        m.master_mute = mute;
+    }
+    true
+}
+
+/// After the ALSA substream releases the hardware, let the mixer re-evaluate
+/// its silence cushion on the next pump instead of believing the ring is
+/// already silent.
+pub fn reset_silence() {
+    let _g = AUDIO_STATE.lock();
+    unsafe {
+        mixer().silenced = false;
     }
 }

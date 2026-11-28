@@ -3361,7 +3361,19 @@ pub unsafe fn spawn_dynamic_ex(
 }
 
 pub unsafe fn spawn_dynamic(file: &[u8], path: &str, ld_path: &str, parent: u32) -> Result<u32, i32> {
-    spawn_dynamic_ex(file, path, ld_path, &[path.as_bytes()], &[], parent)
+    spawn_dynamic_args(file, path, ld_path, &[path.as_bytes()], parent)
+}
+
+/// Dynamic Linux spawn with an explicit argv (the kernel monitor's
+/// `linux-dyn` command and future execve-style callers).
+pub unsafe fn spawn_dynamic_args(
+    file: &[u8],
+    path: &str,
+    ld_path: &str,
+    argv: &[&[u8]],
+    parent: u32,
+) -> Result<u32, i32> {
+    spawn_dynamic_ex(file, path, ld_path, argv, &[], parent)
 }
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -6836,7 +6848,10 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             if table.is_null() {
                 return ENOMEM as i64;
             }
-            let open = fdtable::open_new(crate::pipe::FD_DEV, id as u16, idx, status);
+            let open = match fdtable::open_new_result(crate::pipe::FD_DEV, id as u16, idx, status) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             if open.is_null() {
                 return ENOMEM as i64;
             }
@@ -20139,8 +20154,8 @@ fn sys_clock_getres(r: &LinuxRegs) -> i64 {
     0
 }
 
-fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
-    unsafe { crate::devfs::ioctl(id, offset, cmd, arg, pml4) }
+fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
+    unsafe { crate::devfs::ioctl(id, offset, cmd, arg, pml4, nonblock) }
 }
 
 /// ioctl(2) for stdio fds: no termios state, so TCGETS/TCSETS answer ENOTTY
@@ -20171,7 +20186,14 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
                         Err(e) => e as i64,
                     }
                 }
-                crate::pipe::FD_DEV => dev_ioctl(id, (*open).offset, cmd, r.rdx, pml4),
+                crate::pipe::FD_DEV => dev_ioctl(
+                    id,
+                    (*open).offset,
+                    cmd,
+                    r.rdx,
+                    pml4,
+                    (*open).flags & 0x800 != 0,
+                ),
                 _ if cmd == FIONREAD => {
                     let n = match kind {
                         crate::pipe::FD_UNIX => crate::unix_socket::readable_count(id),

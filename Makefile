@@ -737,6 +737,14 @@ test-audio: $(BIOS_IMG)
 	@echo "== Intel HDA software-mixer test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/audio_test.py
 
+# ALSA UAPI + real libasound: /dev/snd/controlC0, pcmC0D0p and timer, a
+# dynamically linked Linux probe against the host libasound.so.2, PCM writes
+# into the HDA DMA engine, a volume-control amplitude check and a native
+# /dev/audio mixer hand-back.  QEMU's WAV backend is the capture oracle.
+test-audio-alsa: $(BIOS_IMG) hostfs
+	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/audio/alsa_test.py
+
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
 	@set -eu; python3 tests/wayland/wayland_test.py
@@ -1570,6 +1578,7 @@ help:
 	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
+	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"

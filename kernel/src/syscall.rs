@@ -4257,7 +4257,7 @@ unsafe fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         // DRM/evdev/console descriptors use the driver core shared with the
         // Linux ABI.  Its Linux-numbered failures cross `native_err`.
         crate::pipe::FD_DEV => {
-            native_err(crate::devfs::ioctl(id, offset, cmd, arg, pml4))
+            native_err(crate::devfs::ioctl(id, offset, cmd, arg, pml4, false))
         }
         _ if cmd == FIONREAD => {
             let n = match kind {

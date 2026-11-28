@@ -19,6 +19,7 @@ extern crate alloc;
 mod serial;
 
 mod acpi;
+mod alsa;
 mod apic;
 mod ata;
 mod audit;
@@ -291,6 +292,7 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     // can decide whether /dev/audio exists; a missing or unusable controller
     // leaves the node out and boot continues.
     hda::init();
+    alsa::announce();
 
     match unsafe { vfs::init() } {
         Ok(()) => kprintln!(

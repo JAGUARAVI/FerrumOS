@@ -27,11 +27,15 @@ pub const ROLE_DRM: u8 = 10;
 pub const ROLE_AUDIO: u8 = 11;
 pub const ROLE_AUDIOCTL: u8 = 12;
 pub const ROLE_DRM_RENDER: u8 = 13;
+pub const ROLE_SND_CONTROL: u8 = 14;
+pub const ROLE_SND_PCM: u8 = 15;
+pub const ROLE_SND_TIMER: u8 = 16;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
 pub const PARENT_PTS: u8 = 2;
 pub const PARENT_DRI: u8 = 3;
+pub const PARENT_SND: u8 = 4;
 
 /// Evdev event nodes are assigned after the five fixed devices.
 const FIRST_EVDEV_ID: u8 = 9;
@@ -51,7 +55,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 19] = [
+const DEVICES: [DevInfo; 22] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -77,10 +81,15 @@ const DEVICES: [DevInfo; 19] = [
     // This is deliberately not /dev/dsp or /dev/mixer and implements no OSS
     // ioctl numbers.
     DevInfo { name: "audioctl", parent: PARENT_DEV, major: 10, minor: 200, mode: 0o20666, role: ROLE_AUDIOCTL, evdev: NO_EV },
+    // Linux ALSA UAPI surface.  Major 116 is the ALSA character-device major;
+    // minors follow sound/core/sound.c (control 0, playback 16, timer 33).
+    DevInfo { name: "controlC0", parent: PARENT_SND, major: 116, minor: 0, mode: 0o20666, role: ROLE_SND_CONTROL, evdev: NO_EV },
+    DevInfo { name: "pcmC0D0p", parent: PARENT_SND, major: 116, minor: 16, mode: 0o20666, role: ROLE_SND_PCM, evdev: NO_EV },
+    DevInfo { name: "timer", parent: PARENT_SND, major: 116, minor: 33, mode: 0o20666, role: ROLE_SND_TIMER, evdev: NO_EV },
 ];
 
 const _: () = assert!(
-    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 + 1 == DEVICES.len()
+    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 + 1 + 3 == DEVICES.len()
 );
 
 pub fn info(id: u16) -> Option<&'static DevInfo> {
@@ -89,17 +98,24 @@ pub fn info(id: u16) -> Option<&'static DevInfo> {
 
 /// Allocate per-open driver state for a new `FD_DEV` description.
 ///
-/// Only DRM nodes currently need it: the returned token is stored in
-/// `OpenFile::offset` and shared by dup/fork.  Returns `None` when the
-/// bounded DRM client table is full so the open fails instead of silently
-/// sharing another client's master/auth identity.
-pub fn open_desc(kind: u8, id: u16) -> Option<u64> {
+/// DRM nodes get a bounded client token, and the exclusive ALSA playback
+/// substream is acquired here.  The returned token is stored in
+/// `OpenFile::offset` and shared by dup/fork; the last close releases it.
+/// An error is returned with a Linux errno so `open(2)` can report `EBUSY`
+/// for a second PCM open instead of a generic allocation failure.
+pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
     if kind != crate::pipe::FD_DEV {
-        return Some(0);
+        return Ok(0);
     }
     match info(id).map(|d| d.role) {
-        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_open(),
-        _ => Some(0),
+        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => {
+            crate::drm::client_open().ok_or(-12i64) // ENOMEM
+        }
+        Some(ROLE_SND_PCM) => {
+            crate::alsa::pcm_open()?;
+            Ok(0)
+        }
+        _ => Ok(0),
     }
 }
 
@@ -111,6 +127,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
     }
     match info(id).map(|d| d.role) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
         _ => {}
     }
 }
@@ -163,10 +180,12 @@ pub fn populate() -> Result<(), &'static str> {
     let input = unsafe { vfs::create_dev_dir(dev, b"input") }.ok_or("no /dev/input")?;
     let pts = unsafe { vfs::create_dev_dir(dev, b"pts") }.ok_or("no /dev/pts")?;
     let dri = unsafe { vfs::create_dev_dir(dev, b"dri") }.ok_or("no /dev/dri")?;
+    let snd = unsafe { vfs::create_dev_dir(dev, b"snd") }.ok_or("no /dev/snd")?;
     unsafe {
         vfs::mark_dev_dir(input);
         vfs::mark_dev_dir(pts);
         vfs::mark_dev_dir(dri);
+        vfs::mark_dev_dir(snd);
     }
     for (i, d) in DEVICES.iter().enumerate() {
         if d.role == ROLE_EVDEV && !crate::evdev::present(d.evdev) {
@@ -184,10 +203,14 @@ pub fn populate() -> Result<(), &'static str> {
         if d.role == ROLE_AUDIOCTL && !crate::hda::present() {
             continue;
         }
+        if (d.role == ROLE_SND_CONTROL || d.role == ROLE_SND_PCM) && !crate::hda::present() {
+            continue;
+        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
             PARENT_DRI => dri,
+            PARENT_SND => snd,
             _ => dev,
         };
         let name = d.name.as_bytes();
@@ -216,6 +239,13 @@ pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_DRM_RENDER => (false, false, false),
         ROLE_AUDIO => (false, crate::hda::writable(), false),
         ROLE_AUDIOCTL => (false, true, false),
+        ROLE_SND_PCM => (
+            crate::alsa::pcm_readable(),
+            crate::alsa::pcm_writable(),
+            false,
+        ),
+        ROLE_SND_CONTROL => (crate::alsa::ctl_pending(), true, false),
+        ROLE_SND_TIMER => (crate::alsa::timer_pending(), false, false),
         _ => (false, false, false),
     })
 }
@@ -382,6 +412,9 @@ pub unsafe fn read(
                 EINVAL
             }
         }
+        ROLE_SND_CONTROL => crate::alsa::ctl_read(),
+        ROLE_SND_TIMER => crate::alsa::timer_read(pml4, ptr, len),
+        ROLE_SND_PCM => crate::alsa::pcm_read(),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -410,6 +443,8 @@ pub unsafe fn write(id: u16, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
             }
         }
         ROLE_AUDIOCTL => EINVAL,
+        ROLE_SND_CONTROL | ROLE_SND_TIMER => EINVAL,
+        ROLE_SND_PCM => crate::alsa::pcm_write(),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -418,7 +453,14 @@ pub unsafe fn write(id: u16, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
 /// `ioctl(2)` on a character device.  `offset` is the open description's
 /// evdev sequence cursor.  Covers FIONREAD, evdev, DRM and the console
 /// window-size queries; everything else is `ENOTTY`.
-pub unsafe fn ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
+pub unsafe fn ioctl(
+    id: u16,
+    offset: u64,
+    cmd: u32,
+    arg: u64,
+    pml4: u64,
+    nonblock: bool,
+) -> i64 {
     let Some(d) = info(id) else {
         return -19; // ENODEV
     };
@@ -440,6 +482,9 @@ pub unsafe fn ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 
         ROLE_DRM_RENDER => crate::drm::ioctl_dev(id as u8, offset, cmd, arg, pml4),
         ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
         ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
+        ROLE_SND_PCM => crate::alsa::pcm_ioctl(cmd, arg, pml4, nonblock),
+        ROLE_SND_CONTROL => crate::alsa::ctl_ioctl(cmd, arg, pml4),
+        ROLE_SND_TIMER => crate::alsa::timer_ioctl(cmd, arg, pml4),
         ROLE_CONSOLE => {
             if cmd == TIOCGWINSZ {
                 if arg != 0 {
