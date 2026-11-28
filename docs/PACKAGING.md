@@ -640,29 +640,30 @@ D-Bus binaries are built only by `make test-dbus`.
 
 ```sh
 # Final checksums for every asset, not just the package tarball.
-sha256sum ferrum-0.1.1-*.xz RELEASE-NOTES.md \
+sha256sum ferrum-0.1.2-*.xz RELEASE-NOTES.md \
   | LC_ALL=C sort -k2 > SHA256SUMS
 
 # Fail if any single asset is not strictly below GitHub's 2 GiB limit.
-find . -maxdepth 1 -name 'ferrum-0.1.1-*' -printf '%s %f\n' |
+find . -maxdepth 1 -name 'ferrum-0.1.2-*' -printf '%s %f\n' |
   awk '$1 >= 2147483648 { print "TOO LARGE: " $2; bad=1 } END { exit bad }'
 
 # Verify before publishing.
 sha256sum -c SHA256SUMS
 
-# Create the GitHub release.  This clone's origin is a local path
-# (/home/ubuntu/my_own_os), so a GitHub remote/target must be chosen first;
-# no upload was performed by this work.
-gh release create v0.1.1 \
-  --title "FerrumOS 0.1.1" \
+# Create the GitHub release.  `tools/alpha_release.py --publish` performs the
+# same steps and verifies the remote asset sizes/digests; the explicit form
+# is shown for auditability.
+gh release create v0.1.2 \
+  --title "FerrumOS 0.1.2" \
   --notes-file RELEASE-NOTES.md \
-  ferrum-0.1.1-bios.img.xz \
-  ferrum-0.1.1-uefi.img.xz \
-  ferrum-0.1.1-test-desktop.img.xz \
-  ferrum-0.1.1-packages.tar.xz \
+  ferrum-0.1.2-bios.img.xz \
+  ferrum-0.1.2-uefi.img.xz \
+  ferrum-0.1.2-test-desktop-firefox.img.xz \
+  ferrum-0.1.2-toolchain.tar.xz \
+  ferrum-0.1.2-sdk.tar.xz \
+  ferrum-0.1.2-packages.tar.xz \
+  ferrum-0.1.2-host-tools.tar.xz \
   SHA256SUMS
-gh release upload v0.1.1 \
-  ferrum-0.1.1-test-firefox-160.0.1.img.xz --clobber
 ```
 
 `gh` 2.45.0 is installed and authenticated on this workspace as
