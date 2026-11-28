@@ -112,6 +112,11 @@ static mut DEVICES: [Device; MAX_DEVICES] = [
     Device::empty("FerrumOS USB HID Tablet", BUS_USB, 0x0628, 0x0005),
 ];
 static mut INITIALIZED: bool = false;
+/// Number of live open file descriptions per device.  A compositor that
+/// opens evdev owns the physical keyboard; the console shell must stop
+/// consuming the same keys.  This is reference-counted per description, so
+/// dup/fork share one count and close releases it once.
+static mut CONSUMERS: [u16; MAX_DEVICES] = [0; MAX_DEVICES];
 
 #[inline]
 fn set_bit(words: &mut [u64], bit: u16) {
@@ -324,6 +329,46 @@ pub fn current_seq(idx: u8) -> u64 {
     }
     let _g = EV_LOCK.lock();
     unsafe { DEVICES[idx as usize].total }
+}
+
+/// Register an evdev open description.  Called by devfs for `/dev/input/eventN`.
+pub fn consumer_open(idx: u8) {
+    if idx as usize >= MAX_DEVICES {
+        return;
+    }
+    let _g = EV_LOCK.lock();
+    unsafe {
+        let c = &mut CONSUMERS[idx as usize];
+        *c = c.saturating_add(1);
+    }
+}
+
+/// Drop an evdev open description and, when the last consumer of the
+/// keyboard goes away, discard console keystrokes queued while it owned the
+/// device so the shell does not replay them at the next prompt.
+pub fn consumer_release(idx: u8) {
+    if idx as usize >= MAX_DEVICES {
+        return;
+    }
+    let last = {
+        let _g = EV_LOCK.lock();
+        unsafe {
+            let c = &mut CONSUMERS[idx as usize];
+            *c = c.saturating_sub(1);
+            *c == 0 && !CONSUMERS.iter().any(|&n| n != 0)
+        }
+    };
+    if last {
+        crate::input::clear_events();
+        crate::keyboard::clear_chars();
+    }
+}
+
+/// True when any evdev description is open.  The physical keyboard driver
+/// then feeds evdev only, leaving serial input to the console shell.
+pub fn console_owned() -> bool {
+    let _g = EV_LOCK.lock();
+    unsafe { CONSUMERS.iter().any(|&c| c != 0) }
 }
 
 /// True when the description at `offset` has at least one event available.

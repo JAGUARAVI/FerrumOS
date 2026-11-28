@@ -24,6 +24,14 @@ static mut IO: [u8; 64 * 1024] = [0; 64 * 1024];
 static mut ENTS: [Dirent; MAX_ENTS] = [Dirent::zeroed(); MAX_ENTS];
 static mut LAST_STEP: u32 = 0;
 
+/// `mount::FsKind::Ntfs` as the `MountInfo.kind` value the kernel reports
+/// (the enum ordinal plus one): Mem=1, Fat32=2, FerrumFs2=3, Devtmpfs=4,
+/// Ext4=5, Exfat=6, Ntfs=7.  The exFAT merge inserted `Exfat` before `Ntfs`,
+/// so this moved from 6 to 7; the host test's `check_mount` checks the same
+/// value.  Keeping it in one named constant means a future insertion is one
+/// edit, not five.
+const NTFS_MOUNT_KIND: u8 = 7;
+
 const HELLO: &[u8] = b"hello from ntfs\n";
 const README: &[u8] = b"eight point three\n";
 const NESTED: &[u8] = b"nested file in dir\n";
@@ -337,7 +345,7 @@ fn check_main(base: &[u8]) -> Result<(), isize> {
     let mut p = [0u8; 240];
 
     tick(1);
-    mount_line(base, 6)?;
+    mount_line(base, NTFS_MOUNT_KIND)?;
 
     // Directory listings: the root (11 entries), dir/sub, the 300-entry
     // `many` directory that forces $INDEX_ALLOCATION, and the hard-link dir.
@@ -513,14 +521,14 @@ fn check_main(base: &[u8]) -> Result<(), isize> {
     if n != 11 {
         return Err(-7);
     }
-    mount_line(base, 6)?;
+    mount_line(base, NTFS_MOUNT_KIND)?;
     Ok(())
 }
 
 fn check_frag(base: &[u8]) -> Result<(), isize> {
     let mut p = [0u8; 240];
     tick(21);
-    mount_line(base, 6)?;
+    mount_line(base, NTFS_MOUNT_KIND)?;
     expect_count(base, 2)?;
     let n = join(base, b"/frag2.bin", &mut p).unwrap();
     let frag = &p[..n];
@@ -545,7 +553,7 @@ fn check_frag(base: &[u8]) -> Result<(), isize> {
 fn check_small(base: &[u8]) -> Result<(), isize> {
     let mut p = [0u8; 240];
     tick(31);
-    mount_line(base, 6)?;
+    mount_line(base, NTFS_MOUNT_KIND)?;
     expect_count(base, 3)?;
     let n = join(base, b"/hello.txt", &mut p).unwrap();
     expect_at(&p[..n], 0, HELLO)?;
@@ -572,7 +580,7 @@ fn check_small(base: &[u8]) -> Result<(), isize> {
 fn check_dirty(base: &[u8]) -> Result<(), isize> {
     let mut p = [0u8; 240];
     tick(41);
-    mount_line(base, 6)?;
+    mount_line(base, NTFS_MOUNT_KIND)?;
     expect_count(base, 3)?;
     let n = join(base, b"/hello.txt", &mut p).unwrap();
     expect_at(&p[..n], 0, HELLO)?;

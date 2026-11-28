@@ -35,8 +35,10 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `seccomp_probe`, `sec_probe`, `timer_probe`, `admin_probe`, `proc_probe`,
 `sysfs_probe`, `abi_gap_probe`, `ns_probe`, `data_movement_probe`,
 `fileabi_probe`, `io_uring_probe`, `procabi_probe`, `procsys_gate`,
-`avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
-the focused `make test-procsys` gate.
+`numa_probe`, `mountapi_probe`, `enosys_probe`, `avx512_probe` and
+`glibc_modern_probe`.  `procsys_gate` is also available as the focused
+`make test-procsys` gate, which now runs the NUMA, mount-API and ENOSYS probes
+alongside it.
 
 Related gates that are not part of `make test-linux`:
 

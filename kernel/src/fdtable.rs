@@ -326,6 +326,7 @@ pub unsafe fn release_kind(kind: u8, id: u16) {
         crate::linux::FD_EVENTFD => crate::linux::eventfd_release(id),
         crate::linux::FD_TIMERFD => crate::linux::timerfd_release(id),
         crate::linux::FD_EPOLL => crate::linux::epoll_release(id),
+        crate::mountapi::FD_MOUNT => crate::mountapi::release(id),
         pipe::FD_DMABUF => {
             crate::drm::dmabuf_release(id);
         }

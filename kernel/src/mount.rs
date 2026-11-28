@@ -421,6 +421,11 @@ struct Mount {
     snapshot: [u8; 64],
     snapshot_len: u8,
     rw: bool,
+    /// Whether the underlying filesystem was opened writable.  A
+    /// `mount_setattr` read-only policy flips `rw` without destroying this
+    /// fact, so clearing the policy is allowed only when the driver really has
+    /// write state.
+    fs_writable: bool,
     /// Mount-policy bits applied by the VFS before DAC: `nosuid` suppresses
     /// the setuid/setgid exec transition and file capabilities; `noexec`
     /// refuses a final `execve`.
@@ -453,6 +458,7 @@ impl Mount {
             snapshot: [0; 64],
             snapshot_len: 0,
             rw: false,
+            fs_writable: false,
             nosuid: false,
             noexec: false,
             dev: 0,
@@ -518,8 +524,13 @@ pub fn init() {
         mnt_at![0].source[0] = b'-';
         mnt_at![0].source_len = 1;
         mnt_at![0].rw = true;
+        mnt_at![0].fs_writable = true;
         mnt_at![0].root_node = 0;
         mnt_at![0].root_id = 0;
+        // A nonzero generation makes mount 0 addressable by the mount-handle
+        // API and by the VFS's stale-mount checks; 0 is reserved for "no
+        // generation" in `generation()`.
+        mnt_at![0].generation = next_generation();
         INITIALIZED = true;
     }
 }
@@ -994,6 +1005,7 @@ pub fn create_flagged(
             m.snapshot_len = nl as u8;
         }
         m.rw = effective_rw;
+        m.fs_writable = effective_rw;
         m.nosuid = nosuid;
         m.noexec = noexec;
         m.dev = vol.dev;
@@ -1051,6 +1063,7 @@ pub fn add_synthetic(
         m.source[..sl].copy_from_slice(&sb[..sl]);
         m.source_len = sl as u8;
         m.rw = true;
+        m.fs_writable = true;
         m.root_node = root_node;
         m.generation = next_generation();
         mnt_at![idx] = m;
@@ -1061,6 +1074,43 @@ pub fn add_synthetic(
 impl Mount {
     fn point_str_eq(&self, s: &str) -> bool {
         self.point_len as usize == s.len() && &self.point[..s.len()] == s.as_bytes()
+    }
+}
+
+/// Change the mount-policy bits of an existing mount (`mount_setattr(2)`).
+///
+/// Only `ro`, `nosuid` and `noexec` can change.  Clearing `ro` on a mount
+/// whose filesystem was opened read-only is refused: the driver never
+/// allocated its write state, so claiming it is writable would fail later
+/// with a confusing error.  A failed change leaves every bit untouched.
+pub fn set_mount_flags(mount: u8, ro: bool, nosuid: bool, noexec: bool) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let Some(m) = mnt_get(mount as usize) else {
+            return Err(Error::NotFound);
+        };
+        if !m.used {
+            return Err(Error::NotFound);
+        }
+        if !ro && !m.fs_writable {
+            return Err(Error::ReadOnly);
+        }
+        m.rw = !ro;
+        m.nosuid = nosuid;
+        m.noexec = noexec;
+        Ok(())
+    }
+}
+
+/// Current `(ro, nosuid, noexec)` mount-policy bits.
+pub fn mount_flags(mount: u8) -> Option<(bool, bool, bool)> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize)?;
+        if !m.used {
+            return None;
+        }
+        Some((!m.rw, m.nosuid, m.noexec))
     }
 }
 

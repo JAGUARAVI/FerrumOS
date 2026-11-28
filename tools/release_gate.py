@@ -48,6 +48,8 @@ TARGETS = [
     ("ffs2-rw", "test-ffs2-rw", False, 3600, "FFS2 COW/power-cut matrix"),
     ("auth", "test-auth", True, 3600, "host auth primitives + login/su/passwd"),
     ("linux", "test-linux", True, 3600, "static/dynamic glibc + Linux ABI"),
+    ("procsys", "test-procsys", True, 1800,
+     "live /proc and /sys files, lifetimes and errno"),
     # Proves cross-process MAP_SHARED memfd coherence with real forks.  This
     # is the shape a compositor frame bridge uses (one process holds a live
     # mapping while another writes it), which neither ipc.c nor
@@ -104,6 +106,8 @@ TARGETS = [
      "graphical greeter -> PAM -> kernel/logind session -> desktop -> logout"),
     ("dbus-full", "test-dbus-full", True, 2400,
      "broker + real libdbus client + activation + Properties + notifications"),
+    ("pulse", "test-pulse", True, 2400,
+     "native PulseAudio protocol + real libpulse + in-tree client + WAV"),
     ("pkg-repo", "test-pkg-repo", True, 2400,
      "local repository client, resolver, installed.db and transaction lock"),
     ("egl", "test-egl", True, 3000,
@@ -133,6 +137,10 @@ TARGETS = [
     ("browser-http2", "test-browser-http2", True, 2400, "HTTP/2 + HPACK host/guest"),
     ("browser-desktop", "test-browser-desktop", True, 1800, "browser Wayland toplevel"),
     ("desktop", "test-desktop", True, 1800, "native desktop shell"),
+    ("de", "test-de", True, 3600,
+     "session chooser + .fpkg DE packages + real Sway/GTK3 session"),
+    ("x11", "test-x11", True, 3600,
+     "X11/Xwayland rootless server + WM/probe/xeyes on the native compositor"),
     ("wayland", "test-wayland", True, 2400, "wl_shm/xdg compositor"),
     ("tiling", "test-wayland-tiling", True, 1800, "opt-in tiling M1"),
     ("wayland-native", "test-wayland-native", True, 1800, "native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev client"),
@@ -144,16 +152,12 @@ TARGETS = [
     ("dom", "test-dom", False, 2400, "Boa DOM + browser paint"),
     ("firefox-window", "test-firefox-window", True, 3600,
      "real Firefox non-headless about:blank"),
-    # OPTIONAL, not required, for 0.1.1 by explicit release decision: the
-    # window opens with the content sandbox at level 3 and e10s on, and the
-    # navigation commits, but the parent never hands the document to a
-    # content process, so the page area paints only the blank-canvas colour.
-    # The gate is kept and still runs -- it is simply not a ship blocker,
-    # and RELEASE-NOTES.md states the limitation in plain words.  This is a
-    # deliberate scope decision recorded here, not a weakened assertion:
-    # every check inside the target is unchanged and still fails.
-    ("firefox-window-page", "test-firefox-window-page", False, 3600,
-     "KNOWN RED: real Firefox local page pixels (see release notes)"),
+    # Required for 0.1.2: the page-cache reclaim fix (mmapfix) makes the
+    # non-headless window render a real local page in a sandboxed content
+    # process.  The gate is unchanged and must pass; no single-process
+    # fallback and no pixel exemption.
+    ("firefox-window-page", "test-firefox-window-page", True, 3600,
+     "real Firefox local page pixels + sandboxed content process"),
     ("docs", "check-docs", True, 300, "documentation links/claims"),
 ]
 
@@ -222,7 +226,10 @@ def main() -> int:
     env.update({
         "QEMU_SLOTS": "1",
         "QEMU_SLOT_DIR": SLOTS,
-        "TEST_TMPDIR": "/tmp",
+        # Respect an explicit TEST_TMPDIR: a 16-core KVM host often has a
+        # small /tmp tmpfs but a large /dev/shm, and the Firefox/toolchain
+        # images need the space.
+        "TEST_TMPDIR": os.environ.get("TEST_TMPDIR", "/tmp"),
         "PATH": os.path.expanduser("~/.cargo/bin") + ":/usr/sbin:" + env.get("PATH", ""),
     })
     summary = {
@@ -279,7 +286,24 @@ def main() -> int:
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
         f.write("\n")
-    log(f"summary: {summary_path} "
+    # A plain-text companion is what RELEASE-NOTES.md consumes; keeping it
+    # next to the JSON means the notes cannot drift from the machine record.
+    text_path = os.path.join(out, "summary.txt")
+    text = [
+        f"FerrumOS release gate ({summary['profile']} profile)",
+        f"started {summary['started']}  finished {summary['finished']}",
+        f"{summary['passed']} passed, {summary['failed']} failed",
+        "",
+    ]
+    for t in summary["targets"]:
+        status = "PASS" if t["ok"] else "FAIL"
+        text.append(
+            f"{status:4s} {t['name']:20s} make {t['make']:26s} "
+            f"{t['seconds']:8.1f}s  {t['description']}")
+    text += ["", "Machine record: " + os.path.relpath(summary_path, ROOT), ""]
+    with open(text_path, "w") as f:
+        f.write("\n".join(text))
+    log(f"summary: {summary_path} and {text_path} "
         f"({summary['passed']} passed, {summary['failed']} failed)")
     return 0 if not failed else 1
 

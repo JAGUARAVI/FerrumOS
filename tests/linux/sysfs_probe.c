@@ -345,7 +345,7 @@ static int check_net(void) {
             else if (strcmp(state, "down\n") != 0)
                 return fail("net: eth0 operstate '%s'", state);
         }
-        if (check_iface("eth0", addr, op, "1\n", "1\n", "1500\n") != 0)
+            if (check_iface("eth0", addr, op, "1\n", "1\n", "1500\n") != 0)
             return -1;
         printf("SYSFS-NET-ETH-OK addr=%s", addr);
     } else {
@@ -359,8 +359,9 @@ static int check_net(void) {
      * live unsigned integers rather than an error or a fixed constant. */
     {
         char names2[16][32];
+        unsigned char types2[16];
         int n2 = 0;
-        if (dir_list("/sys/class/net/lo/statistics", names2, types, 16, &n2) != 0)
+        if (dir_list("/sys/class/net/lo/statistics", names2, types2, 16, &n2) != 0)
             return -1;
         static const char *want[] = {
             "rx_bytes", "rx_packets", "rx_errors", "rx_dropped",
@@ -739,12 +740,19 @@ static int check_errors(void) {
 
 int main(void) {
     check_osrelease();
+    fflush(stdout);
     check_dirs();
+    fflush(stdout);
     check_net();
+    fflush(stdout);
     check_blocks();
+    fflush(stdout);
     check_char();
+    fflush(stdout);
     check_drm();
+    fflush(stdout);
     check_errors();
+    fflush(stdout);
 
     if (failures) {
         printf("SYSFS-FAILURES %d\n", failures);

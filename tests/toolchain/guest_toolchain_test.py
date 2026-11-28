@@ -156,14 +156,20 @@ def prepare_images(a):
     produces the separate-volume set: a no-data-partition boot image plus the
     toolchain and Node FFS2 volumes.  This is the memory-friendly layout used
     on the KVM host and by `make test-toolchain`."""
-    if a.image and a.toolchain_fs:
-        for p, what in ((a.image, "boot image"),
-                        (a.toolchain_fs, "toolchain volume")):
+    # Explicit flags win, then the environment: the release gate and the KVM
+    # host already have the prebuilt volumes and must not rebuild the 1.4 GiB
+    # FFS2 just to run the gate.
+    image = a.image or os.environ.get("FERRUM_TOOLCHAIN_BOOT")
+    toolchain_fs = a.toolchain_fs or os.environ.get("FERRUM_TOOLCHAIN_FS")
+    node_fs = a.node_fs or os.environ.get("FERRUM_TOOLCHAIN_NODE")
+    if image and toolchain_fs:
+        for p, what in ((image, "boot image"),
+                        (toolchain_fs, "toolchain volume")):
             if not os.path.exists(p):
                 raise Fail(f"missing {what} {p}")
-        if a.node_fs and not os.path.exists(a.node_fs):
-            raise Fail(f"missing Node volume {a.node_fs}")
-        return a.image, a.toolchain_fs, a.node_fs
+        if node_fs and not os.path.exists(node_fs):
+            raise Fail(f"missing Node volume {node_fs}")
+        return image, toolchain_fs, node_fs
     if not os.path.exists(HOSTFS):
         raise Fail("missing hostfs; run `make hostfs`")
     watch = [BUILDER, os.path.join(HERE, "hello.c"),

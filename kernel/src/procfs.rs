@@ -32,6 +32,7 @@ pub const FD_PROCFS: u8 = 0x20;
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
 const EACCES: i64 = -13;
+const EPERM: i64 = -1;
 const EISDIR: i64 = -21;
 const EBADF: i64 = -9;
 
@@ -118,6 +119,63 @@ const K_NET_IGMP: u8 = 72;
 const K_SYS_KERNEL_RANDOM_UUID: u8 = 73;
 const K_SYS_KERNEL_RANDOM_ENTROPY: u8 = 74;
 const K_SYS_NET_DIR: u8 = 75;
+// Per-task views added by the ABI-completeness pass.
+const K_CHILDREN: u8 = 76;
+const K_SCHED: u8 = 77;
+const K_STACK: u8 = 78;
+// System-wide interrupt and deferred-work views.
+const K_INTERRUPTS: u8 = 79;
+const K_SOFTIRQS: u8 = 80;
+// Read-only `/proc/sys` leaves that report a limit the kernel really enforces.
+const K_SYS_KERNEL_DOMAINNAME: u8 = 81;
+const K_SYS_KERNEL_SHMMAX: u8 = 82;
+const K_SYS_KERNEL_SHMMNI: u8 = 83;
+const K_SYS_KERNEL_MSGMAX: u8 = 84;
+const K_SYS_KERNEL_MSGMNB: u8 = 85;
+const K_SYS_KERNEL_MSGMNI: u8 = 86;
+const K_SYS_KERNEL_SEM: u8 = 87;
+const K_SYS_KERNEL_SEMMNI: u8 = 88;
+const K_SYS_KERNEL_SEMMSL: u8 = 89;
+const K_SYS_KERNEL_SEMOPM: u8 = 90;
+const K_SYS_KERNEL_SEMMNS: u8 = 91;
+const K_SYS_KERNEL_SCHED_CHILD_RUNS_FIRST: u8 = 92;
+const K_SYS_KERNEL_SCHED_AUTOGROUP: u8 = 93;
+const K_SYS_KERNEL_NUMA_BALANCING: u8 = 94;
+const K_SYS_KERNEL_PANIC: u8 = 95;
+const K_SYS_KERNEL_PANIC_ON_OOPS: u8 = 96;
+const K_SYS_KERNEL_PRINT_FATAL_SIGNALS: u8 = 97;
+const K_SYS_KERNEL_DMESG_RESTRICT: u8 = 98;
+const K_SYS_FS_FILE_NR: u8 = 99;
+const K_SYS_FS_INODE_NR: u8 = 100;
+const K_SYS_FS_INODE_MAX: u8 = 101;
+const K_SYS_FS_NR_OPEN: u8 = 102;
+const K_SYS_FS_OVERFLOWUID: u8 = 103;
+const K_SYS_FS_OVERFLOWGID: u8 = 104;
+const K_SYS_FS_INOTIFY_DIR: u8 = 105;
+const K_SYS_FS_INOTIFY_WATCHES: u8 = 106;
+const K_SYS_FS_INOTIFY_INSTANCES: u8 = 107;
+const K_SYS_FS_INOTIFY_QUEUED: u8 = 108;
+const K_SYS_VM_MAX_MAP_COUNT: u8 = 109;
+const K_SYS_VM_MMAP_MIN_ADDR: u8 = 110;
+const K_SYS_VM_MIN_FREE_KBYTES: u8 = 111;
+const K_SYS_VM_NR_HUGEPAGES: u8 = 112;
+const K_SYS_NET_CORE_DIR: u8 = 113;
+const K_SYS_NET_CORE_SOMAXCONN: u8 = 114;
+const K_SYS_NET_IPV4_DIR: u8 = 115;
+const K_SYS_NET_IPV4_PORT_RANGE: u8 = 116;
+const K_SYS_NET_IPV4_FORWARD: u8 = 117;
+const K_SYS_NET_IPV4_DEFAULT_TTL: u8 = 118;
+const K_SYS_NET_IPV4_SYNCOOKIES: u8 = 119;
+const K_SYS_NET_IPV4_FIN_TIMEOUT: u8 = 120;
+const K_SYS_NET_IPV6_DIR: u8 = 121;
+const K_SYS_NET_IPV6_CONF_DIR: u8 = 122;
+const K_SYS_NET_IPV6_ALL_DIR: u8 = 123;
+const K_SYS_NET_IPV6_DISABLE: u8 = 124;
+const K_SYS_NET_IPV6_FORWARDING: u8 = 125;
+const K_SYS_FS_MQUEUE_DIR: u8 = 126;
+const K_SYS_FS_MQUEUE_MSG_MAX: u8 = 127;
+const K_SYS_FS_MQUEUE_MSGSIZE_MAX: u8 = 128;
+const K_SYS_FS_MQUEUE_QUEUES_MAX: u8 = 129;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -226,6 +284,9 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         "maps" => Some(Entry::new(K_MAPS, pid)),
         "limits" => Some(Entry::new(K_LIMITS, pid)),
         "cgroup" => Some(Entry::new(K_CGROUP, pid)),
+        "children" => Some(Entry::new(K_CHILDREN, pid)),
+        "sched" => Some(Entry::new(K_SCHED, pid)),
+        "stack" => Some(Entry::new(K_STACK, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
             if tail == "mounts" { K_MOUNTS } else { K_MOUNTINFO },
             pid,
@@ -259,11 +320,19 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
                 if fd >= fdtable::FD_HARD_MAX {
                     return None;
                 }
+                let table = unsafe { task_fd_table(pid) };
+                if table.is_null() || !unsafe { fdtable::is_valid(table, fd as i32) } {
+                    return None;
+                }
                 return Some(Entry { kind: K_FD_LINK, pid, arg: fd });
             }
             if let Some(fd_s) = tail.strip_prefix("fdinfo/") {
                 let fd = parse_u32(fd_s)?;
                 if fd >= fdtable::FD_HARD_MAX {
+                    return None;
+                }
+                let table = unsafe { task_fd_table(pid) };
+                if table.is_null() || !unsafe { fdtable::is_valid(table, fd as i32) } {
                     return None;
                 }
                 return Some(Entry { kind: K_FDINFO, pid, arg: fd });
@@ -300,6 +369,9 @@ fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
         "maps" => K_MAPS,
         "limits" => K_LIMITS,
         "cgroup" => K_CGROUP,
+        "children" => K_CHILDREN,
+        "sched" => K_SCHED,
+        "stack" => K_STACK,
         "mounts" => K_MOUNTS,
         "mountinfo" => K_MOUNTINFO,
         "cwd" => K_CWD_LINK,
@@ -333,6 +405,8 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/modules" => return Some(Entry::new(K_MODULES, 0)),
         "/proc/swaps" => return Some(Entry::new(K_SWAPS, 0)),
         "/proc/vmstat" => return Some(Entry::new(K_VMSTAT, 0)),
+        "/proc/interrupts" => return Some(Entry::new(K_INTERRUPTS, 0)),
+        "/proc/softirqs" => return Some(Entry::new(K_SOFTIRQS, 0)),
         // Read-only `/proc/sys`.  Linux exposes these through a writable sysctl
         // tree; here they report the live values and a write is refused by
         // `open_proc_file` (EACCES), which is honest rather than silently
@@ -340,11 +414,46 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/sys" => return Some(Entry::new(K_SYS_DIR, 0)),
         "/proc/sys/kernel" => return Some(Entry::new(K_SYS_KERNEL_DIR, 0)),
         "/proc/sys/kernel/hostname" => return Some(Entry::new(K_SYS_KERNEL_HOSTNAME, 0)),
+        "/proc/sys/kernel/domainname" => {
+            return Some(Entry::new(K_SYS_KERNEL_DOMAINNAME, 0))
+        }
         "/proc/sys/kernel/ostype" => return Some(Entry::new(K_SYS_KERNEL_OSTYPE, 0)),
         "/proc/sys/kernel/osrelease" => return Some(Entry::new(K_SYS_KERNEL_OSRELEASE, 0)),
         "/proc/sys/kernel/version" => return Some(Entry::new(K_SYS_KERNEL_VERSION, 0)),
         "/proc/sys/kernel/pid_max" => return Some(Entry::new(K_SYS_KERNEL_PID_MAX, 0)),
         "/proc/sys/kernel/threads-max" => return Some(Entry::new(K_SYS_KERNEL_THREADS_MAX, 0)),
+        // SysV IPC and POSIX queue limits.  Each value is the constant the
+        // corresponding syscall enforces (see sysv_ipc.rs / mqueue.rs), not a
+        // Linux default copied from a manual page.
+        "/proc/sys/kernel/shmmax" => return Some(Entry::new(K_SYS_KERNEL_SHMMAX, 0)),
+        "/proc/sys/kernel/shmmni" => return Some(Entry::new(K_SYS_KERNEL_SHMMNI, 0)),
+        "/proc/sys/kernel/msgmax" => return Some(Entry::new(K_SYS_KERNEL_MSGMAX, 0)),
+        "/proc/sys/kernel/msgmnb" => return Some(Entry::new(K_SYS_KERNEL_MSGMNB, 0)),
+        "/proc/sys/kernel/msgmni" => return Some(Entry::new(K_SYS_KERNEL_MSGMNI, 0)),
+        "/proc/sys/kernel/sem" => return Some(Entry::new(K_SYS_KERNEL_SEM, 0)),
+        "/proc/sys/kernel/semmni" => return Some(Entry::new(K_SYS_KERNEL_SEMMNI, 0)),
+        "/proc/sys/kernel/semmsl" => return Some(Entry::new(K_SYS_KERNEL_SEMMSL, 0)),
+        "/proc/sys/kernel/semopm" => return Some(Entry::new(K_SYS_KERNEL_SEMOPM, 0)),
+        "/proc/sys/kernel/semmns" => return Some(Entry::new(K_SYS_KERNEL_SEMMNS, 0)),
+        "/proc/sys/kernel/sched_child_runs_first" => {
+            return Some(Entry::new(K_SYS_KERNEL_SCHED_CHILD_RUNS_FIRST, 0))
+        }
+        "/proc/sys/kernel/sched_autogroup_enabled" => {
+            return Some(Entry::new(K_SYS_KERNEL_SCHED_AUTOGROUP, 0))
+        }
+        "/proc/sys/kernel/numa_balancing" => {
+            return Some(Entry::new(K_SYS_KERNEL_NUMA_BALANCING, 0))
+        }
+        "/proc/sys/kernel/panic" => return Some(Entry::new(K_SYS_KERNEL_PANIC, 0)),
+        "/proc/sys/kernel/panic_on_oops" => {
+            return Some(Entry::new(K_SYS_KERNEL_PANIC_ON_OOPS, 0))
+        }
+        "/proc/sys/kernel/print-fatal-signals" => {
+            return Some(Entry::new(K_SYS_KERNEL_PRINT_FATAL_SIGNALS, 0))
+        }
+        "/proc/sys/kernel/dmesg_restrict" => {
+            return Some(Entry::new(K_SYS_KERNEL_DMESG_RESTRICT, 0))
+        }
         "/proc/sys/kernel/random" => return Some(Entry::new(K_SYS_KERNEL_RANDOM_DIR, 0)),
         "/proc/sys/kernel/random/boot_id" => {
             return Some(Entry::new(K_SYS_KERNEL_RANDOM_BOOT_ID, 0))
@@ -360,8 +469,77 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/sys/vm/overcommit_memory" => {
             return Some(Entry::new(K_SYS_VM_OVERCOMMIT, 0))
         }
+        "/proc/sys/vm/max_map_count" => {
+            return Some(Entry::new(K_SYS_VM_MAX_MAP_COUNT, 0))
+        }
+        "/proc/sys/vm/mmap_min_addr" => {
+            return Some(Entry::new(K_SYS_VM_MMAP_MIN_ADDR, 0))
+        }
+        "/proc/sys/vm/min_free_kbytes" => {
+            return Some(Entry::new(K_SYS_VM_MIN_FREE_KBYTES, 0))
+        }
+        "/proc/sys/vm/nr_hugepages" => {
+            return Some(Entry::new(K_SYS_VM_NR_HUGEPAGES, 0))
+        }
         "/proc/sys/fs" => return Some(Entry::new(K_SYS_FS_DIR, 0)),
         "/proc/sys/fs/file-max" => return Some(Entry::new(K_SYS_FS_FILE_MAX, 0)),
+        "/proc/sys/fs/file-nr" => return Some(Entry::new(K_SYS_FS_FILE_NR, 0)),
+        "/proc/sys/fs/inode-nr" => return Some(Entry::new(K_SYS_FS_INODE_NR, 0)),
+        "/proc/sys/fs/inode-max" => return Some(Entry::new(K_SYS_FS_INODE_MAX, 0)),
+        "/proc/sys/fs/nr_open" => return Some(Entry::new(K_SYS_FS_NR_OPEN, 0)),
+        "/proc/sys/fs/overflowuid" => return Some(Entry::new(K_SYS_FS_OVERFLOWUID, 0)),
+        "/proc/sys/fs/overflowgid" => return Some(Entry::new(K_SYS_FS_OVERFLOWGID, 0)),
+        "/proc/sys/fs/inotify" => return Some(Entry::new(K_SYS_FS_INOTIFY_DIR, 0)),
+        "/proc/sys/fs/inotify/max_user_watches" => {
+            return Some(Entry::new(K_SYS_FS_INOTIFY_WATCHES, 0))
+        }
+        "/proc/sys/fs/inotify/max_user_instances" => {
+            return Some(Entry::new(K_SYS_FS_INOTIFY_INSTANCES, 0))
+        }
+        "/proc/sys/fs/inotify/max_queued_events" => {
+            return Some(Entry::new(K_SYS_FS_INOTIFY_QUEUED, 0))
+        }
+        "/proc/sys/fs/mqueue" => return Some(Entry::new(K_SYS_FS_MQUEUE_DIR, 0)),
+        "/proc/sys/fs/mqueue/msg_max" => {
+            return Some(Entry::new(K_SYS_FS_MQUEUE_MSG_MAX, 0))
+        }
+        "/proc/sys/fs/mqueue/msgsize_max" => {
+            return Some(Entry::new(K_SYS_FS_MQUEUE_MSGSIZE_MAX, 0))
+        }
+        "/proc/sys/fs/mqueue/queues_max" => {
+            return Some(Entry::new(K_SYS_FS_MQUEUE_QUEUES_MAX, 0))
+        }
+        "/proc/sys/net/core" => return Some(Entry::new(K_SYS_NET_CORE_DIR, 0)),
+        "/proc/sys/net/core/somaxconn" => {
+            return Some(Entry::new(K_SYS_NET_CORE_SOMAXCONN, 0))
+        }
+        "/proc/sys/net/ipv4" => return Some(Entry::new(K_SYS_NET_IPV4_DIR, 0)),
+        "/proc/sys/net/ipv4/ip_local_port_range" => {
+            return Some(Entry::new(K_SYS_NET_IPV4_PORT_RANGE, 0))
+        }
+        "/proc/sys/net/ipv4/ip_forward" => {
+            return Some(Entry::new(K_SYS_NET_IPV4_FORWARD, 0))
+        }
+        "/proc/sys/net/ipv4/ip_default_ttl" => {
+            return Some(Entry::new(K_SYS_NET_IPV4_DEFAULT_TTL, 0))
+        }
+        "/proc/sys/net/ipv4/tcp_syncookies" => {
+            return Some(Entry::new(K_SYS_NET_IPV4_SYNCOOKIES, 0))
+        }
+        "/proc/sys/net/ipv4/tcp_fin_timeout" => {
+            return Some(Entry::new(K_SYS_NET_IPV4_FIN_TIMEOUT, 0))
+        }
+        "/proc/sys/net/ipv6" => return Some(Entry::new(K_SYS_NET_IPV6_DIR, 0)),
+        "/proc/sys/net/ipv6/conf" => return Some(Entry::new(K_SYS_NET_IPV6_CONF_DIR, 0)),
+        "/proc/sys/net/ipv6/conf/all" => {
+            return Some(Entry::new(K_SYS_NET_IPV6_ALL_DIR, 0))
+        }
+        "/proc/sys/net/ipv6/conf/all/disable_ipv6" => {
+            return Some(Entry::new(K_SYS_NET_IPV6_DISABLE, 0))
+        }
+        "/proc/sys/net/ipv6/conf/all/forwarding" => {
+            return Some(Entry::new(K_SYS_NET_IPV6_FORWARDING, 0))
+        }
         "/proc/net" => return Some(Entry::new(K_NET_DIR, 0)),
         "/proc/net/dev" => return Some(Entry::new(K_NET_DEV, 0)),
         "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
@@ -404,6 +582,13 @@ pub fn is_dir(e: Entry) -> bool {
         || e.kind == K_SYS_VM_DIR
         || e.kind == K_SYS_FS_DIR
         || e.kind == K_SYS_NET_DIR
+        || e.kind == K_SYS_FS_INOTIFY_DIR
+        || e.kind == K_SYS_NET_CORE_DIR
+        || e.kind == K_SYS_NET_IPV4_DIR
+        || e.kind == K_SYS_NET_IPV6_DIR
+        || e.kind == K_SYS_NET_IPV6_CONF_DIR
+        || e.kind == K_SYS_NET_IPV6_ALL_DIR
+        || e.kind == K_SYS_FS_MQUEUE_DIR
 }
 
 pub fn is_link(e: Entry) -> bool {
@@ -1484,6 +1669,100 @@ unsafe fn emit_wchan(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+/// `/proc/<pid>/children`: the live children of this task, space separated.
+///
+/// The scheduler records each child's parent slot and the parent's group
+/// generation, so a recycled slot cannot make a new process inherit another
+/// process's children.  Linux prints a trailing space before the newline.
+unsafe fn emit_children(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let gen = (*t).group_gen;
+    for i in 0..sched::MAX_TASKS as u32 {
+        let Some(c) = sched::task_mut(i) else { continue };
+        if (*c).used == 0 || (*c).parent != e.pid || (*c).parent_gen != gen {
+            continue;
+        }
+        out.line(format_args!("{} ", (*c).tid));
+    }
+    out.put(b"\n");
+    Ok(())
+}
+
+/// `/proc/<pid>/sched`: the scheduler fields this kernel actually maintains.
+///
+/// Linux's file is a CFS dump with dozens of fields.  Emitting every field
+/// would mean inventing load weights and vruntime; this emits the same key
+/// names for the values that exist (switch counts, executed time, policy,
+/// priority) and omits the rest.  A reader that greps a key gets a real
+/// number, and a reader that indexes by position is no worse off than with a
+/// fabricated zero.
+unsafe fn emit_sched(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let mut name = [0u8; 64];
+    let nlen = process_name(t, e.pid, &mut name);
+    let name = core::str::from_utf8(&name[..nlen]).unwrap_or("?");
+    let policy = crate::linux::proc_sched_policy((*t).tid);
+    let switches = (*t).nvcsw.saturating_add((*t).nivcsw);
+    let runtime_ticks = (*t).user_ticks.saturating_add((*t).sys_ticks);
+    out.line(format_args!(
+        "{} ({} , #threads: {})\n",
+        name,
+        (*t).tid,
+        thread_count(t)
+    ));
+    out.line(format_args!(
+        "-------------------------------------------------------------------\n"
+    ));
+    out.line(format_args!("  .nr_switches                 : {}\n", switches));
+    out.line(format_args!(
+        "  .nr_voluntary_switches       : {}\n",
+        (*t).nvcsw
+    ));
+    out.line(format_args!(
+        "  .nr_involuntary_switches     : {}\n",
+        (*t).nivcsw
+    ));
+    out.line(format_args!(
+        "  .se.sum_exec_runtime         : {}.{:06}\n",
+        runtime_ticks / 1000,
+        (runtime_ticks % 1000) * 1000
+    ));
+    out.line(format_args!("  .se.nr_migrations            : 0\n"));
+    out.line(format_args!("  .policy                      : {}\n", policy));
+    out.line(format_args!(
+        "  .prio                        : {}\n",
+        (*t).nice as i32 + 120
+    ));
+    out.line(format_args!("  .clock-delta                 : 0\n"));
+    Ok(())
+}
+
+/// `/proc/<pid>/stack`.
+///
+/// This kernel has no unwinder and keeps no per-task kernel frame pointer, so
+/// it cannot print a truthful symbol trace.  For the calling task the file is
+/// empty, which is what Linux prints for a task whose trace is unavailable;
+/// for another task it is `EPERM`, because exposing another address space's
+/// kernel stack is a privileged operation this kernel cannot service.  An
+/// invented `[<0>]` line would be worse than the empty file.
+unsafe fn emit_stack(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    if e.pid != self_pid() && e.pid != sched::current_tid() {
+        return Err(EPERM);
+    }
+    let _ = (t, out);
+    Ok(())
+}
+
 unsafe fn emit_cmdline(e: Entry, out: &mut Sink) -> Result<(), i64> {
     let t = task_ptr(e.pid);
     if t.is_null() {
@@ -1967,6 +2246,84 @@ fn emit_proc_stat(out: &mut Sink) {
     out.line(format_args!("procs_blocked {}\n", blocked));
 }
 
+/// `/proc/interrupts`: the live per-vector, per-CPU delivery counts.
+///
+/// The first column is the IRQ number for a legacy line and the vector name
+/// (or `vecN`) for an MSI/LAPIC vector.  `irq::cpu_count` is incremented in
+/// the IDT entry path on the CPU that took the interrupt, so the per-CPU
+/// columns are observations rather than a total divided by the CPU count.
+fn emit_interrupts(out: &mut Sink) {
+    let ncpu = crate::smp::online_count().max(1);
+    out.put(b"           ");
+    for cpu in 0..ncpu {
+        out.line(format_args!("{:>10}", format_args!("CPU{}", cpu)));
+    }
+    out.put(b"\n");
+    for v in 0..=255u8 {
+        let src = crate::irq::source(v as u64);
+        let count = crate::irq::count(v);
+        let legacy = (32..48).contains(&v);
+        let used = !matches!(src, crate::irq::Source::Unused) || count != 0;
+        if !used {
+            continue;
+        }
+        if legacy {
+            out.line(format_args!("{:>3}:", v - 32));
+        } else {
+            let name = crate::irq::name(v);
+            if name.is_empty() {
+                out.line(format_args!("vec{}:", v));
+            } else {
+                out.line(format_args!("{}:", name));
+            }
+        }
+        for cpu in 0..ncpu {
+            out.line(format_args!("{:>10}", crate::irq::cpu_count(v, cpu as usize)));
+        }
+        let chip = match src {
+            crate::irq::Source::Pic => "XT-PIC",
+            crate::irq::Source::Ioapic => "IO-APIC",
+            crate::irq::Source::Msi => "PCI-MSI",
+            crate::irq::Source::Timer => "LOC",
+            crate::irq::Source::Resched => "RES",
+            crate::irq::Source::Tlb => "TLB",
+            crate::irq::Source::Spurious => "SPU",
+            crate::irq::Source::Unused => "",
+        };
+        let name = crate::irq::name(v);
+        if legacy {
+            out.line(format_args!("   {}  {:<16} {}\n", chip, "0-edge", name));
+        } else {
+            out.line(format_args!("   {}  {:<16}\n", chip, name));
+        }
+    }
+}
+
+/// `/proc/softirqs`: the per-CPU deferred-work table.
+///
+/// This kernel has no softirq layer: network receive, USB polling and timer
+/// work run directly in interrupt or PIT context.  The standard rows are
+/// present with their real value (zero) so a tool that parses the table sees
+/// the same shape as Linux; there is no deferred-work counter to invent.
+fn emit_softirqs(out: &mut Sink) {
+    let ncpu = crate::smp::online_count().max(1);
+    out.put(b"                    ");
+    for cpu in 0..ncpu {
+        out.line(format_args!("{:>10}", format_args!("CPU{}", cpu)));
+    }
+    out.put(b"\n");
+    for name in [
+        "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED",
+        "HRTIMER", "RCU",
+    ] {
+        out.line(format_args!("{:<16}", name));
+        for _ in 0..ncpu {
+            out.line(format_args!("{:>10}", 0));
+        }
+        out.put(b"\n");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // /proc/net: read-only IPv4/IPv6 interface, route, ARP and TCP views
 // ---------------------------------------------------------------------------
@@ -2444,6 +2801,23 @@ unsafe fn emit_smaps(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+/// Linux-style driver name for a character major.  `/proc/devices` lists one
+/// row per registered major, not one per device node; the names below are the
+/// drivers this kernel really registers.
+fn char_major_name(major: u16) -> Option<&'static str> {
+    match major {
+        1 => Some("mem"),
+        5 => Some("tty"),
+        10 => Some("misc"),
+        13 => Some("input"),
+        14 => Some("sound"),
+        29 => Some("fb"),
+        116 => Some("alsa"),
+        226 => Some("drm"),
+        _ => None,
+    }
+}
+
 /// `/proc/devices`: the registered character and block major numbers.  Only
 /// devices the devtmpfs/block layers actually expose are listed.
 fn emit_devices(out: &mut Sink) {
@@ -2453,19 +2827,23 @@ fn emit_devices(out: &mut Sink) {
         if !crate::devfs::visible(id as u16) {
             continue;
         }
-        // Linux lists a driver once per major/name, not once per minor.
+        // Linux lists a driver once per major.  A major this kernel has no
+        // name for falls back to its first visible node name, which is still
+        // a real driver rather than a fabricated label.
         let mut duplicate = false;
         for j in 0..id {
             if let Some(o) = crate::devfs::info(j as u16) {
-                if o.major == d.major && o.name == d.name {
+                if crate::devfs::visible(j as u16) && o.major == d.major {
                     duplicate = true;
                     break;
                 }
             }
         }
-        if !duplicate {
-            out.line(format_args!("{:>3} {}\n", d.major, d.name));
+        if duplicate {
+            continue;
         }
+        let name = char_major_name(d.major).unwrap_or(d.name);
+        out.line(format_args!("{:>3} {}\n", d.major, name));
     }
     out.put(b"\nBlock devices:\n");
     for di in 0..crate::block::device_count() {
@@ -2596,6 +2974,9 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_ROOT_DIR | K_PID_DIR | K_TASK_DIR | K_NS_DIR | K_FD_DIR | K_FDINFO_DIR
         | K_SYS_NET_DIR => Err(EISDIR),
         K_COMM => emit_comm(e, out),
+        K_CHILDREN => emit_children(e, out),
+        K_SCHED => emit_sched(e, out),
+        K_STACK => emit_stack(e, out),
         K_FDINFO => emit_fdinfo(e, out),
         K_SMAPS => emit_smaps(e, out),
         K_CGROUP => Ok(()),
@@ -2707,6 +3088,14 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_PROC_STAT => {
             emit_proc_stat(out);
+            Ok(())
+        }
+        K_INTERRUPTS => {
+            emit_interrupts(out);
+            Ok(())
+        }
+        K_SOFTIRQS => {
+            emit_softirqs(out);
             Ok(())
         }
         K_PAGECACHE => {
@@ -2826,8 +3215,183 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             out.line(format_args!("{}\n", fdtable::FD_HARD_MAX));
             Ok(())
         }
+        K_SYS_KERNEL_DOMAINNAME => {
+            let mut name = [0u8; 65];
+            let n = crate::linux::initial_domainname(&mut name);
+            out.put(&name[..n]);
+            out.put(b"\n");
+            Ok(())
+        }
+        // SysV IPC / POSIX queue ceilings, read from the modules that
+        // enforce them.
+        K_SYS_KERNEL_SHMMAX => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().shmmax));
+            Ok(())
+        }
+        K_SYS_KERNEL_SHMMNI => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().shmmni));
+            Ok(())
+        }
+        K_SYS_KERNEL_MSGMAX => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().msgmax));
+            Ok(())
+        }
+        K_SYS_KERNEL_MSGMNB => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().msgmnb));
+            Ok(())
+        }
+        K_SYS_KERNEL_MSGMNI => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().msgmni));
+            Ok(())
+        }
+        K_SYS_KERNEL_SEM => {
+            let l = crate::linux::sysv_ipc::limits();
+            // Linux's `sem` row is `semmsl semmns semopm semmni`.
+            out.line(format_args!(
+                "{} {} {} {}\n", l.semmsl, l.semmns, l.semopm, l.semmni
+            ));
+            Ok(())
+        }
+        K_SYS_KERNEL_SEMMNI => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().semmni));
+            Ok(())
+        }
+        K_SYS_KERNEL_SEMMSL => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().semmsl));
+            Ok(())
+        }
+        K_SYS_KERNEL_SEMOPM => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().semopm));
+            Ok(())
+        }
+        K_SYS_KERNEL_SEMMNS => {
+            out.line(format_args!("{}\n", crate::linux::sysv_ipc::limits().semmns));
+            Ok(())
+        }
+        // Scheduling policy knobs: 0 is the real state.  This scheduler does
+        // not run the child first and has no autogroup or NUMA balancing.
+        K_SYS_KERNEL_SCHED_CHILD_RUNS_FIRST
+        | K_SYS_KERNEL_SCHED_AUTOGROUP
+        | K_SYS_KERNEL_NUMA_BALANCING
+        | K_SYS_KERNEL_PANIC
+        | K_SYS_KERNEL_PANIC_ON_OOPS
+        | K_SYS_KERNEL_PRINT_FATAL_SIGNALS
+        | K_SYS_KERNEL_DMESG_RESTRICT => {
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_FS_FILE_NR => {
+            // `nr_files nr_free_files max_files`.  Only thread-group leaders
+            // own a descriptor table (CLONE_FILES threads share it), so this
+            // sums each table once.  `nr_free` has no meaning for a sparse
+            // table and is reported as 0.
+            let mut open = 0u64;
+            unsafe {
+                for i in 0..sched::MAX_TASKS as u32 {
+                    let Some(t) = sched::task_mut(i) else { continue };
+                    if (*t).used == 0 || (*t).tgid != i {
+                        continue;
+                    }
+                    let table = sched::peek_fdtable(t);
+                    if !table.is_null() {
+                        let (_, _, used, _) = fdtable::limits(table);
+                        open = open.saturating_add(used as u64);
+                    }
+                }
+            }
+            out.line(format_args!("{} 0 {}\n", open, fdtable::FD_HARD_MAX));
+            Ok(())
+        }
+        K_SYS_FS_INODE_NR => {
+            // `nr_inodes nr_free_inodes`.  The VFS node table has no unused
+            // pool; every allocated node is live, so the second figure is 0.
+            out.line(format_args!("{} 0\n", crate::vfs::count_nodes()));
+            Ok(())
+        }
+        K_SYS_FS_INODE_MAX => {
+            out.line(format_args!("{}\n", crate::vfs::MAX_NODES));
+            Ok(())
+        }
+        K_SYS_FS_NR_OPEN => {
+            out.line(format_args!("{}\n", fdtable::FD_HARD_MAX));
+            Ok(())
+        }
+        K_SYS_FS_OVERFLOWUID | K_SYS_FS_OVERFLOWGID => {
+            // Linux's `overflowuid`/`overflowgid` default.
+            out.line(format_args!("{}\n", 65534));
+            Ok(())
+        }
+        K_SYS_FS_INOTIFY_WATCHES => {
+            out.line(format_args!("{}\n", crate::inotify::max_watches()));
+            Ok(())
+        }
+        K_SYS_FS_INOTIFY_INSTANCES => {
+            out.line(format_args!("{}\n", crate::inotify::max_instances()));
+            Ok(())
+        }
+        K_SYS_FS_INOTIFY_QUEUED => {
+            out.line(format_args!("{}\n", crate::inotify::event_ring()));
+            Ok(())
+        }
+        K_SYS_FS_MQUEUE_MSG_MAX => {
+            out.line(format_args!("{}\n", crate::linux::mqueue::limits().1));
+            Ok(())
+        }
+        K_SYS_FS_MQUEUE_MSGSIZE_MAX => {
+            out.line(format_args!("{}\n", crate::linux::mqueue::limits().2));
+            Ok(())
+        }
+        K_SYS_FS_MQUEUE_QUEUES_MAX => {
+            out.line(format_args!("{}\n", crate::linux::mqueue::limits().0));
+            Ok(())
+        }
+        K_SYS_VM_MAX_MAP_COUNT => {
+            out.line(format_args!("{}\n", crate::linux::proc_max_map_count()));
+            Ok(())
+        }
+        K_SYS_VM_MMAP_MIN_ADDR => {
+            // `mmap` accepts a low address when it is free; there is no
+            // mmap_min_addr policy, so the enforced minimum is 0.
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_VM_MIN_FREE_KBYTES => {
+            // The PMM has no reserved free-watermark.
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_VM_NR_HUGEPAGES => {
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_NET_CORE_SOMAXCONN => {
+            out.line(format_args!("{}\n", crate::net::max_backlog()));
+            Ok(())
+        }
+        K_SYS_NET_IPV4_PORT_RANGE => {
+            let (lo, hi) = crate::net::ephemeral_port_range();
+            out.line(format_args!("{} {}\n", lo, hi));
+            Ok(())
+        }
+        K_SYS_NET_IPV4_FORWARD | K_SYS_NET_IPV4_SYNCOOKIES
+        | K_SYS_NET_IPV6_DISABLE | K_SYS_NET_IPV6_FORWARDING => {
+            // No IPv4 forwarding, no SYN-cookie generator, and IPv6 is
+            // enabled with no forwarding.
+            out.put(b"0\n");
+            Ok(())
+        }
+        K_SYS_NET_IPV4_DEFAULT_TTL => {
+            out.line(format_args!("{}\n", 64));
+            Ok(())
+        }
+        K_SYS_NET_IPV4_FIN_TIMEOUT => {
+            out.line(format_args!("{}\n", crate::net::tcp_fin_timeout_secs()));
+            Ok(())
+        }
         K_SYS_DIR | K_SYS_KERNEL_DIR | K_SYS_KERNEL_RANDOM_DIR | K_SYS_VM_DIR
-        | K_SYS_FS_DIR => Err(EISDIR),
+        | K_SYS_FS_DIR | K_SYS_FS_INOTIFY_DIR | K_SYS_FS_MQUEUE_DIR
+        | K_SYS_NET_CORE_DIR | K_SYS_NET_IPV4_DIR | K_SYS_NET_IPV6_DIR
+        | K_SYS_NET_IPV6_CONF_DIR | K_SYS_NET_IPV6_ALL_DIR => Err(EISDIR),
         K_NET_ROUTE => {
             emit_net_route(out);
             Ok(())
@@ -2901,6 +3465,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"devices"[..], K_DEVICES),
             (&b"diskstats"[..], K_DISKSTATS),
             (&b"filesystems"[..], K_FILESYSTEMS),
+            (&b"interrupts"[..], K_INTERRUPTS),
             (&b"loadavg"[..], K_LOADAVG),
             (&b"meminfo"[..], K_MEMINFO),
             (&b"misc"[..], K_MISC),
@@ -2909,6 +3474,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"net"[..], K_NET_DIR),
             (&b"pagecache"[..], K_PAGECACHE),
             (&b"partitions"[..], K_PARTITIONS),
+            (&b"softirqs"[..], K_SOFTIRQS),
             (&b"stat"[..], K_PROC_STAT),
             (&b"swaps"[..], K_SWAPS),
             (&b"sys"[..], K_SYS_DIR),
@@ -2934,6 +3500,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
     if e.kind == K_PID_DIR {
         for (name, kind) in [
             (&b"cgroup"[..], K_CGROUP),
+            (&b"children"[..], K_CHILDREN),
             (&b"cmdline"[..], K_CMDLINE),
             (&b"comm"[..], K_COMM),
             (&b"environ"[..], K_ENVIRON),
@@ -2942,8 +3509,10 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"maps"[..], K_MAPS),
             (&b"mountinfo"[..], K_MOUNTINFO),
             (&b"mounts"[..], K_MOUNTS),
+            (&b"sched"[..], K_SCHED),
             (&b"smaps"[..], K_SMAPS),
             (&b"smaps_rollup"[..], K_SMAPS_ROLLUP),
+            (&b"stack"[..], K_STACK),
             (&b"stat"[..], K_STAT),
             (&b"statm"[..], K_STATM),
             (&b"status"[..], K_STATUS),
@@ -3049,18 +3618,86 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             break;
         }
         if e.kind == K_SYS_NET_DIR {
-            // No writable per-protocol sysctls are implemented.  The
-            // directory exists because tools probe it, and an empty directory
-            // is the truthful answer.
+            for (name, kind) in [
+                (&b"core"[..], K_SYS_NET_CORE_DIR),
+                (&b"ipv4"[..], K_SYS_NET_IPV4_DIR),
+                (&b"ipv6"[..], K_SYS_NET_IPV6_DIR),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 4u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_NET_CORE_DIR {
+            emit!(
+                b"somaxconn",
+                stable_ino(Entry::new(K_SYS_NET_CORE_SOMAXCONN, 0)),
+                8u8
+            );
+            break;
+        }
+        if e.kind == K_SYS_NET_IPV4_DIR {
+            for (name, kind) in [
+                (&b"ip_default_ttl"[..], K_SYS_NET_IPV4_DEFAULT_TTL),
+                (&b"ip_forward"[..], K_SYS_NET_IPV4_FORWARD),
+                (&b"ip_local_port_range"[..], K_SYS_NET_IPV4_PORT_RANGE),
+                (&b"tcp_fin_timeout"[..], K_SYS_NET_IPV4_FIN_TIMEOUT),
+                (&b"tcp_syncookies"[..], K_SYS_NET_IPV4_SYNCOOKIES),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_NET_IPV6_DIR {
+            emit!(b"conf", stable_ino(Entry::new(K_SYS_NET_IPV6_CONF_DIR, 0)), 4u8);
+            break;
+        }
+        if e.kind == K_SYS_NET_IPV6_CONF_DIR {
+            emit!(b"all", stable_ino(Entry::new(K_SYS_NET_IPV6_ALL_DIR, 0)), 4u8);
+            break;
+        }
+        if e.kind == K_SYS_NET_IPV6_ALL_DIR {
+            for (name, kind) in [
+                (&b"disable_ipv6"[..], K_SYS_NET_IPV6_DISABLE),
+                (&b"forwarding"[..], K_SYS_NET_IPV6_FORWARDING),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
             break;
         }
         if e.kind == K_SYS_KERNEL_DIR {
             for (name, kind) in [
+                (&b"dmesg_restrict"[..], K_SYS_KERNEL_DMESG_RESTRICT),
+                (&b"domainname"[..], K_SYS_KERNEL_DOMAINNAME),
                 (&b"hostname"[..], K_SYS_KERNEL_HOSTNAME),
+                (&b"msgmax"[..], K_SYS_KERNEL_MSGMAX),
+                (&b"msgmnb"[..], K_SYS_KERNEL_MSGMNB),
+                (&b"msgmni"[..], K_SYS_KERNEL_MSGMNI),
+                (&b"numa_balancing"[..], K_SYS_KERNEL_NUMA_BALANCING),
                 (&b"osrelease"[..], K_SYS_KERNEL_OSRELEASE),
                 (&b"ostype"[..], K_SYS_KERNEL_OSTYPE),
+                (&b"panic"[..], K_SYS_KERNEL_PANIC),
+                (&b"panic_on_oops"[..], K_SYS_KERNEL_PANIC_ON_OOPS),
                 (&b"pid_max"[..], K_SYS_KERNEL_PID_MAX),
+                (&b"print-fatal-signals"[..], K_SYS_KERNEL_PRINT_FATAL_SIGNALS),
                 (&b"random"[..], K_SYS_KERNEL_RANDOM_DIR),
+                (&b"sched_autogroup_enabled"[..], K_SYS_KERNEL_SCHED_AUTOGROUP),
+                (&b"sched_child_runs_first"[..], K_SYS_KERNEL_SCHED_CHILD_RUNS_FIRST),
+                (&b"sem"[..], K_SYS_KERNEL_SEM),
+                (&b"semmni"[..], K_SYS_KERNEL_SEMMNI),
+                (&b"semmns"[..], K_SYS_KERNEL_SEMMNS),
+                (&b"semmsl"[..], K_SYS_KERNEL_SEMMSL),
+                (&b"semopm"[..], K_SYS_KERNEL_SEMOPM),
+                (&b"shmmax"[..], K_SYS_KERNEL_SHMMAX),
+                (&b"shmmni"[..], K_SYS_KERNEL_SHMMNI),
                 (&b"threads-max"[..], K_SYS_KERNEL_THREADS_MAX),
                 (&b"version"[..], K_SYS_KERNEL_VERSION),
             ] {
@@ -3090,19 +3727,63 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             break;
         }
         if e.kind == K_SYS_VM_DIR {
-            emit!(
-                b"overcommit_memory",
-                stable_ino(Entry::new(K_SYS_VM_OVERCOMMIT, 0)),
-                8u8
-            );
+            for (name, kind) in [
+                (&b"max_map_count"[..], K_SYS_VM_MAX_MAP_COUNT),
+                (&b"min_free_kbytes"[..], K_SYS_VM_MIN_FREE_KBYTES),
+                (&b"mmap_min_addr"[..], K_SYS_VM_MMAP_MIN_ADDR),
+                (&b"nr_hugepages"[..], K_SYS_VM_NR_HUGEPAGES),
+                (&b"overcommit_memory"[..], K_SYS_VM_OVERCOMMIT),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
             break;
         }
         if e.kind == K_SYS_FS_DIR {
-            emit!(
-                b"file-max",
-                stable_ino(Entry::new(K_SYS_FS_FILE_MAX, 0)),
-                8u8
-            );
+            for (name, kind) in [
+                (&b"file-max"[..], K_SYS_FS_FILE_MAX),
+                (&b"file-nr"[..], K_SYS_FS_FILE_NR),
+                (&b"inode-max"[..], K_SYS_FS_INODE_MAX),
+                (&b"inode-nr"[..], K_SYS_FS_INODE_NR),
+                (&b"inotify"[..], K_SYS_FS_INOTIFY_DIR),
+                (&b"mqueue"[..], K_SYS_FS_MQUEUE_DIR),
+                (&b"nr_open"[..], K_SYS_FS_NR_OPEN),
+                (&b"overflowgid"[..], K_SYS_FS_OVERFLOWGID),
+                (&b"overflowuid"[..], K_SYS_FS_OVERFLOWUID),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_FS_INOTIFY_DIR {
+            for (name, kind) in [
+                (&b"max_queued_events"[..], K_SYS_FS_INOTIFY_QUEUED),
+                (&b"max_user_instances"[..], K_SYS_FS_INOTIFY_INSTANCES),
+                (&b"max_user_watches"[..], K_SYS_FS_INOTIFY_WATCHES),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
+            break;
+        }
+        if e.kind == K_SYS_FS_MQUEUE_DIR {
+            for (name, kind) in [
+                (&b"msg_max"[..], K_SYS_FS_MQUEUE_MSG_MAX),
+                (&b"msgsize_max"[..], K_SYS_FS_MQUEUE_MSGSIZE_MAX),
+                (&b"queues_max"[..], K_SYS_FS_MQUEUE_QUEUES_MAX),
+            ] {
+                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                if used >= out.len() {
+                    break;
+                }
+            }
             break;
         }
         let table = unsafe { task_fd_table(e.pid) };

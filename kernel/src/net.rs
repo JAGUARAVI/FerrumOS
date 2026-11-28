@@ -130,6 +130,23 @@ pub const SOCKET_TABLE_MAX: usize = 64;
 /// (256-byte queue vs 8-byte), 248 KiB across the 1024-socket table.  A
 /// backlog of 0 still admits one connection.
 const MAX_BACKLOG: usize = 128;
+
+/// `/proc/sys/net/core/somaxconn`: the bound `listen(2)` clamps to.
+pub fn max_backlog() -> usize {
+    MAX_BACKLOG
+}
+
+/// `/proc/sys/net/ipv4/ip_local_port_range`: the ephemeral range the TCP/UDP
+/// allocator starts from (`next_port` is initialised to 49152 and wraps at
+/// 65535).
+pub fn ephemeral_port_range() -> (u16, u16) {
+    (49152, 65535)
+}
+
+/// `/proc/sys/net/ipv4/tcp_fin_timeout`, in seconds: the FIN_WAIT_2 bound.
+pub fn tcp_fin_timeout_secs() -> u32 {
+    TCP_FIN_WAIT2_MS / 1000
+}
 const ARP_TTL_MS: u32 = 60_000;
 /// Bounded NDP neighbour cache.  Eight neighbours is enough for one router,
 /// the QEMU user-net host/DNS pair and a handful of on-link peers; an evicted
@@ -5174,7 +5191,7 @@ fn rx_ring(s: &mut Socket) -> &mut [u8; SOCK_RX] {
 /// Borrow a socket's send ring, boxing it on first use.
 fn snd_ring(s: &mut Socket) -> &mut [u8; TCP_SNDBUF] {
     if s.snd_buf.is_none() {
-        s.snd_buf = Some(Box::new([0u8; TCP_SNDBUF]));
+        s.snd_buf = Some(box_zeroed::<TCP_SNDBUF>());
     }
     s.snd_buf.as_mut().unwrap()
 }

@@ -119,6 +119,7 @@ USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
                $(wildcard user/dbus/*.rs) \
+               $(wildcard user/pulse/*.rs) \
                $(wildcard system/dbus-1/services/*.service) \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
@@ -144,7 +145,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
@@ -821,6 +822,13 @@ test-audio-alsa: $(BIOS_IMG) hostfs
 	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/alsa_test.py
 
+# PulseAudio native protocol: native /bin/pulseaudio over AF_UNIX, a real
+# dynamically linked Linux client against the host libpulse.so.0, the in-tree
+# bounded libpulse subset, and QEMU WAV frequency/volume/mute/resample checks.
+test-pulse: $(BIOS_IMG) $(UEFI_IMG) hostfs
+	@echo "== PulseAudio native protocol + libpulse test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/pulse/pulse_test.py
+
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
 	@set -eu; python3 tests/wayland/wayland_test.py
@@ -842,6 +850,33 @@ test-libwayland: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 test-wayland-native: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/native_test.py
+
+# X11/Xwayland M1: the real Ubuntu 24.04 Xwayland 24.1.6 runs through the
+# Linux ABI in rootless mode against the shipped Linux-ABI compositor, with
+# the xwayland_shell_v1 role, a minimal X11 redirect WM and two real Xlib
+# clients (a deterministic quadrant probe and xeyes).  QMP pixels prove
+# drawing, key delivery and click-to-raise.  The pinned Xwayland/lib packages
+# are fetched explicitly by `make x11-artifacts` (see compat/x11/README.md).
+test-x11: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
+	@echo "== X11/Xwayland rootless on the native compositor (q35, virtio-gpu, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/x11/x11_test.py
+
+# Fetch (pinned SHA-256) and stage the Xwayland/X11 runtime closure, then
+# build the three small X11 fixtures.  `make test-x11` does the fixture/stage
+# step itself when the cache already exists; this target is the explicit
+# network acquisition step.
+x11-artifacts:
+	@set -eu; python3 tests/x11/x11_test.py --build-only
+	@set -eu; bash compat/x11/fetch.sh
+	@set -eu; python3 compat/x11/stage.py
+
+# Session launcher + .fpkg DE packages: installs the real Sway/GTK session
+# from the local repository, starts it through the session launcher, and
+# proves input/pixels.  The runtime closure is large, so the package
+# transactions run separately (see tests/desktop/de_session_test.py).
+test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
+	@set -eu; python3 tests/desktop/de_session_test.py
 
 # Opt-in tiling M1: --tiling master/stack layout, gaps/borders, focus/raise,
 # layout and floating move/resize, two workspaces, floating toggle and
@@ -1744,6 +1779,7 @@ help:
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
+	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
@@ -1797,6 +1833,8 @@ help:
 	@echo "  make test-mmap-arena native mmap arena reclaim/refill exhaustion probe (BIOS)"
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
+	@echo "  make test-x11     Xwayland rootless + real Xlib probe/xeyes pixels (BIOS)"
+	@echo "  make x11-artifacts fetch/stage pinned Xwayland + X11 runtime"
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"

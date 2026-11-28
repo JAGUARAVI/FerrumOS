@@ -256,6 +256,7 @@ const ETIMEDOUT: i32 = -110;
 const EBUSY: i32 = -16;
 const EFBIG: i32 = -27;
 const ENOSPC: i32 = -28;
+const EROFS: i32 = -30;
 const EPIPE: i32 = -32;
 const ENFILE: i32 = -23;
 const ENOTSOCK: i32 = -88;
@@ -4689,6 +4690,12 @@ struct VmaSpace {
     mmap_miss: u32,
     /// Last file-fault page; a nearby next fault is a sequential stream.
     last_fault_page: u64,
+    /// `set_mempolicy` state.  This is per address space (shared by
+    /// CLONE_THREAD siblings and copied by fork), exactly like Linux's
+    /// `mm->mempolicy`.  `mempolicy_nodes` is the node bitmap; this kernel has
+    /// one node, so only bit 0 can be set.
+    mempolicy_mode: u16,
+    mempolicy_nodes: u64,
 }
 
 static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
@@ -4768,7 +4775,14 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
         crate::kprintln!("linux: VMA space table ENOMEM");
         return None;
     }
-    VMA_SPACES.push(VmaSpace { pml4, vmas: alloc::vec::Vec::new(), mmap_miss: 0, last_fault_page: u64::MAX });
+    VMA_SPACES.push(VmaSpace {
+        pml4,
+        vmas: alloc::vec::Vec::new(),
+        mmap_miss: 0,
+        last_fault_page: u64::MAX,
+        mempolicy_mode: MPOL_DEFAULT,
+        mempolicy_nodes: 0,
+    });
     Some(VMA_SPACES.len() - 1)
 }
 
@@ -4809,7 +4823,14 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
             io_uring::map_hold(v.node as u16, ((v.end - v.start) / 4096) as u32);
         }
     }
-    VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv, mmap_miss: 0, last_fault_page: u64::MAX });
+    VMA_SPACES.push(VmaSpace {
+        pml4: dst,
+        vmas: nv,
+        mmap_miss: 0,
+        last_fault_page: u64::MAX,
+        mempolicy_mode: VMA_SPACES[source].mempolicy_mode,
+        mempolicy_nodes: VMA_SPACES[source].mempolicy_nodes,
+    });
     true
 }
 
@@ -5406,7 +5427,18 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         {
             return false;
         }
-        if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node) {
+        // A private executable mapping must not share the reclaimable
+        // page-cache page.  The cache's reverse-map eviction clears user PTEs
+        // for clean mapped pages; when the cache is under pressure a hot text
+        // page then re-faults and re-reads from disk immediately after the
+        // fault installs it.  Firefox's 130 MiB libxul livelocked at ~1.5 MB/s
+        // this way (the guest stayed in block::poll_yield and never reached
+        // its first surface).  Keep the Linux-private-copy shape for exec
+        // mappings; shared mappings still use the cache page so two processes
+        // can observe one buffer.
+        if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node)
+            && !(v.exec && !v.shared)
+        {
             let off = v.file_off.saturating_add(page - v.start);
             // Classify before the map: a page already resident in the cache is
             // a minor fault, a fill from the backing store is major.
@@ -6581,6 +6613,382 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
         }
         _ => EINVAL as i64,
     }
+}
+
+// ---------------------------------------------------------------------------
+// NUMA memory policy (single-node model)
+// ---------------------------------------------------------------------------
+//
+// This kernel has one NUMA node: every page is on node 0.  Linux with
+// CONFIG_NUMA=y still implements the policy API, and the single-node answers
+// are well defined: binding to node 0 is a no-op, a mask naming any other node
+// is EINVAL, and `get_mempolicy(MPOL_F_NODE|MPOL_F_ADDR)` reports node 0 for
+// any mapped address.  Storing the requested mode lets `get_mempolicy` return
+// what `set_mempolicy` installed instead of a hardcoded default.
+
+const MPOL_DEFAULT: u16 = 0;
+const MPOL_PREFERRED: u16 = 1;
+const MPOL_BIND: u16 = 2;
+const MPOL_INTERLEAVE: u16 = 3;
+const MPOL_WEIGHTED_INTERLEAVE: u16 = 4;
+const MPOL_LOCAL: u16 = 5;
+const MPOL_PREFERRED_MANY: u16 = 6;
+const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
+const MPOL_F_NUMA_BALANCING: u32 = 1 << 13;
+const MPOL_MODE_MASK: u32 = 0x0fff;
+const MPOL_F_NODE: u64 = 1;
+const MPOL_F_ADDR: u64 = 2;
+const MPOL_F_MEMS_ALLOWED: u64 = 4;
+const MPOL_MF_STRICT: u64 = 1;
+const MPOL_MF_MOVE: u64 = 2;
+const MPOL_MF_MOVE_ALL: u64 = 4;
+const MAX_NUMNODES: u64 = 1;
+
+/// Read a `nodemask_t` from user memory.  `maxnode` is a bit count; Linux
+/// accepts up to 1024 bits.  Any bit outside this kernel's single node is
+/// rejected with EINVAL, exactly as a multi-node kernel rejects a node number
+/// past `MAX_NUMNODES`.  Returns the accepted bitmap (bit 0 only).
+unsafe fn numa_read_mask(pml4: u64, ptr: u64, maxnode: u64) -> Result<u64, i64> {
+    if maxnode == 0 || maxnode > 1024 {
+        return Err(EINVAL as i64);
+    }
+    if ptr == 0 {
+        return Ok(0);
+    }
+    let bytes = maxnode.div_ceil(8) as usize;
+    let mut buf = [0u8; 128];
+    if copy_from_user(pml4, ptr, &mut buf[..bytes]).is_err() {
+        return Err(EFAULT as i64);
+    }
+    for bit in 1..maxnode {
+        let byte = (bit / 8) as usize;
+        let mask = 1u8 << (bit % 8);
+        if buf[byte] & mask != 0 {
+            return Err(EINVAL as i64);
+        }
+    }
+    Ok((buf[0] & 1) as u64)
+}
+
+/// Write a nodemask back to user memory, zeroing every bit the kernel does not
+/// use.  A null pointer means the caller did not ask for a mask.
+unsafe fn numa_write_mask(
+    pml4: u64,
+    ptr: u64,
+    maxnode: u64,
+    nodes: u64,
+) -> Result<(), i64> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    if maxnode == 0 || maxnode > 1024 {
+        return Err(EINVAL as i64);
+    }
+    let bytes = maxnode.div_ceil(8) as usize;
+    let mut buf = [0u8; 128];
+    if nodes & 1 != 0 {
+        buf[0] = 1;
+    }
+    if write_user(pml4, ptr, &buf[..bytes]).is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(())
+}
+
+unsafe fn mempolicy_get(pml4: u64) -> (u16, u64) {
+    let _g = VMA_LOCK.lock();
+    match vma_space_pos(pml4) {
+        Some(si) => (VMA_SPACES[si].mempolicy_mode, VMA_SPACES[si].mempolicy_nodes),
+        None => (MPOL_DEFAULT, 0),
+    }
+}
+
+unsafe fn mempolicy_set(pml4: u64, mode: u16, nodes: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_ensure(pml4) else {
+        return false;
+    };
+    VMA_SPACES[si].mempolicy_mode = mode;
+    VMA_SPACES[si].mempolicy_nodes = nodes;
+    true
+}
+
+/// Validate the `mode` word shared by `set_mempolicy`, `mbind` and
+/// `get_mempolicy`: a known policy plus the optional static/relative node
+/// flags.  Returns `(policy, nodes)` where `nodes` is the parsed mask (0 when
+/// the caller passed no mask).
+unsafe fn numa_parse_mode(
+    pml4: u64,
+    mode_word: u32,
+    nodemask: u64,
+    maxnode: u64,
+) -> Result<(u16, u64), i64> {
+    let flags = mode_word & !MPOL_MODE_MASK;
+    if flags
+        & !(MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING)
+        != 0
+    {
+        return Err(EINVAL as i64);
+    }
+    let mode = (mode_word & MPOL_MODE_MASK) as u16;
+    if mode > MPOL_PREFERRED_MANY {
+        return Err(EINVAL as i64);
+    }
+    let nodes = if nodemask == 0 {
+        0
+    } else {
+        numa_read_mask(pml4, nodemask, maxnode)?
+    };
+    match mode {
+        MPOL_DEFAULT | MPOL_LOCAL => {
+            // Linux rejects a non-empty node mask with these modes.
+            if nodes != 0 {
+                return Err(EINVAL as i64);
+            }
+        }
+        MPOL_BIND | MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE | MPOL_PREFERRED_MANY => {
+            if nodes == 0 {
+                return Err(EINVAL as i64);
+            }
+        }
+        MPOL_PREFERRED => {
+            // A NULL/empty preferred mask means the local node; on this
+            // machine that is node 0.
+            return Ok((mode, 1));
+        }
+        _ => {}
+    }
+    Ok((mode, nodes))
+}
+
+fn sys_set_mempolicy(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*group_task()).pml4 };
+    let (mode, nodes) =
+        match unsafe { numa_parse_mode(pml4, r.rdi as u32, r.rsi, r.rdx) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    if unsafe { !mempolicy_set(pml4, mode, nodes) } {
+        return ENOMEM as i64;
+    }
+    0
+}
+
+fn sys_get_mempolicy(r: &LinuxRegs) -> i64 {
+    let mode_ptr = r.rdi;
+    let nodemask = r.rsi;
+    let maxnode = r.rdx;
+    let addr = r.r10;
+    let flags = r.r8;
+    if flags & !(MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED) != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*group_task()).pml4 };
+    if flags & MPOL_F_MEMS_ALLOWED != 0 {
+        if nodemask == 0 {
+            return EINVAL as i64;
+        }
+        if let Err(e) = unsafe { numa_write_mask(pml4, nodemask, maxnode, 1) } {
+            return e;
+        }
+        return 0;
+    }
+    if mode_ptr == 0 {
+        return EINVAL as i64;
+    }
+    if flags & MPOL_F_ADDR != 0 {
+        if addr == 0 {
+            return EFAULT as i64;
+        }
+        if unsafe { vma_find(pml4, addr) }.is_none() {
+            return EFAULT as i64;
+        }
+    }
+    let (mode, nodes) = unsafe { mempolicy_get(pml4) };
+    let out_mode: i32 = if flags & MPOL_F_NODE != 0 && flags & MPOL_F_ADDR != 0 {
+        // The node that owns the page at `addr`; there is exactly one.
+        0
+    } else {
+        mode as i32
+    };
+    if unsafe { write_user(pml4, mode_ptr, &out_mode.to_le_bytes()) }.is_err() {
+        return EFAULT as i64;
+    }
+    if let Err(e) = unsafe { numa_write_mask(pml4, nodemask, maxnode, nodes) } {
+        return e;
+    }
+    0
+}
+
+fn sys_mbind(r: &LinuxRegs) -> i64 {
+    let addr = r.rdi;
+    let len = r.rsi;
+    let mode_word = r.rdx as u32;
+    let nodemask = r.r10;
+    let maxnode = r.r8;
+    let flags = r.r9;
+    if flags & !(MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
+        return EINVAL as i64;
+    }
+    if flags & MPOL_MF_MOVE_ALL != 0 {
+        let t = unsafe { sched::current() };
+        if t.is_null() || unsafe { !cap_effective(t, caps::CAP_SYS_NICE) } {
+            return EPERM as i64;
+        }
+    }
+    if len == 0 {
+        return 0;
+    }
+    if addr.checked_add(len).is_none() {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*group_task()).pml4 };
+    // Validate the policy and node mask.  Binding to node 0 is a no-op on a
+    // single-node machine: every page is already there, so there is nothing
+    // to migrate even when MPOL_MF_MOVE is requested.
+    if let Err(e) = unsafe { numa_parse_mode(pml4, mode_word, nodemask, maxnode) } {
+        return e;
+    }
+    0
+}
+
+/// Find a live Linux task by pid for the NUMA calls, with the same pid
+/// conventions `move_pages`/`migrate_pages` use: 0 is the caller, negative is
+/// EINVAL and an unknown pid is ESRCH.
+unsafe fn numa_target(pid: i32) -> Result<(*mut sched::Task, u64), i64> {
+    if pid < 0 {
+        return Err(EINVAL as i64);
+    }
+    let me = sched::current();
+    if me.is_null() {
+        return Err(ESRCH as i64);
+    }
+    let t = if pid == 0 || pid as u32 == (*me).tgid || pid as u32 == (*me).tid {
+        me
+    } else {
+        match linux_task_by_tid(pid as u32) {
+            Some(t) => t,
+            None => return Err(ESRCH as i64),
+        }
+    };
+    if pid != 0 && (*t).tgid != (*me).tgid {
+        if !cap_effective(me, caps::CAP_SYS_NICE) {
+            return Err(EPERM as i64);
+        }
+    }
+    Ok((t, (*t).pml4))
+}
+
+fn sys_migrate_pages(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as i32;
+    let maxnode = r.rsi;
+    let old_ptr = r.rdx;
+    let new_ptr = r.r10;
+    let (_, pml4) = match unsafe { numa_target(pid) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let old = match unsafe { numa_read_mask(pml4, old_ptr, maxnode) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let new = match unsafe { numa_read_mask(pml4, new_ptr, maxnode) } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    if old == 0 || new == 0 {
+        return EINVAL as i64;
+    }
+    // Every page is already on node 0, so there is nothing left unmoved.
+    0
+}
+
+fn sys_move_pages(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as i32;
+    let count = r.rsi;
+    let pages_ptr = r.rdx;
+    let nodes_ptr = r.r10;
+    let status_ptr = r.r8;
+    let flags = r.r9;
+    if flags != 0 {
+        return EINVAL as i64;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if status_ptr == 0 || pages_ptr == 0 {
+        return EINVAL as i64;
+    }
+    let (_, pml4) = match unsafe { numa_target(pid) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let me_pml4 = unsafe { (*group_task()).pml4 };
+    for i in 0..count {
+        let mut raw = [0u8; 8];
+        let p = match pages_ptr.checked_add(i.checked_mul(8).unwrap_or(u64::MAX)) {
+            Some(p) => p,
+            None => return EFAULT as i64,
+        };
+        if unsafe { copy_from_user(me_pml4, p, &mut raw) }.is_err() {
+            return EFAULT as i64;
+        }
+        let va = u64::from_le_bytes(raw);
+        let mut node = 0i32;
+        if nodes_ptr != 0 {
+            let np = match nodes_ptr.checked_add(i.checked_mul(4).unwrap_or(u64::MAX)) {
+                Some(p) => p,
+                None => return EFAULT as i64,
+            };
+            let mut nb = [0u8; 4];
+            if unsafe { copy_from_user(me_pml4, np, &mut nb) }.is_err() {
+                return EFAULT as i64;
+            }
+            node = i32::from_le_bytes(nb);
+        }
+        // Per-page status: an unmapped page is -ENOENT and a node outside the
+        // single-node set is -EINVAL, which is what Linux reports in the
+        // status array rather than as the call's return value.
+        let status: i32 = if unsafe { vma_find(pml4, va) }.is_none() {
+            ENOENT as i32
+        } else if node < 0 || node as u64 >= MAX_NUMNODES {
+            EINVAL as i32
+        } else {
+            0
+        };
+        let sp = match status_ptr.checked_add(i.checked_mul(4).unwrap_or(u64::MAX)) {
+            Some(p) => p,
+            None => return EFAULT as i64,
+        };
+        if unsafe { write_user(me_pml4, sp, &status.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_set_mempolicy_home_node(r: &LinuxRegs) -> i64 {
+    let start = r.rdi;
+    let len = r.rsi;
+    let home_node = r.rdx;
+    let flags = r.r10;
+    if flags != 0 || len == 0 || start & 0xfff != 0 {
+        return EINVAL as i64;
+    }
+    if start.checked_add(len).is_none() {
+        return EINVAL as i64;
+    }
+    let t = unsafe { sched::current() };
+    if t.is_null() || unsafe { !cap_effective(t, caps::CAP_SYS_NICE) } {
+        return EPERM as i64;
+    }
+    if home_node >= MAX_NUMNODES {
+        return EINVAL as i64;
+    }
+    // The home node only matters when pages can migrate between nodes; on a
+    // single-node machine it is already node 0 for every page.
+    0
 }
 
 /// Copy a NUL-terminated user string into `out` and return its length.
@@ -8998,6 +9406,11 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                 }
                 crate::pipe::FD_SIGNALFD => {
                     fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
+                }
+                crate::mountapi::FD_MOUNT => {
+                    // A mount handle names a directory (the mount point); the
+                    // descriptor itself is O_PATH and cannot be read.
+                    fill_stat(&mut st, 0o040555, 0, 0x4d4f_554e_5400_0000u64 | id as u64, 0, 0, 2);
                 }
                 _ => fill_stat(&mut st, 0o020666, 0, 0, 0, 0, 1),
             }
@@ -15622,7 +16035,12 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
         crate::pipe::close_write(id);
         return rfd;
     }
-    let wfd = unsafe { install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status, ce) };
+    // The write end must report O_WRONLY through fcntl(F_GETFL): glibc's
+    // fdopen(fd, "w") rejects a descriptor whose access mode is O_RDONLY,
+    // which made Xwayland's Popen() return NULL for its xkbcomp pipe.
+    let wfd = unsafe {
+        install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status | fdtable::O_WRONLY, ce)
+    };
     if wfd < 0 {
         unsafe {
             let _ = fdtable::close(fd_table_peek(), rfd as i32);
@@ -15839,6 +16257,360 @@ fn sys_umount2(r: &LinuxRegs) -> i64 {
     let target = unsafe { path_str(&traw, tn) };
     let _ = tabs;
     unsafe { ns_umount(target, r.rsi) }
+}
+
+// ---------------------------------------------------------------------------
+// New mount API (open_tree/fspick/mount_setattr/move_mount)
+// ---------------------------------------------------------------------------
+//
+// The VFS mount table is flat and has no detached mount object, so these
+// calls implement the subset it can represent truthfully: a mount handle
+// names one live mount (with a generation tag), `mount_setattr` changes the
+// policy bits the VFS enforces, and `move_mount` validates its arguments but
+// reports EOPNOTSUPP for a real move.  `fsopen`/`fsconfig`/`fsmount` remain
+// ENOSYS because there is no filesystem-context/superblock constructor.
+
+const OPEN_TREE_CLONE: u64 = 1;
+const OPEN_TREE_CLOEXEC: u64 = 0o2000000;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
+const AT_RECURSIVE: u64 = 0x8000;
+const FSPICK_CLOEXEC: u64 = 0o2000000;
+const FSPICK_SYMLINK_NOFOLLOW: u64 = 0x100;
+const FSPICK_NO_AUTOMOUNT: u64 = 0x4;
+const FSPICK_EMPTY_PATH: u64 = 0x8;
+const MOVE_MOUNT_F_SYMLINKS: u64 = 0x1;
+const MOVE_MOUNT_F_AUTOMOUNTS: u64 = 0x2;
+const MOVE_MOUNT_F_EMPTY_PATH: u64 = 0x4;
+const MOVE_MOUNT_T_SYMLINKS: u64 = 0x10;
+const MOVE_MOUNT_T_AUTOMOUNTS: u64 = 0x20;
+const MOVE_MOUNT_T_EMPTY_PATH: u64 = 0x40;
+const MOVE_MOUNT_SET_GROUP: u64 = 0x100;
+const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
+const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
+const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
+
+/// True when the user pathname is the empty string.  `read_at_path` treats an
+/// empty path as ENOENT for ordinary lookups, but the new mount API's
+/// `AT_EMPTY_PATH`/`F_EMPTY_PATH` forms deliberately pass one to name a
+/// descriptor instead.
+unsafe fn path_is_empty(pml4: u64, ptr: u64) -> Result<bool, i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut first = [0u8; 1];
+    if copy_from_user(pml4, ptr, &mut first).is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(first[0] == 0)
+}
+
+/// Resolve the mount that owns `pathname`, with `AT_EMPTY_PATH` support.  An
+/// empty path uses the descriptor's VFS node, or a mount handle directly when
+/// `dfd` is already one.
+unsafe fn mount_handle_target(
+    pml4: u64,
+    dfd: i32,
+    ptr: u64,
+    empty_ok: bool,
+) -> Result<u8, i64> {
+    if path_is_empty(pml4, ptr)? {
+        if !empty_ok {
+            return Err(ENOENT as i64);
+        }
+        if dfd < 0 {
+            return Err(EBADF as i64);
+        }
+        let open = fd_open(dfd);
+        if open.is_null() {
+            return Err(EBADF as i64);
+        }
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        let node = (*open).node;
+        fdtable::open_put(open);
+        if kind == crate::mountapi::FD_MOUNT {
+            return crate::mountapi::mount_of(id);
+        }
+        if kind == crate::pipe::FD_FILE {
+            return crate::vfs::node_mount(node).ok_or(ENOENT as i64);
+        }
+        return Err(EINVAL as i64);
+    }
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = read_at_path(pml4, dfd, ptr, &mut raw)?;
+    let path = str_of(&raw, n)?;
+    let node = crate::vfs::lookup_result(path).map_err(crate::mount::errno)?;
+    crate::vfs::node_mount(node).ok_or(ENOENT as i64)
+}
+
+fn sys_open_tree(r: &LinuxRegs) -> i64 {
+    let flags = r.rdx;
+    if flags
+        & !(OPEN_TREE_CLONE
+            | OPEN_TREE_CLOEXEC
+            | AT_SYMLINK_NOFOLLOW as u64
+            | AT_EMPTY_PATH
+            | AT_RECURSIVE
+            | AT_NO_AUTOMOUNT)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    if flags & OPEN_TREE_CLONE != 0 {
+        let t = unsafe { sched::current() };
+        if t.is_null() || unsafe { !cap_effective(t, caps::CAP_SYS_ADMIN) } {
+            return EPERM as i64;
+        }
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mount = match unsafe {
+        mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & AT_EMPTY_PATH != 0)
+    } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    if flags & OPEN_TREE_CLONE != 0 {
+        // A clone is a detached mount object.  The flat mount table has no
+        // such object; saying so is better than returning a handle that
+        // cannot be moved or cloned.
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    let Some(handle) = crate::mountapi::open(mount) else {
+        return ENOMEM as i64;
+    };
+    let status = fdtable::O_PATH;
+    unsafe {
+        install_kind(
+            crate::mountapi::FD_MOUNT,
+            handle,
+            mount as u32,
+            status,
+            flags & OPEN_TREE_CLOEXEC != 0,
+        )
+    }
+}
+
+fn sys_fspick(r: &LinuxRegs) -> i64 {
+    let flags = r.rdx;
+    if flags
+        & !(FSPICK_CLOEXEC
+            | FSPICK_SYMLINK_NOFOLLOW
+            | FSPICK_NO_AUTOMOUNT
+            | FSPICK_EMPTY_PATH)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mount = match unsafe {
+        mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & FSPICK_EMPTY_PATH != 0)
+    } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let Some(handle) = crate::mountapi::open(mount) else {
+        return ENOMEM as i64;
+    };
+    unsafe {
+        install_kind(
+            crate::mountapi::FD_MOUNT,
+            handle,
+            mount as u32,
+            fdtable::O_PATH,
+            flags & FSPICK_CLOEXEC != 0,
+        )
+    }
+}
+
+fn sys_move_mount(r: &LinuxRegs) -> i64 {
+    let flags = r.r8;
+    if flags
+        & !(MOVE_MOUNT_F_SYMLINKS
+            | MOVE_MOUNT_F_AUTOMOUNTS
+            | MOVE_MOUNT_F_EMPTY_PATH
+            | MOVE_MOUNT_T_SYMLINKS
+            | MOVE_MOUNT_T_AUTOMOUNTS
+            | MOVE_MOUNT_T_EMPTY_PATH
+            | MOVE_MOUNT_SET_GROUP)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    // Validate the source.  A path source must exist; an empty source needs
+    // MOVE_MOUNT_F_EMPTY_PATH and a live mount descriptor.
+    let src_empty = match unsafe { path_is_empty(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if src_empty {
+        if flags & MOVE_MOUNT_F_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let open = unsafe { fd_open(r.rdi as i32) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let kind = unsafe { (*open).kind };
+        let id = unsafe { (*open).pipe };
+        unsafe { fdtable::open_put(open) };
+        if kind != crate::mountapi::FD_MOUNT {
+            return EINVAL as i64;
+        }
+        if let Err(e) = crate::mountapi::mount_of(id) {
+            return e;
+        }
+    } else if let Err(e) = unsafe {
+        mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & MOVE_MOUNT_F_EMPTY_PATH != 0)
+    } {
+        return e;
+    }
+    // Validate the target path: it must name a directory.
+    let dst_empty = match unsafe { path_is_empty(pml4, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !dst_empty {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+        let n = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut raw) } {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let path = match str_of(&raw, n) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let node = match crate::vfs::lookup_result(path) {
+            Ok(n) => n,
+            Err(e) => return crate::mount::errno(e),
+        };
+        if !crate::vfs::is_dir(node) {
+            return ENOTDIR as i64;
+        }
+    } else {
+        if flags & MOVE_MOUNT_T_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let open = unsafe { fd_open(r.rdx as i32) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let kind = unsafe { (*open).kind };
+        unsafe { fdtable::open_put(open) };
+        if kind != crate::mountapi::FD_MOUNT {
+            return EINVAL as i64;
+        }
+    }
+    // Attaching or detaching a mount is a mount-tree operation this VFS does
+    // not have.  Every argument has been validated first, so the caller sees
+    // the same EINVAL/ENOENT/ENOTDIR/EBADF Linux would report before this
+    // point.
+    crate::mountapi::EOPNOTSUPP
+}
+
+fn sys_mount_setattr(r: &LinuxRegs) -> i64 {
+    let flags = r.rdx;
+    if flags & !(AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
+        return EINVAL as i64;
+    }
+    if r.r8 != 32 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [0u8; 32];
+    if unsafe { copy_from_user(pml4, r.r10, &mut raw) }.is_err() {
+        return EFAULT as i64;
+    }
+    let attr_set = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let attr_clr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let propagation = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let userns_fd = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    const KNOWN: u64 = MOUNT_ATTR_RDONLY
+        | MOUNT_ATTR_NOSUID
+        | MOUNT_ATTR_NODEV
+        | MOUNT_ATTR_NOEXEC
+        | MOUNT_ATTR_NOATIME
+        | MOUNT_ATTR_STRICTATIME
+        | MOUNT_ATTR_NODIRATIME
+        | MOUNT_ATTR_IDMAP
+        | MOUNT_ATTR_NOSYMFOLLOW;
+    if attr_set & !KNOWN != 0 || attr_clr & !KNOWN != 0 || attr_set & attr_clr != 0 {
+        return EINVAL as i64;
+    }
+    if propagation != 0 || userns_fd != 0 {
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    // The VFS enforces exactly these three policy bits.  A known but
+    // unimplemented attribute is refused rather than accepted and ignored.
+    const SUPPORTED: u64 = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC;
+    if (attr_set | attr_clr) & !SUPPORTED != 0 {
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    let mount = match unsafe {
+        mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & AT_EMPTY_PATH != 0)
+    } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let Some((cur_ro, cur_nosuid, cur_noexec)) = crate::mount::mount_flags(mount) else {
+        return ENOENT as i64;
+    };
+    let ro = if attr_set & MOUNT_ATTR_RDONLY != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_RDONLY != 0 {
+        false
+    } else {
+        cur_ro
+    };
+    let nosuid = if attr_set & MOUNT_ATTR_NOSUID != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_NOSUID != 0 {
+        false
+    } else {
+        cur_nosuid
+    };
+    let noexec = if attr_set & MOUNT_ATTR_NOEXEC != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_NOEXEC != 0 {
+        false
+    } else {
+        cur_noexec
+    };
+    // Validate the target list before changing anything, so a failure on a
+    // child mount cannot leave a half-applied recursive change.
+    let mut targets = [0u8; crate::mount::MAX_MOUNTS];
+    let mut ntargets = 0usize;
+    let base_summary = crate::mount::summary(mount);
+    let base_point = base_summary
+        .as_ref()
+        .map(|s| s.point_str())
+        .unwrap_or("/");
+    for i in 0..crate::mount::MAX_MOUNTS {
+        let Some(s) = crate::mount::summary(i as u8) else { continue };
+        let p = s.point_str();
+        let under = i as u8 == mount
+            || (flags & AT_RECURSIVE != 0
+                && (p == base_point
+                    || (p.starts_with(base_point)
+                        && (base_point == "/" || p.as_bytes().get(base_point.len()) == Some(&b'/')))));
+        if !under {
+            continue;
+        }
+        targets[ntargets] = i as u8;
+        ntargets += 1;
+    }
+    for &m in targets[..ntargets].iter() {
+        if crate::mount::set_mount_flags(m, ro, nosuid, noexec).is_err() {
+            return EROFS as i64;
+        }
+    }
+    0
 }
 
 fn str_of(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> Result<&str, i64> {
@@ -21676,7 +22448,12 @@ unsafe fn build_sig_frame(
     // against `si_syscall`.  Every other signal leaves the interrupted
     // syscall's result there.  The handler *body* runs with `%rax == 0`
     // (Linux's `x64_setup_rt_frame`), not with this value.
-    let saved_ax = if info.code == SYS_SECCOMP {
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` is 1
+    // and SIGCHLD's `CLD_EXITED` is also 1.  Matching `code` alone made a
+    // normal SIGCHLD restore RAX=0 instead of the wait4 result, so a shell
+    // with a SIGCHLD handler saw wait4 return 0 and exited 255.
+    let is_seccomp = sig == SIGSYS as u64 && info.code == SYS_SECCOMP;
+    let saved_ax = if is_seccomp {
         info.syscall as u64
     } else {
         ret as u64
@@ -27143,6 +27920,27 @@ pub(crate) fn proc_sig_masks(pid: u32) -> (u64, u64, u64, u64) {
     }
 }
 
+/// Linux scheduling policy stored for `pid` by `sched_setscheduler`/
+/// `sched_setattr`.  `/proc/<pid>/sched` reports the same value
+/// `sched_getscheduler` returns, so the two views cannot disagree.
+pub(crate) fn proc_sched_policy(pid: u32) -> u32 {
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used != 0 && ((*t).tid == pid || (*t).id == pid) {
+                return SCHED_POLICY[(*t).id as usize];
+            }
+        }
+    }
+    0
+}
+
+/// `/proc/sys/vm/max_map_count`: the per-address-space VMA ceiling enforced by
+/// `VmaSpace::insert`.
+pub(crate) fn proc_max_map_count() -> usize {
+    VMA_MAX_PER_SPACE
+}
+
 unsafe fn ns_sethostname(value: &[u8], domain: bool) -> i64 {
     if !ns_sys_root() {
         return EPERM as i64;
@@ -27335,6 +28133,18 @@ pub fn set_initial_hostname(value: &[u8]) -> bool {
         field[..value.len()].copy_from_slice(value);
     }
     true
+}
+
+/// Read the initial UTS namespace domainname as a NUL-padded 64-byte field,
+/// the same projection `uname(2)` publishes.
+pub fn initial_domainname(out: &mut [u8; 65]) -> usize {
+    unsafe {
+        ns_init();
+        let mut buf = [0u8; 65];
+        ns_uname_domain(&mut buf);
+        *out = buf;
+    }
+    out.iter().position(|&b| b == 0).unwrap_or(out.len())
 }
 
 
@@ -32189,6 +32999,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         214 | 215 => ENOSYS as i64, // removed legacy epoll ABI
         216 => sys_remap_file_pages(regs),
         235 => sys_utimes(regs),
+        237 => sys_mbind(regs),
+        238 => sys_set_mempolicy(regs),
+        239 => sys_get_mempolicy(regs),
+        256 => sys_migrate_pages(regs),
+        279 => sys_move_pages(regs),
+        450 => sys_set_mempolicy_home_node(regs),
         259 => sys_mknodat(regs),
         261 => sys_futimesat(regs),
         277 => sys_sync_file_range(regs),
@@ -32305,6 +33121,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         436 => sys_close_range(regs),
         437 => sys_openat2(regs),
         435 => sys_clone3(regs),
+        428 => sys_open_tree(regs),
+        429 => sys_move_mount(regs),
+        433 => sys_fspick(regs),
+        442 => sys_mount_setattr(regs),
         438 => sys_pidfd_getfd(regs),
         424 => sys_pidfd_send_signal(regs),
         425 => io_uring::sys_setup(regs),

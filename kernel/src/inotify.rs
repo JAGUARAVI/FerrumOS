@@ -118,6 +118,20 @@ static mut INSTANCES: [Instance; MAX_INSTANCES] = [EMPTY_INSTANCE; MAX_INSTANCES
 static mut WATCHES: [Watch; MAX_WATCHES] = [EMPTY_WATCH; MAX_WATCHES];
 static mut COOKIE: u32 = 1;
 
+/// Kernel limits surfaced through `/proc/sys/fs/inotify/*`.  They are the
+/// fixed table sizes `init`/`add_watch` enforce.
+pub fn max_instances() -> usize {
+    MAX_INSTANCES
+}
+
+pub fn max_watches() -> usize {
+    MAX_WATCHES
+}
+
+pub fn event_ring() -> usize {
+    EVENT_RING
+}
+
 pub fn init() -> Option<u16> {
     let _g = LOCK.lock();
     unsafe {

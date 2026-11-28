@@ -70,6 +70,12 @@ impl Source {
 
 static VECTOR_SOURCE: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 static VECTOR_COUNT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Per-CPU delivered-vector counts.  `/proc/interrupts` is a per-CPU table on
+/// Linux, and a single global counter cannot honestly fill those columns on an
+/// SMP machine.  `note` runs in interrupt context; the current CPU index is a
+/// per-CPU load already paid by the entry path.
+static VECTOR_CPU_COUNT: [[AtomicU64; 256]; crate::smp::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 256] }; crate::smp::MAX_CPUS];
 static REQUESTED: AtomicU16 = AtomicU16::new(0);
 static EOI_COUNT: AtomicU64 = AtomicU64::new(0);
 static MODE: AtomicU8 = AtomicU8::new(MODE_PIC);
@@ -118,7 +124,21 @@ pub fn legacy_source(irq: u8) -> Source {
 }
 
 pub fn note(vector: u64) {
-    VECTOR_COUNT[(vector & 0xff) as usize].fetch_add(1, Ordering::Relaxed);
+    let v = (vector & 0xff) as usize;
+    VECTOR_COUNT[v].fetch_add(1, Ordering::Relaxed);
+    let cpu = crate::smp::this_cpu().index.load(Ordering::Relaxed) as usize;
+    if cpu < crate::smp::MAX_CPUS {
+        VECTOR_CPU_COUNT[cpu][v].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Deliveries of `vector` observed on `cpu`.  The sum over CPUs equals
+/// [`count`]; `/proc/interrupts` prints one column per online CPU.
+pub fn cpu_count(vector: u8, cpu: usize) -> u64 {
+    if cpu >= crate::smp::MAX_CPUS {
+        return 0;
+    }
+    VECTOR_CPU_COUNT[cpu][vector as usize].load(Ordering::Relaxed)
 }
 
 pub fn note_eoi() {

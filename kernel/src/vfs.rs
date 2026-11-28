@@ -383,6 +383,23 @@ pub unsafe fn init() -> Result<(), &'static str> {
         nodes_at![idx as usize].mode = 0o1777;
     }
     let _ = mkdir_p("/dev");
+    // Linux `shm_open(3)` is implemented by glibc as an open under
+    // /dev/shm.  Create the directory before devtmpfs marks /dev, so it
+    // stays an ordinary writable memfs directory rather than a devtmpfs
+    // subdirectory; wlroots/libwayland use shm_open for keymaps and
+    // swapchain buffers.  Mode 1777 matches the tmpfs mount Linux uses.
+    let _ = mkdir_p("/dev/shm");
+    if let Some(idx) = lookup("/dev/shm") {
+        nodes_at![idx as usize].mode = 0o1777;
+        nodes_at![idx as usize].writable = true;
+    }
+    // Linux systems mount a tmpfs on /run at boot; display managers,
+    // session launchers and XDG_RUNTIME_DIR consumers expect it to exist.
+    let _ = mkdir_p("/run");
+    if let Some(idx) = lookup("/run") {
+        nodes_at![idx as usize].mode = 0o755;
+        nodes_at![idx as usize].writable = true;
+    }
     crate::devfs::populate()?;
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {
@@ -723,7 +740,9 @@ pub fn may_access_node(idx: u32, c: &crate::cred::Cred, want: u8) -> bool {
 /// reports EROFS before ownership/DAC checks.
 fn mount_writable(idx: u32) -> Result<(), Error> {
     if let Some(n) = node(idx) {
-        if n.mount_id != 0 && mount::is_read_only(n.mount_id) {
+        // Mount 0 is the memfs root; a `mount_setattr(RDONLY)` on `/` must be
+        // enforced here just like a block-backed mount.
+        if mount::is_read_only(n.mount_id) {
             return Err(Error::ReadOnly);
         }
     }
@@ -753,7 +772,7 @@ pub fn check_exec(idx: u32) -> Result<(), Error> {
         return Err(Error::Access);
     }
     if let Some(n) = node(idx) {
-        if n.mount_id != 0 && mount::is_noexec(n.mount_id) {
+        if mount::is_noexec(n.mount_id) {
             return Err(Error::Access);
         }
     }
@@ -764,7 +783,6 @@ pub fn check_exec(idx: u32) -> Result<(), Error> {
 /// the Linux/native exec paths, not to path lookup).
 pub fn node_nosuid(idx: u32) -> bool {
     node(idx)
-        .filter(|n| n.mount_id != 0)
         .map(|n| mount::is_nosuid(n.mount_id))
         .unwrap_or(false)
 }

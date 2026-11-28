@@ -111,6 +111,10 @@ pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => {
             crate::drm::client_open().ok_or(-12i64) // ENOMEM
         }
+        Some(ROLE_EVDEV) => {
+            crate::evdev::consumer_open(info(id).unwrap().evdev);
+            Ok(0)
+        }
         Some(ROLE_SND_PCM) => {
             crate::alsa::pcm_open()?;
             Ok(0)
@@ -127,6 +131,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
     }
     match info(id).map(|d| d.role) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
         _ => {}
     }
@@ -191,9 +196,6 @@ pub fn populate() -> Result<(), &'static str> {
         if !visible(i as u16) {
             continue;
         }
-        if (d.role == ROLE_SND_CONTROL || d.role == ROLE_SND_PCM) && !crate::hda::present() {
-            continue;
-        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
@@ -222,6 +224,10 @@ pub fn visible(id: u16) -> bool {
         ROLE_EVDEV => crate::evdev::present(d.evdev),
         ROLE_DRM | ROLE_DRM_RENDER => crate::drm::present(),
         ROLE_AUDIO | ROLE_AUDIOCTL => crate::hda::present(),
+        // The ALSA nodes are static devfs rows; without the HDA controller
+        // they must not be visible to `/dev` population, `/sys/dev/char` or
+        // `/sys/class/sound` resolution.
+        ROLE_SND_CONTROL | ROLE_SND_PCM | ROLE_SND_TIMER => crate::hda::present(),
         _ => true,
     }
 }

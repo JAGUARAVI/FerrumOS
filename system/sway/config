@@ -1,0 +1,4 @@
+# Minimal FerrumOS Sway session config.
+# Sway runs nested in the native Ferrum compositor with the pixman renderer;
+# there is no Xwayland binary in this image, so X11 clients are not available.
+xwayland disable

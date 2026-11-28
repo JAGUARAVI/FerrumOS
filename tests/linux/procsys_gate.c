@@ -24,11 +24,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_gettid
@@ -622,9 +625,13 @@ static int check_misc_files(void) {
 
     if (read_all("/proc/devices", buf, sizeof(buf)) <= 0)
         return fail("devices: read errno=%d", errno);
-    if (!strstr(buf, "Character devices:") || !strstr(buf, "null") ||
-        !strstr(buf, "Block devices:"))
-        return fail("devices: sections/null missing");
+    if (!strstr(buf, "Character devices:") || !strstr(buf, "Block devices:"))
+        return fail("devices: sections missing");
+    /* Linux lists one row per registered major with the driver name. */
+    if (!strstr(buf, "  1 mem"))
+        return fail("devices: major 1 (mem) missing");
+    if (dir_has("/sys/class/sound", "card0") && !strstr(buf, "116 alsa"))
+        return fail("devices: major 116 (alsa) missing with a sound card");
 
     ssize_t misc_n = read_all("/proc/misc", buf, sizeof(buf));
     if (misc_n < 0)
@@ -801,6 +808,583 @@ static int check_sysfs_misc(void) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Per-task children/sched/stack and task lifetime                   */
+/* ------------------------------------------------------------------ */
+
+static int check_task_extra(void) {
+    char buf[65536], path[64];
+    ssize_t n = read_all("/proc/self/children", buf, sizeof(buf));
+    if (n < 0)
+        return fail("children: read errno=%d", errno);
+    /* Every token must be a pid; an empty file is the no-children case. */
+    for (char *p = buf; *p;) {
+        if (*p == ' ' || *p == '\n') { p++; continue; }
+        char *e = NULL;
+        long v = strtol(p, &e, 10);
+        if (e == p || v <= 0)
+            return fail("children: malformed token near '%s'", p);
+        p = e;
+    }
+
+    n = read_all("/proc/self/sched", buf, sizeof(buf));
+    if (n <= 0)
+        return fail("sched: read errno=%d", errno);
+    if (!strstr(buf, ".policy") || !strstr(buf, ".nr_switches") ||
+        !strstr(buf, "sum_exec_runtime"))
+        return fail("sched: required fields missing");
+    if (!strstr(buf, "("))
+        return fail("sched: no comm header");
+
+    n = read_all("/proc/self/stack", buf, sizeof(buf));
+    if (n < 0)
+        return fail("stack: self read errno=%d", errno);
+    if (n != 0)
+        return fail("stack: self should be empty without an unwinder");
+
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec ts = { .tv_sec = 10, .tv_nsec = 0 };
+        nanosleep(&ts, NULL);
+        _exit(0);
+    }
+    if (child < 0)
+        return fail("children: fork errno=%d", errno);
+
+    snprintf(path, sizeof(path), "/proc/%d", (int)child);
+    struct stat st;
+    int ready = 0;
+    for (int i = 0; i < 200; i++) {
+        if (stat(path, &st) == 0) { ready = 1; break; }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!ready) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return fail("children: child %d never appeared", (int)child);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)child);
+    int live = open(path, O_RDONLY);
+    if (live < 0) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return fail("children: open child status errno=%d", errno);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/children", (int)child);
+    n = read_all(path, buf, sizeof(buf));
+    if (n < 0) {
+        close(live);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return fail("children: child children read errno=%d", errno);
+    }
+    snprintf(buf, sizeof(buf), "%d ", (int)child);
+    if (read_all("/proc/self/children", buf + 32, sizeof(buf) - 32) < 0 ||
+        !strstr(buf + 32, buf)) {
+        close(live);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return fail("children: parent list lacks %d", (int)child);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/stack", (int)child);
+    n = read_all(path, buf, sizeof(buf));
+    if (n != -1 || errno != EPERM) {
+        close(live);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return fail("stack: other task errno=%d want EPERM", errno);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+
+    snprintf(path, sizeof(path), "/proc/%d", (int)child);
+    if (stat(path, &st) != -1 || errno != ENOENT) {
+        close(live);
+        return fail("lifetime: reaped %d still stat-able errno=%d", (int)child, errno);
+    }
+    errno = 0;
+    n = read(live, buf, sizeof(buf));
+    if (n != -1 || (errno != ENOENT && errno != ESRCH)) {
+        close(live);
+        return fail("lifetime: stale status read n=%zd errno=%d", n, errno);
+    }
+    close(live);
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)child);
+    if (open(path, O_RDONLY) != -1 || errno != ENOENT)
+        return fail("lifetime: reaped status open errno=%d", errno);
+    snprintf(path, sizeof(path), "/proc/%d/fd", (int)child);
+    if (stat(path, &st) != -1 || errno != ENOENT)
+        return fail("lifetime: reaped fd dir stat errno=%d", errno);
+    printf("PROCSYS-TASKEXTRA-OK child=%d\n", (int)child);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* interrupts / softirqs                                             */
+/* ------------------------------------------------------------------ */
+
+static long long sum_interrupt_columns(const char *buf) {
+    long long sum = 0;
+    const char *p = buf;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        if (!e)
+            break;
+        const char *c = memchr(p, ':', (size_t)(e - p));
+        if (c) {
+            const char *q = c + 1;
+            while (q < e) {
+                while (q < e && (*q == ' ' || *q == '\t')) q++;
+                if (q >= e || *q < '0' || *q > '9')
+                    break;
+                char *end = NULL;
+                long long v = strtoll(q, &end, 10);
+                sum += v;
+                q = end;
+            }
+        }
+        p = e + 1;
+    }
+    return sum;
+}
+
+static int check_interrupts(void) {
+    char stat[32768];
+    if (read_all("/proc/stat", stat, sizeof(stat)) <= 0)
+        return fail("interrupts: /proc/stat read errno=%d", errno);
+    long long intr = field_ll(stat, "intr ");
+    char *buf = malloc(65536);
+    if (!buf)
+        return fail("interrupts: no memory");
+    if (read_all("/proc/interrupts", buf, 65536) <= 0) {
+        free(buf);
+        return fail("interrupts: read errno=%d", errno);
+    }
+    if (!strstr(buf, "CPU0")) {
+        free(buf);
+        return fail("interrupts: no CPU0 header");
+    }
+    long long isum = sum_interrupt_columns(buf);
+    if (isum <= 0 || intr <= 0) {
+        free(buf);
+        return fail("interrupts: sum=%lld stat intr=%lld", isum, intr);
+    }
+    /* /proc/stat was read first, so the live per-vector table can only be
+     * ahead of it.  A missing vector would leave the sum far below `intr`;
+     * a small positive gap is the interrupts taken between the two reads. */
+    if (isum < intr || isum - intr > 10000) {
+        free(buf);
+        return fail("interrupts: per-vector sum %lld vs /proc/stat intr %lld",
+                    isum, intr);
+    }
+    int lines = 0;
+    for (char *p = buf; *p; p++)
+        if (*p == '\n')
+            lines++;
+    if (lines < 3) {
+        free(buf);
+        return fail("interrupts: only %d rows", lines);
+    }
+    free(buf);
+
+    buf = malloc(32768);
+    if (!buf)
+        return fail("softirqs: no memory");
+    if (read_all("/proc/softirqs", buf, 32768) <= 0) {
+        free(buf);
+        return fail("softirqs: read errno=%d", errno);
+    }
+    if (!strstr(buf, "TIMER") || !strstr(buf, "NET_RX") ||
+        !strstr(buf, "RCU") || !strstr(buf, "CPU0")) {
+        free(buf);
+        return fail("softirqs: rows/header missing");
+    }
+    /* No softirq layer exists, so every counter must be zero. */
+    for (const char *p = buf; *p; p++) {
+        if (*p >= '1' && *p <= '9') {
+            free(buf);
+            return fail("softirqs: nonzero counter");
+        }
+    }
+    printf("PROCSYS-IRQ-OK sum=%lld\n", isum);
+    free(buf);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* /proc/sys completeness and cross-checks                           */
+/* ------------------------------------------------------------------ */
+
+static int check_sysctls(void) {
+    static const char *const files[] = {
+        "/proc/sys/kernel/domainname",
+        "/proc/sys/kernel/shmmax",
+        "/proc/sys/kernel/shmmni",
+        "/proc/sys/kernel/msgmax",
+        "/proc/sys/kernel/msgmnb",
+        "/proc/sys/kernel/msgmni",
+        "/proc/sys/kernel/sem",
+        "/proc/sys/kernel/semmni",
+        "/proc/sys/kernel/semmsl",
+        "/proc/sys/kernel/semopm",
+        "/proc/sys/kernel/semmns",
+        "/proc/sys/kernel/sched_child_runs_first",
+        "/proc/sys/kernel/sched_autogroup_enabled",
+        "/proc/sys/kernel/numa_balancing",
+        "/proc/sys/kernel/panic",
+        "/proc/sys/kernel/panic_on_oops",
+        "/proc/sys/kernel/print-fatal-signals",
+        "/proc/sys/kernel/dmesg_restrict",
+        "/proc/sys/fs/file-nr",
+        "/proc/sys/fs/inode-nr",
+        "/proc/sys/fs/inode-max",
+        "/proc/sys/fs/nr_open",
+        "/proc/sys/fs/overflowuid",
+        "/proc/sys/fs/overflowgid",
+        "/proc/sys/fs/inotify/max_user_watches",
+        "/proc/sys/fs/inotify/max_user_instances",
+        "/proc/sys/fs/inotify/max_queued_events",
+        "/proc/sys/fs/mqueue/msg_max",
+        "/proc/sys/fs/mqueue/msgsize_max",
+        "/proc/sys/fs/mqueue/queues_max",
+        "/proc/sys/vm/max_map_count",
+        "/proc/sys/vm/mmap_min_addr",
+        "/proc/sys/vm/min_free_kbytes",
+        "/proc/sys/vm/nr_hugepages",
+        "/proc/sys/net/core/somaxconn",
+        "/proc/sys/net/ipv4/ip_local_port_range",
+        "/proc/sys/net/ipv4/ip_forward",
+        "/proc/sys/net/ipv4/ip_default_ttl",
+        "/proc/sys/net/ipv4/tcp_syncookies",
+        "/proc/sys/net/ipv4/tcp_fin_timeout",
+        "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+        "/proc/sys/net/ipv6/conf/all/forwarding",
+    };
+    char buf[1024];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (read_all(files[i], buf, sizeof(buf)) <= 0)
+            return fail("sysctl: %s read errno=%d", files[i], errno);
+    }
+    struct utsname u;
+    if (uname(&u) != 0)
+        return fail("sysctl: uname errno=%d", errno);
+    if (read_all("/proc/sys/kernel/hostname", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: hostname errno=%d", errno);
+    char want[300];
+    snprintf(want, sizeof(want), "%s\n", u.nodename);
+    if (strcmp(buf, want) != 0)
+        return fail("sysctl: hostname '%s' != uname '%s'", buf, want);
+    if (read_all("/proc/sys/kernel/domainname", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: domainname errno=%d", errno);
+    snprintf(want, sizeof(want), "%s\n", u.domainname);
+    if (strcmp(buf, want) != 0)
+        return fail("sysctl: domainname '%s' != uname '%s'", buf, want);
+
+    if (read_all("/proc/sys/kernel/sem", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: sem errno=%d", errno);
+    int a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(buf, "%d %d %d %d", &a, &b, &c, &d) != 4 || a <= 0 || b < a ||
+        c <= 0 || d <= 0)
+        return fail("sysctl: sem '%s'", buf);
+
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return fail("sysctl: getrlimit errno=%d", errno);
+    if (read_all("/proc/sys/fs/file-max", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: file-max errno=%d", errno);
+    long long filemax = strtoll(buf, NULL, 10);
+    if ((unsigned long long)filemax != (unsigned long long)rl.rlim_max)
+        return fail("sysctl: file-max %lld != RLIMIT_NOFILE hard %llu",
+                    filemax, (unsigned long long)rl.rlim_max);
+    if (read_all("/proc/sys/fs/nr_open", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: nr_open errno=%d", errno);
+    if (strtoll(buf, NULL, 10) != filemax)
+        return fail("sysctl: nr_open != file-max");
+    if (read_all("/proc/sys/fs/file-nr", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: file-nr errno=%d", errno);
+    long long open_files = 0, zero = 0, max_files = 0;
+    if (sscanf(buf, "%lld %lld %lld", &open_files, &zero, &max_files) != 3 ||
+        open_files < 0 || open_files > max_files || max_files != filemax)
+        return fail("sysctl: file-nr '%s'", buf);
+    if (read_all("/proc/sys/fs/inode-nr", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: inode-nr errno=%d", errno);
+    long long inodes = 0, unused = 0;
+    if (sscanf(buf, "%lld %lld", &inodes, &unused) != 2 || inodes <= 0)
+        return fail("sysctl: inode-nr '%s'", buf);
+    if (read_all("/proc/sys/fs/inode-max", buf, sizeof(buf)) <= 0)
+        return fail("sysctl: inode-max errno=%d", errno);
+    if (strtoll(buf, NULL, 10) < inodes)
+        return fail("sysctl: inode-max < inode-nr");
+
+    if (read_all("/proc/sys/vm/max_map_count", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) <= 0)
+        return fail("sysctl: max_map_count '%s'", buf);
+    if (read_all("/proc/sys/vm/mmap_min_addr", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) != 0)
+        return fail("sysctl: mmap_min_addr '%s'", buf);
+    if (read_all("/proc/sys/vm/nr_hugepages", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) != 0)
+        return fail("sysctl: nr_hugepages '%s'", buf);
+    if (read_all("/proc/sys/net/core/somaxconn", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) <= 0)
+        return fail("sysctl: somaxconn '%s'", buf);
+    if (read_all("/proc/sys/net/ipv4/ip_local_port_range", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysctl: port range errno=%d", errno);
+    int lo = 0, hi = 0;
+    if (sscanf(buf, "%d %d", &lo, &hi) != 2 || lo < 1024 || hi > 65535 ||
+        lo >= hi)
+        return fail("sysctl: port range '%s'", buf);
+    if (read_all("/proc/sys/net/ipv4/ip_forward", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) != 0)
+        return fail("sysctl: ip_forward '%s'", buf);
+    if (read_all("/proc/sys/net/ipv4/tcp_fin_timeout", buf,
+                 sizeof(buf)) <= 0 || strtoll(buf, NULL, 10) <= 0)
+        return fail("sysctl: tcp_fin_timeout '%s'", buf);
+
+    /* The tree is read-only: opening a sysctl for write is EACCES. */
+    if (open("/proc/sys/kernel/hostname", O_WRONLY) != -1 ||
+        errno != EACCES)
+        return fail("sysctl: writable hostname errno=%d", errno);
+    if (stat("/proc/sys/kernel/does-not-exist", &(struct stat){0}) != -1 ||
+        errno != ENOENT)
+        return fail("sysctl: unknown leaf errno=%d", errno);
+    printf("PROCSYS-SYSCTL-OK files=%zu\n",
+           sizeof(files) / sizeof(files[0]));
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* New /sys subtrees: sound, USB, memory, node, kernel, carrier       */
+/* ------------------------------------------------------------------ */
+
+static int read_dev(const char *path, int want_major, int want_minor) {
+    char buf[64];
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("dev: %s errno=%d", path, errno);
+    int maj = -1, min = -1;
+    if (sscanf(buf, "%d:%d", &maj, &min) != 2)
+        return fail("dev: %s '%s'", path, buf);
+    if (maj != want_major || min != want_minor)
+        return fail("dev: %s %d:%d want %d:%d", path, maj, min, want_major,
+                    want_minor);
+    return 0;
+}
+
+static int check_sysfs_extra(void) {
+    struct stat st;
+    char buf[4096];
+
+    /* Kernel identity. */
+    if (read_all("/sys/kernel/version", buf, sizeof(buf)) <= 0)
+        return fail("sysfs: kernel/version errno=%d", errno);
+    if (!strstr(buf, "FerrumOS"))
+        return fail("sysfs: kernel/version '%s'", buf);
+    struct utsname u;
+    if (uname(&u) != 0)
+        return fail("sysfs: uname errno=%d", errno);
+    if (read_all("/sys/kernel/hostname", buf, sizeof(buf)) <= 0)
+        return fail("sysfs: kernel/hostname errno=%d", errno);
+    char want[300];
+    snprintf(want, sizeof(want), "%s\n", u.nodename);
+    if (strcmp(buf, want) != 0)
+        return fail("sysfs: kernel/hostname '%s' != uname '%s'", buf, want);
+    if (read_all("/sys/kernel/mm/transparent_hugepage/enabled", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysfs: thp enabled errno=%d", errno);
+    if (!strstr(buf, "[never]"))
+        return fail("sysfs: thp enabled '%s'", buf);
+
+    /* Sound: only when the HDA driver registered the ALSA nodes. */
+    if (stat("/sys/class/sound", &st) == 0) {
+        if (read_dev("/sys/class/sound/controlC0/dev", 116, 0) ||
+            read_dev("/sys/class/sound/pcmC0D0p/dev", 116, 16) ||
+            read_dev("/sys/class/sound/timer/dev", 116, 33))
+            return -1;
+        if (read_all("/sys/class/sound/card0/number", buf, sizeof(buf)) <= 0 ||
+            strtoll(buf, NULL, 10) != 0)
+            return fail("sysfs: sound card0/number '%s'", buf);
+        printf("PROCSYS-SYSSOUND-OK\n");
+    } else if (errno == ENOENT) {
+        if (stat("/sys/class/sound/controlC0", &st) != -1 || errno != ENOENT)
+            return fail("sysfs: absent sound class has a node");
+        printf("PROCSYS-SYSSOUND-SKIP\n");
+    } else {
+        return fail("sysfs: class/sound errno=%d", errno);
+    }
+
+    /* USB: root hub and every enumerated device resolve. */
+    if (stat("/sys/bus/usb/devices", &st) == 0) {
+        int n = dir_count("/sys/bus/usb/devices");
+        char name[64];
+        int checked = 0;
+        DIR *d = opendir("/sys/bus/usb/devices");
+        if (!d)
+            return fail("sysfs: usb devices opendir errno=%d", errno);
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+                continue;
+            char path[256];
+            snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s", e->d_name);
+            if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                closedir(d);
+                return fail("sysfs: usb %s not a followed dir errno=%d",
+                            path, errno);
+            }
+            if (!strcmp(e->d_name, "usb1")) {
+                snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/bNumPorts",
+                         e->d_name);
+                if (read_all(path, buf, sizeof(buf)) <= 0 ||
+                    strtoll(buf, NULL, 10) <= 0) {
+                    closedir(d);
+                    return fail("sysfs: usb root bNumPorts '%s'", buf);
+                }
+            } else {
+                snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor",
+                         e->d_name);
+                if (read_all(path, buf, sizeof(buf)) <= 0) {
+                    closedir(d);
+                    return fail("sysfs: usb %s idVendor errno=%d", e->d_name,
+                                errno);
+                }
+                char *end = NULL;
+                unsigned long vid = strtoul(buf, &end, 16);
+                if (end == buf || vid == 0 || vid == 0xffff) {
+                    closedir(d);
+                    return fail("sysfs: usb %s idVendor '%s'", e->d_name, buf);
+                }
+                snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/speed",
+                         e->d_name);
+                if (read_all(path, buf, sizeof(buf)) <= 0 ||
+                    strtoll(buf, NULL, 10) < 0) {
+                    closedir(d);
+                    return fail("sysfs: usb %s speed '%s'", e->d_name, buf);
+                }
+            }
+            checked++;
+        }
+        closedir(d);
+        if (n != checked)
+            return fail("sysfs: usb dir count %d != resolved %d", n, checked);
+        printf("PROCSYS-SYSUSB-OK devices=%d\n", checked);
+    } else if (errno == ENOENT) {
+        printf("PROCSYS-SYSUSB-SKIP\n");
+    } else {
+        return fail("sysfs: bus/usb errno=%d", errno);
+    }
+
+    /* Memory blocks cover usable RAM; node0 is the single NUMA node. */
+    if (read_all("/sys/devices/system/memory/block_size_bytes", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysfs: memory block_size errno=%d", errno);
+    if (strtoull(buf, NULL, 16) != 0x8000000ULL)
+        return fail("sysfs: memory block size '%s'", buf);
+    if (stat("/sys/devices/system/memory/memory0", &st) != 0 ||
+        !S_ISDIR(st.st_mode))
+        return fail("sysfs: memory0 missing errno=%d", errno);
+    if (read_all("/sys/devices/system/memory/memory0/online", buf,
+                 sizeof(buf)) <= 0 || strtoll(buf, NULL, 10) != 1)
+        return fail("sysfs: memory0 online '%s'", buf);
+    if (read_all("/sys/devices/system/memory/memory0/state", buf,
+                 sizeof(buf)) <= 0 || strncmp(buf, "online", 6) != 0)
+        return fail("sysfs: memory0 state '%s'", buf);
+    if (read_all("/sys/devices/system/memory/memory0/phys_index", buf,
+                 sizeof(buf)) <= 0 || strtoll(buf, NULL, 10) != 0)
+        return fail("sysfs: memory0 phys_index '%s'", buf);
+    if (stat("/sys/devices/system/memory/memory9999", &st) != -1 ||
+        errno != ENOENT)
+        return fail("sysfs: absent memory block errno=%d", errno);
+
+    if (read_all("/sys/devices/system/node/online", buf, sizeof(buf)) <= 0 ||
+        strncmp(buf, "0", 1) != 0)
+        return fail("sysfs: node online '%s'", buf);
+    if (read_all("/sys/devices/system/node/possible", buf, sizeof(buf)) <= 0 ||
+        strncmp(buf, "0", 1) != 0)
+        return fail("sysfs: node possible '%s'", buf);
+    if (read_all("/sys/devices/system/node/node0/cpulist", buf,
+                 sizeof(buf)) <= 0 || buf[0] != '0')
+        return fail("sysfs: node cpulist '%s'", buf);
+    if (read_all("/sys/devices/system/node/node0/cpumap", buf,
+                 sizeof(buf)) <= 0 || (strtoull(buf, NULL, 16) & 1) == 0)
+        return fail("sysfs: node cpumap '%s'", buf);
+    if (read_all("/sys/devices/system/node/node0/distance", buf,
+                 sizeof(buf)) <= 0 || strtoll(buf, NULL, 10) != 10)
+        return fail("sysfs: node distance '%s'", buf);
+    if (read_all("/sys/devices/system/node/node0/meminfo", buf,
+                 sizeof(buf)) <= 0)
+        return fail("sysfs: node meminfo errno=%d", errno);
+    long long node_total = -1;
+    const char *p = strstr(buf, "MemTotal:");
+    if (p)
+        node_total = strtoll(p + 9, NULL, 10);
+    char meminfo[32768];
+    if (read_all("/proc/meminfo", meminfo, sizeof(meminfo)) <= 0)
+        return fail("sysfs: meminfo errno=%d", errno);
+    long long proc_total = field_ll(meminfo, "MemTotal:");
+    if (node_total != proc_total)
+        return fail("sysfs: node MemTotal %lld != /proc/meminfo %lld",
+                    node_total, proc_total);
+
+    /* Loopback carrier is always on; renderD128 follows the DRM driver. */
+    if (read_all("/sys/class/net/lo/carrier", buf, sizeof(buf)) <= 0 ||
+        strtoll(buf, NULL, 10) != 1)
+        return fail("sysfs: lo carrier '%s'", buf);
+    if (stat("/sys/class/drm/renderD128", &st) == 0) {
+        if (read_dev("/sys/class/drm/renderD128/dev", 226, 128))
+            return -1;
+    } else if (errno != ENOENT) {
+        return fail("sysfs: renderD128 errno=%d", errno);
+    }
+
+    if (stat("/sys/class/sound/does-not-exist", &st) != -1 ||
+        errno != ENOENT)
+        return fail("sysfs: unknown sound node errno=%d", errno);
+    printf("PROCSYS-SYSEXTRA-OK\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifetime and negative lookups                                     */
+/* ------------------------------------------------------------------ */
+
+static int check_negative_lifetime(void) {
+    struct stat st;
+    char path[64];
+    static const char *const missing[] = {
+        "/proc/999999/status",
+        "/proc/999999",
+        "/sys/block/does-not-exist/size",
+        "/sys/class/net/does-not-exist/address",
+        "/sys/class/net/does-not-exist/statistics/rx_bytes",
+        "/proc/sys/kernel/does-not-exist",
+        "/sys/devices/system/node/node1/meminfo",
+        "/sys/devices/system/memory/memory9999/state",
+    };
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+        if (stat(missing[i], &st) != -1 || errno != ENOENT)
+            return fail("negative: %s errno=%d want ENOENT", missing[i], errno);
+        if (open(missing[i], O_RDONLY) != -1 || errno != ENOENT)
+            return fail("negative: open %s errno=%d want ENOENT", missing[i],
+                        errno);
+    }
+    int fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0)
+        return fail("negative: open status errno=%d", errno);
+    close(fd);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    if (stat(path, &st) != -1 || errno != ENOENT)
+        return fail("negative: closed fd link errno=%d", errno);
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+    if (stat(path, &st) != -1 || errno != ENOENT)
+        return fail("negative: closed fdinfo errno=%d", errno);
+    if (open("/proc/self/status", O_WRONLY) != -1 || errno != EACCES)
+        return fail("negative: writable proc file errno=%d", errno);
+    printf("PROCSYS-NEGATIVE-OK\n");
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     check_proc_dirs();
@@ -820,6 +1404,11 @@ int main(void) {
     check_sysfs_cpu();
     check_sysfs_pci();
     check_sysfs_misc();
+    check_task_extra();
+    check_interrupts();
+    check_sysctls();
+    check_sysfs_extra();
+    check_negative_lifetime();
     if (failures == 0) {
         printf("PROCSYS-OK\n");
         return 0;

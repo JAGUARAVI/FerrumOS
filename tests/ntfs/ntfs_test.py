@@ -99,6 +99,11 @@ FRAG_BLOCKS = 300
 FRAG_SIZE = FRAG_BLOCKS * 4096
 SMALL_CLUSTER = 512
 MAIN_CLUSTER = 4096
+# `mount::FsKind::Ntfs` as the `MountInfo.kind` value the kernel reports (the
+# enum ordinal plus one): Mem=1, Fat32=2, FerrumFs2=3, Devtmpfs=4, Ext4=5,
+# Exfat=6, Ntfs=7.  The exFAT merge inserted `Exfat` before `Ntfs`, moving
+# NTFS from 6 to 7; the guest probe's `NTFS_MOUNT_KIND` is the same value.
+NTFS_MOUNT_KIND = 7
 
 FIXTURE_PY = r'''
 import os
@@ -676,8 +681,8 @@ def check_mount(problems, probe, point, img, force=False):
         problems.append(f"probe printed no mount info for {point}")
         return
     kind, rw, got_free, got_total = got
-    if kind != 7 or rw != 0:
-        problems.append(f"{point}: mount kind/rw {kind}/{rw} != 7/0")
+    if kind != NTFS_MOUNT_KIND or rw != 0:
+        problems.append(f"{point}: mount kind/rw {kind}/{rw} != {NTFS_MOUNT_KIND}/0")
     if got_total != clusters * cluster:
         problems.append(f"{point}: total {got_total} != ntfsinfo {clusters * cluster}")
     if got_free != free * cluster:

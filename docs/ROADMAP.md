@@ -70,16 +70,16 @@ The status is the measured state, not a completion claim.
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
 | X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor; the XKB helper currently fails with ENOEXEC, so the WM gate is still red; gate `make test-x11` |
-| ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); the PulseAudio server/libpulse lane is active |
+| ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
 | libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`): native libpam ABI + six modules + greeter/PAM/logind/session/logout |
 | /proc, /sys, 47 ENOSYS | `abi47` | 338 live / 41 ENOSYS; the full proc/sys and real-syscall lane is active; `tests/linux/syscall_matrix.py --check` |
-| GCC/LLVM, Python, Node | `toolchain-full` | Clang/LLVM 18.1.3, CPython 3.12.3, Node 18.19.1 and rustc 1.100.0 run through the ABI; `make test-toolchain` is blocked by the AHCI LBA-0 write regression, fix lane active |
+| GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
 | Hyprland/GNOME and DEs | `de-full` | Sway/GTK session + packages + input/pixels are **PASS** (`DE-SESSION: PASS`); real Hyprland/GNOME installability is active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
 | exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
-| NTFS | `ntfs-m1` | read-only driver is implemented; the merged kernel's root-index read is red and the AHCI/block fix lane is active; `make test-ntfs` |
+| NTFS | `ntfs-m1` | **PASS** on merged main (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); `make test-ntfs` |
 | package repository M1 | `pkg-m1` | **PASS** (`make test-pkg-repo`): index, SHA-256, resolver, installed.db, lock |
 
 Infrastructure landed on main: `tools/test_farm.py` (load/core + free-memory +
@@ -116,7 +116,10 @@ probes.
   the failure is not proven fixed.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
-  X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
+  X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.  The native
+  PulseAudio server and real libpulse client path now exist
+  (`make test-pulse`), but Firefox audio output has not been exercised end to
+  end and remains unproven.
 - Next browser milestone: e10s content paint under the level-3 content
   sandbox, replacing the single-process page fallback.  The 2026-11-25 audit
   found the default top-level `file://` content process already has a global

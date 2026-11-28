@@ -176,6 +176,11 @@ pub struct Device {
     pub sectors: u64,
     pub sector_size: u16,
     pub read_only: bool,
+    /// True for the disk the firmware booted from (the one carrying the
+    /// ESP).  The AHCI write path refuses to overwrite LBA 0 (the boot MBR)
+    /// only on this device; a whole-disk data volume must be able to write
+    /// its superblock at LBA 0.
+    pub boot: bool,
     pub name: [u8; 8],
     pub name_len: u8,
 }
@@ -188,6 +193,7 @@ impl Device {
             sectors: 0,
             sector_size: 512,
             read_only: false,
+            boot: false,
             name: [0; 8],
             name_len: 0,
         }
@@ -491,8 +497,14 @@ impl Device {
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::Ahci { port } => {
-                crate::ahci::write_port_sectors(port as usize, lba, count as usize, &data[..bytes])
-                    .map_err(|_| BlockError::Io)
+                crate::ahci::write_port_sectors(
+                    port as usize,
+                    lba,
+                    count as usize,
+                    &data[..bytes],
+                    self.boot,
+                )
+                .map_err(|_| BlockError::Io)
             }
             DeviceKind::VirtioBlk { index } => {
                 crate::virtio_blk::write(index as usize, lba, count, &data[..bytes])
@@ -542,7 +554,7 @@ impl Device {
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::Ahci { port } => {
-                crate::ahci::write_port_sector(port as usize, lba, data)
+                crate::ahci::write_port_sector(port as usize, lba, data, self.boot)
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::Nvme => {
@@ -905,6 +917,27 @@ pub fn init() -> bool {
         for di in 0..DEVICE_COUNT {
             if DEVICES[di].used {
                 scan_device(di);
+            }
+        }
+        // Mark the boot disk so the AHCI write path keeps refusing to
+        // overwrite its LBA 0 (the MBR).  The ESP identifies it: the firmware
+        // booted from the disk that carries the type-0xEF partition.  A
+        // BIOS/MBR-only boot with no ESP falls back to the first device.
+        // Data disks (a whole-disk FFS2 volume, for example) stay writable at
+        // LBA 0, which is where such a volume's superblock lives.
+        let mut boot_di = None;
+        for vi in 0..VOLUME_COUNT {
+            if VOLUMES[vi].used && VOLUMES[vi].ty == PART_TYPE_FAT {
+                boot_di = Some(VOLUMES[vi].dev as usize);
+                break;
+            }
+        }
+        if boot_di.is_none() && DEVICE_COUNT > 0 {
+            boot_di = Some(0);
+        }
+        if let Some(di) = boot_di {
+            if di < DEVICE_COUNT && DEVICES[di].used {
+                DEVICES[di].boot = true;
             }
         }
         INITIALIZED = true;
