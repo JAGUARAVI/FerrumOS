@@ -1307,7 +1307,7 @@ test-largefile: $(BIOS_IMG) ffs2-tools
 # dedicated FFS2 disk and prove loader/ICD discovery + device enumeration under
 # the Linux ABI.  This is API/loader evidence only: no device, queue,
 # swapchain, shader, rendered pixel, GPU or Venus path is claimed.
-test-egl: $(KERNEL_BIN) ffs2-tools
+test-egl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa softpipe EGL/GLES2 + GBM + render node + Wayland shm (BIOS, TCG)"
 	@set -eu; python3 tests/gpu/egl_test.py
 
