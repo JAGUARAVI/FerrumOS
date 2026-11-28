@@ -175,6 +175,12 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    /// Raw transport descriptor, for a privileged parent that forks a user
+    /// session and must not leak its bus connection across exec.
+    pub fn raw_fd(&self) -> i32 {
+        self.fd
+    }
+
     /// Connect, authenticate and send `Hello`.
     pub fn connect(path: &[u8], opts: &Options) -> CResult<Conn> {
         let fd = os::connect(path)?;

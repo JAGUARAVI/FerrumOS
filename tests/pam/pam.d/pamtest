@@ -1,0 +1,10 @@
+# pamtest: the guest acceptance stack for the native libpam implementation.
+# It deliberately exercises every required module: unix (shadow/Argon2id),
+# nologin (account policy), limits and env (session), and permit (optional).
+auth     required   pam_unix.so
+account  required   pam_unix.so
+account  required   pam_nologin.so
+password required   pam_unix.so
+session  required   pam_limits.so
+session  required   pam_env.so
+session  optional   pam_permit.so

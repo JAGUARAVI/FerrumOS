@@ -92,10 +92,22 @@ FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
 AUTH_SEED_BIN := $(BUILD)/auth-seed
 AUTH_ETC      := $(BUILD)/auth-etc
 AUTH_ETC_STAMP := $(AUTH_ETC)/.stamp
+PAM_STAMP     := $(BUILD)/.pam-stamp
+PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
+                 $(BUILD)/pam/libpam_permit.so $(BUILD)/pam/libpam_deny.so \
+                 $(BUILD)/pam/libpam_limits.so $(BUILD)/pam/libpam_env.so \
+                 $(BUILD)/pam/libpam_nologin.so $(BUILD)/pam/pamtest
+DM_STAMP      := $(BUILD)/.dm-stamp
+DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
+                 $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
+
 AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/shadow $(AUTH_ETC)/etc/hostname \
                   $(AUTH_ETC)/etc/pam.d/login $(AUTH_ETC)/etc/pam.d/su \
-                  $(AUTH_ETC)/etc/pam.d/passwd
+                  $(AUTH_ETC)/etc/pam.d/passwd $(AUTH_ETC)/etc/pam.d/ferrum-dm \
+                  $(AUTH_ETC)/etc/pam.d/pamtest $(AUTH_ETC)/etc/pam.d/pamdeny \
+                  $(AUTH_ETC)/etc/pam.d/pampermit $(AUTH_ETC)/etc/pam.d/pamnologin \
+                  $(AUTH_ETC)/etc/security/limits.conf $(AUTH_ETC)/etc/environment
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
@@ -127,7 +139,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \
+test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \ \
@@ -295,7 +307,10 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@touch $@
 
 $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
-                  tests/auth/pam.d/login tests/auth/pam.d/su tests/auth/pam.d/passwd
+                  tests/auth/pam.d/login tests/auth/pam.d/su tests/auth/pam.d/passwd \
+                  tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
+                  tests/pam/pam.d/pamdeny tests/pam/pam.d/pampermit \
+                  tests/pam/pam.d/pamnologin tests/pam/limits.conf tests/pam/environment
 	@mkdir -p $(BUILD)
 	@echo "[5a/7] auth seed generator"
 	@rustc --edition 2021 -O tests/auth/seed.rs -o $@
@@ -311,7 +326,7 @@ $(AUTH_ETC_FILES): $(AUTH_ETC_STAMP)
 $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
              system/fonts/fonts.conf system/fonts/README.md \
-             $(USER_STAMP) $(AUTH_ETC_STAMP)
+             $(USER_STAMP) $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP)
 	@mkdir -p $(BUILD)
 	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts + auth seed"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
@@ -327,6 +342,28 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/login /etc/pam.d/login 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/su /etc/pam.d/su 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/passwd /etc/pam.d/passwd 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-dm /etc/pam.d/ferrum-dm 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtest /etc/pam.d/pamtest 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdeny /etc/pam.d/pamdeny 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pampermit /etc/pam.d/pampermit 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamnologin /etc/pam.d/pamnologin 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/limits.conf /etc/security/limits.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/environment /etc/environment 0644 \
+	    --put $(BUILD)/diskbin/wayland-native /bin/wayland-native \
+	    --put $(BUILD)/diskbin/ferrum-desktop /bin/ferrum-desktop \
+	    --put $(BUILD)/diskbin/greeter /bin/greeter \
+	    --put $(BUILD)/diskbin/ferrum-session /bin/ferrum-session \
+	    --put $(BUILD)/diskbin/dm /bin/dm \
+	    --put $(BUILD)/diskbin/dm-auth /bin/dm-auth \
+	    --put $(BUILD)/diskbin/dbusd /bin/dbusd \
+	    --put $(BUILD)/pam/libpam.so.0 /lib/libpam.so.0 \
+	    --put $(BUILD)/pam/libpam_unix.so /lib/libpam_unix.so \
+	    --put $(BUILD)/pam/libpam_permit.so /lib/libpam_permit.so \
+	    --put $(BUILD)/pam/libpam_deny.so /lib/libpam_deny.so \
+	    --put $(BUILD)/pam/libpam_limits.so /lib/libpam_limits.so \
+	    --put $(BUILD)/pam/libpam_env.so /lib/libpam_env.so \
+	    --put $(BUILD)/pam/libpam_nologin.so /lib/libpam_nologin.so \
+	    --put $(BUILD)/pam/pamtest /bin/pamtest \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
 
@@ -924,6 +961,34 @@ test-security: $(BIOS_IMG) $(HOSTFS_BIN)
 
 # Auth storage lives on the writable FFS2 partition (/disk/etc/shadow), so
 # both firmware images are exercised, not only BIOS.
+$(PAM_STAMP): user/pam/build.sh $(wildcard user/pam/*.rs) \
+              $(wildcard user/pam/modules/*.rs) user/pam/types.rs \
+              user/pam/include/security/pam_appl.h tests/pam/pam_client.c \
+              user/userlib.rs user/native_ld/lib.ld user/validate.sh
+	@echo "[pam] libpam.so.0 + 6 modules + C client"
+	@set -eu; user/pam/build.sh
+	@touch $@
+
+$(DM_STAMP): user/dm/build.sh $(wildcard user/dm/*.rs) $(PAM_STAMP) \
+             $(wildcard user/wayland/*.rs) $(wildcard user/desktop/*.rs) \
+             $(wildcard user/dbus/*.rs) user/userlib.rs user/validate.sh \
+             kernel/src/font.rs user/wayland/build.sh user/desktop/build.sh \
+             user/dbus/build.sh
+	@echo "[dm] greeter + ferrum-session + dm-auth + dm"
+	@set -eu; user/wayland/build.sh
+	@set -eu; user/desktop/build.sh
+	@set -eu; user/dbus/build.sh
+	@set -eu; user/dm/build.sh
+	@touch $@
+
+test-pam: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP)
+	@echo "== libpam.so.0 + modules + real C client (BIOS, shadow change)"
+	@set -eu; python3 tests/auth/pam_test.py
+
+test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
+	@echo "== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/dm_test.py
+
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
 	@set -eu; tests/auth/run.sh
@@ -1662,6 +1727,8 @@ help:
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
+	@echo "  make test-pam      libpam.so.0 modules + real PAM client + shadow change (BIOS)"
+	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
 	@echo "  make test-firefox-log-evidence  Gecko-log evidence pipeline (host, no QEMU)"

@@ -1,0 +1,916 @@
+//! `dm`: the FerrumOS display manager (GDM/SDDM-class shape).
+//!
+//! Responsibilities:
+//!   * start a dedicated greeter compositor as uid 999 and the greeter client;
+//!   * authenticate through libpam (`pam_unix` + `pam_nologin` + limits/env)
+//!     while the password travels only over an inherited socketpair;
+//!   * create a kernel session, register it with `org.freedesktop.login1`,
+//!     fork a session leader, transition it to the authenticated account and
+//!     exec `/bin/ferrum-session` as that user;
+//!   * on desktop exit, release the logind session, tear down the session
+//!     compositor and return to the greeter.
+//!
+//! This is a display manager, not a compositor: the greeter and the user
+//! session each get their own `/bin/wayland-native` process, both unprivileged
+//! (uid 999 and the account uid).  dm itself stays root only for PAM, the
+//! kernel credential transition and logind registration.
+//!
+//! Non-claims: one seat/output, no VT switching, no lock screen, no X11, no
+//! Wayland socket authentication beyond the per-session directory ownership,
+//! and no physical-hardware validation.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+include!("../userlib.rs");
+
+#[path = "../dbus/alloc.rs"]
+mod native_alloc;
+#[path = "../dbus/os.rs"]
+mod os;
+#[path = "../dbus/wire.rs"]
+mod wire;
+#[path = "../dbus/conn.rs"]
+mod conn;
+#[path = "../dbus/login1.rs"]
+mod login1;
+#[path = "../auth/mod.rs"]
+mod auth;
+#[path = "../authflow.rs"]
+mod authflow;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::conn::{Conn, Options};
+use crate::wire::Value;
+
+/// One atomic serial line.  `println!` formats in several `write` calls, and
+/// the greeter/session/compositor can log concurrently; a split line would
+/// make the QMP gate's markers unparseable and is poor diagnostics besides.
+#[macro_export]
+macro_rules! dm_log {
+    ($($arg:tt)*) => {{
+        let s = alloc::format!("{}\n", format_args!($($arg)*));
+        let _ = crate::write_all(1, s.as_bytes());
+    }};
+}
+
+const COMPOSITOR: &[u8] = b"/disk/bin/wayland-native";
+const GREETER: &[u8] = b"/disk/bin/greeter";
+const SESSION_LAUNCHER: &[u8] = b"/disk/bin/ferrum-session";
+const DESKTOP: &[u8] = b"/disk/bin/ferrum-desktop";
+const DBUSD: &[u8] = b"/disk/bin/dbusd";
+const LOGIND: &[u8] = b"/bin/logind";
+
+const GREETER_UID: u32 = 999;
+const GREETER_GID: u32 = 999;
+const GREETER_DIR: &[u8] = b"/tmp/ferrum-dm-greeter";
+const SESSION_DIR: &[u8] = b"/tmp/ferrum-dm-session";
+const GREETER_SOCK: &[u8] = b"/tmp/ferrum-dm-greeter/greeter.sock";
+const SESSION_SOCK: &[u8] = b"/tmp/ferrum-dm-session/session.sock";
+const DBUS_ADDR: &[u8] = b"/run/dbus/system_bus_socket";
+
+const PAM_SERVICE: &[u8] = b"ferrum-dm";
+
+struct Auth {
+    user: String,
+    uid: u32,
+    gid: u32,
+    home: String,
+    shell: String,
+    env: Vec<String>,
+}
+
+enum GreeterResult {
+    Login(Auth, String),
+    Retry,
+    Exit,
+}
+
+struct Dm {
+    logind: Option<Conn>,
+    logind_enabled: bool,
+    /// One compositor serves the greeter and then the user session.  Keeping
+    /// it alive across login avoids a DRM master handoff and is the M1
+    /// single-seat model; the greeter and desktop are separate clients with
+    /// different uids.
+    socket: [u8; 108],
+    socket_len: usize,
+    comp: u32,
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+fn socket_ready(path: &[u8]) -> bool {
+    let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if fd < 0 {
+        return false;
+    }
+    let sa = SockAddrUn::path_name(path);
+    let r = connect_unix(fd as usize, sa.as_bytes());
+    close(fd as usize);
+    r == 0
+}
+
+fn wait_socket(path: &[u8], timeout_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while waited < timeout_ms {
+        if socket_ready(path) {
+            return true;
+        }
+        sleep(50);
+        waited += 50;
+    }
+    false
+}
+
+fn ensure_dir(path: &[u8], uid: u32, gid: u32) {
+    let _ = mkdir(path);
+    let _ = chmod(path, 0o700);
+    let _ = chown(path, uid as i32, gid as i32);
+}
+
+fn read_file(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let fd = open(path, O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < out.len() {
+        let r = read(fd as usize, &mut out[n..]);
+        if r <= 0 {
+            break;
+        }
+        n += r as usize;
+    }
+    close(fd as usize);
+    if n == 0 { None } else { Some(n) }
+}
+
+fn parse_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    Some(v)
+}
+
+fn passwd_lookup(user: &[u8]) -> Option<(u32, u32, String, String)> {
+    let mut buf = [0u8; 4096];
+    let n = read_file(b"/disk/etc/passwd", &mut buf)
+        .or_else(|| read_file(b"/etc/passwd", &mut buf))?;
+    for line in buf[..n].split(|&b| b == b'\n') {
+        let mut f = line.split(|&b| b == b':');
+        let Some(name) = f.next() else { continue };
+        if name != user {
+            continue;
+        }
+        let _ = f.next();
+        let uid = f.next().and_then(parse_u32)?;
+        let gid = f.next().and_then(parse_u32)?;
+        let _ = f.next();
+        let home = f.next().unwrap_or(b"/");
+        let shell = f.next().unwrap_or(b"/bin/sh");
+        return Some((
+            uid,
+            gid,
+            String::from_utf8_lossy(home).to_string(),
+            String::from_utf8_lossy(shell).to_string(),
+        ));
+    }
+    None
+}
+
+fn hex_decode(s: &[u8], out: &mut [u8]) -> Option<usize> {
+    if s.len() % 2 != 0 || s.len() / 2 > out.len() {
+        return None;
+    }
+    fn nib(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    for i in 0..s.len() / 2 {
+        out[i] = (nib(s[i * 2])? << 4) | nib(s[i * 2 + 1])?;
+    }
+    Some(s.len() / 2)
+}
+
+fn cstr(dst: &mut [u8], s: &[u8]) -> usize {
+    let n = s.len().min(dst.len() - 1);
+    dst[..n].copy_from_slice(&s[..n]);
+    dst[n] = 0;
+    n
+}
+
+// ---------------------------------------------------------------------------
+// PAM session worker
+// ---------------------------------------------------------------------------
+
+const DM_AUTH: &[u8] = b"/disk/bin/dm-auth";
+
+fn hex_encode(src: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < src.len() * 2 {
+        return None;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in src.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    Some(src.len() * 2)
+}
+
+/// Spawn the short-lived PAM worker.  The worker has a fresh address space,
+/// so its 31 MiB Argon2 work area is not competing with dm's D-Bus heap and
+/// module mappings.  The worker protocol is bounded and line-oriented.
+fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
+    let mut inp = [0i32; 2];
+    let mut outp = [0i32; 2];
+    if pipe(&mut inp) != 0 || pipe(&mut outp) != 0 {
+        dm_log!("DM-AUTH-FAIL worker=pipe");
+        return None;
+    }
+    let pid = spawn_ex(
+        DM_AUTH,
+        &[b"dm-auth".as_ref()],
+        &[],
+        inp[0] as isize,
+        outp[1] as isize,
+        2,
+    );
+    let _ = close(inp[0] as usize);
+    let _ = close(outp[1] as usize);
+    if pid <= 0 {
+        dm_log!("DM-AUTH-FAIL worker=spawn err={}", Dec(pid as i64));
+        let _ = close(inp[1] as usize);
+        let _ = close(outp[0] as usize);
+        return None;
+    }
+    let mut req = [0u8; 640];
+    let mut n = 0usize;
+    for &b in b"AUTH " {
+        req[n] = b;
+        n += 1;
+    }
+    let Some(hn) = hex_encode(user, &mut req[n..]) else {
+        let _ = close(inp[1] as usize);
+        let _ = close(outp[0] as usize);
+        return None;
+    };
+    n += hn;
+    req[n] = b' ';
+    n += 1;
+    let Some(pn) = hex_encode(password, &mut req[n..]) else {
+        let _ = close(inp[1] as usize);
+        let _ = close(outp[0] as usize);
+        return None;
+    };
+    n += pn;
+    req[n] = b'\n';
+    n += 1;
+    let _ = write_all(inp[1] as usize, &req[..n]);
+    let _ = close(inp[1] as usize);
+
+    let mut out = [0u8; 8192];
+    let mut on = 0usize;
+    loop {
+        if on >= out.len() {
+            break;
+        }
+        let r = read(outp[0] as usize, &mut out[on..]);
+        if r <= 0 {
+            break;
+        }
+        on += r as usize;
+    }
+    let _ = close(outp[0] as usize);
+    let _ = wait(pid as u32);
+
+    let mut pos = 0usize;
+    let mut auth = Auth {
+        user: String::new(),
+        uid: 0,
+        gid: 0,
+        home: String::new(),
+        shell: String::new(),
+        env: Vec::new(),
+    };
+    let mut ok = false;
+    while pos < on {
+        let end = out[pos..on]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(on);
+        let line = &out[pos..end];
+        pos = if end < on { end + 1 } else { on };
+        if line.is_empty() {
+            continue;
+        }
+        if line == b"OK" {
+            ok = true;
+            continue;
+        }
+        if line == b"END" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"FAIL ") {
+            dm_log!("DM-AUTH-FAIL worker={}", String::from_utf8_lossy(rest));
+            return None;
+        }
+        if let Some(v) = line.strip_prefix(b"UID ") {
+            auth.uid = core::str::from_utf8(v).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix(b"GID ") {
+            auth.gid = core::str::from_utf8(v).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix(b"HOME ") {
+            auth.home = String::from_utf8_lossy(v).to_string();
+        } else if let Some(v) = line.strip_prefix(b"SHELL ") {
+            auth.shell = String::from_utf8_lossy(v).to_string();
+        } else if let Some(v) = line.strip_prefix(b"ENV ") {
+            auth.env.push(String::from_utf8_lossy(v).to_string());
+        }
+    }
+    if !ok {
+        dm_log!("DM-AUTH-FAIL worker=protocol");
+        return None;
+    }
+    auth.user = String::from_utf8_lossy(user).to_string();
+    dm_log!(
+        "DM-AUTH-OK user={} uid={} gid={} env={}",
+        auth.user,
+        Dec(auth.uid as i64),
+        Dec(auth.gid as i64),
+        Dec(auth.env.len() as i64)
+    );
+    Some(auth)
+}
+
+// ---------------------------------------------------------------------------
+// compositor/greeter/session processes
+// ---------------------------------------------------------------------------
+
+fn spawn_compositor(socket: &[u8], uid: u32, gid: u32, tiling: bool) -> Option<u32> {
+    let _ = unlink(socket);
+    let mut uidbuf = [0u8; 16];
+    let mut gidbuf = [0u8; 16];
+    let u = format!("{}", uid);
+    let g = format!("{}", gid);
+    let un = u.len().min(uidbuf.len() - 1);
+    uidbuf[..un].copy_from_slice(&u.as_bytes()[..un]);
+    let gn = g.len().min(gidbuf.len() - 1);
+    gidbuf[..gn].copy_from_slice(&g.as_bytes()[..gn]);
+    let mut argv: Vec<&[u8]> = alloc::vec![
+        b"wayland-native".as_ref(),
+        b"--socket".as_ref(),
+        socket,
+        b"--width".as_ref(),
+        b"1280".as_ref(),
+        b"--height".as_ref(),
+        b"800".as_ref(),
+        b"--uid".as_ref(),
+        &uidbuf[..un],
+        b"--gid".as_ref(),
+        &gidbuf[..gn],
+    ];
+    if tiling {
+        argv.push(b"--tiling".as_ref());
+    }
+    let pid = spawn_ex(COMPOSITOR, &argv, &[], -1, 1, 2);
+    if pid <= 0 {
+        dm_log!("DM-COMPOSITOR-FAIL socket={} err={}", String::from_utf8_lossy(socket), Dec(pid as i64));
+        return None;
+    }
+    if !wait_socket(socket, 15_000) {
+        dm_log!("DM-COMPOSITOR-TIMEOUT socket={}", String::from_utf8_lossy(socket));
+        let _ = kill(pid as u32, 9);
+        let _ = wait(pid as u32);
+        return None;
+    }
+    dm_log!(
+        "DM-COMPOSITOR-START pid={} socket={} uid={} tiling={}",
+        Dec(pid as i64),
+        String::from_utf8_lossy(socket),
+        Dec(uid as i64),
+        if tiling { 1 } else { 0 }
+    );
+    Some(pid as u32)
+}
+
+fn ctl_line(fd: i32, out: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    loop {
+        if n >= out.len() {
+            return Some(n);
+        }
+        let mut b = [0u8; 1];
+        let r = read(fd as usize, &mut b);
+        if r <= 0 {
+            return if n == 0 { None } else { Some(n) };
+        }
+        if b[0] == b'\n' {
+            return Some(n);
+        }
+        if b[0] != b'\r' {
+            out[n] = b[0];
+            n += 1;
+        }
+    }
+}
+
+fn send_line(fd: i32, line: &[u8]) {
+    let mut buf = [0u8; 320];
+    let n = line.len().min(buf.len() - 2);
+    buf[..n].copy_from_slice(&line[..n]);
+    buf[n] = b'\n';
+    let _ = write_all(fd as usize, &buf[..n + 1]);
+}
+
+fn run_greeter(dm: &mut Dm) -> GreeterResult {
+    ensure_dir(GREETER_DIR, GREETER_UID, GREETER_GID);
+    if dm.comp == 0 || dm.socket_len == 0 {
+        dm_log!("DM-GREETER-FAIL no-compositor");
+        return GreeterResult::Retry;
+    }
+    let mut fds = [0i32; 2];
+    if socketpair(AF_UNIX, SOCK_STREAM, 0, &mut fds) != 0 {
+        dm_log!("DM-GREETER-FAIL socketpair");
+        return GreeterResult::Retry;
+    }
+    let pid = spawn_ex(
+        GREETER,
+        &[
+            b"greeter".as_ref(),
+            b"--socket".as_ref(),
+            &dm.socket[..dm.socket_len],
+            b"--uid".as_ref(),
+            b"999".as_ref(),
+            b"--gid".as_ref(),
+            b"999".as_ref(),
+        ],
+        &[],
+        fds[0] as isize,
+        1,
+        2,
+    );
+    close(fds[0] as usize);
+    if pid <= 0 {
+        dm_log!("DM-GREETER-FAIL spawn err={}", Dec(pid as i64));
+        close(fds[1] as usize);
+        return GreeterResult::Retry;
+    }
+    let ctl = fds[1];
+    dm_log!("DM-GREETER-START pid={} socket={}", Dec(pid as i64), String::from_utf8_lossy(&dm.socket[..dm.socket_len]));
+
+    let mut line = [0u8; 512];
+    let Some(n) = ctl_line(ctl, &mut line) else {
+        dm_log!("DM-GREETER-EOF");
+        close(ctl as usize);
+        let _ = kill(pid as u32, 9);
+        return GreeterResult::Retry;
+    };
+    if &line[..n] != b"READY" {
+        dm_log!("DM-GREETER-BAD-READY {}", String::from_utf8_lossy(&line[..n]));
+        close(ctl as usize);
+        let _ = kill(pid as u32, 9);
+        return GreeterResult::Retry;
+    }
+
+    loop {
+        let Some(n) = ctl_line(ctl, &mut line) else {
+            dm_log!("DM-GREETER-EOF");
+            close(ctl as usize);
+            let _ = kill(pid as u32, 9);
+            return GreeterResult::Retry;
+        };
+        let l = &line[..n];
+        if l == b"QUIT" {
+            dm_log!("DM-GREETER-QUIT");
+            close(ctl as usize);
+            let _ = kill(pid as u32, 9);
+            return GreeterResult::Exit;
+        }
+        let mut toks = [&[][..]; 4];
+        let mut nt = 0usize;
+        for t in l.split(|&b| b == b' ') {
+            if !t.is_empty() && nt < toks.len() {
+                toks[nt] = t;
+                nt += 1;
+            }
+        }
+        if nt != 4 || toks[0] != b"AUTH" {
+            send_line(ctl, b"FAIL 3 invalid request");
+            continue;
+        }
+        let mut user = [0u8; 128];
+        let mut pass = [0u8; 256];
+        let Some(un) = hex_decode(toks[1], &mut user) else {
+            send_line(ctl, b"FAIL 3 invalid user encoding");
+            continue;
+        };
+        let Some(pn) = hex_decode(toks[2], &mut pass) else {
+            send_line(ctl, b"FAIL 3 invalid password encoding");
+            continue;
+        };
+        if un == 0 || pn > 128 {
+            send_line(ctl, b"FAIL 3 invalid credential length");
+            continue;
+        }
+        let session = toks[3];
+        if session != b"desktop" && session != b"browser" {
+            send_line(ctl, b"FAIL 3 unknown session");
+            continue;
+        }
+        dm_log!(
+            "DM-AUTH-START user={} session={}",
+            String::from_utf8_lossy(&user[..un]),
+            String::from_utf8_lossy(session)
+        );
+        let result = auth_worker(&user[..un], &pass[..pn]);
+        // Wipe the password copy before doing anything else.
+        for b in pass.iter_mut() {
+            *b = 0;
+        }
+        match result {
+            Some(auth) => {
+                send_line(ctl, b"OK");
+                close(ctl as usize);
+                dm_log!("DM-GREETER-OK-SENT pid={}", Dec(pid as i64));
+                return GreeterResult::Login(
+                    auth,
+                    String::from_utf8_lossy(session).to_string(),
+                );
+            }
+            None => {
+                send_line(ctl, b"FAIL 7 Authentication failure");
+                // Bounded delay makes the greeter a poor password oracle.
+                sleep(900);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// logind
+// ---------------------------------------------------------------------------
+
+fn connect_bus() -> Option<Conn> {
+    let mut o = Options::new();
+    o.negotiate_unix_fd = false;
+    o.call_timeout_ms = 5_000;
+    Conn::connect(DBUS_ADDR, &o).ok()
+}
+
+fn logind_ready(c: &mut Conn) -> bool {
+    match login1::call_manager(c, "ListSessions", "", &[]) {
+        Ok(m) if m.kind != wire::TYPE_ERROR => true,
+        _ => false,
+    }
+}
+
+fn start_logind(dm: &mut Dm) {
+    if !dm.logind_enabled {
+        dm_log!("DM-LOGIND-DISABLED");
+        return;
+    }
+    // The broker and logind are separate processes.  Start whichever is
+    // missing; both are idempotent enough for a single-seat display manager.
+    if !socket_ready(DBUS_ADDR) {
+        let _ = mkdir(b"/run/dbus");
+        let _ = chmod(b"/run/dbus", 0o755);
+        let pid = spawn_ex(
+            DBUSD,
+            &[
+                b"dbusd".as_ref(),
+                b"--address".as_ref(),
+                DBUS_ADDR,
+                b"--max-clients".as_ref(),
+                b"16".as_ref(),
+            ],
+            &[],
+            -1,
+            1,
+            2,
+        );
+        if pid > 0 {
+            dm_log!("DM-DBUSD-START pid={}", Dec(pid as i64));
+            let _ = wait_socket(DBUS_ADDR, 5_000);
+        } else {
+            dm_log!("DM-DBUSD-FAIL err={}", Dec(pid as i64));
+        }
+    }
+    let mut c = connect_bus();
+    if c.as_mut().map(|c| logind_ready(c)).unwrap_or(false) {
+        dm_log!("DM-LOGIND-READY");
+        dm.logind = c;
+        return;
+    }
+    let pid = spawn_ex(
+        LOGIND,
+        &[b"logind".as_ref(), b"--address".as_ref(), DBUS_ADDR],
+        &[],
+        -1,
+        1,
+        2,
+    );
+    if pid > 0 {
+        dm_log!("DM-LOGIND-START pid={}", Dec(pid as i64));
+    } else {
+        dm_log!("DM-LOGIND-FAIL err={}", Dec(pid as i64));
+    }
+    for _ in 0..40 {
+        if let Some(mut c) = connect_bus() {
+            if logind_ready(&mut c) {
+                dm_log!("DM-LOGIND-READY");
+                dm.logind = Some(c);
+                return;
+            }
+        }
+        sleep(100);
+    }
+    dm_log!("DM-LOGIND-UNAVAILABLE");
+}
+
+fn logind_create(dm: &mut Dm, pid: u32, auth: &Auth, session: &str) -> Option<String> {
+    let c = dm.logind.as_mut()?;
+    let desktop = if session == "browser" { "ferrum-browser" } else { "ferrum-desktop" };
+    let vals = [
+        Value::U32(auth.uid),
+        Value::U32(pid),
+        Value::String("ferrum-dm".to_string()),
+        Value::String("wayland".to_string()),
+        Value::String("user".to_string()),
+        Value::String(desktop.to_string()),
+        Value::String("seat0".to_string()),
+        Value::U32(0),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::Bool(false),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::String("pam".to_string()),
+    ];
+    let sig: String = vals.iter().map(wire::value_signature).collect();
+    let m = match login1::call_manager(c, "CreateSession", &sig, &vals) {
+        Ok(m) => m,
+        Err(e) => {
+            dm_log!("DM-LOGIND-CREATE-FAIL transport={}", e);
+            return None;
+        }
+    };
+    if m.kind == wire::TYPE_ERROR {
+        dm_log!(
+            "DM-LOGIND-CREATE-FAIL name={} text={}",
+            m.error_name.as_deref().unwrap_or(""),
+            conn::error_text(&m)
+        );
+        return None;
+    }
+    let vals = match m.values() {
+        Ok(v) => v,
+        Err(_) => {
+            dm_log!("DM-LOGIND-CREATE-FAIL reply");
+            return None;
+        }
+    };
+    let id = vals.first().and_then(Value::as_str)?.to_string();
+    dm_log!("DM-LOGIND-SESSION id={} uid={} pid={}", id, Dec(auth.uid as i64), Dec(pid as i64));
+    Some(id)
+}
+
+fn logind_release(dm: &mut Dm, id: &str) {
+    let Some(c) = dm.logind.as_mut() else { return };
+    match login1::call_manager(
+        c,
+        "ReleaseSession",
+        "s",
+        &[Value::String(id.to_string())],
+    ) {
+        Ok(m) if m.kind != wire::TYPE_ERROR => dm_log!("DM-LOGIND-RELEASE id={}", id),
+        Ok(m) => dm_log!(
+            "DM-LOGIND-RELEASE-FAIL id={} name={} text={}",
+            id,
+            m.error_name.as_deref().unwrap_or(""),
+            conn::error_text(&m)
+        ),
+        Err(e) => dm_log!("DM-LOGIND-RELEASE-FAIL id={} transport={}", id, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// session
+// ---------------------------------------------------------------------------
+
+fn build_session_env(auth: &Auth, session_id: &str, socket: &[u8]) -> Vec<String> {
+    let mut env: Vec<String> = auth.env.clone();
+    let push = |env: &mut Vec<String>, k: &str, v: &str| {
+        env.push(format!("{}={}", k, v));
+    };
+    push(&mut env, "XDG_SESSION_TYPE", "wayland");
+    push(&mut env, "XDG_SESSION_CLASS", "user");
+    push(&mut env, "XDG_SEAT", "seat0");
+    push(&mut env, "XDG_VTNR", "0");
+    push(&mut env, "XDG_SESSION_ID", session_id);
+    push(&mut env, "XDG_RUNTIME_DIR", "/tmp/ferrum-dm-session");
+    push(&mut env, "WAYLAND_DISPLAY", core::str::from_utf8(socket).unwrap_or("/tmp/ferrum-dm-greeter/greeter.sock"));
+    push(&mut env, "WAYLAND_SOCKET", core::str::from_utf8(socket).unwrap_or("/tmp/ferrum-dm-greeter/greeter.sock"));
+    push(&mut env, "HOME", &auth.home);
+    push(&mut env, "USER", &auth.user);
+    push(&mut env, "LOGNAME", &auth.user);
+    push(&mut env, "SHELL", &auth.shell);
+    if !env.iter().any(|s| s.starts_with("PATH=")) {
+        push(&mut env, "PATH", "/bin:/disk/bin");
+    }
+    if !env.iter().any(|s| s.starts_with("LANG=")) {
+        push(&mut env, "LANG", "C.UTF-8");
+    }
+    env
+}
+
+fn run_session(dm: &mut Dm, auth: &Auth, session: &str) {
+    ensure_dir(SESSION_DIR, auth.uid, auth.gid);
+    if dm.comp == 0 || dm.socket_len == 0 {
+        dm_log!("DM-SESSION-FAIL no-compositor");
+        return;
+    }
+    let mut socket_buf = [0u8; 108];
+    let sl = dm.socket_len.min(socket_buf.len());
+    socket_buf[..sl].copy_from_slice(&dm.socket[..sl]);
+    let socket = &socket_buf[..sl];
+    let mut go = [0i32; 2];
+    if pipe(&mut go) != 0 {
+        dm_log!("DM-SESSION-FAIL pipe");
+        return;
+    }
+    let pid = fork();
+    if pid < 0 {
+        dm_log!("DM-SESSION-FAIL fork err={}", Dec(pid as i64));
+        let _ = close(go[0] as usize);
+        let _ = close(go[1] as usize);
+        return;
+    }
+    if pid == 0 {
+        // Child: wait until the parent has registered the leader with logind
+        // and told us the real session id over the same pipe.
+        let _ = close(go[1] as usize);
+        let mut sidbuf = [0u8; 64];
+        let mut sn = 0usize;
+        loop {
+            if sn >= sidbuf.len() {
+                break;
+            }
+            let mut b = [0u8; 1];
+            let r = read(go[0] as usize, &mut b);
+            if r <= 0 {
+                break;
+            }
+            if b[0] == b'\n' {
+                break;
+            }
+            sidbuf[sn] = b[0];
+            sn += 1;
+        }
+        let _ = close(go[0] as usize);
+        if sn == 0 {
+            exit(1);
+        }
+        // Do not leak dm's logind connection into the user session.
+        if let Some(c) = dm.logind.as_ref() {
+            let _ = close(c.raw_fd() as usize);
+        }
+        if !authflow::start_session(0) {
+            dm_log!("DM-SESSION-FAIL kernel-session");
+            exit(1);
+        }
+        let Some(account) = authflow::lookup_account(auth.user.as_bytes()) else {
+            dm_log!("DM-SESSION-FAIL account");
+            exit(1);
+        };
+        let mut groups = [0u32; 16];
+        let ng = authflow::group_gids(account.name(), account.gid, &mut groups);
+        let rc = authflow::switch_to_login(&account, &groups[..ng]);
+        if rc != 0 {
+            dm_log!("DM-SESSION-FAIL cred={}", Dec(rc as i64));
+            exit(1);
+        }
+        let session_id = core::str::from_utf8(&sidbuf[..sn]).unwrap_or("0");
+        let env = build_session_env(auth, session_id, socket);
+        let mut envs: Vec<ExecString> = Vec::new();
+        for s in &env {
+            envs.push(ExecString { ptr: s.as_ptr() as usize, len: s.len() });
+        }
+        let argv = [
+            ExecString { ptr: b"ferrum-session".as_ptr() as usize, len: 14 },
+            ExecString { ptr: b"--session".as_ptr() as usize, len: 9 },
+            ExecString { ptr: session.as_ptr() as usize, len: session.len() },
+            ExecString { ptr: b"--socket".as_ptr() as usize, len: 8 },
+            ExecString { ptr: socket.as_ptr() as usize, len: socket.len() },
+            ExecString { ptr: b"--desktop".as_ptr() as usize, len: 9 },
+            ExecString { ptr: DESKTOP.as_ptr() as usize, len: DESKTOP.len() },
+        ];
+        let rc = exec(SESSION_LAUNCHER, &argv, &envs);
+        dm_log!("DM-SESSION-EXEC-FAIL err={}", Dec(rc as i64));
+        exit(1);
+    }
+    // Parent: register the blocked leader, then release it.
+    let _ = close(go[0] as usize);
+    let session_id = logind_create(dm, pid as u32, auth, session)
+        .unwrap_or_else(|| "0".to_string());
+    let mut sid = [0u8; 64];
+    let sn = session_id.len().min(sid.len() - 2);
+    sid[..sn].copy_from_slice(&session_id.as_bytes()[..sn]);
+    sid[sn] = b'\n';
+    let _ = write_all(go[1] as usize, &sid[..sn + 1]);
+    let _ = close(go[1] as usize);
+    let code = wait(pid as u32);
+    dm_log!(
+        "DM-SESSION-END pid={} user={} code={}",
+        Dec(pid as i64),
+        auth.user,
+        Dec(code as i64)
+    );
+    if session_id != "0" {
+        logind_release(dm, &session_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn usage() -> ! {
+    dm_log!("usage: dm [--no-logind] [--once]");
+    exit(2)
+}
+
+#[no_mangle]
+pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let mut no_logind = false;
+    let mut once = false;
+    let mut i = 1usize;
+    while i < argc {
+        let Some(a) = (unsafe { argv_get(argc, argv, i) }) else { usage() };
+        match a {
+            b"--no-logind" => no_logind = true,
+            b"--once" => once = true,
+            b"-h" | b"--help" => usage(),
+            _ => usage(),
+        }
+        i += 1;
+    }
+    let mut socket = [0u8; 108];
+    let sl = GREETER_SOCK.len().min(socket.len());
+    socket[..sl].copy_from_slice(&GREETER_SOCK[..sl]);
+    let mut dm = Dm {
+        logind: None,
+        logind_enabled: !no_logind,
+        socket,
+        socket_len: sl,
+        comp: 0,
+    };
+    dm_log!("DM-READY pid={} uid={}", Dec(getpid() as i64), Dec(getuid() as i64));
+    start_logind(&mut dm);
+    ensure_dir(GREETER_DIR, GREETER_UID, GREETER_GID);
+    if let Some(comp) = spawn_compositor(&dm.socket[..dm.socket_len], 0, 0, false) {
+        dm.comp = comp;
+    } else {
+        dm_log!("DM-FAIL compositor");
+        return 1;
+    }
+    loop {
+        match run_greeter(&mut dm) {
+            GreeterResult::Login(auth, session) => {
+                dm_log!(
+                    "DM-SESSION-START user={} uid={} session={}",
+                    auth.user,
+                    Dec(auth.uid as i64),
+                    session
+                );
+                run_session(&mut dm, &auth, &session);
+                dm_log!("DM-GREETER-RESTART");
+                if once {
+                    break;
+                }
+            }
+            GreeterResult::Retry => {
+                sleep(300);
+            }
+            GreeterResult::Exit => break,
+        }
+    }
+    dm_log!("DM-EXIT");
+    0
+}

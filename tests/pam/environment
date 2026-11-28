@@ -1,0 +1,4 @@
+# FerrumOS test environment for pam_env.
+LANG=C.UTF-8
+PATH=/bin:/disk/bin
+FERRUM_PAM_ENV=1

@@ -36,6 +36,13 @@ pub extern "C" fn run() -> ! {
     // static QEMU default before the first prompt; arm link-driven DHCP only
     // once the interactive shell exists.
     crate::net::link_service_arm();
+    // Opt-in boot service: a real installation can enable the graphical
+    // display manager without changing the kernel.  The flag lives on the
+    // writable FFS2 partition; absence keeps the serial shell as the default.
+    if path_exists("/disk/etc/ferrum/dm.enabled") && path_exists("/disk/bin/dm") {
+        crate::kprintln!("dm: autostart enabled by /disk/etc/ferrum/dm.enabled");
+        start_dm();
+    }
 
     let mut line = [0u8; MAX_LINE];
     loop {
@@ -225,6 +232,7 @@ fn execute(text: &str) {
             crate::kprintln!("  chown <uid>[:<gid>] <path>  change owner (root)");
             crate::kprintln!("  write <path> <text>  write a file");
             crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
+            crate::kprintln!("  dm                   start the graphical display manager (greeter)");
             crate::kprintln!("  gui | wayland        start the Wayland compositor + desktop");
             crate::kprintln!("  gui --tiling         one-session master/stack override");
             crate::kprintln!("  tiling on|off|status persisted layout (desktop.tiling)");
@@ -494,6 +502,9 @@ fn execute(text: &str) {
         // compositor and the desktop shell; the persisted `desktop.tiling`
         // setting decides the layout unless `--tiling`/`--floating` overrides
         // it for this session.
+        "dm" => {
+            start_dm();
+        }
         "gui" | "desktop" | "startx" | "wayland" => {
             let mut want = settings_tiling();
             for a in args[1..n].iter() {
@@ -2931,6 +2942,21 @@ fn wait_for_path(path: &str, timeout_ms: u64) -> bool {
         sched::sleep_ms(20);
     }
     path_exists(path)
+}
+
+/// Start the display manager as a background service.  dm owns the greeter
+/// and session lifecycle; the shell keeps its serial management console.
+fn start_dm() {
+    const DM: &str = "/disk/bin/dm";
+    if !path_exists(DM) {
+        crate::kprintln!("dm: {} is not in this image", DM);
+        return;
+    }
+    let parent = sched::current_pid();
+    match unsafe { crate::user::spawn(DM, &["dm"], parent) } {
+        Ok(pid) => crate::kprintln!("dm: pid {} (greeter owns the display)", pid),
+        Err(e) => crate::kprintln!("dm: cannot start {}: {}", DM, e),
+    }
 }
 
 /// Start the graphical desktop: compositor first, then the shell client.

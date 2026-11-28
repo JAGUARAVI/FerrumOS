@@ -45,6 +45,17 @@ pub fn push(byte: u8) {
     crate::sched::wake_input_waiters();
 }
 
+/// Push a character to the kernel console ring only when no ring-3 GUI owns
+/// the display.  A GUI (compositor/desktop) receives physical keyboard input
+/// through evdev; the kernel shell must not also execute those keystrokes.
+/// Serial input still uses `push` directly, so a headless management console
+/// remains available while a session is running.
+fn push_console(byte: u8) {
+    if !crate::sched::gui_active() {
+        push(byte);
+    }
+}
+
 pub fn try_pop() -> Option<u8> {
     let _g = INPUT_LOCK.lock();
     unsafe {
@@ -151,23 +162,23 @@ fn handle_scancode(code: u8) {
                 match make {
                     0x48 => {
                         event_code = KEY_UP;
-                        push(KEY_UP)
+                        push_console(KEY_UP)
                     }
                     0x50 => {
                         event_code = KEY_DOWN;
-                        push(KEY_DOWN)
+                        push_console(KEY_DOWN)
                     }
                     0x4B => {
                         event_code = KEY_LEFT;
-                        push(KEY_LEFT)
+                        push_console(KEY_LEFT)
                     }
                     0x4D => {
                         event_code = KEY_RIGHT;
-                        push(KEY_RIGHT)
+                        push_console(KEY_RIGHT)
                     }
                     0x53 => {
                         event_code = 0x7f;
-                        push(0x7f)
+                        push_console(0x7f)
                     }
                     _ => {}
                 }
@@ -226,11 +237,11 @@ fn handle_scancode(code: u8) {
         if CTRL {
             match ch {
                 b'c' | b'C' => {
-                    push(0x03);
+                    push_console(0x03);
                     return;
                 }
                 b'l' | b'L' => {
-                    push(0x0c);
+                    push_console(0x0c);
                     return;
                 }
                 _ => {}
@@ -246,6 +257,6 @@ fn handle_scancode(code: u8) {
             other => other,
         };
         crate::input::push_event(crate::input::InputEvent::key(event_code, make, !released));
-        push(ch);
+        push_console(ch);
     }
 }

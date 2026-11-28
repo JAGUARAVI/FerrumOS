@@ -85,7 +85,11 @@ The user's explicit steering for this repository:
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
   `make test-browser-native-abi`, `make test-net-e1000e`,
   `make test-browser-img`, `make test-auth` (host auth primitives +
-  credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI).
+  credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI),
+  `make test-pam` (native libpam.so.0 + six module DSOs + a real dynamically
+  linked C client, including a shadow password change) and `make test-dm`
+  (boot-time greeter -> PAM -> kernel/logind session -> desktop ->
+  `loginctl` -> logout, QMP pixels/keys).
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - In a fresh worktree, run `tools/worktree-seed.sh /tmp/ferrum-<stream>` to

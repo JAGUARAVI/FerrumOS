@@ -23,8 +23,12 @@ At the tree used for this consolidation:
   versioned VFS `stat_meta` 105.  Native `Principal`/`ProcessCred`/
   `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
-  Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is
-  not libpam/LSM/userns or multi-tenant security parity.
+  Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  A
+  native libpam-compatible `libpam.so.0` with six module DSOs and a graphical
+  display manager (greeter, PAM session worker, logind registration,
+  `ferrum-session`, logout-to-greeter) are live (`make test-pam`,
+  `make test-dm`).  This is not Linux-PAM binary/module compatibility, LSM,
+  userns or multi-tenant security parity.
 - Linux ABI matrix: 379 table entries, 338 live, 41 `ENOSYS`, 277 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
@@ -301,10 +305,12 @@ prototypes and recommended this order:
 
 ## P7 — userland and system
 
-- PID 1, libpam-compatible modules, a PAM guest stack, LSM and writable home
-  directories.  Local shadow login/su/passwd and a bounded native session
-  exist (`/disk/etc`, `make test-auth`); the console still starts as root and
-  `/etc` is not a bind mount.
+- PID 1, full PAM module discovery/`dlopen`, LSM and writable home
+  directories.  Local shadow login/su/passwd, the native libpam stack and a
+  graphical display manager exist (`/disk/etc`, `make test-auth`,
+  `make test-pam`, `make test-dm`); the console still starts as root by
+  default and `/etc` is not a bind mount.  `pam_limits` does not yet have a
+  kernel rlimit backend.
 - Service supervision exists (`svcd`/`svc`) but is not systemd/PID 1.
 - Package management is a local `.fpkg` v1 format with a deterministic host
   builder, v2 metadata sidecars and a canonical unsigned `index.json`; guest

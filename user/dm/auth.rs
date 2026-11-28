@@ -1,0 +1,421 @@
+//! `dm-auth`: the display manager's short-lived PAM session worker.
+//!
+//! dm forks no PAM code in its long-lived root process.  It spawns this small
+//! dynamically linked client with two pipes, writes the hex-encoded user and
+//! password, and reads a bounded line protocol back.  The worker owns the
+//! Argon2 work area (31 MiB under TCG) in a fresh address space, runs
+//! `pam_authenticate`, `pam_acct_mgmt`, `pam_setcred` and `pam_open_session`,
+//! copies the PAM environment, closes the session and exits.
+//!
+//! Input (stdin):  `AUTH <hex-user> <hex-password>\n`
+//! Output (stdout):
+//!   `OK\n`
+//!   `UID <n>\nGID <n>\nHOME <path>\nSHELL <path>\n`
+//!   `ENV <NAME>=<value>\n` ...
+//!   `END\n`
+//! or `FAIL <code> <message>\nEND\n`.
+//!
+//! This is the GDM `gdm-session-worker` shape: authentication is not in the
+//! greeter, and it is not in the long-lived manager either.
+
+#![no_std]
+#![no_main]
+
+include!("../userlib.rs");
+
+#[path = "../pam/types.rs"]
+mod types;
+
+use crate::types::*;
+
+const MAX_LINE: usize = 512;
+
+fn read_line(fd: usize, out: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    loop {
+        if n >= out.len() {
+            return Some(n);
+        }
+        let mut b = [0u8; 1];
+        let r = read(fd, &mut b);
+        if r <= 0 {
+            return if n == 0 { None } else { Some(n) };
+        }
+        if b[0] == b'\n' {
+            return Some(n);
+        }
+        if b[0] != b'\r' {
+            out[n] = b[0];
+            n += 1;
+        }
+    }
+}
+
+fn out_line(buf: &[u8]) {
+    let mut line = [0u8; 640];
+    let n = buf.len().min(line.len() - 2);
+    line[..n].copy_from_slice(&buf[..n]);
+    line[n] = b'\n';
+    let _ = write_all(1, &line[..n + 1]);
+}
+
+fn hex_decode(s: &[u8], out: &mut [u8]) -> Option<usize> {
+    if s.len() % 2 != 0 || s.len() / 2 > out.len() {
+        return None;
+    }
+    fn nib(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    for i in 0..s.len() / 2 {
+        out[i] = (nib(s[i * 2])? << 4) | nib(s[i * 2 + 1])?;
+    }
+    Some(s.len() / 2)
+}
+
+fn cstr(dst: &mut [u8], s: &[u8]) -> usize {
+    let n = s.len().min(dst.len() - 1);
+    dst[..n].copy_from_slice(&s[..n]);
+    dst[n] = 0;
+    n
+}
+
+unsafe fn c_bytes<'a>(p: *const core::ffi::c_char) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    let mut n = 0usize;
+    while n < 1024 && *p.add(n) != 0 {
+        n += 1;
+    }
+    core::slice::from_raw_parts(p as *const u8, n)
+}
+
+fn parse_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    Some(v)
+}
+
+fn passwd_lookup(user: &[u8]) -> Option<(u32, u32, [u8; 128], usize, [u8; 128], usize)> {
+    let mut buf = [0u8; 4096];
+    let fd = open(b"/disk/etc/passwd", O_RDONLY);
+    let n = if fd >= 0 {
+        let mut n = 0usize;
+        while n < buf.len() {
+            let r = read(fd as usize, &mut buf[n..]);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        close(fd as usize);
+        n
+    } else {
+        0
+    };
+    let n = if n > 0 {
+        n
+    } else {
+        let fd = open(b"/etc/passwd", O_RDONLY);
+        if fd < 0 {
+            return None;
+        }
+        let mut n = 0usize;
+        while n < buf.len() {
+            let r = read(fd as usize, &mut buf[n..]);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        close(fd as usize);
+        n
+    };
+    for line in buf[..n].split(|&b| b == b'\n') {
+        let mut f = line.split(|&b| b == b':');
+        let Some(name) = f.next() else { continue };
+        if name != user {
+            continue;
+        }
+        let _ = f.next();
+        let uid = f.next().and_then(parse_u32)?;
+        let gid = f.next().and_then(parse_u32)?;
+        let _ = f.next();
+        let home = f.next().unwrap_or(b"/");
+        let shell = f.next().unwrap_or(b"/bin/sh");
+        let mut h = [0u8; 128];
+        let mut s = [0u8; 128];
+        let hn = home.len().min(127);
+        h[..hn].copy_from_slice(&home[..hn]);
+        let sn = shell.len().min(127);
+        s[..sn].copy_from_slice(&shell[..sn]);
+        return Some((uid, gid, h, hn, s, sn));
+    }
+    None
+}
+
+extern "C" {
+    fn pam_start(
+        service: *const core::ffi::c_char,
+        user: *const core::ffi::c_char,
+        conv: *const PamConv,
+        pamh: *mut *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn pam_end(pamh: *mut core::ffi::c_void, status: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_authenticate(pamh: *mut core::ffi::c_void, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_acct_mgmt(pamh: *mut core::ffi::c_void, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_setcred(pamh: *mut core::ffi::c_void, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_open_session(pamh: *mut core::ffi::c_void, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_close_session(pamh: *mut core::ffi::c_void, flags: core::ffi::c_int) -> core::ffi::c_int;
+    fn pam_set_item(
+        pamh: *mut core::ffi::c_void,
+        item_type: core::ffi::c_int,
+        item: *const core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn pam_getenv(
+        pamh: *mut core::ffi::c_void,
+        name: *const core::ffi::c_char,
+    ) -> *const core::ffi::c_char;
+    fn pam_strerror(
+        pamh: *mut core::ffi::c_void,
+        errnum: core::ffi::c_int,
+    ) -> *const core::ffi::c_char;
+}
+
+unsafe extern "C" fn conv(
+    num_msg: core::ffi::c_int,
+    msg: *mut *const PamMessage,
+    resp: *mut *mut PamResponse,
+    _data: *mut core::ffi::c_void,
+) -> core::ffi::c_int {
+    if num_msg <= 0 || msg.is_null() {
+        return PAM_CONV_ERR;
+    }
+    for i in 0..num_msg as usize {
+        let m = &**msg.add(i);
+        if m.msg.is_null() {
+            continue;
+        }
+        let text = c_bytes(m.msg);
+        if m.msg_style == PAM_ERROR_MSG || m.msg_style == PAM_TEXT_INFO {
+            write_all(2, b"DM-AUTH-PAM: ");
+            write_all(2, text);
+            write_all(2, b"\n");
+        } else {
+            if !resp.is_null() {
+                *resp = core::ptr::null_mut();
+            }
+            return PAM_CONV_ERR;
+        }
+    }
+    if !resp.is_null() {
+        *resp = core::ptr::null_mut();
+    }
+    PAM_SUCCESS
+}
+
+unsafe fn auth_main() -> i32 {
+    let mut line = [0u8; MAX_LINE];
+    let Some(n) = read_line(0, &mut line) else {
+        out_line(b"FAIL 3 no request");
+        out_line(b"END");
+        return 1;
+    };
+    let l = &line[..n];
+    let mut toks = [&[][..]; 4];
+    let mut nt = 0usize;
+    for t in l.split(|&b| b == b' ') {
+        if !t.is_empty() && nt < toks.len() {
+            toks[nt] = t;
+            nt += 1;
+        }
+    }
+    if nt != 3 || toks[0] != b"AUTH" {
+        out_line(b"FAIL 3 bad request");
+        out_line(b"END");
+        return 1;
+    }
+    let mut user = [0u8; 128];
+    let mut pass = [0u8; 256];
+    let Some(un) = hex_decode(toks[1], &mut user) else {
+        out_line(b"FAIL 3 bad user");
+        out_line(b"END");
+        return 1;
+    };
+    let Some(pn) = hex_decode(toks[2], &mut pass) else {
+        out_line(b"FAIL 3 bad password");
+        out_line(b"END");
+        return 1;
+    };
+    if un == 0 || pn > 128 {
+        out_line(b"FAIL 3 bad credential length");
+        out_line(b"END");
+        return 1;
+    }
+
+    let mut service = [0u8; 64];
+    let mut u = [0u8; 128];
+    let mut p = [0u8; 256];
+    cstr(&mut service, b"ferrum-dm");
+    cstr(&mut u, &user[..un]);
+    cstr(&mut p, &pass[..pn]);
+    let pc = PamConv { conv: Some(conv), appdata_ptr: core::ptr::null_mut() };
+    let mut pamh: *mut core::ffi::c_void = core::ptr::null_mut();
+    let rc = pam_start(
+        service.as_ptr() as *const core::ffi::c_char,
+        u.as_ptr() as *const core::ffi::c_char,
+        &pc,
+        &mut pamh,
+    );
+    if rc != PAM_SUCCESS || pamh.is_null() {
+        let mut b = [0u8; 128];
+        let msg = b"pam_start failed";
+        let mut o = 0usize;
+        for &c in b"FAIL " { b[o] = c; o += 1; }
+        let mut v = rc.max(0) as u32;
+        let mut tmp = [0u8; 12];
+        let mut tn = 0usize;
+        if v == 0 { tmp[0] = b'0'; tn = 1; } else {
+            while v > 0 { tmp[tn] = b'0' + (v % 10) as u8; v /= 10; tn += 1; }
+        }
+        while tn > 0 { b[o] = tmp[tn - 1]; o += 1; tn -= 1; }
+        b[o] = b' '; o += 1;
+        for &c in msg { b[o] = c; o += 1; }
+        out_line(&b[..o]);
+        out_line(b"END");
+        return 1;
+    }
+    let _ = pam_set_item(pamh, PAM_TTY, b"seat0\0".as_ptr() as *const core::ffi::c_void);
+    let _ = pam_set_item(pamh, PAM_RHOST, b"local\0".as_ptr() as *const core::ffi::c_void);
+    let _ = pam_set_item(pamh, PAM_RUSER, b"greeter\0".as_ptr() as *const core::ffi::c_void);
+    let _ = pam_set_item(pamh, PAM_AUTHTOK, p.as_ptr() as *const core::ffi::c_void);
+
+    let mut rc = pam_authenticate(pamh, 0);
+    if rc == PAM_SUCCESS {
+        rc = pam_acct_mgmt(pamh, 0);
+    }
+    if rc == PAM_SUCCESS {
+        rc = pam_setcred(pamh, PAM_ESTABLISH_CRED);
+    }
+    if rc == PAM_SUCCESS {
+        rc = pam_open_session(pamh, 0);
+    }
+    if rc != PAM_SUCCESS {
+        let mut b = [0u8; 320];
+        let mut o = 0usize;
+        for &c in b"FAIL " { b[o] = c; o += 1; }
+        let mut v = rc.max(0) as u32;
+        let mut tmp = [0u8; 12];
+        let mut tn = 0usize;
+        if v == 0 { tmp[0] = b'0'; tn = 1; } else {
+            while v > 0 { tmp[tn] = b'0' + (v % 10) as u8; v /= 10; tn += 1; }
+        }
+        while tn > 0 { b[o] = tmp[tn - 1]; o += 1; tn -= 1; }
+        b[o] = b' '; o += 1;
+        let es = c_bytes(pam_strerror(pamh, rc));
+        for &c in es {
+            if o < b.len() - 1 { b[o] = c; o += 1; }
+        }
+        out_line(&b[..o]);
+        out_line(b"END");
+        let _ = pam_end(pamh, rc);
+        return 1;
+    }
+
+    let Some((uid, gid, home, hn, shell, sn)) = passwd_lookup(&user[..un]) else {
+        out_line(b"FAIL 10 unknown account");
+        out_line(b"END");
+        let _ = pam_close_session(pamh, 0);
+        let _ = pam_setcred(pamh, PAM_DELETE_CRED);
+        let _ = pam_end(pamh, PAM_USER_UNKNOWN);
+        return 1;
+    };
+    out_line(b"OK");
+    let mut b = [0u8; 256];
+    let mut o = 0usize;
+    for &c in b"UID " { b[o] = c; o += 1; }
+    let mut v = uid;
+    let mut tmp = [0u8; 12];
+    let mut tn = 0usize;
+    if v == 0 { tmp[0] = b'0'; tn = 1; } else {
+        while v > 0 { tmp[tn] = b'0' + (v % 10) as u8; v /= 10; tn += 1; }
+    }
+    while tn > 0 { b[o] = tmp[tn - 1]; o += 1; tn -= 1; }
+    out_line(&b[..o]);
+    o = 0;
+    for &c in b"GID " { b[o] = c; o += 1; }
+    v = gid;
+    tn = 0;
+    if v == 0 { tmp[0] = b'0'; tn = 1; } else {
+        while v > 0 { tmp[tn] = b'0' + (v % 10) as u8; v /= 10; tn += 1; }
+    }
+    while tn > 0 { b[o] = tmp[tn - 1]; o += 1; tn -= 1; }
+    out_line(&b[..o]);
+    o = 0;
+    for &c in b"HOME " { b[o] = c; o += 1; }
+    for &c in &home[..hn] { b[o] = c; o += 1; }
+    out_line(&b[..o]);
+    o = 0;
+    for &c in b"SHELL " { b[o] = c; o += 1; }
+    for &c in &shell[..sn] { b[o] = c; o += 1; }
+    out_line(&b[..o]);
+
+    for key in [
+        &b"LANG"[..],
+        &b"LC_ALL"[..],
+        &b"LANGUAGE"[..],
+        &b"PATH"[..],
+        &b"EDITOR"[..],
+        &b"PAGER"[..],
+        &b"TZ"[..],
+        &b"TERM"[..],
+        &b"PAM_LIMITS_NOFILE"[..],
+        &b"PAM_LIMITS_NOFILE_HARD"[..],
+        &b"PAM_LIMITS_NPROC"[..],
+        &b"PAM_LIMITS_NPROC_HARD"[..],
+        &b"PAM_LIMITS_ENFORCE"[..],
+    ] {
+        let mut k = [0u8; 64];
+        if key.len() >= k.len() {
+            continue;
+        }
+        k[..key.len()].copy_from_slice(key);
+        let vp = pam_getenv(pamh, k.as_ptr() as *const core::ffi::c_char);
+        if vp.is_null() {
+            continue;
+        }
+        let val = c_bytes(vp);
+        let mut eb = [0u8; 512];
+        let mut eo = 0usize;
+        for &c in b"ENV " { eb[eo] = c; eo += 1; }
+        for &c in key { eb[eo] = c; eo += 1; }
+        eb[eo] = b'='; eo += 1;
+        for &c in val {
+            if eo < eb.len() - 1 { eb[eo] = c; eo += 1; }
+        }
+        out_line(&eb[..eo]);
+    }
+    out_line(b"END");
+    let _ = pam_close_session(pamh, 0);
+    let _ = pam_setcred(pamh, PAM_DELETE_CRED);
+    let _ = pam_end(pamh, PAM_SUCCESS);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
+    unsafe { auth_main() }
+}

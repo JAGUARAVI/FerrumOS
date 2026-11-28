@@ -444,7 +444,7 @@ pub fn keyboard_report(state: &mut HidState, report: &[u8], evdev: u8) {
         }
         input::push_event(InputEvent::key(code, 0, true));
         crate::evdev::push_key(evdev, crate::evdev::hid_keycode(u), 1);
-        if ch != 0 {
+        if ch != 0 && !crate::sched::gui_active() {
             input::push(ch);
         }
     }
