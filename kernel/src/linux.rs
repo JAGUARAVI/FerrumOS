@@ -2788,14 +2788,14 @@ unsafe fn build_stack(
         return Err(EINVAL);
     }
     let mut sp = stack_top - 0x100;
-    let argc = argv.len().min(64);
-    let envc = envp.len().min(64);
+    let argc = argv.len().min(MAX_EXEC_ARGS);
+    let envc = envp.len().min(MAX_EXEC_ARGS);
     crate::kprintln!(
         "linux: build_stack enter argc={} envc={} argv0_len={}",
         argc, envc, argv.first().map(|a| a.len()).unwrap_or(0)
     );
-    let mut argv_ptrs = [0u64; 64];
-    let mut env_ptrs = [0u64; 64];
+    let mut argv_ptrs = [0u64; MAX_EXEC_ARGS];
+    let mut env_ptrs = [0u64; MAX_EXEC_ARGS];
 
     // Strings live above the pointer arrays; order among them is free.
     for i in (0..envc).rev() {
@@ -20358,6 +20358,7 @@ fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64, nonblock: bool
 /// (as a real non-tty does), while TIOCGWINSZ reports the serial geometry.
 fn sys_ioctl(r: &LinuxRegs) -> i64 {
     const FIONREAD: u32 = 0x541B;
+    const FIONBIO: u32 = 0x5421;
     let fd = r.rdi as i32;
     let cmd = r.rsi as u32;
     let pml4 = unsafe { (*sched::current()).pml4 };
@@ -20425,6 +20426,17 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
                     }
                 }
                 fdtable::FD_CONSOLE_OUT if cmd == 0x5414 => 0,
+                _ if cmd == FIONBIO => {
+                    let mut b = [0u8; 4];
+                    if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut b).is_err() {
+                        EFAULT as i64
+                    } else {
+                        let v = i32::from_le_bytes(b);
+                        let nb = if v != 0 { fdtable::O_NONBLOCK } else { 0 };
+                        (*open).flags = ((*open).flags & !fdtable::O_NONBLOCK) | nb;
+                        0
+                    }
+                }
                 _ => ENOTTY as i64,
             }
         };
@@ -23684,6 +23696,11 @@ fn sys_setsid(_r: &LinuxRegs) -> i64 {
 
 const CLONE_VFORK: u64 = 0x0000_4000;
 
+/// Maximum argv/envp entries accepted from a Linux task.  Linux's ARG_MAX is
+/// a byte bound (2 MiB), not a 64-entry bound; a real clang cc1 command line
+/// already has 65 entries and lost its final `-x c` value at the old limit.
+const MAX_EXEC_ARGS: usize = 256;
+
 /// Deep-copy fallback for a huge user leaf.  Linux PML4s only use 4 KiB user
 /// leaves in the low window and high arena; this path is retained so a future
 /// huge mapping does not silently share writable memory.
@@ -24160,7 +24177,7 @@ unsafe fn read_str_array(
     if ptr == 0 {
         return Ok(out);
     }
-    for i in 0..64u64 {
+    for i in 0..MAX_EXEC_ARGS as u64 {
         let mut pb = [0u8; 8];
         copy_from_user(pml4, ptr + i * 8, &mut pb)?;
         let p = u64::from_le_bytes(pb);

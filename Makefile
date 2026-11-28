@@ -128,7 +128,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
+        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \ \
+        toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
@@ -514,6 +515,28 @@ test-sdk-rust-std: sdk-musl $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 
 # Everything: subset + full runtime + in-guest compiler + Rust std.
 test-sdk-full: test-sdk test-sdk-guest test-sdk-cc test-sdk-full-runtime test-sdk-rust-std
+
+# ---- full in-guest toolchain (Linux ABI) ---------------------------------
+# The image carries pinned Clang/LLVM/lld 18.1.3, libstdc++ 13, CPython 3.12,
+# Node 18.19 and rustc 1.100.  The host only copies binaries and headers; the
+# guest compiles C, C++17, LLVM IR and Rust and runs Python/Node.  See
+# docs/TOOLCHAIN.md and tests/toolchain/guest_toolchain_test.py.
+TOOLCHAIN_IMAGE := $(BUILD)/toolchain-boot.img
+TOOLCHAIN_FS_IMAGE := $(BUILD)/toolchain-ffs2.img
+TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
+
+toolchain-image:
+	@echo "== in-guest toolchain volumes (Clang/LLVM, Python, Node, Rust)"
+	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
+	    --fs-out $(TOOLCHAIN_FS_IMAGE)
+
+test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
+	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG)"
+	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
+
+toolchain-pkg: $(HOSTFS_BIN)
+	@echo "== .fpkg wrapper/manifest package for the toolchain"
+	@set -eu; python3 tools/toolchain/make_pkg.py
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -1637,6 +1660,10 @@ help:
 	@echo "  make test-sdk-full-runtime musl ISO C/POSIX + libc++ + pthreads in the guest"
 	@echo "  make test-sdk-rust-std Rust std (Vec/String/HashMap/thread/fs) in the guest"
 	@echo "  make test-sdk-full subset + full runtime + in-guest compiler + Rust std"
+	@echo "  make test-sdk-full subset + full runtime + in-guest compiler"
+	@echo "  make toolchain-image stage Clang/LLVM, Python, Node and rustc volumes"
+	@echo "  make test-toolchain  in-guest C/C++17/LLVM IR/Python/Node/Rust (BIOS)"
+	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

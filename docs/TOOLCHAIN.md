@@ -345,6 +345,164 @@ the native open call carries no mode, so a compiler's output is executable.
 compiler is C only; it cannot compile C++ or Rust, and it does not replace the
 host drivers for those.
 
+## Full in-guest toolchain (Linux ABI)
+
+The SDK above targets the **native** ABI.  A separate, opt-in toolchain runs
+real GCC-class compilers and language runtimes **inside FerrumOS through the
+Linux ABI**, with no host compiler or host libc at run time:
+
+| Component | Version | Guest path |
+|---|---|---|
+| Clang / LLVM / lld | 18.1.3 (Ubuntu 24.04, glibc 2.39) | `/disk/tc/bin`, `/disk/tc/lib/clang/18` |
+| glibc + libstdc++ 13 sysroot | glibc 2.39, GCC 13.3.0 | `/disk/tc/sysroot` |
+| CPython | 3.12.3 | `/disk/tc/python` |
+| Node.js (Ubuntu `libnode` split) | 18.19.1 | `/disk/tc/node` |
+| rustc + `x86_64-unknown-linux-gnu` std | 1.100.0 | `/disk/tc/rust` |
+
+The full toolchain volume is ~1.4 GiB apparent / ~982 MiB of data.  The
+largest pieces are LLVM's `libLLVM` (118 MiB), `libclang-cpp` (62 MiB), the
+Rust driver (157 MiB), Rust's LLVM (199 MiB) and the Rust std rlibs/rmeta
+(161 MiB).  They are shared libraries loaded at high addresses, so the 4..16
+MiB Linux main-image window only has to hold the small driver executables.
+
+### Why the Linux ABI, not a native port
+
+The native ABI requires a static `ET_EXEC` at `0x10000400000` with no
+interpreter.  A static Clang/`cc1` has >30 MiB of text and cannot fit the
+16 MiB Linux/native image window; the Linux ABI can map the code in
+`libLLVM`/`libclang-cpp` above 4 GiB and run the tiny driver below 16 MiB.
+The guest binaries produced by this toolchain are ordinary dynamic Linux
+ELF; they run on FerrumOS through the same ABI.  This is not a native-ABI
+compiler and does not replace the TinyCC/native SDK path.
+
+### Image layout and guest commands
+
+The memory-friendly layout is three volumes:
+
+* a 256 MiB BIOS boot image with the kernel and ESP but **no data
+  partition** (`build/toolchain-boot.img`);
+* the toolchain FFS2 (`build/toolchain-ffs2.img`), attached as the second
+  AHCI disk and mounted at `/disk`;
+* a 16 MiB FFS2 (`build/toolchain-node.img`) with the five builtin JS files
+  Ubuntu's `libnode` externalizes, mounted read-only at `/usr`.
+
+From the guest shell:
+
+```sh
+mount ffs2 ahci1:0 /disk
+mount ffs2 ahci2:0 /usr ro
+
+linux /disk/bin/dash /disk/tc/wrap/clang --version
+linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+linux /disk/tc/out/hello
+
+linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 \
+    -o /disk/tc/out/cxx17 /disk/tc/src/cxx17.cpp
+linux /disk/tc/out/cxx17
+
+linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c \
+    -o /disk/tc/out/llvm.bc /disk/tc/src/llvm.c
+linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc
+linux /disk/tc/bin/llc -relocation-model=pic -filetype=obj \
+    /disk/tc/out/llvm.opt.bc -o /disk/tc/out/llvm.o
+linux /disk/bin/dash /disk/tc/wrap/clang -o /disk/tc/out/llvm /disk/tc/out/llvm.o
+linux /disk/tc/out/llvm
+
+linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py
+linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
+linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O \
+    -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+linux /disk/tc/out/rusthello
+```
+
+The wrappers are `#!/disk/bin/dash` scripts because the kernel's `linux`
+shell command takes an ELF image directly; run them through `/disk/bin/dash`.
+They add the sysroot, C++ include directories, `ld.lld` and, for rustc, a
+`cc` wrapper.  Every runtime library is in the guest's default
+`LD_LIBRARY_PATH` (`/disk/lib`); the glibc loader is at
+`/disk/lib64/ld-linux-x86-64.so.2`, which the kernel maps from an ELF
+`PT_INTERP` of `/lib64/ld-linux-x86-64.so.2`.
+
+Build the volumes (host-side staging only) and run the gate:
+
+```sh
+make toolchain-image      # tools/toolchain/build_image.py
+make test-toolchain       # tests/toolchain/guest_toolchain_test.py
+```
+
+`make test-toolchain` builds the three volumes if missing, boots the BIOS
+image, mounts the toolchain and Node volumes, compiles and runs C, C++17,
+LLVM IR, Python, Node and Rust, and then reads the guest-produced `.bc` and
+ELF files back with `hostfs` for a host-side `llvm-dis`/`readelf` check.
+Nothing on the host compiles a guest program.  Set `FERRUM_QEMU_ACCEL=kvm`
+on a host with `/dev/kvm`; the same test runs under TCG otherwise.
+
+### Packaging
+
+`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` layers that fit the
+format: `ferrum-toolchain-drivers` (Clang/LLVM/lld drivers, compiler-rt
+builtins, wrappers; 22 files, 8.3 MiB) and `ferrum-toolchain-meta`
+(toolchain manifest, licenses, check script; 15 files, 0.96 MiB).  The v1
+wire format caps a package at **128 entries**, one entry at 8 MiB and a
+payload at 32 MiB.  `libLLVM`, `libclang-cpp`, `libnode`, the Rust
+driver/LLVM and the Rust std sysroot exceed the size caps, and the
+glibc/libstdc++ header trees exceed the entry cap, so those layers are the
+toolchain image's base content (`/disk/lib`, `/disk/tc/sysroot`,
+`/disk/tc/rust`), not v1 packages.  Guest install commands and the
+repository `SHA256SUMS` are written to `build/toolchain-repo/README.txt`.
+
+### The block-AIO poll window
+
+`mount::read_at` holds an `IrqSpinLock` across the filesystem read, so a
+file-backed page fault fills a libLLVM page with interrupts masked.  Under
+TCG a tight poll in that state can starve QEMU's block-AIO bottom half: the
+observed stuck guest had `RFLAGS.IF=0`, CR2 inside libLLVM and a task that
+had mapped the library but touched only 3 MiB of it.  `kernel/src/block.rs::
+poll_yield` now opens a one-instruction `sti; hlt; cli` window once per 256
+polls when the scheduler is ready, giving the PIT and QEMU's main loop a
+chance to run while the caller's spinlock still protects its data (the timer
+only sets `need_resched`).  The KVM gate is the shipped evidence path; a
+TCG run of the full Clang load is still slow and is not claimed as fixed or
+as a performance result.
+
+### Page-cache ceiling
+
+A rustc+lld link maps libLLVM twice (rustc and the linker child) and touches a
+working set larger than the old 128 MiB page cache.  Mapped file pages cannot
+be evicted because the kernel has no reverse map, so the cache filled and the
+`MAP_SHARED` output fault had no clean victim; lld then died in `writeEhdr`.
+The cache ceiling is now **49152 pages (192 MiB)**, still inside the 16-bit
+frame-owner slot field and a 75% hash-table load.  This is a bounded fix: a
+workload that pins more than 192 MiB of mapped file pages can still exhaust the
+cache.  The memfs `MAP_SHARED` path is separate and only writes back files up
+to 2 MiB, so guest compiler output must target FFS2 (`/disk`), which the
+wrappers and gate do.
+
+### Non-claims
+
+* The produced binaries are **Linux ABI** dynamic ELF, not native FerrumOS
+  `ET_EXEC`.  The native SDK/TinyCC path is unchanged and separate.
+* This is **not GCC** and not a native LLVM port.  Clang 18.1.3 is used
+  through the Linux ABI; there is no `cc1`/`cc1plus` and no libstdc++
+  reimplementation.
+* Rust targets `x86_64-unknown-linux-gnu`, not `x86_64-ferrum`; Rust `std`
+  for the native ABI is a separate SDK workstream.
+* No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
+  plugins or `clangd` are staged.  The Clang resource directory is pruned to
+  x86_64 headers and compiler-rt builtins.
+* Python and Node are Ubuntu 24.04 glibc 2.39 builds.  A script/JS file and
+  startup are proven; no package manager, native extension build, npm
+  registry, TLS/network or full Node/Python test suite is claimed.
+* Node needs the five externalized builtin files on the support volume;
+  without that mount it aborts in `BuiltinLoader`.
+* All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
+  validation.  Timings are emulator wall-clock and are recorded in the
+  transcript, not presented as hardware performance.
+* Licenses are the Debian/Ubuntu copyright files staged under
+  `/disk/tc/licenses`: LLVM Apache-2.0 WITH LLVM-exception, glibc LGPL-2.1,
+  libstdc++/libgcc GPL-3.0 WITH GCC-exception, Python PSF-2.0, Node MIT,
+  rustc MIT/Apache-2.0, dash BSD-3-Clause.  The FerrumOS glue is MIT.
+
 ## Tests
 
 | Command | What it proves |
