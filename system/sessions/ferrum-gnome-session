@@ -1,0 +1,93 @@
+#!/bin/dash
+# Real GNOME X11 session on FerrumOS.
+#
+# Xvfb is the real X11 display server, gnome-session/gnome-shell/gsd are the
+# Ubuntu 24.04 GNOME 46 binaries running through the FerrumOS Linux ABI, and
+# de-xmirror is a real X11 + Wayland client that presents Xvfb's root window
+# on the session compositor and forwards its input through XTEST.
+#
+# This is a nested/offscreen GNOME session: it does not claim DRM/KMS GNOME
+# or a native Wayland mutter backend.  The desktop pixels and input are real.
+set -u
+
+log() { echo "GNOME-SESSION: $*" >&2; }
+
+RUNDIR=${XDG_RUNTIME_DIR:-/tmp}
+mkdir -p "$RUNDIR" 2>/dev/null
+chmod 700 "$RUNDIR" 2>/dev/null
+
+export PATH=/disk/bin:/bin
+export LD_LIBRARY_PATH=/disk/lib:/disk/lib/gnome-shell:/disk/lib/mutter-14:/disk/lib/xorg/modules/extensions
+export XDG_DATA_DIRS=/disk/share
+export XDG_CONFIG_DIRS=/disk/etc/xdg
+export GNOME_SHELL_DATADIR=/disk/share/gnome-shell
+export GI_TYPELIB_PATH=/disk/lib/girepository-1.0
+export GSETTINGS_SCHEMA_DIR=/disk/share/glib-2.0/schemas
+export GSETTINGS_BACKEND=memory
+export FONTCONFIG_PATH=/disk/etc/fonts
+export XCURSOR_PATH=/disk/share/icons
+export XKB_CONFIG_ROOT=/disk/share/X11/xkb
+export LIBGL_DRIVERS_PATH=/disk/lib/dri
+export LD_PRELOAD=/disk/lib/libferrum-sh.so
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=softpipe
+export MESA_LOADER_DRIVER_OVERRIDE=softpipe
+export GDK_BACKEND=x11
+export NO_AT_BRIDGE=1
+export LANG=C
+export LC_ALL=C
+export XDG_SESSION_TYPE=x11
+export XDG_SESSION_DESKTOP=gnome
+export XDG_CURRENT_DESKTOP=GNOME
+export XDG_SESSION_CLASS=user
+export XDG_SEAT=seat0
+export XDG_VTNR=0
+export XDG_SESSION_ID=${XDG_SESSION_ID:-0}
+export USER=${USER:-root}
+export LOGNAME=${LOGNAME:-$USER}
+export HOME=${HOME:-/}
+
+BUS="$RUNDIR/bus"
+rm -f "$BUS"
+/disk/bin/dbus-daemon --config-file=/disk/share/dbus-1/session.conf \
+    --address="unix:path=$BUS" --nofork --nopidfile \
+    > /tmp/gnome-dbus.log 2>&1 &
+DB=$!
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS"
+log "dbus started pid=$DB"
+log "prefix setup"
+
+/disk/bin/de-prep
+log "prefix ready"
+
+FERRUM_SHIM_FORCE_OK=1 /disk/bin/Xvfb :99 -screen 0 1024x768x24 -nolisten tcp -extension MIT-SHM \
+    -fp /disk/share/fonts/X11/misc \
+    > /tmp/gnome-xvfb.out 2>&1 &
+XV=$!
+log "Xvfb started pid=$XV"
+export DISPLAY=:99
+log "Xvfb ready display=:99 size=1024x768"
+
+/disk/bin/de-xmirror :99 1024 768 > /tmp/gnome-mirror.log 2>&1 &
+MIR=$!
+log "mirror pid=$MIR wayland=${WAYLAND_DISPLAY:-unset}"
+# Wait for the mirror to open the X display.  AF_UNIX sockets are not
+# visible to the native VFS, so the regular-file ready marker is the signal.
+i=0
+while [ ! -f /tmp/xmirror-ready ] && [ $i -lt 30000000 ]; do
+    i=$((i + 1))
+done
+log "mirror ready iterations=$i"
+
+/disk/libexec/gnome-session-binary --session=gnome --disable-acceleration-check \
+    > /tmp/gnome-session.log 2>&1 &
+GS=$!
+log "gnome-session pid=$GS"
+
+trap 'kill $MIR $GS $DB $XV 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+wait $GS
+RC=$?
+log "gnome-session exited status=$RC"
+kill $MIR $DB $XV 2>/dev/null
+wait 2>/dev/null
+exit 0

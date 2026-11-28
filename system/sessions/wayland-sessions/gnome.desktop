@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=GNOME
+Comment=GNOME Shell 46 + gnome-session on Xvfb through the Linux ABI (mirrored X11 session)
+Exec=/disk/bin/dash /disk/bin/ferrum-gnome-session
+TryExec=/disk/bin/gnome-shell
+Type=Application
+DesktopNames=GNOME
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Wayland-Display=/run/wayland-0
