@@ -393,6 +393,13 @@ pub unsafe fn init() -> Result<(), &'static str> {
         nodes_at![idx as usize].mode = 0o1777;
         nodes_at![idx as usize].writable = true;
     }
+    // Linux systems mount a tmpfs on /run at boot; display managers,
+    // session launchers and XDG_RUNTIME_DIR consumers expect it to exist.
+    let _ = mkdir_p("/run");
+    if let Some(idx) = lookup("/run") {
+        nodes_at![idx as usize].mode = 0o755;
+        nodes_at![idx as usize].writable = true;
+    }
     crate::devfs::populate()?;
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {
