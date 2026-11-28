@@ -1022,7 +1022,13 @@ impl Writer {
     }
 
     pub fn sort_changes(tree_id: u8, changes: &mut [Change]) {
-        changes.sort_by(|a, b| cmp_keys(tree_id, a.key(), b.key()));
+        // The change set is keyed by a B-tree key, so every key is unique;
+        // stability is not required.  `sort_by` (Rust's stable merge sort)
+        // can recurse deeply on a large change set and overflowed the 16 KiB
+        // kernel task stack during Firefox profile commits (CR2 == RSP in
+        // `core::slice::sort::stable::drift::sort`).  `sort_unstable_by` is
+        // in-place introsort with O(log n) stack and no heap scratch.
+        changes.sort_unstable_by(|a, b| cmp_keys(tree_id, a.key(), b.key()));
     }
 
     pub fn clear_dirty(&mut self) {

@@ -379,6 +379,7 @@ def make_fixture(work: str):
         f.write(f"writefile /sub/nested.txt 0 {os.path.join(work, 'hello.txt')}\n")
         f.write("create /crash.txt\n")
         f.write(f"writefile /crash.txt 0 {os.path.join(work, 'crash.txt')}\n")
+        f.write("create /big.bin\n")
         f.write("verify\n")
     r = run([WRITE, "--image", image, "--script", script, "--quiet"])
     if r.returncode != 0:
@@ -507,6 +508,20 @@ def main() -> int:
             {"/multi.bin": fx["multi"][:5000], "/hello.txt": hello_back},
         )
         ok(f"truncate shrink/grow/shrink-to-inline exact (gen {gen_tr}, {host_msg})")
+
+        # 3b. Large-change-set grow: 16 MiB of new extents in one commit.
+        # This is the regression probe for the kernel-stack overflow in the
+        # FFS2 commit's stable sort (`CR2 == RSP`); the fixed writer uses
+        # `sort_unstable_by`, so the commit must complete and fsck clean.
+        big = 16 * 1024 * 1024
+        image_big, gen_big, host_msg, out = run_scenario(
+            fx, work, "largegrow",
+            [f"ffs2trunc /mnt/ffs2/big.bin {big}",
+             "ffs2stat /mnt/ffs2"],
+            {"/big.bin": b"\0" * big},
+        )
+        ok(f"large-change-set 16 MiB grow commit exact (gen {gen_big}, "
+           f"{host_msg})")
 
         # 4. Create a file through the VFS.
         image_cr, gen_cr, host_msg, out = run_scenario(
