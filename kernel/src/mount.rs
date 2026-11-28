@@ -11,6 +11,7 @@ use crate::block::{self, VolumeDevice};
 use crate::ext4::{self, Ext4};
 use crate::fat32::{self, Fat32, FileId};
 use crate::ffs2::Fs2;
+use crate::ntfs::{self, Ntfs};
 use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 use ffs2_core::snapshot::SnapshotRecord;
@@ -40,6 +41,10 @@ pub enum FsKind {
     /// is accepted only for an unjournaled volume whose checksum scheme the
     /// driver can maintain.
     Ext4,
+    /// NTFS (record 5 is the root; see `ntfs.rs`).  Read-only M1: every
+    /// writable mount request is refused with `EROFS`, and a dirty volume is
+    /// mounted read-only with a named diagnostic (no `$LogFile` replay).
+    Ntfs,
 }
 
 impl FsKind {
@@ -50,6 +55,7 @@ impl FsKind {
             FsKind::FerrumFs2 => "ferrumfs2",
             FsKind::Devtmpfs => "devtmpfs",
             FsKind::Ext4 => "ext4",
+            FsKind::Ntfs => "ntfs",
         }
     }
 }
@@ -163,6 +169,40 @@ impl From<ext4::MountError> for Error {
     }
 }
 
+impl From<ntfs::Error> for Error {
+    fn from(e: ntfs::Error) -> Self {
+        match e {
+            ntfs::Error::Io => Error::Io,
+            ntfs::Error::Corrupt => Error::Corrupt,
+            ntfs::Error::Unsupported => Error::Unsupported,
+            ntfs::Error::NotFound => Error::NotFound,
+            ntfs::Error::NotDirectory => Error::NotDirectory,
+            ntfs::Error::IsDirectory => Error::IsDirectory,
+            ntfs::Error::ReadOnly => Error::ReadOnly,
+            ntfs::Error::InvalidName => Error::InvalidName,
+            ntfs::Error::NameTooLong => Error::NameTooLong,
+            ntfs::Error::TooLarge => Error::TooLarge,
+            ntfs::Error::Exists => Error::Exists,
+            ntfs::Error::NotEmpty => Error::NotEmpty,
+            ntfs::Error::Busy => Error::Busy,
+            ntfs::Error::Invalid => Error::Invalid,
+        }
+    }
+}
+
+impl From<ntfs::MountError> for Error {
+    fn from(e: ntfs::MountError) -> Self {
+        match e {
+            ntfs::MountError::Io => Error::Io,
+            // A writable request on the read-only NTFS driver is EROFS; every
+            // other refusal (4Kn, unsupported record geometry, $MFT split) is
+            // an unsupported volume for this driver.
+            ntfs::MountError::Refused(ntfs::Refusal::WriteRefused(_)) => Error::ReadOnly,
+            ntfs::MountError::Refused(_) => Error::Unsupported,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct StatInfo {
     pub id: u64,
@@ -271,6 +311,7 @@ impl FsKind {
             FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
             FsKind::Devtmpfs => 0x6465_7674,  // "devt"
             FsKind::Ext4 => 0x0000_EF53,      // EXT2_SUPER_MAGIC
+            FsKind::Ntfs => 0x5346_544E,      // NTFS_SB_MAGIC
         }
     }
 }
@@ -285,6 +326,10 @@ pub struct Summary {
     pub snapshot_len: u8,
     pub kind: FsKind,
     pub rw: bool,
+    /// True for a read-only NTFS mount whose `$Volume` dirty flag is set.
+    /// The mount is safe to read but is never presented as clean; the shell
+    /// prints `dirty` in the mount line.
+    pub dirty: bool,
     pub refs: u32,
     pub free_bytes: u64,
     pub total_bytes: u64,
@@ -313,6 +358,7 @@ enum FsImpl {
     Fat(Fat32),
     Ffs2(Fs2),
     Ext(Ext4),
+    Nt(Ntfs),
 }
 
 struct Mount {
@@ -474,6 +520,19 @@ fn detect(volume: usize) -> Result<Detection, Error> {
     if &b[0..8] == b"FFS2\r\n\0\0" {
         return Ok(Detection { kind: FsKind::FerrumFs2, fat_kind: None });
     }
+    // NTFS is identified by its OEM name and the boot signature.  The NTFS
+    // driver re-validates the whole boot sector (bytes/sector, cluster size,
+    // $MFT/$MFTMirr, record geometry) when it mounts; this probe only picks
+    // the format so a malformed NTFS-shaped volume gets the driver's named
+    // refusal instead of being handed to the FAT parser.  The check runs
+    // before FAT because both formats use a BPB-shaped first sector.
+    if ss >= 512
+        && &b[3..11] == b"NTFS    "
+        && b[510] == 0x55
+        && b[511] == 0xAA
+    {
+        return Ok(Detection { kind: FsKind::Ntfs, fat_kind: None });
+    }
     // The FAT driver's own BPB parser decides the width (FAT12/FAT16/FAT32
     // from the computed cluster count, not the BS_FilSysType label) and
     // rejects a geometry it would not mount.  `FsKind::Fat32` is the FAT
@@ -551,6 +610,23 @@ fn fill_entry_ext(e: &ext4::Entry) -> EntryInfo {
         is_dir: e.is_dir(),
         size: e.size,
         mtime: e.mtime as u64,
+        mode: e.mode,
+        uid: e.uid,
+        gid: e.gid,
+    };
+    info.name[..n].copy_from_slice(&e.name[..n]);
+    info
+}
+
+fn fill_entry_ntfs(e: &ntfs::Entry) -> EntryInfo {
+    let n = (e.name_len as usize).min(NAME_BUF);
+    let mut info = EntryInfo {
+        id: e.id,
+        name: [0; NAME_BUF],
+        name_len: n as u16,
+        is_dir: e.is_dir,
+        size: e.size,
+        mtime: e.mtime,
         mode: e.mode,
         uid: e.uid,
         gid: e.gid,
@@ -709,6 +785,14 @@ pub fn create_flagged(
             return Err(Error::InvalidName);
         }
     }
+    // NTFS is a read-only driver in this milestone.  Refuse a writable
+    // request *before* the mount table is touched, so no half-created entry
+    // can exist and the serial log names the reason.  `Ntfs::mount` repeats
+    // the check for any other caller.
+    if fs_kind == FsKind::Ntfs && rw {
+        ntfs::log_write_refusal();
+        return Err(Error::ReadOnly);
+    }
     // The mount table records the requested mode.  A filesystem that cannot
     // support it fails the mount instead of silently downgrading; reads still
     // work through a separate read-only mount.  Both ext4 and the whole FAT
@@ -767,6 +851,14 @@ pub fn create_flagged(
                     return Err(Error::Corrupt);
                 }
                 (FsImpl::Ext(fs), root_id.0 as u64)
+            }
+            FsKind::Ntfs => {
+                // `effective_rw` is always false here: a writable request was
+                // refused above.  `Ntfs::mount` validates the boot sector,
+                // $MFT, $Volume (dirty flag), root directory and $UpCase.
+                let fs = Ntfs::mount(dev, false)?;
+                let root_id = fs.root_id();
+                (FsImpl::Nt(fs), root_id)
             }
             FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
         };
@@ -1086,6 +1178,7 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Ffs2(fs) => fs.sync()?,
                     FsImpl::Ext(fs) => fs.unmount().map_err(Error::from)?,
+                    FsImpl::Nt(_) => {}
                     FsImpl::None => {}
                 }
             }
@@ -1116,6 +1209,7 @@ pub fn summary(mount: u8) -> Option<Summary> {
                 fs.free_blocks() * fs.block_size() as u64,
                 fs.total_blocks() * fs.block_size() as u64,
             ),
+            FsImpl::Nt(fs) => (fs.free_bytes(), fs.total_bytes()),
             FsImpl::None => (0, 0),
         };
         Some(Summary {
@@ -1127,6 +1221,10 @@ pub fn summary(mount: u8) -> Option<Summary> {
             snapshot_len: m.snapshot_len,
             kind: m.kind,
             rw: m.rw,
+            dirty: match &m.fs {
+                FsImpl::Nt(fs) => fs.dirty(),
+                _ => false,
+            },
             refs: m.refs,
             free_bytes,
             total_bytes,
@@ -1154,6 +1252,11 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
                 fs.block_size(),
                 fs.total_blocks(),
                 fs.free_blocks(),
+            ),
+            FsImpl::Nt(fs) => (
+                fs.cluster_size(),
+                fs.total_clusters(),
+                fs.free_clusters(),
             ),
             FsImpl::None => (4096u32, 0, 0),
         };
@@ -1268,6 +1371,22 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     nlink: (st.nlink as u32).max(1),
                 })
             }
+            FsImpl::Nt(fs) => {
+                let st = fs.stat(id)?;
+                Ok(StatInfo {
+                    id,
+                    is_dir: st.is_dir,
+                    size: st.size,
+                    atime: st.atime,
+                    mtime: st.mtime,
+                    ctime: st.ctime,
+                    mode: st.mode,
+                    uid: st.uid,
+                    gid: st.gid,
+                    blocks: st.blocks,
+                    nlink: st.nlink,
+                })
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1308,6 +1427,10 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                 info.name[..n].copy_from_slice(&name[..n]);
                 Ok(info)
             }
+            FsImpl::Nt(fs) => {
+                let e = fs.lookup(dir, name)?.ok_or(Error::NotFound)?;
+                Ok(fill_entry_ntfs(&e))
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1329,6 +1452,7 @@ pub fn read_at(mount: u8, id: u64, offset: u64, out: &mut [u8]) -> Result<usize,
             }
             FsImpl::Ffs2(fs) => fs.read_at(id, offset, out),
             FsImpl::Ext(fs) => fs.read_at(ext4_id(id)?, offset, out).map_err(Error::from),
+            FsImpl::Nt(fs) => fs.read_at(id, offset, out).map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1358,7 +1482,7 @@ pub fn read_link(mount: u8, id: u64, out: &mut [u8]) -> Result<usize, Error> {
                 }
                 fs.read_link(ext4_id(id)?, out).map_err(Error::from)
             }
-            FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) | FsImpl::Nt(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1387,6 +1511,7 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
                 fs.truncate(ext4_id(id)?, 0)?;
                 fs.write_at(ext4_id(id)?, 0, data)?;
             }
+            FsImpl::Nt(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1430,6 +1555,7 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
                 fs.write_at(from_fat_id(id), offset, data)?;
                 fs.sync()?;
             }
+            FsImpl::Nt(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1453,6 +1579,7 @@ pub fn truncate_file(mount: u8, id: u64, size: u64) -> Result<(), Error> {
                 fs.truncate_to(from_fat_id(id), size)?;
                 fs.sync()?;
             }
+            FsImpl::Nt(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1574,6 +1701,7 @@ pub fn create_entry(
                     .map_err(Error::from)?;
                 Ok(id.0 as u64)
             }
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1610,6 +1738,7 @@ pub fn create_symlink(
                 let _ = mode;
                 Ok(id.0 as u64)
             }
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1637,6 +1766,7 @@ pub fn hard_link(
             FsImpl::Ext(fs) => fs
                 .link(ext4_id(dst_parent)?, dst_name, ext4_id(src_id)?)
                 .map_err(Error::from),
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1660,6 +1790,7 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
             FsImpl::Ext(fs) => fs
                 .set_meta(ext4_id(id)?, mode, uid, gid)
                 .map_err(Error::from),
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1689,7 +1820,8 @@ pub fn xattr_get(
             FsImpl::Fat(_) => Err(Error::Unsupported),
             // ext2/3/4 xattrs live in inode/file-ACL blocks this driver does
             // not decode; reading them would be a guess, so report absent.
-            FsImpl::Ext(_) => Ok(None),
+            // NTFS security descriptors are not mapped to xattrs either.
+            FsImpl::Ext(_) | FsImpl::Nt(_) => Ok(None),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1730,7 +1862,7 @@ where
                 Ok(n)
             }
             FsImpl::Fat(_) => Err(Error::Unsupported),
-            FsImpl::Ext(_) => Ok(0),
+            FsImpl::Ext(_) | FsImpl::Nt(_) => Ok(0),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1759,8 +1891,9 @@ pub fn xattr_set(
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
             // ext4 xattrs are stored in inode/file-ACL blocks this driver
-            // does not encode; a setxattr must say so, not pretend.
-            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
+            // does not encode; a setxattr must say so, not pretend.  NTFS has
+            // no xattr mapping in this driver either.
+            FsImpl::Fat(_) | FsImpl::Ext(_) | FsImpl::Nt(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1779,7 +1912,7 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
-            FsImpl::Fat(_) | FsImpl::Ext(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) | FsImpl::Ext(_) | FsImpl::Nt(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1828,6 +1961,7 @@ pub fn set_times(
                 let mt = mtime.resolve(now).map(|s| s.min(u32::MAX as u64) as u32);
                 fs.set_times(ext4_id(id)?, a, mt).map_err(Error::from)
             }
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1862,6 +1996,7 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                     None => return Err(Error::NotFound),
                 }
             }
+            FsImpl::Nt(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1906,6 +2041,7 @@ pub fn rename(
                     dst_name,
                 )
                 .map_err(Error::from)?,
+            FsImpl::Nt(_) => return Err(Error::ReadOnly),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1958,6 +2094,9 @@ where
             FsImpl::Ext(fs) => fs
                 .list(ext4_id(dir)?, |e| cb(&fill_entry_ext(e)))
                 .map_err(Error::from),
+            FsImpl::Nt(fs) => fs
+                .list(dir, &mut |e| cb(&fill_entry_ntfs(e)))
+                .map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1974,6 +2113,7 @@ pub fn dir_is_empty(mount: u8, dir: u64) -> Result<bool, Error> {
             FsImpl::Fat(fs) => fs.dir_is_empty(from_fat_id(dir)).map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.dir_is_empty(dir),
             FsImpl::Ext(fs) => fs.dir_is_empty(ext4_id(dir)?).map_err(Error::from),
+            FsImpl::Nt(fs) => fs.dir_is_empty(dir).map_err(Error::from),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1993,6 +2133,9 @@ pub fn sync(mount: u8) -> Result<(), Error> {
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.sync(),
             FsImpl::Ext(fs) => fs.sync().map_err(Error::from),
+            // Read-only NTFS has nothing to flush; the `!m.rw` early return
+            // above already handles every accepted NTFS mount.
+            FsImpl::Nt(_) => Ok(()),
             FsImpl::None => Err(Error::NotMounted),
         }
     }

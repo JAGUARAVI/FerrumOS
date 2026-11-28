@@ -546,7 +546,7 @@ fn execute(text: &str) {
                 mount_cmd(args[1], args[2], &args[3..n]);
             } else {
                 crate::kprintln!(
-                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ffs2|ext4]"
+                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ffs2|ext4|ntfs]"
                 );
             }
         }
@@ -890,6 +890,7 @@ fn fs_kind_from_name(name: &str) -> Option<crate::mount::FsKind> {
         "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
         "ferrumfs2" | "ffs2" => Some(crate::mount::FsKind::FerrumFs2),
         "ext4" | "ext3" | "ext2" => Some(crate::mount::FsKind::Ext4),
+        "ntfs" | "ntfs3" => Some(crate::mount::FsKind::Ntfs),
         _ => None,
     }
 }
@@ -987,17 +988,31 @@ fn mount_cmd_with(
             return;
         }
     };
+    // Name the read-only policy in the user-visible mount output before the
+    // mount table is touched.  The mount layer repeats the refusal for
+    // Linux `mount(2)` callers; this is the shell's named diagnostic.
+    let ntfs = kind == Some(crate::mount::FsKind::Ntfs)
+        || (kind.is_none()
+            && crate::mount::probe_kind(volume) == Some(crate::mount::FsKind::Ntfs));
+    if ntfs && rw {
+        crate::kprintln!(
+            "mount: ntfs is read-only in this driver (M1): no write path, no $LogFile replay; use 'ro'"
+        );
+        return;
+    }
     match unsafe { crate::vfs::mount_volume(volume, target, kind, rw, snapshot) } {
         Ok(m) => {
             let s = crate::mount::summary(m);
             let kind = s.map(|s| s.kind.name()).unwrap_or("?");
             let ro = s.map(|s| !s.rw).unwrap_or(!rw);
+            let dirty = s.map(|s| s.dirty).unwrap_or(false);
             crate::kprintln!(
-                "mount: {} on {} ({}{})",
+                "mount: {} on {} ({}{}{})",
                 source,
                 target,
                 kind,
-                if ro { ", ro" } else { ", rw" }
+                if ro { ", ro" } else { ", rw" },
+                if dirty { ", dirty" } else { "" }
             );
         }
         Err(crate::mount::Error::NoSpace) => crate::kprintln!("mount: no free mount slots"),

@@ -15,6 +15,7 @@ layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree ar
 | FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
 | FAT12/FAT16 read-only (fixed root, 12/16-bit FAT) | **Implemented**, read-only |
 | ext2/ext3/ext4 read/write (unjournaled subset) | **Implemented**, bounded; journaled/crc16 volumes read-only |
+| NTFS read-only (M1) | **Implemented**, bounded; no write path, no `$LogFile` replay |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
 | Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
 | Writable snapshots, rollback, kernel reflink, preallocation | **Not implemented** |
@@ -148,9 +149,10 @@ or Linux descriptor opened on a mounted file increments the mount reference and 
 `SYS_MOUNT` accepts only flag bit 0 (read-only); any other bit is `EINVAL`. `SYS_MOUNTS` accepts at most 16
 requested entries but the table has 8. `MountInfo` is 112 bytes: `point[64]`, `source[24]`, `kind`, `rw`,
 two pad bytes, `refs`, `free_bytes`, `total_bytes`.  Point strings truncate to 63 bytes and sources to 23.
-Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs, `5` ext2/3/4.
+Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs, `5` ext2/3/4,
+`6` NTFS.
 
-Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2|ext4]`, `mount ffs2
+Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2|ext4|ntfs]`, `mount ffs2
 <source>@<snapshot> <dir> ro`, `umount`, `blk`, `disk`, `df`, `sync`, `ffs2stat`, `ffs2snap
 create|list|delete`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
 `dls`/`dcat`/`dwrite`/`dmkdir`/`drm`.
@@ -657,6 +659,66 @@ volume reaches `ENOSPC` and is cleanly unmounted (`state=clean`), and a journale
 read-write, mounts read-only and stays byte-identical.  Non-claims: no journal replay/commit, no htree
 index maintenance beyond linearizing a depth-0 tree, no xattrs/ACLs, no inline data, no bigalloc, no
 encryption/casefolding, no quotas, no physical-media validation.
+
+## 10b. NTFS (read-only M1)
+
+Windows-formatted disks use NTFS, so FerrumOS has a reader for the on-disk format.  The driver is
+**read-only by construction**: a writable mount request is refused with `EROFS` before a mount-table entry
+exists, every VFS mutator returns `EROFS`, and the driver has no write routine.  It does not replay
+`$LogFile`.  A volume whose `$Volume` `$VOLUME_INFORMATION` dirty flag is set is still mounted read-only,
+but the mount prints `WARNING: volume is dirty` and the shell mount line includes `dirty`; a dirty volume is
+never presented as clean.
+
+| Piece | Supported |
+|---|---|
+| Boot sector | `NTFS    ` OEM name, `0xAA55`, 512-byte logical sectors, power-of-two cluster size, `$MFT`/`$MFTMirr` clusters, signed clusters-per-record/index-buffer, volume serial |
+| MFT records | `FILE` magic, 512-byte update-sequence units, sequence numbers, in-use/directory flags, base-record reference |
+| Attributes | `$STANDARD_INFORMATION`, `$FILE_NAME`, `$DATA` (resident and non-resident), `$INDEX_ROOT`, `$INDEX_ALLOCATION`, `$BITMAP` |
+| Attribute lists | `$ATTRIBUTE_LIST` extension records, including a `$DATA` split across the base and an extension record (merged by `start_vcn`); the fixture also moves `$FILE_NAME` to an extension record (directory names come from the index, so this is extra attribute-list coverage) |
+| Runlists | Variable-length signed LCN deltas, sparse runs (`lcn == None`), partial clusters, initialized-size (valid-data-length) zero fill |
+| Directories | `INDEX_ENTRY`/`FILE_NAME` keys, `INDX` blocks with their own fixups, `$BITMAP` allocation, `$I30` index name, DOS 8.3 alias skipped in `readdir` but accepted by `lookup` |
+| Names | UTF-16LE ↔ UTF-8, the `$UpCase` table for full Unicode case folding; ASCII-only fold if `$UpCase` is unreadable (named on the serial console) |
+| Metadata | Directories `0755`, files `0644`, uid/gid 0; NTFS `$STANDARD_INFORMATION` access/modification/MFT-change times, allocated-size blocks, record hard-link count |
+
+Node keying is `(mount_id, file_id(u64))`, where the id is `(sequence << 48) | MFT record number`; a stale
+sequence is `ENOENT`.  The root is record 5.  `MountInfo.kind` is `6` and `statfs` reports
+`NTFS_SB_MAGIC` (`0x5346544E`) with the real cluster totals and the `$Bitmap` free count.
+
+Auto-detection probes FFS2 first, then NTFS (OEM name + `0xAA55`) before FAT, then the ext4 magic.  The
+probe only identifies the format; the driver re-validates the whole boot sector, `$MFT`, `$Volume` and root
+record at mount.  The Linux ABI maps `ntfs`/`ntfs3` to the same driver; a writable `mount(2)` gets `EROFS`.
+
+Deliberately refused or unsupported, by name:
+
+* Any write path (M1), `$LogFile` replay and `$MFTMirr` recovery.  Dirty volumes are read-only with a
+  diagnostic.
+* Compressed (`0x0001`) and encrypted (`0x4000`) `$DATA` attributes: `stat` still reports the size, but
+  `read` returns `EOPNOTSUPP` rather than returning compressed/encrypted bytes as file data.
+* Alternate data streams: only the unnamed `$DATA` stream is exposed.  Reparse points/symlinks, object ids,
+  quotas, USN, security descriptors and ACLs are not decoded.
+* 4Kn media: the boot sector bytes-per-sector must equal the 512-byte device logical sector; a 4096-byte
+  boot sector is refused by name.
+* `$MFT` attribute lists: record 0's `$DATA` must be wholly in record 0, and the bootstrap read of MFT
+  record 0 assumes its first record is contiguous from the boot sector's `$MFT` cluster.  A volume whose
+  first record is split across non-contiguous runs fails that parse and is refused by name rather than
+  misread.
+* NTFS metadata files (`$MFT`, `$Extend`, `$UpCase`, ...) are hidden from `readdir` and `lookup`; only user
+  files are exposed.  A user file that merely starts with `$` but lacks the NTFS system attribute stays
+  visible.
+* NTFS names whose UTF-8 encoding exceeds the 255-byte VFS name buffer are skipped in `readdir` (never
+  truncated into a different name); lookups of such a name return `ENAMETOOLONG`.
+* The driver is not a Windows ACL mapping and has no physical-media validation.
+
+**Evidence:** `kernel/src/ntfs.rs`, `kernel/src/mount.rs`, `tests/ntfs/ntfs_test.py`,
+`make test-ntfs`.  The gate builds five images with host `mkfs.ntfs`/`ntfs-3g` (64 MiB 4K-cluster main and
+fragmented volumes, a 16 MiB 512-byte-cluster volume, a dirty copy and a 4096-byte-sector image), injects a
+static native probe into the boot image's FFS2 partition, and compares the guest's reads, hashes, names,
+sizes, modes, nlink, times and statfs totals against `ntfscat`/`ntfsls`/`ntfsinfo` and the raw boot sector.
+The fragmented volume's 300-run `$DATA` is split by a non-resident `$ATTRIBUTE_LIST`; the 512-byte-cluster
+volume's 4096-byte `INDX` blocks span eight clusters.  Every mutator must return `EROFS` (-30), a writable
+mount is refused before an entry exists, a second mount is `EBUSY`, a dirty volume mounts read-only with the
+named warning, and a 4Kn-shaped image is refused by name.  The boot image and all fixture SHA-256 values
+must be unchanged after the run.
 
 ## 11. 4Kn storage
 

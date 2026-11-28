@@ -26176,6 +26176,11 @@ fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i6
         b"" | b"auto" | b"none" => Ok(None),
         b"ferrumfs2" | b"ffs2" => Ok(Some(crate::mount::FsKind::FerrumFs2)),
         b"fat32" | b"vfat" | b"fat" => Ok(Some(crate::mount::FsKind::Fat32)),
+        // The Linux ABI names the same drivers the native mount command
+        // exposes.  NTFS is read-only, so `mount -t ntfs ... rw` reaches
+        // `mount::create_flagged` and answers EROFS.
+        b"ext4" | b"ext3" | b"ext2" => Ok(Some(crate::mount::FsKind::Ext4)),
+        b"ntfs" | b"ntfs3" => Ok(Some(crate::mount::FsKind::Ntfs)),
         _ => Err(ENODEV as i64),
     }
 }
