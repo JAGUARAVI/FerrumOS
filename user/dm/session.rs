@@ -30,7 +30,7 @@ fn path_exists(p: &[u8]) -> bool {
 }
 
 fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
-    let prefix: &[u8] = b"/run/ferrum-session-";
+    let prefix: &[u8] = b"/tmp/ferrum-session-";
     let mut n = prefix.len();
     out[..n].copy_from_slice(prefix);
     let mut v = getpid() as u64;
