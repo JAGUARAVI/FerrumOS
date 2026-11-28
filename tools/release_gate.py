@@ -280,7 +280,24 @@ def main() -> int:
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
         f.write("\n")
-    log(f"summary: {summary_path} "
+    # A plain-text companion is what RELEASE-NOTES.md consumes; keeping it
+    # next to the JSON means the notes cannot drift from the machine record.
+    text_path = os.path.join(out, "summary.txt")
+    text = [
+        f"FerrumOS release gate ({summary['profile']} profile)",
+        f"started {summary['started']}  finished {summary['finished']}",
+        f"{summary['passed']} passed, {summary['failed']} failed",
+        "",
+    ]
+    for t in summary["targets"]:
+        status = "PASS" if t["ok"] else "FAIL"
+        text.append(
+            f"{status:4s} {t['name']:20s} make {t['make']:26s} "
+            f"{t['seconds']:8.1f}s  {t['description']}")
+    text += ["", "Machine record: " + os.path.relpath(summary_path, ROOT), ""]
+    with open(text_path, "w") as f:
+        f.write("\n".join(text))
+    log(f"summary: {summary_path} and {text_path} "
         f"({summary['passed']} passed, {summary['failed']} failed)")
     return 0 if not failed else 1
 
