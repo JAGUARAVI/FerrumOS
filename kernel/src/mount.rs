@@ -1422,6 +1422,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
             FsImpl::Exfat(fs) => {
                 let e = fs.stat(from_exfat_id(id)).map_err(Error::from)?;
                 Ok(StatInfo {
+                    dev,
                     id,
                     is_dir: e.is_dir(),
                     size: e.data_length,

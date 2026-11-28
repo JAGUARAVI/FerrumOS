@@ -26934,7 +26934,7 @@ pub(crate) fn proc_sig_masks(pid: u32) -> (u64, u64, u64, u64) {
                 caught |= 1u64 << (sig - 1);
             }
         }
-        (st.pending, st.blocked, ignored, caught)
+        (st.pending, (*t).sig_blocked, ignored, caught)
     }
 }
 
