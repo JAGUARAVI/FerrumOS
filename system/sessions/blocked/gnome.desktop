@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=GNOME
+Comment=GNOME Shell (not ported: see /usr/share/doc/ferrum/ferrum-gnome-session.txt)
+Exec=/bin/gnome-shell --wayland
+TryExec=/bin/gnome-shell
+Type=Application
+DesktopNames=GNOME

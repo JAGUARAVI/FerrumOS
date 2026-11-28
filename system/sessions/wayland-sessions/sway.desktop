@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Sway
+Comment=Sway 1.9 + wlroots 0.17 on the Linux ABI (nested, pixman software renderer)
+Exec=/disk/bin/de-session-client
+Type=Application
+DesktopNames=Sway
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/sway
+X-Ferrum-Compositor=/disk/bin/sway -c /disk/etc/sway/config
+X-Ferrum-Compositor-Abi=linux
+X-Ferrum-Compositor-Socket=/run/sway/wayland-1
+X-Ferrum-Wayland-Display=/run/sway/wayland-1

@@ -16071,7 +16071,6 @@ fn sys_unlinkat(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if path.starts_with("/dev/shm/") { return 0; }
     if flags & AT_REMOVEDIR != 0 {
         match unsafe { crate::vfs::lookup_nofollow_result(path) } {
             Ok(i) if crate::vfs::is_dir(i) => {}

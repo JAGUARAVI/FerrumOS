@@ -14,14 +14,125 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
-| GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME/KDE/Xfce/Hyprland/Sway/Weston, X11/XWayland | **Not implemented** | No GBM/EGL, layer-shell, session manager, X server or toolkit desktop. |
-| GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
+| Session launcher `/bin/session` | **Implemented M1** | Freedesktop `.desktop` parser for `/usr/share/{wayland-sessions,xsessions}`, list/show/JSON/start, `TryExec` availability, session compositor + client environment, `--no-parent`/`--env`. |
+| Real Sway session | **Implemented (Linux ABI)** | Sway 1.9 / wlroots 0.17 nested in the native compositor over the Wayland backend with the pixman software renderer; no DRM/GBM/EGL/libinput backend, no Xwayland. Gate `make test-de`. |
+| Real Weston session | **Bounded (Linux ABI)** | Weston 13 with the wayland backend, pixman renderer and a statically linked kiosk shell (no `dlopen`); optional package. |
+| GTK session shell | **Implemented** | Real GTK3 top panel, clock, Settings dialog and a drawing client inside Sway/Weston; QMP pixels and injected input. Not GNOME Shell. |
+| GNOME / KDE / Xfce / Hyprland, X11/XWayland | **Not implemented** | GNOME Shell needs Mutter/Clutter + EGL/GBM + session services; Hyprland needs Aquamarine + DRM/GBM/EGL; there is no X server or Xwayland. Their session packages install honest unavailable descriptors and gap documents. |
+| GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor and both third-party compositors use CPU/pixman; kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
-Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
-`test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
-`test-wayland-native`, `test-wayland-clipboard`, `test-gtk`, `test-gui`,
-`test-gui-uefi`.
+Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `user/programs/session.rs`,
+`tests/desktop/`, `tests/desktop/de_session_test.py`, `tests/desktop/de_packages.py`,
+`Makefile` targets `test-gui-shell`, `test-desktop`, `test-browser-desktop`,
+`test-wayland`, `test-wayland-native`, `test-wayland-clipboard`, `test-gtk`,
+`test-de`, `test-gui`, `test-gui-uefi`.
+
+## Sessions and display-manager foundation
+
+`/bin/session` is a freestanding native program (`user/programs/session.rs`,
+native ABI only) that parses the same directories GDM and SDDM use:
+
+```
+/usr/share/wayland-sessions/*.desktop
+/usr/share/xsessions/*.desktop
+/disk/usr/share/wayland-sessions/*.desktop
+/disk/usr/share/xsessions/*.desktop
+```
+
+`session list [--all] [--verbose] [--json] [--dir DIR]` prints one
+`SESSION id=... name="..." type=wayland available=yes|no reason=... exec="..."
+file=...` line per entry; `--json` emits an array for a display-manager UI.
+`session show ID` prints the parsed fields and Exec tokens.  `session start ID`
+starts the selected session and waits for it:
+
+* the Desktop Entry parser handles `[Desktop Entry]`, `Name`, `Comment`,
+  `Exec`, `TryExec`, `Type`, `DesktopNames`, `Hidden`, `NoDisplay`, value
+  escapes, quoted Exec words and the `%f/%F/%u/%U/%i/%c/%k/%%` field codes;
+* `TryExec` (or the first Exec word) is resolved against `/bin`, `/disk/bin`,
+  `/usr/bin`, `/disk/usr/bin`; unavailable sessions are listed, not hidden;
+* `X-Ferrum-Abi=native|linux` selects `SYS_SPAWN_EX` or `SYS_SPAWN_LINUX`;
+* `X-Ferrum-Parent-Compositor`, `X-Ferrum-Compositor`,
+  `X-Ferrum-*-Socket`, `X-Ferrum-Runtime-Dir` and
+  `X-Ferrum-Wayland-Display` let a session declare the native display server,
+  a nested compositor and the client display;
+* `--no-parent` uses an already-running display server; `--env K=V` overrides
+  the session environment; `--dry-run` prints it without starting anything.
+
+The launcher sets `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`,
+`XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `HOME`, `PATH`,
+`LD_LIBRARY_PATH`, `XKB_CONFIG_ROOT`, fontconfig, GSettings, GTK and GDK
+variables, and creates the `/tmp/{home,cache,config,share,xdg}` client
+directories.  A Linux compositor/client is started through the static
+`/bin/de-launch` shim, which `execve`s the dynamic program; this keeps the
+tested static native→Linux spawn path and the ordinary Linux `execve` path
+separate.  The launcher does not authenticate a user, does not allocate a
+VT/logind session and does not run a greeter; it is the session-list/start
+half a display manager builds on, not GDM/SDDM themselves.
+
+`session selftest` is a host-independent parser fixture check.  The full gate
+is `make test-de` (`tests/desktop/de_session_test.py`).
+
+## Third-party compositors through the Linux ABI
+
+The native compositor is a Wayland **server**; a real third-party compositor
+can run as its **client** using the Wayland nested backend.  This is the
+software path: wlroots/Sway and Weston create their own outputs, render with
+pixman and submit `wl_shm` buffers, so no GBM/EGL/DRM-master/libinput backend
+is required.  Input still originates from evdev through the native
+compositor's `wl_seat`; the chain is evdev -> native compositor -> nested
+compositor -> toolkit client.
+
+| Piece | Status |
+|---|---|
+| Sway 1.9 / wlroots 0.17 (Linux ABI) | **Implemented**: `WLR_BACKENDS=wayland`, `WLR_RENDERER=pixman`, `xwayland disable`; the gate maps a `wlroots - WL-1` output and a GTK3 client. |
+| Weston 13 (Linux ABI) | **Bounded**: wayland backend + pixman + statically linked kiosk shell; built from the patched source with `BUILD_WAYLAND_COMPOSITOR` static registration. |
+| `wl_output` v4 | **Implemented**: geometry/mode/scale/name/description/done, with version-gated events; v1 clients no longer receive v2 events (found by Weston's nested backend). |
+| POSIX `shm_open` / `/dev/shm` | **Implemented**: `/dev/shm` is a writable memfs directory created before devtmpfs marks `/dev`; wlroots' keymap and swapchain allocation use it. |
+| Xwayland | **Absent**: no X server, no Xwayland binary; Sway starts with `xwayland disable`. |
+| DRM/GBM/EGL/libinput compositor backend | **Absent**: no GBM/EGL/GLES, DRM atomic modesetting/planes/vblank, libinput/udev/seatd or logind handoff. |
+
+The Sway session file uses `/disk/bin/sway -c /disk/etc/sway/config` and
+`/disk/bin/de-session-client`; the Weston session uses the statically linked
+`--shell=kiosk`.  Both are `.fpkg` packages with their runtime closures.
+
+## GTK session and the GNOME gap
+
+`tests/desktop/de_session_client.c` is a real GTK3 session shell: a 44 px top
+panel, a clock, a Settings dialog and a drawing area with two large colour
+quadrants and a white band.  It logs `DE-SESSION-INIT-OK`,
+`DE-SESSION-MAP-OK`, `DE-SESSION-DRAW-OK`, `DE-SESSION-KEY`,
+`DE-SESSION-BUTTON` and `DE-SESSION-EXIT`, and toggles its palette on `c`.
+The gate starts it inside Sway, injects a QMP tablet click and `a`/`c` keys,
+and checks the red/yellow/white QMP pixels after the toggle.  It is a GTK
+session, not a GNOME session: there is no Mutter/Clutter, GNOME Shell,
+gnome-session, GSettings daemon, portal, accessibility bus, PAM/logind or
+Wayland layer-shell.
+
+`ferrum-gnome-session` and `ferrum-hyprland` are **honest blocker packages**:
+they install a session descriptor whose `TryExec` cannot resolve and a
+`/usr/share/doc/ferrum/*.txt` naming the missing layers.  `session list`
+reports them `available=no reason=tryexec`; `session start` returns
+`SESSION-UNAVAILABLE` and does not pretend to run them.
+
+## Desktop packaging
+
+`tests/desktop/de_packages.py` builds a `.fpkg` v1 repository with
+`tools/mkpkg.py` and `tools/mkpkgindex.py`:
+
+| Package | Contents |
+|---|---|
+| `ferrum-session` | `/bin/session`, `/bin/wayland-native`, `/bin/de-launch`, native desktop session descriptor. |
+| `ferrum-sway` | Sway + runtime closure, minimal xkb-data, `/etc/sway/config`, `sway.desktop`; depends on `ferrum-session` and `ferrum-gtk-session`. |
+| `ferrum-gtk-session` | GTK3 session client + GTK3 runtime closure, `ferrum-gtk.desktop`; depends on `ferrum-session`. |
+| `ferrum-gnome-session` | GNOME blocker descriptor + gap document; depends on `ferrum-sway`. |
+| `ferrum-hyprland` | Hyprland blocker descriptor + gap document. |
+
+`pkg install NAME` resolves canonical `<name>-<version>-x86_64.fpkg` files in
+`/disk/var/lib/pkg/repo` (or `/disk/repo`), installs missing dependencies
+recursively from the same repository, and then installs the named package.
+`index.json` is generated by `tools/mkpkgindex.py`; it is integrity metadata,
+not a signature.  The repository has no network fetch, signing, compression
+or version constraints.
 
 ## Two desktop paths
 
@@ -830,6 +941,7 @@ FFS2 image; the default image does not contain `wayland`, `wayland-native` or
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 make test-gui-shell        # shipped image + typed `gui` + QMP desktop pixels
 make test-desktop          # native shell + native compositor, BIOS q35
+make test-de               # .fpkg session install + Sway + GTK3, BIOS q35
 make test-wayland-native   # native compositor + native/libwayland clients
 make test-wayland-tiling   # opt-in tiling mode + three clients + browser
 make test-gui              # framebuffer desktop, BIOS
@@ -864,6 +976,7 @@ and exits 0. The no-DRM boot uses this mode.
 |---|---|---|
 | `make test-gui-shell` | BIOS q35, **firmware VGA / no virtio-gpu**, shipped image, typed `gui` | `gui` starts compositor+desktop; `/run/wayland-0` bound; `scanout=fb`; `DESKTOP-READY`; mapped toplevel; QMP bar/pill/dock pixels; `gui --tiling` master/stack layout + tile-sized configure. |
 | `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; wheel/PageUp scrollback with a painted `SCROLL n/m` indicator and input snap-live; no-DRM firmware-framebuffer presentation. |
+| `make test-de` | BIOS q35, virtio-gpu + virtio-tablet, `.fpkg` repo install, native compositor + Sway + GTK3 session | `pkg install ferrum-session`/`ferrum-sway` (dependency resolution), `.desktop` list/JSON, Sway output + GTK3 client mapped, QMP pointer/key input and red/yellow/white pixels after `c`, clean `q` exit, GNOME/Hyprland descriptors unavailable with exact gap docs. |
 | `make test-settings-gui` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | `Super+,`/launcher Settings; four panes and title; hostname Apply then store; invalid hostname/IP rejection; DHCP/static and Revert; live Ember top-bar pixel; Esc/Meta+W close; CLI store/live read-back. |
 | `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + initrd `/bin/browser` | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; all 26 letters as raw evdev with correct characters; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
@@ -900,8 +1013,11 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   Protocol bits do not imply desktop parity: subsurfaces, popups, viewporter
   and fractional scale exist, and GTK3/GTK4 hello windows run, but there is no
   toolkit shell, portal, IME, accessibility or multi-output.
-* No X11/XWayland, GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay,
-  or GTK/Qt desktop session, portal, settings daemon or accessibility bus.
+* No X11/XWayland, GNOME Shell, KDE, Xfce or Hyprland.  Sway 1.9 and Weston
+  13 run only as **nested** compositors through the Linux ABI (wayland
+  backend, pixman, `wl_shm`); there is no DRM/GBM/EGL/libinput compositor
+  backend, no linux-dmabuf, no Xwayland, no portal, settings daemon or
+  accessibility bus.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers greeter -> PAM -> kernel session -> logind -> desktop ->
   logout, with an opt-in `/disk/etc/ferrum/dm.enabled` boot service and the
@@ -911,6 +1027,10 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   lock screen, VT switching, X11, remote login, multi-session chooser or
   compositor peer-credential sandbox.  The AF_UNIX socket path is the only
   Wayland access boundary.
+* The session launcher/parser and `.fpkg` packages exist; the DM can list and
+  start the packaged sessions through `session`.  The compositor does not
+  authenticate clients; the AF_UNIX socket path is the only access boundary
+  (no peer-credential policy or sandbox).
 * The shell is one process; its taskbar and workspaces manage only its own
   toplevels. Raise/restore are unmap/remap, not `xdg_activation`. The
   panel/dock are not layer-shell, so windows can cover them (no strut).

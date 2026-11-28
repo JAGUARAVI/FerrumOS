@@ -148,7 +148,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-de
 
 # ---- primary targets -----------------------------------------------------
 
@@ -867,6 +867,13 @@ test-wayland-tiling: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_E
 test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
+
+# Session/DE gate: installs .fpkg packages, lists wayland/xsessions, starts a
+# real Sway + GTK3 session nested in the native compositor, proves QMP pixels
+# and input, and shows GNOME/Hyprland's exact missing layers.
+test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
+	@set -eu; python3 tests/desktop/de_session_test.py
 
 # The user's headline path: boot the shipped image to a text console, type
 # `gui`, and get the desktop on the screen.  test-desktop spawns the pair from
@@ -1809,6 +1816,7 @@ help:
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-de       .fpkg session/DE install + Sway/GTK3 session (BIOS)"
 	@echo "  make test-gui-shell  boot shipped image, type gui, require desktop pixels (BIOS)"
 	@echo "  make test-console-drm  console text on the virtio-gpu scanout + gui handoff (BIOS)"
 	@echo "  make test-uptime   panel + Settings uptime vs the kernel clock (BIOS)"
