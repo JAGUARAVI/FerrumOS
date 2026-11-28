@@ -771,8 +771,10 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         }
     }
     if !session.runtime_dir.is_empty() {
-        let _ = mkdir(session.runtime_dir.as_bytes());
-        let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+        let mr = mkdir(session.runtime_dir.as_bytes());
+        let cr = chmod(session.runtime_dir.as_bytes(), 0o700);
+        println!("SESSION-RUNTIME-DIR path={} mkdir={} chmod={}",
+                 session.runtime_dir, Dec(mr as i64), Dec(cr as i64));
     }
     let has_compositor = !no_compositor && !session.compositor.is_empty();
     let display = if has_compositor {
