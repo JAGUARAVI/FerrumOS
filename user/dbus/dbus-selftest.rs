@@ -940,11 +940,48 @@ fn main_selftest(addr: &[u8]) -> ! {
         rm.kind == wire::TYPE_ERROR
             && rm.error_name.as_deref() == Some("org.freedesktop.DBus.Error.MatchRuleNotFound"),
     );
+    let arg_rule_text =
+        "type='signal',interface='org.ferrum.Selftest',member='ArgPing',arg0='x'";
+    let arg_rule = bus_call(
+        &mut b,
+        "AddMatch",
+        "s",
+        &[Value::String(arg_rule_text.to_string())],
+    )
+    .unwrap_or_else(|e| {
+        println!("DBUS-TEST-FAIL add-arg0 {}", e);
+        exit(1)
+    });
+    t.check("add-arg0-match-accepted", arg_rule.kind == wire::TYPE_RETURN);
+    a.emit(
+        "/test",
+        "org.ferrum.Selftest",
+        "ArgPing",
+        "s",
+        &[Value::String("x".to_string())],
+    )
+    .unwrap_or(());
+    t.check(
+        "arg0-match-delivers",
+        recv_signal_body(&mut b, "ArgPing", 2000).as_deref() == Some("x"),
+    );
+    a.emit(
+        "/test",
+        "org.ferrum.Selftest",
+        "ArgPing",
+        "s",
+        &[Value::String("y".to_string())],
+    )
+    .unwrap_or(());
+    t.check(
+        "arg0-nonmatching-filtered",
+        recv_signal(&mut b, "ArgPing", 400).is_none(),
+    );
     let bad = bus_call(
         &mut b,
         "AddMatch",
         "s",
-        &[Value::String("arg0='x'".to_string())],
+        &[Value::String("bogus='x'".to_string())],
     )
     .unwrap_or_else(|e| {
         println!("DBUS-TEST-FAIL add-unsupported {}", e);
@@ -954,6 +991,7 @@ fn main_selftest(addr: &[u8]) -> ! {
         "add-unsupported-match-key-rejected",
         bad.kind == wire::TYPE_ERROR,
     );
+    b.remove_match(arg_rule_text).unwrap_or(());
 
     // sender well-known filter
     let sigsrc = "org.ferrum.SigSrc";
