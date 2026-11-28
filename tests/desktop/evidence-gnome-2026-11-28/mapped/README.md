@@ -76,6 +76,29 @@ full gate pass. The gate now runs `eglprobe` before the shell (an earlier EGL
 client is required on these hosts) and no longer runs the inline SHM probe,
 which perturbed Xwayland's rootless state before the shell.
 
+### Reproducibility follow-up (same day, jaguar KVM)
+
+Repeated full-gate runs on this image (including a run with the image on
+`/dev/shm`, no snapshot overlay, and the `/disk` copy of `libmutter-14.so.0`
+verified byte-identical to the stager's patched file) reached `EGLPROBE-DONE`
+and then the shell entered the Clutter frame-clock warning loop:
+
+```
+(gnome-shell:7): Clutter-WARNING **: ... clutter-frame-clock.c:1146:
+clutter_frame_clock_dispatch: code should not be reached
+```
+
+One 10-minute live probe logged 327,548 such warnings and no `WAYLAND-MAP`.
+The warning is the frame-clock state-machine guard at dispatch entry, not the
+frame-result switch. The one-site `libmutter` patch is therefore not the
+complete fix: the binary still contains a `PENDING_PRESENTED` setter
+(`mov $1,%esi`) at offset `0x1a657c`, and a scratch image patching both
+`0x1a6467` and `0x1a657c` still looped. The mapped frame above is a real run,
+but the automated gate is not yet deterministic. The smallest next step is to
+supply real host-side `_NET_WM_FRAME_DRAWN`/presentation feedback from the X11
+WM (or fix the frame-clock scheduling state) rather than patching the frame
+result. No full gate pass is claimed.
+
 ## Non-claims
 
 This is a nested development session. There is no `gnome-session`, system
