@@ -223,7 +223,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             ExecString { ptr: sessbin.as_ptr() as usize, len: sessbin.len() },
             ExecString { ptr: b"start".as_ptr() as usize, len: 5 },
             ExecString { ptr: session.as_ptr() as usize, len: session.len() },
-            ExecString { ptr: b"--no-compositor".as_ptr() as usize, len: 16 },
+            ExecString { ptr: b"--no-parent".as_ptr() as usize, len: 11 },
+            ExecString { ptr: b"--parent-display".as_ptr() as usize, len: 16 },
+            ExecString { ptr: socket.as_ptr() as usize, len: socket_len },
             ExecString { ptr: b"--inherit-display".as_ptr() as usize, len: 17 },
         ];
         println!(
