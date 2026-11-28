@@ -8,7 +8,7 @@ keep = {
     "README", "ARCHITECTURE", "BUILDING", "SYSCALL_ABI", "LINUX_ABI",
     "FILESYSTEM", "MEMORY", "SMP", "IRQ", "NETWORKING", "DRIVERS",
     "PACKAGING", "GRAPHICS", "DESKTOP", "BROWSER", "COMPAT", "SHELL", "USERLAND",
-    "SECURITY", "PERFORMANCE", "ROADMAP", "TOOLCHAIN",
+    "SECURITY", "PERFORMANCE", "ROADMAP", "TOOLCHAIN", "MEDIA",
     # Preserved from main: the historical agent ledger and the ABI
     # measurement log are deliberately not folded into the scope documents.
     "AGENT_LEDGER", "ABI_PERFORMANCE",

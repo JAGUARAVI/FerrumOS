@@ -2079,7 +2079,7 @@ unsafe fn sys_brk(addr: u64) -> i64 {
 }
 
 unsafe fn sys_uname(ptr: u64, len: usize) -> i64 {
-    let text = b"FerrumOS 0.1 x86_64\n";
+    let text = b"FerrumOS 0.1.3 x86_64\n";
     let n = len.min(text.len());
     let pml4 = (*sched::current()).pml4;
     if user::copy_to_user(pml4, ptr, &text[..n]).is_err() {

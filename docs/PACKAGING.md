@@ -405,15 +405,15 @@ Consequences:
 
 ## 6. Alpha release asset manifest
 
-**Current identity is `0.1.2`, and it is not spelled out by hand anywhere.**
+**Current identity is `0.1.3`, and it is not spelled out by hand anywhere.**
 `tools/alpha_release.py` owns `RELEASE_VERSION` and derives `RELEASE_TAG`,
 `RELEASE_TITLE`, `RELEASE_BASE` and `RELEASE_PREFIX` from it, and every asset
 filename, `.fpkg` manifest version, repo `--base` and default `--tag`/`--title`
-reads those constants.  The `0.1.2` asset names are therefore
-`ferrum-0.1.2-bios.img.xz`, `ferrum-0.1.2-uefi.img.xz`,
-`ferrum-0.1.2-test-desktop-firefox.img.xz`, `ferrum-0.1.2-packages.tar.xz`,
-`ferrum-0.1.2-toolchain.tar.xz`, `ferrum-0.1.2-sdk.tar.xz` and
-`ferrum-0.1.2-host-tools.tar.xz`; there is no `-alpha.N` infix.
+reads those constants.  The `0.1.3` asset names are therefore
+`ferrum-0.1.3-bios.img.xz`, `ferrum-0.1.3-uefi.img.xz`,
+`ferrum-0.1.3-test-desktop-firefox.img.xz`, `ferrum-0.1.3-packages.tar.xz`,
+`ferrum-0.1.3-toolchain.tar.xz`, `ferrum-0.1.3-sdk.tar.xz` and
+`ferrum-0.1.3-host-tools.tar.xz`; there is no `-alpha.N` infix.
 
 Everything in §6.1 and §6.2 below that names a **version in a command** has been
 updated to the current identity.  The measured-size table in §6.2 and the

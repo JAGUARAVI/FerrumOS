@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-label="FerrumOS banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#080b12"/>
+      <stop offset="0.55" stop-color="#0d1320"/>
+      <stop offset="1" stop-color="#101a2b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8fb3ff"/>
+      <stop offset="1" stop-color="#4f7cff"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#1a2942" stroke-width="1"/>
+    </pattern>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="9" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1280" height="380" fill="url(#bg)"/>
+  <rect width="1280" height="380" fill="url(#grid)" opacity="0.55"/>
+    <path d="M0 350 L1280 300" stroke="#22314d" stroke-width="1"/>
+  <rect x="56" y="54" width="46" height="6" rx="3" fill="url(#accent)" filter="url(#glow)"/>
+  <text x="56" y="150" font-family="sans-serif" font-size="64" font-weight="800" fill="#eef3ff">FERRUMOS</text>
+  <text x="60" y="196" font-family="sans-serif" font-size="22" fill="#a9b7cf">A from-scratch x86_64 operating system in Rust.</text>
+  <text x="60" y="228" font-family="sans-serif" font-size="15" fill="#7486a3">Own loaders, kernel, native ABI, filesystem, network, desktop, browser and toolchain - plus a Linux ABI for real ELFs.</text>
+  <g font-family="sans-serif" font-size="12.5" fill="#c7d5ee">
+    <g><rect x="60" y="268" width="126" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="73" y="287">native ABI v2</text></g>
+    <g><rect x="196" y="268" width="120" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="209" y="287">Linux ABI</text></g>
+    <g><rect x="326" y="268" width="104" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="339" y="287">FerrumFS2</text></g>
+    <g><rect x="440" y="268" width="118" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="453" y="287">wl_shm desktop</text></g>
+    <g><rect x="568" y="268" width="140" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="581" y="287">Firefox 160.0.1</text></g>
+    <g><rect x="718" y="268" width="168" height="28" rx="14" fill="#121e33" stroke="#2b4166"/><text x="731" y="287">BIOS + UEFI images</text></g>
+  </g>
+  <g font-family="sans-serif" fill="#5c6f8d" font-size="12">
+    <text x="60" y="330">QEMU is the test machine. Hardware is the target. Every headline claim links to a test, log or QMP capture.</text>
+    <text x="60" y="350">github.com/JAGUARAVI/my-own-os</text>
+  </g>
+  <g transform="translate(980 120)" opacity="0.95">
+    <rect x="0" y="0" width="230" height="150" rx="14" fill="#0b1424" stroke="#2b4166"/>
+    <text x="18" y="30" font-family="monospace" font-size="12" fill="#6f86aa">ferrum:/# run /bin/larp</text>
+    <text x="18" y="54" font-family="monospace" font-size="11" fill="#8fb3ff">L A R P   R E P O R T   v0.1.3</text>
+    <text x="18" y="76" font-family="monospace" font-size="11" fill="#c7d5ee">kernel ....... FerrumOS 0.1.3 x86_64</text>
+    <text x="18" y="94" font-family="monospace" font-size="11" fill="#c7d5ee">ABI .......... v2 syscall</text>
+    <text x="18" y="112" font-family="monospace" font-size="11" fill="#c7d5ee">fabricated ... 0</text>
+    <text x="18" y="134" font-family="monospace" font-size="11" fill="#6fcf97">verdict ...... NOT A LARP</text>
+  </g>
+</svg>

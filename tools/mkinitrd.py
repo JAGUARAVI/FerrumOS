@@ -103,7 +103,7 @@ DEFAULT_MOTD = (
     "Try: hello world, bench, files, spin, crash\n"
     "Desktop: type 'gui' at the shell prompt.\n"
 )
-DEFAULT_VERSION = "FerrumOS 0.1.2 (initrd v1)\n"
+DEFAULT_VERSION = "FerrumOS 0.1.3 (initrd v1)\n"
 DEFAULT_RESOLV = "nameserver 10.0.2.3\n"
 DEFAULT_HOSTS = "127.0.0.1 localhost\n10.0.2.15 ferrum\n"
 DEFAULT_NSSWITCH = "passwd: files\ngroup: files\nhosts: files dns\n"
@@ -115,8 +115,8 @@ DEFAULT_GROUP = "root:x:0:\nferrum:x:1000:\n"
 DEFAULT_OS_RELEASE = (
     'NAME="FerrumOS"\n'
     'ID=ferrumos\n'
-    'VERSION_ID="0.1.2"\n'
-    'PRETTY_NAME="FerrumOS 0.1.2 (x86_64)"\n'
+    'VERSION_ID="0.1.3"\n'
+    'PRETTY_NAME="FerrumOS 0.1.3 (x86_64)"\n'
 )
 DEFAULT_SHELLS = "/bin/sh\n"
 DEFAULT_HOSTNAME = "ferrum\n"

@@ -8,12 +8,12 @@ packages images that already exist or that it can build with `make`.
 
 Default output (build/release/<tag>/):
 
-  ferrum-0.1.2-bios.img.xz
-  ferrum-0.1.2-uefi.img.xz
-  ferrum-0.1.2-test-desktop.img.xz
-  ferrum-0.1.2-test-firefox-160.0.1.img.xz
-  ferrum-0.1.2-packages.tar.xz        (when --packages is supplied)
-  ferrum-0.1.2-host-tools.tar.xz
+  ferrum-0.1.3-bios.img.xz
+  ferrum-0.1.3-uefi.img.xz
+  ferrum-0.1.3-test-desktop.img.xz
+  ferrum-0.1.3-test-firefox-160.0.1.img.xz
+  ferrum-0.1.3-packages.tar.xz        (when --packages is supplied)
+  ferrum-0.1.3-host-tools.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
@@ -63,9 +63,9 @@ FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
 # version, repo base and default tag derives from these two strings; before
 # this they were spelled out by hand in ~20 places and a bump could silently
 # leave stale ones behind (the 0.1.0 -> 0.1.1 bump hit exactly that).
-RELEASE_VERSION = "0.1.2"
+RELEASE_VERSION = "0.1.3"
 RELEASE_TAG = f"v{RELEASE_VERSION}"
-RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — QEMU testing release"
+RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — first public alpha"
 RELEASE_BASE = f"ferrum-{RELEASE_VERSION}"
 RELEASE_PREFIX = f"ferrum-{RELEASE_VERSION}-"
 
@@ -613,16 +613,21 @@ def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> Non
 def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
                 tests: str | None, commit: str) -> None:
     lines = [
-        f"# FerrumOS {tag} — QEMU testing release",
+        f"# FerrumOS {tag} — first public alpha",
         "",
         f"Source commit: `{commit}`.",
         "",
-        "This is the first **testing** alpha of FerrumOS, a from-scratch x86_64",
+        "This is the **first public alpha** of FerrumOS, a from-scratch x86_64",
         "operating system. It boots under QEMU BIOS and UEFI with a native",
         "freestanding userland, the native ABI, a Linux ABI compatibility layer,",
         "a native Wayland desktop/compositor, a native browser and a native",
         "package manager. It is not a Linux distribution and does not use a Linux",
         "VM.",
+        "",
+        "The repository is public for the first time with this release. The",
+        "README, media provenance, performance charts and `/bin/larp` are part of",
+        "the release, not an afterthought: a headline claim should have a gate,",
+        "a log or a QMP capture behind it.",
         "",
         "## Assets",
         "",
@@ -638,6 +643,26 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "rules).  Download one; you do not need both.",
     ]
     lines += [
+        "",
+        "## New in 0.1.3",
+        "",
+        "- **Typed SDDM-class greeter** with an installed-session chooser:",
+        "  greeter -> PAM (Argon2id shadow) -> kernel/logind session -> desktop ->",
+        "  logout.  Gate: `make test-dm`, `make test-dm-sddm`, `make test-pam`.",
+        "- **Real GNOME Shell 46 / Mutter 46.2** runs nested on the native",
+        "  compositor through Xwayland 24.1.6 with QMP-evidenced pixels.  This is",
+        "  a nested partial session, not a GNOME desktop product.",
+        "- **In-guest native C/C++**: Clang/LLVM 18, GNU binutils 2.42, the musl",
+        "  runtime, `ferrum-cc`/`ferrum-c++` and TLS-aware linking.  Gates:",
+        "  `make test-toolchain`, `make test-sdk-full`.",
+        "- **FerrumFS2 free/refcount/checksum fix** (`6be4deee`) and the Firefox",
+        "  network-window gate: HTTP 200, 302 -> trusted HTTPS 200, rejected",
+        "  certificate page, sandboxed e10s content.",
+        "- **`/bin/larp`**: a deterministic report of live kernel facts with a",
+        "  cyberpunk tone and `fabricated_metrics: 0`.  Gate: `make test-larp`.",
+        "- **Public-repo media**: `docs/MEDIA.md` records the run and command for",
+        "  every image; `tools/perf_chart.py` regenerates the performance SVGs",
+        "  from `docs/media/perf/perf-data.csv`.",
         "",
         "## What is in this build",
         "",
@@ -682,17 +707,17 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "  dirty-volume warning) and exFAT read/write M1, both checked against",
         "  host `ntfs-3g`/`exfatprogs` oracles.",
         "- The Firefox asset is a **test image**: the real Firefox 160.0.1",
-        "  binary through the Linux ABI in a non-headless Wayland window. Both",
-        "  the about:blank window and the local `file:///disk/window-page.html`",
-        "  page open real xdg_toplevels and run Firefox's Linux content sandbox",
-        "  at level 3 (seccomp-bpf + broker; live `Seccomp: 2`/",
-        "  `NoNewPrivs: 1`, e10s enabled). The page gate verifies the large",
-        "  red/green/blue blocks and the white band from QMP pixels in a real",
-        "  `file:// Content` process. The page-cache reclaim fix (`mmapfix`)",
-        "  keeps a fresh MAP_SHARED fault alive instead of SIGSEGV. The launch",
-        "  race and network/TLS pages are separate gates; GPU sandbox/process",
-        "  remain disabled. It is not Firefox render/network/Zen parity and",
-        "  not part of the base image.",
+        "  binary through the Linux ABI in a non-headless Wayland window.  The",
+        "  about:blank window runs the Linux content sandbox at level 3",
+        "  (`Seccomp: 2`, `NoNewPrivs: 1`).  The local",
+        "  `file:///disk/window-page.html` stage paints its three-colour fixture",
+        "  through the explicit single-process render fallback; it makes no",
+        "  e10s/sandbox claim.  The network-window gate uses a loopback HTTP",
+        "  server and a test CA: HTTP 200, 302 -> trusted HTTPS 200, and a",
+        "  rejected-certificate page with no plaintext request on the bad",
+        "  listener.  There is **no YouTube or general external-site claim**, no",
+        "  guest NSS SQL-open claim, no input/IME claim and no Zen claim.  GPU",
+        "  sandbox/process remain disabled.  The asset is not the lean base image.",
         "",
         "## Evidence and limits",
         "",
@@ -711,7 +736,12 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "e1000e has one shared MSI-X notification vector and IPv4 TCP/UDP checksum",
         "offload only, with no per-queue/TSO/RSS/IPv6-offload claim; no",
         "DRM-atomic/vblank/layer-shell; Mesa is softpipe (no hardware GPU);",
-        "no Linux/Firefox parity.",
+        "no Linux/Firefox parity;",
+        "Hyprland is not available (GBM/EGL/dmabuf and DRM paths are missing),",
+        "and no Hyprland screenshot is published; GNOME Shell is a nested partial",
+        "session, not a GNOME desktop product; the Firefox local page uses the",
+        "single-process fallback and no YouTube/external-site Firefox page is",
+        "claimed; no physical-hardware validation.",
         "",
         "### Firefox local-page rendering",
         "",
@@ -781,7 +811,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "## In-guest toolchain",
         "",
-        "`ferrum-0.1.2-toolchain.tar.xz` contains `boot.img`, `ffs2.img`,",
+        f"`{RELEASE_PREFIX}toolchain.tar.xz` contains `boot.img`, `ffs2.img`,",
         "`node.img` and a README.  The boot image uses a no-D-Bus initrd so the",
         "Node support volume can mount at `/usr`.  Attach `ffs2.img` and",
         "`node.img` as separate AHCI disks, then at the shell:",
@@ -801,7 +831,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "## Native SDK",
         "",
-        "`ferrum-0.1.2-sdk.tar.xz` is relocatable: `ferrum-cc`, `ferrum-c++`,",
+        f"`{RELEASE_PREFIX}sdk.tar.xz` is relocatable: `ferrum-cc`, `ferrum-c++`,",
         "`ferrum-rustc`, `sysroot/`, the musl/libc++ runtime and `elfguard.py`.",
         "Every output is a static native FerrumOS `ET_EXEC` at `0x10000400000`",
         "with no interpreter, no shared libraries and no Linux syscall.  See",
@@ -809,7 +839,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "## Packages",
         "",
-        "`ferrum-0.1.2-packages.tar.xz` is the unsigned local `.fpkg` repository",
+        "`ferrum-0.1.3-packages.tar.xz` is the unsigned local `.fpkg` repository",
         "(index plus SHA-256 sidecars).  `pkg repo add`, `pkg search` and",
         "`pkg install` consume it; the repository is local and trusted, not a",
         "signature/HTTPS distribution channel.  See `docs/PACKAGING.md`.",

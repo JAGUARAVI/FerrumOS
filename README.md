@@ -1,237 +1,613 @@
-# FerrumOS
+<p align="center">
+  <img src="docs/media/hero.svg" alt="FerrumOS — a from-scratch x86_64 operating system in Rust" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/JAGUARAVI/my-own-os/releases/tag/v0.1.3"><img alt="release" src="https://img.shields.io/github/v/release/JAGUARAVI/my-own-os?include_prereleases&label=release&color=4f7cff"></a>
+  <img alt="platform" src="https://img.shields.io/badge/platform-x86__64%20BIOS%20%2B%20UEFI-4f7cff">
+  <img alt="kernel" src="https://img.shields.io/badge/kernel-monolithic%20Rust-4f7cff">
+  <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e">
+  <a href="docs/MEDIA.md"><img alt="evidence" src="https://img.shields.io/badge/evidence-media%20%2B%20logs-8a5cf6"></a>
+</p>
+
+<h3 align="center">Own loaders. Own kernel. Own ABI. Own filesystem. Own desktop. Own browser. Real Linux binaries too.</h3>
 
 FerrumOS is a monolithic x86_64 operating system written from scratch in Rust.
-It has its own BIOS and UEFI loaders, kernel, native system-call ABI, VFS and
-FerrumFS2 filesystem, network stack, drivers, desktop, Wayland compositor,
-browser and userland. A separate Linux x86_64 ABI layer runs real Linux ELFs,
-including dynamic and PIE glibc binaries through an in-tree `ld.so`.
+It has its own BIOS and UEFI loaders, kernel, native system-call ABI, virtual
+filesystem, FerrumFS2 filesystem, network stack, drivers, display manager,
+Wayland compositor, desktop, browser and userland. A separate Linux x86_64 ABI
+layer runs unmodified Linux ELFs, including glibc, pthreads, GTK, Xwayland,
+GNOME Shell and the real Mozilla Firefox 160.0.1 binary.
 
 It is **not** a Linux distribution: there is no Linux kernel, GRUB, gnu-efi,
-libc in the kernel or third-party kernel crate. QEMU is the test machine; the
-target is real x86_64 hardware. No physical-hardware claim is made beyond the
-firmware boot paths.
+libc in the kernel or third-party kernel crate. QEMU is the test machine; real
+x86_64 hardware is the target. This alpha makes no physical-hardware claim
+beyond the validated firmware paths.
 
-![FerrumOS desktop](docs/screenshot-desktop.png)
+> **The 0.1.3 rule:** every headline claim below links to a test target, a
+> committed log, a QMP capture or a raw measurement. If we could not run it,
+> we say so. There is a whole section about this: [Is this a LARP?](#is-this-a-larp)
 
-*The native desktop shell on the minimal `wl_shm`/xdg-shell compositor:
-panel, launcher, taskbar, live terminal and application windows. Captured by
-`make test-desktop`. See [docs/DESKTOP.md](docs/DESKTOP.md).*
+---
 
-## What works
+## Why FerrumOS?
 
-| Area | State |
+Most "from scratch" OS projects stop at a serial shell. FerrumOS is trying to be
+a general-purpose system you could actually live in, while keeping the
+from-scratch path honest:
+
+- **Two real ABIs, one kernel.** Native code uses `syscall` ABI v2 (with the
+  legacy `int 0x80` entry preserved). Linux binaries use `syscall`/`sysret`,
+  a private PML4 and an in-tree `ld.so`. Both are gated, and neither is a
+  userspace emulator.
+- **A filesystem with COW metadata, snapshots and a crash matrix.** FerrumFS2
+  is the persistent `/disk` format. `fsck.ffs2`, host-side readers/writers and
+  a power-cut test matrix live in the tree.
+- **A real graphical stack.** Native toolkit, compositor, display manager,
+  Settings app and a browser with its own DOM/CSS/Boa engine. Not a framebuffer
+  demo with one rectangle.
+- **Real Linux software, not reimplementations.** Firefox 160.0.1, GTK3/GTK4,
+  Xwayland and GNOME Shell 46 execute as Linux binaries through the Linux ABI.
+- **The native ABI is measured against Linux on the same workload.** The
+  benchmarks and their raw result directories are in the repo. Where Linux
+  wins, the README says so.
+- **The evidence is part of the product.** Every media file has a provenance
+  entry in [docs/MEDIA.md](docs/MEDIA.md); every performance chart names its
+  CSV row and source directory.
+
+---
+
+## Gallery
+
+| | |
 |---|---|
-| Boot | BIOS MBR + stage2 and UEFI `BOOTX64.EFI` produce the same 128-byte handoff for a kernel linked at physical `0x01000000` (16 MiB) with a 64 MiB image+stack bound. |
-| Kernel | Monolithic SMP kernel, 4 CPUs tested; buddy PMM (orders 0–24, per-CPU caches, 64 GiB design ceiling), slab heap, preemptive scheduler, GDT/IDT/TSS, LAPIC/PIT, ACPI. |
-| Native ABI | `syscall` v2 (preferred) and `int 0x80` v1; numbers 0–82 (66 retired); vDSO v3 clock/identity page, batched `readv`/`writev`, registered poll sets. |
-| Linux ABI | `syscall`/`sysret`, private PML4; static, dynamic and PIE glibc, in-tree `ld.so`, pthreads/futex/TLS, fork/exec/wait4/signals, demand-paged anonymous memory, COW fork, page cache, `/proc` and `/sys`, seccomp, io_uring, namespaces, PTY job control, bounded ASLR, QuickJS/Boa. |
-| Storage | FerrumFS2 is the persistent `/disk` filesystem: COW metadata, crash-tested writes, snapshots, xattrs/ACLs, 300 MiB file test; ATA, AHCI, NVMe and virtio-blk; MBR/GPT including backup recovery; 512-byte and 4Kn sectors. |
-| Networking | e1000 and virtio-net; ARP, IPv4, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; IPv4 UDP/ICMP fragmentation and bounded reassembly; IPv6 loopback/link-local with NDP/SLAAC and a bounded external slirp path; native and Linux sockets; read-only netlink route dumps. |
-| USB and input | xHCI HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x SuperSpeed ports, BOT/SCSI storage and hotplug; PS/2 and virtio-tablet input. |
-| Graphics/audio | Framebuffer console; virtio-gpu KMS, dumb buffers, GEM/PRIME, virgl clear; bounded Vulkan loader/ICD probe; Intel HDA playback with a small software mixer. |
-| Desktop | Native Rust toolkit and shell on a bounded Wayland `wl_shm`/xdg-shell compositor, with a real `libwayland-client` proof; native D-Bus broker; clipboard. Not GNOME/KDE/Hyprland parity. |
-| Browser | In-tree native-ABI browser with its own DOM, HTML/CSS engine and JS interpreter; rustls HTTPS, HTTP/2/HPACK, PNG. Blitz is a separate headless Linux-ABI reference renderer, not linked into the browser. |
-| Fonts | Spleen 8x16 CP437 bitmap for the kernel console and native renderers (BSD-2-Clause); DejaVu/Noto/Droid scalable families staged under `/disk/fonts` with fontconfig aliases for GTK/Firefox. |
-| Shell/userland | Native `sh` with pipelines, redirection, functions and interactive job control; real dash/BusyBox/bash/zsh through the Linux ABI; `svcd`/`svc`, `pkg`, coreutils-style programs. |
-| Security | Classic DAC credentials and ACL-aware VFS checks, Linux capabilities, seccomp strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP, ABI gates, Linux ASLR M1. No KPTI, native ASLR/KASLR, IOMMU or verified boot. |
+| ![FerrumOS display manager](docs/media/login-greeter.png) | ![FerrumOS Nocturne desktop](docs/media/desktop-session.png) |
+| **Display manager.** A typed SDDM-class greeter: account, masked password, installed-session chooser, PAM authentication. Captured by `make test-dm`. | **Nocturne desktop.** Native panel, launcher, workspaces, dock, terminal with a real PTY, clock and system monitor. Captured after a real DM login. |
+| ![Firefox on FerrumOS](docs/media/firefox-network-window.png) | ![External HTTPS in the native browser](docs/media/browser-https-example-com.png) |
+| **Real Firefox 160.0.1.** The Mozilla binary in a Wayland `xdg_toplevel`, loading the HTTP→HTTPS redirect fixture from `make test-firefox-window-net`. This is a loopback fixture, not YouTube. | **Real external HTTPS.** The in-tree browser loading `https://example.com/` through the network stack, rustls and HTTP/2. Captured by `make test-browser-external`. |
+| ![GNOME Shell 46 on FerrumOS](docs/media/gnome-shell-46.png) | ![Wikipedia in the native browser](docs/media/browser-https-wikipedia.png) |
+| **GNOME Shell 46 / Mutter 46.2**, nested on the FerrumOS `wl_shm` compositor through Xwayland. QMP-evidenced pixels; a partial nested-session milestone, not a GNOME desktop product. | **A real article over HTTPS.** `https://en.wikipedia.org/wiki/Ferrum` in the in-tree browser. Layout is a bounded subset; the bytes and title are real. |
+| ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS LARP report](docs/media/larp-console.png) |
+| **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/larp`.** A deterministic report of live kernel facts with a cyberpunk tone and zero fabricated metrics. Run it yourself. |
 
-The detailed scope, limits and evidence for each area are in
-[docs/README.md](docs/README.md).
+More captures, including the Firefox local-page proof and the raw QMP frames
+behind the GNOME and Firefox gates, are linked from
+[docs/MEDIA.md](docs/MEDIA.md).
 
-![FerrumOS browser over HTTPS](docs/screenshot-browser-tls.png)
+---
 
-*The in-tree browser rendering an HTTPS page through the vendored `no_std`
-rustls stack. `make test-browser-tls` covers trusted, wrong-name, untrusted,
-expired and protocol-failure cases. See [docs/BROWSER.md](docs/BROWSER.md).*
+## Feature matrix
+
+Status vocabulary: **Implemented** (code + a named gate), **Bounded** (works
+within explicit limits), **Partial** (some paths work), **Not implemented**.
+The owning document has the detailed boundary; this table is a map, not the
+contract.
+
+| Area | What runs | Status | Evidence |
+|---|---|---|---|
+| Boot | BIOS MBR + stage2 and UEFI `BOOTX64.EFI`; same 128-byte handoff; kernel at physical 16 MiB with a 64 MiB image+stack bound | **Implemented** | `make test`, `make verify`, [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Kernel | Monolithic Rust, SMP BSP + up to 4 APs, buddy PMM (orders 0–24, 64 GiB ceiling), slab heap, preemptive scheduler, ACPI/LAPIC/PIT | **Bounded** | `make test-smp`, `make test-pmm`, [MEMORY.md](docs/MEMORY.md), [SMP.md](docs/SMP.md) |
+| Native ABI | `syscall` v2 and legacy `int 0x80`; numbers 0–109; vDSO clock/identity page; batched readv/writev; registered poll sets | **Implemented** | `make test-nativeabi`, `make test-abi-perf`, [SYSCALL_ABI.md](docs/SYSCALL_ABI.md) |
+| Linux ABI | static/dynamic/PIE glibc through an in-tree `ld.so`; pthreads/futex/TLS; fork/exec/wait4; signals; COW; page cache; `/proc` and `/sys`; seccomp; epoll; PTY job control; bounded ASLR | **Bounded** | `make test-linux`, `make test-threads`, `make test-aslr`, [LINUX_ABI.md](docs/LINUX_ABI.md) |
+| Storage | FerrumFS2 COW metadata, snapshots, xattrs/ACLs, crash matrix, >256 MiB files; FAT32; NTFS read-only; exFAT read/write; ext2/3/4 read-only; MBR/GPT; 512 B and 4Kn | **Implemented / Bounded** | `make test-fs`, `make test-ffs2`, `make test-largefile`, `make test-4kn`, [FILESYSTEM.md](docs/FILESYSTEM.md) |
+| Networking | e1000/e1000e, virtio-net, RTL8139; ARP, IPv4/IPv6, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; two NICs; software 802.1Q VLANs; native and Linux sockets | **Bounded** | `make test-net`, `make test-ipv6`, `make test-net-vlan`, [NETWORKING.md](docs/NETWORKING.md) |
+| USB / input | xHCI boot HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x ports, BOT/SCSI storage, hotplug; PS/2 and virtio-tablet | **Bounded** | `make test-usb`, `make test-usb-hub`, `make test-usb-storage`, [DRIVERS.md](docs/DRIVERS.md) |
+| Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, Intel HDA playback + ALSA UAPI | **Bounded** | `make test-drm`, `make test-egl`, `make test-audio`, [GRAPHICS.md](docs/GRAPHICS.md) |
+| Desktop | Native Nocturne toolkit/shell, Settings app, `wl_shm`/xdg-shell compositor, clipboard, D-Bus/logind, opt-in tiling M1 | **Implemented / Bounded** | `make test-desktop`, `make test-settings-gui`, `make test-wayland-tiling`, [DESKTOP.md](docs/DESKTOP.md) |
+| Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → desktop → logout | **Implemented** | `make test-dm`, `make test-pam`, [SECURITY.md](docs/SECURITY.md) |
+| GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, [DESKTOP.md](docs/DESKTOP.md) |
+| Hyprland | Not available. Staged closure and config experiments exist, but full Hyprland/Aquamarine needs GBM/EGL/dmabuf and DRM paths the compositor does not provide | **Not implemented** | [Desktop environments](#desktop-environments) |
+| Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
+| Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
+| Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
+| Packages / services | `.fpkg` v1 local packages, repository index, transactions and rollback; `svcd`/`svc`; native D-Bus broker + logind; display manager | **Bounded** | `make test-pkg`, `make test-pkg-repo`, `make test-dbus-full`, [PACKAGING.md](docs/PACKAGING.md) |
+| Toolchain | Native C/C++/Rust SDK; in-guest TinyCC; Clang/LLVM 18, GNU binutils, Python 3.12, Node 18, rustc 1.100; musl + libc++ runtime | **Implemented / Bounded** | `make test-sdk-full`, `make test-toolchain`, [TOOLCHAIN.md](docs/TOOLCHAIN.md) |
+| Security | DAC + ACLs, capabilities, Argon2id shadow, PAM ABI, seccomp, W^X, SMEP/SMAP, ABI gates, Linux ASLR M1 | **Bounded** | `make test-security`, `make test-auth`, [SECURITY.md](docs/SECURITY.md) |
+| Performance | Measured native vs Linux ABI, vDSO, batching, pipes, FFS2; raw results and charts in-tree | **Measured (TCG)** | [PERFORMANCE.md](docs/PERFORMANCE.md), [charts](docs/media/perf/) |
+
+---
+
+## Architecture
+
+![FerrumOS architecture](docs/media/architecture.svg)
+
+The boot path is deliberately small and deterministic:
+
+```text
+BIOS MBR + stage2 ─┐
+                   ├─ 128-byte boot info ─► kernel at 16 MiB ─► vmm ─► pmm ─► heap
+UEFI BOOTX64.EFI ──┘                                            │
+                                                                ├─ GDT/IDT/TSS, Linux ABI init
+                                                                ├─ drivers + VFS + network
+                                                                └─ scheduler ─► native or Linux user task
+```
+
+The kernel is linked non-relocatably at physical `0x01000000` (16 MiB); the
+Linux low user window is `4..16 MiB`. Both loaders jump to the same entry and
+pass the same handoff. The linker asserts the 16 MiB base and a 64 MiB
+image+stack bound. `make verify` checks the stage2 header, kernel non-overlap,
+the FAT32 ESP and the FFS2 partition extents on both images.
+
+The kernel image is roughly 14 MiB because it embeds the initrd, including the
+Boa-linked browser. The PMM excludes the linked kernel range and the loader's
+full 16–80 MiB reservation, then places metadata above it.
+
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the init order, page-table
+layout, syscall entry and subsystem map.
+
+---
 
 ## Quick start
+
+### Requirements
+
+- Linux host with `rustc`/`cargo` (stable), the `x86_64-unknown-none` Rust
+  target, host `gcc`/`ld`/`objcopy` with 32-bit assembly support, `clang`,
+  `lld-link`, `llvm-objcopy`, `qemu-system-x86_64`, `mtools`,
+  `dosfstools` (`/usr/sbin` on `PATH`) and Python 3.9+.
+- UEFI runs need OVMF 4 MiB at `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
+- Linux-ABI gates additionally need host `gcc` with static and dynamic libc.
+
+### Build and boot
 
 ```sh
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 
-make                # userland -> initrd -> kernel -> loaders -> two images
-make run            # boot build/ferrum-bios.img (KVM when available)
-make run-uefi       # boot build/ferrum-uefi.img with OVMF
+git clone https://github.com/JAGUARAVI/my-own-os.git
+cd my-own-os
+make -j4                 # userland → initrd → kernel → loaders → BIOS + UEFI images
+make run                 # BIOS image in QEMU (KVM when available, TCG otherwise)
+make run-uefi            # UEFI image in QEMU with OVMF
 ```
 
-The images are `build/ferrum-bios.img` and `build/ferrum-uefi.img`, each a
-512 MiB sparse hybrid image containing a 64 MiB FAT32 ESP and a 384 MiB FFS2
-`/disk` partition. `make` produces user programs, `build/initrd.img` (embedded
-in the kernel), `build/kernel.bin`, the BIOS stages and `BOOTX64.EFI`.
+The images are `build/ferrum-bios.img` and `build/ferrum-uefi.img`: 512 MiB
+sparse hybrids with a 64 MiB FAT32 ESP and a 384 MiB FerrumFS2 `/disk`
+partition. The BIOS and UEFI images are byte-identical by design — the same
+deterministic image builder produces both firmware paths.
 
-Writing an image to a USB stick destroys the target device:
+### First boot
 
-```sh
-lsblk
-sudo dd if=build/ferrum-bios.img of=/dev/sdX bs=4M conv=fsync status=progress
-```
-
-Secure Boot must be off; the images are unsigned. Host packages, firmware
-paths, OVMF setup and hardware caveats are in
-[docs/BUILDING.md](docs/BUILDING.md).
-
-## A minimal tour
+The serial console starts as an unauthenticated root shell on the test image.
+That is intentional for recovery, and it is also why this is a test release.
+Useful first commands:
 
 ```text
-ferrum:/# uname -a
+ferrum:/# uname
+ferrum:/# larp
 ferrum:/# ls /disk
-ferrum:/# run /bin/hello
+ferrum:/# run /bin/browser about:ferrum
+ferrum:/# run /bin/browser https://example.com/
+ferrum:/# dm
+```
+
+`dm` starts the graphical display manager. The shipped test account is
+`ferrum` with password `ferrum`; it is a test credential, not a security
+model. Change it before exposing an image to anything.
+
+### SDK and in-guest compilers
+
+```sh
+make sdk                 # native C/C++/Rust SDK sysroot + samples
+make test-sdk            # host ELF/ABI/guard checks
+make test-sdk-cc         # compile and run C inside the guest with TinyCC
+make test-toolchain      # Clang/LLVM, Python, Node, Rust, GNU binutils in-guest
+```
+
+See [TOOLCHAIN.md](docs/TOOLCHAIN.md) for the native target at
+`0x10000400000`, the SDK linker scripts, the musl/libc++ runtime and the exact
+limitations (no in-guest GCC `cc1`/`cc1plus`, no `dlopen` in the musl runtime).
+
+---
+
+## A short tour
+
+```text
+ferrum:/# larp
+  ______                     __  ____  _____
+ / ____/__  ______________  / |/ / / / __/
+/ /_  / _ \/ ___/ ___/ __ \/    / /_/ /\ \
+/ __/ /  __/ /  / /  / / / / /|  / __  /___/
+/_/    \___/_/  /_/  /_/ /_/_/ |_/_/ /_//____/
+        F E R R U M O S   L A R P   R E P O R T   v0.1.3
+
+  kernel ............... FerrumOS 0.1.3 x86_64
+  native ABI ........... v2 syscall (v1 int 0x80 legacy)
+  ...
+  fabricated metrics ... 0 (every value above came from a syscall)
+  verdict .............. CERTIFIED NON-LARP: no imaginary benchmarks
+```
+
+The sample above is abridged; run `/bin/larp` in the guest for the live
+uptime, CPU, RAM, session and mount values. `--json` emits the same facts as
+one canonical line for scripts and the `make test-larp` gate.
+
+```text
+ferrum:/# ls /disk
+ferrum:/# ffs2snap list /disk
+ferrum:/# net
+ferrum:/# pkg search
+ferrum:/# mount
+ferrum:/# ps
 ferrum:/# run /bin/browser about:ferrum
 ferrum:/# linux /disk/bin/qjs -e 'print(1+1)'
-ferrum:/# ffs2snap create /disk before-upgrade
-ferrum:/# shutdown
 ```
 
-The kernel shell is the boot console and runs as root. User programs are
-normally started with `run <path>` or through `/bin/sh`; the `linux` command
-starts a Linux-ABI program. Typing `gui` at the text console starts the
-compositor and the native desktop; `make test-gui-shell` boots the shipped
-image with the default QEMU machine (no virtio-gpu), types `gui`, and requires
-the desktop in QMP pixels. See [docs/USERLAND.md](docs/USERLAND.md) and
-[docs/SHELL.md](docs/SHELL.md).
+The native shell tokenizes quotes and supports pipelines, redirection,
+functions and interactive job control. Real dash, BusyBox `sh`, bash and zsh
+also run through the Linux ABI. See [SHELL.md](docs/SHELL.md).
 
-## Architecture at a glance
+---
 
-```text
-        BIOS firmware                         UEFI firmware
-             │                                     │
-   MBR stage1 -> stage2                  BOOTX64.EFI -> \kernel.bin
-   E820/A20/VBE/RSDP/paging              GOP/RSDP/memmap/ExitBootServices
-             └─────────────────┬───────────────────┘
-                               ▼
-             kernel at 0x01000000, RDI = BootInfo*
-                               │
-   vmm -> pmm/frame -> heap -> GDT/IDT/TSS -> PIC/PIT -> drivers
-                               │
-   VFS/initrd/FFS2 -> ACPI -> SMP -> network -> scheduler -> shell
-                               │
-        ┌──────────────────────┴──────────────────────┐
-        │ native ring-3 (syscall/int 0x80)            │
-        │ Linux ring-3  (syscall/sysret)              │
-        └─────────────────────────────────────────────┘
-```
+## Desktop environments
 
-The kernel is linked non-relocatably at 16 MiB. The Linux low user window is
-`4..16 MiB`, and Linux task PML4s are built fresh rather than copying the
-kernel's low huge page. Boot handoff details, init order, page-table layout and
-the hard invariants are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+FerrumOS does not pretend that one compositor is every desktop. The current
+stack has different, separately gated layers:
 
-## Repository layout
+### Ferrum Nocturne (native, default)
 
-```text
-boot/                 BIOS stage1/stage2 and the freestanding UEFI loader
-kernel/src/           no_std Rust kernel, drivers, VFS, native and Linux ABIs
-kernel/src/ffs2_rw/   FerrumFS2 kernel write/COW/snapshot paths
-kernel/src/linux_abi/ Linux ABI wire formats, dispatch models and helpers
-user/                 freestanding Rust userland, desktop, Wayland, browser, Boa
-ffs2/                 host FerrumFS2 core: format, mkfs, reader, fsck, writer
-hostfs/               host editing/inspection of FerrumFS2 images
-third_party/          vendored no_std rustls, Blitz reference renderer, Boa
-compat/               Linux fixtures, Firefox/GTK probes and feasibility notes
-tools/                image builders, initrd packer, QEMU harness, verifier
-tests/                serial cases and subsystem gates
-docs/                 this documentation set
-Makefile              build and test orchestration
-```
+The in-tree desktop is a native Rust toolkit and shell on the bounded
+`wl_shm`/xdg-shell compositor. It provides a wallpaper, top panel with live
+clock and status, launcher, five client-side workspaces, a dock, live
+terminal/clock/about/system-monitor windows, drag/focus/raise, configure-snap
+resize, maximize, a keybind cheatsheet, clipboard notes and a four-pane
+Settings app (System/Network/Appearance/About).
 
-## Testing
+The optional `--tiling` mode adds master/stack tiling, gaps, borders, four
+server-side workspaces and keyboard bindings. It is a **tiling M1**, not
+Hyprland or Sway parity: one output, CPU composition, no animations, no
+layer-shell.
+
+Gates: `make test-desktop`, `make test-settings-gui`, `make test-wayland`,
+`make test-wayland-native`, `make test-wayland-tiling`.
+
+### Display manager (real login)
+
+`dm` starts a typed greeter on the compositor. It authenticates through the
+native `libpam.so.0` ABI and `pam_unix` against the Argon2id shadow database,
+creates a kernel session and a logind record, transitions credentials, starts
+the selected session, and returns to a fresh greeter on logout.
+
+<p align="center">
+  <img src="docs/media/login-flow.gif" alt="FerrumOS greeter → desktop → greeter" width="100%">
+</p>
+
+*Three QMP frames from one `test-dm-sddm` run: greeter → authenticated desktop
+→ logout → greeter. It is a frame sequence, not a video, and the desktop is
+the native Nocturne shell.*
+
+Gates: `make test-dm`, `make test-dm-sddm`, `make test-pam`, `make test-auth`.
+
+### GNOME Shell 46 (nested, partial)
+
+A real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 session runs
+as a nested Wayland compositor on FerrumOS. Xwayland 24.1.6, an X11 WM and the
+EGL preflight are real Linux binaries; QMP pixels show the GNOME top bar,
+Activities, clock, notification and wallpaper. The full `gnome-session`
+product (system bus, gsd, polkit, NetworkManager, GPU acceleration) is **not**
+present, and the complete host gate has been blocked by host memory pressure.
+See [the evidence](tests/desktop/evidence-gnome-2026-11-28/mapped/README.md).
+
+### Sway / GTK session
+
+The DE package lane installs a `ferrum-session` descriptor and a real
+Sway/GTK3 session through `.fpkg` packages; `make test-de` proves install,
+reboot persistence, session launch and QMP pointer/keyboard/pixel checks on
+QEMU/KVM. It is a session proof, not a full Sway desktop with a configured bar
+and dotfiles.
+
+### Hyprland: not available
+
+There is no Hyprland screenshot in this repository, and that is deliberate.
+Hyprland/Aquamarine needs GBM, EGL/GLES, linux-dmabuf and DRM paths that the
+current `wl_shm` compositor does not implement. A staged Hyprland closure and
+a host-side config experiment exist, but they are **not** a FerrumOS session.
+Publishing a host screenshot as "Hyprland on FerrumOS" would be the exact kind
+of LARP this release is trying to avoid.
+
+The native `--tiling` capture above is the honest stand-in: gaps, borders,
+master/stack and a real browser tile, implemented in this tree.
+
+### X11 and toolkits
+
+Xwayland 24.1.6 runs rootless on the native compositor; `xeyes`, an X11 probe
+and an X11 WM render. GTK3 and GTK4 hello windows run as real toolkit clients.
+There is no Xorg server, XWM, GLX/DRI3 or full desktop portal stack. Gates:
+`make test-x11`, `make test-gtk`, `make test-wayland-clipboard`.
+
+---
+
+## Firefox and the web
+
+### Real Firefox
+
+`tests/firefox/` drives the **real Mozilla Firefox 160.0.1 Linux x86_64
+binary** through the FerrumOS Linux ABI. It does not use a Linux VM. The
+non-headless Wayland window opens a real `xdg_toplevel`; the about:blank stage
+runs the Linux content sandbox at level 3 (`Seccomp: 2`, `NoNewPrivs: 1`), and
+the local-page stage paints a three-colour fixture inside the toplevel.
+
+The network-window gate (`make test-firefox-window-net`) adds a loopback HTTP
+server and a test CA: HTTP 200, a 302 redirect to trusted HTTPS, a trusted
+HTTPS 200, and a rejected-certificate error page with no plaintext request on
+the bad listener. It records exact titles, QMP pixels, sandboxed e10s content
+pids and a clean shell return.
+
+**What is not claimed:** YouTube, general external-site rendering, e10s
+content paint (the local-page stage is an explicit single-process fallback),
+guest NSS SQL open, input/IME, GPU process or Zen. The Mozilla binary runs;
+the browser is not a drop-in daily driver yet.
+
+Evidence: [tests/firefox/README.md](tests/firefox/README.md),
+[network-window PASS](tests/firefox/evidence-2026-11-28-net-reset/fix3/README.md),
+[local window](tests/firefox/evidence-2026-11-28-main-window/).
+
+### In-tree browser
+
+`/bin/browser` is a static native-ABI ELF with no interpreter, no dynamic
+libraries and no Linux syscall. It has a forgiving HTML parser, a DOM arena,
+a CSS cascade with block/inline/bounded-flex layout, a PNG decoder and the
+vendored no_std **Boa 0.21.1** JavaScript engine (lexical scopes, closures,
+prototypes, classes, timers, events and synchronous external `<script src>`).
+
+It speaks HTTPS through the vendored `no_std` rustls 0.23 / RustCrypto
+provider with webpki-roots, SNI, chain/hostname/validity verification, ALPN
+and HTTP/1.1 + HTTP/2/HPACK. `make test-browser-external` loads
+`https://example.com/` and prints the exact URL, status, byte count, TLS
+version, protocol, title and QMP pixel stats. It also loaded Google and
+Wikipedia in the recorded run; layout parity is not claimed (Google renders
+as an unstyled column and Wikipedia's Vector theme is flattened).
+
+This is **not** Firefox, Zen, Gecko, Servo, WebKit, Blink or SpiderMonkey.
+There is no asynchronous event loop, worker model, non-Latin font fallback or
+SVG/JPEG/GIF/WebP image support in the in-tree engine.
+
+Evidence: [BROWSER.md](docs/BROWSER.md),
+[tests/browser/evidence-2026-11-27](tests/browser/evidence-2026-11-27/).
+
+### Why no YouTube image?
+
+Because we have not loaded YouTube. A screenshot of a browser chrome with a
+YouTube URL pasted over a blank or unrelated page would be fabrication. The
+real external HTTPS proof is example.com (and Wikipedia); the Firefox proof is
+a loopback fixture with a tested TLS path. That is the honest state of 0.1.3.
+
+---
+
+## Toolchain and runtimes
+
+| Layer | What you can do | Gate |
+|---|---|---|
+| Native SDK | Compile static native C/C++/Rust programs at `0x10000400000` with `ferrum-cc`, `ferrum-c++`, `ferrum-rustc`; no libc in the kernel; syscall-backed libc subset; TLS linker script | `make sdk`, `make test-sdk`, `make test-sdk-guest` |
+| TinyCC | Compile and run C **inside** FerrumOS at `/disk/bin/tcc` with a guest sysroot | `make test-sdk-cc` |
+| musl + libc++ | ISO C11/POSIX subset, C++ exceptions/RTTI, pthreads, `std::thread`, `std::vector`/`string`/`map` on the native ABI | `make sdk-musl`, `make test-sdk-full-runtime` |
+| Rust std | Second `os=linux, env=musl` target whose libc calls land in the musl port | `make test-sdk-rust-std` |
+| In-guest LLVM | Clang/LLVM 18.1.3, lld, GNU binutils 2.42, Python 3.12, Node 18, rustc 1.100 volumes | `make test-toolchain` |
+| Linux ABI compilers | Real glibc toolchain binaries run as Linux ELFs; `gcc` `cc1`/`cc1plus` are blocked by the 12 MiB Linux main-image window | `make test-toolchain` records the boundary |
+
+Non-claims: no in-guest GCC C/C++ front end (Clang is the compiler; GNU
+`as`/`ld` are staged), no `dlopen` in the musl runtime, no package-repo
+integration for the full toolchain, no physical-hardware validation.
+See [TOOLCHAIN.md](docs/TOOLCHAIN.md).
+
+---
+
+## Security
+
+The implemented layer is a real classic-DAC model, not a sandbox marketing
+story:
+
+- per-task uid/euid/suid/fsuid, gid/egid/sgid/fsgid, supplementary groups and
+  umask; VFS X/R/W checks with sticky directories and root execute-bit rules;
+- FFS2 persists mode/uid/gid; FAT32 does not; memfs/initrd metadata is volatile;
+- five per-thread Linux capability sets, `capget`/`capset`, xattrs and POSIX
+  ACL storage/inheritance with ACL-aware VFS checks;
+- native `Principal`/`ProcessCred`/`ThreadCred`/`Authority` side tables,
+  sessions and a kernel audit ring (native 98–101);
+- Linux `execve` applies setuid/setgid bits, suppresses them under
+  `no_new_privs`/`nosuid`, publishes real `AT_UID/EUID/GID/EGID/AT_SECURE`, and
+  supports KEEPCAPS/securebits/ambient;
+- Argon2id shadow, a native `libpam.so.0` ABI with six modules, and native
+  setuid `su`/`passwd`; seccomp strict and classic-BPF filters; W^X user
+  images; SMEP/SMAP; Linux ASLR M1 with `ADDR_NO_RANDOMIZE` fallback.
+
+**Not present:** KPTI, native ASLR/KASLR, IOMMU, verified/secure boot, TPM,
+keychain, LSM, user namespaces, tamper-proof audit or a security audit. The
+serial console still starts as unauthenticated root on the test image. See
+[SECURITY.md](docs/SECURITY.md).
+
+---
+
+## Performance
+
+These are **measured QEMU TCG results**, not extrapolations. Guest TSC cycles
+are the comparison unit within one boot; the host is shared and absolute
+cycles vary. No physical-hardware, KVM, GPU, network-throughput or Firefox
+render claim is made here.
+
+![Native ABI v2 vs Linux ABI](docs/media/perf/perf-abi-entry.svg)
+
+In the same boot, native ABI v2 measured fewer cycles than the Linux entry for
+every matched call in the table: `getpid` 1.69x, `getppid` 1.99x and
+`clock_gettime` 3.02x (Linux/native; boot B was 2.59x/4.48x/3.44x). The native
+vDSO page is 57–449x cheaper than a Linux `getpid` syscall; a trapped native
+clock call is still 7.9x cheaper than a vDSO read on the same run.
+
+![FerrumFS2 write path](docs/media/perf/perf-ffs2.svg)
+
+The FFS2 batched-COW commit cut one-byte writes 4.9x, 2 KiB writes 3.2x,
+64 KiB Linux writes 1.9x and 64 KiB native writes 4.5x. The native ABI is
+**not** uniformly faster: ATA-bound `/disk` reads measured 0.36–0.83x of Linux
+in the small-N table, and open+close is mixed. The honest claim is the
+measured set, not "native always wins."
+
+More charts (vDSO, pipe wait queue, batching) and the raw CSV with source
+citations are in [docs/media/perf/](docs/media/perf/). Reproduce with:
 
 ```sh
-make test          # harness selftest + BIOS + UEFI serial suites
-make test-linux    # static/dynamic/PIE glibc, fdtable, IPC, memory probes
-make test-threads  # glibc pthreads, clone/futex/TLS
-make test-aslr     # Linux stack/mmap/PIE/ld.so randomization
-make test-fs       # FFS2/FFS2 mount, FAT32, AHCI/NVMe
-make test-ffs2     # FFS2 read-only + kernel COW write/crash + snapshots
-make test-net      # e1000, ping, HTTP, DNS
-make test-ipv4-frag # IPv4 fragment/reassembly self-test + slirp
-make test-smp      # AP bring-up and -smp 1/4
-make test-fonts    # console table, font licenses, families and aliases
-make test-gui-shell # boot shipped image, type gui, require desktop pixels
-make test-desktop  # desktop toolkit/shell, QMP pixels and input
-make test-browser  # browser HTML/CSS/links/scrolling/screenshot
+python3 tests/perf/run_bench.py --runs 5 --tag baseline
+python3 tests/perf/compare.py tests/perf/results/base tests/perf/results/opt --label opt
+python3 tools/perf_chart.py --check
 ```
 
-`make help` lists every target. The harness is
-[`tools/test_qemu.py`](tools/test_qemu.py); serial cases live in
-`tests/cases.txt`, and the harness options are documented in
-[`tests/README.md`](tests/README.md). All suites run under QEMU TCG here; this
-workspace has no `/dev/kvm`.
+See [PERFORMANCE.md](docs/PERFORMANCE.md) for the methodology, controls,
+sampling rules and the saved result directories.
 
-## Current limits
+---
 
-- No KPTI, native ASLR/KASLR, stack canaries, IOMMU or verified boot. Linux
-  ASLR M1 is bounded; Secure Boot is off.
-- No swap or reclaim-to-disk; the ELF loader is eager and the page cache is
-  bounded by usable RAM at 32 MiB minimum to a 192 MiB ceiling.
-- Ring-3 tasks are pinned to the BSP; Linux-task SMP and scheduler
-  load-balancing are absent.
-- The Linux ABI answers `ENOSYS` for 32 dispatch entries, including BPF, perf,
-  userfaultfd, pkeys, Landlock, fanotify, ptrace and the new mount API; the
-  live list is `kernel/src/linux.rs` and `tests/linux/syscall-matrix.tsv`.
-- FFS2 lacks quotas, LSM labels, online fsck/repair, writable snapshots and
-  reflink. The VFS node cache grows geometrically to `MAX_NODES` (2^18) and
-  names are the full FFS2 255 bytes; there is no 1024-node/64-byte cap any
-  more.
-- IPv4 fragmentation/reassembly is bounded to 8192 bytes and four slots; no
-  PMTUD/DF. IPv6 external routing, MLD and DHCPv6/RDNSS are incomplete; the
-  network stack is IPv4-first and polled. `traceroute` is not possible yet:
-  the stack never generates ICMP Time Exceeded and ignores inbound TTL.
-- USB/AHCI/NVMe/GPU coverage is QEMU-first; there is no physical-hardware
-  validation claim.
-- The desktop is a native M1, not GNOME/KDE/Hyprland. Native desktop/browser
-  text is the 8x16 CP437 bitmap; GTK/Firefox use the staged scalable fonts.
-  X11/XWayland, GBM/EGL, dmabuf, IME, accessibility and multi-output are
-  absent.
-- Firefox `firefox-bin --version` runs on the tested BIOS + virtio-blk + FFS2
-  and BIOS + ATA paths, and `about:blank` maps a real non-headless Wayland
-  toplevel with the level-3 content sandbox live (`Seccomp: 2`,
-  `NoNewPrivs: 1`). A multi-process local page does not paint yet, so the
-  page-in-window gate is red; Zen has not run. The browser is not
-  Firefox/SpiderMonkey.
-- The serial console and kernel shell are an unauthenticated root console.
-  Do not run untrusted binaries where data matters.
+## Is this a LARP?
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the verified gap list.
+"LARP" (live-action role-play) is the internet's word for a project that
+performs competence with screenshots instead of shipping behavior. Fair
+question. So we built a command for it.
 
-## Documentation
+`/bin/larp` prints a deterministic report from **live kernel facts**:
+`SYS_UNAME`, `SYS_INFO`, `SYS_MOUNTS`, `SYS_SESSION` and the task table. The
+tone is cyberpunk; the numbers are not invented. Same boot, same facts; only
+uptime advances. `--json` emits a canonical one-line report for automation.
 
-Start at [docs/README.md](docs/README.md). The owning documents are:
+```text
+ferrum:/# run /bin/larp
+<!-- LARP-OUTPUT -->
+```
 
-| Document | Contents |
+The gate is `make test-larp`: it boots BIOS and UEFI, checks the version, ABI,
+mount list, JSON schema and `fabricated_metrics: 0`, and fails if the report
+claims a release the kernel does not report.
+
+### The evidence contract
+
+| Headline | Proof |
 |---|---|
-| [ARCHITECTURE](docs/ARCHITECTURE.md) | boot, init, memory, scheduler, syscalls, VFS, invariants |
-| [BUILDING](docs/BUILDING.md) | toolchain, targets, image layout, fonts, firmware, test performance |
-| [SYSCALL_ABI](docs/SYSCALL_ABI.md) | native call numbers, structures, vDSO, poll sets |
-| [LINUX_ABI](docs/LINUX_ABI.md) | Linux process/fd/IPC/procfs/seccomp/io_uring surface |
-| [FILESYSTEM](docs/FILESYSTEM.md) | VFS, FFS2, snapshots, FAT32, 4Kn, hostfs |
-| [MEMORY](docs/MEMORY.md) | PMM, frame DB, heap, demand paging, page cache |
-| [SMP](docs/SMP.md) / [IRQ](docs/IRQ.md) | multicore and interrupt routing |
-| [NETWORKING](docs/NETWORKING.md) | drivers, IPv4/IPv6, sockets, DHCP/DNS/NTP, netlink |
-| [DRIVERS](docs/DRIVERS.md) | block, USB, audio and input drivers |
-| [GRAPHICS](docs/GRAPHICS.md) | framebuffer, DRM/KMS, GEM/PRIME, Vulkan |
-| [DESKTOP](docs/DESKTOP.md) | native desktop and minimal Wayland compositor |
-| [BROWSER](docs/BROWSER.md) | in-tree engine, TLS, HTTP/2, Blitz |
-| [COMPAT](docs/COMPAT.md) | Firefox, GTK, external Linux binaries |
-| [SHELL](docs/SHELL.md) / [USERLAND](docs/USERLAND.md) | shell, services, packages, D-Bus |
-| [SECURITY](docs/SECURITY.md) | credentials, seccomp, protections, gaps |
-| [PERFORMANCE](docs/PERFORMANCE.md) | measured ABI, vDSO, batching, storage/network |
-| [ROADMAP](docs/ROADMAP.md) | what is still missing |
+| Boots on BIOS and UEFI | `make test` (36-case serial suite per firmware), `make verify` (21 checks per image) |
+| Native + Linux ABIs are real | `make test-nativeabi`, `make test-linux`, `make test-threads`, `make test-aslr` |
+| FFS2 survives power cuts | `make test-ffs2-rw`, host `tests/ffs2/run.sh`, `ffs2snap` |
+| Desktop and login work | `make test-desktop`, `make test-settings-gui`, `make test-dm`, committed QMP PNGs |
+| GNOME runs | `make test-gnome`; [mapped-session evidence](tests/desktop/evidence-gnome-2026-11-28/mapped/README.md) |
+| Firefox runs | `make test-firefox-window`, `make test-firefox-window-net`; [PASS log](tests/firefox/evidence-2026-11-28-net-reset/fix3/README.md) |
+| External HTTPS works | `make test-browser-external`; [QMP frame](tests/browser/evidence-2026-11-27/browser-external-example-com.png) |
+| Compilers run in-guest | `make test-sdk-full`, `make test-toolchain` |
+| Performance numbers | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [raw CSV](docs/media/perf/perf-data.csv), `tests/perf/results/` |
+| Media is real | [docs/MEDIA.md](docs/MEDIA.md) names the run and command for every image |
 
-## License and third-party notices
+### What we refuse to fake
 
-Project text, build tooling and the UEFI loader are MIT-licensed; see
-[LICENSE](LICENSE).
+- **No Hyprland screenshot.** It does not run on this compositor yet.
+- **No YouTube screenshot.** Firefox has not rendered YouTube; the external
+  HTTPS proof is example.com/Wikipedia.
+- **No "GNOME desktop" product claim.** A nested Shell 46 session is not a
+  GNOME OS install.
+- **No synthetic benchmark bars.** Every chart row cites a raw result
+  directory; the chart generator has a `--check` mode.
+- **No "hardware ready" badge.** QEMU validated; physical hardware is the
+  target, not a claim.
 
-The kernel and native binaries embed the Spleen 8x16 IBM CP437 bitmap
-(`kernel/src/font.rs`, generated by `tools/font2rs.py` from
-`system/fonts/spleen-8x16-ibm-437.bdf`). Spleen is distributed under the
-BSD-2-Clause license, so the combined kernel/native binaries are not
-GPL-encumbered. The scalable fonts under `system/fonts/` (DejaVu, Noto, Droid
-Sans Fallback) keep their own permissive licenses; the complete notices are in
-`system/fonts/licenses/` and the third-party section of `LICENSE`. The MIT
-grant covers the original FerrumOS source and does not relicense font data.
-See `system/fonts/README.md` and [docs/BUILDING.md](docs/BUILDING.md).
+---
 
-The UEFI loader contains no third-party code: `boot/uefi/efi.h` was written for
-this project from the UEFI specification. No EDK2, no gnu-efi, no libc.
+## Releases
+
+The current release is **v0.1.3**, the first public alpha. Start with
+[the release notes](https://github.com/JAGUARAVI/my-own-os/releases/tag/v0.1.3)
+and verify the assets with `SHA256SUMS` before booting:
+
+| Asset | What it is |
+|---|---|
+| `ferrum-0.1.3-bios.img.xz` | Base hybrid image, BIOS boot (q35, TCG/KVM) |
+| `ferrum-0.1.3-uefi.img.xz` | Base hybrid image, UEFI boot (OVMF) |
+| `ferrum-0.1.3-test-desktop-firefox.img.xz` | Disposable 2 GiB test image with the desktop and real Firefox 160.0.1 |
+| `ferrum-0.1.3-packages.tar.xz` | Unsigned local `.fpkg` repository + index |
+| `ferrum-0.1.3-host-tools.tar.xz` | `hostfs`, `ffs2-read`, `ffs2-write`, `fsck.ffs2` |
+| `ferrum-0.1.3-toolchain.tar.xz` | In-guest Clang/LLVM, Python, Node, rustc volumes |
+| `ferrum-0.1.3-sdk.tar.xz` | Native C/C++/Rust SDK + musl/libc++ runtime |
+
+The BIOS and UEFI base images are byte-identical by design: both firmware
+paths boot the same hybrid disk. Download one. The Firefox image is a test
+image, not the lean base.
+
+See [CHANGELOG.md](CHANGELOG.md) for the short version history. Build assets
+yourself with `tools/alpha_release.py`; the release gate is
+`tools/release_gate.py` plus the focused gates named above. Release notes record
+the exact source commit, gate log paths and known blockers.
+
+---
+
+## Roadmap
+
+Near-term work is intentionally concrete:
+
+1. **Firefox:** e10s content paint, guest NSS SQL open, input/IME, a real
+   external-site gate, GPU process. No parity claim until the gates exist.
+2. **Desktop:** layer-shell/xdg-decoration, multi-output, IME/accessibility,
+   a Wayland-native settings/portal story, and a real Sway/Hyprland-class
+   session only after GBM/EGL/dmabuf and DRM atomic modeset land.
+3. **Filesystems:** kernel fsck repair, quotas, writable snapshots/rollback,
+   checksummed COW metadata work for FFS2 v2.
+4. **Network:** TLS for `pkg`, DHCPv6/MLD, broader IPv6, hardware NIC
+   validation, WiFi beyond the AR9271 M0 scaffold.
+5. **Kernel:** native ASLR/KASLR, KPTI, IOMMU, NUMA/hotplug, better SMP
+   balancing, more Linux ABI parity with tests.
+6. **Performance:** rerun the matched ABI suite on KVM and real hardware,
+   publish the raw data, and keep the native API honest about where it loses.
+
+The detailed, evidence-linked gap list is [ROADMAP.md](docs/ROADMAP.md). The
+preserved historical ledger is [AGENT_LEDGER.md](docs/AGENT_LEDGER.md); it is
+not current feature documentation.
+
+---
+
+## Project layout
+
+```text
+boot/               BIOS stage1/stage2 + UEFI BOOTX64.EFI
+kernel/src/         monolithic Rust kernel (no third-party crates, no libc)
+kernel/ffs2_core/   in-tree FFS2 core used by the kernel
+user/               freestanding native userland, desktop, compositor, browser
+user/js/            native Boa runtime and DOM bridge
+ffs2/               host-side FerrumFS2 format, mkfs, reader, fsck
+hostfs/             host tool for FFS2 images (put/get/ls/check)
+third_party/        vendored Boa, rustls/TLS and pinned reference renderers
+system/             fonts, firmware blobs, packaging assets
+tools/              image builders, SDK, toolchain, release gate, charts
+tests/              serial suites, QMP gates, fixtures, evidence
+docs/               architecture, ABI, FS, desktop, browser, security, media
+```
+
+---
+
+## Contributing
+
+FerrumOS is an alpha and the maintainers are strict about evidence:
+
+1. Build with `make`; run the focused gate for the subsystem you touch.
+2. Add or update the test **before** the claim. A target that was not run is
+   not evidence.
+3. Keep kernel/userland freestanding: no third-party kernel crates, no libc in
+   native programs, no Linux VM shortcuts.
+4. For media, use a real QMP/serial capture and add a provenance row to
+   [docs/MEDIA.md](docs/MEDIA.md). Synthetic screenshots are rejected.
+5. Do not add per-milestone documents; update the owning document in `docs/`.
+6. Keep the 16 MiB base, 64 MiB image bound and the Linux low window intact;
+   re-measure `__stack_top` after driver work.
+7. Run `make check-docs`, `make verify` and the relevant gate before opening a
+   pull request.
+
+Bug reports are most useful with the exact command, firmware path, QEMU
+version, serial log and whether the host had KVM. Please include the output of
+`run /bin/larp --json` — it is the shortest honest system snapshot we have.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE). Vendored components keep their own licenses under
+`third_party/` and `system/fonts/licenses/`; the Spleen console font is
+BSD-2-Clause, and the staged Firefox bundle is not committed.
+
+## Acknowledgements
+
+FerrumOS stands on a lot of excellent free software: Rust, Boa, rustls,
+RustCrypto, musl, LLVM/Clang, GNU binutils, Mesa, Wayland, Xwayland, GTK,
+GNOME Shell, Firefox, QEMU, OVMF and the Spleen/DejaVu/Noto/Droid font
+projects. They are used as tools, references or Linux-ABI payloads; they are
+not the FerrumOS kernel or native desktop.
+
+<p align="center"><sub>Built in the open. Tested under QEMU. Not a Linux distribution.</sub></p>

@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="840" viewBox="0 0 1200 840" role="img" aria-label="FerrumOS architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4f7cff"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#080c14"/><stop offset="1" stop-color="#0e1727"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#8fb3ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="840" fill="url(#bg)"/>
+  <rect x="40" y="36" width="34" height="5" rx="2.5" fill="url(#bar)"/>
+  <text x="40" y="78" font-family="sans-serif" font-size="26" font-weight="800" fill="#f2f6ff">FerrumOS architecture</text>
+  <text x="40" y="101" font-family="sans-serif" font-size="13" fill="#8ea1bf">One monolithic Rust kernel, two syscall tables, native and Linux userlands. Firmware, not GRUB. QEMU is the test bench.</text>
+
+  <!-- firmware -->
+  <rect x="40" y="126" width="310" height="82" rx="10" fill="#0d1728" stroke="#2a4066"/>
+  <text x="56" y="150" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Firmware</text>
+  <text x="56" y="171" font-family="sans-serif" font-size="11" fill="#9fb0ca">BIOS MBR + stage2  |  UEFI BOOTX64.EFI</text>
+  <text x="56" y="190" font-family="sans-serif" font-size="11" fill="#9fb0ca">same 128-byte handoff, secure boot off</text>
+  <rect x="370" y="126" width="220" height="82" rx="10" fill="#0d1728" stroke="#2a4066"/>
+  <text x="386" y="150" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Link contract</text>
+  <text x="386" y="171" font-family="sans-serif" font-size="11" fill="#9fb0ca">kernel at 16 MiB (0x01000000)</text>
+  <text x="386" y="190" font-family="sans-serif" font-size="11" fill="#9fb0ca">64 MiB image+stack bound; 13.9 MiB</text>
+  <rect x="610" y="126" width="250" height="82" rx="10" fill="#0d1728" stroke="#2a4066"/>
+  <text x="626" y="150" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Boot init order</text>
+  <text x="626" y="171" font-family="sans-serif" font-size="11" fill="#9fb0ca">vmm - pmm - heap - gdt/idt/linux</text>
+  <text x="626" y="190" font-family="sans-serif" font-size="11" fill="#9fb0ca">drivers/VFS - sched; user mode</text>
+  <line x1="350" y1="167" x2="368" y2="167" stroke="#4f7cff" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="590" y1="167" x2="608" y2="167" stroke="#4f7cff" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- kernel -->
+  <rect x="40" y="238" width="820" height="266" rx="12" fill="#0b1424" stroke="#33507f"/>
+  <text x="58" y="263" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Kernel (ring 0, no libc, no third-party crates)</text>
+  <text x="58" y="281" font-family="sans-serif" font-size="10.5" fill="#6f86aa">SMP: BSP + up to 4 APs, per-CPU state, IPIs and TLB shootdown; one global run-queue lock.</text>
+  <g>
+    <rect x="58" y="296" width="184" height="94" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="70" y="316" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Memory</text>
+    <text x="70" y="334" font-family="sans-serif" font-size="11" fill="#9fb0ca">buddy PMM orders 0-24</text>
+    <text x="70" y="349" font-family="sans-serif" font-size="11" fill="#9fb0ca">64 GiB ceiling; 12 GiB tested</text>
+    <text x="70" y="364" font-family="sans-serif" font-size="11" fill="#9fb0ca">slab heap, demand paging</text>
+    <text x="70" y="379" font-family="sans-serif" font-size="11" fill="#9fb0ca">bounded page cache</text>
+  </g>
+  <g>
+    <rect x="254" y="296" width="184" height="94" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="266" y="316" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">VFS + filesystems</text>
+    <text x="266" y="334" font-family="sans-serif" font-size="11" fill="#9fb0ca">FFS2: COW metadata, snapshots</text>
+    <text x="266" y="349" font-family="sans-serif" font-size="11" fill="#9fb0ca">FAT32, NTFS read-only, exFAT</text>
+    <text x="266" y="364" font-family="sans-serif" font-size="11" fill="#9fb0ca">ext4 read-only, 4Kn sectors</text>
+    <text x="266" y="379" font-family="sans-serif" font-size="11" fill="#9fb0ca">MBR/GPT incl. backup recovery</text>
+  </g>
+  <g>
+    <rect x="450" y="296" width="184" height="94" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="462" y="316" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Networking</text>
+    <text x="462" y="334" font-family="sans-serif" font-size="11" fill="#9fb0ca">e1000/e1000e, virtio-net</text>
+    <text x="462" y="349" font-family="sans-serif" font-size="11" fill="#9fb0ca">RTL8139, two NICs + VLANs</text>
+    <text x="462" y="364" font-family="sans-serif" font-size="11" fill="#9fb0ca">IPv4/IPv6, TCP/UDP, DHCP</text>
+    <text x="462" y="379" font-family="sans-serif" font-size="11" fill="#9fb0ca">DNS, NTP, sockets, ARP/NDP</text>
+  </g>
+  <g>
+    <rect x="646" y="296" width="196" height="94" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="658" y="316" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Drivers</text>
+    <text x="658" y="334" font-family="sans-serif" font-size="11" fill="#9fb0ca">ATA/AHCI/NVMe/virtio-blk</text>
+    <text x="658" y="349" font-family="sans-serif" font-size="11" fill="#9fb0ca">xHCI HID, hubs, BOT storage</text>
+    <text x="658" y="364" font-family="sans-serif" font-size="11" fill="#9fb0ca">Intel HDA + ALSA UAPI</text>
+    <text x="658" y="379" font-family="sans-serif" font-size="11" fill="#9fb0ca">virtio-gpu, DRM render node</text>
+  </g>
+  <g>
+    <rect x="58" y="400" width="278" height="88" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="70" y="420" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Security + sessions</text>
+    <text x="70" y="438" font-family="sans-serif" font-size="11" fill="#9fb0ca">DAC, ACLs, capabilities, seccomp</text>
+    <text x="70" y="453" font-family="sans-serif" font-size="11" fill="#9fb0ca">Argon2id shadow, PAM ABI, audit ring</text>
+    <text x="70" y="468" font-family="sans-serif" font-size="11" fill="#9fb0ca">kernel sessions, logind, W^X, SMEP/SMAP</text>
+  </g>
+  <g>
+    <rect x="348" y="400" width="238" height="88" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="360" y="420" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Native ABI v2</text>
+    <text x="360" y="438" font-family="sans-serif" font-size="11" fill="#9fb0ca">syscall 0-109; v1 int 0x80 legacy</text>
+    <text x="360" y="453" font-family="sans-serif" font-size="11" fill="#9fb0ca">vDSO clock/identity, readv/writev</text>
+    <text x="360" y="468" font-family="sans-serif" font-size="11" fill="#9fb0ca">registered poll sets, netctl, ping</text>
+  </g>
+  <g>
+    <rect x="598" y="400" width="244" height="88" rx="8" fill="#111d31" stroke="#28405f"/>
+    <text x="610" y="420" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Linux ABI</text>
+    <text x="610" y="438" font-family="sans-serif" font-size="11" fill="#9fb0ca">syscall/sysret, private PML4</text>
+    <text x="610" y="453" font-family="sans-serif" font-size="11" fill="#9fb0ca">glibc, pthreads, signals, PTY, /proc</text>
+    <text x="610" y="468" font-family="sans-serif" font-size="11" fill="#9fb0ca">seccomp, namespaces, epoll, ASLR M1</text>
+  </g>
+  <line x1="560" y1="208" x2="560" y2="236" stroke="#4f7cff" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- userland -->
+  <text x="40" y="540" font-family="sans-serif" font-size="14" font-weight="700" fill="#cfe0ff">Native userland (static ET_EXEC / ET_DYN, no libc in the image)</text>
+  <g>
+    <rect x="40" y="552" width="132" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="54" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">sh + tools</text>
+    <text x="54" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">pipelines, jobs,</text>
+    <text x="54" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">edit TUI, coreutils</text>
+  </g>
+  <g>
+    <rect x="182" y="552" width="148" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="196" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Nocturne desktop</text>
+    <text x="196" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">toolkit, panel, dock,</text>
+    <text x="196" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">Settings, tiling M1</text>
+  </g>
+  <g>
+    <rect x="340" y="552" width="148" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="354" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">wl_shm compositor</text>
+    <text x="354" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">xdg-shell, AF_UNIX,</text>
+    <text x="354" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">SCM_RIGHTS, memfd</text>
+  </g>
+  <g>
+    <rect x="498" y="552" width="140" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="512" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Browser</text>
+    <text x="512" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">DOM/CSS, Boa 0.21,</text>
+    <text x="512" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">rustls TLS, HTTP/2</text>
+  </g>
+  <g>
+    <rect x="648" y="552" width="100" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="662" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">pkg/svcd</text>
+    <text x="662" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">.fpkg repo,</text>
+    <text x="662" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">D-Bus, logind</text>
+  </g>
+  <g>
+    <rect x="758" y="552" width="102" height="70" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="772" y="574" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">SDK</text>
+    <text x="772" y="592" font-family="sans-serif" font-size="11" fill="#9fb0ca">ferrum-cc, C++</text>
+    <text x="772" y="607" font-family="sans-serif" font-size="11" fill="#9fb0ca">Rust, TinyCC</text>
+  </g>
+
+  <text x="40" y="656" font-family="sans-serif" font-size="14" font-weight="700" fill="#cfe0ff">Linux userland through the Linux ABI (unmodified binaries)</text>
+  <g>
+    <rect x="40" y="668" width="180" height="64" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="54" y="690" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">glibc + ld.so</text>
+    <text x="54" y="708" font-family="sans-serif" font-size="11" fill="#9fb0ca">static, dynamic, PIE</text>
+    <text x="54" y="723" font-family="sans-serif" font-size="11" fill="#9fb0ca">pthreads, TLS, futex</text>
+  </g>
+  <g>
+    <rect x="230" y="668" width="180" height="64" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="244" y="690" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Firefox 160.0.1</text>
+    <text x="244" y="708" font-family="sans-serif" font-size="11" fill="#9fb0ca">real Gecko binary,</text>
+    <text x="244" y="723" font-family="sans-serif" font-size="11" fill="#9fb0ca">Wayland toplevel + sandbox</text>
+  </g>
+  <g>
+    <rect x="420" y="668" width="180" height="64" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="434" y="690" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">GTK3/GTK4 + Xwayland</text>
+    <text x="434" y="708" font-family="sans-serif" font-size="11" fill="#9fb0ca">real toolkit clients,</text>
+    <text x="434" y="723" font-family="sans-serif" font-size="11" fill="#9fb0ca">rootless X11 on wl_shm</text>
+  </g>
+  <g>
+    <rect x="610" y="668" width="180" height="64" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="624" y="690" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">GNOME Shell 46</text>
+    <text x="624" y="708" font-family="sans-serif" font-size="11" fill="#9fb0ca">nested Mutter session,</text>
+    <text x="624" y="723" font-family="sans-serif" font-size="11" fill="#9fb0ca">QMP-evidenced pixels</text>
+  </g>
+  <g>
+    <rect x="800" y="668" width="60" height="64" rx="8" fill="#0e1a2e" stroke="#2b4166"/>
+    <text x="812" y="690" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#dce8ff">Sway</text>
+    <text x="812" y="708" font-family="sans-serif" font-size="11" fill="#9fb0ca">+ GTK</text>
+  </g>
+
+  <!-- hardware -->
+  <rect x="40" y="746" width="820" height="80" rx="10" fill="#0d1728" stroke="#2a4066"/>
+  <text x="56" y="768" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Target: x86_64 hardware</text>
+  <text x="56" y="787" font-family="sans-serif" font-size="11" fill="#9fb0ca">Serial, PS/2/virtio input, ATA/AHCI/NVMe/virtio-blk, e1000/e1000e/virtio-net/RTL8139, xHCI/USB, HDA audio,</text>
+  <text x="56" y="804" font-family="sans-serif" font-size="11" fill="#9fb0ca">virtio-gpu/DRM. QEMU q35 + OVMF is the validated test machine; no physical-hardware claim.</text>
+
+  <!-- evidence sidebar -->
+  <rect x="884" y="126" width="276" height="606" rx="12" fill="#0c1728" stroke="#33507f"/>
+  <text x="902" y="152" font-family="sans-serif" font-size="15" font-weight="700" fill="#eaf1ff">Evidence, not vibes</text>
+  <text x="902" y="172" font-family="sans-serif" font-size="10.5" fill="#6f86aa">Every headline feature names a gate.</text>
+  <g font-family="monospace" font-size="10.5" fill="#9fb0ca">
+    <text x="902" y="200">make test</text><text x="1100" y="200" fill="#6f86aa">36/36 x2</text>
+    <text x="902" y="221">make verify</text><text x="1100" y="221" fill="#6f86aa">21/21 x2</text>
+    <text x="902" y="242">make test-desktop</text><text x="1100" y="242" fill="#6f86aa">QMP</text>
+    <text x="902" y="263">make test-settings-gui</text><text x="1100" y="263" fill="#6f86aa">QMP</text>
+    <text x="902" y="284">make test-dm</text><text x="1100" y="284" fill="#6f86aa">QMP</text>
+    <text x="902" y="305">make test-gnome</text><text x="1100" y="305" fill="#6f86aa">KVM</text>
+    <text x="902" y="326">make test-firefox-window</text><text x="1100" y="326" fill="#6f86aa">QMP</text>
+    <text x="902" y="347">make test-browser-external</text><text x="1100" y="347" fill="#6f86aa">live</text>
+    <text x="902" y="368">make test-larp</text><text x="1100" y="368" fill="#6f86aa">live</text>
+    <text x="902" y="389">docs/MEDIA.md</text><text x="1100" y="389" fill="#6f86aa">media</text>
+  </g>
+  <line x1="902" y1="410" x2="1142" y2="410" stroke="#28405f"/>
+  <text x="902" y="434" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#ffd7a8">Honest non-claims</text>
+  <text x="902" y="454" font-family="sans-serif" font-size="11" fill="#9fb0ca">- QEMU only; no physical-hardware run</text>
+  <text x="902" y="471" font-family="sans-serif" font-size="11" fill="#9fb0ca">- no Firefox/Zen parity; local page</text>
+  <text x="902" y="488" font-family="sans-serif" font-size="11" fill="#9fb0ca">  and loopback network gates only</text>
+  <text x="902" y="505" font-family="sans-serif" font-size="11" fill="#9fb0ca">- no GNOME/KDE/Hyprland parity;</text>
+  <text x="902" y="522" font-family="sans-serif" font-size="11" fill="#9fb0ca">  GNOME is a nested mapped session</text>
+  <text x="902" y="539" font-family="sans-serif" font-size="11" fill="#9fb0ca">- no GBM/EGL desktop GPU path</text>
+  <text x="902" y="556" font-family="sans-serif" font-size="11" fill="#9fb0ca">- no KPTI/KASLR/IOMMU/verified boot</text>
+  <text x="902" y="573" font-family="sans-serif" font-size="11" fill="#9fb0ca">- no security audit or Linux parity</text>
+  <line x1="902" y1="594" x2="1142" y2="594" stroke="#28405f"/>
+  <text x="902" y="618" font-family="sans-serif" font-size="12.5" font-weight="700" fill="#9fd3ff">Primary docs</text>
+  <text x="902" y="638" font-family="sans-serif" font-size="11" fill="#9fb0ca">ARCHITECTURE, SYSCALL_ABI,</text>
+  <text x="902" y="655" font-family="sans-serif" font-size="11" fill="#9fb0ca">LINUX_ABI, FILESYSTEM, MEMORY,</text>
+  <text x="902" y="672" font-family="sans-serif" font-size="11" fill="#9fb0ca">DESKTOP, BROWSER, TOOLCHAIN,</text>
+  <text x="902" y="689" font-family="sans-serif" font-size="11" fill="#9fb0ca">SECURITY, PERFORMANCE, MEDIA.</text>
+  <text x="902" y="716" font-family="sans-serif" font-size="10.5" fill="#6f86aa">docs/README.md is the index and</text>
+  <text x="902" y="730" font-family="sans-serif" font-size="10.5" fill="#6f86aa">records the status vocabulary.</text>
+</svg>
