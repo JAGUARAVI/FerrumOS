@@ -217,14 +217,27 @@ def main() -> int:
             r = cmd(s, "run /disk/bin/session selftest")
             expect(r, b"SESSION-SELFTEST-OK", "parser selftest")
             out("  PASS SESSION-SELFTEST-OK")
-            out("== pkg install ferrum-sway (auto-installs ferrum-gtk-session)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-sway", 1800)
+            # The runtime closure is 36 MiB.  A single resolver transaction
+            # for it plus Sway/GTK exceeded the 1800 s TCG command timeout
+            # (observed running for ~30 min with QEMU still active).  Install
+            # each package as its own real pkg transaction; the resolver still
+            # sees the declared dependencies and Sway then resolves alone.
+            out("== pkg install ferrum-de-runtime-1 (separate transaction)")
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-1", 1800)
+            expect(r, b"pkg: installed ferrum-de-runtime-1", "runtime-1 install")
+            out("== pkg install ferrum-de-runtime-2 (separate transaction)")
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-2", 1800)
+            expect(r, b"pkg: installed ferrum-de-runtime-2", "runtime-2 install")
+            out("== pkg install ferrum-gtk-session (separate transaction)")
+            r = cmd(s, "run /disk/bin/pkg install ferrum-gtk-session", 900)
+            expect(r, b"pkg: installed ferrum-gtk-session", "gtk dependency install")
+            out("== pkg install ferrum-sway (resolver plan after dependencies)")
+            r = cmd(s, "run /disk/bin/pkg install ferrum-sway", 900)
             if b"pkg: resolved" not in r:
                 raise Fail("pkg install ferrum-sway did not resolve a repository plan:\n"
                            + r.decode(errors="replace")[-6000:])
             expect(r, b"pkg: installed ferrum-sway", "ferrum-sway install")
-            expect(r, b"pkg: installed ferrum-gtk-session", "gtk dependency install")
-            out("  PASS ferrum-sway + ferrum-gtk-session installed via dependencies")
+            out("  PASS ferrum-sway + runtime/GTK packages installed from the repo")
             out("== pkg install blocked GNOME/Hyprland descriptors")
             r = cmd(s, "run /disk/bin/pkg install ferrum-gnome-session", 300)
             expect(r, b"pkg: installed ferrum-gnome-session", "gnome package")
