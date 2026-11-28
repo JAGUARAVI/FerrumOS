@@ -789,7 +789,11 @@ static int child_try_master(int expect_success) {
         _exit(0);
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) != pid)
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid)
         return -1;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "DRM-MASTER-FAIL child status %d\n", status);
