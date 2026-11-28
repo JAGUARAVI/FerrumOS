@@ -163,11 +163,29 @@ impl From<ext4::MountError> for Error {
     }
 }
 
+/// Linux `new_encode_dev` (the 32-bit dev_t encoding used by `st_dev` and
+/// `ustat`): 12-bit major in bits 8..20 and a 20-bit minor split around it.
+pub const fn dev_encode(major: u32, minor: u32) -> u32 {
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Inverse of [`dev_encode`].
+pub const fn dev_decode(dev: u32) -> (u32, u32) {
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    (major, minor)
+}
+
 #[derive(Clone, Copy)]
 pub struct StatInfo {
     pub id: u64,
     pub is_dir: bool,
     pub size: u64,
+    /// Linux `st_dev` in `new_encode_dev` form.  The root memfs and devtmpfs
+    /// are `0:0`; a block-backed mount reports major 240 and the block layer's
+    /// stable device index, the same numbering `/proc/partitions` and sysfs
+    /// publish.
+    pub dev: u32,
     /// Seconds since the Unix epoch.  A filesystem that stores fewer than
     /// three timestamps repeats the one it has (see the per-driver mapping in
     /// `stat` below); devtmpfs reports zero.
@@ -286,6 +304,8 @@ pub struct Summary {
     pub kind: FsKind,
     pub rw: bool,
     pub refs: u32,
+    /// Encoded `st_dev` for this mount (see [`dev_encode`]).
+    pub dev: u32,
     pub free_bytes: u64,
     pub total_bytes: u64,
 }
@@ -1102,6 +1122,32 @@ pub fn remove(mount: u8) -> Result<(), Error> {
     }
 }
 
+/// Encoded `st_dev` for a mount: memfs/devtmpfs are 0:0, block-backed mounts
+/// use major 240 and the block-layer device index.
+fn mount_dev(m: &Mount) -> u32 {
+    match m.kind {
+        FsKind::Mem | FsKind::Devtmpfs => 0,
+        _ => dev_encode(240, m.dev as u32),
+    }
+}
+
+/// Find the live mount whose encoded `st_dev` is `dev`.  `ustat(2)` uses this
+/// to resolve the old 32-bit device number back to a filesystem instance.
+pub fn find_by_dev(dev: u32) -> Option<u8> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        for i in 0..MAX_MOUNTS {
+            if !mnt_at![i].used {
+                continue;
+            }
+            if mount_dev(&mnt_at![i]) == dev {
+                return Some(i as u8);
+            }
+        }
+    }
+    None
+}
+
 pub fn summary(mount: u8) -> Option<Summary> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -1128,6 +1174,7 @@ pub fn summary(mount: u8) -> Option<Summary> {
             kind: m.kind,
             rw: m.rw,
             refs: m.refs,
+            dev: mount_dev(m),
             free_bytes,
             total_bytes,
         })
@@ -1213,11 +1260,13 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
         if !m.used || m.kind == FsKind::Mem {
             return Err(Error::NotMounted);
         }
+        let dev = mount_dev(m);
         match &mut m.fs {
             FsImpl::Fat(fs) => {
                 let e = fs.stat(from_fat_id(id)).map_err(Error::from)?;
                 let mtime = fat_datetime_secs(e.wdate, e.wtime);
                 Ok(StatInfo {
+                    dev,
                     id,
                     is_dir: e.is_dir(),
                     size: e.size as u64,
@@ -1236,6 +1285,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
             FsImpl::Ffs2(fs) => {
                 let st = fs.stat(id)?;
                 Ok(StatInfo {
+                    dev,
                     id,
                     is_dir: st.is_dir,
                     size: st.size,
@@ -1253,6 +1303,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                 let ino = ext4_id(id)?;
                 let st = fs.stat(ino)?;
                 Ok(StatInfo {
+                    dev,
                     id,
                     is_dir: st.is_dir(),
                     size: st.size,

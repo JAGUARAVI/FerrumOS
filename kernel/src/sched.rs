@@ -9,7 +9,7 @@ use crate::smp;
 use crate::vmm;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Maximum live scheduler entries: one slot per Linux TID (a Firefox content
 /// process alone runs ~25 threads, and a real multi-process browser window
@@ -102,6 +102,8 @@ static NEXT_TID: AtomicU32 = AtomicU32::new(1024);
 /// Monotonic generation for Linux thread groups.  Assigned when a task slot
 /// is initialised as a new group; clone siblings inherit the leader's value.
 static NEXT_GROUP_GEN: AtomicU32 = AtomicU32::new(1);
+/// Fork counter for `/proc/stat`'s `processes` line.
+static FORKS: AtomicU64 = AtomicU64::new(0);
 
 /// Set when a CLONE_THREAD sibling becomes a zombie; drained by `schedule`.
 static DEAD_THREADS: AtomicBool = AtomicBool::new(false);
@@ -200,19 +202,20 @@ pub unsafe fn prepare_sleep(deadline: u64) {
 }
 
 /// One task's architectural x87/SSE/AVX state.  The first 512 bytes are the
-/// legacy FXSAVE image; when XSAVE is active the area is 832 bytes with a
-/// 64-byte XSAVE header at offset 512.  The extra tail keeps the slot aligned
-/// and bounded even if a future CPU exposes one more legacy component.
+/// legacy FXSAVE image; when XSAVE is active the area is a 4 KiB XSAVE image
+/// with a 64-byte header at offset 512.  The size covers x87/SSE/AVX and the
+/// AVX-512 opmask/ZMM components (the largest supported XCR0 group), so a
+/// x86-64-v4 userspace binary can use ZMM registers.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FpuState(pub [u8; 1024]);
+pub struct FpuState(pub [u8; 4096]);
 
 // A const initial image is immutable and only read by FXSAVE/XRSTOR.
 unsafe impl Sync for FpuState {}
 
 impl FpuState {
     pub const fn new() -> Self {
-        let mut s = [0u8; 1024];
+        let mut s = [0u8; 4096];
         s[0] = 0x7f;
         s[1] = 0x03; // FCW
         s[24] = 0x80;
@@ -517,6 +520,28 @@ pub struct Task {
     /// The sweep uses it for the bounded "nobody ever collected this" grace
     /// period; it is also the observable age reported by `ps`.
     pub zombie_since: u64,
+    /// PIT milliseconds when the task slot was created.  Linux's
+    /// `/proc/<pid>/stat` field 22 (`starttime`) and the BSD accounting
+    /// `ac_btime` are both derived from this; it survives `execve` because a
+    /// process does not restart when it replaces its image.
+    pub start_ms: u64,
+    /// Highest `/proc/<pid>/status` VmSize observed so far, in bytes.  The VMA
+    /// table has no historical peak, so this is updated whenever the status
+    /// file (or the accounting record) samples the current size; it is a
+    /// lower bound on the true peak and is never lower than the current size.
+    pub vm_peak_bytes: u64,
+    /// Heap pointer to this task's x86 LDT (an array of `ldt_entries` 8-byte
+    /// descriptors), or null when `modify_ldt` has never been used.  The LDT
+    /// is per-mm in Linux; this kernel gives each task its own bounded table
+    /// and reloads it on context switch.
+    pub ldt: *mut u64,
+    pub ldt_entries: u16,
+    pub _pad_ldt: [u8; 6],
+    /// Heap pointer to this task's 8193-byte I/O permission bitmap, or null
+    /// when `ioperm` has never been used.  The bitmap is copied into the
+    /// current CPU's TSS on context switch, exactly like Linux's
+    /// `io_bitmap` -> `tss.io_bitmap_base` handoff.
+    pub io_bitmap: *mut u8,
     /// UNIX DAC credentials (uid/gid families, supplementary groups, umask).
     pub cred: crate::cred::Cred,
     /// Linux termination signal, 0 when the task exited normally.
@@ -640,6 +665,12 @@ impl Task {
             orphaned: 0,
             _pad7: 0,
             zombie_since: 0,
+            start_ms: 0,
+            vm_peak_bytes: 0,
+            ldt: ptr::null_mut(),
+            ldt_entries: 0,
+            _pad_ldt: [0; 6],
+            io_bitmap: ptr::null_mut(),
             cred: crate::cred::Cred::ROOT,
             exit_sig: 0,
             vfork_done: 0,
@@ -1501,6 +1532,14 @@ pub unsafe fn schedule() {
     }
 
     gdt::set_kernel_stack((*next).kernel_stack_top);
+    gdt::set_ldt(
+        (*next).ldt as u64,
+        (*next).ldt_entries as u32 * 8,
+    );
+    gdt::set_io_bitmap(
+        (*next).io_bitmap as *const u8,
+        if (*next).io_bitmap.is_null() { 0 } else { (*next).id + 1 },
+    );
     let cur_base = cpu::read_cr3_base();
     if crate::vmm::pcid_tagging() {
         let epoch = crate::vmm::pcid_epoch();
@@ -1698,8 +1737,10 @@ pub fn on_tick(frame: &mut TrapFrame) {
         // the user/system split `getrusage` and `times(2)` report.
         if frame.is_user() {
             (*t).user_ticks += 1;
+            pc.user_ticks.fetch_add(1, Ordering::Relaxed);
         } else {
             (*t).sys_ticks += 1;
+            pc.sys_ticks.fetch_add(1, Ordering::Relaxed);
         }
         if frame.is_user() {
             if (*t).ticks_left > 0 {
@@ -1894,6 +1935,12 @@ unsafe fn init_task(
     }
     (*t).orphaned = 0;
     (*t).zombie_since = 0;
+    (*t).start_ms = crate::pit::uptime_ms();
+    (*t).vm_peak_bytes = 0;
+    (*t).ldt = ptr::null_mut();
+    (*t).ldt_entries = 0;
+    (*t).io_bitmap = ptr::null_mut();
+    FORKS.fetch_add(1, Ordering::Relaxed);
     (*t).kill = 0;
     (*t).used = 1;
     (*t).ticks_left = quantum;
@@ -2618,6 +2665,35 @@ pub unsafe fn create_native_fork(
         (*t).name = (*proc).name;
         (*t).cwd = (*proc).cwd;
         (*t).cwd_gen = (*proc).cwd_gen;
+        // `modify_ldt` and `ioperm` state is per-mm in Linux; a fork gets a
+        // private copy so the child can change it without affecting the
+        // parent.  A CLONE_THREAD sibling shares the mm and is handled by the
+        // thread path, which leaves both null: the LDT and I/O bitmap are
+        // per-thread permissions in this kernel.
+        if !(*proc).ldt.is_null() && (*proc).ldt_entries != 0 {
+            let bytes = (*proc).ldt_entries as usize * 8;
+            let p = crate::heap::kmalloc(bytes) as *mut u64;
+            if !p.is_null() {
+                core::ptr::copy_nonoverlapping(
+                    (*proc).ldt,
+                    p,
+                    (*proc).ldt_entries as usize,
+                );
+                (*t).ldt = p;
+                (*t).ldt_entries = (*proc).ldt_entries;
+            }
+        }
+        if !(*proc).io_bitmap.is_null() {
+            let p = crate::heap::kmalloc(crate::gdt::IO_BITMAP_BYTES);
+            if !p.is_null() {
+                core::ptr::copy_nonoverlapping(
+                    (*proc).io_bitmap,
+                    p,
+                    crate::gdt::IO_BITMAP_BYTES,
+                );
+                (*t).io_bitmap = p;
+            }
+        }
         (*t).kstack_slot = kslot as u16;
         (*t).kernel_stack_top = top;
         (*t).pml4 = pml4;
@@ -2991,6 +3067,9 @@ pub unsafe fn task_exit(code: i32) -> ! {
     // thread of the process; a worker only drops its own ThreadCred row.
     // Linux tasks have no native credential rows.
     crate::cred::release_task((*t).id);
+    // BSD process accounting, if enabled, sees the process's final counters
+    // before the descriptor table and address space are torn down.
+    crate::linux::acct_task_exit(t, code);
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
     // only drops its reference; the table survives until the last thread.
     close_task_fds(t);
@@ -3285,6 +3364,8 @@ pub fn reap(pid: u32) -> bool {
 unsafe fn finalize_reap(pid: u32) -> bool {
     let t = &mut TASKS[pid as usize] as *mut Task;
     let mut kslot: Option<usize> = None;
+    let mut ldt_free: *mut u8 = core::ptr::null_mut();
+    let mut io_free: *mut u8 = core::ptr::null_mut();
     {
         let _g = SCHED_LOCK.lock();
         if (*t).used == 0
@@ -3332,6 +3413,11 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         }
         crate::linux::release_task_seccomp(t);
         crate::linux::release_task_timers(t);
+        ldt_free = (*t).ldt as *mut u8;
+        io_free = (*t).io_bitmap;
+        (*t).ldt = core::ptr::null_mut();
+        (*t).ldt_entries = 0;
+        (*t).io_bitmap = core::ptr::null_mut();
         (*t).used = 0;
         (*t).state = TASK_UNUSED;
         (*t).on_cpu = -1;
@@ -3351,6 +3437,12 @@ unsafe fn finalize_reap(pid: u32) -> bool {
     // ~6.4 ms under TCG).  Only when this CPU's cache is full does the
     // historical unmap + shootdown + PMM free path run, which keeps the
     // number of resident stacks bounded.
+    if !ldt_free.is_null() {
+        crate::heap::kfree(ldt_free);
+    }
+    if !io_free.is_null() {
+        crate::heap::kfree(io_free);
+    }
     if let Some(slot) = kslot {
         let cached;
         {
@@ -4398,6 +4490,49 @@ pub fn task_count() -> usize {
     }
 }
 
+/// Tasks created since boot.  Linux's `/proc/stat` `processes` field is the
+/// fork count, not the live task count; incrementing this in `init_task` also
+/// counts kernel and idle tasks, which is exactly what Linux's fork counter
+/// does.
+pub fn forks_total() -> u64 {
+    FORKS.load(Ordering::Relaxed)
+}
+
+/// Completed context switches summed over every online CPU.
+pub fn switch_total() -> u64 {
+    let mut n = 0u64;
+    for cpu in 0..crate::smp::MAX_CPUS {
+        if !crate::smp::is_online(cpu) {
+            continue;
+        }
+        n = n.saturating_add(
+            crate::smp::cpu_of(cpu).switches.load(Ordering::Relaxed),
+        );
+    }
+    n
+}
+
+/// Live runnable/blocked counts for `/proc/stat` (`procs_running` counts
+/// READY+RUNNING, `procs_blocked` counts TASK_BLOCKED, matching Linux).
+pub fn runnable_blocked() -> (u32, u32) {
+    let mut run = 0u32;
+    let mut blocked = 0u32;
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        for t in TASKS.iter() {
+            if t.used == 0 {
+                continue;
+            }
+            match t.state {
+                TASK_READY | TASK_RUNNING => run += 1,
+                TASK_BLOCKED => blocked += 1,
+                _ => {}
+            }
+        }
+    }
+    (run, blocked)
+}
+
 /// Aggregate CPU time across every online CPU, in PIT ticks (1 kHz).
 ///
 /// Returns `(user, system, idle)`.  This is the accounting `/proc/stat`'s
@@ -4509,8 +4644,8 @@ unsafe fn fpu_save(state: &mut FpuState) {
         asm!(
             "xsave [{}]",
             in(reg) state as *mut FpuState,
-            in("eax") 0x7u32,
-            in("edx") 0u32,
+            in("eax") crate::cpu::xcr0_mask() as u32,
+            in("edx") (crate::cpu::xcr0_mask() >> 32) as u32,
             options(nostack, preserves_flags)
         );
     } else {
@@ -4524,8 +4659,8 @@ unsafe fn fpu_restore(state: &FpuState) {
         asm!(
             "xrstor [{}]",
             in(reg) state as *const FpuState,
-            in("eax") 0x7u32,
-            in("edx") 0u32,
+            in("eax") crate::cpu::xcr0_mask() as u32,
+            in("edx") (crate::cpu::xcr0_mask() >> 32) as u32,
             options(nostack, preserves_flags)
         );
     } else {

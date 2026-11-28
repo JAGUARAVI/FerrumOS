@@ -6544,6 +6544,13 @@ fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: 
     st[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
 }
 
+/// `st_dev` is the encoded mount device; zero means memfs/devtmpfs.  The
+/// field is separate from `fill_stat` because synthetic proc/sys files are
+/// not backed by a mount and must stay 0:0.
+fn set_dev(st: &mut [u8; 144], dev: u32) {
+    st[0..8].copy_from_slice(&(dev as u64).to_le_bytes());
+}
+
 /// Fill the three x86_64 `struct stat` timespec fields (`st_atim`,
 /// `st_mtim`, `st_ctim` at offsets 72/88/104).  Every value is whole seconds,
 /// so `tv_nsec` (offsets 80/96/112) stays zero.
@@ -6563,6 +6570,7 @@ fn fill_stat_info(st: &mut [u8; 144], info: &crate::mount::StatInfo) {
         info.gid,
         info.nlink,
     );
+    set_dev(st, info.dev);
     fill_stat_times(st, info.atime, info.mtime, info.ctime);
 }
 
@@ -7764,6 +7772,86 @@ pub(crate) fn proc_vm_size(pml4: u64) -> u64 {
     total
 }
 
+pub(crate) fn proc_vma_ranges(pml4: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let (mut ts, mut te, mut ds, mut de, mut ss, mut se) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    for v in snapshot.iter() {
+        if v.exec {
+            if ts == 0 || v.start < ts { ts = v.start; }
+            if v.end > te { te = v.end; }
+        }
+        if v.writable && !v.exec && v.kind != VMA_STACK {
+            if ds == 0 || v.start < ds { ds = v.start; }
+            if v.end > de { de = v.end; }
+        }
+        if v.kind == VMA_STACK {
+            if ss == 0 {
+                ss = v.start;
+            }
+            if v.end > se {
+                se = v.end;
+            }
+        }
+    }
+    (ts, te, ds, de, ss, se)
+}
+
+/// Per-class resident pages for `/proc/<pid>/status`: `(anon, file, shmem)`.
+/// Every present user PTE inside a tracked VMA is attributed by the VMA kind;
+/// the vDSO page (not a VMA) is counted as file-backed.  This is a live page
+/// table walk, not an LRU statistic.
+pub(crate) fn proc_rss_breakdown(pml4: u64, linux_mm: bool) -> (u64, u64, u64) {
+    if !linux_mm {
+        return (0, 0, 0);
+    }
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let (mut anon, mut file, mut shmem) = (0u64, 0u64, 0u64);
+    let mut tracked = 0u64;
+    for v in snapshot.iter() {
+        let pages = unsafe { crate::procfs::count_user_pages_range(pml4, v.start, v.end) };
+        tracked = tracked.saturating_add(pages);
+        match v.kind {
+            VMA_FILE => file = file.saturating_add(pages),
+            VMA_MEMFD | VMA_ANON_SHARED => shmem = shmem.saturating_add(pages),
+            _ => anon = anon.saturating_add(pages),
+        }
+    }
+    let total = unsafe { crate::procfs::count_user_pages(pml4) };
+    if total > tracked {
+        file = file.saturating_add(total - tracked);
+    }
+    (anon, file, shmem)
+}
+
+/// Bytes in file-backed VMAs (`VmLib`).  Executable file mappings are the
+/// dynamic loader and shared libraries; the value is the mapped span, not the
+/// resident set.
+pub(crate) fn proc_vma_lib_bytes(pml4: u64) -> u64 {
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let mut total = 0u64;
+    for v in snapshot.iter() {
+        if v.kind == VMA_FILE {
+            total = total.saturating_add(v.end.saturating_sub(v.start));
+        }
+    }
+    total
+}
+
+/// Bytes in writable, private VMAs.  This is the amount `/proc/meminfo`
+/// reports as `Committed_AS`: every such mapping can require swap/anon memory
+/// at fault time.  It is a mapping-size sum, not a page-table walk.
+pub(crate) fn proc_committed_bytes(pml4: u64) -> u64 {
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let mut total = 0u64;
+    for v in snapshot.iter() {
+        if v.writable && !v.shared && v.kind != VMA_ANON_SHARED {
+            total = total.saturating_add(v.end.saturating_sub(v.start));
+        }
+    }
+    total
+}
+
 /// Emit `/proc/pid/maps` from the live VMA table into a bounded sink.  Keeping
 /// this in `linux.rs` gives the generator direct access to the private VMA
 /// metadata without copying it to a second global.
@@ -7827,6 +7915,109 @@ pub(crate) fn proc_emit_maps(
         out.line(format_args!(
             "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
             v.start, v.end, r, w, x, p, off, name
+        ));
+    }
+}
+
+/// Emit `/proc/<pid>/smaps`: per-VMA detail.  `Rss` is a live page-table walk
+/// restricted to the VMA.  `Pss` equals `Rss` for a private mapping (there is
+/// no other mapper) and is 0 for a shared mapping because this kernel has no
+/// reverse map to divide a shared frame's cost among its users.  `Private_*`
+/// follows the VMA's write permission; dirty/clean state is not tracked per
+/// page, so a writable private mapping is reported as private-dirty and a
+/// read-only one as private-clean.
+pub(crate) fn proc_emit_smaps(
+    pml4: u64,
+    linux_mm: bool,
+    out: &mut crate::procfs::Sink,
+) {
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    let page_kb = crate::pmm::PAGE / 1024;
+    for v in snapshot.iter() {
+        if out.is_full() {
+            break;
+        }
+        let v = *v;
+        let len = v.end.saturating_sub(v.start);
+        let r = if v.readable { 'r' } else { '-' };
+        let w = if v.writable { 'w' } else { '-' };
+        let x = if v.exec { 'x' } else { '-' };
+        let p = if v.shared || v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
+        let mut pb = [0u8; 192];
+        let name: &str = if v.anon_name[0] != 0 {
+            let n = v.anon_name.iter().position(|&b| b == 0).unwrap_or(v.anon_name.len());
+            core::str::from_utf8(&v.anon_name[..n]).unwrap_or("[anon]")
+        } else if v.kind == VMA_STACK {
+            "[stack]"
+        } else if v.kind == VMA_FILE {
+            let n = crate::vfs::path_string(v.node, &mut pb);
+            core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
+        } else if v.kind == VMA_MEMFD {
+            "[memfd]"
+        } else if v.kind == VMA_ANON_SHARED {
+            "[anon-shared]"
+        } else if v.kind == VMA_URING {
+            "[io_uring]"
+        } else {
+            "[anon]"
+        };
+        let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
+            v.file_off
+        } else {
+            0
+        };
+        let (dev_major, dev_minor) = if v.kind == VMA_FILE {
+            crate::vfs::node_mount(v.node)
+                .and_then(crate::mount::summary)
+                .map(|m| crate::mount::dev_decode(m.dev))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let rss_pages = if linux_mm {
+            unsafe { crate::procfs::count_user_pages_range(pml4, v.start, v.end) }
+        } else {
+            0
+        };
+        let rss_kb = rss_pages * page_kb;
+        let shared = v.shared || v.kind == VMA_ANON_SHARED;
+        let pss_kb = if shared { 0 } else { rss_kb };
+        let private_dirty = if shared || !v.writable { 0 } else { rss_kb };
+        let private_clean = if shared || v.writable { 0 } else { rss_kb };
+        let anon_kb = if v.kind == VMA_FILE { 0 } else { rss_kb };
+        out.line(format_args!(
+            "{:x}-{:x} {}{}{}{} {:08x} {:02x}:{:02x} 0 {}\n",
+            v.start, v.end, r, w, x, p, off, dev_major, dev_minor, name
+        ));
+        out.line(format_args!("Size:           {:8} kB\n", len / 1024));
+        out.line(format_args!("KernelPageSize: {:8} kB\n", page_kb));
+        out.line(format_args!("MMUPageSize:    {:8} kB\n", page_kb));
+        out.line(format_args!("Rss:            {:8} kB\n", rss_kb));
+        out.line(format_args!("Pss:            {:8} kB\n", pss_kb));
+        out.line(format_args!("Shared_Clean:   {:8} kB\n", 0));
+        out.line(format_args!("Shared_Dirty:   {:8} kB\n", 0));
+        out.line(format_args!("Private_Clean:  {:8} kB\n", private_clean));
+        out.line(format_args!("Private_Dirty:  {:8} kB\n", private_dirty));
+        out.line(format_args!("Referenced:     {:8} kB\n", rss_kb));
+        out.line(format_args!("Anonymous:      {:8} kB\n", anon_kb));
+        out.line(format_args!("KSM:            {:8} kB\n", 0));
+        out.line(format_args!("LazyFree:       {:8} kB\n", 0));
+        out.line(format_args!("AnonHugePages:  {:8} kB\n", 0));
+        out.line(format_args!("ShmemPmdMapped: {:8} kB\n", 0));
+        out.line(format_args!("FilePmdMapped:  {:8} kB\n", 0));
+        out.line(format_args!("Shared_Hugetlb: {:8} kB\n", 0));
+        out.line(format_args!("Private_Hugetlb:{:8} kB\n", 0));
+        out.line(format_args!("Swap:           {:8} kB\n", 0));
+        out.line(format_args!("SwapPss:        {:8} kB\n", 0));
+        out.line(format_args!("Locked:         {:8} kB\n", 0));
+        out.line(format_args!("THPeligible:    {:8}\n", 0));
+        out.line(format_args!(
+            "VmFlags: {}{}{} mr mw me{}{} sd\n",
+            if v.readable { "rd " } else { "" },
+            if v.writable { "wr " } else { "" },
+            if v.exec { "ex " } else { "" },
+            if v.shared { " ms" } else { "" },
+            if v.kind == VMA_STACK { " ac" } else { "" },
         ));
     }
 }
@@ -19073,6 +19264,9 @@ fn fill_statx_info(stx: &mut [u8; 256], info: &crate::mount::StatInfo, mnt_id: u
     stx[64..72].copy_from_slice(&(info.atime as i64).to_le_bytes());
     stx[96..104].copy_from_slice(&(info.ctime as i64).to_le_bytes());
     stx[112..120].copy_from_slice(&(info.mtime as i64).to_le_bytes());
+    let (dev_major, dev_minor) = crate::mount::dev_decode(info.dev);
+    stx[136..140].copy_from_slice(&dev_major.to_le_bytes());
+    stx[140..144].copy_from_slice(&dev_minor.to_le_bytes());
     stx[144..152].copy_from_slice(&mnt_id.to_le_bytes());
 }
 
@@ -19088,6 +19282,7 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
             id: id as u64,
             is_dir: false,
             size: 0,
+            dev: 0,
             atime: 0,
             mtime: 0,
             ctime: 0,
@@ -19147,6 +19342,7 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
             id: 0,
             is_dir: false,
             size: 0,
+            dev: 0,
             atime: 0,
             mtime: 0,
             ctime: 0,
@@ -24410,6 +24606,24 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     // the new ones, not the predecessor's.  Publishing here (after every
     // fallible step) keeps a failed exec from rewriting the record.
     sched::set_exec_args_record((*cur).id, &img.args);
+    // Linux `comm` becomes the executable basename at execve; PR_SET_NAME can
+    // replace it later.  Truncate to the 15-character TASK_COMM_LEN rule.
+    {
+        let base = path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let name = &path[base..];
+        let n = name.len().min(15);
+        let dst = core::ptr::addr_of_mut!((*cur).name) as *mut u8;
+        for i in 0..32 {
+            *dst.add(i) = 0;
+        }
+        for i in 0..n {
+            *dst.add(i) = name[i];
+        }
+    }
     if newcred != (*cur).cred {
         crate::cred::commit(newcred);
     }
@@ -24417,6 +24631,21 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     // lazy reconcile in `caps_of` cannot see SECBIT_KEEP_CAPS.
     unsafe { caps_apply_exec(cur, old_caps, old_secbits, secure) };
     crate::user::vdso_refresh();
+    // A successful execve installs a new mm; Linux's old mm owned the LDT and
+    // the I/O permission bitmap, so neither survives into the new image.
+    let old_ldt = (*cur).ldt;
+    let old_io = (*cur).io_bitmap;
+    (*cur).ldt = core::ptr::null_mut();
+    (*cur).ldt_entries = 0;
+    (*cur).io_bitmap = core::ptr::null_mut();
+    if !old_ldt.is_null() {
+        crate::heap::kfree(old_ldt as *mut u8);
+    }
+    if !old_io.is_null() {
+        crate::heap::kfree(old_io);
+    }
+    crate::gdt::set_ldt(0, 0);
+    crate::gdt::set_io_bitmap(core::ptr::null(), 0);
     (*cur).fs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
@@ -24648,10 +24877,10 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
     // Linux `wait4(pid, status, options, rusage)`: the fourth argument is the
-    // child's usage.  It used to be ignored, so a shell or `time(1)` measuring
-    // a child through wait4 saw zero CPU time even though RUSAGE_CHILDREN was
-    // maintained at reap time.
-    let rusage_ptr = r.r8;
+    // child's usage and the x86_64 syscall ABI places it in r10 (not r8, which
+    // is the fifth argument of the six-argument calls).  Reading r8 here made
+    // `waitpid` return EFAULT whenever the glibc wrapper left a nonzero r8.
+    let rusage_ptr = r.r10;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
@@ -26035,6 +26264,11 @@ fn ns_copy(src: &[u8], dst: &mut [u8]) -> usize {
 }
 
 fn ns_component_match(path: &[u8], point: &[u8]) -> bool {
+    // A mount-root alias has point "/", which must match every absolute path
+    // (the old root is then reached through its put_old alias).
+    if point == b"/" {
+        return path.first() == Some(&b'/');
+    }
     path.len() >= point.len()
         && &path[..point.len()] == point
         && (path.len() == point.len() || path[point.len()] == b'/')
@@ -26113,7 +26347,7 @@ unsafe fn ns_translate(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Result<us
         return Ok(ns_copy(path, out));
     };
     let ns = (*cur).ns_mnt;
-    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+    if ns as usize >= nsabi::MAX_NS {
         return Ok(ns_copy(path, out));
     }
     let mut best: Option<&NsMountEntry> = None;
@@ -26150,7 +26384,7 @@ unsafe fn ns_reverse_path(real: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> usize 
         return ns_copy(real, out);
     };
     let ns = (*cur).ns_mnt;
-    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+    if ns as usize >= nsabi::MAX_NS {
         return ns_copy(real, out);
     }
     let mut best: Option<&NsMountEntry> = None;
@@ -26174,17 +26408,19 @@ unsafe fn ns_reverse_path(real: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> usize 
             return point.len() + suffix.len();
         }
     }
-    let mut root = [0u8; 16];
-    let root_len = ns_write_root(ns, &mut root);
-    if ns_component_match(real, &root[..root_len]) {
-        let suffix = &real[root_len..];
-        if suffix.is_empty() {
-            out[0] = b'/';
-            return 1;
-        }
-        if suffix.len() <= out.len() {
-            out[..suffix.len()].copy_from_slice(suffix);
-            return suffix.len();
+    if ns != 0 {
+        let mut root = [0u8; 16];
+        let root_len = ns_write_root(ns, &mut root);
+        if ns_component_match(real, &root[..root_len]) {
+            let suffix = &real[root_len..];
+            if suffix.is_empty() {
+                out[0] = b'/';
+                return 1;
+            }
+            if suffix.len() <= out.len() {
+                out[..suffix.len()].copy_from_slice(suffix);
+                return suffix.len();
+            }
         }
     }
     ns_copy(real, out)
@@ -26359,6 +26595,43 @@ fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i6
     }
 }
 
+/// Convert a translated VFS path to the concrete path a mount is created at.
+/// The initial namespace uses the path directly; a private namespace owns a
+/// `/.nsN` subtree, and a path that already lies inside it (an existing alias
+/// target) is not prefixed a second time.
+unsafe fn ns_real_path(
+    ns: u16,
+    translated: &[u8],
+    out: &mut [u8; NS_REAL_MAX],
+) -> Option<usize> {
+    if ns == 0 {
+        if translated.len() > out.len() {
+            return None;
+        }
+        out[..translated.len()].copy_from_slice(translated);
+        return Some(translated.len());
+    }
+    let mut root = [0u8; 16];
+    let rl = ns_write_root(ns, &mut root);
+    let root = &root[..rl];
+    if translated.len() >= root.len()
+        && &translated[..root.len()] == root
+        && (translated.len() == root.len() || translated[root.len()] == b'/')
+    {
+        if translated.len() > out.len() {
+            return None;
+        }
+        out[..translated.len()].copy_from_slice(translated);
+        return Some(translated.len());
+    }
+    if rl + translated.len() > out.len() {
+        return None;
+    }
+    out[..rl].copy_from_slice(root);
+    out[rl..rl + translated.len()].copy_from_slice(translated);
+    Some(rl + translated.len())
+}
+
 unsafe fn ns_mount(
     source: &[u8],
     target: &[u8],
@@ -26383,13 +26656,12 @@ unsafe fn ns_mount(
     if target.starts_with(b"/proc") || target.starts_with(b"/dev") || target.starts_with(b"/.ns") {
         return EINVAL as i64;
     }
-    // Never mount on top of a private view: the alias tree would no longer
-    // correspond to a single logical path and unmount would be ambiguous.
+    // Resolve the logical target through the namespace's alias tree.  A
+    // target that is itself an alias resolves to its real path; a new mount
+    // is then stacked at that real path and the new entry shadows the old
+    // one for longer-prefix lookups.
     let mut translated = [0u8; LINUX_PATH_MAX];
     let Ok(tn) = ns_translate(target, &mut translated) else { return ENOENT as i64 };
-    if &translated[..tn] != target {
-        return EINVAL as i64;
-    }
     let Some((src, snapshot)) = split_snapshot(source) else { return EINVAL as i64 };
     if src.is_empty() {
         return ENODEV as i64;
@@ -26408,23 +26680,9 @@ unsafe fn ns_mount(
     let noexec = flags & MS_NOEXEC != 0;
     let cur_ns = ns_current_mnt();
     let mut real = [0u8; NS_REAL_MAX];
-    let real_n;
-    if cur_ns == 0 {
-        if tn >= real.len() {
-            return ENAMETOOLONG as i64;
-        }
-        real[..tn].copy_from_slice(&translated[..tn]);
-        real_n = tn;
-    } else {
-        let mut root = [0u8; 16];
-        let rl = ns_write_root(cur_ns, &mut root);
-        if rl + tn >= real.len() {
-            return ENAMETOOLONG as i64;
-        }
-        real[..rl].copy_from_slice(&root[..rl]);
-        real[rl..rl + tn].copy_from_slice(&translated[..tn]);
-        real_n = rl + tn;
-    }
+    let Some(real_n) = ns_real_path(cur_ns, &translated[..tn], &mut real) else {
+        return ENAMETOOLONG as i64;
+    };
     let Ok(real_str) = core::str::from_utf8(&real[..real_n]) else { return EINVAL as i64 };
     // Materialize the mount point and any private alias parents first.
     if unsafe { crate::vfs::mkdir_result(real_str) }.is_err() {
@@ -26490,9 +26748,15 @@ unsafe fn ns_umount(target: &[u8], flags: u64) -> i64 {
     let mut norm = [0u8; NS_PATH_MAX];
     let Ok(tlen) = ns_norm(target, &mut norm) else { return EINVAL as i64 };
     let target = &norm[..tlen];
+    if target == b"/" {
+        // The root mount itself is not unmountable, with or without an alias.
+        return EBUSY as i64;
+    }
     let cur_ns = ns_current_mnt();
     if cur_ns == 0 {
-        let Ok(s) = core::str::from_utf8(target) else { return EINVAL as i64 };
+        let mut translated = [0u8; LINUX_PATH_MAX];
+        let Ok(tn) = ns_translate(target, &mut translated) else { return ENOENT as i64 };
+        let Ok(s) = core::str::from_utf8(&translated[..tn]) else { return EINVAL as i64 };
         return match unsafe { crate::vfs::umount(s) } {
             Ok(()) => 0,
             Err(e) => crate::mount::errno(e),
@@ -26597,6 +26861,82 @@ unsafe fn ns_readlink(path: &[u8], out: &mut [u8]) -> Option<usize> {
     let copy = n.min(out.len());
     out[..copy].copy_from_slice(&name[..copy]);
     Some(copy)
+}
+
+/// `/proc/<pid>/ns/<kind>` readlink target.  The namespace record is the same
+/// one `setns` consumes, so the inode-like `kind:[id]` string is stable for
+/// the life of the namespace.
+pub(crate) fn proc_ns_link_target(pid: u32, kind_id: u8, out: &mut [u8]) -> Option<usize> {
+    let kind = nsabi::NsKind::from_fd_id(kind_id)?;
+    let id = unsafe { ns_task_ns(pid, kind)? };
+    let mut name = [0u8; 32];
+    let n = unsafe { ns_namespace_name(kind, id, &mut name) };
+    let copy = n.min(out.len());
+    out[..copy].copy_from_slice(&name[..copy]);
+    Some(copy)
+}
+
+/// `/proc/<pid>/root` readlink target: the thread-group leader's chroot root
+/// in its mount namespace, or "/" for a task that never called chroot.
+pub(crate) fn proc_root_path(pid: u32, out: &mut [u8]) -> Option<usize> {
+    if out.is_empty() {
+        return None;
+    }
+    unsafe {
+        let t = sched::task_mut(pid)?;
+        if (*t).used == 0 {
+            return None;
+        }
+        if (*t).abi != ABI_LINUX {
+            out[0] = b'/';
+            return Some(1);
+        }
+        let leader = if (*t).thread != 0 { (*t).tgid } else { (*t).id };
+        let e = match ns_lookup_slot(leader) {
+            Some(e) => Some(e),
+            None => ns_ensure_task(leader),
+        };
+        let Some(e) = e else {
+            out[0] = b'/';
+            return Some(1);
+        };
+        let n = (*e).root_len as usize;
+        if n == 0 {
+            out[0] = b'/';
+            Some(1)
+        } else {
+            let copy = n.min(out.len());
+            let src = core::ptr::addr_of!((*e).root) as *const u8;
+            out[..copy].copy_from_slice(core::slice::from_raw_parts(src, copy));
+            Some(copy)
+        }
+    }
+}
+
+/// Signal masks for `/proc/<pid>/status` and `/proc/<pid>/stat`:
+/// `(pending, blocked, ignored, caught)`.  A task without a Linux signal
+/// state reports zero masks.
+pub(crate) fn proc_sig_masks(pid: u32) -> (u64, u64, u64, u64) {
+    unsafe {
+        let Some(t) = sched::task_mut(pid) else {
+            return (0, 0, 0, 0);
+        };
+        if (*t).used == 0 || (*t).sig_state == 0 {
+            return (0, 0, 0, 0);
+        }
+        let st = &*((*t).sig_state as *const SigState);
+        let mut ignored = 0u64;
+        let mut caught = 0u64;
+        for sig in 1..SIG_MAX {
+            let h = st.actions[sig].handler;
+            if h == 1 {
+                ignored |= 1u64 << (sig - 1);
+            } else if h != 0 {
+                caught |= 1u64 << (sig - 1);
+            }
+        }
+        (st.pending, st.blocked, ignored, caught)
+    }
 }
 
 unsafe fn ns_sethostname(value: &[u8], domain: bool) -> i64 {
@@ -28093,6 +28433,264 @@ unsafe fn chroot_strip(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Option<us
     Some(n)
 }
 
+// ---- pivot_root(2) --------------------------------------------------------
+
+/// Find an alias entry whose logical mount point is exactly `point`.
+unsafe fn ns_find_alias(ns: u16, point: &[u8]) -> Option<usize> {
+    for (i, e) in MNT_NS[ns as usize].entries.iter().enumerate() {
+        if e.used && e.point_len as usize == point.len()
+            && &e.point[..point.len()] == point
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Install or replace a mount-root alias.  `owned` is false: pivot_root does
+/// not create a new VFS mount, it only changes the namespace's view of the
+/// existing root mount.
+unsafe fn ns_set_alias(ns: u16, point: &[u8], real: &[u8]) -> Result<(), i64> {
+    if point.is_empty() || point.len() > NS_PATH_MAX || real.len() > NS_REAL_MAX {
+        return Err(EINVAL as i64);
+    }
+    let slot = match ns_find_alias(ns, point) {
+        Some(i) => i,
+        None => ns_free_mount_entry(ns).ok_or(ENOSPC as i64)?,
+    };
+    let e = &mut MNT_NS[ns as usize].entries[slot];
+    e.used = true;
+    e.owned = false;
+    e.hide = false;
+    e.point_len = point.len() as u8;
+    e.point[..point.len()].copy_from_slice(point);
+    e.real_len = real.len() as u8;
+    e.real[..real.len()].copy_from_slice(real);
+    Ok(())
+}
+
+/// True when `new_root` names a mount point in namespace `ns`.  The initial
+/// namespace consults the global mount table; a private namespace also has
+/// its own logical alias entries.
+unsafe fn ns_is_mount_point(ns: u16, logical: &[u8], real: &[u8]) -> bool {
+    if logical == b"/" {
+        return true;
+    }
+    for e in MNT_NS[ns as usize].entries.iter() {
+        if e.used && !e.hide
+            && e.point_len as usize == logical.len()
+            && &e.point[..logical.len()] == logical
+        {
+            return true;
+        }
+    }
+    for i in 0..crate::mount::MAX_MOUNTS {
+        if let Some(s) = crate::mount::summary(i as u8) {
+            let p = &s.point[..s.point_len as usize];
+            if p == real {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rewrite alias points after a pivot: entries under the new root lose that
+/// prefix, entries under the old root move under `put_old`.
+unsafe fn ns_pivot_remap(ns: u16, new_root: &[u8], put_old: &[u8]) {
+    let snapshot = MNT_NS[ns as usize].entries;
+    for old in snapshot.iter() {
+        if !old.used {
+            continue;
+        }
+        let point = &old.point[..old.point_len as usize];
+        if point == b"/" || point == put_old {
+            continue;
+        }
+        let Some(slot) = ns_find_alias(ns, point) else { continue };
+        let mut np = [0u8; NS_PATH_MAX];
+        let n;
+        if new_root == b"/" {
+            // The new root is the namespace root; points keep their names.
+            n = point.len();
+            np[..n].copy_from_slice(point);
+        } else if ns_component_match(point, new_root) {
+            // `/newroot/sub` -> `/sub`; `/newroot` itself -> `/`.
+            if point.len() == new_root.len() {
+                np[0] = b'/';
+                n = 1;
+            } else {
+                let suffix = &point[new_root.len()..];
+                n = suffix.len();
+                np[..n].copy_from_slice(suffix);
+            }
+        } else {
+            // `/old/...` is now reached at `/put_old/...`.
+            if put_old.len() + point.len() > np.len() {
+                continue;
+            }
+            np[..put_old.len()].copy_from_slice(put_old);
+            np[put_old.len()..put_old.len() + point.len()].copy_from_slice(point);
+            n = put_old.len() + point.len();
+        }
+        let e = &mut MNT_NS[ns as usize].entries[slot];
+        e.point_len = n as u8;
+        e.point[..n].copy_from_slice(&np[..n]);
+    }
+}
+
+/// Update the stored chroot root of every task in `ns` after a pivot.  A root
+/// of "/" is left alone: the new root alias makes it resolve to the new tree.
+unsafe fn ns_pivot_fix_roots(ns: u16, new_root: &[u8], put_old: &[u8]) {
+    for e in NS_PROC.iter_mut() {
+        if !e.used || e.ns_mnt != ns {
+            continue;
+        }
+        let len = e.root_len as usize;
+        if len <= 1 {
+            continue;
+        }
+        let mut root = [0u8; NS_PATH_MAX];
+        root[..len].copy_from_slice(&e.root[..len]);
+        let mut out = [0u8; NS_PATH_MAX];
+        let n;
+        if new_root != b"/" && ns_component_match(&root[..len], new_root) {
+            if len == new_root.len() {
+                out[0] = b'/';
+                n = 1;
+            } else {
+                n = len - new_root.len();
+                out[..n].copy_from_slice(&root[new_root.len()..len]);
+            }
+        } else {
+            if put_old.len() + len > out.len() {
+                continue;
+            }
+            out[..put_old.len()].copy_from_slice(put_old);
+            out[put_old.len()..put_old.len() + len].copy_from_slice(&root[..len]);
+            n = put_old.len() + len;
+        }
+        e.root.fill(0);
+        e.root[..n].copy_from_slice(&out[..n]);
+        e.root_len = n as u8;
+    }
+}
+
+fn sys_pivot_root(r: &LinuxRegs) -> i64 {
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return EPERM as i64;
+    }
+    if !unsafe { cap_effective(t, caps::CAP_SYS_ADMIN) } {
+        return EPERM as i64;
+    }
+    let pml4 = unsafe { (*t).pml4 };
+    let mut raw_new = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut _abs_new = false;
+    let n_new = match unsafe {
+        read_at_path_raw(pml4, AT_FDCWD, r.rdi, &mut raw_new, &mut _abs_new)
+    } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut raw_old = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut _abs_old = false;
+    let n_old = match unsafe {
+        read_at_path_raw(pml4, AT_FDCWD, r.rsi, &mut raw_old, &mut _abs_old)
+    } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut new_root = [0u8; NS_PATH_MAX];
+    let mut put_old = [0u8; NS_PATH_MAX];
+    let Some(nr) = path_norm_into(unsafe { path_str(&raw_new, n_new) }, &mut new_root) else {
+        return EINVAL as i64;
+    };
+    let Some(po) = path_norm_into(unsafe { path_str(&raw_old, n_old) }, &mut put_old) else {
+        return EINVAL as i64;
+    };
+    let new_root = &new_root[..nr];
+    let put_old = &put_old[..po];
+    if put_old.len() <= new_root.len()
+        || !ns_component_match(put_old, new_root)
+    {
+        return EINVAL as i64;
+    }
+    let ns = unsafe { ns_current_mnt() };
+    let mut real_new = [0u8; LINUX_PATH_MAX];
+    let rn = match unsafe { ns_translate(new_root, &mut real_new) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if !unsafe { ns_is_mount_point(ns, new_root, &real_new[..rn]) } {
+        return EINVAL as i64;
+    }
+    // The old root is the caller's current root (a previous pivot leaves the
+    // stored root at "/", and the alias resolves it to the live tree).
+    let mut old_root = [0u8; NS_PATH_MAX];
+    let old_len = unsafe { current_root_path(&mut old_root) };
+    let old_root = if old_len <= 1 { &b"/"[..] } else { &old_root[..old_len] };
+    let mut real_old = [0u8; LINUX_PATH_MAX];
+    let ron = match unsafe { ns_translate(old_root, &mut real_old) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let new_idx = match unsafe { crate::vfs::lookup_result(core::str::from_utf8(&real_new[..rn]).unwrap_or("/")) } {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    if !crate::vfs::is_dir(new_idx) {
+        return ENOTDIR as i64;
+    }
+    let old_idx = match unsafe { crate::vfs::lookup_result(core::str::from_utf8(&real_old[..ron]).unwrap_or("/")) } {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    if !crate::vfs::is_dir(old_idx) {
+        return ENOTDIR as i64;
+    }
+    // Two aliases are needed.  Check capacity before mutating anything.
+    let need_root = unsafe { ns_find_alias(ns, b"/") }.is_none();
+    let need_old = unsafe { ns_find_alias(ns, put_old) }.is_none();
+    let free = unsafe { MNT_NS[ns as usize].entries.iter().filter(|e| !e.used).count() };
+    if free < (need_root as usize + need_old as usize) {
+        return ENOSPC as i64;
+    }
+    unsafe {
+        ns_pivot_remap(ns, new_root, put_old);
+        if let Err(e) = ns_set_alias(ns, b"/", &real_new[..rn]) {
+            return e;
+        }
+        if let Err(e) = ns_set_alias(ns, put_old, &real_old[..ron]) {
+            return e;
+        }
+        ns_pivot_fix_roots(ns, new_root, put_old);
+        set_current_root(b"/");
+        // Linux keeps cwd when it lies inside the new root and otherwise
+        // moves it to the new root.  The cwd is a VFS node, so compare its
+        // real path against the new root's real path.
+        let mut cwd_buf = [0u8; LINUX_PATH_MAX];
+        let cwd_node = (*t).cwd;
+        let mut inside = false;
+        if cwd_node != 0
+            && crate::vfs::node_used(cwd_node)
+            && crate::vfs::node_generation(cwd_node) == Some((*t).cwd_gen)
+        {
+            let cn = crate::vfs::path_string(cwd_node, &mut cwd_buf);
+            if cn >= rn && &cwd_buf[..rn] == &real_new[..rn]
+                && (cn == rn || cwd_buf[rn] == b'/')
+            {
+                inside = true;
+            }
+        }
+        if !inside {
+            (*t).cwd = new_idx;
+            (*t).cwd_gen = crate::vfs::node_generation(new_idx).unwrap_or(0);
+        }
+    }
+    0
+}
+
 fn sys_chroot(r: &LinuxRegs) -> i64 {    if current_euid() != 0 {
         return EPERM as i64;
     }
@@ -28570,6 +29168,420 @@ unsafe fn quota_mounted_special(src: &[u8]) -> i64 {
     }
 }
 
+fn sys_ustat(r: &LinuxRegs) -> i64 {
+    // `ustat(dev, buf)` is the pre-statfs per-filesystem summary.  `dev` is
+    // the 32-bit `new_encode_dev` value Linux puts in `st_dev`; resolve it
+    // through the live mount table rather than inventing a superblock.
+    let dev = r.rdi as u32;
+    let Some(slot) = crate::mount::find_by_dev(dev) else {
+        return EINVAL as i64;
+    };
+    let Some(fs) = crate::mount::statfs(slot) else {
+        return EINVAL as i64;
+    };
+    // x86_64 `struct ustat`: f_tfree (int) at 0, f_tinode (unsigned long) at
+    // 8, f_fname[6] at 16 and f_fpack[6] at 22; size 32 with tail padding.
+    // Linux zeroes the whole structure and fills only the two counters.
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&(fs.free_blocks as u32).to_le_bytes());
+    buf[8..16].copy_from_slice(&fs.free_files.to_le_bytes());
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if unsafe { write_user(pml4, r.rsi, &buf) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+// ---- modify_ldt(2) --------------------------------------------------------
+
+/// Linux `LDT_ENTRIES`: the architectural LDT limit in descriptors.
+const LDT_ENTRIES: usize = 8192;
+
+/// Build a raw 8-byte LDT descriptor from Linux's `struct user_desc`.
+///
+/// This is the same bit mapping as `fill_ldt` in Linux's
+/// `arch/x86/kernel/ldt.c`: the type nibble is
+/// `((read_exec_only ^ 1) << 1) | (contents << 2) | 1`, S=1, DPL=3,
+/// P=!seg_not_present, with `lm` selecting a 64-bit code segment.
+fn ldt_build_desc(raw: &[u8; 16]) -> u64 {
+    let base = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let limit = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let seg_32bit = flags & 1 != 0;
+    let contents = (flags >> 1) & 3;
+    let read_exec_only = flags & (1 << 3) != 0;
+    let limit_in_pages = flags & (1 << 4) != 0;
+    let seg_not_present = flags & (1 << 5) != 0;
+    let useable = flags & (1 << 6) != 0;
+    let lm = flags & (1 << 7) != 0;
+    let mut ty = ((read_exec_only as u32) ^ 1) << 1;
+    ty |= contents << 2;
+    ty |= 1; // accessed
+    let access = 0x80u64 | 0x10u64 | ((ty as u64) & 0xf) | 0x60; // P|S|type|DPL=3
+    let mut d = seg_32bit as u64;
+    if lm {
+        d = 0;
+    }
+    let l = lm as u64;
+    let g = limit_in_pages as u64;
+    let avl = useable as u64;
+    let p = (!seg_not_present) as u64;
+    let access = (access & !0x80) | (p << 7);
+    (limit as u64 & 0xffff)
+        | ((base as u64 & 0xffff) << 16)
+        | ((base as u64 & 0x00ff_0000) << 16)
+        | (access << 40)
+        | (((limit as u64 >> 16) & 0xf) << 48)
+        | ((avl) << 52)
+        | (l << 53)
+        | (d << 54)
+        | (g << 55)
+        | (((base as u64 >> 24) & 0xff) << 56)
+}
+
+/// Grow the current task's LDT to at least `entries` descriptors.  New slots
+/// are zero (not present).  The old table is freed only after the copy.
+unsafe fn ldt_ensure(entries: usize) -> Result<*mut u64, i64> {
+    let t = sched::current();
+    if t.is_null() {
+        return Err(EINVAL as i64);
+    }
+    let cur = (*t).ldt_entries as usize;
+    if entries <= cur && !(*t).ldt.is_null() {
+        return Ok((*t).ldt);
+    }
+    let new_entries = entries.max(8).min(LDT_ENTRIES);
+    let p = crate::heap::kmalloc(new_entries * 8) as *mut u64;
+    if p.is_null() {
+        return Err(ENOMEM as i64);
+    }
+    for i in 0..new_entries {
+        *p.add(i) = 0;
+    }
+    if !(*t).ldt.is_null() {
+        core::ptr::copy_nonoverlapping((*t).ldt, p, cur);
+        crate::heap::kfree((*t).ldt as *mut u8);
+    }
+    (*t).ldt = p;
+    (*t).ldt_entries = new_entries as u16;
+    // The descriptor limit must cover the new table before any user code can
+    // use a selector from it.
+    crate::gdt::set_ldt(p as u64, (new_entries * 8) as u32);
+    Ok(p)
+}
+
+fn sys_modify_ldt(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    match r.rdi {
+        0 => {
+            // Read the live LDT.  A null pointer reports its size, which is
+            // how a caller discovers whether any descriptors exist.
+            let t = unsafe { sched::current() };
+            let entries = if t.is_null() { 0 } else { unsafe { (*t).ldt_entries as usize } };
+            let size = entries * 8;
+            // Linux's read_ldt returns 0 for a zero byte count, clamps a
+            // larger count to LDT_ENTRIES*8 and faults only when it has bytes
+            // to copy to an invalid user pointer.
+            if r.rdx == 0 {
+                return 0;
+            }
+            let bytecount = (r.rdx as usize).min(LDT_ENTRIES * 8);
+            let n = bytecount.min(size);
+            if n == 0 {
+                return 0;
+            }
+            if r.rsi == 0 {
+                return EFAULT as i64;
+            }
+            let mut buf = [0u8; 128];
+            let mut done = 0usize;
+            while done < n {
+                let chunk = (n - done).min(buf.len());
+                let src = unsafe {
+                    core::slice::from_raw_parts(
+                        ((*t).ldt as *const u8).add(done),
+                        chunk,
+                    )
+                };
+                buf[..chunk].copy_from_slice(src);
+                if unsafe { write_user(pml4, r.rsi + done as u64, &buf[..chunk]) }
+                    .is_err()
+                {
+                    return EFAULT as i64;
+                }
+                done += chunk;
+            }
+            n as i64
+        }
+        1 | 0x11 => {
+            if r.rdx != 16 {
+                return EINVAL as i64;
+            }
+            let mut raw = [0u8; 16];
+            if unsafe { copy_from_user(pml4, r.rsi, &mut raw) }.is_err() {
+                return EFAULT as i64;
+            }
+            let requested = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            // Linux treats entry_number -1 as "first free slot"; the caller
+            // learns the slot only by reading the LDT back.
+            let entry = if requested == u32::MAX {
+                let t = unsafe { sched::current() };
+                let cur = if t.is_null() { 0 } else { unsafe { (*t).ldt_entries as usize } };
+                let mut slot = 0usize;
+                while slot < cur {
+                    if unsafe { *((*t).ldt.add(slot)) } == 0 {
+                        break;
+                    }
+                    slot += 1;
+                }
+                slot
+            } else {
+                requested as usize
+            };
+            if entry >= LDT_ENTRIES {
+                return if requested == u32::MAX {
+                    ENOSPC as i64
+                } else {
+                    EINVAL as i64
+                };
+            }
+            let flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            if (flags >> 1) & 3 == 3 {
+                return EINVAL as i64;
+            }
+            let table = match unsafe { ldt_ensure(entry + 1) } {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            unsafe { *table.add(entry) = ldt_build_desc(&raw) };
+            0
+        }
+        2 | 0x12 => {
+            // Linux's read_default_ldt: this kernel has no default LDT
+            // entries, so a null or non-null buffer both report zero bytes.
+            0
+        }
+        _ => EINVAL as i64,
+    }
+}
+
+// ---- ioperm(2) / iopl(2) --------------------------------------------------
+
+/// `ioperm`: grant or revoke port access for the calling task.  The bitmap is
+/// per-task, 8193 bytes (all 65536 ports plus the architectural trailing
+/// 0xFF), and is installed into the CPU's TSS on every context switch.
+fn sys_ioperm(r: &LinuxRegs) -> i64 {
+    let from = r.rdi as u32;
+    let num = r.rsi as u32;
+    let turn_on = r.rdx != 0;
+    // Linux allows `from == IO_BITMAP_BITS` with `num == 0` (an empty range)
+    // and rejects only a range that starts or extends past the bitmap.
+    if from > crate::gdt::IO_BITMAP_BITS as u32
+        || num > (crate::gdt::IO_BITMAP_BITS as u32).saturating_sub(from)
+    {
+        return EINVAL as i64;
+    }
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return EPERM as i64;
+    }
+    if turn_on && !unsafe { cap_effective(t, caps::CAP_SYS_RAWIO) } {
+        return EPERM as i64;
+    }
+    if unsafe { (*t).io_bitmap.is_null() } {
+        let p = crate::heap::kmalloc(crate::gdt::IO_BITMAP_BYTES);
+        if p.is_null() {
+            return ENOMEM as i64;
+        }
+        unsafe {
+            for i in 0..crate::gdt::IO_BITMAP_BYTES {
+                *p.add(i) = 0xFF;
+            }
+            (*t).io_bitmap = p;
+        }
+    }
+    let bitmap = unsafe { (*t).io_bitmap };
+    for port in from..from + num {
+        let byte = (port / 8) as usize;
+        let bit = 1u8 << (port % 8);
+        unsafe {
+            if turn_on {
+                *bitmap.add(byte) &= !bit;
+            } else {
+                *bitmap.add(byte) |= bit;
+            }
+        }
+    }
+    // Make the change effective for the running task without waiting for a
+    // context switch.
+    unsafe {
+        crate::gdt::set_io_bitmap(bitmap, (*t).id + 1);
+    }
+    0
+}
+
+/// `iopl`: set the caller's I/O privilege level.  The level is carried in the
+/// saved user RFLAGS, which `sysret` restores, so the change is live on return
+/// and survives preemption in the task's interrupt frame.
+fn sys_iopl(r: &mut LinuxRegs) -> i64 {
+    let level = r.rdi as u32;
+    if level > 3 {
+        return EINVAL as i64;
+    }
+    let old = ((r.rflags >> 12) & 3) as u32;
+    if level > old {
+        let t = unsafe { sched::current() };
+        if t.is_null() || !unsafe { cap_effective(t, caps::CAP_SYS_RAWIO) } {
+            return EPERM as i64;
+        }
+    }
+    r.rflags = (r.rflags & !(3u64 << 12)) | ((level as u64) << 12);
+    0
+}
+
+// ---- acct(2) --------------------------------------------------------------
+
+use core::sync::atomic::AtomicU32 as AcctAtomicU32;
+
+static ACCT_NODE: AcctAtomicU32 = AcctAtomicU32::new(u32::MAX);
+static ACCT_GEN: AcctAtomicU32 = AcctAtomicU32::new(0);
+static ACCT_OFFSET: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static ACCT_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+
+/// Linux's `comp_t`: a 3-bit base-8 exponent and a 13-bit mantissa, used by
+/// the BSD accounting record for CPU time, memory and I/O counters.
+fn acct_comp_t(mut v: u64) -> u16 {
+    let mut exp = 0u16;
+    while v > 0x1fff {
+        v >>= 1;
+        exp += 1;
+    }
+    ((exp & 7) << 13) | (v as u16 & 0x1fff)
+}
+
+/// Build and append one 64-byte `struct acct` record for a process that is
+/// exiting.  Threads are not separate processes and are skipped.
+pub(crate) unsafe fn acct_task_exit(t: *mut sched::Task, exit_code: i32) {
+    if t.is_null() || (*t).thread != 0 {
+        return;
+    }
+    let node = ACCT_NODE.load(core::sync::atomic::Ordering::Relaxed);
+    if node == u32::MAX {
+        return;
+    }
+    let gen = ACCT_GEN.load(core::sync::atomic::Ordering::Relaxed);
+    if crate::vfs::node_generation(node) != Some(gen) {
+        ACCT_NODE.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let mut rec = [0u8; 64];
+    // ac_flag: ASU when the process ran with effective uid 0.  AFORK/ACORE
+    // are not tracked (this kernel does not keep a fork-without-exec flag and
+    // never dumps a core), so their bits stay clear.
+    rec[0] = if (*t).cred.euid == 0 { 0x02 } else { 0 };
+    rec[1] = 3; // ac_version
+    rec[2..4].copy_from_slice(&((*t).cred.uid as u16).to_le_bytes());
+    rec[4..6].copy_from_slice(&((*t).cred.gid as u16).to_le_bytes());
+    // ac_tty is an old dev_t; PTY slaves are not in the devtmpfs table, so 0
+    // ("no controlling terminal") is the only truthful value.
+    let now = crate::pit::uptime_ms();
+    rec[8..12].copy_from_slice(&(((*t).start_ms / 1000) as u32).to_le_bytes());
+    let utime = (*t).user_ticks / 10; // USER_HZ 100
+    let stime = (*t).sys_ticks / 10;
+    let etime = now.saturating_sub((*t).start_ms) / 10;
+    rec[12..14].copy_from_slice(&acct_comp_t(utime).to_le_bytes());
+    rec[14..16].copy_from_slice(&acct_comp_t(stime).to_le_bytes());
+    rec[16..18].copy_from_slice(&acct_comp_t(etime).to_le_bytes());
+    rec[18..20].copy_from_slice(
+        &acct_comp_t((*t).max_rss_pages * (crate::pmm::PAGE / 1024)).to_le_bytes(),
+    );
+    rec[20..22].copy_from_slice(
+        &acct_comp_t((*t).rchar.saturating_add((*t).wchar)).to_le_bytes(),
+    );
+    rec[22..24].copy_from_slice(
+        &acct_comp_t((*t).syscr.saturating_add((*t).syscw)).to_le_bytes(),
+    );
+    rec[24..26].copy_from_slice(&acct_comp_t((*t).min_flt).to_le_bytes());
+    rec[26..28].copy_from_slice(&acct_comp_t((*t).maj_flt).to_le_bytes());
+    rec[28..30].copy_from_slice(&acct_comp_t(0).to_le_bytes()); // ac_swaps
+    rec[32..36].copy_from_slice(&(exit_code as u32).to_le_bytes());
+    let mut n = 0usize;
+    while n < 16 && (*t).name[n] != 0 {
+        rec[36 + n] = (*t).name[n];
+        n += 1;
+    }
+    let _g = ACCT_LOCK.lock();
+    let off = ACCT_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
+    match crate::vfs::write_node_at_kernel(node, off, &rec) {
+        Ok(()) => {
+            ACCT_OFFSET.store(
+                off.saturating_add(64),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Err(_) => {
+            // Linux disables accounting when a record cannot be written; a
+            // later exit must not keep retrying a dead file.
+            ACCT_NODE.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn sys_acct(r: &LinuxRegs) -> i64 {
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return EPERM as i64;
+    }
+    if r.rdi == 0 {
+        ACCT_NODE.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+        return 0;
+    }
+    if !unsafe { cap_effective(t, caps::CAP_SYS_PACCT) } {
+        return EPERM as i64;
+    }
+    let pml4 = unsafe { (*t).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match core::str::from_utf8(unsafe { path_str(&raw, n) }) {
+        Ok(p) => p,
+        Err(_) => return EINVAL as i64,
+    };
+    let idx = match unsafe { crate::vfs::lookup_result(path) } {
+        Ok(i) => i,
+        Err(crate::mount::Error::NotFound) => {
+            match unsafe { crate::vfs::create_file_mode_result(path, 0o600) } {
+                Ok(i) => i,
+                Err(e) => return crate::mount::errno(e),
+            }
+        }
+        Err(e) => return crate::mount::errno(e),
+    };
+    if crate::vfs::is_dir(idx) {
+        return EISDIR as i64;
+    }
+    let Some(info) = crate::vfs::stat_info(idx) else {
+        return ENOENT as i64;
+    };
+    if info.mode & 0o170000 != 0o100000 {
+        return EACCES as i64;
+    }
+    // Linux truncates the accounting file when it is enabled.
+    if unsafe { crate::vfs::truncate_node_result(idx, 0) }.is_err() {
+        return EACCES as i64;
+    }
+    let Some(gen) = crate::vfs::node_generation(idx) else {
+        return ENOENT as i64;
+    };
+    ACCT_GEN.store(gen, core::sync::atomic::Ordering::Relaxed);
+    ACCT_OFFSET.store(0, core::sync::atomic::Ordering::Relaxed);
+    ACCT_NODE.store(idx, core::sync::atomic::Ordering::Relaxed);
+    0
+}
+
 fn sys_quotactl(r: &LinuxRegs) -> i64 {
     let (cmds, quota_type) = admin::quota_cmd(r.rdi as u32);
     if quota_type >= admin::MAXQUOTAS {
@@ -28656,14 +29668,17 @@ unsafe fn mount_view_point(slot: u8, out: &mut [u8; LINUX_PATH_MAX]) -> Option<u
     let s = crate::mount::summary(slot)?;
     let point = &s.point[..s.point_len as usize];
     let ns = ns_current_mnt();
-    let n = if ns == 0 {
+    let n = if ns == 0 && MNT_NS[0].entries.iter().all(|e| !e.used) {
+        // Fast path: the initial namespace has no alias overrides, so its
+        // logical and real paths are identical.
+        if point.len() > out.len() {
+            return None;
+        }
+        out[..point.len()].copy_from_slice(point);
         point.len()
     } else {
         ns_reverse_path(point, out)
     };
-    if ns == 0 {
-        out[..n].copy_from_slice(point);
-    }
     if n >= 5 && &out[..5] == b"/.ns" {
         return None;
     }
@@ -31299,6 +32314,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         461 => sys_lsm_list_modules(regs),
         462 => sys_mseal(regs),
         159 => sys_adjtimex(regs),
+        136 => sys_ustat(regs),
+        154 => sys_modify_ldt(regs),
+        155 => sys_pivot_root(regs),
+        163 => sys_acct(regs),
+        172 => sys_iopl(regs),
+        173 => sys_ioperm(regs),
         161 => sys_chroot(regs),
         164 => sys_settimeofday(regs),
         169 => sys_reboot(regs),

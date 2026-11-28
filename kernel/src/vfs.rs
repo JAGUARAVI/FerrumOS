@@ -2477,10 +2477,34 @@ pub unsafe fn write_node_at_result(
     offset: u64,
     data: &[u8],
 ) -> Result<(), Error> {
+    write_node_at_common(idx, offset, data, true)
+}
+
+/// Kernel-internal write that bypasses the caller's DAC check.  The BSD
+/// accounting path runs at process exit and must append a record to a
+/// root-owned file regardless of the exiting process's uid, exactly as
+/// Linux's `kernel_write` on the accounting `struct file` does.  Node
+/// validity, mount writability and size bounds are still enforced.
+pub unsafe fn write_node_at_kernel(
+    idx: u32,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Error> {
+    write_node_at_common(idx, offset, data, false)
+}
+
+unsafe fn write_node_at_common(
+    idx: u32,
+    offset: u64,
+    data: &[u8],
+    check_access: bool,
+) -> Result<(), Error> {
     if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
-    check_node_access(idx, MAY_WRITE)?;
+    if check_access {
+        check_node_access(idx, MAY_WRITE)?;
+    }
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
         (n.is_dir, n.dev, n.mount_id, n.file_id,
@@ -3449,6 +3473,7 @@ pub fn stat_info(idx: u32) -> Option<mount::StatInfo> {
             id: ino,
             is_dir: n.is_dir,
             size: 0,
+            dev: 0,
             atime: 0,
             mtime: 0,
             ctime: 0,
@@ -3467,6 +3492,7 @@ pub fn stat_info(idx: u32) -> Option<mount::StatInfo> {
                 id: n.file_id,
                 is_dir: n.is_dir,
                 size: n.size as u64,
+                dev: mount::summary(n.mount_id).map(|m| m.dev).unwrap_or(0),
                 atime: n.atime,
                 mtime: n.mtime,
                 ctime: n.ctime,
@@ -3483,6 +3509,7 @@ pub fn stat_info(idx: u32) -> Option<mount::StatInfo> {
         id: if n.file_id != 0 { n.file_id } else { idx as u64 },
         is_dir: n.is_dir,
         size: n.size as u64,
+        dev: 0,
         atime: n.atime,
         mtime: n.mtime,
         ctime: n.ctime,

@@ -1,7 +1,7 @@
 //! Low-level CPU helpers and feature detection.
 
 use core::arch::{asm, x86_64::__cpuid};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[inline(always)]
 pub unsafe fn halt() {
@@ -291,11 +291,22 @@ pub static mut SMAP_ACTIVE: u8 = 0;
 /// per-logical-processor state; the scheduler only uses the 64-byte-aligned
 /// XSAVE format when this is true.
 static XSAVE_READY: AtomicBool = AtomicBool::new(false);
+/// XCR0 mask installed by [`enable_xsave`].  The scheduler's XSAVE/XRSTOR use
+/// the same mask, so the state written and restored is exactly the state the
+/// CPU was told to manage.
+static XCR0_MASK: AtomicU64 = AtomicU64::new(0x7);
 
-/// Enable XSAVE/XRSTOR plus the x87, SSE and AVX state components on this CPU.
-/// Returns true when the scheduler may use `xsave`/`xrstor`; otherwise the
-/// FXSAVE fallback remains in use.  AVX-512 and other optional states stay
-/// disabled so the per-task area has a fixed 832-byte AVX bound.
+/// Enable XSAVE/XRSTOR for every state component this CPU supports up to
+/// AVX-512.  Linux's `xstate_enable_boot_cpu` does the same: a userspace
+/// binary built for x86-64-v4 may execute EVEX/ZMM instructions
+/// unconditionally, and those #UD unless XCR0 has the opmask, ZMM_Hi256 and
+/// Hi16_ZMM bits enabled.  Restricting XCR0 to x87/SSE/AVX (the old 0x7 mask)
+/// made every modern distro glibc die in `_dl_aux_init` before `main`.
+///
+/// Bits 0..7 are enabled when CPUID reports them; AMX/MPX/PKRU and the other
+/// permission-gated or very large states stay off, so the per-task area has a
+/// bounded 4 KiB size.  Returns true when the scheduler may use
+/// `xsave`/`xrstor`; otherwise the FXSAVE fallback remains in use.
 pub unsafe fn enable_xsave() -> bool {
     let r1 = __cpuid(1);
     if r1.ecx & (1 << 26) == 0 || r1.ecx & (1 << 28) == 0 {
@@ -308,23 +319,32 @@ pub unsafe fn enable_xsave() -> bool {
     }
     let d = core::arch::x86_64::__cpuid_count(0x0d, 0);
     // XCR0 bits 0..2 are x87, SSE and AVX.  The CPUID allowed mask must
-    // contain all three or XSETBV would #GP.
-    if d.eax & 0x7 != 0x7 {
+    // contain all three or XSETBV would #GP.  AVX-512 needs bits 5..7; only
+    // enable the group when the CPU reports the whole set.
+    let supported = d.eax as u64;
+    if supported & 0x7 != 0x7 {
         XSAVE_READY.store(false, Ordering::Relaxed);
         return false;
     }
+    let mask = 0x7 | (supported & 0xe0);
     let mut cr4 = read_cr4();
     cr4 |= 1 << 18; // CR4.OSXSAVE
     write_cr4(cr4);
     asm!(
         "xsetbv",
         in("ecx") 0u32,
-        in("eax") 0x7u32,
-        in("edx") 0u32,
+        in("eax") mask as u32,
+        in("edx") (mask >> 32) as u32,
         options(nostack, nomem)
     );
+    XCR0_MASK.store(mask, Ordering::Release);
     XSAVE_READY.store(true, Ordering::Release);
     true
+}
+
+#[inline(always)]
+pub fn xcr0_mask() -> u64 {
+    XCR0_MASK.load(Ordering::Relaxed)
 }
 
 #[inline(always)]

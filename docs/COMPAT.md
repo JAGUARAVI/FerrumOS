@@ -1067,6 +1067,7 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | glibc, PIE/ET_DYN, `ld.so`, staged host closures | implemented and exercised by Firefox/GTK/Blitz | dynamic Linux binaries work when their closure is staged |
 | file-backed `mmap`, high arena, demand paging | implemented | large `libxul`/Blitz mappings load; page-cache capacity remains bounded |
 | pthreads, futex, TLS | implemented | GTK/glibc threading works; `make test-threads` |
+| x86-64-v4 static glibc (2.40+) | implemented: XCR0 bits 5..7 and a 4 KiB XSAVE image when CPUID advertises AVX-512 | QEMU 8.2 TCG does not advertise AVX-512, so the in-guest probe prints `AVX512-SKIP`; an AVX-512 host runs `tests/linux/glibc_modern_probe.c` end to end |
 | AF_UNIX/SCM_RIGHTS/memfd/epoll/eventfd/timerfd | implemented | Wayland and GTK event loops work |
 | Wayland `wl_shm`/xdg-shell client | implemented | GTK3/GTK4 windows; not a full desktop for Firefox |
 | X11/XWayland or Broadway server | not implemented | `GDK_BACKEND=x11`/`broadway` cannot connect |
@@ -1079,6 +1080,19 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |
 | Firefox content sandbox | Linux level 3 (seccomp-bpf + broker) in the about:blank Wayland window; content-process leader `Seccomp: 2`, `NoNewPrivs: 1` | not a page-render or production-parity claim; the e10s page gate is red (the green page render is the single-process diagnostic path) |
 | Firefox GPU sandbox/process | disabled (no GPU process/EGL) | separate concession, never content-sandbox parity |
+
+A static glibc built for x86-64-v4 (CachyOS/Arch glibc 2.44 was the
+reproduction) executed EVEX/ZMM instructions in `_dl_aux_init` before `main`;
+FerrumOS enabled only XCR0 bits 0..2, so the process took `#UD` and appeared to
+exit 0 silently.  The kernel now enables the AVX-512 opmask/ZMM state when the
+CPU reports it and keeps a 4 KiB per-task XSAVE image.  The raw ZMM probe
+distinguishes `AVX512-OK` from `AVX512-SKIP` (no AVX-512 on QEMU 8.2 TCG) and
+`AVX512-FAIL` (CPU supports it but the kernel did not enable the state); the
+end-to-end modern-glibc probe is `tests/linux/glibc_modern_probe.c`.  On the
+Zen 4 KVM host with glibc 2.44 the new kernel reported `AVX512-OK zmm=0
+xcr0=0xe7` and the static glibc binary printed `GLIBC-MODERN-OK static`; the
+pre-fix kernel printed no program output and reported `linux: pid 3 exited
+(0)`, the silent-startup failure.
 
 The Vulkan V0 probe (`compat/vulkan`, `make test-vulkan`) is a Linux-ABI
 loader/ICD enumeration path, not an EGL/GBM/Vulkan stack for GTK, Firefox,

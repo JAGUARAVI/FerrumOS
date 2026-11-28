@@ -58,6 +58,12 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Timer interrupts observed while a non-idle task was current.
     pub task_ticks: AtomicU64,
+    /// Timer ticks that interrupted ring 3 and ring 0 on this CPU.  These are
+    /// the per-CPU split `/proc/stat`'s `cpuN` lines report; the aggregate
+    /// figures in `sched::cpu_time_totals` are the same events summed over
+    /// tasks.
+    pub user_ticks: AtomicU64,
+    pub sys_ticks: AtomicU64,
     /// Completed context switches on this CPU.
     pub switches: AtomicU64,
     /// PID of the task most recently selected on this CPU.
@@ -100,6 +106,8 @@ impl PerCpu {
             need_resched: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             task_ticks: AtomicU64::new(0),
+            user_ticks: AtomicU64::new(0),
+            sys_ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),
             last_pid: AtomicU32::new(0),
             timer_per_ms: AtomicU32::new(0),
@@ -165,6 +173,23 @@ pub fn online_count() -> u32 {
 
 pub fn is_online(cpu: usize) -> bool {
     cpu < MAX_CPUS && CPUS[cpu].online.load(Ordering::Acquire)
+}
+
+/// `(user, system, idle)` timer ticks for one CPU.  Idle is the difference
+/// between all timer interrupts and those that interrupted a non-idle task,
+/// the same definition `sched::cpu_time_totals` uses for the aggregate line.
+pub fn cpu_tick_split(cpu: usize) -> (u64, u64, u64) {
+    if cpu >= MAX_CPUS || !is_online(cpu) {
+        return (0, 0, 0);
+    }
+    let pc = &CPUS[cpu];
+    let ticks = pc.ticks.load(Ordering::Relaxed);
+    let busy = pc.task_ticks.load(Ordering::Relaxed);
+    (
+        pc.user_ticks.load(Ordering::Relaxed),
+        pc.sys_ticks.load(Ordering::Relaxed),
+        ticks.saturating_sub(busy),
+    )
 }
 
 pub fn apic_id_of(cpu: usize) -> u32 {

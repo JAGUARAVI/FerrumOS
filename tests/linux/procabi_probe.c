@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <asm/ldt.h>
 #include <linux/futex.h>
 #include <poll.h>
 #include <signal.h>
@@ -676,7 +677,8 @@ static void test_sched_and_personality(void) {
     check(syscall(SYS_personality, 0xffffffffUL) == 0,
           "personality restored");
 
-    /* x86_64 set/get_thread_area are sys_ni_syscall; no LDT is modeled. */
+    /* x86_64 set/get_thread_area are sys_ni_syscall; modify_ldt does exist
+       and manages the per-task LDT. */
     errno = 0;
     check(syscall(SYS_set_thread_area, 0) == -1 && errno == ENOSYS,
           "set_thread_area ENOSYS");
@@ -684,8 +686,27 @@ static void test_sched_and_personality(void) {
     check(syscall(SYS_get_thread_area, 0) == -1 && errno == ENOSYS,
           "get_thread_area ENOSYS");
     errno = 0;
-    check(syscall(SYS_modify_ldt, 0, NULL, 0) == -1 && errno == ENOSYS,
-          "modify_ldt ENOSYS (no LDT)");
+    check(syscall(SYS_modify_ldt, 0, NULL, 0) == 0,
+          "modify_ldt empty read");
+    {
+        struct user_desc ud;
+        unsigned char desc[8];
+        memset(&ud, 0, sizeof(ud));
+        ud.entry_number = (unsigned)-1; /* first free slot */
+        ud.limit = 0xfffff;
+        ud.seg_32bit = 1;
+        ud.limit_in_pages = 1;
+        ud.useable = 1;
+        errno = 0;
+        check(syscall(SYS_modify_ldt, 1, &ud, sizeof(ud)) == 0,
+              "modify_ldt write allocates an entry");
+        errno = 0;
+        check(syscall(SYS_modify_ldt, 0, desc, sizeof(desc)) == 8,
+              "modify_ldt reads the live LDT");
+        errno = 0;
+        check(syscall(SYS_modify_ldt, 2, NULL, 0) == 0,
+              "modify_ldt read_default_ldt");
+    }
 
     errno = 0;
     check(syscall(SYS_restart_syscall) == -1 && errno == EINTR,
