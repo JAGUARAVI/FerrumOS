@@ -45,6 +45,12 @@ int main(int argc, char **argv)
            argc, xs[0].name, xs[n - 1].name, sum, buf, apply(triple, 14));
     const int ok = (sum == 10 && strcmp(buf, "alpha-delta") == 0 &&
                     apply(triple, 14) == 42);
+    // LLVM models `free` as not writing the freed memory, so at -O2 it can
+    // sink the `strcmp(buf, ...)` above past the release.  glibc's free then
+    // writes the tcache pointer into the chunk and the comparison reads that
+    // instead of "alpha-delta"; the same binary returned 0 on one boot and 1
+    // on the next.  The memory clobber keeps the comparison before the free.
+    __asm__ __volatile__("" ::: "memory");
     free(buf);
     return ok ? 0 : 1;
 }
