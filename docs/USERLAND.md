@@ -94,12 +94,19 @@ Services and larger tools:
 | `pkg` | initrd | local `.fpkg` install/list/info/verify/check/remove |
 | `svcd`, `svc` | initrd | service supervisor and control CLI |
 | `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI; the DM registers its sessions here |
+| `pulseaudio` | initrd | native PulseAudio-protocol playback server over AF_UNIX; `/dev/snd/pcmC0D0p` + `controlC0`, v20 in-band memblocks, resampling, volume/mute, drain/latency; `make test-pulse` |
 | `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
 | `desktop` | initrd | legacy framebuffer desktop; `gui` starts `/bin/desktop` |
 | `ferrum-desktop` | `/disk/bin/ferrum-desktop` | native Wayland toolkit/shell client on the shipped compositor |
 | `js` | `/disk/bin/js` | native Boa-based JavaScript runtime, too large for the initrd |
 | `tone`, `audiotone`, `audiocontrol` | initrd | HDA playback smoke client, configurable PCM client, mixer control |
 | `bench`, `abibench` | initrd | syscall/memory benchmark and matched native-ABI workload timer |
+
+`user/pulse-client/` builds the bounded Linux-ABI `libpulse.so.0` and
+`libpulse-simple.so.0` subset used by `make test-pulse`; the test stages them
+into the disposable FFS2 image beside the host's real libpulse, the same way
+the ALSA lane stages libasound.  They are not part of the default initrd and
+are not the full libpulse API.
 
 Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
 `nativeabi`, `nettest`, `fragtest`, `userprobe`, `editprobe`, PTY/shell/

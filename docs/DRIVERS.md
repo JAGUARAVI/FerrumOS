@@ -421,16 +421,49 @@ substream owns the stream.
   bins, the native `/dev/audio` 523 Hz mixer after ALSA release, and the
   `EBUSY` second-open case.  A second boot without `intel-hda` proves
   `controlC0`/`pcmC0D0p` are absent while `timer` remains.
-* PulseAudio/PipeWire: no server binary or server module set is present in
-  the tree (`libpulse.so.0` is a client library only), so there is no
-  `pactl`/server transcript.  The verified kernel gaps a real server would
-  still hit are: the ALSA PCM advertises RW only (PulseAudio's ALSA sink
-  normally uses mmap access), `sched_setscheduler` accepts `SCHED_OTHER` only
-  (`SCHED_FIFO`/`SCHED_RR` return `EPERM`), and there is no `/dev/shm` POSIX
-  shared-memory mount for `shm_open` (memfd and `MAP_SHARED` exist, but the
-  server's shm layer expects `/dev/shm`).  AF_UNIX/`SCM_RIGHTS` sockets and a
-  native `dbusd` broker exist, but a Linux-ABI PulseAudio/libdbus session has
-  not been proven.
+### PulseAudio native protocol and libpulse
+
+**Implemented, Bounded (playback only).** `/bin/pulseaudio` is a native
+ring-3 server (`user/programs/pulseaudio.rs`, `user/pulse/{wire,alsa,server}.rs`)
+speaking the PulseAudio native protocol over AF_UNIX.  It negotiates protocol
+v20 and carries PCM in-band (no SHM/memfd transport), so it does not need a
+`/dev/shm` mount.
+
+* Transport/auth: AF_UNIX `SOCK_STREAM`, default `/tmp/pulse/native`, 256-byte
+  cookie at `/disk/etc/pulse/cookie`; a wrong cookie gets `PA_ERR_ACCESS`.
+  `--anonymous` is explicit, never the default.
+* Protocol: `AUTH`, `SET_CLIENT_NAME`, server info, sink/source enumeration
+  (the source list is empty), create/delete playback stream, in-band memblock
+  frames, `PA_COMMAND_REQUEST` credits, drain/flush/cork/trigger, per-stream
+  and sink volume/mute, playback latency, subscription events and clean
+  `PA_COMMAND_EXIT`.  Unknown commands get `PA_ERR_NOTSUPPORTED`; record
+  commands get `PA_ERR_NOTSUPPORTED`.
+* Audio: one sink `ferrum_hda`, 48 kHz S16LE stereo, backed by
+  `/dev/snd/pcmC0D0p`; server-side linear resampling from 8..192 kHz and
+  mono/stereo U8/S16LE/F32LE/S32LE input, an 8192-frame per-stream ring, and
+  sink volume/mute through the `/dev/snd/controlC0` `Master Playback Volume`
+  element.  The server owns the exclusive ALSA substream while it has clients.
+* Capture: the HDA path has no ADC/capture node, so the source list is empty
+  and record streams are refused.  Playback-only is a hardware/driver limit,
+  not a stub.
+* Client ABI: `user/pulse-client/` builds `libpulse.so.0` and
+  `libpulse-simple.so.0` as Linux-ABI DSOs with `pa_simple_*` and a
+  synchronous context/stream subset (connect, server/sink info, create,
+  REQUEST-credit write, drain, flush, latency, disconnect).  The QEMU gate
+  also runs the host's **real** `libpulse.so.0` / `libpulse-simple.so.0`
+  (async `pa_stream`, REQUEST flow, latency, drain) as the full-ABI oracle.
+* Gate: `make test-pulse` boots BIOS q35 + `intel-hda`, starts the server, runs
+  the real host libpulse client, real `pactl info`/`pactl list sinks short` and
+  `paplay` from pulseaudio-utils, and the in-tree library client, then checks
+  the QEMU WAV: 1 kHz/440 Hz volume, 660 Hz mute, 44.1 kHz 880 Hz resampling
+  (not 958 Hz), 523/392/294/700 Hz, wrong-cookie/unknown-sink/record
+  negatives, abrupt client EOF reap and `PA_COMMAND_EXIT`.  The same gate
+  runs a UEFI boot with the server and real libpulse 1 kHz playback.
+* Limits: no SHM/memfd transport, capture, module set, cards or more than one
+  sink; no per-stream channel remix beyond mono/stereo, timer-based
+  scheduling/SRBCHANNEL, D-Bus/logind integration, or physical-hardware
+  validation.  `pacat`'s stdin path is not exercised separately; `paplay`
+  uses the same libpulse stream API.  It is not PulseAudio daemon parity.
 
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
 `STREAM_FORMAT_48K_S16_2CH`, `alsa_*`), `kernel/src/alsa.rs` (ALSA UAPI and
@@ -552,6 +585,7 @@ and tests, not for normal use.
 | `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
 | `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
 | `make test-audio-alsa` | `/dev/snd` ALSA UAPI, real libasound client, WAV frequency/volume/mute analysis |
+| `make test-pulse` | native PulseAudio server, real libpulse + in-tree client, WAV volume/mute/resample analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
 
 The NVMe and AHCI standalone host scripts (`tests/nvme/nvme_test.py`,

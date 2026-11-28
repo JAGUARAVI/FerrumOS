@@ -106,6 +106,8 @@ TARGETS = [
      "graphical greeter -> PAM -> kernel/logind session -> desktop -> logout"),
     ("dbus-full", "test-dbus-full", True, 2400,
      "broker + real libdbus client + activation + Properties + notifications"),
+    ("pulse", "test-pulse", True, 2400,
+     "native PulseAudio protocol + real libpulse + in-tree client + WAV"),
     ("pkg-repo", "test-pkg-repo", True, 2400,
      "local repository client, resolver, installed.db and transaction lock"),
     ("egl", "test-egl", True, 3000,
