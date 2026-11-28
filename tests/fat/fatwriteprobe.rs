@@ -486,6 +486,13 @@ fn main() -> i32 {
         for i in 0..chunk.len() {
             chunk[i] = pattern(i + 7);
         }
+        // The drain sizes shrink so the last free clusters are consumed with
+        // a handful of writes: every write costs a VFS sync, and one 512-byte
+        // write per cluster would cost hundreds of flushes on a small volume.
+        let mut drain = [0u8; 4096];
+        for i in 0..drain.len() {
+            drain[i] = pattern(i + 7);
+        }
         let mut small = [0u8; 512];
         for i in 0..small.len() {
             small[i] = pattern(i + 7);
@@ -515,10 +522,16 @@ fn main() -> i32 {
                 }
                 wrote += w as usize;
             }
-            // Drain the remainder one cluster at a time.
+            // Drain the remainder: 4 KiB first, then single clusters.
+            let mut stage = 0;
             while hard_err == 0 {
-                let w = write(fd, &small);
+                let buf: &[u8] = if stage == 0 { &drain } else { &small };
+                let w = write(fd, buf);
                 if w == ENOSPC {
+                    if stage == 0 {
+                        stage = 1;
+                        continue;
+                    }
                     full = true;
                     break;
                 }

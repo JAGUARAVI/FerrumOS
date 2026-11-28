@@ -546,7 +546,9 @@ Every width shares one set of mutators.  `fat_set` merges a FAT12 entry against 
 the packed 12-bit pair (including an entry whose second byte lives in the next BPB sector), writes FAT16 as a
 16-bit word, preserves the four reserved high bits of a FAT32 slot, updates every FAT copy and reads the
 primary back before reporting success.  `alloc_cluster` zeroes the cluster it returns, `free_chain` is
-width-aware, and a one-entry chain cache keeps an append O(1) instead of re-walking the FAT.  A free slot run
+width-aware, and a one-entry chain cache (`first`, `len`, `last` plus a cursor at the last resolved index)
+keeps an append O(1) and makes a sequential write linear in the bytes written: without the cursor a large
+write at a high offset re-walked the chain from the first cluster for every call, which is quadratic.  A free slot run
 is contiguous in *directory order*: a run that starts at the `0x00` end marker and continues into a newly
 allocated cluster keeps the first slot as its start, so new entries never land behind an end marker that
 would hide them from another FAT reader.  `create`, `mkdir` (with `.` and `..`; root-child `..` is cluster
@@ -607,9 +609,10 @@ leave them divergent and `fsck.vfat` is the repair tool.
 `tests/fs/mount_fat_test.py`, `tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`,
 `tests/fs/4kn_test.py`, `tests/fat/fat12_16_test.py` and `tests/fat/fat_write_test.py`
 (`make test-fat12-16`, BIOS + UEFI for the read matrix and BIOS for the write matrix).  The write gate
-builds real `mkfs.vfat` FAT12/FAT16/FAT32 images, drives create/write/append/offset-write/multi-cluster/
-truncate/LFN/rename/mkdir/rmdir/unlink and an ENOSPC fill in the guest, reboots to re-read and re-write,
-and requires host `fsck.vfat -n` 0 errors plus `mdir`/`mtype` byte equality.
+builds real `mkfs.vfat` FAT12 (256 KiB, 475 clusters, one sector per cluster, so the fill also crosses the
+FAT12 sector boundary at entry 341)/FAT16/FAT32 images, drives create/write/append/offset-write/
+multi-cluster/truncate/LFN/rename/mkdir/rmdir/unlink and an ENOSPC fill in the guest, reboots to re-read and
+re-write, and requires host `fsck.vfat -n` 0 errors plus `mdir`/`mtype` byte equality.
 
 ## 10a. ext2/ext3/ext4 (read-only)
 
