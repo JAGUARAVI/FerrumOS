@@ -539,22 +539,32 @@ impl Port {
     }
 
     /// Write one sector from a caller buffer (block-layer adapter).
-    pub fn write_sector_from(&self, lba: u64, data: &[u8]) -> Result<(), AhciError> {
-        self.write_sectors_from(lba, 1, data)
+    pub fn write_sector_from(
+        &self,
+        lba: u64,
+        data: &[u8],
+        protect_lba0: bool,
+    ) -> Result<(), AhciError> {
+        self.write_sectors_from(lba, 1, data, protect_lba0)
     }
 
     /// Write a sector run from the caller's buffer, one command per
     /// [`AHCI_MAX_TRANSFER`] window, staged through the port bounce window.
     /// There is no cache flush here: FFS2's commit protocol owns the
     /// data/metadata/superblock barriers and calls `flush_port` at each one.
+    ///
+    /// `protect_lba0` is the boot-disk policy from the block layer: LBA 0 of
+    /// the disk the firmware booted from holds the MBR and stays read-only,
+    /// while a whole-disk data volume (whose superblock is at LBA 0) is
+    /// writable.
     pub fn write_sectors_from(
         &self,
         lba: u64,
         count: usize,
         data: &[u8],
+        protect_lba0: bool,
     ) -> Result<(), AhciError> {
-        // LBA 0 is never written, even if a caller asks for it.
-        if count == 0 || lba == 0 {
+        if count == 0 || (lba == 0 && protect_lba0) {
             return Err(AhciError::OutOfRange);
         }
         let ss = self.sector_size as usize;
@@ -1305,8 +1315,13 @@ pub fn read_port_sectors(
     p.read_sectors_into(lba, count, out)
 }
 
-pub fn write_port_sector(port: usize, lba: u64, data: &[u8]) -> Result<(), AhciError> {
-    write_port_sectors(port, lba, 1, data)
+pub fn write_port_sector(
+    port: usize,
+    lba: u64,
+    data: &[u8],
+    protect_lba0: bool,
+) -> Result<(), AhciError> {
+    write_port_sectors(port, lba, 1, data, protect_lba0)
 }
 
 pub fn write_port_sectors(
@@ -1314,11 +1329,12 @@ pub fn write_port_sectors(
     lba: u64,
     count: usize,
     data: &[u8],
+    protect_lba0: bool,
 ) -> Result<(), AhciError> {
     let _io = AHCI_IO_LOCK.lock();
     let c = snapshot().ok_or(AhciError::NoController)?;
     let p = c.port(port).ok_or(AhciError::NoDisk)?;
-    p.write_sectors_from(lba, count, data)
+    p.write_sectors_from(lba, count, data, protect_lba0)
 }
 
 /// Flush one port's drive write cache.  This is the block layer's `flush()`
