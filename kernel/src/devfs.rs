@@ -191,9 +191,6 @@ pub fn populate() -> Result<(), &'static str> {
         if !visible(i as u16) {
             continue;
         }
-        if (d.role == ROLE_SND_CONTROL || d.role == ROLE_SND_PCM) && !crate::hda::present() {
-            continue;
-        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
@@ -222,6 +219,10 @@ pub fn visible(id: u16) -> bool {
         ROLE_EVDEV => crate::evdev::present(d.evdev),
         ROLE_DRM | ROLE_DRM_RENDER => crate::drm::present(),
         ROLE_AUDIO | ROLE_AUDIOCTL => crate::hda::present(),
+        // The ALSA nodes are static devfs rows; without the HDA controller
+        // they must not be visible to `/dev` population, `/sys/dev/char` or
+        // `/sys/class/sound` resolution.
+        ROLE_SND_CONTROL | ROLE_SND_PCM | ROLE_SND_TIMER => crate::hda::present(),
         _ => true,
     }
 }
