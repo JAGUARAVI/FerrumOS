@@ -912,6 +912,8 @@ def main() -> int:
     ap.add_argument("--skip-host-tools", action="store_true")
     ap.add_argument("--skip-toolchain", action="store_true",
                     help="do not bundle the in-guest Clang/Python/Node/rustc volumes")
+    ap.add_argument("--reuse-toolchain", default=None,
+                    help="bundle this existing toolchain tar.xz instead of rebuilding it")
     ap.add_argument("--skip-sdk", action="store_true",
                     help="do not bundle the native SDK tarball")
     ap.add_argument("--toolchain-boot", default=None,
@@ -1017,7 +1019,16 @@ def main() -> int:
         else:
             log("host tools not built; skipping host-tools asset")
 
-    if not a.skip_toolchain:
+    if a.reuse_toolchain:
+        require_file(a.reuse_toolchain, "reused toolchain asset")
+        tc_name = RELEASE_PREFIX + "toolchain.tar.xz"
+        tc_dst = os.path.join(dist, tc_name)
+        if os.path.abspath(a.reuse_toolchain) != os.path.abspath(tc_dst):
+            shutil.copy2(a.reuse_toolchain, tc_dst)
+        assets.append((tc_name,
+                       "in-guest Clang/LLVM, Python, Node and rustc volumes"))
+        log(f"reused toolchain asset {a.reuse_toolchain}")
+    elif not a.skip_toolchain:
         boot, tc_fs, tc_node = build_toolchain(
             a.dry_run, a.toolchain_boot, a.toolchain_fs, a.toolchain_node)
         tc_tmp = tempfile.mkdtemp(prefix="ferrum-toolchain-stage-")
