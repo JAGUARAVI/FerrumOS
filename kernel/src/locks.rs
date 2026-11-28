@@ -42,13 +42,23 @@ const EMPTY_RECORD: Record = Record {
 #[derive(Clone, Copy)]
 struct Flock {
     used: bool,
+    /// Open file description that owns the lock.  Dup'd fds share it.
     open: u64,
+    /// File identity: VFS node for a regular file, memfd id for a memfd.
+    /// `flock` conflicts only when the identity matches; a process may hold
+    /// write locks on unrelated files at the same time.
+    kind: u8,
+    id: u32,
+    gen: u32,
     typ: u8,
 }
 
 const EMPTY_FLOCK: Flock = Flock {
     used: false,
     open: 0,
+    kind: 0,
+    id: 0,
+    gen: 0,
     typ: 0,
 };
 
@@ -192,8 +202,11 @@ pub fn release_node(pid: u32, node: u32) {
     }
 }
 
-/// Try a BSD flock operation.  `typ` is `LCK_READ`/`LCK_WRITE`/`LCK_UNLOCK`.
-pub fn flock_try(open: u64, typ: u8) -> i64 {
+/// Try a BSD flock operation on `(kind, id, gen)`.  `typ` is
+/// `LCK_READ`/`LCK_WRITE`/`LCK_UNLOCK`.  The open file description owns the
+/// lock (so dup'd fds share it), but conflicts are scoped to the same file;
+/// unrelated files never conflict.
+pub fn flock_try(open: u64, kind: u8, id: u32, gen: u32, typ: u8) -> i64 {
     let _g = LOCKS.lock();
     unsafe {
         if typ == LCK_UNLOCK {
@@ -207,6 +220,9 @@ pub fn flock_try(open: u64, typ: u8) -> i64 {
         for f in FLOCKS.iter() {
             if f.used
                 && f.open != open
+                && f.kind == kind
+                && f.id == id
+                && f.gen == gen
                 && (f.typ == LCK_WRITE || typ == LCK_WRITE)
             {
                 return EAGAIN;
@@ -222,6 +238,9 @@ pub fn flock_try(open: u64, typ: u8) -> i64 {
                 *f = Flock {
                     used: true,
                     open,
+                    kind,
+                    id,
+                    gen,
                     typ,
                 };
                 return 0;

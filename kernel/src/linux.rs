@@ -7459,9 +7459,22 @@ fn sys_flock(r: &LinuxRegs) -> i64 {
         if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
             EINVAL as i64
         } else {
-            let id = open as usize as u64;
+            // The open file description owns the lock, but it conflicts only
+            // with another description of the same file.  A memfd has no VFS
+            // node, so its memfd id is the identity there.
+            let file_id = if kind == crate::pipe::FD_MEMFD {
+                (*open).pipe as u32
+            } else {
+                (*open).node
+            };
+            let file_gen = if kind == crate::pipe::FD_MEMFD {
+                0
+            } else {
+                (*open).node_gen
+            };
+            let owner = open as usize as u64;
             loop {
-                let r = crate::locks::flock_try(id, typ);
+                let r = crate::locks::flock_try(owner, kind, file_id, file_gen, typ);
                 if r != crate::locks::EAGAIN || op & LOCK_NB != 0 {
                     break r;
                 }

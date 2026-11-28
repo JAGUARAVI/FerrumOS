@@ -110,6 +110,14 @@ int main(void) {
     int fb = open(path, O_RDWR);
     if (fa < 0 || fb < 0) return fail("flock-open");
     if (flock(fa, LOCK_EX) != 0) return fail("flock-ex");
+    /* A write lock on one file must not conflict with a different file. */
+    const char *path2 = "/tmp/lockfile2";
+    int fc = open(path2, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fc < 0) return fail("flock-open2");
+    if (flock(fc, LOCK_EX | LOCK_NB) != 0) return fail("flock-unrelated");
+    if (flock(fc, LOCK_UN) != 0) return fail("flock-unrelated-un");
+    close(fc);
+    unlink(path2);
     errno = 0;
     if (flock(fb, LOCK_EX | LOCK_NB) != -1 || errno != EWOULDBLOCK)
         return fail("flock-conflict");
