@@ -5427,7 +5427,18 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         {
             return false;
         }
-        if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node) {
+        // A private executable mapping must not share the reclaimable
+        // page-cache page.  The cache's reverse-map eviction clears user PTEs
+        // for clean mapped pages; when the cache is under pressure a hot text
+        // page then re-faults and re-reads from disk immediately after the
+        // fault installs it.  Firefox's 130 MiB libxul livelocked at ~1.5 MB/s
+        // this way (the guest stayed in block::poll_yield and never reached
+        // its first surface).  Keep the Linux-private-copy shape for exec
+        // mappings; shared mappings still use the cache page so two processes
+        // can observe one buffer.
+        if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node)
+            && !(v.exec && !v.shared)
+        {
             let off = v.file_off.saturating_add(page - v.start);
             // Classify before the map: a page already resident in the cache is
             // a minor fault, a fill from the backing store is major.
