@@ -470,6 +470,11 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     add("/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
     add("/usr/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
     add("/usr/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
+    # Real Linux shell for system()/popen() and #! scripts.  The initrd
+    # /bin/sh is a FerrumOS-native ELF and cannot be a Linux interpreter.
+    add("/bin/sh", "/bin/dash", 0o755)
+    add("/bin/bash", "/bin/bash", 0o755)
+    add_closure(files, ["/bin/dash", "/bin/bash"])
     # Xwayland compiles its keymap with popen("xkbcomp ..."), i.e. through
     # /bin/sh.  The initrd's /bin/sh is the FerrumOS native shell, which a
     # Linux task cannot exec; stage the real Linux shell at /disk/bin/sh so
