@@ -75,11 +75,11 @@ The status is the measured state, not a completion claim.
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
 | libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`): native libpam ABI + six modules + greeter/PAM/logind/session/logout |
 | /proc, /sys, 47 ENOSYS | `abi47` | 338 live / 41 ENOSYS; the full proc/sys and real-syscall lane is active; `tests/linux/syscall_matrix.py --check` |
-| GCC/LLVM, Python, Node | `toolchain-full` | Clang/LLVM 18.1.3, CPython 3.12.3, Node 18.19.1 and rustc 1.100.0 run through the ABI; the AHCI LBA-0 write fix is built and `make test-toolchain` is running on the fixed kernel |
+| GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
 | Hyprland/GNOME and DEs | `de-full` | Sway/GTK session + packages + input/pixels are **PASS** (`DE-SESSION: PASS`); real Hyprland/GNOME installability is active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
 | exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
-| NTFS | `ntfs-m1` | read-only driver is **PASS** on the AHCI/block fix kernel (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); the fix is merging; `make test-ntfs` |
+| NTFS | `ntfs-m1` | **PASS** on merged main (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); `make test-ntfs` |
 | package repository M1 | `pkg-m1` | **PASS** (`make test-pkg-repo`): index, SHA-256, resolver, installed.db, lock |
 
 Infrastructure landed on main: `tools/test_farm.py` (load/core + free-memory +
