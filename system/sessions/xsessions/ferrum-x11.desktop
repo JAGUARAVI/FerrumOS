@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Ferrum X11 (Xwayland)
+Comment=Real rootless Xwayland 24.1.6 on the native wl_shm compositor with the X11 probe client
+Exec=/disk/bin/x11-launch probe
+Type=Application
+DesktopNames=Ferrum-X11;
+X-Ferrum-Abi=linux
+X-Ferrum-X11-Server=/disk/bin/x11-launch xwayland
+X-Ferrum-X11-WM=/disk/bin/x11-launch wm
+X-Ferrum-X11-Display=:0
+X-Ferrum-Wayland-Display=/run/wayland-0

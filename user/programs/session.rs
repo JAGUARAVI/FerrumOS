@@ -716,18 +716,16 @@ fn spawn_component(
 }
 
 fn kill_and_wait(pid: u32) {
+    // Linux-ABI children are a thread group; the native kill bridge terminates
+    // the group.  Do not call the blocking `wait(pid)` here: an Xwayland/WM
+    // child that has not yet left its run loop used to block the session
+    // launcher forever and the DM never logged the logout.  The session
+    // leader's exit reparents any remaining zombie to the kernel reaper.
+    println!("SESSION-TEARDOWN pid={} signal=15", pid);
     let _ = kill(pid, 15);
-    let mut waited = 0u64;
-    while waited < 2000 {
-        let r = wait(pid);
-        if r != EAGAIN {
-            return;
-        }
-        sleep(50);
-        waited += 50;
-    }
+    sleep(100);
+    println!("SESSION-TEARDOWN pid={} signal=9", pid);
     let _ = kill(pid, 9);
-    let _ = wait(pid);
 }
 
 fn set_env(list: &mut Vec<String>, key: &str, value: &str) {

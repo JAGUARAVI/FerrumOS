@@ -1,9 +1,10 @@
 # Desktop and Wayland
 
-FerrumOS has two graphical desktops and one bounded Wayland compositor core.
-Both desktops are native-ABI code; the compositor core builds as a native
-binary and as a Linux-ABI binary from the same protocol sources. There is no
-Linux VM, no libc in the native binaries, and no Linux desktop session.
+FerrumOS has two native graphical desktops, a bounded Wayland compositor core
+and a bounded nested GNOME Shell 46 session through the Linux ABI. The two
+desktops are native-ABI code; the compositor core builds as a native binary
+and as a Linux-ABI binary from the same protocol sources. There is no Linux
+VM, no libc in the native binaries, and no Linux desktop session.
 
 | Component | Status | Boundary |
 |---|---|---|
@@ -15,14 +16,15 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME/KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
+| GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
+| KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
 | GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
 `test-wayland-native`, `test-wayland-clipboard`, `test-gtk`, `test-gui`,
-`test-gui-uefi`.
+`test-gui-uefi`, `test-gnome`.
 
 ## Two desktop paths
 
@@ -919,6 +921,59 @@ Wayland clients, or physical-hardware validation.  The X11 socket is a local
 AF_UNIX socket with no additional peer-credential policy beyond the kernel's
 existing AF_UNIX/`SO_PEERCRED` support.
 
+## GNOME Shell 46 nested (bounded M1)
+
+`make test-gnome` stages the host Ubuntu 24.04 GNOME Shell 46.0, Mutter 46.2,
+GJS 1.80.2, GTK3, GSettings schemas, GI typelibs, icons, fonts, XKB,
+Xwayland 24.1.6 and Mesa softpipe into a 1 GiB FFS2 image and boots it with
+BIOS + q35 + virtio-gpu.  The sequence is the native session bus and
+`wayland-native` compositor, Xwayland on `:9` rootless, `x11-wm`, `eglprobe`,
+then `gnome-shell --nested --wayland --no-x11 --wayland-display=wayland-gnome`
+through `gnome-launch` (Linux ABI).  The gate requires the xwayland_shell
+surface and `WAYLAND-MAP`, the `org.gnome.Shell` bus name, the structured
+`GNOME Shell started` log, and QMP pixels for the top bar, Activities text and
+wallpaper/overview inside the mapped window.
+
+Evidence: `tests/desktop/evidence-gnome-2026-11-28/mapped/` records a KVM run
+whose 1280x800 QMP scanout maps the 800x600 GNOME stage at (100,116)
+(`bar=8711`, `label=363`, `wallpaper=25895` pixels); `fullscreen.png` and
+`gnome-window.png` are the frame and its crop.  A GNOME notification, clock,
+app-grid button, overview thumbnails and the blue default background are
+visible.  This is a real Shell/Mutter/GJS session, not a reimplementation.
+
+Runtime/data workarounds are documented in `gnome_stage.py`:
+
+- the kernel keeps a SysV `IPC_RMID` segment attachable while an attachment
+  remains (Linux parity), because Mesa swrast/Xwayland present through
+  `XShmAttach` after the segment is marked;
+- `libgweather-4/Locations.bin` and iso-codes are staged as data (the date
+  menu asserts without them);
+- Mesa softpipe and `/disk/lib/dri` are selected (the staged libLLVM is only a
+  symbol stub);
+- system-bus consumers use the test session broker (there is no system bus);
+- `--no-x11` disables Mutter's unused inner Xwayland;
+- the staged Ubuntu 46.2 libmutter is byte-patched where the nested X11 host
+  provides no presentation feedback.
+
+Known gap: the automated gate is not yet deterministic on this host.  Repeated
+KVM runs reached `EGLPROBE-DONE` and then the shell entered the
+`clutter_frame_clock_dispatch: code should not be reached` warning loop
+(327,548 warnings in 10 minutes) and did not map within the 40-minute window;
+the mapped/painted evidence above is from an earlier run of the same image.
+The one-site libmutter patch is not sufficient: the binary still contains a
+`PENDING_PRESENTED` setter (`mov $1,%esi`) at offset `0x1a657c`, and a scratch
+image patching both `0x1a6467` and `0x1a657c` still looped.  The smallest next
+step is to provide real host-side `_NET_WM_FRAME_DRAWN`/presentation feedback
+from the X11 WM (or fix the frame-clock scheduling state) instead of patching
+the frame result.  No full `gnome_test.py` pass is claimed until that is
+fixed.
+
+Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
+daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
+accessibility bus, GPU/GBM/EGL hardware, Firefox/Zen or physical-hardware
+validation.  KDE, Xfce, Hyprland, Sway, Weston and other GTK/Qt session
+desktops remain absent.
+
 ## Coverage and limits
 
 * The desktop and compositor gates use QEMU TCG with one vCPU. No
@@ -933,8 +988,14 @@ existing AF_UNIX/`SO_PEERCRED` support.
   toolkit shell, portal, IME, accessibility or multi-output.
 * X11 is the bounded Xwayland M1 above: no Xorg/Xvfb/Xephyr, XWM property
   bridge, GLX/EGL/GBM/DRI3, XTEST, multi-screen or X11 desktop session.
-  GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay, or GTK/Qt
-  desktop session, portal, settings daemon or accessibility bus are absent.
+  The nested GNOME Shell 46 M1 is the one toolkit session: it is not a GNOME
+  OS login and lacks gnome-session, the system bus, gsd/logind, colord,
+  polkit, ibus, NetworkManager, an inner Xwayland, portals, accessibility and
+  GPU acceleration.  The display-manager gate installs third-party
+  Sway/Weston/GTK session payloads as `.fpkg` files to prove the installed
+  session path; that is integration evidence, not parity with those desktops.
+  KDE, Xfce, Hyprland, wlroots/smithay and other GTK/Qt desktop sessions
+  remain absent from this tree.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
   installed session -> logout, with an opt-in
@@ -996,10 +1057,11 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/desktop/sddm_test.py`, `tests/desktop/dm_image.py`,
-`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-sddm`,
-`make test-pam`.  `make test-dm` drives the native desktop path.  The
-SDDM-class gate was run on 2026-11-28 as:
+`tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
+`tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
+`make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.  `make test-dm`
+drives the native desktop path.  The SDDM-class gate was run on
+2026-11-28 as:
 
 ```text
 python3 tests/desktop/sddm_test.py --keep
@@ -1024,15 +1086,43 @@ checks the red/yellow/white scanout pixels programmatically.
 The gate requires a real Sway 1.9 + GTK3 client, QMP pointer/keyboard
 markers inside that client, `loginctl` count=1, then the session's `q`
 logout, `SESSION-DONE`, `loginctl` count=0, and a second painted greeter.
-`make test-dm` (native desktop) also passed on the same tree.  It is not
-GDM/SDDM source or binary compatibility, a VT/lock-screen
+`make test-dm` (native desktop) also passed on the same tree.  The X11
+gate selects the installed `ferrum-x11` xsession through the same greeter,
+PAM and logind path; its serial records `SESSION-START id=ferrum-x11 ...
+type=x11`, `SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0`,
+`X11-LAUNCH mode=xwayland`, `X11-WM-READY`, `X11-PROBE-READY`,
+`X11-PROBE-REPAINT-DONE`, QMP red/green/blue/white pixels, a QMP key that
+repaints the probe, `SESSION-CLIENT-EXIT pid=9 status=0`,
+`SESSION-DONE id=ferrum-x11 status=0` and `LOGINCTL-SESSIONS count=0`.
+It is not GDM/SDDM source or binary compatibility, a VT/lock-screen
 implementation, remote login, or physical-hardware validation, and the
 installed-session payload is extracted host-side for the gate
 (`make test-de` is the in-guest package-install gate).  The kernel
 `ftruncate`-after-`fchmod(fd, 0)` rule needed by wlroots' keymap shm file
 is covered by `tests/linux/fileabi_probe.c`
 (`FILEABI-OPEN-FTRUNCATE-OK`); the DM session cannot receive keyboard
-input without it.
+input without it.  The X11 gate also exposed a teardown bug: the native
+session launcher blocked in `wait(pid)` for the Linux-ABI Xwayland/X11 WM
+children after the client exited.  It now sends the termination signals
+and proceeds without a blocking wait, so `SESSION-DONE` and the logind
+release are reached.  Native `SYS_KILL` still targets one Linux task (the
+group leader); atomically terminating every sibling Linux thread remains
+a kernel gap, not a claim made here.
+
+The stock Ubuntu 24.04 SDDM 0.20/Qt 5.15.13 binaries were also staged and
+probed, and do **not** replace `/bin/dm`.  `sddm --example-config` loads Qt5
+and prints the complete 0.20 config, so the binaries are real; the greeter
+then fails before any login because the Qt Wayland platform plugin is found
+but cannot initialize (`qt.qpa.plugin: Could not load the Qt platform plugin
+"wayland" ...`), and the daemon's greeter socket connect reports ECONNREFUSED.
+The exact staged closure, commands, loader/mmap output and non-claims are in
+`tests/desktop/README-sddm-stock.txt`.  Even with the plugin fixed, SDDM
+cannot use Ferrum's native-ABI `libpam.so.0` from its Linux-ABI
+`sddm-helper`, and it expects systemd-logind session methods, a system D-Bus
+service manager, `/dev/tty*` VT control and an Xorg/VT display server.
+Ferrum has a bounded logind façade for the native DM and rootless Xwayland,
+not systemd's implementation or VT ownership.  No stock-SDDM login, greeter
+screenshot, systemd, VT or Xorg parity is claimed.
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
