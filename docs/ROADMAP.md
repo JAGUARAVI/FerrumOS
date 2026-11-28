@@ -62,25 +62,25 @@ At the tree used for this consolidation:
 These are test-machine results under QEMU TCG. They are not physical-hardware
 validation.
 
-## Current blocker lanes (2026-11-27)
+## Current blocker lanes (2026-11-28)
 
 Each lane runs in an isolated worktree and is merged only with a guest gate.
 The status is the measured state, not a completion claim.
 
-| Blocker | Lane | Current work |
+| Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor (or a native X server subset); gate `make test-x11` |
-| ALSA/PulseAudio | `audio-full` | `/dev/snd` PCM/control + libasound/HDA path; gate `make test-audio-alsa` |
-| GPU/EGL | `gpu-full` | DRM render node + GEM + GBM + Mesa llvmpipe EGL/GLES; gate `make test-egl` |
-| D-Bus services | `dbus-full` | bus daemon + libdbus client + activation + Properties/Introspectable/ObjectManager + notifications; gate `make test-dbus-full` |
-| libpam + login manager | `pam-dm` | libpam ABI + `pam_unix`/`permit`/`deny`/`limits` + a graphical greeter and session launcher; gates `make test-pam`/`make test-dm` |
-| /proc, /sys, 47 ENOSYS | `abi47` | live proc/sys files and real syscall semantics; `tests/linux/syscall_matrix.py --check` |
-| GCC/LLVM, Python, Node | `toolchain-full` | pinned Clang/GCC and runtimes through the ABI (owner-approved) or a native LLVM port; gate `make test-toolchain` |
-| Hyprland/GNOME and DEs | `de-full` | session/`.desktop` abstraction + a real third-party compositor/DE; gate `make test-de` |
-| per-thread SIGSYS mask | `sigmask-fix` | `Task.sig_blocked`, Linux force_sig_info semantics; probe `tests/linux/sigmask_probe.c`; the measured Firefox local-page root cause |
-| exFAT | `exfat-m1` | read/write driver with `mkfs.exfat`/`fsck.exfat`; gate `make test-exfat` |
-| NTFS | `ntfs-m1` | read-only `$MFT`/attributes/runlists/index; gate `make test-ntfs` |
-| package repository M1 | `pkg-m1` | guest `index.json` client, SHA-256 verify, version resolver, lock/free-space; gate `make test-pkg-repo` |
+| X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor; the XKB helper currently fails with ENOEXEC, so the WM gate is still red; gate `make test-x11` |
+| ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); the PulseAudio server/libpulse lane is active |
+| GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
+| D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
+| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`): native libpam ABI + six modules + greeter/PAM/logind/session/logout |
+| /proc, /sys, 47 ENOSYS | `abi47` | 338 live / 41 ENOSYS; the full proc/sys and real-syscall lane is active; `tests/linux/syscall_matrix.py --check` |
+| GCC/LLVM, Python, Node | `toolchain-full` | Clang/LLVM 18.1.3, CPython 3.12.3, Node 18.19.1 and rustc 1.100.0 run through the ABI; `make test-toolchain` is blocked by the AHCI LBA-0 write regression, fix lane active |
+| Hyprland/GNOME and DEs | `de-full` | Sway/GTK session + packages + input/pixels are **PASS** (`DE-SESSION: PASS`); real Hyprland/GNOME installability is active |
+| per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
+| exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
+| NTFS | `ntfs-m1` | read-only driver is implemented; the merged kernel's root-index read is red and the AHCI/block fix lane is active; `make test-ntfs` |
+| package repository M1 | `pkg-m1` | **PASS** (`make test-pkg-repo`): index, SHA-256, resolver, installed.db, lock |
 
 Infrastructure landed on main: `tools/test_farm.py` (load/core + free-memory +
 KVM + learned-runtime host scoring), `make kernel-remote` (39.8 s incremental
