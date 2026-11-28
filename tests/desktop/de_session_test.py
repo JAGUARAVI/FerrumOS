@@ -232,7 +232,10 @@ def main() -> int:
             r = cmd(s, "run /disk/bin/pkg install ferrum-gtk-session", 900)
             expect(r, b"pkg: installed ferrum-gtk-session", "gtk dependency install")
             out("== pkg install ferrum-sway (resolver plan after dependencies)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-sway", 900)
+            # The runtime closure is ~2,700 files and FFS2 commits each write;
+            # a TCG boot needs well over the old 15-minute budget.  This is a
+            # gate timeout, not a relaxed assertion.
+            r = cmd(s, "run /disk/bin/pkg install ferrum-sway", 5400)
             if b"pkg: resolved" not in r:
                 raise Fail("pkg install ferrum-sway did not resolve a repository plan:\n"
                            + r.decode(errors="replace")[-6000:])
