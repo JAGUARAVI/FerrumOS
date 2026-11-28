@@ -7,8 +7,10 @@
 //! supplies the XDG/Wayland environment (including the PAM session entries
 //! inherited from dm), and execs the selected desktop.
 //!
-//! `DISPLAY` is intentionally not set: FerrumOS has no X server.  A future
-//! X11 session must add a real display server and then set it here.
+//! `DISPLAY` is left unset here: the selected descriptor is the authority.
+//! `/bin/session` starts the descriptor's nested Wayland compositor or, for
+//! an installed `xsessions` descriptor, the rootless Xwayland server that
+//! provides `DISPLAY` to the X11 client.
 #![no_std]
 #![no_main]
 
@@ -30,7 +32,7 @@ fn path_exists(p: &[u8]) -> bool {
 }
 
 fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
-    let prefix: &[u8] = b"/run/ferrum-session-";
+    let prefix: &[u8] = b"/tmp/ferrum-dm-session/run-";
     let mut n = prefix.len();
     out[..n].copy_from_slice(prefix);
     let mut v = getpid() as u64;
@@ -133,9 +135,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         i += 1;
     }
     if socket_len == 0 {
-        socket[..b"/run/ferrum-dm-session/session.sock".len()]
-            .copy_from_slice(b"/run/ferrum-dm-session/session.sock");
-        socket_len = b"/run/ferrum-dm-session/session.sock".len();
+        socket[..b"/tmp/ferrum-dm-session/session.sock".len()]
+            .copy_from_slice(b"/tmp/ferrum-dm-session/session.sock");
+        socket_len = b"/tmp/ferrum-dm-session/session.sock".len();
     }
 
     // The selected session is a real branch: desktop launches the native
@@ -183,11 +185,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
         let p1: &[u8] = b"/disk/usr/share/wayland-sessions/";
         let p2: &[u8] = b"/usr/share/wayland-sessions/";
+        let p3: &[u8] = b"/disk/usr/share/xsessions/";
+        let p4: &[u8] = b"/usr/share/xsessions/";
         let suffix: &[u8] = b".desktop";
         let mut path = [0u8; MAX_PATH];
         let mut plen = 0usize;
         let mut found = false;
-        for prefix in [p1, p2] {
+        for prefix in [p1, p2, p3, p4] {
             let n = prefix.len() + session.len() + suffix.len();
             if n >= path.len() {
                 continue;

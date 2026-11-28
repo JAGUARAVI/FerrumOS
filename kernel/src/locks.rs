@@ -42,13 +42,20 @@ const EMPTY_RECORD: Record = Record {
 #[derive(Clone, Copy)]
 struct Flock {
     used: bool,
+    /// Owning open-file description (dup/fork share it).
     open: u64,
+    /// File identity (VFS node plus generation).  BSD `flock` conflicts only
+    /// on the same file, never across unrelated files; the old table compared
+    /// every entry and made the first exclusive lock in the system reject all
+    /// later locks.
+    file: u64,
     typ: u8,
 }
 
 const EMPTY_FLOCK: Flock = Flock {
     used: false,
     open: 0,
+    file: 0,
     typ: 0,
 };
 
@@ -193,7 +200,7 @@ pub fn release_node(pid: u32, node: u32) {
 }
 
 /// Try a BSD flock operation.  `typ` is `LCK_READ`/`LCK_WRITE`/`LCK_UNLOCK`.
-pub fn flock_try(open: u64, typ: u8) -> i64 {
+pub fn flock_try(open: u64, file: u64, typ: u8) -> i64 {
     let _g = LOCKS.lock();
     unsafe {
         if typ == LCK_UNLOCK {
@@ -206,6 +213,7 @@ pub fn flock_try(open: u64, typ: u8) -> i64 {
         }
         for f in FLOCKS.iter() {
             if f.used
+                && f.file == file
                 && f.open != open
                 && (f.typ == LCK_WRITE || typ == LCK_WRITE)
             {
@@ -222,6 +230,7 @@ pub fn flock_try(open: u64, typ: u8) -> i64 {
                 *f = Flock {
                     used: true,
                     open,
+                    file,
                     typ,
                 };
                 return 0;

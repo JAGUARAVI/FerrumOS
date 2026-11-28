@@ -1624,7 +1624,8 @@ def main() -> int:
             out_fileabi = q.read_until(rb"ferrum:/# ", 300)
             transcript.append(out_fileabi)
             for marker in (
-                b"FILEABI-TRUNCATE-OK", b"FILEABI-MKNOD-OK",
+                b"FILEABI-TRUNCATE-OK", b"FILEABI-OPEN-FTRUNCATE-OK",
+                b"FILEABI-MKNOD-OK",
                 b"FILEABI-GETDENTS-OK", b"FILEABI-ADVICE-OK",
                 b"FILEABI-UTIMES-OK", b"FILEABI-EVENTFD-OK",
                 b"FILEABI-VMSPLICE-OK", b"FILEABI-VECTORED-OK",

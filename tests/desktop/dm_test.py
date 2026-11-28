@@ -42,7 +42,7 @@ os.environ["PATH"] = os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep + os
 os.environ.setdefault("QEMU_SLOTS", "1")
 
 import wayland_test as w  # noqa: E402
-from prepare_image import put_files  # noqa: E402
+from dm_image import build_disk  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
@@ -78,8 +78,6 @@ def make_image(work: str) -> str:
     for p in required:
         if not os.path.exists(p):
             fail(f"missing build artifact {p}; run make test-dm")
-    image = os.path.join(work, "dm.img")
-    shutil.copyfile(BIOS, image)
     files = []
     for p in required:
         name = os.path.basename(p)
@@ -98,8 +96,7 @@ def make_image(work: str) -> str:
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
     files.append((flag, "/etc/ferrum/dm.enabled"))
-    put_files(image, files)
-    return image
+    return build_disk(work, files)
 
 
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
@@ -188,14 +185,14 @@ def wait_greeter(s, start: int, timeout: float = 900):
 
 def greeter_pixels(s, stage: str):
     card = rect(s, rb"GREETER-CARD x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "card")
-    user = rect(s, rb"GREETER-USER n=0 name=ferrum uid=1000 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "user")
+    user = rect(s, rb"GREETER-USERNAME x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "username")
     pw = rect(s, rb"GREETER-PASSWORD x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "password")
     sess = rect(s, rb"GREETER-SESSION x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "session")
     btn = rect(s, rb"GREETER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "button")
     time.sleep(1.0)
     sw, sh, px = shot(s, f"greeter-{stage}")
     check(px, sw, sh, card[0] + 20, card[1] + 30, SURFACE0, "greeter card")
-    check(px, sw, sh, user[0] + 12, user[1] + 12, SURFACE2, "selected account row")
+    check(px, sw, sh, user[0] + 12, user[1] + 12, MANTLE, "username field")
     check(px, sw, sh, pw[0] + 12, pw[1] + 12, MANTLE, "password field")
     check(px, sw, sh, sess[0] + 12, sess[1] + 12, SURFACE1, "session field")
     check(px, sw, sh, btn[0] + 12, btn[1] + 12, ACCENT, "Sign in button")
@@ -239,11 +236,13 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         # password.  The kernel shell must not execute these keys; the
         # keyboard gate routes them to evdev only while a GUI owns the screen.
         bad_start = len(s.serial.all)
+        for ch in "ferrum":
+            key(s, ch, 0.22)
         key(s, "tab")
         for ch in "wrong":
             key(s, ch, 0.22)
         key(s, "ret", 0.3)
-        expect(s, b"GREETER-SUBMIT user=ferrum session=desktop", bad_start, 120)
+        expect(s, b"GREETER-SUBMIT user=ferrum session=ferrum", bad_start, 120)
         expect(s, b"DM-AUTH-FAIL", bad_start, 900)
         expect(s, b"GREETER-FAIL code=7", bad_start, 120)
         transcript += all_text(s)[bad_start:]
@@ -253,8 +252,9 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         submit_start = len(s.serial.all)
         for ch in "ferrum":
             key(s, ch, 0.22)
+        key(s, "tab")
         key(s, "ret", 0.3)
-        expect(s, b"GREETER-SUBMIT user=ferrum session=desktop", submit_start, 120)
+        expect(s, b"GREETER-SUBMIT user=ferrum session=ferrum", submit_start, 120)
         expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit_start, 600)
         expect(s, b"DM-SESSION-START user=ferrum uid=1000", submit_start, 120)
         expect(s, b"DM-LOGIND-SESSION", submit_start, 120)

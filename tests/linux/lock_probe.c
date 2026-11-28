@@ -116,6 +116,19 @@ int main(void) {
     errno = 0;
     if (flock(fb, LOCK_SH | LOCK_NB) != -1 || errno != EWOULDBLOCK)
         return fail("flock-sh-conflict");
+    /* BSD flock conflicts only on the same file.  While fa holds LOCK_EX, a
+     * lock on an unrelated file must still succeed; the old global table made
+     * the first exclusive lock reject every later file lock in the system. */
+    char path2[256];
+    snprintf(path2, sizeof(path2), "%s.2", path);
+    int fc = open(path2, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fc < 0) return fail("flock-open2");
+    errno = 0;
+    if (flock(fc, LOCK_EX | LOCK_NB) != 0)
+        return fail("flock-unrelated-file");
+    if (flock(fc, LOCK_UN) != 0) return fail("flock-un2-file");
+    close(fc);
+    unlink(path2);
     if (flock(fa, LOCK_UN) != 0) return fail("flock-un");
     if (flock(fb, LOCK_EX | LOCK_NB) != 0) return fail("flock-after-unlock");
     if (flock(fb, LOCK_UN) != 0) return fail("flock-un2");

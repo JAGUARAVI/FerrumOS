@@ -25,10 +25,11 @@ At the tree used for this consolidation:
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  A
   native libpam-compatible `libpam.so.0` with six module DSOs and a graphical
-  display manager (greeter, PAM session worker, logind registration,
-  `ferrum-session`, logout-to-greeter) are live (`make test-pam`,
-  `make test-dm`).  This is not Linux-PAM binary/module compatibility, LSM,
-  userns or multi-tenant security parity.
+  display manager (typed greeter, PAM session worker, logind registration,
+  installed `.desktop` session chooser, `ferrum-session`,
+  logout-to-greeter) are live (`make test-pam`, `make test-dm`,
+  `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
+  LSM, userns or multi-tenant security parity.
 - Linux ABI matrix: 379 table entries, 338 live, 41 `ENOSYS`, 277 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
@@ -73,7 +74,7 @@ The status is the measured state, not a completion claim.
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
-| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`): native libpam ABI + six modules + greeter/PAM/logind/session/logout |
+| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK/logout |
 | /proc, /sys, 47 ENOSYS | `abi47` | **merged `012900c4`**: 386-entry Linux table, 348 dispatched, 38 documented no-dispatch ENOSYS (`sys_ni_syscall`/config-out/new gaps) plus 14 handler-level ENOSYS; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI, DRM/X11 probes PASS |
 | GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
 | Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+red/yellow/white pixels on QEMU/KVM; the DE DM chooser path is still a blocker; real Hyprland/GNOME installability and the SDDM-class login-manager lane are active |
@@ -320,8 +321,8 @@ prototypes and recommended this order:
 - PID 1, full PAM module discovery/`dlopen`, LSM and writable home
   directories.  Local shadow login/su/passwd, the native libpam stack and a
   graphical display manager exist (`/disk/etc`, `make test-auth`,
-  `make test-pam`, `make test-dm`); the console still starts as root by
-  default and `/etc` is not a bind mount.  `pam_limits` does not yet have a
+  `make test-pam`, `make test-dm`, `make test-dm-sddm`); the console still
+  starts as root by default and `/etc` is not a bind mount.  `pam_limits` does not yet have a
   kernel rlimit backend.
 - Service supervision exists (`svcd`/`svc`) but is not systemd/PID 1.
 - Package management is a local `.fpkg` v1 format with a deterministic host
