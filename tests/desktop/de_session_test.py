@@ -394,7 +394,8 @@ def main() -> int:
         s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-dm")
         r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
         text = r.decode(errors="replace")
-        for needle in ("FERRUM-SESSION-EXEC session=sway",
+        for needle in ("FERRUM-SESSION-EXEC",
+                       "descriptor=/disk/usr/share/wayland-sessions/sway.desktop",
                        "SESSION-START id=sway",
                        "SESSION-COMPOSITOR-READY socket=/run/ferrum-session-",
                        "DE-SESSION-MAP-OK"):
