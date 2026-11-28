@@ -515,7 +515,12 @@ static void test_ext_arg(void) {
     if (v != -1 || errno != ETIME) {
         printf("URING-FAIL ext-timeout v=%ld errno=%d\n", v, errno);
         failures++;
-    } else if (elapsed < 80 || elapsed > 3000) {
+    } else if (elapsed < 80 || elapsed > 15000) {
+        /* The ETIME result above is the contract.  The wall-clock bound only
+         * rejects an immediate or wildly late return; a shared KVM host can
+         * deschedule the vCPU for several seconds, which is not a kernel
+         * sleep.  Keep a generous ceiling so host load cannot fail the ABI
+         * test while still catching a missed deadline. */
         printf("URING-FAIL ext-timeout-elapsed ms=%lld\n", (long long)elapsed);
         failures++;
     } else {

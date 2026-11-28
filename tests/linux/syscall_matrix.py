@@ -153,8 +153,8 @@ NOTES = {
     "chroot": "per-process lexical root with .. clamped at the root; does not change cwd; absolute symlink targets still resolve in the shared VFS (escape), unlike Linux",
     "acct": "live: BSD process accounting to a VFS file (root/CAP_SYS_PACCT, truncate on enable), 64-byte struct acct per process exit with real CPU/RSS/I/O/fault counters; AFORK/ACORE bits are not tracked",
     "settimeofday": "sets the CMOS/PIT wall-clock base plus a sub-second offset; timezone is stored/reported but not applied (no warp)",
-    "swapon": "ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model)",
-    "swapoff": "ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model)",
+    "swapon": "ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model); proven by tests/linux/enosys_probe.c",
+    "swapoff": "ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model); proven by tests/linux/enosys_probe.c",
     "reboot": "RESTART/RESTART2/POWER_OFF/HALT via ACPI/8042 (root, real sync first); CAD policy, KEXEC and SW_SUSPEND ENOSYS",
     "iopl": "live: sets the saved user RFLAGS.IOPL (0..3), CAP_SYS_RAWIO for an increase; no per-port restriction at IOPL 3, as on Linux",
     "ioperm": "live: per-task 8193-byte I/O bitmap copied into the CPU TSS on context switch, 0=permit; CAP_SYS_RAWIO to enable; same 65536-port bound as Linux",
@@ -174,24 +174,24 @@ NOTES = {
     "security": "x86_64 sys_ni_syscall ENOSYS",
     "clock_settime": "CLOCK_REALTIME only (root), 1 ms CMOS/PIT base plus a sub-second offset; other clocks EINVAL",
     "vserver": "x86_64 sys_ni_syscall ENOSYS",
-    "kexec_load": "ENOSYS: no kexec image loader (CONFIG_KEXEC=n model)",
-    "kexec_file_load": "ENOSYS: no kexec image loader (CONFIG_KEXEC=n model)",
+    "kexec_load": "ENOSYS: no kexec image loader (CONFIG_KEXEC=n model); proven by enosys_probe.c",
+    "kexec_file_load": "ENOSYS: no kexec image loader (CONFIG_KEXEC=n model); proven by enosys_probe.c",
     "ioprio_set": "real per-thread class/level with Linux validation (NONE/BE/IDLE, RT root-only); stored state only, no block I/O scheduler weighting; not inherited by fork",
     "ioprio_get": "raw PROCESS value plus best effective PGRP/USER value derived from nice; stored state only",
-    "mbind": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
-    "set_mempolicy": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
-    "get_mempolicy": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
-    "migrate_pages": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
-    "move_pages": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
-    "set_mempolicy_home_node": "ENOSYS: single-node kernel (CONFIG_NUMA=n model)",
+    "mbind": "single-node model: policy/mode/node-mask validation, MPOL_MF_* flags, MOVE_ALL needs CAP_SYS_NICE; binding to node 0 is a no-op (every page is there)",
+    "set_mempolicy": "single-node model: stores the policy per address space (shared by threads, copied by fork); known MPOL_* modes, node masks naming any node but 0 are EINVAL",
+    "get_mempolicy": "single-node model: returns the stored mode/mask, MPOL_F_NODE|MPOL_F_ADDR reports node 0 for a mapped address (EFAULT otherwise), MPOL_F_MEMS_ALLOWED is {0}",
+    "migrate_pages": "single-node model: validates pid/masks and CAP_SYS_NICE for another process; returns 0 (nothing can be off node 0)",
+    "move_pages": "single-node model: per-page status -ENOENT for an unmapped address and -EINVAL for a node but 0; validates flags/pid and CAP_SYS_NICE for another process",
+    "set_mempolicy_home_node": "single-node model: flags/alignment/length validation, CAP_SYS_NICE, home node 0 accepted; other nodes EINVAL",
     "clock_adjtime": "CLOCK_REALTIME uses the shared timex state; other known clocks EOPNOTSUPP, unknown EINVAL",
     "fsopen": "ENOSYS: no filesystem-context/superblock construction interface; mounting is block-volume based",
     "fsconfig": "ENOSYS: no filesystem-context descriptors",
     "fsmount": "ENOSYS: no detached mount descriptors",
-    "fspick": "ENOSYS: no mount reconfiguration interface",
-    "open_tree": "ENOSYS: no detached mount objects or mount-handle descriptors",
-    "move_mount": "ENOSYS: the VFS has no mount-tree move/graft operation",
-    "mount_setattr": "ENOSYS: mount flags are fixed at mount time; no remount/attribute change",
+    "fspick": "live: returns a generation-tagged handle for the mount owning a path (AT_EMPTY_PATH supported); consumed by mount_setattr",
+    "open_tree": "live subset: returns a generation-tagged mount handle; OPEN_TREE_CLONE is EOPNOTSUPP because the flat VFS has no detached mount object; flag/path validation is Linux's",
+    "move_mount": "error-path live: validates flags, mount handle, and target directory; a real mount move is EOPNOTSUPP (the VFS has no mount-tree move)",
+    "mount_setattr": "live subset: RDONLY/NOSUID/NOEXEC changes are enforced by the VFS, AT_RECURSIVE walks child mounts; NODEV/NOATIME/STRICTATIME/NODIRATIME/IDMAP, propagation and userns_fd are EOPNOTSUPP",
     "statmount": "bounded inquiry over the real mount table: unique slot IDs, parent chain, sb basic flags, fs_type/mnt_root/mnt_point strings, private-namespace path translation; no propagation groups or mnt_ns_id",
     "listmount": "bounded inquiry over the real mount table in ID order with LSMT_ROOT and resume-after-param; no mnt_ns_id/NSFS handle",
     "pause": "blocks until a handled/stop/fatal signal; ignored signals do not wake; EINTR",
@@ -211,9 +211,10 @@ NOTES = {
     "futimesat": "path or fd form; NULL path with AT_FDCWD EFAULT; non-file fd EINVAL",
     "epoll_ctl_old": "removed on Linux; ENOSYS",
     "epoll_wait_old": "removed on Linux; ENOSYS",
-    "lookup_dcookie": "ENOSYS: no OProfile/dcookie registry (CONFIG_PROFILING=n semantics)",
-    "fanotify_init": "ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics)",
-    "fanotify_mark": "ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics)",
+    "lookup_dcookie": "ENOSYS: no OProfile/dcookie registry (CONFIG_PROFILING=n semantics); proven by enosys_probe.c",
+    "uretprobe": "ENOSYS: no uprobes/user return-probe infrastructure (CONFIG_UPROBES=n model); proven by enosys_probe.c",
+    "fanotify_init": "ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics); proven by enosys_probe.c",
+    "fanotify_mark": "ENOSYS: built without fanotify (CONFIG_FANOTIFY=n semantics); proven by enosys_probe.c",
     "io_setup": "bounded 4 contexts x 256 events; larger EAGAIN; per-mm ownership",
     "io_destroy": "context id/generation validation; EINVAL after destroy",
     "io_getevents": "real completion queue with min_nr/timeout/signal; no mmap ring",
@@ -406,10 +407,14 @@ def build():
         if name in required:
             evidence_parts.append("required-headless")
         evidence = ";".join(evidence_parts) if evidence_parts else "-"
-        lines.append(
+        row = (
             f"{nr}\t{name}\t{nargs}\t{dispatch}\t{handler}\t"
-            f"{','.join(files) if files else '-'}\t{evidence}\t{NOTES.get(name, '')}"
+            f"{','.join(files) if files else '-'}\t{evidence}"
         )
+        note = NOTES.get(name, "")
+        if note:
+            row += "\t" + note
+        lines.append(row)
     summary = (
         f"# summary: {len(table)} table entries, {live} live, {enosys} ENOSYS, "
         f"{tested} with a direct probe reference, {len(required)} required-headless calls"

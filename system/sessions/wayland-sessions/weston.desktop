@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Weston (pixman, nested)
+Comment=Real Weston 13 compositor on the Linux ABI with the software pixman renderer
+Exec=/disk/bin/de-session-client
+Type=Application
+DesktopNames=Weston
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/weston
+X-Ferrum-Compositor=/disk/bin/weston --backend=wayland --renderer=pixman --shell=kiosk --socket=weston-0 -c /dev/null --idle-time=0
+X-Ferrum-Compositor-Abi=linux
+X-Ferrum-Compositor-Socket=/run/weston/weston-0
+X-Ferrum-Wayland-Display=/run/weston/weston-0

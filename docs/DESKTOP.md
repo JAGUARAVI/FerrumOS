@@ -941,9 +941,9 @@ existing AF_UNIX/`SO_PEERCRED` support.
   `dm` shell command.  It is one seat/output and one shared compositor; the
   greeter and desktop are separate unprivileged clients, but the compositor
   itself still runs as root because devtmpfs DRM nodes are 0644.  There is no
-  lock screen, VT switching, X11, remote login, multi-session chooser or
-  compositor peer-credential sandbox.  The AF_UNIX socket path is the only
-  Wayland access boundary.
+  lock screen, VT switching, a full X11 server, remote login, multi-session
+  chooser or compositor peer-credential sandbox.  The AF_UNIX socket path is
+  the only Wayland access boundary.
 * The shell is one process; its taskbar and workspaces manage only its own
   toplevels. Raise/restore are unmap/remap, not `xdg_activation`. The
   panel/dock are not layer-shell, so windows can cover them (no strut).

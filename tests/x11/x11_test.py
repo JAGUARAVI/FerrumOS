@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -193,6 +194,22 @@ def run(keep: bool = False, build_only: bool = False) -> None:
         disk = make_disk(work)
         s = w.Session(disk, virtio=True, keep=keep)
         s.start()
+        tee_path = os.environ.get("FERRUM_X11_SERIAL_TEE")
+        if tee_path:
+            # Diagnostic tee: the gate normally writes the serial only in the
+            # finally block, which hides a boot-time hang.  The opt-in tee
+            # keeps the transcript readable while the guest is still running.
+            def _tee():
+                sent = 0
+                while True:
+                    with s.serial.lock:
+                        data = bytes(s.serial.all)
+                    if len(data) > sent:
+                        with open(tee_path, "ab", buffering=0) as f:
+                            f.write(data[sent:])
+                        sent = len(data)
+                    time.sleep(0.5)
+            threading.Thread(target=_tee, daemon=True).start()
         boot = read_until(s, b"ferrum:/# ", 120, transcript)
         if b"FerrumOS" not in boot:
             raise Fail("kernel did not boot")

@@ -130,6 +130,23 @@ pub const SOCKET_TABLE_MAX: usize = 64;
 /// (256-byte queue vs 8-byte), 248 KiB across the 1024-socket table.  A
 /// backlog of 0 still admits one connection.
 const MAX_BACKLOG: usize = 128;
+
+/// `/proc/sys/net/core/somaxconn`: the bound `listen(2)` clamps to.
+pub fn max_backlog() -> usize {
+    MAX_BACKLOG
+}
+
+/// `/proc/sys/net/ipv4/ip_local_port_range`: the ephemeral range the TCP/UDP
+/// allocator starts from (`next_port` is initialised to 49152 and wraps at
+/// 65535).
+pub fn ephemeral_port_range() -> (u16, u16) {
+    (49152, 65535)
+}
+
+/// `/proc/sys/net/ipv4/tcp_fin_timeout`, in seconds: the FIN_WAIT_2 bound.
+pub fn tcp_fin_timeout_secs() -> u32 {
+    TCP_FIN_WAIT2_MS / 1000
+}
 const ARP_TTL_MS: u32 = 60_000;
 /// Bounded NDP neighbour cache.  Eight neighbours is enough for one router,
 /// the QEMU user-net host/DNS pair and a handful of on-link peers; an evicted
@@ -5143,12 +5160,30 @@ fn listener_enqueue(n: &mut NetState, listener: usize, child: usize) -> bool {
     true
 }
 
+/// Allocate a zeroed fixed-size ring on the heap without materialising the
+/// array on the stack first.
+///
+/// `Box::new([0u8; N])` builds the array as a stack temporary and then moves
+/// it into the allocation.  The receive ring is 96 KiB and the kernel task
+/// stack is 64 KiB (see `vmm::KSTACK_SLOT`), so the first socket operation
+/// that borrowed the ring walked `%rsp` through the guard page and triple
+/// faulted before the syscall could return.  `vec![0u8; N]` allocates and
+/// zeroes directly in the heap allocation; `into_boxed_slice` keeps that
+/// allocation and `try_into` only changes the length-typed pointer.
+fn box_zeroed<const N: usize>() -> Box<[u8; N]> {
+    let v = alloc::vec![0u8; N];
+    v.into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("box_zeroed length")
+}
+
 /// Borrow a socket's receive ring, boxing it on first use.  `Socket::empty()`
 /// must stay a `const fn` for the static table, so the 96 KiB ring is created
 /// lazily the first time a slot is actually used.
 fn rx_ring(s: &mut Socket) -> &mut [u8; SOCK_RX] {
     if s.rx.is_none() {
-        s.rx = Some(Box::new([0u8; SOCK_RX]));
+        s.rx = Some(box_zeroed::<SOCK_RX>());
     }
     s.rx.as_mut().unwrap()
 }
@@ -5156,7 +5191,7 @@ fn rx_ring(s: &mut Socket) -> &mut [u8; SOCK_RX] {
 /// Borrow a socket's send ring, boxing it on first use.
 fn snd_ring(s: &mut Socket) -> &mut [u8; TCP_SNDBUF] {
     if s.snd_buf.is_none() {
-        s.snd_buf = Some(Box::new([0u8; TCP_SNDBUF]));
+        s.snd_buf = Some(box_zeroed::<TCP_SNDBUF>());
     }
     s.snd_buf.as_mut().unwrap()
 }

@@ -48,11 +48,36 @@ def main() -> int:
              "-o", probe],
             check=True,
         )
+        numa = os.path.join(work, "numa-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "numa_probe.c"),
+             "-o", numa],
+            check=True,
+        )
+        mountapi = os.path.join(work, "mountapi-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "mountapi_probe.c"),
+             "-o", mountapi],
+            check=True,
+        )
+        enosys = os.path.join(work, "enosys-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "enosys_probe.c"),
+             "-o", enosys],
+            check=True,
+        )
         fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
-        subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/procsysgate"],
-                       check=True, stdout=subprocess.DEVNULL)
+        for host, guest in ((probe, "/bin/procsysgate"),
+                            (numa, "/bin/numa-probe"),
+                            (mountapi, "/bin/mountapi-probe"),
+                            (enosys, "/bin/enosys-probe")):
+            subprocess.run([hostfs, "--image", fs, "--put", host, guest],
+                           check=True, stdout=subprocess.DEVNULL)
         disk = os.path.join(work, "disk.img")
         subprocess.run(
             [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -60,7 +85,13 @@ def main() -> int:
              "--kernel", KERNEL, "--fs", fs, "--out", disk],
             check=True, stdout=subprocess.DEVNULL,
         )
-        q = Qemu(disk)
+        q = Qemu(disk, extra_args=[
+            "-audiodev", "none,id=snd0",
+            "-device", "intel-hda",
+            "-device", "hda-duplex,audiodev=snd0",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-kbd,bus=xhci.0",
+        ])
         try:
             q.start()
             boot = q.read_until(rb"ferrum:/# ", 2400)
@@ -78,17 +109,49 @@ def main() -> int:
                 b"PROCSYS-MEMINFO-OK", b"PROCSYS-PROCSTAT-OK",
                 b"PROCSYS-MISC-OK", b"PROCSYS-BLOCK-OK",
                 b"PROCSYS-SYSCPU-OK", b"PROCSYS-SYSPCI-OK",
-                b"PROCSYS-SYSFS-OK", b"PROCSYS-OK",
+                b"PROCSYS-SYSFS-OK", b"PROCSYS-TASKEXTRA-OK",
+                b"PROCSYS-IRQ-OK", b"PROCSYS-SYSCTL-OK",
+                b"PROCSYS-SYSEXTRA-OK", b"PROCSYS-NEGATIVE-OK",
+                b"PROCSYS-OK",
             ):
                 if marker not in out:
                     failures.append(
                         "missing " + marker.decode() + "; got:\n"
+                        + out.decode("utf-8", "replace")[-4000:])
+            for group in ((b"PROCSYS-SYSSOUND-OK", b"PROCSYS-SYSSOUND-SKIP"),
+                          (b"PROCSYS-SYSUSB-OK", b"PROCSYS-SYSUSB-SKIP")):
+                if not any(marker in out for marker in group):
+                    failures.append(
+                        "missing " + group[0].decode() + "/"
+                        + group[1].decode() + "; got:\n"
                         + out.decode("utf-8", "replace")[-4000:])
             if b"PROCSYS-FAIL" in out or b"PROCSYS-FAILED" in out:
                 failures.append(
                     "probe failure:\n" + out.decode("utf-8", "replace")[-4000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out):
                 failures.append("probe did not exit 0")
+            for cmd, ok, bad in (
+                ("linux /disk/bin/numa-probe", b"NUMA-OK",
+                 (b"NUMA-FAIL", b"NUMA-MISMATCH", b"NUMA-FAILED")),
+                ("linux /disk/bin/mountapi-probe", b"MOUNTAPI-OK",
+                 (b"MOUNTAPI-FAIL", b"MOUNTAPI-MISMATCH", b"MOUNTAPI-FAILED")),
+                ("linux /disk/bin/enosys-probe", b"ENOSYS-OK",
+                 (b"ENOSYS-FAIL", b"ENOSYS-FAILED")),
+            ):
+                q.send(cmd)
+                out2 = q.read_until(rb"ferrum:/# ", 600)
+                transcript.append(out2)
+                if ok not in out2:
+                    failures.append(
+                        cmd + ": " + ok.decode() + " missing; got:\n"
+                        + out2.decode("utf-8", "replace")[-3000:])
+                for marker in bad:
+                    if marker in out2:
+                        failures.append(
+                            cmd + ": " + marker.decode() + " present; got:\n"
+                            + out2.decode("utf-8", "replace")[-3000:])
+                if not re.search(rb"linux: pid \d+ exited \(0\)", out2):
+                    failures.append(cmd + ": did not exit 0")
         finally:
             q.stop()
     finally:

@@ -110,6 +110,42 @@ const MSGMAX: usize = 8192;
 /// send really hits instead of inventing a larger one.
 pub const MSGMNB: usize = 16384;
 
+/// The SysV IPC limits these syscalls enforce.  `/proc/sys/kernel/*` is
+/// generated from this snapshot so `ipcs -l` and the syscall table cannot
+/// disagree.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub shmmax: u64,
+    pub shmmin: u64,
+    pub shmmni: u64,
+    pub shmseg: u64,
+    pub shmall: u64,
+    pub msgmax: u64,
+    pub msgmnb: u64,
+    pub msgmni: u64,
+    pub semmsl: u64,
+    pub semmns: u64,
+    pub semopm: u64,
+    pub semmni: u64,
+}
+
+pub fn limits() -> Limits {
+    Limits {
+        shmmax: SHM_MAX_SEG_BYTES,
+        shmmin: 4096,
+        shmmni: MAX_SHM as u64,
+        shmseg: MAX_ATTACH as u64,
+        shmall: SHM_MAX_TOTAL_BYTES / 4096,
+        msgmax: MSGMAX as u64,
+        msgmnb: MSGMNB as u64,
+        msgmni: MAX_MSG as u64,
+        semmsl: SEMMSL as u64,
+        semmns: (MAX_SEM * SEMMSL) as u64,
+        semopm: SEMOPM as u64,
+        semmni: MAX_SEM as u64,
+    }
+}
+
 /// Per-task wait registration table.  Task ids are dense slots below
 /// `sched::MAX_TASKS`, exactly like the futex tables.
 const WAIT_SLOTS: usize = sched::MAX_TASKS;

@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Build the FerrumOS desktop/session .fpkg repository.
+
+Packages are staged from the worktree's native binaries plus the host's real
+third-party ELF closures (Sway/wlroots and GTK3).  Shared runtime libraries
+live in two `ferrum-de-runtime-*` packages so Sway and the GTK session do not
+own the same file twice; the guest `pkg` manager installs dependencies by
+name from /disk/var/lib/pkg/repo.
+
+Usage:
+    tests/desktop/de_packages.py [--out build/packages]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+VERSION = "0.1.1"
+ARCH = "x86_64"
+LICENSE = "MIT"
+MAINTAINER = "FerrumOS desktop <desktop@ferrum.invalid>"
+
+# rel path -> host path; populated from every staged binary closure and the
+# curated xkb-data set, then split into two runtime packages.
+RUNTIME: dict[str, str] = {}
+
+XKB_FILES = [
+    "rules/evdev",
+    "keycodes/evdev", "keycodes/aliases", "keycodes/xfree86",
+    "types/basic", "types/caps", "types/complete", "types/extra",
+    "types/iso9995", "types/level5", "types/mousekeys", "types/numpad",
+    "types/pc",
+    "compat/basic", "compat/complete", "compat/iso9995", "compat/level5",
+    "compat/misc", "compat/pc", "compat/ledcaps", "compat/lednum",
+    "compat/ledscroll", "compat/olpc", "compat/accessx", "compat/xtest",
+    "compat/mousekeys", "compat/xfree86", "compat/caps",
+    "symbols/altwin", "symbols/capslock", "symbols/compose", "symbols/ctrl",
+    "symbols/eurosign", "symbols/group", "symbols/inet", "symbols/keypad",
+    "symbols/kpdl", "symbols/latin", "symbols/level3", "symbols/nbsp",
+    "symbols/pc", "symbols/shift", "symbols/srvr_ctrl", "symbols/us",
+]
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        raise SystemExit("command failed: %s\n%s\n%s" %
+                         (" ".join(cmd), r.stdout[-4000:], r.stderr[-4000:]))
+    return r
+
+
+def runtime_deps(path: str) -> list[tuple[str, str]]:
+    r = subprocess.run(["ldd", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        if "not a dynamic executable" in (r.stdout + r.stderr):
+            return []
+        raise SystemExit(f"ldd {path}: {r.stderr}")
+    deps: list[tuple[str, str]] = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            name, rest = line.split("=>", 1)
+            src = rest.strip().split(" (", 1)[0].strip()
+            if name.strip() == "linux-vdso.so.1" or not src:
+                continue
+            deps.append((os.path.realpath(src), "lib/" + name.strip()))
+        elif line.startswith("/") and "ld-linux" in line:
+            deps.append((os.path.realpath(line.split(" (", 1)[0].strip()),
+                         "lib64/ld-linux-x86-64.so.2"))
+    return deps
+
+
+def collect_runtime(path: str) -> None:
+    for src, rel in runtime_deps(path):
+        RUNTIME[rel] = src
+
+
+def copy_into(tree: str, src: str, rel: str) -> None:
+    dst = os.path.join(tree, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dst)
+
+
+def add_binary(tree: str, src: str, rel: str, *, libs: bool = True) -> None:
+    copy_into(tree, src, rel)
+    if libs:
+        collect_runtime(src)
+
+
+def collect_xkb() -> None:
+    """Add the minimal xkb-data closure that compiles us/pc105."""
+    xkb = "/usr/share/X11/xkb"
+    for rel in XKB_FILES:
+        src = os.path.join(xkb, rel)
+        if not os.path.exists(src):
+            raise SystemExit("host xkb-data is missing " + src)
+        RUNTIME["share/X11/xkb/" + rel] = src
+    keymap = os.path.join(ROOT, "tests/gtk/fixtures/us.xkb")
+    RUNTIME["share/xkb/us.xkb"] = keymap
+
+
+def collect_gtk_support() -> None:
+    schemas = "/usr/share/glib-2.0/schemas/gschemas.compiled"
+    if os.path.exists(schemas):
+        RUNTIME["share/glib-2.0/schemas/gschemas.compiled"] = schemas
+
+
+def write_manifest(stage: str, name: str, desc: str,
+                   depends: list[str] | None = None) -> str:
+    man = {
+        "name": name,
+        "version": VERSION,
+        "description": desc,
+        "license": LICENSE,
+        "maintainer": MAINTAINER,
+        "arch": ARCH,
+    }
+    if depends:
+        man["depends"] = depends
+    path = stage.rstrip("/") + ".json"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(man, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return path
+
+
+def make_stage(stage_root: str, name: str) -> str:
+    stage = os.path.join(stage_root, name)
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage, exist_ok=True)
+    return stage
+
+
+def emit(out: str, stage: str, name: str) -> str:
+    manifest = stage.rstrip("/") + ".json"
+    fpkg = os.path.join(out, f"{name}-{VERSION}-{ARCH}.fpkg")
+    run([sys.executable, os.path.join(ROOT, "tools/mkpkg.py"),
+         "--root", stage, "--manifest", manifest, "--out", fpkg])
+    return fpkg
+
+
+def package_session(out: str, stage_root: str) -> str:
+    stage = make_stage(stage_root, "ferrum-session")
+    add_binary(stage, os.path.join(BUILD, "user/session.elf"), "bin/session", libs=False)
+    add_binary(stage, os.path.join(BUILD, "diskbin/wayland-native"),
+               "bin/wayland-native", libs=False)
+    add_binary(stage, os.path.join(BUILD, "de-launch"), "bin/de-launch", libs=False)
+    copy_into(stage, os.path.join(ROOT, "system/sessions/wayland-sessions/ferrum.desktop"),
+              "usr/share/wayland-sessions/ferrum.desktop")
+    write_manifest(stage, "ferrum-session",
+                   "Native session launcher, native compositor and .desktop parser")
+    return emit(out, stage, "ferrum-session")
+
+
+def package_sway(out: str, stage_root: str) -> str:
+    stage = make_stage(stage_root, "ferrum-sway")
+    add_binary(stage, "/usr/bin/sway", "bin/sway")
+    copy_into(stage, os.path.join(ROOT, "system/sway/config"), "etc/sway/config")
+    copy_into(stage, os.path.join(ROOT, "system/sessions/wayland-sessions/sway.desktop"),
+              "usr/share/wayland-sessions/sway.desktop")
+    write_manifest(stage, "ferrum-sway",
+                   "Sway 1.9 + wlroots 0.17 on the Linux ABI (nested, pixman software renderer)",
+                   depends=["ferrum-session", "ferrum-de-runtime-1",
+                            "ferrum-de-runtime-2", "ferrum-gtk-session"])
+    return emit(out, stage, "ferrum-sway")
+
+
+def package_weston(out: str, stage_root: str) -> str | None:
+    weston = os.path.join(BUILD, "weston/weston")
+    if not os.path.exists(weston):
+        return None
+    stage = make_stage(stage_root, "ferrum-weston")
+    add_binary(stage, weston, "bin/weston")
+    copy_into(stage, os.path.join(ROOT, "system/sessions/wayland-sessions/weston.desktop"),
+              "usr/share/wayland-sessions/weston.desktop")
+    write_manifest(stage, "ferrum-weston",
+                   "Weston 13 on the Linux ABI with the software pixman renderer",
+                   depends=["ferrum-session", "ferrum-de-runtime-1",
+                            "ferrum-de-runtime-2", "ferrum-gtk-session"])
+    return emit(out, stage, "ferrum-weston")
+
+
+def package_gtk_session(out: str, stage_root: str) -> str:
+    stage = make_stage(stage_root, "ferrum-gtk-session")
+    add_binary(stage, os.path.join(BUILD, "de-session-client"), "bin/de-session-client")
+    copy_into(stage, os.path.join(ROOT, "system/sessions/wayland-sessions/ferrum-gtk.desktop"),
+              "usr/share/wayland-sessions/ferrum-gtk.desktop")
+    write_manifest(stage, "ferrum-gtk-session",
+                   "Ferrum GTK3 session: top panel, settings dialog and a real GTK3 client",
+                   depends=["ferrum-session", "ferrum-de-runtime-1",
+                            "ferrum-de-runtime-2"])
+    return emit(out, stage, "ferrum-gtk-session")
+
+
+def package_runtime(out: str, stage_root: str) -> list[str]:
+    items = sorted(RUNTIME.items())
+    if not items:
+        raise SystemExit("runtime closure is empty")
+    # Split by both entry count (v1 max 128) and payload (v1 max 32 MiB).
+    chunks: list[list[tuple[str, str]]] = [[], []]
+    total = [0, 0]
+    for rel, src in items:
+        size = os.path.getsize(src)
+        idx = 0 if (len(chunks[0]) < 70 and total[0] + size < 20 * 1024 * 1024) else 1
+        if len(chunks[idx]) >= 120 or total[idx] + size >= 31 * 1024 * 1024:
+            idx = 1 - idx
+        chunks[idx].append((rel, src))
+        total[idx] += size
+    names = []
+    for i, chunk in enumerate(chunks, 1):
+        if not chunk:
+            continue
+        name = f"ferrum-de-runtime-{i}"
+        stage = make_stage(stage_root, name)
+        for rel, src in chunk:
+            copy_into(stage, src, rel)
+        write_manifest(stage, name,
+                       f"FerrumOS desktop runtime closure {i} (Wayland/GTK/xkb)")
+        names.append(emit(out, stage, name))
+    return names
+
+
+def package_blocker(out: str, stage_root: str, name: str, session_name: str,
+                    desc: str, gap: str, depends: list[str] | None = None) -> str:
+    stage = make_stage(stage_root, name)
+    copy_into(stage, os.path.join(ROOT, "system/sessions/blocked", session_name),
+              "usr/share/wayland-sessions/" + session_name)
+    doc = os.path.join(stage, "usr/share/doc/ferrum", name + ".txt")
+    os.makedirs(os.path.dirname(doc), exist_ok=True)
+    with open(doc, "w", encoding="utf-8") as f:
+        f.write(gap)
+        f.write("\n")
+    write_manifest(stage, name, desc, depends=depends)
+    return emit(out, stage, name)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=os.path.join(BUILD, "packages"))
+    ap.add_argument("--stage", default=os.path.join(BUILD, "de-pkg"))
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    os.makedirs(args.stage, exist_ok=True)
+    RUNTIME.clear()
+    collect_xkb()
+    collect_gtk_support()
+    pkgs = []
+    pkgs.append(package_session(args.out, args.stage))
+    pkgs.append(package_gtk_session(args.out, args.stage))
+    pkgs.append(package_sway(args.out, args.stage))
+    weston = package_weston(args.out, args.stage)
+    if weston:
+        pkgs.append(weston)
+    pkgs.extend(package_runtime(args.out, args.stage))
+    pkgs.append(package_blocker(
+        args.out, args.stage, "ferrum-gnome-session", "gnome.desktop",
+        "GNOME session descriptor (blocked: GNOME Shell is not ported)",
+        "GNOME Shell is not available on FerrumOS.  The missing layers are "
+        "Mutter/Clutter with EGL/GBM and DRM atomic modesetting, the GNOME "
+        "session manager and D-Bus session services (gnome-session, "
+        "gnome-settings-daemon, xdg-desktop-portal-gnome), GSettings schemas, "
+        "and PAM/logind handoff.  The closest real GTK session in this tree is "
+        "ferrum-gtk-session: a GTK3 panel, settings dialog and client running "
+        "under Sway/Weston.  This package installs only the honest session "
+        "descriptor; `session list` reports it unavailable.",
+        depends=["ferrum-sway"]))
+    pkgs.append(package_blocker(
+        args.out, args.stage, "ferrum-hyprland", "hyprland.desktop",
+        "Hyprland session descriptor (blocked: Hyprland/Aquamarine are not ported)",
+        "Hyprland is not available on FerrumOS.  Hyprland 0.4x needs "
+        "Aquamarine with DRM/GBM/EGL, libinput/udev/seatd/logind, DRM atomic "
+        "modesetting and planes, linux-dmabuf, hyprutils/hyprlang/hyprcursor/"
+        "hyprgraphics, and Xwayland for X11 clients.  FerrumOS has none of the "
+        "GPU/EGL/GBM stack; the native compositor is wl_shm/CPU only.  This "
+        "package installs only the honest session descriptor; `session list` "
+        "reports it unavailable."))
+    run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
+         "--dir", args.out,
+         "--out", os.path.join(args.out, "index.json"),
+         "--repo-name", "ferrum-de", "--channel", "alpha",
+         "--base", "ferrum-0.1.1",
+         "--generated", "2026-11-28T00:00:00Z",
+         "--strict", "--require-canonical"])
+    for p in pkgs:
+        print(os.path.basename(p), os.path.getsize(p))
+    print("index", os.path.join(args.out, "index.json"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

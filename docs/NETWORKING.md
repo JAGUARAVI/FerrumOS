@@ -382,6 +382,12 @@ The receive and send paths are bounded and do not allocate per connection.
 ### Receive window and scaling
 
 * Per-socket receive ring: **96 KiB** (`SOCK_RX`).
+* The receive and send rings are lazily allocated on the heap with
+  `vec![0u8; N]` + `Box<[u8; N]>`, never `Box::new([0u8; N])`: the latter
+  builds the array as a stack temporary and a 96 KiB temporary overruns the
+  64 KiB kernel task stack (`vmm::KSTACK_SLOT`) on the first socket operation.
+  `tests/linux/sysfs_probe.c` exercises a real loopback TCP round trip, and
+  `make test-linux` therefore covers the allocation path.
 * Every SYN/SYN-ACK offers RFC 7323 window scaling with shift **1**: the
   16-bit field carries `98,304 >> 1 = 49,152`, so a scaling peer may have
   **98,304 bytes** in flight. A peer that does not echo the option gets a

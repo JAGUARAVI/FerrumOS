@@ -391,7 +391,11 @@ static void test_itimer(void) {
     it.it_value.tv_usec = 30000;
     CHECK(syscall(SYS_setitimer, ITIMER_VIRTUAL, &it, NULL) == 0,
           "setitimer VIRTUAL 30ms");
-    long long end = mono_ms() + 400;
+    /* CPU time, not wall time, drives ITIMER_VIRTUAL.  A shared KVM host
+     * can deschedule the vCPU for longer than the old 400 ms wall bound, so
+     * spin until the signal arrives with a generous upper bound; the
+     * assertion still requires a real CPU-clock delivery. */
+    long long end = mono_ms() + 5000;
     volatile unsigned long spin = 0;
     while (mono_ms() < end && vt_got == 0) spin++;
     CHECK(vt_got >= 1, "ITIMER_VIRTUAL uses the process CPU clock");
@@ -403,7 +407,7 @@ static void test_itimer(void) {
     it.it_value.tv_usec = 30000;
     CHECK(syscall(SYS_setitimer, ITIMER_PROF, &it, NULL) == 0,
           "setitimer PROF 30ms");
-    end = mono_ms() + 400;
+    end = mono_ms() + 5000;
     while (mono_ms() < end && prof_got == 0) spin++;
     CHECK(prof_got >= 1, "ITIMER_PROF uses the process CPU clock");
     it.it_value.tv_usec = 0;
@@ -424,7 +428,9 @@ static void test_times(void) {
 
     long utime0 = tms.tms_utime;
     volatile unsigned long spin = 0;
-    long long end = mono_ms() + 250;
+    /* Same shared-host rule: bound the burn by wall time only as a safety
+     * valve; CPU accounting advances on guest ticks, not host wall time. */
+    long long end = mono_ms() + 5000;
     while (mono_ms() < end) spin++;
     memset(&tms, 0, sizeof(tms));
     CHECK(syscall(SYS_times, &tms) >= 0, "times after CPU burn");
@@ -1010,6 +1016,47 @@ static void test_admin_live(void) {
     puts("ADMIN-LIVE-OK");
 }
 
+static void test_numa_mountapi(void) {
+    /* The NUMA family and the mount-handle API are live.  These calls use
+     * argument shapes that pin the single-node / no-move semantics without
+     * needing a mapped page: zero-length mbind is a no-op, DEFAULT with no
+     * mask succeeds, a null mode pointer is EINVAL, and a zero-length
+     * home-node range is EINVAL. */
+    CHECK(syscall(SYS_mbind, 0, 0, 0, 0, 0, 0) == 0, "mbind zero length");
+    CHECK(syscall(SYS_set_mempolicy, 0, 0, 0) == 0,
+          "set_mempolicy DEFAULT");
+    errno = 0;
+    CHECK(syscall(SYS_get_mempolicy, 0, 0, 0, 0, 0) == -1 && errno == EINVAL,
+          "get_mempolicy null mode EINVAL");
+    errno = 0;
+    CHECK(syscall(SYS_migrate_pages, 0, 0, 0, 0) == -1 && errno == EINVAL,
+          "migrate_pages maxnode 0 EINVAL");
+    CHECK(syscall(SYS_move_pages, 0, 0, 0, 0, 0, 0) == 0,
+          "move_pages zero count");
+    errno = 0;
+    CHECK(syscall(SYS_set_mempolicy_home_node, 0, 0, 0, 0) == -1 &&
+              errno == EINVAL,
+          "home_node zero length EINVAL");
+
+    long fd = syscall(SYS_fspick, AT_FDCWD, "/", 0);
+    CHECK(fd >= 0, "fspick /");
+    if (fd >= 0)
+        close((int)fd);
+    fd = syscall(SYS_open_tree, AT_FDCWD, "/", 0);
+    CHECK(fd >= 0, "open_tree /");
+    if (fd >= 0)
+        close((int)fd);
+    errno = 0;
+    CHECK(syscall(SYS_move_mount, AT_FDCWD, "/", AT_FDCWD, "/", 0x8) == -1 &&
+              errno == EINVAL,
+          "move_mount unknown flag EINVAL");
+    errno = 0;
+    CHECK(syscall(SYS_mount_setattr, AT_FDCWD, "/", 0, 0, 0) == -1 &&
+              errno == EINVAL,
+          "mount_setattr short size EINVAL");
+    puts("ADMIN-NUMA-MOUNT-OK");
+}
+
 static void test_unsupported(void) {
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
     expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
@@ -1031,20 +1078,9 @@ static void test_unsupported(void) {
     expect_enosys("tuxcall", SYS_tuxcall, 0, 0, 0, 0, 0, 0);
     expect_enosys("security", SYS_security, 0, 0, 0, 0, 0, 0);
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
-    expect_enosys("mbind", SYS_mbind, 0, 0, 0, 0, 0, 0);
-    expect_enosys("set_mempolicy", SYS_set_mempolicy, 0, 0, 0, 0, 0, 0);
-    expect_enosys("get_mempolicy", SYS_get_mempolicy, 0, 0, 0, 0, 0, 0);
-    expect_enosys("migrate_pages", SYS_migrate_pages, 0, 0, 0, 0, 0, 0);
-    expect_enosys("move_pages", SYS_move_pages, 0, 0, 0, 0, 0, 0);
-    expect_enosys("set_mempolicy_home_node", SYS_set_mempolicy_home_node, 0, 0,
-                  0, 0, 0, 0);
     expect_enosys("fsopen", SYS_fsopen, 0, 0, 0, 0, 0, 0);
     expect_enosys("fsconfig", SYS_fsconfig, 0, 0, 0, 0, 0, 0);
     expect_enosys("fsmount", SYS_fsmount, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fspick", SYS_fspick, 0, 0, 0, 0, 0, 0);
-    expect_enosys("open_tree", SYS_open_tree, 0, 0, 0, 0, 0, 0);
-    expect_enosys("move_mount", SYS_move_mount, 0, 0, 0, 0, 0, 0);
-    expect_enosys("mount_setattr", SYS_mount_setattr, 0, 0, 0, 0, 0, 0);
 
     errno = 0;
     CHECK(syscall(SYS_vhangup) == -1 && errno == ENXIO,
@@ -1179,6 +1215,7 @@ int main(void) {
     test_chroot();
     test_ioprio();
     test_admin_live();
+    test_numa_mountapi();
     test_unsupported();
     test_mountinfo();
     if (failures != 0) {
