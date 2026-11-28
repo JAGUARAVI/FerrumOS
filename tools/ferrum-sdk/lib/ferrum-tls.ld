@@ -72,14 +72,6 @@ SECTIONS
         KEEP(*(.ferrum_abi_marker))
     } :text
 
-    /* Static TLS (x86_64 variant II).  The kernel allocates the runtime
-     * block and points FS.base at its end, so nothing here is mapped as a
-     * LOAD.  This script is selected only when a translation unit defines
-     * TLS variables; `ferrum.ld` is used otherwise so no empty PT_TLS is
-     * emitted. */
-    .tdata : ALIGN(16) { *(.tdata .tdata.*) } :tls
-    .tbss  : ALIGN(16) { *(.tbss .tbss.*) } :tls
-
     /* The RW segment must begin on a page boundary: the native loader maps
      * one page per segment and user/validate.sh rejects a segment whose
      * vaddr or file offset is not page aligned.  `ALIGN` in a section
@@ -126,6 +118,34 @@ SECTIONS
         *(.lbss .lbss.*)
         *(COMMON)
     } :data
+
+    /* PT_TLS description for the musl runtime.  The native static ET_EXEC
+     * has no AT_PHDR (its ELF header is not inside a PT_LOAD), so musl's
+     * static_init_tls cannot walk the program headers; it reads this
+     * four-word array instead.  It lives in the RW segment so the kernel
+     * maps it like ordinary data.  The subset (non-musl) runtime does not
+     * reference it; it is harmless read-only metadata there. */
+    .tls_desc : ALIGN(8) {
+        __ferrum_tls_desc = .;
+        QUAD(__ferrum_tls_start)
+        QUAD(SIZEOF(.tdata))
+        QUAD(SIZEOF(.tdata) + SIZEOF(.tbss))
+        QUAD(16)
+    } :data
+
+    /* Static TLS (x86_64 variant II), at the very end of the RW segment.
+     * The section is in both PT_LOAD and PT_TLS: the kernel copies PT_TLS
+     * to its per-task block and points FS there, and the in-image copy stays
+     * readable because musl's static_init_tls copies from it into its own
+     * TCB.  .tbss is NOBITS and therefore must be last so the LOAD has a
+     * single trailing zero-fill run. */
+    .tdata : ALIGN(16) {
+        __ferrum_tls_start = .;
+        *(.tdata .tdata.*)
+    } :data :tls
+    .tbss : ALIGN(16) {
+        *(.tbss .tbss.*)
+    } :data :tls
 
     /* Anything dynamic or unwind-related is rejected by design.  Discarding
      * these sections is the second line of defence after the wrapper flags;

@@ -355,6 +355,8 @@ Linux ABI**, with no host compiler or host libc at run time:
 |---|---|---|
 | Clang / LLVM / lld | 18.1.3 (Ubuntu 24.04, glibc 2.39) | `/disk/tc/bin`, `/disk/tc/lib/clang/18` |
 | glibc + libstdc++ 13 sysroot | glibc 2.39, GCC 13.3.0 | `/disk/tc/sysroot` |
+| GNU binutils (`as`/`ld.bfd`/`ar`/`objcopy`/...) | 2.42 | `/disk/tc/binutils/bin` |
+| Native-ABI runtime + driver (`ferrum-cc`/`ferrum-c++`) | musl 1.2.5 + libc++ 18.1.3 | `/disk/tc/native` |
 | CPython | 3.12.3 | `/disk/tc/python` |
 | Node.js (Ubuntu `libnode` split) | 18.19.1 | `/disk/tc/node` |
 | rustc + `x86_64-unknown-linux-gnu` std | 1.100.0 | `/disk/tc/rust` |
@@ -371,9 +373,23 @@ The native ABI requires a static `ET_EXEC` at `0x10000400000` with no
 interpreter.  A static Clang/`cc1` has >30 MiB of text and cannot fit the
 16 MiB Linux/native image window; the Linux ABI can map the code in
 `libLLVM`/`libclang-cpp` above 4 GiB and run the tiny driver below 16 MiB.
-The guest binaries produced by this toolchain are ordinary dynamic Linux
-ELF; they run on FerrumOS through the same ABI.  This is not a native-ABI
-compiler and does not replace the TinyCC/native SDK path.
+The C/C++ drivers therefore produce ordinary dynamic Linux ELF through the
+Linux ABI.
+
+The same window is why the distro GCC C/C++ front ends cannot run directly:
+Ubuntu 24.04's `cc1` is a 30.5 MiB non-PIE `ET_EXEC` whose `PT_LOAD`s span
+`0x400000..0x22e0000` (gcc-14: 34.4 MiB to `0x26c0000`, `cc1plus` 36.6 MiB
+to `0x28d0000`).  The kernel's Linux main-image window is `4..16 MiB`, so a
+`cc1` under that limit does not exist in any distro package.  A GCC built
+with `--enable-host-pie` would be a PIE and could live above 4 GiB like
+Clang; that build is not part of this volume and is not claimed.
+
+The same volume also carries the **native-ABI** path: `ferrum-cc` and
+`ferrum-c++` run Clang inside the guest to compile C/C++ against the musl +
+libc++ runtime and link a static native `ET_EXEC` at `0x10000400000` with
+the SDK linker script, `crt0.S` and `ld.lld`.  Those images run on the bare
+FerrumOS syscall ABI, not through the Linux ABI.  This makes the guest
+self-hosting for native C/C++ as well as Linux-ABI programs.
 
 ### Image layout and guest commands
 
@@ -384,13 +400,16 @@ The memory-friendly layout is three volumes:
 * the toolchain FFS2 (`build/toolchain-ffs2.img`), attached as the second
   AHCI disk and mounted at `/disk`;
 * a 16 MiB FFS2 (`build/toolchain-node.img`) with the five builtin JS files
-  Ubuntu's `libnode` externalizes, mounted read-only at `/usr`.
+  Ubuntu's `libnode` externalizes, mounted read-only at
+  `/usr/share/nodejs` (the gate creates that directory first, so it works
+  with a desktop initrd that already owns `/usr/share`).
 
 From the guest shell:
 
 ```sh
 mount ffs2 ahci1:0 /disk
-mount ffs2 ahci2:0 /usr ro
+run /bin/mkdir -p /usr/share/nodejs
+mount ffs2 ahci2:0 /usr/share/nodejs ro
 
 linux /disk/bin/dash /disk/tc/wrap/clang --version
 linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
@@ -413,6 +432,19 @@ linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
 linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O \
     -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
 linux /disk/tc/out/rusthello
+
+# Native-ABI C/C++ (static ET_EXEC at 0x10000400000, no Linux ABI):
+linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 \
+    -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
+run /disk/tc/out/native-hello
+linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 \
+    -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
+run /disk/tc/out/native-cxx
+
+# GNU binutils: Clang driving the real assembler/static linker.
+linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \
+    -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
+linux /disk/tc/out/gnuhello
 ```
 
 The wrappers are `#!/disk/bin/dash` scripts because the kernel's `linux`
@@ -426,16 +458,23 @@ They add the sysroot, C++ include directories, `ld.lld` and, for rustc, a
 Build the volumes (host-side staging only) and run the gate:
 
 ```sh
+make sdk-musl             # musl + libc++ native runtime (staged in the volume)
 make toolchain-image      # tools/toolchain/build_image.py
 make test-toolchain       # tests/toolchain/guest_toolchain_test.py
 ```
 
+`toolchain-image` depends on `sdk-musl` and `hostfs`; the builder fails with
+a named missing file rather than staging an incomplete volume.
+
 `make test-toolchain` builds the three volumes if missing, boots the BIOS
 image, mounts the toolchain and Node volumes, compiles and runs C, C++17,
-LLVM IR, Python, Node and Rust, and then reads the guest-produced `.bc` and
-ELF files back with `hostfs` for a host-side `llvm-dis`/`readelf` check.
-Nothing on the host compiles a guest program.  Set `FERRUM_QEMU_ACCEL=kvm`
-on a host with `/dev/kvm`; the same test runs under TCG otherwise.
+pthreads/libm/dlopen, LLVM IR, GNU `as`+`ld.bfd`, Python, Node and Rust, and
+then reads the guest-produced `.bc` and ELF files back with `hostfs` for a
+host-side `llvm-dis`/`readelf` check.  The gate also builds a CPython C
+extension, a Node N-API addon, and native-ABI C/C++/pthread/TLS programs
+inside the guest and loads or runs each one.  Nothing on the host compiles a
+guest program.  Set `FERRUM_QEMU_ACCEL=kvm` on a host with `/dev/kvm`; the
+same test runs under TCG otherwise.
 
 ### Packaging
 
@@ -483,21 +522,28 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 
 ### Non-claims
 
-* The produced binaries are **Linux ABI** dynamic ELF, not native FerrumOS
-  `ET_EXEC`.  The native SDK/TinyCC path is unchanged and separate.
-* This is **not GCC** and not a native LLVM port.  Clang 18.1.3 is used
-  through the Linux ABI; there is no `cc1`/`cc1plus` and no libstdc++
-  reimplementation.
+* By default the produced binaries are **Linux ABI** dynamic ELF, not native
+  FerrumOS `ET_EXEC`.  The `ferrum-cc`/`ferrum-c++` path produces static
+  native `ET_EXEC` and runs them on the bare syscall ABI; neither path is a
+  native port of LLVM itself.
+* This is **not GCC's `cc1`/`cc1plus`**.  Clang 18.1.3 is the C/C++ front
+  end; GNU binutils provides `as`/`ld.bfd` and the binary utilities.  The
+  distro GCC front ends are non-PIE main images larger than the 12 MiB
+  Linux window (see above), so they are not staged.  A host-PIE GCC build is
+  the smallest next step and is not claimed.
 * Rust targets `x86_64-unknown-linux-gnu`, not `x86_64-ferrum`; Rust `std`
   for the native ABI is a separate SDK workstream.
 * No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
   plugins or `clangd` are staged.  The Clang resource directory is pruned to
   x86_64 headers and compiler-rt builtins.
-* Python and Node are Ubuntu 24.04 glibc 2.39 builds.  A script/JS file and
-  startup are proven; no package manager, native extension build, npm
-  registry, TLS/network or full Node/Python test suite is claimed.
-* Node needs the five externalized builtin files on the support volume;
-  without that mount it aborts in `BuiltinLoader`.
+* Python and Node are Ubuntu 24.04 glibc 2.39 builds.  A CPython C
+  extension and a Node N-API addon are compiled and loaded inside the
+  guest; package managers, the npm registry, TLS/network and the full
+  Python/Node test suites are not claimed.
+* Node needs the five externalized builtin files on the support volume at
+  `/usr/share/nodejs`; without that mount, requiring the affected builtins
+  aborts in `BuiltinLoader`.  Simple scripts that never touch them can still
+  start, but the gate always mounts the support volume.
 * All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
   validation.  Timings are emulator wall-clock and are recorded in the
   transcript, not presented as hardware performance.
@@ -518,6 +564,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-cc` | BIOS+UEFI: TinyCC compiles and runs C inside the guest (3 compile+run cases, multi-file, `-c` + object link) |
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
+| `make test-toolchain` | in-guest Clang/LLVM C, C++17, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.
