@@ -51,6 +51,8 @@ STAGE_MESA = os.path.join(ROOT, "tests", "gpu", "stage_mesa.py")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 DISKBIN = os.path.join(BUILD, "diskbin")
+XOPEN_SRC = os.path.join(ROOT, "tests", "desktop", "xopen.c")
+XOPEN = os.path.join(DISKBIN, "xopen")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
 LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
 DEFAULT_OUT = os.path.join(BUILD, "gnome-bios.img")
@@ -143,6 +145,46 @@ def add_closure(files: dict[str, tuple[str, int]], paths: list[str],
             files["/lib64/ld-linux-x86-64.so.2"] = (real, 0o755)
         else:
             files[f"{guest_dir}/{name}"] = (real, mode)
+
+
+def patch_same_length(path: str, old: bytes, new: bytes, label: str) -> None:
+    """Replace one NUL-terminated path with a shorter one, NUL padded."""
+    data = bytearray(open(path, "rb").read())
+    n = data.count(old)
+    if n != 1:
+        raise Fail(f"{label}: expected exactly one {old!r}, found {n}")
+    off = data.find(old)
+    data[off:off + len(old)] = new + b"\0" * (len(old) - len(new))
+    with open(path, "wb") as f:
+        f.write(data)
+    print(f"gnome-stage: patched {label} {old.decode()} -> {new.decode()}")
+
+
+PATCHED_LIBC = os.path.join(BUILD, "gnome-libc-popen.so.6")
+PATCHED_XWAYLAND = os.path.join(BUILD, "gnome-Xwayland-tmp-sh")
+
+
+def patch_shell_literal(src: str, dst: str, label: str,
+                        require_one: bool) -> int:
+    """Replace the ELF's `/bin/sh` literal with `/tmp/sh`.
+
+    The guest root is the initrd, whose `/bin/sh` is the FerrumOS native
+    shell, not a Linux ELF.  Xwayland's Popen() and glibc's popen()/system()
+    exec that literal.  gnome-launch copies the staged dash to /tmp/sh, so
+    the patched programs reach a Linux shell without replacing the native
+    one.  Same-length replacement; no other bytes change."""
+    data = bytearray(open(src, "rb").read())
+    old = b"/bin/sh\x00"
+    n = data.count(old)
+    if n == 0 or (require_one and n != 1):
+        raise Fail(f"{label}: expected {'exactly one' if require_one else 'at least one'} "
+                   f"/bin/sh literal, found {n}")
+    data = data.replace(old, b"/tmp/sh\x00")
+    with open(dst, "wb") as f:
+        f.write(data)
+    print(f"gnome-stage: patched {label} /bin/sh -> /tmp/sh "
+          f"({n} occurrence(s))")
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +470,18 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     add("/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
     add("/usr/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
     add("/usr/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
+    # Xwayland compiles its keymap with popen("xkbcomp ..."), i.e. through
+    # /bin/sh.  The initrd's /bin/sh is the FerrumOS native shell, which a
+    # Linux task cannot exec; stage the real Linux shell at /disk/bin/sh so
+    # the Linux exec path has a working /bin/sh without replacing the native
+    # one.  The compiler command then finds /disk/bin/xkbcomp via PATH.
+    add("/bin/sh", "/bin/dash", 0o755)
+    # A real X11 client used by the Xwayland isolation gate.
+    r = run(["gcc", "-O2", "-Wall", XOPEN_SRC, "-o", XOPEN, "-lX11"])
+    if r.returncode != 0:
+        raise Fail("xopen build failed:\n" + r.stderr[-3000:])
+    add("/bin/xopen", XOPEN, 0o755)
+    add_closure(files, [XOPEN])
 
     # --- Hyprland (noble PPA build, glibc 2.38 ABI) ------------------------
     hypr = os.environ.get("FERRUM_HYPR_ROOT", "/tmp/opencode/hyprdeb/root")
@@ -465,7 +519,7 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     # --- library closure ---------------------------------------------------
     roots = ["/usr/bin/gnome-shell", "/usr/bin/gjs-console",
              "/usr/bin/gdbus", "/usr/lib/gnome-shell/libshell-14.so",
-             "/usr/bin/Xwayland", "/usr/bin/xkbcomp"]
+             "/usr/bin/Xwayland", "/usr/bin/xkbcomp", "/bin/dash"]
     # Every staged shell DSO is a closure root too: a DSO that is only
     # dlopen()ed (libgvc) still has DT_NEEDED libraries the image must have.
     roots += sorted(glob.glob("/usr/lib/gnome-shell/*.so*"))
@@ -497,6 +551,26 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
             add("/lib/" + os.path.basename(name), p, 0o755)
             roots.append(p)
     add_closure(files, roots)
+
+    # Xwayland reaches xkbcomp through a shell: its own Popen() and glibc's
+    # popen()/system() exec the literal /bin/sh.  The initrd /bin/sh is the
+    # FerrumOS native shell, so a Linux child cannot exec it (ENOEXEC).  Point
+    # both literals at /tmp/sh, which gnome-launch fills with the staged dash.
+    libc = files.get("/lib/libc.so.6")
+    if libc is None:
+        raise Fail("staged closure has no /lib/libc.so.6 to patch")
+    patch_shell_literal(libc[0], PATCHED_LIBC, "libc.so.6 popen", True)
+    files["/lib/libc.so.6"] = (PATCHED_LIBC, libc[1])
+    xway = files.get("/usr/bin/Xwayland")
+    if xway is None:
+        raise Fail("staged image has no /usr/bin/Xwayland to patch")
+    patch_shell_literal(xway[0], PATCHED_XWAYLAND, "Xwayland Popen", False)
+    patch_same_length(PATCHED_XWAYLAND,
+                      b"/usr/share/X11/xkb/compiled/\x00",
+                      b"/tmp/xkbc/\x00",
+                      "Xwayland XKB compiled dir")
+    files["/usr/bin/Xwayland"] = (PATCHED_XWAYLAND, xway[1])
+    files["/bin/Xwayland"] = (PATCHED_XWAYLAND, 0o755)
 
     # GIO modules (TLS, proxy, dconf) and their private dependencies.
     for p in sorted(glob.glob(os.path.join(HOSTLIB, "gio", "modules", "*.so"))):
@@ -628,12 +702,93 @@ def files_manifest(files: dict[str, tuple[str, int]], size_mb: int) -> str:
     return h.hexdigest()
 
 
+def seed_pairs() -> list[tuple[str, str]]:
+    """Host->guest files the FFS2 seed must contain, without the setuid pair
+    that ``mkfs.ffs2 --put-mode`` installs."""
+    user = os.path.join(BUILD, "user")
+    auth = os.path.join(BUILD, "auth-etc")
+    pam = os.path.join(BUILD, "pam")
+    need = [
+        os.path.join(auth, "etc/passwd"),
+        os.path.join(auth, "etc/shadow"),
+        os.path.join(user, "su.elf"),
+        os.path.join(user, "passwd.elf"),
+        os.path.join(DISKBIN, "dm"),
+        os.path.join(DISKBIN, "dm-auth"),
+        os.path.join(DISKBIN, "greeter"),
+        os.path.join(DISKBIN, "ferrum-session"),
+        os.path.join(pam, "libpam.so.0"),
+    ]
+    for p in need:
+        require(p, "run make test-dm (builds the auth seed and DM pieces)")
+    pairs: list[tuple[str, str]] = []
+    for rel in ("etc/passwd", "etc/group", "etc/shadow", "etc/hostname",
+                "etc/pam.d/login", "etc/pam.d/su", "etc/pam.d/passwd",
+                "etc/pam.d/ferrum-dm", "etc/pam.d/pamtest",
+                "etc/pam.d/pamdeny", "etc/pam.d/pampermit",
+                "etc/pam.d/pamnologin", "etc/security/limits.conf",
+                "etc/environment"):
+        src = os.path.join(auth, rel)
+        if os.path.exists(src):
+            pairs.append((src, "/" + rel))
+    for name in ("wayland-native", "dm", "dm-auth", "greeter",
+                 "ferrum-session", "dbusd"):
+        src = os.path.join(DISKBIN, name)
+        if os.path.exists(src):
+            pairs.append((src, "/bin/" + name))
+    for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
+                 "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
+                 "libpam_nologin.so"):
+        src = os.path.join(pam, name)
+        if os.path.exists(src):
+            pairs.append((src, "/lib/" + name))
+    return pairs
+
+
+def seed_manifest(pairs: list[tuple[str, str]]) -> str:
+    """Fingerprint the seed binaries too.
+
+    ``files_manifest`` only covers the staged closure.  The auth/DM/session
+    binaries are installed by the seed path, so a changed ``dbusd`` (the
+    2026-11-28 GLib EXTERNAL-auth fix, for example) must invalidate a cached
+    FFS2 image instead of silently reusing the old broker."""
+    h = hashlib.sha256()
+    h.update(b"seed\n")
+    user = os.path.join(BUILD, "user")
+    for host, guest, mode in (
+        (os.path.join(user, "su.elf"), "/bin/su", 0o4755),
+        (os.path.join(user, "passwd.elf"), "/bin/passwd", 0o4755),
+    ):
+        if os.path.exists(host):
+            st = os.stat(host)
+            h.update(f"{guest}\t{host}\t{mode:o}\t{st.st_size}\t"
+                     f"{st.st_mtime_ns}\n".encode())
+    for host, guest in sorted(pairs, key=lambda p: p[1]):
+        st = os.stat(host)
+        h.update(f"{guest}\t{host}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def seed_base(fs_img: str, size_mb: int,
+              pairs: list[tuple[str, str]]) -> None:
+    """Build the FFS2 image with the auth/display-manager seed."""
+    user = os.path.join(BUILD, "user")
+    r = run([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
+             "--out", fs_img, "--size-mb", str(size_mb), "--label", FS_LABEL,
+             "--put-mode", os.path.join(user, "su.elf"), "/bin/su", "04755",
+             "--put-mode", os.path.join(user, "passwd.elf"), "/bin/passwd", "04755",
+             ])
+    if r.returncode != 0:
+        raise Fail("mkffs2 seed failed:\n" + r.stdout + r.stderr)
+
+
 def build_ffs2(files: dict[str, tuple[str, int]], fs_img: str,
                size_mb: int, force: bool) -> None:
     for tool in (HOSTFS, FFS2_MKFS):
         require(tool, "run make hostfs")
     stamp = fs_img + ".manifest"
-    manifest = files_manifest(files, size_mb)
+    seed = seed_pairs()
+    manifest = files_manifest(files, size_mb) + seed_manifest(seed)
     if (not force and os.path.exists(fs_img) and os.path.exists(stamp)
             and open(stamp, encoding="utf-8").read().strip() == manifest):
         print(f"gnome-stage: reusing {fs_img} (manifest match)")
@@ -642,12 +797,11 @@ def build_ffs2(files: dict[str, tuple[str, int]], fs_img: str,
         os.unlink(fs_img)
     if os.path.exists(stamp):
         os.unlink(stamp)
-    r = run([FFS2_MKFS, "--size-mb", str(size_mb), "--label", FS_LABEL,
-             "--out", fs_img])
-    if r.returncode != 0:
-        raise Fail("ffs2-mkfs failed:\n" + r.stdout + r.stderr)
+    seed_base(fs_img, size_mb, seed)
     script = os.path.join(BUILD, "gnome-put-list.txt")
     with open(script, "w", encoding="utf-8") as f:
+        for host, guest in seed:
+            f.write(f"{host}\t{guest}\n")
         for guest in sorted(files):
             host, _mode = files[guest]
             f.write(f"{host}\t{guest}\n")

@@ -360,6 +360,69 @@ fn raw_auth_bad(addr: &[u8], t: &mut T) {
     os::close(fd);
 }
 
+fn raw_auth_external_empty(addr: &[u8], t: &mut T) {
+    // GLib/GDBus on Linux uses cross-namespace EXTERNAL: AUTH EXTERNAL with no
+    // initial response, then a bare DATA (empty authorization identity) as
+    // the response to the empty challenge.  RFC 4422 A.1 says that means
+    // "use the out-of-band credentials"; the broker must accept it from the
+    // kernel-reported uid and answer OK.
+    let fd = match os::connect(addr) {
+        Ok(f) => f,
+        Err(_) => {
+            t.check("external-empty-connect", false);
+            return;
+        }
+    };
+    let deadline = || os::now_ms().saturating_add(3000);
+    let _ = os::send_once(fd, b"\0AUTH\r\n", &[]);
+    let rej = read_raw_line(fd, deadline());
+    t.check(
+        "external-empty-mech-list",
+        rej.as_deref() == Some(&b"REJECTED EXTERNAL"[..]),
+    );
+    let _ = os::send_once(fd, b"AUTH EXTERNAL\r\n", &[]);
+    let challenge = read_raw_line(fd, deadline());
+    t.check(
+        "external-empty-challenge",
+        challenge.as_deref() == Some(&b"DATA"[..]),
+    );
+    let _ = os::send_once(fd, b"DATA\r\n", &[]);
+    let ok = read_raw_line(fd, deadline());
+    t.check(
+        "external-empty-authzid-ok",
+        ok.map(|l| l.starts_with(b"OK ")).unwrap_or(false),
+    );
+    // The OK is a real authenticated state: FD negotiation now succeeds.
+    let _ = os::send_once(fd, b"NEGOTIATE_UNIX_FD\r\n", &[]);
+    let agree = read_raw_line(fd, deadline());
+    t.check(
+        "external-empty-negotiates-unix-fd",
+        agree.as_deref() == Some(&b"AGREE_UNIX_FD"[..]),
+    );
+    os::close(fd);
+
+    // A different uid must not authenticate just because the peer credential
+    // exists: the explicit authorization identity must match it.
+    let fd = match os::connect(addr) {
+        Ok(f) => f,
+        Err(_) => {
+            t.check("external-uid-mismatch-connect", false);
+            return;
+        }
+    };
+    let mut cmd = Vec::new();
+    cmd.extend_from_slice(b"AUTH EXTERNAL ");
+    cmd.extend_from_slice(os::hex_uid(crate::getuid().wrapping_add(1)).as_bytes());
+    cmd.extend_from_slice(b"\r\n");
+    let _ = os::send_once(fd, &cmd, &[]);
+    let mismatch = read_raw_line(fd, deadline());
+    t.check(
+        "external-uid-mismatch-rejected",
+        mismatch.as_deref() == Some(&b"REJECTED EXTERNAL"[..]),
+    );
+    os::close(fd);
+}
+
 fn raw_disconnect_after_bytes(addr: &[u8], t: &mut T) {
     let c = open_conn(addr, true);
     let data = [b'l', 1u8, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
@@ -1707,6 +1770,7 @@ fn main_selftest(addr: &[u8]) -> ! {
 
     // --- malformed inputs -------------------------------------------
     raw_auth_bad(addr, &mut t);
+    raw_auth_external_empty(addr, &mut t);
     raw_disconnect_after_bytes(addr, &mut t);
     raw_bad_message(addr, &mut t, 9, 0, "bad-type-rejected");
     raw_bad_message(addr, &mut t, 1, 1_000_000, "oversized-message-rejected");

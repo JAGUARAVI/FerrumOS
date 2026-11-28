@@ -107,6 +107,10 @@ struct Client {
     uid: u32,
     pid: u32,
     gid: u32,
+    /// True when the kernel supplied the peer's out-of-band identity.
+    /// An empty EXTERNAL authorization identity is accepted only with real
+    /// peer credentials, never as a fallback for "unknown".
+    peercred: bool,
     authed: bool,
     begun: bool,
     unix_fd: bool,
@@ -1031,21 +1035,29 @@ impl Server {
         }
         if c.auth_waiting_uid {
             c.auth_waiting_uid = false;
-            if let Some(rest) = line.strip_prefix(b"DATA ") {
-                let hex = os::trim_ascii(rest);
-                match os::decode_external_uid(hex) {
-                    Some(uid) if c.pid == 0 || c.uid == uid => {
-                        c.uid = uid;
-                        c.authed = true;
-                        let ok = format!("OK {}\r\n", machine);
-                        let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
-                    }
-                    _ => {
-                        let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
-                    }
-                }
+            // RFC 4422 appendix A.1: an empty authorization identity means
+            // "whatever identity the out-of-band credentials say".  GDBus on
+            // Linux sends exactly this (cross-namespace EXTERNAL): it asks
+            // with a bare AUTH EXTERNAL, then answers the empty DATA challenge
+            // with a bare DATA instead of a hex decimal uid.  The identity is
+            // only trusted when the kernel gave us SO_PEERCRED-equivalent
+            // credentials for this connection.
+            let data = if line == b"DATA" {
+                Some(c.uid)
             } else {
-                let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+                line.strip_prefix(b"DATA ")
+                    .and_then(|rest| os::decode_external_uid(os::trim_ascii(rest)))
+            };
+            match data {
+                Some(uid) if c.peercred && c.uid == uid => {
+                    c.uid = uid;
+                    c.authed = true;
+                    let ok = format!("OK {}\r\n", machine);
+                    let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
+                }
+                _ => {
+                    let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+                }
             }
             return true;
         }
@@ -1062,7 +1074,7 @@ impl Server {
         if let Some(rest) = line.strip_prefix(b"AUTH EXTERNAL ") {
             let hex = os::trim_ascii(rest);
             match os::decode_external_uid(hex) {
-                Some(uid) if c.pid == 0 || c.uid == uid => {
+                Some(uid) if c.peercred && c.uid == uid => {
                     c.uid = uid;
                     c.authed = true;
                     let ok = format!("OK {}\r\n", machine);
@@ -2239,6 +2251,7 @@ impl Server {
                     };
                     let now = os::now_ms();
                     let cred = os::peercred(fd);
+                    let peercred = cred.is_some();
                     let (pid, uid, gid) = match cred {
                         Some(c) => (c.pid, c.uid, c.gid),
                         None => (0, 0, 0),
@@ -2248,6 +2261,7 @@ impl Server {
                         uid,
                         pid,
                         gid,
+                        peercred,
                         authed: false,
                         begun: false,
                         unix_fd: false,

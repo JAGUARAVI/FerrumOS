@@ -37,7 +37,10 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 import wayland_test as w  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
-IMAGE = os.path.join(BUILD, "gnome-bios.img")
+# A private copy can be selected for a lane whose build/ image is in use by
+# another QEMU; the gate never edits the image, so the bytes are identical.
+IMAGE = os.environ.get("FERRUM_GNOME_IMAGE",
+                       os.path.join(BUILD, "gnome-bios.img"))
 LOG = os.path.join(BUILD, "gnome-test.log")
 STAGE = os.path.join(ROOT, "tests", "desktop", "gnome_stage.py")
 
@@ -105,15 +108,24 @@ def run_nested(s) -> None:
     # path the host proves with a pixman parent.
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                  "/disk/bin/Xwayland :9 -shm -rootless -noreset -nolisten tcp")
+                  "/disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/usr/share/X11/xkb -noreset -nolisten tcp -verbose")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 120)
-    time.sleep(8)
-    ls = len(s.serial.all)
-    s.serial.send("run /bin/ls /tmp/.X11-unix")
-    out = expect(s, b"ferrum:/# ", ls, 120)
-    if b"X9" not in out:
-        fail("Xwayland did not create /tmp/.X11-unix/X9: "
-             + out.decode("utf-8", "replace")[-2000:])
+    # Xwayland initializes Mesa's GLX provider (IGLX/DRISWRAST) before it
+    # listens: under TCG that took over 80 s.  Poll for the socket instead of
+    # assuming a fixed startup time.
+    x9_deadline = time.time() + 900
+    x9 = False
+    while time.time() < x9_deadline:
+        ls = len(s.serial.all)
+        s.serial.send("run /bin/ls /tmp/.X11-unix")
+        out = expect(s, b"ferrum:/# ", ls, 120)
+        if b"X9" in out:
+            x9 = True
+            break
+        time.sleep(10)
+    if not x9:
+        fail("Xwayland did not create /tmp/.X11-unix/X9; serial tail: "
+             + bytes(s.serial.all)[start:].decode("utf-8", "replace")[-6000:])
     print("  PASS Xwayland :9 on the native compositor", flush=True)
 
     start = len(s.serial.all)
@@ -121,8 +133,13 @@ def run_nested(s) -> None:
                   "/disk/bin/gnome-shell --nested --wayland "
                   "--wayland-display=wayland-gnome")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/gnome-shell", start, 120)
-    expect(s, b"Running GNOME Shell", start, 600)
-    expect(s, b"GNOME Shell started", start, 1200)
+    expect(s, b"Running GNOME Shell", start, 1200)
+    # The nested backend maps its X11 window through Xwayland into the native
+    # compositor before the shell reaches its started state.
+    expect(s, b"WAYLAND-TOPLEVEL", start, 1200)
+    expect(s, b"WAYLAND-MAP", start, 900)
+    print("  PASS GNOME nested toplevel mapped in the native compositor", flush=True)
+    expect(s, b"GNOME Shell started", start, 2400)
     print("  PASS GNOME Shell started", flush=True)
 
     # The session bus must really own org.gnome.Shell.
@@ -140,6 +157,17 @@ def run_nested(s) -> None:
     sw, sh, px = shot(s, "nested")
     if sw != 1280 or sh != 800:
         fail(f"unexpected scanout {sw}x{sh}")
+    # Record the exact frame palette before any gate decision: the nested
+    # window may not cover the whole scanout, and the report must say what
+    # the pixels really are even if the GNOME-fullscreen assertions fail.
+    from collections import Counter
+    palette = Counter()
+    for y in range(0, sh, 4):
+        for x in range(0, sw, 4):
+            palette[w.pixel(px, sw, x, y)] += 1
+    print("  frame colors (r,g,b):count sample="
+          + ", ".join(f"{c}:{n}" for c, n in palette.most_common(8)),
+          flush=True)
     # The GNOME Shell top bar is a dark band across the top with a bright
     # "Activities" label.  Compare the band to the wallpaper below it and
     # require both dark-bar and bright-label pixels in the left third.
@@ -197,6 +225,14 @@ def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
     except Exception as exc:  # noqa: BLE001 - report the exact failure
         why = str(exc)
         transcript += all_text(s) if s.serial else b""
+        # Capture the frame at the point of failure: a blocked shell or an
+        # unmapped toplevel must still produce a factual screendump.
+        try:
+            if s.qmp:
+                sw, sh, px = shot(s, "failure")
+                print(f"  failure scanout {sw}x{sh}", flush=True)
+        except Exception as shot_exc:  # noqa: BLE001
+            print(f"  failure screendump unavailable: {shot_exc}", flush=True)
     finally:
         try:
             if s.serial:

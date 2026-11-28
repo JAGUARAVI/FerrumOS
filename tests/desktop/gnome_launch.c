@@ -19,6 +19,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,9 +93,49 @@ static void publish_usr(void) {
   if (made) printf("GNOME-LAUNCH-ROOT usr-links=%d\n", made);
 }
 
+/* Copy the staged Linux shell to the writable memfs.  The GNOME image
+ * patches Xwayland's Popen() and glibc's popen()/system() `/bin/sh` literal
+ * to /tmp/sh: the initrd's /bin/sh is the FerrumOS native shell, which a
+ * Linux child cannot exec.  /tmp is per-boot, so this is idempotent. */
+static int copy_executable(const char *src, const char *dst) {
+  int in = open(src, O_RDONLY);
+  if (in < 0) return -1;
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  if (out < 0) { close(in); return -1; }
+  char buf[65536];
+  ssize_t n;
+  int rc = 0;
+  while ((n = read(in, buf, sizeof(buf))) > 0) {
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t w = write(out, buf + off, (size_t)(n - off));
+      if (w <= 0) { rc = -1; break; }
+      off += w;
+    }
+    if (rc != 0) break;
+  }
+  if (n < 0) rc = -1;
+  close(in);
+  close(out);
+  if (rc == 0) chmod(dst, 0755);
+  return rc;
+}
+
+static void stage_tmp_sh(void) {
+  struct stat st;
+  if (stat("/tmp/sh", &st) == 0) return;
+  if (copy_executable("/disk/bin/sh", "/tmp/sh") == 0) {
+    printf("GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh\n");
+  } else {
+    fprintf(stderr, "gnome-launch: /tmp/sh copy failed: %s\n",
+            strerror(errno));
+  }
+}
+
 int main(int argc, char **argv) {
   const char *display = NULL;
   const char *wayland_display = "/run/wayland-0";
+  int wayland_debug = 0;
   int argi = 1;
   while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
     if (strcmp(argv[argi], "--display") == 0 && argi + 1 < argc) {
@@ -109,6 +150,9 @@ int main(int argc, char **argv) {
     } else if (strncmp(argv[argi], "--wayland-display=", 18) == 0) {
       wayland_display = argv[argi] + 18;
       argi++;
+    } else if (strcmp(argv[argi], "--wayland-debug") == 0) {
+      wayland_debug = 1;
+      argi++;
     } else {
       break;
     }
@@ -122,12 +166,17 @@ int main(int argc, char **argv) {
   publish_usr();
   mkdir_p("/run/gnome", 0700);
   mkdir_p("/disk/home/ferrum", 0755);
+  mkdir_p("/tmp/xkbc", 0777);
+  stage_tmp_sh();
 
   /* The staged runtime is flat under /disk/lib; Mesa's softpipe DRI driver,
    * the glibc loader and every GNOME library live there.  /usr is published
    * above for the absolute paths compiled into GLib and GNOME Shell. */
   set_env("LD_LIBRARY_PATH",
           "/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu");
+  /* Helpers spawned by Xwayland/mutter (xkbcomp, libexec helpers) must be
+   * found by name; /usr/bin resolves through the staged-root links. */
+  set_env("PATH", "/disk/bin:/bin:/usr/bin");
   set_default_env("XDG_RUNTIME_DIR", "/run/gnome");
   set_default_env("WAYLAND_DISPLAY", wayland_display);
   if (display) set_env("DISPLAY", display);
@@ -174,6 +223,7 @@ int main(int argc, char **argv) {
   /* TCG makes SpiderMonkey's baseline/Ion warm-up more expensive than the
    * interpreter; gjs documents this switch for constrained environments. */
   set_env("GJS_DISABLE_JIT", "1");
+  if (wayland_debug) set_env("WAYLAND_DEBUG", "1");
 
   printf("GNOME-LAUNCH exec=%s pid=%d uid=%d\n", argv[argi], (int)getpid(),
          (int)getuid());
