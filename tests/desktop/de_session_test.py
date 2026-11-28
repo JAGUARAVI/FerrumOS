@@ -299,6 +299,9 @@ def main() -> int:
         out("  PASS GNOME/Hyprland gap documents name the missing layers")
 
         out("== start native display server + Sway session")
+        # The --image debug path injects the compositor with hostfs; make the
+        # injected inode executable.  The package path installs it 0755.
+        cmd(s, "run /bin/chmod 0755 /disk/bin/wayland-native", 60)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0 "
                       "--width 1280 --height 800")
         r = s.serial.read_until(b"WAYLAND-READY", 240)
