@@ -144,16 +144,12 @@ TARGETS = [
     ("dom", "test-dom", False, 2400, "Boa DOM + browser paint"),
     ("firefox-window", "test-firefox-window", True, 3600,
      "real Firefox non-headless about:blank"),
-    # OPTIONAL, not required, for 0.1.1 by explicit release decision: the
-    # window opens with the content sandbox at level 3 and e10s on, and the
-    # navigation commits, but the parent never hands the document to a
-    # content process, so the page area paints only the blank-canvas colour.
-    # The gate is kept and still runs -- it is simply not a ship blocker,
-    # and RELEASE-NOTES.md states the limitation in plain words.  This is a
-    # deliberate scope decision recorded here, not a weakened assertion:
-    # every check inside the target is unchanged and still fails.
-    ("firefox-window-page", "test-firefox-window-page", False, 3600,
-     "KNOWN RED: real Firefox local page pixels (see release notes)"),
+    # Required for 0.1.2: the page-cache reclaim fix (mmapfix) makes the
+    # non-headless window render a real local page in a sandboxed content
+    # process.  The gate is unchanged and must pass; no single-process
+    # fallback and no pixel exemption.
+    ("firefox-window-page", "test-firefox-window-page", True, 3600,
+     "real Firefox local page pixels + sandboxed content process"),
     ("docs", "check-docs", True, 300, "documentation links/claims"),
 ]
 
