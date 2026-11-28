@@ -453,14 +453,17 @@ v20 and carries PCM in-band (no SHM/memfd transport), so it does not need a
   also runs the host's **real** `libpulse.so.0` / `libpulse-simple.so.0`
   (async `pa_stream`, REQUEST flow, latency, drain) as the full-ABI oracle.
 * Gate: `make test-pulse` boots BIOS q35 + `intel-hda`, starts the server, runs
-  the real host libpulse client and the in-tree library client, and checks the
-  QEMU WAV: 1 kHz/440 Hz volume, 660 Hz mute, 44.1 kHz 880 Hz resampling (not
-  958 Hz), 523/392/294 Hz, wrong-cookie/unknown-sink/record negatives, abrupt
-  client EOF reap and `PA_COMMAND_EXIT`.
+  the real host libpulse client, real `pactl info`/`pactl list sinks short` and
+  `paplay` from pulseaudio-utils, and the in-tree library client, then checks
+  the QEMU WAV: 1 kHz/440 Hz volume, 660 Hz mute, 44.1 kHz 880 Hz resampling
+  (not 958 Hz), 523/392/294/700 Hz, wrong-cookie/unknown-sink/record
+  negatives, abrupt client EOF reap and `PA_COMMAND_EXIT`.  The same gate
+  runs a UEFI boot with the server and real libpulse 1 kHz playback.
 * Limits: no SHM/memfd transport, capture, module set, cards or more than one
   sink; no per-stream channel remix beyond mono/stereo, timer-based
   scheduling/SRBCHANNEL, D-Bus/logind integration, or physical-hardware
-  validation.  It is not PulseAudio daemon parity.
+  validation.  `pacat`'s stdin path is not exercised separately; `paplay`
+  uses the same libpulse stream API.  It is not PulseAudio daemon parity.
 
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
 `STREAM_FORMAT_48K_S16_2CH`, `alsa_*`), `kernel/src/alsa.rs` (ALSA UAPI and

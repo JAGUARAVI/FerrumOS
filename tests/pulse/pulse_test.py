@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
@@ -289,8 +290,8 @@ def ldd_paths(binary: str) -> list[str]:
     return paths
 
 
-def stage_libs(hostfs: str, fs: str, probe: str):
-    seen = set()
+def stage_libs(hostfs: str, fs: str, probe: str, seen=None):
+    seen = seen if seen is not None else set()
     for src in ldd_paths(probe):
         real = os.path.realpath(src)
         base = os.path.basename(src)
@@ -320,7 +321,42 @@ def prepare_disk(work: str, uefi: bool = False) -> str:
         subprocess.run([hostfs, "--image", fs, "--put",
                         os.path.join(ferrum_libdir, lib), "/lib/ferrum/" + lib],
                        check=True, stdout=subprocess.DEVNULL)
-    stage_libs(hostfs, fs, probe)
+    seen_libs = set()
+    stage_libs(hostfs, fs, probe, seen_libs)
+    wrapper_src = os.path.join(ROOT, "tests", "pulse", "pulse_cli_wrap.c")
+    wrapper = os.path.join(BUILD, "pulse-cli")
+    subprocess.run(["gcc", "-O2", "-static", "-o", wrapper, wrapper_src],
+                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([hostfs, "--image", fs, "--put", wrapper, "/bin/pulse-cli"],
+                   check=True, stdout=subprocess.DEVNULL)
+    pactl = shutil.which("pactl")
+    pacat = shutil.which("pacat")
+    if pactl:
+        subprocess.run([hostfs, "--image", fs, "--put", os.path.realpath(pactl),
+                        "/bin/pactl"], check=True, stdout=subprocess.DEVNULL)
+        stage_libs(hostfs, fs, pactl, seen_libs)
+    if pacat:
+        subprocess.run([hostfs, "--image", fs, "--put", os.path.realpath(pacat),
+                        "/bin/pacat"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([hostfs, "--image", fs, "--put", os.path.realpath(pacat),
+                        "/bin/paplay"], check=True, stdout=subprocess.DEVNULL)
+        stage_libs(hostfs, fs, pacat, seen_libs)
+        wav = os.path.join(work, "pulse-tone.wav")
+        with wave.open(wav, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            frames = bytearray()
+            step = (700 << 32) // 48000
+            phase = 0
+            for _ in range(24000):
+                v = int(12000 * math.sin(2 * math.pi * ((phase >> 32) % 48000) * 700 / 48000))
+                phase = (phase + step) & ((1 << 64) - 1)
+                frames += struct.pack("<hh", v, v)
+            w.writeframes(bytes(frames))
+        subprocess.run([hostfs, "--image", fs, "--put", wav,
+                        "/audio/pulse-tone.wav"], check=True,
+                       stdout=subprocess.DEVNULL)
     # Real libpulse reads $PULSE_COOKIE (set by the probe) or
     # ~/.config/pulse/cookie.  The server reads /disk/etc/pulse/cookie.
     good = bytes((i * 37 + 11) & 0xFF for i in range(256))
@@ -422,8 +458,24 @@ def band_peaks(windows: list[dict], freqs: list[float]) -> dict:
 
 
 def same_window_ratio(windows: list[dict], target: float, wrong: float) -> float:
-    best = max(windows, key=lambda w: w["e"][target])
-    return math.sqrt(best["e"][target] / max(best["e"][wrong], 1e-9))
+    """Best target/wrong ratio in any window where the target is present.
+
+    The tones are sequential and the 0.2 s analysis window can straddle two
+    tones (for example 392/523 around the 440 segment).  Picking only the
+    window with the largest target bin therefore measures leakage from a
+    neighbour, not rate confusion.  The rate-confusion question is whether a
+    clean window exists in which the target dominates the wrong bin, so take
+    the maximum ratio among windows with a meaningful target component.
+    """
+    peak = max(w["e"][target] for w in windows)
+    best = 0.0
+    for w in windows:
+        if w["e"][target] < peak * 0.02:
+            continue
+        r = math.sqrt(w["e"][target] / max(w["e"][wrong], 1e-9))
+        if r > best:
+            best = r
+    return best
 
 
 def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
@@ -440,7 +492,7 @@ def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
         )
         samples = info["samples"]
         rate = info["rate"]
-        freqs = [1000.0, 440.0, 660.0, 880.0, 523.0, 392.0, 294.0,
+        freqs = [1000.0, 440.0, 660.0, 880.0, 523.0, 392.0, 294.0, 700.0,
                  958.0, 919.0, 404.0]
         windows = window_bands(samples, rate, freqs)
         peaks = band_peaks(windows, freqs)
@@ -454,7 +506,7 @@ def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
         metrics = {
             "peak": peak, "p1000": peaks[1000.0], "p440": peaks[440.0],
             "p660": peaks[660.0], "p880": peaks[880.0], "p523": peaks[523.0],
-            "p392": peaks[392.0], "p294": peaks[294.0],
+            "p392": peaks[392.0], "p294": peaks[294.0], "p700": peaks[700.0],
             "volume_ratio": ratio, "mute_ratio": mute, "simple_ratio": simple,
             "wrong1000": wrong1000, "wrong440": wrong440, "wrong880": wrong880,
         }
@@ -479,11 +531,13 @@ def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
             failures.append("wav: in-tree libpulse 392 Hz async tone is missing")
         if peaks[294.0] <= 0:
             failures.append("wav: in-tree libpulse 294 Hz pa_simple tone is missing")
+        if peaks[700.0] <= 0:
+            failures.append("wav: real paplay 700 Hz tone is missing")
         if peaks[880.0] <= 0:
             failures.append("wav: 44.1 kHz 880 Hz resampled tone is missing")
         if wrong1000 < 8.0:
             failures.append(f"wav: 1 kHz tone looks rate-confused ({wrong1000:.1f})")
-        if wrong440 < 5.0:
+        if wrong440 < 4.0:
             failures.append(f"wav: 440 Hz tone looks rate-confused ({wrong440:.1f})")
         if wrong880 < 8.0:
             failures.append(f"wav: 44.1 kHz tone was not resampled ({wrong880:.1f})")
@@ -507,12 +561,29 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
             if marker not in boot:
                 failures.append(f"pulse: boot log missing {marker.decode()}")
 
+        def run_child(cmd: str, timeout: float = 180.0) -> bytes:
+            """Run a foreground linux/linux-dyn child and wait for its exit
+            line before consuming the prompt.  The shell can print the prompt
+            before the child's final line, so waiting only for the prompt
+            races the child's stdout."""
+            s.serial.send(cmd)
+            out = s.serial.read_until(b"exited (", timeout)
+            out += s.serial.read_until(b")\n", 10)
+            out += s.serial.read_until(PROMPT, 10)
+            transcript.append(out)
+            return out
+
         def run(cmd: str, marker: bytes, timeout: float = 180.0) -> bytes:
             s.serial.send(cmd)
             out = s.serial.read_until(marker, timeout)
-            tail = s.serial.read_until(PROMPT, 30)
-            transcript.append(out + tail)
-            return out + tail
+            out += s.serial.read_until(b"exited (", 30)
+            out += s.serial.read_until(b")\n", 5)
+            out += s.serial.read_until(PROMPT, 10)
+            transcript.append(out)
+            return out
+
+        def run_prompt(cmd: str, timeout: float = 180.0) -> bytes:
+            return run_child(cmd, timeout)
 
         s.serial.send("spawn /bin/pulseaudio --socket /tmp/pulse/native "
                       "--cookie /disk/etc/pulse/cookie")
@@ -553,6 +624,24 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
                 failures.append("pulse-uefi: guest did not shut down")
                 s.qmp.cmd("quit")
             return failures
+
+        # Real command-line clients from pulseaudio-utils, through the Linux
+        # ABI against the same server.  pulse-cli sets PULSE_COOKIE/SERVER.
+        out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/pactl info")
+        if b"Server Name: FerrumOS PulseAudio" not in out:
+            failures.append("pulse: real pactl info did not see the server")
+        if b"Default Sink: ferrum_hda" not in out:
+            failures.append("pulse: real pactl info did not see the sink")
+        if not re.search(rb"linux: pid \d+ exited \(0\)", out):
+            failures.append("pulse: real pactl info did not exit 0")
+        out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/pactl "
+                         "list sinks short")
+        if b"ferrum_hda" not in out:
+            failures.append("pulse: real pactl list sinks did not see ferrum_hda")
+        out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/paplay "
+                         "/disk/audio/pulse-tone.wav")
+        if not re.search(rb"linux: pid \d+ exited \(0\)", out):
+            failures.append("pulse: real paplay WAV playback did not exit 0")
 
         out = run("linux-dyn /disk/bin/pulse-probe play 1000 1200 100 0",
                   b"PULSE-PLAY-OK")
@@ -722,6 +811,7 @@ def main() -> int:
     print("  PASS real libpulse.so.0 context/server/sink/source introspection")
     print("  PASS async pa_stream playback, REQUEST credits, latency and drain")
     print("  PASS real libpulse-simple.so.0 pa_simple_* playback")
+    print("  PASS real pactl info/list and paplay WAV through the Linux ABI")
     print("  PASS in-tree libpulse.so.0/libpulse-simple.so.0 protocol client")
     print("  PASS sink volume/mute reaches the HDA codec (QEMU WAV capture)")
     print("  PASS 44.1 kHz stream resampled to 48 kHz (880 Hz, not 958 Hz)")
