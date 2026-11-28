@@ -201,6 +201,8 @@ def main() -> int:
             Fail(f"{label}: missing {needle!r}\n" + blob.decode(errors="replace")[-6000:]))
 
         if not skip_packages:
+            out("== remove the base image's pre-staged native compositor")
+            cmd(s, "run /bin/rm /disk/bin/wayland-native", 60)
             out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
             r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
             if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
@@ -341,6 +343,25 @@ def main() -> int:
         wait_prompt(s, 120)
         flush_shell_line(s)
         out("  PASS Sway session exited cleanly after 'q'")
+
+        out("== DM chooser path: ferrum-session launches the installed Sway session")
+        cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
+        s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-0")
+        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
+        text = r.decode(errors="replace")
+        for needle in ("FERRUM-SESSION-EXEC session=sway",
+                       "SESSION-START id=sway",
+                       "SESSION-COMPOSITOR-READY socket=/run/sway/wayland-1",
+                       "DE-SESSION-MAP-OK"):
+            if needle not in text:
+                raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
+        out("  PASS DM chooser launched Sway nested on the DM display")
+        s.qmp.key("q")
+        r = s.serial.read_until(b"SESSION-DONE", 180)
+        expect(r, b"SESSION-CLIENT-EXIT pid=", "chooser client exit")
+        wait_prompt(s, 120)
+        flush_shell_line(s)
+        out("  PASS DM chooser Sway session exited cleanly")
 
         out("== GNOME/Hyprland start must fail with the exact reason")
         r = cmd(s, "run /disk/bin/session start gnome", 120)
