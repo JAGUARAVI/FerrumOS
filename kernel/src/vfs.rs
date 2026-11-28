@@ -383,6 +383,16 @@ pub unsafe fn init() -> Result<(), &'static str> {
         nodes_at![idx as usize].mode = 0o1777;
     }
     let _ = mkdir_p("/dev");
+    // Linux `shm_open(3)` is implemented by glibc as an open under
+    // /dev/shm.  Create the directory before devtmpfs marks /dev, so it
+    // stays an ordinary writable memfs directory rather than a devtmpfs
+    // subdirectory; wlroots/libwayland use shm_open for keymaps and
+    // swapchain buffers.  Mode 1777 matches the tmpfs mount Linux uses.
+    let _ = mkdir_p("/dev/shm");
+    if let Some(idx) = lookup("/dev/shm") {
+        nodes_at![idx as usize].mode = 0o1777;
+        nodes_at![idx as usize].writable = true;
+    }
     crate::devfs::populate()?;
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {

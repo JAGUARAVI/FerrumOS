@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Hyprland
+Comment=Hyprland (not ported: see /usr/share/doc/ferrum/ferrum-hyprland.txt)
+Exec=/bin/Hyprland
+TryExec=/bin/Hyprland
+Type=Application
+DesktopNames=Hyprland

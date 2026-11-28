@@ -49,7 +49,7 @@ const GLOBAL_FRACTIONAL_SCALE: u32 = 9;
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
 const SEAT_VERSION: u32 = 5;
-const OUTPUT_VERSION: u32 = 3;
+const OUTPUT_VERSION: u32 = 4;
 /// xdg-shell stable version advertised to clients.
 ///
 /// The implementation is protocol-complete through v5:
@@ -3955,16 +3955,28 @@ impl Server {
         let mut m = Writer::new(id, 1); // wl_output.mode
         m.u32(3).i32(self.width).i32(self.height).i32(60000);
         self.emit(ci, &mut m);
-        let mut s = Writer::new(id, 3); // wl_output.scale
-        s.i32(1);
-        self.emit(ci, &mut s);
+        // `scale` (opcode 3) and `done` (opcode 2) are wl_output v2 events.
+        // A client that bound v1 (Weston's nested backend does) has no
+        // listener slot for them; sending one is a protocol error and
+        // libwayland aborts the client.  Emit only what the bound version
+        // defines.
+        if version >= 2 {
+            let mut s = Writer::new(id, 3); // wl_output.scale
+            s.i32(1);
+            self.emit(ci, &mut s);
+        }
         if version >= 4 {
             let mut n = Writer::new(id, 4); // wl_output.name
             n.string("HEADLESS-1");
             self.emit(ci, &mut n);
+            let mut d = Writer::new(id, 5); // wl_output.description
+            d.string("FerrumOS virtual output");
+            self.emit(ci, &mut d);
         }
-        let mut d = Writer::new(id, 2); // wl_output.done
-        self.emit(ci, &mut d);
+        if version >= 2 {
+            let mut d = Writer::new(id, 2); // wl_output.done
+            self.emit(ci, &mut d);
+        }
         logline!("WAYLAND-OUTPUT client={} mode={}x{}", ci, self.width, self.height);
     }
 

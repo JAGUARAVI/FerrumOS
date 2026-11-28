@@ -31,6 +31,11 @@ claimed.
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
+| Session launcher / `.desktop` parser | Guest-proven: list, JSON, show, start, TryExec availability | `make test-de` |
+| Sway 1.9 + wlroots 0.17 nested (Linux ABI) | Guest-proven: wayland backend, pixman, output + GTK3 client, QMP input/pixels | `make test-de` |
+| Weston 13 nested (Linux ABI) | Bounded: wayland backend + pixman + static kiosk shell; patched source build, not in the package gate | none |
+| GTK3 session shell | Guest-proven: panel, settings dialog, drawing client under Sway | `make test-de` |
+| GNOME Shell / Hyprland | Not present; session descriptor installs but is unavailable with a gap document | `make test-de` |
 | WebKitGTK / WebKit2 | Not attempted | none |
 | QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
 | Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |
