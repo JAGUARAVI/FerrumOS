@@ -311,7 +311,8 @@ def main() -> int:
             if needle not in text:
                 raise Fail(f"Sway session missing {needle!r}:\n{text[-8000:]}")
         if "WAYLAND-MAP" not in text or "wlroots - WL-1" not in text:
-            raise Fail("Sway's nested output did not map in the parent compositor")
+            raise Fail("Sway's nested output did not map in the parent compositor:\n"
+                       + bytes(s.serial.all).decode("utf-8", "replace")[-12000:])
         out("  PASS Sway compositor + GTK3 client mapped")
 
         out("== input through Sway to the GTK client")
