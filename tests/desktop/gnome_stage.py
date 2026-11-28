@@ -218,7 +218,9 @@ DT_RUNPATH = 29
 
 # Runtime search order gnome-launch installs, then ld.so's built-in defaults.
 GUEST_LD_DIRS = ("/disk/lib", "/disk/lib64",
-                 "/disk/usr/lib/x86_64-linux-gnu")
+                 "/disk/usr/lib/x86_64-linux-gnu",
+                 "/disk/usr/lib/gnome-shell",
+                 "/disk/usr/lib/x86_64-linux-gnu/mutter-14")
 GUEST_DEFAULT_DIRS = ("/lib64", "/usr/lib64", "/lib", "/usr/lib")
 
 
@@ -568,7 +570,12 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
              "libnss_files.so.2", "libnss_dns.so.2", "libnss_compat.so.2",
              "libjson-glib-1.0.so.0", "libmbim-glib.so.4",
              "libmm-glib.so.0", "libqmi-glib.so.5",
-             "libgnome-bluetooth-3.so.0", "libadwaita-1.so.0",
+             "libgnome-bluetooth-3.0.so.13", "libadwaita-1.so.0",
+             "libgnome-bg-4.so.2", "libgtk-4.so.1", "libnma-gtk4.so.0",
+             "libgstreamer-1.0.so.0", "libgstbase-1.0.so.0",
+             "libgstcontroller-1.0.so.0", "libgstcheck-1.0.so.0",
+             "libgstnet-1.0.so.0", "libharfbuzz-gobject.so.0",
+             "libpangoxft-1.0.so.0",
              # libgvc.so (the GDM voice-control DSO shipped with gnome-shell)
              # links libpulse; stage it even though the headless shell does
              # not load gvc, so the staged closure has no untestable hole.
@@ -669,6 +676,10 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
         "/usr/share/glib-2.0/schemas/gschemas.compiled")
     walk(files, "/usr/lib/x86_64-linux-gnu/girepository-1.0",
          "/usr/lib/x86_64-linux-gnu/girepository-1.0")
+    # GJS ships GjsPrivate outside the public typelib directory; its Gio
+    # override requires it and aborts the shell JS without it.
+    walk(files, "/usr/lib/x86_64-linux-gnu/gjs",
+         "/usr/lib/x86_64-linux-gnu/gjs")
     walk(files, "/usr/lib/x86_64-linux-gnu/mutter-14",
          "/usr/lib/x86_64-linux-gnu/mutter-14",
          skip_dirs=("plugins",))
@@ -719,6 +730,22 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     ):
         if os.path.exists(src):
             add(dst, src)
+
+    # GNOME Shell calls g_irepository_prepend_library_path() with the
+    # absolute /usr/lib/gnome-shell and /usr/lib/x86_64-linux-gnu/mutter-14
+    # directories.  GIRepository then dlopen()s the typelib shlib through
+    # those absolute paths, while the shell binary's DT_NEEDED would find a
+    # flat /disk/lib copy.  Two mappings of libshell have separate statics;
+    # `Shell.Global.get()` then returns a NULL singleton from the second copy
+    # and GJS dies with "Unsupported type (null)".  Keep exactly one copy of
+    # each private DSO, under its real /usr path, and put those directories
+    # on LD_LIBRARY_PATH (gnome-launch) so the DT_NEEDED resolution uses the
+    # same path string GIRepository uses.
+    for name in ("libshell-14.so", "libst-14.so",
+                 "libgnome-shell-menu.so", "libgvc.so", "libshew-0.so",
+                 "libmutter-clutter-14.so.0", "libmutter-cogl-14.so.0",
+                 "libmutter-cogl-pango-14.so.0", "libmutter-mtk-14.so.0"):
+        files.pop("/lib/" + name, None)
 
     prov["host"] = {
         "gnome_shell": run(["gnome-shell", "--version"]).stdout.strip(),

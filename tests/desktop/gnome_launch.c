@@ -182,7 +182,8 @@ int main(int argc, char **argv) {
    * the glibc loader and every GNOME library live there.  /usr is published
    * above for the absolute paths compiled into GLib and GNOME Shell. */
   set_env("LD_LIBRARY_PATH",
-          "/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu");
+          "/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu:"
+          "/usr/lib/gnome-shell:/usr/lib/x86_64-linux-gnu/mutter-14");
   /* Helpers spawned by Xwayland/mutter (xkbcomp, libexec helpers) must be
    * found by name; /usr/bin resolves through the staged-root links. */
   set_env("PATH", "/disk/bin:/bin:/usr/bin");
@@ -205,6 +206,7 @@ int main(int argc, char **argv) {
    * milestone uses GLib's documented memory backend and reports that. */
   set_env("GSETTINGS_BACKEND", "memory");
   set_env("GI_TYPELIB_PATH",
+          "/disk/usr/lib/x86_64-linux-gnu/gjs/girepository-1.0:"
           "/disk/usr/lib/x86_64-linux-gnu/girepository-1.0:"
           "/disk/usr/lib/x86_64-linux-gnu/mutter-14:"
           "/disk/usr/lib/gnome-shell");
