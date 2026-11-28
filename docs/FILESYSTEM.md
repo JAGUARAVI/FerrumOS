@@ -113,10 +113,13 @@ grew to `name[256]` (272 bytes) for the same reason; a caller that asks for the 
 
 The VFS stores `mode`/`uid`/`gid` and checks DAC on lookup (directory search), open, read, write, truncate,
 unlink and rename.  Root bypasses read/write and may search any directory, but executing a regular file
-still needs an execute bit.  Operations on an existing open file description (`read`, `write`,
-`ftruncate`) use the access established at `open`; a later `fchmod(fd, 0)` does not revoke them.
-Path-based `truncate` still re-checks the inode's current DAC.  This is Linux's rule and is required by
-wlroots, which creates its keymap shm file, `fchmod`s the descriptor to 0 and then `ftruncate`s it.
+still needs an execute bit.  `ftruncate` on an existing open file description is authorized by the
+access established at `open`; a later `fchmod(fd, 0)` does not revoke it.  Path-based `truncate`
+still re-checks the inode's current DAC.  This is Linux's rule and is required by wlroots, which
+creates its keymap shm file, `fchmod`s the descriptor to 0 and then `ftruncate`s it.  `read`/`write`
+still re-check the node DAC in this milestone, so a non-root write after `fchmod(fd, 0)` would fail
+where Linux allows it; `tests/linux/fileabi_probe.c` runs as root, so its write step exercises root
+bypass rather than that non-root rule.
 Sticky directories and the parent set-gid rule are implemented.  For FFS2,
 `system.posix_acl_access` is evaluated by the same permission path through a per-node cache; a corrupt ACL
 fails closed.  FAT32 and memfs have no ACLs and use mode bits.
