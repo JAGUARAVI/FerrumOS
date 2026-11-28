@@ -41,5 +41,9 @@ __pycache__/
 /compat/firefox/cache
 /compat/firefox/stage
 
+# Xwayland/X11 package cache and staged runtime closure (compat/x11/fetch.sh)
+/compat/x11/cache
+/compat/x11/stage
+
 # Build output; never track this absolute build symlink.
 ffs2/target

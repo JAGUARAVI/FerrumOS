@@ -71,12 +71,40 @@ fn errno() -> c_int {
 
 fn usage() -> ! {
     eprintln!("usage: wayland [--socket PATH] [--width N] [--height N]");
+    eprintln!("  --headless           heap scanout for host protocol tests (no DRM)");
+    eprintln!("  --keyboard           advertise a keyboard even without evdev (host test)");
+    eprintln!("  --dump PATH          with --headless, write the latest frame as PPM");
     eprintln!("  --tiling             opt-in master/stack tiling (default off)");
     eprintln!("  --tiling-gap N       background gap (default 8)");
     eprintln!("  --tiling-border N    compositor border (default 2)");
     eprintln!("  --tiling-top N       reserved top strip (default 48)");
     eprintln!("  --tiling-master N    master column percent (default 50)");
     std::process::exit(2);
+}
+
+fn dump_ppm(path: &str, pixels: &[u8], width: u32, height: u32, pitch: u32) {
+    let mut out = Vec::with_capacity(15 + width as usize * height as usize * 3);
+    out.extend_from_slice(format!("P6\n{} {}\n255\n", width, height).as_bytes());
+    for y in 0..height as usize {
+        let row = y * pitch as usize;
+        for x in 0..width as usize {
+            let off = row + x * 4;
+            // XRGB8888 is little-endian: bytes are B, G, R, X.
+            if off + 3 < pixels.len() {
+                out.push(pixels[off + 2]);
+                out.push(pixels[off + 1]);
+                out.push(pixels[off]);
+            }
+        }
+    }
+    let tmp = format!("{}.tmp", path);
+    if let Err(e) = std::fs::write(&tmp, out) {
+        logline!("WAYLAND-DUMP-ERROR path={} error={}", path, e);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        logline!("WAYLAND-DUMP-ERROR path={} error={}", path, e);
+    }
 }
 
 fn main() {
@@ -87,11 +115,27 @@ fn main() {
         .unwrap_or_else(|| "/run/wayland-0".to_string());
     let mut width = 1024i32;
     let mut height = 768i32;
+    let mut headless = false;
+    let mut force_keyboard = false;
+    let mut dump_path: Option<String> = None;
     let mut tiling = compositor::TilingConfig::default();
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--headless" => {
+                headless = true;
+            }
+            "--keyboard" => {
+                force_keyboard = true;
+            }
+            "--dump" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                dump_path = Some(args[i].clone());
+            }
             "--socket" => {
                 i += 1;
                 if i >= args.len() {
@@ -142,39 +186,49 @@ fn main() {
         std::process::exit(2);
     }
 
-    let kms = match drm::Scanout::open() {
-        Ok((Some(k), kind)) => {
-            width = k.width() as i32;
-            height = k.height() as i32;
-            if kind == "drm" {
-                logline!(
-                    "WAYLAND-DRM card0 mode={}x{} pitch={}",
-                    k.width(),
-                    k.height(),
-                    k.pitch()
-                );
-                k.log_ids();
-            } else {
-                logline!(
-                    "WAYLAND-FBSCANOUT mode={}x{} pitch={} source=boot-framebuffer",
-                    k.width(),
-                    k.height(),
-                    k.pitch()
-                );
+    let kms = if headless {
+        let k = drm::Scanout::open_memory(width as u32, height as u32);
+        logline!("WAYLAND-MEMSCANOUT mode={}x{} pitch={}", k.width(), k.height(), k.pitch());
+        Some(k)
+    } else {
+        match drm::Scanout::open() {
+            Ok((Some(k), kind)) => {
+                width = k.width() as i32;
+                height = k.height() as i32;
+                if kind == "drm" {
+                    logline!(
+                        "WAYLAND-DRM card0 mode={}x{} pitch={}",
+                        k.width(),
+                        k.height(),
+                        k.pitch()
+                    );
+                    k.log_ids();
+                } else {
+                    logline!(
+                        "WAYLAND-FBSCANOUT mode={}x{} pitch={} source=boot-framebuffer",
+                        k.width(),
+                        k.height(),
+                        k.pitch()
+                    );
+                }
+                Some(k)
             }
-            Some(k)
-        }
-        Ok((None, _)) => {
-            logline!("WAYLAND-NODRM /dev/dri/card0 missing; headless scanout");
-            None
-        }
-        Err(e) => {
-            logline!("WAYLAND-NODRM /dev/dri/card0 init failed: {}", e);
-            None
+            Ok((None, _)) => {
+                logline!("WAYLAND-NODRM /dev/dri/card0 missing; headless scanout");
+                None
+            }
+            Err(e) => {
+                logline!("WAYLAND-NODRM /dev/dri/card0 init failed: {}", e);
+                None
+            }
         }
     };
 
-    let (inputs, has_keyboard, has_pointer, has_touch) = input::probe();
+    let (inputs, mut has_keyboard, has_pointer, has_touch) = input::probe();
+    if force_keyboard {
+        has_keyboard = true;
+        logline!("WAYLAND-KEYBOARD forced=1 (host protocol test)");
+    }
     let mut server =
         compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, has_touch);
     server.set_tiling(tiling);
@@ -223,6 +277,7 @@ fn main() {
     logline!("WAYLAND-LIMITS clients={} objects={} shm={} message={}", compositor::MAX_CLIENTS, compositor::MAX_OBJECTS, compositor::MAX_SHM, wire::MAX_MESSAGE);
 
     let mut polled: Vec<PollFd> = Vec::new();
+    let mut last_dump = u64::MAX;
     loop {
         polled.clear();
         polled.push(PollFd { fd, events: POLLIN, revents: 0 });
@@ -269,6 +324,15 @@ fn main() {
         server.poll_inputs();
         server.process_commits();
         server.reap_dead();
+        if let Some(path) = dump_path.as_deref() {
+            let n = server.present_count();
+            if n != last_dump {
+                last_dump = n;
+                if let Some((pixels, w, h, pitch)) = server.scanout_image() {
+                    dump_ppm(path, pixels, w, h, pitch);
+                }
+            }
+        }
         if server.client_count() == 0 && false {
             // Keep serving; clients are expected to disconnect cleanly.
         }

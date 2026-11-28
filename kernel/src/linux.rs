@@ -16035,7 +16035,12 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
         crate::pipe::close_write(id);
         return rfd;
     }
-    let wfd = unsafe { install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status, ce) };
+    // The write end must report O_WRONLY through fcntl(F_GETFL): glibc's
+    // fdopen(fd, "w") rejects a descriptor whose access mode is O_RDONLY,
+    // which made Xwayland's Popen() return NULL for its xkbcomp pipe.
+    let wfd = unsafe {
+        install_kind(crate::pipe::FD_PIPE_WRITE, id, 0, status | fdtable::O_WRONLY, ce)
+    };
     if wfd < 0 {
         unsafe {
             let _ = fdtable::close(fd_table_peek(), rfd as i32);
@@ -22443,7 +22448,12 @@ unsafe fn build_sig_frame(
     // against `si_syscall`.  Every other signal leaves the interrupted
     // syscall's result there.  The handler *body* runs with `%rax == 0`
     // (Linux's `x64_setup_rt_frame`), not with this value.
-    let saved_ax = if info.code == SYS_SECCOMP {
+    // `si_code` values are only unique within a signal: `SYS_SECCOMP` is 1
+    // and SIGCHLD's `CLD_EXITED` is also 1.  Matching `code` alone made a
+    // normal SIGCHLD restore RAX=0 instead of the wait4 result, so a shell
+    // with a SIGCHLD handler saw wait4 return 0 and exited 255.
+    let is_seccomp = sig == SIGSYS as u64 && info.code == SYS_SECCOMP;
+    let saved_ax = if is_seccomp {
         info.syscall as u64
     } else {
         ret as u64

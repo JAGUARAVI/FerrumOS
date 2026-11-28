@@ -15,7 +15,8 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME/KDE/Xfce/Hyprland/Sway/Weston, X11/XWayland | **Not implemented** | No GBM/EGL, layer-shell, session manager, X server or toolkit desktop. |
+| GNOME/KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
+| X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
 | GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
@@ -888,6 +889,36 @@ documented as opt-in and timing-sensitive under TCG; this workspace has no
 framebuffer desktop is the only desktop with a UEFI gate; the GTK test runs on
 BIOS and UEFI but is a toolkit-window proof, not a desktop session.
 
+## X11 via Xwayland (M1)
+
+The compositor hosts a real X11 server, not an X11 protocol reimplementation:
+Ubuntu 24.04's Xwayland 24.1.6 (`compat/x11/`) runs as a Linux-ABI process,
+connects to `/run/wayland-0`, binds `wl_compositor`, `wl_shm`, `wl_seat`,
+`wl_output`, `xdg_wm_base` and `xwayland_shell_v1`, and serves X11 clients on
+`/tmp/.X11-unix/X0` (`DISPLAY=:0`).  It is started with `-rootless -shm`, so
+the X server uses `wl_shm` for its window buffers and software rendering; no
+EGL, GBM, GLX, DRM master or dmabuf path is involved.
+
+Rootless Xwayland deliberately does not create xdg_toplevels: the compositor's
+X window manager owns that.  The M1 session runs a minimal X11-side WM
+(`tests/x11/x11_wm.c`) that calls `XCompositeRedirectSubwindows` and answers
+`MapRequest`/`ConfigureRequest`/`CirculateRequest`.  The compositor implements
+the `xwayland_shell_v1` role and uses it to cascade, focus, raise and key
+Xwayland surfaces; it does not mirror X11 titles/properties/icons into an
+xdg_toplevel (no XWM property bridge).  A deterministic `libX11` probe paints
+red/green/blue/white quadrants and changes the top-left quadrant to yellow on
+a key press; `xeyes` is the third-party client.  `make test-x11` boots BIOS
+with q35 + virtio-gpu + virtio-tablet and proves the quadrants, key delivery
+through QMP -> evdev -> `wl_seat` -> Xwayland -> X11, the xeyes pixels, and
+click-to-raise from QMP scanout.  `make x11-artifacts` is the explicit,
+SHA-256-pinned network acquisition step; the staged closure is gitignored.
+
+This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not GLX/EGL/GBM/DRI3,
+XTEST, XKB extension parity, multi-screen, selection transfer between X and
+Wayland clients, or physical-hardware validation.  The X11 socket is a local
+AF_UNIX socket with no additional peer-credential policy beyond the kernel's
+existing AF_UNIX/`SO_PEERCRED` support.
+
 ## Coverage and limits
 
 * The desktop and compositor gates use QEMU TCG with one vCPU. No
@@ -900,17 +931,19 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   Protocol bits do not imply desktop parity: subsurfaces, popups, viewporter
   and fractional scale exist, and GTK3/GTK4 hello windows run, but there is no
   toolkit shell, portal, IME, accessibility or multi-output.
-* No X11/XWayland, GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay,
-  or GTK/Qt desktop session, portal, settings daemon or accessibility bus.
+* X11 is the bounded Xwayland M1 above: no Xorg/Xvfb/Xephyr, XWM property
+  bridge, GLX/EGL/GBM/DRI3, XTEST, multi-screen or X11 desktop session.
+  GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay, or GTK/Qt
+  desktop session, portal, settings daemon or accessibility bus are absent.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers greeter -> PAM -> kernel session -> logind -> desktop ->
   logout, with an opt-in `/disk/etc/ferrum/dm.enabled` boot service and the
   `dm` shell command.  It is one seat/output and one shared compositor; the
   greeter and desktop are separate unprivileged clients, but the compositor
   itself still runs as root because devtmpfs DRM nodes are 0644.  There is no
-  lock screen, VT switching, X11, remote login, multi-session chooser or
-  compositor peer-credential sandbox.  The AF_UNIX socket path is the only
-  Wayland access boundary.
+  lock screen, VT switching, a full X11 server, remote login, multi-session
+  chooser or compositor peer-credential sandbox.  The AF_UNIX socket path is
+  the only Wayland access boundary.
 * The shell is one process; its taskbar and workspaces manage only its own
   toplevels. Raise/restore are unmap/remap, not `xdg_activation`. The
   panel/dock are not layer-shell, so windows can cover them (no strut).
