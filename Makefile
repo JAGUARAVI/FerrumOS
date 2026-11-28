@@ -145,7 +145,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
@@ -869,6 +869,14 @@ x11-artifacts:
 	@set -eu; python3 tests/x11/x11_test.py --build-only
 	@set -eu; bash compat/x11/fetch.sh
 	@set -eu; python3 compat/x11/stage.py
+
+# Session launcher + .fpkg DE packages: installs the real Sway/GTK session
+# from the local repository, starts it through the session launcher, and
+# proves input/pixels.  The runtime closure is large, so the package
+# transactions run separately (see tests/desktop/de_session_test.py).
+test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
+	@set -eu; python3 tests/desktop/de_session_test.py
 
 # Opt-in tiling M1: --tiling master/stack layout, gaps/borders, focus/raise,
 # layout and floating move/resize, two workspaces, floating toggle and
