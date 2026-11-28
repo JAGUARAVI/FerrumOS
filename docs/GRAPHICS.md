@@ -190,11 +190,13 @@ render node.
   dangling PTE. There is no per-file DRM private object/destructor.
 
 The render node rejects primary-node master/auth, `SET_CLIENT_CAP`, plane and
-property enumeration, `MODE_*`, dumb-buffer, `SETCRTC`, `DIRTYFB` and
-`PAGE_FLIP` requests with `EACCES`, matching the Linux render-node rule.
-`GET_CAP`, `VERSION`, GEM/PRIME/syncobj and the Ferrum private GPU ioctls stay
-available. Requests outside the implemented set return `ENOTTY` on both
-nodes.
+property enumeration, `SETCRTC`, `DIRTYFB` and `PAGE_FLIP` requests with
+`EACCES`, matching the Linux render-node rule.  Dumb-buffer
+create/map/destroy are allowed on the render node (Linux allows them; they are
+GEM allocations with a CPU mapping, and GBM's `kms_swrast` needs them).
+`GET_CAP`, `VERSION`, GEM/PRIME/syncobj, the Linux virtgpu UAPI and the Ferrum
+private GPU ioctls stay available. Requests outside the implemented set return
+`ENOTTY` on both nodes.
 
 Evidence: `kernel/src/drm.rs` (`MAX_BUFFERS`, `MAX_MAPPINGS`,
 `MAX_DUMB_BYTES`, `MAX_DUMB_DIM`, ioctl dispatch), `kernel/src/devfs.rs`
