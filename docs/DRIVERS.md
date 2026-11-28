@@ -422,13 +422,15 @@ substream owns the stream.
   `EBUSY` second-open case.  A second boot without `intel-hda` proves
   `controlC0`/`pcmC0D0p` are absent while `timer` remains.
 * PulseAudio/PipeWire: no server binary or server module set is present in
-  the tree, so there is no `pactl`/server transcript.  Even with a server
-  binary, the missing pieces are the mmap PCM mode (PulseAudio's ALSA sink
-  prefers `SNDRV_PCM_ACCESS_MMAP_INTERLEAVED`), `SCHED_FIFO`/RT scheduling
-  (`sched_setscheduler` returns `EPERM` for FIFO/RR), a POSIX `/dev/shm`
-  mount for `shm_open` (memfd/MAP_SHARED exists, but the server's shm layer
-  expects `/dev/shm`), a D-Bus bus, and the libpulsecore/libpulsecommon
-  server modules.  `libpulse.so.0` alone is a client library, not a server.
+  the tree (`libpulse.so.0` is a client library only), so there is no
+  `pactl`/server transcript.  The verified kernel gaps a real server would
+  still hit are: the ALSA PCM advertises RW only (PulseAudio's ALSA sink
+  normally uses mmap access), `sched_setscheduler` accepts `SCHED_OTHER` only
+  (`SCHED_FIFO`/`SCHED_RR` return `EPERM`), and there is no `/dev/shm` POSIX
+  shared-memory mount for `shm_open` (memfd and `MAP_SHARED` exist, but the
+  server's shm layer expects `/dev/shm`).  AF_UNIX/`SCM_RIGHTS` sockets and a
+  native `dbusd` broker exist, but a Linux-ABI PulseAudio/libdbus session has
+  not been proven.
 
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
 `STREAM_FORMAT_48K_S16_2CH`, `alsa_*`), `kernel/src/alsa.rs` (ALSA UAPI and
