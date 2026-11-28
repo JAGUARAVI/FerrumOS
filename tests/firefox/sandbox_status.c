@@ -10,7 +10,11 @@
  * Output (one line per sandboxed task):
  *   SANDBOX-PROC pid=4 tgid=4 name=Isolated Web Co seccomp=2 nnp=1 nspid=4
  *
- * Exit 0 when at least one Seccomp: 2 task was seen, 1 on timeout.
+ * Exit 0 when a live content-process leader (tgid == pid, name contains
+ * "Content") with Seccomp: 2 was seen, 1 on timeout.  Socket/utility process
+ * threads are also printed as evidence, but they are not the security
+ * boundary: on a fast KVM boot the socket process starts before the content
+ * process, and returning on the first Seccomp: 2 task would miss the leader.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -54,9 +58,26 @@ static int field(const char *buf, const char *key, char *out, size_t outn,
     return 1;
 }
 
+/* One scan can see the socket process before the content process exists, and
+ * printing every task on every 500 ms retry would flood the serial log.  Print
+ * each pid once; the harness only needs the final set of live leaders. */
+static unsigned char printed[MAX_PID + 1];
+static int last_total;
+
+/* Linux `comm` is 15 bytes plus NUL.  Firefox's content leader is either
+ * "Web Content" or, when the site-isolation remote type is used, the
+ * truncated "Isolated Web Co".  Both are the content security boundary; a
+ * socket/utility/worker thread is not. */
+static int is_content_name(const char *name)
+{
+    return strstr(name, "Content") != NULL ||
+           strstr(name, "Isolated Web Co") != NULL;
+}
+
 static int scan_once(void)
 {
     int found = 0;
+    int content = 0;
     for (int pid = 1; pid <= MAX_PID; pid++) {
         char path[64];
         char buf[STATUS_MAX + 1];
@@ -80,11 +101,24 @@ static int scan_once(void)
         field(buf, "Tgid:", NULL, 0, &tgid);
         field(buf, "NoNewPrivs:", NULL, 0, &nnp);
         field(buf, "NSpid:", nspid, sizeof(nspid), NULL);
-        printf("SANDBOX-PROC pid=%d tgid=%d name=%s seccomp=2 nnp=%d "
-               "nspid=%s\n", pid, tgid, name, nnp, nspid);
         found++;
+        int is_content = tgid == pid && is_content_name(name);
+        /* A Firefox child renames its main thread (for example
+         * `WebExtensions` -> `file:// Content`).  Printing each pid only once
+         * would hide the content leader's current name from the harness even
+         * though this scan matched it.  Reprint a pid whenever its current
+         * name is a content leader; the probe exits on the first match, so
+         * this cannot flood the log. */
+        if (!printed[pid] || is_content) {
+            printf("SANDBOX-PROC pid=%d tgid=%d name=%s seccomp=2 nnp=%d "
+                   "nspid=%s\n", pid, tgid, name, nnp, nspid);
+            printed[pid] = 1;
+        }
+        if (is_content)
+            content++;
     }
-    return found;
+    last_total = found;
+    return content;
 }
 
 int main(int argc, char **argv)
@@ -94,9 +128,8 @@ int main(int argc, char **argv)
         timeout = 0;
     time_t deadline = time(NULL) + timeout;
     for (;;) {
-        int n = scan_once();
-        if (n > 0) {
-            printf("SANDBOX-PROC count=%d\n", n);
+        if (scan_once() > 0) {
+            printf("SANDBOX-PROC count=%d\n", last_total);
             return 0;
         }
         if (time(NULL) >= deadline)
@@ -104,6 +137,12 @@ int main(int argc, char **argv)
         struct timespec ts = {0, 500 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
-    printf("SANDBOX-PROC none timeout=%d\n", timeout);
+    if (last_total > 0) {
+        /* No content leader, but report the seccomp tasks that were seen so
+         * the harness's failure names the actual process set. */
+        printf("SANDBOX-PROC count=%d\n", last_total);
+    } else {
+        printf("SANDBOX-PROC none timeout=%d\n", timeout);
+    }
     return 1;
 }

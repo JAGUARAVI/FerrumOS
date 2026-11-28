@@ -50,7 +50,7 @@ do not bypass the mount table or permission checks.
 `vfs::mount_boot()` probes the type-`0x99` partition and mounts FFS2 read/write at `/disk`; a type-`0xEF`
 partition mounts read-only at `/esp`. `/` (memfs + initrd) and `/dev` (devtmpfs) are always present.  The
 initrd is read-only; `/tmp` is writable heap-backed memfs with the sticky bit (`01777`); memfs files are
-capped at 64 MiB.  Mounted-file reads and `mmap` use the RAM-derived 32–128 MiB page cache described in
+capped at 64 MiB.  Mounted-file reads and `mmap` use the RAM-derived 32–192 MiB page cache described in
 [MEMORY.md](MEMORY.md); FFS2 writes are synchronous transactions, not write-back cache traffic.
 
 **Evidence:** `kernel/src/vfs.rs`, `kernel/src/mount.rs`, `kernel/src/diskfs.rs`, `kernel/src/ffs2.rs`,

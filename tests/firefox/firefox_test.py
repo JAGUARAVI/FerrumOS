@@ -141,6 +141,17 @@ class Fail(Exception):
     """A window-stage assertion failed; never converted into PASS."""
 
 
+def is_content_comm(name: str) -> bool:
+    """True for a Firefox content-process leader's Linux `comm`.
+
+    `comm` is 15 bytes plus NUL.  The content leader is either `Web Content`
+    or, when Gecko selects the site-isolated remote type, the truncated
+    `Isolated Web Co`; both name the content security boundary.  Socket,
+    utility and worker threads do not match.
+    """
+    return "Content" in name or "Isolated Web Co" in name
+
+
 def file_sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -863,7 +874,12 @@ WINDOW_SANDBOX_MARKER = (b"MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled "
 WINDOW_PAGE_FALLBACK_MARKER = (b"MOZ-LAUNCH-SANDBOX content=disabled "
                                b"e10s=disabled gpu=disabled "
                                b"reason=page-render-fallback")
-WINDOW_SANDBOX_STATUS_CMD = "linux /disk/bin/sandbox-status 90"
+# Wait long enough for a slow first content-process launch.  The page stage
+# can lose the first tab child ("Failed to launch tab subprocess") and retry
+# after tens of seconds under KVM; the proof still requires the live leader,
+# it just does not turn an early scan into a failure.  The probe exits as soon
+# as a content leader is seen, so a normal run does not pay this timeout.
+WINDOW_SANDBOX_STATUS_CMD = "linux /disk/bin/sandbox-status 300"
 # Any broker denial naming the local page fixture is a hard FAIL: the page
 # gate must prove that the sandbox permits its only document read, not merely
 # that a content process exists.
@@ -1230,7 +1246,7 @@ def lifecycle_verdict(life: dict) -> list[str]:
     out = []
 
     def is_content(name: str) -> bool:
-        return "Content" in name
+        return is_content_comm(name)
 
     content_pids = sorted({
         e.get("pid") for e in life["exits"] if e.get("pid")
@@ -1329,7 +1345,7 @@ def lifecycle_content_pids(blob: bytes) -> list[dict]:
             to_m = re.search(r"(?:^|\s)to=([^=]*?)(?=\s+\w+=|\s*$)", line)
             if to_m:
                 name = to_m.group(1)
-        if "Content" not in name:
+        if not is_content_comm(name):
             continue
         # SANDBOX-PROC lines use the same `pid=`/`tgid=`/`name=` shape.
         pid = fields.get("pid")
@@ -1504,11 +1520,11 @@ def window_sandbox_proof(blob: bytes, status_out: bytes) -> dict:
     # the leader that installed the filter reports nnp=1.
     task_count = len(procs)
     content = [p for p in procs
-               if p["pid"] == p["tgid"] and "Content" in p["name"]]
+               if p["pid"] == p["tgid"] and is_content_comm(p["name"])]
     if not content:
         names = sorted({p["name"] for p in procs})
         raise Fail("sandbox: no Firefox content-process leader (tgid==pid, "
-                   f"name contains 'Content') in {names}:\n"
+                   f"name 'Web Content'/'Isolated Web Co') in {names}:\n"
                    + status_out.decode("utf-8", "replace")[-6000:])
     for p in content:
         if p["no_new_privs"] != 1:
@@ -2255,7 +2271,7 @@ def run_window_stage(image: str, timeout: float,
             blob += sandbox_out
         else:
             q.send(WINDOW_SANDBOX_STATUS_CMD)
-            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 150)
+            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 330)
         sandbox_out += q.read_until(SHELL_PROMPT, 30)
         serial += sandbox_out
         blob += sandbox_out

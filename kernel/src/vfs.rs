@@ -3657,6 +3657,27 @@ pub struct PageCacheStats {
 }
 
 static PC_LOCK: IrqSpinLock = IrqSpinLock::new();
+/// Reverse-map callback used to reclaim clean cache pages that are mapped by
+/// a user address space.  The VFS owns the cache metadata but not page tables,
+/// so eviction asks the address-space layer to clear the PTEs.  Registered by
+/// `linux::init`; zero on a boot with no Linux ABI address spaces.
+pub type PcUnmapper = unsafe fn(pages: &[u64]) -> u32;
+static PC_UNMAPPER: AtomicUsize = AtomicUsize::new(0);
+/// Largest reverse-map batch: 256 pages = 1 MiB of cache data per pass.  It
+/// bounds the callback's stack copy and the page-table scan, while still
+/// freeing enough entries that a full cache does not rescan for every fault.
+pub const PC_RECLAIM_BATCH: usize = 256;
+/// Retry bound for one fill: eight batches (8 MiB) of reclaim before giving
+/// up.  A round makes no progress when every mapped page is dirty or has no
+/// reverse-map entry, so the loop must terminate.
+const PC_RECLAIM_ROUNDS: u32 = 8;
+
+/// Install the address-space reverse-map callback.  Called once from
+/// `linux::init`, before any Linux task can map a cache page.
+pub fn set_pagecache_unmapper(f: PcUnmapper) {
+    PC_UNMAPPER.store(f as *const () as usize, Ordering::Release);
+}
+
 /// Runtime data-page bound, derived from usable RAM by
 /// [`pagecache_init_capacity`].  Starts at the historical 32 MiB floor so a
 /// page-cache use before VFS init cannot exceed the old behaviour.
@@ -3951,6 +3972,80 @@ unsafe fn pc_evict_locked() -> Option<u64> {
     None
 }
 
+/// Reclaim clean cache pages that are currently mapped by a user address
+/// space.  Returns the number of entries that became unreferenced.
+///
+/// `pc_evict_locked` deliberately refuses a page with `refs > 0`, and the
+/// cache cannot ask a process to stop using a page.  The address-space layer
+/// can: it walks the Linux VMAs, clears every PTE that names one of the
+/// offered physical pages, and calls `pagecache_put` for each mapping.  This
+/// is the reverse-map half of eviction and is why a cache full of mapped file
+/// pages can still admit a new page instead of failing a `MAP_SHARED` fault.
+///
+/// Only clean, non-removed entries are offered.  Dropping a clean mapping
+/// loses no data: the next fault re-reads the same `(mount, file, page)`
+/// identity through this cache.  Dirty pages stay pinned for their explicit
+/// msync/writeback path; removed pages are already on their way out.
+unsafe fn pc_reclaim_clean_mapped() -> usize {
+    let mut batch = [0u64; PC_RECLAIM_BATCH];
+    let mut n = 0usize;
+    {
+        let _g = PC_LOCK.lock();
+        let mut cur = PC_LRU_TAIL;
+        while cur != PC_LRU_NONE && n < PC_RECLAIM_BATCH {
+            let idx = cur as usize;
+            let prev = pc_lru_prev(idx);
+            let mut e = pc_get(idx);
+            if e.state == PC_LIVE
+                && e.refs != 0
+                && e.refs != u32::MAX
+                && e.flags & (PC_F_DIRTY | PC_F_REMOVED) == 0
+            {
+                // Pin the entry across the unlocked page-table scan; the
+                // mapping references may all drop while it runs.
+                e.refs += 1;
+                pc_put(idx, e);
+                batch[n] = e.pa;
+                n += 1;
+            }
+            cur = prev;
+        }
+    }
+    if n == 0 {
+        return 0;
+    }
+    let unmapper = PC_UNMAPPER.load(Ordering::Acquire);
+    if unmapper != 0 {
+        let f: PcUnmapper = core::mem::transmute(unmapper);
+        let _ = f(&batch[..n]);
+    }
+    let mut freed = 0usize;
+    {
+        let _g = PC_LOCK.lock();
+        for &pa in &batch[..n] {
+            if let Some(idx) = pc_find_pa(pa) {
+                let mut e = pc_get(idx);
+                if e.refs > 0 {
+                    e.refs -= 1;
+                }
+                if e.refs == 0 && e.flags & (PC_F_DIRTY | PC_F_REMOVED) == 0 {
+                    freed += 1;
+                }
+                pc_put(idx, e);
+            }
+        }
+    }
+    freed
+}
+
+/// Try to make room for a new cache page by unmapping clean mapped pages.
+/// Returns the number of entries that became evictable.  Dirty mapped pages
+/// are not reclaimed here: they stay pinned until their msync/writeback path
+/// clears `PC_F_DIRTY`.
+unsafe fn pc_reclaim_mapped() -> usize {
+    pc_reclaim_clean_mapped()
+}
+
 /// Insert a freshly filled page with `refs = 0`.  The caller has verified the
 /// mount generation after the (unlocked) read.  Returns `(slot, victim_pa)`.
 unsafe fn pc_insert_locked(
@@ -4102,31 +4197,47 @@ pub unsafe fn pagecache_get_page_sized(
     let pa = pc_read_backing(mount_id, mount_gen, file_id, page, file_size)?;
     let mut victim = None;
     let mut result = None;
-    {
-        let _g = PC_LOCK.lock();
-        if let (Some(slot), _) = pc_locate(mount_id, mount_gen, file_id, page) {
-            // A nested fill (or another task on the single CPU) won the race.
-            let mut e = pc_get(slot);
-            if e.refs != u32::MAX {
-                e.refs += 1;
-                PC_TICK = PC_TICK.wrapping_add(1);
-                e.tick = PC_TICK;
-                pc_put(slot, e);
-                pc_lru_touch(slot);
-                PC_HITS = PC_HITS.wrapping_add(1);
-                result = Some(e.pa);
-            }
-        } else {
-            match pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
-                Ok((slot, v)) => {
-                    victim = v;
-                    let mut e = pc_get(slot);
-                    e.refs = 1;
+    let mut rounds = 0u32;
+    loop {
+        let mut retry = false;
+        {
+            let _g = PC_LOCK.lock();
+            if let (Some(slot), _) = pc_locate(mount_id, mount_gen, file_id, page) {
+                // A nested fill (or another task on the single CPU) won the race.
+                let mut e = pc_get(slot);
+                if e.refs != u32::MAX {
+                    e.refs += 1;
+                    PC_TICK = PC_TICK.wrapping_add(1);
+                    e.tick = PC_TICK;
                     pc_put(slot, e);
-                    result = Some(pa);
+                    pc_lru_touch(slot);
+                    PC_HITS = PC_HITS.wrapping_add(1);
+                    result = Some(e.pa);
                 }
-                Err(()) => {}
+            } else {
+                match pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
+                    Ok((slot, v)) => {
+                        victim = v;
+                        let mut e = pc_get(slot);
+                        e.refs = 1;
+                        pc_put(slot, e);
+                        result = Some(pa);
+                    }
+                    Err(()) => {
+                        // No unreferenced victim: the cache may be full of
+                        // clean pages that are still mapped.  Reclaim a batch
+                        // through the address-space reverse map and retry.
+                        retry = true;
+                    }
+                }
             }
+        }
+        if result.is_some() || !retry || rounds >= PC_RECLAIM_ROUNDS {
+            break;
+        }
+        rounds += 1;
+        if pc_reclaim_mapped() == 0 {
+            break;
         }
     }
     if result != Some(pa) {

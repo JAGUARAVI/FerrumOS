@@ -529,6 +529,25 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
     result
 }
 
+/// PCID currently assigned to `pml4`, or 0 when the address space has no
+/// tagged context.  Reverse-map reclaim uses this to invalidate translations
+/// for a non-current address space: with PCID tagging enabled a plain
+/// `invlpg` clears only the current CR3 tag, so clearing a PTE in another
+/// process's page table would otherwise leave a stale translation in that
+/// process's TLB context.
+pub unsafe fn pcid_for(pml4: u64) -> u16 {
+    if !pcid_hw() || pml4 == 0 {
+        return 0;
+    }
+    let _g = PCID_LOCK.lock();
+    for s in PCID_SLOTS.iter() {
+        if s.refs != 0 && s.pml4 == pml4 {
+            return s.pcid;
+        }
+    }
+    0
+}
+
 /// Drop one reference; the last one retires the PCID and invalidates it so a
 /// later page-table page reuse cannot expose stale translations.  User
 /// address spaces are pinned to CPU 0, which is the CPU that ran them; the

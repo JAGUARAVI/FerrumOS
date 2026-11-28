@@ -2350,6 +2350,10 @@ pub fn init() {
     // The VFS AuthView capability projection must reflect the live Linux
     // thread sets, including a `capset` that dropped CAP_DAC_OVERRIDE.
     install_vfs_capability_provider();
+    // Let the bounded page cache reclaim clean file pages that a Linux task
+    // still has mapped.  Without a reverse map a cache full of mapped pages
+    // could not admit a new MAP_SHARED file page and the fault became SIGSEGV.
+    crate::vfs::set_pagecache_unmapper(pagecache_unmap_user_pages);
 }
 
 // ---------------------------------------------------------------------------
@@ -4958,6 +4962,68 @@ unsafe fn map_file_cache_page(
     }
     vmm::flush_page(va);
     true
+}
+
+/// Page-cache reverse-map reclaim callback installed by [`init`].
+///
+/// The VFS selects clean cache pages that are still mapped and therefore
+/// cannot evict them (`refs > 0`).  This walk clears every Linux user PTE that
+/// names one of those physical pages and drops the page-cache mapping
+/// reference through `pagecache_put`, which is what makes the entry evictable.
+/// Only file VMAs can carry `CACHE` leaves, so anonymous/memfd/uring VMAs are
+/// skipped.
+///
+/// Runs with the VFS page-cache lock released, but with interrupts disabled by
+/// `VMA_LOCK`.  Linux ring-3 tasks are BSP-pinned, so a non-current address
+/// space has no live TLB on another CPU; PCID tagging still requires an
+/// `invpcid_single` for that context before it is scheduled again.
+pub unsafe fn pagecache_unmap_user_pages(pages: &[u64]) -> u32 {
+    if pages.is_empty() || pages.len() > crate::vfs::PC_RECLAIM_BATCH {
+        return 0;
+    }
+    let mut sorted = [0u64; crate::vfs::PC_RECLAIM_BATCH];
+    sorted[..pages.len()].copy_from_slice(pages);
+    let set = &mut sorted[..pages.len()];
+    set.sort_unstable();
+    let current = cpu::read_cr3() & ADDR_MASK;
+    let mut unmapped = 0u32;
+    let _g = VMA_LOCK.lock();
+    for si in 0..VMA_SPACES.len() {
+        let pml4 = VMA_SPACES[si].pml4;
+        let mut space_unmapped = 0u32;
+        for vi in 0..VMA_SPACES[si].vmas.len() {
+            let v = VMA_SPACES[si].vmas[vi];
+            if v.kind != VMA_FILE {
+                continue;
+            }
+            let mut va = v.start;
+            while va < v.end {
+                if let Some(pte) = vmm::leaf_pte_ptr(pml4, va) {
+                    let e = *pte;
+                    if e & vmm::PRESENT != 0 && e & vmm::CACHE != 0 {
+                        let pa = e & ADDR_MASK;
+                        if set.binary_search(&pa).is_ok() {
+                            *pte = 0;
+                            if pml4 == current {
+                                vmm::flush_page(va);
+                            }
+                            crate::vfs::pagecache_put(pa);
+                            unmapped += 1;
+                            space_unmapped += 1;
+                        }
+                    }
+                }
+                va += 4096;
+            }
+        }
+        if space_unmapped != 0 && pml4 != current {
+            let pcid = vmm::pcid_for(pml4);
+            if pcid != 0 {
+                cpu::invpcid_single(pcid);
+            }
+        }
+    }
+    unmapped
 }
 
 /// Return a user leaf page to the PMM, honoring shared/COW ownership.
