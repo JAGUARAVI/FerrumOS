@@ -1,0 +1,7 @@
+{"bad": 38619, "bad_cert": "/tmp/ffx-repo/build/firefox-net-certs/bad.pem", "cert": "/tmp/ffx-repo/build/firefox-net-certs/server.pem", "event": "ready", "http": 35003, "https": 37135, "t": 1795888370.797}
+{"bytes": 1442, "event": "request", "path": "/window-net.html", "scheme": "http", "status": 200, "t": 1795888525.554}
+{"event": "request", "path": "/favicon.ico", "scheme": "http", "status": 404, "t": 1795888561.342}
+{"event": "request", "location": "https://10.0.2.2:37135/window-net.html", "path": "/redirect", "scheme": "http", "status": 302, "t": 1795888716.731}
+{"bytes": 1442, "event": "request", "path": "/window-net.html", "scheme": "https", "status": 200, "t": 1795888744.061}
+{"event": "request", "path": "/favicon.ico", "scheme": "https", "status": 404, "t": 1795888763.63}
+{"detail": "[SSL: SSLV3_ALERT_BAD_CERTIFICATE] ssl/tls alert bad certificate (_ssl.c:1082)", "error": "SSLError", "event": "tls_error", "scheme": "bad-https", "t": 1795888933.797}

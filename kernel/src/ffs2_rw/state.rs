@@ -12,6 +12,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ffs2_core::block::BlockDevice;
 use ffs2_core::btree::{self, TreeRoot};
@@ -152,6 +153,11 @@ fn cap(count: usize, max: usize) -> WResult<()> {
     }
     Ok(())
 }
+
+/// Last failed `validate_light` predicate, printed with a commit failure.
+pub static VALIDATE_SITE: AtomicU32 = AtomicU32::new(0);
+
+pub fn validate_site() -> u32 { VALIDATE_SITE.load(Ordering::Relaxed) }
 
 impl Writer {
     /// Load and strictly validate the writable state for a mounted volume.
@@ -723,19 +729,31 @@ impl Writer {
     }
 
     pub fn validate_light(&self) -> WResult<()> {
-        let root = self.inodes.get(&1).ok_or(WError::Corrupt)?;
+        let Some(root) = self.inodes.get(&1) else {
+            VALIDATE_SITE.store(1, Ordering::Relaxed);
+            return Err(WError::Corrupt);
+        };
         if !root.is_dir() {
+            VALIDATE_SITE.store(2, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
-        self.free.check()?;
-        self.pending_free.check()?;
+        if let Err(e) = self.free.check() {
+            VALIDATE_SITE.store(3, Ordering::Relaxed);
+            return Err(e);
+        }
+        if let Err(e) = self.pending_free.check() {
+            VALIDATE_SITE.store(4, Ordering::Relaxed);
+            return Err(e);
+        }
         // Cheap aggregate check that the derived run index stays in sync with
         // the per-block refcount map after every mutation.
         if self.ref_runs.block_count() != self.refs.len() as u64 {
+            VALIDATE_SITE.store(5, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
         for (_, inode) in &self.inodes {
             if inode.nlink == 0 {
+                VALIDATE_SITE.store(6, Ordering::Relaxed);
                 return Err(WError::Corrupt);
             }
         }
@@ -831,7 +849,7 @@ impl Writer {
     }
 
     pub fn alloc_meta_one(&mut self) -> WResult<u64> {
-        let block = self.free.alloc_run(1, AllocPolicy::BestFit)?;
+        let block = self.free.alloc_run(1, AllocPolicy::LargestFit)?;
         self.free_rev = self.free_rev.wrapping_add(1);
         self.refs_inc(block)?;
         Ok(block)
@@ -845,7 +863,7 @@ impl Writer {
             return Err(WError::NoSpace);
         }
         let mut out = Vec::with_capacity(n as usize);
-        if let Ok(start) = self.free.alloc_run(n, AllocPolicy::BestFit) {
+        if let Ok(start) = self.free.alloc_run(n, AllocPolicy::LargestFit) {
             self.free_rev = self.free_rev.wrapping_add(1);
             self.refs_inc_run(start, n)?;
             for i in 0..n {
@@ -859,6 +877,14 @@ impl Writer {
         Ok(out)
     }
 
+    /// Give back a reservation block that the final tree shape does not use.
+    /// It goes to `pending_free`, not the live map: the commit's free-tree
+    /// item list must include it, but the block must not be allocatable again
+    /// before this transaction publishes.  Returning it to the live map made
+    /// the free/refcount fixed point oscillate: a release created a singleton
+    /// extent, BestFit immediately reallocated that same block, and the
+    /// required node count ping-ponged until the 64-iteration budget failed a
+    /// valid Firefox profile write with `Corrupt`.
     pub fn release_meta(&mut self, block: u64) -> WResult<()> {
         if block >= self.backup_start() || block < LOW_RESERVED_BLOCKS {
             return Err(WError::Corrupt);
@@ -867,7 +893,7 @@ impl Writer {
         if count != 0 {
             return Err(WError::Corrupt);
         }
-        self.free.free_one(block);
+        self.pending_free.free_one(block);
         self.free_rev = self.free_rev.wrapping_add(1);
         Ok(())
     }
