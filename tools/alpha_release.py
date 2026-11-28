@@ -516,17 +516,30 @@ def build_sdk(dry_run: bool) -> str:
         else:
             shutil.copy2(src, dst)
     os.makedirs(os.path.join(stage, "build"))
-    for name in ("musl", "cxx", "libferrum.rlib", "libferrumc.a",
-                 "libferrumcxx.a"):
+    for name in ("libferrum.rlib", "libferrumc.a", "libferrumcxx.a"):
         src = os.path.join(SDK_DIR, "build", name)
         if not os.path.exists(src):
             shutil.rmtree(tmp, ignore_errors=True)
             die(f"missing SDK runtime {src}")
-        dst = os.path.join(stage, "build", name)
-        if os.path.isdir(src):
-            shutil.copytree(src, dst)
-        else:
-            shutil.copy2(src, dst)
+        shutil.copy2(src, os.path.join(stage, "build", name))
+    # Keep the installable musl/libc++ runtime only.  The source and object
+    # trees are host build intermediates (and build.log is 36 MiB of text);
+    # shipping them would bloat the asset without making it more usable.
+    for sub, names in (("musl", ("libc.a", "include")),
+                       ("cxx", ("libc++.a", "libc++abi.a", "libunwind.a",
+                                "include"))):
+        dst_dir = os.path.join(stage, "build", sub)
+        os.makedirs(dst_dir)
+        for name in names:
+            src = os.path.join(SDK_DIR, "build", sub, name)
+            if not os.path.exists(src):
+                shutil.rmtree(tmp, ignore_errors=True)
+                die(f"missing SDK runtime {src}")
+            dst = os.path.join(dst_dir, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
     with open(os.path.join(stage, "README.md"), "w") as f:
         f.write(
             "# FerrumOS native SDK\n\n"
