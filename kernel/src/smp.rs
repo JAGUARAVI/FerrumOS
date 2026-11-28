@@ -372,7 +372,7 @@ unsafe fn write_params(cr3: u64, rsp: u64, cpu: usize) {
     let p = (AP_TRAMP_BASE + AP_PARAM_OFF) as *mut u64;
     ptr::write_volatile(p, cr3);
     ptr::write_volatile(p.add(1), rsp);
-    ptr::write_volatile(p.add(2), ap_main as usize as u64);
+    ptr::write_volatile(p.add(2), ap_main as *const () as usize as u64);
     ptr::write_volatile(p.add(3), cpu as u64);
 }
 

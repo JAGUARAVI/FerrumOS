@@ -5143,12 +5143,30 @@ fn listener_enqueue(n: &mut NetState, listener: usize, child: usize) -> bool {
     true
 }
 
+/// Allocate a zeroed fixed-size ring on the heap without materialising the
+/// array on the stack first.
+///
+/// `Box::new([0u8; N])` builds the array as a stack temporary and then moves
+/// it into the allocation.  The receive ring is 96 KiB and the kernel task
+/// stack is 64 KiB (see `vmm::KSTACK_SLOT`), so the first socket operation
+/// that borrowed the ring walked `%rsp` through the guard page and triple
+/// faulted before the syscall could return.  `vec![0u8; N]` allocates and
+/// zeroes directly in the heap allocation; `into_boxed_slice` keeps that
+/// allocation and `try_into` only changes the length-typed pointer.
+fn box_zeroed<const N: usize>() -> Box<[u8; N]> {
+    let v = alloc::vec![0u8; N];
+    v.into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("box_zeroed length")
+}
+
 /// Borrow a socket's receive ring, boxing it on first use.  `Socket::empty()`
 /// must stay a `const fn` for the static table, so the 96 KiB ring is created
 /// lazily the first time a slot is actually used.
 fn rx_ring(s: &mut Socket) -> &mut [u8; SOCK_RX] {
     if s.rx.is_none() {
-        s.rx = Some(Box::new([0u8; SOCK_RX]));
+        s.rx = Some(box_zeroed::<SOCK_RX>());
     }
     s.rx.as_mut().unwrap()
 }
