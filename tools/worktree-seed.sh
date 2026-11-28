@@ -43,6 +43,12 @@ copy_tree build/tls
 copy_tree build/diskbin
 copy_tree ffs2/target
 copy_tree hostfs/target
+# `make` builds the native SDK samples into the userland stage, so a fresh
+# worktree without the SDK sysroot dies at [2/7] with
+# "sdk-samples: sysroot missing".  The sysroot is small; the build tree holds
+# the musl/libc++/Rust archives and saves a multi-minute rebuild.
+copy_tree tools/ferrum-sdk/sysroot
+copy_tree tools/ferrum-sdk/build
 
 if [ "$IMAGES" = 1 ]; then
     for rel in build/ffs2.img build/ferrum-bios.img build/ferrum-uefi.img build/efi-fat.img; do
