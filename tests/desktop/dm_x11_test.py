@@ -178,7 +178,9 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         sm.expect(s, b"GREETER-SUBMIT user=ferrum session=ferrum-x11", submit, 120)
         sm.expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit, 900)
         sm.expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=ferrum-x11", submit, 120)
-        sm.expect(s, b"FERRUM-SESSION-EXEC session=ferrum-x11", submit, 300)
+        # The launcher and the Xwayland/WM serial output share the console;
+        # accept the marker separately from the session's own start line.
+        sm.expect(s, b"FERRUM-SESSION-EXEC", submit, 300)
         sm.expect(s, b"SESSION-START id=ferrum-x11 ", submit, 300)
         sm.expect(s, b"SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0", submit, 900)
         sm.expect(s, b"X11-LAUNCH mode=xwayland", submit, 300)
