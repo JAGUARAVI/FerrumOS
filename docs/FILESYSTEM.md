@@ -390,9 +390,14 @@ to the full canonical rebuild, as does a change set over 64 Del/Put items or a n
 each commit, but the refcount list comes from a coalesced run index updated in O(log runs), the free list is
 a two-way merge of the live and pending-free maps, and each item list is cached by a mutation revision.
 The free/refcount reservation is iterated to a fixed point with a count-only `required_nodes`, so reserved
-and written node counts match, and `build_tree` encodes borrowed leaf items without per-leaf clones.  A
-block freed by the transaction is encoded in the new free tree but is not allocatable until the commit
-barrier returns, so it cannot overwrite a block still reachable from the previous generation.  Each commit
+and written node counts match, and `build_tree` encodes borrowed leaf items without per-leaf clones.  The
+reservation carves contiguous runs from the largest free extent and releases a contiguous tail in one
+batch, and unused reservation blocks enter `pending_free`; this keeps the free extent count stable across
+the fixed-point iteration at the 4 KiB leaf boundary.  The incremental checksum recompute extends and
+merges the dirty window range until the repacked tail ends before the next kept window, so a left-shifted
+window cannot absorb keys from the next published window.  A block freed by the transaction is encoded in
+the new free tree but is not allocatable until the commit barrier returns, so it cannot overwrite a block
+still reachable from the previous generation.  Each commit
 increments `generation` and `sequence`, sets `oldest_live_gen` to the oldest retained snapshot generation
 (or the new generation when no snapshot exists), and rewrites the root tree.  Data allocation leaves
 `metadata_reserve = clamp(total_blocks / 200, 128, 1024)` blocks free; metadata COW may consume it.  If the

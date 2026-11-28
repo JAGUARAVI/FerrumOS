@@ -69,14 +69,14 @@ The status is the measured state, not a completion claim.
 
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor; the XKB helper currently fails with ENOEXEC, so the WM gate is still red; gate `make test-x11` |
+| X11 | `x11-full` | **PASS** (`make test-x11`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes; lane merged |
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
 | libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`): native libpam ABI + six modules + greeter/PAM/logind/session/logout |
-| /proc, /sys, 47 ENOSYS | `abi47` | 338 live / 41 ENOSYS; the full proc/sys and real-syscall lane is active; `tests/linux/syscall_matrix.py --check` |
+| /proc, /sys, 47 ENOSYS | `abi47` | **merged `012900c4`**: 386-entry Linux table, 348 dispatched, 38 documented no-dispatch ENOSYS (`sys_ni_syscall`/config-out/new gaps) plus 14 handler-level ENOSYS; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI, DRM/X11 probes PASS |
 | GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
-| Hyprland/GNOME and DEs | `de-full` | Sway/GTK session + packages + input/pixels are **PASS** (`DE-SESSION: PASS`); real Hyprland/GNOME installability is active |
+| Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+red/yellow/white pixels on QEMU/KVM; the DE DM chooser path is still a blocker; real Hyprland/GNOME installability and the SDDM-class login-manager lane are active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
 | exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
 | NTFS | `ntfs-m1` | **PASS** on merged main (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); `make test-ntfs` |
@@ -107,13 +107,19 @@ probes.
   virtio-blk + FFS2 and BIOS + ATA paths.  A real non-headless Wayland
   `xdg_toplevel` and a local three-colour page inside that window are proven
   under QEMU TCG; the default stage remains `about:blank`.  The about:blank
-  window now runs the Linux content sandbox at level 3 (seccomp-bpf + broker;
-  live `Seccomp: 2`/`NoNewPrivs: 1`).  A network/HTTP page, guest NSS-open,
+  window runs the Linux content sandbox at level 3 (seccomp-bpf + broker;
+  live `Seccomp: 2`/`NoNewPrivs: 1`).  The three-stage network-window gate
+  passes with the FFS2 free/refcount/checksum fix (`6be4deee`, evidence
+  `tests/firefox/evidence-2026-11-28-net-reset/fix3/`): HTTP 200, a 302
+  redirect to the trusted HTTPS listener, a trusted HTTPS 200 and a
+  rejected-certificate page with no plaintext request on the bad listener;
+  exact titles, QMP pixels, sandboxed e10s content (`Seccomp: 2`/
+  `NoNewPrivs: 1`) and shell return are recorded.  Guest NSS-open,
   input/IME, e10s content paint (the local-page stage is an explicit
-  single-process fallback) and the GPU process are still blockers.  ATA
-  bus-master DMA removed the old PIO stall.  `gfxtest`
-  returned EOPNOTSUPP in earlier traces; the latest trace produced none, but
-  the failure is not proven fixed.
+  single-process fallback) and the GPU process remain blockers.  ATA
+  bus-master DMA removed the old PIO stall.  `gfxtest` returned EOPNOTSUPP
+  in earlier traces; the latest trace produced none, but the failure is not
+  proven fixed.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
   X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.  The native
@@ -143,13 +149,16 @@ probes.
 
 ## P2 — Linux ABI completion
 
-The 41 no-arm `ENOSYS` rows exclude the 14 named stub arms and subcommand-level
-gaps; the matrix is a dispatch contract, not semantic completeness.  The next
+The 38 no-dispatch `ENOSYS` rows exclude the 14 named handler-level ENOSYS
+arms and subcommand-level gaps; the matrix is a dispatch contract, not
+semantic completeness.  The audit found the 38 are Linux
+`sys_ni_syscall`/config-out cases or Linux 6.11-7.3 additions; the staged
+Firefox/Node/Python/Xwayland/Sway/GTK builds issued none of them.  The next
 correctness batch is `readv`/`writev` IOV_MAX (currently 16 in M1), real
 `getrusage`/`wait4` rusage and `statx` `AT_EMPTY_PATH`/`STATX_MNT_ID`, then
 mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
-The 41 remaining `ENOSYS` entries are the short list. Highest-value families:
+The 38 remaining no-dispatch `ENOSYS` entries are the short list. Highest-value families:
 
 - BPF, perf events, userfaultfd, protection keys, Landlock, fanotify, ptrace;
 - the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,

@@ -451,10 +451,34 @@ Published set (2026-11-25, `7c25d4e3`, xz -6): the base images are
 verified **8/8** hash entries.  The Firefox asset is far below the 2 GiB
 limit.
 
-### Planned `v0.1.2` asset set
+### Published `v0.1.2` (2026-11-28, `be11eac1`)
 
-The 0.1.2 release is not published until `tools/release_gate.py` passes every
-required row.  The asset set is:
+The GitHub pre-release is
+https://github.com/JAGUARAVI/my-own-os/releases/tag/v0.1.2.  `gh release
+download` plus `sha256sum -c` verified 9/9 listed hash entries (the tenth
+asset is `SHA256SUMS` itself).  Measured sizes and hashes:
+
+| Asset | Logical bytes | Measured bytes | SHA-256 (prefix) |
+|---|---:|---:|---|
+| `ferrum-0.1.2-bios.img.xz` | 536,870,912 | 27,742,004 | `5fcb22d2…` |
+| `ferrum-0.1.2-uefi.img.xz` | 536,870,912 | 27,742,004 | `5fcb22d2…` |
+| `ferrum-0.1.2-test-desktop-firefox.img.xz` | 2,147,483,648 | 140,217,228 | `9501febf…` |
+| `ferrum-0.1.2-packages.tar.xz` | n/a | 11,902,328 | `ad803943…` |
+| `ferrum-0.1.2-host-tools.tar.xz` | n/a | 561,400 | `7c88e9a6…` |
+| `ferrum-0.1.2-toolchain.tar.xz` | n/a | 238,558,432 | `fc18b90a…` |
+| `ferrum-0.1.2-sdk.tar.xz` | n/a | 961,652 | `f1dae4fe…` |
+
+The BIOS and UEFI assets share a hash by design.  Release-gate evidence:
+`make test` 36/36 BIOS + 36/36 UEFI, `make verify` 21/21 both, `make
+test-procsys` PASS, `make test-de` package install/reboot/Sway+GTK/QMP
+pixels PASS, and `make test-x11` PASS.  Known blockers at publish: the DE
+DM chooser path does not reach a mapped toplevel; GNOME Shell and Hyprland
+are blocker descriptors, not installable; the SDDM-class login-manager and
+in-guest GCC/LLVM lanes are active.  The FFS2 free/refcount/checksum fix
+and the Firefox network-window gate (`6be4deee`, `503ca1f5`) landed after
+this asset build.
+
+The asset set is:
 
 | Asset | Contents |
 |---|---|
