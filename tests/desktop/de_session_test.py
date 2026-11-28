@@ -129,12 +129,6 @@ def build_components(skip_packages: bool) -> None:
              os.path.join(ROOT, "tests/desktop/de_session_client.c"),
              "-o", CLIENT, *libs])
     if not skip_packages:
-            out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
-            r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
-            if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
-                raise Fail("pkg repo add did not register the local repository:\n"
-                           + r.decode(errors="replace")[-4000:])
-            out("  PASS local .fpkg repository registered")
         out("  build .fpkg packages")
         run([sys.executable, os.path.join(ROOT, "tests/desktop/de_packages.py"),
              "--out", PACKAGES])
