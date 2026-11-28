@@ -344,10 +344,14 @@ queued segments, 108-byte names and 200 descriptors per message; memfds are
 capped at 16 MiB each. The compositor wire layer accepts at most 16
 descriptors per receive and a 65,532-byte message.
 
-Native D-Bus (`user/dbus/`, `make test-dbus`) is a separate IPC service at
-`/run/dbus/system_bus_socket` with a broker, CLI, demo service and login1
-subset. It is **not** integrated with the compositor or desktop shell: no
-xdg-desktop-portal, session bus, logind handoff, activation or policy.
+Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`) is a
+separate IPC service at `/run/dbus/system_bus_socket` with a broker, CLI,
+login1 subset, notification service and `.service` activation. The real
+libdbus-1.so.3 client interoperates through the Linux ABI. It is **not**
+integrated with the compositor or desktop shell yet: no xdg-desktop-portal,
+separate session bus, logind handoff into the desktop, policy/mediation or
+notification toast UI. `org.ferrum.Notifications1.InvokeAction` is the
+explicit action trigger; there is no clickable panel integration.
 `svcd`/`svc` provide an independent service supervisor. See
 [USERLAND.md](USERLAND.md).
 

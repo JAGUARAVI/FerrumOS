@@ -6,10 +6,12 @@
 
 #![allow(dead_code)]
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::conn::Rx;
@@ -36,10 +38,22 @@ pub const RELEASE_NOT_OWNER: u32 = 3;
 
 const MAX_MATCHES: usize = 16;
 const MAX_OUT_QUEUE: usize = 64;
-const AUTH_TIMEOUT_MS: u64 = 10_000;
-const PARTIAL_TIMEOUT_MS: u64 = 30_000;
-const OUT_TIMEOUT_MS: u64 = 15_000;
+const AUTH_TIMEOUT_MS: u64 = 30_000;
+const PARTIAL_TIMEOUT_MS: u64 = 60_000;
+const OUT_TIMEOUT_MS: u64 = 60_000;
 const ACCEPT_BACKLOG: u32 = 16;
+const MAX_SERVICES: usize = 64;
+const MAX_PENDING: usize = 32;
+const ACTIVATION_TIMEOUT_MS: u64 = 120_000;
+// `/etc/dbus-1/system-services`-style overrides win over the vendor
+// directory, matching the usual system-bus search order.  On the shipped
+// image only the initrd `/usr/share` files exist; test images can override a
+// service with a binary on the persistent partition.
+const SERVICE_DIRS: [&[u8]; 3] = [
+    b"/disk/etc/dbus-1/services",
+    b"/usr/share/dbus-1/services",
+    b"/disk/usr/share/dbus-1/services",
+];
 
 const ERR_FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 const ERR_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
@@ -52,6 +66,11 @@ const ERR_SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
 const ERR_ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 const ERR_NOT_SUPPORTED: &str = "org.freedesktop.DBus.Error.NotSupported";
 const ERR_LIMITS: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+const ERR_UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+const ERR_PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
+const ERR_SPAWN_EXEC_FAILED: &str = "org.freedesktop.DBus.Error.Spawn.ExecFailed";
+const ERR_SPAWN_CHILD_EXITED: &str = "org.freedesktop.DBus.Error.Spawn.ChildExited";
+const ERR_TIMED_OUT: &str = "org.freedesktop.DBus.Error.TimedOut";
 
 struct FdSet {
     fds: Vec<i32>,
@@ -78,18 +97,23 @@ struct Rule {
     interface: Option<String>,
     member: Option<String>,
     path: Option<String>,
+    path_namespace: Option<String>,
     sender: Option<String>,
+    arg0: Option<String>,
 }
 
 struct Client {
     fd: i32,
     uid: u32,
+    pid: u32,
+    gid: u32,
     authed: bool,
     begun: bool,
     unix_fd: bool,
     helloed: bool,
     unique: Option<String>,
     auth_buf: Vec<u8>,
+    auth_waiting_uid: bool,
     rx: Rx,
     out: VecDeque<Out>,
     auth_deadline: u64,
@@ -98,6 +122,25 @@ struct Client {
     close_after_out: bool,
     close_reason: &'static str,
     matches: Vec<Rule>,
+}
+
+struct ServiceEntry {
+    name: String,
+    exec: String,
+    source: String,
+}
+
+struct PendingCall {
+    src: usize,
+    dest: String,
+    msg: Message,
+    since: u64,
+}
+
+struct Activation {
+    name: String,
+    pid: i32,
+    since: u64,
 }
 
 impl Drop for Client {
@@ -122,8 +165,13 @@ pub struct Options {
 
 pub struct Server {
     listener: i32,
+    address: Vec<u8>,
     clients: Vec<Option<Client>>,
     names: Vec<NameEntry>,
+    services: Vec<ServiceEntry>,
+    pending: Vec<PendingCall>,
+    activating: Vec<Activation>,
+    activation_env: Vec<(String, String)>,
     next_unique: u32,
     bus_serial: u32,
     machine_id: String,
@@ -132,6 +180,8 @@ pub struct Server {
     shutdown_deadline: u64,
     accepted_total: u64,
     rejected_total: u64,
+    activated_total: u64,
+    activation_failed_total: u64,
 }
 
 impl Drop for Server {
@@ -180,7 +230,9 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
         interface: None,
         member: None,
         path: None,
+        path_namespace: None,
         sender: None,
+        arg0: None,
     };
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -244,17 +296,30 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
             return Err("invalid match value");
         }
         let slot = match key {
-            "type" => &mut rule.kind,
-            "interface" => &mut rule.interface,
-            "member" => &mut rule.member,
-            "path" => &mut rule.path,
-            "sender" => &mut rule.sender,
+            "type" => Some(&mut rule.kind),
+            "interface" => Some(&mut rule.interface),
+            "member" => Some(&mut rule.member),
+            "path" => Some(&mut rule.path),
+            "path_namespace" => Some(&mut rule.path_namespace),
+            "sender" => Some(&mut rule.sender),
+            "arg0" => Some(&mut rule.arg0),
+            // Accepted and ignored: this broker delivers every broadcast
+            // signal to connections whose rules match, so there is no
+            // separate eavesdrop permission model yet.
+            "eavesdrop" => {
+                if value != "true" && value != "false" {
+                    return Err("eavesdrop must be true or false");
+                }
+                None
+            }
             _ => return Err("unsupported match rule key"),
         };
-        if slot.is_some() {
-            return Err("duplicate match rule key");
+        if let Some(slot) = slot {
+            if slot.is_some() {
+                return Err("duplicate match rule key");
+            }
+            *slot = Some(value);
         }
-        *slot = Some(value);
         while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
             i += 1;
         }
@@ -273,6 +338,117 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
     Ok(rule)
 }
 
+/// First body argument when it is a string/object path, for `arg0` match
+/// rules.  A malformed body simply cannot satisfy an arg0 rule.
+fn signal_arg0(msg: &Message) -> Option<String> {
+    let first = msg.signature.as_bytes().first().copied()?;
+    if first != b's' && first != b'o' {
+        return None;
+    }
+    let vals = msg.values().ok()?;
+    vals.first()
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Parse a D-Bus `.service` file.  Only the two keys the bus needs are read;
+/// `User=`/`SystemdService=` are ignored because this broker has no user
+/// switching or systemd unit manager.
+fn parse_service_file(data: &[u8]) -> Option<(String, String)> {
+    let text = core::str::from_utf8(data).ok()?;
+    let mut section = "";
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    for raw in text.lines() {
+        let line = os::trim_ascii(raw.as_bytes());
+        if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+            continue;
+        }
+        if line[0] == b'[' && line[line.len() - 1] == b']' {
+            section = core::str::from_utf8(&line[1..line.len() - 1]).unwrap_or("");
+            continue;
+        }
+        if section != "D-BUS Service" {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let key = os::trim_ascii(&line[..eq]);
+        let val = os::trim_ascii(&line[eq + 1..]);
+        let Ok(val) = core::str::from_utf8(val) else {
+            continue;
+        };
+        match key {
+            b"Name" => name = Some(val.to_string()),
+            b"Exec" => exec = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    Some((name?, exec?))
+}
+
+/// Split an `Exec=` command line into argv.  This is deliberately not a
+/// shell: whitespace separates words, single/double quotes group, and a
+/// backslash escapes the next byte.  No expansion, redirection or pipes.
+fn split_command(exec: &str) -> Vec<String> {
+    let bytes = exec.as_bytes();
+    let mut out = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut quote: u8 = 0;
+    let mut any = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            } else if b == b'\\' && i < bytes.len() {
+                cur.push(bytes[i]);
+                i += 1;
+            } else {
+                cur.push(b);
+            }
+            any = true;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = b;
+                any = true;
+            }
+            b'\\' if i < bytes.len() => {
+                cur.push(bytes[i]);
+                i += 1;
+                any = true;
+            }
+            b' ' | b'\t' => {
+                if any {
+                    if let Ok(s) = core::str::from_utf8(&cur) {
+                        out.push(s.to_string());
+                    }
+                    cur.clear();
+                    any = false;
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+            }
+            _ => {
+                cur.push(b);
+                any = true;
+            }
+        }
+    }
+    if any {
+        if let Ok(s) = core::str::from_utf8(&cur) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 impl Server {
     pub fn new(opts: &Options) -> Result<Server, i32> {
         let listener = os::bind_listen(&opts.address, ACCEPT_BACKLOG)?;
@@ -280,10 +456,15 @@ impl Server {
         for _ in 0..opts.max_clients.max(1) {
             clients.push(None);
         }
-        Ok(Server {
+        let mut server = Server {
             listener,
+            address: opts.address.clone(),
             clients,
             names: Vec::new(),
+            services: Vec::new(),
+            pending: Vec::new(),
+            activating: Vec::new(),
+            activation_env: Vec::new(),
             next_unique: 0,
             bus_serial: 1,
             machine_id: opts.machine_id.clone(),
@@ -292,7 +473,11 @@ impl Server {
             shutdown_deadline: 0,
             accepted_total: 0,
             rejected_total: 0,
-        })
+            activated_total: 0,
+            activation_failed_total: 0,
+        };
+        server.load_services();
+        Ok(server)
     }
 
     pub fn address_len(&self) -> usize {
@@ -407,14 +592,41 @@ impl Server {
             fd_count: fds.len(),
         }) {
             Ok(d) => d,
-            Err(_) => return false,
+            Err(e) => {
+                self.log(core::format_args!(
+                    "DBUSD-BUILD-FAIL kind=return reply={} err={}",
+                    reply_serial, e
+                ));
+                return false;
+            }
         };
+        if self.verbose {
+            let mut hex = String::new();
+            for b in data.iter().take(96) {
+                hex.push_str(&format!("{:02x}", b));
+            }
+            self.log(core::format_args!(
+                "DBUSD-SEND-RETURN serial={} reply={} dest={} len={} hex={}",
+                serial,
+                reply_serial,
+                dest,
+                data.len(),
+                hex
+            ));
+        }
         let fds = if fds.is_empty() {
             None
         } else {
             Some(Rc::new(FdSet { fds }))
         };
-        self.enqueue(id, data, fds)
+        let ok = self.enqueue(id, data, fds);
+        if !ok {
+            self.log(core::format_args!(
+                "DBUSD-ENQUEUE-FAIL kind=return reply={}",
+                reply_serial
+            ));
+        }
+        ok
     }
 
     fn bus_error(&mut self, id: usize, reply_serial: u32, name: &str, text: &str) -> bool {
@@ -529,7 +741,16 @@ impl Server {
             })
             .collect();
         for id in recipients {
-            if !self.rule_matches(id, BUS_NAME, None, BUS_PATH, BUS_IFACE, "NameOwnerChanged", "signal") {
+            if !self.rule_matches(
+                id,
+                BUS_NAME,
+                None,
+                BUS_PATH,
+                BUS_IFACE,
+                "NameOwnerChanged",
+                "signal",
+                Some(name),
+            ) {
                 continue;
             }
             let serial = self.serial();
@@ -564,6 +785,7 @@ impl Server {
         iface: &str,
         member: &str,
         kind: &str,
+        arg0: Option<&str>,
     ) -> bool {
         let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
             return false;
@@ -587,6 +809,20 @@ impl Server {
             if let Some(v) = &r.path {
                 if v != path {
                     continue;
+                }
+            }
+            if let Some(ns) = &r.path_namespace {
+                let ok = path == ns
+                    || (path.starts_with(ns.as_str())
+                        && path.as_bytes().get(ns.len()) == Some(&b'/'));
+                if !ok {
+                    continue;
+                }
+            }
+            if let Some(v) = &r.arg0 {
+                match arg0 {
+                    Some(a) if a == v => {}
+                    _ => continue,
                 }
             }
             if let Some(v) = &r.sender {
@@ -639,6 +875,7 @@ impl Server {
                 self.name_lost(old, name);
                 self.name_acquired(id, name);
                 self.signal_owner_changed(name, &old_unique, &new_unique);
+                self.deliver_pending(name);
                 return REQUEST_PRIMARY_OWNER;
             }
             if flags & NAME_FLAG_DO_NOT_QUEUE != 0 {
@@ -658,6 +895,7 @@ impl Server {
         });
         self.name_acquired(id, name);
         self.signal_owner_changed(name, "", &unique);
+        self.deliver_pending(name);
         REQUEST_PRIMARY_OWNER
     }
 
@@ -787,23 +1025,53 @@ impl Server {
         if line == b"CANCEL" {
             c.authed = false;
             c.unix_fd = false;
+            c.auth_waiting_uid = false;
             let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
             return true;
         }
-        if line == b"AUTH" || line == b"AUTH EXTERNAL" {
+        if c.auth_waiting_uid {
+            c.auth_waiting_uid = false;
+            if let Some(rest) = line.strip_prefix(b"DATA ") {
+                let hex = os::trim_ascii(rest);
+                match os::decode_external_uid(hex) {
+                    Some(uid) if c.pid == 0 || c.uid == uid => {
+                        c.uid = uid;
+                        c.authed = true;
+                        let ok = format!("OK {}\r\n", machine);
+                        let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
+                    }
+                    _ => {
+                        let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+                    }
+                }
+            } else {
+                let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+            }
+            return true;
+        }
+        if line == b"AUTH" {
             let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+            return true;
+        }
+        if line == b"AUTH EXTERNAL" {
+            // The initial response may be omitted; ask for it with DATA.
+            c.auth_waiting_uid = true;
+            let _ = os::send_once(c.fd, b"DATA\r\n", &[]);
             return true;
         }
         if let Some(rest) = line.strip_prefix(b"AUTH EXTERNAL ") {
             let hex = os::trim_ascii(rest);
-            let Some(uid) = os::parse_hex_u32(hex) else {
-                let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
-                return true;
-            };
-            c.uid = uid;
-            c.authed = true;
-            let ok = format!("OK {}\r\n", machine);
-            let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
+            match os::decode_external_uid(hex) {
+                Some(uid) if c.pid == 0 || c.uid == uid => {
+                    c.uid = uid;
+                    c.authed = true;
+                    let ok = format!("OK {}\r\n", machine);
+                    let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
+                }
+                _ => {
+                    let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+                }
+            }
             return true;
         }
         if line.starts_with(b"AUTH ") {
@@ -1094,6 +1362,7 @@ impl Server {
                     &[Value::String(name.clone())],
                 );
                 self.name_acquired(id, &name);
+                self.signal_owner_changed(&name, "", &name);
             }
             (BUS_IFACE, "RequestName") => {
                 if vals.len() != 2 {
@@ -1167,7 +1436,12 @@ impl Server {
                 self.bus_return(id, msg.serial, "as", &[Value::Array(arr)]);
             }
             (BUS_IFACE, "ListActivatableNames") => {
-                self.bus_return(id, msg.serial, "as", &[Value::Array(Vec::new())]);
+                let mut names: Vec<String> =
+                    self.services.iter().map(|s| s.name.clone()).collect();
+                names.sort();
+                names.dedup();
+                let arr: Vec<Value> = names.into_iter().map(Value::String).collect();
+                self.bus_return(id, msg.serial, "as", &[Value::Array(arr)]);
             }
             (BUS_IFACE, "GetNameOwner") => {
                 if vals.len() != 1 {
@@ -1334,11 +1608,220 @@ impl Server {
                 };
                 self.bus_return(id, msg.serial, "u", &[Value::U32(uid)]);
             }
+            (BUS_IFACE, "GetConnectionUnixProcessID") => {
+                let Some(name) = vals.first().and_then(Value::as_str) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "GetConnectionUnixProcessID(s)");
+                    return;
+                };
+                let pid = if name == BUS_NAME {
+                    crate::getpid() as u32
+                } else {
+                    match self.lookup(name) {
+                        Some(t) => self
+                            .clients
+                            .get(t)
+                            .and_then(|c| c.as_ref())
+                            .map(|c| c.pid)
+                            .unwrap_or(0),
+                        None => {
+                            self.error_for(id, &msg, ERR_NAME_HAS_NO_OWNER, "name has no owner");
+                            return;
+                        }
+                    }
+                };
+                self.bus_return(id, msg.serial, "u", &[Value::U32(pid)]);
+            }
+            (BUS_IFACE, "GetConnectionCredentials") => {
+                let Some(name) = vals.first().and_then(Value::as_str) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "GetConnectionCredentials(s)");
+                    return;
+                };
+                let target = if name == BUS_NAME {
+                    None
+                } else {
+                    match self.lookup(name) {
+                        Some(t) => Some(t),
+                        None => {
+                            self.error_for(id, &msg, ERR_NAME_HAS_NO_OWNER, "name has no owner");
+                            return;
+                        }
+                    }
+                };
+                let (uid, pid, gid) = match target {
+                    Some(t) => self
+                        .clients
+                        .get(t)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| (c.uid, c.pid, c.gid))
+                        .unwrap_or((0, 0, 0)),
+                    None => (0, crate::getpid() as u32, 0),
+                };
+                let entries = vec![
+                    Value::Struct(vec![
+                        Value::String("UnixUserID".to_string()),
+                        Value::Variant("u".to_string(), Box::new(Value::U32(uid))),
+                    ]),
+                    Value::Struct(vec![
+                        Value::String("UnixGroupIDs".to_string()),
+                        Value::Variant(
+                            "au".to_string(),
+                            Box::new(Value::Array(vec![Value::U32(gid)])),
+                        ),
+                    ]),
+                    Value::Struct(vec![
+                        Value::String("ProcessID".to_string()),
+                        Value::Variant("u".to_string(), Box::new(Value::U32(pid))),
+                    ]),
+                ];
+                self.bus_return(id, msg.serial, "a{sv}", &[Value::Array(entries)]);
+            }
             (BUS_IFACE, "StartServiceByName") => {
-                self.error_for(id, &msg, ERR_SERVICE_UNKNOWN, "service activation is not implemented");
+                if vals.len() != 2 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "StartServiceByName(su)");
+                    return;
+                }
+                let Some(name) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                    return;
+                };
+                if vals[1].as_u32().is_none() {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "flags must be u32");
+                    return;
+                }
+                let name = name.to_string();
+                if self.lookup(&name).is_some() {
+                    self.bus_return(id, msg.serial, "u", &[Value::U32(1)]);
+                    return;
+                }
+                match self.start_service(&name) {
+                    Ok(result) => {
+                        self.bus_return(id, msg.serial, "u", &[Value::U32(result)]);
+                    }
+                    Err(_) => {
+                        self.error_for(
+                            id,
+                            &msg,
+                            ERR_SERVICE_UNKNOWN,
+                            "the name is not activatable",
+                        );
+                    }
+                }
             }
             (BUS_IFACE, "UpdateActivationEnvironment") => {
-                self.error_for(id, &msg, ERR_NOT_SUPPORTED, "activation is not implemented");
+                if vals.len() != 1 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "UpdateActivationEnvironment(a{ss})");
+                    return;
+                }
+                let Value::Array(items) = &vals[0] else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "expected a{ss}");
+                    return;
+                };
+                let mut added = 0usize;
+                for item in items {
+                    let Value::Struct(pair) = item else { continue };
+                    if pair.len() != 2 {
+                        continue;
+                    }
+                    let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) else {
+                        continue;
+                    };
+                    if k.is_empty()
+                        || k.len() > 128
+                        || v.len() > 1024
+                        || k.as_bytes().contains(&b'=')
+                        || k.as_bytes().contains(&0)
+                        || v.as_bytes().contains(&0)
+                    {
+                        self.error_for(id, &msg, ERR_INVALID_ARGS, "invalid environment entry");
+                        return;
+                    }
+                    if self.activation_env.len() >= 32
+                        && !self.activation_env.iter().any(|(ek, _)| ek == k)
+                    {
+                        self.error_for(id, &msg, ERR_LIMITS, "too many activation variables");
+                        return;
+                    }
+                    if let Some(slot) = self.activation_env.iter_mut().find(|(ek, _)| ek == k) {
+                        slot.1 = v.to_string();
+                    } else {
+                        self.activation_env.push((k.to_string(), v.to_string()));
+                    }
+                    added += 1;
+                }
+                self.log(core::format_args!(
+                    "DBUSD-ACTIVATION-ENV client={} entries={}",
+                    id, added
+                ));
+                self.bus_return(id, msg.serial, "", &[]);
+            }
+            ("org.freedesktop.DBus.Properties", "Get") => {
+                if vals.len() != 2 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "Properties.Get(ss)");
+                    return;
+                }
+                let (Some(iface), Some(prop)) = (vals[0].as_str(), vals[1].as_str()) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "interface/property must be strings");
+                    return;
+                };
+                if iface != BUS_IFACE {
+                    self.error_for(id, &msg, ERR_UNKNOWN_INTERFACE, "unknown bus interface");
+                    return;
+                }
+                match prop {
+                    "Features" | "Interfaces" => {
+                        self.bus_return(
+                            id,
+                            msg.serial,
+                            "v",
+                            &[Value::Variant(
+                                "as".to_string(),
+                                Box::new(Value::Array(Vec::new())),
+                            )],
+                        );
+                    }
+                    _ => {
+                        self.error_for(id, &msg, ERR_UNKNOWN_PROPERTY, "unknown bus property");
+                    }
+                }
+            }
+            ("org.freedesktop.DBus.Properties", "GetAll") => {
+                if vals.len() != 1 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "Properties.GetAll(s)");
+                    return;
+                }
+                let Some(iface) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "interface must be a string");
+                    return;
+                };
+                if iface != BUS_IFACE {
+                    self.error_for(id, &msg, ERR_UNKNOWN_INTERFACE, "unknown bus interface");
+                    return;
+                }
+                let entries = vec![
+                    Value::Struct(vec![
+                        Value::String("Features".to_string()),
+                        Value::Variant(
+                            "as".to_string(),
+                            Box::new(Value::Array(Vec::new())),
+                        ),
+                    ]),
+                    Value::Struct(vec![
+                        Value::String("Interfaces".to_string()),
+                        Value::Variant(
+                            "as".to_string(),
+                            Box::new(Value::Array(Vec::new())),
+                        ),
+                    ]),
+                ];
+                self.bus_return(id, msg.serial, "a{sv}", &[Value::Array(entries)]);
+            }
+            ("org.freedesktop.DBus.Properties", "Set") => {
+                self.error_for(
+                    id,
+                    &msg,
+                    ERR_PROPERTY_READ_ONLY,
+                    "the bus exposes read-only properties",
+                );
             }
             ("org.freedesktop.DBus.Peer", "Ping") => {
                 self.bus_return(id, msg.serial, "", &[]);
@@ -1387,21 +1870,7 @@ impl Server {
         }
     }
 
-    fn route_call(&mut self, src: usize, mut msg: Message) {
-        let dest = msg.destination.clone().unwrap_or_default();
-        if dest == BUS_NAME {
-            self.handle_bus_call(src, msg);
-            return;
-        }
-        let Some(target) = self.lookup(&dest) else {
-            self.error_for(
-                src,
-                &msg,
-                ERR_SERVICE_UNKNOWN,
-                "the name has no owner and activation is disabled",
-            );
-            return;
-        };
+    fn forward_call(&mut self, src: usize, target: usize, mut msg: Message) -> bool {
         if msg.fd_count > 0 {
             let negotiated = self
                 .clients
@@ -1416,16 +1885,16 @@ impl Server {
                     ERR_INVALID_ARGS,
                     "destination did not negotiate UNIX_FD",
                 );
-                return;
+                return false;
             }
         }
         let sender = match self.unique_of(src) {
             Some(s) => s.to_string(),
-            None => return,
+            None => return false,
         };
         let target_unique = match self.unique_of(target) {
             Some(s) => s.to_string(),
-            None => return,
+            None => return false,
         };
         let fds = msg.take_fds();
         let fdset = if fds.is_empty() {
@@ -1451,10 +1920,10 @@ impl Server {
             Ok(d) => d,
             Err(e) => {
                 self.error_for(src, &msg, ERR_FAILED, e.text);
-                return;
+                return false;
             }
         };
-        self.enqueue(target, data, fdset);
+        let ok = self.enqueue(target, data, fdset);
         if self.verbose {
             self.log(core::format_args!(
                 "DBUSD-ROUTE call {} -> {} member={}",
@@ -1463,6 +1932,44 @@ impl Server {
                 msg.member.as_deref().unwrap_or("-")
             ));
         }
+        ok
+    }
+
+    fn route_call(&mut self, src: usize, msg: Message) {
+        let dest = msg.destination.clone().unwrap_or_default();
+        if dest == BUS_NAME {
+            self.handle_bus_call(src, msg);
+            return;
+        }
+        if let Some(target) = self.lookup(&dest) {
+            self.forward_call(src, target, msg);
+            return;
+        }
+        if !is_unique_name(&dest) && self.find_service(&dest).is_some() {
+            if self.pending.len() >= MAX_PENDING {
+                self.error_for(src, &msg, ERR_LIMITS, "too many pending activation calls");
+                return;
+            }
+            if !self.is_activating(&dest) {
+                if let Err(text) = self.start_service(&dest) {
+                    self.error_for(src, &msg, ERR_SPAWN_EXEC_FAILED, text);
+                    return;
+                }
+            }
+            self.pending.push(PendingCall {
+                src,
+                dest,
+                msg,
+                since: os::now_ms(),
+            });
+            return;
+        }
+        self.error_for(
+            src,
+            &msg,
+            ERR_SERVICE_UNKNOWN,
+            "the name has no owner and no .service file",
+        );
     }
 
     fn route_reply(&mut self, src: usize, mut msg: Message) {
@@ -1580,6 +2087,7 @@ impl Server {
             self.enqueue(target, data, fdset);
             return;
         }
+        let arg0 = signal_arg0(&msg);
         let recipients: Vec<usize> = (0..self.clients.len())
             .filter(|i| {
                 self.clients
@@ -1599,6 +2107,7 @@ impl Server {
                 &iface,
                 &member,
                 "signal",
+                arg0.as_deref(),
             ) {
                 continue;
             }
@@ -1729,15 +2238,23 @@ impl Server {
                         continue;
                     };
                     let now = os::now_ms();
+                    let cred = os::peercred(fd);
+                    let (pid, uid, gid) = match cred {
+                        Some(c) => (c.pid, c.uid, c.gid),
+                        None => (0, 0, 0),
+                    };
                     self.clients[slot] = Some(Client {
                         fd,
-                        uid: 0,
+                        uid,
+                        pid,
+                        gid,
                         authed: false,
                         begun: false,
                         unix_fd: false,
                         helloed: false,
                         unique: None,
                         auth_buf: Vec::new(),
+                        auth_waiting_uid: false,
                         rx: Rx::new(),
                         out: VecDeque::new(),
                         auth_deadline: now.saturating_add(AUTH_TIMEOUT_MS),
@@ -1756,6 +2273,201 @@ impl Server {
                 Ok(None) => break,
                 Err(_) => break,
             }
+        }
+    }
+
+    fn load_services(&mut self) {
+        for dir in SERVICE_DIRS {
+            for name in os::list_files(dir, 64) {
+                if !name.ends_with(b".service") {
+                    continue;
+                }
+                let mut path = dir.to_vec();
+                path.push(b'/');
+                path.extend_from_slice(&name);
+                let Ok(data) = os::read_file(&path, 8192) else {
+                    continue;
+                };
+                let Some((svc_name, exec)) = parse_service_file(&data) else {
+                    self.log(core::format_args!(
+                        "DBUSD-SERVICE-IGNORE path={} reason=missing Name/Exec",
+                        core::str::from_utf8(&path).unwrap_or("?")
+                    ));
+                    continue;
+                };
+                if !valid_well_known(&svc_name) {
+                    continue;
+                }
+                if self.services.iter().any(|s| s.name == svc_name) {
+                    continue;
+                }
+                if self.services.len() >= MAX_SERVICES {
+                    break;
+                }
+                let source = core::str::from_utf8(&path).unwrap_or("?").to_string();
+                self.log(core::format_args!(
+                    "DBUSD-SERVICE name={} exec={} source={}",
+                    svc_name,
+                    exec,
+                    source
+                ));
+                self.services.push(ServiceEntry {
+                    name: svc_name,
+                    exec,
+                    source,
+                });
+            }
+        }
+    }
+
+    fn find_service(&self, name: &str) -> Option<&ServiceEntry> {
+        self.services.iter().find(|s| s.name == name)
+    }
+
+    fn is_activating(&self, name: &str) -> bool {
+        self.activating.iter().any(|a| a.name == name)
+    }
+
+    fn activation_address(&self) -> String {
+        let p = core::str::from_utf8(&self.address).unwrap_or("/run/dbus/system_bus_socket");
+        format!("unix:path={}", p)
+    }
+
+    /// Start the `.service` program for `name`.  Returns 1 when an activation
+    /// is already in flight and 2 when a new child was spawned.
+    fn start_service(&mut self, name: &str) -> Result<u32, &'static str> {
+        if self.is_activating(name) {
+            return Ok(1);
+        }
+        let Some(svc) = self.find_service(name) else {
+            return Err("not activatable");
+        };
+        let exec = svc.exec.clone();
+        let source = svc.source.clone();
+        let mut argv = split_command(&exec);
+        if argv.is_empty() {
+            return Err("empty Exec");
+        }
+        let path = argv.remove(0);
+        let mut full_argv: Vec<String> = Vec::new();
+        full_argv.push(path.clone());
+        full_argv.extend(argv);
+        let addr = self.activation_address();
+        let mut env: Vec<String> = Vec::new();
+        env.push("PATH=/bin:/disk/bin".to_string());
+        env.push(format!("DBUS_STARTER_ADDRESS={}", addr));
+        env.push("DBUS_STARTER_BUS_TYPE=system".to_string());
+        env.push("HOME=/root".to_string());
+        for (k, v) in &self.activation_env {
+            env.push(format!("{}={}", k, v));
+        }
+        let av: Vec<&str> = full_argv.iter().map(|s| s.as_str()).collect();
+        let ev: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
+        match os::spawn_env(&path, &av, &ev) {
+            Ok(pid) => {
+                self.activated_total = self.activated_total.saturating_add(1);
+                self.log(core::format_args!(
+                    "DBUSD-ACTIVATE name={} pid={} exec={} source={}",
+                    name, pid, exec, source
+                ));
+                self.activating.push(Activation {
+                    name: name.to_string(),
+                    pid,
+                    since: os::now_ms(),
+                });
+                Ok(2)
+            }
+            Err(e) => {
+                self.activation_failed_total = self.activation_failed_total.saturating_add(1);
+                self.log(core::format_args!(
+                    "DBUSD-ACTIVATE-FAIL name={} errno={} exec={}",
+                    name,
+                    e,
+                    exec
+                ));
+                Err("spawn failed")
+            }
+        }
+    }
+
+    fn fail_pending(&mut self, name: &str, error: &str, text: &str) {
+        let pending = core::mem::take(&mut self.pending);
+        let mut keep = Vec::new();
+        for p in pending {
+            if p.dest == name {
+                self.error_for(p.src, &p.msg, error, text);
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+    }
+
+    fn deliver_pending(&mut self, name: &str) {
+        let Some(target) = self.lookup(name) else { return };
+        let pending = core::mem::take(&mut self.pending);
+        let mut keep = Vec::new();
+        let mut delivered = 0usize;
+        for p in pending {
+            if p.dest == name {
+                if self.forward_call(p.src, target, p.msg) {
+                    delivered += 1;
+                }
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+        if delivered > 0 {
+            self.log(core::format_args!(
+                "DBUSD-ACTIVATION-DELIVER name={} calls={}",
+                name, delivered
+            ));
+        }
+    }
+
+    fn check_activations(&mut self, now: u64) {
+        let mut i = 0usize;
+        while i < self.activating.len() {
+            let pid = self.activating[i].pid;
+            let name = self.activating[i].name.clone();
+            let since = self.activating[i].since;
+            let mut status: u32 = 0;
+            let r = crate::wait_status(pid as usize, crate::WNOHANG, &mut status);
+            let owned = self.lookup(&name).is_some();
+            if r == pid as isize {
+                self.activating.remove(i);
+                if !owned {
+                    self.activation_failed_total =
+                        self.activation_failed_total.saturating_add(1);
+                    self.log(core::format_args!(
+                        "DBUSD-ACTIVATE-EXIT name={} pid={} status={:#x}",
+                        name, pid, status
+                    ));
+                    self.fail_pending(
+                        &name,
+                        ERR_SPAWN_CHILD_EXITED,
+                        "the activated service exited before owning its name",
+                    );
+                }
+                continue;
+            }
+            if !owned && now.saturating_sub(since) > ACTIVATION_TIMEOUT_MS {
+                let _ = crate::kill_sig(pid, 15);
+                self.activating.remove(i);
+                self.activation_failed_total = self.activation_failed_total.saturating_add(1);
+                self.log(core::format_args!(
+                    "DBUSD-ACTIVATE-TIMEOUT name={} pid={}",
+                    name, pid
+                ));
+                self.fail_pending(
+                    &name,
+                    ERR_TIMED_OUT,
+                    "the activated service did not acquire its name in time",
+                );
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -1784,6 +2496,7 @@ impl Server {
             self.accept_ready();
             let now = os::now_ms();
             self.check_timeouts(now);
+            self.check_activations(now);
 
             let mut pfds: Vec<crate::PollFd> =
                 Vec::with_capacity(self.clients.len() + 1);
@@ -1883,9 +2596,20 @@ pub fn introspect_xml() -> String {
          <method name=\"RemoveMatch\"><arg type=\"s\" direction=\"in\"/></method>\n\
          <method name=\"GetId\"><arg type=\"s\" direction=\"out\"/></method>\n\
          <method name=\"GetConnectionUnixUser\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionUnixProcessID\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionCredentials\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n\
+         <method name=\"StartServiceByName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"UpdateActivationEnvironment\"><arg type=\"a{ss}\" direction=\"in\"/></method>\n\
+         <property name=\"Features\" type=\"as\" access=\"read\"/>\n\
+         <property name=\"Interfaces\" type=\"as\" access=\"read\"/>\n\
          <signal name=\"NameAcquired\"><arg type=\"s\"/></signal>\n\
          <signal name=\"NameLost\"><arg type=\"s\"/></signal>\n\
          <signal name=\"NameOwnerChanged\"><arg type=\"s\"/><arg type=\"s\"/><arg type=\"s\"/></signal>\n\
+         </interface>\n\
+         <interface name=\"org.freedesktop.DBus.Properties\">\n\
+         <method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>\n\
+         <method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n\
+         <method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>\n\
          </interface>\n\
          <interface name=\"org.freedesktop.DBus.Peer\">\n\
          <method name=\"Ping\"/>\n\

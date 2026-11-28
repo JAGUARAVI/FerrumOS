@@ -532,9 +532,9 @@ pub fn marshal(sig: &str, values: &[Value]) -> WResult<(Vec<u8>, Vec<i32>)> {
     for (t, v) in types.iter().zip(values.iter()) {
         encode_one(t, v, &mut w, &mut fds, 0)?;
     }
-    while w.buf.len() % 8 != 0 {
-        w.buf.push(0);
-    }
+    // The body length is the exact marshalled length.  D-Bus does not pad the
+    // body: the host dbus-daemon's Hello reply carries a 9-byte "s" body, and
+    // libdbus rejects a body that is longer than the signature describes.
     if w.buf.len() > MAX_BODY {
         return err("body too long");
     }

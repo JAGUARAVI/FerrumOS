@@ -106,6 +106,8 @@ USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
+               $(wildcard user/dbus/*.rs) \
+               $(wildcard system/dbus-1/services/*.service) \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
                user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
@@ -897,6 +899,13 @@ test-dbus: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(D
 	@echo "== native D-Bus M1 (q35, BIOS + UEFI serial)"
 	@set -eu; python3 tests/dbus/dbus_test.py
 
+# Full D-Bus environment: the real libdbus-1.so client through the Linux ABI,
+# native clients, .service activation, Properties/ObjectManager and the
+# notification service.  BIOS + TCG; the guest does every protocol step.
+test-dbus-full: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(HOSTFS_BIN)
+	@echo "== full D-Bus environment (BIOS, libdbus-1, activation, notifications)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_full_test.py
+
 $(DBUS_STAMP): $(DBUS_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/dbus/build.sh
@@ -1639,6 +1648,7 @@ help:
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
+	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
