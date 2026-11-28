@@ -282,6 +282,8 @@ def main() -> int:
                       "--width 1280 --height 800")
         r = s.serial.read_until(b"WAYLAND-READY", 240)
         expect(r, b"WAYLAND-READY", "native compositor")
+        m = re.search(rb"spawn: pid (\d+)", r)
+        comp_pid = int(m.group(1)) if m else None
         wait_prompt(s, 30)
         s.serial.send("run /disk/bin/session start sway --no-parent "
                       "--env DE_SESSION_HOLD=60")
@@ -346,12 +348,26 @@ def main() -> int:
 
         out("== DM chooser path: ferrum-session launches the installed Sway session")
         cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
-        s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-0")
+        # The first Sway test leaves the shared compositor with a completed
+        # client generation.  A display manager starts its compositor once and
+        # serves the greeter plus one session; restart it here so the chooser
+        # test exercises the same fresh-compositor path and a new session
+        # runtime directory instead of the stale /run/sway socket.
+        if comp_pid is None:
+            raise Fail("native compositor pid was not reported by spawn")
+        s.serial.send(f"kill {comp_pid}")
+        wait_prompt(s, 30)
+        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-dm "
+                      "--width 1280 --height 800")
+        r = s.serial.read_until(b"WAYLAND-READY", 240)
+        expect(r, b"WAYLAND-READY", "DM compositor")
+        wait_prompt(s, 30)
+        s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-dm")
         r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
         text = r.decode(errors="replace")
         for needle in ("FERRUM-SESSION-EXEC session=sway",
                        "SESSION-START id=sway",
-                       "SESSION-COMPOSITOR-READY socket=/run/sway/wayland-1",
+                       "SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-",
                        "DE-SESSION-MAP-OK"):
             if needle not in text:
                 raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")

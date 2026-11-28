@@ -728,8 +728,22 @@ fn set_env(list: &mut Vec<String>, key: &str, value: &str) {
     list.insert(0, s);
 }
 
-fn start_session(session: &Desktop, dry_run: bool, no_parent: bool, no_compositor: bool,
-                 inherit_display: bool, parent_display: &str, extra_env: &[String]) -> i32 {
+fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compositor: bool,
+                 inherit_display: bool, parent_display: &str, runtime_dir: &str,
+                 extra_env: &[String]) -> i32 {
+    let mut owned = session_in.clone();
+    if !runtime_dir.is_empty() {
+        owned.runtime_dir = runtime_dir.to_string();
+        if !owned.compositor.is_empty() && !owned.compositor.contains("--socket") {
+            owned.compositor_socket = {
+                let mut s = runtime_dir.to_string();
+                s.push_str("/wayland-1");
+                s
+            };
+            owned.display = owned.compositor_socket.clone();
+        }
+    }
+    let session = &owned;
     let (ok, why) = available(session);
     if !ok {
         println!("SESSION-UNAVAILABLE id={} reason={}", session.id, why);
@@ -888,6 +902,13 @@ fn start_session(session: &Desktop, dry_run: bool, no_parent: bool, no_composito
                 };
             }
         }
+        // A previous session can leave the compositor's socket file behind.
+        // `wait_socket` would then connect to a dead (or stale) listener and
+        // the first client would fail; remove it before the new compositor
+        // owns the name.
+        if !session.compositor_socket.is_empty() {
+            let _ = unlink(session.compositor_socket.as_bytes());
+        }
         let Some(pid) = spawn_component(
             "COMPOSITOR",
             &session.compositor,
@@ -985,7 +1006,7 @@ fn find_session(sessions: &[Desktop], want: &str) -> Option<usize> {
 fn usage() -> ! {
     println!("usage: session list [--dir DIR] [--all] [--json]");
     println!("       session show ID [--dir DIR]");
-    println!("       session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor] [--inherit-display] [--parent-display PATH]");
+    println!("       session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor] [--inherit-display] [--parent-display PATH] [--runtime-dir DIR]");
     println!("       session selftest");
     exit(1)
 }
@@ -1055,6 +1076,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut no_compositor = false;
     let mut inherit_display = false;
     let mut parent_display = String::new();
+    let mut runtime_dir = String::new();
     let mut extra_env: Vec<String> = Vec::new();
     let mut positional: Option<String> = None;
     let mut i = 2usize;
@@ -1082,6 +1104,12 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     usage();
                 };
                 parent_display = v;
+            }
+            "--runtime-dir" => {
+                let Some(v) = arg_value(argc, argv, &mut i) else {
+                    usage();
+                };
+                runtime_dir = v;
             }
             "--env" => {
                 let Some(v) = arg_value(argc, argv, &mut i) else {
@@ -1136,7 +1164,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             return 0;
         }
         return start_session(d, dry_run, no_parent, no_compositor, inherit_display,
-                             &parent_display, &extra_env);
+                             &parent_display, &runtime_dir, &extra_env);
     }
     println!("session: unknown command {}", cmd);
     usage()
