@@ -1295,9 +1295,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="per-step timeout for boot prompt / each command "
                         "(default: 120)")
     p.add_argument("--settle-quiet", type=float, default=0.35, metavar="SECONDS",
-                   help="quiet window before each command (default: 0.10)")
+                   help="quiet window before each command (default: 0.35)")
     p.add_argument("--settle-limit", type=float, default=4.0, metavar="SECONDS",
-                   help="maximum settle wait before each command (default: 1.0)")
+                   help="maximum settle wait before each command (default: 4.0)")
     p.add_argument("--boot-timeout", type=float, default=None, metavar="SECONDS",
                    help="optional separate boot-prompt timeout (defaults to "
                         "--timeout); command timeouts stay at --timeout")
