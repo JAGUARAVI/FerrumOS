@@ -214,6 +214,10 @@ def main() -> int:
             expect(r, b"pkg: installed ferrum-session", "ferrum-session install")
             out("  PASS ferrum-session installed from the repo")
             out("== session parser selftest")
+            # The --image path injects /bin/session with hostfs; make the
+            # injected inode executable before running it (the package path
+            # installs it 0755 already).
+            cmd(s, "run /bin/chmod 0755 /disk/bin/session")
             r = cmd(s, "run /disk/bin/session selftest")
             expect(r, b"SESSION-SELFTEST-OK", "parser selftest")
             out("  PASS SESSION-SELFTEST-OK")
@@ -255,6 +259,7 @@ def main() -> int:
             out("  PASS package files persisted across reboot")
         else:
             out("== session parser selftest (pre-installed image)")
+            cmd(s, "run /bin/chmod 0755 /disk/bin/session")
             r = cmd(s, "run /disk/bin/session selftest")
             expect(r, b"SESSION-SELFTEST-OK", "parser selftest")
             out("  PASS SESSION-SELFTEST-OK")
