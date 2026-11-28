@@ -15,11 +15,11 @@ means some paths work, and **Design only** means no shipped implementation.
 |---|---|---|
 | `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
 | v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
-| v2 metadata sidecar (`.meta.json`) | **Implemented** as host metadata, **not consumed by the guest** | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
-| deterministic repository `index.json` | **Implemented** as a host artifact, **no guest repository client** | `tools/mkpkgindex.py`, host tests |
+| v2 metadata sidecar (`.meta.json`) | **Implemented**; the guest consumes relation objects from the index, not the sidecar file | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
+| deterministic repository `index.json` | **Implemented** host artifact + **guest repository client** (`pkg repo/search/list --available/install/upgrade`) | `tools/mkpkgindex.py`, `tests/pkg/pkg_repo_test.py`, `make test-pkg-repo` |
 | signatures / trust root | **Not implemented**; the tools emit `signature: null` and refuse `--sign-key` | no signing code in the tree; no fake signatures |
 | HTTPS repository fetch | **Design only**; the browser has a native rustls stack, `pkg` does not link it | [BROWSER.md](BROWSER.md), `third_party/tls/` |
-| atomic install/upgrade/remove | v1 transaction, backups and rollback **Implemented**; free-space precheck, atomic manifest rename and automatic snapshot recovery **Design only / Partial** | `user/programs/pkg.rs`, `make test-pkg` |
+| atomic install/upgrade/remove | v1 transaction, backups and rollback **Implemented**; installed.db temp+rename, transaction lock, free-space precheck **Implemented**; automatic snapshot recovery **Design only** | `user/programs/pkg.rs`, `make test-pkg`, `make test-pkg-repo` |
 | FFS2 crash backstop | FFS2 COW commits and `ffs2snap` **Implemented**; `pkg` does not invoke them automatically | [FILESYSTEM.md](FILESYSTEM.md), `make test-ffs2-snap` |
 | release bundling | manifest and commands defined below; no `make release` target and no upload performed | this document |
 
@@ -44,8 +44,8 @@ uncompressed and installs only local files.
 | Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 64 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
 | Install root | default `/disk`; `--root` must be a clean absolute path; package paths are always relative to that root |
 | Reactions | install refuses an installed name; `--upgrade` requires a strictly greater run-based version; `--reinstall` requires equality; `--downgrade` requires a strictly lower version; `--force` only permits replacing an untracked regular file and never bypasses ownership or version checks |
-| Removal | refuses while another installed manifest names the package as a dependency; removes files, then the manifest, then directories it created (deepest first, non-empty directories left alone) |
-| Database limit | the native `readdir` window is 32 entries, so one `pkg` database holds at most **31** package manifests; there is no lock |
+| Removal | refuses while an installed database relation needs the package (including a provided virtual name and its version constraint); removes files, then the manifest and installed.db record, then directories it created (deepest first, non-empty directories left alone) |
+| Database limit | per-package manifests remain (256-entry readdir scan); the authoritative `var/lib/pkg/installed.db` is a single temp+rename file with a 128-package / 2 MiB bound. There is no 31-package ceiling |
 | Crash behavior | staged payloads and byte backups live in `<root>/var/lib/pkg/.txn-<pid>/`; handled failures restore replaced/obsolete files, delete new files and remove created directories; `pkg check` audits manifests against the tree.  There is no journal, database lock or crash replay |
 | Durability | `pkg` does not call `fsync`; FFS2 commits every mutation through COW and its three flush barriers, so a finished mutation is already durable.  The manifest is written directly to its final name, not temp+rename (FFS2's same-boot readdir visibility forced that choice) |
 | Trust | CRC-32C only.  A package is an integrity check, not an authenticated artifact.  A local package can overwrite any path under the selected root that is not reserved and not owned by another package (subject to `--force` for untracked files) |
@@ -54,20 +54,20 @@ uncompressed and installs only local files.
 
 These are the missing features this alpha does not pretend to have:
 
-1. no package-level or file-level SHA-256 on the wire;
-2. no architecture, license or maintainer fields;
-3. no repository, index, search, resolver, mirror, HTTPS or network fetch;
+1. no package-level or file-level SHA-256 on the v1 wire (the local repository index carries the package SHA-256 and the guest verifies it before install);
+2. no architecture, license or maintainer fields in the payload (they exist in the index/sidecar);
+3. no HTTPS/network repository fetch, mirror or rollback floor; repositories are local directories;
 4. no signatures, key IDs, trust root, expiry or rollback protection;
-5. no version constraints for `depends`, and no `provides`/`conflicts`/`replaces`;
+5. version constraints exist only in the v3 index/sidecar relation objects; the v1 payload still carries names only;
 6. no install/remove scripts or hooks, and no service/user creation;
 7. no payload compression and no delta packages;
 8. no files larger than 8 MiB, no payloads over 32 MiB and no package over 40 MiB;
 9. no uid/gid, setuid/setgid preservation, xattrs, ACLs, file capabilities, hard links, symlinks or device nodes;
-10. no multi-version installation: one manifest exists per package name;
-11. no transaction lock, no concurrent installer safety, no resume;
+10. no multi-version installation: one installed.db record and one manifest exist per package name;
+11. the transaction lock is a single O_EXCL file with a ten-minute/PID-liveness stale check; there is no resume or lock queue;
 12. no automatic FFS2 snapshot creation, rollback or crash recovery in `pkg`;
-13. no free-space estimate before touching the tree (the install can still fail with `ENOSPC`; handled failures roll back);
-14. no package database beyond per-package manifests, and a hard 31-package ceiling;
+13. the free-space precheck uses the mount table's `free_bytes` plus a 10% margin; it is an estimate, not an allocation reservation;
+14. installed.db is bounded at 128 packages / 2 MiB; the manifest fallback still uses the 256-entry readdir window;
 15. no `fsync` call (FFS2's synchronous COW commit is the current durability story);
 16. no settings daemon; the Settings CLI is base, the Settings GUI ships in the optional desktop test image and the native editor/file tools are base.
 
@@ -87,9 +87,9 @@ For alpha, a package is:
 <name>-<version>-<arch>.meta.json     metadata v2 sidecar
 ```
 
-The guest continues to consume the v1 payload.  The sidecar and the repository
-index are v2 metadata; neither is read by `pkg` at this revision.  This is
-deliberate:
+The guest consumes the v1 payload.  The repository index is the v3 metadata
+the guest reads for search, resolution and SHA-256/size verification; the
+per-package sidecar remains a host artifact.  This is deliberate:
 
 * the v1 parser already has a tested transaction and rollback path;
 * inventing a `FERRPKG2` binary without a guest parser and test gate would be
@@ -132,7 +132,11 @@ checksum file is trusted independently.
 
 ### 2.3 Relations
 
-Alpha sidecars carry **name arrays only**, matching what v1 can encode:
+Sidecars and the v3 index accept either a plain name (unconstrained) or a
+relation object `{ "name": ..., "op": ">=", "version": ... }` with `op` in
+`>= > = < <=`.  The v1 payload still carries the unique dependency names; the
+index/sidecar preserve the constraint.  Old v2 indexes with string arrays are
+still readable (the guest interprets them as unconstrained relations).
 
 * `depends` — package names that must already be installed;
 * `provides` — names or virtual names this package satisfies;
@@ -146,10 +150,11 @@ turns either into an error.  The guest resolver is still v1: it checks only
 that a dependency **name** has a manifest, and it has no `provides`,
 `conflicts` or `replaces` logic.
 
-A future relation object is `{ "name": ..., "op": ">=", "version": ... }` with
-`op` in `>= > = < <=`, evaluated with the existing run-based version order.
-This is **Design only**; `mkpkg.py` rejects version-constrained relations today
-because the v1 payload cannot encode them.
+The guest resolver evaluates a relation with the existing run-based version
+order, installs dependencies in topological order, and detects cycles, missing
+providers, conflicts and `replaces`.  There is no backtracking: if two
+constraints on the same name disagree, resolution fails with a named error
+rather than trying another version.
 
 ### 2.4 Install scripts
 
@@ -198,7 +203,7 @@ asset.
 
 ```json
 {
-  "index_version": 2,
+  "index_version": 3,
   "signed": false,
   "signature": null,
   "repo": {
@@ -253,14 +258,18 @@ Alpha layout:
 
 Rules:
 
-* consumers address packages by explicit filename; there is no `pkg install
-  NAME` resolver and no auto-dependency installation;
+* `pkg repo add NAME DIR` persists a local repository in
+  `var/lib/pkg/repos.db`; `pkg install NAME` resolves it from the index and
+  installs missing/unsatisfied dependencies in topological order;
+* the explicit `pkg --repo DIR` / `pkg install --repo DIR NAME` form bypasses
+  the persisted list; `--from-repo` requires a bare package name;
 * an index update is written to a temporary name and renamed into place last,
   so a reader never sees a new index referencing a package that is not there;
 * package and index files are written `0644`; installation still requires
   root because the target root is `/disk` and files may be system paths;
-* the repository is data, not a mount: `pkg install /disk/packages/foo.fpkg`
-  works today, while nothing reads `index.json` in the guest.
+* the repository is data, not a mount: both
+  `pkg install /disk/packages/foo.fpkg` and `pkg install foo` work; the guest
+  reads `index.json` for the name form.
 
 `tests/pkg/pkg_host_test.py` builds this layout and verifies its reproducibility.
 The optional desktop/wayland packages in section 6 are real examples.
@@ -319,14 +328,14 @@ The full v2 install sequence is:
 
 | Step | Action | Status |
 |---|---|---|
-| 1 | Resolve filename/index entry; require `index_version 2` and a matching arch | Design only |
-| 2 | Verify index signature, freshness and rollback floor | Design only |
-| 3 | Verify package file SHA-256 and size, then parse and verify every file SHA-256/CRC-32C | v1 CRC/size Implemented; SHA-256 Design |
-| 4 | Free-space precheck using `mounts()` `free_bytes`: new payload + bytes of every replaced/obsolete backup + manifest + 10% headroom + FFS2 metadata reserve | Design only (v1 relies on `ENOSPC` and rollback) |
+| 1 | Resolve filename/index entry; require `index_version 2` or `3` and a matching arch | **Implemented** (`pkg install NAME`) |
+| 2 | Verify index signature, freshness and rollback floor | Design only (no signatures) |
+| 3 | Verify package file SHA-256 and size, then parse and verify every file SHA-256/CRC-32C | **Implemented**: package SHA-256/size from the index, then v1 CRC/size |
+| 4 | Free-space precheck using `mounts()` `free_bytes`: new payload + bytes of every replaced/obsolete backup + manifest + 10% headroom + FFS2 metadata reserve | **Implemented** as an estimate with 10% headroom; no reservation |
 | 5 | Create `ffs2snap create /disk pkg-pre-<name>-<generation>` | Command Implemented; automatic use Design only |
 | 6 | Stage under the same FFS2 root so the final rename is intra-filesystem | Implemented |
 | 7 | Back up replaced/obsolete files; commit new payloads with rename+chmod | Implemented |
-| 8 | Commit the manifest/package database atomically (temp file, directory flush, rename); remove transaction | v1 direct write; atomic rename Design/blocked by FFS2 same-boot readdir visibility |
+| 8 | Commit the manifest/package database atomically (temp file, directory flush, rename); remove transaction | **Implemented**: per-package manifest direct write (compatibility), installed.db temp+rename, rollback if the DB commit fails |
 | 9 | Delete the pre-install snapshot after a successful commit | Design only |
 | 10 | After a crash, run `pkg check`; mount the snapshot read-only if recovery is needed; never claim automatic rollback | Partial: FFS2 old/new generation and snapshot mount Implemented; automatic repair Design only |
 
@@ -657,9 +666,10 @@ limit sees.
 * the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
-* known limits: 31 manifests per database, 8 MiB/32 MiB/40 MiB package limits,
-  no resolver, no repository client, no settings daemon, no installer or
-  recovery environment. The editor and Settings GUI are present; the final
+* known limits: installed.db is bounded at 128 packages / 2 MiB, 8 MiB /
+  32 MiB / 40 MiB package limits, local-directory repositories only (no
+  HTTPS/signatures), no settings daemon, no installer or recovery
+  environment. The editor and Settings GUI are present; the final
   notes must state physical-hardware status (software 802.1Q is present;
   bridging/bonding/QinQ/hardware offload are not).
 
@@ -672,10 +682,17 @@ limit sees.
 * `tools/mkpkgindex.py`: deterministic v2 index, package/sidecar SHA-256 and
   payload re-verification, duplicate/conflict/missing-dependency diagnostics,
   canonical-name checking, explicit unsigned output and refusal to sign;
-* `tests/pkg/pkg_host_test.py`: 98 host checks (build, determinism,
-  corruption, limits, index reproducibility, duplicate identity, conflicts,
-  missing deps, fake signature rejection);
-* `make test-pkg-host` and the `make test-pkg` host preamble;
+* `tests/pkg/pkg_host_test.py`: host checks (build, determinism, corruption,
+  limits, index reproducibility, relation objects, duplicate identity,
+  conflicts, missing deps, fake signature rejection);
+* `tests/pkg/pkg_repo_test.py`: guest local-repository gate (repo add/list/
+  remove, v3 and v2 index search, SHA-256/size refusal, version-constrained
+  resolver with topological dependency install, cycle/missing/constraint/
+  conflict/replaces negatives, installed.db, dependency-removal refusal,
+  live-lock contention and stale-lock recovery, exact bytes/modes and host
+  fsck); the 33-package database list is a
+  read-path check, not a 33-package install claim;
+* `make test-pkg-host`, `make test-pkg` and `make test-pkg-repo`;
 * one real `mkpkg`-built fixture is installed by the guest `make test-pkg`
   matrix;
 * the actual `ferrum-wayland` and `ferrum-desktop` package artifacts used for
@@ -685,12 +702,10 @@ limit sees.
 **Design only, not claimed**
 
 * `FERRPKG2` wire format, compression and large files;
-* guest consumption of metadata v2, `index.json` or `trusted-keys.d`;
-* repository resolver, version constraints, `provides`/`conflicts`/`replaces`
-  enforcement in the guest;
+* guest signature verification or `trusted-keys.d`;
 * HTTPS client in `pkg`, freshness/rollback floor, signature verification;
-* free-space precheck, automatic `ffs2snap`, atomic manifest rename and
-  automatic crash recovery in `pkg`;
+* automatic `ffs2snap`, automatic crash recovery, multi-version installs and
+  resolver backtracking;
 * base-system packages, installer, update path and recovery environment;
 * Firefox, GTK, Blitz and D-Bus as installable packages.
 
@@ -699,6 +714,7 @@ limit sees.
 ```sh
 make test-pkg-host                  # host tests, no QEMU
 make test-pkg                       # BIOS + UEFI guest install matrix
+make test-pkg-repo                  # guest local-repository client (BIOS/ATA/TCG)
 make test                           # base image/initrd regression (if touched)
 make verify                         # image layout
 make check-docs                     # documentation links

@@ -331,6 +331,7 @@ const O_WRONLY: usize = 0o1;
 const O_RDWR: usize = 0o2;
 const O_ACCMODE: usize = 0o3;
 const O_CREAT: usize = 0x40;
+const O_EXCL: usize = 0x80;
 const O_NOCTTY: usize = 0x100;
 const O_TRUNC: usize = 0x200;
 const O_APPEND: usize = 0x400;
@@ -340,6 +341,7 @@ const O_NOFOLLOW: usize = 0x20000;
 const O_CLOEXEC: usize = 0x80000;
 const O_VALID: usize = O_ACCMODE
     | O_CREAT
+    | O_EXCL
     | O_NOCTTY
     | O_TRUNC
     | O_APPEND
@@ -1637,7 +1639,12 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         }
     }
     let idx = if flags & O_CREAT != 0 {
-        match vfs::create_file_mode_result(path, 0o666) {
+        let r = if flags & O_EXCL != 0 {
+            vfs::create_file_exclusive_result(path, 0o666)
+        } else {
+            vfs::create_file_mode_result(path, 0o666)
+        };
+        match r {
             Ok(i) => i,
             Err(e) => return crate::mount::errno(e),
         }

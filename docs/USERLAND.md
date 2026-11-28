@@ -334,30 +334,48 @@ journald-style logs, package hooks, D-Bus activation, systemd/runit/s6 parity.
 ## Packages: `pkg` and `.fpkg`
 
 `pkg` installs, upgrades, downgrades, reinstalls, lists, inspects, verifies,
-audits and removes **local** package files using native file syscalls and the
-VFS. There is no network, repository, signature, trust root, compression,
-dependency solver, version constraint, install script or hook.
+audits and removes packages using native file syscalls and the VFS.  It reads
+**local directory repositories** (`index.json` plus v1 `.fpkg` files) and
+verifies the package file SHA-256/size from the index before the install
+transaction.  There is no network fetch, signature/trust root, compression,
+install script or multi-version installation.
 
 ```text
-pkg install FILE [--root DIR] [--force] [--upgrade|--reinstall|--downgrade]
-pkg upgrade|reinstall|downgrade FILE [--root DIR] [--force]
-pkg list|check [--root DIR]
+pkg repo add NAME DIR [--root DIR]
+pkg repo list|remove NAME [--root DIR]
+pkg search [TERM] [--root DIR] [--repo DIR]
+pkg list [--available] [--root DIR] [--repo DIR]
+pkg install FILE|NAME [--root DIR] [--repo DIR] [--from-repo] [--force]
+pkg upgrade FILE|NAME [--root DIR] [--repo DIR] [--from-repo] [--force]
+pkg reinstall|downgrade FILE [--root DIR] [--force]
 pkg info|verify|remove NAME [--root DIR]
+pkg check [--root DIR]
 ```
 
-The default root is `/disk`; `--root` must be a clean absolute path.
-`install` rejects an already-installed name and names the explicit mode to
-use. `upgrade` requires a strictly greater version, `reinstall` an equal
-version, `downgrade` a strictly lower one. `--force` only permits overwriting
-an untracked regular file; it never bypasses ownership or a version check.
-`remove` refuses while another manifest depends on the package. `verify`
-re-reads every file and checks size and CRC-32C. `check` audits the database
-against the filesystem and prints `pkg: check OK packages=N files=N bytes=N`.
+The default root is `/disk`; `--root` and `--repo` must be clean absolute
+paths.  A bare `install`/`upgrade` argument is a repository package name; an
+argument containing `/` or ending `.fpkg` is a local file.  Repository state is
+`<root>/var/lib/pkg/repos.db`; `--repo DIR` bypasses it.  `install NAME`
+resolves the highest candidate satisfying the dependency constraints and
+installs dependencies first.  `upgrade NAME` requires a strictly greater
+repository version.  The resolver detects dependency cycles, missing
+providers, conflicts and `replaces`, but does not backtrack: two incompatible
+constraints on one name are an error.  `remove` refuses while an installed
+relation needs the package, including a provided virtual name.
 
-Exit statuses: 0 success, 1 usage/invalid name or root, 2 rejected package or
-I/O/injected fault, 3 missing dependency, 4 conflict, 5 inconsistent database
-or failed verification, 6 not installed. `--fault POINT[:N]` is a test-only
-fault injector used to prove rollback.
+`install` of a local file rejects an already-installed name and names the
+explicit mode to use.  `upgrade` requires a strictly greater version,
+`reinstall` an equal version, `downgrade` a strictly lower one.  `--force`
+only permits overwriting an untracked regular file; it never bypasses
+ownership or a version check.  `verify` re-reads every file and checks size
+and CRC-32C.  `check` audits manifests and `installed.db` against the
+filesystem and prints `pkg: check OK packages=N files=N bytes=N`.
+
+Exit statuses: 0 success, 1 usage/invalid name or root, 2 rejected package,
+malformed index or SHA-256/size mismatch, 3 dependency/resolver failure,
+4 conflict, 5 inconsistent database, lock contention or failed verification,
+6 not installed. `--fault POINT[:N]` is a test-only local-file fault injector
+used to prove rollback.
 
 `.fpkg` version 1 is little-endian: `FERRPKG1`, format version 1, flags 0,
 bounded name/version/description, dependency names, entries
@@ -366,34 +384,51 @@ by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
 16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
 or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
-per entry, 32 MiB total payload, 40 MiB package file.
+per entry, 32 MiB total payload, 40 MiB package file.  The index (v3) and
+sidecar carry relation objects `{name, op, version}` with `op` in
+`>= > = < <=`; the v1 payload carries only the unique names.  Index v2
+(string-only relations) remains readable.  Unknown index versions are a
+named `index error`.
 
 Install/upgrade/reinstall/downgrade/remove use one
 `<root>/var/lib/pkg/.txn-<pid>/` directory with staged payloads, byte backups
 of replaced and obsolete files, and an old-manifest copy. Payloads are staged
 and CRC-checked twice before the tree is touched; a later failure restores
 replaced files, removes committed new files, restores removed obsolete files,
-removes created directories deepest-first, and restores the old manifest. The
-ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB. There is no journal,
-`fsync`, database lock or crash recovery; `check` reports inconsistencies.
+removes created directories deepest-first, and restores the old manifest and
+installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB and
+remains per package for compatibility.  The authoritative database is the
+single `var/lib/pkg/installed.db` (`FPDB 1`, a three-digit `packages NNN`
+count, then name/version/relations/files records, bounded at 128 packages and
+2 MiB), written to a temporary name and renamed.  Mutating
+commands take `var/lib/pkg/.lock` with `O_CREAT|O_EXCL`; an owner whose PID is
+gone, whose recorded uptime is older than ten minutes, or whose lock is
+malformed is stale and is replaced.  A free-space precheck compares the mount
+table's `free_bytes` with the new payload, old backup bytes, metadata and 10%
+headroom before the transaction.  There is no `fsync` or automatic crash
+replay; FFS2's COW commit is the durability story and `check` reports
+inconsistencies.
 
 Version ordering is a total order over digit and non-digit runs: numeric runs
 compare numerically, non-numeric runs bytewise, a numeric run sorts above a
 non-numeric run at the same position, and a shorter version sorts first
 (`1.0 < 1.0.0`).
 
-Honest limits: the package database scan uses a 512-entry `Dirent` batch
-against the kernel's 4096-entry `readdir` window and reports truncation rather
-than silently listing a prefix; the manifest *list* itself is still bounded at
-`MAX_PACKAGES = 32`; backups need free space for the new payload plus old
-bytes; symlink checks are userland TOCTOU-hardened (no `openat`/`O_NOFOLLOW`
-directory-fd API); modes persist on FFS2 but not FAT32; no package signature,
-multi-user isolation or apt/rpm/dpkg parity.
+Honest limits: the repository is a local directory, not HTTPS; the index and
+package are unsigned; the resolver has no backtracking; installed.db is
+bounded at 128 packages / 2 MiB and the manifest fallback uses the 256-entry
+readdir window; the free-space check is an estimate; symlink checks are
+userland TOCTOU-hardened (no `openat`/`O_NOFOLLOW` directory-fd API); modes
+persist on FFS2 but not FAT32; no package signature, multi-user isolation or
+apt/rpm/dpkg parity.
 
-Evidence: `user/programs/pkg.rs` (`MAX_*`, `version_cmp`, transactions,
-manifest); `tests/pkg/fpkg.py`, `tests/pkg/pkg_test.py`; `make test-pkg` runs
-FFS2 BIOS and UEFI matrices and checks the partition with independent
-`fsck.ffs2`/`ffs2-read` host tools.
+Evidence: `user/programs/pkg.rs` and `user/programs/pkg_impl/repo.rs`
+(bounds, index parser, resolver, database, lock, version comparison,
+transactions); `tests/pkg/fpkg.py`, `tests/pkg/pkg_test.py`,
+`tests/pkg/pkg_repo_test.py`; `make test-pkg` runs FFS2 BIOS and UEFI
+matrices; `make test-pkg-repo` builds a local repository and drives the guest
+client on BIOS/ATA/TCG, including SHA-256 refusal, conflict/cycle/missing
+constraint, dependency-removal and lock-contention negatives.
 
 ## Native D-Bus
 

@@ -10,6 +10,10 @@
 
 include!("../userlib.rs");
 
+#[path = "pkg_impl/repo.rs"]
+mod repo;
+use repo::*;
+
 // ---------------------------------------------------------------------------
 // bounds (mirrored by docs/USERLAND.md and tests/pkg/fpkg.py)
 // ---------------------------------------------------------------------------
@@ -18,6 +22,7 @@ const MAX_NAME: usize = 48;
 const MAX_VERSION: usize = 32;
 const MAX_DESC: usize = 256;
 const MAX_DEPS: usize = 16;
+const MAX_RELS: usize = 32;
 const MAX_ENTRIES: usize = 128;
 const MAX_DIRS: usize = 128;
 const MAX_PATH: usize = 200;
@@ -30,7 +35,7 @@ const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
 const MANIFEST_MAX: usize = 64 * 1024;
 const PATH_BUF: usize = 512;
-const MAX_PACKAGES: usize = 32;
+const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
 /// database.  A v2 `Dirent` is 272 bytes, so 256 entries is 68 KiB and the
 /// old 512-entry (v1) buffer would be 136 KiB; `list_manifests` has two live
@@ -39,6 +44,15 @@ const MAX_PACKAGES: usize = 32;
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
 const MAX_FILES_IN_MANIFEST: usize = 128;
+
+/// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
+/// index/sidecar v3 object form carries one of the five explicit operators.
+const REL_ANY: u8 = 0xff;
+const REL_GE: u8 = 0;
+const REL_GT: u8 = 1;
+const REL_EQ: u8 = 2;
+const REL_LT: u8 = 3;
+const REL_LE: u8 = 4;
 
 const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
 const PKG_TRAILER: &[u8; 4] = b"ENDP";
@@ -405,6 +419,42 @@ impl Path {
 
 }
 
+/// Create every missing component one at a time.  The kernel's recursive
+/// `mkdir` path is not used here: a multi-level missing path on FFS2 can
+/// recurse through the VFS without returning.  The native `mkdir` program
+/// already creates prefixes explicitly for the same reason.
+fn mkdir_p(path: &Path) -> Result<(), &'static str> {
+    let b = path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return Err("not an absolute path");
+    }
+    let mut prefix = Path::new();
+    prefix.push(b"/");
+    let mut start = 1usize;
+    let mut i = 1usize;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' {
+            if i > start {
+                if prefix.n > 1 && !prefix.push(b"/") {
+                    return Err("path too long");
+                }
+                if !prefix.push(&b[start..i]) {
+                    return Err("path too long");
+                }
+                if !path_is_dir(prefix.as_bytes()) {
+                    let r = mkdir(prefix.as_bytes());
+                    if r < 0 && !path_is_dir(prefix.as_bytes()) {
+                        return Err("cannot create directory");
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn join_path(root: &Path, rel: &[u8], out: &mut Path) -> bool {
     out.clear();
     if root.n == 1 && root.b[0] == b'/' {
@@ -430,6 +480,54 @@ fn parent_path(full: &Path, out: &mut Path) -> bool {
 // ---------------------------------------------------------------------------
 // package / manifest records
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Rel {
+    name: [u8; MAX_NAME],
+    name_len: usize,
+    op: u8,
+    version: [u8; MAX_VERSION],
+    version_len: usize,
+}
+
+const REL_EMPTY: Rel = Rel {
+    name: [0; MAX_NAME],
+    name_len: 0,
+    op: REL_ANY,
+    version: [0; MAX_VERSION],
+    version_len: 0,
+};
+
+impl Rel {
+    fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+    fn version_bytes(&self) -> &[u8] {
+        &self.version[..self.version_len]
+    }
+}
+
+fn parse_rel_op(b: &[u8]) -> Option<u8> {
+    match b {
+        b">=" => Some(REL_GE),
+        b">" => Some(REL_GT),
+        b"=" => Some(REL_EQ),
+        b"<" => Some(REL_LT),
+        b"<=" => Some(REL_LE),
+        _ => None,
+    }
+}
+
+fn rel_op_bytes(op: u8) -> &'static [u8] {
+    match op {
+        REL_GE => b">=",
+        REL_GT => b">",
+        REL_EQ => b"=",
+        REL_LT => b"<",
+        REL_LE => b"<=",
+        _ => b"",
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -468,9 +566,14 @@ struct Pkg {
     version_len: usize,
     desc: [u8; MAX_DESC],
     desc_len: usize,
-    deps: [[u8; MAX_NAME]; MAX_DEPS],
-    dep_lens: [usize; MAX_DEPS],
+    deps: [Rel; MAX_RELS],
     dep_count: usize,
+    provides: [Rel; MAX_RELS],
+    provide_count: usize,
+    conflicts: [Rel; MAX_RELS],
+    conflict_count: usize,
+    replaces: [Rel; MAX_RELS],
+    replace_count: usize,
     entries: [Entry; MAX_ENTRIES],
     entry_count: usize,
     dirs: [DirRec; MAX_DIRS],
@@ -487,9 +590,14 @@ impl Pkg {
             version_len: 0,
             desc: [0; MAX_DESC],
             desc_len: 0,
-            deps: [[0; MAX_NAME]; MAX_DEPS],
-            dep_lens: [0; MAX_DEPS],
+            deps: [REL_EMPTY; MAX_RELS],
             dep_count: 0,
+            provides: [REL_EMPTY; MAX_RELS],
+            provide_count: 0,
+            conflicts: [REL_EMPTY; MAX_RELS],
+            conflict_count: 0,
+            replaces: [REL_EMPTY; MAX_RELS],
+            replace_count: 0,
             entries: [ENTRY_EMPTY; MAX_ENTRIES],
             entry_count: 0,
             dirs: [DIR_EMPTY; MAX_DIRS],
@@ -766,6 +874,9 @@ fn parse_package(
     pkg.version_len = 0;
     pkg.desc_len = 0;
     pkg.dep_count = 0;
+    pkg.provide_count = 0;
+    pkg.conflict_count = 0;
+    pkg.replace_count = 0;
     pkg.entry_count = 0;
     pkg.dir_count = 0;
     pkg.total_size = 0;
@@ -829,12 +940,14 @@ fn parse_package(
         return Err("too many dependencies");
     }
     for i in 0..pkg.dep_count {
-        let n = rd.bytes(MAX_NAME, &mut pkg.deps[i])?;
-        if !valid_pkg_name(&pkg.deps[i][..n]) {
+        let mut rel = REL_EMPTY;
+        let n = rd.bytes(MAX_NAME, &mut rel.name)?;
+        if !valid_pkg_name(&rel.name[..n]) {
             close(fd);
             return Err("invalid dependency name");
         }
-        pkg.dep_lens[i] = n;
+        rel.name_len = n;
+        pkg.deps[i] = rel;
     }
 
     pkg.entry_count = rd.u32()? as usize;
@@ -1062,6 +1175,18 @@ fn write_buf_file(path: &[u8], data: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn write_rel_line(b: &mut Buf, prefix: &[u8], rel: &Rel) {
+    b.push(prefix);
+    b.push(rel.name_bytes());
+    if rel.op != REL_ANY {
+        b.byte(b' ');
+        b.push(rel_op_bytes(rel.op));
+        b.byte(b' ');
+        b.push(rel.version_bytes());
+    }
+    b.byte(b'\n');
+}
+
 fn write_manifest(pkg: &Pkg, path: &[u8]) -> Result<(), &'static str> {
     let mut b = Buf::new();
     b.push(MANIFEST_MAGIC);
@@ -1085,9 +1210,31 @@ fn write_manifest(pkg: &Pkg, path: &[u8]) -> Result<(), &'static str> {
     b.dec(pkg.dep_count as u64);
     b.byte(b'\n');
     for i in 0..pkg.dep_count {
-        b.push(b"dep ");
-        b.push(&pkg.deps[i][..pkg.dep_lens[i]]);
+        write_rel_line(&mut b, b"dep ", &pkg.deps[i]);
+    }
+    if pkg.provide_count > 0 {
+        b.push(b"provides ");
+        b.dec(pkg.provide_count as u64);
         b.byte(b'\n');
+        for i in 0..pkg.provide_count {
+            write_rel_line(&mut b, b"provide ", &pkg.provides[i]);
+        }
+    }
+    if pkg.conflict_count > 0 {
+        b.push(b"conflicts ");
+        b.dec(pkg.conflict_count as u64);
+        b.byte(b'\n');
+        for i in 0..pkg.conflict_count {
+            write_rel_line(&mut b, b"conflict ", &pkg.conflicts[i]);
+        }
+    }
+    if pkg.replace_count > 0 {
+        b.push(b"replaces ");
+        b.dec(pkg.replace_count as u64);
+        b.byte(b'\n');
+        for i in 0..pkg.replace_count {
+            write_rel_line(&mut b, b"replace ", &pkg.replaces[i]);
+        }
     }
     for i in 0..pkg.entry_count {
         let e = &pkg.entries[i];
@@ -1129,11 +1276,34 @@ fn split_fields<'a>(line: &'a [u8], max: usize, out: &mut [&'a [u8]; 5]) -> usiz
     n
 }
 
+fn parse_manifest_rel(f: &[&[u8]; 5], nf: usize) -> Result<Rel, &'static str> {
+    if nf != 2 && nf != 4 {
+        return Err("bad manifest relation");
+    }
+    if !valid_pkg_name(f[1]) {
+        return Err("bad manifest relation name");
+    }
+    let mut rel = REL_EMPTY;
+    rel.name_len = copy_into(&mut rel.name, f[1]);
+    if nf == 4 {
+        let op = parse_rel_op(f[2]).ok_or("bad manifest relation operator")?;
+        if !valid_version(f[3]) {
+            return Err("bad manifest relation version");
+        }
+        rel.op = op;
+        rel.version_len = copy_into(&mut rel.version, f[3]);
+    }
+    Ok(rel)
+}
+
 fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     pkg.name_len = 0;
     pkg.version_len = 0;
     pkg.desc_len = 0;
     pkg.dep_count = 0;
+    pkg.provide_count = 0;
+    pkg.conflict_count = 0;
+    pkg.replace_count = 0;
     pkg.entry_count = 0;
     pkg.dir_count = 0;
     pkg.total_size = 0;
@@ -1168,6 +1338,9 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     let mut declared_files: Option<usize> = None;
     let mut declared_dirs: Option<usize> = None;
     let mut declared_deps: Option<usize> = None;
+    let mut declared_provides: Option<usize> = None;
+    let mut declared_conflicts: Option<usize> = None;
+    let mut declared_replaces: Option<usize> = None;
     let mut first = true;
     pkg.total_size = 0;
     while off < n {
@@ -1251,13 +1424,57 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
                 return Err("too many manifest deps");
             }
             declared_deps = Some(v);
-        } else if f[0] == b"dep" {
-            if nf != 2 || !valid_pkg_name(f[1]) || pkg.dep_count >= MAX_DEPS {
-                return Err("bad manifest dependency");
+        } else if f[0] == b"provides" {
+            if declared_provides.is_some() || nf != 2 {
+                return Err("bad manifest provide count");
             }
-            pkg.deps[pkg.dep_count] = [0; MAX_NAME];
-            pkg.dep_lens[pkg.dep_count] = copy_into(&mut pkg.deps[pkg.dep_count], f[1]);
+            let v = parse_dec(f[1]).ok_or("bad manifest provide count")? as usize;
+            if v > MAX_RELS {
+                return Err("too many manifest provides");
+            }
+            declared_provides = Some(v);
+        } else if f[0] == b"conflicts" {
+            if declared_conflicts.is_some() || nf != 2 {
+                return Err("bad manifest conflict count");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest conflict count")? as usize;
+            if v > MAX_RELS {
+                return Err("too many manifest conflicts");
+            }
+            declared_conflicts = Some(v);
+        } else if f[0] == b"replaces" {
+            if declared_replaces.is_some() || nf != 2 {
+                return Err("bad manifest replace count");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest replace count")? as usize;
+            if v > MAX_RELS {
+                return Err("too many manifest replaces");
+            }
+            declared_replaces = Some(v);
+        } else if f[0] == b"dep" {
+            if pkg.dep_count >= MAX_DEPS {
+                return Err("too many manifest deps");
+            }
+            pkg.deps[pkg.dep_count] = parse_manifest_rel(&f, nf)?;
             pkg.dep_count += 1;
+        } else if f[0] == b"provide" {
+            if pkg.provide_count >= MAX_RELS {
+                return Err("too many manifest provides");
+            }
+            pkg.provides[pkg.provide_count] = parse_manifest_rel(&f, nf)?;
+            pkg.provide_count += 1;
+        } else if f[0] == b"conflict" {
+            if pkg.conflict_count >= MAX_RELS {
+                return Err("too many manifest conflicts");
+            }
+            pkg.conflicts[pkg.conflict_count] = parse_manifest_rel(&f, nf)?;
+            pkg.conflict_count += 1;
+        } else if f[0] == b"replace" {
+            if pkg.replace_count >= MAX_RELS {
+                return Err("too many manifest replaces");
+            }
+            pkg.replaces[pkg.replace_count] = parse_manifest_rel(&f, nf)?;
+            pkg.replace_count += 1;
         } else if f[0] == b"file" {
             if nf != 5 || pkg.entry_count >= MAX_ENTRIES {
                 return Err("bad manifest file line");
@@ -1324,6 +1541,9 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     if declared_files != Some(pkg.entry_count)
         || declared_dirs != Some(pkg.dir_count)
         || declared_deps != Some(pkg.dep_count)
+        || declared_provides.unwrap_or(0) != pkg.provide_count
+        || declared_conflicts.unwrap_or(0) != pkg.conflict_count
+        || declared_replaces.unwrap_or(0) != pkg.replace_count
     {
         return Err("manifest count mismatch");
     }
@@ -1443,46 +1663,77 @@ fn manifest_failure_code(root: &Path, name: &[u8]) -> i32 {
 }
 
 fn find_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
-    let names = list_manifests(root)?;
-    for i in 0..names.count {
-        let mut pkg = Pkg::empty();
-        if read_manifest_by_name(root, names.name(i), &mut pkg).is_err()
-            || pkg.name_bytes() != names.name(i)
-        {
-            return Err("installed manifest is corrupt");
-        }
-        for e in 0..pkg.entry_count {
-            if pkg.entry_path(e) == rel {
-                let n = names.name(i).len().min(64);
-                out[..n].copy_from_slice(&names.name(i)[..n]);
-                return Ok(Some(n));
-            }
-        }
-    }
-    Ok(None)
+    db_owner(root, rel, out)
 }
 
 fn dependent_of(root: &Path, target: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
-    let names = list_manifests(root)?;
-    for i in 0..names.count {
-        if names.name(i) == target {
+    let mut pkg = Pkg::empty();
+    if !db_pkg(root, target, &mut pkg)? {
+        return Ok(None);
+    }
+    db_dependents(root, &pkg, out)
+}
+
+/// Longest mounted filesystem whose mount point is a path prefix of `root`.
+/// The native mount table already carries the filesystem's free-byte count;
+/// this is the free-space precheck input, not a separate statfs syscall.
+fn root_free_bytes(root: &Path) -> Option<u64> {
+    const EMPTY: MountInfo = MountInfo {
+        point: [0; 64],
+        source: [0; 24],
+        kind: 0,
+        rw: 0,
+        _pad: [0; 2],
+        refs: 0,
+        free_bytes: 0,
+        total_bytes: 0,
+    };
+    let mut mounts_buf = [EMPTY; 16];
+    let n = mounts(&mut mounts_buf);
+    if n <= 0 {
+        return None;
+    }
+    let rb = root.as_bytes();
+    let mut best: Option<(usize, u64)> = None;
+    for m in &mounts_buf[..(n as usize).min(mounts_buf.len())] {
+        let mp = m.point_str();
+        if mp.is_empty() || !bstarts(rb, mp) {
             continue;
         }
-        let mut pkg = Pkg::empty();
-        if read_manifest_by_name(root, names.name(i), &mut pkg).is_err()
-            || pkg.name_bytes() != names.name(i)
-        {
-            return Err("installed manifest is corrupt");
+        if mp.len() != rb.len() && rb.get(mp.len()) != Some(&b'/') && mp != b"/" {
+            continue;
         }
-        for d in 0..pkg.dep_count {
-            if &pkg.deps[d][..pkg.dep_lens[d]] == target {
-                let n = names.name(i).len().min(64);
-                out[..n].copy_from_slice(&names.name(i)[..n]);
-                return Ok(Some(n));
-            }
+        let better = match best {
+            Some((len, _)) => mp.len() >= len,
+            None => true,
+        };
+        if better {
+            best = Some((mp.len(), m.free_bytes));
         }
     }
-    Ok(None)
+    best.map(|(_, free)| free)
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in 0..=hay.len() - needle.len() {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if hay[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,21 +2023,6 @@ fn preflight_entry(
     Ok(())
 }
 
-fn depends_on(root: &Path, dep: &[u8]) -> Result<bool, i32> {
-    let mut p = Path::new();
-    if !manifest_path(root, dep, &mut p) {
-        return Err(EXIT_DB);
-    }
-    if !path_exists(p.as_bytes()) {
-        return Ok(false);
-    }
-    let mut pkg = Pkg::empty();
-    match read_manifest(p.as_bytes(), &mut pkg) {
-        Ok(()) if pkg.name_bytes() == dep => Ok(true),
-        _ => Err(EXIT_DB),
-    }
-}
-
 fn old_mode_for(old: &Pkg, rel: &[u8]) -> u32 {
     for i in 0..old.entry_count {
         if old.entry_path(i) == rel {
@@ -1885,11 +2121,25 @@ fn install_package(
     requested: Op,
     fault: Fault,
     pid: usize,
+    cand: Option<&Cand>,
 ) -> i32 {
     let mut pkg = Pkg::empty();
     if let Err(e) = parse_package(file, &mut pkg, None, pid) {
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
+    }
+    if let Some(c) = cand {
+        if let Err(e) = apply_candidate(&mut pkg, c) {
+            eprintln!("pkg: rejected {}: {}", as_str(file), e);
+            return EXIT_BAD_PKG;
+        }
+    }
+    // Migrate a manifest-only database before dependency/ownership checks.
+    // This does not create the root; a fresh --root is still untouched until
+    // every check has passed.
+    if let Err(e) = db_ensure(root) {
+        eprintln!("pkg: {}", e);
+        return EXIT_DB;
     }
     let mut name = [0u8; MAX_NAME];
     name[..pkg.name_len].copy_from_slice(&pkg.name[..pkg.name_len]);
@@ -1994,9 +2244,9 @@ fn install_package(
     }
 
     if !installed {
-        match list_manifests(root) {
-            Ok(n) if n.count >= MAX_PACKAGES - 1 || n.truncated => {
-                eprintln!("pkg: package database is full (32-entry native readdir window)");
+        match db_stats(root) {
+            Ok((count, _, _)) if count >= 128 => {
+                eprintln!("pkg: installed database package limit reached (128)");
                 return EXIT_DB;
             }
             Ok(_) => {}
@@ -2007,25 +2257,47 @@ fn install_package(
         }
     }
 
-    // Dependency existence for the candidate.  The format has no version
-    // constraints; an upgrade keeps the same package name so reverse
-    // dependencies are unaffected and only the new manifest's deps matter.
+    // Dependency relations for the candidate.  The v1 payload carries names;
+    // a repository install overlays the index's version constraints above.
     for d in 0..pkg.dep_count {
-        let dep = &pkg.deps[d][..pkg.dep_lens[d]];
+        let rel = &pkg.deps[d];
+        let dep = rel.name_bytes();
         if dep == name_bytes {
             if installed {
                 continue;
             }
         }
-        match depends_on(root, dep) {
+        match dependency_satisfied(root, rel) {
             Ok(true) => {}
             Ok(false) => {
                 eprintln!("pkg: missing dependency {}", as_str(dep));
+                write_all(2, b"pkg:   required ");
+                print_rel(rel);
+                write_all(2, b"\n");
                 return EXIT_DEP;
             }
-            Err(code) => {
+            Err(_) => {
                 eprintln!("pkg: installed package database is corrupt");
-                return code;
+                return EXIT_DB;
+            }
+        }
+    }
+
+    // An upgrade must not break an installed dependent's constraint.
+    if installed {
+        match reverse_dep_conflict(root, &pkg) {
+            Ok(Some(n)) => {
+                eprintln!(
+                    "pkg: refusing upgrade: installed package {} requires a compatible version of {}",
+                    as_str(&n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]),
+                    as_str(name_bytes)
+                );
+                return EXIT_DEP;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                eprintln!("pkg: installed package database is corrupt");
+                return EXIT_DB;
             }
         }
     }
@@ -2119,13 +2391,31 @@ fn install_package(
         }
     }
 
+    // Free-space precheck.  The transaction needs the new payload plus a
+    // byte backup of every replaced/obsolete old file, the manifest, the
+    // database rewrite and 10% headroom.  A missing mount-table entry skips
+    // the estimate rather than inventing a number; ENOSPC still rolls back.
+    let mut need = pkg.total_size.saturating_add(old.total_size);
+    need = need.saturating_add(256 * 1024);
+    need = need.saturating_add(need / 10);
+    if let Some(free) = root_free_bytes(root) {
+        if free < need {
+            eprintln!(
+                "pkg: insufficient free space: need {} bytes, {} available",
+                Dec(need as i64),
+                Dec(free as i64)
+            );
+            return EXIT_DB;
+        }
+    }
+
     let rootb = root.as_bytes();
     if no_symlink_components(rootb).is_err() {
         eprintln!("pkg: root path contains a symbolic link");
         return EXIT_CONFLICT;
     }
     if !path_exists(rootb) {
-        if mkdir(rootb) < 0 {
+        if mkdir_p(root).is_err() {
             eprintln!("pkg: cannot create root {}", as_str(rootb));
             return EXIT_BAD_PKG;
         }
@@ -2144,9 +2434,33 @@ fn install_package(
         eprintln!("pkg: package database contains a symbolic link");
         return EXIT_CONFLICT;
     }
-    if mkdir(db.as_bytes()) < 0 && !path_is_dir(db.as_bytes()) {
+    if mkdir_p(&db).is_err() {
         eprintln!("pkg: cannot create package database");
         return EXIT_BAD_PKG;
+    }
+    let _lock = match lock_acquire(root) {
+        Ok(g) => g,
+        Err(code) => return code,
+    };
+    if let Err(e) = db_ensure(root) {
+        eprintln!("pkg: {}", e);
+        return EXIT_DB;
+    }
+    // Re-run the ownership preflight under the lock: another installer may
+    // have committed between the unlocked preflight and this transaction.
+    for i in 0..pkg.entry_count {
+        let mut rel = [0u8; MAX_PATH];
+        let rel_len = pkg.entries[i].path_len;
+        rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
+        if let Err(code) = preflight_entry(
+            root,
+            &rel[..rel_len],
+            force,
+            name_bytes,
+            &mut pkg.entries[i],
+        ) {
+            return code;
+        }
     }
 
     let mut txn = Path::new();
@@ -2154,7 +2468,9 @@ fn install_package(
         eprintln!("pkg: transaction path too long");
         return EXIT_BAD_PKG;
     }
-    cleanup_txn(&txn, MAX_ENTRIES, old.entry_count);
+    if path_is_dir(txn.as_bytes()) {
+        cleanup_txn(&txn, MAX_ENTRIES, old.entry_count);
+    }
     if mkdir(txn.as_bytes()) < 0 {
         eprintln!("pkg: cannot create transaction directory");
         return EXIT_BAD_PKG;
@@ -2164,6 +2480,16 @@ fn install_package(
         cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
+    }
+    // The staging pass re-reads the v1 payload, which carries names only.
+    // Re-overlay the index relations so the manifest and installed.db keep
+    // the version constraints/provides/conflicts/replaces.
+    if let Some(c) = cand {
+        if let Err(e) = apply_candidate(&mut pkg, c) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: rejected {}: {}", as_str(file), e);
+            return EXIT_BAD_PKG;
+        }
     }
 
     if installed {
@@ -2394,6 +2720,26 @@ fn install_package(
         return EXIT_BAD_PKG;
     }
 
+    // Commit the single installed-package database (temp + rename) while the
+    // transaction still holds byte backups.  A database failure rolls the
+    // package back instead of leaving the tree installed but untracked.
+    if let Err(e) = db_update_install(root, &pkg) {
+        eprintln!("pkg: cannot commit installed database: {}", e);
+        if installed {
+            if restore_old_manifest(root, &txn, &mpath).is_err() {
+                eprintln!("pkg: rollback could not restore the old manifest");
+            }
+        } else {
+            unlink(mpath.as_bytes());
+        }
+        install_rollback(
+            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+            dirs_start,
+        );
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+        return EXIT_DB;
+    }
+
     // Directories the old version owned that the new manifest no longer
     // needs are removed only after the commit; a non-empty directory is left
     // in place (the user put something there).
@@ -2453,13 +2799,23 @@ fn install_package(
 // remove / verify / info / list
 // ---------------------------------------------------------------------------
 
-fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
+fn remove_package(
+    root: &Path,
+    name: &[u8],
+    fault: Fault,
+    pid: usize,
+    skip_owner: Option<&[u8]>,
+) -> i32 {
     let mut pkg = Pkg::empty();
-    match read_manifest_by_name(root, name, &mut pkg) {
-        Ok(()) => {}
+    match db_pkg(root, name, &mut pkg) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("pkg: {} is not installed", as_str(name));
+            return EXIT_NOT_INSTALLED;
+        }
         Err(e) => {
             eprintln!("pkg: {}: {}", as_str(name), e);
-            return manifest_failure_code(root, name);
+            return EXIT_DB;
         }
     }
     if pkg.name_bytes() != name {
@@ -2488,6 +2844,14 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
     let mut present = [false; MAX_ENTRIES];
     let mut missing = 0usize;
     for i in 0..pkg.entry_count {
+        if let Some(skip) = skip_owner {
+            let mut owner = [0u8; 64];
+            if let Ok(Some(n)) = db_owner(root, pkg.entry_path(i), &mut owner) {
+                if &owner[..n] == skip {
+                    continue;
+                }
+            }
+        }
         let mut full = Path::new();
         if !join_path(root, pkg.entry_path(i), &mut full) {
             eprintln!("pkg: manifest path too long");
@@ -2547,7 +2911,7 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
         eprintln!("pkg: transaction path too long");
         return EXIT_DB;
     }
-    cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+    cleanup_txn(&txn, pkg.entry_count, 0);
     if mkdir(txn.as_bytes()) < 0 {
         eprintln!("pkg: cannot create transaction directory");
         return EXIT_BAD_PKG;
@@ -2566,19 +2930,19 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
         if !join_path(root, pkg.entry_path(i), &mut full)
             || !txn_path(&txn, b"b", i, &mut bpath)
         {
-            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            cleanup_txn(&txn, pkg.entry_count, 0);
             eprintln!("pkg: transaction path too long");
             return EXIT_BAD_PKG;
         }
         if let Err(e) = copy_file(full.as_bytes(), bpath.as_bytes()) {
-            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            cleanup_txn(&txn, pkg.entry_count, 0);
             eprintln!("pkg: cannot back up {}: {}", as_str(pkg.entry_path(i)), e);
             return EXIT_BAD_PKG;
         }
         backed[i] = true;
         backup_count += 1;
         if fault_hit(fault, Fault::Backup(backup_count), backup_count) {
-            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            cleanup_txn(&txn, pkg.entry_count, 0);
             eprintln!("pkg: injected test fault after {} remove backup(s)", backup_count);
             return EXIT_BAD_PKG;
         }
@@ -2618,7 +2982,7 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
                     }
                 }
             }
-            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            cleanup_txn(&txn, pkg.entry_count, 0);
             return EXIT_BAD_PKG;
         }
         unlinked[i] = true;
@@ -2642,7 +3006,7 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
                     }
                 }
             }
-            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            cleanup_txn(&txn, pkg.entry_count, 0);
             return EXIT_BAD_PKG;
         }
     }
@@ -2670,7 +3034,7 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
                 eprintln!("pkg: rollback could not restore {}", as_str(pkg.entry_path(i)));
             }
         }
-        cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+        cleanup_txn(&txn, pkg.entry_count, 0);
         return EXIT_BAD_PKG;
     }
     let u = unlink(mpath.as_bytes());
@@ -2689,8 +3053,32 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
                 eprintln!("pkg: rollback could not restore {}", as_str(pkg.entry_path(i)));
             }
         }
-        cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+        cleanup_txn(&txn, pkg.entry_count, 0);
         return EXIT_BAD_PKG;
+    }
+
+    if let Err(e) = db_update_remove(root, name) {
+        eprintln!("pkg: cannot commit installed database: {}", e);
+        // Put the package back: files are still in the transaction backups,
+        // and the manifest can be regenerated from the in-memory record.
+        for i in 0..pkg.entry_count {
+            if !unlinked[i] {
+                continue;
+            }
+            let mut dst = Path::new();
+            let mut b = Path::new();
+            if join_path(root, pkg.entry_path(i), &mut dst)
+                && txn_path(&txn, b"b", i, &mut b)
+                && !restore_backup(&b, &dst, pkg.entries[i].mode)
+            {
+                eprintln!("pkg: rollback could not restore {}", as_str(pkg.entry_path(i)));
+            }
+        }
+        if let Err(e) = write_manifest(&pkg, mpath.as_bytes()) {
+            eprintln!("pkg: rollback could not restore the manifest: {}", e);
+        }
+        cleanup_txn(&txn, pkg.entry_count, 0);
+        return EXIT_DB;
     }
 
     // Remove only directories this package created, deepest first (the
@@ -2708,7 +3096,7 @@ fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
             rmdir(full.as_bytes());
         }
     }
-    cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+    cleanup_txn(&txn, pkg.entry_count, 0);
 
     println!(
         "pkg: removed {} {} ({} files{})",
@@ -2896,6 +3284,10 @@ fn check_package(root: &Path) -> i32 {
         }
     }
 
+    if let Err(e) = db_check_manifests(root) {
+        eprintln!("pkg: check FAIL: {}", e);
+        return EXIT_DB;
+    }
     println!(
         "pkg: check OK packages={} files={} bytes={}",
         Dec(checked as i64),
@@ -3018,7 +3410,10 @@ fn info_package(root: &Path, name: &[u8]) -> i32 {
     println!("description: {}", as_str(pkg.desc_bytes()));
     print!("deps:");
     for i in 0..pkg.dep_count {
-        print!(" {}", as_str(&pkg.deps[i][..pkg.dep_lens[i]]));
+        print!(" {}", as_str(pkg.deps[i].name_bytes()));
+        if pkg.deps[i].op != REL_ANY {
+            print!(" {} {}", as_str(rel_op_bytes(pkg.deps[i].op)), as_str(pkg.deps[i].version_bytes()));
+        }
     }
     println!();
     println!("files: {}", Dec(pkg.entry_count as i64));
@@ -3040,43 +3435,17 @@ fn info_package(root: &Path, name: &[u8]) -> i32 {
 }
 
 fn list_packages(root: &Path) -> i32 {
-    let names = match list_manifests(root) {
-        Ok(n) => n,
+    match db_list(root) {
+        Ok((0, _)) => {
+            println!("pkg: no packages installed");
+            EXIT_OK
+        }
+        Ok(_) => EXIT_OK,
         Err(e) => {
             eprintln!("pkg: {}", e);
-            return EXIT_DB;
-        }
-    };
-    if names.count == 0 {
-        println!("pkg: no packages installed");
-        return EXIT_OK;
-    }
-    if names.truncated {
-        eprintln!("pkg: warning: package database is truncated at 32 entries");
-    }
-    for i in 0..names.count {
-        let mut pkg = Pkg::empty();
-        match read_manifest_by_name(root, names.name(i), &mut pkg) {
-            Ok(()) if pkg.name_bytes() == names.name(i) => {
-                println!(
-                    "{} {} files={} deps={}",
-                    as_str(pkg.name_bytes()),
-                    as_str(pkg.version_bytes()),
-                    Dec(pkg.entry_count as i64),
-                    Dec(pkg.dep_count as i64)
-                );
-            }
-            Ok(()) => {
-                eprintln!("pkg: database entry {} has a mismatched name", as_str(names.name(i)));
-                return EXIT_DB;
-            }
-            Err(e) => {
-                eprintln!("pkg: database entry {}: {}", as_str(names.name(i)), e);
-                return EXIT_DB;
-            }
+            EXIT_DB
         }
     }
-    EXIT_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -3085,20 +3454,24 @@ fn list_packages(root: &Path) -> i32 {
 
 fn usage() {
     println!("usage:");
-    println!("  pkg install FILE [--root DIR] [--force] [--upgrade|--reinstall|--downgrade]");
-    println!("  pkg upgrade FILE [--root DIR] [--force]");
+    println!("  pkg install FILE|NAME [--root DIR] [--repo DIR] [--from-repo] [--force]");
+    println!("  pkg upgrade FILE|NAME [--root DIR] [--repo DIR] [--from-repo] [--force]");
     println!("  pkg reinstall FILE [--root DIR] [--force]");
     println!("  pkg downgrade FILE [--root DIR] [--force]");
-    println!("  pkg list [--root DIR]");
+    println!("  pkg list [--available] [--root DIR] [--repo DIR]");
+    println!("  pkg search [TERM] [--root DIR] [--repo DIR]");
+    println!("  pkg repo add NAME DIR [--root DIR]");
+    println!("  pkg repo list [--root DIR]");
+    println!("  pkg repo remove NAME [--root DIR]");
     println!("  pkg info NAME [--root DIR]");
     println!("  pkg verify NAME [--root DIR]");
     println!("  pkg check [--root DIR]");
     println!("  pkg remove NAME [--root DIR]");
     println!("  pkg help");
     println!();
-    println!("Local .fpkg files only; there is no repository, network fetch or signature.");
-    println!("Version ordering is the run-based rule in docs/USERLAND.md; there are no version");
-    println!("constraints in the format.  Default root is /disk.");
+    println!("Local .fpkg files and local directory repositories only: no network fetch and no");
+    println!("signature verification.  Repo installs verify the index SHA-256/size before the");
+    println!("install transaction.  Default root is /disk.");
 }
 
 struct Args {
@@ -3106,8 +3479,13 @@ struct Args {
     force: bool,
     op: Op,
     fault: Fault,
+    repo: Option<Path>,
+    from_repo: bool,
+    available: bool,
     positional: Option<[u8; MAX_PATH]>,
     positional_len: usize,
+    positional2: Option<[u8; MAX_PATH]>,
+    positional2_len: usize,
 }
 
 fn set_mode(op: &mut Op, want: Op, explicit: &mut bool) -> Result<(), i32> {
@@ -3127,6 +3505,9 @@ fn parse_args(
     allow_force: bool,
     allow_mode: bool,
     allow_fault: bool,
+    allow_repo: bool,
+    allow_available: bool,
+    max_pos: usize,
 ) -> Result<Args, i32> {
     let mut root_raw: [u8; MAX_PATH] = [0; MAX_PATH];
     let mut root_len = 5usize;
@@ -3135,9 +3516,15 @@ fn parse_args(
     let mut op = Op::Fresh;
     let mut explicit_mode = false;
     let mut fault = Fault::None;
+    let mut repo: Option<Path> = None;
+    let mut from_repo = false;
+    let mut available = false;
     let mut pos = [0u8; MAX_PATH];
     let mut pos_len = 0usize;
     let mut have_pos = false;
+    let mut pos2 = [0u8; MAX_PATH];
+    let mut pos2_len = 0usize;
+    let mut have_pos2 = false;
     let mut i = start;
     while i < argc {
         let a = match unsafe { argv_get(argc, argv, i) } {
@@ -3163,6 +3550,31 @@ fn parse_args(
             root_len = v.len();
             root_raw[..root_len].copy_from_slice(v);
             i += 2;
+        } else if allow_repo && a == b"--repo" {
+            if i + 1 >= argc {
+                eprintln!("pkg: --repo requires a directory");
+                return Err(EXIT_USAGE);
+            }
+            let v = match unsafe { argv_get(argc, argv, i + 1) } {
+                Some(v) => v,
+                None => return Err(EXIT_USAGE),
+            };
+            if !valid_root_path(v) {
+                eprintln!("pkg: --repo must be a clean absolute path");
+                return Err(EXIT_USAGE);
+            }
+            let mut n = v.len();
+            while n > 1 && v[n - 1] == b'/' {
+                n -= 1;
+            }
+            repo = Path::from_bytes(&v[..n]);
+            i += 2;
+        } else if allow_repo && a == b"--from-repo" {
+            from_repo = true;
+            i += 1;
+        } else if allow_available && a == b"--available" {
+            available = true;
+            i += 1;
         } else if allow_force && a == b"--force" {
             force = true;
             i += 1;
@@ -3193,6 +3605,10 @@ fn parse_args(
             };
             i += 2;
         } else if !have_pos {
+            if max_pos == 0 {
+                eprintln!("pkg: unexpected argument {}", as_str(a));
+                return Err(EXIT_USAGE);
+            }
             if a.len() >= MAX_PATH {
                 eprintln!("pkg: argument too long");
                 return Err(EXIT_USAGE);
@@ -3200,6 +3616,15 @@ fn parse_args(
             pos_len = a.len();
             pos[..pos_len].copy_from_slice(a);
             have_pos = true;
+            i += 1;
+        } else if max_pos >= 2 && !have_pos2 {
+            if a.len() >= MAX_PATH {
+                eprintln!("pkg: argument too long");
+                return Err(EXIT_USAGE);
+            }
+            pos2_len = a.len();
+            pos2[..pos2_len].copy_from_slice(a);
+            have_pos2 = true;
             i += 1;
         } else {
             eprintln!("pkg: unexpected argument {}", as_str(a));
@@ -3210,7 +3635,6 @@ fn parse_args(
         eprintln!("pkg: --root must be a clean absolute path");
         return Err(EXIT_USAGE);
     }
-    // Strip trailing slashes, keeping "/".
     while root_len > 1 && root_raw[root_len - 1] == b'/' {
         root_len -= 1;
     }
@@ -3220,6 +3644,9 @@ fn parse_args(
         force,
         op,
         fault,
+        repo,
+        from_repo,
+        available,
         positional: if have_pos {
             let mut p = [0u8; MAX_PATH];
             p[..pos_len].copy_from_slice(&pos[..pos_len]);
@@ -3228,11 +3655,284 @@ fn parse_args(
             None
         },
         positional_len: pos_len,
+        positional2: if have_pos2 {
+            let mut p = [0u8; MAX_PATH];
+            p[..pos2_len].copy_from_slice(&pos2[..pos2_len]);
+            Some(p)
+        } else {
+            None
+        },
+        positional2_len: pos2_len,
     })
 }
 
 fn positional_bytes<'a>(a: &'a Args) -> Option<&'a [u8]> {
     a.positional.as_ref().map(|p| &p[..a.positional_len])
+}
+
+fn positional2_bytes<'a>(a: &'a Args) -> Option<&'a [u8]> {
+    a.positional2.as_ref().map(|p| &p[..a.positional2_len])
+}
+
+fn install_from_repo(
+    root: &Path,
+    name: &[u8],
+    upgrade: bool,
+    explicit_repo: Option<&[u8]>,
+    pid: usize,
+) -> i32 {
+    if let Err(e) = db_ensure(root) {
+        eprintln!("pkg: {}", e);
+        return EXIT_DB;
+    }
+    let mut plan = Plan::empty();
+    if let Err(code) = resolve_plan(root, explicit_repo, name, upgrade, &mut plan) {
+        return code;
+    }
+    // Verify every package's size and SHA-256 before the first transaction.
+    for i in 0..plan.count {
+        if let Err(e) = verify_candidate_file(&plan.items[i]) {
+            eprintln!(
+                "pkg: refusing {} {}: {}",
+                as_str(plan.items[i].name_bytes()),
+                as_str(plan.items[i].version_bytes()),
+                e
+            );
+            return EXIT_BAD_PKG;
+        }
+    }
+    for i in 0..plan.count {
+        let cand = &plan.items[i];
+        let mut path = Path::new();
+        if !candidate_path(cand, &mut path) {
+            eprintln!("pkg: repository package path too long");
+            return EXIT_BAD_PKG;
+        }
+        let op = if plan.action[i] == 1 {
+            Op::Upgrade
+        } else {
+            Op::Fresh
+        };
+        let rc = install_package(root, path.as_bytes(), false, op, Fault::None, pid, Some(cand));
+        if rc != 0 {
+            return rc;
+        }
+        for j in 0..plan.replace_count[i] {
+            let rn = &plan.replaced[i][j][..plan.replaced_len[i][j]];
+            let _lock = match lock_acquire(root) {
+                Ok(g) => g,
+                Err(code) => return code,
+            };
+            if let Err(e) = db_ensure(root) {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
+            }
+            let rc = remove_package(root, rn, Fault::None, pid, Some(cand.name_bytes()));
+            if rc != 0 {
+                eprintln!(
+                    "pkg: {} was installed but replaced package {} could not be removed",
+                    as_str(cand.name_bytes()),
+                    as_str(rn)
+                );
+                return rc;
+            }
+        }
+    }
+    println!(
+        "pkg: resolved {} package(s) from the repository",
+        Dec(plan.count as i64)
+    );
+    EXIT_OK
+}
+
+fn repo_search(
+    root: &Path,
+    explicit_repo: Option<&[u8]>,
+    term: &[u8],
+) -> i32 {
+    let mut repos = [REPO_EMPTY; MAX_REPOS];
+    let n = match repos_for(root, explicit_repo, &mut repos) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pkg: {}", e);
+            return EXIT_DB;
+        }
+    };
+    if n == 0 {
+        eprintln!("pkg: no repositories configured (use `pkg repo add NAME DIR` or --repo DIR)");
+        return EXIT_DB;
+    }
+    let mut shown = 0usize;
+    for i in 0..n {
+        let repo = &repos[i];
+        let mut f = |c: &Cand| -> Result<(), &'static str> {
+            if contains_ci(c.name_bytes(), term) || contains_ci(c.desc_bytes(), term) {
+                println!(
+                    "{} {} size={} installed={} repo={} {}",
+                    as_str(c.name_bytes()),
+                    as_str(c.version_bytes()),
+                    Dec(c.size as i64),
+                    Dec(c.installed_size as i64),
+                    as_str(repo.name_bytes()),
+                    as_str(c.desc_bytes())
+                );
+                shown += 1;
+            }
+            Ok(())
+        };
+        if let Err(e) = index_for_each(repo.dir_bytes(), &mut f) {
+            eprintln!(
+                "pkg: index error in {}: {}",
+                as_str(repo.dir_bytes()),
+                e
+            );
+            return EXIT_BAD_PKG;
+        }
+    }
+    if shown == 0 {
+        println!("pkg: no matching packages");
+    }
+    EXIT_OK
+}
+
+fn repo_command(
+    argc: usize,
+    argv: *const *const u8,
+    sub: &[u8],
+    pid: usize,
+) -> i32 {
+    let _ = pid;
+    let max_pos = if sub == b"add" { 2 } else { 1 };
+    let args = match parse_args(argc, argv, 3, false, false, false, false, false, max_pos) {
+        Ok(a) => a,
+        Err(c) => return c,
+    };
+    if sub == b"list" {
+        if positional_bytes(&args).is_some() {
+            eprintln!("pkg: repo list takes no arguments");
+            return EXIT_USAGE;
+        }
+        let mut repos = [REPO_EMPTY; MAX_REPOS];
+        let n = match repo_load(&args.root, &mut repos) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
+            }
+        };
+        if n == 0 {
+            println!("pkg: no repositories configured");
+            return EXIT_OK;
+        }
+        for i in 0..n {
+            println!(
+                "{} {}",
+                as_str(repos[i].name_bytes()),
+                as_str(repos[i].dir_bytes())
+            );
+        }
+        return EXIT_OK;
+    }
+    if sub == b"add" {
+        let name = match positional_bytes(&args) {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("pkg: repo add requires NAME DIR");
+                return EXIT_USAGE;
+            }
+        };
+        let dir = match positional2_bytes(&args) {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("pkg: repo add requires NAME DIR");
+                return EXIT_USAGE;
+            }
+        };
+        if !valid_pkg_name(name) {
+            eprintln!("pkg: invalid repository name {}", as_str(name));
+            return EXIT_USAGE;
+        }
+        if !valid_root_path(dir) {
+            eprintln!("pkg: repository DIR must be a clean absolute path");
+            return EXIT_USAGE;
+        }
+        let mut d = match Path::from_bytes(dir) {
+            Some(p) => p,
+            None => return EXIT_USAGE,
+        };
+        while d.n > 1 && d.b[d.n - 1] == b'/' {
+            d.n -= 1;
+        }
+        if !path_is_dir(d.as_bytes()) {
+            eprintln!("pkg: repository directory not found: {}", as_str(d.as_bytes()));
+            return EXIT_BAD_PKG;
+        }
+        let (version, count) = match index_validate(d.as_bytes()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("pkg: index error: {}", e);
+                return EXIT_BAD_PKG;
+            }
+        };
+        let _lock = match lock_acquire(&args.root) {
+            Ok(g) => g,
+            Err(c) => return c,
+        };
+        match repo_add(&args.root, name, d.as_bytes()) {
+            Ok(true) => println!(
+                "pkg: repo updated {} {} (index v{}, {} packages)",
+                as_str(name),
+                as_str(d.as_bytes()),
+                Dec(version as i64),
+                Dec(count as i64)
+            ),
+            Ok(false) => println!(
+                "pkg: repo added {} {} (index v{}, {} packages)",
+                as_str(name),
+                as_str(d.as_bytes()),
+                Dec(version as i64),
+                Dec(count as i64)
+            ),
+            Err(e) => {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
+            }
+        }
+        return EXIT_OK;
+    }
+    if sub == b"remove" {
+        let name = match positional_bytes(&args) {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("pkg: repo remove requires NAME");
+                return EXIT_USAGE;
+            }
+        };
+        if !valid_pkg_name(name) {
+            eprintln!("pkg: invalid repository name {}", as_str(name));
+            return EXIT_USAGE;
+        }
+        let _lock = match lock_acquire(&args.root) {
+            Ok(g) => g,
+            Err(c) => return c,
+        };
+        match repo_remove(&args.root, name) {
+            Ok(()) => {
+                println!("pkg: repo removed {}", as_str(name));
+                return EXIT_OK;
+            }
+            Err(e) => {
+                eprintln!("pkg: {}", e);
+                return EXIT_NOT_INSTALLED;
+            }
+        }
+    }
+    eprintln!("pkg: unknown repo command {}", as_str(sub));
+    EXIT_USAGE
+}
+
+fn is_repo_target(name: &[u8]) -> bool {
+    !name.contains(&b'/') && !name.ends_with(b".fpkg")
 }
 
 #[no_mangle]
@@ -3249,12 +3949,34 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         return EXIT_OK;
     }
     let pid = getpid().max(0) as usize;
+    if cmd == b"repo" {
+        let sub = match unsafe { argv_get(argc, argv, 2) } {
+            Some(v) => v,
+            None => {
+                eprintln!("pkg: repo requires add, list or remove");
+                return EXIT_USAGE;
+            }
+        };
+        return repo_command(argc, argv, sub, pid);
+    }
+    if cmd == b"search" {
+        let args = match parse_args(argc, argv, 2, false, false, false, true, false, 1) {
+            Ok(a) => a,
+            Err(c) => return c,
+        };
+        let term = positional_bytes(&args).unwrap_or(b"");
+        return repo_search(
+            &args.root,
+            args.repo.as_ref().map(|p| p.as_bytes()),
+            term,
+        );
+    }
     if cmd == b"install"
         || cmd == b"upgrade"
         || cmd == b"reinstall"
         || cmd == b"downgrade"
     {
-        let args = match parse_args(argc, argv, 2, true, true, true) {
+        let args = match parse_args(argc, argv, 2, true, true, true, true, false, 1) {
             Ok(a) => a,
             Err(c) => return c,
         };
@@ -3275,18 +3997,70 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             }
             op = mode;
         }
-        let file = match positional_bytes(&args) {
+        let target = match positional_bytes(&args) {
             Some(v) if !v.is_empty() => v,
             _ => {
-                eprintln!("pkg: {} requires a FILE", as_str(cmd));
+                eprintln!("pkg: {} requires a FILE or package NAME", as_str(cmd));
                 return EXIT_USAGE;
             }
         };
-        return install_package(&args.root, file, args.force, op, args.fault, pid);
+        let repo_target = is_repo_target(target);
+        if repo_target {
+            if args.from_repo && args.repo.is_some() {
+                eprintln!("pkg: --from-repo and --repo are mutually exclusive");
+                return EXIT_USAGE;
+            }
+            if cmd == b"reinstall" || cmd == b"downgrade" {
+                eprintln!("pkg: {} from a repository is not supported (use install/upgrade)", as_str(cmd));
+                return EXIT_USAGE;
+            }
+            if args.force || args.fault != Fault::None {
+                eprintln!("pkg: --force/--fault apply to local FILE installs only");
+                return EXIT_USAGE;
+            }
+            if cmd == b"install" && op != Op::Fresh {
+                eprintln!("pkg: repository install does not accept an explicit mode flag");
+                return EXIT_USAGE;
+            }
+            if !valid_pkg_name(target) {
+                eprintln!("pkg: invalid package name {}", as_str(target));
+                return EXIT_USAGE;
+            }
+            let upgrade = cmd == b"upgrade";
+            return install_from_repo(
+                &args.root,
+                target,
+                upgrade,
+                args.repo.as_ref().map(|p| p.as_bytes()),
+                pid,
+            );
+        }
+        if args.from_repo {
+            eprintln!("pkg: --from-repo requires a package NAME, not a FILE");
+            return EXIT_USAGE;
+        }
+        if args.repo.is_some() {
+            eprintln!("pkg: --repo applies to repository NAME installs, not a local FILE");
+            return EXIT_USAGE;
+        }
+        return install_package(&args.root, target, args.force, op, args.fault, pid, None);
     }
     if cmd == b"list" || cmd == b"info" || cmd == b"verify" || cmd == b"remove" || cmd == b"check" {
         let allow_fault = cmd == b"remove";
-        let args = match parse_args(argc, argv, 2, false, false, allow_fault) {
+        let allow_repo = cmd == b"list";
+        let allow_available = cmd == b"list";
+        let max_pos = if cmd == b"list" || cmd == b"check" { 0 } else { 1 };
+        let args = match parse_args(
+            argc,
+            argv,
+            2,
+            false,
+            false,
+            allow_fault,
+            allow_repo,
+            allow_available,
+            max_pos,
+        ) {
             Ok(a) => a,
             Err(c) => return c,
         };
@@ -3296,12 +4070,27 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                 eprintln!("pkg: list takes no name");
                 return EXIT_USAGE;
             }
+            if args.available {
+                return repo_search(
+                    &args.root,
+                    args.repo.as_ref().map(|p| p.as_bytes()),
+                    b"",
+                );
+            }
+            if let Err(e) = db_ensure(&args.root) {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
+            }
             return list_packages(&args.root);
         }
         if cmd == b"check" {
             if pos.is_some() {
                 eprintln!("pkg: check takes no name");
                 return EXIT_USAGE;
+            }
+            if let Err(e) = db_ensure(&args.root) {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
             }
             return check_package(&args.root);
         }
@@ -3322,7 +4111,19 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         if cmd == b"verify" {
             return verify_package(&args.root, name);
         }
-        return remove_package(&args.root, name, args.fault, pid);
+        if !path_exists(args.root.as_bytes()) {
+            eprintln!("pkg: {} is not installed", as_str(name));
+            return EXIT_NOT_INSTALLED;
+        }
+        let _lock = match lock_acquire(&args.root) {
+            Ok(g) => g,
+            Err(c) => return c,
+        };
+        if let Err(e) = db_ensure(&args.root) {
+            eprintln!("pkg: {}", e);
+            return EXIT_DB;
+        }
+        return remove_package(&args.root, name, args.fault, pid, None);
     }
     eprintln!("pkg: unknown command {}", as_str(cmd));
     usage();

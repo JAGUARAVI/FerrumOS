@@ -2217,6 +2217,24 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u32,
     }
 }
 
+/// `open(O_CREAT | O_EXCL)`: create only when the final name does not exist.
+///
+/// The lookup and creation are serialized against other exclusive creators by
+/// `EXCL_CREATE_LOCK`, so two `O_EXCL` callers cannot both observe the name as
+/// free.  An ordinary `O_CREAT` caller does not take this lock; the native
+/// package-manager lock is the only current user and it is the only writer of
+/// `var/lib/pkg/.lock`.
+pub unsafe fn create_file_exclusive_result(path: &str, requested: u16) -> Result<u32, Error> {
+    static EXCL_CREATE_LOCK: IrqSpinLock = IrqSpinLock::new();
+    let _g = EXCL_CREATE_LOCK.lock();
+    match lookup_nofollow_result(path) {
+        Ok(_) => return Err(Error::Exists),
+        Err(Error::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    create_file_mode_result(path, requested)
+}
+
 /// Create a symbolic link at `linkpath`.  `target` is stored verbatim and is
 /// resolved later; it may be relative or absolute and may dangle.
 pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u32, Error> {

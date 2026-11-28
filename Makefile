@@ -102,7 +102,7 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
 KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 
 # Source sets that drive each build step.
-USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
+USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
@@ -125,7 +125,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \ \
@@ -1458,6 +1458,10 @@ test-pkg: test-pkg-host $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) hostfs
 	@echo "== native pkg manager: .fpkg format, install/list/info/remove (BIOS+UEFI)"
 	@set -eu; python3 tests/pkg/pkg_test.py
 
+test-pkg-repo: test-pkg-host $(BIOS_IMG) $(FFS2_IMG) hostfs ffs2-tools
+	@echo "== native pkg repository client: index, SHA-256, resolver, installed.db (BIOS/ATA/TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/pkg/pkg_repo_test.py
+
 test-irq: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== IOAPIC + MSI/MSI-X test (BIOS and UEFI, q35 NVMe, TCG)"
 	@set -eu; python3 tests/irq/irq_test.py --mode both
@@ -1617,6 +1621,7 @@ help:
 	@echo "  make test-fat12-16 FAT12/FAT16 read + all-width write matrix (BIOS+UEFI)"
 	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"
+	@echo "  make test-pkg-repo local repository client, SHA-256, resolver, installed.db (BIOS)"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"

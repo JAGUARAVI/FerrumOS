@@ -487,7 +487,7 @@ def test_index(report: Report):
         with open(index_path, "rb") as f:
             first = f.read()
         idx = json.loads(first)
-        report.expect(idx["index_version"] == 2, "index_version 2")
+        report.expect(idx["index_version"] == 3, "index_version 3")
         report.expect(idx["signed"] is False and idx["signature"] is None,
                       "index explicitly unsigned")
         report.expect(idx["repo"]["generated"] == "2026-01-01T00:00:00Z",
@@ -637,6 +637,80 @@ def test_index_relations(report: Report):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_relations(report: Report):
+    work = mkdtemp("ferrum-pkg-host-relobj-")
+    try:
+        repo = os.path.join(work, "repo")
+        os.makedirs(repo)
+        root = os.path.join(work, "needbase-root")
+        os.makedirs(root)
+        stage(root, {"share/needbase.txt": (b"needs base\n", 0o644)})
+        meta = base_meta(
+            name="needbase",
+            version="2.0.0",
+            depends=[{"name": "base", "op": ">=", "version": "1.0"}],
+            provides=["needbase"],
+        )
+        manifest = os.path.join(work, "needbase.json")
+        write_manifest(manifest, meta)
+        out = os.path.join(repo, "needbase-2.0.0-x86_64.fpkg")
+        text = run([MKPKG, "--root", root, "--manifest", manifest, "--out", out])
+        report.contains(text, "mkpkg:", "mkpkg accepts a constrained relation")
+        with open(out, "rb") as f:
+            raw = f.read()
+        parsed = fpkg.parse_package(raw)
+        report.expect(parsed["deps"] == ["base"],
+                      "v1 payload keeps only the dependency name")
+        with open(os.path.splitext(out)[0] + ".meta.json", "r", encoding="utf-8") as f:
+            side = json.load(f)
+        report.expect(
+            side["depends"] == [{"name": "base", "op": ">=", "version": "1.0"}],
+            "sidecar carries the relation object",
+            repr(side["depends"]),
+        )
+        text = run([MKPKG, "--verify", out])
+        report.contains(text, "verify OK", "--verify accepts a relation object")
+
+        # A second package provides the name so a strict index can resolve it.
+        broot = os.path.join(work, "base-root")
+        os.makedirs(broot)
+        stage(broot, {"share/base.txt": (b"base\n", 0o644)})
+        bmanifest = os.path.join(work, "base.json")
+        write_manifest(bmanifest, base_meta(name="base", version="1.0.0",
+                                           provides=["base"]))
+        run([MKPKG, "--root", broot, "--manifest", bmanifest,
+             "--out", os.path.join(repo, "base-1.0.0-x86_64.fpkg")])
+        text = run(index_args(repo) + ["--strict"])
+        report.contains(text, "2 packages", "strict index accepts the relation")
+        with open(os.path.join(repo, "index.json"), "r", encoding="utf-8") as f:
+            idx = json.load(f)
+        by_name = {p["name"]: p for p in idx["packages"]}
+        report.expect(idx["index_version"] == 3, "constrained index is v3")
+        report.expect(
+            by_name["needbase"]["depends"]
+            == [{"name": "base", "op": ">=", "version": "1.0"}],
+            "index carries the relation object",
+            repr(by_name["needbase"]["depends"]),
+        )
+
+        # Invalid operators and versions are rejected by both tools.
+        for tag, rel, needle in (
+            ("badop", {"name": "base", "op": "!=", "version": "1.0"}, "op must be"),
+            ("badver", {"name": "base", "op": ">=", "version": "1.0/2"}, "invalid version"),
+            ("missingkey", {"name": "base", "op": ">="}, "exactly name/op/version"),
+        ):
+            root = os.path.join(work, tag + "-root")
+            os.makedirs(root)
+            stage(root, {f"share/{tag}.txt": (b"x\n", 0o644)})
+            manifest = os.path.join(work, tag + ".json")
+            write_manifest(manifest, base_meta(name=tag, depends=[rel]))
+            text = run([MKPKG, "--root", root, "--manifest", manifest,
+                        "--out", os.path.join(work, tag + ".fpkg")], expect=1)
+            report.contains(text, needle, f"mkpkg rejects {tag}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     report = Report()
     try:
@@ -648,6 +722,7 @@ def main() -> int:
         test_builder_rejects(report)
         test_index(report)
         test_index_relations(report)
+        test_relations(report)
     except Exception as exc:  # noqa: BLE001 - report the exact harness failure
         report.fail(f"host test exception: {exc}")
     print(f"pkg host test: {report.checks} checks, {len(report.failures)} failure(s)")

@@ -6,7 +6,7 @@ The alpha repository is a directory of v1 `.fpkg` files plus one
 re-verifies every package file and its sidecar, then writes `index.json`:
 
     {
-      "index_version": 2,
+      "index_version": 3,
       "signed": false,
       "signature": null,
       "repo": {
@@ -46,7 +46,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mkpkg  # noqa: E402
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 GENERATOR = "tools/mkpkgindex.py"
 GENERATOR_VERSION = 1
 DEFAULT_GENERATED = "1970-01-01T00:00:00Z"
@@ -86,27 +86,34 @@ def string_field(side: dict, field: str, allow_empty: bool = False) -> str:
     return value
 
 
-def relation_list(side: dict, field: str, name: str, provides: list[str]) -> list[str]:
+def relation_list(side: dict, field: str, name: str, provides: list[str]) -> list:
+    """Validate one relation array and return its canonical index shape.
+
+    v3 accepts a plain name (unconstrained) or {name, op, version}; the
+    canonical index keeps the input shape so an old v2 string-only index and a
+    v3 constrained index share the same reader.  Names are unique.
+    """
     value = side.get(field)
     if value is None:
         value = []
     if not isinstance(value, list):
         raise IndexError_(f"{field} must be an array")
-    out = []
-    for item in value:
-        if not isinstance(item, str) or not mkpkg.valid_name(item):
-            raise IndexError_(f"{field} contains an invalid package name")
-        out.append(item)
-    if len(out) > mkpkg.MAX_RELATIONS:
+    try:
+        rels = [mkpkg.normalize_relation(item, field) for item in value]
+    except mkpkg.BuildError as exc:
+        raise IndexError_(str(exc)) from exc
+    names = [r["name"] for r in rels]
+    if len(names) > mkpkg.MAX_RELATIONS:
         raise IndexError_(f"{field} exceeds {mkpkg.MAX_RELATIONS} entries")
-    if len(set(out)) != len(out):
-        raise IndexError_(f"{field} contains a duplicate")
+    if len(set(names)) != len(names):
+        raise IndexError_(f"{field} contains a duplicate name")
     own = set(provides) | {name}
-    if field == "conflicts" and own.intersection(out):
+    if field == "conflicts" and own.intersection(names):
         raise IndexError_(f"{name}: conflicts names itself")
-    if field == "replaces" and own.intersection(out):
+    if field == "replaces" and own.intersection(names):
         raise IndexError_(f"{name}: replaces names itself")
-    return sorted(out)
+    rels.sort(key=lambda r: (r["name"], r["op"], r["version"]))
+    return [mkpkg.relation_json(r) for r in rels]
 
 
 def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
@@ -157,7 +164,8 @@ def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
     depends = relation_list(side, "depends", name, provides)
     conflicts = relation_list(side, "conflicts", name, provides)
     replaces = relation_list(side, "replaces", name, provides)
-    if len(depends) != len(parsed["depends"]) or depends != sorted(parsed["depends"]):
+    dep_names = [mkpkg.normalize_relation(r, "depends")["name"] for r in depends]
+    if len(dep_names) != len(parsed["depends"]) or dep_names != sorted(parsed["depends"]):
         raise IndexError_(f"{path}: sidecar depends does not match the v1 dependency list")
 
     side_files = side.get("files")
@@ -330,20 +338,23 @@ def scan(directory: str, strict: bool, require_canonical: bool) -> tuple[list[di
     # Repository-level relation checks.
     provided: dict[str, set[str]] = {}
     for p in packages:
-        for n in set(p["provides"]) | {p["name"]}:
+        names = {mkpkg.normalize_relation(r, "provides")["name"] for r in p["provides"]}
+        for n in names | {p["name"]}:
             provided.setdefault(n, set()).add(p["name"])
     available = set(provided)
     for p in packages:
         for dep in p["depends"]:
-            if dep not in available:
-                msg = f"{p['name']} depends on {dep}, which is not provided by this repository"
+            dep_name = mkpkg.normalize_relation(dep, "depends")["name"]
+            if dep_name not in available:
+                msg = f"{p['name']} depends on {dep_name}, which is not provided by this repository"
                 if strict:
                     raise IndexError_(msg)
                 warnings.append(msg)
         for rel in p["conflicts"]:
-            targets = provided.get(rel, set()) - {p["name"]}
+            rel_name = mkpkg.normalize_relation(rel, "conflicts")["name"]
+            targets = provided.get(rel_name, set()) - {p["name"]}
             if targets:
-                msg = f"{p['name']} conflicts with {rel} (provided by {', '.join(sorted(targets))})"
+                msg = f"{p['name']} conflicts with {rel_name} (provided by {', '.join(sorted(targets))})"
                 if strict:
                     raise IndexError_(msg)
                 warnings.append(msg)
