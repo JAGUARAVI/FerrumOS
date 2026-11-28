@@ -328,6 +328,19 @@ unsafe fn install_kind(
     status: u32,
     cloexec: bool,
 ) -> i64 {
+    // Linux exposes the access mode through F_GETFL.  Pipe, socket and PTY
+    // descriptors are not created by open(2), so their installers pass status
+    // 0; glibc's fdopen() rejects that as a read-only description for "w".
+    // Report the real access mode for those kinds.
+    let status = match kind {
+        crate::pipe::FD_PIPE_WRITE => status | fdtable::O_WRONLY,
+        crate::pipe::FD_UNIX
+        | crate::net::FD_SOCKET
+        | crate::pipe::FD_PTY_MASTER
+        | crate::pipe::FD_PTY_SLAVE
+        | crate::pipe::FD_MEMFD => status | fdtable::O_RDWR,
+        _ => status,
+    };
     let table = fd_table();
     if table.is_null() {
         fdtable::release_kind(kind, id);

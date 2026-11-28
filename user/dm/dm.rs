@@ -532,7 +532,13 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
             continue;
         }
         let session = toks[3];
-        if session != b"desktop" && session != b"browser" {
+        let mut session_ok = !session.is_empty() && session.len() <= 48;
+        for &b in session {
+            if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') {
+                session_ok = false;
+            }
+        }
+        if !session_ok {
             send_line(ctl, b"FAIL 3 unknown session");
             continue;
         }
@@ -648,7 +654,7 @@ fn start_logind(dm: &mut Dm) {
 
 fn logind_create(dm: &mut Dm, pid: u32, auth: &Auth, session: &str) -> Option<String> {
     let c = dm.logind.as_mut()?;
-    let desktop = if session == "browser" { "ferrum-browser" } else { "ferrum-desktop" };
+    let desktop = format!("ferrum-{}", session);
     let vals = [
         Value::U32(auth.uid),
         Value::U32(pid),

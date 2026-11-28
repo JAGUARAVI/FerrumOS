@@ -47,6 +47,7 @@ use crate::toolkit::{Desktop, Event};
 use crate::ui::{Canvas, Rect};
 
 const MAX_USERS: usize = 8;
+const MAX_SESSIONS: usize = 16;
 const MAX_NAME: usize = 64;
 const MAX_PASS: usize = 128;
 const MAX_CTL: usize = 512;
@@ -98,9 +99,36 @@ impl User {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SessionEntry {
+    id: [u8; 64],
+    id_len: usize,
+    label: [u8; 64],
+    label_len: usize,
+}
+
+impl SessionEntry {
+    const fn empty() -> Self {
+        SessionEntry {
+            id: [0; 64],
+            id_len: 0,
+            label: [0; 64],
+            label_len: 0,
+        }
+    }
+    fn id(&self) -> &[u8] {
+        &self.id[..self.id_len]
+    }
+    fn label(&self) -> &[u8] {
+        &self.label[..self.label_len]
+    }
+}
+
 struct Greeter {
     users: [User; MAX_USERS],
     nusers: usize,
+    sessions: [SessionEntry; MAX_SESSIONS],
+    nsessions: usize,
     selected: usize,
     session: usize,
     focus: Focus,
@@ -121,6 +149,8 @@ impl Greeter {
         Greeter {
             users: [User::empty(); MAX_USERS],
             nusers: 0,
+            sessions: [SessionEntry::empty(); MAX_SESSIONS],
+            nsessions: 0,
             selected: 0,
             session: 0,
             focus: Focus::Users,
@@ -136,11 +166,11 @@ impl Greeter {
             done: false,
         }
     }
-    fn session_name(&self) -> &'static [u8] {
-        if self.session == 1 { b"browser" } else { b"desktop" }
+    fn session_name(&self) -> &[u8] {
+        self.sessions[self.session.min(self.nsessions.saturating_sub(1))].id()
     }
-    fn session_label(&self) -> &'static str {
-        if self.session == 1 { "Ferrum Browser" } else { "Ferrum Desktop" }
+    fn session_label(&self) -> &[u8] {
+        self.sessions[self.session.min(self.nsessions.saturating_sub(1))].label()
     }
     fn set_error(&mut self, msg: &[u8]) {
         let n = msg.len().min(self.error.len() - 1);
@@ -187,6 +217,81 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
         v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
     }
     Some(v)
+}
+
+fn add_session(g: &mut Greeter, id: &[u8], label: &[u8]) {
+    if id.is_empty() || id.len() > 63 || g.nsessions >= MAX_SESSIONS {
+        return;
+    }
+    for i in 0..g.nsessions {
+        if g.sessions[i].id() == id {
+            return;
+        }
+    }
+    let mut e = SessionEntry::empty();
+    e.id_len = id.len();
+    e.id[..id.len()].copy_from_slice(id);
+    let label = if label.is_empty() { id } else { label };
+    e.label_len = label.len().min(63);
+    e.label[..e.label_len].copy_from_slice(&label[..e.label_len]);
+    g.sessions[g.nsessions] = e;
+    g.nsessions += 1;
+}
+
+/// List the installed freedesktop sessions.  The built-in native desktop and
+/// browser are always first; packaged `*.desktop` entries follow in name
+/// order from the persistent session directories.
+fn load_sessions(g: &mut Greeter) {
+    add_session(g, b"desktop", b"Ferrum Desktop");
+    add_session(g, b"browser", b"Ferrum Browser");
+    let dirs: [&[u8]; 2] = [
+        b"/disk/usr/share/wayland-sessions",
+        b"/usr/share/wayland-sessions",
+    ];
+    for dir in dirs {
+        let mut ents = [Dirent::zeroed(); 64];
+        let n = readdir(dir, &mut ents);
+        if n <= 0 {
+            continue;
+        }
+        for e in &ents[..(n as usize).min(ents.len())] {
+            let name = e.name_bytes();
+            if !name.ends_with(b".desktop") || name.len() <= 8 {
+                continue;
+            }
+            let id = &name[..name.len() - 8];
+            if id == b"ferrum" {
+                continue;
+            }
+            let mut path = [0u8; 192];
+            let need = dir.len() + 1 + name.len();
+            if need > path.len() {
+                continue;
+            }
+            path[..dir.len()].copy_from_slice(dir);
+            path[dir.len()] = b'/';
+            path[dir.len() + 1..need].copy_from_slice(name);
+            let mut buf = [0u8; 4096];
+            let Some(n) = read_file(&path[..need], &mut buf) else {
+                continue;
+            };
+            let mut label: &[u8] = id;
+            let mut hidden = false;
+            for line in buf[..n].split(|&b| b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if let Some(v) = line.strip_prefix(b"Name=") {
+                    if !v.is_empty() {
+                        label = v;
+                    }
+                } else if line == b"Hidden=true" || line == b"NoDisplay=true" {
+                    hidden = true;
+                }
+            }
+            if !hidden {
+                add_session(g, id, label);
+            }
+        }
+    }
 }
 
 fn load_users(g: &mut Greeter) {
@@ -506,7 +611,8 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
     }
 
     field(c, l.session, g.focus == Focus::Session, color::SURFACE1);
-    c.text(l.session.x + 14, l.session.y + 14, g.session_label(), color::TEXT, 1);
+    c.text(l.session.x + 14, l.session.y + 14,
+           core::str::from_utf8(g.session_label()).unwrap_or("?"), color::TEXT, 1);
     c.text(l.session.x + l.session.w - 30, l.session.y + 14, ">", color::ACCENT, 1);
 
     let btn_bg = if g.focus == Focus::Button { color::ACCENT_HI } else { color::ACCENT };
@@ -669,8 +775,12 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
                     g.selected = (g.selected + 1) % g.nusers;
                 }
                 true
-            } else if g.focus == Focus::Session {
-                g.session = if up { 1 } else { 0 };
+            } else if g.focus == Focus::Session && g.nsessions > 0 {
+                g.session = if up {
+                    (g.session + g.nsessions - 1) % g.nsessions
+                } else {
+                    (g.session + 1) % g.nsessions
+                };
                 true
             } else {
                 false
@@ -721,7 +831,9 @@ fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     }
     if l.session.contains(x, y) {
         g.focus = Focus::Session;
-        g.session = if g.session == 0 { 1 } else { 0 };
+        if g.nsessions > 0 {
+            g.session = (g.session + 1) % g.nsessions;
+        }
         return true;
     }
     if l.button.contains(x, y) {
@@ -804,6 +916,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     };
     let mut g = Greeter::new(d.width, d.height);
     load_users(&mut g);
+    load_sessions(&mut g);
     let gid = if drop_gid != u32::MAX { drop_gid } else { drop_uid };
     let drop_rc = drop_to(drop_uid, gid);
     if drop_uid != u32::MAX && getuid() != drop_uid && drop_rc != 0 {
