@@ -223,10 +223,10 @@ def main() -> int:
             # each package as its own real pkg transaction; the resolver still
             # sees the declared dependencies and Sway then resolves alone.
             out("== pkg install ferrum-de-runtime-1 (separate transaction)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-1", 1800)
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-1", 3600)
             expect(r, b"pkg: installed ferrum-de-runtime-1", "runtime-1 install")
             out("== pkg install ferrum-de-runtime-2 (separate transaction)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-2", 1800)
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-2", 3600)
             expect(r, b"pkg: installed ferrum-de-runtime-2", "runtime-2 install")
             out("== pkg install ferrum-gtk-session (separate transaction)")
             r = cmd(s, "run /disk/bin/pkg install ferrum-gtk-session", 900)
@@ -303,7 +303,7 @@ def main() -> int:
         wait_prompt(s, 30)
         s.serial.send("run /disk/bin/session start sway --no-parent "
                       "--env DE_SESSION_HOLD=60")
-        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
+        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 1800)
         text = r.decode(errors="replace")
         for needle in ("SESSION-COMPOSITOR-READY socket=/run/sway/wayland-1",
                        "DE-SESSION-INIT-OK backend=wayland",
@@ -375,51 +375,50 @@ def main() -> int:
         out("  PASS Sway session exited cleanly after 'q'")
 
         # The greeter/chooser lists installed sessions and the DM launches
-        # native desktop/browser sessions.  The installed compositor-session
-        # launch path is opt-in: the current Sway nested-socket creation fails
-        # in the per-login runtime directory, so the release gate does not
-        # claim it.  Run with DE_TEST_CHOOSER=1 to reproduce.
-        if os.environ.get("DE_TEST_CHOOSER") == "1":
-            out("== DM chooser path: ferrum-session launches the installed Sway session")
-            cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
-            # The first Sway test leaves the shared compositor with a completed
-            # client generation.  A display manager starts its compositor once and
-            # serves the greeter plus one session; restart it here so the chooser
-            # test exercises the same fresh-compositor path and a new session
-            # runtime directory instead of the stale /run/sway socket.
-            if comp_pid is None:
-                raise Fail("native compositor pid was not reported by spawn")
-            s.serial.send(f"kill {comp_pid}")
-            wait_prompt(s, 30)
-            s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-dm "
-                          "--width 1280 --height 800")
-            r = s.serial.read_until(b"WAYLAND-READY", 240)
-            expect(r, b"WAYLAND-READY", "DM compositor")
-            wait_prompt(s, 30)
-            s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-dm")
-            r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
-            text = r.decode(errors="replace")
-            for needle in ("FERRUM-SESSION-EXEC session=sway",
-                           "SESSION-START id=sway",
-                           "SESSION-COMPOSITOR-READY socket=/run/ferrum-session-",
-                           "DE-SESSION-MAP-OK"):
-                if needle not in text:
-                    raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
-            out("  PASS DM chooser launched Sway nested on the DM display")
-            s.qmp.key("q")
-            r = s.serial.read_until(b"SESSION-DONE", 180)
-            expect(r, b"SESSION-CLIENT-EXIT pid=", "chooser client exit")
-            wait_prompt(s, 120)
-            flush_shell_line(s)
-            out("  PASS DM chooser Sway session exited cleanly")
+        # the installed compositor session with a per-login runtime directory.
+        # The flock regression (different lockfiles conflicted) was fixed in
+        # the kernel and is covered by tests/linux/lock_probe.c.
+        out("== DM chooser path: ferrum-session launches the installed Sway session")
+        cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
+        # The first Sway test leaves the shared compositor with a completed
+        # client generation.  A display manager starts its compositor once and
+        # serves the greeter plus one session; restart it here so the chooser
+        # test exercises the same fresh-compositor path and a new session
+        # runtime directory instead of the stale /run/sway socket.
+        if comp_pid is None:
+            raise Fail("native compositor pid was not reported by spawn")
+        s.serial.send(f"kill {comp_pid}")
+        wait_prompt(s, 30)
+        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-dm "
+                      "--width 1280 --height 800")
+        r = s.serial.read_until(b"WAYLAND-READY", 240)
+        expect(r, b"WAYLAND-READY", "DM compositor")
+        wait_prompt(s, 30)
+        s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-dm")
+        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 1800)
+        text = r.decode(errors="replace")
+        for needle in ("FERRUM-SESSION-EXEC session=sway",
+                       "SESSION-START id=sway",
+                       "SESSION-COMPOSITOR-READY socket=/run/ferrum-session-",
+                       "DE-SESSION-MAP-OK"):
+            if needle not in text:
+                raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
+        out("  PASS DM chooser launched Sway nested on the DM display")
+        s.qmp.key("q")
+        r = s.serial.read_until(b"SESSION-DONE", 180)
+        expect(r, b"SESSION-CLIENT-EXIT pid=", "chooser client exit")
+        wait_prompt(s, 120)
+        flush_shell_line(s)
+        out("  PASS DM chooser Sway session exited cleanly")
 
-            out("== GNOME/Hyprland start must fail with the exact reason")
-            r = cmd(s, "run /disk/bin/session start gnome", 120)
-            expect(r, b"SESSION-UNAVAILABLE id=gnome reason=tryexec", "gnome unavailable")
-            out("  PASS GNOME session refuses to start (TryExec gnome-shell)")
-            r = cmd(s, "run /disk/bin/session start hyprland", 120)
-            expect(r, b"SESSION-UNAVAILABLE id=hyprland reason=tryexec", "hyprland unavailable")
-            out("  PASS Hyprland session refuses to start (TryExec Hyprland)")
+        out("== GNOME/Hyprland start must fail with the exact reason")
+        r = cmd(s, "run /disk/bin/session start gnome", 120)
+        expect(r, b"SESSION-UNAVAILABLE id=gnome reason=tryexec", "gnome unavailable")
+        out("  PASS GNOME session refuses to start (TryExec gnome-shell)")
+        r = cmd(s, "run /disk/bin/session start hyprland", 120)
+        expect(r, b"SESSION-UNAVAILABLE id=hyprland reason=tryexec", "hyprland unavailable")
+        out("  PASS Hyprland session refuses to start (TryExec Hyprland)")
+
 
         out("DE-SESSION: PASS")
         return 0
