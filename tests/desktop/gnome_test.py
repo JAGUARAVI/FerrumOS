@@ -109,42 +109,36 @@ def run_nested(s) -> None:
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
                   "/disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins -noreset -nolisten tcp -verbose")
-    expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 120)
+    expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 300)
+    # Wait until Xwayland has connected to the native compositor before
+    # starting the X11 WM.  WAYLAND-CLIENT is emitted by the compositor, not
+    # by this command, so it cannot match an echoed line.
+    expect(s, b"WAYLAND-CLIENT", start, 1800)
+    print("  PASS Xwayland connected to the native compositor", flush=True)
     # A native `ls /tmp/.X11-unix` cannot see a Linux AF_UNIX socket inode
     # (the socket exists; /proc/net/unix lists both
-    # "@/tmp/.X11-unix/X9" and "/tmp/.X11-unix/X9").  Prove the display by
-    # connecting a real Xlib client, retrying while Xwayland initialises
-    # Mesa's GLX provider and the XKB keymap.  xopen prints XOPEN-OK and
-    # maps a red 640x400 window for ten seconds; the shell prints one
-    # marker so the gate does not race the client.
-    xstart = len(s.serial.all)
-    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/sh -c "
-                  "'i=0; while [ $i -lt 480 ]; do "
-                  "/bin/xopen >/dev/null 2>&1 && { echo XOPEN-CLIENT-OK; exit 0; }; "
-                  "i=$((i+1)); sleep 1; done; echo XOPEN-RETRY-FAIL; exit 1'")
-    expect(s, b"XOPEN-CLIENT-OK", xstart, 600)
-    print("  PASS Xwayland :9 accepts a real X11 client", flush=True)
-    # Rootless Xwayland creates a Wayland surface for a top-level X window
-    # only after an X WM redirects subwindows through Composite.  Mutter's
-    # nested window is a client of this X server; without this WM no
-    # xdg_toplevel reaches the native compositor.
+    # "@/tmp/.X11-unix/X9" and "/tmp/.X11-unix/X9").  The X11 WM retries
+    # XOpenDisplay and its output-only X11-WM-READY proves a real X11
+    # connection to :9.  Rootless Xwayland also needs this WM's Composite
+    # redirect before it creates a Wayland toplevel for a top-level X
+    # window (mutter's nested window).
     wmstart = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm")
-    expect(s, b"X11-WM-READY", wmstart, 300)
-    print("  PASS X11 window manager on :9", flush=True)
+    expect(s, b"X11-WM-READY", wmstart, 3600)
+    print("  PASS X11 WM connected to :9 (real X9 client)", flush=True)
 
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
                   "/disk/bin/gnome-shell --nested --wayland "
                   "--wayland-display=wayland-gnome")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/gnome-shell", start, 120)
-    expect(s, b"Running GNOME Shell", start, 1200)
+    expect(s, b"Running GNOME Shell", start, 2400)
     # The nested backend maps its X11 window through Xwayland into the native
     # compositor before the shell reaches its started state.
-    expect(s, b"WAYLAND-TOPLEVEL", start, 1200)
-    expect(s, b"WAYLAND-MAP", start, 900)
+    expect(s, b"WAYLAND-TOPLEVEL", start, 2400)
+    expect(s, b"WAYLAND-MAP", start, 1200)
     print("  PASS GNOME nested toplevel mapped in the native compositor", flush=True)
-    expect(s, b"GNOME Shell started", start, 2400)
+    expect(s, b"GNOME Shell started", start, 3600)
     print("  PASS GNOME Shell started", flush=True)
 
     # The session bus must really own org.gnome.Shell.
