@@ -2150,7 +2150,36 @@ impl Svc {
         }
     }
 
+    /// Drain messages already queued inside `Conn` (for example the first
+    /// activation call, which the broker delivers before the RequestName
+    /// reply while `Conn::call` is blocked).  A queued message is not visible
+    /// as socket POLLIN, so every loop must drain the queue unconditionally.
+    fn drain_conn(&mut self) -> bool {
+        loop {
+            match self.conn.try_recv() {
+                Ok(Some(msg)) => self.handle_message(msg),
+                Ok(None) => return true,
+                Err(ConnError::Disconnected) => {
+                    println!("LOGIND-DISCONNECT");
+                    self.exit = true;
+                    return false;
+                }
+                Err(e) => {
+                    println!("LOGIND-FAIL recv {}", e);
+                    self.exit = true;
+                    return false;
+                }
+            }
+            if self.exit {
+                return false;
+            }
+        }
+    }
+
     fn poll_once(&mut self) {
+        if !self.drain_conn() {
+            return;
+        }
         let mut pfds: Vec<PollFd> = Vec::with_capacity(self.inhibitors.len() + 1);
         pfds.push(PollFd::new(self.conn.fd(), os::POLLIN));
         for inh in &self.inhibitors {
@@ -2179,24 +2208,8 @@ impl Svc {
                 return;
             }
             if crev & (os::POLLIN | os::POLLHUP) != 0 {
-                loop {
-                    match self.conn.try_recv() {
-                        Ok(Some(msg)) => self.handle_message(msg),
-                        Ok(None) => break,
-                        Err(ConnError::Disconnected) => {
-                            println!("LOGIND-DISCONNECT");
-                            self.exit = true;
-                            return;
-                        }
-                        Err(e) => {
-                            println!("LOGIND-FAIL recv {}", e);
-                            self.exit = true;
-                            return;
-                        }
-                    }
-                    if self.exit {
-                        return;
-                    }
+                if !self.drain_conn() {
+                    return;
                 }
             }
         }
@@ -2263,6 +2276,14 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let _ = signal(SIGINT, on_term as *const () as usize);
 
     let mut address = DEFAULT_ADDRESS.to_vec();
+    // Standard D-Bus activation: the bus passes the address it listens on.
+    if let Some(v) = env_lookup(b"DBUS_STARTER_ADDRESS") {
+        if let Some(path) = v.strip_prefix(b"unix:path=") {
+            if !path.is_empty() && path.len() <= 107 {
+                address = path.to_vec();
+            }
+        }
+    }
     let mut allow_power = false;
     let mut verbose = false;
     let mut i = 1usize;

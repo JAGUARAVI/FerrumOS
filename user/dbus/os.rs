@@ -351,26 +351,69 @@ pub fn read_token(fd: i32, max: usize) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
+/// Encode a uid the way the D-Bus `EXTERNAL` mechanism requires: the
+/// hexadecimal form of the ASCII decimal representation ("0" -> "30").
 pub fn hex_uid(uid: u32) -> alloc::string::String {
     let digits = b"0123456789abcdef";
-    let mut raw = [0u8; 8];
+    let mut dec = [0u8; 10];
     let mut n = 0usize;
     let mut v = uid;
     if v == 0 {
-        raw[0] = b'0';
+        dec[0] = b'0';
         n = 1;
     } else {
         while v > 0 {
-            raw[n] = digits[(v & 0xf) as usize];
-            v >>= 4;
+            dec[n] = b'0' + (v % 10) as u8;
+            v /= 10;
             n += 1;
         }
     }
     let mut s = alloc::string::String::new();
     for i in 0..n {
-        s.push(raw[n - 1 - i] as char);
+        let b = dec[n - 1 - i];
+        s.push(digits[(b >> 4) as usize] as char);
+        s.push(digits[(b & 0xf) as usize] as char);
     }
     s
+}
+
+/// Decode the `EXTERNAL` initial response: hex bytes that spell a decimal
+/// uid.  This is not a hex integer ("30" is uid 0, not 48).
+pub fn decode_external_uid(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 20 || s.len() % 2 != 0 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let hi = hex_nibble(s[i])?;
+        let lo = hex_nibble(s[i + 1])?;
+        let b = (hi << 4) | lo;
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        if digits == 10 {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        digits += 1;
+        i += 2;
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn parse_hex_u32(s: &[u8]) -> Option<u32> {
@@ -379,12 +422,7 @@ pub fn parse_hex_u32(s: &[u8]) -> Option<u32> {
     }
     let mut v: u32 = 0;
     for &b in s {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' => (b - b'a' + 10) as u32,
-            b'A'..=b'F' => (b - b'A' + 10) as u32,
-            _ => return None,
-        };
+        let d = hex_nibble(b)? as u32;
         v = v.checked_mul(16)?.checked_add(d)?;
     }
     Some(v)
@@ -430,4 +468,168 @@ pub fn trim_ascii(b: &[u8]) -> &[u8] {
 #[allow(dead_code)]
 pub fn control_len(n: usize) -> usize {
     wire::control_len(n)
+}
+
+// ---- native peer credentials ---------------------------------------------
+
+pub const SYS_PEERCRED: usize = 101;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PeerCred {
+    pub version: u32,
+    pub size: u32,
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub flags: u32,
+    pub audit_id: u64,
+    pub principal_id: u32,
+    pub reserved: u32,
+    pub reserved2: [u64; 3],
+}
+
+/// Kernel-reported identity of the process at the other end of a native
+/// AF_UNIX stream.  Returns `None` when the descriptor is not a connected
+/// socket or the kernel predates `SYS_PEERCRED`.
+pub fn peercred(fd: i32) -> Option<PeerCred> {
+    let mut out = PeerCred {
+        version: 1,
+        size: core::mem::size_of::<PeerCred>() as u32,
+        ..PeerCred::default()
+    };
+    let r = unsafe {
+        crate::syscall3(
+            SYS_PEERCRED,
+            fd as usize,
+            &mut out as *mut PeerCred as usize,
+            core::mem::size_of::<PeerCred>(),
+        )
+    };
+    if r == 0 && out.version == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+// ---- service activation ---------------------------------------------------
+
+#[repr(C)]
+struct SpawnString {
+    ptr: u64,
+    len: u64,
+}
+
+#[repr(C)]
+struct SpawnReq {
+    path_ptr: u64,
+    path_len: u64,
+    argv_ptr: u64,
+    argc: u64,
+    envp_ptr: u64,
+    envc: u64,
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    flags: u32,
+}
+
+const SYS_SPAWN_EX: usize = 55;
+
+/// Spawn a native ELF with an explicit argv and environment.  This is the
+/// same `SYS_SPAWN_EX` request the shell uses; stdio is inherited.  Returns
+/// the child pid or a negative errno.
+pub fn spawn_env(path: &str, argv: &[&str], env: &[&str]) -> Result<i32, i32> {
+    if argv.len() > 64 || env.len() > 64 || path.is_empty() {
+        return Err(EINVAL);
+    }
+    let argv_bytes: Vec<Vec<u8>> = argv.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let env_bytes: Vec<Vec<u8>> = env.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let mut av: Vec<SpawnString> = Vec::with_capacity(argv_bytes.len());
+    for s in &argv_bytes {
+        av.push(SpawnString {
+            ptr: s.as_ptr() as u64,
+            len: s.len() as u64,
+        });
+    }
+    let mut ev: Vec<SpawnString> = Vec::with_capacity(env_bytes.len());
+    for s in &env_bytes {
+        ev.push(SpawnString {
+            ptr: s.as_ptr() as u64,
+            len: s.len() as u64,
+        });
+    }
+    let req = SpawnReq {
+        path_ptr: path.as_ptr() as u64,
+        path_len: path.len() as u64,
+        argv_ptr: av.as_ptr() as u64,
+        argc: av.len() as u64,
+        envp_ptr: ev.as_ptr() as u64,
+        envc: ev.len() as u64,
+        stdin_fd: -1,
+        stdout_fd: -1,
+        stderr_fd: -1,
+        flags: 0,
+    };
+    let r = unsafe { crate::syscall1(SYS_SPAWN_EX, &req as *const SpawnReq as usize) };
+    if r < 0 {
+        Err(r as i32)
+    } else {
+        Ok(r as i32)
+    }
+}
+
+/// Read one bounded file from the native VFS.  `max` caps the result; a
+/// larger file is an error rather than a silent truncation.
+pub fn read_file(path: &[u8], max: usize) -> Result<Vec<u8>, i32> {
+    let fd = crate::open(path, crate::O_RDONLY | crate::O_CLOEXEC);
+    if fd < 0 {
+        return Err(fd as i32);
+    }
+    let fd = fd as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = crate::read(fd, &mut buf);
+        if n < 0 {
+            let e = n as i32;
+            let _ = crate::close(fd);
+            return Err(e);
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        if out.len() + n > max {
+            let _ = crate::close(fd);
+            return Err(EINVAL);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let _ = crate::close(fd);
+    Ok(out)
+}
+
+/// List the regular-file names in a directory.  Missing directories yield an
+/// empty list so optional activation directories need no special-casing.
+pub fn list_files(path: &[u8], max: usize) -> Vec<Vec<u8>> {
+    let mut ents = [crate::Dirent::zeroed(); 16];
+    let n = crate::readdir(path, &mut ents);
+    if n <= 0 {
+        return Vec::new();
+    }
+    let n = (n as usize).min(ents.len());
+    let mut out = Vec::new();
+    for e in ents.iter().take(n) {
+        let name = e.name_bytes();
+        if name.is_empty() || name == b"." || name == b".." {
+            continue;
+        }
+        if out.len() >= max {
+            break;
+        }
+        out.push(name.to_vec());
+    }
+    out
 }

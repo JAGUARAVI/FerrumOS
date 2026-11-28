@@ -665,6 +665,33 @@ def collect_items(
     items.append(Item("/home", b"", MODE_DIR))
     items.append(Item("/home/ferrum", b"", MODE_DIR))
 
+    # Standard D-Bus system service-activation directory.  The broker scans
+    # /usr/share/dbus-1/services and starts these programs on first call.
+    service_src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "system", "dbus-1", "services",
+    )
+    if os.path.isdir(service_src):
+        items.extend([
+            Item("/usr", b"", MODE_DIR),
+            Item("/usr/share", b"", MODE_DIR),
+            Item("/usr/share/dbus-1", b"", MODE_DIR),
+            Item("/usr/share/dbus-1/services", b"", MODE_DIR),
+        ])
+        for filename in sorted(os.listdir(service_src), key=lambda n: n.encode("ascii")):
+            if not filename.endswith(".service"):
+                continue
+            path = os.path.join(service_src, filename)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SystemExit(f"error: bad service file: {path}")
+            if st.st_size > 8192:
+                raise SystemExit(f"error: service file too large: {path}")
+            items.append(Item(
+                f"/usr/share/dbus-1/services/{filename}",
+                read_file(path, 8192),
+            ))
+
     if not os.path.isdir(user_dir):
         raise SystemExit(f"error: user build dir not found: {user_dir}")
     names = sorted(

@@ -399,21 +399,29 @@ FFS2 BIOS and UEFI matrices and checks the partition with independent
 
 FerrumOS has a from-scratch native D-Bus message bus in `user/dbus/`, using
 AF_UNIX, `sendmsg`/`recvmsg`, `SCM_RIGHTS` and `poll` through the native ABI.
-It is not libdbus/GDBus/GLib-compatible, is not a security boundary, and is
-not built by the default `make`; `make test-dbus` builds and injects it.
+The wire protocol is D-Bus 1 little-endian and the broker is interoperable
+with the real `libdbus-1.so.3` client through the Linux ABI; the client and
+shared libraries are staged only in the disposable gate image, never committed.
+The broker is not a security boundary and is not built by the default `make`;
+`make test-dbus` / `make test-dbus-full` build and inject it.
 
 | Program | Role | Placement |
 |---|---|---|
 | `dbusd`, `dbus`, `dbus-demo`, `dbus-selftest` | broker, CLI, demo service, protocol selftest | `build/diskbin`, injected by the test |
 | `logind` | `org.freedesktop.login1` service | initrd |
 | `loginctl` | minimal login CLI | initrd |
+| `notifyd`, `notify-send` | `org.freedesktop.Notifications` service and client | initrd |
+| `org.freedesktop.{login1,Notifications}.service` | activation metadata | `/usr/share/dbus-1/services` in initrd |
 
 Transport: AF_UNIX `SOCK_STREAM`, non-blocking accepted sockets, backlog 16,
-one poll loop, 16 clients by default (`--max-clients 1..64`). Auth is the
-native subset `AUTH EXTERNAL <hex-uid>`, `OK`, optional `NEGOTIATE_UNIX_FD`,
-`BEGIN`; `AUTH ANONYMOUS`/`DATA` are rejected, and the uid is trust-on-connect
-because native AF_UNIX has no peer credentials. The machine GUID is fixed
-unless `--machine-id` is supplied.
+one poll loop, 16 clients by default (`--max-clients 1..64`). The broker
+creates `/run/dbus` and listens on the standard system-bus path
+`/run/dbus/system_bus_socket` unless `--address` is given. Auth is
+`AUTH EXTERNAL <hex-ascii-uid>` (the D-Bus encoding: uid 0 is `30`), `DATA`
+for a missing initial response, `OK <guid>`, optional `NEGOTIATE_UNIX_FD` and
+`BEGIN`; the claimed uid is checked against the kernel's `SYS_PEERCRED`
+identity, so the native AF_UNIX peer credentials are real. `AUTH ANONYMOUS`
+is rejected. The machine GUID is fixed unless `--machine-id` is supplied.
 
 Wire: little-endian protocol 1, 256 KiB message cap, 8 KiB header fields,
 255-byte signature, 32 nesting levels, 16 `UNIX_FD`s per message, 65,536 array
@@ -423,13 +431,66 @@ implemented. Malformed input closes that client only.
 
 Bus semantics: `Hello` (`:1.N`), `RequestName` with
 `ALLOW_REPLACEMENT`/`REPLACE_EXISTING`/`DO_NOT_QUEUE`, `ReleaseName`,
-`ListNames`, `ListActivatableNames` (empty), owner queries, `AddMatch`/
-`RemoveMatch` for exact `type`/`interface`/`member`/`path`/`sender` filters
-(16 rules per client), `GetId`, `GetConnectionUnixUser`, `Peer.Ping`,
-`Introspect`, `NameAcquired`/`NameLost`/`NameOwnerChanged`, plus the
-Ferrum-specific `org.ferrum.DBus1.Stats` and `Shutdown`. There is no policy,
-activation, `.service`/`.busconfig`, systemd, kdbus, monitor interface, rich
-match language or per-recipient FD duplication.
+`ListNames`, `ListActivatableNames`, owner queries, `AddMatch`/`RemoveMatch`
+for `type`/`interface`/`member`/`path`/`path_namespace`/`sender`/`arg0`
+filters (16 rules per client; `eavesdrop` is accepted and has no separate
+policy), `GetId`, `GetConnectionUnixUser`/`UnixProcessID`/`Credentials`,
+`Peer.Ping`, `Introspect`, `org.freedesktop.DBus.Properties`
+(`Features`/`Interfaces` are honestly empty arrays), `StartServiceByName`,
+`UpdateActivationEnvironment`, `NameAcquired`/`NameLost`/`NameOwnerChanged`,
+plus the Ferrum-specific `org.ferrum.DBus1.Stats` and `Shutdown`.
+
+Activation reads `[D-BUS Service]` `Name=`/`Exec=` from
+`/usr/share/dbus-1/services` (also `/disk/usr/share/...` and
+`/disk/etc/dbus-1/services` for test images), spawns the program with
+`DBUS_STARTER_ADDRESS`/`DBUS_STARTER_BUS_TYPE`, queues the first call and
+delivers it when the service owns its name. `Exec=` is not a shell. There is
+no policy enforcement, `.busconfig`, systemd unit integration, kdbus, monitor
+interface, SELinux/AppArmor mediation or per-recipient FD duplication.
+
+`logind` owns `/org/freedesktop/login1` (Manager), `seat0` (Seat),
+`session/<id>` (Session) and `user/_<uid>` (User), with Peer,
+Introspectable and Properties on each. Bounds: 8 sessions, 8 inhibitors,
+64-byte names, 128-byte text. `CreateSession` requires a live native pid and a
+uid-0 caller because native `ps` does not expose a process uid and a session
+leader is later signallable. `x11`/`wayland`/`web` are stored strings, not
+proof a display server exists. `seat0` reports `CanGraphical=false`,
+`CanTTY=false` and no VT. `Kill`/`Terminate` act on session leaders only
+(`whom="all"` is `NotSupported`); there is no process-tree tracking.
+`Inhibit` creates a real pipe; a UNIX_FD-negotiated caller receives the write
+end and logind releases the inhibitor on `POLLHUP`. `Suspend`/`CanSuspend`
+are honest refusals; `PowerOff`/`Reboot` return `NotSupported` unless started
+with `--allow-power`, in which case uid 0 and no block inhibitor lead to
+`PrepareForShutdown(true)` and the real native shutdown path.
+
+`notifyd` implements `Notify`, `CloseNotification`, `GetCapabilities`,
+`GetServerInformation`, `NotificationClosed` (reasons 1 expired, 3 closed)
+and `ActionInvoked`, with bounded storage (32) and real expiry. It exports
+`org.freedesktop.DBus.Properties` (`ServerInformation`, `Capabilities`),
+`org.freedesktop.DBus.ObjectManager.GetManagedObjects` and Introspectable on
+`/org/freedesktop/Notifications`. There is no graphical toast surface yet;
+`org.ferrum.Notifications1.InvokeAction` is the explicit control path a
+desktop UI would call when the user activates an action, and `notify-send`
+is the native client. No sound, markup, image, persistence-after-reboot or
+desktop-panel integration is claimed.
+
+`loginctl` provides session/user/seat/inhibitor listing, `create-session`,
+`get-session`, `show-*`, `session-status`, lock/unlock, `activate`,
+`terminate-session`, `kill-session`, `can-*`, `poweroff`/`reboot`/`suspend`,
+`inhibit` and `exit`.
+
+Evidence: `user/dbus/*.rs`, `user/programs/{logind,loginctl,notifyd,notify-send}.rs`,
+`system/dbus-1/services/*.service`, `user/dbus/build.sh`,
+`tests/dbus/libdbus_probe.c`, `tests/dbus/dbus_full_test.py`;
+`make test-dbus` runs the native broker, demo, CLI and selftest on BIOS (UEFI
+when the image/ESP exist), including a supervised `logind` start/stop under
+`svcd`. `make test-dbus-full` runs the real libdbus-1.so.3 client (EXTERNAL auth,
+Hello, name ownership, signal delivery) for the core two-process proof, the
+same libdbus built statically for the bounded activation/Properties/
+ObjectManager/notification helper calls, and native clients on BIOS.  The
+static link uses only two unreachable libsystemd socket-activation stubs
+(`tests/dbus/libdbus_stubs.c`); the dynamic `.so` path is the compatibility
+claim.
 
 `logind` owns `/org/freedesktop/login1` (Manager), `seat0` (Seat),
 `session/<id>` (Session) and `user/_<uid>` (User), with Peer,

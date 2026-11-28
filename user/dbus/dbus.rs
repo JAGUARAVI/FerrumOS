@@ -39,7 +39,7 @@ fn arg_str(argc: usize, argv: *const *const u8, i: usize) -> Option<&'static [u8
 
 fn usage() -> ! {
     println!(
-        "usage: dbus [--address PATH] list|call|emit|monitor|name|ping|id|introspect|stats|shutdown"
+        "usage: dbus [--address PATH] list|activatable|start|call|emit|monitor|name|ping|id|introspect|stats|shutdown"
     );
     exit(2)
 }
@@ -365,6 +365,47 @@ fn cmd_bus_simple(address: &[u8], iface: &str, member: &str, sig: &str, vals: &[
     }
 }
 
+fn cmd_start(address: &[u8], args: &[Vec<u8>]) -> i32 {
+    let Some(name) = args.first() else { usage() };
+    let name = match core::str::from_utf8(name) {
+        Ok(s) => s,
+        Err(_) => usage(),
+    };
+    let mut c = open_conn(address, false);
+    match c.call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "StartServiceByName",
+        "su",
+        &[Value::String(name.to_string()), Value::U32(0)],
+    ) {
+        Ok(msg) => {
+            if msg.kind == wire::TYPE_ERROR {
+                println!(
+                    "DBUS-START-ERROR name={} error={} message={}",
+                    name,
+                    msg.error_name.as_deref().unwrap_or(""),
+                    conn::error_text(&msg)
+                );
+                return 1;
+            }
+            match msg.values() {
+                Ok(vals) => {
+                    let r = vals.first().and_then(Value::as_u32).unwrap_or(0);
+                    println!("DBUS-START name={} result={}", name, Dec(r as i64));
+                    0
+                }
+                Err(e) => {
+                    println!("DBUS-START-ERROR name={} message={}", name, e);
+                    1
+                }
+            }
+        }
+        Err(e) => fail("StartServiceByName", e),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut address = DEFAULT_ADDRESS.to_vec();
@@ -392,6 +433,14 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let cmd_s = core::str::from_utf8(cmd).unwrap_or("");
     match cmd_s {
         "list" => cmd_list(&address),
+        "activatable" => cmd_bus_simple(
+            &address,
+            "org.freedesktop.DBus",
+            "ListActivatableNames",
+            "",
+            &[],
+        ),
+        "start" => cmd_start(&address, &rest),
         "call" => cmd_call(&address, &rest, false),
         "call-no-reply" => cmd_call(&address, &rest, true),
         "emit" => cmd_emit(&address, &rest),

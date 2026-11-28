@@ -98,6 +98,11 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
     }
 
+    // The standard system-bus path lives under /run.  The root is a writable
+    // memfs on FerrumOS, so create the two directories when absent.  EEXIST
+    // is the normal case for a restart and is ignored.
+    let _ = crate::mkdir(b"/run");
+    let _ = crate::mkdir(b"/run/dbus");
     let mut opts = broker::Options {
         address: address.clone(),
         max_clients,
