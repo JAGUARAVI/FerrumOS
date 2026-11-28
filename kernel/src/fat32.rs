@@ -219,11 +219,26 @@ pub struct Fat32 {
     /// The on-disk clean-shutdown bit has been cleared, so a crash before
     /// `sync` leaves the volume marked dirty for `fsck.fat`.
     dirty_marked: bool,
-    /// One-entry cache of the most recently extended chain: `(first, len,
-    /// last)`.  Appending to a file walks the chain once, then every further
-    /// append reuses the tail instead of re-reading the whole FAT (the fill
-    /// test appends thousands of times to one file).
-    chain_cache: Option<(u32, u32, u32)>,
+    /// One-entry cache of the most recently used chain.  Appending to a file
+    /// walks the chain once, then every further append reuses the tail
+    /// instead of re-reading the whole FAT.  `cursor` remembers the last
+    /// resolved `(index, cluster)` so a sequence of writes at increasing
+    /// offsets (a fill, an append, a large sequential write) walks only the
+    /// gap instead of restarting at the first cluster each time.
+    chain_cache: Option<ChainCache>,
+}
+
+#[derive(Clone, Copy)]
+struct ChainCache {
+    /// First cluster of the chain (index 0).
+    first: u32,
+    /// Number of clusters in the chain.
+    len: u32,
+    /// Last cluster of the chain (`len - 1`).
+    last: u32,
+    /// Index and cluster of the last position resolved by `nth_cluster`.
+    cursor: u32,
+    cursor_cluster: u32,
 }
 
 /// A validated BPB: the fields `mount` installs, produced only by
@@ -1851,9 +1866,9 @@ impl Fat32 {
         if !self.valid_cluster(first) {
             return Err(FatError::Corrupt);
         }
-        if let Some((cf, cl, _)) = self.chain_cache {
-            if cf == first {
-                return Ok(cl);
+        if let Some(c) = self.chain_cache {
+            if c.first == first {
+                return Ok(c.len);
             }
         }
         let mut c = first;
@@ -1870,9 +1885,9 @@ impl Fat32 {
 
     /// The last cluster of a chain (requires `first` to be valid).
     fn chain_last(&mut self, first: u32) -> Result<u32, FatError> {
-        if let Some((cf, _, cl)) = self.chain_cache {
-            if cf == first {
-                return Ok(cl);
+        if let Some(c) = self.chain_cache {
+            if c.first == first {
+                return Ok(c.last);
             }
         }
         let mut c = first;
@@ -1891,19 +1906,47 @@ impl Fat32 {
         }
     }
 
-    /// Walk `n` clusters from `first`.
+    /// Walk `n` clusters from `first`.  The cached cursor turns a sequence of
+    /// writes at increasing offsets into a short forward walk instead of a
+    /// full re-walk from the first cluster (a 500 KiB sequential write used
+    /// to be quadratic in the file size).
     fn nth_cluster(&mut self, first: u32, n: u32) -> Result<u32, FatError> {
         if !self.valid_cluster(first) || n > self.cluster_count {
             return Err(FatError::Corrupt);
         }
-        if let Some((cf, cl, clast)) = self.chain_cache {
-            if cf == first && n + 1 == cl {
-                return Ok(clast);
+        if let Some(c) = self.chain_cache {
+            if c.first == first {
+                if n + 1 == c.len {
+                    return Ok(c.last);
+                }
+                if n >= c.cursor {
+                    let mut cur = c.cursor;
+                    let mut cl = c.cursor_cluster;
+                    while cur < n {
+                        cl = self.next_cluster(cl)?.ok_or(FatError::Corrupt)?;
+                        cur += 1;
+                    }
+                    self.chain_cache = Some(ChainCache {
+                        cursor: n,
+                        cursor_cluster: cl,
+                        ..c
+                    });
+                    return Ok(cl);
+                }
             }
         }
         let mut c = first;
         for _ in 0..n {
             c = self.next_cluster(c)?.ok_or(FatError::Corrupt)?;
+        }
+        if let Some(cc) = self.chain_cache {
+            if cc.first == first {
+                self.chain_cache = Some(ChainCache {
+                    cursor: n,
+                    cursor_cluster: c,
+                    ..cc
+                });
+            }
         }
         Ok(c)
     }
@@ -1919,12 +1962,14 @@ impl Fat32 {
         if have >= want {
             return Ok(first);
         }
-        // The extension invalidates the cached length *before* any cluster is
-        // linked, so a rollback measures the real chain.  A stale cache here
-        // would make `rollback_extension` trim (and free) live data clusters.
+        // Resolve the old tail while the cache is still valid, then invalidate
+        // the cached length *before* any cluster is linked so a rollback
+        // measures the real chain.  A stale cache here would make
+        // `rollback_extension` trim (and free) live data clusters.
+        let old_last = if first == 0 { 0 } else { self.chain_last(first)? };
         self.chain_cache = None;
         let mut chain = first;
-        let mut last = if first == 0 { 0 } else { self.chain_last(first)? };
+        let mut last = old_last;
         let mut added = 0u32;
         while have + added < want {
             let c = match self.alloc_cluster() {
@@ -1944,7 +1989,16 @@ impl Fat32 {
             last = c;
             added += 1;
         }
-        self.chain_cache = Some((chain, have + added, last));
+        // Leave the cursor on the last pre-existing cluster (or on the new
+        // first cluster for a fresh chain), so the write that triggered this
+        // extension starts its walk one step from the old end.
+        self.chain_cache = Some(ChainCache {
+            first: chain,
+            len: have + added,
+            last,
+            cursor: have.saturating_sub(1),
+            cursor_cluster: if have == 0 { chain } else { old_last },
+        });
         Ok(chain)
     }
 

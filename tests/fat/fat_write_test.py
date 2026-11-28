@@ -54,7 +54,12 @@ ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 PANIC = re.compile(rb"KERNEL PANIC|triple fault|EXCEPTION|panicked at", re.I)
 
 # (key, label, total KiB, FAT bits, BPB sector bytes, sectors per cluster)
-F12 = ("f12", "F12WRITE", 1440, 12, 512, 1)     # 1 sector/cluster
+# The FAT12 volume is deliberately small: it is the one filled to ENOSPC, and
+# every cluster costs several raw sector transfers under TCG.  256 KiB gives
+# 475 clusters with one sector per cluster: enough to fill and to cross the
+# FAT12 sector boundary (entry 341 straddles the first 512-byte FAT sector),
+# while keeping the fill bounded on a loaded host.
+F12 = ("f12", "F12WRITE", 256, 12, 512, 1)      # 1 sector/cluster
 F16 = ("f16", "F16WRITE", 16384, 16, 512, 4)    # 4 sectors/cluster
 F32 = ("f32", "F32WRITE", 65536, 32, 512, 1)    # 1 sector/cluster
 
@@ -365,6 +370,10 @@ class Qemu:
             shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class ProbeTimeout(RuntimeError):
+    pass
+
+
 class Result:
     def __init__(self):
         self.passed = 0
@@ -413,27 +422,39 @@ def probe(res: Result, q: Qemu, tag: str, mp: str, capacity: int, mode: str = ""
     if mode == "roread":
         return
     if mode == "verify":
-        out = q.send(f"run /disk/bin/fatwriteprobe verify {mp}", 420)
+        out = q.send(f"run /disk/bin/fatwriteprobe verify {mp}", 900)
         if "FATWRITE-VERIFY PASS" not in out:
-            res.fail(f"{tag}: remount verify failed:\n{out[-3000:]}")
-            return
+            raise ProbeTimeout(f"{tag}: remount verify did not finish cleanly")
         if "FATWRITE-FAIL" in out:
             res.fail(f"{tag}: remount verify reported a failure:\n{out[-3000:]}")
             return
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("FATWRITE-OK"):
+                res.notes.append(f"  {tag}: {line}")
         res.ok(f"{tag}: files persist across remount and the volume is still writable")
         return
     extra = " fill" if mode == "fill" else ""
-    out = q.send(f"run /disk/bin/fatwriteprobe {mp} {capacity}{extra}", 900)
+    # The fill walks every cluster with raw sector I/O.  On a TCG host that
+    # also runs other guests this is minutes, not seconds, so the probe gets a
+    # generous budget instead of a timeout that masquerades as a driver bug.
+    out = q.send(f"run /disk/bin/fatwriteprobe {mp} {capacity}{extra}", 2700)
     if "FATWRITE-RESULT" not in out:
-        # Drain to the shell prompt so the next command cannot read this one's
-        # tail as its own output.
-        out += q.read_until(PROMPT, 30)
+        # The guest process may still be running; the serial stream cannot be
+        # trusted for further commands in this boot.
+        raise ProbeTimeout(f"{tag}: write probe did not finish within the timeout")
     if "FATWRITE-RESULT PASS" not in out:
         res.fail(f"{tag}: write probe failed:\n{out[-4000:]}")
         return
     if "FATWRITE-FAIL" in out:
         res.fail(f"{tag}: write probe reported a failed check:\n{out[-4000:]}")
         return
+    # Keep the probe's individual checks in the evidence log: they name the
+    # operation and the width, not just an aggregate PASS.
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("FATWRITE-OK"):
+            res.notes.append(f"  {tag}: {line}")
     res.ok(f"{tag}: create/append/offset/truncate/LFN/rename/mkdir/rmdir/unlink/ENOSPC")
 
 
@@ -524,66 +545,73 @@ def run_boot(res: Result, disk: str, images: dict, capacities: dict,
     keys = list(images)
     q = Qemu(disk, [images[k] for k in keys])
     try:
-        boot = boot_shell(res, q, "write")
-        for i, key in enumerate(keys, start=1):
-            if f"ahci{i}" not in boot and "ahci" not in boot:
-                pass  # the boot log names devices only once probed
-        cmd(res, q, "mkdir /mnt", ["mkdir:"])
-        for i, key in enumerate(keys, start=1):
-            mp = f"/mnt/{key}"
-            cmd(res, q, f"mkdir {mp}", ["mkdir:"])
-            if mode == "roread":
-                cmd(res, q, f"mount fat32 ahci{i} {mp} ro",
-                    [f"on {mp} (fat32, ro)"])
-            else:
-                # A writable mount must be the default for every FAT width.
-                cmd(res, q, f"mount fat32 ahci{i} {mp}",
-                    [f"on {mp} (fat32, rw)"])
-        cmd(res, q, "mounts", [f"/mnt/{k}" for k in keys])
-        cmd(res, q, "df", [f"/mnt/{k}" for k in keys])
-        res.ok(
-            f"{mode or 'write'}: {len(keys)} FAT volumes mounted "
-            + ("read-only" if mode == "roread" else "read/write")
-        )
-
-        for key in keys:
-            mp = f"/mnt/{key}"
-            if mode == "verify":
-                probe(res, q, f"{key}/remount", mp, capacities[key], "verify")
-                continue
-            if mode == "roread":
-                cmd(res, q, f"stat {mp}/WDIR/KEEP.DAT",
-                    ["type=file", "size=6000"])
-                cmd(res, q, f'cat "{mp}/WDIR/Long File Name 2026.txt"',
-                    ["fat long name write ok"])
-                cmd(res, q, f'cat "{mp}/WDIR/Rename-B-Long-Name.txt"',
-                    ["rename me"])
-                cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"])
-                cmd(res, q, f"cat {mp}/SHELLDIR/DEEP.TXT", ["deep-ok"])
-                cmd(res, q, f"write {mp}/NOPE.TXT x", ["ReadOnly"])
-                res.ok(f"{key}: read-only remount reads the written tree and refuses writes")
-                continue
-            cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"],
-                reject=["No such", "cat:"])
-            cmd(res, q, f"cat {mp}/{FIXTURE_DIR}/{FIXTURE_INNER}",
-                ["host fixture read ok"])
-            if mode != "roread":
-                shell_read_write(res, q, key, mp)
-            probe(res, q, key, mp, capacities[key],
-                  "fill" if key == "f12" else "")
-
-        # Every FAT mutation already syncs through `mount::write_file`, and
-        # `sync` flushes the remaining mounts.  `umount` refuses a non-empty
-        # mount by design (EBUSY), so the remount proof is the next boot
-        # mounting the same host images.
-        out = cmd(res, q, "sync", ["filesystem(s) flushed"])
-        if "0 error(s)" not in out:
-            res.fail(f"{mode or 'write'}: sync reported an error: {out[-400:]}")
-        else:
-            res.ok(f"{mode or 'write'}: sync flushed every FAT mount without error")
+        boot_shell(res, q, mode or "write")
+        try:
+            run_boot_body(res, q, keys, capacities, mode)
+        except ProbeTimeout as e:
+            # The guest process may still be running and the serial stream can
+            # no longer be aligned; fail this boot instead of cascading bogus
+            # command failures.
+            res.fail(str(e))
         q.send("shutdown")
     finally:
         q.stop()
+
+
+def run_boot_body(res: Result, q: Qemu, keys: list, capacities: dict,
+                  mode: str) -> None:
+    cmd(res, q, "mkdir /mnt", ["mkdir:"])
+    for i, key in enumerate(keys, start=1):
+        mp = f"/mnt/{key}"
+        cmd(res, q, f"mkdir {mp}", ["mkdir:"])
+        if mode == "roread":
+            cmd(res, q, f"mount fat32 ahci{i} {mp} ro",
+                [f"on {mp} (fat32, ro)"])
+        else:
+            # A writable mount is the default for every FAT width.
+            cmd(res, q, f"mount fat32 ahci{i} {mp}",
+                [f"on {mp} (fat32, rw)"])
+    cmd(res, q, "mounts", [f"/mnt/{k}" for k in keys])
+    cmd(res, q, "df", [f"/mnt/{k}" for k in keys])
+    res.ok(
+        f"{mode or 'write'}: {len(keys)} FAT volumes mounted "
+        + ("read-only" if mode == "roread" else "read/write")
+    )
+
+    for key in keys:
+        mp = f"/mnt/{key}"
+        if mode == "verify":
+            probe(res, q, f"{key}/remount", mp, capacities[key], "verify")
+            continue
+        if mode == "roread":
+            cmd(res, q, f"stat {mp}/WDIR/KEEP.DAT",
+                ["type=file", "size=6000"])
+            cmd(res, q, f'cat "{mp}/WDIR/Long File Name 2026.txt"',
+                ["fat long name write ok"])
+            cmd(res, q, f'cat "{mp}/WDIR/Rename-B-Long-Name.txt"',
+                ["rename me"])
+            cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"])
+            cmd(res, q, f"cat {mp}/SHELLDIR/DEEP.TXT", ["deep-ok"])
+            cmd(res, q, f"write {mp}/NOPE.TXT x", ["ReadOnly"])
+            res.ok(f"{key}: read-only remount reads the written tree and refuses writes")
+            continue
+        cmd(res, q, f"cat {mp}/HOST.TXT", ["host fixture read ok"],
+            reject=["No such", "cat:"])
+        cmd(res, q, f"cat {mp}/{FIXTURE_DIR}/{FIXTURE_INNER}",
+            ["host fixture read ok"])
+        shell_read_write(res, q, key, mp)
+        probe(res, q, key, mp, capacities[key],
+              "fill" if key == "f12" else "")
+
+    # Every FAT mutation already syncs through `mount::write_file`, and `sync`
+    # flushes the remaining mounts.  `umount` refuses a non-empty mount by
+    # design (EBUSY), so the remount proof is the next boot mounting the same
+    # host images.
+    out = cmd(res, q, "sync", ["filesystem(s) flushed"])
+    if "0 error(s)" not in out:
+        res.fail(f"{mode or 'write'}: sync reported an error: {out[-400:]}")
+    else:
+        res.ok(f"{mode or 'write'}: sync flushed every FAT mount without error")
 
 
 def main() -> int:
