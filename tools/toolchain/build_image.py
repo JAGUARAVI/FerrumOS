@@ -57,10 +57,30 @@ PYTHON_VERSION = "3.12.3"
 NODE_VERSION = "18.19.1"
 RUST_VERSION = "1.100.0"
 
+SDK_BUILD = os.path.join(ROOT, "tools", "ferrum-sdk", "build")
+SDK_LLVM = os.path.join(ROOT, "third_party", "llvm")
+SDK_MUSL_CRT = os.path.join(ROOT, "third_party", "musl", "ferrum", "crt0.S")
+
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
 FIXLAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
+
+# GNU binutils (assembler, linker and binary utilities).  The GCC C/C++
+# front ends (cc1/cc1plus) cannot run through the FerrumOS Linux ABI: each is
+# a 30+ MiB static main image, and the Linux low window caps a main ET_EXEC
+# at 12 MiB.  Clang/LLVM is the C/C++ compiler; GNU as/ld are staged so
+# Clang can also drive the real GNU assembler/linker (`-no-integrated-as`,
+# `--ld-path=.../ld.bfd`) and so the classic binary utilities work in guest.
+BINUTILS_BINARIES = (
+    "as", "ld", "ld.bfd", "ar", "nm", "objcopy", "objdump", "readelf",
+    "strip", "ranlib", "addr2line", "size", "strings", "elfedit", "c++filt",
+)
+GNU_RUNTIME_LIBS = (
+    "libbfd-2.42-system.so", "libopcodes-2.42-system.so",
+    "libsframe.so.1", "libctf.so.0", "libctf-nobfd.so.0",
+    "libjansson.so.4",
+)
 
 # Runtime libraries required by the staged binaries.  They are copied into
 # /disk/lib under the exact SONAME each DT_NEEDED entry names.
@@ -162,13 +182,96 @@ def copy_tree(src, dst, mode=0o644, skip=None):
     return count
 
 
+def stage_binutils(stage):
+    """Stage GNU binutils (as/ld/ar/nm/objcopy/objdump/readelf/strip/...)."""
+    dst = os.path.join(stage, "tc", "binutils", "bin")
+    staged = 0
+    for name in BINUTILS_BINARIES:
+        candidates = (
+            os.path.join("/usr/bin", "x86_64-linux-gnu-" + name),
+            os.path.join("/usr/bin", name),
+        )
+        for src in candidates:
+            if os.path.exists(src):
+                copy(src, os.path.join(dst, name), 0o755)
+                staged += 1
+                break
+        else:
+            raise SystemExit(f"toolchain: missing binutils program {name}")
+    # `ld` and `ld.bfd` are normally the same binary; keep both names so
+    # clang --ld-path and bare `ld` invocations work.
+    return staged
+
+
+def stage_native_sdk(stage):
+    """Stage the full native-ABI C/C++ runtime and the in-guest driver.
+
+    The archives are the host-built musl 1.2.5 and libc++ 18 runtime from
+    ``make sdk-musl``.  They are *libraries*, not compilers: the in-guest
+    Clang compiles the guest sources, and the guest driver links them with
+    the SDK linker script at 0x10000400000.  This is what lets the guest
+    build a native-ABI program instead of only a Linux-ABI one.
+    """
+    musl = os.path.join(SDK_BUILD, "musl")
+    cxx = os.path.join(SDK_BUILD, "cxx")
+    for path, what in ((os.path.join(musl, "libc.a"), "musl libc.a"),
+                       (os.path.join(cxx, "libc++.a"), "libc++.a"),
+                       (os.path.join(cxx, "libc++abi.a"), "libc++abi.a"),
+                       (os.path.join(cxx, "libunwind.a"), "libunwind.a"),
+                       (os.path.join(musl, "include"), "musl headers"),
+                       (os.path.join(SDK_LLVM, "libcxx", "include"),
+                        "libc++ headers"),
+                       (os.path.join(cxx, "include"), "libc++ config"),
+                       (SDK_MUSL_CRT, "native crt0.S")):
+        need(path, what)
+
+    native = os.path.join(stage, "tc", "native")
+    copy_tree(os.path.join(musl, "include"),
+              os.path.join(native, "include"), 0o644)
+    copy_tree(os.path.join(SDK_LLVM, "libcxx", "include"),
+              os.path.join(native, "libcxx", "include"), 0o644,
+              skip=lambda n: n in ("CMakeLists.txt",))
+    copy_tree(os.path.join(cxx, "include"),
+              os.path.join(native, "cxx", "include"), 0o644)
+    lib = os.path.join(native, "lib")
+    for name in ("libc.a", "libc++.a", "libc++abi.a", "libunwind.a"):
+        src = os.path.join(musl if name == "libc.a" else cxx, name)
+        copy(src, os.path.join(lib, name), 0o644)
+    copy(os.path.join(ROOT, "tools", "ferrum-sdk", "lib", "ferrum.ld"),
+         os.path.join(lib, "ferrum.ld"), 0o644)
+    copy(os.path.join(ROOT, "tools", "ferrum-sdk", "lib", "ferrum-tls.ld"),
+         os.path.join(lib, "ferrum-tls.ld"), 0o644)
+    copy(SDK_MUSL_CRT, os.path.join(native, "crt0.S"), 0o644)
+    copy(os.path.join(ROOT, "tools", "toolchain", "guest_native_cc.py"),
+         os.path.join(native, "guest_native_cc.py"), 0o644)
+
+    # Nontrivial native programs compiled *inside* the guest by the gate.
+    for name in ("c_full.c", "cxx_full.cpp", "threads.c", "cxx_threads.cpp"):
+        copy(os.path.join(ROOT, "tests", "sdk", "full", name),
+             os.path.join(native, "src", name), 0o644)
+    for name in ("native_hello.c", "native_tls.c"):
+        copy(os.path.join(ROOT, "tests", "toolchain", name),
+             os.path.join(native, "src", name), 0o644)
+
+
+def stage_language_headers(stage, node_root):
+    """Stage CPython and Node headers for in-guest native extension builds."""
+    copy_tree("/usr/include/python3.12",
+              os.path.join(stage, "tc", "python", "include", "python3.12"),
+              0o644)
+    node_inc = os.path.join(node_root, "usr", "include", "node")
+    need(node_inc, "Node N-API headers (libnode-dev)")
+    copy_tree(node_inc, os.path.join(stage, "tc", "node", "include", "node"),
+              0o644)
+
+
 def stage_node_debs():
     """Return extracted Node.js and libnode paths, downloading the pinned
     Ubuntu debs once into build/toolchain-cache."""
     os.makedirs(CACHE, exist_ok=True)
     import glob
     names = ("nodejs", "libnode109", "libcares2", "node-cjs-module-lexer",
-             "node-undici", "node-acorn")
+             "node-undici", "node-acorn", "libnode-dev")
     for name in names:
         if not glob.glob(os.path.join(CACHE, name + "_*.deb")):
             print(f"toolchain: downloading {name}", flush=True)
@@ -228,6 +331,10 @@ def stage_tree():
         copy(os.path.join(linux_rt, name),
              os.path.join(res, "lib", "linux", name), 0o644)
 
+    # ---- GNU binutils and the native-ABI C/C++ runtime -------------------
+    stage_binutils(STAGE)
+    stage_native_sdk(STAGE)
+
     # ---- runtime libraries (default LD_LIBRARY_PATH = /disk/lib) ---------
     lib_dir = os.path.join(STAGE, "lib")
     lib_sources = {}
@@ -243,6 +350,15 @@ def stage_tree():
                 # Supplied by the extracted libcares2 package below.
                 continue
             raise SystemExit(f"toolchain: missing host library {name}")
+    for name in GNU_RUNTIME_LIBS:
+        for base in ("/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+                     "/usr/lib", "/lib"):
+            p = os.path.join(base, name)
+            if os.path.exists(p):
+                lib_sources[name] = p
+                break
+        else:
+            raise SystemExit(f"toolchain: missing GNU binutils library {name}")
     for name, src in lib_sources.items():
         copy(src, os.path.join(lib_dir, name), 0o644)
     # LLVM's shared libraries use the SONAME names in DT_NEEDED.
@@ -305,6 +421,7 @@ def stage_tree():
     noderoot = os.path.join(STAGE, "tc", "node")
     copy(node_bin, os.path.join(noderoot, "bin", "node"), 0o755)
     copy(libnode, os.path.join(lib_dir, "libnode.so.109"), 0o644)
+    stage_language_headers(STAGE, node_root)
     # Ubuntu's libnode externalizes five builtin JS files; keep their
     # copyright files with the other third-party licenses.
     for pkg, dst in (("node-cjs-module-lexer", "node-cjs-module-lexer.txt"),
@@ -360,6 +477,7 @@ def stage_tree():
         '  -isystem "$S/usr/include/c++/13" \\\n'
         '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
         '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
+        '  -B/disk/tc/binutils/bin \\\n'
         '  -Wno-unused-command-line-argument \\\n'
         '  -fuse-ld=lld --ld-path=/disk/tc/bin/ld.lld "$@"\n'
     )
@@ -381,6 +499,24 @@ def stage_tree():
                     'exec /disk/tc/python/bin/python3.12 "$@"\n'),
         ("node", '#!/disk/bin/dash\n'
                  'exec /disk/tc/node/bin/node "$@"\n'),
+        # Clang driving the real GNU assembler and BFD linker.  The default
+        # wrapper uses ld.lld and Clang's integrated assembler; this one is
+        # the GNU-binutils proof for the gate and for build systems that
+        # require `-no-integrated-as`/`-fuse-ld=bfd`.
+        ("clang-gnu", '#!/disk/bin/dash\n'
+                      'S=/disk/tc/sysroot\n'
+                      'exec /disk/tc/bin/clang --sysroot="$S" \\\n'
+                      '  -isystem "$S/usr/include/c++/13" \\\n'
+                      '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
+                      '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
+                      '  -B/disk/tc/binutils/bin -fuse-ld=bfd \\\n'
+                      '  -no-integrated-as "$@"\n'),
+        ("ferrum-cc", '#!/disk/bin/dash\n'
+                      'exec /disk/tc/wrap/python3 '
+                      '/disk/tc/native/guest_native_cc.py "$@"\n'),
+        ("ferrum-c++", '#!/disk/bin/dash\n'
+                       'exec /disk/tc/wrap/python3 '
+                       '/disk/tc/native/guest_native_cc.py --cxx "$@"\n'),
     ):
         p = os.path.join(wrap, name)
         with open(p, "w") as fh:
@@ -389,7 +525,9 @@ def stage_tree():
 
     src = os.path.join(STAGE, "tc", "src")
     for name in ("hello.c", "cxx17.cpp", "llvm.c", "hello.py", "hello.js",
-                 "hello.rs"):
+                 "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
+                 "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
+                 "native_hello.c", "native_tls.c"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
     outdir = os.path.join(STAGE, "tc", "out")
@@ -415,6 +553,10 @@ def stage_tree():
         "libxml2.txt": "/usr/share/doc/libxml2/copyright",
         "brotli.txt": "/usr/share/doc/libbrotli1/copyright",
         "c-ares.txt": "/usr/share/doc/libcares2/copyright",
+        "binutils.txt": "/usr/share/doc/binutils/copyright",
+        "musl.txt": os.path.join(ROOT, "third_party", "musl", "COPYRIGHT"),
+        "libcxx.txt": os.path.join(ROOT, "third_party", "llvm", "libcxx",
+                                   "LICENSE.TXT"),
     }
     rust_copyright = os.path.join(sysroot_rust, "share", "doc", "rust",
                                   "COPYRIGHT")
@@ -430,6 +572,10 @@ def stage_tree():
             f"Clang/LLVM/lld {LLVM_VERSION}: Apache-2.0 WITH LLVM-exception\n"
             "glibc 2.39: LGPL-2.1-or-later\n"
             "libstdc++/libgcc 13.3.0: GPL-3.0-or-later WITH GCC-exception\n"
+            "GNU binutils 2.42: GPL-3.0-or-later\n"
+            "musl 1.2.5 (native runtime): MIT\n"
+            "libc++/libc++abi/libunwind 18.1.3: Apache-2.0 WITH "
+            "LLVM-exception\n"
             f"CPython {PYTHON_VERSION}: PSF-2.0\n"
             f"Node.js {NODE_VERSION}: MIT (bundled dependencies have their\n"
             "  own licenses; see the Debian copyright files)\n"
@@ -453,6 +599,24 @@ def stage_tree():
             "  linux /disk/tc/out/rusthello\n\n"
             "  linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py\n"
             "  linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js\n\n"
+            "Node's externalized builtins live on the support volume:\n\n"
+            "  run /bin/mkdir -p /usr/share/nodejs\n"
+            "  mount ffs2 ahci2:0 /usr/share/nodejs ro\n\n"
+            "Compile a native-ABI program (static ELF at 0x10000400000, no\n"
+            "Linux ABI, no interpreter):\n\n"
+            "  linux /disk/bin/dash /disk/tc/wrap/ferrum-cc /disk/tc/src/native_hello.c -o /disk/tc/out/native-hello\n"
+            "  run /disk/tc/out/native-hello\n\n"
+            "  linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -O2 /disk/tc/native/src/cxx_full.cpp -o /disk/tc/out/native-cxx\n"
+            "  run /disk/tc/out/native-cxx\n\n"
+            "GNU binutils (as, ld.bfd, ar, nm, objcopy, objdump, readelf,\n"
+            "strip, ranlib) are in /disk/tc/binutils/bin.  The clang-gnu\n"
+            "wrapper drives the real assembler and BFD linker:\n\n"
+            "  linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \\\n"
+            "      -o /disk/tc/out/gnuhello /disk/tc/src/hello.c\n\n"
+            "There is no GCC C/C++ front end: cc1/cc1plus are 30+ MiB\n"
+            "non-PIE main images and exceed the kernel's 12 MiB Linux\n"
+            "main-image window.  Clang/LLVM is the C/C++ compiler in this\n"
+            "volume.\n\n"
             "LLVM IR:\n"
             "  linux /disk/bin/dash /disk/tc/wrap/clang -emit-llvm -c /disk/tc/src/llvm.c -o /disk/tc/out/llvm.bc\n"
             "  linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc\n"
@@ -478,8 +642,8 @@ def stage_tree():
     entries.sort(key=lambda e: e["path"])
     manifest = {
         "format": "ferrum-toolchain-1",
-        "target": "x86_64 FerrumOS Linux ABI",
-        "machine": "qemu -M pc (BIOS, TCG)",
+        "target": "x86_64 FerrumOS Linux ABI + native ABI",
+        "machine": "qemu -M q35 (BIOS; TCG or KVM)",
         "versions": {
             "clang": LLVM_VERSION,
             "python": PYTHON_VERSION,
@@ -487,6 +651,8 @@ def stage_tree():
             "rustc": RUST_VERSION,
             "glibc": "2.39",
             "libstdc++": "13.3.0",
+            "binutils": "2.42",
+            "native_runtime": "musl 1.2.5 + libc++ 18.1.3",
         },
         "files": entries,
         "total_bytes": sum(e["size"] for e in entries),
@@ -602,16 +768,16 @@ NODE_BUILTINS = (
 
 def build_node_support(out_img):
     """Ubuntu libnode externalizes five builtin JS files to an absolute
-    /usr/share/nodejs path.  FerrumOS mounts this tiny FFS2 image at /usr so
-    Node's compiled-in path resolves without an initrd change."""
+    /usr/share/nodejs path.  FerrumOS mounts this tiny FFS2 image at
+    /usr/share/nodejs, a directory the guest creates at boot.  Mounting at
+    the exact directory (rather than over /usr) works with any initrd,
+    including the desktop one that owns /usr/share/dbus-1."""
     root = os.path.join(CACHE, "node-root", "usr", "share", "nodejs")
     pairs = []
     for rel in NODE_BUILTINS:
         src = os.path.join(root, rel)
         need(src, f"Node builtin {rel}")
-        # The support image is mounted at /usr, so its root must hold
-        # share/nodejs (not usr/share/nodejs).
-        pairs.append((src, "/share/nodejs/" + rel))
+        pairs.append((src, "/" + rel))
     if os.path.exists(out_img):
         os.unlink(out_img)
     run([sys.executable, MKFFS2, "--out", out_img, "--size-mb", "16"],
@@ -695,7 +861,13 @@ def main(argv):
     if not a.reuse_stage:
         check_versions()
     stamp = os.path.join(STAGE, "tc", "manifest.json")
-    if not a.reuse_stage and (a.rebuild or not os.path.exists(stamp)):
+    stale_stage = (os.path.exists(stamp) and
+                   os.path.getmtime(__file__) > os.path.getmtime(stamp))
+    if not a.reuse_stage and (a.rebuild or not os.path.exists(stamp)
+                              or stale_stage):
+        if stale_stage:
+            print("toolchain: builder is newer than the staged tree; "
+                  "restaging", flush=True)
         stage_tree()
     elif not os.path.exists(stamp):
         raise SystemExit(f"toolchain: missing {stamp}")

@@ -89,12 +89,59 @@ COMMANDS = [
     ("llvm-run",
      "linux /disk/tc/out/llvm",
      ["LLVM-OK fib20=6765 sum0..19=10945"], 300),
+    ("cprobe-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang -O2 -pthread "
+     "-o /disk/tc/out/cprobe /disk/tc/src/cprobe.c",
+     [], 1200),
+    ("cprobe-run",
+     "linux /disk/tc/out/cprobe",
+     ["CPROBE threads=4000 joins=66 sorted=1278 math=1.414 dlsym=1.000 "
+      "file=45", "CPROBE OK"], 600),
+    ("cxx-threads-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
+     "-o /disk/tc/out/cxxthreads /disk/tc/src/cxx_threads.cpp",
+     [], 1500),
+    ("cxx-threads-run",
+     "linux /disk/tc/out/cxxthreads",
+     ["CXXTHREAD counter=5000 done=1 map=2 twice=42 "
+      "caught=cxx-thread-boom", "CXXTHREAD OK"], 600),
+    ("binutils-as",
+     "linux /disk/tc/binutils/bin/as --version",
+     ["GNU assembler"], 300),
+    ("binutils-ld",
+     "linux /disk/tc/binutils/bin/ld.bfd --version",
+     ["GNU ld"], 300),
+    ("binutils-ar",
+     "linux /disk/tc/binutils/bin/ar --version",
+     ["GNU ar"], 300),
+    ("binutils-objcopy",
+     "linux /disk/tc/binutils/bin/objcopy --version",
+     ["GNU objcopy"], 300),
+    ("gnu-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 "
+     "-o /disk/tc/out/gnuhello /disk/tc/src/hello.c",
+     [], 1200),
+    ("gnu-run",
+     "linux /disk/tc/out/gnuhello",
+     ["C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42"],
+     300),
+    ("binutils-readelf",
+     "linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello",
+     ["Class:", "Type:", "Machine:"], 300),
     ("python",
      "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py",
      ["PYTHON 3.12.3 ", "PYTHON-OK True", "PYTHON-TIME "], 600),
+    ("pyprobe",
+     "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py",
+     ["PYTHON 3.12.3 linux", "PYTHON-EXT ", "PYTHON-NATIVE-BUILD ",
+      "PYTHON-OK True total=45 threads=2000"], 1200),
     ("node",
      "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js",
      ["NODE v18.19.1 ", "NODE-OK true", "NODE-TIME "], 600),
+    ("nodeprobe",
+     "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js",
+     ["NODE v18.19.1 linux", "NODE-ADDON ", "NODE-NATIVE-BUILD ",
+      "NODE-OK true"], 1200),
     ("rust-compile",
      "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O "
      "-o /disk/tc/out/rusthello /disk/tc/src/hello.rs",
@@ -102,6 +149,48 @@ COMMANDS = [
     ("rust-run",
      "linux /disk/tc/out/rusthello",
      ["RUST x86_64 beta=2 sum=332833500 max=27", "RUST-OK"], 300),
+    ("rust-std-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O "
+     "-o /disk/tc/out/ruststd /disk/tc/src/rust_std.rs",
+     [], 2400),
+    ("rust-std-run",
+     "linux /disk/tc/out/ruststd",
+     ["RUSTSTD x86_64 beta=2 squares=10 total=385 text=rust-std-3 "
+      "threads=1000", "RUSTSTD OK"], 600),
+    ("native-c-build",
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 "
+     "-o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c",
+     [], 900),
+    ("native-c-run",
+     "run /disk/tc/out/native-hello",
+     ["NATIVE-BUILD ok sorted=12345 str=native-5"], 300),
+    ("native-cxx-build",
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 "
+     "-o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp",
+     [], 1500),
+    ("native-cxx-run",
+     "run /disk/tc/out/native-cxx",
+     ["CXX-FULL OK"], 600),
+    ("native-threads-build",
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 "
+     "-o /disk/tc/out/native-threads /disk/tc/native/src/threads.c",
+     [], 900),
+    ("native-threads-run",
+     "run /disk/tc/out/native-threads",
+     ["counter=4000", "THREADS OK"], 600),
+    ("native-tls-build",
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 "
+     "-o /disk/tc/out/native-tls /disk/tc/native/src/native_tls.c",
+     [], 900),
+    ("native-tls-run",
+     "run /disk/tc/out/native-tls",
+     ["NATIVE-TLS main=1234 zero=0 buf0=0", "NATIVE-TLS OK"], 600),
+    ("native-from-py-run",
+     "run /disk/tc/out/native_from_py",
+     ["NATIVE-BUILD ok sorted=12345 str=native-5"], 300),
+    ("native-from-node-run",
+     "run /disk/tc/out/native_from_node",
+     ["NATIVE-BUILD ok sorted=12345 str=native-5"], 300),
 ]
 
 
@@ -172,14 +261,24 @@ def prepare_images(a):
         return image, toolchain_fs, node_fs
     if not os.path.exists(HOSTFS):
         raise Fail("missing hostfs; run `make hostfs`")
-    watch = [BUILDER, os.path.join(HERE, "hello.c"),
-             os.path.join(HERE, "cxx17.cpp"), os.path.join(HERE, "llvm.c"),
-             os.path.join(HERE, "hello.py"), os.path.join(HERE, "hello.js"),
-             os.path.join(HERE, "hello.rs"),
+    watch = [BUILDER,
+             os.path.join(ROOT, "tools", "toolchain", "guest_native_cc.py"),
+             os.path.join(ROOT, "tools", "ferrum-sdk", "lib", "ferrum.ld"),
+             os.path.join(ROOT, "tools", "ferrum-sdk", "lib",
+                          "ferrum-tls.ld"),
+             os.path.join(ROOT, "tests", "sdk", "full", "c_full.c"),
+             os.path.join(ROOT, "tests", "sdk", "full", "cxx_full.cpp"),
+             os.path.join(ROOT, "tests", "sdk", "full", "threads.c"),
+             os.path.join(ROOT, "tests", "sdk", "full", "cxx_threads.cpp"),
              os.path.join(BUILD, "kernel.bin"),
              os.path.join(BUILD, "stage1.bin"),
              os.path.join(BUILD, "stage2.bin"),
              os.path.join(BUILD, "efi-fat.img")]
+    for name in ("hello.c", "cxx17.cpp", "llvm.c", "hello.py", "hello.js",
+                 "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
+                 "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
+                 "native_hello.c", "native_tls.c"):
+        watch.append(os.path.join(HERE, name))
     present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
     stale = not present
     if present:
@@ -195,7 +294,10 @@ def prepare_images(a):
               "(host staging only)", flush=True)
         env = dict(os.environ)
         env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
-        subprocess.run([sys.executable, BUILDER, "--out", IMAGE,
+        # A watched source changed (or --rebuild was asked for): restage the
+        # volume so the image really contains the current builder inputs,
+        # not a stale cached tree.
+        subprocess.run([sys.executable, BUILDER, "--rebuild", "--out", IMAGE,
                         "--fs-out", FS_IMG],
                        check=True, cwd=ROOT, env=env)
     for p in (IMAGE, FS_IMG, NODE_IMG):
@@ -217,6 +319,30 @@ class Session:
         self.serial = None
 
     def start(self) -> None:
+        # A remote KVM host can run the guest while this process keeps the
+        # images (the large volume may be exported over NBD).  The remote
+        # side starts QEMU with `-serial tcp:...,server=on,wait=on`; here we
+        # only attach to the serial socket.
+        remote = os.environ.get("FERRUM_QEMU_REMOTE", "").strip()
+        if remote:
+            host, _, port = remote.rpartition(":")
+            end = time.time() + 120
+            last = None
+            while time.time() < end:
+                try:
+                    sock = socket.create_connection((host, int(port)),
+                                                    timeout=10)
+                    self.serial = Serial(sock)
+                    # Wake an already-booted shell; during boot this newline
+                    # is harmless and precedes the prompt in the transcript.
+                    self.serial.send("")
+                    print(f">>> attached to remote QEMU serial {remote}",
+                          flush=True)
+                    return
+                except OSError as exc:
+                    last = exc
+                    time.sleep(0.2)
+            raise Fail(f"remote QEMU serial {remote} did not accept: {last}")
         accel = os.environ.get("FERRUM_QEMU_ACCEL", "").strip()
         cpu = "host" if accel == "kvm" else "max"
         cmd = [
@@ -241,6 +367,19 @@ class Session:
         self.serial = Serial(connect_unix(self.serial_path, 120))
 
     def stop(self) -> None:
+        if self.proc is None:
+            # Remote serial: the guest received `shutdown`; just drop the
+            # socket and leave the remote QEMU to exit.
+            if self.serial is not None:
+                try:
+                    self.serial.sock.close()
+                except OSError:
+                    pass
+            # The remote guest has just been asked to power off; give QEMU
+            # time to finish the device flush before hostfs reads the image.
+            time.sleep(5)
+            shutil.rmtree(self.dir, ignore_errors=True)
+            return
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -278,9 +417,24 @@ def extract_ffs2(disk: str, work: str) -> str:
 
 
 def host_checks(disk_img: str, work: str,
-                toolchain_fs: str | None = None) -> list[str]:
+                toolchain_fs: str | None = None,
+                artifact_fs: str | None = None) -> list[str]:
     """Inspect the artifacts the guest produced.  No host compilation."""
-    if toolchain_fs:
+    artifact_prefix = "/tc/out"
+    if artifact_fs:
+        # A remote KVM guest can write its outputs to a small FFS2 export
+        # volume that stays on this host; read them from there instead of
+        # extracting the 1.5 GiB toolchain partition.
+        if not os.path.exists(artifact_fs):
+            raise Fail(f"missing artifact volume {artifact_fs}")
+        try:
+            # The export volume may itself be an MBR-partitioned FFS2 image
+            # so the guest can commit its superblock ring safely.
+            fs_img = extract_ffs2(artifact_fs, work)
+        except Fail:
+            fs_img = artifact_fs
+        artifact_prefix = "/out"
+    elif toolchain_fs:
         if not os.path.exists(toolchain_fs):
             raise Fail(f"missing {toolchain_fs} for artifact checks")
         try:
@@ -293,13 +447,31 @@ def host_checks(disk_img: str, work: str,
         fs_img = extract_ffs2(disk_img, work)
     checks = []
     got = {}
-    for guest, name in (("/tc/out/llvm.bc", "llvm.bc"),
-                        ("/tc/out/cxx17", "cxx17"),
-                        ("/tc/out/rusthello", "rusthello")):
+
+    def fetch(guest: str, name: str) -> str:
         host = os.path.join(work, name)
         subprocess.run([HOSTFS, "--image", fs_img, "--get", guest, host],
                        check=True, stdout=subprocess.DEVNULL)
         got[name] = host
+        return host
+
+    for rel, name in (("llvm.bc", "llvm.bc"),
+                      ("cxx17", "cxx17"),
+                      ("rusthello", "rusthello"),
+                      ("cprobe", "cprobe"),
+                      ("cxxthreads", "cxxthreads"),
+                      ("gnuhello", "gnuhello"),
+                      ("native-hello", "native-hello"),
+                      ("native-cxx", "native-cxx"),
+                      ("native-threads", "native-threads"),
+                      ("native-tls", "native-tls"),
+                      ("native_from_py", "native_from_py"),
+                      ("native_from_node", "native_from_node"),
+                      ("_ferrumprobe.cpython-312-x86_64-linux-gnu.so",
+                       "pyext.so"),
+                      ("ferrumaddon.node", "nodeaddon.node")):
+        fetch(f"{artifact_prefix}/{rel}", name)
+
     if os.path.exists(LLVM_DIS):
         dis = subprocess.run([LLVM_DIS, got["llvm.bc"], "-o", "-"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -307,7 +479,7 @@ def host_checks(disk_img: str, work: str,
         if dis.returncode != 0 or "define" not in dis.stdout:
             raise Fail(f"guest llvm.bc is not valid LLVM bitcode:\n{dis.stderr}")
         checks.append("llvm.bc parses with host llvm-dis")
-    for name in ("cxx17", "rusthello"):
+    for name in ("cxx17", "rusthello", "cprobe", "cxxthreads", "gnuhello"):
         hdr = subprocess.run(["readelf", "-h", "-l", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -319,19 +491,47 @@ def host_checks(disk_img: str, work: str,
         if "/lib64/ld-linux-x86-64.so.2" not in hdr.stdout:
             raise Fail(f"guest {name} has no glibc interpreter")
         checks.append(f"{name} is a dynamic ELF with the FerrumOS loader path")
+
+    # Native-ABI artifacts: static ET_EXEC at 0x10000400000, no dynamic
+    # surface.  This is the same contract the in-tree userland and the
+    # kernel's native loader enforce.
+    for name in ("native-hello", "native-cxx", "native-threads", "native-tls",
+                 "native_from_py", "native_from_node"):
+        hdr = subprocess.run(["readelf", "-h", "-l", "-d", got[name]],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        if hdr.returncode != 0:
+            raise Fail(f"readelf failed for guest {name}")
+        if not re.search(r"Type:\s+EXEC", hdr.stdout):
+            raise Fail(f"guest {name} is not a static ET_EXEC")
+        if not re.search(r"Entry point address:\s+0x10000400000", hdr.stdout):
+            raise Fail(f"guest {name} entry is not 0x10000400000")
+        if "INTERP" in hdr.stdout or "DYNAMIC" in hdr.stdout:
+            raise Fail(f"guest {name} has a dynamic loader surface")
+        checks.append(f"{name} is a static native ET_EXEC with no interpreter")
+
+    for name in ("pyext.so", "nodeaddon.node"):
+        hdr = subprocess.run(["readelf", "-h", "-d", got[name]],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+        if hdr.returncode != 0 or not re.search(r"Type:\s+DYN", hdr.stdout):
+            raise Fail(f"guest {name} is not a shared ELF object")
+        checks.append(f"{name} is a shared object built by the in-guest Clang")
     return checks
 
 
 def run_gate(image: str, work: str, timeout: float, keep: bool,
              toolchain_fs: str | None = None,
-             node_fs: str | None = None, mem: int = 1536) -> bool:
+             node_fs: str | None = None, mem: int = 1536,
+             artifact_fs: str | None = None) -> bool:
     s = Session(image, work, toolchain_fs, node_fs, mem)
     transcript = bytearray()
     timings = []
     ok = False
     try:
         s.start()
-        boot = s.serial.read_until(PROMPT, 420)
+        boot_limit = float(os.environ.get("FERRUM_BOOT_TIMEOUT", "420"))
+        boot = s.serial.read_until(PROMPT, boot_limit)
         transcript += boot
         if b"FerrumOS" not in boot:
             raise Fail("kernel did not boot")
@@ -369,13 +569,27 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             else:
                 print(">>> toolchain volume already mounted at /disk", flush=True)
         if node_fs:
-            s.serial.send("mount ffs2 ahci2:0 /usr ro")
+            # libnode resolves externalized builtins at the absolute
+            # /usr/share/nodejs path.  Create that directory (the initrd may
+            # already own /usr/share for D-Bus) and mount the support volume
+            # exactly there, so this works with both no-D-Bus and desktop
+            # initrds.
+            s.serial.send("run /bin/mkdir -p /usr/share/nodejs")
+            out = s.serial.read_until(PROMPT, 300)
+            transcript += out
+            if not re.search(r"run: pid \d+ exited \(0\)",
+                             out.decode("utf-8", "replace")):
+                raise Fail("could not create the Node builtin mount point\n"
+                           + out.decode("utf-8", "replace")[-1200:])
+            s.serial.send("mount ffs2 ahci2:0 /usr/share/nodejs ro")
             out = s.serial.read_until(PROMPT, 300)
             transcript += out
             text = out.decode("utf-8", "replace")
-            if "mount: ahci2:0 on /usr (ferrumfs2, ro)" not in text:
+            if ("mount: ahci2:0 on /usr/share/nodejs (ferrumfs2, ro)"
+                    not in text):
                 raise Fail(f"Node builtin support mount failed\n{text[-1200:]}")
-            print(">>> node-support mount: ahci2:0 -> /usr (ro)", flush=True)
+            print(">>> node-support mount: ahci2:0 -> /usr/share/nodejs (ro)",
+                  flush=True)
 
         for label, cmd, markers, limit in COMMANDS:
             print(f">>> {label}: {cmd}", flush=True)
@@ -387,15 +601,35 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             text = out.decode("utf-8", "replace")
             if "linux: spawn error" in text or "run: error" in text:
                 raise Fail(f"{label}: spawn error\n{text[-1500:]}")
-            if not re.search(r"linux: pid \d+ exited \(0\)", text):
+            if not re.search(r"(?:linux|run): pid \d+ exited \(0\)", text):
                 raise Fail(f"{label}: non-zero or missing exit\n{text[-2000:]}")
-            if "error:" in text:
+            # Real compiler diagnostics are `file:line: error: ...` (Clang),
+            # `path: error: ...`/`error[...]` (rustc) or `: error: `; a
+            # program's own output may legitimately contain `runtime_error:`.
+            if re.search(r"(?:^|\n)(?:[^\n]*: )?error(?:\[[^\]]*\])?: ",
+                         text):
                 raise Fail(f"{label}: compiler diagnostic\n{text[-2000:]}")
             missing = [m for m in markers if m not in text]
             if missing:
                 raise Fail(f"{label}: missing {missing}\n{text[-2000:]}")
             timings.append((label, dt))
             print(f"    {dt:.1f}s", flush=True)
+        if artifact_fs:
+            export = (
+                ("run /bin/mkdir -p /mnt", r"run: pid \d+ exited \(0\)"),
+                ("mount ffs2 ahci3:1 /mnt",
+                 r"mount: ahci3:1 on /mnt \(ferrumfs2, rw\)"),
+                ("run /bin/cp -r /disk/tc/out /mnt",
+                 r"run: pid \d+ exited \(0\)"),
+            )
+            for cmd, pat in export:
+                s.serial.send(cmd)
+                out = s.serial.read_until(PROMPT, 600)
+                transcript += out
+                text = out.decode("utf-8", "replace")
+                if not re.search(pat, text):
+                    raise Fail(f"artifact export failed: {cmd}\n"
+                               + text[-1200:])
         s.serial.send("sync")
         s.serial.read_until(PROMPT, 120)
         s.serial.send("shutdown")
@@ -414,7 +648,13 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
         if not keep:
             pass
     if ok:
-        checks = host_checks(image, work, toolchain_fs)
+        # Remote KVM runs keep the guest outputs on a small export volume;
+        # this hook copies that volume back before the host-side checks.
+        fetch = os.environ.get("FERRUM_ARTIFACT_FETCH", "").strip()
+        if fetch:
+            print(f">>> fetching artifact volume: {fetch}", flush=True)
+            subprocess.run(fetch, shell=True, check=True)
+        checks = host_checks(image, work, toolchain_fs, artifact_fs)
         for c in checks:
             print(f"toolchain: host artifact check: {c}", flush=True)
     return ok
@@ -426,11 +666,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--toolchain-fs", default=None,
                     help="raw FFS2 toolchain volume mounted at /disk")
     ap.add_argument("--node-fs", default=None,
-                    help="raw FFS2 Node builtin volume mounted at /usr")
+                    help="raw FFS2 Node builtin volume mounted at "
+                         "/usr/share/nodejs")
+    ap.add_argument("--artifact-fs", default=None,
+                    help="optional small FFS2 export volume at ahci3:1; the "
+                         "guest copies /tc/out there so a remote KVM run can "
+                         "keep the host-side artifact checks")
     ap.add_argument("--mem", type=int, default=1536)
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
-    ap.add_argument("--timeout", type=float, default=1800.0,
+    ap.add_argument("--timeout", type=float, default=2700.0,
                     help="per-command ceiling (seconds)")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args(argv[1:])
@@ -440,7 +685,9 @@ def main(argv: list[str]) -> int:
     try:
         image, toolchain_fs, node_fs = prepare_images(a)
         passed = run_gate(image, work, a.timeout, a.keep,
-                          toolchain_fs, node_fs, a.mem)
+                          toolchain_fs, node_fs, a.mem,
+                          a.artifact_fs or
+                          os.environ.get("FERRUM_ARTIFACT_FS"))
     except Fail as exc:
         print(f"TOOLCHAIN: FAIL: {exc}", flush=True)
         passed = False
@@ -451,8 +698,9 @@ def main(argv: list[str]) -> int:
         if not a.keep:
             shutil.rmtree(work, ignore_errors=True)
     if passed:
-        print("TOOLCHAIN: PASS (C, C++17, LLVM IR, Python, Node, Rust "
-              "compiled and run inside FerrumOS)")
+        print("TOOLCHAIN: PASS (C, C++17, LLVM IR, GNU binutils, Python, "
+              "Node and Rust compiled and run inside FerrumOS; native-ABI "
+              "C/C++/TLS/pthread images built and run on the OS itself)")
         return 0
     print("TOOLCHAIN: FAIL")
     return 1

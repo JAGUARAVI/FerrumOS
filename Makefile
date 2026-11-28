@@ -571,7 +571,7 @@ TOOLCHAIN_IMAGE := $(BUILD)/toolchain-boot.img
 TOOLCHAIN_FS_IMAGE := $(BUILD)/toolchain-ffs2.img
 TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
 
-toolchain-image:
+toolchain-image: $(HOSTFS_BIN) sdk-musl
 	@echo "== in-guest toolchain volumes (Clang/LLVM, Python, Node, Rust)"
 	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
 	    --fs-out $(TOOLCHAIN_FS_IMAGE)
