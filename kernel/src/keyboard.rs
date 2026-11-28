@@ -146,6 +146,10 @@ fn handle_scancode(code: u8) {
         }
         let released = code & 0x80 != 0;
         let make = code & 0x7f;
+        // An evdev consumer (the Wayland/Xwayland compositor) owns the
+        // physical keyboard.  Keep feeding its ring, but do not also type
+        // into the serial shell's console queue.
+        let console = !crate::evdev::console_owned();
         let mut event_code = 0u8;
         if EXTENDED {
             EXTENDED = false;
@@ -157,6 +161,9 @@ fn handle_scancode(code: u8) {
                     if released { 0 } else { 1 },
                 );
                 crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
+            }
+            if !console {
+                return;
             }
             if !released {
                 match make {
@@ -196,6 +203,9 @@ fn handle_scancode(code: u8) {
                 if released { 0 } else { 1 },
             );
             crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
+        }
+        if !console {
+            return;
         }
         match make {
             0x2A | 0x36 => {

@@ -111,6 +111,10 @@ pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => {
             crate::drm::client_open().ok_or(-12i64) // ENOMEM
         }
+        Some(ROLE_EVDEV) => {
+            crate::evdev::consumer_open(info(id).unwrap().evdev);
+            Ok(0)
+        }
         Some(ROLE_SND_PCM) => {
             crate::alsa::pcm_open()?;
             Ok(0)
@@ -127,6 +131,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
     }
     match info(id).map(|d| d.role) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
         _ => {}
     }
