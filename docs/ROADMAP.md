@@ -70,7 +70,7 @@ The status is the measured state, not a completion claim.
 | Blocker | Lane | Current work |
 |---|---|---|
 | X11 | `x11-full` | Xwayland through the Linux ABI on the native compositor (or a native X server subset); gate `make test-x11` |
-| ALSA/PulseAudio | `audio-full` | `/dev/snd` PCM/control + libasound/HDA path; gate `make test-audio-alsa` |
+| ALSA/PulseAudio | `audio-full` | `/dev/snd` PCM/control + libasound/HDA path; native PulseAudio v20 server + real/in-tree libpulse; gates `make test-audio-alsa`, `make test-pulse` |
 | GPU/EGL | `gpu-full` | DRM render node + GEM + GBM + Mesa llvmpipe EGL/GLES; gate `make test-egl` |
 | D-Bus services | `dbus-full` | bus daemon + libdbus client + activation + Properties/Introspectable/ObjectManager + notifications; gate `make test-dbus-full` |
 | libpam + login manager | `pam-dm` | libpam ABI + `pam_unix`/`permit`/`deny`/`limits` + a graphical greeter and session launcher; gates `make test-pam`/`make test-dm` |
@@ -116,7 +116,10 @@ probes.
   the failure is not proven fixed.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
-  X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
+  X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.  The native
+  PulseAudio server and real libpulse client path now exist
+  (`make test-pulse`), but Firefox audio output has not been exercised end to
+  end and remains unproven.
 - Next browser milestone: e10s content paint under the level-3 content
   sandbox, replacing the single-process page fallback.  The 2026-11-25 audit
   found the default top-level `file://` content process already has a global

@@ -119,6 +119,7 @@ USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
                $(wildcard user/dbus/*.rs) \
+               $(wildcard user/pulse/*.rs) \
                $(wildcard system/dbus-1/services/*.service) \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
@@ -812,6 +813,13 @@ test-audio: $(BIOS_IMG)
 test-audio-alsa: $(BIOS_IMG) hostfs
 	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/alsa_test.py
+
+# PulseAudio native protocol: native /bin/pulseaudio over AF_UNIX, a real
+# dynamically linked Linux client against the host libpulse.so.0, the in-tree
+# bounded libpulse subset, and QEMU WAV frequency/volume/mute/resample checks.
+test-pulse: $(BIOS_IMG) $(UEFI_IMG) hostfs
+	@echo "== PulseAudio native protocol + libpulse test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/pulse/pulse_test.py
 
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
@@ -1712,6 +1720,7 @@ help:
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
+	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
