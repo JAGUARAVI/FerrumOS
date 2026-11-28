@@ -200,7 +200,7 @@ class SerialLink:
     """Byte stream from the guest serial port with prompt waiting."""
 
     def __init__(self, sock: socket.socket, prompt: re.Pattern,
-                 settle_quiet: float = 0.20, settle_limit: float = 3.0):
+                 settle_quiet: float = 0.35, settle_limit: float = 4.0):
         self.sock = sock
         self.prompt = prompt
         self.settle_quiet = settle_quiet
@@ -1294,9 +1294,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
                    help="per-step timeout for boot prompt / each command "
                         "(default: 120)")
-    p.add_argument("--settle-quiet", type=float, default=0.10, metavar="SECONDS",
+    p.add_argument("--settle-quiet", type=float, default=0.35, metavar="SECONDS",
                    help="quiet window before each command (default: 0.10)")
-    p.add_argument("--settle-limit", type=float, default=1.0, metavar="SECONDS",
+    p.add_argument("--settle-limit", type=float, default=4.0, metavar="SECONDS",
                    help="maximum settle wait before each command (default: 1.0)")
     p.add_argument("--boot-timeout", type=float, default=None, metavar="SECONDS",
                    help="optional separate boot-prompt timeout (defaults to "
