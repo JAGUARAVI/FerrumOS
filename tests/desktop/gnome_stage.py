@@ -55,6 +55,11 @@ XOPEN_SRC = os.path.join(ROOT, "tests", "desktop", "xopen.c")
 XOPEN = os.path.join(DISKBIN, "xopen")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
 LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
+# The X11 lane's staged Xwayland 24.1.6 (compat/x11/stage.py) is the version
+# its gate proves on the native compositor, and it already carries the
+# /tmp/sh, /tmp/bin/xkbcomp, /disk/share/xkb and /tmp/xkbc string patches.
+# Fall back to the host Xwayland only when that stage was not built.
+X11_XWAYLAND = os.path.join(ROOT, "compat", "x11", "stage", "bin", "Xwayland")
 DEFAULT_OUT = os.path.join(BUILD, "gnome-bios.img")
 FS_LABEL = "GNOME"
 FS_LBA = 135168
@@ -182,6 +187,7 @@ def patch_shell_literal(src: str, dst: str, label: str,
     data = data.replace(old, b"/tmp/sh\x00")
     with open(dst, "wb") as f:
         f.write(data)
+    os.chmod(dst, 0o755)
     print(f"gnome-stage: patched {label} /bin/sh -> /tmp/sh "
           f"({n} occurrence(s))")
     return n
@@ -466,27 +472,46 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     add("/bin/gnome-launch", LAUNCHER, 0o755)
     add("/bin/dbusd", os.path.join(DISKBIN, "dbusd"), 0o755)
     add("/bin/wayland-native", os.path.join(DISKBIN, "wayland-native"), 0o755)
-    add("/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
+    xwayland = X11_XWAYLAND if os.path.exists(X11_XWAYLAND) else "/usr/bin/Xwayland"
+    add("/bin/Xwayland", xwayland, 0o755)
     add("/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
-    add("/usr/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
+    add("/usr/bin/Xwayland", xwayland, 0o755)
     add("/usr/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
+    # The X11 lane's self-contained keymap: Xwayland's XKB init compiles this
+    # in seconds under TCG, while the full rules tree takes minutes.  The
+    # full tree stays staged for client-side libxkbcommon.
+    add("/share/xkb/us.xkb", os.path.join(ROOT, "tests", "x11", "min.xkb"),
+        0o644)
     # Real Linux shell for system()/popen() and #! scripts.  The initrd
     # /bin/sh is a FerrumOS-native ELF and cannot be a Linux interpreter.
     add("/bin/sh", "/bin/dash", 0o755)
     add("/bin/bash", "/bin/bash", 0o755)
-    add_closure(files, ["/bin/dash", "/bin/bash"])
+    # Linux shells and GLib helpers exec /bin/sleep; without this the native
+    # FerrumOS sleep is selected and returns ENOEXEC.
+    add("/bin/sleep", "/usr/bin/sleep", 0o755)
+    add_closure(files, ["/bin/dash", "/bin/bash", "/usr/bin/sleep"])
     # Xwayland compiles its keymap with popen("xkbcomp ..."), i.e. through
     # /bin/sh.  The initrd's /bin/sh is the FerrumOS native shell, which a
     # Linux task cannot exec; stage the real Linux shell at /disk/bin/sh so
     # the Linux exec path has a working /bin/sh without replacing the native
     # one.  The compiler command then finds /disk/bin/xkbcomp via PATH.
-    add("/bin/sh", "/bin/dash", 0o755)
     # A real X11 client used by the Xwayland isolation gate.
     r = run(["gcc", "-O2", "-Wall", XOPEN_SRC, "-o", XOPEN, "-lX11"])
     if r.returncode != 0:
         raise Fail("xopen build failed:\n" + r.stderr[-3000:])
     add("/bin/xopen", XOPEN, 0o755)
     add_closure(files, [XOPEN])
+    # Minimal X11 WM: rootless Xwayland only creates a Wayland surface for a
+    # top-level X window after a WM redirects subwindows through Composite.
+    # Mutter's own nested window is such a client of the parent X server.
+    x11wm = os.path.join(ROOT, "tests", "x11", "x11_wm.c")
+    x11wm_bin = os.path.join(DISKBIN, "x11-wm")
+    r = run(["gcc", "-O2", "-Wall", x11wm, "-o", x11wm_bin,
+             "-lX11", "-lXcomposite"])
+    if r.returncode != 0:
+        raise Fail("x11-wm build failed:\n" + r.stderr[-3000:])
+    add("/bin/x11-wm", x11wm_bin, 0o755)
+    add_closure(files, [x11wm_bin])
 
     # --- Hyprland (noble PPA build, glibc 2.38 ABI) ------------------------
     hypr = os.environ.get("FERRUM_HYPR_ROOT", "/tmp/opencode/hyprdeb/root")
@@ -524,7 +549,8 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     # --- library closure ---------------------------------------------------
     roots = ["/usr/bin/gnome-shell", "/usr/bin/gjs-console",
              "/usr/bin/gdbus", "/usr/lib/gnome-shell/libshell-14.so",
-             "/usr/bin/Xwayland", "/usr/bin/xkbcomp", "/bin/dash"]
+             xwayland, "/usr/bin/xkbcomp", "/bin/dash", "/bin/bash",
+             "/usr/bin/sleep"]
     # Every staged shell DSO is a closure root too: a DSO that is only
     # dlopen()ed (libgvc) still has DT_NEEDED libraries the image must have.
     roots += sorted(glob.glob("/usr/lib/gnome-shell/*.so*"))
@@ -569,11 +595,20 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     xway = files.get("/usr/bin/Xwayland")
     if xway is None:
         raise Fail("staged image has no /usr/bin/Xwayland to patch")
-    patch_shell_literal(xway[0], PATCHED_XWAYLAND, "Xwayland Popen", False)
-    patch_same_length(PATCHED_XWAYLAND,
-                      b"/usr/share/X11/xkb/compiled/\x00",
-                      b"/tmp/xkbc/\x00",
-                      "Xwayland XKB compiled dir")
+    raw = open(xway[0], "rb").read()
+    if b"/tmp/sh\x00" in raw and b"/tmp/xkbc/\x00" in raw:
+        # compat/x11/stage.py already applied the same-length patches to the
+        # pinned Xwayland 24.1.6.  Copy it unchanged; do not look for the
+        # original /bin/sh or /usr/share/X11/... strings again.
+        shutil.copy2(xway[0], PATCHED_XWAYLAND)
+        os.chmod(PATCHED_XWAYLAND, 0o755)
+        print("gnome-stage: Xwayland already carries the /tmp sh/xkbc patches")
+    else:
+        patch_shell_literal(xway[0], PATCHED_XWAYLAND, "Xwayland Popen", False)
+        patch_same_length(PATCHED_XWAYLAND,
+                          b"/usr/share/X11/xkb/compiled/\x00",
+                          b"/tmp/xkbc/\x00",
+                          "Xwayland XKB compiled dir")
     files["/usr/bin/Xwayland"] = (PATCHED_XWAYLAND, xway[1])
     files["/bin/Xwayland"] = (PATCHED_XWAYLAND, 0o755)
 
@@ -641,6 +676,10 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     walk(files, "/usr/share/icons/Adwaita", "/usr/share/icons/Adwaita")
     walk(files, "/usr/share/icons/hicolor", "/usr/share/icons/hicolor")
     walk(files, "/usr/share/X11/xkb", "/usr/share/X11/xkb")
+    # Xwayland is launched with -xkbdir /disk/share/xkb.  It needs the full
+    # rules/keycodes/symbols tree there, not just the us.xkb keymap (the X11
+    # lane stages the same layout).
+    walk(files, "/usr/share/X11/xkb", "/share/xkb")
     walk(files, "/usr/share/mime", "/usr/share/mime")
     walk(files, "/usr/share/fonts/truetype/dejavu",
          "/usr/share/fonts/truetype/dejavu")

@@ -92,7 +92,7 @@ def start_session(s) -> None:
     s.serial.send("mkdir /run/dbus")
     time.sleep(0.4)
     s.serial.send("spawn /disk/bin/dbusd --address /run/dbus/session_bus_socket "
-                  "--max-clients 64")
+                  "--max-clients 64 --verbose")
     expect(s, b"DBUSD-READY", start, 120)
     print("  PASS native session D-Bus broker", flush=True)
 
@@ -108,25 +108,22 @@ def run_nested(s) -> None:
     # path the host proves with a pixman parent.
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                  "/disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/usr/share/X11/xkb -noreset -nolisten tcp -verbose")
+                  "/disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins -noreset -nolisten tcp -verbose")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 120)
-    # Xwayland initializes Mesa's GLX provider (IGLX/DRISWRAST) before it
-    # listens: under TCG that took over 80 s.  Poll for the socket instead of
-    # assuming a fixed startup time.
-    x9_deadline = time.time() + 900
-    x9 = False
-    while time.time() < x9_deadline:
-        ls = len(s.serial.all)
-        s.serial.send("run /bin/ls /tmp/.X11-unix")
-        out = expect(s, b"ferrum:/# ", ls, 120)
-        if b"X9" in out:
-            x9 = True
-            break
-        time.sleep(10)
-    if not x9:
-        fail("Xwayland did not create /tmp/.X11-unix/X9; serial tail: "
-             + bytes(s.serial.all)[start:].decode("utf-8", "replace")[-6000:])
-    print("  PASS Xwayland :9 on the native compositor", flush=True)
+    # A native `ls /tmp/.X11-unix` cannot see a Linux AF_UNIX socket inode
+    # (the socket exists; /proc/net/unix lists both
+    # "@/tmp/.X11-unix/X9" and "/tmp/.X11-unix/X9").  Prove the display by
+    # connecting a real Xlib client, retrying while Xwayland initialises
+    # Mesa's GLX provider and the XKB keymap.  xopen prints XOPEN-OK and
+    # maps a red 640x400 window for ten seconds; the shell prints one
+    # marker so the gate does not race the client.
+    xstart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/sh -c "
+                  "'i=0; while [ $i -lt 480 ]; do "
+                  "/bin/xopen >/dev/null 2>&1 && { echo XOPEN-CLIENT-OK; exit 0; }; "
+                  "i=$((i+1)); sleep 1; done; echo XOPEN-RETRY-FAIL; exit 1'")
+    expect(s, b"XOPEN-CLIENT-OK", xstart, 600)
+    print("  PASS Xwayland :9 accepts a real X11 client", flush=True)
 
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "

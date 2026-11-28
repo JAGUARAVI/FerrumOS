@@ -123,9 +123,18 @@ static int copy_executable(const char *src, const char *dst) {
 
 static void stage_tmp_sh(void) {
   struct stat st;
+  mkdir_p("/tmp/bin", 0755);
+  mkdir_p("/tmp/.X11-unix", 01777);
+  chmod("/tmp/.X11-unix", 01777);
+  if (stat("/tmp/bin/xkbcomp", &st) != 0 &&
+      copy_executable("/disk/bin/xkbcomp", "/tmp/bin/xkbcomp") != 0) {
+    fprintf(stderr, "gnome-launch: /tmp/bin/xkbcomp copy failed: %s\n",
+            strerror(errno));
+  }
   if (stat("/tmp/sh", &st) == 0) return;
   if (copy_executable("/disk/bin/sh", "/tmp/sh") == 0) {
-    printf("GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh\n");
+    printf("GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh "
+           "xkbcomp=/tmp/bin/xkbcomp\n");
   } else {
     fprintf(stderr, "gnome-launch: /tmp/sh copy failed: %s\n",
             strerror(errno));
@@ -204,7 +213,8 @@ int main(int argc, char **argv) {
           "/disk/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache");
   set_env("GTK_IM_MODULE_FILE",
           "/disk/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules.cache");
-  set_env("XKB_CONFIG_ROOT", "/disk/usr/share/X11/xkb");
+  set_env("XKB_CONFIG_ROOT", "/disk/share/xkb");
+  set_env("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
   set_env("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
   set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
   set_default_env("LANG", "C.UTF-8");
