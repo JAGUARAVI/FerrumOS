@@ -19,9 +19,19 @@ ferrum:/# run /disk/bin/tcc /disk/hello.c -o /disk/hello
 ferrum:/# run /disk/hello
 ```
 
-It links against the musl port (`third_party/musl`) and uses the same
-`0x10000400000` static image layout as the rest of the SDK, so the produced
-binary is loaded by the kernel's native loader.
+It links against the musl port (`third_party/musl`).  The output is a static
+native-ABI ET_EXEC at `0x10000400000` with no interpreter and no
+`PT_DYNAMIC`, and the kernel's native loader accepts and runs it.  It is
+**not** the SDK subset's linker-script layout: tcc's own linker emits musl's
+multi-LOAD layout (four PT_LOADs, the ELF header mapped, `_start` inside
+`.text.start`), so `tools/ferrum-sdk/elfguard.py` and
+`user/validate.sh --mode static` reject the file even though it executes.
+The strict two-page-aligned-LOAD image remains the host clang/`ferrum.ld`
+path; `make test-sdk-cc` proves guest compilation and execution, not that
+strict layout.  The compiler image itself is a two-LOAD ET_EXEC at the same
+base, but it also carries musl's weak `_DYNAMIC` and `__ferrum_tls_desc`
+undefined symbol entries, so the same two validators reject it too.  The
+kernel native loader ignores symbol tables and runs both images.
 
 ## The port
 
@@ -39,7 +49,15 @@ macros compiled in (`CONFIG_TCC_PREDEFS`).
 
 `build-guest-tcc.sh` also assembles the sysroot a compiled program links
 against: `crt1.o` (the musl port's startup), empty `crti.o`/`crtn.o`, the
-musl `libc.a` and header tree, and `libtcc1.a`.
+musl `libc.a` and header tree, and `libtcc1.a`.  The guest sysroot path is
+`/disk/lib/tcc`; `/disk/sdkcc` is only the test's source/output directory.
+
+The default `make image` does **not** include the compiler.  `make sdk-tcc`
+builds the bundle under `tools/ferrum-sdk/build/tcc/`, and
+`tests/sdk/cc_guest.py` injects it into a disposable FFS2 image at
+`/bin/tcc` (guest `/disk/bin/tcc`) for the gate.  Shipping it in the normal
+image needs an explicit staging step; there is no Makefile target for that
+yet.
 
 ## Limits
 
