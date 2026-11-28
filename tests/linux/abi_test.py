@@ -42,7 +42,7 @@ int main(void) {
 """
 
 class Qemu:
-    def __init__(self, image: str, extra_drives=()):
+    def __init__(self, image: str, extra_drives=(), extra_args=()):
         self.dir = tempfile.mkdtemp(prefix="ferrum-linux-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.image = image
@@ -50,6 +50,7 @@ class Qemu:
         self.ser = None
         self.buf = b""
         self.extra_drives = list(extra_drives)
+        self.extra_args = list(extra_args)
 
     def start(self):
         args = [
@@ -63,6 +64,7 @@ class Qemu:
         ]
         for index, path in self.extra_drives:
             args.extend(["-drive", f"file={path},format=raw,if=ide,index={index}"])
+        args.extend(self.extra_args)
         # The qemu-slots wrapper may wait for a free slot before exec'ing the
         # real QEMU.  A 20 s socket deadline killed *queued* guests and looked
         # like a QEMU launch failure; 300 s covers slot admission under load.
@@ -98,10 +100,17 @@ class Qemu:
         self.buf = b""
         end = time.time() + timeout
         while time.time() < end:
+            if self.proc.poll() is not None:
+                # QEMU exited (triple fault, panic+halt after -no-reboot, or
+                # an explicit stop): return what the guest wrote instead of
+                # spinning on a closed serial socket until the timeout.
+                break
             try:
                 d = self.ser.recv(65536)
-                if d:
-                    buf += d
+                if not d:
+                    time.sleep(0.01)
+                    continue
+                buf += d
             except socket.timeout:
                 pass
             if re.search(pattern, buf):
@@ -128,6 +137,9 @@ class Qemu:
             deadline = time.time() + 300.0
             seen = False
             while time.time() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(
+                        f"QEMU exited while sending {text!r} (byte {ch:#x})")
                 try:
                     d = self.ser.recv(65536)
                 except socket.timeout:
@@ -515,6 +527,27 @@ def main() -> int:
              "-o", gapprobe],
             check=True,
         )
+        numaprobe = os.path.join(work, "numa-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "numa_probe.c"),
+             "-o", numaprobe],
+            check=True,
+        )
+        mountapiprobe = os.path.join(work, "mountapi-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "mountapi_probe.c"),
+             "-o", mountapiprobe],
+            check=True,
+        )
+        enosysprobe = os.path.join(work, "enosys-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "enosys_probe.c"),
+             "-o", enosysprobe],
+            check=True,
+        )
         nsprobe = os.path.join(work, "nsprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -611,6 +644,9 @@ def main() -> int:
             (sysfsprobe, "/bin/sysfsprobe"),
             (procsysgate, "/bin/procsysgate"),
             (gapprobe, "/bin/abi-gap-probe"),
+            (numaprobe, "/bin/numa-probe"),
+            (mountapiprobe, "/bin/mountapi-probe"),
+            (enosysprobe, "/bin/enosys-probe"),
             (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (fileabiprobe, "/bin/fileabi-probe"),
@@ -1447,7 +1483,10 @@ def main() -> int:
                 b"PROCSYS-MEMINFO-OK", b"PROCSYS-PROCSTAT-OK",
                 b"PROCSYS-MISC-OK", b"PROCSYS-BLOCK-OK",
                 b"PROCSYS-SYSCPU-OK", b"PROCSYS-SYSPCI-OK",
-                b"PROCSYS-SYSFS-OK", b"PROCSYS-OK",
+                b"PROCSYS-SYSFS-OK", b"PROCSYS-TASKEXTRA-OK",
+                b"PROCSYS-IRQ-OK", b"PROCSYS-SYSCTL-OK",
+                b"PROCSYS-SYSEXTRA-OK", b"PROCSYS-NEGATIVE-OK",
+                b"PROCSYS-OK",
             ):
                 if marker not in out_psgate:
                     failures.append(
@@ -1457,6 +1496,13 @@ def main() -> int:
                 failures.append(
                     "proc/sys gate reported a failure; got:\n"
                     + out_psgate.decode("utf-8", "replace")[-3000:])
+            for group in ((b"PROCSYS-SYSSOUND-OK", b"PROCSYS-SYSSOUND-SKIP"),
+                          (b"PROCSYS-SYSUSB-OK", b"PROCSYS-SYSUSB-SKIP")):
+                if not any(marker in out_psgate for marker in group):
+                    failures.append(
+                        "proc/sys gate: " + group[0].decode() + "/"
+                        + group[1].decode() + " missing; got:\n"
+                        + out_psgate.decode("utf-8", "replace")[-3000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_psgate):
                 failures.append("proc/sys gate did not exit 0")
 
@@ -1480,6 +1526,56 @@ def main() -> int:
                     + out_gap.decode("utf-8", "replace")[-2000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
                 failures.append("ABI gap probe did not exit 0")
+
+            # NUMA policy family: single-node real semantics, node-mask and
+            # capability errors, and per-page move_pages statuses.
+            q.send("linux /disk/bin/numa-probe")
+            out_numa = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_numa)
+            if b"NUMA-OK" not in out_numa:
+                failures.append(
+                    "NUMA probe: NUMA-OK missing; got:\n"
+                    + out_numa.decode("utf-8", "replace")[-2500:])
+            if b"NUMA-FAIL" in out_numa or b"NUMA-MISMATCH" in out_numa or \
+                    b"NUMA-FAILED" in out_numa:
+                failures.append(
+                    "NUMA probe reported a failure; got:\n"
+                    + out_numa.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_numa):
+                failures.append("NUMA probe did not exit 0")
+
+            # New mount API: mount handles, real mount_setattr policy changes,
+            # and the precise EOPNOTSUPP for a mount move.
+            q.send("linux /disk/bin/mountapi-probe")
+            out_mnt = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_mnt)
+            if b"MOUNTAPI-OK" not in out_mnt:
+                failures.append(
+                    "mount API probe: MOUNTAPI-OK missing; got:\n"
+                    + out_mnt.decode("utf-8", "replace")[-2500:])
+            if b"MOUNTAPI-FAIL" in out_mnt or b"MOUNTAPI-MISMATCH" in out_mnt or \
+                    b"MOUNTAPI-FAILED" in out_mnt:
+                failures.append(
+                    "mount API probe reported a failure; got:\n"
+                    + out_mnt.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_mnt):
+                failures.append("mount API probe did not exit 0")
+
+            # ENOSYS classification: every number Linux itself answers with
+            # ENOSYS (or a documented CONFIG_*=n model) must do exactly that.
+            q.send("linux /disk/bin/enosys-probe")
+            out_enosys = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_enosys)
+            if b"ENOSYS-OK" not in out_enosys:
+                failures.append(
+                    "ENOSYS probe: ENOSYS-OK missing; got:\n"
+                    + out_enosys.decode("utf-8", "replace")[-2500:])
+            if b"ENOSYS-FAIL" in out_enosys or b"ENOSYS-FAILED" in out_enosys:
+                failures.append(
+                    "ENOSYS probe reported a failure; got:\n"
+                    + out_enosys.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_enosys):
+                failures.append("ENOSYS probe did not exit 0")
 
             # Data movement: process_vm_readv/writev, splice/tee,
             # copy_file_range, fallocate modes and sendfile offsets.  The

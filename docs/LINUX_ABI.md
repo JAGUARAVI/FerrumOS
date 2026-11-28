@@ -612,9 +612,10 @@ instead of stale files. The top-level directory is enumerable and lists the live
 leaders plus `self`/`thread-self`. Resolved paths include:
 
 * `/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,mountinfo,filesystems,stat,pagecache,
-  diskstats,partitions,devices,misc,modules,swaps,vmstat}`;
+  diskstats,partitions,devices,misc,modules,swaps,vmstat,interrupts,softirqs}`;
 * `/proc/<pid>/{status,stat,statm,cmdline,environ,comm,io,wchan,maps,smaps,smaps_rollup,limits,
-  cgroup,mounts,mountinfo}` and the `fd`, `fdinfo`, `task` and `ns` directories;
+  cgroup,children,sched,stack,mounts,mountinfo}` and the `fd`, `fdinfo`, `task` and `ns`
+  directories;
 * `/proc/<pid>/task/<tid>/...` for every thread in the group, with the tid in `Pid` and the
   group leader in `Tgid`;
 * `/proc/<pid>/fd/<n>` and `/proc/<pid>/fdinfo/<n>` for any task the caller may inspect, not
@@ -624,8 +625,15 @@ leaders plus `self`/`thread-self`. Resolved paths include:
   handles `setns` consumes).
 
 `/proc/self/cgroup` is empty because no cgroup hierarchy exists (Linux `CONFIG_CGROUPS=n`). There
-is no `/proc/kcore`, `pagemap`, `auxv`, `numa_maps`, `sched`, `cgroup` tree or per-PID-namespace
-`/proc`; those paths return `ENOENT`.
+is no `/proc/kcore`, `pagemap`, `auxv`, `numa_maps`, `sched` debug tree, cgroup tree or
+per-PID-namespace `/proc`; those paths return `ENOENT`.  `/proc/<pid>/children` is the live
+scheduler child list (space separated, trailing space like Linux), `/proc/<pid>/sched` reports the
+switch counts, executed time, policy and priority this kernel really keeps, and
+`/proc/<pid>/stack` is empty for the caller and `EPERM` for another task: there is no unwinder,
+so a symbol trace would be invented.  `/proc/interrupts` is the real per-vector, per-CPU delivery
+table from the IDT entry path, and its numeric sum equals `/proc/stat`'s `intr`; `/proc/softirqs`
+has the standard rows with zero counters because this kernel has no softirq layer (network/USB/
+timer work runs in interrupt or PIT context).
 
 Data is generated at read time from the scheduler, credentials, fd table, live VMAs/page tables,
 PMM, mount table, CPUID, PIT, IRQ counters, block layer, devtmpfs and network stack; no VFS node or
@@ -706,9 +714,18 @@ A **read-only** sysctl tree, because Linux exposes these values here and tools (
 | `/proc/sys/kernel/random/boot_id` | A UUID-shaped id stable for one boot and different across boots, derived from the usable-RAM total and boot RTC. |
 | `/proc/sys/kernel/random/uuid` | A fresh RFC 4122 version-4 UUID from the kernel CSPRNG on every read. |
 | `/proc/sys/kernel/random/entropy_avail` | `0`: the ChaCha20 CSPRNG has no entropy accounting, so no nonzero figure is invented. |
+| `/proc/sys/kernel/{shmmax,shmmni,msgmax,msgmnb,msgmni,sem,semmni,semmsl,semopm,semmns}` | The SysV IPC limits `shmget`/`msgsnd`/`semop` enforce, from `sysv_ipc::limits()`. |
+| `/proc/sys/kernel/{sched_child_runs_first,sched_autogroup_enabled,numa_balancing,panic,panic_on_oops,print-fatal-signals,dmesg_restrict}` | Real zero state: this scheduler has no child-first/autogroup/NUMA balancing, and the kernel does not panic on oops, print fatal-signal banners or restrict dmesg. |
+| `/proc/sys/fs/{file-nr,inode-nr,inode-max,nr_open,overflowuid,overflowgid}` | Live descriptor count summed once per descriptor table, VFS node count/cap, descriptor hard cap and the Linux overflow ids (65534). |
+| `/proc/sys/fs/inotify/*` | The fixed inotify table sizes (instances, watches, event ring). |
+| `/proc/sys/fs/mqueue/*` | `mqueue`'s queue count, per-queue message count and maximum message size. |
+| `/proc/sys/vm/{max_map_count,mmap_min_addr,min_free_kbytes,nr_hugepages}` | The VMA ceiling (`VMA_MAX_PER_SPACE`), 0 (no low-address policy), 0 (no free watermark) and 0 (no huge pages). |
+| `/proc/sys/net/core/somaxconn` | The `listen(2)` backlog clamp. |
+| `/proc/sys/net/ipv4/{ip_local_port_range,ip_forward,ip_default_ttl,tcp_syncookies,tcp_fin_timeout}` | The ephemeral range, 0 (no forwarding/syncookies), 64 and the FIN_WAIT_2 bound. |
+| `/proc/sys/net/ipv6/conf/all/{disable_ipv6,forwarding}` | 0: IPv6 is enabled and not forwarded. |
 | `/proc/sys/vm/overcommit_memory` | `0`, because this kernel faults and allocates on demand rather than reserving. |
 | `/proc/sys/fs/file-max` | `fdtable::FD_HARD_MAX`. |
-| `/proc/sys/net` | An empty directory; no writable per-protocol sysctls are implemented. |
+| `/proc/sys/net` | The `core`, `ipv4` and `ipv6/conf/all` read-only leaves above; no writable per-protocol sysctls. |
 
 A write is refused with `EACCES` by the procfs open path. Accepting a sysctl write and not applying
 it would be worse than refusing.
@@ -718,12 +735,25 @@ it would be worse than refusing.
 A synthetic, read-only sysfs exposes discovery paths, all generated from the live subsystem that
 owns the value:
 
-* `/sys/kernel/osrelease`;
-* `/sys/class/net/<iface>/{address,operstate,ifindex,type,mtu,uevent}` and
+* `/sys/kernel/osrelease`, `/sys/kernel/version`, `/sys/kernel/hostname` and
+  `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` (`[never]`: no THP);
+* `/sys/class/net/<iface>/{address,carrier,operstate,ifindex,type,mtu,uevent}` and
   `statistics/{rx_bytes,rx_packets,rx_errors,rx_dropped,tx_bytes,tx_packets,tx_errors,tx_dropped,multicast}`;
-* `/sys/class/drm/card0/{dev,uevent}` plus the built-in connector status;
+* `/sys/class/drm/card0/{dev,uevent}` plus the built-in connector status, and
+  `/sys/class/drm/renderD128/{dev,uevent}` when the render node exists;
+* `/sys/class/sound/{card0,controlC0,pcmC0D0p,timer}` when the HDA driver registered the ALSA
+  nodes; `card0/number` and each node's real 116:x `dev`;
+* `/sys/bus/usb/devices/{usb1,1-<port>,...}` from the live xHCI topology, with
+  `{idVendor,idProduct,bDeviceClass,bDeviceSubClass,bDeviceProtocol,speed,version,busnum,devnum,
+  port_number,uevent}` for devices and `{bNumPorts,busnum,devnum,uevent}` for the root hub; the
+  directory is absent when no xHCI controller is present;
+* `/sys/devices/system/memory/block_size_bytes` and one `memoryN` per 128 MiB block that
+  overlaps usable RAM, with `online`, `state` and `phys_index`;
+* `/sys/devices/system/node/{possible,online}` and `node0/{meminfo,cpulist,cpumap,distance}`
+  for the single NUMA node, with `MemTotal` equal to `/proc/meminfo`;
 * `/sys/class/block/<dev>`, `/sys/class/misc/<dev>`, `/sys/class/tty/{console,ptmx,tty}` and
   `/sys/class/input/eventN`, all aliases to the devtmpfs/block devices that actually exist;
+  each alias also resolves its `dev`/`uevent` attribute;
 * `/sys/block/<dev>/{size,dev,ro,uevent}` and `/sys/devices/virtual/{net,block,drm,char}/...`;
 * `/sys/devices/system/cpu/{possible,present,online,offline,kernel_max,isolated,nohz_full}`,
   `/sys/devices/system/cpu/cpuN/{online,uevent,topology/{core_id,physical_package_id,core_siblings,thread_siblings}}`;
@@ -734,7 +764,8 @@ owns the value:
 * `/sys/dev/{char,block}/MAJ:MIN` links.
 
 Attributes are generated on every read from the live network stack, block layer, CPU topology,
-PCI config space, DRM presence and devtmpfs table; nothing is fabricated for an absent subsystem.
+PCI config space, DRM/ALSA/USB presence, PMM memory map and devtmpfs table; nothing is fabricated
+for an absent subsystem.
 Attribute files are `0444` with `st_size = 4096`, directories `0555`, and class/device aliases
 `0777` symlinks. `stat`/`statx` follow aliases unless `AT_SYMLINK_NOFOLLOW`, `O_NOFOLLOW` is
 `ELOOP`, and a directory read is `EISDIR`. Block `dev` numbers use FerrumOS major 240 plus the block
@@ -950,9 +981,13 @@ Administrative calls:
 | `modify_ldt` | per-task bounded LDT (8192 descriptors, lazy allocation) with read/write/read-default and `entry_number == -1` allocation; no i386 compat mode, and `set_thread_area`/`get_thread_area` remain x86_64 `sys_ni_syscall` |
 | `pivot_root` | `CAP_SYS_ADMIN`; `new_root` must be a live mount point and `put_old` a directory beneath it; grafts namespace aliases and remaps existing entries; not a VFS mount-tree move |
 
-The mount-construction fd API (`fsopen`/`fsconfig`/`fsmount`/`fspick`/
-`open_tree`/`move_mount`/`mount_setattr`) remains `ENOSYS`: there are no
-filesystem-context or detached-mount descriptors and no mount-tree move/graft.
+The mount-construction fd API is split: `open_tree`/`fspick` return
+generation-tagged handles for a live mount, `mount_setattr` changes the
+`RDONLY`/`NOSUID`/`NOEXEC` policy bits the VFS enforces (with `AT_RECURSIVE`
+walking child mounts), and `move_mount` validates its arguments but reports
+`EOPNOTSUPP` for a real move because the flat VFS mount table has no
+detached-mount/mount-tree graft. `fsopen`/`fsconfig`/`fsmount` remain `ENOSYS`:
+there is no filesystem-context or superblock constructor.
 
 x86-64-v4 startup: `enable_xsave` now enables XCR0 bits 5..7 (opmask,
 ZMM_Hi256, Hi16_ZMM) when CPUID leaf 0xD advertises the AVX-512 group and
@@ -1008,9 +1043,9 @@ Current summary (379 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 379 |
-| Numbers with a live dispatch arm | 338 |
-| Numbers with no arm (default `ENOSYS`) | 41 |
-| Numbers referenced directly by a probe | 277 |
+| Numbers with a live dispatch arm | 348 |
+| Numbers with no arm (default `ENOSYS`) | 31 |
+| Numbers referenced directly by a probe | 278 |
 | Calls in the 100-call required-headless checklist | 100 |
 
 Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 15
@@ -1021,18 +1056,25 @@ validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`fr
 then return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow
 contract for every bounded call and is the authoritative per-call summary.
 
-The 41 numbers with no arm, grouped:
+The 31 numbers with no arm, grouped:
 
 | Group | Numbers |
 | --- | --- |
-| Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe` |
-| Module loader | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
-| Swap | `swapon`, `swapoff` |
-| x86 thread area | `set_thread_area`, `get_thread_area` |
-| kexec | `kexec_load`, `kexec_file_load` |
-| NUMA policy | `mbind`, `set_mempolicy`, `get_mempolicy`, `migrate_pages`, `move_pages`, `set_mempolicy_home_node` |
-| fanotify | `fanotify_init`, `fanotify_mark` |
-| Mount-construction API | `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr` |
+| Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
+| Module loader (`CONFIG_MODULES=n`) | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
+| Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
+| kexec (`CONFIG_KEXEC=n`) | `kexec_load`, `kexec_file_load` |
+| fanotify (`CONFIG_FANOTIFY=n`) | `fanotify_init`, `fanotify_mark` |
+| Filesystem-context constructor | `fsopen`, `fsconfig`, `fsmount` |
+
+Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
+`EINVAL`/success. The six NUMA calls and the four mount-handle calls that used to be in this list
+are now live: the NUMA family is a single-node implementation (`set_mempolicy` stores a per-address-
+space mode, `get_mempolicy` returns it, node masks naming anything but node 0 are `EINVAL`,
+`move_pages` fills per-page `-ENOENT`/`-EINVAL` statuses, and the `CAP_SYS_NICE` gates are real),
+and `open_tree`/`fspick`/`mount_setattr` operate on generation-tagged mount handles while
+`move_mount` validates and returns `EOPNOTSUPP` for a real move. `tests/linux/numa_probe.c` and
+`tests/linux/mountapi_probe.c` exercise both.
 
 Notable live calls with bounded contracts (all detailed in §3–§11): `clone` and `clone3` subsets,
 `waitid` subset, `ioctl` (driver-specific, no generic TTY range), `futex`/futex2, `madvise`,
@@ -1059,7 +1101,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 2. **Sandbox and namespaces.** No user, network, cgroup or time namespace. No seccomp listener
    fd or user-notification delivery, no audit log, no LSM. Mount namespaces expose a private
    alias tree that absolute symlinks can escape; `/proc/*/mounts` is not namespace-aware;
-   the mount-construction fd API is `ENOSYS`; `pivot_root` is a bounded namespace-alias graft;
+   the mount-construction fd API has handles and `mount_setattr` but no detached clone or
+   mount-tree move (`open_tree(OPEN_TREE_CLONE)`/`move_mount` are `EOPNOTSUPP`,
+   `fsopen`/`fsconfig`/`fsmount` are `ENOSYS`); `pivot_root` is a bounded namespace-alias graft;
    `chroot` is a lexical root with symlink and fd escapes.
 3. **Process model.** No full PID namespace (no init reaping/kill-on-init, no per-namespace
    `/proc`), no `PIDFD_THREAD`, no pidfd ioctls, no `clone3` `set_tid`/`cgroup`/non-`SIGCHLD`
@@ -1102,7 +1146,7 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
    implemented; the serial console still starts as an unauthenticated root shell. Keyrings
    are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 41 no-arm `ENOSYS` numbers above exclude the 14 named stub arms
+10. **ABI surface.** The 31 no-arm `ENOSYS` numbers above exclude the 15 named stub arms
     and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
     semantic completeness. The partial arms are in §12; `ioctl` is a driver-specific subset
     (console, PTY, evdev, DRM/KMS, audio), not a generic Linux ioctl range.
