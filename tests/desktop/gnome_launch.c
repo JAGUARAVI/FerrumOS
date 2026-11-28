@@ -1,0 +1,266 @@
+/*
+ * gnome-launch: prepare the FerrumOS guest for a real GNOME/Hyprland
+ * session and exec the requested Linux-ABI program with the staged runtime
+ * environment.
+ *
+ * The guest root is the read-only initrd; the staged Linux runtime lives on
+ * the FerrumFS2 data partition mounted at /disk.  The display stack (GLib,
+ * GSettings, GI typelibs, GIO modules, gdk-pixbuf, GTK, XKB, fonts and the
+ * GNOME Shell data files) is installed under /disk/usr, so this launcher
+ * publishes `/usr -> /disk/usr` as a symlink.  That keeps the absolute
+ * paths compiled into GLib/GNOME working without patching every library.
+ *
+ * This is a normal Linux-ABI program: the kernel runs it with the staged
+ * loader, and it execve()s the session binary after setting the environment.
+ * It prints GNOME-LAUNCH-* markers to the serial console for the gate.
+ *
+ * Build (the gate does this):
+ *   gcc -O2 -static -no-pie tests/desktop/gnome_launch.c -o build/diskbin/gnome-launch
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static void mkdir_p(const char *path, mode_t mode) {
+  char buf[512];
+  size_t n = strlen(path);
+  if (n == 0 || n >= sizeof(buf)) return;
+  memcpy(buf, path, n + 1);
+  for (size_t i = 1; i < n; i++) {
+    if (buf[i] == '/') {
+      buf[i] = '\0';
+      if (mkdir(buf, mode) != 0 && errno != EEXIST) { /* best effort */ }
+      buf[i] = '/';
+    }
+  }
+  if (mkdir(buf, mode) != 0 && errno != EEXIST) { /* best effort */ }
+}
+
+static void set_env(const char *key, const char *value) {
+  if (setenv(key, value, 1) != 0) {
+    fprintf(stderr, "gnome-launch: setenv %s failed: %s\n", key, strerror(errno));
+  }
+}
+
+/* Keep an environment value supplied by the session manager (dm sets HOME,
+ * USER, XDG_RUNTIME_DIR and the session bus address before switching to the
+ * account uid).  Only fill in a default when the caller did not provide it. */
+static void set_default_env(const char *key, const char *value) {
+  const char *cur = getenv(key);
+  if (cur && *cur) return;
+  set_env(key, value);
+}
+
+static void publish_usr(void) {
+  /* The initrd already owns /usr/share/dbus-1 (the native D-Bus service
+   * files), so /usr cannot be replaced wholesale.  Publish each staged
+   * directory instead.  All of these live on the FFS2 data partition at
+   * /disk/usr; the compiled absolute paths in GLib and GNOME Shell then
+   * resolve unchanged. */
+  static const struct { const char *link; const char *target; } links[] = {
+    {"/usr/lib", "/disk/usr/lib"},
+    {"/usr/bin", "/disk/usr/bin"},
+    {"/usr/libexec", "/disk/usr/libexec"},
+    {"/usr/share/gnome-shell", "/disk/usr/share/gnome-shell"},
+    {"/usr/share/glib-2.0", "/disk/usr/share/glib-2.0"},
+    {"/usr/share/icons", "/disk/usr/share/icons"},
+    {"/usr/share/X11", "/disk/usr/share/X11"},
+    {"/usr/share/mime", "/disk/usr/share/mime"},
+    {"/usr/share/fonts", "/disk/usr/share/fonts"},
+    {"/usr/share/xml", "/disk/usr/share/xml"},
+    {"/usr/share/fontconfig", "/disk/usr/share/fontconfig"},
+    {"/usr/share/locale", "/disk/usr/share/locale"},
+    {"/usr/share/dbus-1/interfaces", "/disk/usr/share/dbus-1/interfaces"},
+    {"/usr/share/wayland-sessions", "/disk/usr/share/wayland-sessions"},
+    {"/usr/share/xsessions", "/disk/usr/share/xsessions"},
+  };
+  int made = 0;
+  for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+    struct stat st;
+    if (lstat(links[i].link, &st) == 0) continue;
+    if (symlink(links[i].target, links[i].link) != 0 && errno != EEXIST) {
+      fprintf(stderr, "gnome-launch: symlink %s failed: %s\n", links[i].link,
+              strerror(errno));
+    } else {
+      made++;
+    }
+  }
+  if (made) printf("GNOME-LAUNCH-ROOT usr-links=%d\n", made);
+}
+
+/* Copy the staged Linux shell to the writable memfs.  The GNOME image
+ * patches Xwayland's Popen() and glibc's popen()/system() `/bin/sh` literal
+ * to /tmp/sh: the initrd's /bin/sh is the FerrumOS native shell, which a
+ * Linux child cannot exec.  /tmp is per-boot, so this is idempotent. */
+static int copy_executable(const char *src, const char *dst) {
+  int in = open(src, O_RDONLY);
+  if (in < 0) return -1;
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  if (out < 0) { close(in); return -1; }
+  char buf[65536];
+  ssize_t n;
+  int rc = 0;
+  while ((n = read(in, buf, sizeof(buf))) > 0) {
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t w = write(out, buf + off, (size_t)(n - off));
+      if (w <= 0) { rc = -1; break; }
+      off += w;
+    }
+    if (rc != 0) break;
+  }
+  if (n < 0) rc = -1;
+  close(in);
+  close(out);
+  if (rc == 0) chmod(dst, 0755);
+  return rc;
+}
+
+static void stage_tmp_sh(void) {
+  struct stat st;
+  mkdir_p("/tmp/bin", 0755);
+  mkdir_p("/tmp/.X11-unix", 01777);
+  chmod("/tmp/.X11-unix", 01777);
+  if (stat("/tmp/bin/xkbcomp", &st) != 0 &&
+      copy_executable("/disk/bin/xkbcomp", "/tmp/bin/xkbcomp") != 0) {
+    fprintf(stderr, "gnome-launch: /tmp/bin/xkbcomp copy failed: %s\n",
+            strerror(errno));
+  }
+  if (stat("/tmp/sh", &st) == 0) return;
+  if (copy_executable("/disk/bin/sh", "/tmp/sh") == 0) {
+    printf("GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh "
+           "xkbcomp=/tmp/bin/xkbcomp\n");
+  } else {
+    fprintf(stderr, "gnome-launch: /tmp/sh copy failed: %s\n",
+            strerror(errno));
+  }
+}
+
+int main(int argc, char **argv) {
+  const char *display = NULL;
+  const char *wayland_display = "/run/wayland-0";
+  int wayland_debug = 0;
+  int argi = 1;
+  while (argi < argc && strncmp(argv[argi], "--", 2) == 0) {
+    if (strcmp(argv[argi], "--display") == 0 && argi + 1 < argc) {
+      display = argv[argi + 1];
+      argi += 2;
+    } else if (strncmp(argv[argi], "--display=", 10) == 0) {
+      display = argv[argi] + 10;
+      argi++;
+    } else if (strcmp(argv[argi], "--wayland-display") == 0 && argi + 1 < argc) {
+      wayland_display = argv[argi + 1];
+      argi += 2;
+    } else if (strncmp(argv[argi], "--wayland-display=", 18) == 0) {
+      wayland_display = argv[argi] + 18;
+      argi++;
+    } else if (strcmp(argv[argi], "--wayland-debug") == 0) {
+      wayland_debug = 1;
+      argi++;
+    } else {
+      break;
+    }
+  }
+  if (argi >= argc) {
+    fprintf(stderr, "usage: gnome-launch [--display D] [--wayland-display P] "
+                    "PROGRAM [ARG...]\n");
+    return 2;
+  }
+
+  publish_usr();
+  mkdir_p("/run/gnome", 0700);
+  mkdir_p("/disk/home/ferrum", 0755);
+  mkdir_p("/tmp/xkbc", 0777);
+  stage_tmp_sh();
+
+  /* The staged runtime is flat under /disk/lib; Mesa's softpipe DRI driver,
+   * the glibc loader and every GNOME library live there.  /usr is published
+   * above for the absolute paths compiled into GLib and GNOME Shell. */
+  set_env("LD_LIBRARY_PATH",
+          "/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu:"
+          "/usr/lib/gnome-shell:/usr/lib/x86_64-linux-gnu/mutter-14");
+  /* Helpers spawned by Xwayland/mutter (xkbcomp, libexec helpers) must be
+   * found by name; /usr/bin resolves through the staged-root links. */
+  set_env("PATH", "/disk/bin:/bin:/usr/bin");
+  /* The staged Mesa runtime links a symbol-only libLLVM.so.20.1 stub (see
+   * tests/gpu/stage_mesa.py); only the pure-C softpipe driver is safe.
+   * llvmpipe would JIT through the stub and can spin or crash.  Mutter's
+   * nested renderer reaches Mesa through EGL Xlib, Xwayland's GLX through
+   * libGL, so both need the software driver selection. */
+  set_default_env("GALLIUM_DRIVER", "softpipe");
+  set_default_env("LIBGL_ALWAYS_SOFTWARE", "1");
+  set_default_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+  /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
+   * does not exist in the guest; the staged drivers live in /disk/lib/dri. */
+  set_default_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+  set_default_env("XDG_RUNTIME_DIR", "/run/gnome");
+  set_default_env("WAYLAND_DISPLAY", wayland_display);
+  if (display) set_env("DISPLAY", display);
+  set_default_env("XDG_SESSION_TYPE", "wayland");
+  set_default_env("XDG_CURRENT_DESKTOP", "GNOME");
+  set_default_env("XDG_SESSION_DESKTOP", "gnome");
+  set_default_env("DESKTOP_SESSION", "gnome");
+  set_default_env("HOME", "/disk/home/ferrum");
+  set_default_env("USER", "ferrum");
+  set_default_env("LOGNAME", "ferrum");
+  set_default_env("SHELL", "/bin/sh");
+  set_env("XDG_DATA_DIRS", "/disk/usr/share:/disk/share:/disk/fonts");
+  set_env("XDG_CONFIG_DIRS", "/disk/etc/xdg");
+  set_env("GSETTINGS_SCHEMA_DIR", "/disk/usr/share/glib-2.0/schemas");
+  /* The gate proves the GNOME Shell process and its rendering; dconf's
+   * on-disk store needs a service-activating session bus, so the first
+   * milestone uses GLib's documented memory backend and reports that. */
+  set_env("GSETTINGS_BACKEND", "memory");
+  set_env("GI_TYPELIB_PATH",
+          "/disk/usr/lib/x86_64-linux-gnu/gjs/girepository-1.0:"
+          "/disk/usr/lib/x86_64-linux-gnu/girepository-1.0:"
+          "/disk/usr/lib/x86_64-linux-gnu/mutter-14:"
+          "/disk/usr/lib/gnome-shell");
+  set_env("GIO_MODULE_DIR", "/disk/usr/lib/x86_64-linux-gnu/gio/modules");
+  set_env("GDK_PIXBUF_MODULE_FILE",
+          "/disk/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache");
+  set_env("GTK_IM_MODULE_FILE",
+          "/disk/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules.cache");
+  set_env("XKB_CONFIG_ROOT", "/disk/share/xkb");
+  set_env("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
+  set_env("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
+  set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
+  set_default_env("LANG", "C.UTF-8");
+  set_default_env("LC_ALL", "C.UTF-8");
+  set_env("LIBGL_ALWAYS_SOFTWARE", "1");
+  set_env("GALLIUM_DRIVER", "softpipe");
+  set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+  set_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+  set_env("GBM_BACKENDS_PATH", "/disk/lib/gbm");
+  set_env("__EGL_VENDOR_LIBRARY_FILENAMES",
+          "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
+  set_default_env("DBUS_SESSION_BUS_ADDRESS",
+                  "unix:path=/run/dbus/session_bus_socket");
+  /* GNOME Shell's EndSessionDialog constructs Gio.DBus.system proxies during
+   * UI initialisation, and a missing system bus throws out of main.js.
+   * FerrumOS has no system bus yet; point system-bus consumers at the test
+   * session broker so the connection succeeds (services have no owner). */
+  set_env("DBUS_SYSTEM_BUS_ADDRESS",
+          "unix:path=/run/dbus/session_bus_socket");
+  set_env("NO_AT_BRIDGE", "1");
+  set_env("GSK_RENDERER", "cairo");
+  /* TCG makes SpiderMonkey's baseline/Ion warm-up more expensive than the
+   * interpreter; gjs documents this switch for constrained environments. */
+  set_env("GJS_DISABLE_JIT", "1");
+  if (wayland_debug) set_env("WAYLAND_DEBUG", "1");
+
+  printf("GNOME-LAUNCH exec=%s pid=%d uid=%d\n", argv[argi], (int)getpid(),
+         (int)getuid());
+  fflush(stdout);
+  fflush(stderr);
+  execv(argv[argi], &argv[argi]);
+  fprintf(stderr, "gnome-launch: exec %s failed: %s\n", argv[argi],
+          strerror(errno));
+  return 127;
+}

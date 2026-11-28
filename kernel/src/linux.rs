@@ -25339,7 +25339,20 @@ unsafe fn build_exec_image(
     randomize: bool,
     ids: ExecIds,
 ) -> Result<NewImage, i32> {
-    let hdr = elf::parse_header(file).map_err(|_| ENOEXEC)?;
+    let hdr = match elf::parse_header(file) {
+        Ok(h) => h,
+        Err(e) => {
+            let n = file.len().min(16);
+            crate::kprintln!(
+                "linux: exec parse_header path={} len={} err={:?} head={:02x?}",
+                core::str::from_utf8(path).unwrap_or("?"),
+                file.len(),
+                e,
+                &file[..n]
+            );
+            return Err(ENOEXEC);
+        }
+    };
     let interp = elf_interp_path(file);
     let pml4 = match build_low_pml4() {
         Some(p) => p,
@@ -25504,11 +25517,45 @@ unsafe fn build_exec_image(
             })
         }
         Err(e) => {
-            crate::kprintln!("linux: build_exec_image inner result err {}", e);
+            let head = if file.len() >= 4 { &file[..4] } else { &file[..] };
+            crate::kprintln!(
+                "linux: build_exec_image inner path={} len={} head={:?} err {}",
+                core::str::from_utf8(path).unwrap_or("?"), file.len(), head, e);
             destroy_low_address_space(pml4);
             Err(e)
         }
     }
+}
+
+/// Resolve an `execve`/`execv` path against the staged Linux root.
+///
+/// The guest root is the initrd and the staged distribution lives on the
+/// FerrumFS2 data partition at `/disk`.  A binary launched from that tree
+/// (or one that execs a compiled absolute path such as `/usr/bin/xkbcomp`)
+/// must find the staged file without the caller rewriting every path.
+/// This is the exec-only subset of [`resolve_vfs_path`]: it never falls back
+/// to the dynamic loader, because a missing program is ENOENT, not "run the
+/// loader".
+fn resolve_exec_path(name: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let mut candidates: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    // Prefer the real staged file on the data partition.  The initrd's
+    // `/usr/...` names are convenience symlinks into `/disk`; resolving the
+    // symlink chain for an exec is one more place a loader can see the link
+    // inode instead of the payload, and the staged form is the same file.
+    if name.starts_with(b"/") {
+        let mut d = alloc::vec::Vec::with_capacity(name.len() + 6);
+        d.extend_from_slice(b"/disk");
+        d.extend_from_slice(name);
+        candidates.push(d);
+    }
+    candidates.push(name.to_vec());
+    for c in candidates {
+        let Ok(s) = core::str::from_utf8(&c) else { continue };
+        if unsafe { crate::vfs::lookup(s) }.is_some() {
+            return Some(c);
+        }
+    }
+    None
 }
 
 unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
@@ -25533,7 +25580,8 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Err(e) => return e as i64,
     };
     arm_ipc_diag_env(&envp);
-    let path_str = core::str::from_utf8(path).unwrap_or("");
+    let Some(real_path) = resolve_exec_path(path) else { return ENOENT as i64 };
+    let path_str = core::str::from_utf8(&real_path).unwrap_or("");
     // Capture the on-disk exec metadata before reading the image.  The read
     // path repeats the VFS `noexec`/DAC check; this snapshot only supplies
     // the setuid/setgid bits and the mount `nosuid` policy.
@@ -25612,7 +25660,12 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
                                      aslr_enabled((*cur).id), ids) {
         Ok(v) => v,
         Err(e) => {
-            crate::kprintln!("linux: execve image error {}", e);
+            crate::kprintln!(
+                "linux: execve image error {} path={} resolved={} len={}",
+                e,
+                core::str::from_utf8(path).unwrap_or("?"),
+                path_str,
+                file.len());
             return e as i64;
         }
     };

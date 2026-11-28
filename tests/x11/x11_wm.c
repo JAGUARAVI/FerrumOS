@@ -40,7 +40,10 @@ int main(int argc, char **argv)
     int attempt;
     int ev, er, maj, min;
 
-    for (attempt = 0; attempt < 3000; attempt++) {
+    /* Xwayland's GLX provider + XKB initialisation is CPU-bound under TCG
+     * and can exceed ten minutes on a loaded host.  Keep retrying for an
+     * hour rather than exiting before the X server listens. */
+    for (attempt = 0; attempt < 18000; attempt++) {
         dpy = XOpenDisplay(argc > 1 ? argv[1] : NULL);
         if (dpy)
             break;
