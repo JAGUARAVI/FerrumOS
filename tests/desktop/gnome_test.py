@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""FerrumOS real-GNOME session gate.
+
+Boots the staged GNOME 46 image (tests/desktop/gnome_stage.py), starts the
+native wl_shm compositor, Xwayland (software GLX), and the real
+``gnome-shell --nested --wayland`` from the host Ubuntu closure through the
+FerrumOS Linux ABI.  The shell is a genuine GNOME Shell process: gjs/mozjs,
+GLib, GSettings, GI typelibs, cairo/pango and Mesa EGL/GLX are the host
+libraries; nothing is reimplemented or stubbed except the documented
+softpipe LLVM stub from tests/gpu/stage_mesa.py.
+
+Evidence captured:
+  * serial transcript with the exact launch commands and GNOME/DBus markers;
+  * a QMP screendump of the guest scanout showing the GNOME top bar,
+    "Activities" label and overview/wallpaper pixels;
+  * the org.gnome.Shell name on the session bus.
+
+Usage: tests/desktop/gnome_test.py [--mode nested|headless] [--keep]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+
+os.environ["PATH"] = os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep + os.environ.get("PATH", "")
+os.environ.setdefault("QEMU_SLOTS", "1")
+
+import wayland_test as w  # noqa: E402
+
+BUILD = os.path.join(ROOT, "build")
+IMAGE = os.path.join(BUILD, "gnome-bios.img")
+LOG = os.path.join(BUILD, "gnome-test.log")
+STAGE = os.path.join(ROOT, "tests", "desktop", "gnome_stage.py")
+
+
+def fail(msg: str) -> None:
+    raise w.Fail(msg)
+
+
+def expect(s, marker: bytes, start: int, timeout: float = 900) -> bytes:
+    end = time.time() + timeout
+    while time.time() < end:
+        data = bytes(s.serial.all)
+        idx = data.find(marker, start)
+        if idx >= 0:
+            return data[idx:]
+        time.sleep(0.25)
+    raise w.Fail(f"timeout waiting for {marker!r}; serial tail:\n"
+                 + bytes(s.serial.all)[start:].decode("utf-8", "replace")[-6000:])
+
+
+def all_text(s) -> bytes:
+    return bytes(s.serial.all)
+
+
+def shot(s, name: str) -> tuple[int, int, bytes]:
+    ppm = os.path.join(BUILD, f"gnome-{name}.ppm")
+    s.qmp.screendump(ppm)
+    sw, sh, px = w.read_ppm(ppm)
+    png = ppm[:-4] + ".png"
+    if w.save_png(ppm, png):
+        print(f"  wrote {png}")
+    return sw, sh, px
+
+
+def ensure_image(rebuild: bool) -> None:
+    if rebuild or not os.path.exists(IMAGE):
+        r = subprocess.run([sys.executable, STAGE], cwd=ROOT)
+        if r.returncode != 0:
+            fail("gnome_stage.py failed")
+
+
+def start_session(s) -> None:
+    boot = s.serial.read_until(b"ferrum:/# ", 900)
+    if b"FerrumOS" not in boot:
+        fail("kernel did not boot: " + boot[-2000:].decode("utf-8", "replace"))
+    print("  booted", flush=True)
+
+    start = len(s.serial.all)
+    s.serial.send("mkdir /run/dbus")
+    time.sleep(0.4)
+    s.serial.send("spawn /disk/bin/dbusd --address /run/dbus/session_bus_socket "
+                  "--max-clients 64")
+    expect(s, b"DBUSD-READY", start, 120)
+    print("  PASS native session D-Bus broker", flush=True)
+
+
+def run_nested(s) -> None:
+    start = len(s.serial.all)
+    s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
+    expect(s, b"WAYLAND-READY", start, 300)
+    print("  PASS native wl_shm compositor", flush=True)
+
+    # Parent X server for mutter's X11 nested backend.  Xwayland renders
+    # through Mesa's software GLX into wl_shm buffers, which is the same
+    # path the host proves with a pixman parent.
+    start = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                  "/disk/bin/Xwayland :9 -shm -rootless -noreset -nolisten tcp")
+    expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 120)
+    time.sleep(8)
+    ls = len(s.serial.all)
+    s.serial.send("run /bin/ls /tmp/.X11-unix")
+    out = expect(s, b"ferrum:/# ", ls, 120)
+    if b"X9" not in out:
+        fail("Xwayland did not create /tmp/.X11-unix/X9: "
+             + out.decode("utf-8", "replace")[-2000:])
+    print("  PASS Xwayland :9 on the native compositor", flush=True)
+
+    start = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                  "/disk/bin/gnome-shell --nested --wayland "
+                  "--wayland-display=wayland-gnome")
+    expect(s, b"GNOME-LAUNCH exec=/disk/bin/gnome-shell", start, 120)
+    expect(s, b"Running GNOME Shell", start, 600)
+    expect(s, b"GNOME Shell started", start, 1200)
+    print("  PASS GNOME Shell started", flush=True)
+
+    # The session bus must really own org.gnome.Shell.
+    gstart = len(s.serial.all)
+    s.serial.send("linux /disk/bin/gnome-launch /disk/bin/gdbus call --session "
+                  "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
+                  "--method org.freedesktop.DBus.ListNames")
+    names = expect(s, b"ferrum:/# ", gstart, 300)
+    if b"org.gnome.Shell" not in names:
+        fail("org.gnome.Shell is not on the session bus: "
+             + names.decode("utf-8", "replace")[-3000:])
+    print("  PASS org.gnome.Shell owns its session-bus name", flush=True)
+
+    time.sleep(6)
+    sw, sh, px = shot(s, "nested")
+    if sw != 1280 or sh != 800:
+        fail(f"unexpected scanout {sw}x{sh}")
+    # The GNOME Shell top bar is a dark band across the top with a bright
+    # "Activities" label.  Compare the band to the wallpaper below it and
+    # require both dark-bar and bright-label pixels in the left third.
+    bar_dark = 0
+    label = 0
+    for y in range(0, 26):
+        for x in range(0, 400):
+            r, g, b = w.pixel(px, sw, x, y)
+            if r < 40 and g < 40 and b < 48:
+                bar_dark += 1
+            if r > 200 and g > 200 and b > 200:
+                label += 1
+    below = 0
+    for y in range(120, 220):
+        for x in range(0, 400):
+            r, g, b = w.pixel(px, sw, x, y)
+            if r > 60 or g > 60 or b > 60:
+                below += 1
+    if bar_dark < 1000:
+        fail(f"no dark GNOME top bar in the first 26 rows ({bar_dark} pixels)")
+    if label < 40:
+        fail(f"no bright Activities text in the top-left ({label} pixels)")
+    if below < 1000:
+        fail("wallpaper area below the bar is uniformly dark; no GNOME render")
+    print(f"  PASS QMP GNOME pixels: top-bar-dark={bar_dark} "
+          f"label-bright={label} wallpaper={below}", flush=True)
+
+
+def run_headless(s) -> None:
+    start = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch "
+                  "/disk/bin/gnome-shell --headless --virtual-monitor 1280x800 "
+                  "--wayland-display=wayland-gnome")
+    expect(s, b"GNOME-LAUNCH exec=/disk/bin/gnome-shell", start, 120)
+    expect(s, b"Running GNOME Shell", start, 600)
+    expect(s, b"Added virtual monitor", start, 600)
+    expect(s, b"GNOME Shell started", start, 1200)
+    print("  PASS headless GNOME Shell started", flush=True)
+
+
+def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
+    s = w.Session(IMAGE, virtio=True, keep=keep)
+    transcript = bytearray()
+    ok = False
+    why = ""
+    try:
+        s.start()
+        start_session(s)
+        if mode == "nested":
+            run_nested(s)
+        else:
+            run_headless(s)
+        transcript += all_text(s)
+        ok = True
+    except Exception as exc:  # noqa: BLE001 - report the exact failure
+        why = str(exc)
+        transcript += all_text(s) if s.serial else b""
+    finally:
+        try:
+            if s.serial:
+                s.serial.send("shutdown")
+                time.sleep(1)
+        except OSError:
+            pass
+        s.stop()
+    return ok, why, bytes(transcript)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("nested", "headless"), default="nested")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--rebuild", action="store_true")
+    args = ap.parse_args()
+    ensure_image(args.rebuild)
+    work = tempfile.mkdtemp(prefix="ferrum-gnome-")
+    try:
+        ok, why, transcript = run(work, args.mode, args.keep)
+        with open(LOG, "wb") as f:
+            f.write(transcript)
+        if not ok:
+            print(f"GNOME: FAIL ({why})", flush=True)
+            print(f"  serial: {LOG}", flush=True)
+            print(transcript.decode("utf-8", "replace")[-6000:], flush=True)
+            return 1
+        print(f"GNOME: PASS ({args.mode}; {LOG})", flush=True)
+        return 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

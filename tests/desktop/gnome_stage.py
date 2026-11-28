@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""Stage the real host GNOME Shell 46 runtime into a large FerrumOS image.
+
+The guest root is the embedded initrd; the staged Linux runtime lives on a
+FerrumFS2 partition mounted at ``/disk``.  This script collects the actual
+host Ubuntu 24.04 binaries and their complete shared-library closure, plus
+the data files GNOME Shell needs (GSettings schemas, GI typelibs, GIO
+modules, gdk-pixbuf loaders, GTK immodules, icons, XKB, MIME, fonts, the
+GNOME Shell gresources/modes) and writes a BIOS QEMU image that a test can
+boot with ``virtio-gpu``.
+
+Layout on the FFS2 partition::
+
+    /bin/gnome-shell /bin/gjs /bin/gdbus /bin/gnome-launch /bin/dbusd
+    /lib/*.so                 flat closure (incl. glibc + Mesa softpipe)
+    /lib/dri/swrast_dri.so    Mesa DRI driver selected by GALLIUM_DRIVER
+    /lib/gbm/dri_gbm.so
+    /lib64/ld-linux-x86-64.so.2
+    /usr/share/**             GNOME Shell data, schemas, icons, XKB, MIME
+    /usr/lib/.../girepository-1.0, mutter-14, gnome-shell typelibs
+    /usr/lib/x86_64-linux-gnu/{gio,gdk-pixbuf,gtk-3.0} runtime dirs
+    /etc/fonts/**             fontconfig
+    /home/ferrum              writable session home
+
+``/usr`` itself is published at runtime as ``/usr -> /disk/usr`` by
+``gnome-launch``; the initrd root is writable for directory entries, and the
+compiled absolute paths in GLib/GNOME then resolve unchanged.
+
+Usage:
+    tests/desktop/gnome_stage.py [--out build/gnome-bios.img] [--rebuild]
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+HOSTLIB = "/usr/lib/x86_64-linux-gnu"
+HOSTLIB64 = "/lib64"
+HOSTDRI = os.path.join(HOSTLIB, "dri")
+MESA = os.path.join(BUILD, "mesa-host")
+STAGE_MESA = os.path.join(ROOT, "tests", "gpu", "stage_mesa.py")
+HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
+DISKBIN = os.path.join(BUILD, "diskbin")
+LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
+LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
+DEFAULT_OUT = os.path.join(BUILD, "gnome-bios.img")
+FS_LABEL = "GNOME"
+FS_LBA = 135168
+SECTOR = 512
+
+
+class Skip(Exception):
+    pass
+
+
+class Fail(Exception):
+    pass
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def require(path: str, why: str = "") -> None:
+    if not os.path.exists(path):
+        raise Skip(f"missing {path}" + (f" ({why})" if why else ""))
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ldd_closure(paths: list[str], libdirs: list[str] | None = None) -> dict[str, str]:
+    """Return {library name: host realpath} for the transitive ldd closure."""
+    libdirs = libdirs or []
+    env = dict(os.environ)
+    if libdirs:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            libdirs + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
+    out: dict[str, str] = {}
+    todo = list(paths)
+    while todo:
+        p = todo.pop()
+        if not p or not os.path.exists(p):
+            continue
+        rp = os.path.realpath(p)
+        if rp in out.values():
+            continue
+        r = run(["ldd", p], env=env)
+        for line in (r.stdout + r.stderr).splitlines():
+            line = line.strip()
+            if not line or line.startswith("linux-vdso"):
+                continue
+            if "not found" in line:
+                name = line.split()[0]
+                found = None
+                for d in libdirs:
+                    cand = os.path.join(d, name)
+                    if os.path.exists(cand):
+                        found = os.path.realpath(cand)
+                        break
+                if not found:
+                    raise Fail(f"{p}: unresolved library {name}")
+                out.setdefault(name, found)
+                todo.append(found)
+                continue
+            m = re.match(r"^\s*(\S+)\s+=>\s+(/\S+)", line)
+            if m:
+                name = os.path.basename(m.group(1))
+                real = os.path.realpath(m.group(2))
+                if name not in out:
+                    out[name] = real
+                    todo.append(real)
+                continue
+            m = re.match(r"^(/\S+)\s+\(0x", line)
+            if m:
+                real = os.path.realpath(m.group(1))
+                name = os.path.basename(m.group(1))
+                out.setdefault(name, real)
+                todo.append(real)
+    return out
+
+
+def add_closure(files: dict[str, tuple[str, int]], paths: list[str],
+                guest_dir: str = "/lib", mode: int = 0o755,
+                libdirs: list[str] | None = None) -> None:
+    for name, real in ldd_closure(paths, libdirs).items():
+        if name == "ld-linux-x86-64.so.2":
+            files["/lib64/ld-linux-x86-64.so.2"] = (real, 0o755)
+        else:
+            files[f"{guest_dir}/{name}"] = (real, mode)
+
+
+# ---------------------------------------------------------------------------
+# DT_NEEDED closure verification
+#
+# `ldd` is a good collector, but it silently elides libraries it cannot load
+# and it says nothing about where the *staged* image will look at runtime.
+# The guest ld.so sees the FFS2 partition as `/disk`, and gnome-launch puts
+# `/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu` on
+# LD_LIBRARY_PATH.  This check parses PT_DYNAMIC directly from every staged
+# ELF, walks DT_NEEDED transitively, and resolves each name against that
+# exact image layout.  A missing name fails the stage instead of producing an
+# image that dies later with "error while loading shared libraries".
+# ---------------------------------------------------------------------------
+
+PT_LOAD = 1
+PT_DYNAMIC = 2
+PT_INTERP = 3
+DT_NULL = 0
+DT_NEEDED = 1
+DT_STRTAB = 5
+DT_STRSZ = 10
+DT_RPATH = 15
+DT_RUNPATH = 29
+
+# Runtime search order gnome-launch installs, then ld.so's built-in defaults.
+GUEST_LD_DIRS = ("/disk/lib", "/disk/lib64",
+                 "/disk/usr/lib/x86_64-linux-gnu")
+GUEST_DEFAULT_DIRS = ("/lib64", "/usr/lib64", "/lib", "/usr/lib")
+
+
+def elf_dynamic_info(path: str) -> dict | None:
+    """Parse the ELF64 program headers and PT_DYNAMIC tags of *path*.
+
+    Returns ``None`` for a non-ELF or non-x86-64-LE file, otherwise a dict
+    with ``needed``, ``rpath``, ``runpath`` and ``interp``.  Only header
+    bytes and the dynamic segment are read; libLLVM is 143 MiB.
+    """
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(64)
+            if len(ident) < 64 or ident[:4] != b"\x7fELF":
+                return None
+            if ident[4] != 2 or ident[5] != 1:  # ELFCLASS64, ELFDATA2LSB
+                return None
+            e_phoff = int.from_bytes(ident[32:40], "little")
+            e_phentsize = int.from_bytes(ident[54:56], "little")
+            e_phnum = int.from_bytes(ident[56:58], "little")
+            if e_phentsize < 56 or e_phnum == 0 or e_phnum > 4096:
+                return None
+            phdrs = f.read(e_phentsize * e_phnum)
+            if len(phdrs) < e_phentsize * e_phnum:
+                return None
+            loads: list[tuple[int, int, int]] = []
+            dyn = None
+            interp = None
+            for i in range(e_phnum):
+                o = i * e_phentsize
+                p_type = int.from_bytes(phdrs[o:o + 4], "little")
+                p_offset = int.from_bytes(phdrs[o + 8:o + 16], "little")
+                p_vaddr = int.from_bytes(phdrs[o + 16:o + 24], "little")
+                p_filesz = int.from_bytes(phdrs[o + 32:o + 40], "little")
+                if p_type == PT_LOAD:
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == PT_DYNAMIC:
+                    dyn = (p_offset, p_filesz)
+                elif p_type == PT_INTERP:
+                    f.seek(p_offset)
+                    raw = f.read(min(p_filesz, 4096))
+                    interp = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+            if dyn is None:
+                return {"needed": [], "rpath": [], "runpath": [],
+                        "interp": interp}
+            f.seek(dyn[0])
+            raw = f.read(dyn[1])
+    except OSError:
+        return None
+    tags = []
+    for j in range(0, len(raw) - 15, 16):
+        tag, val = int.from_bytes(raw[j:j + 8], "little", signed=True), \
+            int.from_bytes(raw[j + 8:j + 16], "little")
+        if tag == DT_NULL:
+            break
+        tags.append((tag, val))
+    strtab_vaddr = next((v for t, v in tags if t == DT_STRTAB), None)
+    strsz = next((v for t, v in tags if t == DT_STRSZ), 0)
+    if strtab_vaddr is None:
+        return {"needed": [], "rpath": [], "runpath": [], "interp": interp}
+    strtab_off = None
+    for vaddr, poff, filesz in loads:
+        if vaddr <= strtab_vaddr < vaddr + filesz:
+            strtab_off = poff + (strtab_vaddr - vaddr)
+            break
+    if strtab_off is None:
+        return {"needed": [], "rpath": [], "runpath": [], "interp": interp}
+    try:
+        with open(path, "rb") as f:
+            f.seek(strtab_off)
+            strtab = f.read(strsz)
+    except OSError:
+        return None
+
+    def string(off: int) -> str:
+        if off >= len(strtab):
+            return ""
+        end = strtab.find(b"\0", off)
+        if end < 0:
+            end = len(strtab)
+        return strtab[off:end].decode("utf-8", "replace")
+
+    needed = [string(v) for t, v in tags if t == DT_NEEDED]
+    rpath = [string(v) for t, v in tags if t == DT_RPATH]
+    runpath = [string(v) for t, v in tags if t == DT_RUNPATH]
+    return {"needed": needed, "rpath": rpath, "runpath": runpath,
+            "interp": interp}
+
+
+def _guest_image_key(runtime_path: str) -> str | None:
+    """Map a runtime path on the FFS2 data partition to an image key."""
+    if runtime_path == "/disk":
+        return "/"
+    if runtime_path.startswith("/disk/"):
+        return runtime_path[len("/disk"):]
+    return None  # the initrd root, not part of this image
+
+
+def verify_closure(files: dict[str, tuple[str, int]]) -> tuple[int, int]:
+    """Fail if any staged ELF's transitive DT_NEEDED is not in the image.
+
+    Every staged ELF is a root (gnome-shell, its DSOs, GIO modules, pixbuf
+    loaders, immodules, Mesa).  A DT_NEEDED name is resolved exactly as the
+    guest loader resolves it: the DT_RPATH/DT_RUNPATH entries (with $ORIGIN
+    expanded), then the LD_LIBRARY_PATH directories gnome-launch sets, then
+    ld.so's defaults.  Only paths on the staged FFS2 partition count; the
+    read-only initrd does not provide Linux libraries.
+    """
+    img: dict[str, str] = {g: h for g, (h, _m) in files.items()}
+    cache: dict[str, dict | None] = {}
+
+    def info_for(key: str) -> dict | None:
+        host = img[key]
+        if host not in cache:
+            cache[host] = elf_dynamic_info(host)
+        return cache[host]
+
+    def resolve(name: str, origin_runtime: str, extra_dirs=()) -> str | None:
+        if "/" in name:
+            key = _guest_image_key(name) if name.startswith("/") else None
+            return key if key in img else None
+        dirs = [d.replace("${ORIGIN}", origin_runtime)
+                  .replace("$ORIGIN", origin_runtime) for d in extra_dirs]
+        dirs += list(GUEST_LD_DIRS)
+        dirs += list(GUEST_DEFAULT_DIRS)
+        for d in dirs:
+            key = _guest_image_key(os.path.normpath(os.path.join(d, name)))
+            if key is not None and key in img:
+                return key
+        return None
+
+    roots = sorted(k for k in img
+                   if img[k] and os.path.isfile(img[k])
+                   and open(img[k], "rb").read(4) == b"\x7fELF")
+    missing: list[str] = []
+    edges = 0
+    checked = 0
+    for root in roots:
+        seen = {root}
+        todo = [root]
+        while todo:
+            cur = todo.pop()
+            info = info_for(cur)
+            if info is None:
+                continue
+            checked += 1
+            origin = os.path.dirname("/disk" + cur)
+            search = list(info["rpath"]) + list(info["runpath"])
+            for need in info["needed"]:
+                edges += 1
+                hit = resolve(need, origin, search)
+                if hit is None:
+                    missing.append(f"  {cur} needs {need} "
+                                   f"(RPATH/RUNPATH={search or 'none'})")
+                elif hit not in seen:
+                    seen.add(hit)
+                    todo.append(hit)
+    if missing:
+        raise Fail("staged DT_NEEDED closure is incomplete "
+                   f"({len(missing)} missing edge(s)):\n"
+                   + "\n".join(sorted(set(missing)))
+                   + "\nsearched: " + " ".join(GUEST_LD_DIRS
+                                               + GUEST_DEFAULT_DIRS))
+    # The kernel maps PT_INTERP from the image (/disk/lib64/...).  It is not
+    # a DT_NEEDED, so check it explicitly for every dynamic executable.
+    interp = "/lib64/ld-linux-x86-64.so.2"
+    for key in roots:
+        info = info_for(key)
+        if info and info["interp"] and info["interp"] not in ("", interp):
+            raise Fail(f"{key}: unsupported PT_INTERP {info['interp']!r} "
+                       f"(only {interp} is staged)")
+    if interp not in img:
+        raise Fail(f"missing ELF interpreter {interp}")
+    return checked, edges
+
+
+def walk(files: dict[str, tuple[str, int]], host_root: str, guest_root: str,
+         mode: int = 0o644, skip_dirs=()) -> None:
+    for dirpath, dirnames, names in os.walk(host_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for name in sorted(names):
+            src = os.path.join(dirpath, name)
+            if not os.path.isfile(src):
+                continue
+            rel = os.path.relpath(src, host_root)
+            files[os.path.join(guest_root, rel)] = (os.path.realpath(src), mode)
+
+
+def build_launcher() -> None:
+    require(LAUNCHER_SRC)
+    os.makedirs(DISKBIN, exist_ok=True)
+    if (os.path.exists(LAUNCHER)
+            and os.path.getmtime(LAUNCHER) >= os.path.getmtime(LAUNCHER_SRC)):
+        return
+    r = run(["gcc", "-O2", "-static", "-no-pie", "-Wall", "-Wextra",
+             LAUNCHER_SRC, "-o", LAUNCHER])
+    if r.returncode != 0:
+        raise Fail("gnome-launch build failed:\n" + r.stderr[-4000:])
+    print(f"gnome-stage: built {LAUNCHER} ({os.path.getsize(LAUNCHER)} bytes)")
+
+
+def ensure_mesa() -> None:
+    if not os.path.isdir(os.path.join(MESA, "src", "gallium")):
+        r = run([sys.executable, STAGE_MESA])
+        if r.returncode != 0:
+            raise Fail("Mesa softpipe staging failed:\n" + r.stdout + r.stderr)
+
+
+def generate_c_locale(out: str) -> None:
+    if os.path.isdir(os.path.join(out, "C.utf8")):
+        return
+    os.makedirs(out, exist_ok=True)
+    r = run(["localedef", "-i", "C", "-f", "UTF-8", os.path.join(out, "C.utf8")])
+    if r.returncode != 0:
+        raise Fail("localedef C.UTF-8 failed:\n" + r.stdout + r.stderr)
+
+
+def write_fontconfig(path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conf = """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts/truetype/dejavu</dir>
+  <dir>/usr/share/fonts/opentype/cantarell</dir>
+  <dir>/disk/fonts</dir>
+  <cachedir>/disk/var/cache/fontconfig</cachedir>
+  <include ignore_missing="yes">/etc/fonts/conf.d</include>
+  <config><rescan><int>30</int></rescan></config>
+</fontconfig>
+"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(conf)
+
+
+def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
+    """Return ({guest path: (host path, mode)}, provenance info)."""
+    ensure_mesa()
+    build_launcher()
+    files: dict[str, tuple[str, int]] = {}
+    prov: dict = {"host": {}, "mesa": {}, "closure": {}}
+
+    def add(guest: str, host: str, mode: int = 0o644) -> None:
+        if not os.path.exists(host):
+            raise Skip(f"missing {host}")
+        files[guest] = (os.path.realpath(host), mode)
+
+    # --- GNOME binaries ----------------------------------------------------
+    add("/bin/gnome-shell", "/usr/bin/gnome-shell", 0o755)
+    add("/bin/gjs", "/usr/bin/gjs-console", 0o755)
+    add("/bin/gdbus", "/usr/bin/gdbus", 0o755)
+    add("/bin/gnome-launch", LAUNCHER, 0o755)
+    add("/bin/dbusd", os.path.join(DISKBIN, "dbusd"), 0o755)
+    add("/bin/wayland-native", os.path.join(DISKBIN, "wayland-native"), 0o755)
+    add("/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
+    add("/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
+    add("/usr/bin/Xwayland", "/usr/bin/Xwayland", 0o755)
+    add("/usr/bin/xkbcomp", "/usr/bin/xkbcomp", 0o755)
+
+    # --- Hyprland (noble PPA build, glibc 2.38 ABI) ------------------------
+    hypr = os.environ.get("FERRUM_HYPR_ROOT", "/tmp/opencode/hyprdeb/root")
+    if os.path.isdir(hypr):
+        add("/bin/hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
+        add("/bin/hyprctl", os.path.join(hypr, "usr/bin/hyprctl"), 0o755)
+        add("/usr/bin/Hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
+        add("/usr/bin/hyprctl", os.path.join(hypr, "usr/bin/hyprctl"), 0o755)
+        hyprlib = os.path.join(hypr, "usr/lib/x86_64-linux-gnu")
+        if os.path.isdir(hyprlib):
+            for p in sorted(glob.glob(os.path.join(hyprlib, "*.so*"))):
+                if os.path.islink(p) and not os.path.exists(p):
+                    continue
+                add("/lib/" + os.path.basename(p), p, 0o755)
+        add_closure(files, [os.path.join(hypr, "usr/bin/Hyprland"),
+                            os.path.join(hypr, "usr/bin/hyprctl")],
+                    libdirs=[hyprlib, HOSTLIB])
+        conf = os.path.join(BUILD, "hyprland.conf")
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write("monitor=,preferred,auto,1\n"
+                    "general {\n  gaps_in = 5\n  gaps_out = 10\n"
+                    "  border_size = 2\n}\n"
+                    "decoration {\n  rounding = 8\n}\n"
+                    "animations {\n  enabled = false\n}\n")
+        add("/etc/hypr/hyprland.conf", conf, 0o644)
+    # GNOME Shell's own DSOs are roots, not dependencies of another binary;
+    # the linker records them as DT_NEEDED of gnome-shell but ldd's closure
+    # walk only records the dependencies it finds, so copy them explicitly.
+    for name in ("libshell-14.so", "libst-14.so", "libgnome-shell-menu.so",
+                 "libgvc.so", "libshew-0.so"):
+        add("/lib/" + name, "/usr/lib/gnome-shell/" + name, 0o755)
+    for p in sorted(glob.glob("/usr/lib/x86_64-linux-gnu/mutter-14/*.so.0")):
+        add("/lib/" + os.path.basename(p), p, 0o755)
+
+    # --- library closure ---------------------------------------------------
+    roots = ["/usr/bin/gnome-shell", "/usr/bin/gjs-console",
+             "/usr/bin/gdbus", "/usr/lib/gnome-shell/libshell-14.so",
+             "/usr/bin/Xwayland", "/usr/bin/xkbcomp"]
+    # Every staged shell DSO is a closure root too: a DSO that is only
+    # dlopen()ed (libgvc) still has DT_NEEDED libraries the image must have.
+    roots += sorted(glob.glob("/usr/lib/gnome-shell/*.so*"))
+    roots += sorted(glob.glob("/usr/lib/x86_64-linux-gnu/mutter-14/*.so.0"))
+    # The JS imports these through GIRepository; they are not DT_NEEDED by
+    # gnome-shell itself.
+    extra = ["libgtk-3.so.0", "libgdk-3.so.0", "libatk-1.0.so.0",
+             "libatk-bridge-2.0.so.0", "libatspi.so.0",
+             "libgdk_pixbuf-2.0.so.0", "libgraphene-1.0.so.0",
+             "libgnome-desktop-4.so.2", "libnm.so.0", "libsoup-3.0.so.0",
+             "libgweather-4.so.0", "libgeoclue-2.so.0", "libupower-glib.so.3",
+             "libpolkit-gobject-1.so.0", "libpolkit-agent-1.so.0",
+             "libgcr-4.so.4", "libgck-2.so.2", "libibus-1.0.so.5",
+             "libaccountsservice.so.0", "libgdm.so.1",
+             "libnss_files.so.2", "libnss_dns.so.2", "libnss_compat.so.2",
+             "libjson-glib-1.0.so.0", "libmbim-glib.so.4",
+             "libmm-glib.so.0", "libqmi-glib.so.5",
+             "libgnome-bluetooth-3.so.0", "libadwaita-1.so.0",
+             # libgvc.so (the GDM voice-control DSO shipped with gnome-shell)
+             # links libpulse; stage it even though the headless shell does
+             # not load gvc, so the staged closure has no untestable hole.
+             "libpulse.so.0", "libpulse-mainloop-glib.so.0"]
+    for name in extra:
+        p = os.path.join(HOSTLIB, name)
+        if os.path.exists(p):
+            # The root itself is part of the runtime even when nothing in
+            # `roots` links it (libpulse-mainloop-glib is only needed by
+            # libgvc).  Stage it, then walk its own dependencies.
+            add("/lib/" + os.path.basename(name), p, 0o755)
+            roots.append(p)
+    add_closure(files, roots)
+
+    # GIO modules (TLS, proxy, dconf) and their private dependencies.
+    for p in sorted(glob.glob(os.path.join(HOSTLIB, "gio", "modules", "*.so"))):
+        add("/usr/lib/x86_64-linux-gnu/gio/modules/" + os.path.basename(p), p, 0o755)
+        add_closure(files, [p])
+
+    # gdk-pixbuf loaders + cache.
+    pixdir = os.path.join(HOSTLIB, "gdk-pixbuf-2.0", "2.10.0")
+    for p in sorted(glob.glob(os.path.join(pixdir, "loaders", "*.so"))):
+        add("/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/"
+            + os.path.basename(p), p, 0o755)
+        add_closure(files, [p])
+    add("/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache",
+        os.path.join(pixdir, "loaders.cache"))
+
+    # GTK immodules + cache.
+    gtkim = os.path.join(HOSTLIB, "gtk-3.0", "3.0.0")
+    for p in sorted(glob.glob(os.path.join(gtkim, "immodules", "*.so"))):
+        add("/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/"
+            + os.path.basename(p), p, 0o755)
+        add_closure(files, [p])
+    add("/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules.cache",
+        os.path.join(gtkim, "immodules.cache"))
+
+    # --- Mesa softpipe -----------------------------------------------------
+    m = MESA
+    mesa_map = {
+        "src/egl/libEGL.so.1": "/lib/libEGL.so.1",
+        "src/egl/libEGL_mesa.so.0": "/lib/libEGL_mesa.so.0",
+        "src/gles/libGLESv2.so.2": "/lib/libGLESv2.so.2",
+        "src/gbm/libgbm.so.1": "/lib/libgbm.so.1",
+        "src/gbm/backends/dri/dri_gbm.so": "/lib/gbm/dri_gbm.so",
+        "src/gallium/targets/dri/swrast_dri.so": "/lib/dri/swrast_dri.so",
+        "src/gallium/targets/dri/kms_swrast_dri.so": "/lib/dri/kms_swrast_dri.so",
+        "src/gallium/targets/dri/libLLVM.so.20.1": "/lib/libLLVM.so.20.1",
+        "share/glvnd/egl_vendor.d/50_mesa.json":
+            "/share/glvnd/egl_vendor.d/50_mesa.json",
+    }
+    for rel, guest in mesa_map.items():
+        add(guest, os.path.join(m, rel), 0o755 if guest.endswith(".so") or
+            ".so." in guest else 0o644)
+    gallium = sorted(glob.glob(os.path.join(
+        m, "src/gallium/targets/dri/libgallium-*.so")))
+    if not gallium:
+        raise Fail("mesa-host has no libgallium")
+    add("/lib/" + os.path.basename(gallium[0]), gallium[0], 0o755)
+    # The Mesa DSOs' own closure (libdrm, libxcb, libstdc++ ...) is already
+    # covered by the GNOME closure above; add anything still missing.
+    add_closure(files, [gallium[0],
+                        os.path.join(m, "src/egl/libEGL_mesa.so.0"),
+                        os.path.join(m, "src/gbm/backends/dri/dri_gbm.so")])
+
+    # --- GNOME data files --------------------------------------------------
+    walk(files, "/usr/share/gnome-shell", "/usr/share/gnome-shell")
+    add("/usr/share/glib-2.0/schemas/gschemas.compiled",
+        "/usr/share/glib-2.0/schemas/gschemas.compiled")
+    walk(files, "/usr/lib/x86_64-linux-gnu/girepository-1.0",
+         "/usr/lib/x86_64-linux-gnu/girepository-1.0")
+    walk(files, "/usr/lib/x86_64-linux-gnu/mutter-14",
+         "/usr/lib/x86_64-linux-gnu/mutter-14",
+         skip_dirs=("plugins",))
+    walk(files, "/usr/lib/gnome-shell", "/usr/lib/gnome-shell")
+    walk(files, "/usr/share/icons/Adwaita", "/usr/share/icons/Adwaita")
+    walk(files, "/usr/share/icons/hicolor", "/usr/share/icons/hicolor")
+    walk(files, "/usr/share/X11/xkb", "/usr/share/X11/xkb")
+    walk(files, "/usr/share/mime", "/usr/share/mime")
+    walk(files, "/usr/share/fonts/truetype/dejavu",
+         "/usr/share/fonts/truetype/dejavu")
+    walk(files, "/usr/share/fonts/opentype/cantarell",
+         "/usr/share/fonts/opentype/cantarell")
+    walk(files, "/usr/share/dbus-1/interfaces", "/usr/share/dbus-1/interfaces")
+    # Localized shell strings are optional; the gate runs in C.UTF-8.
+    walk(files, "/usr/share/locale/en", "/usr/share/locale/en")
+    walk(files, "/usr/share/locale/en_GB", "/usr/share/locale/en_GB")
+
+    # Locale data: a real C.UTF-8, not LANG=C.
+    loc = os.path.join(BUILD, "gnome-locale")
+    generate_c_locale(loc)
+    walk(files, os.path.join(loc, "C.utf8"), "/usr/lib/locale/C.utf8")
+
+    # fontconfig: the host's config tree plus a guest-specific cache dir.
+    walk(files, "/etc/fonts/conf.d", "/etc/fonts/conf.d")
+    write_fontconfig(os.path.join(BUILD, "gnome-fonts.conf"))
+    add("/etc/fonts/fonts.conf", os.path.join(BUILD, "gnome-fonts.conf"))
+
+    # Fontconfig's XDG data dir (for font dirs under /usr/share/fonts).
+    walk(files, "/usr/share/fontconfig", "/usr/share/fontconfig")
+
+    # A writable home marker so FFS2 has the directory even before first use.
+    keep = os.path.join(BUILD, "gnome-home-keep")
+    with open(keep, "w", encoding="utf-8") as f:
+        f.write("ferrum\n")
+    add("/home/ferrum/.keep", keep)
+    add("/var/cache/fontconfig/.keep", keep)
+
+    # Session metadata copied for the display manager's chooser.
+    for src, dst in (
+        ("/usr/share/wayland-sessions/gnome.desktop",
+         "/usr/share/wayland-sessions/gnome.desktop"),
+        ("/usr/share/xsessions/gnome.desktop",
+         "/usr/share/xsessions/gnome.desktop"),
+    ):
+        if os.path.exists(src):
+            add(dst, src)
+
+    prov["host"] = {
+        "gnome_shell": run(["gnome-shell", "--version"]).stdout.strip(),
+        "mutter": run(["mutter", "--version"]).stdout.strip(),
+        "gjs": run(["gjs", "--version"]).stdout.strip(),
+    }
+    return files, prov
+
+
+def files_manifest(files: dict[str, tuple[str, int]], size_mb: int) -> str:
+    """Hash the exact staged file set so a reused image cannot go stale.
+
+    Comparing only the newest source mtime is wrong when the stager starts
+    staging an *older* host file: the existing image is newer and the cache
+    would silently keep a runtime that lacks the new library.  The manifest
+    covers guest path, host path, mode, size and mtime.
+    """
+    h = hashlib.sha256()
+    h.update(f"label={FS_LABEL}\tsize_mb={size_mb}\n".encode())
+    for guest in sorted(files):
+        host, mode = files[guest]
+        st = os.stat(host)
+        h.update(f"{guest}\t{host}\t{mode:o}\t{st.st_size}\t"
+                 f"{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def build_ffs2(files: dict[str, tuple[str, int]], fs_img: str,
+               size_mb: int, force: bool) -> None:
+    for tool in (HOSTFS, FFS2_MKFS):
+        require(tool, "run make hostfs")
+    stamp = fs_img + ".manifest"
+    manifest = files_manifest(files, size_mb)
+    if (not force and os.path.exists(fs_img) and os.path.exists(stamp)
+            and open(stamp, encoding="utf-8").read().strip() == manifest):
+        print(f"gnome-stage: reusing {fs_img} (manifest match)")
+        return
+    if os.path.exists(fs_img):
+        os.unlink(fs_img)
+    if os.path.exists(stamp):
+        os.unlink(stamp)
+    r = run([FFS2_MKFS, "--size-mb", str(size_mb), "--label", FS_LABEL,
+             "--out", fs_img])
+    if r.returncode != 0:
+        raise Fail("ffs2-mkfs failed:\n" + r.stdout + r.stderr)
+    script = os.path.join(BUILD, "gnome-put-list.txt")
+    with open(script, "w", encoding="utf-8") as f:
+        for guest in sorted(files):
+            host, _mode = files[guest]
+            f.write(f"{host}\t{guest}\n")
+    r = run([HOSTFS, "--image", fs_img, "--put-list", script])
+    if r.returncode != 0:
+        raise Fail("hostfs --put-list failed:\n" + r.stdout[-4000:] + r.stderr[-4000:])
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(manifest + "\n")
+    print(f"gnome-stage: {len(files)} files -> {fs_img}")
+
+
+def relocate_kernel(image: str, kernel_path: str) -> None:
+    """Move the flat kernel past the FFS2 partition and fix the stage2 header.
+
+    tools/mkdisk.py places the kernel at LBA 128 (64 KiB); the linked kernel
+    is ~14 MiB and would overlap the 66 MiB partition start only if it grew
+    past that, but the ESP slot at LBA 2048 is only 1 MiB.  Keeping the
+    kernel in the tail makes the image valid with or without an ESP and
+    leaves the whole 64 MiB slot in front of the data partition untouched.
+    """
+    import struct
+    data = open(kernel_path, "rb").read()
+    total = os.path.getsize(image) // SECTOR
+    with open(image, "r+b") as f:
+        f.seek(446)
+        mbr = f.read(64)
+        fs_end = 0
+        for i in range(4):
+            e = mbr[16 * i:16 * (i + 1)]
+            if len(e) == 16 and e[4] == 0x99:
+                plba, plen = struct.unpack_from("<II", e, 8)
+                fs_end = max(fs_end, plba + plen)
+        lba = max(((fs_end + 2047) // 2048) * 2048, 2048)
+        slot = 64 * 1024 * 1024 // SECTOR
+        if lba + slot > total:
+            slot = total - lba
+        need = (len(data) + SECTOR - 1) // SECTOR
+        if need > slot:
+            raise Fail(f"kernel {need} sectors does not fit {slot}-sector tail")
+        f.seek(lba * SECTOR)
+        f.write(data)
+        f.seek(SECTOR + 0x1F00)
+        f.write(struct.pack("<8I", 0x4E52454B, lba, need, 0x01000000, 0, 0, 0, 0))
+        f.flush()
+        os.fsync(f.fileno())
+    print(f"gnome-stage: kernel at LBA {lba} ({need} sectors, load 0x1000000)")
+
+
+def build_disk(fs_img: str, out: str, size_mb: int) -> None:
+    for p, why in ((os.path.join(BUILD, "stage1.bin"), "run make"),
+                   (os.path.join(BUILD, "stage2.bin"), "run make"),
+                   (os.path.join(BUILD, "kernel.bin"), "run make")):
+        require(p, why)
+    if os.path.exists(out):
+        os.unlink(out)
+    r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+             "--stage1", os.path.join(BUILD, "stage1.bin"),
+             "--stage2", os.path.join(BUILD, "stage2.bin"),
+             "--kernel", os.path.join(BUILD, "kernel.bin"),
+             "--fs", fs_img, "--out", out, "--size-mb", str(size_mb)])
+    if r.returncode != 0:
+        raise Fail("mkdisk failed:\n" + r.stdout + r.stderr)
+    relocate_kernel(out, os.path.join(BUILD, "kernel.bin"))
+    print(f"gnome-stage: {out} ({os.path.getsize(out) // (1 << 20)} MiB)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--fs-img", default=os.path.join(BUILD, "gnome-ffs2.img"))
+    ap.add_argument("--fs-mb", type=int, default=1024)
+    ap.add_argument("--disk-mb", type=int, default=1280)
+    ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        files, prov = stage_tree()
+        total = sum(os.path.getsize(h) for h, _m in files.values())
+        print(f"gnome-stage: closure {len(files)} files, "
+              f"{total // (1 << 20)} MiB; {prov['host']}")
+        checked, edges = verify_closure(files)
+        print(f"gnome-stage: DT_NEEDED closure ok "
+              f"({checked} ELF visits, {edges} edges)")
+        if args.list:
+            for g in sorted(files):
+                print(f"  {g}\t{files[g][0]}")
+            return 0
+        if total > args.fs_mb * (1 << 20) * 0.92:
+            raise Fail(f"staged runtime {total} bytes does not fit a "
+                       f"{args.fs_mb} MiB FFS2 (92% limit)")
+        build_ffs2(files, args.fs_img, args.fs_mb, args.rebuild)
+        build_disk(args.fs_img, args.out, args.disk_mb)
+        return 0
+    except Skip as e:
+        print(f"gnome-stage: SKIP: {e}", file=sys.stderr)
+        return 2
+    except Fail as e:
+        print(f"gnome-stage: FAIL: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
