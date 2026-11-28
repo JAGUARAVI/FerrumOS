@@ -3,7 +3,9 @@
 `make test-egl` on branch `gpu-full`, commit `e88e5665`, BIOS QEMU 8.2.2
 (TCG, q35, virtio-gpu-pci, 1280x800), kernel built from the same tree.
 
-* `egl-test.log` -- harness transcript: render-node UAPI/GEM/PRIME, EGL
+* `make-test-egl.log` -- harness stdout: `RESULT: PASS` and the five
+  KMS/compositor pixel checks.
+* `egl-test.log` -- guest serial transcript: render-node UAPI/GEM/PRIME, EGL
   softpipe shader render with five exact offscreen pixels, GBM linear BO
   map, KMS dumb-buffer presentation, compositor `WAYLAND-MAP`, and the
   EGL -> `wl_shm` client with five exact compositor pixels.
