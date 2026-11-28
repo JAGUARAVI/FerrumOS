@@ -522,10 +522,15 @@ class Qemu:
                 accel_args = ["-enable-kvm", "-cpu", cpu]
             else:
                 accel_args = ["-accel", "tcg,tb-size=256", "-cpu", cpu]
+            # `-no-reboot` is the gate default so a guest reset fails the
+            # run.  The diagnostic path removes it so a triple fault reboots
+            # and the serial transcript keeps the exception/panic lines.
+            reboot_args = ([] if os.environ.get(
+                "FERRUM_FIREFOX_QEMU_REBOOT") == "1" else ["-no-reboot"])
             cmd = [
                 qemu, "-M", "q35", *accel_args,
                 "-m", str(self.memory), "-smp", "1",
-                "-display", display, "-no-reboot", "-vga", "none",
+                "-display", display, *reboot_args, "-vga", "none",
                 "-device", "virtio-gpu-pci",
                 "-device", "virtio-tablet-pci",
                 "-nic", self.nic,
@@ -627,18 +632,35 @@ class Qemu:
         the guest logs while the harness is sleeping, which stalls the vCPU and
         hides the very output that explains a hang.  A dedicated reader also
         makes the full transcript available after a timeout.
+
+        `FERRUM_FIREFOX_SERIAL_TEE` additionally writes every chunk to a file
+        as it arrives, so a harness-level timeout still leaves the transcript.
         """
+        tee = None
+        tee_path = os.environ.get("FERRUM_FIREFOX_SERIAL_TEE")
+        if tee_path:
+            try:
+                tee = open(tee_path, "ab", buffering=0)
+            except OSError:
+                tee = None
         while self.running:
             try:
                 d = self.ser.recv(65536)
                 if not d:
                     break
+                if tee is not None:
+                    tee.write(d)
                 with self.lock:
                     self.buf.extend(d)
             except socket.timeout:
                 continue
             except OSError:
                 break
+        if tee is not None:
+            try:
+                tee.close()
+            except OSError:
+                pass
 
     def read_until(self, pattern: bytes, timeout: float) -> bytes:
         end = time.time() + timeout
@@ -2235,6 +2257,14 @@ def window_title_seen(blob: bytes, top: dict) -> str | None:
     seen = None
     for m in re.finditer(pat, blob):
         seen = m.group(1).decode("utf-8", "replace")
+    # Firefox appends its application name to the xdg_toplevel title
+    # ("<page title> — Mozilla Firefox").  The fixture's title proof is the
+    # page-controlled prefix; strip only the known browser suffix.
+    if seen is not None:
+        for suffix in (" — Mozilla Firefox", " - Mozilla Firefox"):
+            if seen.endswith(suffix):
+                seen = seen[:-len(suffix)]
+                break
     return seen
 
 
@@ -2507,6 +2537,9 @@ def run_window_stage(image: str, timeout: float,
         sandbox_out += q.read_until(SHELL_PROMPT, 30)
         serial += sandbox_out
         blob += sandbox_out
+        if re.search(SHELL_PROMPT, sandbox_out, re.M) is None:
+            raise Fail("window: the shell did not return after sandbox-status")
+        report["shell_returned"] = True
         report["sandbox_status"] = sandbox_out[-8000:].decode(
             "utf-8", "replace")
         # Diagnostic-only kernel IPC evidence: the process inventory, the
