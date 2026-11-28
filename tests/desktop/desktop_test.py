@@ -775,7 +775,22 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         sleep(0.3)
         snap_wheel = len(s.serial.all)
         s.monitor.command("mouse_move 0 0 3")
-        expect(s, b"DESKTOP-TERM-SCROLL view=", snap_wheel, 30)
+        # Wait for the new wheel event to leave the view off the live edge;
+        # a stale view= marker can otherwise make the next typed key run with
+        # view=0 and skip the snap-live assertion under a loaded TCG host.
+        end = time.time() + 30
+        off_bottom = None
+        while time.time() < end:
+            chunk = all_text(s)[snap_wheel:]
+            m = re.search(rb"DESKTOP-TERM-SCROLL view=\d+ max=\d+ at_bottom=0",
+                          chunk)
+            if m:
+                off_bottom = m
+                break
+            sleep(0.2)
+        if off_bottom is None:
+            fail("wheel-up did not leave the live edge: "
+                 + repr(all_text(s)[snap_wheel:][-1500:]))
         sleep(0.4)
         snap_start = len(s.serial.all)
         type_text(s, "echo snaptop")
