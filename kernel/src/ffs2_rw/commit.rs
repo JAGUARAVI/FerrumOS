@@ -165,7 +165,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
                 for (key, value) in &state.xattrs {
                     items.push((key.key_bytes()?, value.clone()));
                 }
-                items.sort_by(|a, b| cmp_keys(TREE_XATTR, &a.0, &b.0));
+                items.sort_unstable_by(|a, b| cmp_keys(TREE_XATTR, &a.0, &b.0));
                 let nodes = tree::required_nodes(&items)?;
                 let blocks = state.alloc_meta(nodes as u64)?;
                 stats.meta_allocated += nodes as u64;
@@ -226,7 +226,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
                         Change::Del(_) => return Err(WError::Corrupt),
                     }
                 }
-                items.sort_by(|a, b| cmp_keys(TREE_SNAPSHOT, &a.0, &b.0));
+                items.sort_unstable_by(|a, b| cmp_keys(TREE_SNAPSHOT, &a.0, &b.0));
                 let nodes = tree::required_nodes(&items)?;
                 let blocks = state.alloc_meta(nodes as u64)?;
                 stats.meta_allocated += nodes as u64;
@@ -450,7 +450,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         .encode(&mut value);
         root_entries.push((key[..kl].to_vec(), value.to_vec()));
     }
-    root_entries.sort_by(|a, b| cmp_keys(TREE_ROOT, &a.0, &b.0));
+    root_entries.sort_unstable_by(|a, b| cmp_keys(TREE_ROOT, &a.0, &b.0));
     let new_root = tree::build_tree(
         dev,
         TREE_ROOT,
@@ -825,7 +825,7 @@ fn local_checksum_update(state: &mut Writer) -> WResult<Option<Vec<Change>>> {
         ));
         state.published_checksums.splice(a..b, new_items);
     }
-    changes.sort_by(|x, y| cmp_keys(TREE_CHECKSUM, x.key(), y.key()));
+    changes.sort_unstable_by(|x, y| cmp_keys(TREE_CHECKSUM, x.key(), y.key()));
     Ok(Some(changes))
 }
 
