@@ -191,19 +191,78 @@ def check_name(value, field: str) -> str:
     return value
 
 
-def check_relation_list(value, field: str) -> list[str]:
+RELATION_OPS = (">=", ">", "=", "<", "<=")
+
+
+def normalize_relation(item, field: str) -> dict:
+    """Return one relation as {name, op, version}.
+
+    A plain string is an unconstrained relation (op/version empty).  An object
+    must carry exactly name/op/version; op is one of >= > = < <= and version
+    uses the v1 version grammar.  The v1 payload still carries only names; the
+    object form is metadata for the v3 index and the guest resolver.
+    """
+    if isinstance(item, str):
+        return {"name": check_name(item, field), "op": "", "version": ""}
+    if not isinstance(item, dict):
+        raise BuildError(
+            f"{field} entries must be a package name or an object with "
+            "name/op/version"
+        )
+    extra = set(item) - {"name", "op", "version"}
+    missing = {"name", "op", "version"} - set(item)
+    if extra or missing:
+        raise BuildError(
+            f"{field} relation objects require exactly name/op/version"
+        )
+    name = check_name(item["name"], field)
+    op = item["op"]
+    version = item["version"]
+    if op not in RELATION_OPS:
+        raise BuildError(
+            f"{field} relation {name}: op must be one of >= > = < <="
+        )
+    if not isinstance(version, str) or not valid_version(version):
+        raise BuildError(
+            f"{field} relation {name}: invalid version {version!r}"
+        )
+    return {"name": name, "op": op, "version": version}
+
+
+def relation_json(rel: dict):
+    """Canonical sidecar/index shape: a name for unconstrained relations."""
+    if not rel["op"]:
+        return rel["name"]
+    return {"name": rel["name"], "op": rel["op"], "version": rel["version"]}
+
+
+def relation_names(value, field: str) -> list[str]:
+    """Validate a sidecar relation array and return its names."""
     if value is None:
         return []
     if not isinstance(value, list):
-        raise BuildError(f"{field} must be an array of package names")
+        raise BuildError(f"{field} must be an array")
     if len(value) > MAX_RELATIONS:
         raise BuildError(f"{field} has {len(value)} entries (limit {MAX_RELATIONS})")
-    out: list[str] = []
-    for item in value:
-        out.append(check_name(item, field))
+    out = [normalize_relation(item, field)["name"] for item in value]
     if len(set(out)) != len(out):
         raise BuildError(f"{field} contains a duplicate name")
-    return sorted(out)
+    return out
+
+
+def check_relation_list(value, field: str) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise BuildError(f"{field} must be an array of package names or relations")
+    if len(value) > MAX_RELATIONS:
+        raise BuildError(f"{field} has {len(value)} entries (limit {MAX_RELATIONS})")
+    out = [normalize_relation(item, field) for item in value]
+    names = [r["name"] for r in out]
+    if len(set(names)) != len(names):
+        raise BuildError(f"{field} contains a duplicate name")
+    out.sort(key=lambda r: (r["name"], r["op"], r["version"]))
+    return out
 
 
 def load_manifest(path: str) -> dict:
@@ -247,13 +306,13 @@ def load_manifest(path: str) -> dict:
     provides = check_relation_list(data.get("provides"), "provides")
     conflicts = check_relation_list(data.get("conflicts"), "conflicts")
     replaces = check_relation_list(data.get("replaces"), "replaces")
-    own = set(provides) | {name}
-    self_conflict = own.intersection(conflicts)
+    own = {r["name"] for r in provides} | {name}
+    self_conflict = own.intersection(r["name"] for r in conflicts)
     if self_conflict:
         raise BuildError(
             f"package {name} conflicts with itself ({sorted(self_conflict)[0]})"
         )
-    self_replace = own.intersection(replaces)
+    self_replace = own.intersection(r["name"] for r in replaces)
     if self_replace:
         raise BuildError(
             f"package {name} replaces itself ({sorted(self_replace)[0]})"
@@ -428,7 +487,7 @@ def build_package_bytes(
         out += raw
     out += u32(len(meta["depends"]))
     for dep in meta["depends"]:
-        raw = dep.encode("ascii")
+        raw = dep["name"].encode("ascii")
         out += u32(len(raw))
         out += raw
     out += u32(len(files))
@@ -488,10 +547,10 @@ def make_sidecar(
         "ownership_enforced": False,
         "files": entries,
         "directories": dirs,
-        "depends": meta["depends"],
-        "provides": meta["provides"],
-        "conflicts": meta["conflicts"],
-        "replaces": meta["replaces"],
+        "depends": [relation_json(r) for r in meta["depends"]],
+        "provides": [relation_json(r) for r in meta["provides"]],
+        "conflicts": [relation_json(r) for r in meta["conflicts"]],
+        "replaces": [relation_json(r) for r in meta["replaces"]],
         "scripts": None,
         "signature": None,
         "source_date_epoch": source_date_epoch,
@@ -653,10 +712,11 @@ def build(args) -> int:
     # Re-parse the bytes we are about to write: the builder must never emit a
     # package its own strict validator rejects.
     parsed = parse_package_bytes(raw)
+    want_deps = [r["name"] for r in meta["depends"]]
     if (parsed["name"], parsed["version"], parsed["depends"]) != (
         meta["name"],
         meta["version"],
-        meta["depends"],
+        want_deps,
     ):
         raise BuildError("internal error: parsed package metadata differs")
 
@@ -717,6 +777,11 @@ def verify(args) -> int:
             raise BuildError(f"{side_path}: name/version does not match the package")
         if side.get("installed_size") != parsed["installed_size"]:
             raise BuildError(f"{side_path}: installed_size does not match")
+        side_deps = relation_names(side.get("depends"), "sidecar depends")
+        if side_deps != sorted(parsed["depends"]):
+            raise BuildError(f"{side_path}: depends does not match the payload")
+        for field in ("provides", "conflicts", "replaces"):
+            relation_names(side.get(field), f"sidecar {field}")
         side_files = {f["path"]: f for f in side.get("files", [])}
         if set(side_files) != {f["path"] for f in parsed["files"]}:
             raise BuildError(f"{side_path}: file list does not match the package")

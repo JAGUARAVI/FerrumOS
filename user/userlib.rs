@@ -194,6 +194,7 @@ pub const O_RDONLY: usize = 0;
 pub const O_WRONLY: usize = 0o1;
 pub const O_RDWR: usize = 0o2;
 pub const O_CREAT: usize = 0x40;
+pub const O_EXCL: usize = 0x80;
 pub const O_TRUNC: usize = 0x200;
 pub const O_APPEND: usize = 0x400;
 pub const O_DIRECTORY: usize = 0x10000;

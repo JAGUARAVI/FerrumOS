@@ -53,7 +53,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | [SMP.md](SMP.md) | AP bring-up, per-CPU state, scheduler locking, IPIs/TLB shootdown, limits | `kernel/src/{smp,sched,apic}.rs`, `tests/smp/` |
 | [IRQ.md](IRQ.md) | PIC/APIC/IOAPIC, MSI/MSI-X, routing, polled fallbacks | `kernel/src/{irq,ioapic,msi,apic}.rs`, `tests/irq/` |
 | [NETWORKING.md](NETWORKING.md) | e1000/virtio-net, IPv4/IPv6, TCP/UDP, DHCP/DNS/NTP, server sockets, netlink | `kernel/src/{net,e1000,virtio_net}.rs`, `tests/net/`, `tests/virtio/` |
-| [PACKAGING.md](PACKAGING.md) | `.fpkg` v1 audit, metadata-v2/index design, repository and FFS2 install model, base/optional split, alpha release assets | `tools/mkpkg.py`, `tools/mkpkgindex.py`, `tests/pkg/`, `make test-pkg-host`, `make test-pkg` |
+| [PACKAGING.md](PACKAGING.md) | `.fpkg` v1 audit, metadata-v2/index design, repository and FFS2 install model, base/optional split, alpha release assets | `tools/mkpkg.py`, `tools/mkpkgindex.py`, `tests/pkg/`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo` |
 | [DRIVERS.md](DRIVERS.md) | block (ATA/AHCI/NVMe/virtio), USB (HID/hubs/3.x/storage), HDA audio, input | `kernel/src/{ata,ahci,nvme,virtio*,usb*,hda}.rs`, matching tests |
 | [GRAPHICS.md](GRAPHICS.md) | framebuffer console, virtio-gpu KMS, GEM/PRIME/virgl, Vulkan probes | `kernel/src/{console,drm,frame}.rs`, `tests/{drm,gpu,vulkan}/` |
 | [DESKTOP.md](DESKTOP.md) | native desktop toolkit/shell, minimal Wayland core, theme, desktop IPC/clipboard | `user/desktop/`, `user/wayland/`, `tests/desktop/`, `tests/wayland/` |
@@ -91,7 +91,7 @@ Run the matching gate for the area you change:
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-ipv4-frag`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-nativedyn`, `make test-nativefork`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
-| Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg-host`, `make test-pkg`, `make test-bash-plugins`, `make test-zsh-module` |
+| Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo`, `make test-bash-plugins`, `make test-zsh-module` |
 | Desktop/Wayland | `make test-desktop`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
 | Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-boa`, `make test-browser-img`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |
 | Drivers/graphics | `make test-usb`, `make test-usb-storage`, `make test-usb-hub`, `make test-usb3`, `make test-virtio`, `make test-audio`, `make test-drm`, `make test-gpu`, `make test-vulkan` |
