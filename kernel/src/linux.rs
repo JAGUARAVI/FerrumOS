@@ -7855,8 +7855,16 @@ fn sys_flock(r: &LinuxRegs) -> i64 {
             EINVAL as i64
         } else {
             let id = open as usize as u64;
+            // File identity: a VFS node+generation for regular files, and a
+            // separately-tagged memfd id.  Memfds have no VFS node, so using
+            // node 0 for all of them would make unrelated memfds conflict.
+            let file = if kind == crate::pipe::FD_MEMFD {
+                (1u64 << 63) | ((*open).pipe as u64)
+            } else {
+                ((*open).node as u64) | (((*open).node_gen as u64) << 32)
+            };
             loop {
-                let r = crate::locks::flock_try(id, typ);
+                let r = crate::locks::flock_try(id, file, typ);
                 if r != crate::locks::EAGAIN || op & LOCK_NB != 0 {
                     break r;
                 }
@@ -14732,7 +14740,30 @@ fn sys_syncfs(r: &LinuxRegs) -> i64 {
 
 fn sys_ftruncate(r: &LinuxRegs) -> i64 {
     let out = sys_ftruncate_inner(r);
-    if out < 0 { crate::kprintln!("linux: ftruncate FAIL fd={} len={:#x} -> {}", r.rdi, r.rsi, out); }
+    if out < 0 {
+        // Name the open description and its backing node: wlroots' keymap
+        // allocation is an anonymous shm file which is unlinked before the
+        // truncate, so the path is often empty and the mount id is what tells
+        // memfs from a mounted filesystem.
+        let open = unsafe { fd_open(r.rdi as i32) };
+        let (kind, flags, node) = if open.is_null() {
+            (0u8, 0u32, u32::MAX)
+        } else {
+            unsafe {
+                let v = ((*open).kind, (*open).flags, (*open).node);
+                fdtable::open_put(open);
+                v
+            }
+        };
+        let mount = crate::vfs::node(node).map(|n| n.mount_id).unwrap_or(0xff);
+        let mut pbuf = [0u8; 192];
+        let plen = if node == u32::MAX { 0 } else { crate::vfs::path_string(node, &mut pbuf) };
+        let path = core::str::from_utf8(&pbuf[..plen]).unwrap_or("?");
+        crate::kprintln!(
+            "linux: ftruncate FAIL fd={} len={:#x} -> {} kind={} flags={:#x} mount={} path={}",
+            r.rdi, r.rsi, out, kind, flags, mount, path
+        );
+    }
     out
 }
 
@@ -14765,8 +14796,11 @@ fn sys_ftruncate_inner(r: &LinuxRegs) -> i64 {
                 }
                 // Native FFS2 truncate is extent-aware and does not build a
                 // whole-file buffer.  FAT32/memfs keep their own bounded
-                // fallback inside the VFS.
-                match crate::vfs::truncate_node_result(node, len) {
+                // fallback inside the VFS.  ftruncate is authorized by the
+                // open file description (the check above), not by re-reading
+                // the inode mode: wlroots fchmods its keymap shm fd to 0 and
+                // then truncates it.
+                match crate::vfs::truncate_node_open_result(node, len) {
                     Ok(()) => 0,
                     Err(e) => crate::mount::errno(e),
                 }
@@ -25284,8 +25318,11 @@ unsafe fn build_exec_image(
             }; 16];
             let (image, n) = match elf::load_segments(file, &pol, &mut segs) {
                 Ok(v) => v,
-                Err(_) => {
-                    crate::kprintln!("linux: exec image: dash load_segments ENOEXEC");
+                Err(e) => {
+                    crate::kprintln!(
+                        "linux: exec image: dash load_segments {:?} path={} file_len={}",
+                        e, core::str::from_utf8(path).unwrap_or("?"), file.len()
+                    );
                     return Err(ENOEXEC);
                 }
             };
@@ -25363,8 +25400,16 @@ unsafe fn build_exec_image(
             let mut segs = [LoadSegment {
                 file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
             }; 16];
-            let (image, n) = elf::load_segments(file, &pol, &mut segs)
-                .map_err(|_| ENOEXEC)?;
+            let (image, n) = match elf::load_segments(file, &pol, &mut segs) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::kprintln!(
+                        "linux: exec image: static load_segments {:?} path={} file_len={}",
+                        e, core::str::from_utf8(path).unwrap_or("?"), file.len()
+                    );
+                    return Err(ENOEXEC);
+                }
+            };
             let base = if image.e_type == elf::ET_DYN {
                 pick_pie_base(image.load_max, BRK_LIMIT, randomize)
             } else {

@@ -281,6 +281,29 @@ static void test_truncate_creat(void) {
     printf("FILEABI-TRUNCATE-OK\n");
 }
 
+/* ftruncate(2) is authorized by the open file description.  wlroots opens a
+ * /dev/shm keymap file, fchmods the fd to 0, then ftruncates it; re-reading
+ * the inode mode there would wrongly report EACCES. */
+static void test_ftruncate_after_fchmod(void) {
+    const char *p = tmp_path("fileabi-chmod0");
+    unlink(p);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "chmod0: create");
+    if (fd >= 0) {
+        CHECK(fchmod(fd, 0) == 0, "chmod0: fchmod");
+        errno = 0;
+        CHECK_OK(ftruncate(fd, 4096), "ftruncate after fchmod(fd,0)");
+        CHECK(lseek(fd, 0, SEEK_SET) == 0, "chmod0: seek");
+        CHECK(write(fd, "x", 1) == 1, "write after fchmod(fd,0)");
+        CHECK(close(fd) == 0, "chmod0: close");
+    }
+    struct stat st;
+    CHECK(stat(p, &st) == 0 && st.st_size == 4096, "chmod0: size");
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 0777) == 0, "chmod0: mode kept");
+    unlink(p);
+    printf("FILEABI-OPEN-FTRUNCATE-OK\n");
+}
+
 static void test_mknod(void) {
     const char *p = tmp_path("fileabi-mknod");
     unlink(p);
@@ -1024,6 +1047,7 @@ static void test_permissions(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_truncate_creat();
+    test_ftruncate_after_fchmod();
     test_mknod();
     test_getdents();
     test_readahead_sync();

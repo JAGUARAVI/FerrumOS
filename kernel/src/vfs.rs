@@ -2448,10 +2448,24 @@ unsafe fn stamp_memfs_write(idx: u32) {
 }
 
 pub unsafe fn write_node_result(idx: u32, data: &[u8]) -> Result<(), Error> {
+    write_node_result_common(idx, data, true)
+}
+
+/// Internal content replacement.  `check_access` is false only for
+/// `ftruncate(2)` on an already-open writable description: POSIX authorizes
+/// that from the description, and wlroots deliberately `fchmod(fd, 0)`s its
+/// keymap shm file before truncating it.
+unsafe fn write_node_result_common(
+    idx: u32,
+    data: &[u8],
+    check_access: bool,
+) -> Result<(), Error> {
     if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
-    check_node_access(idx, MAY_WRITE)?;
+    if check_access {
+        check_node_access(idx, MAY_WRITE)?;
+    }
     {
         let n = &nodes_at![idx as usize];
         if n.is_dir {
@@ -2638,6 +2652,22 @@ pub unsafe fn truncate_node_result(idx: u32, size: u64) -> Result<(), Error> {
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
+    truncate_node_open_result(idx, size)
+}
+
+/// Truncate through an already-open writable file description.
+///
+/// POSIX/Linux authorize `ftruncate(2)` from the open file description's
+/// access mode; a later `fchmod(fd, 0)` must not revoke it.  wlroots relies on
+/// exactly that sequence for its keymap shm file, so the path-based DAC check
+/// (which belongs to `truncate(2)`) is deliberately not repeated here.  The
+/// caller has already validated `O_WRONLY`/`O_RDWR`; the mount read-only
+/// policy still applies.
+pub unsafe fn truncate_node_open_result(idx: u32, size: u64) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    mount_writable(idx)?;
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
         (n.is_dir, n.dev, n.mount_id, n.file_id,
@@ -2708,7 +2738,7 @@ pub unsafe fn truncate_node_result(idx: u32, size: u64) -> Result<(), Error> {
                 Err(e) => return Err(e),
             }
         }
-        return write_node_result(idx, &buf);
+        return write_node_result_common(idx, &buf, false);
     }
     mount::truncate_file(mount_id, file_id, size)?;
     nodes_at![idx as usize].size = size;
