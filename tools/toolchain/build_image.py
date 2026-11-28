@@ -46,7 +46,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 STAGE = os.path.join(BUILD, "toolchain-stage")
 CACHE = os.path.join(BUILD, "toolchain-cache")
-DEFAULT_OUT = os.path.join(BUILD, "toolchain-bios.img")
+DEFAULT_OUT = os.path.join(BUILD, "toolchain-boot.img")
 DEFAULT_FS = os.path.join(BUILD, "toolchain-ffs2.img")
 NODE_SUPPORT = os.path.join(BUILD, "toolchain-node.img")
 
@@ -282,7 +282,11 @@ def stage_tree():
     # unversioned -l names because hostfs has no symlinks.
     for real, link in (("libc.so.6", "libc.so"), ("libm.so.6", "libm.so"),
                        ("libstdc++.so.6", "libstdc++.so"),
-                       ("libgcc_s.so.1", "libgcc_s.so")):
+                       ("libgcc_s.so.1", "libgcc_s.so"),
+                       ("libdl.so.2", "libdl.so"),
+                       ("librt.so.1", "librt.so"),
+                       ("libpthread.so.0", "libpthread.so"),
+                       ("libutil.so.1", "libutil.so")):
         copy(lib_sources[real], os.path.join(slib, link), 0o644)
     for name in GLIBC_LIBS + COMMON_LIBS:
         if name in lib_sources:
@@ -367,8 +371,10 @@ def stage_tree():
         os.chmod(p, 0o755)
     for name, body in (
         ("rustc", '#!/disk/bin/dash\n'
+                  'TMPDIR=/disk/tc/out\n'
+                  'export TMPDIR\n'
                   'exec /disk/tc/rust/bin/rustc --sysroot /disk/tc/rust '
-                  '-C linker=/disk/tc/wrap/cc "$@"\n'),
+                  '-C linker=/disk/tc/wrap/cc -C link-self-contained=no "$@"\n'),
         ("python3", '#!/disk/bin/dash\n'
                     'PYTHONHOME=/disk/tc/python\n'
                     'export PYTHONHOME\n'
@@ -493,10 +499,60 @@ def stage_tree():
     return manifest
 
 
-def build_ffs2(out_img, size_mb):
+PART_START_LBA = 135168  # 66 MiB, the project's data-partition offset
+
+
+def partition_fs(raw_img, out_img):
+    """Wrap a raw FerrumFS2 image in an MBR disk with the FS at LBA 135168.
+
+    A whole-disk FFS2 volume puts its superblock at LBA 0; the ATA/AHCI write
+    path refuses LBA 0 (it protects the boot MBR), so every FFS2 commit on a
+    whole-disk toolchain volume failed with EIO.  A nonzero partition start
+    keeps the superblock writable."""
+    ss = 512
+    sectors = os.path.getsize(raw_img) // ss
+    total = (PART_START_LBA + sectors) * ss
+
+    def chs(lba):
+        heads, spt = 255, 63
+        c = lba // (heads * spt)
+        h = (lba // spt) % heads
+        s = (lba % spt) + 1
+        return bytes([h, s | ((c >> 2) & 0xC0), c & 0xFF])
+
+    mbr = bytearray(512)
+    e = 0x1BE
+    mbr[e] = 0
+    mbr[e + 1:e + 4] = chs(PART_START_LBA)
+    mbr[e + 4] = 0x99
+    mbr[e + 5:e + 8] = chs(PART_START_LBA + sectors - 1)
+    mbr[e + 8:e + 12] = PART_START_LBA.to_bytes(4, "little")
+    mbr[e + 12:e + 16] = sectors.to_bytes(4, "little")
+    mbr[510:512] = b"\x55\xaa"
     if os.path.exists(out_img):
         os.unlink(out_img)
-    run([sys.executable, MKFFS2, "--out", out_img, "--size-mb", str(size_mb)],
+    with open(out_img, "wb") as dst, open(raw_img, "rb") as src:
+        dst.truncate(total)
+        dst.write(mbr)
+        dst.seek(PART_START_LBA * ss)
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                break
+            if any(chunk):
+                dst.write(chunk)
+            else:
+                dst.seek(len(chunk), 1)
+    print(f"toolchain: partitioned data volume {out_img} "
+          f"({total/1048576:.1f} MiB, partition 1 at LBA {PART_START_LBA})",
+          flush=True)
+
+
+def build_ffs2(out_img, size_mb):
+    raw = out_img + ".raw"
+    if os.path.exists(raw):
+        os.unlink(raw)
+    run([sys.executable, MKFFS2, "--out", raw, "--size-mb", str(size_mb)],
         stdout=subprocess.DEVNULL)
     need(HOSTFS, "hostfs (run make hostfs)")
     # Batch by bytes and file count: one hostfs transaction per batch keeps
@@ -527,10 +583,12 @@ def build_ffs2(out_img, size_mb):
         print(f"toolchain: hostfs batch {i}/{len(batches)} "
               f"({sum(os.path.getsize(h) for h, _ in b)/1048576:.1f} MiB)",
               flush=True)
-        run([HOSTFS, "--image", out_img, "--put-list", plist],
+        run([HOSTFS, "--image", raw, "--put-list", plist],
             stdout=subprocess.DEVNULL)
         os.unlink(plist)
-    run([HOSTFS, "--image", out_img, "--check"], stdout=subprocess.DEVNULL)
+    run([HOSTFS, "--image", raw, "--check"], stdout=subprocess.DEVNULL)
+    partition_fs(raw, out_img)
+    os.unlink(raw)
 
 
 NODE_BUILTINS = (
@@ -569,6 +627,33 @@ def build_node_support(out_img):
     print(f"toolchain: Node builtin support disk {out_img}", flush=True)
 
 
+def build_boot_image(out_img, size_mb=256):
+    """A BIOS boot image with the kernel and ESP but *no* data partition.
+
+    The guest mounts the toolchain FFS2 at /disk from a second AHCI port.
+    This avoids copying the 1.4 GiB toolchain volume into a hybrid disk and
+    keeps the boot image small enough for a RAM-backed /tmp."""
+    for name, what in (("stage1.bin", "BIOS stage1"),
+                       ("stage2.bin", "BIOS stage2"),
+                       ("kernel.bin", "kernel"),
+                       ("efi-fat.img", "ESP")):
+        need(os.path.join(BUILD, name), what)
+    if os.path.exists(out_img):
+        os.unlink(out_img)
+    run([sys.executable, MKDISK,
+         "--stage1", os.path.join(BUILD, "stage1.bin"),
+         "--stage2", os.path.join(BUILD, "stage2.bin"),
+         "--kernel", os.path.join(BUILD, "kernel.bin"),
+         "--efi", os.path.join(BUILD, "efi-fat.img"),
+         "--out", out_img, "--size-mb", str(size_mb)],
+        stdout=subprocess.DEVNULL)
+    run([sys.executable, FIXLAYOUT, "--image", out_img,
+         "--kernel", os.path.join(BUILD, "kernel.bin"),
+         "--esp", os.path.join(BUILD, "efi-fat.img"),
+         "--size-mb", str(size_mb)], stdout=subprocess.DEVNULL)
+    print(f"toolchain: boot image {out_img}", flush=True)
+
+
 def build_disk(fs_img, out_img, size_mb):
     for name, what in (("stage1.bin", "BIOS stage1"),
                        ("stage2.bin", "BIOS stage2"),
@@ -599,6 +684,8 @@ def main(argv):
     ap.add_argument("--stage-only", action="store_true")
     ap.add_argument("--fs-only", action="store_true",
                     help="build only the FFS2 image (for a remote disk build)")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="also build the old single-image hybrid disk")
     ap.add_argument("--reuse-stage", action="store_true",
                     help="use build/toolchain-stage without host version checks")
     ap.add_argument("--rebuild", action="store_true",
@@ -620,7 +707,10 @@ def main(argv):
     if a.fs_only:
         return 0
     build_node_support(NODE_SUPPORT)
-    build_disk(a.fs_out, a.out, a.size_mb + 256)
+    build_boot_image(a.out)
+    if a.hybrid:
+        build_disk(a.fs_out, os.path.join(BUILD, "toolchain-bios.img"),
+                   a.size_mb + 256)
     print(f"toolchain: image {a.out} "
           f"({os.path.getsize(a.out)/1048576:.1f} MiB apparent, "
           f"{os.stat(a.out).st_blocks*512/1048576:.1f} MiB on disk)")

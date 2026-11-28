@@ -503,12 +503,14 @@ test-sdk-full: test-sdk test-sdk-guest test-sdk-cc
 # Node 18.19 and rustc 1.100.  The host only copies binaries and headers; the
 # guest compiles C, C++17, LLVM IR and Rust and runs Python/Node.  See
 # docs/TOOLCHAIN.md and tests/toolchain/guest_toolchain_test.py.
-TOOLCHAIN_IMAGE := $(BUILD)/toolchain-bios.img
+TOOLCHAIN_IMAGE := $(BUILD)/toolchain-boot.img
+TOOLCHAIN_FS_IMAGE := $(BUILD)/toolchain-ffs2.img
 TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
 
 toolchain-image:
-	@echo "== in-guest toolchain image (Clang/LLVM, Python, Node, Rust)"
-	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE)
+	@echo "== in-guest toolchain volumes (Clang/LLVM, Python, Node, Rust)"
+	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
+	    --fs-out $(TOOLCHAIN_FS_IMAGE)
 
 test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
 	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG)"
@@ -1595,6 +1597,9 @@ help:
 	@echo "  make sdk-tcc       build the in-guest C compiler (TinyCC)"
 	@echo "  make test-sdk-cc   compile and run C programs inside FerrumOS (BIOS+UEFI)"
 	@echo "  make test-sdk-full subset + full runtime + in-guest compiler"
+	@echo "  make toolchain-image stage Clang/LLVM, Python, Node and rustc volumes"
+	@echo "  make test-toolchain  in-guest C/C++17/LLVM IR/Python/Node/Rust (BIOS)"
+	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

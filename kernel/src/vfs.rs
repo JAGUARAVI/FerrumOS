@@ -3517,7 +3517,7 @@ pub fn data_slice(idx: u32) -> Option<&'static [u8]> {
 // The metadata is a fixed open-addressed table sized for the maximum data
 // bound.  The *runtime* data bound is derived from usable RAM at boot and can
 // only range over `PC_MIN_CAPACITY_PAGES..=PC_MAX_CAPACITY_PAGES`, so the
-// table never exceeds 50% load.  Eviction only takes clean pages with zero
+// table stays at or below 75% load.  Eviction only takes clean pages with zero
 // live user mappings.  Data pages are allocated from the PMM lazily and are
 // returned on invalidation/eviction.  There is no heap growth proportional to
 // file size and no writeback daemon.
@@ -3526,12 +3526,15 @@ pub const PC_PAGE_SIZE: u64 = 4096;
 /// Absolute floor: 8192 pages = 32 MiB, the cache size before sizing was
 /// introduced.  A guest too small to justify more keeps this much.
 pub const PC_MIN_CAPACITY_PAGES: usize = 8192;
-/// Absolute ceiling: 32768 pages = 128 MiB.  This is 1/8 of a 1 GiB guest and
-/// 1/16 of a 2 GiB guest; the cap deliberately leaves most RAM for user
-/// address spaces because there is no swap or reclaim-to-disk here.  A larger
-/// ceiling would need 17-bit slot ids: the frame owner tag packs a 16-bit slot
-/// and a 16-bit generation in one u32.
-pub const PC_MAX_CAPACITY_PAGES: usize = 32768;
+/// Absolute ceiling: 49152 pages = 192 MiB.  The frame owner tag packs a
+/// 16-bit slot and a 16-bit generation in one u32, so the hash table can hold
+/// at most 65536 entries; 49152 keeps linear probing at or below 75% load.
+/// The old 32768 (128 MiB) ceiling was smaller than the touched libLLVM
+/// working set of a rustc+lld link, whose mapped file pages cannot be evicted
+/// (there is no reverse map), so the page cache filled and a MAP_SHARED
+/// output fault had no victim.  192 MiB leaves most RAM for user address
+/// spaces while covering that bounded toolchain working set.
+pub const PC_MAX_CAPACITY_PAGES: usize = 49152;
 /// Usable RAM fraction offered to the file cache.  The cache only allocates
 /// a page when it is filled, so this is a bound, not a reservation.
 const PC_RAM_DIVISOR: usize = 8;
@@ -3652,13 +3655,13 @@ pub fn pagecache_capacity_pages() -> usize {
 /// Runs after `pmm::init` (and before any mounted-file I/O) from `vfs::init`:
 ///
 /// ```text
-/// capacity_pages = clamp(usable_ram_pages / 8, 8192, 32768)
+/// capacity_pages = clamp(usable_ram_pages / 8, 8192, 49152)
 /// ```
 ///
 /// The lower clamp preserves the old fixed 32 MiB cache on tiny guests; the
-/// upper clamp is 128 MiB because that is the largest capacity the u16 slot
-/// id in the frame owner tag can address with the 2x table.  This is a bound,
-/// not an allocation: pages are still taken from the PMM one fill at a time.
+/// upper clamp is 192 MiB, the largest capacity that keeps the 16-bit slot id
+/// addressable at a 75% hash load.  This is a bound, not an allocation: pages
+/// are still taken from the PMM one fill at a time.
 pub fn pagecache_init_capacity() -> usize {
     let total_pages = (crate::pmm::stats().total / PC_PAGE_SIZE) as usize;
     let mut cap = total_pages / PC_RAM_DIVISOR;

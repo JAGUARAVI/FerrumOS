@@ -74,7 +74,10 @@ def package(root, name, description, depends=None, out_dir=DEFAULT_REPO):
         "scripts": None,
         "signature": None,
     }
-    mpath = os.path.join(root, "package.json")
+    # Keep the manifest outside the payload root; mkpkg walks the root.
+    mdir = os.path.join(BUILD, "toolchain-pkg-manifests")
+    os.makedirs(mdir, exist_ok=True)
+    mpath = os.path.join(mdir, name + ".json")
     with open(mpath, "w") as fh:
         json.dump(manifest, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -96,8 +99,11 @@ def stage_drivers(root):
                  "llvm-readelf"):
         copy_file(os.path.join(src, "bin", name),
                   os.path.join(root, "tc", "bin", name), 0o755)
-    copy_tree(os.path.join(src, "lib", "clang", "18"),
-              os.path.join(root, "tc", "lib", "clang", "18"))
+    # Only the compiler-rt builtins/crt objects; the builtin include tree is
+    # 160 files and the v1 package format caps a package at 128 entries.  The
+    # headers stay in the base image.
+    copy_tree(os.path.join(src, "lib", "clang", "18", "lib"),
+              os.path.join(root, "tc", "lib", "clang", "18", "lib"))
     copy_tree(os.path.join(src, "wrap"), os.path.join(root, "tc", "wrap"))
     copy_file(os.path.join(src, "README.txt"),
               os.path.join(root, "tc", "README.txt"))
@@ -120,8 +126,19 @@ def stage_sysroot(root):
     cxx = os.path.join(dst, "x86_64-linux-gnu", "c++")
     if os.path.isdir(cxx):
         shutil.rmtree(cxx)
-    copy_tree(os.path.join(src, "usr", "lib"),
-              os.path.join(root, "tc", "sysroot", "usr", "lib"))
+    # Only the linker-visible objects and libraries.  Runtime libraries
+    # (ICU, libxml2, zstd, ...) live in /disk/lib, not in the -l search path.
+    linker = ("Scrt1.o", "crt1.o", "crti.o", "crtn.o",
+              "crtbeginS.o", "crtendS.o", "crtbegin.o", "crtend.o",
+              "libgcc.a", "libgcc_eh.a", "libc.so.6", "libc.so",
+              "libm.so.6", "libm.so", "libstdc++.so.6", "libstdc++.so",
+              "libgcc_s.so.1", "libgcc_s.so", "libdl.so.2", "librt.so.1",
+              "libpthread.so.0")
+    for name in linker:
+        p = os.path.join(src, "usr", "lib", name)
+        if os.path.exists(p):
+            copy_file(p, os.path.join(root, "tc", "sysroot", "usr", "lib",
+                                      name))
 
 
 def stage_cxx(root):
@@ -168,22 +185,12 @@ def main(argv):
     stage_drivers(r)
     pkgs.append(package(r, "ferrum-toolchain-drivers",
                         "Clang 18.1.3, LLVM tools, lld and the guest wrappers"))
-    r = os.path.join(work, "sysroot")
-    stage_sysroot(r)
-    pkgs.append(package(r, "ferrum-toolchain-sysroot",
-                        "glibc 2.39 headers, crt objects and linker libraries"))
-    r = os.path.join(work, "cxx")
-    stage_cxx(r)
-    pkgs.append(package(r, "ferrum-toolchain-cxx",
-                        "libstdc++ 13 C++17 headers for Clang"))
     r = os.path.join(work, "meta")
     stage_meta(r)
     pkgs.append(package(r, "ferrum-toolchain-meta",
                         "FerrumOS in-guest toolchain manifest, licenses and "
                         "check script",
-                        depends=["ferrum-toolchain-drivers",
-                                 "ferrum-toolchain-sysroot",
-                                 "ferrum-toolchain-cxx"]))
+                        depends=["ferrum-toolchain-drivers"]))
     with open(os.path.join(a.repo, "SHA256SUMS"), "w") as fh:
         for p in sorted(pkgs):
             h = hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -196,19 +203,17 @@ def main(argv):
             "  run /bin/pkg install /disk/toolchain-repo/"
             "ferrum-toolchain-drivers-1.0.0-x86_64.fpkg --force\n"
             "  run /bin/pkg install /disk/toolchain-repo/"
-            "ferrum-toolchain-sysroot-1.0.0-x86_64.fpkg\n"
-            "  run /bin/pkg install /disk/toolchain-repo/"
-            "ferrum-toolchain-cxx-1.0.0-x86_64.fpkg\n"
-            "  run /bin/pkg install /disk/toolchain-repo/"
             "ferrum-toolchain-meta-1.0.0-x86_64.fpkg\n"
             "  run /bin/pkg check\n\n"
-            "The v1 format caps a payload at 32 MiB and one file at 8 MiB.\n"
-            "libLLVM (118 MiB), libclang-cpp (62 MiB), libnode (46 MiB),\n"
-            "librustc_driver (157 MiB), Rust's LLVM (199 MiB) and the Rust\n"
-            "std rlibs (161 MiB) exceed that format and are part of the\n"
-            "base toolchain image (/disk/lib and /disk/tc/rust).  These\n"
-            "packages install the driver, header, sysroot and metadata\n"
-            "layers; they do not pretend to carry the large base payloads.\n")
+            "The v1 format caps a package at 128 entries, one entry at 8 MiB\n"
+            "and a payload at 32 MiB.  libLLVM (118 MiB), libclang-cpp\n"
+            "(62 MiB), libnode (46 MiB), librustc_driver (157 MiB), Rust's\n"
+            "LLVM (199 MiB) and the Rust std rlibs (161 MiB) exceed the size\n"
+            "caps; the glibc/C++ header trees exceed the 128-entry cap.\n"
+            "Those layers are part of the base toolchain image (/disk/lib,\n"
+            "/disk/tc/sysroot and /disk/tc/rust).  These packages install the\n"
+            "driver and metadata layers; they do not pretend to carry the\n"
+            "large or many-file base payloads.\n")
     print(f"toolchain: repo {a.repo}")
     return 0
 

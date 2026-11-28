@@ -6,7 +6,7 @@ fn main() {
     for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
         names.insert(*name, i + 1);
     }
-    let sum: i64 = (1..=1000).map(|x| x * x).sum();
+    let sum: i64 = (0..1000).map(|x| x * x).sum();
     let mut v: Vec<i64> = (0..10).map(|x| x * 3).collect();
     v.sort_by(|a, b| b.cmp(a));
     println!(

@@ -37,7 +37,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
-IMAGE = os.path.join(BUILD, "toolchain-bios.img")
+IMAGE = os.path.join(BUILD, "toolchain-boot.img")
 FS_IMG = os.path.join(BUILD, "toolchain-ffs2.img")
 NODE_IMG = os.path.join(BUILD, "toolchain-node.img")
 BUILDER = os.path.join(ROOT, "tools", "toolchain", "build_image.py")
@@ -149,34 +149,53 @@ def connect_unix(path: str, timeout: float) -> socket.socket:
     raise Fail(f"unix socket did not appear: {path}")
 
 
-def ensure_image(rebuild: bool, image: str) -> None:
-    stale = False
-    if os.path.exists(image):
-        stamp = os.path.getmtime(image)
-        watch = [BUILDER, os.path.join(HERE, "hello.c"),
-                 os.path.join(HERE, "cxx17.cpp"),
-                 os.path.join(HERE, "llvm.c"),
-                 os.path.join(HERE, "hello.py"),
-                 os.path.join(HERE, "hello.js"),
-                 os.path.join(HERE, "hello.rs"),
-                 os.path.join(BUILD, "kernel.bin"),
-                 os.path.join(BUILD, "stage1.bin"),
-                 os.path.join(BUILD, "stage2.bin")]
-        stale = any(os.path.exists(p) and os.path.getmtime(p) > stamp
-                    for p in watch)
-    if not os.path.exists(NODE_IMG):
-        stale = True
-    if rebuild or not os.path.exists(image) or stale:
-        print(f"toolchain: building {image} (host staging only)", flush=True)
-        env = dict(os.environ)
-        env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
-        subprocess.run([sys.executable, BUILDER, "--out", image,
-                        "--fs-out", FS_IMG],
-                       check=True, cwd=ROOT, env=env)
-    if not os.path.exists(image):
-        raise Fail(f"missing image {image}")
+def prepare_images(a):
+    """Return (boot image, toolchain FFS2, Node support FFS2).
+
+    Explicit --image/--toolchain-fs/--node-fs win.  Otherwise the builder
+    produces the separate-volume set: a no-data-partition boot image plus the
+    toolchain and Node FFS2 volumes.  This is the memory-friendly layout used
+    on the KVM host and by `make test-toolchain`."""
+    if a.image and a.toolchain_fs:
+        for p, what in ((a.image, "boot image"),
+                        (a.toolchain_fs, "toolchain volume")):
+            if not os.path.exists(p):
+                raise Fail(f"missing {what} {p}")
+        if a.node_fs and not os.path.exists(a.node_fs):
+            raise Fail(f"missing Node volume {a.node_fs}")
+        return a.image, a.toolchain_fs, a.node_fs
     if not os.path.exists(HOSTFS):
         raise Fail("missing hostfs; run `make hostfs`")
+    watch = [BUILDER, os.path.join(HERE, "hello.c"),
+             os.path.join(HERE, "cxx17.cpp"), os.path.join(HERE, "llvm.c"),
+             os.path.join(HERE, "hello.py"), os.path.join(HERE, "hello.js"),
+             os.path.join(HERE, "hello.rs"),
+             os.path.join(BUILD, "kernel.bin"),
+             os.path.join(BUILD, "stage1.bin"),
+             os.path.join(BUILD, "stage2.bin"),
+             os.path.join(BUILD, "efi-fat.img")]
+    present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
+    stale = not present
+    if present:
+        stamp = min(os.path.getmtime(p) for p in (IMAGE, FS_IMG, NODE_IMG))
+        stale = any(os.path.exists(p) and os.path.getmtime(p) > stamp
+                    for p in watch)
+    if a.no_build:
+        if stale:
+            raise Fail("toolchain images missing/stale and --no-build was given")
+        return IMAGE, FS_IMG, NODE_IMG
+    if a.rebuild or stale:
+        print("toolchain: building the separate-volume image set "
+              "(host staging only)", flush=True)
+        env = dict(os.environ)
+        env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+        subprocess.run([sys.executable, BUILDER, "--out", IMAGE,
+                        "--fs-out", FS_IMG],
+                       check=True, cwd=ROOT, env=env)
+    for p in (IMAGE, FS_IMG, NODE_IMG):
+        if not os.path.exists(p):
+            raise Fail(f"missing image {p}")
+    return IMAGE, FS_IMG, NODE_IMG
 
 
 class Session:
@@ -258,7 +277,10 @@ def host_checks(disk_img: str, work: str,
     if toolchain_fs:
         if not os.path.exists(toolchain_fs):
             raise Fail(f"missing {toolchain_fs} for artifact checks")
-        fs_img = toolchain_fs
+        try:
+            fs_img = extract_ffs2(toolchain_fs, work)
+        except Fail:
+            fs_img = toolchain_fs
     else:
         if not os.path.exists(disk_img):
             raise Fail(f"missing {disk_img} for artifact checks")
@@ -311,17 +333,24 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
         # toolchain FFS2 (AHCI port 1) mounts directly at /disk.  The Node
         # builtin support volume (AHCI port 2) mounts read-only at /usr.
         if toolchain_fs:
-            for cmd, marker in (
-                ("mount ffs2 ahci1:0 /disk",
-                 "mount: ahci1:0 on /disk (ferrumfs2, rw)"),
-            ):
+            # Current kernels auto-mount the first type-0x99 partition they
+            # find; with a no-data-partition boot image that is the toolchain
+            # volume on ahci1:1.  Older kernels need the explicit mount.
+            s.serial.send("ls /disk/tc/bin")
+            out = s.serial.read_until(PROMPT, 300)
+            transcript += out
+            text = out.decode("utf-8", "replace")
+            if "clang" not in text:
+                cmd = "mount ffs2 ahci1:1 /disk"
                 s.serial.send(cmd)
                 out = s.serial.read_until(PROMPT, 300)
                 transcript += out
                 text = out.decode("utf-8", "replace")
-                if marker not in text:
+                if "mount: ahci1:1 on /disk (ferrumfs2, rw)" not in text:
                     raise Fail(f"volume setup failed: {cmd}\n{text[-1200:]}")
-                print(f">>> {cmd}: {marker}", flush=True)
+                print(f">>> {cmd}: mounted", flush=True)
+            else:
+                print(">>> toolchain volume already mounted at /disk", flush=True)
         if node_fs:
             s.serial.send("mount ffs2 ahci2:0 /usr ro")
             out = s.serial.read_until(PROMPT, 300)
@@ -376,7 +405,7 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--image", default=IMAGE)
+    ap.add_argument("--image", default=None)
     ap.add_argument("--toolchain-fs", default=None,
                     help="raw FFS2 toolchain volume mounted at /disk")
     ap.add_argument("--node-fs", default=None,
@@ -392,17 +421,9 @@ def main(argv: list[str]) -> int:
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     try:
-        if a.no_build or a.toolchain_fs:
-            if not os.path.exists(a.image):
-                raise Fail(f"missing boot image {a.image}")
-            if a.toolchain_fs and not os.path.exists(a.toolchain_fs):
-                raise Fail(f"missing toolchain volume {a.toolchain_fs}")
-            if a.node_fs and not os.path.exists(a.node_fs):
-                raise Fail(f"missing Node volume {a.node_fs}")
-        else:
-            ensure_image(a.rebuild, a.image)
-        passed = run_gate(a.image, work, a.timeout, a.keep,
-                          a.toolchain_fs, a.node_fs, a.mem)
+        image, toolchain_fs, node_fs = prepare_images(a)
+        passed = run_gate(image, work, a.timeout, a.keep,
+                          toolchain_fs, node_fs, a.mem)
     except Fail as exc:
         print(f"TOOLCHAIN: FAIL: {exc}", flush=True)
         passed = False

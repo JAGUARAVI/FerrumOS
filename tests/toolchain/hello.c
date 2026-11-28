@@ -43,7 +43,8 @@ int main(int argc, char **argv)
 
     printf("C-OK argc=%d first=%s last=%s sum=%d buf=%s fn=%d\n",
            argc, xs[0].name, xs[n - 1].name, sum, buf, apply(triple, 14));
+    const int ok = (sum == 10 && strcmp(buf, "alpha-delta") == 0 &&
+                    apply(triple, 14) == 42);
     free(buf);
-    return (sum == 10 && strcmp(buf, "alpha-delta") == 0 &&
-            apply(triple, 14) == 42) ? 0 : 1;
+    return ok ? 0 : 1;
 }
