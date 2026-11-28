@@ -17,7 +17,7 @@
 //! The wire protocol, xdg-shell state machine, shm validation and CPU
 //! composite are the shared modules also used by the Linux-ABI build.
 //!
-//! Usage: wayland-native [--socket PATH] [--width N] [--height N]
+//! Usage: wayland-native [--socket PATH] [--width N] [--height N] [--uid N] [--gid N]
 
 #![no_std]
 #![no_main]
@@ -105,6 +105,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut width = 1024i32;
     let mut height = 768i32;
     let mut tiling = compositor::TilingConfig::default();
+    // Optional privilege drop for a compositor that only needs the evdev
+    // nodes.  The display manager currently starts the DRM compositor as root
+    // because devtmpfs DRM nodes are 0644; this flag is the path for a future
+    // devtmpfs ACL/udev policy.  A normal `gui` invocation passes neither
+    // flag.
+    let mut drop_uid = u32::MAX;
+    let mut drop_gid = u32::MAX;
 
     let mut i = 1usize;
     while i < argc {
@@ -141,6 +148,19 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             b"--tiling" => {
                 tiling.enabled = true;
             }
+            b"--uid" | b"--gid" => {
+                let flag = a;
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                let n = core::str::from_utf8(v).ok().and_then(|s| s.parse::<u32>().ok());
+                let Some(n) = n else {
+                    println!("wayland-native: invalid uid/gid");
+                    return 2;
+                };
+                if flag == b"--uid" { drop_uid = n; } else { drop_gid = n; }
+            }
             b"--tiling-gap" | b"--tiling-border" | b"--tiling-top" | b"--tiling-master" => {
                 let flag = a;
                 i += 1;
@@ -170,6 +190,28 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     if width < 64 || height < 64 || width > 4096 || height > 4096 {
         println!("wayland-native: invalid output size");
         return 2;
+    }
+
+    if drop_uid != u32::MAX && drop_uid != crate::getuid() {
+        let gid = if drop_gid != u32::MAX { drop_gid } else { drop_uid };
+        let mut req = crate::NativeCredV1::zeroed();
+        req.flags = crate::CRED_SET_UID
+            | crate::CRED_SET_GID
+            | crate::CRED_SET_GROUPS
+            | crate::CRED_SET_UMASK;
+        req.uid = drop_uid;
+        req.euid = drop_uid;
+        req.suid = drop_uid;
+        req.gid = gid;
+        req.egid = gid;
+        req.sgid = gid;
+        req.umask = 0o022;
+        req.ngroups = 0;
+        let rc = crate::cred_set(&req, 0);
+        logline!("WAYLAND-DROP uid={} gid={} rc={}", drop_uid, gid, rc);
+        if rc != 0 {
+            return 2;
+        }
     }
 
     let kms = match drm::Scanout::open() {

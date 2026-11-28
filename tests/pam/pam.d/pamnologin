@@ -1,0 +1,2 @@
+# pamnologin: account-only maintenance-lock policy.
+account required pam_nologin.so

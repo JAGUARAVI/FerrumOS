@@ -149,12 +149,49 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   prompt for interactive dash/BusyBox when `ENV=/etc/profile`.
 - Sessions and the kernel audit ring have bounded lifetime; process/thread
   credential rows and authorities are revoked on the last thread exit.
+- **Native libpam-compatible stack** (`/disk/lib/libpam.so.0`): `pam_start`,
+  `pam_end`, `pam_authenticate`, `pam_setcred`, `pam_acct_mgmt`,
+  `pam_open_session`, `pam_close_session`, `pam_chauthtok`, items,
+  conversation, `pam_get_user`, `pam_get_authtok`, `pam_strerror`,
+  `pam_getenv`/`pam_putenv` and fixed-message `pam_error`/`pam_info`.  Six
+  real native module DSOs (`pam_unix`, `pam_permit`, `pam_deny`,
+  `pam_limits`, `pam_env`, `pam_nologin`) are DT_NEEDED dependencies selected
+  by `/disk/etc/pam.d/<service>` (or `/etc/pam.d`); the parser supports
+  `auth`/`account`/`password`/`session`, `required`/`requisite`/`sufficient`/
+  `optional`, `include` and module arguments.  `pam_unix` uses the same
+  Argon2id shadow database and strict nine-field parser as native
+  `login`/`su`/`passwd`; `pam_nologin` checks the target account, so a root
+  greeter cannot bypass the maintenance lock.  A real dynamically linked C
+  client (`/bin/pamtest`) exercises the API, including a password change.
+  There is no `dlopen`: the module set is fixed and loaded by the native
+  dynamic loader, not discovered by name at runtime.
+- **Graphical display manager M1** (`/bin/dm`, `/bin/greeter`,
+  `/bin/ferrum-session`, `/bin/dm-auth`): an opt-in boot service
+  (`/disk/etc/ferrum/dm.enabled` or the `dm` shell command) starts one
+  Wayland compositor, an unprivileged greeter (uid 999) with account list,
+  masked password field, session selector and error text, and a short-lived
+  PAM session worker.  On success dm creates a kernel session, registers it
+  with `org.freedesktop.login1` (`loginctl` shows it), forks a leader, applies
+  the account uid/gid/groups/Principal, and execs `ferrum-session` as the
+  user; the native desktop runs as uid 1000 in the same compositor.  Meta+Q
+  ends the desktop, releases the logind session and returns to a fresh
+  greeter.  The compositor itself still runs as root because devtmpfs DRM
+  nodes are 0644 in this kernel; the greeter and desktop are separate
+  unprivileged clients, but this is not GDM's per-session compositor
+  isolation.  `pam_limits` parses `limits.conf` and publishes
+  `PAM_LIMITS_*` in the PAM environment; the native ABI has no `setrlimit`,
+  so it reports `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.
+  The greeter has no lock screen, VT switching, X11, remote login, session
+  chooser beyond the native desktop and browser kiosk, or compositor
+  peer-credential sandbox.
 
 **Absent or incomplete**
 
-- No libpam ABI, `dlopen`, `.so` modules, `pam_exec` or Linux PAM client
-  compatibility.  The in-tree `pam.rs` parser/evaluator is host-tested data,
-  not a guest PAM stack; login/su/passwd call shadow directly.
+- No `dlopen`, arbitrary `.so` module discovery, `pam_exec`, Linux PAM
+  binary/module compatibility, `pam_getenvlist` allocation, variadic
+  `pam_prompt`, PAM conversation-response `free(3)` contract, or
+  `/etc/pam.d` SELinux/`pam_systemd` modules.  A PAM conversation function
+  must keep response storage alive until `pam_end`.
 - No LSM (SELinux/AppArmor/TCC), user namespaces, file capabilities,
   `security.capability` exec, TPM/keychain, quotas, audit netlink or
   tamper-proof audit.  The audit ring/log is bounded kernel and userland
@@ -163,9 +200,10 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   tmp+rename and reports that FFS2 COW is the crash backstop, not a proven
   power-loss durability path.  COW snapshots can retain old hashes; no secure
   erase claim.
-- The serial console still starts as an unauthenticated root shell.  `login`
-  is explicit and tested on a PTY, but it is not the only console path and no
-  multi-tenant isolation is claimed.
+- The serial console still starts as an unauthenticated root shell by
+  default.  The graphical DM is opt-in; `login` is explicit and tested on a
+  PTY.  The kernel shell is not a login boundary and no multi-tenant
+  isolation is claimed.
 - `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` are general VFS bypasses only for
   the live thread set; synthetic credential views (e.g. `access(2)` real uid)
   deliberately fall back to the classic fsuid/euid model.  Many other kernel

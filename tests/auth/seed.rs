@@ -13,7 +13,8 @@
 //   etc/group    0644 root:root
 //   etc/shadow   0600 root:root (Argon2id v19, m=31 MiB, t=3, p=1)
 //   etc/hostname 0644 root:root
-//   etc/pam.d/{login,su,passwd} 0644 (data for the static evaluator only)
+//   etc/pam.d/{login,su,passwd,ferrum-dm,pamtest,...} 0644
+//   etc/security/limits.conf, etc/environment 0644
 
 #[path = "../../user/auth/mod.rs"]
 mod auth;
@@ -107,15 +108,34 @@ fn main() {
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 3] = [
+    let pam: [(&str, &str); 8] = [
         ("login", include_str!("pam.d/login")),
         ("su", include_str!("pam.d/su")),
         ("passwd", include_str!("pam.d/passwd")),
+        ("ferrum-dm", include_str!("../pam/pam.d/ferrum-dm")),
+        ("pamtest", include_str!("../pam/pam.d/pamtest")),
+        ("pamdeny", include_str!("../pam/pam.d/pamdeny")),
+        ("pampermit", include_str!("../pam/pam.d/pampermit")),
+        ("pamnologin", include_str!("../pam/pam.d/pamnologin")),
     ];
     for (name, data) in pam {
         let p = etc.join("pam.d").join(name);
         if let Err(e) = write_mode(&p, data.as_bytes(), 0o644) {
             eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+    let security = etc.join("security");
+    if let Err(e) = fs::create_dir_all(&security) {
+        eprintln!("auth-seed: {}: {e}", security.display());
+        process::exit(1);
+    }
+    for (path, data) in [
+        (security.join("limits.conf"), include_str!("../pam/limits.conf")),
+        (etc.join("environment"), include_str!("../pam/environment")),
+    ] {
+        if let Err(e) = write_mode(&path, data.as_bytes(), 0o644) {
+            eprintln!("auth-seed: {}: {e}", path.display());
             process::exit(1);
         }
     }

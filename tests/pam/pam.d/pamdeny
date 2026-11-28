@@ -1,0 +1,2 @@
+# pamdeny: the unconditional denial module in the auth stack.
+auth required pam_deny.so

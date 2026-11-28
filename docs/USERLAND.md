@@ -77,6 +77,8 @@ Core utilities:
 | `su [user]` | setuid `/disk/bin/su`; authenticates the target unless a real-root caller, keeps the login Principal, resets the environment |
 | `passwd [user]` | setuid `/disk/bin/passwd`; old-password check for non-root, root reset, fresh CSPRNG salt, Argon2id PHC update through `shadow.tmp`+rename |
 | `authpty` | test probe: drives login/su/passwd and native+POSIX prompts on a real PTY |
+| `dm`, `greeter`, `ferrum-session`, `dm-auth` | `/disk/bin` | graphical display manager: opt-in boot service, unprivileged greeter, short-lived PAM worker, kernel/logind session, native desktop and logout-to-greeter |
+| `libpam.so.0` + six modules | `/disk/lib` | native libpam-compatible API and `pam_unix`/`permit`/`deny`/`limits`/`env`/`nologin` DSOs; see [SECURITY.md](SECURITY.md) |
 
 Evidence: `tests/vfs_tools/run.sh` boots a disposable BIOS image, creates an
 FFS2 file, runs `chmod 600` and `chown 1000:1000`, verifies `/bin/stat` reports
@@ -91,7 +93,7 @@ Services and larger tools:
 |---|---|---|
 | `pkg` | initrd | local `.fpkg` install/list/info/verify/check/remove |
 | `svcd`, `svc` | initrd | service supervisor and control CLI |
-| `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI |
+| `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI; the DM registers its sessions here |
 | `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
 | `desktop` | initrd | legacy framebuffer desktop; `gui` starts `/bin/desktop` |
 | `ferrum-desktop` | `/disk/bin/ferrum-desktop` | native Wayland toolkit/shell client on the shipped compositor |

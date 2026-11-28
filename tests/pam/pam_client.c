@@ -1,0 +1,339 @@
+/*
+ * pam_client.c: a real libpam client for the native FerrumOS ABI.
+ *
+ * It is dynamically linked against /disk/lib/libpam.so.0 and calls the
+ * ordinary PAM entry points.  It is not a shell wrapper and it does not read
+ * /disk/etc/shadow itself; every decision comes back through the PAM API.
+ *
+ * Usage:
+ *   pamtest auth      SERVICE USER PASSWORD
+ *   pamtest bad       SERVICE USER PASSWORD
+ *   pamtest acct      SERVICE USER
+ *   pamtest session   SERVICE USER PASSWORD
+ *   pamtest chauthtok SERVICE USER OLD NEW
+ *   pamtest permit    SERVICE USER PASSWORD
+ *
+ * Exit 0 means the requested assertion passed; 1 means it failed; 2 means a
+ * usage or PAM-start error.  Serial markers are documented in
+ * tests/auth/pam_test.py.
+ */
+
+#include <security/pam_appl.h>
+
+typedef unsigned long u64;
+typedef long i64;
+
+static const char *g_user = "";
+static const char *g_pass = "";
+static const char *g_old = "";
+static const char *g_new = "";
+
+static long syscall3(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(n), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+static void sys_write(int fd, const void *buf, unsigned long len) {
+    syscall3(1, fd, (long)buf, (long)len);
+}
+
+static unsigned long c_len(const char *s) {
+    unsigned long n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void out(const char *s) { sys_write(1, s, c_len(s)); }
+
+static void out_int(long v) {
+    char b[32];
+    int i = 0;
+    unsigned long u;
+    if (v < 0) { out("-"); u = (unsigned long)(-v); } else { u = (unsigned long)v; }
+    if (u == 0) { out("0"); return; }
+    while (u && i < 30) { b[i++] = (char)('0' + (u % 10)); u /= 10; }
+    while (i > 0) sys_write(1, &b[--i], 1);
+}
+
+static int eq(const char *a, const char *b) {
+    unsigned long i = 0;
+    if (!a || !b) return a == b;
+    while (a[i] && b[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static int has(const char *hay, const char *needle) {
+    if (!hay || !needle) return 0;
+    unsigned long n = c_len(needle);
+    if (n == 0) return 1;
+    for (unsigned long i = 0; hay[i]; i++) {
+        unsigned long j = 0;
+        while (j < n && hay[i + j] && hay[i + j] == needle[j]) j++;
+        if (j == n) return 1;
+    }
+    return 0;
+}
+
+/* The conversation function is deliberately static-storage: native libpam
+ * copies each response before returning and has no libc free() contract. */
+static char resp_storage[8][256];
+static struct pam_response responses[8];
+
+static int conversation(int num_msg, const struct pam_message **msg,
+                        struct pam_response **resp, void *data) {
+    (void)data;
+    if (num_msg <= 0 || num_msg > 8 || !msg || !resp) return PAM_CONV_ERR;
+    for (int i = 0; i < num_msg; i++) {
+        const char *m = msg[i] && msg[i]->msg ? msg[i]->msg : "";
+        responses[i].resp = 0;
+        responses[i].resp_retcode = 0;
+        if (msg[i]->msg_style == PAM_ERROR_MSG) {
+            out("PAM-MSG-ERROR ");
+            out(m);
+            out("\n");
+            continue;
+        }
+        if (msg[i]->msg_style == PAM_TEXT_INFO) {
+            out("PAM-MSG-INFO ");
+            out(m);
+            out("\n");
+            continue;
+        }
+        const char *v = g_pass;
+        if (msg[i]->msg_style == PAM_PROMPT_ECHO_ON) {
+            v = g_user;
+        } else if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF) {
+            if (has(m, "Current")) v = g_old;
+            else if (has(m, "Retype")) v = g_new;
+            else if (has(m, "New")) v = g_new;
+            else v = g_pass;
+        } else {
+            return PAM_CONV_ERR;
+        }
+        unsigned long n = c_len(v);
+        if (n >= sizeof(resp_storage[0])) n = sizeof(resp_storage[0]) - 1;
+        for (unsigned long k = 0; k < n; k++) resp_storage[i][k] = v[k];
+        resp_storage[i][n] = 0;
+        responses[i].resp = resp_storage[i];
+    }
+    *resp = responses;
+    return PAM_SUCCESS;
+}
+
+static struct pam_conv conv = { conversation, 0 };
+
+static void print_env(pam_handle_t *pamh, const char *key) {
+    const char *v = pam_getenv(pamh, key);
+    if (!v) return;
+    out("PAMTEST-ENV ");
+    out(key);
+    out("=");
+    out(v);
+    out("\n");
+}
+
+static void print_item(pam_handle_t *pamh, int item, const char *name) {
+    const void *p = 0;
+    int rc = pam_get_item(pamh, item, &p);
+    out("PAMTEST-ITEM ");
+    out(name);
+    out(" rc=");
+    out_int(rc);
+    out(" value=");
+    if (p) out((const char *)p); else out("(null)");
+    out("\n");
+}
+
+static int do_auth(pam_handle_t *pamh, const char *mode) {
+    const char *u = 0;
+    int rc = pam_get_user(pamh, &u, "login: ");
+    out("PAMTEST-GET-USER rc=");
+    out_int(rc);
+    out(" user=");
+    out(u ? u : "(null)");
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+
+    rc = pam_authenticate(pamh, 0);
+    out("PAMTEST-AUTH rc=");
+    out_int(rc);
+    out(" str=");
+    out(pam_strerror(pamh, rc));
+    out("\n");
+    if (eq(mode, "bad")) {
+        if (rc == PAM_SUCCESS) {
+            out("PAMTEST-BAD-FAIL accepted a bad password\n");
+            return 1;
+        }
+        out("PAMTEST-AUTH-DENIED code=");
+        out_int(rc);
+        out("\n");
+        return 0;
+    }
+    if (rc != PAM_SUCCESS) return 1;
+
+    rc = pam_acct_mgmt(pamh, 0);
+    out("PAMTEST-ACCT rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+
+    rc = pam_setcred(pamh, PAM_ESTABLISH_CRED);
+    out("PAMTEST-SETCRED rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+
+    if (eq(mode, "session")) {
+        rc = pam_open_session(pamh, 0);
+        out("PAMTEST-SESSION-OPEN rc=");
+        out_int(rc);
+        out("\n");
+        if (rc != PAM_SUCCESS) return 1;
+        print_env(pamh, "LANG");
+        print_env(pamh, "PATH");
+        print_env(pamh, "PAM_LIMITS_NOFILE");
+        print_env(pamh, "PAM_LIMITS_NOFILE_HARD");
+        print_env(pamh, "PAM_LIMITS_ENFORCE");
+        rc = pam_close_session(pamh, 0);
+        out("PAMTEST-SESSION-CLOSE rc=");
+        out_int(rc);
+        out("\n");
+        if (rc != PAM_SUCCESS) return 1;
+    }
+    rc = pam_setcred(pamh, PAM_DELETE_CRED);
+    out("PAMTEST-SETCRED-DELETE rc=");
+    out_int(rc);
+    out("\n");
+    out("PAMTEST-AUTH-OK user=");
+    out(g_user);
+    out(" service=");
+    const void *svc = 0;
+    pam_get_item(pamh, PAM_SERVICE, &svc);
+    out(svc ? (const char *)svc : "?");
+    out("\n");
+    return 0;
+}
+
+static int do_chauthtok(pam_handle_t *pamh) {
+    int rc = pam_set_item(pamh, PAM_OLDAUTHTOK, g_old);
+    out("PAMTEST-SET-OLD rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+    rc = pam_chauthtok(pamh, 0);
+    out("PAMTEST-CHAUTHTOK rc=");
+    out_int(rc);
+    out(" str=");
+    out(pam_strerror(pamh, rc));
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+    out("PAMTEST-CHAUTHTOK-OK user=");
+    out(g_user);
+    out("\n");
+    return 0;
+}
+
+int pam_main(long argc, char **argv) {
+    if (argc < 4) {
+        out("usage: pamtest auth|bad|acct|session|chauthtok SERVICE USER [PASSWORD...]\n");
+        return 2;
+    }
+    const char *mode = argv[1];
+    const char *service = argv[2];
+    g_user = argv[3];
+    if (eq(mode, "chauthtok")) {
+        if (argc < 6) { out("pamtest: chauthtok needs OLD NEW\n"); return 2; }
+        g_old = argv[4];
+        g_new = argv[5];
+        g_pass = argv[4];
+    } else if (argc > 4) {
+        g_pass = argv[4];
+    }
+
+    out("PAMTEST-START mode=");
+    out(mode);
+    out(" service=");
+    out(service);
+    out(" user=");
+    out(g_user);
+    out("\n");
+
+    pam_handle_t *pamh = 0;
+    int rc = pam_start(service, g_user, &conv, &pamh);
+    out("PAMTEST-START-RC rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 2;
+
+    print_item(pamh, PAM_SERVICE, "service");
+    print_item(pamh, PAM_USER, "user");
+    print_item(pamh, PAM_TTY, "tty");
+    pam_set_item(pamh, PAM_TTY, "console");
+    pam_set_item(pamh, PAM_RHOST, "local");
+    pam_set_item(pamh, PAM_RUSER, "pamtest");
+    print_item(pamh, PAM_TTY, "tty-after-set");
+    print_item(pamh, PAM_RHOST, "rhost-after-set");
+
+    int code = 1;
+    if (eq(mode, "auth") || eq(mode, "bad") || eq(mode, "session")) {
+        code = do_auth(pamh, mode);
+    } else if (eq(mode, "chauthtok")) {
+        code = do_chauthtok(pamh);
+    } else if (eq(mode, "acct")) {
+        rc = pam_acct_mgmt(pamh, 0);
+        out("PAMTEST-ACCT rc=");
+        out_int(rc);
+        out(" str=");
+        out(pam_strerror(pamh, rc));
+        out("\n");
+        code = rc == PAM_SUCCESS ? 0 : 1;
+    } else {
+        out("pamtest: unknown mode\n");
+        code = 2;
+    }
+
+    int end = pam_end(pamh, rc);
+    out("PAMTEST-END rc=");
+    out_int(end);
+    out("\n");
+    out(code == 0 ? "PAMTEST-RESULT PASS\n" : "PAMTEST-RESULT FAIL\n");
+    return code;
+}
+
+__attribute__((naked, section(".text.start"))) void _start(void) {
+    __asm__ volatile(
+        "andq $-16, %rsp\n"
+        "call pam_main\n"
+        "movl %eax, %edi\n"
+        "movl $0, %eax\n"
+        "syscall\n");
+}
+
+/* Freestanding compiler helpers. */
+void *memcpy(void *dst, const void *src, unsigned long n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+void *memset(void *dst, int c, unsigned long n) {
+    unsigned char *d = (unsigned char *)dst;
+    for (unsigned long i = 0; i < n; i++) d[i] = (unsigned char)c;
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, unsigned long n) {
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+    for (unsigned long i = 0; i < n; i++) {
+        if (x[i] != y[i]) return (int)x[i] - (int)y[i];
+    }
+    return 0;
+}

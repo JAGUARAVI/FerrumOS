@@ -898,10 +898,15 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   toolkit shell, portal, IME, accessibility or multi-output.
 * No X11/XWayland, GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay,
   or GTK/Qt desktop session, portal, settings daemon or accessibility bus.
-* No display manager, session manager, logind handoff, autostart or per-user
-  runtime-directory setup. The compositor does not authenticate clients; the
-  AF_UNIX socket path is the only access boundary (no peer-credential policy
-  or sandbox).
+* The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
+  `dm-auth`) covers greeter -> PAM -> kernel session -> logind -> desktop ->
+  logout, with an opt-in `/disk/etc/ferrum/dm.enabled` boot service and the
+  `dm` shell command.  It is one seat/output and one shared compositor; the
+  greeter and desktop are separate unprivileged clients, but the compositor
+  itself still runs as root because devtmpfs DRM nodes are 0644.  There is no
+  lock screen, VT switching, X11, remote login, multi-session chooser or
+  compositor peer-credential sandbox.  The AF_UNIX socket path is the only
+  Wayland access boundary.
 * The shell is one process; its taskbar and workspaces manage only its own
   toplevels. Raise/restore are unmap/remap, not `xdg_activation`. The
   panel/dock are not layer-shell, so windows can cover them (no strut).
@@ -910,5 +915,48 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   blur or frame pacing. Firefox/Zen windows, WebKitGTK and X11 clients are not
   part of this desktop; see [COMPAT.md](COMPAT.md).
 
+## Display manager
+
+`/bin/dm` is a native display manager with the GDM/SDDM shape:
+
+1. dm (root) starts one `/bin/wayland-native` compositor and an
+   unprivileged `/bin/greeter` (uid 999) over an inherited AF_UNIX socketpair.
+   The greeter draws a full-output Ferrum Nocturne login card: account list,
+   masked password field, session selector (Ferrum Desktop / Ferrum Browser), Sign in
+   button and error text.  It never reads `/disk/etc/shadow`.
+2. A submit is hex-encoded on the inherited socketpair.  dm spawns
+   `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
+   31 MiB Argon2id work area lives in a fresh address space rather than in
+   the long-lived manager.  The `ferrum-dm` stack is
+   `pam_unix` + `pam_nologin` + `pam_limits` + `pam_env`.
+3. On success dm creates a kernel session, registers it with
+   `org.freedesktop.login1` (`loginctl list-sessions` shows the uid/seat),
+   forks a blocked leader, writes the real `XDG_SESSION_ID`, and the child
+   applies the account uid/gid/groups/Principal before exec'ing
+   `/bin/ferrum-session`.  The launcher supplies `XDG_RUNTIME_DIR`,
+   `XDG_SESSION_*`, `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM
+   environment, then execs `/bin/ferrum-desktop`.
+4. The desktop runs as the account uid in the same compositor.  Meta+Q exits;
+   dm reaps the session leader, releases the logind session and starts a
+   fresh greeter.
+
+Enable it on a writable image with either:
+
+```text
+mkdir /disk/etc/ferrum
+write /disk/etc/ferrum/dm.enabled 1
+```
+
+then reboot (or run `dm` from the serial shell for one session).  The default
+image leaves the flag absent, so the serial root shell remains the default
+recovery console.
+
+Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
+`tests/auth/pam_test.py`, `make test-dm`, `make test-pam`.  The QMP gate
+drives real key events (Tab, the password, Enter, Meta+Q), requires greeter
+and desktop pixels, `DM-AUTH-OK`, `DM-LOGIND-SESSION`, `loginctl` count=1
+then count=0, and a second greeter frame.  It is not a GDM/SDDM, PAM binary,
+X11, VT, lock-screen or physical-hardware claim.
+
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
