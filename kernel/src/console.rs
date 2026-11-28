@@ -824,7 +824,13 @@ impl Console {
                 crate::serial::write_byte(b'\r');
                 crate::serial::write_byte(b'\n');
             }
-            b'\r' | b'\t' | 0x08 | 0x20..=0x7e => crate::serial::write_byte(b),
+            // Pass UTF-8 continuation/lead bytes through to the serial
+            // console.  The VGA text path has no glyphs for them and ignores
+            // them, but a serial transcript must keep NTFS/FAT UTF-8 names
+            // intact instead of silently deleting the non-ASCII bytes.
+            b'\r' | b'\t' | 0x08 | 0x20..=0x7e | 0x80..=0xff => {
+                crate::serial::write_byte(b)
+            }
             _ => {}
         }
     }

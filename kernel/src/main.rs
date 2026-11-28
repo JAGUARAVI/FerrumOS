@@ -58,6 +58,7 @@ mod mouse;
 mod net;
 mod netdev;
 mod netif;
+mod ntfs;
 mod nvme;
 mod ahci;
 mod pci;

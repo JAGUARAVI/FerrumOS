@@ -490,6 +490,13 @@ The user's explicit steering for this repository:
   rollback/writable snapshots and kernel fsck repair remain incomplete.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
+- NTFS is read-only M1 (`kernel/src/ntfs.rs`, `make test-ntfs`): boot-sector
+  validation, MFT fixups/sequence numbers, `$ATTRIBUTE_LIST` extension
+  records, signed runlists with sparse runs and valid-data-length zeros,
+  `$INDEX_ROOT`/`INDX`/`$BITMAP` traversal and the `$UpCase` table.  A dirty
+  `$Volume` is mounted read-only with a named warning; there is no write
+  path, no `$LogFile` replay, no compression/encryption, no alternate data
+  streams, no 4Kn support and no physical-media claim.
 
 ## Filesystem and network quirks
 
