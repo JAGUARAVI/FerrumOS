@@ -32,9 +32,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
@@ -50,6 +52,7 @@ SANDBOX_STATUS_SRC = os.path.join(ROOT, "tests", "firefox", "sandbox_status.c")
 SANDBOX_STATUS = os.path.join(BUILD, "diskbin", "sandbox-status")
 PREFS = os.path.join(ROOT, "tests", "firefox", "window-prefs.js")
 PAGE = os.path.join(ROOT, "tests", "firefox", "window-page.html")
+NET_PAGE = os.path.join(ROOT, "tests", "firefox", "window-net.html")
 PROFILE_SRC = os.path.join(STAGE, "profile")
 PROFILE_COPY = os.path.join(BUILD, "firefox-window-profile")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
@@ -157,6 +160,7 @@ def extra_files(with_desktop: bool = False,
     for need, why in (
         (WAYLAND, "run make (builds build/diskbin/wayland)"),
         (PAGE, "tests/firefox/window-page.html"),
+        (NET_PAGE, "tests/firefox/window-net.html"),
         (XKB_KEYMAP, "tests/gtk/fixtures/us.xkb"),
         (SCHEMAS, "install libglib2.0-0 / glib2.0-dev"),
         (XKB_TREE, "install xkb-data"),
@@ -174,6 +178,8 @@ def extra_files(with_desktop: bool = False,
         (build_launcher(), "/bin/moz-launch"),
         (build_sandbox_status(), "/bin/sandbox-status"),
         (PAGE, "/window-page.html"),
+        # Network-gate fixture (served over HTTP/HTTPS; never a local file).
+        (NET_PAGE, "/window-net.html"),
         # Diagnostic-only no-text variant; harmless when unused.
         (os.path.join(ROOT, "tests", "firefox", "window-page-notext.html"),
          "/window-page-notext.html"),
@@ -208,7 +214,7 @@ def extra_files(with_desktop: bool = False,
     return unique
 
 
-def signature() -> dict:
+def signature(test_ca: str | None = None) -> dict:
     """Cheap-but-specific fingerprint of every input the image content uses."""
     require(os.path.join(BUILD, "kernel.bin"), "run make")
     require(os.path.join(BUNDLE, "firefox-bin"),
@@ -235,6 +241,7 @@ def signature() -> dict:
             sha256_file(os.environ["FERRUM_FIREFOX_WINDOW_EXTRA_PREFS"])
             if os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS") else ""),
         "window_page_sha256": sha256_file(PAGE),
+        "window_net_page_sha256": sha256_file(NET_PAGE),
         "window_page_dims_sha256": sha256_file(
             os.path.join(ROOT, "tests", "firefox", "window-page-dims.html")),
         "profile_user_js_sha256": sha256_file(
@@ -260,13 +267,52 @@ def signature() -> dict:
         "xkb_tree": tree_signature(XKB_TREE),
         "mime_tree": tree_signature(MIME_TREE),
         "gconv": tree_signature(GCONV_DIR),
+        **({"test_ca_sha256": sha256_file(test_ca)} if test_ca else {}),
     }
 
 
-def build_profile_copy() -> str:
+def import_test_ca(profile_root: str, ca_pem: str) -> None:
+    """Import a test CA into the copied profile's NSS DB with SSL trust.
+
+    The profile is opened by Firefox at `/disk/firefox-profile/default`; the
+    staging path only exists on the build host.  `certutil -A` rewrites the
+    NSS `configdir` back to the host path, so restore the guest path after the
+    import (the same ordering rule stage-profile.py documents).
+    """
+    certutil = shutil.which("certutil")
+    if not certutil:
+        raise Fail("certutil not found (install libnss3-tools)")
+    db = os.path.join(profile_root, "default")
+    with tempfile.NamedTemporaryFile("w", prefix="ff-ca-pw-", delete=False) as pw:
+        pw.write("")
+        pw_path = pw.name
+    try:
+        r = subprocess.run(
+            [certutil, "-A", "-d", f"sql:{db}", "-n", "Ferrum Test CA",
+             "-t", "C,,", "-i", ca_pem, "-f", pw_path],
+            capture_output=True, text=True)
+    finally:
+        os.unlink(pw_path)
+    if r.returncode != 0:
+        raise Fail(f"certutil could not import {ca_pem}: "
+                   f"{(r.stderr or r.stdout).strip()}")
+    pkcs11 = os.path.join(db, "pkcs11.txt")
+    if os.path.isfile(pkcs11):
+        text = open(pkcs11, "r", encoding="utf-8", errors="replace").read()
+        text, changed = re.subn(r"configdir='[^']*'",
+                                "configdir='/disk/firefox-profile/default'", text)
+        if changed:
+            with open(pkcs11, "w") as f:
+                f.write(text)
+
+
+def build_profile_copy(test_ca: str | None = None) -> str:
     """Copy the staged profile and append the window user prefs.
 
     The copy is disposable; stage-profile.py output is never edited in place.
+    A network-gate run passes a generated CA certificate that is imported into
+    the copy's real NSS store with `C,,` SSL trust; verification is never
+    disabled.
     """
     require(PROFILE_SRC, "python3 compat/firefox/stage-profile.py")
     if os.path.isdir(PROFILE_COPY):
@@ -296,17 +342,20 @@ def build_profile_copy() -> str:
         f.write(body)
         if not body.endswith("\n"):
             f.write("\n")
+    if test_ca:
+        import_test_ca(PROFILE_COPY, test_ca)
     return PROFILE_COPY
 
 
 def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False,
                  with_desktop: bool = False,
-                 with_firefox_compositor: bool = True) -> str:
+                 with_firefox_compositor: bool = True,
+                 test_ca: str | None = None) -> str:
     require(os.path.join(BUNDLE, "firefox-bin"),
             "compat/firefox/fetch.sh downloads the pinned 87 MiB bundle")
     require(os.path.join(STAGE, "lib64", "ld-linux-x86-64.so.2"),
             "python3 compat/firefox/stage-libs.py")
-    sig = signature()
+    sig = signature(test_ca)
     sig["with_desktop"] = with_desktop
     sig["with_firefox_compositor"] = with_firefox_compositor
     stamp_path = out + ".stamp.json"
@@ -322,7 +371,7 @@ def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False,
 
     files = extra_files(with_desktop=with_desktop,
                         with_firefox_compositor=with_firefox_compositor)
-    profile = build_profile_copy()
+    profile = build_profile_copy(test_ca=test_ca)
     cmd = [sys.executable, MAKE_IMAGE, "--out", out,
            "--profile", profile]
     for src, guest in files:

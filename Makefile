@@ -147,7 +147,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
 
 # ---- primary targets -----------------------------------------------------
@@ -1354,6 +1354,30 @@ test-firefox-window-page: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(ST
 	    --timeout "$${FIREFOX_WINDOW_PAGE_TIMEOUT:-1800}" \
 	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
 	    --evidence-dir "$${FIREFOX_WINDOW_PAGE_EVIDENCE:-}"
+
+# Network window gate: the same real Firefox/Wayland toplevel loads a page
+# over the network.  Stage 1 follows an HTTP 302 to a trusted HTTPS URL (the
+# gate's test CA is imported into the disposable profile with `C,,` SSL trust)
+# and requires the exact final URL in the xdg_toplevel title plus the fixture
+# pixels.  Stage 2 points at a second HTTPS listener whose self-signed
+# certificate is not trusted and requires a failed handshake, no HTTP request
+# on that listener, and no fixture pixels in the QMP frame.  Verification is
+# never disabled and there is no plaintext fallback.  The host server log is
+# part of the evidence.  BIOS-only.
+test-firefox-window-net: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland network window (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 network window gate (q35, QMP, HTTP->HTTPS + TLS failure)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window-net \
+	    --timeout "$${FIREFOX_WINDOW_NET_TIMEOUT:-1800}" \
+	    --net-image "$${FIREFOX_WINDOW_NET_IMAGE:-build/firefox-window-net-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_NET_EVIDENCE:-}"
 
 # Experimental, not part of the OS image: a pinned upstream Blitz build that
 # parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and
