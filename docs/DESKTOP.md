@@ -933,8 +933,11 @@ existing AF_UNIX/`SO_PEERCRED` support.
   toolkit shell, portal, IME, accessibility or multi-output.
 * X11 is the bounded Xwayland M1 above: no Xorg/Xvfb/Xephyr, XWM property
   bridge, GLX/EGL/GBM/DRI3, XTEST, multi-screen or X11 desktop session.
-  GNOME, KDE, Xfce, Hyprland, Sway, Weston, wlroots/smithay, or GTK/Qt
-  desktop session, portal, settings daemon or accessibility bus are absent.
+  There is no first-party GNOME, KDE, Xfce, Hyprland, Sway, Weston,
+  wlroots/smithay or GTK/Qt desktop shell, portal, settings daemon or
+  accessibility bus.  The display-manager gate installs third-party
+  Sway/Weston/GTK session payloads as `.fpkg` files to prove the installed
+  session path; that is integration evidence, not parity with those desktops.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
   installed session -> logout, with an opt-in
@@ -996,10 +999,11 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/desktop/sddm_test.py`, `tests/desktop/dm_image.py`,
-`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-sddm`,
-`make test-pam`.  `make test-dm` drives the native desktop path.  The
-SDDM-class gate was run on 2026-11-28 as:
+`tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
+`tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
+`make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.  `make test-dm`
+drives the native desktop path.  The SDDM-class gate was run on
+2026-11-28 as:
 
 ```text
 python3 tests/desktop/sddm_test.py --keep
@@ -1024,15 +1028,43 @@ checks the red/yellow/white scanout pixels programmatically.
 The gate requires a real Sway 1.9 + GTK3 client, QMP pointer/keyboard
 markers inside that client, `loginctl` count=1, then the session's `q`
 logout, `SESSION-DONE`, `loginctl` count=0, and a second painted greeter.
-`make test-dm` (native desktop) also passed on the same tree.  It is not
-GDM/SDDM source or binary compatibility, a VT/lock-screen
+`make test-dm` (native desktop) also passed on the same tree.  The X11
+gate selects the installed `ferrum-x11` xsession through the same greeter,
+PAM and logind path; its serial records `SESSION-START id=ferrum-x11 ...
+type=x11`, `SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0`,
+`X11-LAUNCH mode=xwayland`, `X11-WM-READY`, `X11-PROBE-READY`,
+`X11-PROBE-REPAINT-DONE`, QMP red/green/blue/white pixels, a QMP key that
+repaints the probe, `SESSION-CLIENT-EXIT pid=9 status=0`,
+`SESSION-DONE id=ferrum-x11 status=0` and `LOGINCTL-SESSIONS count=0`.
+It is not GDM/SDDM source or binary compatibility, a VT/lock-screen
 implementation, remote login, or physical-hardware validation, and the
 installed-session payload is extracted host-side for the gate
 (`make test-de` is the in-guest package-install gate).  The kernel
 `ftruncate`-after-`fchmod(fd, 0)` rule needed by wlroots' keymap shm file
 is covered by `tests/linux/fileabi_probe.c`
 (`FILEABI-OPEN-FTRUNCATE-OK`); the DM session cannot receive keyboard
-input without it.
+input without it.  The X11 gate also exposed a teardown bug: the native
+session launcher blocked in `wait(pid)` for the Linux-ABI Xwayland/X11 WM
+children after the client exited.  It now sends the termination signals
+and proceeds without a blocking wait, so `SESSION-DONE` and the logind
+release are reached.  Native `SYS_KILL` still targets one Linux task (the
+group leader); atomically terminating every sibling Linux thread remains
+a kernel gap, not a claim made here.
+
+The stock Ubuntu 24.04 SDDM 0.20/Qt 5.15.13 binaries were also staged and
+probed, and do **not** replace `/bin/dm`.  `sddm --example-config` loads Qt5
+and prints the complete 0.20 config, so the binaries are real; the greeter
+then fails before any login because the Qt Wayland platform plugin is found
+but cannot initialize (`qt.qpa.plugin: Could not load the Qt platform plugin
+"wayland" ...`), and the daemon's greeter socket connect reports ECONNREFUSED.
+The exact staged closure, commands, loader/mmap output and non-claims are in
+`tests/desktop/README-sddm-stock.txt`.  Even with the plugin fixed, SDDM
+cannot use Ferrum's native-ABI `libpam.so.0` from its Linux-ABI
+`sddm-helper`, and it expects systemd-logind session methods, a system D-Bus
+service manager, `/dev/tty*` VT control and an Xorg/VT display server.
+Ferrum has a bounded logind façade for the native DM and rootless Xwayland,
+not systemd's implementation or VT ownership.  No stock-SDDM login, greeter
+screenshot, systemd, VT or Xorg parity is claimed.
 
 ## Captures
 QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

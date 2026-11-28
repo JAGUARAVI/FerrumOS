@@ -182,6 +182,9 @@ def make_image(work: str) -> tuple[str, str]:
     # descriptor and starts the nested compositor.  Package payloads carry the
     # Sway/GTK closure and the sway/ferrum-gtk descriptors.
     files += package_files(work)
+    # The ferrum-session package also carries a packaged /bin/session; put the
+    # freshly built launcher last so the gate exercises the current binary.
+    files.append((os.path.join(BUILD, "user", "session.elf"), "/bin/session"))
     flag = os.path.join(work, "dm.enabled")
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
@@ -397,7 +400,11 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit_start, 900)
         expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=sway", submit_start, 120)
         expect(s, b"DM-LOGIND-SESSION", submit_start, 120)
-        expect(s, b"FERRUM-SESSION-EXEC session=sway", submit_start, 300)
+        # The launcher's FERRUM-SESSION-EXEC line and the nested compositor's
+        # WAYLAND-* lines share the serial console; the descriptor/name can be
+        # interleaved.  Require the marker, then the session's own start line
+        # (which proves the selected id) instead of one contiguous string.
+        expect(s, b"FERRUM-SESSION-EXEC", submit_start, 300)
         expect(s, b"SESSION-START id=sway", submit_start, 300)
         expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit_start, 900)
         expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit_start, 900)
