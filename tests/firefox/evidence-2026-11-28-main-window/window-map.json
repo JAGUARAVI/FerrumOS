@@ -1,0 +1,239 @@
+{
+ "bindings": {
+  "wl_compositor": [
+   3,
+   4,
+   3,
+   3
+  ],
+  "wl_output": [
+   2,
+   3,
+   2,
+   2
+  ],
+  "wl_seat": [
+   5,
+   5,
+   5,
+   5
+  ],
+  "wl_shm": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "xdg_wm_base": [
+   5,
+   5,
+   5
+  ]
+ },
+ "boot_image": "/dev/shm/ferrum-ff-window-fopy6afh/disk.img",
+ "boot_image_sha256": "bdd98c5fbe095e049973167e154541264c98cd74649693371fd1fae1d222a37d",
+ "content_pids_seen": [
+  {
+   "first_t": null,
+   "lines": 1,
+   "name": "Web Content",
+   "names": [
+    "Web Content"
+   ],
+   "pid": 8,
+   "tgid": 8
+  }
+ ],
+ "content_sandbox_level": 3,
+ "expected": {
+  "compositor": "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0",
+  "content_sandbox_level": 3,
+  "firefox": "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default about:blank",
+  "headless_allowed": false,
+  "x11_fallback_allowed": false
+ },
+ "image": "/dev/shm/firefox-main.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "bdd98c5fbe095e049973167e154541264c98cd74649693371fd1fae1d222a37d",
+ "launcher_marker": "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset",
+ "lifecycle": {
+  "armed": false,
+  "census": [],
+  "execs": [],
+  "exits": [],
+  "forks": [],
+  "kills": [],
+  "others": [],
+  "reaps": [],
+  "renames": [],
+  "signals": [],
+  "spawns": []
+ },
+ "lifecycle_summary": [],
+ "log": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-window-bios.log",
+ "log_bytes": 180498,
+ "log_sha256": "0883c110458336ace4e352edd25f547dbf226cc8107c7317c53943deb95b13dc",
+ "mode": "bios",
+ "moz_launch_pid": 3,
+ "pixels": {
+  "chrome_band": [
+   48,
+   198
+  ],
+  "chrome_nonwhite_pct": 19.52,
+  "content_band": [
+   348,
+   800
+  ],
+  "content_near_white_pct": 97.94,
+  "outside_nonwhite_pct": 100.0,
+  "outside_pixels": 73472,
+  "ppm": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-window-bios.ppm",
+  "rect": [
+   16,
+   48,
+   1332,
+   804
+  ],
+  "scanout": [
+   1280,
+   800
+  ],
+  "visible": [
+   16,
+   48,
+   1264,
+   752
+  ],
+  "whole_nonwhite_pct": 5.55
+ },
+ "places_sqlite_bytes": 1703936,
+ "places_staged": true,
+ "png": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-window-bios.png",
+ "png_bytes": 24662,
+ "png_sha256": "2da6f0c4bfcf07361ebe62fe57c627ec7d250af879ef08a400b939786f52edc2",
+ "profile_user_js_lines": 86,
+ "profile_user_js_marker": true,
+ "qemu_log_tail": "qemu-system-x86_64: -serial unix:/dev/shm/ferrum-firefox-c89_b41p/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/dev/shm/ferrum-firefox-c89_b41p/serial.sock,server=on\n",
+ "result": "PASS",
+ "sandbox": {
+  "broker_denials": [],
+  "content_processes": [
+   {
+    "name": "Web Content",
+    "no_new_privs": 1,
+    "nspid": "8",
+    "pid": 8,
+    "seccomp": 2,
+    "tgid": 8
+   }
+  ],
+  "env_marker": "MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset",
+  "log_lines": [
+   "[3] Sandbox: policy for /dev/null: 1 -> 7",
+   "[3] Sandbox: policy for /dev/dri/: 1 -> 39",
+   "[3] Sandbox: policy for /dev/dri: 1 -> 7",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/renderD128/dev: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/renderD128/uevent: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/renderD128: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices: 1 -> 3",
+   "[3] Sandbox: policy for /sys: 1 -> 3",
+   "[3] Sandbox: policy for /sys/dev/char/226:128: 1 -> 3",
+   "[3] Sandbox: policy for /sys/dev/char: 1 -> 3",
+   "[3] Sandbox: policy for /sys/dev: 1 -> 3",
+   "[3] Sandbox: policy for /sys: 3 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/card0/dev: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/card0/uevent: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char/card0: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual/char: 3 -> 3",
+   "[3] Sandbox: policy for /sys/devices/virtual: 3 -> 3",
+   "[3] Sandbox: policy for /sys/devices: 3 -> 3",
+   "[3] Sandbox: policy for /sys: 3 -> 3",
+   "[3] Sandbox: policy for /sys/dev/char/226:0: 1 -> 3",
+   "[3] Sandbox: policy for /sys/dev/char: 3 -> 3",
+   "[3] Sandbox: policy for /sys/dev: 3 -> 3",
+   "[3] Sandbox: policy for /sys: 3 -> 3",
+   "[3] Sandbox: policy for /etc/: 1 -> 35",
+   "[3] Sandbox: policy for /etc: 1 -> 3",
+   "[3] Sandbox: policy for /usr/share/: 1 -> 35",
+   "[3] Sandbox: policy for /usr/share: 1 -> 3",
+   "[3] Sandbox: policy for /dev/urandom: 1 -> 3",
+   "[3] Sandbox: policy for /dev/random: 1 -> 3",
+   "[3] Sandbox: policy for /proc/cpuinfo: 1 -> 3",
+   "[3] Sandbox: policy for /proc/meminfo: 1 -> 3",
+   "[3] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35",
+   "[3] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3",
+   "[3] Sandbox: policy for /etc/: 35 -> 35",
+   "[3] Sandbox: policy for /etc: 3 -> 3",
+   "[3] Sandbox: policy for /usr/share/: 35 -> 35",
+   "[3] Sandbox: policy for /usr/share: 3 -> 3",
+   "[3] Sandbox: policy for /usr: 1 -> 3",
+   "[3] Sandbox: Adding paths from /etc/ld.so.conf to policy.",
+   "[3] Sandbox: Parent path is /etc",
+   "[3] Sandbox: policy for /disk/firefox/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/firefox: 1 -> 3",
+   "[3] Sandbox: policy for /disk/lib/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/lib: 1 -> 3",
+   "[3] Sandbox: policy for /disk/lib64/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/lib64: 1 -> 3",
+   "[3] Sandbox: policy for /proc/modules: 1 -> 3",
+   "[3] Sandbox: policy for /tmp/config/: 1 -> 35",
+   "[3] Sandbox: policy for /tmp/config: 1 -> 3",
+   "[3] Sandbox: policy for /disk/etc/xdg/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/etc/xdg: 1 -> 3",
+   "[3] Sandbox: policy for /tmp/share/fonts/: 1 -> 35",
+   "[3] Sandbox: policy for /tmp/share/fonts: 1 -> 3",
+   "[3] Sandbox: policy for /disk/share/fonts/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/share/fonts: 1 -> 3",
+   "[3] Sandbox: policy for /usr/share/fonts/: 1 -> 35",
+   "[3] Sandbox: policy for /usr/share/fonts: 1 -> 3",
+   "[3] Sandbox: policy for /tmp/config/mozilla/: 1 -> 161",
+   "[3] Sandbox: policy for /tmp/config/mozilla: 1 -> 129",
+   "[3] Sandbox: policy for /disk/firefox/: 35 -> 35",
+   "[3] Sandbox: policy for /disk/firefox: 3 -> 3",
+   "[3] Sandbox: policy for /tmp/fc-cache/: 1 -> 39",
+   "[3] Sandbox: policy for /tmp/fc-cache: 1 -> 7",
+   "[3] Sandbox: policy for /tmp/cache/: 1 -> 39",
+   "[3] Sandbox: policy for /tmp/cache: 1 -> 7",
+   "[3] Sandbox: policy for /disk/fonts/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/fonts: 1 -> 3",
+   "[3] Sandbox: policy for /disk/etc/fonts/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/etc/fonts.conf: 1 -> 3",
+   "[3] Sandbox: policy for /tmp/fc-cache/: 39 -> 39",
+   "[3] Sandbox: policy for /tmp/fc-cache: 7 -> 7",
+   "[3] Sandbox: policy for /disk/window-page.html: 1 -> 3",
+   "[3] Sandbox: policy for /disk/firefox-profile/default/chrome/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/firefox-profile/default/chrome: 1 -> 3",
+   "[3] Sandbox: policy for /disk/firefox-profile/default/extensions/: 1 -> 35",
+   "[3] Sandbox: policy for /disk/firefox-profile/default/extensions: 1 -> 3",
+   "[3] Sandbox: policy for /proc/41/maps: 1 -> 3",
+   "[3] Sandbox: policy for /proc/41/stat: 1 -> 3"
+  ],
+  "logging": "MOZ_SANDBOX_LOGGING=1",
+  "sandboxed_tasks": 42
+ },
+ "sandbox_content_pids": [
+  8
+ ],
+ "sandbox_status": "gument 1 (MSB)\r\n455) if A == 0x0; then JMP 459 else JMP 456\r\n456) if A == 0xffffffff; then JMP 457 else JMP 475\r\n457) LOAD 24  // Argument 1 (LSB)\r\n458) if A & 0x80000000; then JMP 459 else JMP 475\r\n459) LOAD 24  // Argument 1 (LSB)\r\n460) A := A & 0xfff7f7ff\r\n461) if A == 0x1; then JMP 571 else JMP 462\r\n462) LOAD 28  // Argument 1 (MSB)\r\n463) if A == 0x0; then JMP 467 else JMP 464\r\n464) if A == 0xffffffff; then JMP 465 else JMP 475\r\n465) LOAD 24  // Argument 1 (LSB)\r\n466) if A & 0x80000000; then JMP 467 else JMP 475\r\n467) LOAD 24  // Argument 1 (LSB)\r\n468) A := A & 0xfff7f7ff\r\n469) if A == 0x5; then JMP 571 else JMP 470\r\n470) LOAD 28  // Argument 1 (MSB)\r\n471) if A == 0x0; then JMP 476 else JMP 472\r\n472) if A == 0xffffffff; then JMP 473 else JMP 475\r\n473) LOAD 24  // Argument 1 (LSB)\r\n474) if A & 0x80000000; then JMP 476 else JMP 475\r\n475) RET 0x30009  // Trap #9\r\n476) LOAD 24  // Argument 1 (LSB)\r\n477) A := A & 0xfff7f7ff\r\n478) if A == 0x2; then JMP 479 else JMP 572\r\n479) RET 0x30008  // Trap #8\r\n480) LOAD 36  // Argument 2 (MSB)\r\n481) if A == 0x0; then JMP 485 else JMP 482\r\n482) if A == 0xffffffff; then JMP 483 else JMP 541\r\n483) LOAD 32  // Argument 2 (LSB)\r\n484) if A & 0x80000000; then JMP 485 else JMP 541\r\n485) LOAD 32  // Argument 2 (LSB)\r\n486) JMP 493\r\n487) LOAD 44  // Argument 3 (MSB)\r\n488) if A == 0x0; then JMP 492 else JMP 489\r\n489) if A == 0xffffffff; then JMP 490 else JMP 564\r\n490) LOAD 40  // Argument 3 (LSB)\r\n491) if A & 0x80000000; then JMP 492 else JMP 564\r\n492) LOAD 40  // Argument 3 (LSB)\r\n493) if A & 0xbfffbe9d; then JMP 572 else JMP 571\r\n494) LOAD 36  // Argument 2 (MSB)\r\n495) if A == 0x0; then JMP 499 else JMP 496\r\n496) if A == 0xffffffff; then JMP 497 else JMP 541\r\n497) LOAD 32  // Argument 2 (LSB)\r\n498) if A & 0x80000000; then JMP 499 else JMP 541\r\n499) LOAD 32  // Argument 2 (LSB)\r\n500) if A == 0x4; then JMP 571 else JMP 501\r\n501) LOAD 36  // Argument 2 (MSB)\r\n502) if A == 0x0; then JMP 506 else JMP 503\r\n503) if A == 0xffffffff; then JMP 504 else JMP 541\r\n504) LOAD 32  // Argument 2 (LSB)\r\n505) if A & 0x80000000; then JMP 506 else JMP 541\r\n506) LOAD 32  // Argument 2 (LSB)\r\n507) if A == 0x8; then JMP 571 else JMP 508\r\n508) LOAD 36  // Argument 2 (MSB)\r\n509) if A == 0x0; then JMP 513 else JMP 510\r\n510) if A == 0xffffffff; then JMP 511 else JMP 541\r\n511) LOAD 32  // Argument 2 (LSB)\r\n512) if A & 0x80000000; then JMP 513 else JMP 541\r\n513) LOAD 32  // Argument 2 (LSB)\r\n514) if A == 0x66; then JMP 571 else JMP 515\r\n515) LOAD 36  // Argument 2 (MSB)\r\n516) if A == 0x0; then JMP 520 else JMP 517\r\n517) if A == 0xffffffff; then JMP 518 else JMP 541\r\n518) LOAD 32  // Argument 2 (LSB)\r\n519) if A & 0x80000000; then JMP 520 else JMP 541\r\n520) LOAD 32  // Argument 2 (LSB)\r\n521) if A == 0x67; then JMP 571 else JMP 522\r\n522) LOAD 36  // Argument 2 (MSB)\r\n523) if A == 0x0; then JMP 527 else JMP 524\r\n524) if A == 0xffffffff; then JMP 525 else JMP 541\r\n525) LOAD 32  // Argument 2 (LSB)\r\n526) if A & 0x80000000; then JMP 527 else JMP 541\r\n527) LOAD 32  // Argument 2 (LSB)\r\n528) if A == 0xe; then JMP 571 else JMP 529\r\n529) LOAD 36  // Argument 2 (MSB)\r\n530) if A == 0x0; then JMP 534 else JMP 531\r\n531) if A == 0xffffffff; then JMP 532 else JMP 541\r\n532) LOAD 32  // Argument 2 (LSB)\r\n533) if A & 0x80000000; then JMP 534 else JMP 541\r\n534) LOAD 32  // Argument 2 (LSB)\r\n535) if A == 0xf; then JMP 571 else JMP 536\r\n536) LOAD 36  // Argument 2 (MSB)\r\n537) if A == 0x0; then JMP 542 else JMP 538\r\n538) if A == 0xffffffff; then JMP 539 else JMP 541\r\n539) LOAD 32  // Argument 2 (LSB)\r\n540) if A & 0x80000000; then JMP 542 else JMP 541\r\n541) RET 0x30007  // Trap #7\r\n542) LOAD 32  // Argument 2 (LSB)\r\n543) if A == 0xc; then JMP 544 else JMP 572\r\n544) RET 0x50001  // errno = 1\r\n545) RET 0x30006  // Trap #6\r\n546) LOAD 28  // Argument 1 (MSB)\r\n547) if A == 0x0; then JMP 548 else JMP 550\r\n548) LOAD 24  // Argument 1 (LSB)\r\n549) if A == 0x5401; then JMP 558 else JMP 550\r\n550) LOAD 28  // Argument 1 (MSB)\r\n551) if A == 0x0; then JMP 552 else JMP 554\r\n552) LOAD 24  // Argument 1 (LSB)\r\n553) if A == 0x5413; then JMP 558 else JMP 554\r\n554) LOAD 28  // Argument 1 (MSB)\r\n555) if A == 0x0; then JMP 556 else JMP 572\r\n556) LOAD 24  // Argument 1 (LSB)\r\n557) if A == 0x802c542a; then JMP 558 else JMP 572\r\n558) RET 0x50019  // errno = 25\r\n559) LOAD 44  // Argument 3 (MSB)\r\n560) if A == 0x0; then JMP 565 else JMP 561\r\n561) if A == 0xffffffff; then JMP 562 else JMP 564\r\n562) LOAD 40  // Argument 3 (LSB)\r\n563) if A & 0x80000000; then JMP 565 else JMP 564\r\n564) RET 0x30005  // Trap #5\r\n565) LOAD 40  // Argument 3 (LSB)\r\n566) if A & 0xfc040000; then JMP 567 else JMP 571\r\n567) RET 0x50026  // errno = 38\r\n568) RET 0x30004  // Trap #4\r\n569) RET 0x30003  // Trap #3\r\n570) RET 0x30002  // Trap #2\r\n571) RET 0x7fff0000  // Allowed\r\n572) RET 0x30001  // Trap #1\r\nSANDBOX-PROC pid=13 tgid=46 name=Socket Thread seccomp=2 nnp=0 nspid=1172\r\nSANDBOX-PROC pid=26 tgid=61 name=IPC I/O Child seccomp=2 nnp=0 nspid=1167\r\nSANDBOX-PROC pid=30 tgid=46 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1134\r\nSANDBOX-PROC pid=33 tgid=46 name=IPC I/O Child seccomp=2 nnp=0 nspid=1135\r\nSANDBOX-PROC pid=46 tgid=46 name=Socket Process seccomp=2 nnp=1 nspid=46\r\nSANDBOX-PROC pid=58 tgid=61 name=ProfilerChild seccomp=2 nnp=1 nspid=1183\r\nSANDBOX-PROC pid=59 tgid=46 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1171\r\nSANDBOX-PROC pid=61 tgid=61 name=RDD Process seccomp=2 nnp=1 nspid=61\r\nSANDBOX-PROC pid=67 tgid=46 name=ProfilerChild seccomp=2 nnp=1 nspid=1177\r\nSANDBOX-PROC pid=77 tgid=61 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1147\r\nSANDBOX-PROC pid=41 tgid=41 name=WebExtensions seccomp=2 nnp=1 nspid=41\r\nSANDBOX-PROC pid=60 tgid=41 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1138\r\nSANDBOX-PROC pid=62 tgid=41 name=IPC I/O Child seccomp=2 nnp=0 nspid=1139\r\nSANDBOX-PROC pid=65 tgid=41 name=pool-spawner seccomp=2 nnp=0 nspid=1173\r\nSANDBOX-PROC pid=66 tgid=41 name=gmain seccomp=2 nnp=0 nspid=1174\r\nSANDBOX-PROC pid=71 tgid=41 name=HTML5 Parser seccomp=2 nnp=0 nspid=1204\r\nSANDBOX-PROC pid=75 tgid=41 name=JS Watchdog seccomp=2 nnp=0 nspid=1205\r\nSANDBOX-PROC pid=80 tgid=41 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1206\r\nSANDBOX-PROC pid=84 tgid=41 name=Socket Thread seccomp=2 nnp=0 nspid=1190\r\nSANDBOX-PROC pid=88 tgid=41 name=RemVidChild seccomp=2 nnp=0 nspid=1214\r\nSANDBOX-PROC pid=92 tgid=41 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1230\r\nSANDBOX-PROC pid=94 tgid=41 name=ImageIO seccomp=2 nnp=0 nspid=1220\r\nSANDBOX-PROC pid=99 tgid=41 name=Worker Launcher seccomp=2 nnp=0 nspid=1221\r\nSANDBOX-PROC pid=100 tgid=41 name=Timer seccomp=2 nnp=0 nspid=1222\r\nSANDBOX-PROC pid=47 tgid=41 name=ProcessHangMon seccomp=2 nnp=1 nspid=1232\r\nSANDBOX-PROC pid=57 tgid=41 name=ProfilerChild seccomp=2 nnp=1 nspid=1233\r\nSANDBOX-PROC pid=5 tgid=8 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1242\r\nSANDBOX-PROC pid=8 tgid=8 name=Web Content seccomp=2 nnp=1 nspid=8\r\nSANDBOX-PROC pid=68 tgid=8 name=pool-spawner seccomp=2 nnp=0 nspid=1201\r\nSANDBOX-PROC pid=69 tgid=8 name=gmain seccomp=2 nnp=0 nspid=1202\r\nSANDBOX-PROC pid=74 tgid=8 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1234\r\nSANDBOX-PROC pid=81 tgid=8 name=AsyncSi~lThread seccomp=2 nnp=0 nspid=1187\r\nSANDBOX-PROC pid=83 tgid=8 name=IPC I/O Child seccomp=2 nnp=0 nspid=1189\r\nSANDBOX-PROC pid=93 tgid=8 name=HTML5 Parser seccomp=2 nnp=0 nspid=1219\r\nSANDBOX-PROC pid=95 tgid=8 name=Socket Thread seccomp=2 nnp=0 nspid=1208\r\nSANDBOX-PROC pid=103 tgid=8 name=JS Watchdog seccomp=2 nnp=0 nspid=1225\r\nSANDBOX-PROC pid=106 tgid=8 name=ImageIO seccomp=2 nnp=0 nspid=1239\r\nSANDBOX-PROC pid=108 tgid=8 name=RemVidChild seccomp=2 nnp=0 nspid=1238\r\nSANDBOX-PROC pid=109 tgid=8 name=Worker Launcher seccomp=2 nnp=0 nspid=1240\r\nSANDBOX-PROC pid=110 tgid=8 name=Timer seccomp=2 nnp=0 nspid=1241\r\nSANDBOX-PROC pid=111 tgid=8 name=ProcessHangMon seccomp=2 nnp=1 nspid=1243\r\nSANDBOX-PROC pid=112 tgid=8 name=ProfilerChild seccomp=2 nnp=1 nspid=1244\r\nSANDBOX-PROC count=42\r\n[90] Sandbox: using seccomp tsync\r\nlinux: pid 86 exited (0)\r\nferrum:/# ",
+ "screendump": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-window-bios.ppm",
+ "serial_excerpt_tail": "42,71 z=1 serial=68\r\nWAYLAND-RELEASE client=0 buffer=32 serial=68\r\nWAYLAND-FRAME n=52\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=69\r\nWAYLAND-RELEASE client=0 buffer=32 serial=69\r\nWAYLAND-FRAME n=53\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=70\r\nWAYLAND-RELEASE client=0 buffer=32 serial=70\r\nWAYLAND-FRAME n=54\r\n1795837406424\taddons.xpi\tERROR\tFailed to save addonStartup.json.lz4 data to disk: UnknownError: Could not write to `/disk/firefox-profile/default/addonStartup.json.lz4.tmp': failed to open file for writing (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=71\r\nWAYLAND-RELEASE client=0 buffer=32 serial=71\r\nWAYLAND-FRAME n=55\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=72\r\nWAYLAND-RELEASE client=0 buffer=32 serial=72\r\nWAYLAND-FRAME n=56\r\n1795837406619\taddons.xpi\tERROR\tSystem addon update list error Error: Failed downloading XML, status: 0, channelStatus: 2152398878, errorCode: 2, reason: error\r\nJavaScript error: , line 0: AbortError: A request was aborted, for example through a call to IDBTransaction.abort.\r\n1795837406670\tSessionStore\tERROR\tCould not write session state file at step write_recovery (NS_ERROR_FAILURE), isFinalWrite: false, consecutive failures: 1, attempts: 1, successes: 0, failures: 1: UnknownError: Could not write to `/disk/firefox-profile/default/sessionstore-backups/recovery.jsonlz4.tmp': failed to open file for writing (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=73\r\nWAYLAND-RELEASE client=0 buffer=32 serial=73\r\nWAYLAND-FRAME n=57\r\n1795837406845\taddons.xpi\tERROR\tFailed to clean updated system add-ons directories.: UnknownError: Could not remove `/disk/firefox-profile/default/features/.keep' (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=74\r\nWAYLAND-RELEASE client=0 buffer=32 serial=74\r\nWAYLAND-FRAME n=58\r\n1795837406959\tSessionStore.LogManager\tERROR\tFailed to copy log stream to file: UnknownError: Could not create directory `/disk/firefox-profile/default/sessionstore-logs' (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=75\r\nWAYLAND-RELEASE client=0 buffer=32 serial=75\r\nWAYLAND-FRAME n=59\r\n1795837407091\tSessionStore.LogManager\tERROR\tFailed to cleanup logs: NotFoundError: Could not get children of `/disk/firefox-profile/default/sessionstore-logs': directory does not exist (NS_ERROR_FILE_NOT_FOUND) No traceback available\r\n1795837407094\tSessionStore.LogManager\tERROR\tFailed to copy log stream to file: UnknownError: Could not create directory `/disk/firefox-profile/default/sessionstore-logs' (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=76\r\nWAYLAND-RELEASE client=0 buffer=32 serial=76\r\nWAYLAND-FRAME n=60\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=77\r\nWAYLAND-RELEASE client=0 buffer=32 serial=77\r\nWAYLAND-FRAME n=61\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=78\r\nWAYLAND-RELEASE client=0 buffer=32 serial=78\r\nWAYLAND-FRAME n=62\r\n1795837407249\tSessionStore.LogManager\tERROR\tFailed to copy log stream to file: UnknownError: Could not create directory `/disk/firefox-profile/default/sessionstore-logs' (NS_ERROR_FAILURE) No traceback available\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1280x752 attach=0,0 pos=42,71 z=1 serial=79\r\nWAYLAND-RELEASE client=0 buffer=32 serial=79\r\nWAYLAND-FRAME n=63\r\n1795837407309\tSessionStore.LogManager\tERROR\tFailed to copy log stream to file: UnknownError: Could not create directory `/disk/firefox-profile/default/sessionstore-logs' (NS_ERROR_FAILURE) No traceback available\r\n",
+ "stage": "window",
+ "toplevel": {
+  "app_id": "firefox",
+  "client": 0,
+  "rect": [
+   16,
+   48,
+   1332,
+   804
+  ],
+  "surface": 43,
+  "title": "Mozilla Firefox",
+  "toplevel_id": 48,
+  "x": 16,
+  "y": 48
+ }
+}
