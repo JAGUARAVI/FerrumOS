@@ -1,0 +1,1 @@
+{"bad": 37249, "bad_cert": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-net-certs/bad.pem", "cert": "/tmp/ferrum-mmapfix-jag/repo/build/firefox-net-certs/server.pem", "event": "ready", "http": 35599, "https": 36409, "t": 1795844295.418}

@@ -576,18 +576,63 @@ Remaining bounds: a pointer array longer than 64 is still silently truncated
 at 64, and the 1 MiB total budget is below Linux's 2 MiB `ARG_MAX`. Those are
 deliberate bounded limits, not the old 512-byte per-string bug.
 
-### Non-claims
+### Network window gate (`window-net`, 2026-11-28)
+
+`make test-firefox-window-net` runs the same real Firefox/Wayland toplevel
+twice on a CA-bearing disposable image:
+
+1. **Redirect + trusted HTTPS.** The launch URL is
+   `http://10.0.2.2:<http-port>/redirect`; the host fixture server answers
+   `302 Location: https://10.0.2.2:<https-port>/window-net.html`.  The HTTPS
+   listener uses a server certificate signed by a generated test CA whose
+   `subjectAltName` is `IP:10.0.2.2,DNS:firefox.test`.  The CA is imported
+   into the profile copy's real NSS store with `certutil -A -t "C,,"`; TLS
+   verification is never disabled.  PASS requires the QMP page pixels and the
+   exact `xdg_toplevel` title `FERRUM-NET https://10.0.2.2:<https-port>/window-net.html`,
+   which the fixture sets from `location.href` only after the content process
+   loads and executes it.  The host log must contain the HTTP `302` and a
+   trusted HTTPS `GET ... 200`.
+2. **Untrusted TLS.** The launch URL points at a second HTTPS listener with a
+   self-signed certificate that is not in NSS.  PASS requires a failed TLS
+   handshake in the host log, **no HTTP request** on that listener (no
+   plaintext fallback), no `FERRUM-NET` title, and no fixture colour blocks in
+   the QMP frame.  The rendered frame is Firefox's certificate-error page; the
+   gate does not OCR its text.
+
+Commands:
+
+```sh
+make test-firefox-window-net
+# focused, with KVM on a host that has /dev/kvm:
+FERRUM_FIREFOX_ACCEL=kvm make test-firefox-window-net
+```
+
+The CA and server keys are generated under `build/firefox-net-certs/` (never
+committed); the image stamp includes the CA hash, so a changed CA rebuilds the
+image.  The combined report is `build/firefox-window-net-bios.json`, with the
+per-stage serial/JSON/PNG files under `build/` and the fixture server's JSONL
+log at `build/firefox-net-server.jsonl`.
+
+Non-claims: this proves Firefox's NSS trust path and certificate rejection
+for the two test certificates, not the public Web PKI, EV/CT, OCSP/CRL,
+HTTP/2/HTTP/3, redirects beyond one 302, proxy/PAC, HSTS, or a general
+network-stack audit.  The error page is proven by the failed handshake and
+the absence of the fixture, not by reading its text.
+
+
 
 The `window` stage proves only that the real Firefox binary creates a Wayland
 connection, binds the required globals, maps a blank `about:blank`
 xdg_toplevel, commits software `wl_shm` buffers, and that the compositor scans
 it out.  The `window-page` stage additionally proves that the same process
 renders the local `file:///disk/window-page.html` fixture inside that toplevel
-with the expected block colours, white band and text pixels.  Neither stage
-proves a network/HTTP(S) page, TLS/certificate trust, NSS use, input/scroll,
-IME, clipboard, DnD, accessibility, GPU/EGL/GBM/dmabuf, resize, X11/XWayland,
-UEFI, a GNOME/KDE/Hyprland desktop, or physical-hardware behavior.  All guest
-evidence is QEMU TCG.
+with the expected block colours, white band and text pixels.  The `window-net`
+stage proves the same fixture over a real host HTTP/HTTPS pair, including one
+redirect, a test-CA-trusted HTTPS load and an untrusted-certificate rejection.
+None of these stages proves input/scroll, IME, clipboard, DnD, accessibility,
+GPU/EGL/GBM/dmabuf, resize, X11/XWayland, UEFI, a GNOME/KDE/Hyprland desktop,
+the public Web PKI or physical-hardware behavior.  All guest evidence is QEMU
+TCG/KVM on the test host.
 
 ## Stages and PASS rules
 
@@ -601,6 +646,7 @@ evidence is QEMU TCG.
 | headless page | `--screenshot /disk/ff-page.png file:///disk/firefox-test.html` | real PNG decodes and contains non-background red/green/blue paint |
 | window | non-headless Firefox on the shipped Wayland compositor, `about:blank` | full `WAYLAND-*` marker set, `xdg_toplevel` titled Mozilla Firefox/app_id firefox, QMP toplevel pixels (near-white content + non-white chrome), no headless/X11/shm/crash marker; see the M1 section above |
 | window-page | the same non-headless path at `file:///disk/window-page.html` | everything the `window` stage requires at the protocol level, plus QMP proof of large red/green/blue page blocks, a white band and dark text pixels inside the visible toplevel; no headless/X11/shm/crash marker |
+| window-net | non-headless Firefox on the shipped Wayland compositor at `http://10.0.2.2:<port>/redirect` (302 to trusted HTTPS) and at an untrusted HTTPS URL | redirect: QMP page pixels plus the exact `FERRUM-NET https://...` toplevel title, host log 302 + HTTPS 200; TLS failure: failed handshake, no HTTP request on the rejected listener, no fixture title/pixels; see the network section |
 
 `about:blank` is white by definition.  A white image is evidence that the
 screenshot pipeline wrote a PNG, not evidence that a website rendered.  The

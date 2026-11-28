@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Ferrum Network Window Page</title>
+<style>
+  /* Network gate fixture.  It is deliberately the same viewport-relative
+     layout as window-page.html so the QMP checker exercises the same large
+     colour blocks and text band; only the title and the URL differ. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ffffff;
+    color: #000000;
+  }
+  body { font-family: "DejaVu Sans", sans-serif; }
+  #band {
+    height: 30vh;
+    background: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #band h1 {
+    margin: 0;
+    padding: 0;
+    color: #000000;
+    font-size: 44px;
+    line-height: 1;
+    letter-spacing: 1px;
+    font-weight: bold;
+    white-space: nowrap;
+  }
+  #blocks {
+    height: 70vh;
+    display: flex;
+  }
+  #blocks div { flex: 1 1 0; }
+  #red   { background: #d00000; }
+  #green { background: #00a000; }
+  #blue  { background: #0000d0; }
+</style>
+</head>
+<body>
+<div id="band"><h1>FERRUM NETWORK WINDOW PAGE</h1></div>
+<div id="blocks">
+  <div id="red"></div>
+  <div id="green"></div>
+  <div id="blue"></div>
+</div>
+<script>
+  /* The toplevel title is the network proof: it carries the exact URL the
+     content process loaded, so a gate cannot pass on a cached/local page. */
+  document.title = "FERRUM-NET " + location.href;
+</script>
+</body>
+</html>

@@ -94,6 +94,11 @@ if os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1":
 if os.environ.get("FERRUM_FIREFOX_PAGE_DIMS") == "1":
     WINDOW_PAGE_URL = "file:///disk/window-page-dims.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
+NET_SERVER = os.path.join(ROOT, "tests", "firefox", "window_net_server.py")
+NET_CERT_DIR = os.path.join(BUILD, "firefox-net-certs")
+NET_TITLE_PREFIX = "FERRUM-NET "
+NET_FIXTURE = "window-net.html"
+NET_IMAGE = os.path.join(BUILD, "firefox-window-net-bios.img")
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 import wayland_test as w  # noqa: E402
@@ -472,7 +477,8 @@ def extract_guest(image: str, guest: str, outdir: str) -> str | None:
 # ---- QEMU -----------------------------------------------------------------
 class Qemu:
     def __init__(self, image: str, mode: str = "bios", memory: int = 2048,
-                 window: bool = False, nic: str = "none"):
+                 window: bool = False, nic: str = "none",
+                 snapshot: bool = False):
         self.dir = tempfile.mkdtemp(prefix="ferrum-firefox-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.mon = os.path.join(self.dir, "monitor.sock")
@@ -483,7 +489,9 @@ class Qemu:
         self.memory = memory
         self.window = window
         self.nic = nic
+        self.snapshot = snapshot
         self.proc = None
+        self.cmd: list[str] = []
         self.ser = None
         self.vars = None
         self.qmp = None
@@ -526,7 +534,13 @@ class Qemu:
                 "-qmp", f"unix:{self.qmp_sock},server=on,wait=off",
                 "-drive", f"file={self.image},format=raw,if=ide",
             ]
+            if self.snapshot:
+                cmd.append("-snapshot")
+            if os.environ.get("FERRUM_FIREFOX_QEMU_DEBUG"):
+                cmd += ["-d", "int,cpu_reset,guest_errors",
+                        "-D", os.path.join(self.dir, "qemu-int.log")]
             qlog = open(self.qemu_log, "wb")
+            self.cmd = cmd
             self.proc = subprocess.Popen(
                 cmd, stdout=qlog, stderr=subprocess.STDOUT)
             qlog.close()
@@ -586,6 +600,7 @@ class Qemu:
                     "-trace", "enable=ide_sector_read",
                     "-trace", "enable=ide_ioport_write",
                     "-trace", f"file={trace}"]
+        self.cmd = cmd
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 45
@@ -636,6 +651,18 @@ class Qemu:
                 out = data[self.pos:stop]
                 self.pos = stop
                 return out
+            if self.proc is not None and self.proc.poll() is not None:
+                # Let the reader thread drain the final bytes, then fail
+                # immediately instead of sleeping until the harness timeout.
+                time.sleep(0.15)
+                with self.lock:
+                    data = bytes(self.buf)
+                out = data[self.pos:]
+                self.pos = len(data)
+                raise RuntimeError(
+                    f"QEMU exited with status {self.proc.returncode} while "
+                    f"waiting for {pattern!r}; serial tail:\n"
+                    + out[-6000:].decode("utf-8", "replace"))
             time.sleep(0.05)
         with self.lock:
             data = bytes(self.buf)
@@ -703,7 +730,8 @@ class Qemu:
                     self.ser.close()
                 except OSError:
                     pass
-            shutil.rmtree(self.dir, ignore_errors=True)
+            if os.environ.get("FERRUM_FIREFOX_KEEP_QEMU_DIR") != "1":
+                shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def run_case(q: Qemu, command: str, timeout: float) -> bytes:
@@ -2074,17 +2102,166 @@ def write_rgb_png(path: str, width: int, height: int, px: bytes) -> None:
         f.write(chunk(b"IEND", b""))
 
 
+def ensure_net_certs() -> dict:
+    """Create (or reuse) the gate's test CA and server certificates.
+
+    The CA is imported into the disposable profile's NSS store with `C,,` SSL
+    trust; the trusted server certificate is signed by it.  The BAD listener
+    uses a self-signed certificate with the same SAN that is deliberately not
+    imported.  Verification is never disabled.
+    """
+    os.makedirs(NET_CERT_DIR, exist_ok=True)
+    paths = {
+        "ca": os.path.join(NET_CERT_DIR, "ca.pem"),
+        "ca_key": os.path.join(NET_CERT_DIR, "ca.key"),
+        "cert": os.path.join(NET_CERT_DIR, "server.pem"),
+        "key": os.path.join(NET_CERT_DIR, "server.key"),
+        "bad_cert": os.path.join(NET_CERT_DIR, "bad.pem"),
+        "bad_key": os.path.join(NET_CERT_DIR, "bad.key"),
+    }
+
+    def fresh(path: str) -> bool:
+        if not os.path.isfile(path):
+            return False
+        r = subprocess.run(
+            ["openssl", "x509", "-checkend", "86400", "-noout", "-in", path],
+            capture_output=True, text=True)
+        return r.returncode == 0
+
+    if all(fresh(paths[k]) for k in ("ca", "cert", "bad_cert")):
+        return paths
+
+    for k in list(paths):
+        try:
+            os.unlink(paths[k])
+        except OSError:
+            pass
+    ext = os.path.join(NET_CERT_DIR, "server.ext")
+    csr = os.path.join(NET_CERT_DIR, "server.csr")
+    with open(ext, "w") as f:
+        f.write("basicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectAltName=IP:10.0.2.2,DNS:firefox.test\n")
+
+    def run(args: list[str]) -> None:
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail("openssl failed: " + " ".join(args) + "\n"
+                       + (r.stderr or r.stdout).strip())
+
+    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+         "-days", "30", "-nodes", "-keyout", paths["ca_key"],
+         "-out", paths["ca"], "-subj", "/CN=FerrumOS Window Net Test CA",
+         "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign"])
+    run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", paths["key"], "-out", csr,
+         "-subj", "/CN=10.0.2.2"])
+    run(["openssl", "x509", "-req", "-in", csr, "-CA", paths["ca"],
+         "-CAkey", paths["ca_key"], "-CAcreateserial", "-out", paths["cert"],
+         "-days", "30", "-sha256", "-extfile", ext])
+    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+         "-days", "30", "-nodes", "-keyout", paths["bad_key"],
+         "-out", paths["bad_cert"], "-subj", "/CN=10.0.2.2",
+         "-addext", "basicConstraints=critical,CA:FALSE",
+         "-addext", "keyUsage=critical,digitalSignature,keyEncipherment",
+         "-addext", "extendedKeyUsage=serverAuth",
+         "-addext", "subjectAltName=IP:10.0.2.2,DNS:firefox.test"])
+    run(["openssl", "verify", "-CAfile", paths["ca"], paths["cert"]])
+    return paths
+
+
+def start_net_server(certs: dict) -> tuple[subprocess.Popen, dict, str]:
+    """Start the three loopback listeners and return their actual ports."""
+    log_path = os.path.join(BUILD, "firefox-net-server.jsonl")
+    try:
+        os.unlink(log_path)
+    except OSError:
+        pass
+    proc = subprocess.Popen(
+        [sys.executable, NET_SERVER,
+         "--root", os.path.join(ROOT, "tests", "firefox"),
+         "--log", log_path,
+         "--cert", certs["cert"], "--key", certs["key"],
+         "--bad-cert", certs["bad_cert"], "--bad-key", certs["bad_key"]],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    import select
+    ready_line = ""
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        r, _, _ = select.select([proc.stdout], [], [], 0.5)
+        if not r:
+            if proc.poll() is not None:
+                break
+            continue
+        ready_line = proc.stdout.readline()
+        if ready_line.startswith("WINDOW-NET-READY "):
+            break
+        ready_line = ""
+    if not ready_line.startswith("WINDOW-NET-READY "):
+        err = ""
+        try:
+            err = proc.stderr.read() if proc.poll() is not None else ""
+        except Exception:
+            pass
+        proc.kill()
+        raise Fail("window-net: fixture server did not become ready"
+                   + (":\n" + err[-4000:] if err else ""))
+    ready = json.loads(ready_line[len("WINDOW-NET-READY "):])
+    return proc, ready, log_path
+
+
+def read_net_server_log(path: str) -> list[dict]:
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def window_title_seen(blob: bytes, top: dict) -> str | None:
+    """Latest `WAYLAND-TITLE` for the selected Firefox toplevel, if any."""
+    pat = (rb'WAYLAND-TITLE client=%d id=%d title="([^"]*)"'
+           % (top["client"], top["toplevel_id"]))
+    seen = None
+    for m in re.finditer(pat, blob):
+        seen = m.group(1).decode("utf-8", "replace")
+    return seen
+
+
 def run_window_stage(image: str, timeout: float,
                      evidence_dir: str | None = None,
-                     page: bool = False) -> tuple[bool, dict]:
+                     page: bool = False,
+                     url: str | None = None,
+                     expected_title: str | None = None,
+                     net_mode: str | None = None,
+                     tag: str | None = None) -> tuple[bool, dict]:
     os.makedirs(BUILD, exist_ok=True)
-    stage = "window-page" if page else "window"
-    tag = "firefox-window-page-bios" if page else "firefox-window-bios"
+    page_url = url or WINDOW_PAGE_URL
+    if net_mode:
+        stage = f"window-net-{net_mode}"
+        tag = tag or f"firefox-window-net-{net_mode}-bios"
+    else:
+        stage = "window-page" if page else "window"
+        tag = tag or ("firefox-window-page-bios" if page
+                      else "firefox-window-bios")
     log_path = os.path.join(BUILD, tag + ".log")
     json_path = os.path.join(BUILD, tag + ".json")
     ppm_path = os.path.join(BUILD, tag + ".ppm")
     png_path = os.path.join(BUILD, tag + ".png")
-    launch_cmd = WINDOW_PAGE_LAUNCH_CMD if page else WINDOW_LAUNCH_CMD
+    if net_mode:
+        launch_cmd = window_launch_cmd(page_url)
+    else:
+        launch_cmd = WINDOW_PAGE_LAUNCH_CMD if page else WINDOW_LAUNCH_CMD
     report: dict = {
         "mode": "bios",
         "stage": stage,
@@ -2104,9 +2281,12 @@ def run_window_stage(image: str, timeout: float,
         report["tag"] = tag_note
     if page:
         report["expected"].update({
-            "url": WINDOW_PAGE_URL,
-            "nic": ("user,model=e1000"
-                    if not WINDOW_PAGE_URL.startswith("file://") else "none"),
+            "url": page_url,
+            "nic": (os.environ.get("FERRUM_FIREFOX_NET_NIC",
+                                   "user,model=virtio-net-pci")
+                    if net_mode else
+                    ("user,model=e1000"
+                     if not page_url.startswith("file://") else "none")),
             "blocks_rgb": {"red": list(WINDOW_PAGE_RED),
                            "green": list(WINDOW_PAGE_GREEN),
                            "blue": list(WINDOW_PAGE_BLUE)},
@@ -2115,22 +2295,43 @@ def run_window_stage(image: str, timeout: float,
             "band_text_pixels_min": WINDOW_PAGE_TEXT_MIN,
         })
     # Firefox writes caches/profile state.  Boot a sparse copy so the built
-    # image stays pristine and the recorded image hash is reproducible.
-    boot_dir = tempfile.mkdtemp(prefix="ferrum-ff-window-")
-    try:
-        boot_image = os.path.join(boot_dir, "disk.img")
-        sparse_copy(image, boot_image)
-        report["boot_image"] = boot_image
-        report["boot_image_sha256"] = file_sha256(boot_image)
-        if report["boot_image_sha256"] != report["image_sha256"]:
-            raise Fail("window: sparse copy of the boot image differs "
-                       "from the source")
-    except Exception:
-        shutil.rmtree(boot_dir, ignore_errors=True)
-        raise
-    q = Qemu(boot_image, mode="bios", memory=2048, window=True,
-             nic=("user,model=e1000" if page and "://" in WINDOW_PAGE_URL
-                  and not WINDOW_PAGE_URL.startswith("file://") else "none"))
+    # image stays pristine and the recorded image hash is reproducible.  A
+    # space-constrained diagnostic host may set FERRUM_FIREFOX_SNAPSHOT=1 to
+    # use QEMU's temporary overlay instead; the image hash assertion is
+    # unchanged and the gate default stays the copy.
+    use_snapshot = os.environ.get("FERRUM_FIREFOX_SNAPSHOT") == "1"
+    boot_dir = None if use_snapshot else tempfile.mkdtemp(
+        prefix="ferrum-ff-window-")
+    if use_snapshot:
+        boot_image = image
+        report["boot_image"] = image
+        report["boot_image_sha256"] = report["image_sha256"]
+        report["boot_overlay"] = "qemu -snapshot"
+    else:
+        try:
+            boot_image = os.path.join(boot_dir, "disk.img")
+            sparse_copy(image, boot_image)
+            report["boot_image"] = boot_image
+            report["boot_image_sha256"] = file_sha256(boot_image)
+            if report["boot_image_sha256"] != report["image_sha256"]:
+                raise Fail("window: sparse copy of the boot image differs "
+                           "from the source")
+        except Exception:
+            shutil.rmtree(boot_dir, ignore_errors=True)
+            raise
+    # 2048 MiB is the gate's shipped memory.  A lower value is a diagnostic
+    # knob for a memory-constrained host; it does not relax any assertion.
+    # The network stages default to modern virtio-net; the e1000 model is the
+    # historical path and can be selected with FERRUM_FIREFOX_NET_NIC for an
+    # A/B.  The page/sandbox proof is independent of the NIC model.
+    net_nic = os.environ.get("FERRUM_FIREFOX_NET_NIC",
+                             "user,model=virtio-net-pci")
+    q = Qemu(boot_image, mode="bios",
+             memory=int(os.environ.get("FERRUM_FIREFOX_MEMORY", "2048")),
+             window=True, snapshot=use_snapshot,
+             nic=(net_nic if net_mode else
+                  ("user,model=e1000" if page and "://" in page_url
+                   and not page_url.startswith("file://") else "none")))
     serial = bytearray()
     lifecycle: dict = {}
     try:
@@ -2224,6 +2425,37 @@ def run_window_stage(image: str, timeout: float,
         report["toplevel"] = top
         report["bindings"] = markers["bindings"]
         report["launcher_marker"] = WINDOW_ENV_MARKER.decode()
+
+        # Network proof: the fixture's script rewrites document.title to
+        # `FERRUM-NET <location.href>`, so a matching xdg_toplevel title is
+        # evidence that the content process actually loaded that exact URL
+        # (after any redirect) and executed its script.  The TLS-failure stage
+        # proves the opposite: the fixture script never ran on the rejected
+        # certificate.
+        if expected_title or net_mode == "tls-fail":
+            title_deadline = time.time() + (
+                max(90.0, min(timeout, 300.0)) if expected_title else 10.0)
+            seen = window_title_seen(bytes(blob), top)
+            while time.time() < title_deadline:
+                if expected_title and seen == expected_title:
+                    break
+                chunk = q.read_until(rb"(?!)", 1)
+                blob += chunk
+                serial += chunk
+                seen = window_title_seen(bytes(blob), top)
+                if expected_title and seen == expected_title:
+                    break
+            report["title_proof"] = seen
+            if expected_title and seen != expected_title:
+                raise Fail(
+                    "window-net: toplevel title never became the expected "
+                    f"URL {expected_title!r}; last title {seen!r}")
+            if net_mode == "tls-fail" and seen and seen.startswith(
+                    NET_TITLE_PREFIX):
+                raise Fail(
+                    "window-net: the rejected-certificate page executed the "
+                    f"fixture script and set title {seen!r}; that is not a "
+                    "TLS failure page")
 
         pid_m = re.search(rb"linux-spawn: pid (\d+) started "
                           rb"\(/disk/bin/moz-launch\)", blob)
@@ -2367,7 +2599,7 @@ def run_window_stage(image: str, timeout: float,
                     "never reached the parent (titles seen: "
                     + repr([t[2].decode("utf-8", "replace")
                             for t in titles][-6:]) + ")")
-            report["page_url"] = WINDOW_PAGE_URL
+            report["page_url"] = page_url
             report["result"] = "DIAGNOSTIC"
             return True, report
 
@@ -2376,6 +2608,36 @@ def run_window_stage(image: str, timeout: float,
         # chrome frames under TCG.  The page stage additionally polls: local
         # paint can land a few frames after the first mapped buffer, and a
         # chrome-only early frame must not become a PASS or a hard failure.
+        if net_mode == "tls-fail":
+            # The certificate was rejected, so the fixture must never paint.
+            # Poll long enough for Firefox to render its error page, and fail
+            # immediately if a single fixture-coloured block appears: that
+            # would mean a plaintext fallback or a disabled check.
+            stats = None
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                time.sleep(3)
+                q.qmp.screendump(ppm_path)
+                report["screendump"] = ppm_path
+                sw, sh, px = w.read_ppm(ppm_path)
+                write_rgb_png(png_path, sw, sh, px)
+                stats = window_page_pixel_stats(ppm_path, top["rect"])
+                colored = sum(v["pixels"] for v in stats["blocks"].values())
+                if colored:
+                    raise Fail(
+                        "window-net: the rejected-certificate page painted "
+                        f"fixture colour blocks ({colored} px); TLS "
+                        "verification was not enforced")
+                if time.time() > deadline - 30:
+                    break
+            report["pixels"] = {"tls_fail": True, "stats": stats}
+            report["png"] = png_path
+            report["png_sha256"] = file_sha256(png_path)
+            report["png_bytes"] = os.path.getsize(png_path)
+            report["page_url"] = page_url
+            report["result"] = "PASS"
+            return True, report
+
         settle_deadline = time.time() + (WINDOW_PAGE_SETTLE if page else 0.0)
         proof = None
         last_error = None
@@ -2428,7 +2690,7 @@ def run_window_stage(image: str, timeout: float,
         report["png_sha256"] = file_sha256(png_path)
         report["png_bytes"] = os.path.getsize(png_path)
         if page:
-            report["page_url"] = WINDOW_PAGE_URL
+            report["page_url"] = page_url
         report["result"] = "PASS"
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
@@ -2474,8 +2736,39 @@ def run_window_stage(image: str, timeout: float,
                         "utf-8", "replace")
             except OSError:
                 pass
+        # Record the exact QEMU session (command, socket paths, exit status
+        # and QMP status) before stop() removes the temp directory.  A
+        # harness-side read failure must never be reported as a browser
+        # failure without this evidence.
+        try:
+            qstatus = None
+            if q.qmp is not None:
+                try:
+                    qstatus = q.qmp.cmd("query-status")
+                except Exception as status_err:  # noqa: BLE001
+                    qstatus = f"query-status failed: {status_err}"
+            qlog_full = ""
+            if os.path.exists(q.qemu_log):
+                with open(q.qemu_log, "rb") as f:
+                    qlog_full = f.read()[-8000:].decode(
+                        "utf-8", "replace")
+            report["qemu"] = {
+                "cmd": q.cmd,
+                "serial": q.sock,
+                "serial_exists": os.path.exists(q.sock),
+                "monitor": q.mon,
+                "monitor_exists": os.path.exists(q.mon),
+                "qmp": q.qmp_sock,
+                "qmp_exists": os.path.exists(q.qmp_sock),
+                "exit_status": q.proc.poll() if q.proc else None,
+                "qmp_status": qstatus,
+                "log": qlog_full,
+            }
+        except Exception as qerr:  # noqa: BLE001
+            report["qemu_session_error"] = f"{type(qerr).__name__}: {qerr}"
         q.stop()
-        shutil.rmtree(boot_dir, ignore_errors=True)
+        if boot_dir:
+            shutil.rmtree(boot_dir, ignore_errors=True)
         with open(log_path, "wb") as f:
             f.write(bytes(serial))
         report["log"] = log_path
@@ -2506,7 +2799,8 @@ def run_window_stage(image: str, timeout: float,
             report["pair_png"] = pair_png
         if evidence_dir:
             os.makedirs(evidence_dir, exist_ok=True)
-            evidence_tag = "window-page" if page else "window-map"
+            evidence_tag = (tag if net_mode else
+                            ("window-page" if page else "window-map"))
             for src, ext in ((log_path, "log"), (json_path, "json"),
                              (png_path, "png")):
                 if os.path.exists(src):
@@ -2516,6 +2810,354 @@ def run_window_stage(image: str, timeout: float,
             if os.path.exists(ppm_path):
                 # The PNG is the committed evidence; keep the PPM in build/.
                 pass
+
+
+def run_window_repeat_stage(image: str, timeout: float, count: int = 10,
+                            evidence_dir: str | None = None
+                            ) -> tuple[bool, dict]:
+    """Launch the real Firefox window `count` times in one boot.
+
+    This is the deterministic content-process launch gate.  Each iteration
+    clears the disposable profile lock, launches `moz-launch`, waits for the
+    xdg_toplevel map and a live sandboxed content-process leader, then kills
+    the browser and waits for its exit before the next launch.  A harness
+    retry cannot turn a failed iteration into a pass: any missing map, missing
+    content leader or failed exit stops the run.
+    """
+    os.makedirs(BUILD, exist_ok=True)
+    tag = "firefox-window-repeat-bios"
+    log_path = os.path.join(BUILD, tag + ".log")
+    json_path = os.path.join(BUILD, tag + ".json")
+    report: dict = {
+        "mode": "bios",
+        "stage": "window-repeat",
+        "image": image,
+        "image_bytes": os.path.getsize(image),
+        "image_sha256": file_sha256(image),
+        "expected": {"count": count, "compositor": WINDOW_COMPOSITOR_CMD,
+                     "launch": window_launch_cmd("about:blank")},
+        "launches": [],
+        "result": "FAIL",
+    }
+    boot_dir = None if os.environ.get("FERRUM_FIREFOX_SNAPSHOT") == "1" \
+        else tempfile.mkdtemp(prefix="ferrum-ff-repeat-")
+    serial = bytearray()
+    q = None
+    try:
+        if boot_dir:
+            boot_image = os.path.join(boot_dir, "disk.img")
+            sparse_copy(image, boot_image)
+        else:
+            boot_image = image
+        q = Qemu(boot_image, mode="bios",
+                 memory=int(os.environ.get("FERRUM_FIREFOX_MEMORY", "2048")),
+                 window=True, nic="none",
+                 snapshot=os.environ.get("FERRUM_FIREFOX_SNAPSHOT") == "1")
+        q.start()
+        boot = q.read_until(SHELL_PROMPT, 600)
+        serial += boot
+        if b"FerrumOS" not in boot or re.search(SHELL_PROMPT, boot, re.M) is None:
+            raise Fail("window-repeat: no FerrumOS shell prompt:\n"
+                       + boot.decode("utf-8", "replace")[-6000:])
+        q.send(WINDOW_COMPOSITOR_CMD)
+        ready = q.read_until(b"WAYLAND-READY socket=/run/wayland-0", 600)
+        serial += ready
+        if b"WAYLAND-READY socket=/run/wayland-0" not in ready:
+            raise Fail("window-repeat: compositor did not become ready:\n"
+                       + ready.decode("utf-8", "replace")[-6000:])
+        q.read_until(SHELL_PROMPT, 30)
+        launch_cmd = window_launch_cmd(
+            "about:blank",
+            ipcdiag=os.environ.get("FERRUM_FIREFOX_PAGE_IPCDIAG") == "1")
+        for i in range(count):
+            q.send(f"rm -f {PROFILE}/lock {PROFILE}/.parentlock")
+            q.read_until(SHELL_PROMPT, 30)
+            q.send(launch_cmd)
+            blob = bytearray()
+            pid = None
+            map_seen = False
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                chunk = q.read_until(rb"(?!)", 5)
+                blob += chunk
+                serial += chunk
+                bad = window_failure(bytes(blob))
+                if bad:
+                    raise Fail(f"window-repeat: launch {i + 1} hit a forbidden "
+                               "marker: " + bad)
+                m = re.search(
+                    rb"linux-spawn: pid (\d+) started \(/disk/bin/moz-launch\)",
+                    blob)
+                if m:
+                    pid = int(m.group(1))
+                if pid is not None and b"WAYLAND-MAP" in blob:
+                    map_seen = True
+                    break
+            if pid is None or not map_seen:
+                raise Fail(f"window-repeat: launch {i + 1} did not map a "
+                           "toplevel:\n"
+                           + bytes(blob).decode("utf-8", "replace")[-8000:])
+            q.send(WINDOW_SANDBOX_STATUS_CMD)
+            sandbox_out = q.read_until(
+                rb"SANDBOX-PROC (?:count=|none)", 330)
+            sandbox_out += q.read_until(SHELL_PROMPT, 30)
+            serial += sandbox_out
+            blob += sandbox_out
+            sandbox = window_sandbox_proof(bytes(blob), sandbox_out)
+            leaders = [p for p in sandbox.get("content_processes", [])
+                       if p.get("seccomp") == 2
+                       and p.get("no_new_privs") == 1]
+            if not leaders:
+                raise Fail(f"window-repeat: launch {i + 1} has no live "
+                           "sandboxed content leader:\n"
+                           + sandbox_out.decode("utf-8", "replace")[-8000:])
+            report["launches"].append({
+                "n": i + 1,
+                "pid": pid,
+                "toplevel": window_toplevel(bytes(blob)),
+                "content": leaders,
+            })
+            q.send(f"kill {pid}")
+            killed = q.read_until(rb"linux: pid %d exited" % pid, 90)
+            serial += killed
+            if not re.search(rb"linux: pid %d exited" % pid, killed):
+                q.send(f"kill -9 {pid}")
+                killed += q.read_until(rb"linux: pid %d exited" % pid, 60)
+                serial += killed
+            if not re.search(rb"linux: pid %d exited" % pid, killed):
+                raise Fail(f"window-repeat: launch {i + 1} (pid {pid}) did not "
+                           "exit after SIGTERM/SIGKILL:\n"
+                           + killed.decode("utf-8", "replace")[-8000:])
+            # Let the compositor process the destroy before the next launch.
+            q.read_until(SHELL_PROMPT, 30)
+        report["result"] = "PASS"
+        report["count"] = len(report["launches"])
+        return True, report
+    except Exception as e:  # noqa: BLE001 - transcript is the evidence
+        report["error"] = f"{type(e).__name__}: {e}"
+        report["serial_excerpt_tail"] = bytes(serial)[-8000:].decode(
+            "utf-8", "replace")
+        return False, report
+    finally:
+        if q is not None:
+            q.stop()
+        with open(log_path, "w", encoding="utf-8", errors="replace") as f:
+            f.write(bytes(serial).decode("utf-8", "replace"))
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        report["json"] = json_path
+        report["log"] = log_path
+        if evidence_dir:
+            os.makedirs(evidence_dir, exist_ok=True)
+            for src, ext in ((log_path, "log"), (json_path, "json")):
+                if os.path.exists(src):
+                    dst = os.path.join(evidence_dir, tag + "." + ext)
+                    shutil.copyfile(src, dst)
+                    print(f"  evidence: {dst}")
+        if boot_dir:
+            shutil.rmtree(boot_dir, ignore_errors=True)
+
+
+def window_net_main(a) -> int:
+    """HTTP redirect -> trusted HTTPS page, then an untrusted-certificate page.
+
+    Both stages boot the same CA-bearing image.  The host server log is the
+    external half of the proof: the redirect really issued a 302, the trusted
+    listener really received a GET, and the untrusted listener saw a TLS
+    handshake failure and no HTTP request (so there was no plaintext
+    fallback).
+    """
+    print("Firefox on FerrumOS: network window gate "
+          "(HTTP redirect -> HTTPS, then untrusted TLS)")
+    if a.mode == "uefi":
+        print("firefox_test: the window network stage is BIOS-only; UEFI is "
+              "not attempted", file=sys.stderr)
+        return 2
+    try:
+        certs = ensure_net_certs()
+        server, ready, server_log = start_net_server(certs)
+    except (Fail, OSError) as e:
+        print(f"firefox_test: network fixture setup failed: {e}",
+              file=sys.stderr)
+        return 2
+    try:
+        if a.image:
+            image = a.image
+        else:
+            image = a.net_image
+        if not a.skip_image_build:
+            try:
+                image = window_image.ensure_image(
+                    out=image, rebuild=a.rebuild_image, test_ca=certs["ca"])
+            except window_image.Skip as e:
+                print(f"firefox_test: SKIP window image: {e}", file=sys.stderr)
+                return 2
+            except (window_image.Fail, OSError) as e:
+                print(f"firefox_test: window image build failed: {e}",
+                      file=sys.stderr)
+                return 2
+        elif not os.path.exists(image):
+            print(f"firefox_test: missing network window image {image}",
+                  file=sys.stderr)
+            return 2
+        header_ok, header_note = check_kernel_header(image)
+        print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
+        if not header_ok:
+            return 2
+
+        https_url = f"https://10.0.2.2:{ready['https']}/{NET_FIXTURE}"
+        http_url = f"http://10.0.2.2:{ready['http']}/{NET_FIXTURE}"
+        redirect_url = f"http://10.0.2.2:{ready['http']}/redirect"
+        expected_http = NET_TITLE_PREFIX + http_url
+        expected_https = NET_TITLE_PREFIX + https_url
+        print(f"  http: {http_url}")
+        ok0, rep0 = run_window_stage(
+            image, a.timeout, a.evidence_dir, page=True,
+            url=http_url, expected_title=expected_http, net_mode="http",
+            tag="firefox-window-net-http-bios")
+        print(f"  redirect: {redirect_url} -> {https_url}")
+        ok1, rep1 = run_window_stage(
+            image, a.timeout, a.evidence_dir, page=True,
+            url=redirect_url, expected_title=expected_https,
+            net_mode="redirect", tag="firefox-window-net-redirect-bios")
+        bad_url = f"https://10.0.2.2:{ready['bad']}/{NET_FIXTURE}"
+        print(f"  untrusted TLS: {bad_url}")
+        ok2, rep2 = run_window_stage(
+            image, a.timeout, a.evidence_dir, page=True,
+            url=bad_url, net_mode="tls-fail",
+            tag="firefox-window-net-tlsfail-bios")
+
+        events = read_net_server_log(server_log)
+        http_gets = [e for e in events
+                     if e.get("event") == "request"
+                     and e.get("scheme") == "http"
+                     and e.get("path") == "/" + NET_FIXTURE
+                     and e.get("status") == 200]
+        redirects = [e for e in events
+                     if e.get("event") == "request"
+                     and e.get("scheme") == "http"
+                     and e.get("path") == "/redirect"]
+        https_gets = [e for e in events
+                      if e.get("event") == "request"
+                      and e.get("scheme") == "https"
+                      and e.get("status") == 200]
+        bad_tls = [e for e in events
+                   if e.get("event") == "tls_error"
+                   and e.get("scheme") == "bad-https"]
+        bad_gets = [e for e in events
+                    if e.get("event") == "request"
+                    and e.get("scheme") == "bad-https"]
+        report = {
+            "result": "PASS" if ok0 and ok1 and ok2 else "FAIL",
+            "image": image,
+            "image_sha256": file_sha256(image),
+            "http": rep0,
+            "redirect": rep1,
+            "tls_fail": rep2,
+            "certs": {
+                "ca_sha256": file_sha256(certs["ca"]),
+                "server_sha256": file_sha256(certs["cert"]),
+                "bad_sha256": file_sha256(certs["bad_cert"]),
+                "ca_subject": openssl_subject(certs["ca"]),
+                "server_subject": openssl_subject(certs["cert"]),
+                "server_san": openssl_san(certs["cert"]),
+            },
+            "server_log": server_log,
+            "server_events": {
+                "http_get_200": len(http_gets),
+                "redirect_302": len(redirects),
+                "https_get_200": len(https_gets),
+                "bad_tls_error": len(bad_tls),
+                "bad_http_requests": len(bad_gets),
+            },
+        }
+        json_path = os.path.join(BUILD, "firefox-window-net-bios.json")
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        print()
+        print("Firefox network window gate")
+        if http_gets:
+            print(f"  PASS HTTP: {len(http_gets)} GET /{NET_FIXTURE}")
+        else:
+            print("  FAIL HTTP: the HTTP listener never served the fixture")
+        if redirects:
+            print(f"  PASS redirect: HTTP 302 -> {redirects[-1].get('location')}")
+        else:
+            print("  FAIL redirect: the HTTP listener never saw /redirect")
+        if https_gets:
+            print(f"  PASS trusted HTTPS: {len(https_gets)} GET /{NET_FIXTURE}")
+        else:
+            print("  FAIL trusted HTTPS: the HTTPS listener never served the page")
+        if bad_tls:
+            print(f"  PASS untrusted TLS: {len(bad_tls)} handshake failure(s), "
+                  f"{len(bad_gets)} HTTP request(s) on that listener")
+        else:
+            print("  FAIL untrusted TLS: no handshake failure was observed")
+        if bad_gets:
+            print("  FAIL untrusted TLS: the rejected listener served an HTTP "
+                  "request (plaintext fallback)")
+        if ok0:
+            print(f"  PASS HTTP title: {rep0.get('title_proof')!r}")
+        if ok1:
+            print(f"  PASS redirect title: {rep1.get('title_proof')!r}")
+        if ok2:
+            stats = rep2.get("pixels", {}).get("stats", {})
+            blocks = stats.get("blocks", {})
+            block_px = {k: v.get("pixels") for k, v in blocks.items()}
+            print("  PASS TLS failure page: no fixture colour blocks "
+                  f"({block_px})")
+        print(f"  json: {json_path}")
+        good = (ok0 and ok1 and ok2 and http_gets and redirects and https_gets
+                and bad_tls and not bad_gets)
+        return 0 if good else 1
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def openssl_subject(path: str) -> str:
+    r = subprocess.run(["openssl", "x509", "-noout", "-subject", "-in", path],
+                       capture_output=True, text=True)
+    return (r.stdout or r.stderr).strip()
+
+
+def openssl_san(path: str) -> str:
+    r = subprocess.run(["openssl", "x509", "-noout", "-ext",
+                        "subjectAltName", "-in", path],
+                       capture_output=True, text=True)
+    return (r.stdout or r.stderr).strip()
+
+
+def window_repeat_main(a) -> int:
+    print("Firefox on FerrumOS: repeated content-process launches")
+    image = a.image or a.net_image
+    if not os.path.exists(image):
+        print(f"firefox_test: missing repeat image {image}", file=sys.stderr)
+        return 2
+    count = int(os.environ.get("FERRUM_FIREFOX_REPEAT_COUNT",
+                               str(a.repeat_count)))
+    ok, report = run_window_repeat_stage(
+        image, a.timeout, count=count, evidence_dir=a.evidence_dir)
+    print()
+    print(f"Firefox repeated content launches: {report.get('count', 0)}/"
+          f"{count} deterministic")
+    for launch in report.get("launches", []):
+        content = launch.get("content", [])
+        print(f"  PASS launch {launch['n']}: moz-launch pid {launch['pid']}, "
+              f"toplevel surface {launch['toplevel']['surface']}, content "
+              + ", ".join(f"{c['pid']}({c['name']})" for c in content))
+    if not ok:
+        print(f"  FAIL: {report.get('error', 'unknown')}")
+        tail = report.get("serial_excerpt_tail", "")
+        if tail:
+            print(tail[-4000:])
+    print(f"  json: {report.get('json')}")
+    return 0 if ok else 1
 
 
 def window_main(a) -> int:
@@ -2655,7 +3297,8 @@ def main() -> int:
     ap.add_argument("--memory", type=int, default=2048)
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
-                                        "window", "window-page", "all"),
+                                        "window", "window-page", "window-net",
+                                        "window-repeat", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
     ap.add_argument("--json", default=os.path.join(BUILD, "firefox-report.json"))
@@ -2663,12 +3306,18 @@ def main() -> int:
     ap.add_argument("--skip-image-build", action="store_true")
     ap.add_argument("--rebuild-image", action="store_true")
     ap.add_argument("--window-image", default=WINDOW_IMAGE)
+    ap.add_argument("--net-image", default=NET_IMAGE)
+    ap.add_argument("--repeat-count", type=int, default=10)
     ap.add_argument("--evidence-dir", default=None,
                     help="copy the window serial/JSON/PNG evidence here")
     a = ap.parse_args()
 
     if a.stage in ("window", "window-page"):
         return window_main(a)
+    if a.stage == "window-net":
+        return window_net_main(a)
+    if a.stage == "window-repeat":
+        return window_repeat_main(a)
 
     if a.mode == "both" and not (os.path.exists(OVMF_CODE) and os.path.exists(OVMF_VARS)):
         print("firefox_test: OVMF missing; running BIOS only", file=sys.stderr)
