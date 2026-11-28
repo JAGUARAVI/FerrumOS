@@ -511,19 +511,31 @@ RAM.
 
 | Item | Value |
 |---|---:|
-| hash slots / capacity | 65,536 slots / runtime `clamp(usable_ram_pages / 8, 8192, 32768)` pages = 32–128 MiB |
+| hash slots / capacity | 65,536 slots / runtime `clamp(usable_ram_pages / 8, 8192, 49152)` pages = 32–192 MiB |
 | entry | 40 bytes: key, PA, refs, tick, state/flags |
 | metadata | 2.5 MiB entry table, 128 KiB generations, 256 KiB PA hints (2.9 MiB `.bss`) plus 512 KiB `.data` for two u32 LRU arrays |
-| allocation / eviction | PMM pages on fill; intrusive LRU tail, clean unreferenced only |
+| allocation / eviction | PMM pages on fill; intrusive LRU tail, clean unreferenced first, then reverse-map reclaim of clean mapped pages |
 
 The bound is derived at `vfs::init` from `pmm::stats().total`:
-`clamp(usable_ram_pages / 8, 8192, 32768)`.  The floor is the old fixed
-32 MiB; the ceiling is 128 MiB.  Observed capacities: 512 MiB BIOS 16,367
-pages (63.9 MiB), 1 GiB BIOS 32,751 (127.9 MiB), 1 GiB UEFI 29,107
-(113.7 MiB; firmware leaves less usable RAM) and 2 GiB BIOS 32,768 (128 MiB).
-`/proc/pagecache` reports the live `capacity_pages`; boot prints
-`pagecache: capacity ...`.  The hash is sized for the ceiling (50% maximum
-load), so a boot-time resize cannot fail.
+`clamp(usable_ram_pages / 8, 8192, 49152)`.  The floor is the old fixed
+32 MiB; the ceiling is 192 MiB (49,152 pages, still below the 65,536-slot
+hash's 75% load and the 16-bit frame-owner slot tag).  Observed capacities:
+512 MiB BIOS 16,367 pages (63.9 MiB), 1 GiB BIOS 32,751 (127.9 MiB), 1 GiB
+UEFI 29,107 (113.7 MiB; firmware leaves less usable RAM) and 2 GiB BIOS
+49,152 (192 MiB).  `/proc/pagecache` reports the live `capacity_pages`; boot
+prints `pagecache: capacity ...`.  The hash is sized for the ceiling (50%
+maximum load), so a boot-time resize cannot fail.
+
+A cache page that is still mapped by a Linux task has `refs > 0` and is not a
+normal eviction candidate.  If the LRU has no clean unreferenced page,
+`pagecache_get_page_sized` calls the reverse-map callback installed by
+`linux::init`: the Linux VMA walk clears every user PTE naming one of up to
+256 clean cache pages and drops the mapping reference, after which the LRU
+can evict them.  Only clean, non-removed pages are offered, so a later fault
+re-reads the same `(mount, file, page)` identity and `MAP_SHARED` coherence is
+preserved.  Dirty pages stay pinned for msync/writeback; the reclaim path does
+not silently discard them.  This is what keeps a shared file fault from
+turning into SIGSEGV when the cache is full of mapped file pages.
 
 `tests/linux/pagecache_probe.c` validates the formula
 (`PC-CAPACITY-OK`), fills `capacity + 16 MiB` sparse pages
@@ -771,7 +783,7 @@ survives.
   shmem pager.
 * **No NUMA, memory hotplug, memory cgroups, per-mount limits, quotas or
   `posix_fadvise` policy beyond the advices above.**
-* **Runtime-sized 32–128 MiB cache and 256 KiB readahead cap.**  The cache is
+* **Runtime-sized 32–192 MiB cache and 256 KiB readahead cap.**  The cache is
   sized from usable RAM (see the table above); readahead is synchronous with no
   block-layer async completion.
 * **Eager ELF loader.**  Executables are capped at 8 MiB, read into a heap
@@ -781,7 +793,8 @@ survives.
 * **`PROT_NONE` is enforced only on absent pages.**  Present pages cannot be
   read-protected by x86-64 PTEs and are not parked behind a side table.
 * **`mlock` is advisory; `mincore` reports PTE presence, not cache residency.**
-  No page is pinned because there is no reclaim.
+  Clean mapped cache pages can be reclaimed by the reverse-map pass; `mlock`
+  does not pin them.
 * **Shared writable file pages are dirtied when mapped** (no hardware dirty
   bit); fault-around is disabled for them, and `msync` ignores flags.
 * **File mappings larger than the file read zero past EOF, not `SIGBUS`.**

@@ -249,7 +249,7 @@ The user's explicit steering for this repository:
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are
   demand-paged with zero-fill faults and COW `fork`; file-backed maps are
-  cache-backed/lazy via the bounded RAM-derived 32–128 MiB page cache, but the ELF loader
+  cache-backed/lazy via the bounded RAM-derived 32–192 MiB page cache, but the ELF loader
   remains eager. A bounded read-only `/proc` layer synthesizes live
   process/system files per open without VFS nodes. See `docs/MEMORY.md` and
   `docs/LINUX_ABI.md`. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,

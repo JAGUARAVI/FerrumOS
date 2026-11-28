@@ -163,7 +163,7 @@ workspace has no `/dev/kvm`.
 - No KPTI, native ASLR/KASLR, stack canaries, IOMMU or verified boot. Linux
   ASLR M1 is bounded; Secure Boot is off.
 - No swap or reclaim-to-disk; the ELF loader is eager and the page cache is
-  bounded by usable RAM at 32 MiB minimum to a 128 MiB ceiling.
+  bounded by usable RAM at 32 MiB minimum to a 192 MiB ceiling.
 - Ring-3 tasks are pinned to the BSP; Linux-task SMP and scheduler
   load-balancing are absent.
 - The Linux ABI answers `ENOSYS` for 32 dispatch entries, including BPF, perf,

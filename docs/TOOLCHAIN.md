@@ -468,15 +468,18 @@ as a performance result.
 ### Page-cache ceiling
 
 A rustc+lld link maps libLLVM twice (rustc and the linker child) and touches a
-working set larger than the old 128 MiB page cache.  Mapped file pages cannot
-be evicted because the kernel has no reverse map, so the cache filled and the
-`MAP_SHARED` output fault had no clean victim; lld then died in `writeEhdr`.
-The cache ceiling is now **49152 pages (192 MiB)**, still inside the 16-bit
-frame-owner slot field and a 75% hash-table load.  This is a bounded fix: a
-workload that pins more than 192 MiB of mapped file pages can still exhaust the
-cache.  The memfs `MAP_SHARED` path is separate and only writes back files up
-to 2 MiB, so guest compiler output must target FFS2 (`/disk`), which the
-wrappers and gate do.
+working set larger than the old 128 MiB page cache.  Mapped file pages could
+not be evicted because the kernel had no reverse map, so the cache filled and
+the `MAP_SHARED` output fault had no clean victim; lld then died in `writeEhdr`.
+The cache ceiling was raised to **49152 pages (192 MiB)**, still inside the
+16-bit frame-owner slot field and a 75% hash-table load, and the VFS now has a
+Linux reverse-map reclaim callback: clean mapped cache pages are unmapped in
+batches, so a cache full of clean mapped file pages no longer turns a
+`MAP_SHARED` fault into SIGSEGV.  Dirty mapped pages remain pinned for their
+explicit msync/writeback path, so a workload that keeps the cache entirely
+dirty can still exhaust it.  The memfs `MAP_SHARED` path is separate and only
+writes back files up to 2 MiB, so guest compiler output must target FFS2
+(`/disk`), which the wrappers and gate do.
 
 ### Non-claims
 

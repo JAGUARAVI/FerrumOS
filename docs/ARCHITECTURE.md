@@ -539,7 +539,7 @@ images remain fixed. See [SECURITY.md](SECURITY.md) and [LINUX_ABI.md](LINUX_ABI
 
 Native anonymous mappings and stacks are eager zeroed pages
 (`user::map_range`). Linux anonymous mappings are demand-paged; file-backed
-mappings use the bounded RAM-derived 32–128 MiB page cache. See [MEMORY.md](MEMORY.md) and
+mappings use the bounded RAM-derived 32–192 MiB page cache. See [MEMORY.md](MEMORY.md) and
 [LINUX_ABI.md](LINUX_ABI.md).
 
 Evidence: `kernel/src/user.rs` (`USER_*`, `new_address_space`,
