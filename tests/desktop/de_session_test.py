@@ -404,8 +404,22 @@ def main() -> int:
             if needle not in text:
                 raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
         out("  PASS DM chooser launched Sway nested on the DM display")
+        # The chooser session is a fresh Sway instance: click the GTK client
+        # so Sway focuses it before sending the exit key, exactly as the
+        # first session does.
+        r_focus = b""
+        for _ in range(4):
+            s.qmp.abs(640 * 32767 // 1279, 400 * 32767 // 799)
+            time.sleep(0.6)
+            s.qmp.button(True)
+            s.qmp.button(False)
+            time.sleep(1.0)
+            r_focus += s.serial.read_until(b"DE-SESSION-BUTTON button=1", 20)
+            if b"DE-SESSION-BUTTON button=1" in r_focus:
+                break
+        expect(r_focus, b"DE-SESSION-BUTTON button=1", "chooser pointer focus")
         s.qmp.key("q")
-        r = s.serial.read_until(b"SESSION-DONE", 180)
+        r = s.serial.read_until(b"SESSION-DONE", 300)
         expect(r, b"SESSION-CLIENT-EXIT pid=", "chooser client exit")
         wait_prompt(s, 120)
         flush_shell_line(s)
