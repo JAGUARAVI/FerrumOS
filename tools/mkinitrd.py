@@ -636,7 +636,8 @@ def validate_user_elf(name: str, data: bytes) -> None:
 
 
 def collect_items(
-    user_dir: str, motd_path: str | None, version_path: str | None
+    user_dir: str, motd_path: str | None, version_path: str | None,
+    no_dbus: bool = False,
 ) -> list[Item]:
     items: list[Item] = [
         Item("/bin", b"", MODE_DIR),
@@ -671,7 +672,7 @@ def collect_items(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "system", "dbus-1", "services",
     )
-    if os.path.isdir(service_src):
+    if not no_dbus and os.path.isdir(service_src):
         items.extend([
             Item("/usr", b"", MODE_DIR),
             Item("/usr/share", b"", MODE_DIR),
@@ -995,12 +996,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--self-test", action="store_true",
                     help="build, re-parse, compare, and report PASS")
     ap.add_argument("--list", action="store_true", help="print the entry table only")
+    ap.add_argument("--no-dbus", action="store_true",
+                    help="omit /usr/share/dbus-1/services (toolchain image: "
+                         "the Node support volume mounts at /usr)")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return self_test(args.user_dir, args.output)
 
-    items = collect_items(args.user_dir, args.motd, args.version_file)
+    items = collect_items(args.user_dir, args.motd, args.version_file,
+                          no_dbus=args.no_dbus)
     blob, entries = build_image(items)
     output = blob if args.no_compress else compress_image(blob)
     write_image(args.output, output)

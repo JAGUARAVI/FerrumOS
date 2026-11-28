@@ -676,7 +676,7 @@ def check_mount(problems, probe, point, img, force=False):
         problems.append(f"probe printed no mount info for {point}")
         return
     kind, rw, got_free, got_total = got
-    if kind != 6 or rw != 0:
+    if kind != 7 or rw != 0:
         problems.append(f"{point}: mount kind/rw {kind}/{rw} != 7/0")
     if got_total != clusters * cluster:
         problems.append(f"{point}: total {got_total} != ntfsinfo {clusters * cluster}")
