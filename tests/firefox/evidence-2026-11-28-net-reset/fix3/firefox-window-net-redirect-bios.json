@@ -1,0 +1,369 @@
+{
+ "bindings": {
+  "wl_compositor": [
+   3,
+   4,
+   3,
+   3
+  ],
+  "wl_output": [
+   2,
+   3,
+   2,
+   2
+  ],
+  "wl_seat": [
+   5,
+   5,
+   5,
+   5
+  ],
+  "wl_shm": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "xdg_wm_base": [
+   5,
+   5,
+   5,
+   5
+  ]
+ },
+ "boot_image": "build/firefox-window-net-fix2.img",
+ "boot_image_sha256": "dd6b54e42c5a94033fbdaaf48b223df511b3515fa1016857e3c3d9ccd79806a2",
+ "boot_overlay": "qemu -snapshot",
+ "content_pids_seen": [
+  {
+   "first_t": null,
+   "lines": 1,
+   "name": "Web Content",
+   "names": [
+    "Web Content"
+   ],
+   "pid": 87,
+   "tgid": 87
+  }
+ ],
+ "content_sandbox_level": 3,
+ "expected": {
+  "band_text_pixels_min": 200,
+  "band_white_pct_min": 70,
+  "blocks_rgb": {
+   "blue": [
+    0,
+    0,
+    208
+   ],
+   "green": [
+    0,
+    160,
+    0
+   ],
+   "red": [
+    208,
+    0,
+    0
+   ]
+  },
+  "colour_tolerance": 48,
+  "compositor": "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0",
+  "content_sandbox_level": 3,
+  "firefox": "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default http://10.0.2.2:35003/redirect",
+  "headless_allowed": false,
+  "nic": "user,model=virtio-net-pci",
+  "url": "http://10.0.2.2:35003/redirect",
+  "x11_fallback_allowed": false
+ },
+ "image": "build/firefox-window-net-fix2.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "dd6b54e42c5a94033fbdaaf48b223df511b3515fa1016857e3c3d9ccd79806a2",
+ "launcher_marker": "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset",
+ "lifecycle": {
+  "armed": false,
+  "census": [],
+  "execs": [],
+  "exits": [],
+  "forks": [],
+  "kills": [],
+  "others": [],
+  "reaps": [],
+  "renames": [],
+  "signals": [],
+  "spawns": []
+ },
+ "lifecycle_summary": [],
+ "log": "/tmp/ffx-repo/build/firefox-window-net-redirect-bios.log",
+ "log_bytes": 163547,
+ "log_sha256": "5f55bd574baaee93d5f51d2200bae2c4b64bdc0af8fcbb0a3e75c84e5798bb9f",
+ "mode": "bios",
+ "moz_launch_pid": 4,
+ "page_url": "http://10.0.2.2:35003/redirect",
+ "pixels": {
+  "band": [
+   191,
+   334
+  ],
+  "band_text_pixels": 17466,
+  "band_white_pct": 89.41,
+  "block_rows": [
+   356,
+   799
+  ],
+  "block_top": 356,
+  "blocks": {
+   "blue": {
+    "bbox": [
+     895,
+     356,
+     1279,
+     799
+    ],
+    "centre": [
+     1087.0,
+     577.5
+    ],
+    "expected_rgb": [
+     0,
+     0,
+     208
+    ],
+    "pct_visible": 17.98,
+    "pixels": 170940
+   },
+   "green": {
+    "bbox": [
+     469,
+     356,
+     894,
+     799
+    ],
+    "centre": [
+     681.5,
+     577.6
+    ],
+    "expected_rgb": [
+     0,
+     160,
+     0
+    ],
+    "pct_visible": 19.89,
+    "pixels": 189036
+   },
+   "red": {
+    "bbox": [
+     42,
+     356,
+     468,
+     799
+    ],
+    "centre": [
+     255.0,
+     577.5
+    ],
+    "expected_rgb": [
+     208,
+     0,
+     0
+    ],
+    "pct_visible": 19.95,
+    "pixels": 189588
+   }
+  },
+  "ppm": "/tmp/ffx-repo/build/firefox-window-net-redirect-bios.ppm",
+  "rect": [
+   16,
+   48,
+   1332,
+   804
+  ],
+  "scanout": [
+   1280,
+   800
+  ],
+  "visible": [
+   16,
+   48,
+   1264,
+   752
+  ]
+ },
+ "places_sqlite_bytes": 1703936,
+ "places_staged": true,
+ "png": "/tmp/ffx-repo/build/firefox-window-net-redirect-bios.png",
+ "png_bytes": 36417,
+ "png_sha256": "4e699c9670d35e65be4bda4a2e4b934052b0f8fa30157294b17ab4b476b1b82a",
+ "profile_user_js_lines": 86,
+ "profile_user_js_marker": true,
+ "qemu": {
+  "cmd": [
+   "/tmp/ffx-repo/tools/qemu-slots/qemu-system-x86_64",
+   "-M",
+   "q35",
+   "-enable-kvm",
+   "-cpu",
+   "host",
+   "-m",
+   "2048",
+   "-smp",
+   "1",
+   "-display",
+   "none",
+   "-no-reboot",
+   "-vga",
+   "none",
+   "-device",
+   "virtio-gpu-pci",
+   "-device",
+   "virtio-tablet-pci",
+   "-nic",
+   "user,model=virtio-net-pci",
+   "-serial",
+   "unix:/tmp/ferrum-firefox-6kpzm86v/serial.sock,server=on,wait=on",
+   "-monitor",
+   "unix:/tmp/ferrum-firefox-6kpzm86v/monitor.sock,server=on,wait=off",
+   "-qmp",
+   "unix:/tmp/ferrum-firefox-6kpzm86v/qmp.sock,server=on,wait=off",
+   "-drive",
+   "file=build/firefox-window-net-fix2.img,format=raw,if=ide",
+   "-snapshot"
+  ],
+  "exit_status": null,
+  "log": "qemu-system-x86_64: -serial unix:/tmp/ferrum-firefox-6kpzm86v/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-firefox-6kpzm86v/serial.sock,server=on\n",
+  "monitor": "/tmp/ferrum-firefox-6kpzm86v/monitor.sock",
+  "monitor_exists": true,
+  "qmp": "/tmp/ferrum-firefox-6kpzm86v/qmp.sock",
+  "qmp_exists": true,
+  "qmp_status": {
+   "running": true,
+   "status": "running"
+  },
+  "serial": "/tmp/ferrum-firefox-6kpzm86v/serial.sock",
+  "serial_exists": true
+ },
+ "qemu_log_tail": "qemu-system-x86_64: -serial unix:/tmp/ferrum-firefox-6kpzm86v/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-firefox-6kpzm86v/serial.sock,server=on\n",
+ "result": "PASS",
+ "sandbox": {
+  "broker_denials": [],
+  "content_processes": [
+   {
+    "name": "Web Content",
+    "no_new_privs": 1,
+    "nspid": "87",
+    "pid": 87,
+    "seccomp": 2,
+    "tgid": 87
+   }
+  ],
+  "env_marker": "MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset",
+  "log_lines": [
+   "[4] Sandbox: policy for /dev/urandom: 1 -> 3",
+   "[4] Sandbox: policy for /dev/random: 1 -> 3",
+   "[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3",
+   "[4] Sandbox: policy for /proc/meminfo: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35",
+   "[4] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3",
+   "[4] Sandbox: policy for /usr/share/: 1 -> 35",
+   "[4] Sandbox: policy for /usr/share: 1 -> 3",
+   "[4] Sandbox: policy for /etc/: 1 -> 35",
+   "[4] Sandbox: policy for /etc: 1 -> 3",
+   "[4] Sandbox: policy for /: 1 -> 1",
+   "[4] Sandbox: Adding paths from /etc/ld.so.conf to policy.",
+   "[4] Sandbox: Parent path is /etc",
+   "[4] Sandbox: policy for /proc/53/statm: 1 -> 3",
+   "[4] Sandbox: policy for /proc/53/smaps: 1 -> 3",
+   "[4] Sandbox: policy for /proc/53/smaps_rollup: 1 -> 3",
+   "[4] Sandbox: policy for /disk/firefox/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 1 -> 3",
+   "[53] Sandbox: using seccomp tsync",
+   "[4] Sandbox: policy for /dev/null: 1 -> 7",
+   "[4] Sandbox: policy for /dev/dri/: 1 -> 39",
+   "[4] Sandbox: policy for /dev/dri: 1 -> 7",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128/uevent: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/renderD128: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices: 1 -> 3",
+   "[4] Sandbox: policy for /sys: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char/226:128: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0/dev: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0/uevent: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char/card0: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual/char: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices/virtual: 3 -> 3",
+   "[4] Sandbox: policy for /sys/devices: 3 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char/226:0: 1 -> 3",
+   "[4] Sandbox: policy for /sys/dev/char: 3 -> 3",
+   "[4] Sandbox: policy for /sys/dev: 3 -> 3",
+   "[4] Sandbox: policy for /sys: 3 -> 3",
+   "[4] Sandbox: policy for /etc/: 1 -> 35",
+   "[4] Sandbox: policy for /etc: 1 -> 3",
+   "[4] Sandbox: policy for /usr/share/: 1 -> 35",
+   "[4] Sandbox: policy for /usr/share: 1 -> 3",
+   "[4] Sandbox: policy for /dev/urandom: 1 -> 3",
+   "[4] Sandbox: policy for /dev/random: 1 -> 3",
+   "[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3",
+   "[4] Sandbox: policy for /proc/meminfo: 1 -> 3",
+   "[4] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35",
+   "[4] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3",
+   "[4] Sandbox: policy for /etc/: 35 -> 35",
+   "[4] Sandbox: policy for /etc: 3 -> 3",
+   "[4] Sandbox: policy for /usr/share/: 35 -> 35",
+   "[4] Sandbox: policy for /usr/share: 3 -> 3",
+   "[4] Sandbox: policy for /usr: 1 -> 3",
+   "[4] Sandbox: policy for /disk/firefox/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 1 -> 3",
+   "[4] Sandbox: policy for /disk/lib/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/lib: 1 -> 3",
+   "[4] Sandbox: policy for /disk/lib64/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/lib64: 1 -> 3",
+   "[4] Sandbox: policy for /proc/modules: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/config/: 1 -> 35",
+   "[4] Sandbox: policy for /tmp/config: 1 -> 3",
+   "[4] Sandbox: policy for /disk/etc/xdg/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/etc/xdg: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /tmp/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /disk/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /disk/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /usr/share/fonts/: 1 -> 35",
+   "[4] Sandbox: policy for /usr/share/fonts: 1 -> 3",
+   "[4] Sandbox: policy for /tmp/config/mozilla/: 1 -> 161",
+   "[4] Sandbox: policy for /tmp/config/mozilla: 1 -> 129",
+   "[4] Sandbox: policy for /disk/firefox/: 35 -> 35",
+   "[4] Sandbox: policy for /disk/firefox: 3 -> 3"
+  ],
+  "logging": "MOZ_SANDBOX_LOGGING=1",
+  "sandboxed_tasks": 42
+ },
+ "sandbox_content_pids": [
+  87
+ ],
+ "sandbox_status": "linux /disk/bin/sandbox-status 300\r\nlinux: build_stack enter argc=2 envc=0 argv0_len=24\r\nlinux: build_stack exit sp=0x7fffc3bc9d20\r\nlinux: pid 35 started (/disk/bin/sandbox-status)\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=86\r\nWAYLAND-RELEASE client=0 buffer=78 serial=86\r\nWAYLAND-FRAME n=71\r\nSANDBOX-PROC pid=6 tgid=6 name=RDD Process seccomp=2 nnp=1 nspid=6\r\nSANDBOX-PROC pid=22 tgid=22 name=WebExtensions seccomp=2 nnp=1 nspid=22\r\nSANDBOX-PROC pid=33 tgid=22 name=pool-spawner seccomp=2 nnp=0 nspid=1194\r\nSANDBOX-PROC pid=34 tgid=53 name=ProfilerChild seccomp=2 nnp=1 nspid=1122\r\nSANDBOX-PROC pid=36 tgid=22 name=IPC I/O Child seccomp=2 nnp=0 nspid=1168\r\nSANDBOX-PROC pid=51 tgid=22 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1242\r\nSANDBOX-PROC pid=53 tgid=53 name=Socket Process seccomp=2 nnp=1 nspid=53\r\nSANDBOX-PROC pid=56 tgid=22 name=RemVidChild seccomp=2 nnp=0 nspid=1243\r\nSANDBOX-PROC pid=61 tgid=53 name=IPC I/O Child seccomp=2 nnp=0 nspid=1116\r\nSANDBOX-PROC pid=62 tgid=53 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1117\r\nSANDBOX-PROC pid=63 tgid=53 name=Socket Thread seccomp=2 nnp=0 nspid=1118\r\nSANDBOX-PROC pid=64 tgid=6 name=IPC I/O Child seccomp=2 nnp=0 nspid=1172\r\nSANDBOX-PROC pid=66 tgid=22 name=Socket Thread seccomp=2 nnp=0 nspid=1215\r\nSANDBOX-PROC pid=67 tgid=6 name=ProfilerChild seccomp=2 nnp=1 nspid=1213\r\nSANDBOX-PROC pid=68 tgid=22 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1255\r\nSANDBOX-PROC pid=70 tgid=22 name=HTML5 Parser seccomp=2 nnp=0 nspid=1216\r\nSANDBOX-PROC pid=71 tgid=22 name=gmain seccomp=2 nnp=0 nspid=1195\r\nSANDBOX-PROC pid=72 tgid=22 name=ProcessHangMon seccomp=2 nnp=1 nspid=1256\r\nSANDBOX-PROC pid=73 tgid=22 name=JS Watchdog seccomp=2 nnp=0 nspid=1217\r\nSANDBOX-PROC pid=74 tgid=22 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1267\r\nSANDBOX-PROC pid=76 tgid=22 name=ImageIO seccomp=2 nnp=0 nspid=1252\r\nSANDBOX-PROC pid=77 tgid=87 name=Timer seccomp=2 nnp=0 nspid=1325\r\nSANDBOX-PROC pid=81 tgid=22 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1268\r\nSANDBOX-PROC pid=82 tgid=22 name=Worker Launcher seccomp=2 nnp=0 nspid=1253\r\nSANDBOX-PROC pid=84 tgid=22 name=ProfilerChild seccomp=2 nnp=1 nspid=1257\r\nSANDBOX-PROC pid=87 tgid=87 name=Web Content seccomp=2 nnp=1 nspid=87\r\nSANDBOX-PROC pid=88 tgid=87 name=ImageBridgeChld seccomp=2 nnp=0 nspid=1326\r\nSANDBOX-PROC pid=90 tgid=87 name=Backgro~Pool #1 seccomp=2 nnp=0 nspid=1322\r\nSANDBOX-PROC pid=91 tgid=87 name=IPC I/O Child seccomp=2 nnp=0 nspid=1273\r\nSANDBOX-PROC pid=99 tgid=22 name=Timer seccomp=2 nnp=0 nspid=1254\r\nSANDBOX-PROC pid=111 tgid=87 name=pool-spawner seccomp=2 nnp=0 nspid=1291\r\nSANDBOX-PROC pid=112 tgid=87 name=gmain seccomp=2 nnp=0 nspid=1292\r\nSANDBOX-PROC pid=114 tgid=87 name=RemVidChild seccomp=2 nnp=0 nspid=1323\r\nSANDBOX-PROC pid=115 tgid=87 name=ImageIO seccomp=2 nnp=0 nspid=1324\r\nSANDBOX-PROC pid=116 tgid=87 name=ProcessHangMon seccomp=2 nnp=1 nspid=1327\r\nSANDBOX-PROC pid=117 tgid=87 name=ProfilerChild seccomp=2 nnp=1 nspid=1328\r\nSANDBOX-PROC pid=118 tgid=87 name=Worker Launcher seccomp=2 nnp=1 nspid=1329\r\nSANDBOX-PROC pid=123 tgid=87 name=Socket Thread seccomp=2 nnp=0 nspid=1303\r\nSANDBOX-PROC pid=124 tgid=87 name=HTML5 Parser seccomp=2 nnp=0 nspid=1304\r\nSANDBOX-PROC pid=125 tgid=87 name=JS Watchdog seccomp=2 nnp=0 nspid=1305\r\nSANDBOX-PROC pid=127 tgid=87 name=TaskCon~ller #0 seccomp=2 nnp=1 nspid=1339\r\nSANDBOX-PROC pid=130 tgid=87 name=TaskCon~ller #1 seccomp=2 nnp=1 nspid=1340\r\nSANDBOX-PROC count=42\r\nlinux: pid 35 exited (0)\r\nferrum:/# ",
+ "screendump": "/tmp/ffx-repo/build/firefox-window-net-redirect-bios.ppm",
+ "serial_excerpt_tail": "to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=91\r\nWAYLAND-RELEASE client=0 buffer=78 serial=91\r\nWAYLAND-FRAME n=76\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: \"File exists\" }\r\n[WARN  glean_core::database::rkv] Could not clear store for lifetime Application: Error { kind: Rkv(IoError(Os { code: 17, kind: AlreadyExists, message: \"File exists\" })) }\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=92\r\nWAYLAND-RELEASE client=0 buffer=78 serial=92\r\nWAYLAND-FRAME n=77\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=93\r\nWAYLAND-RELEASE client=0 buffer=78 serial=93\r\nWAYLAND-FRAME n=78\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=94\r\nWAYLAND-RELEASE client=0 buffer=78 serial=94\r\nWAYLAND-FRAME n=79\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=95\r\nWAYLAND-RELEASE client=0 buffer=78 serial=95\r\nWAYLAND-FRAME n=80\r\nWAYLAND-COMMIT client=0 surface=27 buffer=78 1280x752 attach=0,0 pos=42,71 z=1 serial=96\r\nWAYLAND-RELEASE client=0 buffer=78 serial=96\r\nWAYLAND-FRAME n=81\r\n",
+ "shell_returned": true,
+ "stage": "window-net-redirect",
+ "title_proof": "FERRUM-NET https://10.0.2.2:37135/window-net.html",
+ "toplevel": {
+  "app_id": "firefox",
+  "client": 0,
+  "rect": [
+   16,
+   48,
+   1332,
+   804
+  ],
+  "surface": 36,
+  "title": "Mozilla Firefox",
+  "toplevel_id": 39,
+  "x": 16,
+  "y": 48
+ }
+}

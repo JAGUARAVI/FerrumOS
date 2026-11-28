@@ -1,0 +1,15 @@
+Firefox on FerrumOS: network window gate (HTTP redirect -> HTTPS, then untrusted TLS)
+kernel header: OK: kernel LBA 3280896, 25464 sectors, load 0x1000000
+  http: http://10.0.2.2:35003/window-net.html
+  redirect: http://10.0.2.2:35003/redirect -> https://10.0.2.2:37135/window-net.html
+  untrusted TLS: https://10.0.2.2:38619/window-net.html
+
+Firefox network window gate
+  PASS HTTP: 1 GET /window-net.html
+  PASS redirect: HTTP 302 -> https://10.0.2.2:37135/window-net.html
+  PASS trusted HTTPS: 1 GET /window-net.html
+  PASS untrusted TLS: 1 handshake failure(s), 0 HTTP request(s) on that listener
+  PASS HTTP title: 'FERRUM-NET http://10.0.2.2:35003/window-net.html'
+  PASS redirect title: 'FERRUM-NET https://10.0.2.2:37135/window-net.html'
+  PASS TLS failure page: no fixture colour blocks ({'red': 0, 'green': 0, 'blue': 0})
+  json: /tmp/ffx-repo/build/firefox-window-net-bios.json
