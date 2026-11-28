@@ -195,6 +195,21 @@ struct Hda {
     running: bool,
     broken: bool,
     hw_underruns: u64,
+    /// Active CBL in bytes.  The mixer uses the full 128 KiB ring; the ALSA
+    /// PCM path may program a smaller multiple of one BDL period.
+    stream_bytes: usize,
+    /// Exclusive owner for the ALSA PCM path.  While true the software mixer
+    /// is quiesced and `/dev/audio` writes fail with EBUSY.
+    alsa_owner: bool,
+    /// Master playback volume, left/right, in percent.
+    master_left: u32,
+    master_right: u32,
+    /// Codec output-amplifier capabilities.  `amp_steps == 0` means the DAC
+    /// exposes mute only (or no amp at all), so the ALSA control also uses the
+    /// bounded PCM copy gain.
+    amp_present: bool,
+    amp_steps: u16,
+    amp_step_size: u16,
 }
 
 impl Hda {
@@ -219,6 +234,13 @@ impl Hda {
             running: false,
             broken: false,
             hw_underruns: 0,
+            stream_bytes: PCM_BYTES,
+            alsa_owner: false,
+            master_left: 100,
+            master_right: 100,
+            amp_present: false,
+            amp_steps: 0,
+            amp_step_size: 0,
         }
     }
 }
@@ -592,11 +614,27 @@ impl Hda {
         let _ = self.verb(dac, VERB_SET_POWER_STATE, 0);
         let _ = self.verb(pin, VERB_SET_POWER_STATE, 0);
         if let Ok(caps) = self.param(dac, PARAM_AMP_OUT_CAP) {
+            // Get Amplifier Gain Capabilities: bits 6:0 are the number of
+            // gain steps, bits 14:8 the step size in 0.25 dB.  The old code
+            // read the step-size field as the step count; keep the real
+            // number so the ALSA Master control maps percent -> amp step.
+            let steps = (caps & 0x7F) as u16;
+            let step_size = ((caps >> 8) & 0x7F) as u16;
             if caps != 0 {
-                let steps = ((caps >> 8) & 0x7F) as u16;
-                // Set output amp, left+right, unmuted, maximum gain.
+                self.amp_present = steps != 0;
+                self.amp_steps = steps;
+                self.amp_step_size = step_size;
+                // Output amp, left+right, unmuted, maximum gain.  Even a
+                // mute-only amp (zero gain steps) is explicitly unmuted here.
                 let _ = self.verb(dac, VERB_SET_AMP_GAIN_MUTE, 0xB000 | steps);
             }
+            crate::kprintln!(
+                "  hda:   dac amp caps {:#06x}: {} step(s) x {} x 0.25 dB{}",
+                caps,
+                steps,
+                step_size,
+                if steps == 0 { " (mute only / software gain)" } else { "" }
+            );
         }
 
         // Converter stream/channel first, then format; then enable the pin.
@@ -675,8 +713,9 @@ impl Hda {
             crate::cpu::pause();
         }
 
-        w32(mmio, base + SD_CBL, PCM_BYTES as u32);
-        w16(mmio, base + SD_LVI, (BDL_ENTRIES - 1) as u16);
+        w32(mmio, base + SD_CBL, self.stream_bytes as u32);
+        let lvi = (self.stream_bytes / PERIOD_BYTES).saturating_sub(1);
+        w16(mmio, base + SD_LVI, lvi.min(BDL_ENTRIES - 1) as u16);
         w16(mmio, base + SD_FORMAT, STREAM_FORMAT_48K_S16_2CH);
         w32(mmio, base + SD_BDLPL, (self.bdl_pa as u32) & !0x7F);
         w32(mmio, base + SD_BDLPU, (self.bdl_pa >> 32) as u32);
@@ -718,8 +757,9 @@ impl Hda {
         if !self.running {
             return;
         }
-        let lpib = r32(self.mmio, Self::stream_base() + SD_LPIB) % PCM_BYTES as u32;
-        let delta = (lpib as u64 + PCM_BYTES as u64 - self.last_lpib as u64) % PCM_BYTES as u64;
+        let ring = self.stream_bytes.max(1) as u32;
+        let lpib = r32(self.mmio, Self::stream_base() + SD_LPIB) % ring;
+        let delta = (lpib as u64 + ring as u64 - self.last_lpib as u64) % ring as u64;
         if delta != 0 {
             let queued = self.write_total.saturating_sub(self.played_total);
             if delta > queued {
@@ -745,7 +785,7 @@ impl Hda {
     unsafe fn free_bytes(&mut self) -> usize {
         self.update_played();
         let occupied = self.write_total.saturating_sub(self.played_total);
-        (PCM_BYTES as u64).saturating_sub(occupied) as usize
+        (self.stream_bytes as u64).saturating_sub(occupied) as usize
     }
 
     /// Non-blocking ring push.  Copies as much as fits and returns the byte
@@ -766,8 +806,9 @@ impl Hda {
         if n == 0 {
             return 0;
         }
-        let pos = (self.write_total % PCM_BYTES as u64) as usize;
-        let first = n.min(PCM_BYTES - pos);
+        let ring = self.stream_bytes;
+        let pos = (self.write_total % ring as u64) as usize;
+        let first = n.min(ring - pos);
         let dst = self.pcm_pa as *mut u8;
         core::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(pos), first);
         if first < n {
@@ -945,6 +986,385 @@ pub fn writable() -> bool {
 /// Returns Linux errno numbering (negative) as devfs expects.
 pub unsafe fn write_user(pml4: u64, ptr: u64, len: usize) -> i64 {
     audio::write_user(pml4, ptr, len)
+}
+
+/// True while an ALSA PCM client owns the hardware stream.
+pub fn alsa_owned() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe { (*core::ptr::addr_of_mut!(HDA)).alsa_owner }
+}
+
+/// Take exclusive ownership for an ALSA PCM playback substream.  The software
+/// mixer is quiesced, the stream descriptor is reset and the ring is zeroed so
+/// the ALSA client starts from a known silent buffer.  Returns false if the
+/// controller is absent, broken, or already owned.
+pub fn alsa_acquire() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if h.alsa_owner || h.broken || h.mmio.is_null() {
+            return false;
+        }
+        h.alsa_owner = true;
+        h.stop_stream();
+        h.stream_bytes = PCM_BYTES;
+        h.write_total = 0;
+        h.played_total = 0;
+        h.last_lpib = 0;
+        h.hw_underruns = 0;
+        h.running = false;
+        if h.program_stream().is_err() {
+            h.alsa_owner = false;
+            return false;
+        }
+        core::ptr::write_bytes(h.pcm_pa as *mut u8, 0, PCM_BYTES);
+        true
+    }
+}
+
+/// Release ALSA ownership and restore the full 128 KiB mixer ring.  The ring is
+/// zeroed so the next mixer client cannot splice the previous ALSA stream.
+pub fn alsa_release() {
+    if !PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let _guard = AUDIO_LOCK.lock();
+        unsafe {
+            let h = &mut *core::ptr::addr_of_mut!(HDA);
+            if !h.alsa_owner {
+                return;
+            }
+            h.stop_stream();
+            h.alsa_owner = false;
+            h.stream_bytes = PCM_BYTES;
+            h.write_total = 0;
+            h.played_total = 0;
+            h.last_lpib = 0;
+            h.running = false;
+            let _ = h.program_stream();
+            core::ptr::write_bytes(h.pcm_pa as *mut u8, 0, PCM_BYTES);
+        }
+    }
+    // The mixer may have marked the ring silent while ALSA owned it.  Force a
+    // fresh pump decision; this must happen after AUDIO_LOCK is dropped.
+    audio::reset_silence();
+}
+
+/// Program the ALSA buffer size (a multiple of one 8 KiB BDL period, at most
+/// the full 128 KiB ring).  Called from HW_PARAMS, so the client owns the
+/// stream already.
+pub fn alsa_program(buffer_bytes: usize) -> bool {
+    if !PRESENT.load(Ordering::Acquire)
+        || buffer_bytes == 0
+        || buffer_bytes > PCM_BYTES
+        || buffer_bytes % PERIOD_BYTES != 0
+    {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return false;
+        }
+        h.stop_stream();
+        h.stream_bytes = buffer_bytes;
+        h.write_total = 0;
+        h.played_total = 0;
+        h.last_lpib = 0;
+        h.hw_underruns = 0;
+        h.running = false;
+        if h.program_stream().is_err() {
+            return false;
+        }
+        core::ptr::write_bytes(h.pcm_pa as *mut u8, 0, PCM_BYTES);
+        true
+    }
+}
+
+/// PREPARE: stop, reset the pointers and zero the ring.
+pub fn alsa_prepare() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return false;
+        }
+        h.stop_stream();
+        h.write_total = 0;
+        h.played_total = 0;
+        h.last_lpib = 0;
+        h.hw_underruns = 0;
+        h.broken = false;
+        h.running = false;
+        if h.program_stream().is_err() {
+            return false;
+        }
+        core::ptr::write_bytes(h.pcm_pa as *mut u8, 0, PCM_BYTES);
+        true
+    }
+}
+
+/// Copy PCM frames from a user buffer into the hardware ring, applying the
+/// bounded copy gain.  Returns the number of frames accepted (0 when the ring
+/// is full) or a negative Linux errno.  The caller owns the ALSA substream and
+/// serializes writes; this function only takes the HDA lock.
+pub unsafe fn alsa_write_user(pml4: u64, ptr: u64, frames: u64, vol_l: u32, vol_r: u32) -> i64 {
+    if frames == 0 {
+        return 0;
+    }
+    if !PRESENT.load(Ordering::Acquire) {
+        return -19; // ENODEV
+    }
+    let vol_l = vol_l.min(100) as i32;
+    let vol_r = vol_r.min(100) as i32;
+    let mut done: u64 = 0;
+    let mut buf = [0u8; 4096]; // 1024 stereo frames
+    while done < frames {
+        // Check free space first, then copy without holding the IRQ-safe lock
+        // (copy_from_user may fault a user page in).
+        let free_frames = {
+            let _guard = AUDIO_LOCK.lock();
+            unsafe {
+                let h = &mut *core::ptr::addr_of_mut!(HDA);
+                if !h.alsa_owner {
+                    return if done == 0 { -19 } else { done as i64 };
+                }
+                if h.broken {
+                    return if done == 0 { -5 } else { done as i64 };
+                }
+                h.update_played();
+                (h.free_bytes() / 4) as u64
+            }
+        };
+        if free_frames == 0 {
+            break;
+        }
+        let want = (frames - done).min(free_frames).min(1024) as usize;
+        let bytes = want * 4;
+        if crate::linux::copy_from_user(pml4, ptr + done * 4, &mut buf[..bytes]).is_err() {
+            return if done == 0 { -14 } else { done as i64 }; // EFAULT
+        }
+        if vol_l != 100 || vol_r != 100 {
+            let mut i = 0usize;
+            while i + 4 <= bytes {
+                let l = i16::from_le_bytes([buf[i], buf[i + 1]]) as i64;
+                let r = i16::from_le_bytes([buf[i + 2], buf[i + 3]]) as i64;
+                let lv = ((l * vol_l as i64) / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                let rv = ((r * vol_r as i64) / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                let lb = lv.to_le_bytes();
+                let rb = rv.to_le_bytes();
+                buf[i] = lb[0];
+                buf[i + 1] = lb[1];
+                buf[i + 2] = rb[0];
+                buf[i + 3] = rb[1];
+                i += 4;
+            }
+        }
+        let _guard = AUDIO_LOCK.lock();
+        unsafe {
+            let h = &mut *core::ptr::addr_of_mut!(HDA);
+            if !h.alsa_owner {
+                return if done == 0 { -19 } else { done as i64 };
+            }
+            // Only this ALSA substream writes, so the free count can only have
+            // grown since the check above.
+            let free = h.free_bytes();
+            let n = want.min(free / 4);
+            if n == 0 {
+                break;
+            }
+            let ring = h.stream_bytes;
+            let pos = (h.write_total % ring as u64) as usize;
+            let first = (n * 4).min(ring - pos);
+            let dst = h.pcm_pa as *mut u8;
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(pos), first);
+            if first < n * 4 {
+                core::ptr::copy_nonoverlapping(buf[first..].as_ptr(), dst, n * 4 - first);
+            }
+            fence(Ordering::SeqCst);
+            h.write_total = h.write_total.saturating_add((n * 4) as u64);
+            if !h.running {
+                if h.start_stream().is_err() {
+                    return if done == 0 { -5 } else { done as i64 };
+                }
+            }
+            done += n as u64;
+            if n < want {
+                break;
+            }
+        }
+    }
+    done as i64
+}
+
+/// `(write_total, played_total)` in bytes, after folding LPIB.
+pub fn alsa_position() -> (u64, u64) {
+    if !PRESENT.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        (h.write_total, h.played_total)
+    }
+}
+
+/// Free frames in the active ALSA ring.
+pub fn alsa_free_frames() -> u64 {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        (h.free_bytes() / 4) as u64
+    }
+}
+
+/// Frames written but not yet consumed by the DMA engine.
+pub fn alsa_queued_frames() -> u64 {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        h.write_total.saturating_sub(h.played_total) / 4
+    }
+}
+
+pub fn alsa_start() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return false;
+        }
+        if h.running {
+            return true;
+        }
+        h.start_stream().is_ok()
+    }
+}
+
+pub fn alsa_stop() {
+    if !PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.stop_stream();
+    }
+}
+
+/// Zero the free region of the active ring.  DRAIN and XRUN use this so the
+/// DMA engine cannot loop stale samples after the application stops writing.
+pub fn alsa_zero_free() {
+    if !PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        let ring = h.stream_bytes;
+        if ring == 0 {
+            return;
+        }
+        let w = (h.write_total % ring as u64) as usize;
+        let p = (h.played_total % ring as u64) as usize;
+        let queued = h.write_total.saturating_sub(h.played_total);
+        let dst = h.pcm_pa as *mut u8;
+        if queued == 0 {
+            core::ptr::write_bytes(dst, 0, ring);
+        } else if w < p {
+            core::ptr::write_bytes(dst.add(w), 0, p - w);
+        } else if w > p {
+            core::ptr::write_bytes(dst.add(w), 0, ring - w);
+            core::ptr::write_bytes(dst, 0, p);
+        }
+    }
+}
+
+/// Current ALSA buffer size in frames.
+pub fn alsa_buffer_frames() -> u64 {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe { ((*core::ptr::addr_of_mut!(HDA)).stream_bytes / 4) as u64 }
+}
+
+/// Set the master playback volume in percent, left and right.  The codec
+/// output amplifier is programmed when the DAC reports gain steps; the ALSA
+/// PCM path also applies the same percentage as a bounded copy gain, so the
+/// control is audible even on a codec with a mute-only/no amp.
+pub fn set_master_volume(left: u32, right: u32) -> bool {
+    let left = left.min(100);
+    let right = right.min(100);
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.master_left = left;
+        h.master_right = right;
+        if h.amp_present && h.amp_steps != 0 {
+            let sl = ((left * h.amp_steps as u32) / 100) as u16;
+            let sr = ((right * h.amp_steps as u32) / 100) as u16;
+            let mute_l = if left == 0 { 0x80 } else { 0 };
+            let mute_r = if right == 0 { 0x80 } else { 0 };
+            if left == right {
+                let _ = h.verb(
+                    h.dac,
+                    VERB_SET_AMP_GAIN_MUTE,
+                    0xB000 | mute_l | sl,
+                );
+            } else {
+                let _ = h.verb(h.dac, VERB_SET_AMP_GAIN_MUTE, 0x9000 | mute_l | sl);
+                let _ = h.verb(h.dac, VERB_SET_AMP_GAIN_MUTE, 0xA000 | mute_r | sr);
+            }
+        }
+        true
+    }
+}
+
+pub fn master_volume() -> (u32, u32) {
+    if !PRESENT.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &*core::ptr::addr_of_mut!(HDA);
+        (h.master_left, h.master_right)
+    }
+}
+
+pub fn amp_present() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe { (*core::ptr::addr_of_mut!(HDA)).amp_present }
 }
 
 /// Stop playback (used by the power-off path and future suspend support).

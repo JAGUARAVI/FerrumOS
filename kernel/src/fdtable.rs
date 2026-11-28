@@ -235,15 +235,33 @@ fn next_generation() -> u32 {
 /// (proc/sysfs entry argument, device id) for the other kinds.  `pipe_id` is
 /// the kernel object id, `u16` since the object tables outgrew 256.
 pub unsafe fn open_new(kind: u8, pipe_id: u16, node: u32, flags: u32) -> *mut OpenFile {
+    match open_new_result(kind, pipe_id, node, flags) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// As `open_new`, but preserves the driver's errno so an exclusive device
+/// (the ALSA PCM substream) can fail open(2) with `EBUSY` rather than the
+/// generic `ENOMEM` that a null pointer implies.
+pub unsafe fn open_new_result(
+    kind: u8,
+    pipe_id: u16,
+    node: u32,
+    flags: u32,
+) -> Result<*mut OpenFile, i64> {
     let p = heap::kzalloc(core::mem::size_of::<OpenFile>()) as *mut OpenFile;
     if p.is_null() {
-        return ptr::null_mut();
+        return Err(-12); // ENOMEM
     }
-    // DRM nodes get a per-open client token here; the token lives in
-    // `offset` so dup/fork share it and the last close releases it.
-    let Some(desc_offset) = crate::devfs::open_desc(kind, pipe_id) else {
-        heap::kfree(p as *mut u8);
-        return ptr::null_mut();
+    // DRM and ALSA PCM nodes get per-open driver state here; the token lives
+    // in `offset` so dup/fork share it and the last close releases it.
+    let desc_offset = match crate::devfs::open_desc(kind, pipe_id) {
+        Ok(v) => v,
+        Err(e) => {
+            heap::kfree(p as *mut u8);
+            return Err(e);
+        }
     };
     ptr::write(
         p,
@@ -269,7 +287,7 @@ pub unsafe fn open_new(kind: u8, pipe_id: u16, node: u32, flags: u32) -> *mut Op
             ra: RaState::new(),
         },
     );
-    p
+    Ok(p)
 }
 
 /// True while the VFS object backing a file description is still the one that

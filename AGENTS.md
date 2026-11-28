@@ -80,7 +80,7 @@ The user's explicit steering for this repository:
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
   `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-cwd`, `make test-sdk`,
   `make test-sdk-guest`, `make test-ipv6`, `make test-ipv4-frag`,
-  `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
+  `make test-audio`, `make test-audio-alsa`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
   `make test-browser-native-abi`, `make test-net-e1000e`,
@@ -406,10 +406,15 @@ The user's explicit steering for this repository:
 
 ## Storage drivers and kernel budget
 
-- `kernel/src/hda.rs` is a playback-only Intel HDA M1 (`/dev/audio`, 48 kHz
-  S16LE stereo, CORB/RIRB, 16-entry BDL), tested by `make test-audio` with a
-  QEMU WAV capture.  It is not ALSA/Pulse/OSS and has no capture, mixer,
-  hotplug, HDMI/DP, USB audio or physical-hardware validation.
+- `kernel/src/hda.rs` is a playback-only Intel HDA driver (`/dev/audio`,
+  48 kHz S16LE stereo, CORB/RIRB, 16-entry BDL) with the bounded software
+  mixer in `kernel/src/audio.rs`, tested by `make test-audio` with a QEMU WAV
+  capture.  `kernel/src/alsa.rs` adds the Linux ALSA UAPI
+  (`/dev/snd/controlC0`, `pcmC0D0p`, `timer`) and a real `libasound.so.2`
+  client path through the Linux ABI, tested by `make test-audio-alsa` (QEMU
+  WAV frequency/volume/mute analysis).  It is playback-only: no capture,
+  mmap PCM, PulseAudio/PipeWire/dmix server, hotplug, HDMI/DP, USB audio or
+  physical-hardware validation.
 - `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both

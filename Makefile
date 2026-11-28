@@ -129,7 +129,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-full \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-alsa \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-log-evidence test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
@@ -701,6 +701,14 @@ test-gpu: $(BIOS_IMG) hostfs
 test-audio: $(BIOS_IMG)
 	@echo "== Intel HDA software-mixer test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/audio_test.py
+
+# ALSA UAPI + real libasound: /dev/snd/controlC0, pcmC0D0p and timer, a
+# dynamically linked Linux probe against the host libasound.so.2, PCM writes
+# into the HDA DMA engine, a volume-control amplitude check and a native
+# /dev/audio mixer hand-back.  QEMU's WAV backend is the capture oracle.
+test-audio-alsa: $(BIOS_IMG) hostfs
+	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/audio/alsa_test.py
 
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
@@ -1535,6 +1543,7 @@ help:
 	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
+	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"

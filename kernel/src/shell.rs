@@ -846,7 +846,19 @@ fn linux_run_dynamic(n: usize, args: &[&str; 16]) {
         }
     };
     match unsafe {
-        crate::linux::spawn_dynamic(&data, path, "/disk/lib64/ld-linux-x86-64.so.2", parent)
+        let mut argv_strs: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+        argv_strs.push(path);
+        if n > 2 {
+            argv_strs.extend_from_slice(&args[2..n]);
+        }
+        let argv: alloc::vec::Vec<&[u8]> = argv_strs.iter().map(|s| s.as_bytes()).collect();
+        crate::linux::spawn_dynamic_args(
+            &data,
+            path,
+            "/disk/lib64/ld-linux-x86-64.so.2",
+            &argv,
+            parent,
+        )
     } {
         Ok(pid) => {
             crate::kprintln!("linux-dyn: pid {} started ({})", pid, path);

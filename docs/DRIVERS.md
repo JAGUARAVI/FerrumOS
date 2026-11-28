@@ -350,7 +350,7 @@ software mixer.
   `LVI = 15`. Playback starts on the first mixer push; `LPIB` is polled for a
   monotonic consumed-byte count, with producer resynchronisation after an
   idle underrun.
-* Mixer: up to **8** per-task clients × **64 KiB** canonical 48 kHz S16LE stereo
+* Mixer: up to **32** per-task clients × **64 KiB** canonical 48 kHz S16LE stereo
   ring (16,384 frames), 512-frame chunks, 44.1 kHz linear resampling,
   mono→stereo upmix, per-client and master gain/mute. A low-priority kernel
   task (`audiomix`, priority 12) pumps every 5 ticks; the write path also
@@ -371,14 +371,71 @@ software mixer.
   Unknown ioctls return `ENOTTY`; malformed pointers return `EFAULT`.
 * Not implemented: capture/microphone/ADC, HDMI/DP/S/PDIF/USB/Bluetooth
   audio, jack or codec hotplug, runtime power management, more than stereo,
-  a hardware mixer matrix, DSP effects, non-S16LE formats, mmap/seek/timestamps
-  and interrupt-driven HDA completion. No ALSA/Pulse/PipeWire/OSS/JACK
-  compatibility.
+  a hardware mixer matrix, DSP effects, non-S16LE formats, seek/timestamps
+  and interrupt-driven HDA completion.
+
+### ALSA UAPI and libasound
+
+**Implemented, Bounded (playback only).** `kernel/src/alsa.rs` exposes the
+Linux ALSA character-device surface that a real `libasound.so.2` client uses
+in RW-interleaved mode.  The PCM write path copies user frames into the same
+HDA DMA ring the software mixer uses; the mixer is quiesced while an ALSA
+substream owns the stream.
+
+* Nodes: `/dev/snd/controlC0` (char 116:0), `/dev/snd/pcmC0D0p` (116:16) and
+  `/dev/snd/timer` (116:33).  `controlC0` and `pcmC0D0p` exist only when the
+  HDA controller is usable; `timer` is independent.
+* PCM: one playback substream, 48 kHz S16LE stereo,
+  `SNDRV_PCM_ACCESS_RW_INTERLEAVED`, 2048-frame periods, an 8192..32768-frame
+  ring (4..16 BDL periods).  `INFO`, `PVERSION`, `HW_REFINE`, `HW_PARAMS`,
+  `HW_FREE`, `SW_PARAMS`, `PREPARE`, `START`, `DROP`, `DRAIN`, `RESET`,
+  `PAUSE`/`RESUME`, `WRITEI_FRAMES`, `SYNC_PTR`, `STATUS`, `STATUS_EXT`,
+  `DELAY`, `HWSYNC`, `TSTAMP`/`TTSTAMP` are implemented.  `SYNC_PTR` is the
+  status/control path libasound's hw plugin uses even without mmap.
+* Limits: no capture node (`pcmC0D0c` is absent, so a capture open fails with
+  `ENOENT`), no mmap mode (`SNDRV_PCM_INFO_MMAP*` is clear), no 44.1/24/32-bit
+  formats, no rate conversion, no multiple substreams, no
+  `REWIND`/`FORWARD`, and no hardware capture.  `READI_FRAMES`/`read(2)` on
+  the playback node return `EBADFD`.  A second PCM open, or an ALSA open while
+  `/dev/audio` mixer clients are active, returns `EBUSY`.
+* Control: `CARD_INFO`, `PCM_INFO`, `PCM_NEXT_DEVICE`, `PCM_PREFER_SUBDEVICE`,
+  `ELEM_LIST/INFO/READ/WRITE`, `SUBSCRIBE_EVENTS` (no events), `POWER` and
+  `PVERSION`.  One element: `Master Playback Volume` (numid 1, 2 x 0..100).
+  It programs the codec output amp when the DAC reports gain steps and also
+  applies the same percentage as a bounded copy gain, so the control is
+  audible on a codec with a mute-only/no amp.  There is no switch, capture
+  control, TLV, jack or route control.
+* Timer: a 1 ms PIT-backed system timer with `SELECT`, `INFO`, `PARAMS`,
+  `STATUS`, `START`, `STOP`, `CONTINUE`, `PAUSE`, `TREAD` and `read(2)`.  It is
+  not an HPET/RTC timer and has no slave timers.
+* Client proof: `tests/audio/alsa_probe.c` is a normal dynamically linked
+  Linux program linked against the host `libasound.so.2`; it opens `default`,
+  selects S16_LE/48000/2 RW-interleaved, writes period-sized chunks through
+  `SNDRV_PCM_IOCTL_WRITEI_FRAMES`, drains, and reads/writes the Master element
+  through the ctl API.  `tests/audio/alsa_test.py` stages the probe, libasound,
+  libm, libc, ld.so and a minimal `/disk/etc/alsa-min.conf`
+  (`pcm.default`/`ctl.default` -> `hw:0`) into FFS2 and runs it through the
+  Linux ABI.  `make test-audio-alsa` captures the HDA output as a QEMU WAV and
+  checks 1 kHz at volume 100, 440 Hz at volume 25 (measurably quieter),
+  660 Hz at volume 0 (silent), the absence of the 919/404 Hz rate-confused
+  bins, the native `/dev/audio` 523 Hz mixer after ALSA release, and the
+  `EBUSY` second-open case.  A second boot without `intel-hda` proves
+  `controlC0`/`pcmC0D0p` are absent while `timer` remains.
+* PulseAudio/PipeWire: no server binary or server module set is present in
+  the tree, so there is no `pactl`/server transcript.  Even with a server
+  binary, the missing pieces are the mmap PCM mode (PulseAudio's ALSA sink
+  prefers `SNDRV_PCM_ACCESS_MMAP_INTERLEAVED`), `SCHED_FIFO`/RT scheduling
+  (`sched_setscheduler` returns `EPERM` for FIFO/RR), a POSIX `/dev/shm`
+  mount for `shm_open` (memfd/MAP_SHARED exists, but the server's shm layer
+  expects `/dev/shm`), a D-Bus bus, and the libpulsecore/libpulsecommon
+  server modules.  `libpulse.so.0` alone is a client library, not a server.
 
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
-`STREAM_FORMAT_48K_S16_2CH`), `kernel/src/audio.rs` (`MAX_CLIENTS`,
+`STREAM_FORMAT_48K_S16_2CH`, `alsa_*`), `kernel/src/alsa.rs` (ALSA UAPI and
+the `Master Playback Volume` element), `kernel/src/audio.rs` (`MAX_CLIENTS`,
 `CLIENT_FRAMES`, `TARGET_BYTES`, ioctl constants, 250/5000/3000 ms bounds),
-`kernel/src/devfs.rs`, `tests/audio/audio_test.py` (`make test-audio`).
+`kernel/src/devfs.rs`, `tests/audio/audio_test.py` (`make test-audio`),
+`tests/audio/alsa_test.py` (`make test-audio-alsa`).
 
 ## Input devices
 
@@ -492,6 +549,7 @@ and tests, not for normal use.
 | `tests/wifi/run.sh`, `wifi selftest` | AR9271 pure parser/framing matrix and firmware hash; no USB WiFi hardware |
 | `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
 | `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
+| `make test-audio-alsa` | `/dev/snd` ALSA UAPI, real libasound client, WAV frequency/volume/mute analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
 
 The NVMe and AHCI standalone host scripts (`tests/nvme/nvme_test.py`,

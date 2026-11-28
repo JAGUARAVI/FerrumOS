@@ -515,7 +515,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
                 failures.append(f"audio: boot log missing {marker.decode()}")
         if b"unusable" in boot:
             failures.append("audio: HDA bring-up reported unusable")
-        if b"audio: mixer ready: 8 client slots" not in boot:
+        if b"audio: mixer ready: 32 client slots" not in boot:
             failures.append("audio: boot log missing the 8-slot mixer announcement")
         if b"software mix" not in boot:
             failures.append("audio: boot log missing software-mix statement")
@@ -639,7 +639,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
         out += s.serial.read_until(b"\n", 5)
         transcript.append(out)
         m = re.search(
-            rb"AUDIOCONTROL-INFO version=1 rate=48000 ch=2 fmt=1 slots=8 "
+            rb"AUDIOCONTROL-INFO version=1 rate=48000 ch=2 fmt=1 slots=32 "
             rb"master=(\d+)/(\d+) mute=(\d+) clients=(\d+) mixed=(\d+) "
             rb"underruns=(\d+) overruns=(\d+) ring=(\d+) started=(\d+)", out)
         if not m:
@@ -822,7 +822,7 @@ def main() -> int:
         return 1
     print("  PASS HDA PCI/BAR0/reset/codec STATESTS and CORB/RIRB widget enumeration")
     print("  PASS one 48 kHz S16LE stereo HDA stream, 128 KiB/16-entry BDL, software mix")
-    print("  PASS 8 bounded client slots, independent positions/gain/mute, minimal pump task")
+    print("  PASS 32 bounded client slots, independent positions/gain/mute, minimal pump task")
     print("  PASS /dev/audioctl format negotiation: 48 kHz stereo + 44.1 kHz mono")
     print("  PASS linear 44.1->48 kHz resampling and mono->stereo upmix")
     print("  PASS per-client 100/50 pan, centered clients and 2:1 channel level evidence")
