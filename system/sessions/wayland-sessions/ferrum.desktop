@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Ferrum Desktop
+Comment=Native FerrumOS Wayland desktop shell (Nocturne)
+Exec=/bin/ferrum-desktop
+Type=Application
+DesktopNames=Ferrum
+X-Ferrum-Abi=native
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Wayland-Display=/run/wayland-0
