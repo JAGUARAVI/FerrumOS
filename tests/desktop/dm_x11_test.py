@@ -32,6 +32,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 
 import wayland_test as w  # noqa: E402
 import sddm_test as sm  # noqa: E402
+import de_session_test as de  # noqa: E402
 from dm_image import build_disk  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
@@ -41,6 +42,22 @@ LOG = os.path.join(BUILD, "dm-x11-test.log")
 
 
 def build_components() -> None:
+    # The X11 session needs the current native session launcher and the
+    # static Linux exec shim.  `make test-dm-x11` depends on USER_STAMP for
+    # the former; build either directly so a debug --image run is also
+    # self-contained.
+    if not os.path.exists(de.SESSION):
+        r = subprocess.run(["rustc", *de.RUST_FLAGS,
+                            os.path.join(ROOT, "user", "programs", "session.rs"),
+                            "-o", de.SESSION], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise w.Fail(f"build session: {r.stdout}{r.stderr}")
+    if not os.path.exists(de.LAUNCH):
+        r = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+                            os.path.join(ROOT, "tests", "desktop", "de_launch.c"),
+                            "-o", de.LAUNCH], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise w.Fail(f"build de-launch: {r.stdout}{r.stderr}")
     diskbin = os.path.join(BUILD, "diskbin")
     fixtures = [
         ("x11-launch", "x11_launch.c", ["-static", "-O2", "-no-pie"]),
