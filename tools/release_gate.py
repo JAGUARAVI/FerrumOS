@@ -48,6 +48,8 @@ TARGETS = [
     ("ffs2-rw", "test-ffs2-rw", False, 3600, "FFS2 COW/power-cut matrix"),
     ("auth", "test-auth", True, 3600, "host auth primitives + login/su/passwd"),
     ("linux", "test-linux", True, 3600, "static/dynamic glibc + Linux ABI"),
+    ("procsys", "test-procsys", True, 1800,
+     "live /proc and /sys files, lifetimes and errno"),
     # Proves cross-process MAP_SHARED memfd coherence with real forks.  This
     # is the shape a compositor frame bridge uses (one process holds a live
     # mapping while another writes it), which neither ipc.c nor
