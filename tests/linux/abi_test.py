@@ -501,6 +501,13 @@ def main() -> int:
              "-o", sysfsprobe],
             check=True,
         )
+        procsysgate = os.path.join(work, "procsysgate")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "procsys_gate.c"),
+             "-o", procsysgate],
+            check=True,
+        )
         gapprobe = os.path.join(work, "abi-gap-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -541,6 +548,20 @@ def main() -> int:
             ["gcc", "-static", "-O2", "-pthread",
              os.path.join(ROOT, "tests", "linux", "procabi_probe.c"),
              "-o", procabiprobe],
+            check=True,
+        )
+        glibcmodern = os.path.join(work, "glibcmodern")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "glibc_modern_probe.c"),
+             "-o", glibcmodern],
+            check=True,
+        )
+        avx512probe = os.path.join(work, "avx512probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-mavx512f",
+             os.path.join(ROOT, "tests", "linux", "avx512_probe.c"),
+             "-o", avx512probe],
             check=True,
         )
 
@@ -588,12 +609,15 @@ def main() -> int:
             (adminprobe, "/bin/adminprobe"),
             (procprobe, "/bin/procprobe"),
             (sysfsprobe, "/bin/sysfsprobe"),
+            (procsysgate, "/bin/procsysgate"),
             (gapprobe, "/bin/abi-gap-probe"),
             (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (fileabiprobe, "/bin/fileabi-probe"),
             (uringprobe, "/bin/io-uring-probe"),
             (procabiprobe, "/bin/procabi-probe"),
+            (glibcmodern, "/bin/glibcmodern"),
+            (avx512probe, "/bin/avx512probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -642,7 +666,14 @@ def main() -> int:
                                      (3, fat_img)])
         try:
             q.start()
-            boot = q.read_until(rb"ferrum:/# ", 180)
+            # A loaded CI host can starve TCG for many minutes while the
+            # loader copies a ~12 MiB kernel through BIOS disk reads; the
+            # default stays 180 s, and FERRUM_BOOT_TIMEOUT raises it for a
+            # contended developer machine without weakening CI.
+            boot = q.read_until(
+                rb"ferrum:/# ",
+                int(os.environ.get("FERRUM_BOOT_TIMEOUT", "180")),
+            )
             transcript.append(boot)
             if b"FerrumOS" not in boot:
                 failures.append("kernel did not boot")
@@ -666,6 +697,39 @@ def main() -> int:
                 failures.append("glibc printf output missing")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out2):
                 failures.append("glibc binary did not exit 0")
+
+            # Modern static glibc: on a x86-64-v4 distro (CachyOS/Arch
+            # glibc 2.40+) the startup path executes EVEX/ZMM instructions
+            # unconditionally.  This probe must print and exit 0, which
+            # requires the kernel to enable the AVX-512 XCR0 state.
+            q.send("linux /disk/bin/glibcmodern")
+            out_modern = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_modern)
+            if b"GLIBC-MODERN-OK static" not in out_modern:
+                failures.append(
+                    "modern static glibc probe did not print; got:\n"
+                    + out_modern.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_modern):
+                failures.append("modern static glibc probe did not exit 0")
+
+            # Direct ZMM store: #UD unless XCR0 bits 5..7 are enabled.
+            # QEMU 8.2 TCG does not advertise AVX-512, so the probe reports
+            # AVX512-SKIP there; a real AVX-512 CPU must report OK (or FAIL,
+            # which means the kernel did not enable the state).
+            q.send("linux /disk/bin/avx512probe")
+            out_avx = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_avx)
+            if b"AVX512-FAIL" in out_avx:
+                failures.append(
+                    "AVX-512 CPU present but XCR0 state missing; got:\n"
+                    + out_avx.decode("utf-8", "replace")[-2000:])
+            elif b"AVX512-SKIP" not in out_avx:
+                if b"AVX512-OK zmm=0" not in out_avx:
+                    failures.append(
+                        "AVX-512 ZMM probe did not print; got:\n"
+                        + out_avx.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_avx):
+                failures.append("AVX-512 probe did not exit 0")
 
             # execve argv/envp values are not path buffers: an 8 KiB value
             # must survive the self-exec and the child's exit status is 42.
@@ -1284,7 +1348,8 @@ def main() -> int:
                 b"ADMIN-ITIMER-OK", b"ADMIN-TIMES-OK", b"ADMIN-CLOCK-OK",
                 b"ADMIN-SCHED-OK", b"ADMIN-SYSLOG-OK", b"ADMIN-QUOTA-OK",
                 b"ADMIN-REBOOT-ERRNO-OK", b"ADMIN-CHROOT-OK",
-                b"ADMIN-IOPRIO-OK", b"ADMIN-UNSUPPORTED-OK",
+                b"ADMIN-IOPRIO-OK", b"ADMIN-LIVE-OK",
+                b"ADMIN-UNSUPPORTED-OK",
                 b"ADMIN-MOUNTINFO-OK", b"ADMIN-OK"):
                 if marker not in out_admin:
                     failures.append(
@@ -1367,6 +1432,33 @@ def main() -> int:
                     + out_sysfs.decode("utf-8", "replace")[-2000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sysfs):
                 failures.append("sysfs probe did not exit 0")
+
+            # /proc and /sys live-invariant gate: every value is cross-checked
+            # against the owning syscall (sysinfo, getpid, sigprocmask,
+            # lseek/fcntl, stat, /proc/partitions, PCI config space).
+            q.send("linux /disk/bin/procsysgate")
+            out_psgate = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_psgate)
+            for marker in (
+                b"PROCSYS-DIRS-OK", b"PROCSYS-STATUS-OK", b"PROCSYS-STAT-OK",
+                b"PROCSYS-COMM-OK", b"PROCSYS-MAPS-OK", b"PROCSYS-SMAPS-OK",
+                b"PROCSYS-LIMITS-OK", b"PROCSYS-FDINFO-OK",
+                b"PROCSYS-MOUNTINFO-OK", b"PROCSYS-CGROUP-NS-OK",
+                b"PROCSYS-MEMINFO-OK", b"PROCSYS-PROCSTAT-OK",
+                b"PROCSYS-MISC-OK", b"PROCSYS-BLOCK-OK",
+                b"PROCSYS-SYSCPU-OK", b"PROCSYS-SYSPCI-OK",
+                b"PROCSYS-SYSFS-OK", b"PROCSYS-OK",
+            ):
+                if marker not in out_psgate:
+                    failures.append(
+                        "proc/sys gate: " + marker.decode() + " missing; got:\n"
+                        + out_psgate.decode("utf-8", "replace")[-3000:])
+            if b"PROCSYS-FAIL" in out_psgate or b"PROCSYS-FAILED" in out_psgate:
+                failures.append(
+                    "proc/sys gate reported a failure; got:\n"
+                    + out_psgate.decode("utf-8", "replace")[-3000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_psgate):
+                failures.append("proc/sys gate did not exit 0")
 
             # linuxabi3 gap probe: rseq, epoll_pwait2, faccessat2, fchmodat2
             # and the sched_* introspection family with positive/negative cases.

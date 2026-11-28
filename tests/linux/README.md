@@ -20,7 +20,7 @@ runs, in order:
 3. `python3 tests/linux/ipc_test.py` — AF_UNIX, `SCM_RIGHTS`, memfd,
    `MAP_SHARED`, PTY/termios, `pipe2` and `poll`.
 
-The current matrix reports **379 table entries, 332 live, 47 `ENOSYS`, 276 with
+The current matrix reports **379 table entries, 338 live, 41 `ENOSYS`, 277 with
 a direct probe reference, 100 required-headless calls**. The matrix is a
 contract check, not a claim of Linux completeness.
 
@@ -34,7 +34,9 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `link_probe`, `utime_probe`, `passwd_probe`, `modern_probe`,
 `seccomp_probe`, `sec_probe`, `timer_probe`, `admin_probe`, `proc_probe`,
 `sysfs_probe`, `abi_gap_probe`, `ns_probe`, `data_movement_probe`,
-`fileabi_probe`, `io_uring_probe` and `procabi_probe`.
+`fileabi_probe`, `io_uring_probe`, `procabi_probe`, `procsys_gate`,
+`avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
+the focused `make test-procsys` gate.
 
 Related gates that are not part of `make test-linux`:
 
@@ -64,10 +66,13 @@ checks; `syscall-matrix.tsv` records which probe references which syscall.
 
 ## What is not proven
 
-- The ABI is a bounded subset. The 47 `ENOSYS` entries include BPF, perf,
+- The ABI is a bounded subset. The 41 `ENOSYS` entries include BPF, perf,
   userfaultfd, pkeys, Landlock, fanotify, ptrace and the new mount API; see
   `docs/ROADMAP.md`.
 - No X11 or Firefox window is proven. Firefox `firefox-bin --version` runs;
   page/window/NSS-open remain open (see `docs/COMPAT.md`).
 - Tests run under QEMU TCG. They do not validate physical hardware or a
-  complete Linux userspace.
+  complete Linux userspace.  QEMU 8.2 TCG does not advertise AVX-512, so
+  `avx512_probe` reports `AVX512-SKIP` there; the x86-64-v4 static-glibc path
+  is verified on an AVX-512 KVM host, where `glibc_modern_probe` must print
+  `GLIBC-MODERN-OK static`.

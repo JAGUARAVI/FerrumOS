@@ -188,19 +188,7 @@ pub fn populate() -> Result<(), &'static str> {
         vfs::mark_dev_dir(snd);
     }
     for (i, d) in DEVICES.iter().enumerate() {
-        if d.role == ROLE_EVDEV && !crate::evdev::present(d.evdev) {
-            continue;
-        }
-        if d.role == ROLE_DRM && !crate::drm::present() {
-            continue;
-        }
-        if d.role == ROLE_DRM_RENDER && !crate::drm::present() {
-            continue;
-        }
-        if d.role == ROLE_AUDIO && !crate::hda::present() {
-            continue;
-        }
-        if d.role == ROLE_AUDIOCTL && !crate::hda::present() {
+        if !visible(i as u16) {
             continue;
         }
         if (d.role == ROLE_SND_CONTROL || d.role == ROLE_SND_PCM) && !crate::hda::present() {
@@ -222,6 +210,20 @@ pub fn populate() -> Result<(), &'static str> {
     // it deliberately: the nodes live in the in-memory VFS tree.
     mount::add_synthetic("/dev", "devtmpfs", FsKind::Devtmpfs, dev)?;
     Ok(())
+}
+
+/// Whether this device's owning subsystem is present on this machine.  The
+/// static table names every possible node, but devtmpfs, `/sys/class` and
+/// `/proc/{devices,misc}` must not advertise a node whose driver did not
+/// initialise (for example audioctl without an HDA controller).
+pub fn visible(id: u16) -> bool {
+    let Some(d) = info(id) else { return false };
+    match d.role {
+        ROLE_EVDEV => crate::evdev::present(d.evdev),
+        ROLE_DRM | ROLE_DRM_RENDER => crate::drm::present(),
+        ROLE_AUDIO | ROLE_AUDIOCTL => crate::hda::present(),
+        _ => true,
+    }
 }
 
 /// Read readiness for `poll`/`select`/`epoll`.  `offset` is the open

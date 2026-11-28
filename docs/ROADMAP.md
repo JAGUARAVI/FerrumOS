@@ -25,7 +25,7 @@ At the tree used for this consolidation:
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is
   not libpam/LSM/userns or multi-tenant security parity.
-- Linux ABI matrix: 379 table entries, 332 live, 47 `ENOSYS`, 276 with a
+- Linux ABI matrix: 379 table entries, 338 live, 41 `ENOSYS`, 277 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
 - FFS2 is the `/disk` filesystem: 384 MiB partition in a 512 MiB image,
@@ -136,20 +136,20 @@ probes.
 
 ## P2 — Linux ABI completion
 
-The 47 no-arm `ENOSYS` rows exclude the 14 named stub arms and subcommand-level
+The 41 no-arm `ENOSYS` rows exclude the 14 named stub arms and subcommand-level
 gaps; the matrix is a dispatch contract, not semantic completeness.  The next
 correctness batch is `readv`/`writev` IOV_MAX (currently 16 in M1), real
 `getrusage`/`wait4` rusage and `statx` `AT_EMPTY_PATH`/`STATX_MNT_ID`, then
 mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
-The 47 remaining `ENOSYS` entries are the short list. Highest-value families:
+The 41 remaining `ENOSYS` entries are the short list. Highest-value families:
 
 - BPF, perf events, userfaultfd, protection keys, Landlock, fanotify, ptrace;
 - the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,
   `fspick`, `mount_setattr`) and mount-construction file descriptors;
 - `memfd_secret`, `mseal`, `openat2` and the remaining memory-policy calls;
-- full `%fs`/`arch_prctl` coverage, `modify_ldt` and the older unimplemented
-  system calls where a Linux program still needs them;
+- full `%fs`/`arch_prctl` coverage and the older unimplemented system calls
+  where a Linux program still needs them;
 - richer `waitid`/`rusage`, `ptrace`, `process_vm_*` and scheduler policy
   control;
 - complete device and filesystem `ioctl` coverage for third-party toolkits.

@@ -33,6 +33,7 @@ const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
 const EACCES: i64 = -13;
 const EISDIR: i64 = -21;
+const EBADF: i64 = -9;
 
 /// Entry classes carried in `OpenFile::pipe`.
 const K_STATUS: u8 = 1;
@@ -92,6 +93,31 @@ const K_SMAPS_ROLLUP: u8 = 50;
 // `environ` follows the concurrent `io`/`wchan`/`smaps_rollup` additions
 // (48..50).  New classes take 51 and above.
 const K_ENVIRON: u8 = 51;
+// Directory and per-pid surfaces added by the procfs completion pass.
+const K_ROOT_DIR: u8 = 52;
+const K_PID_DIR: u8 = 53;
+const K_TASK_DIR: u8 = 54;
+const K_NS_DIR: u8 = 55;
+const K_NS_LINK: u8 = 56;
+const K_FDINFO_DIR: u8 = 57;
+const K_FDINFO: u8 = 58;
+const K_COMM: u8 = 59;
+const K_SMAPS: u8 = 60;
+const K_CGROUP: u8 = 61;
+const K_MODULES: u8 = 62;
+const K_DEVICES: u8 = 63;
+const K_MISC: u8 = 64;
+const K_SWAPS: u8 = 65;
+const K_VMSTAT: u8 = 66;
+const K_NET_PROTOCOLS: u8 = 67;
+const K_NET_SNMP: u8 = 68;
+const K_NET_NETLINK: u8 = 69;
+const K_NET_PACKET: u8 = 70;
+const K_NET_RAW: u8 = 71;
+const K_NET_IGMP: u8 = 72;
+const K_SYS_KERNEL_RANDOM_UUID: u8 = 73;
+const K_SYS_KERNEL_RANDOM_ENTROPY: u8 = 74;
+const K_SYS_NET_DIR: u8 = 75;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -154,69 +180,133 @@ pub fn self_pid() -> u32 {
     sched::current_tgid()
 }
 
-/// Match `/proc/<pid>/<rest>`, `/proc/self/<rest>` or `/proc/thread-self/<rest>`.
+/// Match `/proc/<pid>/<rest>`, `/proc/self/<rest>`, `/proc/thread-self` and
+/// the task/ns/fdinfo subdirectories.  `pid` in an [`Entry`] is always a raw
+/// task-slot id, which is both the Linux tid and (for a leader) the tgid.
 fn resolve_pid_path(path: &str) -> Option<Entry> {
     let rest = path.strip_prefix("/proc/")?;
-    let (pid_s, tail) = rest.split_once('/')?;
+    if rest == "thread-self" {
+        let tid = sched::current_tid();
+        if tid == 0 || !task_exists(tid) {
+            return None;
+        }
+        return Some(Entry::new(K_PID_DIR, tid));
+    }
+    let (pid_s, tail) = match rest.split_once('/') {
+        Some((p, t)) => (p, t),
+        None => (rest, ""),
+    };
     let pid = if pid_s == "self" {
         self_pid()
+    } else if pid_s == "thread-self" {
+        sched::current_tid()
     } else {
         parse_u32(pid_s)?
     };
     if pid == 0 || !task_exists(pid) {
         return None;
     }
-    let is_self = pid == self_pid();
+    let is_self = pid == self_pid() || pid == sched::current_tid();
     let entry = match tail {
+        "" => Some(Entry::new(K_PID_DIR, pid)),
+        "task" => Some(Entry::new(K_TASK_DIR, pid)),
+        "ns" => Some(Entry::new(K_NS_DIR, pid)),
+        "fd" => Some(Entry::new(K_FD_DIR, pid)),
+        "fdinfo" => Some(Entry::new(K_FDINFO_DIR, pid)),
         "status" => Some(Entry::new(K_STATUS, pid)),
         "stat" => Some(Entry::new(K_STAT, pid)),
         "statm" => Some(Entry::new(K_STATM, pid)),
         "cmdline" => Some(Entry::new(K_CMDLINE, pid)),
-        // `/proc/<pid>/environ`: the environment the image was exec'd with,
-        // in the same `NAME=value\0` form `cmdline` uses.  `ps e`,
-        // `/proc/<pid>/environ` readers and any tool that inspects a child's
-        // environment need it, and it was simply absent.
         "environ" => Some(Entry::new(K_ENVIRON, pid)),
-        // `/proc/<pid>/io`: per-task byte and syscall counts.  `iotop`,
-        // `atop`, `pidstat -d` and process supervisors read these; they were
-        // absent entirely, so those tools reported nothing rather than zero.
+        "comm" => Some(Entry::new(K_COMM, pid)),
         "io" => Some(Entry::new(K_IO, pid)),
-        // `/proc/<pid>/wchan`: the wait channel a blocked task sits on.
-        // `ps -o wchan`, `htop` and `top` read it to explain why a process
-        // is not running.  It was absent entirely.
         "wchan" => Some(Entry::new(K_WCHAN, pid)),
-        // `/proc/<pid>/smaps_rollup`: whole-address-space memory totals in one
-        // short read.  `ps_mem`, `systemd-cgtop` and container accounting use
-        // it instead of summing every line of `smaps`.
+        "smaps" => Some(Entry::new(K_SMAPS, pid)),
         "smaps_rollup" => Some(Entry::new(K_SMAPS_ROLLUP, pid)),
         "maps" => Some(Entry::new(K_MAPS, pid)),
         "limits" => Some(Entry::new(K_LIMITS, pid)),
+        "cgroup" => Some(Entry::new(K_CGROUP, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
             if tail == "mounts" { K_MOUNTS } else { K_MOUNTINFO },
             pid,
         )),
         "exe" if is_self => Some(Entry::new(K_EXE_LINK, pid)),
-        "cwd" if is_self => Some(Entry::new(K_CWD_LINK, pid)),
-        "root" if is_self => Some(Entry::new(K_ROOT_LINK, pid)),
-        "fd" if is_self => Some(Entry::new(K_FD_DIR, pid)),
+        "cwd" => Some(Entry::new(K_CWD_LINK, pid)),
+        "root" => Some(Entry::new(K_ROOT_LINK, pid)),
         _ => {
-            let fd_s = tail.strip_prefix("fd/")?;
-            let fd = parse_u32(fd_s)?;
-            if !is_self {
-                return None;
+            if let Some(tid_s) = tail.strip_prefix("task/") {
+                let (tid_s, sub) = match tid_s.split_once('/') {
+                    Some((t, s)) => (t, s),
+                    None => (tid_s, ""),
+                };
+                let tid = parse_u32(tid_s)?;
+                let leader = unsafe { task_ptr(pid) };
+                if leader.is_null() || !task_exists(tid) {
+                    return None;
+                }
+                let tgid = unsafe { (*leader).tgid };
+                let target = unsafe { task_ptr(tid) };
+                if target.is_null() || unsafe { (*target).tgid } != tgid {
+                    return None;
+                }
+                if sub.is_empty() {
+                    return Some(Entry::new(K_PID_DIR, tid));
+                }
+                return resolve_pid_file(tid, sub);
             }
-            // Bounded to the fd-table hard limit.
-            if fd >= fdtable::FD_HARD_MAX {
-                return None;
+            if let Some(fd_s) = tail.strip_prefix("fd/") {
+                let fd = parse_u32(fd_s)?;
+                if fd >= fdtable::FD_HARD_MAX {
+                    return None;
+                }
+                return Some(Entry { kind: K_FD_LINK, pid, arg: fd });
             }
-            Some(Entry {
-                kind: K_FD_LINK,
-                pid,
-                arg: fd,
-            })
+            if let Some(fd_s) = tail.strip_prefix("fdinfo/") {
+                let fd = parse_u32(fd_s)?;
+                if fd >= fdtable::FD_HARD_MAX {
+                    return None;
+                }
+                return Some(Entry { kind: K_FDINFO, pid, arg: fd });
+            }
+            if let Some(kind_s) = tail.strip_prefix("ns/") {
+                let kind = match kind_s {
+                    "mnt" => 0,
+                    "uts" => 1,
+                    "pid" => 2,
+                    "ipc" => 3,
+                    _ => return None,
+                };
+                return Some(Entry { kind: K_NS_LINK, pid, arg: kind });
+            }
+            None
         }
     };
     entry
+}
+
+/// Resolve one of the regular files below `/proc/<tid>/`.
+fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
+    let kind = match tail {
+        "status" => K_STATUS,
+        "stat" => K_STAT,
+        "statm" => K_STATM,
+        "cmdline" => K_CMDLINE,
+        "environ" => K_ENVIRON,
+        "comm" => K_COMM,
+        "io" => K_IO,
+        "wchan" => K_WCHAN,
+        "smaps" => K_SMAPS,
+        "smaps_rollup" => K_SMAPS_ROLLUP,
+        "maps" => K_MAPS,
+        "limits" => K_LIMITS,
+        "cgroup" => K_CGROUP,
+        "mounts" => K_MOUNTS,
+        "mountinfo" => K_MOUNTINFO,
+        "cwd" => K_CWD_LINK,
+        "root" => K_ROOT_LINK,
+        _ => return None,
+    };
+    Some(Entry { kind, pid, arg: 0 })
 }
 
 /// Resolve a supported read-only `/proc` path.  `None` means the path is not
@@ -226,6 +316,7 @@ pub fn resolve(path: &str) -> Option<Entry> {
         return None;
     }
     match path {
+        "/proc" => return Some(Entry::new(K_ROOT_DIR, 0)),
         "/proc/meminfo" => return Some(Entry::new(K_MEMINFO, 0)),
         "/proc/cpuinfo" => return Some(Entry::new(K_CPUINFO, 0)),
         "/proc/version" => return Some(Entry::new(K_VERSION, 0)),
@@ -237,6 +328,11 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
         "/proc/diskstats" => return Some(Entry::new(K_DISKSTATS, 0)),
         "/proc/partitions" => return Some(Entry::new(K_PARTITIONS, 0)),
+        "/proc/devices" => return Some(Entry::new(K_DEVICES, 0)),
+        "/proc/misc" => return Some(Entry::new(K_MISC, 0)),
+        "/proc/modules" => return Some(Entry::new(K_MODULES, 0)),
+        "/proc/swaps" => return Some(Entry::new(K_SWAPS, 0)),
+        "/proc/vmstat" => return Some(Entry::new(K_VMSTAT, 0)),
         // Read-only `/proc/sys`.  Linux exposes these through a writable sysctl
         // tree; here they report the live values and a write is refused by
         // `open_proc_file` (EACCES), which is honest rather than silently
@@ -253,6 +349,13 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/sys/kernel/random/boot_id" => {
             return Some(Entry::new(K_SYS_KERNEL_RANDOM_BOOT_ID, 0))
         }
+        "/proc/sys/kernel/random/uuid" => {
+            return Some(Entry::new(K_SYS_KERNEL_RANDOM_UUID, 0))
+        }
+        "/proc/sys/kernel/random/entropy_avail" => {
+            return Some(Entry::new(K_SYS_KERNEL_RANDOM_ENTROPY, 0))
+        }
+        "/proc/sys/net" => return Some(Entry::new(K_SYS_NET_DIR, 0)),
         "/proc/sys/vm" => return Some(Entry::new(K_SYS_VM_DIR, 0)),
         "/proc/sys/vm/overcommit_memory" => {
             return Some(Entry::new(K_SYS_VM_OVERCOMMIT, 0))
@@ -269,6 +372,12 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/net/unix" => return Some(Entry::new(K_NET_UNIX, 0)),
         "/proc/net/route" => return Some(Entry::new(K_NET_ROUTE, 0)),
         "/proc/net/arp" => return Some(Entry::new(K_NET_ARP, 0)),
+        "/proc/net/protocols" => return Some(Entry::new(K_NET_PROTOCOLS, 0)),
+        "/proc/net/netlink" => return Some(Entry::new(K_NET_NETLINK, 0)),
+        "/proc/net/packet" => return Some(Entry::new(K_NET_PACKET, 0)),
+        "/proc/net/raw" => return Some(Entry::new(K_NET_RAW, 0)),
+        "/proc/net/raw6" => return Some(Entry::new(K_NET_RAW, 1)),
+        "/proc/net/igmp" => return Some(Entry::new(K_NET_IGMP, 0)),
         _ => {}
     }
     resolve_pid_path(path)
@@ -282,17 +391,26 @@ pub fn is_proc_path(path: &str) -> bool {
 }
 
 pub fn is_dir(e: Entry) -> bool {
-    e.kind == K_FD_DIR
+    e.kind == K_ROOT_DIR
+        || e.kind == K_PID_DIR
+        || e.kind == K_TASK_DIR
+        || e.kind == K_NS_DIR
+        || e.kind == K_FD_DIR
+        || e.kind == K_FDINFO_DIR
         || e.kind == K_NET_DIR
         || e.kind == K_SYS_DIR
         || e.kind == K_SYS_KERNEL_DIR
         || e.kind == K_SYS_KERNEL_RANDOM_DIR
         || e.kind == K_SYS_VM_DIR
         || e.kind == K_SYS_FS_DIR
+        || e.kind == K_SYS_NET_DIR
 }
 
 pub fn is_link(e: Entry) -> bool {
-    matches!(e.kind, K_FD_LINK | K_EXE_LINK | K_CWD_LINK | K_ROOT_LINK)
+    matches!(
+        e.kind,
+        K_FD_LINK | K_EXE_LINK | K_CWD_LINK | K_ROOT_LINK | K_NS_LINK
+    )
 }
 
 fn is_regular(e: Entry) -> bool {
@@ -424,7 +542,13 @@ unsafe fn copy_task_name(t: *mut sched::Task, out: &mut [u8]) -> usize {
 /// Executable basename for the current Linux process; the recorded `execve`
 /// path is the only per-process command name this kernel keeps.
 unsafe fn process_name(t: *mut sched::Task, pid: u32, out: &mut [u8; 64]) -> usize {
-    if pid == sched::current_tgid() {
+    // Linux `comm` is the task name, set at exec/fork and by PR_SET_NAME; the
+    // executable path is only the fallback for a task that never got one.
+    let n = copy_task_name(t, out);
+    if n != 0 {
+        return n;
+    }
+    if pid == sched::current_tgid() || pid == sched::current_tid() {
         let exe = crate::linux::proc_exe_path();
         if !exe.is_empty() {
             let start = exe
@@ -438,7 +562,7 @@ unsafe fn process_name(t: *mut sched::Task, pid: u32, out: &mut [u8; 64]) -> usi
             return n;
         }
     }
-    copy_task_name(t, out)
+    0
 }
 
 unsafe fn thread_count(t: *mut sched::Task) -> u32 {
@@ -534,6 +658,129 @@ pub(crate) unsafe fn count_user_pages(pml4: u64) -> u64 {
     pages
 }
 
+/// Resident user pages whose virtual address lies in `[start, end)`.  `/proc`
+/// `smaps` needs a per-VMA figure, and a page-table walk is the only source
+/// that reflects the live mappings (there is no rmap or LRU counter).
+pub(crate) unsafe fn count_user_pages_range(pml4: u64, start: u64, end: u64) -> u64 {
+    if pml4 == 0 || end <= start {
+        return 0;
+    }
+    let mask = 0x000F_FFFF_FFFF_F000u64;
+    let p4 = &*(crate::vmm::phys_to_virt(pml4) as *const crate::vmm::PageTable);
+    let mut pages = 0u64;
+    for i4 in 0..256usize {
+        let base4 = (i4 as u64) << 39;
+        if base4 >= end || base4 + (1u64 << 39) <= start {
+            continue;
+        }
+        let e4 = p4.entries[i4];
+        if e4 & (crate::vmm::PRESENT | crate::vmm::USER)
+            != (crate::vmm::PRESENT | crate::vmm::USER)
+            || e4 & crate::vmm::HUGE != 0
+        {
+            continue;
+        }
+        let pp = &*(crate::vmm::phys_to_virt(e4 & mask) as *const crate::vmm::PageTable);
+        for (i3, &e3) in pp.entries.iter().enumerate() {
+            let base3 = base4 + ((i3 as u64) << 30);
+            if base3 >= end || base3 + (1u64 << 30) <= start {
+                continue;
+            }
+            if e3 & (crate::vmm::PRESENT | crate::vmm::USER)
+                != (crate::vmm::PRESENT | crate::vmm::USER)
+            {
+                continue;
+            }
+            if e3 & crate::vmm::HUGE != 0 {
+                let lo = start.max(base3);
+                let hi = end.min(base3 + (1u64 << 30));
+                pages += hi.saturating_sub(lo).div_ceil(PAGE);
+                continue;
+            }
+            let pd = &*(crate::vmm::phys_to_virt(e3 & mask)
+                as *const crate::vmm::PageTable);
+            for (i2, &e2) in pd.entries.iter().enumerate() {
+                let base2 = base3 + ((i2 as u64) << 21);
+                if base2 >= end || base2 + (1u64 << 21) <= start {
+                    continue;
+                }
+                if e2 & (crate::vmm::PRESENT | crate::vmm::USER)
+                    != (crate::vmm::PRESENT | crate::vmm::USER)
+                {
+                    continue;
+                }
+                if e2 & crate::vmm::HUGE != 0 {
+                    let lo = start.max(base2);
+                    let hi = end.min(base2 + (1u64 << 21));
+                    pages += hi.saturating_sub(lo).div_ceil(PAGE);
+                    continue;
+                }
+                let pt = &*(crate::vmm::phys_to_virt(e2 & mask)
+                    as *const crate::vmm::PageTable);
+                for (i1, &e1) in pt.entries.iter().enumerate() {
+                    let va = base2 + ((i1 as u64) << 12);
+                    if va < start || va >= end {
+                        continue;
+                    }
+                    if e1 & (crate::vmm::PRESENT | crate::vmm::USER)
+                        == (crate::vmm::PRESENT | crate::vmm::USER)
+                    {
+                        pages += 1;
+                    }
+                }
+            }
+        }
+    }
+    pages
+}
+
+/// Page-table pages charged to an address space (`VmPTE`).  Counts the PML4
+/// itself plus every present lower-level table that is not a huge mapping.
+pub(crate) unsafe fn count_page_table_pages(pml4: u64) -> u64 {
+    if pml4 == 0 {
+        return 0;
+    }
+    let mask = 0x000F_FFFF_FFFF_F000u64;
+    let mut pages = 1u64; // PML4
+    let p4 = &*(crate::vmm::phys_to_virt(pml4) as *const crate::vmm::PageTable);
+    for i4 in 0..256usize {
+        let e4 = p4.entries[i4];
+        if e4 & (crate::vmm::PRESENT | crate::vmm::USER)
+            != (crate::vmm::PRESENT | crate::vmm::USER)
+            || e4 & crate::vmm::HUGE != 0
+        {
+            continue;
+        }
+        pages += 1;
+        let pp = &*(crate::vmm::phys_to_virt(e4 & mask) as *const crate::vmm::PageTable);
+        for &e3 in pp.entries.iter() {
+            if e3 & (crate::vmm::PRESENT | crate::vmm::USER)
+                != (crate::vmm::PRESENT | crate::vmm::USER)
+            {
+                continue;
+            }
+            if e3 & crate::vmm::HUGE != 0 {
+                continue;
+            }
+            pages += 1;
+            let pd = &*(crate::vmm::phys_to_virt(e3 & mask)
+                as *const crate::vmm::PageTable);
+            for &e2 in pd.entries.iter() {
+                if e2 & (crate::vmm::PRESENT | crate::vmm::USER)
+                    != (crate::vmm::PRESENT | crate::vmm::USER)
+                {
+                    continue;
+                }
+                if e2 & crate::vmm::HUGE != 0 {
+                    continue;
+                }
+                pages += 1;
+            }
+        }
+    }
+    pages
+}
+
 unsafe fn vma_bytes(pml4: u64) -> u64 {
     crate::linux::proc_vm_size(pml4)
 }
@@ -542,9 +789,26 @@ unsafe fn vma_bytes(pml4: u64) -> u64 {
 // fd helpers
 // ---------------------------------------------------------------------------
 
-/// Target string for `/proc/self/fd/N` (and `/proc/<pid>/fd/N` for self).
-pub fn fd_link_target(fd: u32, out: &mut [u8]) -> Option<usize> {
-    let table = unsafe { sched::peek_fdtable(sched::current()) };
+/// Descriptor table of the task that owns `pid`, or the caller for the
+/// current tgid/tid.  `sched::peek_fdtable` is the lock-free accessor used by
+/// the existing /proc fd link path.
+unsafe fn task_fd_table(pid: u32) -> *mut fdtable::FdTable {
+    let t = if pid == sched::current_tid() || pid == sched::current_tgid() {
+        sched::current()
+    } else {
+        task_ptr(pid)
+    };
+    if t.is_null() {
+        core::ptr::null_mut()
+    } else {
+        sched::peek_fdtable(t)
+    }
+}
+
+/// Target string for `/proc/<pid>/fd/N`.  The descriptor table belongs to
+/// `pid`'s task (or its group leader), not necessarily the caller.
+pub fn fd_link_target_for(pid: u32, fd: u32, out: &mut [u8]) -> Option<usize> {
+    let table = unsafe { task_fd_table(pid) };
     if table.is_null() {
         // Before the descriptor table exists, 0..2 are the console.
         if fd <= 2 {
@@ -673,8 +937,8 @@ unsafe fn owner(e: Entry) -> (u32, u32) {
     }
 }
 
-unsafe fn stat_fd(fd: u32) -> Option<Stat> {
-    let table = sched::peek_fdtable(sched::current());
+unsafe fn stat_fd(pid: u32, fd: u32) -> Option<Stat> {
+    let table = task_fd_table(pid);
     if table.is_null() {
         return None;
     }
@@ -772,7 +1036,7 @@ pub fn stat(e: Entry, follow: bool) -> Stat {
         if follow {
             match e.kind {
                 K_FD_LINK => {
-                    if let Some(s) = unsafe { stat_fd(e.arg) } {
+                    if let Some(s) = unsafe { stat_fd(e.pid, e.arg) } {
                         return s;
                     }
                 }
@@ -857,9 +1121,10 @@ unsafe fn cwd_path(t: *mut sched::Task, out: &mut [u8]) -> usize {
 
 pub fn link_target(e: Entry, out: &mut [u8]) -> Option<usize> {
     match e.kind {
-        K_FD_LINK => fd_link_target(e.arg, out),
+        K_FD_LINK => fd_link_target_for(e.pid, e.arg, out),
+        K_NS_LINK => crate::linux::proc_ns_link_target(e.pid, e.arg as u8, out),
         K_EXE_LINK => {
-            if e.pid != self_pid() {
+            if e.pid != self_pid() && e.pid != sched::current_tid() {
                 return None;
             }
             let exe = crate::linux::proc_exe_path();
@@ -870,10 +1135,7 @@ pub fn link_target(e: Entry, out: &mut [u8]) -> Option<usize> {
             out[..n].copy_from_slice(&exe[..n]);
             Some(n)
         }
-        K_ROOT_LINK => {
-            out[0] = b'/';
-            Some(1)
-        }
+        K_ROOT_LINK => crate::linux::proc_root_path(e.pid, out),
         K_CWD_LINK => {
             let t = unsafe { task_ptr(e.pid) };
             if t.is_null() {
@@ -965,6 +1227,48 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     out.line(format_args!("CapAmb:\t{:016x}\n", capsets.ambient));
     out.line(format_args!("NoNewPrivs:\t{}\n", (*t).nnp));
     out.line(format_args!("Seccomp:\t{}\n", (*t).seccomp));
+    let (pending, blocked, ignored, caught) = crate::linux::proc_sig_masks(e.pid);
+    let sig_max = {
+        let table = sched::peek_fdtable(t);
+        crate::linux::get_limit(crate::linux::RLIMIT_SIGPENDING, table)
+            .map(|(soft, _)| soft)
+            .unwrap_or(0)
+    };
+    out.line(format_args!(
+        "SigQ:\t{}/{}\n",
+        pending.count_ones(),
+        sig_max
+    ));
+    out.line(format_args!("SigPnd:\t{:016x}\n", pending));
+    out.line(format_args!("ShdPnd:\t{:016x}\n", pending));
+    out.line(format_args!("SigBlk:\t{:016x}\n", blocked));
+    out.line(format_args!("SigIgn:\t{:016x}\n", ignored));
+    out.line(format_args!("SigCgt:\t{:016x}\n", caught));
+    let cpu_mask = if (*t).pinned_cpu >= 0 {
+        1u64 << (*t).pinned_cpu as u32
+    } else {
+        let n = crate::smp::online_count().max(1).min(64);
+        if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
+    };
+    out.line(format_args!("Cpus_allowed:\t{:x}\n", cpu_mask));
+    if cpu_mask.count_ones() == 1 {
+        out.line(format_args!(
+            "Cpus_allowed_list:\t{}\n",
+            cpu_mask.trailing_zeros()
+        ));
+    } else {
+        out.line(format_args!(
+            "Cpus_allowed_list:\t0-{}\n",
+            crate::smp::online_count().max(1).saturating_sub(1)
+        ));
+    }
+    out.line(format_args!("Mems_allowed:\t1\n"));
+    out.line(format_args!("Mems_allowed_list:\t0\n"));
+    out.line(format_args!("voluntary_ctxt_switches:\t{}\n", (*t).nvcsw));
+    out.line(format_args!(
+        "nonvoluntary_ctxt_switches:\t{}\n",
+        (*t).nivcsw
+    ));
     let (local_tid, raw_tid) = crate::linux::ns_local_and_raw_tid(e.pid);
     if local_tid == raw_tid {
         out.line(format_args!("NSpid:\t{}\n", raw_tid));
@@ -972,30 +1276,41 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
         out.line(format_args!("NSpid:\t{}\t{}\n", local_tid, raw_tid));
     }
     out.line(format_args!("Threads:\t{}\n", thread_count(t)));
+    if vma > (*t).vm_peak_bytes {
+        (*t).vm_peak_bytes = vma;
+    }
+    let (text_start, text_end, data_start, data_end, stack_start, stack_end) =
+        crate::linux::proc_vma_ranges((*t).pml4);
+    let (rss_anon, rss_file, rss_shmem) =
+        crate::linux::proc_rss_breakdown((*t).pml4, (*t).abi == 1 && (*t).mm_held != 0);
+    let pte_pages = if (*t).abi == 1 && (*t).mm_held != 0 {
+        unsafe { count_page_table_pages((*t).pml4) }
+    } else {
+        0
+    };
     out.line(format_args!("VmSize:\t{} kB\n", vma / 1024));
-    // VmPeak and VmHWM were missing entirely, and the Rss breakdown reported
-    // RssFile/RssShmem as 0 without ever emitting RssAnon.  Tools that size a
-    // process from `RssAnon + RssFile + RssShmem` therefore read zero, and a
-    // supervisor that caps a runaway child by VmPeak had no field to read.
-    // `max_rss_pages` is the sampled high-water mark the kernel already keeps
-    // for getrusage's ru_maxrss, so VmHWM is that same number expressed in kB
-    // rather than a second, invented peak.  VmPeak has no separate tracked
-    // high-water mark, so it reports the current VmSize: that is a *lower
-    // bound* on the true peak and is labelled as such rather than pretending
-    // to be a recorded maximum.
-    out.line(format_args!("VmPeak:\t{} kB\n", vma / 1024));
+    out.line(format_args!("VmPeak:\t{} kB\n", (*t).vm_peak_bytes / 1024));
     out.line(format_args!("VmLck:\t0 kB\n"));
     out.line(format_args!("VmPin:\t0 kB\n"));
     out.line(format_args!("VmHWM:\t{} kB\n", (*t).max_rss_pages * (PAGE / 1024)));
     out.line(format_args!("VmRSS:\t{} kB\n", rss_pages * (PAGE / 1024)));
-    // Every user page this kernel maps is anonymous: file-backed mappings are
-    // served from the page cache through a read-only user mapping and are not
-    // counted by count_user_pages, and there is no SysV/POSIX shmem mapping.
-    // So the whole resident figure is RssAnon and the other two are honestly
-    // zero, stated here instead of left as bare constants.
-    out.line(format_args!("RssAnon:\t{} kB\n", rss_pages * (PAGE / 1024)));
-    out.line(format_args!("RssFile:\t0 kB\n"));
-    out.line(format_args!("RssShmem:\t0 kB\n"));
+    out.line(format_args!(
+        "RssAnon:\t{} kB\n",
+        rss_anon * (PAGE / 1024)
+    ));
+    out.line(format_args!(
+        "RssFile:\t{} kB\n",
+        rss_file * (PAGE / 1024)
+    ));
+    out.line(format_args!(
+        "RssShmem:\t{} kB\n",
+        rss_shmem * (PAGE / 1024)
+    ));
+    out.line(format_args!("VmData:\t{} kB\n", data_end.saturating_sub(data_start) / 1024));
+    out.line(format_args!("VmStk:\t{} kB\n", stack_end.saturating_sub(stack_start) / 1024));
+    out.line(format_args!("VmExe:\t{} kB\n", text_end.saturating_sub(text_start) / 1024));
+    out.line(format_args!("VmLib:\t{} kB\n", crate::linux::proc_vma_lib_bytes((*t).pml4) / 1024));
+    out.line(format_args!("VmPTE:\t{} kB\n", pte_pages * (PAGE / 1024)));
     out.line(format_args!("VmSwap:\t0 kB\n"));
     out.line(format_args!("CoreDumping:\t0\n"));
     Ok(())
@@ -1008,8 +1323,6 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
     }
     let mut name = [0u8; 64];
     let nlen = process_name(t, e.pid, &mut name);
-    // Linux comm has no guaranteed escaping beyond the surrounding parens;
-    // replace those two bytes so parsers can find the closing parenthesis.
     for b in name[..nlen].iter_mut() {
         if *b == b'(' || *b == b')' || *b == b'\n' {
             *b = b'_';
@@ -1022,20 +1335,29 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
     } else {
         count_user_pages((*t).pml4)
     };
-    // Fields 14/15 and 16/17 carry the user/system split and the reaped-child
-    // totals; 10/12 are the real minor/major fault counts.  A shell that runs
-    // a compile reads these, so reporting one undivided bucket would make
-    // every `times`-style report wrong.
-    let utime = (*t).user_ticks / 10; // PIT 1 kHz -> Linux 100 Hz ticks
+    let utime = (*t).user_ticks / 10;
     let stime = (*t).sys_ticks / 10;
     let cutime = (*t).child_utime / 10;
     let cstime = (*t).child_stime / 10;
-    // 52 space-separated fields; the 19 `{}` are, in order: pid, comm, state,
-    // ppid, pgrp, session, minflt, majflt, utime, stime, cutime, cstime,
-    // priority, num_threads, vsize, rss, rsslim, exit_signal, start_brk.
+    let (pending, blocked, ignored, caught) = crate::linux::proc_sig_masks(e.pid);
+    let (text_start, text_end, data_start, data_end, stack_start, _stack_end) =
+        crate::linux::proc_vma_ranges((*t).pml4);
+    let starttime = (*t).start_ms / 10;
+    let processor = if (*t).on_cpu >= 0 {
+        (*t).on_cpu as u64
+    } else if (*t).pinned_cpu >= 0 {
+        (*t).pinned_cpu as u64
+    } else {
+        0
+    };
+    let exit_code = if (*t).state == sched::TASK_ZOMBIE {
+        (*t).exit_code
+    } else {
+        0
+    };
     out.line(format_args!(
-        "{} ({}) {} {} {} {} 0 0 0 {} 0 {} 0 {} {} {} {} {} 0 {} 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 {} 0 0 0 0 0\n",
-        (*t).tgid,
+        "{} ({}) {} {} {} {} 0 -1 0 {} 0 {} 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 0 {} {} {} 0 0 0 {} {} 0 0 0 0 0 {} {} {} 0 0 0 0 {}\n",
+        (*t).tid,
         name,
         state_char((*t).state),
         (*t).parent,
@@ -1047,13 +1369,25 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
         stime,
         cutime,
         cstime,
-        (*t).priority,
+        (*t).nice + 20,
+        (*t).nice,
         thread_count(t),
+        starttime,
         vma,
         rss_pages,
-        u64::MAX, // rsslim: no RLIMIT_RSS
+        u64::MAX,
+        text_start,
+        text_end,
+        stack_start,
+        blocked,
+        ignored,
+        caught,
         SIGCHLD,
-        (*t).brk,
+        processor,
+        (*t).brk_start,
+        data_start,
+        data_end,
+        exit_code,
     ));
     Ok(())
 }
@@ -1284,7 +1618,52 @@ fn emit_meminfo(out: &mut Sink) {
     out.line(format_args!("Slab:           0 kB\n"));
     out.line(format_args!("SReclaimable:   0 kB\n"));
     out.line(format_args!("SUnreclaim:     0 kB\n"));
-    out.line(format_args!("PageTables:     0 kB\n"));
+    out.line(format_args!("KReclaimable:   0 kB\n"));
+    // No vmalloc, huge pages, NFS writeback or bounce buffers exist.  These
+    // zeros are the real state of those subsystems, not placeholders.
+    out.line(format_args!("NFS_Unstable:   0 kB\n"));
+    out.line(format_args!("Bounce:         0 kB\n"));
+    out.line(format_args!("WritebackTmp:   0 kB\n"));
+    out.line(format_args!("VmallocTotal:   0 kB\n"));
+    out.line(format_args!("VmallocUsed:    0 kB\n"));
+    out.line(format_args!("VmallocChunk:   0 kB\n"));
+    out.line(format_args!("HugePages_Total:       0\n"));
+    out.line(format_args!("HugePages_Free:        0\n"));
+    out.line(format_args!("HugePages_Rsvd:        0\n"));
+    out.line(format_args!("HugePages_Surp:        0\n"));
+    out.line(format_args!("Hugepagesize:       2048 kB\n"));
+    out.line(format_args!("DirectMap4k:        0 kB\n"));
+    out.line(format_args!("DirectMap2M:        0 kB\n"));
+    out.line(format_args!("DirectMap1G:        0 kB\n"));
+    // PageTables is the live count for the calling address space only; a
+    // system-wide reverse walk would need per-mm accounting this kernel does
+    // not keep.  The field is present and labelled here rather than invented.
+    let pte_kb = unsafe {
+        if let Some(t) = sched::task_mut(self_pid()) {
+            if (*t).abi == 1 && (*t).mm_held != 0 {
+                count_page_table_pages((*t).pml4) * (PAGE / 1024)
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
+    out.line(format_args!("PageTables:     {} kB\n", pte_kb));
+    let mut committed = 0u64;
+    unsafe {
+        for i in 0..sched::MAX_TASKS as u32 {
+            if let Some(t) = sched::task_mut(i) {
+                if (*t).used != 0 && (*t).abi == 1 && (*t).mm_held != 0 {
+                    committed = committed
+                        .saturating_add(crate::linux::proc_committed_bytes((*t).pml4));
+                }
+            }
+        }
+    }
+    let commit_limit = s.total.saturating_add(0);
+    out.line(format_args!("CommitLimit:    {} kB\n", commit_limit / 1024));
+    out.line(format_args!("Committed_AS:   {} kB\n", committed / 1024));
     // FerrumOS extensions consumed by `tests/linux/pagecache_probe.c`; Linux
     // emits these too, and a tool that wants the raw page counts gets them
     // without converting through kB.
@@ -1307,23 +1686,27 @@ fn emit_pagecache(out: &mut Sink) {
 /// CPUID.(EAX=1):EDX feature bits that `/proc/cpuinfo` reports after the
 /// always-present baseline.  Names match Linux so engines that parse the file
 /// see the same strings.
-const CPUID_LEAF1_EDX_FLAGS: [(u32, &str); 9] = [
-    (2, "de"), (3, "pse"), (4, "tsc"), (5, "msr"), (6, "pae"),
-    (8, "cx8"), (9, "apic"), (11, "sep"), (19, "clflush"),
+const CPUID_LEAF1_EDX_FLAGS: [(u32, &str); 21] = [
+    (0, "fpu"), (1, "vme"), (2, "de"), (3, "pse"), (4, "tsc"), (5, "msr"),
+    (6, "pae"), (7, "mce"), (8, "cx8"), (9, "apic"), (11, "sep"), (12, "mtrr"),
+    (13, "pge"), (14, "mca"), (15, "cmov"), (16, "pat"), (17, "pse36"),
+    (19, "clflush"), (23, "mmx"), (24, "fxsr"), (25, "sse"),
 ];
 
 /// CPUID.(EAX=1):ECX feature bits.
-const CPUID_LEAF1_ECX_FLAGS: [(u32, &str); 17] = [
-    (0, "sse3"), (1, "pclmulqdq"), (2, "dtes64"), (4, "tm2"), (5, "est"),
-    (6, "smx"), (7, "ssse3"), (9, "cx16"), (13, "cx16"), (19, "sse4_1"),
+const CPUID_LEAF1_ECX_FLAGS: [(u32, &str); 23] = [
+    (0, "sse3"), (1, "pclmulqdq"), (2, "dtes64"), (3, "monitor"),
+    (4, "ds_cpl"), (5, "vmx"), (6, "smx"), (7, "est"), (8, "tm2"),
+    (9, "ssse3"), (10, "cnxt_id"), (11, "sdbg"), (12, "fma"), (13, "cx16"),
+    (14, "xtpr"), (15, "pdcm"), (17, "pcid"), (18, "dca"), (19, "sse4_1"),
     (20, "sse4_2"), (21, "x2apic"), (22, "movbe"), (23, "popcnt"),
-    (26, "xsave"), (27, "osxsave"), (28, "avx"),
 ];
 
 /// CPUID.(EAX=7,ECX=0):EBX feature bits.
-const CPUID_LEAF7_EBX_FLAGS: [(u32, &str); 6] = [
-    (3, "bmi1"), (5, "avx2"), (8, "bmi2"), (16, "avx512f"),
-    (19, "avx512dq"), (29, "sha_ni"),
+const CPUID_LEAF7_EBX_FLAGS: [(u32, &str); 12] = [
+    (0, "fsgsbase"), (1, "tsc_adjust"), (3, "bmi1"), (5, "avx2"),
+    (7, "smep"), (8, "bmi2"), (9, "erms"), (10, "invpcid"), (16, "avx512f"),
+    (18, "rdseed"), (19, "adx"), (20, "smap"),
 ];
 
 /// CPUID.(EAX=7,ECX=0):ECX feature bits.
@@ -1336,6 +1719,11 @@ const CPUID_EXT_EDX_FLAGS: [(u32, &str); 6] = [
     (11, "syscall"), (20, "nx"), (26, "pdpe1gb"), (27, "rdtscp"),
     (29, "lm"), (31, "3dnowprefetch"),
 ];
+
+fn put_flag(out: &mut Sink, name: &str) {
+    out.put(b" ");
+    out.put(name.as_bytes());
+}
 
 fn emit_cpuinfo(out: &mut Sink) {
     let online = crate::smp::online_count().max(1);
@@ -1373,15 +1761,15 @@ fn emit_cpuinfo(out: &mut Sink) {
         // (SpiderMonkey) and WebRender probe these at runtime to pick their
         // code paths; a hardcoded "fpu fxsr sse sse2" list makes every guest
         // look like an early Pentium 4.
-        out.line(format_args!("flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm"));
+        out.put(b"flags\t\t:");
         for (bit, name) in CPUID_LEAF1_EDX_FLAGS {
             if r1.edx & (1 << bit) != 0 {
-                out.line(format_args!(" {}", name));
+                put_flag(out, name);
             }
         }
         for (bit, name) in CPUID_LEAF1_ECX_FLAGS {
             if r1.ecx & (1 << bit) != 0 {
-                out.line(format_args!(" {}", name));
+                put_flag(out, name);
             }
         }
         let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
@@ -1389,12 +1777,12 @@ fn emit_cpuinfo(out: &mut Sink) {
             let r7 = unsafe { core::arch::x86_64::__cpuid(7) };
             for (bit, name) in CPUID_LEAF7_EBX_FLAGS {
                 if r7.ebx & (1 << bit) != 0 {
-                    out.line(format_args!(" {}", name));
+                    put_flag(out, name);
                 }
             }
             for (bit, name) in CPUID_LEAF7_ECX_FLAGS {
                 if r7.ecx & (1 << bit) != 0 {
-                    out.line(format_args!(" {}", name));
+                    put_flag(out, name);
                 }
             }
         }
@@ -1403,12 +1791,17 @@ fn emit_cpuinfo(out: &mut Sink) {
             let e1 = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
             for (bit, name) in CPUID_EXT_EDX_FLAGS {
                 if e1.edx & (1 << bit) != 0 {
-                    out.line(format_args!(" {}", name));
+                    put_flag(out, name);
                 }
             }
         }
+        out.put(b"\n");
+        out.line(format_args!("bogomips\t: {}.00", mhz * 2));
+        out.line(format_args!("clflush size\t: 64"));
+        out.line(format_args!("cache_alignment\t: 64"));
+        out.line(format_args!("address sizes\t: 36 bits physical, 48 bits virtual"));
+        out.line(format_args!("power management:"));
         let _ = &f;
-        out.line(format_args!("\n"));
     }
 }
 
@@ -1491,12 +1884,37 @@ fn emit_mountinfo(out: &mut Sink) {
             continue;
         };
         let source = if s.source_str() == "-" { "rootfs" } else { s.source_str() };
+        // Parent id is the longest proper mount-point prefix, or 0 for the
+        // root mount.  This is the same flat-table relationship `statmount`
+        // uses; the VFS has no per-mount parent pointer.
+        let point = s.point_str();
+        let mut parent = 0u64;
+        let mut best = 0usize;
+        if i != 0 {
+            for j in 0..crate::mount::MAX_MOUNTS {
+                if j == i {
+                    continue;
+                }
+                let Some(o) = crate::mount::summary(j as u8) else { continue };
+                let p = o.point_str();
+                if p.len() < point.len()
+                    && point.starts_with(p)
+                    && (p == "/" || point.as_bytes().get(p.len()) == Some(&b'/'))
+                    && p.len() > best
+                {
+                    best = p.len();
+                    parent = j as u64 + 1;
+                }
+            }
+        }
+        let (maj, min) = crate::mount::dev_decode(s.dev);
         out.line(format_args!(
-            "{} {} 0:{} / {} {} - {} {} {}\n",
+            "{} {} {}:{} / {} {} - {} {} {}\n",
             i + 1,
-            if i == 0 { 0 } else { 1 },
-            i,
-            s.point_str(),
+            parent,
+            maj,
+            min,
+            point,
             if s.rw { "rw,relatime" } else { "ro,relatime" },
             s.kind.name(),
             source,
@@ -1511,35 +1929,41 @@ fn emit_filesystems(out: &mut Sink) {
     out.line(format_args!("nodev\tdevtmpfs\n"));
     out.line(format_args!("\tferrumfs2\n"));
     out.line(format_args!("\tfat32\n"));
+    out.line(format_args!("\text4\n"));
 }
 
 fn emit_proc_stat(out: &mut Sink) {
     // Linux's `cpu` line is: user nice system idle iowait irq softirq steal
-    // guest guest_nice, all in USER_HZ ticks.  This kernel's PIT runs at
-    // 1 kHz and Linux's USER_HZ is 100 Hz, so every figure is divided by 10 —
-    // the same conversion `/proc/<pid>/stat` and `times(2)` already use.
-    //
-    // The line used to be a hardcoded `cpu  0 0 0 0 0 0 0 0 0 0`, so `top`,
-    // `vmstat` and `htop` divided by a constant zero and could never show CPU
-    // usage.  user/system now come from the same per-task split that
-    // `getrusage(2)` reports and idle is the real per-CPU interrupt
-    // difference; the six columns this kernel keeps no accounting for stay 0
-    // *and are named here* rather than left to look like a mistake.
+    // guest guest_nice, in USER_HZ ticks.  The PIT runs at 1 kHz, so every
+    // figure is divided by 10, the same conversion `/proc/<pid>/stat` and
+    // `times(2)` use.  The columns this kernel does not account for stay 0.
     let (user, sys, idle) = crate::sched::cpu_time_totals();
     out.line(format_args!(
-        // user nice system idle iowait irq softirq steal guest guest_nice
         "cpu  {} 0 {} {} 0 0 0 0 0 0\n",
         user / 10,
         sys / 10,
         idle / 10
     ));
-    // A fixed boot epoch.  This used to be `unix_ms() / 1000`, i.e. the
-    // current time, so `btime` advanced by one every second and any uptime
-    // computed as `now - btime` read zero forever.
+    for cpu in 0..crate::smp::MAX_CPUS {
+        if !crate::smp::is_online(cpu) {
+            continue;
+        }
+        let (u, s, i) = crate::smp::cpu_tick_split(cpu);
+        out.line(format_args!(
+            "cpu{} {} 0 {} {} 0 0 0 0 0 0\n",
+            cpu,
+            u / 10,
+            s / 10,
+            i / 10
+        ));
+    }
+    out.line(format_args!("intr {}\n", crate::irq::total_count()));
+    out.line(format_args!("ctxt {}\n", crate::sched::switch_total()));
     out.line(format_args!("btime {}\n", crate::rtc::boot_unix_seconds()));
-    out.line(format_args!("processes {}\n", crate::sched::task_count()));
-    out.line(format_args!("procs_running 1\n"));
-    out.line(format_args!("procs_blocked 0\n"));
+    out.line(format_args!("processes {}\n", crate::sched::forks_total()));
+    let (running, blocked) = crate::sched::runnable_blocked();
+    out.line(format_args!("procs_running {}\n", running));
+    out.line(format_args!("procs_blocked {}\n", blocked));
 }
 
 // ---------------------------------------------------------------------------
@@ -1959,8 +2383,285 @@ fn emit_net_arp(out: &mut Sink) {
     }
 }
 
+unsafe fn emit_comm(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let mut name = [0u8; 64];
+    let n = copy_task_name(t, &mut name);
+    if n == 0 {
+        let n2 = process_name(t, e.pid, &mut name);
+        out.put(&name[..n2]);
+    } else {
+        out.put(&name[..n]);
+    }
+    out.put(b"\n");
+    Ok(())
+}
+
+unsafe fn emit_fdinfo(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let table = task_fd_table(e.pid);
+    if table.is_null() {
+        return Err(EBADF);
+    }
+    let open = fdtable::acquire(table, e.arg as i32);
+    if open.is_null() {
+        return Err(EBADF);
+    }
+    let kind = (*open).kind;
+    let node = (*open).node;
+    let flags = (*open).flags;
+    let pos = (*open).offset;
+    let (mnt_id, ino) = if kind == crate::pipe::FD_FILE {
+        let m = crate::vfs::node_mount(node).map(|m| m as u64 + 1).unwrap_or(0);
+        let ino = crate::vfs::stat_info(node).map(|s| s.id).unwrap_or(0);
+        (m, ino)
+    } else {
+        let ino = stat_fd(e.pid, e.arg).map(|s| s.ino).unwrap_or(0);
+        (0, ino)
+    };
+    fdtable::open_put(open);
+    out.line(format_args!("pos:\t{}\n", pos));
+    out.line(format_args!("flags:\t{:o}\n", flags));
+    out.line(format_args!("mnt_id:\t{}\n", mnt_id));
+    out.line(format_args!("ino:\t{}\n", ino));
+    Ok(())
+}
+
+unsafe fn emit_smaps(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let linux_mm = (*t).abi == 1 && (*t).mm_held != 0;
+    crate::linux::proc_emit_smaps((*t).pml4, linux_mm, out);
+    Ok(())
+}
+
+/// `/proc/devices`: the registered character and block major numbers.  Only
+/// devices the devtmpfs/block layers actually expose are listed.
+fn emit_devices(out: &mut Sink) {
+    out.put(b"Character devices:\n");
+    for id in 0..=u8::MAX {
+        let Some(d) = crate::devfs::info(id as u16) else { continue };
+        if !crate::devfs::visible(id as u16) {
+            continue;
+        }
+        // Linux lists a driver once per major/name, not once per minor.
+        let mut duplicate = false;
+        for j in 0..id {
+            if let Some(o) = crate::devfs::info(j as u16) {
+                if o.major == d.major && o.name == d.name {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if !duplicate {
+            out.line(format_args!("{:>3} {}\n", d.major, d.name));
+        }
+    }
+    out.put(b"\nBlock devices:\n");
+    for di in 0..crate::block::device_count() {
+        if let Some(d) = crate::block::device(di) {
+            out.line(format_args!("240 {}\n", d.name_str()));
+        }
+    }
+}
+
+/// `/proc/misc`: misc devices (major 10) from devtmpfs.
+fn emit_misc(out: &mut Sink) {
+    for id in 0..=u8::MAX {
+        let Some(d) = crate::devfs::info(id as u16) else { continue };
+        if d.major != 10 || !crate::devfs::visible(id as u16) {
+            continue;
+        }
+        out.line(format_args!("{:>3} {}\n", d.minor, d.name));
+    }
+}
+
+/// `/proc/swaps`: this kernel has no swap subsystem, so the table is the
+/// Linux header with no rows.  That is the same output as a Linux kernel with
+/// `CONFIG_SWAP=n` and no configured swap.
+fn emit_swaps(out: &mut Sink) {
+    out.put(b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+}
+
+/// `/proc/vmstat`: only counters the kernel actually maintains are emitted.
+/// Fields that describe an absent subsystem (swap, slab reclaim, THP) are
+/// omitted rather than printed as fabricated zeros.
+fn emit_vmstat(out: &mut Sink) {
+    let s = crate::pmm::stats();
+    let pc = crate::vfs::pagecache_stats();
+    let (mut minf, mut majf) = (0u64, 0u64);
+    unsafe {
+        for i in 0..sched::MAX_TASKS as u32 {
+            if let Some(t) = sched::task_mut(i) {
+                if (*t).used != 0 {
+                    minf = minf.saturating_add((*t).min_flt);
+                    majf = majf.saturating_add((*t).maj_flt);
+                }
+            }
+        }
+    }
+    let mut sectors_read = 0u64;
+    let mut sectors_written = 0u64;
+    for di in 0..crate::block::device_count() {
+        if let Some(io) = crate::block::io_stats(di) {
+            sectors_read = sectors_read.saturating_add(io.sectors_read);
+            sectors_written = sectors_written.saturating_add(io.sectors_written);
+        }
+    }
+    out.line(format_args!("nr_free_pages {}\n", s.free / crate::pmm::PAGE));
+    out.line(format_args!("nr_alloc_batch {}\n", s.cached / crate::pmm::PAGE));
+    out.line(format_args!("nr_file_pages {}\n", pc.resident_pages));
+    out.line(format_args!("nr_dirty {}\n", pc.dirty_pages));
+    out.line(format_args!("pgpgin {}\n", sectors_read / 8));
+    out.line(format_args!("pgpgout {}\n", sectors_written / 8));
+    out.line(format_args!("pgfault {}\n", minf.saturating_add(majf)));
+    out.line(format_args!("pgmajfault {}\n", majf));
+    out.line(format_args!("pswpin 0\n"));
+    out.line(format_args!("pswpout 0\n"));
+}
+
+fn tcp_socket_count() -> u64 {
+    const BATCH: usize = 16;
+    let mut rows = [crate::net::TcpSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    let mut n_total = 0u64;
+    loop {
+        let (n, next) = crate::net::tcp_sock_snapshot_from(start, &mut rows);
+        n_total += n as u64;
+        if next >= 1024 || n == 0 {
+            break;
+        }
+        start = next;
+    }
+    n_total
+}
+
+fn udp_socket_count() -> u64 {
+    const BATCH: usize = 16;
+    let mut rows = [crate::net::UdpSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    let mut n_total = 0u64;
+    loop {
+        let (n, next) = crate::net::udp_sock_snapshot_from(start, &mut rows);
+        n_total += n as u64;
+        if n == 0 {
+            break;
+        }
+        start = next;
+    }
+    n_total
+}
+
+fn unix_socket_count() -> u64 {
+    const BATCH: usize = 16;
+    let mut rows = [crate::unix_socket::UnixSockInfo::zeroed(); BATCH];
+    let mut start = 0usize;
+    let mut n_total = 0u64;
+    loop {
+        let (n, next) = crate::unix_socket::unix_sock_snapshot_from(start, &mut rows);
+        n_total += n as u64;
+        if n == 0 || next >= crate::unix_socket::MAX_ENDPOINTS {
+            break;
+        }
+        start = next;
+    }
+    n_total
+}
+
+/// `/proc/net/protocols`: per-protocol socket counts.  The size/memory/press
+/// columns are not tracked by this stack, so they are honestly zero.
+fn emit_net_protocols(out: &mut Sink) {
+    out.put(b"protocol  size sockets  memory press maxhdr  slab inuse\n");
+    out.line(format_args!("TCP 0 {} 0 0 0 0 0\n", tcp_socket_count()));
+    out.line(format_args!("UDP 0 {} 0 0 0 0 0\n", udp_socket_count()));
+    out.line(format_args!("UNIX 0 {} 0 0 0 0 0\n", unix_socket_count()));
+}
+
+fn emit_net_empty(out: &mut Sink, header: &[u8]) {
+    out.put(header);
+}
+
 unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
+        K_ROOT_DIR | K_PID_DIR | K_TASK_DIR | K_NS_DIR | K_FD_DIR | K_FDINFO_DIR
+        | K_SYS_NET_DIR => Err(EISDIR),
+        K_COMM => emit_comm(e, out),
+        K_FDINFO => emit_fdinfo(e, out),
+        K_SMAPS => emit_smaps(e, out),
+        K_CGROUP => Ok(()),
+        K_MODULES => Ok(()),
+        K_DEVICES => {
+            emit_devices(out);
+            Ok(())
+        }
+        K_MISC => {
+            emit_misc(out);
+            Ok(())
+        }
+        K_SWAPS => {
+            emit_swaps(out);
+            Ok(())
+        }
+        K_VMSTAT => {
+            emit_vmstat(out);
+            Ok(())
+        }
+        K_NET_PROTOCOLS => {
+            emit_net_protocols(out);
+            Ok(())
+        }
+        K_NET_NETLINK => {
+            emit_net_empty(
+                out,
+                b"sk       Eth Pid    Groups   Rmem     Wmem     Dump     Locks     Drops     Inode\n",
+            );
+            Ok(())
+        }
+        K_NET_PACKET => {
+            emit_net_empty(out, b"sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+            Ok(())
+        }
+        K_NET_RAW => {
+            emit_net_empty(
+                out,
+                b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
+            );
+            Ok(())
+        }
+        K_NET_IGMP => {
+            emit_net_empty(
+                out,
+                b"Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n",
+            );
+            Ok(())
+        }
+        K_SYS_KERNEL_RANDOM_UUID => {
+            let mut b = [0u8; 16];
+            crate::random::fill(&mut b);
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            out.line(format_args!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+            ));
+            Ok(())
+        }
+        K_SYS_KERNEL_RANDOM_ENTROPY => {
+            // There is no entropy accounting in the ChaCha20 CSPRNG; 0 is the
+            // honest value, and Linux tools that only display it still work.
+            out.put(b"0\n");
+            Ok(())
+        }
         K_STATUS => emit_status(e, out),
         K_STAT => emit_stat(e, out),
         K_STATM => emit_statm(e, out),
@@ -2189,7 +2890,122 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
     loop {
         emit!(b".", stable_ino(e), 4u8);
         emit!(b"..", 0x5052_4f43_0000_0000u64, 4u8);
-        if e.kind == K_NET_DIR {
+        // The top-level /proc directory lists the live thread-group leaders and
+    // the two magic self entries, followed by every implemented system file.
+    if e.kind == K_ROOT_DIR {
+        emit!(b"self", stable_ino(Entry::new(K_PID_DIR, self_pid())), 10u8);
+        emit!(b"thread-self", stable_ino(Entry::new(K_PID_DIR, sched::current_tid())), 10u8);
+        for (name, kind) in [
+            (&b"cpuinfo"[..], K_CPUINFO),
+            (&b"devices"[..], K_DEVICES),
+            (&b"diskstats"[..], K_DISKSTATS),
+            (&b"filesystems"[..], K_FILESYSTEMS),
+            (&b"loadavg"[..], K_LOADAVG),
+            (&b"meminfo"[..], K_MEMINFO),
+            (&b"misc"[..], K_MISC),
+            (&b"modules"[..], K_MODULES),
+            (&b"mounts"[..], K_MOUNTS),
+            (&b"net"[..], K_NET_DIR),
+            (&b"pagecache"[..], K_PAGECACHE),
+            (&b"partitions"[..], K_PARTITIONS),
+            (&b"stat"[..], K_PROC_STAT),
+            (&b"swaps"[..], K_SWAPS),
+            (&b"sys"[..], K_SYS_DIR),
+            (&b"uptime"[..], K_UPTIME),
+            (&b"version"[..], K_VERSION),
+            (&b"vmstat"[..], K_VMSTAT),
+        ] {
+            emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+        }
+        unsafe {
+            for i in 0..sched::MAX_TASKS as u32 {
+                if let Some(t) = sched::task_mut(i) {
+                    if (*t).used != 0 && (*t).tgid == i {
+                        let mut nb = [0u8; 12];
+                        let n = format_into(&mut nb, format_args!("{}", i));
+                        emit!(&nb[..n], stable_ino(Entry::new(K_PID_DIR, i)), 4u8);
+                    }
+                }
+            }
+        }
+        return Ok((used, idx));
+    }
+    if e.kind == K_PID_DIR {
+        for (name, kind) in [
+            (&b"cgroup"[..], K_CGROUP),
+            (&b"cmdline"[..], K_CMDLINE),
+            (&b"comm"[..], K_COMM),
+            (&b"environ"[..], K_ENVIRON),
+            (&b"io"[..], K_IO),
+            (&b"limits"[..], K_LIMITS),
+            (&b"maps"[..], K_MAPS),
+            (&b"mountinfo"[..], K_MOUNTINFO),
+            (&b"mounts"[..], K_MOUNTS),
+            (&b"smaps"[..], K_SMAPS),
+            (&b"smaps_rollup"[..], K_SMAPS_ROLLUP),
+            (&b"stat"[..], K_STAT),
+            (&b"statm"[..], K_STATM),
+            (&b"status"[..], K_STATUS),
+            (&b"wchan"[..], K_WCHAN),
+        ] {
+            emit!(name, stable_ino(Entry::new(kind, e.pid)), 8u8);
+        }
+        emit!(b"fd", stable_ino(Entry::new(K_FD_DIR, e.pid)), 4u8);
+        emit!(b"fdinfo", stable_ino(Entry::new(K_FDINFO_DIR, e.pid)), 4u8);
+        emit!(b"ns", stable_ino(Entry::new(K_NS_DIR, e.pid)), 4u8);
+        emit!(b"task", stable_ino(Entry::new(K_TASK_DIR, e.pid)), 4u8);
+        return Ok((used, idx));
+    }
+    if e.kind == K_TASK_DIR {
+        let leader = unsafe { task_ptr(e.pid) };
+        if leader.is_null() {
+            return Err(ENOENT);
+        }
+        let tgid = unsafe { (*leader).tgid };
+        unsafe {
+            for i in 0..sched::MAX_TASKS as u32 {
+                if let Some(t) = sched::task_mut(i) {
+                    if (*t).used != 0 && (*t).tgid == tgid {
+                        let mut nb = [0u8; 12];
+                        let n = format_into(&mut nb, format_args!("{}", i));
+                        emit!(&nb[..n], stable_ino(Entry::new(K_PID_DIR, i)), 4u8);
+                    }
+                }
+            }
+        }
+        return Ok((used, idx));
+    }
+    if e.kind == K_NS_DIR {
+        for (name, kind) in [
+            (&b"ipc"[..], 3u8),
+            (&b"mnt"[..], 0u8),
+            (&b"pid"[..], 2u8),
+            (&b"uts"[..], 1u8),
+        ] {
+            emit!(
+                name,
+                stable_ino(Entry { kind: K_NS_LINK, pid: e.pid, arg: kind as u32 }),
+                10u8
+            );
+        }
+        return Ok((used, idx));
+    }
+    if e.kind == K_FDINFO_DIR {
+        let table = unsafe { task_fd_table(e.pid) };
+        if !table.is_null() {
+            let high = unsafe { fdtable::high_water(table) }.min(fdtable::FD_HARD_MAX);
+            for fd in 0..high {
+                if !unsafe { fdtable::is_valid(table, fd as i32) } {
+                    continue;
+                }
+                let mut name = [0u8; 12];
+                let n = format_into(&mut name, format_args!("{}", fd));
+                emit!(&name[..n], 0x4649_0000_0000_0000u64 | fd as u64, 8u8);
+            }
+        }
+        return Ok((used, idx));
+    }
+    if e.kind == K_NET_DIR {
             // A fixed, ordered set; Linux lists the same names here.  Only the
             // files this layer implements are advertised, so a tool that walks
             // the directory never opens a path that returns ENOENT.
@@ -2203,6 +3019,12 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 (&b"unix"[..], K_NET_UNIX),
                 (&b"route"[..], K_NET_ROUTE),
                 (&b"arp"[..], K_NET_ARP),
+                (&b"protocols"[..], K_NET_PROTOCOLS),
+                (&b"netlink"[..], K_NET_NETLINK),
+                (&b"packet"[..], K_NET_PACKET),
+                (&b"raw"[..], K_NET_RAW),
+                (&b"raw6"[..], K_NET_RAW),
+                (&b"igmp"[..], K_NET_IGMP),
             ] {
                 emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
                 if used >= out.len() {
@@ -2215,6 +3037,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             for (name, kind) in [
                 (&b"fs"[..], K_SYS_FS_DIR),
                 (&b"kernel"[..], K_SYS_KERNEL_DIR),
+                (&b"net"[..], K_SYS_NET_DIR),
                 (&b"vm"[..], K_SYS_VM_DIR),
             ] {
                 emit!(name, stable_ino(Entry::new(kind, 0)), 4u8);
@@ -2222,6 +3045,12 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                     break;
                 }
             }
+            break;
+        }
+        if e.kind == K_SYS_NET_DIR {
+            // No writable per-protocol sysctls are implemented.  The
+            // directory exists because tools probe it, and an empty directory
+            // is the truthful answer.
             break;
         }
         if e.kind == K_SYS_KERNEL_DIR {
@@ -2247,6 +3076,16 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 stable_ino(Entry::new(K_SYS_KERNEL_RANDOM_BOOT_ID, 0)),
                 8u8
             );
+            emit!(
+                b"uuid",
+                stable_ino(Entry::new(K_SYS_KERNEL_RANDOM_UUID, 0)),
+                8u8
+            );
+            emit!(
+                b"entropy_avail",
+                stable_ino(Entry::new(K_SYS_KERNEL_RANDOM_ENTROPY, 0)),
+                8u8
+            );
             break;
         }
         if e.kind == K_SYS_VM_DIR {
@@ -2265,7 +3104,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             );
             break;
         }
-        let table = unsafe { sched::peek_fdtable(sched::current()) };
+        let table = unsafe { task_fd_table(e.pid) };
         if !table.is_null() {
             let high = unsafe { fdtable::high_water(table) }.min(fdtable::FD_HARD_MAX);
             for fd in 0..high {

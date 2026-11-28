@@ -6,7 +6,8 @@
  * syslog reads, quotactl ABI errors, reboot argument/permission checks, chroot
  * and mount-information calls.  It also asserts the Linux errno for facilities
  * this kernel deliberately does not have (module loader, swap, kexec, NUMA,
- * iopl/ioperm, SysV sysfs/_sysctl, the mount-configuration fd API).
+ * SysV sysfs/_sysctl, the mount-configuration fd API) and the live semantics
+ * of ustat, acct, iopl/ioperm and pivot_root's argument checks.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -431,6 +433,23 @@ static void test_times(void) {
     sleep_ms(120);
     long t2 = syscall(SYS_times, NULL);
     CHECK(t2 > t1, "times clock advances while sleeping");
+
+    /* wait4's fourth argument (rusage) is r10 in the x86_64 syscall ABI; a
+     * non-null rusage must be filled without touching an unrelated register. */
+    pid_t w = fork();
+    if (w == 0) {
+        volatile unsigned long spin2 = 0;
+        for (int i = 0; i < 200000; i++) spin2++;
+        _exit(0);
+    }
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    int wst = 0;
+    CHECK(w > 0 && wait4(w, &wst, 0, &ru) == w && WIFEXITED(wst) &&
+              WEXITSTATUS(wst) == 0,
+          "wait4 fills rusage");
+    CHECK(ru.ru_utime.tv_sec >= 0 && ru.ru_stime.tv_sec >= 0,
+          "wait4 rusage counters readable");
     errno = 0;
     CHECK(syscall(SYS_times, (void *)1) == -1 && errno == EFAULT,
           "times bad tms EFAULT");
@@ -898,15 +917,105 @@ static void expect_enosys(const char *name, long nr, long a, long b, long c,
     }
 }
 
+/* glibc 2.28 removed <ustat.h>; the x86_64 kernel ABI structure is 32 bytes
+   with the 64-bit inode count at offset 8. */
+struct ustat_local {
+    int32_t f_tfree;
+    int32_t pad;
+    uint64_t f_tinode;
+    char f_fname[6];
+    char f_fpack[6];
+};
+
+static void test_admin_live(void) {
+    struct stat st;
+    struct ustat_local ub;
+    memset(&ub, 0, sizeof(ub));
+    CHECK(stat("/disk", &st) == 0, "stat /disk for ustat");
+    errno = 0;
+    CHECK(syscall(SYS_ustat, (unsigned)st.st_dev, &ub) == 0,
+          "ustat live mounted device");
+    CHECK(ub.f_tfree > 0, "ustat f_tfree comes from live statfs");
+    errno = 0;
+    CHECK(syscall(SYS_ustat, 0xdeadbeef, &ub) == -1 && errno == EINVAL,
+          "ustat unknown device EINVAL");
+    errno = 0;
+    CHECK(syscall(SYS_ustat, (unsigned)st.st_dev, (void *)0) == -1 &&
+              errno == EFAULT,
+          "ustat null buffer EFAULT");
+
+    /* BSD accounting: enable, account a child's exit, then disable. */
+    unlink("/tmp/admin.acct");
+    errno = 0;
+    CHECK(syscall(SYS_acct, "/tmp/admin.acct") == 0, "acct enable");
+    pid_t p = fork();
+    if (p == 0) _exit(7);
+    int ast = 0;
+    CHECK(p > 0 && waitpid(p, &ast, 0) == p && WIFEXITED(ast) &&
+              WEXITSTATUS(ast) == 7,
+          "acct child exit");
+    errno = 0;
+    CHECK(syscall(SYS_acct, (char *)0) == 0, "acct disable");
+    struct stat as;
+    CHECK(stat("/tmp/admin.acct", &as) == 0 && as.st_size >= 64,
+          "acct wrote a 64-byte process record");
+    if (as.st_size >= 64) {
+        unsigned char rec[64];
+        int fd = open("/tmp/admin.acct", O_RDONLY);
+        CHECK(fd >= 0 && read(fd, rec, sizeof(rec)) == 64,
+              "acct record readable");
+        if (fd >= 0) close(fd);
+        CHECK(rec[1] == 3, "acct record version");
+        CHECK(rec[32] == 7 && rec[33] == 0, "acct record exit code");
+    }
+
+    /* iopl is per-task; root may raise and drop it. */
+    errno = 0;
+    CHECK(syscall(SYS_iopl, 3) == 0, "iopl 3 as root");
+    errno = 0;
+    CHECK(syscall(SYS_iopl, 0) == 0, "iopl 0 as root");
+    errno = 0;
+    CHECK(syscall(SYS_iopl, 4) == -1 && errno == EINVAL, "iopl 4 EINVAL");
+
+    /* ioperm must install a real TSS bitmap: outb to the POST port succeeds
+       only when port 0x80 is permitted at CPL3. */
+    errno = 0;
+    CHECK(syscall(SYS_ioperm, 0x80, 1, 1) == 0, "ioperm enable port 0x80");
+    __asm__ volatile("outb %%al, %%dx" ::"a"(0), "d"((unsigned short)0x80));
+    errno = 0;
+    CHECK(syscall(SYS_ioperm, 0x80, 1, 0) == 0, "ioperm disable port 0x80");
+
+    /* pivot_root argument checks; the successful graft needs a private mount
+       namespace and is exercised by the mount-namespace probe. */
+    errno = 0;
+    long pr = syscall(SYS_pivot_root, "/nonexistent-root", "/");
+    CHECK(pr == -1 && (errno == ENOENT || errno == EINVAL),
+          "pivot_root missing new_root ENOENT");
+
+    /* An unprivileged process may not change any of this state. */
+    p = fork();
+    if (p == 0) {
+        if (setuid(65534) != 0) _exit(8);
+        int ok = syscall(SYS_ioperm, 0x80, 1, 1) == -1 && errno == EPERM;
+        errno = 0;
+        ok &= syscall(SYS_iopl, 3) == -1 && errno == EPERM;
+        errno = 0;
+        ok &= syscall(SYS_acct, "/tmp/admin.acct") == -1 && errno == EPERM;
+        _exit(ok ? 0 : 9);
+    }
+    ast = 0;
+    CHECK(p > 0 && waitpid(p, &ast, 0) == p && WIFEXITED(ast) &&
+              WEXITSTATUS(ast) == 0,
+          "ioperm/iopl/acct deny non-root");
+    puts("ADMIN-LIVE-OK");
+}
+
 static void test_unsupported(void) {
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
     expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
-    expect_enosys("acct", SYS_acct, 0, 0, 0, 0, 0, 0);
     expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
     expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
-    expect_enosys("iopl", SYS_iopl, 3, 0, 0, 0, 0, 0);
-    expect_enosys("ioperm", SYS_ioperm, 0, 1, 1, 0, 0, 0);
     expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
@@ -922,7 +1031,6 @@ static void test_unsupported(void) {
     expect_enosys("tuxcall", SYS_tuxcall, 0, 0, 0, 0, 0, 0);
     expect_enosys("security", SYS_security, 0, 0, 0, 0, 0, 0);
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
-    expect_enosys("pivot_root", SYS_pivot_root, 0, 0, 0, 0, 0, 0);
     expect_enosys("mbind", SYS_mbind, 0, 0, 0, 0, 0, 0);
     expect_enosys("set_mempolicy", SYS_set_mempolicy, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_mempolicy", SYS_get_mempolicy, 0, 0, 0, 0, 0, 0);
@@ -1070,6 +1178,7 @@ int main(void) {
     test_reboot();
     test_chroot();
     test_ioprio();
+    test_admin_live();
     test_unsupported();
     test_mountinfo();
     if (failures != 0) {

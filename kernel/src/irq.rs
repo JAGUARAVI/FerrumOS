@@ -133,6 +133,16 @@ pub fn eoi_count() -> u64 {
     EOI_COUNT.load(Ordering::Relaxed)
 }
 
+/// Total delivered interrupt vectors, summed over every IDT entry.  This is
+/// the first number in Linux's `/proc/stat` `intr` line.
+pub fn total_count() -> u64 {
+    let mut n = 0u64;
+    for v in VECTOR_COUNT.iter() {
+        n = n.saturating_add(v.load(Ordering::Relaxed));
+    }
+    n
+}
+
 pub fn mode() -> u8 {
     MODE.load(Ordering::Acquire)
 }
