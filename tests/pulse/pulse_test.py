@@ -537,7 +537,7 @@ def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
             failures.append("wav: 44.1 kHz 880 Hz resampled tone is missing")
         if wrong1000 < 8.0:
             failures.append(f"wav: 1 kHz tone looks rate-confused ({wrong1000:.1f})")
-        if wrong440 < 4.0:
+        if wrong440 < 8.0:
             failures.append(f"wav: 440 Hz tone looks rate-confused ({wrong440:.1f})")
         if wrong880 < 8.0:
             failures.append(f"wav: 44.1 kHz tone was not resampled ({wrong880:.1f})")
