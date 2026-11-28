@@ -634,9 +634,11 @@ pub fn shmat(pml4: u64, id: i32, addr: u64, flags: u32) -> Result<u64, i32> {
         if !s.used || s.seq != seq {
             return Err(EINVAL);
         }
-        if s.rmid {
-            return Err(EIDRM);
-        }
+        // Linux keeps an IPC_RMID-marked segment attachable until its last
+        // attachment detaches; the segment is destroyed when nattch reaches
+        // zero.  This matters for Mesa's swrast display targets, which call
+        // shmctl(IPC_RMID) immediately after their own shmat and then hand
+        // the shmid to the X server through XShmAttach.
         let readonly = flags & SHM_RDONLY != 0;
         if !ipc_perms(s.mode, s.uid, s.gid, true, !readonly) {
             return Err(EACCES);

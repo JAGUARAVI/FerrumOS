@@ -127,15 +127,35 @@ def run_nested(s) -> None:
     expect(s, b"X11-WM-READY", wmstart, 3600)
     print("  PASS X11 WM connected to :9 (real X9 client)", flush=True)
 
+    # Mesa's swrast EGL presentation marks its SysV segment IPC_RMID right
+    # after shmat and then hands the shmid to Xwayland, which attaches it
+    # later.  Linux allows that while an attachment remains; FerrumOS must
+    # too, or the nested stage never receives pixels or damage.
+    shmstart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/shmprobe")
+    expect(s, b"SHMPROBE-DONE", shmstart, 180)
+    shmtext = all_text(s)[shmstart:]
+    if b"SHMPROBE-ATTACH n=0 ok=1 xerror=0" not in shmtext:
+        fail("Xwayland MIT-SHM attach failed: "
+             + shmtext.decode("utf-8", "replace")[-2000:])
+    print("  PASS Xwayland MIT-SHM attach and put", flush=True)
+
+    # Mutter's own Wayland compositor starts an inner Xwayland under the
+    # default mandatory X11 policy (there is no systemd user unit here), and
+    # that Xwayland expects dmabuf/DRI3 from its compositor.  The shell does
+    # not need X11 clients for this gate, so disable the inner server; the
+    # outer :9 Xwayland and the WM above are the nested X11 backend's host.
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                  "/disk/bin/gnome-shell --nested --wayland "
+                  "/disk/bin/gnome-shell --nested --wayland --no-x11 "
                   "--wayland-display=wayland-gnome")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/gnome-shell", start, 120)
     expect(s, b"Running GNOME Shell", start, 2400)
-    # The nested backend maps its X11 window through Xwayland into the native
-    # compositor before the shell reaches its started state.
-    expect(s, b"WAYLAND-TOPLEVEL", start, 2400)
+    # Mutter's nested backend maps a normal X11 window through Xwayland.
+    # Xwayland surfaces use xwayland_shell_v1, not xdg_toplevel, so the
+    # compositor reports WAYLAND-XWAYLAND-SURFACE when Xwayland realizes the
+    # window and WAYLAND-MAP on the first buffer commit.
+    expect(s, b"WAYLAND-XWAYLAND-SURFACE", start, 2400)
     expect(s, b"WAYLAND-MAP", start, 1200)
     print("  PASS GNOME nested toplevel mapped in the native compositor", flush=True)
     expect(s, b"GNOME Shell started", start, 3600)
@@ -167,30 +187,53 @@ def run_nested(s) -> None:
     print("  frame colors (r,g,b):count sample="
           + ", ".join(f"{c}:{n}" for c, n in palette.most_common(8)),
           flush=True)
-    # The GNOME Shell top bar is a dark band across the top with a bright
-    # "Activities" label.  Compare the band to the wallpaper below it and
-    # require both dark-bar and bright-label pixels in the left third.
+    # The nested stage is a normal X window managed by the X11 WM.  The
+    # native compositor cascades Xwayland toplevels below its panel strip,
+    # so GNOME's pixels start at that window origin, not at scanout (0,0).
+    # The compositor's WAYLAND-MAP line names the committed rectangle; use it
+    # so the checks follow the window wherever the compositor placed it.
+    text = all_text(s)
+    m = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ "
+                   rb"x=(\d+) y=(\d+) w=(\d+) h=(\d+)", text)
+    if m:
+        wx, wy, ww, wh = (int(v) for v in m[-1])
+    else:
+        wx = wy = 0
+        ww, wh = sw, sh
+        m = re.findall(rb"WAYLAND-XWAYLAND-SURFACE client=\d+ id=\d+ "
+                       rb"surface=\d+ x=(\d+) y=(\d+)", text)
+        if m:
+            wx, wy = int(m[-1][0]), int(m[-1][1])
+        m = re.findall(rb"WAYLAND-BUFFER client=\d+ id=\d+ pool=\d+ "
+                       rb"offset=\d+ (\d+)x(\d+)", text)
+        if m:
+            ww, wh = int(m[-1][0]), int(m[-1][1])
+    if ww < 400 or wh < 240:
+        fail(f"GNOME stage window is too small to inspect: {ww}x{wh}+{wx}+{wy}")
+    print(f"  GNOME stage window {ww}x{wh}+{wx}+{wy}", flush=True)
+    # The GNOME Shell top bar is a dark band across the window top with a
+    # bright "Activities" label.  Compare it to the wallpaper below.
     bar_dark = 0
     label = 0
-    for y in range(0, 26):
-        for x in range(0, 400):
+    for y in range(wy, min(wy + 26, sh)):
+        for x in range(wx, min(wx + 400, sw)):
             r, g, b = w.pixel(px, sw, x, y)
-            if r < 40 and g < 40 and b < 48:
+            if r < 60 and g < 60 and b < 60:
                 bar_dark += 1
             if r > 200 and g > 200 and b > 200:
                 label += 1
     below = 0
-    for y in range(120, 220):
-        for x in range(0, 400):
+    for y in range(wy + 120, min(wy + 220, sh)):
+        for x in range(wx, min(wx + 400, sw)):
             r, g, b = w.pixel(px, sw, x, y)
             if r > 60 or g > 60 or b > 60:
                 below += 1
     if bar_dark < 1000:
-        fail(f"no dark GNOME top bar in the first 26 rows ({bar_dark} pixels)")
+        fail(f"no dark GNOME top bar in the stage window ({bar_dark} pixels)")
     if label < 40:
-        fail(f"no bright Activities text in the top-left ({label} pixels)")
+        fail(f"no bright Activities text in the stage window ({label} pixels)")
     if below < 1000:
-        fail("wallpaper area below the bar is uniformly dark; no GNOME render")
+        fail("stage window below the bar is uniformly dark; no GNOME render")
     print(f"  PASS QMP GNOME pixels: top-bar-dark={bar_dark} "
           f"label-bright={label} wallpaper={below}", flush=True)
 

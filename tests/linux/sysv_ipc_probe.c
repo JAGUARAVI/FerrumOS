@@ -221,8 +221,30 @@ static void test_shm(void) {
     }
     check_errno("SHM-UNKNOWN-CMD-EINVAL", EINVAL, shmctl(id, 9999, NULL));
 
-    CHECK(shmctl(id, IPC_RMID, NULL) == 0, "SHM-RMID");
-    check_errno("SHM-AFTER-RMID-EINVAL", EINVAL, (long)shmat(id, NULL, 0));
+    /* Linux keeps an IPC_RMID-marked segment attachable while at least one
+     * attachment remains; only the last detach destroys it.  Mesa's swrast
+     * display targets mark their segment IPC_RMID right after shmat and then
+     * pass the shmid to the X server (XShmAttach), so this is load-bearing
+     * for software X11 presentation. */
+    char *live = shmat(id, NULL, 0);
+    if (live == (char *)-1) {
+        fail("SHM-RMID-LIVE-ATTACH", "shmat: %s", strerror(errno));
+    } else {
+        CHECK(shmctl(id, IPC_RMID, NULL) == 0, "SHM-RMID");
+        char *live2 = shmat(id, NULL, 0);
+        if (live2 == (char *)-1) {
+            fail("SHM-RMID-ATTACH", "shmat after IPC_RMID with a live "
+                 "attachment: %s", strerror(errno));
+        } else {
+            CHECK(strcmp(live2, "shared-from-child2") == 0,
+                  "SHM-RMID-ATTACH-READS");
+            CHECK(shmdt(live2) == 0, "SHM-RMID-ATTACH-DETACH");
+            ok("SHM-RMID-ATTACH");
+        }
+        CHECK(shmdt(live) == 0, "SHM-RMID-LAST-DETACH");
+        check_errno("SHM-AFTER-RMID-EINVAL", EINVAL,
+                    (long)shmat(id, NULL, 0));
+    }
 
     /* A private segment is independent of the keyed one. */
     int priv = shmget(IPC_PRIVATE, 4096, 0600);

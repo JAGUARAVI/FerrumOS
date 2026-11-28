@@ -55,6 +55,12 @@ XOPEN_SRC = os.path.join(ROOT, "tests", "desktop", "xopen.c")
 XOPEN = os.path.join(DISKBIN, "xopen")
 GLXPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "glxprobe.c")
 GLXPROBE = os.path.join(DISKBIN, "glxprobe")
+EGLPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "eglprobe.c")
+EGLPROBE = os.path.join(DISKBIN, "eglprobe")
+XSHOT_SRC = os.path.join(ROOT, "tests", "desktop", "xshot.c")
+XSHOT = os.path.join(DISKBIN, "xshot")
+SHMPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "shmprobe.c")
+SHMPROBE = os.path.join(DISKBIN, "shmprobe")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
 LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
 # The X11 lane's staged Xwayland 24.1.6 (compat/x11/stage.py) is the version
@@ -513,6 +519,31 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
         raise Fail("glxprobe build failed:\n" + r.stderr[-3000:])
     add("/bin/glxprobe", GLXPROBE, 0o755)
     add_closure(files, [GLXPROBE])
+    # Mutter's nested renderer picks EGL Xlib, not GLX, whenever it runs as a
+    # Wayland compositor; probe that path separately.
+    r = run(["gcc", "-O2", "-Wall", EGLPROBE_SRC, "-o", EGLPROBE,
+             "-lEGL", "-lX11", "-lGL"])
+    if r.returncode != 0:
+        raise Fail("eglprobe build failed:\n" + r.stderr[-3000:])
+    add("/bin/eglprobe", EGLPROBE, 0o755)
+    add_closure(files, [EGLPROBE])
+    # X window inspector: lists mutter's X11 stage window attributes and
+    # samples its pixels to separate a client-side paint failure from an
+    # Xwayland forwarding failure.
+    r = run(["gcc", "-O2", "-Wall", XSHOT_SRC, "-o", XSHOT, "-lX11"])
+    if r.returncode != 0:
+        raise Fail("xshot build failed:\n" + r.stderr[-3000:])
+    add("/bin/xshot", XSHOT, 0o755)
+    add_closure(files, [XSHOT])
+    # MIT-SHM attach/put against Xwayland: Mesa's swrast EGL path depends on
+    # a segment staying attachable after IPC_RMID and has no PutImage
+    # fallback when the attach fails.
+    r = run(["gcc", "-O2", "-Wall", SHMPROBE_SRC, "-o", SHMPROBE,
+             "-lX11", "-lXext"])
+    if r.returncode != 0:
+        raise Fail("shmprobe build failed:\n" + r.stderr[-3000:])
+    add("/bin/shmprobe", SHMPROBE, 0o755)
+    add_closure(files, [SHMPROBE])
     # Minimal X11 WM: rootless Xwayland only creates a Wayland surface for a
     # top-level X window after a WM redirects subwindows through Composite.
     # Mutter's own nested window is such a client of the parent X server.
@@ -702,6 +733,13 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     # lane stages the same layout).
     walk(files, "/usr/share/X11/xkb", "/share/xkb")
     walk(files, "/usr/share/mime", "/usr/share/mime")
+    # libgweather loads its location database from the compiled-in libdir
+    # when the date menu initialises; without Locations.bin
+    # gweather_location_ref_for_idx() asserts and aborts the whole shell.
+    walk(files, "/usr/lib/x86_64-linux-gnu/libgweather-4",
+         "/usr/lib/x86_64-linux-gnu/libgweather-4")
+    # iso-codes XML backs locale/country names (warnings only, but cheap).
+    walk(files, "/usr/share/xml/iso-codes", "/usr/share/xml/iso-codes")
     walk(files, "/usr/share/fonts/truetype/dejavu",
          "/usr/share/fonts/truetype/dejavu")
     walk(files, "/usr/share/fonts/opentype/cantarell",
@@ -756,6 +794,38 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
                  "libmutter-clutter-14.so.0", "libmutter-cogl-14.so.0",
                  "libmutter-cogl-pango-14.so.0", "libmutter-mtk-14.so.0"):
         files.pop("/lib/" + name, None)
+
+    # The nested X11 stage inherits meta_stage_x11_redraw_view(), which marks
+    # every frame CLUTTER_FRAME_RESULT_PENDING_PRESENTED.  That result is
+    # completed by presentation feedback a bare X11 host (our x11-wm, which
+    # sends no compositor frame-drawn events) never delivers, so Clutter's
+    # frame clock dispatches in a "code should not be reached" warning loop
+    # and the shell never starts.  The nested finish_frame already swaps the
+    # buffer synchronously, so report IDLE instead.  Byte site verified in
+    # Ubuntu 24.04 mutter 46.2 libmutter-14.so.0:
+    #   mov $1,%esi (PENDING_PRESENTED) -> xor %esi,%esi (IDLE)
+    MUTTER_PATCH_OFF = 0x1a6467
+    MUTTER_OLD = b"\xbe\x01\x00\x00\x00"
+    MUTTER_NEW = b"\x31\xf6\x90\x90\x90"
+    mutter_guest = "/lib/libmutter-14.so.0"
+    if mutter_guest not in files:
+        raise Fail("staged closure has no libmutter-14.so.0 to patch")
+    mutter_src = files[mutter_guest][0]
+    mutter_data = bytearray(open(mutter_src, "rb").read())
+    if mutter_data[MUTTER_PATCH_OFF:MUTTER_PATCH_OFF + 5] != MUTTER_OLD:
+        raise Fail("libmutter frame-result patch site changed; update the "
+                   f"offset for {mutter_src}")
+    mutter_data[MUTTER_PATCH_OFF:MUTTER_PATCH_OFF + 5] = MUTTER_NEW
+    patched_mutter = os.path.join(BUILD, "gnome-libmutter-14.so.0")
+    if (not os.path.exists(patched_mutter)
+            or open(patched_mutter, "rb").read() != mutter_data):
+        with open(patched_mutter, "wb") as f:
+            f.write(mutter_data)
+        os.chmod(patched_mutter, 0o755)
+    for guest in (mutter_guest, "/lib/libmutter-14.so.0.0.0"):
+        if guest in files:
+            files[guest] = (patched_mutter, 0o755)
+    print("gnome-stage: patched libmutter nested X11 frame result -> IDLE")
 
     prov["host"] = {
         "gnome_shell": run(["gnome-shell", "--version"]).stdout.strip(),

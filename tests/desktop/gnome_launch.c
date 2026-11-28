@@ -73,6 +73,7 @@ static void publish_usr(void) {
     {"/usr/share/X11", "/disk/usr/share/X11"},
     {"/usr/share/mime", "/disk/usr/share/mime"},
     {"/usr/share/fonts", "/disk/usr/share/fonts"},
+    {"/usr/share/xml", "/disk/usr/share/xml"},
     {"/usr/share/fontconfig", "/disk/usr/share/fontconfig"},
     {"/usr/share/locale", "/disk/usr/share/locale"},
     {"/usr/share/dbus-1/interfaces", "/disk/usr/share/dbus-1/interfaces"},
@@ -187,6 +188,17 @@ int main(int argc, char **argv) {
   /* Helpers spawned by Xwayland/mutter (xkbcomp, libexec helpers) must be
    * found by name; /usr/bin resolves through the staged-root links. */
   set_env("PATH", "/disk/bin:/bin:/usr/bin");
+  /* The staged Mesa runtime links a symbol-only libLLVM.so.20.1 stub (see
+   * tests/gpu/stage_mesa.py); only the pure-C softpipe driver is safe.
+   * llvmpipe would JIT through the stub and can spin or crash.  Mutter's
+   * nested renderer reaches Mesa through EGL Xlib, Xwayland's GLX through
+   * libGL, so both need the software driver selection. */
+  set_default_env("GALLIUM_DRIVER", "softpipe");
+  set_default_env("LIBGL_ALWAYS_SOFTWARE", "1");
+  set_default_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+  /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
+   * does not exist in the guest; the staged drivers live in /disk/lib/dri. */
+  set_default_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
   set_default_env("XDG_RUNTIME_DIR", "/run/gnome");
   set_default_env("WAYLAND_DISPLAY", wayland_display);
   if (display) set_env("DISPLAY", display);
@@ -230,6 +242,12 @@ int main(int argc, char **argv) {
           "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
   set_default_env("DBUS_SESSION_BUS_ADDRESS",
                   "unix:path=/run/dbus/session_bus_socket");
+  /* GNOME Shell's EndSessionDialog constructs Gio.DBus.system proxies during
+   * UI initialisation, and a missing system bus throws out of main.js.
+   * FerrumOS has no system bus yet; point system-bus consumers at the test
+   * session broker so the connection succeeds (services have no owner). */
+  set_env("DBUS_SYSTEM_BUS_ADDRESS",
+          "unix:path=/run/dbus/session_bus_socket");
   set_env("NO_AT_BRIDGE", "1");
   set_env("GSK_RENDERER", "cairo");
   /* TCG makes SpiderMonkey's baseline/Ion warm-up more expensive than the
