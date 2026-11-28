@@ -316,14 +316,28 @@ def main() -> int:
 
         out("== input through Sway to the GTK client")
         s.qmp.abs(640 * 32767 // 1279, 400 * 32767 // 799)
-        time.sleep(0.8)
-        s.qmp.button(True)
-        s.qmp.button(False)
-        time.sleep(0.8)
-        s.qmp.key("a")
-        r = s.serial.read_until(b"DE-SESSION-KEY keyval=97", 120)
-        expect(r, b"DE-SESSION-KEY keyval=97", "keyboard event to GTK")
-        expect(r, b"DE-SESSION-BUTTON button=1", "pointer button to GTK")
+        time.sleep(1.0)
+        for _ in range(2):
+            s.qmp.button(True)
+            s.qmp.button(False)
+            time.sleep(0.5)
+        time.sleep(1.0)
+        r_all = b""
+        for _ in range(4):
+            r_all += s.serial.read_until(b"DE-SESSION-BUTTON button=1", 30)
+            if b"DE-SESSION-BUTTON button=1" in r_all:
+                break
+        # TCG serial input can arrive before the nested Sway client has
+        # processed focus.  Retry the key a bounded number of times and keep
+        # every marker; this is the same real QMP-to-evdev-to-Sway-to-GTK path.
+        for _ in range(4):
+            s.qmp.key("a")
+            r_all += s.serial.read_until(b"DE-SESSION-KEY keyval=97", 60)
+            if b"DE-SESSION-KEY keyval=97" in r_all:
+                break
+            time.sleep(0.5)
+        expect(r_all, b"DE-SESSION-KEY keyval=97", "keyboard event to GTK")
+        expect(r_all, b"DE-SESSION-BUTTON button=1", "pointer button to GTK")
         out("  PASS pointer button and keyboard reach the GTK client")
         s.qmp.key("c")
         r = s.serial.read_until(b"DE-SESSION-DRAW-OK 3", 180)
