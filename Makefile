@@ -661,6 +661,14 @@ test-pagecache-bench: $(BIOS_IMG) ffs2-tools $(HOSTFS_BIN)
 	@echo "== page-cache repeated-read benchmark (BIOS, TCG)"
 	@set -eu; python3 tests/linux/pagecache_bench.py --expect retained
 
+# Focused reproducer for a cache full of clean mapped file pages.  The probe
+# touches a file larger than the runtime capacity and then faults a fresh
+# MAP_SHARED page; before reverse-map reclaim both faults were SIGSEGV.
+# A 512 MiB guest keeps the capacity at 64 MiB, so the TCG scan stays short.
+test-pagecache-pressure: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools hostfs
+	@echo "== mapped-page page-cache pressure (BIOS)"
+	@set -eu; python3 tests/linux/pagecache_pressure_test.py
+
 # ASLR M1: five independent execs per probe shape, plus personality
 # ADDR_NO_RANDOMIZE execs that must pin the layout.  Separate from
 # test-linux because it injects host ld.so/libc into a scratch FFS2 image.

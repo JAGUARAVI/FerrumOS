@@ -1,0 +1,21 @@
+Firefox on FerrumOS: non-headless Wayland window (local page)
+kernel header: OK: kernel LBA 3280896, 24856 sectors, load 0x1000000
+
+Firefox Wayland window (M1: local page content)
+  PASS image: build/firefox-window-bios.img (2048 MiB, sha256 0aae4ec0fd68a2cd...)
+  PASS launcher: /disk/bin/moz-launch -> /disk/firefox/firefox-bin, MOZ_HEADLESS unset
+  PASS compositor: WAYLAND-READY, 64756-byte XKB_V1 keymap
+  PASS xdg_toplevel: title="Mozilla Firefox" app_id="firefox" surface=35 rect=(16, 48, 1332, 804)
+  PASS content sandbox: level 3 (seccomp-bpf + broker), 1 content process with Seccomp: 2, NoNewPrivs: 1 (58 sandboxed tasks)
+        pid 72 name='file:// Content' NSpid=72
+  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1
+  PASS page: file:///disk/window-page.html inside the mapped toplevel
+  PASS pixels: QMP 1280x800, visible 1264x752, red 189588 px (19.95%), green 189036 px (19.89%), blue 170940 px (17.98%)
+  PASS band: y 191..334 near-white 89.85% (>=70%), dark text 16668 px (>=200); blocks start y=356
+  PASS no headless banner, no X11 fallback, no WAYLAND-ERROR/shm failure
+  serial: /tmp/ferrum-mmapfix-jag/repo/build/firefox-window-page-bios.log
+  png:    /tmp/ferrum-mmapfix-jag/repo/build/firefox-window-page-bios.png sha256 96fd6a59ed6482e6bed9d75239d78d73d95a0009582b4167ba80f8c58c1ece9b
+  json:   /tmp/ferrum-mmapfix-jag/repo/build/firefox-window-page-bios.json
+
+  RESULT: PASS
+EXIT=0

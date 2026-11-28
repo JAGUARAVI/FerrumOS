@@ -10,7 +10,7 @@
  * Phase 1 proves with PMM free-byte counts from sysinfo(2) and the kernel's
  * /proc/pagecache counters that:
  *   - the runtime capacity is RAM-derived, between the 32 MiB floor and the
- *     128 MiB ceiling (never the old hard-coded 8192 pages);
+ *     192 MiB ceiling (never the old hard-coded 8192 pages);
  *   - a 64 MiB file mapping is a reservation, not a 64 MiB eager copy;
  *   - two private read-only mappings share one cache page per file page;
  *   - a private write COWs and never mutates the cache page;
@@ -46,8 +46,8 @@
  * constants in sync with kernel/src/vfs.rs: a mismatch is a probe failure,
  * not a silent assumption. */
 #define PC_MIN_CAPACITY_PAGES 8192ULL
-#define PC_MAX_CAPACITY_PAGES 32768ULL
-/* Read past the reported capacity, so eviction is forced even at 128 MiB
+#define PC_MAX_CAPACITY_PAGES 49152ULL
+/* Read past the reported capacity, so eviction is forced even at 192 MiB
  * without making the sparse TCG scan longer than necessary. */
 #define EVICT_EXTRA (16UL * MIB)
 #define BENCH_DEFAULT_MIB 96
@@ -135,11 +135,11 @@ static ssize_t write_at(int fd, const void *buf, size_t len, off_t off)
 /* Validate the RAM-derived bound without assuming the exact usable-RAM
  * figure firmware leaves behind.  The kernel computes
  *
- *   clamp(usable_ram_pages / 8, 8192, 32768)
+ *   clamp(usable_ram_pages / 8, 8192, 49152)
  *
  * and usable RAM is at most sysinfo.totalram and, for these guests, within a
- * few MiB of it.  A 2 GiB guest therefore reports the 32768-page ceiling and
- * a 1 GiB guest reports roughly 1/8 of RAM, never the old literal 8192. */
+ * few MiB of it.  A 2 GiB guest therefore reports the 49152-page ceiling and
+ * a 1 GiB guest reports 32768 pages (1/8 of RAM), never the old literal 8192. */
 static int check_capacity(const struct pc_stats *s)
 {
     unsigned long long total_pages = total_ram_bytes() / PAGE;
