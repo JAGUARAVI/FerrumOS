@@ -395,7 +395,7 @@ def main() -> int:
         text = r.decode(errors="replace")
         for needle in ("FERRUM-SESSION-EXEC session=sway",
                        "SESSION-START id=sway",
-                       "SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-",
+                       "SESSION-COMPOSITOR-READY socket=/run/ferrum-session-",
                        "DE-SESSION-MAP-OK"):
             if needle not in text:
                 raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
