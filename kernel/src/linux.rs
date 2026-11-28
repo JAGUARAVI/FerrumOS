@@ -130,6 +130,48 @@ fn pick_mmap_next(randomize: bool) -> u64 {
     HIGH_END - random_page_offset(MMAP_RANDOM_SPAN)
 }
 
+/// Serializes the Linux high-arena cursor.  `mmap`/`mremap` are entered from
+/// BSP-pinned ring-3 tasks that can still be preempted between reading
+/// `mmap_next` and publishing the reservation.  Without this lock two threads
+/// in one process can receive the same address; the second `vma_add` then
+/// replaces the first VMA's metadata while its PTEs remain.  That is an
+/// address-space corruption hazard on Firefox's concurrent
+/// `pthread_create`/`mmap` load.
+static LINUX_MMAP_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+
+/// Reserve `[base, base+len)` in the Linux high arena, skipping any live VMA.
+///
+/// The cursor still grows down, so the common case is one check.  A fixed
+/// mapping or an inherited cursor can put an existing VMA in the way; walking
+/// below the overlapping VMA keeps non-fixed `mmap` from ever colliding with
+/// it.  Returns `None` (ENOMEM) when the arena has no room left.
+unsafe fn mmap_high_alloc(pml4: u64, len: u64) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
+    let t = group_task();
+    if t.is_null() {
+        return None;
+    }
+    let _g = LINUX_MMAP_LOCK.lock();
+    let mut next = (*t).mmap_next;
+    loop {
+        let b = next.checked_sub(len)? & !0xfff;
+        if b < HIGH_START {
+            return None;
+        }
+        let Some(end) = b.checked_add(len) else { return None };
+        match vma_overlap(pml4, b, end) {
+            // Try again immediately below the VMA that is in the way.
+            Some((start, _)) => next = start,
+            None => {
+                (*t).mmap_next = b;
+                return Some(b);
+            }
+        }
+    }
+}
+
 /// PIE/ET_DYN main-image load bias.  `load_max` is the image's highest
 /// relative segment end and `limit` is one past the last usable image byte
 /// (the heap ceiling for a static PIE, or the interpreter guard for a
@@ -4818,6 +4860,32 @@ unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
     VMA_SPACES[si].find(va)
 }
 
+/// First live VMA overlapping `[start, end)`, if any.  The table is sorted by
+/// `start` and non-overlapping, so a binary search plus the two neighbours is
+/// enough; this runs on the `mmap` fast path.
+unsafe fn vma_overlap(pml4: u64, start: u64, end: u64) -> Option<(u64, u64)> {
+    if end <= start {
+        return None;
+    }
+    let _g = VMA_LOCK.lock();
+    let si = vma_space_pos(pml4)?;
+    let vmas = &VMA_SPACES[si].vmas;
+    let i = vmas.partition_point(|v| v.start < start);
+    if i > 0 {
+        let v = &vmas[i - 1];
+        if v.end > start {
+            return Some((v.start, v.end));
+        }
+    }
+    if i < vmas.len() {
+        let v = &vmas[i];
+        if v.start < end {
+            return Some((v.start, v.end));
+        }
+    }
+    None
+}
+
 unsafe fn vma_clear(pml4: u64) {
     let _g = VMA_LOCK.lock();
     if let Some(si) = vma_space_pos(pml4) { VMA_SPACES.swap_remove(si); }
@@ -5517,14 +5585,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             base
         } else {
             let next = (*t).mmap_next;
-            let Some(b) = next.checked_sub(len) else { return ENOMEM as i64 };
-            let b = b & !0xfff;
-            if b < HIGH_START {
+            let Some(b) = mmap_high_alloc((*t).pml4, len) else {
                 crate::kprintln!("linux: mmap arena exhausted next={:#x} len={:#x} start={:#x}",
                     next, len, HIGH_START);
                 return ENOMEM as i64;
-            }
-            (*t).mmap_next = b;
+            };
             b
         };
         let mut node = None;
@@ -6046,10 +6111,11 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             d
         } else {
             let next = (*t).mmap_next;
-            let Some(d) = next.checked_sub(new_len) else { return ENOMEM as i64; };
-            let d = d & !0xfff;
-            if d < HIGH_START { return ENOMEM as i64; }
-            (*t).mmap_next = d;
+            let Some(d) = mmap_high_alloc((*t).pml4, new_len) else {
+                crate::kprintln!("linux: mremap arena exhausted next={:#x} len={:#x}",
+                    next, new_len);
+                return ENOMEM as i64;
+            };
             d
         };
         // Install the destination VMA before moving any PTE.  A metadata
@@ -18496,6 +18562,18 @@ unsafe fn seccomp_chain_release(chain: *mut SeccompChain) {
     }
 }
 
+/// Take a temporary reference on a filter chain while `seccomp_precheck`
+/// walks it.  TSYNC replaces and drops sibling chains from another thread;
+/// without the reference a preempted syscall could dereference freed filter
+/// memory and apply a garbage action (including `ERRNO 0`, which makes `mmap`
+/// return NULL and trips glibc's `allocatestack.c` assert).
+unsafe fn seccomp_chain_get(chain: *mut SeccompChain) -> *mut SeccompChain {
+    if !chain.is_null() {
+        (*chain).refs.fetch_add(1, Ordering::AcqRel);
+    }
+    chain
+}
+
 unsafe fn seccomp_chain_clone(src: *const SeccompChain) -> Option<*mut SeccompChain> {
     let chain = crate::heap::kzalloc(core::mem::size_of::<SeccompChain>()) as *mut SeccompChain;
     if chain.is_null() {
@@ -18530,6 +18608,7 @@ unsafe fn seccomp_chain_clone(src: *const SeccompChain) -> Option<*mut SeccompCh
 /// Fork/clone inheritance: retain the parent's immutable chain.  Filter
 /// installs use copy-on-write, so this cannot fail.
 pub unsafe fn seccomp_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
+    let _g = SECCOMP_LOCK.lock();
     (*dst).seccomp = (*src).seccomp;
     let chain = (*src).seccomp_filter as *mut SeccompChain;
     if !chain.is_null() {
@@ -18543,6 +18622,7 @@ pub unsafe fn release_task_seccomp(t: *mut sched::Task) {
     if t.is_null() {
         return;
     }
+    let _g = SECCOMP_LOCK.lock();
     let chain = (*t).seccomp_filter as *mut SeccompChain;
     (*t).seccomp_filter = 0;
     (*t).seccomp = 0;
@@ -18552,6 +18632,7 @@ pub unsafe fn release_task_seccomp(t: *mut sched::Task) {
 /// Install one verified program on the current task.  Takes ownership of the
 /// program reference on success.
 unsafe fn seccomp_install(prog: *mut SeccompProg) -> Result<(), i32> {
+    let _g = SECCOMP_LOCK.lock();
     let task = sched::current();
     let old_chain = (*task).seccomp_filter as *mut SeccompChain;
     let mut chain = old_chain;
@@ -18645,6 +18726,16 @@ static mut SECCOMP_TRAPS: [SeccompTrap; sched::MAX_TASKS] =
 static SECCOMP_TRAP_PENDING: [AtomicBool; sched::MAX_TASKS] =
     [const { AtomicBool::new(false) }; sched::MAX_TASKS];
 
+/// Serializes filter-chain publication and the temporary reference a syscall
+/// takes while it walks the chain.  Linux ring-3 tasks are BSP-pinned but a
+/// timer tick can still preempt a syscall between loading `seccomp_filter` and
+/// taking the reference, while a sibling runs a TSYNC install that drops the
+/// old chain.  Without the lock that is a use-after-free hazard: a garbage
+/// verdict (including `ERRNO 0`) would make `mmap` return NULL and trip
+/// glibc's `allocatestack.c:380` assert.  The repeated-launch stage exercises
+/// the TSYNC path under the same thread-creation load.
+static SECCOMP_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+
 /// Queue the pending `SECCOMP_RET_TRAP` of the current thread as a real
 /// `SYS_SECCOMP` SIGSYS and force it through the blocked mask.
 ///
@@ -18695,14 +18786,22 @@ unsafe fn seccomp_deliver_trap() {
 /// most restrictive action with a signed comparison of the action field, so
 /// KILL_PROCESS (0x80000000, INT_MIN) wins over KILL_THREAD and the rest.
 unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
+    // Load the chain pointer and take a reference under the seccomp lock: a
+    // TSYNC install on a sibling cannot free the old chain between those two
+    // steps.  The reference is dropped after the verdict is computed.
+    let chain = {
+        let _g = SECCOMP_LOCK.lock();
+        let t = sched::current();
+        if t.is_null() || (*t).abi != ABI_LINUX || (*t).seccomp != 2 {
+            return None;
+        }
+        let chain = (*t).seccomp_filter as *mut SeccompChain;
+        if chain.is_null() || (*chain).head.is_null() {
+            return None;
+        }
+        seccomp_chain_get(chain)
+    };
     let t = sched::current();
-    if t.is_null() || (*t).abi != ABI_LINUX || (*t).seccomp != 2 {
-        return None;
-    }
-    let chain = (*t).seccomp_filter as *const SeccompChain;
-    if chain.is_null() || (*chain).head.is_null() {
-        return None;
-    }
     let mut data = [0u8; SECCOMP_DATA_SIZE];
     data[0..4].copy_from_slice(&(r.nr as i32).to_le_bytes());
     data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
@@ -18724,12 +18823,24 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
         }
         node = (*node).next;
     }
-    match best_ret & SECCOMP_RET_ACTION_FULL {
+    let verdict = match best_ret & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
         // `SECCOMP_RET_ERRNO` reports `-errno` to the caller.  A zero data
         // field is `-0`, i.e. success, exactly as the kernel's
-        // `syscall_set_return_value(current, ..., 0, 0)` does.
-        SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
+        // `syscall_set_return_value(current, ..., 0, 0)` does.  Linux's mmap
+        // contract still says a non-fixed mapping never returns NULL; the
+        // dispatcher converts the pathological zero to ENOMEM and records it.
+        SECCOMP_RET_ERRNO => {
+            let errno = (best_ret & SECCOMP_RET_DATA) as i64;
+            if errno == 0 {
+                crate::kprintln!(
+                    "linux: seccomp ERRNO 0 nr={} pid={} comm={}",
+                    r.nr, (*t).id,
+                    core::str::from_utf8(&(*t).name).unwrap_or("?")
+                        .trim_end_matches('\0'));
+            }
+            Some(-errno)
+        }
         SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
         SECCOMP_RET_TRAP => {
             // Linux synthesises `SYS_SECCOMP` `siginfo` (user RIP, syscall
@@ -18774,14 +18885,18 @@ unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
             Some(ENOSYS as i64)
         }
         SECCOMP_RET_KILL_THREAD => {
+            seccomp_chain_release(chain);
             sched::kill_current_sig(SIGSYS as u8);
         }
         // KILL_PROCESS and unknown actions terminate the whole thread group.
         _ => {
+            seccomp_chain_release(chain);
             sched::kill_group((*t).tgid, (*t).group_gen, 128 + SIGSYS as i32);
             sched::kill_current_sig(SIGSYS as u8);
         }
-    }
+    };
+    seccomp_chain_release(chain);
+    verdict
 }
 
 fn seccomp_action_available(a: u32) -> bool {
@@ -18816,6 +18931,7 @@ const SECCOMP_DATA_STRUCT_SIZE: u16 = 64;
 /// returns the TID from `seccomp(2)` instead of an errno when `TSYNC` cannot
 /// apply, while the kill path needs the scheduler slot.
 unsafe fn seccomp_tsync_check(t: *mut sched::Task) -> Result<(), (u32, u32)> {
+    let _g = SECCOMP_LOCK.lock();
     let chain = (*t).seccomp_filter;
     let mode = (*t).seccomp;
     let tgid = (*t).tgid;
@@ -18836,6 +18952,7 @@ unsafe fn seccomp_tsync_check(t: *mut sched::Task) -> Result<(), (u32, u32)> {
 /// Publish the caller's installed chain to every sibling after a successful
 /// `TSYNC` install.  Siblings that already point at it are left alone.
 unsafe fn seccomp_tsync_share(t: *mut sched::Task) {
+    let _g = SECCOMP_LOCK.lock();
     let chain = (*t).seccomp_filter as *mut SeccompChain;
     let mode = (*t).seccomp;
     let tgid = (*t).tgid;
@@ -32575,6 +32692,25 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
                 ret = nr;
             }
         }
+    }
+    // Linux's mmap(2) contract: a non-fixed mapping never returns NULL.  A
+    // seccomp filter that returns `SECCOMP_RET_ERRNO` with a zero data field
+    // (or any other zero-return path) violates that contract and glibc's
+    // `allocate_stack` asserts `mem != NULL`; report it and fail the call the
+    // way an allocation failure would instead of handing the NULL back.
+    if regs.nr == 9 && ret == 0 {
+        unsafe {
+            let t = sched::current();
+            let name = if t.is_null() {
+                "?"
+            } else {
+                core::str::from_utf8(&(*t).name).unwrap_or("?").trim_end_matches('\0')
+            };
+            crate::kprintln!(
+                "linux: mmap returned 0 (BUG) pid={} comm={} len={:#x} flags={:#x} -> ENOMEM",
+                if t.is_null() { 0 } else { (*t).id }, name, regs.rsi, regs.r10);
+        }
+        ret = ENOMEM as i64;
     }
     // Descriptor teardown can defer a terminal hangup while it holds the
     // scheduler lock; deliver it as soon as the syscall is finished.
