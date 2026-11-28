@@ -53,6 +53,8 @@ FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 DISKBIN = os.path.join(BUILD, "diskbin")
 XOPEN_SRC = os.path.join(ROOT, "tests", "desktop", "xopen.c")
 XOPEN = os.path.join(DISKBIN, "xopen")
+GLXPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "glxprobe.c")
+GLXPROBE = os.path.join(DISKBIN, "glxprobe")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
 LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
 # The X11 lane's staged Xwayland 24.1.6 (compat/x11/stage.py) is the version
@@ -503,6 +505,14 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
         raise Fail("xopen build failed:\n" + r.stderr[-3000:])
     add("/bin/xopen", XOPEN, 0o755)
     add_closure(files, [XOPEN])
+    # Minimal GLX client: distinguishes a GLX/Xwayland hang from a mutter
+    # renderer bug during the nested-shell debug run.
+    r = run(["gcc", "-O2", "-Wall", GLXPROBE_SRC, "-o", GLXPROBE,
+             "-lX11", "-lGL"])
+    if r.returncode != 0:
+        raise Fail("glxprobe build failed:\n" + r.stderr[-3000:])
+    add("/bin/glxprobe", GLXPROBE, 0o755)
+    add_closure(files, [GLXPROBE])
     # Minimal X11 WM: rootless Xwayland only creates a Wayland surface for a
     # top-level X window after a WM redirects subwindows through Composite.
     # Mutter's own nested window is such a client of the parent X server.

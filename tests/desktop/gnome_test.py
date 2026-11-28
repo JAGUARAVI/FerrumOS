@@ -124,6 +124,14 @@ def run_nested(s) -> None:
                   "i=$((i+1)); sleep 1; done; echo XOPEN-RETRY-FAIL; exit 1'")
     expect(s, b"XOPEN-CLIENT-OK", xstart, 600)
     print("  PASS Xwayland :9 accepts a real X11 client", flush=True)
+    # Rootless Xwayland creates a Wayland surface for a top-level X window
+    # only after an X WM redirects subwindows through Composite.  Mutter's
+    # nested window is a client of this X server; without this WM no
+    # xdg_toplevel reaches the native compositor.
+    wmstart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm")
+    expect(s, b"X11-WM-READY", wmstart, 300)
+    print("  PASS X11 window manager on :9", flush=True)
 
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
