@@ -307,7 +307,7 @@ def main() -> int:
         comp_pid = int(m.group(1)) if m else None
         wait_prompt(s, 30)
         s.serial.send("run /disk/bin/session start sway --no-parent "
-                      "--env DE_SESSION_HOLD=60")
+                      "--env DE_SESSION_HOLD=600")
         r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
         text = r.decode(errors="replace")
         for needle in ("SESSION-COMPOSITOR-READY socket=/run/sway/wayland-1",
