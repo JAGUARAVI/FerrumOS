@@ -134,7 +134,8 @@ def build_components(skip_packages: bool) -> None:
              "--out", PACKAGES])
 
 
-def stage_image(work: str, skip_packages: bool) -> str:
+def stage_image(work: str, skip_packages: bool,
+                packages_dir: str | None = None) -> str:
     require(FS_BASE, "run make first")
     require(KERNEL, "run make kernel first")
     require(STAGE1)
@@ -146,10 +147,11 @@ def stage_image(work: str, skip_packages: bool) -> str:
     shutil.copyfile(FS_BASE, fs)
     hostfs_put(fs, PKG, "/bin/pkg")
     if not skip_packages:
-        require(os.path.join(PACKAGES, "index.json"), "run de_packages.py")
-        for name in sorted(os.listdir(PACKAGES)):
+        pdir = packages_dir or PACKAGES
+        require(os.path.join(pdir, "index.json"), "run de_packages.py")
+        for name in sorted(os.listdir(pdir)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(pdir, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "de-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),
@@ -180,18 +182,21 @@ def main() -> int:
                     help="debug: use packages already installed in the image")
     ap.add_argument("--image", default=None,
                     help="debug: reuse a prepared disk image (implies --skip-packages)")
+    ap.add_argument("--prebuilt-packages", default=None,
+                    help="use an existing .fpkg repository; skip the package build")
     args = ap.parse_args()
     open(LOG, "w").close()
     if not os.path.exists(FS_BASE):
         out("DE-SESSION: SKIP (build/ffs2.img missing; run make first)")
         return 2
     out("== build session/compositor/packaging components")
+    prebuilt = os.path.abspath(args.prebuilt_packages) if args.prebuilt_packages else None
     skip_packages = args.skip_packages or bool(args.image)
-    build_components(skip_packages)
+    build_components(skip_packages or prebuilt is not None)
     work = tempfile.mkdtemp(prefix="ferrum-de-")
     s = None
     try:
-        disk = args.image or stage_image(work, skip_packages)
+        disk = args.image or stage_image(work, skip_packages, prebuilt)
         out(f"  work={work}")
         s = w.Session(disk, virtio=True, keep=args.keep)
         s.start()
