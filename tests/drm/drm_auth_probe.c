@@ -5,8 +5,10 @@
  * Linux UAPI encoding, so this exercises the kernel ABI rather than a helper
  * library.  The probe deliberately checks the honesty boundary: master is
  * exclusive and released on close/process death, render nodes reject
- * master/auth/KMS with EACCES, vblank/atomic/modifier capabilities are 0, and
- * the one primary plane plus its immutable "type" property are enumerable.
+ * master/auth/planes/properties/SETCRTC/DIRTYFB with EACCES while allowing
+ * dumb-buffer create/map/destroy (Linux's render-node rule, needed by GBM),
+ * vblank/atomic/modifier capabilities are 0, and the one primary plane plus
+ * its immutable "type" property are enumerable.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -346,8 +348,18 @@ static void render_node_tests(int fd) {
     dumb.width = 16;
     dumb.height = 16;
     dumb.bpp = 32;
-    expect_errno("render CREATE_DUMB",
-                 ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb), EACCES);
+    /* Linux allows dumb create/map/destroy on a render node (they are GEM
+     * allocations with a CPU mapping); GBM's kms_swrast backend relies on it.
+     * Every master/auth/plane/modeset request above is still EACCES. */
+    if (!expect_ok("render CREATE_DUMB",
+                   ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb))) {
+        return;
+    }
+    struct drm_mode_destroy_dumb destroy;
+    memset(&destroy, 0, sizeof(destroy));
+    destroy.handle = dumb.handle;
+    expect_ok("render DESTROY_DUMB",
+              ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy));
     memset(&crtc, 0, sizeof(crtc));
     expect_errno("render SETCRTC", ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc),
                  EACCES);
@@ -777,7 +789,11 @@ static int child_try_master(int expect_success) {
         _exit(0);
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) != pid)
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid)
         return -1;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "DRM-MASTER-FAIL child status %d\n", status);
