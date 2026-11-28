@@ -29,7 +29,7 @@
 // Usage:
 //   session list [--dir DIR] [--all] [--json]
 //   session show ID [--dir DIR]
-//   session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor]
+//   session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor] [--inherit-display]
 //   session selftest
 //
 // Exit codes: 0 success, 1 usage/not found, 2 parse error, 3 unsupported
@@ -729,7 +729,7 @@ fn set_env(list: &mut Vec<String>, key: &str, value: &str) {
 }
 
 fn start_session(session: &Desktop, dry_run: bool, no_parent: bool, no_compositor: bool,
-                 extra_env: &[String]) -> i32 {
+                 inherit_display: bool, extra_env: &[String]) -> i32 {
     let (ok, why) = available(session);
     if !ok {
         println!("SESSION-UNAVAILABLE id={} reason={}", session.id, why);
@@ -760,7 +760,19 @@ fn start_session(session: &Desktop, dry_run: bool, no_parent: bool, no_composito
         let _ = mkdir(session.runtime_dir.as_bytes());
         let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
     }
-    let display = if !session.display.is_empty() {
+    let display = if inherit_display {
+        let mut i = 0usize;
+        let mut found = String::new();
+        while let Some(e) = env_get(i) {
+            let s = bytes_to_string(e);
+            if let Some(v) = s.strip_prefix("WAYLAND_DISPLAY=") {
+                found.push_str(v);
+                break;
+            }
+            i += 1;
+        }
+        if found.is_empty() { "/run/wayland-0".to_string() } else { found }
+    } else if !session.display.is_empty() {
         session.display.clone()
     } else if !session.runtime_dir.is_empty() {
         let mut s = session.runtime_dir.clone();
@@ -898,15 +910,19 @@ fn start_session(session: &Desktop, dry_run: bool, no_parent: bool, no_composito
         println!("SESSION-COMPOSITOR-READY socket={}", sock);
     }
 
-    // The client inherits the session compositor's display.
-    for e in env.iter_mut() {
-        if e.starts_with("WAYLAND_DISPLAY=") {
-            *e = {
-                let mut s = String::new();
-                s.push_str("WAYLAND_DISPLAY=");
-                s.push_str(&display);
-                s
-            };
+    // The client inherits the session compositor's display.  With
+    // --inherit-display (the display-manager path) the caller's compositor
+    // socket is authoritative and must not be replaced by a descriptor path.
+    if !inherit_display {
+        for e in env.iter_mut() {
+            if e.starts_with("WAYLAND_DISPLAY=") {
+                *e = {
+                    let mut s = String::new();
+                    s.push_str("WAYLAND_DISPLAY=");
+                    s.push_str(&display);
+                    s
+                };
+            }
         }
     }
     let Some(client_pid) = spawn_component(
@@ -960,7 +976,7 @@ fn find_session(sessions: &[Desktop], want: &str) -> Option<usize> {
 fn usage() -> ! {
     println!("usage: session list [--dir DIR] [--all] [--json]");
     println!("       session show ID [--dir DIR]");
-    println!("       session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor]");
+    println!("       session start ID [--dir DIR] [--dry-run] [--no-parent] [--no-compositor] [--inherit-display]");
     println!("       session selftest");
     exit(1)
 }
@@ -1028,6 +1044,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut dry_run = false;
     let mut no_parent = false;
     let mut no_compositor = false;
+    let mut inherit_display = false;
     let mut extra_env: Vec<String> = Vec::new();
     let mut positional: Option<String> = None;
     let mut i = 2usize;
@@ -1049,6 +1066,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             "--dry-run" => dry_run = true,
             "--no-parent" => no_parent = true,
             "--no-compositor" => no_compositor = true,
+            "--inherit-display" => inherit_display = true,
             "--env" => {
                 let Some(v) = arg_value(argc, argv, &mut i) else {
                     usage();
@@ -1101,7 +1119,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             println!("  EXEC-TOKENS {}", exec_tokens(&d.exec).join(" | "));
             return 0;
         }
-        return start_session(d, dry_run, no_parent, no_compositor, &extra_env);
+        return start_session(d, dry_run, no_parent, no_compositor, inherit_display, &extra_env);
     }
     println!("session: unknown command {}", cmd);
     usage()

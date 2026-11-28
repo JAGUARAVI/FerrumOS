@@ -140,8 +140,102 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     }
 
     if session != &b"desktop"[..] && session != &b"browser"[..] {
-        println!("ferrum-session: unknown session");
-        return 2;
+        // A freedesktop session selected in the greeter (Sway, GNOME,
+        // Hyprland, ...).  The descriptor is the authority; the session
+        // launcher re-parses it and keeps the display-manager compositor as
+        // the parent display.
+        let mut valid = !session.is_empty() && session.len() <= 48;
+        for &b in session {
+            if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') {
+                valid = false;
+            }
+        }
+        if !valid {
+            println!("ferrum-session: invalid session name");
+            return 2;
+        }
+        let p1: &[u8] = b"/disk/usr/share/wayland-sessions/";
+        let p2: &[u8] = b"/usr/share/wayland-sessions/";
+        let suffix: &[u8] = b".desktop";
+        let mut path = [0u8; MAX_PATH];
+        let mut plen = 0usize;
+        let mut found = false;
+        for prefix in [p1, p2] {
+            let n = prefix.len() + session.len() + suffix.len();
+            if n >= path.len() {
+                continue;
+            }
+            path[..prefix.len()].copy_from_slice(prefix);
+            path[prefix.len()..prefix.len() + session.len()].copy_from_slice(session);
+            let off = prefix.len() + session.len();
+            path[off..off + suffix.len()].copy_from_slice(suffix);
+            plen = n;
+            if path_exists(&path[..n]) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            println!(
+                "ferrum-session: session descriptor missing: {}",
+                core::str::from_utf8(session).unwrap_or("?")
+            );
+            return 2;
+        }
+        if !socket_exists(&socket[..socket_len]) {
+            println!(
+                "ferrum-session: Wayland socket missing: {}",
+                core::str::from_utf8(&socket[..socket_len]).unwrap_or("?")
+            );
+            return 1;
+        }
+        let mut env = [[0u8; 256]; 24];
+        let mut en = 0usize;
+        copy_env(&mut env, &mut en, b"XDG_SESSION_TYPE", b"wayland");
+        copy_env(&mut env, &mut en, b"XDG_SESSION_CLASS", b"user");
+        copy_env(&mut env, &mut en, b"XDG_SEAT", b"seat0");
+        copy_env(&mut env, &mut en, b"XDG_VTNR", b"0");
+        copy_env(&mut env, &mut en, b"XDG_SESSION_ID", b"");
+        copy_env(&mut env, &mut en, b"XDG_SESSION_DESKTOP", session);
+        copy_env(&mut env, &mut en, b"XDG_CURRENT_DESKTOP", session);
+        copy_env(&mut env, &mut en, b"DESKTOP_SESSION", session);
+        copy_env(&mut env, &mut en, b"XDG_RUNTIME_DIR", b"/tmp/ferrum-dm-session");
+        copy_env(&mut env, &mut en, b"WAYLAND_DISPLAY", &socket[..socket_len]);
+        copy_env(&mut env, &mut en, b"WAYLAND_SOCKET", &socket[..socket_len]);
+        copy_env(&mut env, &mut en, b"HOME", b"/");
+        copy_env(&mut env, &mut en, b"USER", b"user");
+        copy_env(&mut env, &mut en, b"LOGNAME", b"user");
+        copy_env(&mut env, &mut en, b"SHELL", b"/bin/sh");
+        copy_env(&mut env, &mut en, b"PATH", b"/bin:/disk/bin");
+        copy_env(&mut env, &mut en, b"LANG", b"C.UTF-8");
+        copy_env(&mut env, &mut en, b"TERM", b"ferrum");
+        let mut es = [ExecString { ptr: 0, len: 0 }; 24];
+        for k in 0..en {
+            let len = env[k].iter().position(|&b| b == 0).unwrap_or(255);
+            es[k] = ExecString { ptr: env[k].as_ptr() as usize, len };
+        }
+        let sessbin: &[u8] = b"/disk/bin/session";
+        if !path_exists(sessbin) {
+            println!("ferrum-session: /disk/bin/session missing");
+            return 1;
+        }
+        let args = [
+            ExecString { ptr: sessbin.as_ptr() as usize, len: sessbin.len() },
+            ExecString { ptr: b"start".as_ptr() as usize, len: 5 },
+            ExecString { ptr: session.as_ptr() as usize, len: session.len() },
+            ExecString { ptr: b"--no-compositor".as_ptr() as usize, len: 16 },
+            ExecString { ptr: b"--inherit-display".as_ptr() as usize, len: 17 },
+        ];
+        println!(
+            "FERRUM-SESSION-EXEC session={} descriptor={} socket={} env={}",
+            core::str::from_utf8(session).unwrap_or("?"),
+            core::str::from_utf8(&path[..plen]).unwrap_or("?"),
+            core::str::from_utf8(&socket[..socket_len]).unwrap_or("?"),
+            Dec(en as i64)
+        );
+        let rc = exec(sessbin, &args, &es[..en]);
+        println!("ferrum-session: exec session failed ({})", Dec(rc as i64));
+        return 1;
     }
     if !socket_exists(&socket[..socket_len]) {
         println!("ferrum-session: Wayland socket missing: {}", core::str::from_utf8(&socket[..socket_len]).unwrap_or("?"));
