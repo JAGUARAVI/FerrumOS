@@ -1485,7 +1485,8 @@ def main() -> int:
                 b"PROCSYS-SYSCPU-OK", b"PROCSYS-SYSPCI-OK",
                 b"PROCSYS-SYSFS-OK", b"PROCSYS-TASKEXTRA-OK",
                 b"PROCSYS-IRQ-OK", b"PROCSYS-SYSCTL-OK",
-                b"PROCSYS-SYSEXTRA-OK", b"PROCSYS-NEGATIVE-OK",
+                b"PROCSYS-SYSEXTRA-OK", b"PROCSYS-TASKFILES-OK",
+                b"PROCSYS-NEGATIVE-OK",
                 b"PROCSYS-OK",
             ):
                 if marker not in out_psgate:
@@ -1497,7 +1498,8 @@ def main() -> int:
                     "proc/sys gate reported a failure; got:\n"
                     + out_psgate.decode("utf-8", "replace")[-3000:])
             for group in ((b"PROCSYS-SYSSOUND-OK", b"PROCSYS-SYSSOUND-SKIP"),
-                          (b"PROCSYS-SYSUSB-OK", b"PROCSYS-SYSUSB-SKIP")):
+                          (b"PROCSYS-SYSUSB-OK", b"PROCSYS-SYSUSB-SKIP"),
+                          (b"PROCSYS-SYSINPUT-OK", b"PROCSYS-SYSINPUT-SKIP")):
                 if not any(marker in out_psgate for marker in group):
                     failures.append(
                         "proc/sys gate: " + group[0].decode() + "/"

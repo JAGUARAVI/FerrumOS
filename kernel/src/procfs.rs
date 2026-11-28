@@ -30,6 +30,8 @@ use crate::sched::fdtable;
 pub const FD_PROCFS: u8 = 0x20;
 
 const ENOENT: i64 = -2;
+const ESRCH: i64 = -3;
+const EIO: i64 = -5;
 const EINVAL: i64 = -22;
 const EACCES: i64 = -13;
 const EPERM: i64 = -1;
@@ -176,6 +178,11 @@ const K_SYS_FS_MQUEUE_DIR: u8 = 126;
 const K_SYS_FS_MQUEUE_MSG_MAX: u8 = 127;
 const K_SYS_FS_MQUEUE_MSGSIZE_MAX: u8 = 128;
 const K_SYS_FS_MQUEUE_QUEUES_MAX: u8 = 129;
+// Per-task Linux files whose backing state already existed.
+const K_AUXV: u8 = 130;
+const K_PERSONALITY: u8 = 131;
+const K_OOM_SCORE_ADJ: u8 = 132;
+const K_SYS_KERNEL_CAP_LAST_CAP: u8 = 133;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -274,6 +281,9 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         "status" => Some(Entry::new(K_STATUS, pid)),
         "stat" => Some(Entry::new(K_STAT, pid)),
         "statm" => Some(Entry::new(K_STATM, pid)),
+        "auxv" => Some(Entry::new(K_AUXV, pid)),
+        "personality" => Some(Entry::new(K_PERSONALITY, pid)),
+        "oom_score_adj" => Some(Entry::new(K_OOM_SCORE_ADJ, pid)),
         "cmdline" => Some(Entry::new(K_CMDLINE, pid)),
         "environ" => Some(Entry::new(K_ENVIRON, pid)),
         "comm" => Some(Entry::new(K_COMM, pid)),
@@ -359,6 +369,9 @@ fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
         "status" => K_STATUS,
         "stat" => K_STAT,
         "statm" => K_STATM,
+        "auxv" => K_AUXV,
+        "personality" => K_PERSONALITY,
+        "oom_score_adj" => K_OOM_SCORE_ADJ,
         "cmdline" => K_CMDLINE,
         "environ" => K_ENVIRON,
         "comm" => K_COMM,
@@ -422,6 +435,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/sys/kernel/version" => return Some(Entry::new(K_SYS_KERNEL_VERSION, 0)),
         "/proc/sys/kernel/pid_max" => return Some(Entry::new(K_SYS_KERNEL_PID_MAX, 0)),
         "/proc/sys/kernel/threads-max" => return Some(Entry::new(K_SYS_KERNEL_THREADS_MAX, 0)),
+        "/proc/sys/kernel/cap_last_cap" => {
+            return Some(Entry::new(K_SYS_KERNEL_CAP_LAST_CAP, 0))
+        }
         // SysV IPC and POSIX queue limits.  Each value is the constant the
         // corresponding syscall enforces (see sysv_ipc.rs / mqueue.rs), not a
         // Linux default copied from a manual page.
@@ -600,6 +616,13 @@ pub fn is_link(e: Entry) -> bool {
 
 fn is_regular(e: Entry) -> bool {
     !is_dir(e) && !is_link(e)
+}
+
+/// True for the two proc attributes `procfs::write` implements.  `open(2)`
+/// uses this to reject a write intent for every other synthesized file with
+/// `EACCES` before a descriptor exists.
+pub fn writable(e: Entry) -> bool {
+    matches!(e.kind, K_COMM | K_OOM_SCORE_ADJ)
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,8 +1231,15 @@ pub fn stat(e: Entry, follow: bool) -> Stat {
     let (uid, gid) = unsafe { owner(e) };
     let ino = stable_ino(e);
     if is_dir(e) {
+        let mode = match e.kind {
+            // Linux makes the descriptor and namespace directories
+            // search-only for non-owners; `fdinfo`/`task` are 0555.
+            K_FD_DIR => 0o040500,
+            K_NS_DIR => 0o040511,
+            _ => 0o040555,
+        };
         return Stat {
-            mode: 0o040555,
+            mode,
             size: 0,
             ino,
             uid,
@@ -1258,7 +1288,7 @@ pub fn stat(e: Entry, follow: bool) -> Stat {
         };
     }
     Stat {
-        mode: 0o100444,
+        mode: file_mode(e),
         size: 0,
         ino,
         uid,
@@ -1267,17 +1297,81 @@ pub fn stat(e: Entry, follow: bool) -> Stat {
     }
 }
 
+/// Linux mode bits for a synthetic proc file.  The modes matter: `0666`-looking
+/// proc files that are really `0400` (auxv, io, personality, stack) are where a
+/// same-uid helper legitimately gets `EACCES`, and `stat`/`access` must agree
+/// with `open`.
+fn file_mode(e: Entry) -> u32 {
+    match e.kind {
+        // Owner-read-only per-task files (Linux uses 0400).
+        K_ENVIRON | K_IO | K_STACK | K_AUXV | K_PERSONALITY => 0o100400,
+        // Owner-writable text files.
+        K_COMM | K_OOM_SCORE_ADJ | K_SCHED => 0o100644,
+        // Read-only sysctls.  Every sysctl leaf this kernel exposes is
+        // writable in Linux except these live counters; the kernel refuses
+        // the write at open time regardless, but the mode must not claim a
+        // capability that does not exist.
+        K_SYS_KERNEL_OSTYPE | K_SYS_KERNEL_OSRELEASE | K_SYS_KERNEL_VERSION
+        | K_SYS_KERNEL_RANDOM_BOOT_ID | K_SYS_KERNEL_RANDOM_UUID
+        | K_SYS_KERNEL_RANDOM_ENTROPY | K_SYS_FS_FILE_NR | K_SYS_FS_INODE_NR
+        | K_SYS_KERNEL_CAP_LAST_CAP => 0o100444,
+        // Writable sysctl leaves below the 81..=129 block.
+        K_SYS_KERNEL_HOSTNAME | K_SYS_KERNEL_DOMAINNAME | K_SYS_KERNEL_PID_MAX
+        | K_SYS_KERNEL_THREADS_MAX | K_SYS_VM_OVERCOMMIT | K_SYS_FS_FILE_MAX
+        | K_SYS_FS_INODE_MAX | K_SYS_FS_NR_OPEN | K_SYS_FS_OVERFLOWUID
+        | K_SYS_FS_OVERFLOWGID => 0o100644,
+        // The remaining sysctl leaves live in the 81..=129 block and are
+        // 0644 in Linux.  Directories are handled before this match.
+        k if (81..=129).contains(&k) => 0o100644,
+        _ => 0o100444,
+    }
+}
+
+/// Permission check for an already-resolved proc object.  `want` uses
+/// Linux's R_OK=4/W_OK=2/X_OK=1 bits.  Root bypasses the DAC check, matching
+/// the capability model this kernel already uses for VFS access.  For a
+/// pid-bearing object the file's owner is the target task's uid/gid; for
+/// system files it is uid 0.
 pub fn access(e: Entry, want: u8) -> i64 {
     if want & !7 != 0 {
         return EINVAL;
     }
-    if want & 2 != 0 {
-        return EACCES;
+    if want == 0 {
+        return 0;
     }
-    if want & 1 != 0 && !is_dir(e) {
+    let (uid, gid) = unsafe { owner(e) };
+    let cur = crate::cred::current();
+    if cur.euid == 0 {
+        if want & 1 != 0 && !is_dir(e) {
+            return EACCES;
+        }
+        return 0;
+    }
+    let mode = if is_dir(e) { 0o040555 } else { file_mode(e) };
+    let shift = if cur.euid == uid {
+        6
+    } else if cur.egid == gid
+        || cur.groups[..(cur.ngroups as usize).min(cur.groups.len())].contains(&gid)
+    {
+        3
+    } else {
+        0
+    };
+    let allowed = ((mode >> shift) & 7) as u8;
+    if want & allowed != want {
         return EACCES;
     }
     0
+}
+
+/// Task-slot generation for an already-open pid-bearing proc file.  The
+/// open description records this so a slot reused by a new process reports
+/// `ESRCH` instead of exposing the replacement's state.
+pub fn task_generation(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return Some(0);
+    }
+    unsafe { sched::task_mut(pid).map(|t| (*t).group_gen) }
 }
 
 // ---------------------------------------------------------------------------
@@ -2969,11 +3063,64 @@ fn emit_net_empty(out: &mut Sink, header: &[u8]) {
     out.put(header);
 }
 
+/// `/proc/<pid>/auxv`: the initial vector `build_stack` installed, copied from
+/// the target's stack.  Linux stores the same 16-byte `(AT_*, value)` pairs
+/// (including the final `AT_NULL`) in `mm->saved_auxv`; reading the live stack
+/// copy is equivalent and avoids a second per-exec allocation.
+unsafe fn emit_auxv(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ESRCH);
+    }
+    let pairs = (*t).auxv_pairs as usize;
+    let addr = (*t).auxv_addr;
+    if pairs == 0 || addr == 0 || (*t).abi != 1 {
+        // A native task never received an auxv vector; Linux would not have a
+        // /proc entry for it in the first place, so ENOENT is the honest
+        // answer rather than an empty file.
+        return Err(ENOENT);
+    }
+    let len = pairs
+        .checked_mul(16)
+        .filter(|n| *n <= 512)
+        .ok_or(EIO)?;
+    let mut buf = [0u8; 512];
+    crate::linux::copy_from_user((*t).pml4, addr, &mut buf[..len]).map_err(|_| EIO)?;
+    out.put(&buf[..len]);
+    Ok(())
+}
+
+unsafe fn emit_personality(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    if task_ptr(e.pid).is_null() {
+        return Err(ESRCH);
+    }
+    // Linux prints the raw `personality` word as eight lowercase hex digits.
+    out.line(format_args!("{:08x}\n", crate::linux::proc_personality(e.pid)));
+    Ok(())
+}
+
+unsafe fn emit_oom_score_adj(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    if task_ptr(e.pid).is_null() {
+        return Err(ESRCH);
+    }
+    out.line(format_args!("{}\n", crate::linux::proc_oom_score_adj(e.pid)));
+    Ok(())
+}
+
 unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    // Linux pins a proc inode's task_struct for the file's lifetime and
+    // returns ESRCH once the task is gone; the slot-reuse case is filtered by
+    // the open description's generation check in `read_proc_open`.
+    if e.pid != 0 && is_regular(e) && task_ptr(e.pid).is_null() {
+        return Err(ESRCH);
+    }
     match e.kind {
         K_ROOT_DIR | K_PID_DIR | K_TASK_DIR | K_NS_DIR | K_FD_DIR | K_FDINFO_DIR
         | K_SYS_NET_DIR => Err(EISDIR),
         K_COMM => emit_comm(e, out),
+        K_AUXV => emit_auxv(e, out),
+        K_PERSONALITY => emit_personality(e, out),
+        K_OOM_SCORE_ADJ => emit_oom_score_adj(e, out),
         K_CHILDREN => emit_children(e, out),
         K_SCHED => emit_sched(e, out),
         K_STACK => emit_stack(e, out),
@@ -3172,6 +3319,13 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_SYS_KERNEL_THREADS_MAX => {
             out.line(format_args!("{}\n", sched::MAX_TASKS));
+            Ok(())
+        }
+        K_SYS_KERNEL_CAP_LAST_CAP => {
+            // The highest capability this kernel's table implements.  `capget`
+            // rejects numbers above it with EINVAL, so this is the live bound,
+            // not Linux's historical 40 copied from a header.
+            out.line(format_args!("{}\n", crate::linux_abi::caps::CAP_LAST_CAP));
             Ok(())
         }
         K_SYS_KERNEL_RANDOM_BOOT_ID => {
@@ -3414,9 +3568,80 @@ pub fn read(e: Entry, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
     if out.is_empty() {
         return Ok(0);
     }
+    let entry = Entry::new(e.kind, e.pid);
     let mut sink = Sink::new(out, offset);
-    unsafe { generate(e, &mut sink)? };
+    unsafe { generate(entry, &mut sink)? };
     Ok(sink.written())
+}
+
+/// Write one of the two writable proc files this layer publishes.
+///
+/// `/proc/<pid>/comm` and `/proc/<pid>/oom_score_adj` are the only Linux proc
+/// attributes a normal runtime writes; everything else in this read-only
+/// procfs refuses the open itself.  Both handlers ignore the file offset,
+/// like Linux's `comm_write`/`oom_score_adj_write`.
+pub fn write(e: Entry, _offset: u64, data: &[u8]) -> Result<usize, i64> {
+    match e.kind {
+        K_COMM => {
+            let r = unsafe { crate::linux::proc_write_comm(e.pid, data) };
+            if r < 0 {
+                Err(r)
+            } else {
+                Ok(r as usize)
+            }
+        }
+        K_OOM_SCORE_ADJ => {
+            let text = core::str::from_utf8(data).map_err(|_| EINVAL)?;
+            let value = parse_int(text.trim())?;
+            let r = unsafe { crate::linux::proc_write_oom_score_adj(e.pid, value) };
+            if r < 0 {
+                Err(r)
+            } else {
+                Ok(data.len())
+            }
+        }
+        _ => Err(EACCES),
+    }
+}
+
+/// `kstrtoint(..., 0, ...)`-style decimal/hex parse for a trimmed token.
+fn parse_int(text: &str) -> Result<i32, i64> {
+    let (neg, body) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if body.is_empty() {
+        return Err(EINVAL);
+    }
+    let (radix, digits) = if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (16u32, rest)
+    } else {
+        (10u32, body)
+    };
+    if digits.is_empty() {
+        return Err(EINVAL);
+    }
+    let mut v: i64 = 0;
+    for &b in digits.as_bytes() {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as i64,
+            b'a'..=b'f' => (b - b'a' + 10) as i64,
+            b'A'..=b'F' => (b - b'A' + 10) as i64,
+            _ => return Err(EINVAL),
+        };
+        if d >= radix as i64 {
+            return Err(EINVAL);
+        }
+        v = v.saturating_mul(radix as i64).saturating_add(d);
+    }
+    if neg {
+        v = -v;
+    }
+    if v < i32::MIN as i64 || v > i32::MAX as i64 {
+        return Err(EINVAL);
+    }
+    Ok(v as i32)
 }
 
 /// Bounded `getdents64` generation.  Only `/proc/self/fd` is a directory in
@@ -3675,6 +3900,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         }
         if e.kind == K_SYS_KERNEL_DIR {
             for (name, kind) in [
+                (&b"cap_last_cap"[..], K_SYS_KERNEL_CAP_LAST_CAP),
                 (&b"dmesg_restrict"[..], K_SYS_KERNEL_DMESG_RESTRICT),
                 (&b"domainname"[..], K_SYS_KERNEL_DOMAINNAME),
                 (&b"hostname"[..], K_SYS_KERNEL_HOSTNAME),

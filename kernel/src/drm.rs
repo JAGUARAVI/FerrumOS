@@ -1473,6 +1473,39 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
+/// PCI location of the virtio-gpu function (`bus`, `device`, `function`).
+/// Used by `/sys/class/drm/card0/device` and `/sys/dev/char/226:*` to point
+/// at the device that really owns the DRM nodes.
+pub fn pci_address() -> Option<(u8, u8, u8)> {
+    if !present() {
+        return None;
+    }
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    if g.bus == 0 && g.dev == 0 && g.func == 0 {
+        return None;
+    }
+    Some((g.bus, g.dev, g.func))
+}
+
+/// Live KMS mode geometry.  `None` when the device has no display mode
+/// (render-only or a failed modeset); sysfs must not invent a mode then.
+pub fn display_geometry() -> Option<(u32, u32)> {
+    if !present() {
+        return None;
+    }
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    if g.display_w == 0 || g.display_h == 0 {
+        None
+    } else {
+        Some((g.display_w, g.display_h))
+    }
+}
+
+/// Name of the single built-in connector (virtio-gpu `Virtual-1`).
+pub fn connector_name() -> &'static str {
+    "Virtual-1"
+}
+
 // ---- Primary-node client/master state -------------------------------------
 //
 // The token is stored in the open description's `offset`, so a dup or fork

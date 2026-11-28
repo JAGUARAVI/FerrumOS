@@ -24,6 +24,21 @@
  *         block-volume based (documented in docs/LINUX_ABI.md).
  *   fanotify_init/fanotify_mark
  *       - CONFIG_FANOTIFY=n model: no fanotify group or mark table.
+ *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
+ *       - calls with a live arm that classifies the absent facility
+ *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
+ *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
+ *   mseal
+ *       - explicit gap: the VMA table has no seal state, so the call is
+ *         refused rather than accepted as a no-op.  Linux 6.10+ implements
+ *         it, so this is a FerrumOS gap, not a config-out model.
+ *   map_shadow_stack
+ *       - EOPNOTSUPP, the same answer Linux gives on a CPU without CET user
+ *         shadow stacks.
+ *   uprobe, open_tree_attr, file_getattr, file_setattr, listns,
+ *   rseq_slice_yield, fchroot
+ *       - numbers added in Linux 6.11-7.3 with no FerrumOS implementation.
+ *         ENOSYS is a real gap, recorded in docs/LINUX_ABI.md §12/§13.
  *
  * The point is that the kernel must not return EINVAL or silently succeed for
  * these; glibc and runtimes distinguish "this kernel never implements it"
@@ -68,18 +83,45 @@
 #define SYS_fsopen 430
 #define SYS_fsconfig 431
 #define SYS_fsmount 432
+#define SYS_perf_event_open 298
+#define SYS_bpf 321
+#define SYS_userfaultfd 323
+#define SYS_pkey_mprotect 329
+#define SYS_pkey_alloc 330
+#define SYS_pkey_free 331
+#define SYS_landlock_create_ruleset 444
+#define SYS_landlock_add_rule 445
+#define SYS_landlock_restrict_self 446
+#define SYS_memfd_secret 447
+#define SYS_map_shadow_stack 453
+#define SYS_lsm_get_self_attr 459
+#define SYS_lsm_set_self_attr 460
+#define SYS_lsm_list_modules 461
+#define SYS_mseal 462
+#define SYS_uprobe 336
+#define SYS_open_tree_attr 467
+#define SYS_file_getattr 468
+#define SYS_file_setattr 469
+#define SYS_listns 470
+#define SYS_rseq_slice_yield 471
+#define SYS_fchroot 472
 
 static int failures;
 
-static void expect_enosys(const char *name, long nr, long a1, long a2, long a3,
-                          long a4, long a5, long a6) {
+static void expect_errno(const char *name, long nr, int want, long a1,
+                         long a2, long a3, long a4, long a5, long a6) {
     errno = 0;
     long r = syscall(nr, a1, a2, a3, a4, a5, a6);
-    if (r != -1 || errno != ENOSYS) {
-        printf("ENOSYS-FAIL %s got=%ld errno=%d want ENOSYS(%d)\n", name, r,
-               errno, ENOSYS);
+    if (r != -1 || errno != want) {
+        printf("ENOSYS-FAIL %s got=%ld errno=%d want %d\n", name, r, errno,
+               want);
         failures++;
     }
+}
+
+static void expect_enosys(const char *name, long nr, long a1, long a2, long a3,
+                          long a4, long a5, long a6) {
+    expect_errno(name, nr, ENOSYS, a1, a2, a3, a4, a5, a6);
 }
 
 int main(void) {
@@ -122,6 +164,46 @@ int main(void) {
     expect_enosys("fsopen", SYS_fsopen, (long)"ext4", 0, 0, 0, 0, 0);
     expect_enosys("fsconfig", SYS_fsconfig, -1, 0, 0, 0, 0, 0);
     expect_enosys("fsmount", SYS_fsmount, -1, 0, 0, 0, 0, 0);
+
+    /* Calls with a live arm that classifies an absent facility.  These are
+       not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would
+       miss them; assert the same answer directly. */
+    expect_enosys("perf_event_open", SYS_perf_event_open, 0, 0, 0, 0, 0, 0);
+    expect_enosys("bpf", SYS_bpf, 0, 0, 0, 0, 0, 0);
+    expect_enosys("userfaultfd", SYS_userfaultfd, 0, 0, 0, 0, 0, 0);
+    expect_enosys("pkey_mprotect", SYS_pkey_mprotect, 0, 0, 0, 0, 0, 0);
+    expect_enosys("pkey_alloc", SYS_pkey_alloc, 0, 0, 0, 0, 0, 0);
+    expect_enosys("pkey_free", SYS_pkey_free, 0, 0, 0, 0, 0, 0);
+    expect_enosys("landlock_create_ruleset",
+                  SYS_landlock_create_ruleset, 0, 0, 0, 0, 0, 0);
+    expect_enosys("landlock_add_rule", SYS_landlock_add_rule, -1, 0, 0, 0, 0,
+                  0);
+    expect_enosys("landlock_restrict_self", SYS_landlock_restrict_self, 0, 0, 0,
+                  0, 0, 0);
+    expect_enosys("memfd_secret", SYS_memfd_secret, 0, 0, 0, 0, 0, 0);
+    expect_enosys("lsm_get_self_attr", SYS_lsm_get_self_attr, 0, 0, 0, 0, 0, 0);
+    expect_enosys("lsm_set_self_attr", SYS_lsm_set_self_attr, 0, 0, 0, 0, 0, 0);
+    expect_enosys("lsm_list_modules", SYS_lsm_list_modules, 0, 0, 0, 0, 0, 0);
+    /* No VMA seal state: mseal is called out as an explicit gap rather than
+       being wired to a no-op. */
+    expect_enosys("mseal", SYS_mseal, 0, 4096, 0, 0, 0, 0);
+    /* CET user shadow stacks are absent; Linux returns EOPNOTSUPP when the
+       CPU has no USER_SHSTK, which is also this kernel's answer. */
+    expect_errno("map_shadow_stack", SYS_map_shadow_stack, EOPNOTSUPP, 0, 4096,
+                 0, 0, 0, 0);
+
+    /* Linux 6.11-7.3 additions with no FerrumOS implementation.  These are
+       real gaps, not config-out models (uprobe matches CONFIG_UPROBES=n):
+       open_tree_attr, file_getattr/file_setattr, listns, rseq_slice_yield and
+       fchroot all have kernels in the 6.x/7.x line.  ENOSYS keeps feature
+       probes honest. */
+    expect_enosys("uprobe", SYS_uprobe, 0, 0, 0, 0, 0, 0);
+    expect_enosys("open_tree_attr", SYS_open_tree_attr, 0, 0, 0, 0, 0, 0);
+    expect_enosys("file_getattr", SYS_file_getattr, 0, 0, 0, 0, 0, 0);
+    expect_enosys("file_setattr", SYS_file_setattr, 0, 0, 0, 0, 0, 0);
+    expect_enosys("listns", SYS_listns, 0, 0, 0, 0, 0, 0);
+    expect_enosys("rseq_slice_yield", SYS_rseq_slice_yield, 0, 0, 0, 0, 0, 0);
+    expect_enosys("fchroot", SYS_fchroot, 0, 0, 0, 0, 0, 0);
 
     if (failures) {
         printf("ENOSYS-FAILED failures=%d\n", failures);

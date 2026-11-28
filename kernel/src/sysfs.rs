@@ -210,6 +210,58 @@ const K_NET_CARRIER: u8 = 169;
 const USB_ROOT: u16 = 0xffff;
 const K_DEVICES_VIRTUAL_USB: u8 = 170;
 const K_KERNEL_MM_THP_DIR: u8 = 171;
+// DRM device topology.  Xwayland/libdrm walk
+// /sys/dev/char/226:{0,128}/device/{drm,subsystem,uevent} and the PCI device
+// that owns card0/renderD128; the class entries alone are not enough.
+const K_DRM_DEVICE_LINK: u8 = 200;
+const K_DRM_SUBSYSTEM_LINK: u8 = 201;
+const K_DRM_RENDER_LINK: u8 = 202;
+const K_DRM_RENDER_DIR: u8 = 203;
+const K_DRM_RENDER_DEV: u8 = 204;
+const K_DRM_RENDER_UEVENT: u8 = 205;
+const K_PCI_DRM_DIR: u8 = 206;
+const K_PCI_UEVENT: u8 = 207;
+const K_DRM_CONNECTOR_MODES: u8 = 208;
+const K_DRM_CONNECTOR_ENABLED: u8 = 209;
+// CPU cache hierarchy from CPUID leaf 4 and the newer topology aliases.
+const K_CPU_CACHE_DIR: u8 = 210;
+const K_CPU_CACHE_INDEX_DIR: u8 = 211;
+const K_CACHE_SIZE: u8 = 212;
+const K_CACHE_LEVEL: u8 = 213;
+const K_CACHE_TYPE: u8 = 214;
+const K_CACHE_SHARED_LIST: u8 = 215;
+const K_CACHE_SHARED_MAP: u8 = 216;
+const K_CACHE_LINE: u8 = 217;
+const K_CACHE_WAYS: u8 = 218;
+const K_CACHE_SETS: u8 = 219;
+const K_CACHE_PARTITION: u8 = 220;
+const K_CPU_CORE_CPUS: u8 = 221;
+const K_CPU_CORE_CPUS_LIST: u8 = 222;
+const K_CPU_THREAD_SIBLINGS_LIST: u8 = 223;
+const K_CPU_CORE_SIBLINGS_LIST: u8 = 224;
+const K_PCI_ROOT_DIR: u8 = 225;
+const K_NET_ADDR_LEN: u8 = 226;
+const K_NET_BROADCAST: u8 = 227;
+const K_NET_FLAGS: u8 = 228;
+const K_NET_CARRIER_CHANGES: u8 = 229;
+// Input devices: what libinput/udev read before opening evdev.
+const K_INPUT_DEV_LINK: u8 = 230;
+const K_INPUT_DEV_DIR: u8 = 231;
+const K_INPUT_CAPS_DIR: u8 = 232;
+const K_INPUT_ID_DIR: u8 = 233;
+const K_INPUT_NAME: u8 = 234;
+const K_INPUT_ID_BUSTYPE: u8 = 235;
+const K_INPUT_ID_VENDOR: u8 = 236;
+const K_INPUT_ID_PRODUCT: u8 = 237;
+const K_INPUT_ID_VERSION: u8 = 238;
+const K_INPUT_CAP_EV: u8 = 239;
+const K_INPUT_CAP_KEY: u8 = 240;
+const K_INPUT_CAP_REL: u8 = 241;
+const K_INPUT_CAP_ABS: u8 = 242;
+const K_INPUT_PHYS: u8 = 243;
+const K_INPUT_UNIQ: u8 = 244;
+const K_INPUT_PROPERTIES: u8 = 245;
+const K_DEVICES_VIRTUAL_INPUT: u8 = 246;
 /// Linux's memory-block size (128 MiB).  This kernel has no memory hotplug,
 /// so the block size is a fixed presentation granularity.
 const MEMORY_BLOCK_BYTES: u64 = 128 * 1024 * 1024;
@@ -413,6 +465,223 @@ fn cpu_online_list_into(out: &mut [u8; 32]) -> usize {
     }
 }
 
+// ---- CPU topology and cache hierarchy (CPUID-derived) --------------------
+
+/// x86 topology shifts from CPUID leaf 0x1f/0xb.  `smt_shift` is the APIC-ID
+/// bit where the SMT selector starts and `core_shift` where the package
+/// selector starts, exactly as Linux's `topology_*_shift` values.
+#[derive(Clone, Copy)]
+struct Topo {
+    smt_shift: u8,
+    core_shift: u8,
+}
+
+fn cpuid_topology() -> Topo {
+    unsafe {
+        let max = core::arch::x86_64::__cpuid(0).eax;
+        let leaf = if max >= 0x1f {
+            0x1f
+        } else if max >= 0x0b {
+            0x0b
+        } else {
+            0
+        };
+        if leaf != 0 {
+            let l0 = core::arch::x86_64::__cpuid_count(leaf, 0);
+            let l1 = core::arch::x86_64::__cpuid_count(leaf, 1);
+            if l0.ebx & 0xffff != 0 && (l0.ecx & 0xff00) != 0 {
+                let smt = (l0.eax & 0x1f) as u8;
+                let core = if l1.ebx & 0xffff != 0 {
+                    (l1.eax & 0x1f) as u8
+                } else {
+                    smt
+                };
+                return Topo {
+                    smt_shift: smt,
+                    core_shift: core.max(smt),
+                };
+            }
+        }
+        // Legacy CPUID.1: logical processors per package; each logical
+        // processor is treated as one core, which is the same fallback Linux
+        // uses when the extended topology leaf is absent.
+        let logical = ((core::arch::x86_64::__cpuid(1).ebx >> 16) & 0xff).max(1);
+        let mut shift = 0u8;
+        while (1u32 << shift) < logical && shift < 31 {
+            shift += 1;
+        }
+        Topo {
+            smt_shift: 0,
+            core_shift: shift,
+        }
+    }
+}
+
+fn cpu_apic(cpu: usize) -> u32 {
+    crate::smp::apic_id_of(cpu)
+}
+
+fn cpu_core_id(cpu: usize, topo: Topo) -> u32 {
+    let apic = cpu_apic(cpu);
+    if topo.core_shift <= topo.smt_shift {
+        return 0;
+    }
+    let width = 1u32 << (topo.core_shift - topo.smt_shift).min(31);
+    (apic >> topo.smt_shift) & (width - 1)
+}
+
+fn cpu_package_id(cpu: usize, topo: Topo) -> u32 {
+    cpu_apic(cpu) >> topo.core_shift.min(31)
+}
+
+/// Online CPUs whose APIC ID matches this CPU at `shift` (CPU >> shift).
+fn cpu_shift_mask(cpu: usize, shift: u8) -> u64 {
+    let want = cpu_apic(cpu) >> shift.min(31);
+    let mut mask = 0u64;
+    for i in 0..crate::smp::MAX_CPUS.min(64) {
+        if crate::smp::is_online(i) && (cpu_apic(i) >> shift.min(31)) == want {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
+}
+
+fn thread_mask(cpu: usize, topo: Topo) -> u64 {
+    cpu_shift_mask(cpu, topo.smt_shift)
+}
+
+fn package_mask(cpu: usize, topo: Topo) -> u64 {
+    cpu_shift_mask(cpu, topo.core_shift)
+}
+
+/// Linux's `cpulist` format: ascending bit numbers, ranges joined with `-`
+/// and entries with `,`.  `0` for an empty mask.
+fn mask_list_into(mask: u64, out: &mut [u8; 64]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0u32;
+    let mut first = true;
+    while i < 64 {
+        if mask & (1u64 << i) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < 64 && mask & (1u64 << (i + 1)) != 0 {
+            i += 1;
+        }
+        let end = i;
+        if !first && n < out.len() {
+            out[n] = b',';
+            n += 1;
+        }
+        let mut tmp = [0u8; 12];
+        let mut k = 0usize;
+        let mut v = start;
+        while v != 0 {
+            tmp[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            k += 1;
+        }
+        if k == 0 {
+            tmp[0] = b'0';
+            k = 1;
+        }
+        while k > 0 && n < out.len() {
+            k -= 1;
+            out[n] = tmp[k];
+            n += 1;
+        }
+        if end != start {
+            if n < out.len() {
+                out[n] = b'-';
+                n += 1;
+            }
+            let mut v = end;
+            let mut k = 0usize;
+            while v != 0 {
+                tmp[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                k += 1;
+            }
+            while k > 0 && n < out.len() {
+                k -= 1;
+                out[n] = tmp[k];
+                n += 1;
+            }
+        }
+        first = false;
+        i += 1;
+    }
+    if n == 0 {
+        out[0] = b'0';
+        1
+    } else {
+        n
+    }
+}
+
+/// One deterministic cache from CPUID leaf 4.
+#[derive(Clone, Copy)]
+struct CacheInfo {
+    level: u8,
+    type_: u8,
+    size_bytes: u64,
+    line: u16,
+    partitions: u16,
+    ways: u16,
+    sets: u32,
+    sharing: u16,
+}
+
+fn cpuid_cache(index: u8) -> Option<CacheInfo> {
+    unsafe {
+        if core::arch::x86_64::__cpuid(0).eax < 4 {
+            return None;
+        }
+        let r = core::arch::x86_64::__cpuid_count(4, index as u32);
+        let type_ = (r.eax & 0x1f) as u8;
+        if type_ == 0 {
+            return None;
+        }
+        let level = ((r.eax >> 5) & 7) as u8;
+        let sharing = (((r.eax >> 14) & 0x3ff) + 1) as u16;
+        let line = ((r.ebx & 0xfff) + 1) as u16;
+        let partitions = (((r.ebx >> 12) & 0x3ff) + 1) as u16;
+        let ways = (((r.ebx >> 22) & 0x3ff) + 1) as u16;
+        let sets = r.ecx.saturating_add(1);
+        Some(CacheInfo {
+            level,
+            type_,
+            size_bytes: ways as u64 * partitions as u64 * line as u64 * sets as u64,
+            line,
+            partitions,
+            ways,
+            sets,
+            sharing,
+        })
+    }
+}
+
+fn cache_count() -> u8 {
+    let mut n = 0u8;
+    while n < 8 && cpuid_cache(n).is_some() {
+        n += 1;
+    }
+    n
+}
+
+fn cache_cpu(arg: u16) -> usize {
+    ((arg >> 8) & 0xff) as usize
+}
+
+fn cache_index(arg: u16) -> u8 {
+    (arg & 0xff) as u8
+}
+
+fn cache_entry(cpu: usize, index: u8) -> u16 {
+    ((cpu as u16 & 0xff) << 8) | index as u16
+}
+
 fn char_major10_name(id: u8) -> Option<&'static str> {
     let d = devfs::info(id as u16)?;
     if d.major == 10 { Some(d.name) } else { None }
@@ -529,6 +798,75 @@ fn trim_trailing_slash(mut path: &str) -> &str {
     path
 }
 
+fn input_devfs_id(index: u16) -> Option<u16> {
+    for id in 0..=u8::MAX {
+        let Some(d) = devfs::info(id as u16) else { continue };
+        if d.role == devfs::ROLE_EVDEV && d.evdev as u16 == index {
+            return Some(id as u16);
+        }
+    }
+    None
+}
+
+fn resolve_input_device_tail(index: u16, tail: Option<&str>) -> Option<Entry> {
+    let entry = match tail {
+        None => Entry::new(K_INPUT_DEV_DIR, index),
+        Some("capabilities") => Entry::new(K_INPUT_CAPS_DIR, index),
+        Some("id") => Entry::new(K_INPUT_ID_DIR, index),
+        Some("name") => Entry::new(K_INPUT_NAME, index),
+        Some("phys") => Entry::new(K_INPUT_PHYS, index),
+        Some("properties") => Entry::new(K_INPUT_PROPERTIES, index),
+        Some("uniq") => Entry::new(K_INPUT_UNIQ, index),
+        Some("id/bustype") => Entry::new(K_INPUT_ID_BUSTYPE, index),
+        Some("id/vendor") => Entry::new(K_INPUT_ID_VENDOR, index),
+        Some("id/product") => Entry::new(K_INPUT_ID_PRODUCT, index),
+        Some("id/version") => Entry::new(K_INPUT_ID_VERSION, index),
+        Some("capabilities/ev") => Entry::new(K_INPUT_CAP_EV, index),
+        Some("capabilities/key") => Entry::new(K_INPUT_CAP_KEY, index),
+        Some("capabilities/rel") => Entry::new(K_INPUT_CAP_REL, index),
+        Some("capabilities/abs") => Entry::new(K_INPUT_CAP_ABS, index),
+        Some(_) => return None,
+    };
+    Some(entry)
+}
+
+/// Resolve `/sys/class/input/...` and `/sys/devices/virtual/input/...`.
+/// `eventN` is the evdev node name; `inputN` is the same device.  The paths
+/// exist only for an evdev index the driver actually registered.
+fn resolve_input(rest: &str) -> Option<Entry> {
+    let (name, tail) = match rest.split_once('/') {
+        Some((n, t)) => (n, Some(t)),
+        None => (rest, None),
+    };
+    let index = if let Some(n) = name.strip_prefix("event") {
+        parse_u16(n)?
+    } else if let Some(n) = name.strip_prefix("input") {
+        parse_u16(n)?
+    } else {
+        return None;
+    };
+    if !crate::evdev::present(index as u8) {
+        return None;
+    }
+    match tail {
+        Some("dev") if name.starts_with("event") => {
+            Some(Entry::new(K_CHAR_DEV, input_devfs_id(index)?))
+        }
+        Some("uevent") if name.starts_with("event") => {
+            Some(Entry::new(K_CHAR_UEVENT, input_devfs_id(index)?))
+        }
+        None if name.starts_with("input") => Some(Entry::new(K_INPUT_DEV_DIR, index)),
+        None => Some(Entry::new(K_INPUT_DEV_LINK, index)),
+        Some("device") if name.starts_with("event") => {
+            Some(Entry::new(K_INPUT_DEV_LINK, index))
+        }
+        Some(t) => {
+            let t = t.strip_prefix("device/").unwrap_or(t);
+            resolve_input_device_tail(index, Some(t))
+        }
+    }
+}
+
 fn resolve_net(rest: &str, dir_kind: u8) -> Option<Entry> {
     let (name, tail) = match rest.split_once('/') {
         Some((n, t)) => (n, Some(t)),
@@ -538,7 +876,11 @@ fn resolve_net(rest: &str, dir_kind: u8) -> Option<Entry> {
     let entry = match tail {
         None => Entry::new(dir_kind, iface),
         Some("address") => Entry::new(K_NET_ADDRESS, iface),
+        Some("addr_len") => Entry::new(K_NET_ADDR_LEN, iface),
+        Some("broadcast") => Entry::new(K_NET_BROADCAST, iface),
         Some("carrier") => Entry::new(K_NET_CARRIER, iface),
+        Some("carrier_changes") => Entry::new(K_NET_CARRIER_CHANGES, iface),
+        Some("flags") => Entry::new(K_NET_FLAGS, iface),
         Some("operstate") => Entry::new(K_NET_OPERSTATE, iface),
         Some("ifindex") => Entry::new(K_NET_IFINDEX, iface),
         Some("type") => Entry::new(K_NET_TYPE, iface),
@@ -588,6 +930,44 @@ fn resolve_block(rest: &str, dir_kind: u8) -> Option<Entry> {
     Some(entry)
 }
 
+fn drm_pci_index() -> Option<u16> {
+    let (b, d, f) = crate::drm::pci_address()?;
+    let mut addr = [0u8; 16];
+    let n = format_into(&mut addr, format_args!("0000:{:02x}:{:02x}.{}", b, d, f));
+    let name = core::str::from_utf8(&addr[..n]).ok()?;
+    pci_by_addr(name).map(|i| i as u16)
+}
+
+/// Resolve the files below a DRM device symlink (`.../device/...`).  The DRM
+/// node's `device` is the virtio-gpu PCI function; `drm/` lists the nodes
+/// that function owns and `subsystem` names the bus.
+fn resolve_drm_device_tail(tail: Option<&str>) -> Option<Entry> {
+    let entry = match tail {
+        None => Entry::new(K_DRM_DEVICE_LINK, 0),
+        Some("drm") => Entry::new(K_PCI_DRM_DIR, 0),
+        Some("uevent") => Entry::new(K_PCI_UEVENT, drm_pci_index()?),
+        Some("subsystem") => Entry::new(K_DRM_SUBSYSTEM_LINK, 0),
+        Some("drm/card0") => Entry::new(K_DRM_CARD_DIR, 0),
+        Some("drm/card0/dev") => Entry::new(K_DRM_DEV, 0),
+        Some("drm/card0/uevent") => Entry::new(K_DRM_UEVENT, 0),
+        Some("drm/card0/card0-Virtual-1") => Entry::new(K_DRM_CONNECTOR_DIR, 0),
+        Some("drm/card0/card0-Virtual-1/status") => {
+            Entry::new(K_DRM_CONNECTOR_STATUS, 0)
+        }
+        Some("drm/card0/card0-Virtual-1/modes") => {
+            Entry::new(K_DRM_CONNECTOR_MODES, 0)
+        }
+        Some("drm/card0/card0-Virtual-1/enabled") => {
+            Entry::new(K_DRM_CONNECTOR_ENABLED, 0)
+        }
+        Some("drm/renderD128") => Entry::new(K_DRM_RENDER_DIR, 0),
+        Some("drm/renderD128/dev") => Entry::new(K_DRM_RENDER_DEV, 0),
+        Some("drm/renderD128/uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
+        Some(_) => return None,
+    };
+    Some(entry)
+}
+
 fn resolve_drm_card(rest: &str, dir_kind: u8) -> Option<Entry> {
     if !crate::drm::present() {
         return None;
@@ -596,6 +976,16 @@ fn resolve_drm_card(rest: &str, dir_kind: u8) -> Option<Entry> {
         Some((n, t)) => (n, Some(t)),
         None => (rest, None),
     };
+    if name == "renderD128" {
+        let entry = match tail {
+            None if dir_kind == K_DRM_CARD_LINK => Entry::new(K_DRM_RENDER_LINK, 0),
+            None => Entry::new(K_DRM_RENDER_DIR, 0),
+            Some("dev") => Entry::new(K_DRM_RENDER_DEV, 0),
+            Some("uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
+            Some(t) => resolve_drm_device_tail(Some(t))?,
+        };
+        return Some(entry);
+    }
     if name != "card0" {
         return None;
     }
@@ -603,8 +993,14 @@ fn resolve_drm_card(rest: &str, dir_kind: u8) -> Option<Entry> {
         None => Entry::new(dir_kind, 0),
         Some("dev") => Entry::new(K_DRM_DEV, 0),
         Some("uevent") => Entry::new(K_DRM_UEVENT, 0),
+        Some("device") => Entry::new(K_DRM_DEVICE_LINK, 0),
+        Some(t) if t.starts_with("device/") => {
+            resolve_drm_device_tail(Some(&t["device/".len()..]))?
+        }
         Some("card0-Virtual-1") => Entry::new(K_DRM_CONNECTOR_DIR, 0),
         Some("card0-Virtual-1/status") => Entry::new(K_DRM_CONNECTOR_STATUS, 0),
+        Some("card0-Virtual-1/modes") => Entry::new(K_DRM_CONNECTOR_MODES, 0),
+        Some("card0-Virtual-1/enabled") => Entry::new(K_DRM_CONNECTOR_ENABLED, 0),
         Some(_) => return None,
     };
     Some(entry)
@@ -631,6 +1027,32 @@ fn resolve_dev_char(rest: &str) -> Option<Entry> {
         None => (rest, None),
     };
     let (major, minor) = parse_pair(name)?;
+    if (major, minor) == (DRM_MAJOR, DRM_CARD_MINOR) && crate::drm::present() {
+        let entry = match tail {
+            None => Entry::new(K_DRM_CARD_LINK, 0),
+            Some("dev") => Entry::new(K_DRM_DEV, 0),
+            Some("uevent") => Entry::new(K_DRM_UEVENT, 0),
+            Some("device") => Entry::new(K_DRM_DEVICE_LINK, 0),
+            Some(t) if t.starts_with("device/") => {
+                resolve_drm_device_tail(Some(&t["device/".len()..]))?
+            }
+            Some(_) => return None,
+        };
+        return Some(entry);
+    }
+    if (major, minor) == (DRM_MAJOR, 128) && crate::drm::present() {
+        let entry = match tail {
+            None => Entry::new(K_DRM_RENDER_LINK, 0),
+            Some("dev") => Entry::new(K_DRM_RENDER_DEV, 0),
+            Some("uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
+            Some("device") => Entry::new(K_DRM_DEVICE_LINK, 0),
+            Some(t) if t.starts_with("device/") => {
+                resolve_drm_device_tail(Some(&t["device/".len()..]))?
+            }
+            Some(_) => return None,
+        };
+        return Some(entry);
+    }
     let id = char_by_rdev(major, minor)?;
     let entry = match tail {
         None => Entry::new(K_DEV_CHAR_LINK, id as u16),
@@ -733,6 +1155,41 @@ fn resolve_cpu(rest: &str) -> Option<Entry> {
         Some("topology/physical_package_id") => Entry::new(K_CPU_PACKAGE_ID, cpu),
         Some("topology/core_siblings") => Entry::new(K_CPU_CORE_SIBLINGS, cpu),
         Some("topology/thread_siblings") => Entry::new(K_CPU_THREAD_SIBLINGS, cpu),
+        Some("topology/core_cpus") => Entry::new(K_CPU_CORE_CPUS, cpu),
+        Some("topology/core_cpus_list") => Entry::new(K_CPU_CORE_CPUS_LIST, cpu),
+        Some("topology/thread_siblings_list") => {
+            Entry::new(K_CPU_THREAD_SIBLINGS_LIST, cpu)
+        }
+        Some("topology/core_siblings_list") => {
+            Entry::new(K_CPU_CORE_SIBLINGS_LIST, cpu)
+        }
+        Some("cache") => Entry::new(K_CPU_CACHE_DIR, cpu),
+        Some(t) if t.starts_with("cache/") => {
+            let rest = &t["cache/".len()..];
+            let (idx_s, leaf) = match rest.split_once('/') {
+                Some((i, l)) => (i, Some(l)),
+                None => (rest, None),
+            };
+            let idx: u8 = parse_u16(idx_s.strip_prefix("index")?)? as u8;
+            if idx >= cache_count() {
+                return None;
+            }
+            let e = cache_entry(cpu as usize, idx);
+            let entry = match leaf {
+                None => Entry::new(K_CPU_CACHE_INDEX_DIR, e),
+                Some("size") => Entry::new(K_CACHE_SIZE, e),
+                Some("level") => Entry::new(K_CACHE_LEVEL, e),
+                Some("type") => Entry::new(K_CACHE_TYPE, e),
+                Some("shared_cpu_list") => Entry::new(K_CACHE_SHARED_LIST, e),
+                Some("shared_cpu_map") => Entry::new(K_CACHE_SHARED_MAP, e),
+                Some("coherency_line_size") => Entry::new(K_CACHE_LINE, e),
+                Some("ways_of_associativity") => Entry::new(K_CACHE_WAYS, e),
+                Some("number_of_sets") => Entry::new(K_CACHE_SETS, e),
+                Some("physical_line_partition") => Entry::new(K_CACHE_PARTITION, e),
+                Some(_) => return None,
+            };
+            return Some(entry);
+        }
         Some(_) => return None,
     };
     Some(entry)
@@ -753,6 +1210,24 @@ fn resolve_pci(rest: &str) -> Option<Entry> {
         Some("subsystem_vendor") => Entry::new(K_PCI_SUBSYS_VENDOR, index),
         Some("subsystem_device") => Entry::new(K_PCI_SUBSYS_DEVICE, index),
         Some("irq") => Entry::new(K_PCI_IRQ, index),
+        Some("uevent") => Entry::new(K_PCI_UEVENT, index),
+        Some("subsystem") => Entry::new(K_DRM_SUBSYSTEM_LINK, 0),
+        Some("drm") => Entry::new(K_PCI_DRM_DIR, 0),
+        Some("drm/card0") => Entry::new(K_DRM_CARD_DIR, 0),
+        Some("drm/card0/dev") => Entry::new(K_DRM_DEV, 0),
+        Some("drm/card0/uevent") => Entry::new(K_DRM_UEVENT, 0),
+        Some("drm/card0/card0-Virtual-1/status") => {
+            Entry::new(K_DRM_CONNECTOR_STATUS, 0)
+        }
+        Some("drm/card0/card0-Virtual-1/modes") => {
+            Entry::new(K_DRM_CONNECTOR_MODES, 0)
+        }
+        Some("drm/card0/card0-Virtual-1/enabled") => {
+            Entry::new(K_DRM_CONNECTOR_ENABLED, 0)
+        }
+        Some("drm/renderD128") => Entry::new(K_DRM_RENDER_DIR, 0),
+        Some("drm/renderD128/dev") => Entry::new(K_DRM_RENDER_DEV, 0),
+        Some("drm/renderD128/uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
         Some(_) => return None,
     };
     Some(entry)
@@ -856,11 +1331,15 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/sys/devices/system/cpu/kernel_max" => return Some(Entry::new(K_CPU_KERNEL_MAX, 0)),
         "/sys/devices/system/cpu/isolated" => return Some(Entry::new(K_CPU_ISOLATED, 0)),
         "/sys/devices/system/cpu/nohz_full" => return Some(Entry::new(K_CPU_NOHZ, 0)),
+        "/sys/devices/pci0000:00" => return Some(dir_entry(K_PCI_ROOT_DIR, 0)),
         "/sys/devices/virtual" => return Some(dir_entry(K_DEVICES_VIRTUAL, 0)),
         "/sys/devices/virtual/net" => return Some(dir_entry(K_DEVICES_VIRTUAL_NET, 0)),
         "/sys/devices/virtual/block" => return Some(dir_entry(K_DEVICES_VIRTUAL_BLOCK, 0)),
         "/sys/devices/virtual/drm" if crate::drm::present() => {
             return Some(dir_entry(K_DEVICES_VIRTUAL_DRM, 0))
+        }
+        "/sys/devices/virtual/input" => {
+            return Some(dir_entry(K_DEVICES_VIRTUAL_INPUT, 0))
         }
         "/sys/devices/virtual/char" => return Some(dir_entry(K_DEVICES_VIRTUAL_CHAR, 0)),
         "/sys/devices/virtual/usb" if crate::usb::present() => {
@@ -880,6 +1359,12 @@ pub fn resolve(path: &str) -> Option<Entry> {
     if let Some(rest) = path.strip_prefix("/sys/devices/virtual/block/") {
         return resolve_block(rest, K_BLOCK_DEV_DIR);
     }
+    if let Some(rest) = path.strip_prefix("/sys/class/input/") {
+        return resolve_input(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/devices/virtual/input/") {
+        return resolve_input(rest);
+    }
     if let Some(rest) = path.strip_prefix("/sys/devices/virtual/drm/") {
         return resolve_drm_card(rest, K_DRM_CARD_DIR);
     }
@@ -888,6 +1373,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
     }
     if let Some(rest) = path.strip_prefix("/sys/dev/char/") {
         return resolve_dev_char(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/sys/devices/pci0000:00/") {
+        return resolve_pci(rest);
     }
     if let Some(rest) = path.strip_prefix("/sys/dev/block/") {
         return resolve_dev_block(rest);
@@ -1022,6 +1510,10 @@ pub fn is_link(e: Entry) -> bool {
             | K_DEV_CHAR_LINK
             | K_DEV_BLOCK_LINK
             | K_USB_DEV_LINK
+            | K_DRM_DEVICE_LINK
+            | K_DRM_SUBSYSTEM_LINK
+            | K_DRM_RENDER_LINK
+            | K_INPUT_DEV_LINK
     )
 }
 
@@ -1078,6 +1570,15 @@ pub fn is_dir(e: Entry) -> bool {
             | K_KERNEL_MM_DIR
             | K_KERNEL_MM_THP_DIR
             | K_DEVICES_VIRTUAL_USB
+            | K_DRM_RENDER_DIR
+            | K_PCI_DRM_DIR
+            | K_CPU_CACHE_DIR
+            | K_CPU_CACHE_INDEX_DIR
+            | K_PCI_ROOT_DIR
+            | K_INPUT_DEV_DIR
+            | K_INPUT_CAPS_DIR
+            | K_INPUT_ID_DIR
+            | K_DEVICES_VIRTUAL_INPUT
     ) || is_link(e)
 }
 
@@ -1092,6 +1593,15 @@ pub fn follow(e: Entry) -> Entry {
         K_DEV_CHAR_LINK => Entry::new(K_CHAR_DEV_DIR, e.arg),
         K_DEV_BLOCK_LINK => Entry::new(K_BLOCK_DEV_DIR, e.arg),
         K_USB_DEV_LINK => Entry::new(K_USB_DEV_DIR, e.arg),
+        K_DRM_RENDER_LINK => Entry::new(K_DRM_RENDER_DIR, 0),
+        K_DRM_SUBSYSTEM_LINK => Entry::new(K_BUS_PCI, 0),
+        K_INPUT_DEV_LINK => Entry::new(K_INPUT_DEV_DIR, e.arg),
+        K_DRM_DEVICE_LINK => {
+            // The PCI device the DRM nodes belong to.  `drm_pci_index` gives
+            // the live index; if it vanished between stat and open the caller
+            // gets ENOENT from the attribute generator.
+            Entry::new(K_PCI_DEV_DIR, drm_pci_index().unwrap_or(0))
+        }
         _ => e,
     }
 }
@@ -1221,6 +1731,24 @@ pub fn link_target(e: Entry, out: &mut [u8]) -> Option<usize> {
             }
             link_target_into(out, format_args!("../../devices/virtual/drm/card0"))
         }
+        K_DRM_RENDER_LINK => {
+            if !crate::drm::present() {
+                return None;
+            }
+            link_target_into(out, format_args!("../../devices/virtual/drm/renderD128"))
+        }
+        K_DRM_DEVICE_LINK => {
+            let (b, d, f) = crate::drm::pci_address()?;
+            link_target_into(
+                out,
+                format_args!("/sys/devices/pci0000:00/0000:{:02x}:{:02x}.{}", b, d, f),
+            )
+        }
+        K_DRM_SUBSYSTEM_LINK => link_target_into(out, format_args!("/sys/bus/pci")),
+        K_INPUT_DEV_LINK => link_target_into(
+            out,
+            format_args!("/sys/devices/virtual/input/input{}", e.arg),
+        ),
         K_DEV_CHAR_LINK => {
             let d = devfs::info(e.arg)?;
             link_target_into(out, format_args!("../../devices/virtual/char/{}", d.name))
@@ -1324,6 +1852,33 @@ fn emit_net(e: Entry, out: &mut Sink) -> Result<(), i64> {
                 "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
                 m[0], m[1], m[2], m[3], m[4], m[5]
             ));
+        }
+        K_NET_ADDR_LEN => out.line(format_args!("6\n")),
+        K_NET_BROADCAST => {
+            if iface == IFACE_LO {
+                out.line(format_args!("00:00:00:00:00:00\n"));
+            } else {
+                out.line(format_args!("ff:ff:ff:ff:ff:ff\n"));
+            }
+        }
+        K_NET_FLAGS => {
+            // IFF_UP|IFF_BROADCAST|IFF_RUNNING for the physical NIC when its
+            // carrier is up; loopback is IFF_UP|IFF_LOOPBACK.  This stack has
+            // no multicast filter, so IFF_MULTICAST is not claimed.
+            let flags: u32 = if iface == IFACE_LO {
+                0x1 | 0x8
+            } else {
+                0x1 | 0x2 | if crate::net::netinfo().link != 0 { 0x40 } else { 0 }
+            };
+            out.line(format_args!("0x{:x}\n", flags));
+        }
+        K_NET_CARRIER_CHANGES => {
+            let n = if iface == IFACE_LO {
+                0
+            } else {
+                crate::net::link_info().changes
+            };
+            out.line(format_args!("{}\n", n));
         }
         K_NET_OPERSTATE => {
             let state = if iface == IFACE_LO {
@@ -1492,6 +2047,31 @@ fn emit_drm(e: Entry, out: &mut Sink) -> Result<(), i64> {
             // the KMS driver reports connected when the card exists.
             out.line(format_args!("connected\n"));
         }
+        K_DRM_CONNECTOR_MODES => {
+            // The same preferred mode the KMS GETCONNECTOR ioctl reports.
+            let (w, h) = crate::drm::display_geometry().ok_or(ENOENT)?;
+            out.line(format_args!("{}x{}\n", w, h));
+        }
+        K_DRM_CONNECTOR_ENABLED => {
+            // `enabled` means the connector is bound to a CRTC.  The kernel
+            // scans out the console or a compositor buffer whenever the
+            // display mode exists, so this is the live KMS state, not a
+            // constant: a render-only/failed modeset has no mode and the
+            // path does not resolve (`display_geometry` returns None).
+            out.line(format_args!(
+                "{}\n",
+                if crate::drm::display_geometry().is_some() {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ));
+        }
+        K_DRM_RENDER_DEV => out.line(format_args!("{}:{}\n", DRM_MAJOR, 128u16)),
+        K_DRM_RENDER_UEVENT => out.line(format_args!(
+            "MAJOR={}\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n",
+            DRM_MAJOR
+        )),
         _ => return Err(EINVAL),
     }
     Ok(())
@@ -1527,6 +2107,7 @@ fn emit_char(e: Entry, out: &mut Sink) -> Result<(), i64> {
 }
 
 fn emit_cpu(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let topo = cpuid_topology();
     match e.kind {
         K_CPU_POSSIBLE | K_CPU_PRESENT | K_CPU_ONLINE => {
             let mut b = [0u8; 32];
@@ -1540,15 +2121,170 @@ fn emit_cpu(e: Entry, out: &mut Sink) -> Result<(), i64> {
             let cpu = e.arg as usize;
             out.line(format_args!("{}\n", crate::smp::is_online(cpu) as u8));
         }
-        K_CPU_CORE_ID => out.line(format_args!("{}\n", e.arg)),
-        K_CPU_PACKAGE_ID => out.line(format_args!("0\n")),
-        K_CPU_CORE_SIBLINGS => {
-            out.line(format_args!("{:x}\n", cpu_online_mask()));
+        K_CPU_CORE_ID => {
+            out.line(format_args!("{}\n", cpu_core_id(e.arg as usize, topo)));
         }
-        K_CPU_THREAD_SIBLINGS => {
-            out.line(format_args!("{:x}\n", 1u64 << (e.arg as u32 & 63)));
+        K_CPU_PACKAGE_ID => {
+            out.line(format_args!("{}\n", cpu_package_id(e.arg as usize, topo)));
+        }
+        K_CPU_CORE_SIBLINGS => {
+            out.line(format_args!("{:x}\n", package_mask(e.arg as usize, topo)));
+        }
+        K_CPU_THREAD_SIBLINGS | K_CPU_CORE_CPUS => {
+            out.line(format_args!("{:x}\n", thread_mask(e.arg as usize, topo)));
+        }
+        K_CPU_CORE_SIBLINGS_LIST => {
+            let mut b = [0u8; 64];
+            let n = mask_list_into(package_mask(e.arg as usize, topo), &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_CPU_THREAD_SIBLINGS_LIST | K_CPU_CORE_CPUS_LIST => {
+            let mut b = [0u8; 64];
+            let n = mask_list_into(thread_mask(e.arg as usize, topo), &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
         }
         K_CPU_UEVENT => out.line(format_args!("MODALIAS=cpu:type:x86\n")),
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+/// `/sys/devices/system/cpu/cpuN/cache/indexM/*` from CPUID leaf 4.  Nothing
+/// is synthesized: a CPU whose CPUID reports no deterministic cache simply
+/// has no `cache` directory (`cache_count()==0`).
+fn emit_cache(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let cpu = cache_cpu(e.arg);
+    let idx = cache_index(e.arg);
+    if cpu >= crate::smp::MAX_CPUS || !crate::smp::is_online(cpu) {
+        return Err(ENOENT);
+    }
+    let Some(c) = cpuid_cache(idx) else {
+        return Err(ENOENT);
+    };
+    let topo = cpuid_topology();
+    let _ = topo;
+    let mut share_shift = 0u8;
+    while (1u32 << share_shift) < c.sharing as u32 && share_shift < 31 {
+        share_shift += 1;
+    }
+    let shared = cpu_shift_mask(cpu, share_shift);
+    match e.kind {
+        K_CACHE_SIZE => out.line(format_args!("{}K\n", c.size_bytes / 1024)),
+        K_CACHE_LEVEL => out.line(format_args!("{}\n", c.level)),
+        K_CACHE_TYPE => out.line(format_args!(
+            "{}\n",
+            match c.type_ {
+                1 => "Data",
+                2 => "Instruction",
+                3 => "Unified",
+                _ => "Unknown",
+            }
+        )),
+        K_CACHE_SHARED_MAP => out.line(format_args!("{:x}\n", shared)),
+        K_CACHE_SHARED_LIST => {
+            let mut b = [0u8; 64];
+            let n = mask_list_into(shared, &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_CACHE_LINE => out.line(format_args!("{}\n", c.line)),
+        K_CACHE_WAYS => out.line(format_args!("{}\n", c.ways)),
+        K_CACHE_SETS => out.line(format_args!("{}\n", c.sets)),
+        K_CACHE_PARTITION => out.line(format_args!("{}\n", c.partitions)),
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+/// Linux `%*pb` bitmap formatting: highest 64-bit word first, each word in
+/// lowercase hex without leading zeros, space separated, including trailing
+/// zero words (libinput/udev parse the word positions).
+fn bitmap_into(words: &[u64], out: &mut [u8; 160]) -> usize {
+    let mut n = 0usize;
+    if words.is_empty() {
+        out[0] = b'0';
+        return 1;
+    }
+    // Linux's `%*pb` starts at the highest non-zero word and always includes
+    // word 0, so a 3-word bitmap prints one or two groups, never the leading
+    // zero words of the fixed array.
+    let last = words.iter().rposition(|&w| w != 0).unwrap_or(0);
+    for i in (0..=last).rev() {
+        if n != 0 && n < out.len() {
+            out[n] = b' ';
+            n += 1;
+        }
+        let mut tmp = [0u8; 16];
+        let mut k = 0usize;
+        let mut v = words[i];
+        if v == 0 {
+            tmp[0] = b'0';
+            k = 1;
+        }
+        while v != 0 {
+            tmp[k] = b"0123456789abcdef"[(v & 0xf) as usize];
+            v >>= 4;
+            k += 1;
+        }
+        while k > 0 && n < out.len() {
+            k -= 1;
+            out[n] = tmp[k];
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `/sys/class/input/eventN/device/*` from the evdev driver's real state.
+fn emit_input(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let idx = e.arg as u8;
+    if !crate::evdev::present(idx) {
+        return Err(ENOENT);
+    }
+    match e.kind {
+        K_INPUT_NAME => out.line(format_args!("{}\n", crate::evdev::name(idx).ok_or(ENOENT)?)),
+        K_INPUT_ID_BUSTYPE | K_INPUT_ID_VENDOR | K_INPUT_ID_PRODUCT
+        | K_INPUT_ID_VERSION => {
+            let (bus, vendor, product, version) =
+                crate::evdev::id_info(idx).ok_or(ENOENT)?;
+            let v = match e.kind {
+                K_INPUT_ID_BUSTYPE => bus,
+                K_INPUT_ID_VENDOR => vendor,
+                K_INPUT_ID_PRODUCT => product,
+                _ => version,
+            };
+            out.line(format_args!("{:04x}\n", v));
+        }
+        K_INPUT_CAP_EV => {
+            let mut b = [0u8; 160];
+            let n = bitmap_into(&[crate::evdev::event_bitmap(idx)], &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_INPUT_CAP_KEY => {
+            let mut b = [0u8; 160];
+            let n = bitmap_into(crate::evdev::key_bitmap(idx), &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_INPUT_CAP_REL => {
+            let mut b = [0u8; 160];
+            let n = bitmap_into(&[crate::evdev::rel_bitmap(idx)], &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_INPUT_CAP_ABS => {
+            let mut b = [0u8; 160];
+            let n = bitmap_into(&[crate::evdev::abs_bitmap(idx)], &mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        // These are virtual devices: no firmware phys string, no unique id
+        // and no INPUT_PROP_* flags are tracked by the evdev table.
+        K_INPUT_PHYS | K_INPUT_UNIQ => out.put(b"\n"),
+        K_INPUT_PROPERTIES => out.put(b"0\n"),
         _ => return Err(EINVAL),
     }
     Ok(())
@@ -1578,6 +2314,28 @@ fn emit_pci(e: Entry, out: &mut Sink) -> Result<(), i64> {
             out.line(format_args!("0x{:04x}\n", v));
         }
         K_PCI_IRQ => out.line(format_args!("{}\n", d.irq)),
+        K_PCI_UEVENT => {
+            let subsys_v = d.read32(0x2c) & 0xffff;
+            let subsys_d = (d.read32(0x2c) >> 16) & 0xffff;
+            out.line(format_args!(
+                "PCI_CLASS={:06x}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME=0000:{:02x}:{:02x}.{}\nMODALIAS=pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02x}sc{:02x}i{:02x}\n",
+                ((d.class as u32) << 16) | ((d.subclass as u32) << 8) | d.prog_if as u32,
+                d.vendor,
+                d.device,
+                subsys_v,
+                subsys_d,
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor as u32,
+                d.device as u32,
+                subsys_v as u32,
+                subsys_d as u32,
+                d.class,
+                d.subclass,
+                d.prog_if
+            ));
+        }
         _ => return Err(EINVAL),
     }
     Ok(())
@@ -1740,12 +2498,19 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_CPU_POSSIBLE | K_CPU_PRESENT | K_CPU_ONLINE | K_CPU_OFFLINE
         | K_CPU_KERNEL_MAX | K_CPU_ISOLATED | K_CPU_NOHZ | K_CPU_ONLINE_FILE
         | K_CPU_CORE_ID | K_CPU_PACKAGE_ID | K_CPU_CORE_SIBLINGS
-        | K_CPU_THREAD_SIBLINGS | K_CPU_UEVENT => emit_cpu(e, out)?,
+        | K_CPU_THREAD_SIBLINGS | K_CPU_UEVENT | K_CPU_CORE_CPUS
+        | K_CPU_CORE_CPUS_LIST | K_CPU_THREAD_SIBLINGS_LIST
+        | K_CPU_CORE_SIBLINGS_LIST => emit_cpu(e, out)?,
+        K_CACHE_SIZE | K_CACHE_LEVEL | K_CACHE_TYPE | K_CACHE_SHARED_LIST
+        | K_CACHE_SHARED_MAP | K_CACHE_LINE | K_CACHE_WAYS | K_CACHE_SETS
+        | K_CACHE_PARTITION => emit_cache(e, out)?,
         K_PCI_VENDOR | K_PCI_DEVICE | K_PCI_CLASS | K_PCI_REVISION
-        | K_PCI_SUBSYS_VENDOR | K_PCI_SUBSYS_DEVICE | K_PCI_IRQ => emit_pci(e, out)?,
+        | K_PCI_SUBSYS_VENDOR | K_PCI_SUBSYS_DEVICE | K_PCI_IRQ
+        | K_PCI_UEVENT => emit_pci(e, out)?,
         K_POWER_STATE | K_POWER_DISK => emit_simple(e, out)?,
         K_NET_ADDRESS | K_NET_OPERSTATE | K_NET_IFINDEX | K_NET_TYPE | K_NET_MTU
-        | K_NET_UEVENT | K_NET_CARRIER
+        | K_NET_UEVENT | K_NET_CARRIER | K_NET_ADDR_LEN | K_NET_BROADCAST
+        | K_NET_FLAGS | K_NET_CARRIER_CHANGES
         // Per-interface statistics counters (`<iface>/statistics/*`).
         | K_NET_STAT_RX_BYTES | K_NET_STAT_RX_PACKETS | K_NET_STAT_RX_ERRORS
         | K_NET_STAT_RX_DROPPED | K_NET_STAT_TX_BYTES | K_NET_STAT_TX_PACKETS
@@ -1753,7 +2518,13 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             emit_net(e, out)?
         }
         K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT => emit_block(e, out)?,
-        K_DRM_DEV | K_DRM_UEVENT | K_DRM_CONNECTOR_STATUS => emit_drm(e, out)?,
+        K_DRM_DEV | K_DRM_UEVENT | K_DRM_CONNECTOR_STATUS
+        | K_DRM_CONNECTOR_MODES | K_DRM_CONNECTOR_ENABLED
+        | K_DRM_RENDER_DEV | K_DRM_RENDER_UEVENT => emit_drm(e, out)?,
+        K_INPUT_NAME | K_INPUT_ID_BUSTYPE | K_INPUT_ID_VENDOR
+        | K_INPUT_ID_PRODUCT | K_INPUT_ID_VERSION | K_INPUT_CAP_EV
+        | K_INPUT_CAP_KEY | K_INPUT_CAP_REL | K_INPUT_CAP_ABS
+        | K_INPUT_PHYS | K_INPUT_UNIQ | K_INPUT_PROPERTIES => emit_input(e, out)?,
         K_CHAR_DEV | K_CHAR_UEVENT => emit_char(e, out)?,
         K_USB_ID_VENDOR | K_USB_ID_PRODUCT | K_USB_BDEVICE_CLASS
         | K_USB_BDEVICE_SUBCLASS | K_USB_BDEVICE_PROTOCOL | K_USB_SPEED
@@ -1885,9 +2656,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         K_CLASS_DRM => {
             if crate::drm::present() {
                 emit!(b"card0", ino_of(K_DRM_CARD_LINK, 0), 10u8);
-                if let Some(id) = char_by_name("renderD128") {
-                    emit!(b"renderD128", ino_of(K_DEV_CHAR_LINK, id as u16), 10u8);
-                }
+                emit!(b"renderD128", ino_of(K_DRM_RENDER_LINK, 0), 10u8);
             }
         }
         K_BLOCK => {
@@ -2053,6 +2822,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         K_DEVICES_VIRTUAL_DRM => {
             if crate::drm::present() {
                 emit!(b"card0", ino_of(K_DRM_CARD_DIR, 0), 4u8);
+                emit!(b"renderD128", ino_of(K_DRM_RENDER_DIR, 0), 4u8);
             }
         }
         K_DEVICES_VIRTUAL_CHAR => {
@@ -2075,7 +2845,11 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 return Err(ENOENT);
             }
             emit!(b"address", ino_of(K_NET_ADDRESS, e.arg), 8u8);
+            emit!(b"addr_len", ino_of(K_NET_ADDR_LEN, e.arg), 8u8);
+            emit!(b"broadcast", ino_of(K_NET_BROADCAST, e.arg), 8u8);
             emit!(b"carrier", ino_of(K_NET_CARRIER, e.arg), 8u8);
+            emit!(b"carrier_changes", ino_of(K_NET_CARRIER_CHANGES, e.arg), 8u8);
+            emit!(b"flags", ino_of(K_NET_FLAGS, e.arg), 8u8);
             emit!(b"ifindex", ino_of(K_NET_IFINDEX, e.arg), 8u8);
             emit!(b"mtu", ino_of(K_NET_MTU, e.arg), 8u8);
             emit!(b"operstate", ino_of(K_NET_OPERSTATE, e.arg), 8u8);
@@ -2119,9 +2893,35 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 4u8
             );
             emit!(b"dev", ino_of(K_DRM_DEV, 0), 8u8);
+            emit!(b"device", ino_of(K_DRM_DEVICE_LINK, 0), 10u8);
             emit!(b"uevent", ino_of(K_DRM_UEVENT, 0), 8u8);
         }
+        K_DRM_RENDER_DIR => {
+            if !crate::drm::present() {
+                return Err(ENOENT);
+            }
+            emit!(b"dev", ino_of(K_DRM_RENDER_DEV, 0), 8u8);
+            emit!(b"device", ino_of(K_DRM_DEVICE_LINK, 0), 10u8);
+            emit!(b"uevent", ino_of(K_DRM_RENDER_UEVENT, 0), 8u8);
+        }
+        K_PCI_DRM_DIR => {
+            if !crate::drm::present() {
+                return Err(ENOENT);
+            }
+            emit!(b"card0", ino_of(K_DRM_CARD_DIR, 0), 4u8);
+            emit!(b"renderD128", ino_of(K_DRM_RENDER_DIR, 0), 4u8);
+        }
         K_DRM_CONNECTOR_DIR => {
+            emit!(
+                b"enabled",
+                ino_of(K_DRM_CONNECTOR_ENABLED, 0),
+                8u8
+            );
+            emit!(
+                b"modes",
+                ino_of(K_DRM_CONNECTOR_MODES, 0),
+                8u8
+            );
             emit!(
                 b"status",
                 ino_of(K_DRM_CONNECTOR_STATUS, 0),
@@ -2165,16 +2965,55 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_CLASS_INPUT => {
-            for id in 0..=u8::MAX {
-                if !char_visible_unique(id) {
+            for idx in 0..crate::evdev::MAX_DEVICES {
+                if !crate::evdev::present(idx as u8) {
                     continue;
                 }
-                let Some(d) = devfs::info(id as u16) else { continue };
-                if d.role != devfs::ROLE_EVDEV {
-                    continue;
-                }
-                emit!(d.name.as_bytes(), ino_of(K_DEV_CHAR_LINK, id as u16), 10u8);
+                let mut b = [0u8; 16];
+                let n = format_into(&mut b, format_args!("event{}", idx));
+                emit!(&b[..n], ino_of(K_INPUT_DEV_LINK, idx as u16), 10u8);
+                let n = format_into(&mut b, format_args!("input{}", idx));
+                emit!(&b[..n], ino_of(K_INPUT_DEV_DIR, idx as u16), 4u8);
             }
+        }
+        K_DEVICES_VIRTUAL_INPUT => {
+            for idx in 0..crate::evdev::MAX_DEVICES {
+                if !crate::evdev::present(idx as u8) {
+                    continue;
+                }
+                let mut b = [0u8; 16];
+                let n = format_into(&mut b, format_args!("input{}", idx));
+                emit!(&b[..n], ino_of(K_INPUT_DEV_DIR, idx as u16), 4u8);
+            }
+        }
+        K_INPUT_DEV_DIR => {
+            if !crate::evdev::present(e.arg as u8) {
+                return Err(ENOENT);
+            }
+            emit!(b"capabilities", ino_of(K_INPUT_CAPS_DIR, e.arg), 4u8);
+            emit!(b"id", ino_of(K_INPUT_ID_DIR, e.arg), 4u8);
+            emit!(b"name", ino_of(K_INPUT_NAME, e.arg), 8u8);
+            emit!(b"phys", ino_of(K_INPUT_PHYS, e.arg), 8u8);
+            emit!(b"properties", ino_of(K_INPUT_PROPERTIES, e.arg), 8u8);
+            emit!(b"uniq", ino_of(K_INPUT_UNIQ, e.arg), 8u8);
+        }
+        K_INPUT_CAPS_DIR => {
+            if !crate::evdev::present(e.arg as u8) {
+                return Err(ENOENT);
+            }
+            emit!(b"abs", ino_of(K_INPUT_CAP_ABS, e.arg), 8u8);
+            emit!(b"ev", ino_of(K_INPUT_CAP_EV, e.arg), 8u8);
+            emit!(b"key", ino_of(K_INPUT_CAP_KEY, e.arg), 8u8);
+            emit!(b"rel", ino_of(K_INPUT_CAP_REL, e.arg), 8u8);
+        }
+        K_INPUT_ID_DIR => {
+            if !crate::evdev::present(e.arg as u8) {
+                return Err(ENOENT);
+            }
+            emit!(b"bustype", ino_of(K_INPUT_ID_BUSTYPE, e.arg), 8u8);
+            emit!(b"product", ino_of(K_INPUT_ID_PRODUCT, e.arg), 8u8);
+            emit!(b"vendor", ino_of(K_INPUT_ID_VENDOR, e.arg), 8u8);
+            emit!(b"version", ino_of(K_INPUT_ID_VERSION, e.arg), 8u8);
         }
         K_CPU_ROOT => {
             emit!(b"isolated", ino_of(K_CPU_ISOLATED, 0), 8u8);
@@ -2194,15 +3033,68 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_CPU_DIR => {
+            if cache_count() != 0 {
+                emit!(b"cache", ino_of(K_CPU_CACHE_DIR, e.arg), 4u8);
+            }
             emit!(b"online", ino_of(K_CPU_ONLINE_FILE, e.arg), 8u8);
             emit!(b"topology", ino_of(K_CPU_TOPOLOGY, e.arg), 4u8);
             emit!(b"uevent", ino_of(K_CPU_UEVENT, e.arg), 8u8);
         }
         K_CPU_TOPOLOGY => {
+            emit!(b"core_cpus", ino_of(K_CPU_CORE_CPUS, e.arg), 8u8);
+            emit!(
+                b"core_cpus_list",
+                ino_of(K_CPU_CORE_CPUS_LIST, e.arg),
+                8u8
+            );
             emit!(b"core_id", ino_of(K_CPU_CORE_ID, e.arg), 8u8);
             emit!(b"core_siblings", ino_of(K_CPU_CORE_SIBLINGS, e.arg), 8u8);
+            emit!(
+                b"core_siblings_list",
+                ino_of(K_CPU_CORE_SIBLINGS_LIST, e.arg),
+                8u8
+            );
             emit!(b"physical_package_id", ino_of(K_CPU_PACKAGE_ID, e.arg), 8u8);
             emit!(b"thread_siblings", ino_of(K_CPU_THREAD_SIBLINGS, e.arg), 8u8);
+            emit!(
+                b"thread_siblings_list",
+                ino_of(K_CPU_THREAD_SIBLINGS_LIST, e.arg),
+                8u8
+            );
+        }
+        K_CPU_CACHE_DIR => {
+            if !crate::smp::is_online(e.arg as usize) {
+                return Err(ENOENT);
+            }
+            for idx in 0..cache_count() {
+                let mut nb = [0u8; 12];
+                let n = format_into(&mut nb, format_args!("index{}", idx));
+                let arg = cache_entry(e.arg as usize, idx);
+                emit!(&nb[..n], ino_of(K_CPU_CACHE_INDEX_DIR, arg), 4u8);
+            }
+        }
+        K_CPU_CACHE_INDEX_DIR => {
+            let cpu = cache_cpu(e.arg);
+            let idx = cache_index(e.arg);
+            if cpu >= crate::smp::MAX_CPUS
+                || !crate::smp::is_online(cpu)
+                || cpuid_cache(idx).is_none()
+            {
+                return Err(ENOENT);
+            }
+            for (name, kind) in [
+                (&b"coherency_line_size"[..], K_CACHE_LINE),
+                (&b"level"[..], K_CACHE_LEVEL),
+                (&b"number_of_sets"[..], K_CACHE_SETS),
+                (&b"physical_line_partition"[..], K_CACHE_PARTITION),
+                (&b"shared_cpu_list"[..], K_CACHE_SHARED_LIST),
+                (&b"shared_cpu_map"[..], K_CACHE_SHARED_MAP),
+                (&b"size"[..], K_CACHE_SIZE),
+                (&b"type"[..], K_CACHE_TYPE),
+                (&b"ways_of_associativity"[..], K_CACHE_WAYS),
+            ] {
+                emit!(name, ino_of(kind, e.arg), 8u8);
+            }
         }
         K_BUS => {
             emit!(b"pci", ino_of(K_BUS_PCI, 0), 4u8);
@@ -2269,16 +3161,35 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_PCI_DEV_DIR => {
-            if pci_at(e.arg as usize).is_none() {
+            let Some(d) = pci_at(e.arg as usize) else {
                 return Err(ENOENT);
-            }
+            };
             emit!(b"class", ino_of(K_PCI_CLASS, e.arg), 8u8);
             emit!(b"device", ino_of(K_PCI_DEVICE, e.arg), 8u8);
+            let owned_drm = crate::drm::pci_address()
+                .map(|(b, dv, f)| (b, dv, f) == (d.bus, d.dev, d.func))
+                .unwrap_or(false);
+            if owned_drm {
+                // Card0's `device` resolves here; Linux exposes the DRM
+                // minors that this PCI function owns.
+                emit!(b"drm", ino_of(K_PCI_DRM_DIR, 0), 4u8);
+            }
             emit!(b"irq", ino_of(K_PCI_IRQ, e.arg), 8u8);
             emit!(b"revision", ino_of(K_PCI_REVISION, e.arg), 8u8);
+            emit!(b"subsystem", ino_of(K_DRM_SUBSYSTEM_LINK, 0), 10u8);
             emit!(b"subsystem_device", ino_of(K_PCI_SUBSYS_DEVICE, e.arg), 8u8);
             emit!(b"subsystem_vendor", ino_of(K_PCI_SUBSYS_VENDOR, e.arg), 8u8);
+            emit!(b"uevent", ino_of(K_PCI_UEVENT, e.arg), 8u8);
             emit!(b"vendor", ino_of(K_PCI_VENDOR, e.arg), 8u8);
+        }
+        K_PCI_ROOT_DIR => {
+            let mut devs = [crate::pci::PciDevice::empty(); PCI_MAX];
+            let n = pci_snapshot(&mut devs);
+            for (i, d) in devs[..n].iter().enumerate() {
+                let mut b = [0u8; 16];
+                let l = pci_addr_into(d, &mut b);
+                emit!(&b[..l], ino_of(K_PCI_DEV_DIR, i as u16), 4u8);
+            }
         }
         K_FS => {
             for name in ["devtmpfs", "ext4", "fat32", "ferrumfs2", "tmpfs"] {

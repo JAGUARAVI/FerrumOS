@@ -293,25 +293,28 @@ fn syscall_table_is_sorted_unique_and_covers_core_numbers() {
     assert_eq!(numbers::lookup(435).unwrap().name, "clone3");
     assert_eq!(numbers::lookup(466).unwrap().name, "removexattrat");
     assert_eq!(numbers::lookup(335).unwrap().name, "uretprobe");
+    assert_eq!(numbers::lookup(336).unwrap().name, "uprobe");
+    assert_eq!(numbers::lookup(467).unwrap().name, "open_tree_attr");
+    assert_eq!(numbers::lookup(472).unwrap().name, "fchroot");
     assert!(numbers::lookup(423).is_none());
     assert!(numbers::lookup(100000).is_none());
     assert_eq!(numbers::nargs(59), Some(3));
     assert_eq!(numbers::nargs(56), Some(5));
     // The table is a complete snapshot of the assigned x86_64 ranges; the
-    // forbidden gap 336..=423 must stay empty.
-    for nr in 0..=335u64 {
+    // unassigned gap 337..=423 must stay empty.
+    for nr in 0..=336u64 {
         assert!(numbers::lookup(nr).is_some(), "missing syscall {}", nr);
     }
-    for nr in 424..=466u64 {
+    for nr in 424..=472u64 {
         assert!(numbers::lookup(nr).is_some(), "missing syscall {}", nr);
     }
-    for nr in 336..=423u64 {
+    for nr in 337..=423u64 {
         assert!(numbers::lookup(nr).is_none(), "unexpected syscall {}", nr);
     }
 }
 
 #[test]
-fn syscall_table_matches_linux_6_13_names() {
+fn syscall_table_matches_linux_7_3_names() {
     let reference = include_str!("syscall_names_reference.txt");
     let mut n = 0usize;
     for line in reference.lines() {
@@ -326,7 +329,7 @@ fn syscall_table_matches_linux_6_13_names() {
         n += 1;
     }
     assert_eq!(n, numbers::SYSCALLS.len());
-    assert_eq!(n, 379);
+    assert_eq!(n, 386);
 }
 
 #[test]

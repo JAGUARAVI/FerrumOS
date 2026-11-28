@@ -530,6 +530,20 @@ pub struct Task {
     /// file (or the accounting record) samples the current size; it is a
     /// lower bound on the true peak and is never lower than the current size.
     pub vm_peak_bytes: u64,
+    /// Address of the `AT_*` vector `build_stack` installed on the initial
+    /// user stack, and its number of 16-byte pairs.  `/proc/<pid>/auxv`
+    /// copies the live vector from here, so the file reports the exact
+    /// `AT_PHDR`/`AT_RANDOM`/`AT_EXECFN` values the image was entered with
+    /// rather than re-deriving them from the ELF header.
+    pub auxv_addr: u64,
+    pub auxv_pairs: u32,
+    /// Linux `/proc/<pid>/oom_score_adj` (per thread group; this is the
+    /// leader's copy) and the lowest value an unprivileged writer was allowed
+    /// to set.  Stored and validated like Linux even though this kernel has
+    /// no OOM killer to consume the score: the file's observable contract is
+    /// the value, and a future OOM policy must start from real state.
+    pub oom_score_adj: i16,
+    pub oom_score_adj_min: i16,
     /// Heap pointer to this task's x86 LDT (an array of `ldt_entries` 8-byte
     /// descriptors), or null when `modify_ldt` has never been used.  The LDT
     /// is per-mm in Linux; this kernel gives each task its own bounded table
@@ -680,6 +694,10 @@ impl Task {
             zombie_since: 0,
             start_ms: 0,
             vm_peak_bytes: 0,
+            auxv_addr: 0,
+            auxv_pairs: 0,
+            oom_score_adj: 0,
+            oom_score_adj_min: 0,
             ldt: ptr::null_mut(),
             ldt_entries: 0,
             _pad_ldt: [0; 6],
