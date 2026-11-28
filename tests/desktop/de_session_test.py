@@ -173,22 +173,32 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def flush_shell_line(s) -> None:
+    """Drain keys that reached the kernel console as a GUI session ended."""
+    s.serial.send("")
+    wait_prompt(s, 60)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--skip-packages", action="store_true",
                     help="debug: use packages already installed in the image")
+    ap.add_argument("--image", default=None,
+                    help="debug: reuse a prepared disk image (implies --skip-packages)")
     args = ap.parse_args()
     open(LOG, "w").close()
     if not os.path.exists(FS_BASE):
         out("DE-SESSION: SKIP (build/ffs2.img missing; run make first)")
         return 2
     out("== build session/compositor/packaging components")
-    build_components(args.skip_packages)
+    skip_packages = args.skip_packages or bool(args.image)
+    build_components(skip_packages)
     work = tempfile.mkdtemp(prefix="ferrum-de-")
     s = None
     try:
-        disk = stage_image(work, args.skip_packages)
+        disk = args.image or stage_image(work, skip_packages)
+        out(f"  work={work}")
         s = w.Session(disk, virtio=True, keep=args.keep)
         s.start()
         boot = wait_prompt(s, 300)
@@ -225,6 +235,17 @@ def main() -> int:
             r = cmd(s, "run /disk/bin/pkg install ferrum-hyprland", 300)
             expect(r, b"pkg: installed ferrum-hyprland", "hyprland package")
             out("  PASS GNOME/Hyprland blocker packages install (descriptors only)")
+            out("== reboot: packages must persist across a real boot")
+            s.stop()
+            s = w.Session(disk, virtio=True, keep=args.keep)
+            s.start()
+            wait_prompt(s, 300)
+            out("  PASS package files persisted across reboot")
+        else:
+            out("== session parser selftest (pre-installed image)")
+            r = cmd(s, "run /disk/bin/session selftest")
+            expect(r, b"SESSION-SELFTEST-OK", "parser selftest")
+            out("  PASS SESSION-SELFTEST-OK")
 
         out("== .desktop session list")
         r = cmd(s, "run /disk/bin/session list --all --verbose", 120)
@@ -286,33 +307,45 @@ def main() -> int:
         s.qmp.button(False)
         time.sleep(0.8)
         s.qmp.key("a")
-        r = s.serial.read_until(b"DE-SESSION-KEY", 120)
+        r = s.serial.read_until(b"DE-SESSION-KEY keyval=97", 120)
         expect(r, b"DE-SESSION-KEY keyval=97", "keyboard event to GTK")
         expect(r, b"DE-SESSION-BUTTON button=1", "pointer button to GTK")
         out("  PASS pointer button and keyboard reach the GTK client")
         s.qmp.key("c")
         r = s.serial.read_until(b"DE-SESSION-DRAW-OK 3", 180)
+        r += s.serial.read_until(b"\n", 20)
         expect(r, b"state=1", "GTK state toggle")
         out("  PASS 'c' toggled the GTK session state")
-        time.sleep(1.0)
         shot = os.path.join(work, "de-sway.ppm")
-        s.qmp.screendump(shot)
-        width, height, px = w.read_ppm(shot)
-        # Left red, right yellow, white band: exact cairo constants from
-        # tests/desktop/de_session_client.c.
-        for (x, y), want, label in (
+        want_px = (
             ((200, 200), (204, 46, 46), "left red quadrant"),
             ((1000, 600), (230, 191, 25), "right yellow quadrant"),
-            ((640, 300), (243, 243, 243), "white band"),
-        ):
-            r_, g_, b_ = w.pixel(px, width, x, y)
-            if abs(r_ - want[0]) > 12 or abs(g_ - want[1]) > 12 or abs(b_ - want[2]) > 12:
-                raise Fail(f"{label} at ({x},{y}) is ({r_},{g_},{b_}), want {want}")
+            ((640, 450), (243, 243, 243), "white band"),
+        )
+        last = None
+        for attempt in range(30):
+            s.qmp.screendump(shot)
+            width, height, px = w.read_ppm(shot)
+            bad = None
+            for (x, y), want, label in want_px:
+                r_, g_, b_ = w.pixel(px, width, x, y)
+                if (abs(r_ - want[0]) > 12 or abs(g_ - want[1]) > 12
+                        or abs(b_ - want[2]) > 12):
+                    bad = f"{label} at ({x},{y}) is ({r_},{g_},{b_}), want {want}"
+                    break
+            if bad is None:
+                break
+            last = bad
+            time.sleep(0.5)
+        else:
+            raise Fail(f"QMP pixels never reached the GTK session colours: {last}")
         out(f"  PASS QMP pixels: {width}x{height}, red/yellow/white client content")
         s.qmp.key("q")
         r = s.serial.read_until(b"SESSION-DONE", 180)
         expect(r, b"SESSION-CLIENT-EXIT pid=", "client exit")
         expect(r, b"status=0", "client exit status")
+        wait_prompt(s, 120)
+        flush_shell_line(s)
         out("  PASS Sway session exited cleanly after 'q'")
 
         out("== GNOME/Hyprland start must fail with the exact reason")
