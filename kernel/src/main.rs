@@ -35,6 +35,7 @@ mod diskfs;
 mod drm;
 mod elf;
 mod evdev;
+mod exfat;
 mod ext4;
 mod fat32;
 mod ffs2;

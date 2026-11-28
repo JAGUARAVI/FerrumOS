@@ -123,7 +123,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
@@ -1373,6 +1373,16 @@ test-ext4: $(BIOS_IMG) ffs2-tools
 	@echo "== ext2/ext3/ext4 read-write test (e2fsck + debugfs verified)"
 	@set -eu; python3 tests/ext4/ext4_rw_test.py
 
+# exFAT read/write matrix.  Real mkfs.exfat fixtures are populated through the
+# host Linux driver; a host patcher makes one contiguous and one fragmented
+# file and a VDL < DataLength file, then fsck.exfat -n is the pre-boot oracle.
+# After the guest run fsck.exfat -n and an independent host reader verify the
+# mutations.  The read, dirty and corrupt controls plus the boot image are
+# SHA-256 compared before/after.
+test-exfat: $(BIOS_IMG) ffs2-tools
+	@echo "== exFAT read + read-write test (ATA, exfatprogs fixtures)"
+	@set -eu; python3 tests/fs/exfat_test.py
+
 test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
@@ -1560,6 +1570,7 @@ help:
 	@echo "  make test-ffs2-perf FFS2 1.5 GiB commit-latency benchmark (opt-in)"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-ext4     ext2/ext3/ext4 read-only + read-write (e2fsck/debugfs)"
+	@echo "  make test-exfat    exFAT read + read-write (exfatprogs/fsck.exfat)"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-fat12-16 FAT12/FAT16 read + all-width write matrix (BIOS+UEFI)"
 	@echo "  make test-pkg-host .fpkg builder + metadata/index tests (host only)"

@@ -152,9 +152,10 @@ or Linux descriptor opened on a mounted file increments the mount reference and 
 `SYS_MOUNT` accepts only flag bit 0 (read-only); any other bit is `EINVAL`. `SYS_MOUNTS` accepts at most 16
 requested entries but the table has 8. `MountInfo` is 112 bytes: `point[64]`, `source[24]`, `kind`, `rw`,
 two pad bytes, `refs`, `free_bytes`, `total_bytes`.  Point strings truncate to 63 bytes and sources to 23.
-Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs, `5` ext2/3/4.
+Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs, `5` ext2/3/4,
+`6` exFAT.
 
-Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2|ext4]`, `mount ffs2
+Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|exfat|ffs2|ext4]`, `mount ffs2
 <source>@<snapshot> <dir> ro`, `umount`, `blk`, `disk`, `df`, `sync`, `ffs2stat`, `ffs2snap
 create|list|delete`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
 `dls`/`dcat`/`dwrite`/`dmkdir`/`drm`.
@@ -486,6 +487,7 @@ dropping it.
 | memfs (`/tmp`) | yes | yes | target in heap data; same-directory rename only |
 | initrd | no entry type | no | read-only files/directories only |
 | FAT32 | `EOPNOTSUPP` | `EOPNOTSUPP` | no on-disk representation |
+| exFAT | `EOPNOTSUPP` | `EOPNOTSUPP` | no on-disk representation |
 
 VFS resolution follows intermediate symlinks and the final link according to the operation.  A relative
 target expands from the link's parent, an absolute target from `/`; a mount point is a normal node whose
@@ -519,14 +521,15 @@ read-only at `/esp`) and interchange media.  One driver handles all three widths
 and write paths are identical; only FAT entry encoding and root layout differ.
 
 * Boot signature `55 AA`; `bytes_per_sector` must be 512 or 4096 and equal the device logical sector size.  A
-  512-byte BPB on 4Kn is refused with a diagnostic naming both sizes, never reinterpreted.  exFAT (OEM
-  `EXFAT   `, no `55 AA` at 510) is rejected as `Unsupported`.
+  512-byte BPB on 4Kn is refused with a diagnostic naming both sizes, never reinterpreted.  exFAT carries
+  its own `EXFAT   ` OEM name and `55 AA` at 510 and is rejected by the FAT driver by name before any BPB
+  parse; it is handled by the separate exFAT driver (section 10b).
 * Power-of-two cluster size, nonzero reserved/FAT geometry, media byte `>= 0xF0`, a root cluster for FAT32 or
   a non-empty fixed root region for FAT12/16, FAT capacity for all clusters, and total sectors inside the
   device.  The width is selected by the computed cluster count per the Microsoft specification
   (`<= 4084` FAT12, `< 65,525` FAT16, otherwise FAT32), never by the `BS_FilSysType` label; a BPB whose
   fields contradict that geometry (FATSz32 with too few clusters, FATSz16 with a zero RootEntCnt, a small-FAT
-  BPB claiming 65k+ clusters) is refused as `BadBpb`.  exFAT is not implemented.
+  BPB claiming 65k+ clusters) is refused as `BadBpb`.  exFAT is not a FAT width and is never selected here.
 * FAT32 FSInfo is validated by its signature triple.  Valid FSInfo supplies free and next-free hints; invalid
   FSInfo triggers a full FAT free count.  Hints are written to the primary and, when present, backup FSInfo.
   FAT12/16 have no FSInfo; free space is counted once at mount.
@@ -579,7 +582,8 @@ only claim a volume the mount path accepts; a FAT-shaped BPB it refuses is repor
 `BadBpb`/`Corrupt`/`Unsupported` through the bare form too, never detected and then failed at mount.  The
 explicit form (`mount fat32|fat|vfat <src> <mnt>`) still works and resolves the same width from the same BPB;
 the type name covers the whole family because `FsKind` has one FAT variant.  A bare mount of any width is
-read-write; add `ro` to mount read-only.  exFAT is never claimed by any form.
+read-write; add `ro` to mount read-only.  exFAT is claimed only by the
+exFAT driver's own probe (section 10b), never by the FAT family.
 
 Entries support 8.3 names with NT lowercase flags, VFAT LFN runs with checksum/sequence validation, volume
 labels (skipped), deleted `0xE5` and the `0x00` end marker.  Lookup is ASCII case-insensitive and accepts
@@ -689,6 +693,77 @@ volume reaches `ENOSPC` and is cleanly unmounted (`state=clean`), and a journale
 read-write, mounts read-only and stays byte-identical.  Non-claims: no journal replay/commit, no htree
 index maintenance beyond linearizing a depth-0 tree, no xattrs/ACLs, no inline data, no bigalloc, no
 encryption/casefolding, no quotas, no physical-media validation.
+
+## 10b. exFAT (read/write M1)
+
+exFAT is the default filesystem on SDXC cards and most large USB drives.  `kernel/src/exfat.rs` is a
+read/write M1 driver for one volume at a time; it is a separate on-disk format from FAT and is selected by
+its own probe, never by a FAT BPB.
+
+* **Probe/validation.** The first sector must carry `EXFAT   ` at offset 3, `55 AA` at 510 and a zero
+  `MustBeZero` field (11..64).  The 512/4096-byte sector-size shift must equal the device logical sector
+  size; a 512-byte exFAT volume on 4Kn (or the reverse) is refused with both sizes named.  The cluster-size
+  shift (max 32 MiB clusters), one or two FATs, FAT offset/length, cluster-heap offset/count, root cluster,
+  volume length, FAT capacity for every cluster and heap-end bounds are checked before any other sector is
+  read.  The main boot region is the first 11 sectors; its 32-bit rotate/add checksum (VolumeFlags at
+  106/107 and PercentInUse at 112 excluded) must match every word of sector 11, and the backup region at
+  sectors 12..22 with checksum sector 23 must match the main geometry.  A mismatch is a named `Corrupt`
+  refusal, never a reinterpretation.  The up-case table's 32-bit checksum, the allocation-bitmap length,
+  the metadata clusters' bitmap bits and the root FAT chain (range, cycle and EOC) are validated at mount.
+* **Metadata.** The root directory is a FAT chain.  The `0x81` allocation-bitmap and `0x82` up-case-table
+  entries are read as contiguous metadata streams; their FAT chains are checked for contiguity.  The up-case
+  table is decoded to `u16` mappings (indices beyond the table map to themselves) and used for
+  case-insensitive lookup and name-hash validation.  The `0x83` volume label and benign `0xA0`/`0xA1`/`0xA2`
+  and vendor entries are skipped, never treated as files.
+* **Entry sets.** A file/directory is a primary `0x85` entry, a stream extension `0xC0` and 1..17
+  `0xC1` name entries (UTF-16LE, 15 units each, max 255 units).  The 16-bit set checksum (primary bytes 2/3
+  excluded) and the up-cased name hash are verified on every parse.  Deleted entries have bit 7 clear in
+  every entry of the set and are skipped; `0x00` ends the directory.  `NoFatChain` streams are read
+  contiguously, everything else follows the FAT chain with a bounded cycle/range check.  `ValidDataLength <
+  DataLength` reads as zero after VDL without touching those disk bytes.
+* **VFS read path.** `lookup` compares UTF-8 query names decoded to UTF-16 through the up-case table;
+  `readdir`/`ls` convert the on-disk UTF-16 name to UTF-8 (a name longer than the VFS's 255-byte name buffer
+  is reported `NameTooLong`, never truncated); `read` handles arbitrary offsets, partial clusters and the
+  VDL zero-fill; `stat` maps directory/file modes to `040755`/`0100644`, uid/gid to 0 and exFAT's
+  create/modify/access timestamps to ctime/mtime/atime.  exFAT stores no POSIX owner or permission bits, so
+  `chmod`/`chown`/xattrs/ACLs/symlinks/hard links are `EOPNOTSUPP`.
+* **Write path.** Mounting read-write refuses a volume whose VolumeDirty or MediaFailure flag is set (the
+  read-only mount still works) and refuses TexFAT (`NumberOfFats == 2`).  The allocation bitmap is loaded
+  and updated in memory, flushed by `sync`; FAT chains and cluster zeroing are written through.  Create,
+  write/append/partial overwrite (read-modify-write per sector), truncate/grow with zero fill, unlink,
+  mkdir/rmdir, directory growth (FAT or contiguous `NoFatChain` directories) and rename are implemented.
+  Every mutation sets VolumeFlags bit 1 in both boot regions before its first write and `sync` clears it
+  after flushing the bitmap; unmount calls `sync`.  Rename rewrites an entry set in place when the new name
+  fits, otherwise allocates a new slot and records an old-id -> new-id forwarding pair so the VFS's live
+  `file_id` stays resolvable; the old slot range is reserved from reuse for the lifetime of the mount so a
+  new file cannot inherit a stale forwarding id.  Moving a directory into its own subtree is rejected.
+* **Integration.** `FsKind::Exfat` is named `exfat`, reports `EXFAT_SUPER_MAGIC` (`0x2011BAB0`) through
+  statfs and `MountInfo.kind = 6`, is reachable as `mount exfat <src> <mnt>` and through the Linux
+  `mount(2)` fstype `exfat`.  Detection order is FFS2, exFAT, the FAT family, ext4; an exFAT-shaped boot
+  region the driver refuses is reported with its own reason through the bare `mount` form.
+* **Limits and non-claims.** No TexFAT, no 4Kn exFAT fixture (the sector-size checks exist but only 512-byte
+  fixtures are gated), no physical SDXC/USB media, no journal (exFAT has none), no crash-consistency claim
+  beyond the dirty flag plus `fsck.exfat`, no fsck/repair in the kernel, no backup-region recovery, no
+  POSIX metadata, no symlinks/hard links/xattrs/ACLs, no quotas, no compression or encryption (the format
+  defines neither), no >16,384-entry directories, no >16 MiB allocation bitmaps or >128 KiB up-case tables,
+  and no multiple concurrent writable mounts of the same volume.  Directories created by this driver use FAT
+  chains; growing a foreign `NoFatChain` directory that must be converted to a chain is on-disk correct, but a
+  live VFS id created before that conversion is not guaranteed stable (a remount re-reads the flag).  The
+  driver reads and writes the format as
+  specified; it does not claim interoperability testing beyond the host `mkfs.exfat`/Linux-driver fixtures
+  and `fsck.exfat -n` in `make test-exfat`.
+
+**Evidence:** `kernel/src/exfat.rs`, `kernel/src/mount.rs`, `kernel/src/shell.rs`,
+`kernel/src/linux.rs` (`ns_kind_from_fstype`), `tests/fs/exfat_probe.rs`, `tests/fs/exfat_test.py`,
+`make test-exfat`.  The gate formats 64 MiB volumes with host `mkfs.exfat`, populates one through the host
+Linux exFAT driver and re-lays-out one contiguous, one fragmented and one VDL<DataLength file with a host
+patcher (each step `fsck.exfat -n` clean), has the guest recursively read every file with exact size/FNV/mode
+checks, case-insensitive and UTF-16 long-name lookups, EROFS on the read-only mount, then create/write/
+append/overwrite/truncate/grow/rename/unlink/mkdir/rmdir and a 40-file directory growth on a second image.
+After the guest run `fsck.exfat -n` must be clean and an independent host exFAT reader must return the exact
+persisted bytes; a second boot re-reads them; a dirty control must refuse read-write and mount read-only; a
+corrupt boot-checksum control must be refused by name; and the read/dirty/corrupt images plus the boot image
+are SHA-256 compared before/after.
 
 ## 11. 4Kn storage
 
@@ -813,6 +888,8 @@ transactions.
 | memfs per-file cap | 64 MiB |
 | FAT32 clusters / VFS whole-file fallback / size field | 65,525 min / 256 MiB / `u32` |
 | FAT12/FAT16 clusters | `<= 4,084` / `< 65,525`; read-only |
+| exFAT clusters / cluster size / name / dir entries | `<= 0xFFFF_FFF5` / `<= 32 MiB` / 255 UTF-16 units / 16,384 |
+| exFAT metadata caps | 16 MiB allocation bitmap / 128 KiB up-case table |
 | FFS2 block / minimum / group | 4096 / 2048 blocks / 32,768 blocks |
 | FFS2 inode / inline / extent length | 256 / 80 bytes / `u32` blocks (16 TiB - 4 KiB) |
 | FFS2 xattr / snapshot record / snapshot label | 2048 / 320 / 64 bytes |
@@ -823,7 +900,8 @@ transactions.
 Status vocabulary is defined at the top.  FFS2 ring/checksum/COW, kernel
 reads/writes, links, xattrs/ACLs and snapshots are **Implemented** (snapshots
 bounded); FAT32 is **Implemented** and bounded; FAT12/FAT16 are **Implemented**
-read-only; quotas are **Design only**;
+read-only; exFAT read/write M1 is **Implemented** and bounded (no TexFAT,
+journal or POSIX metadata); quotas are **Design only**;
 journal, kernel fsck/repair, reflink, preallocation, immutable/append-only
 policy, casefold, compression and encryption are **Not implemented**.
 
@@ -836,6 +914,8 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ffs2-rw` | read-write/crash + snapshots |
 | `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
 | `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
+| `make test-ext4` | ext2/3/4 read-only + read-write (e2fsck/debugfs) |
+| `make test-exfat` | real mkfs.exfat fixtures: recursive read, UTF-16/case-insensitive lookup, contiguous/fragmented/VDL files, EROFS, read-write create/write/append/truncate/rename/unlink/mkdir/rmdir/directory growth, `fsck.exfat -n` + independent host reader, second-boot persistence, dirty and corrupt-boot controls; BIOS |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
 | `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, **bare-mount auto-detect of FAT12/16/FAT32/exFAT and of contradictory BPBs**, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
