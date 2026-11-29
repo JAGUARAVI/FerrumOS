@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -61,6 +62,20 @@ static void calibrate_tsc(void)
               + (double)(b.tv_nsec - a.tv_nsec) / 1e3;
     if (us > 1000.0 && t1 > t0)
         tsc_per_us = (double)(t1 - t0) / us;
+}
+
+/* CPU time of already-reaped children.  The legacy single-waiter path can
+ * degrade to a busy retry when no other task is runnable; this makes that
+ * cost visible separately from wall-clock latency. */
+static unsigned long long child_cpu_us(void)
+{
+    struct rusage ru;
+    if (getrusage(RUSAGE_CHILDREN, &ru) != 0)
+        return 0;
+    return (unsigned long long)ru.ru_utime.tv_sec * 1000000ull
+         + (unsigned long long)ru.ru_utime.tv_usec
+         + (unsigned long long)ru.ru_stime.tv_sec * 1000000ull
+         + (unsigned long long)ru.ru_stime.tv_usec;
 }
 
 static int cmp_u64(const void *a, const void *b)
@@ -126,6 +141,14 @@ static int write_exact(int fd, const void *buf, size_t len)
     return write_full(fd, buf, len) == (ssize_t)len;
 }
 
+static void stop_hog(pid_t hog)
+{
+    if (hog > 0) {
+        kill(hog, SIGKILL);
+        waitpid(hog, NULL, 0);
+    }
+}
+
 /* ------------------------------------------------------------------ PTY */
 
 static int pty_pair(int *master, int *slave)
@@ -155,7 +178,7 @@ static int pty_pair(int *master, int *slave)
     return 0;
 }
 
-static int bench_pty_lat(int n)
+static int bench_pty_lat(int n, int load)
 {
     if (n <= 0 || n > MAX_SAMPLES)
         n = 300;
@@ -165,9 +188,23 @@ static int bench_pty_lat(int n)
         printf("IPCWAIT ptylat setup-fail errno=%d\n", errno);
         return 1;
     }
+    pid_t hog = 0;
+    if (load) {
+        hog = fork();
+        if (hog == 0) {
+            close(m);
+            close(s);
+            for (;;)
+                sched_yield();
+        }
+    }
     pid_t pid = fork();
-    if (pid < 0)
+    if (pid < 0) {
+        stop_hog(hog);
+        close(m);
+        close(s);
         return 1;
+    }
     if (pid == 0) {
         close(m);
         unsigned char b;
@@ -185,6 +222,7 @@ static int bench_pty_lat(int n)
         if (!write_exact(m, &b, 1) || !read_exact(m, &b, 1)) {
             close(m);
             waitpid(pid, NULL, 0);
+            stop_hog(hog);
             return 1;
         }
     }
@@ -193,6 +231,7 @@ static int bench_pty_lat(int n)
         if (!write_exact(m, &b, 1) || !read_exact(m, &b, 1)) {
             close(m);
             waitpid(pid, NULL, 0);
+            stop_hog(hog);
             return 1;
         }
         samples[i] = rdtsc() - t0;
@@ -200,6 +239,7 @@ static int bench_pty_lat(int n)
     int st = 0;
     waitpid(pid, &st, 0);
     close(m);
+    stop_hog(hog);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
         printf("IPCWAIT ptylat FAIL child=%d\n", st);
         return 1;
@@ -208,9 +248,9 @@ static int bench_pty_lat(int n)
     uint64_t med = samples[n / 2];
     uint64_t p90 = samples[(n * 90) / 100 < n ? (n * 90) / 100 : n - 1];
     uint64_t min = samples[0], max = samples[n - 1];
-    printf("IPCWAIT lat kind=pty n=%d median_us=%llu min_us=%llu max_us=%llu "
-           "p90_us=%llu median_cyc=%llu tsc_per_us=%.3f\n",
-           n,
+    printf("IPCWAIT lat kind=pty load=%d n=%d median_us=%llu min_us=%llu "
+           "max_us=%llu p90_us=%llu median_cyc=%llu tsc_per_us=%.3f\n",
+           load, n,
            (unsigned long long)((double)med / tsc_per_us + 0.5),
            (unsigned long long)((double)min / tsc_per_us + 0.5),
            (unsigned long long)((double)max / tsc_per_us + 0.5),
@@ -231,44 +271,91 @@ static int bench_pty_multi(int n)
     enum { KIDS = 4, WARM = 5 };
     if (n <= 0 || n > MAX_SAMPLES)
         n = 100;
-    int m, s, ack[2];
+    int m, s, ack[2], go[KIDS][2];
     if (pty_pair(&m, &s) != 0 || pipe(ack) != 0)
         return 1;
+    for (int i = 0; i < KIDS; i++) {
+        if (pipe(go[i]) != 0) {
+            close(m);
+            close(s);
+            return 1;
+        }
+    }
+    /* A runnable background task makes the legacy `block_ticks(2)` sleep
+     * actually last until its timer instead of falling through the empty-run-
+     * queue fast path; that is the case the single waiter slot cannot serve. */
+    pid_t hog = fork();
+    if (hog == 0) {
+        close(m);
+        close(s);
+        close(ack[0]);
+        close(ack[1]);
+        for (int i = 0; i < KIDS; i++) {
+            close(go[i][0]);
+            close(go[i][1]);
+        }
+        for (;;)
+            sched_yield();
+    }
     pid_t kids[KIDS];
     for (int i = 0; i < KIDS; i++) {
         kids[i] = fork();
         if (kids[i] == 0) {
             close(m);
             close(ack[0]);
-            unsigned char b;
+            for (int j = 0; j < KIDS; j++) {
+                if (j == i) {
+                    close(go[j][1]);
+                } else {
+                    close(go[j][0]);
+                    close(go[j][1]);
+                }
+            }
+            unsigned char b, token;
             for (int j = 0; j < n + WARM; j++) {
                 if (read_full(s, &b, 1) != 1)
                     _exit(51);
                 if (write_full(ack[1], &b, 1) != 1)
                     _exit(52);
+                /* One data byte per reader per round: do not let a fast
+                 * reader consume a second round's bytes before its peers. */
+                if (read_full(go[i][0], &token, 1) != 1)
+                    _exit(55);
             }
             _exit(0);
         }
     }
     close(s);
     close(ack[1]);
-    unsigned char out[KIDS], in[KIDS];
+    for (int i = 0; i < KIDS; i++)
+        close(go[i][0]);
+    unsigned char out[KIDS], in[KIDS], token = 1;
     memset(out, 0x6d, sizeof out);
-    for (int i = 0; i < WARM; i++) {
+    int rounds = n + WARM;
+    for (int i = 0; i < rounds; i++) {
+        /* Give every reader time to reach its blocking read before the data
+         * write: a pre-queued byte would let a legacy reader skip the wait
+         * entirely and hide the single-waiter limitation. */
+        usleep(1500);
+        uint64_t t0 = 0;
+        if (i >= WARM)
+            t0 = rdtsc();
         if (!write_exact(m, out, KIDS) || !read_exact(ack[0], in, KIDS)) {
             close(m);
             close(ack[0]);
+            stop_hog(hog);
             return 1;
         }
-    }
-    for (int i = 0; i < n; i++) {
-        uint64_t t0 = rdtsc();
-        if (!write_exact(m, out, KIDS) || !read_exact(ack[0], in, KIDS)) {
-            close(m);
-            close(ack[0]);
-            return 1;
+        if (i >= WARM)
+            samples[i - WARM] = rdtsc() - t0;
+        for (int k = 0; k < KIDS; k++) {
+            if (write_exact(go[k][1], &token, 1) != 1) {
+                close(m);
+                close(ack[0]);
+                stop_hog(hog);
+                return 1;
+            }
         }
-        samples[i] = rdtsc() - t0;
     }
     int ok = 1;
     for (int i = 0; i < KIDS; i++) {
@@ -279,18 +366,22 @@ static int bench_pty_multi(int n)
     }
     close(m);
     close(ack[0]);
+    for (int i = 0; i < KIDS; i++)
+        close(go[i][1]);
+    stop_hog(hog);
     if (!ok)
         return 1;
     qsort(samples, (size_t)n, sizeof(samples[0]), cmp_u64);
     uint64_t med = samples[n / 2];
     uint64_t p90 = samples[(n * 90) / 100 < n ? (n * 90) / 100 : n - 1];
     printf("IPCWAIT multi kind=pty n=%d median_us=%llu min_us=%llu max_us=%llu "
-           "p90_us=%llu\n",
+           "p90_us=%llu cpu_us=%llu\n",
            n,
            (unsigned long long)((double)med / tsc_per_us + 0.5),
            (unsigned long long)((double)samples[0] / tsc_per_us + 0.5),
            (unsigned long long)((double)samples[n - 1] / tsc_per_us + 0.5),
-           (unsigned long long)((double)p90 / tsc_per_us + 0.5));
+           (unsigned long long)((double)p90 / tsc_per_us + 0.5),
+           child_cpu_us());
     return 0;
 }
 
@@ -346,9 +437,10 @@ static int bench_pty_thr(int bytes)
     }
     if (us < 1.0)
         us = (double)(t1 - t0) / tsc_per_us;
-    printf("IPCWAIT thr kind=pty bytes=%d us=%llu mb_s=%.3f\n",
+    printf("IPCWAIT thr kind=pty bytes=%d us=%llu mb_s=%.3f cpu_us=%llu\n",
            bytes, (unsigned long long)(us + 0.5),
-           ((double)bytes / (1024.0 * 1024.0)) / (us / 1e6));
+           ((double)bytes / (1024.0 * 1024.0)) / (us / 1e6),
+           child_cpu_us());
     return 0;
 }
 
@@ -359,7 +451,7 @@ static int socket_pair(int sv[2])
     return socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
 }
 
-static int bench_unix_lat(int n)
+static int bench_unix_lat(int n, int load)
 {
     if (n <= 0 || n > MAX_SAMPLES)
         n = 300;
@@ -369,9 +461,23 @@ static int bench_unix_lat(int n)
         printf("IPCWAIT unixlat setup-fail errno=%d\n", errno);
         return 1;
     }
+    pid_t hog = 0;
+    if (load) {
+        hog = fork();
+        if (hog == 0) {
+            close(sv[0]);
+            close(sv[1]);
+            for (;;)
+                sched_yield();
+        }
+    }
     pid_t pid = fork();
-    if (pid < 0)
+    if (pid < 0) {
+        stop_hog(hog);
+        close(sv[0]);
+        close(sv[1]);
         return 1;
+    }
     if (pid == 0) {
         close(sv[0]);
         unsigned char b;
@@ -389,6 +495,7 @@ static int bench_unix_lat(int n)
         if (!write_exact(sv[0], &b, 1) || !read_exact(sv[0], &b, 1)) {
             close(sv[0]);
             waitpid(pid, NULL, 0);
+            stop_hog(hog);
             return 1;
         }
     }
@@ -397,6 +504,7 @@ static int bench_unix_lat(int n)
         if (!write_exact(sv[0], &b, 1) || !read_exact(sv[0], &b, 1)) {
             close(sv[0]);
             waitpid(pid, NULL, 0);
+            stop_hog(hog);
             return 1;
         }
         samples[i] = rdtsc() - t0;
@@ -404,6 +512,7 @@ static int bench_unix_lat(int n)
     int st = 0;
     waitpid(pid, &st, 0);
     close(sv[0]);
+    stop_hog(hog);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
         printf("IPCWAIT unixlat FAIL child=%d\n", st);
         return 1;
@@ -412,9 +521,9 @@ static int bench_unix_lat(int n)
     uint64_t med = samples[n / 2];
     uint64_t p90 = samples[(n * 90) / 100 < n ? (n * 90) / 100 : n - 1];
     uint64_t min = samples[0], max = samples[n - 1];
-    printf("IPCWAIT lat kind=unix n=%d median_us=%llu min_us=%llu max_us=%llu "
-           "p90_us=%llu median_cyc=%llu tsc_per_us=%.3f\n",
-           n,
+    printf("IPCWAIT lat kind=unix load=%d n=%d median_us=%llu min_us=%llu "
+           "max_us=%llu p90_us=%llu median_cyc=%llu tsc_per_us=%.3f\n",
+           load, n,
            (unsigned long long)((double)med / tsc_per_us + 0.5),
            (unsigned long long)((double)min / tsc_per_us + 0.5),
            (unsigned long long)((double)max / tsc_per_us + 0.5),
@@ -428,59 +537,91 @@ static int bench_unix_multi(int n)
     enum { KIDS = 4, WARM = 5 };
     if (n <= 0 || n > MAX_SAMPLES)
         n = 100;
-    int sv[2], ack[2];
+    int sv[2], ack[2], go[KIDS][2];
     if (socket_pair(sv) != 0 || pipe(ack) != 0)
         return 1;
+    for (int i = 0; i < KIDS; i++) {
+        if (pipe(go[i]) != 0) {
+            close(sv[0]);
+            close(sv[1]);
+            return 1;
+        }
+    }
+    pid_t hog = fork();
+    if (hog == 0) {
+        close(sv[0]);
+        close(sv[1]);
+        close(ack[0]);
+        close(ack[1]);
+        for (int i = 0; i < KIDS; i++) {
+            close(go[i][0]);
+            close(go[i][1]);
+        }
+        for (;;)
+            sched_yield();
+    }
     pid_t kids[KIDS];
     for (int i = 0; i < KIDS; i++) {
         kids[i] = fork();
         if (kids[i] == 0) {
             close(sv[0]);
             close(ack[0]);
-            unsigned char b;
+            for (int j = 0; j < KIDS; j++) {
+                if (j == i) {
+                    close(go[j][1]);
+                } else {
+                    close(go[j][0]);
+                    close(go[j][1]);
+                }
+            }
+            unsigned char b, token;
             for (int j = 0; j < n + WARM; j++) {
                 if (read_full(sv[1], &b, 1) != 1)
                     _exit(53);
                 if (write_full(ack[1], &b, 1) != 1)
                     _exit(54);
+                if (read_full(go[i][0], &token, 1) != 1)
+                    _exit(56);
             }
             _exit(0);
         }
     }
     close(sv[1]);
     close(ack[1]);
-    unsigned char in[KIDS];
-    for (int i = 0; i < WARM; i++) {
+    for (int i = 0; i < KIDS; i++)
+        close(go[i][0]);
+    unsigned char in[KIDS], token = 1;
+    int rounds = n + WARM;
+    for (int i = 0; i < rounds; i++) {
+        usleep(1500);
+        uint64_t t0 = 0;
+        if (i >= WARM)
+            t0 = rdtsc();
         for (int k = 0; k < KIDS; k++) {
             unsigned char b = 0x6d;
             if (!write_exact(sv[0], &b, 1)) {
                 close(sv[0]);
                 close(ack[0]);
+                stop_hog(hog);
                 return 1;
             }
         }
         if (!read_exact(ack[0], in, KIDS)) {
             close(sv[0]);
             close(ack[0]);
+            stop_hog(hog);
             return 1;
         }
-    }
-    for (int i = 0; i < n; i++) {
-        uint64_t t0 = rdtsc();
+        if (i >= WARM)
+            samples[i - WARM] = rdtsc() - t0;
         for (int k = 0; k < KIDS; k++) {
-            unsigned char b = 0x6d;
-            if (!write_exact(sv[0], &b, 1)) {
+            if (write_exact(go[k][1], &token, 1) != 1) {
                 close(sv[0]);
                 close(ack[0]);
+                stop_hog(hog);
                 return 1;
             }
         }
-        if (!read_exact(ack[0], in, KIDS)) {
-            close(sv[0]);
-            close(ack[0]);
-            return 1;
-        }
-        samples[i] = rdtsc() - t0;
     }
     int ok = 1;
     for (int i = 0; i < KIDS; i++) {
@@ -491,18 +632,22 @@ static int bench_unix_multi(int n)
     }
     close(sv[0]);
     close(ack[0]);
+    for (int i = 0; i < KIDS; i++)
+        close(go[i][1]);
+    stop_hog(hog);
     if (!ok)
         return 1;
     qsort(samples, (size_t)n, sizeof(samples[0]), cmp_u64);
     uint64_t med = samples[n / 2];
     uint64_t p90 = samples[(n * 90) / 100 < n ? (n * 90) / 100 : n - 1];
     printf("IPCWAIT multi kind=unix n=%d median_us=%llu min_us=%llu max_us=%llu "
-           "p90_us=%llu\n",
+           "p90_us=%llu cpu_us=%llu\n",
            n,
            (unsigned long long)((double)med / tsc_per_us + 0.5),
            (unsigned long long)((double)samples[0] / tsc_per_us + 0.5),
            (unsigned long long)((double)samples[n - 1] / tsc_per_us + 0.5),
-           (unsigned long long)((double)p90 / tsc_per_us + 0.5));
+           (unsigned long long)((double)p90 / tsc_per_us + 0.5),
+           child_cpu_us());
     return 0;
 }
 
@@ -564,9 +709,10 @@ static int bench_unix_thr(int bytes)
     }
     if (us < 1.0)
         us = (double)(t1 - t0) / tsc_per_us;
-    printf("IPCWAIT thr kind=unix bytes=%d us=%llu mb_s=%.3f\n",
+    printf("IPCWAIT thr kind=unix bytes=%d us=%llu mb_s=%.3f cpu_us=%llu\n",
            bytes, (unsigned long long)(us + 0.5),
-           ((double)bytes / (1024.0 * 1024.0)) / (us / 1e6));
+           ((double)bytes / (1024.0 * 1024.0)) / (us / 1e6),
+           child_cpu_us());
     return 0;
 }
 
@@ -989,13 +1135,17 @@ int main(int argc, char **argv)
     }
     int n = argc > 2 ? atoi(argv[2]) : 0;
     if (strcmp(argv[1], "ptylat") == 0)
-        return bench_pty_lat(n);
+        return bench_pty_lat(n, 0);
+    if (strcmp(argv[1], "ptylatload") == 0)
+        return bench_pty_lat(n, 1);
     if (strcmp(argv[1], "ptymulti") == 0)
         return bench_pty_multi(n);
     if (strcmp(argv[1], "ptythr") == 0)
         return bench_pty_thr(n);
     if (strcmp(argv[1], "unixlat") == 0)
-        return bench_unix_lat(n);
+        return bench_unix_lat(n, 0);
+    if (strcmp(argv[1], "unixlatload") == 0)
+        return bench_unix_lat(n, 1);
     if (strcmp(argv[1], "unixmulti") == 0)
         return bench_unix_multi(n);
     if (strcmp(argv[1], "unixthr") == 0)

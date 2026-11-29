@@ -487,21 +487,58 @@ and returns `EINTR`.  `pty::arm_watches` / `unix_socket::arm_watches` extend
 `epoll_wait` to homogeneous PTY/AF_UNIX sets (at most 32 watches); mixed sets,
 `poll`/`select` and the `io_uring` completion wait still use the 2 ms timer.
 
-**Tests:** `make test-waitq` (new: kernel queue selftest plus real wake,
-multi-waiter, signal-cancel-and-reuse, write-before-read lost-wakeup, EOF,
-blocked-writer and blocked-accept checks on BIOS + UEFI); `make test-nativepty`,
-`make test-shelljobs`, `make test-procsys` and `make test-linux` were rerun.
-The earlier host prototype (`prototypes/rust-leverage/src/wait.rs`, 100
-waiters, FIFO/remove-middle/drop-queue under Miri) remains the model.
+**Tests:** `make test-waitq` **PASS** on BIOS + UEFI (kernel queue selftest,
+reader wake, four-reader wake, signal cancellation and reuse, write-before-read
+lost-wakeup, EOF, blocked socket/PTY writers, PTY multi-waiter and blocked
+`accept`); the committed transcript is
+`tests/waitq/results/waitq-gate.log` (`WAITQ-RESULT failures=0` on lines 82
+and 237, `IPCWAIT-RESULT PASS failures=0` on lines 118 and 273).
+`make test-shelljobs` **PASS** BIOS + UEFI (14 checks each).
+`make test-nativepty` BIOS **PASS** (24 checks); the UEFI probe also passed
+(20 `NATIVEPTY-OK`, `NATIVEPTY-RESULT PASS`) when rerun with
+`--boot-timeout 600`, because the test's default 120 s boot timeout is too
+short for this loaded TCG host.  Two broader gates are **not claimed**: under
+13 concurrent TCG guests, `make test-procsys` sat in its BIOS boot for
+>10 minutes without reaching the shell and was stopped, and `make test-linux`
+aborted in its serial echo handshake (`serial echo timeout after 'linux'
+(byte 0x6c)`) before running any probe.  Both are harness/host-load aborts,
+not probe assertion failures; focused Linux IPC re-runs are recorded in the
+same log set.  The earlier host prototype
+(`prototypes/rust-leverage/src/wait.rs`, 100 waiters,
+FIFO/remove-middle/drop-queue under Miri) remains the model.
 
 **Measured (same boot, QEMU/TCG, `bench-ipc-waitq`):** PTY and AF_UNIX 1-byte
 ping-pong and stream throughput against the historical single-slot
 `block_ticks(2)` path.  `IPC-WAITQ-RESULTS` below are the exact medians from
 `tests/perf/results/ipc-waitq-final/`.
 
-<!-- IPC-WAITQ-RESULTS -->
+| Workload (same boot, one binary) | Wait queue | Legacy single slot + 2 ms | Ratio |
+|---|---:|---:|---:|
+| PTY 1-byte ping-pong, median of two runs | 26 us | 28.5 us | parity |
+| PTY 4 MiB stream | 12.82 MiB/s | 3.22 MiB/s | **3.98x** |
+| AF_UNIX 1-byte ping-pong, median of two runs | 26.5 us | 26 us | parity |
+| AF_UNIX 4 MiB stream | 31.2 MiB/s | 38.1 MiB/s | 0.82x (no win) |
+| PTY 4 readers, one endpoint | **442 us** | 1,612 us | **3.65x lower** |
+| AF_UNIX 4 readers, one endpoint | **97 us** | 4,592 us | **47.3x lower** |
 
-**Impact:** latency (11.5x pipe precedent reproduced for PTY/AF_UNIX);
+The 4 MiB PTY stream is the one consistent throughput win (the 512 KiB
+earlier sample was 4.85 vs 1.81 MiB/s, 2.68x).  The AF_UNIX 4 MiB result is
+reported as a non-win: an earlier 512 KiB sample measured 10.0 vs 8.77 MiB/s
+and this one 31.2 vs 38.1 MiB/s; the host's TCG variance is larger than the
+difference.  Single-reader ping-pong is parity because the legacy path often
+gets a direct scalar wake or falls through the empty-run-queue fast path
+instead of waiting the full 2 ms; it is only the second-and-later waiter that
+pays the timer.  The 4-reader row forces each reader to block (1.5 ms settle
+plus a runnable background task) and is the direct measurement of the
+one-waiter limitation: `n=20`, medians of one boot, per-run minima were
+68 us/38 us (PTY waitq/legacy) and 36 us/162 us (AF_UNIX).  These are TCG
+same-boot ratios, not hardware numbers.  Raw logs:
+`tests/perf/results/ipc-waitq-final/serial.log` (idle/throughput) and
+`multi.log` (four readers).
+
+**Impact:** the one-waiter bound is gone, PTY stream throughput is 3.98x, the
+four-reader PTY case is 3.65x and AF_UNIX 47.3x lower latency; the separate
+pipe 11.5x result is unchanged and is not reused as a PTY number.
 **confidence:** high; **risk:** medium (lifetime/lock ordering, now fenced by
 the queue selftest and the wake/cancel gate); **effort:** implemented.
 

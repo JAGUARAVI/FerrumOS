@@ -396,7 +396,28 @@ then cancels its node, rechecks for `EINTR`, and returns. `waitmode pty` and
 `waitmode unix` select the historical single-slot + `block_ticks(2)` path in
 the same boot for the matched benchmark; the default is the queue.
 
-<!-- IPC-WAITQ-RESULTS -->
+Measured on QEMU TCG, one BIOS boot per table, the two modes alternating
+around the same static glibc probe (`tests/perf/ipc_waitq.c`):
+
+| Workload | Wait queue | Legacy single slot + 2 ms | Ratio |
+|---|---:|---:|---:|
+| PTY 1-byte ping-pong (two samples) | 26 us | 28.5 us | parity |
+| PTY 4 MiB stream | 12.82 MiB/s | 3.22 MiB/s | **3.98x** |
+| AF_UNIX 1-byte ping-pong (two samples) | 26.5 us | 26 us | parity |
+| AF_UNIX 4 MiB stream | 31.2 MiB/s | 38.1 MiB/s | 0.82x |
+| PTY four readers, one endpoint (n=20) | **442 us** | 1,612 us | **3.65x lower** |
+| AF_UNIX four readers, one endpoint (n=20) | **97 us** | 4,592 us | **47.3x lower** |
+
+The single-reader latency is parity, not a missing measurement: the legacy
+path often gets its one scalar wake directly, and when no other task is
+runnable `block_ticks` falls through the empty-run-queue fast path instead of
+sleeping for the full 2 ms.  The four-reader row forces every reader to block
+(1.5 ms settle plus a runnable background task) and is the direct measurement
+of the one-waiter limitation.  The AF_UNIX 4 MiB throughput is reported as a
+non-win; the host's TCG variance is larger than the difference (an earlier
+512 KiB sample measured 10.0 vs 8.77 MiB/s).  The 4 MiB PTY win reproduced
+(2.68x at 512 KiB, 3.98x at 4 MiB).  Raw logs and per-run detail:
+`tests/perf/results/ipc-waitq-final/`.
 
 `epoll_wait` is event-driven when every armed descriptor belongs to one
 supported subsystem (pipe, PTY or AF_UNIX, at most 32 watches): the arm helper

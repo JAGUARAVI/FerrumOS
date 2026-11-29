@@ -1,65 +1,49 @@
 # PTY / AF_UNIX wait-queue benchmark
 
-args: `{'runs': 3, 'lat': 300, 'thr': 524288, 'quick': False, 'tag': 'final', 'out': None, 'no_build': True, 'keep_work': False}`
+Kernel: `opt-waitq` (pinned intrusive wait queues).
+Host: QEMU 8.2.2, TCG, BIOS image, 1 vCPU, same boot per table; `waitmode`
+selects `waitq` or the historical single-waiter `block_ticks(2)` path around
+the identical static glibc probe.
 
-Both modes run in one boot on the same binary and image; `waitmode` selects the kernel path.
+## Idle single reader (two samples in one boot, medians)
 
-## pty: 1-byte ping-pong latency
+| Workload | waitq | legacy | ratio |
+|---|---:|---:|---:|
+| PTY 1-byte ping-pong | 26 us | 28.5 us | 0.91x |
+| PTY 4 MiB stream | 12.82 MiB/s | 3.22 MiB/s | **3.98x** |
+| AF_UNIX 1-byte ping-pong | 26.5 us | 26 us | 0.98x |
+| AF_UNIX 4 MiB stream | 31.2 MiB/s | 38.1 MiB/s | 0.82x |
 
-| mode | run | n | median us | min us | p90 us | max us |
-|---|---|---|---|---|---|---|
-| waitq | 0 | 300 | 37 | 21 | 232 | 23843 |
-| legacy | 0 | 300 | 43 | 22 | 533 | 25546 |
-| legacy | 1 | 300 | 39 | 21 | 92 | 8705 |
-| waitq | 1 | 300 | 38 | 21 | 113 | 24117 |
-| waitq | 2 | 300 | 41 | 22 | 170 | 14681 |
-| legacy | 2 | 300 | 38 | 21 | 105 | 9285 |
+The earlier 512 KiB sample measured PTY 4.85 vs 1.81 MiB/s (2.68x) and
+AF_UNIX 10.0 vs 8.77 MiB/s (1.14x).  AF_UNIX throughput is reported as
+parity/no-win: the host's TCG variance exceeds the difference.
 
-waitq across-run median: 38.0 us
+## Four readers on one endpoint (n=20, one boot)
 
-legacy across-run median: 39.0 us
+Each reader is forced to block before the writer sends (1.5 ms settle and a
+runnable background task); the writer sends one byte per reader and waits for
+four acks.
 
-## pty: throughput
+| Endpoint | waitq median | legacy median | ratio |
+|---|---:|---:|---:|
+| PTY | **442 us** | 1,612 us | 3.65x lower |
+| AF_UNIX | **97 us** | 4,592 us | 47.3x lower |
 
-| mode | run | us | MiB/s |
-|---|---|---|---|
-| waitq | 0 | 102000 | 4.902 |
-| legacy | 0 | 276000 | 1.812 |
-| legacy | 1 | 333000 | 1.502 |
-| waitq | 1 | 150000 | 3.333 |
-| waitq | 2 | 103000 | 4.854 |
-| legacy | 2 | 250000 | 2.000 |
+Per-run minima: PTY 68/38 us, AF_UNIX 36/162 us (waitq/legacy).  The medians
+are the one-waiter limitation: the scalar legacy slot wakes one reader and the
+others wait for the timer.
 
-waitq median: 4.854 MiB/s
+## Loaded single reader
 
-legacy median: 1.812 MiB/s
+A `sched_yield` hog does not make the single-reader case slower on either
+path; both direct-wake or fall through the empty-run-queue fast path.  This is
+recorded as a negative (no claim) in `loaded-lat.log`.
 
-## unix: 1-byte ping-pong latency
+## Files
 
-| mode | run | n | median us | min us | p90 us | max us |
-|---|---|---|---|---|---|---|
-| waitq | 0 | 300 | 36 | 19 | 190 | 12209 |
-| legacy | 0 | 300 | 31 | 18 | 73 | 10152 |
-| legacy | 1 | 300 | 35 | 19 | 487 | 24712 |
-| waitq | 1 | 300 | 35 | 19 | 208 | 25525 |
-| waitq | 2 | 300 | 36 | 19 | 585 | 32373 |
-| legacy | 2 | 300 | 34 | 19 | 133 | 29604 |
+* `serial.log` - the 33-command idle/throughput boot (two samples per mode).
+* `multi.log` - the four-reader boot.
+* `loaded-lat.log` - the background-hog single-reader boot.
 
-waitq across-run median: 36.0 us
-
-legacy across-run median: 34.0 us
-
-## unix: throughput
-
-| mode | run | us | MiB/s |
-|---|---|---|---|
-| waitq | 0 | 87000 | 5.747 |
-| legacy | 0 | 46000 | 10.870 |
-| legacy | 1 | 67000 | 7.463 |
-| waitq | 1 | 50000 | 10.000 |
-| waitq | 2 | 30000 | 16.667 |
-| legacy | 2 | 57000 | 8.772 |
-
-waitq median: 10.000 MiB/s
-
-legacy median: 8.772 MiB/s
+Raw serial logs are the source of record; `us` values use the guest TSC
+calibration and are indicative, while ratios are within one boot.

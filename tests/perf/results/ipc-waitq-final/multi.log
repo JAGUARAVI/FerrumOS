@@ -1,0 +1,167 @@
+FerrumOS QEMU test transcript
+image    : /tmp/opencode/opt-p2/multi4-run/disk.img
+mode     : bios
+qemu     : qemu-system-x86_64
+memory   : 1024 MiB
+cases    : /tmp/opencode/opt-p2/multi4-run/cases (9 entries)
+prompt   : (?m)^ferrum:.*[#$>] ?$
+
+### boot output
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fedf000 type=1
+  e820 base=0x003ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
+  paging: low identity map 0..8 GiB, pml4=0x1cbc000
+frame: dense DB 262111 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 942 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 942 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 31.576 GHz
+  usb: no xHCI controller
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 143 nodes, /tmp writable
+  initrd: 10813008 bytes from 3594920 embedded (LZ4, crc32c 0x74d2e5e4)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: e1000e at PCI 00:02.0 mac 52:54:00:12:34:56 link up
+  net: eth0 e1000e mac 52:54:00:12:34:56 link up
+  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net, eth0)
+  net: ipv6 link-local=fe80::5054:ff:fe12:3456 router=fe80::2 global=fec0::5054:ff:fe12:3456 slaac=yes
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebd5000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 1048576 sectors x 512 B (512 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (384 MiB, 94404 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 1840 ms
+
+
+  net: settings net.mode=dhcp (defaults) - bounded boot DHCP
+  net: boot DHCP (bounded 3000 ms)
+  net: boot DHCP-OK ip 10.0.2.15
+  net: boot DHCP gw 10.0.2.2
+  net: boot DHCP dns 10.0.2.3
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+
+### [1/9] waitmode pty waitq -> PASS
+waitmode pty waitq
+waitmode: pty=waitq unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [2/9] linux /disk/bin/ipcbench ptymulti 20 -> PASS
+linux /disk/bin/ipcbench ptymulti 20
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff6d03d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=20 median_us=442 min_us=68 max_us=5933 p90_us=3914 cpu_us=53000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [3/9] waitmode pty legacy -> PASS
+waitmode pty legacy
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [4/9] linux /disk/bin/ipcbench ptymulti 20 -> PASS
+linux /disk/bin/ipcbench ptymulti 20
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffcbcb4d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=20 median_us=1612 min_us=38 max_us=17705 p90_us=16202 cpu_us=51000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [5/9] waitmode unix waitq -> PASS
+waitmode unix waitq
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [6/9] linux /disk/bin/ipcbench unixmulti 20 -> PASS
+linux /disk/bin/ipcbench unixmulti 20
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffe6430d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=20 median_us=97 min_us=36 max_us=3783 p90_us=3528 cpu_us=41000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [7/9] waitmode unix legacy -> PASS
+waitmode unix legacy
+waitmode: pty=legacy unix=legacy blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [8/9] linux /disk/bin/ipcbench unixmulti 20 -> PASS
+linux /disk/bin/ipcbench unixmulti 20
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffffdec4d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=20 median_us=4592 min_us=162 max_us=17245 p90_us=17045 cpu_us=46000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [9/9] shutdown -> PASS (console closed (guest exited))
+shutdown
+powering off...
+
+
+### post-run screenshot skipped: QEMU already exited
+
+============================================================
+FerrumOS QEMU test summary
+============================================================
+  PASS line   1  waitmode pty waitq
+  PASS line   2  linux /disk/bin/ipcbench ptymulti 20
+  PASS line   3  waitmode pty legacy
+  PASS line   4  linux /disk/bin/ipcbench ptymulti 20
+  PASS line   5  waitmode unix waitq
+  PASS line   6  linux /disk/bin/ipcbench unixmulti 20
+  PASS line   7  waitmode unix legacy
+  PASS line   8  linux /disk/bin/ipcbench unixmulti 20
+  PASS line   9  shutdown
+         note: console closed (guest exited)
+------------------------------------------------------------
+  9 passed, 0 failed, 0 skipped
+  log: /tmp/opencode/opt-p2/multi4-run/serial.log
+  RESULT: PASS
+============================================================
+
+### qemu stderr
+qemu-system-x86_64: -serial unix:/tmp/opencode/opt-p2/ferrum-qemu-z2_drmrd/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/opencode/opt-p2/ferrum-qemu-z2_drmrd/serial.sock,server=on
