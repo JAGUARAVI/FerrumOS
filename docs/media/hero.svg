@@ -38,11 +38,11 @@
   </g>
   <g transform="translate(980 120)" opacity="0.95">
     <rect x="0" y="0" width="230" height="150" rx="14" fill="#0b1424" stroke="#2b4166"/>
-    <text x="18" y="30" font-family="monospace" font-size="12" fill="#6f86aa">ferrum:/# run /bin/larp</text>
-    <text x="18" y="54" font-family="monospace" font-size="11" fill="#8fb3ff">L A R P   R E P O R T   v0.1.3</text>
-    <text x="18" y="76" font-family="monospace" font-size="11" fill="#c7d5ee">kernel ....... FerrumOS 0.1.3 x86_64</text>
-    <text x="18" y="94" font-family="monospace" font-size="11" fill="#c7d5ee">ABI .......... v2 syscall</text>
-    <text x="18" y="112" font-family="monospace" font-size="11" fill="#c7d5ee">fabricated ... 0</text>
-    <text x="18" y="134" font-family="monospace" font-size="11" fill="#6fcf97">verdict ...... NOT A LARP</text>
+    <text x="18" y="30" font-family="monospace" font-size="12" fill="#6f86aa">ferrum:/# status</text>
+    <text x="18" y="54" font-family="monospace" font-size="11" fill="#8fb3ff">FERRUMOS / SYSTEM STATUS</text>
+    <text x="18" y="76" font-family="monospace" font-size="11" fill="#c7d5ee">os ...... FerrumOS 0.1.3 x86_64</text>
+    <text x="18" y="94" font-family="monospace" font-size="11" fill="#c7d5ee">abi ..... native v2 syscall</text>
+    <text x="18" y="112" font-family="monospace" font-size="11" fill="#c7d5ee">cpus .... 4 online</text>
+    <text x="18" y="134" font-family="monospace" font-size="11" fill="#6fcf97">source .. SYS_* syscalls</text>
   </g>
 </svg>

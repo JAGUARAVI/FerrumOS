@@ -10,10 +10,11 @@ Default output (build/release/<tag>/):
 
   ferrum-0.1.3-bios.img.xz
   ferrum-0.1.3-uefi.img.xz
-  ferrum-0.1.3-test-desktop.img.xz
-  ferrum-0.1.3-test-firefox-160.0.1.img.xz
-  ferrum-0.1.3-packages.tar.xz        (when --packages is supplied)
+  ferrum-0.1.3-test-desktop-firefox.img.xz
+  ferrum-0.1.3-packages.tar.xz
   ferrum-0.1.3-host-tools.tar.xz
+  ferrum-0.1.3-toolchain.tar.xz
+  ferrum-0.1.3-sdk.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
@@ -625,7 +626,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "VM.",
         "",
         "The repository is public for the first time with this release. The",
-        "README, media provenance, performance charts and `/bin/larp` are part of",
+        "README, media provenance, performance charts and `/bin/status` are part of",
         "the release, not an afterthought: a headline claim should have a gate,",
         "a log or a QMP capture behind it.",
         "",
@@ -668,8 +669,10 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "- **FerrumFS2 free/refcount/checksum fix** (`6be4deee`) and the Firefox",
         "  network-window gate: HTTP 200, 302 -> trusted HTTPS 200, rejected",
         "  certificate page, sandboxed e10s content.",
-        "- **`/bin/larp`**: a deterministic report of live kernel facts with a",
-        "  cyberpunk tone and `fabricated_metrics: 0`.  Gate: `make test-larp`.",
+        "- **`/bin/status`**: a live system status report (identity, uptime,",
+        "  memory/storage, network/DHCP, session and privilege, busiest tasks",
+        "  and buffered audit events) with ANSI colour and `--json`/`--short`/",
+        "  `--check` forms.  Gate: `make test-status`.",
         "- **Public-repo media**: `docs/MEDIA.md` records the run and command for",
         "  every image; `tools/perf_chart.py` regenerates the performance SVGs",
         "  from `docs/media/perf/perf-data.csv`.",

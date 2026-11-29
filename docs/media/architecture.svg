@@ -178,8 +178,8 @@
     <text x="902" y="284">make test-dm</text><text x="1100" y="284" fill="#6f86aa">QMP</text>
     <text x="902" y="305">make test-gnome</text><text x="1100" y="305" fill="#6f86aa">KVM</text>
     <text x="902" y="326">make test-firefox-window</text><text x="1100" y="326" fill="#6f86aa">QMP</text>
-    <text x="902" y="347">make test-browser-external</text><text x="1100" y="347" fill="#6f86aa">live</text>
-    <text x="902" y="368">make test-larp</text><text x="1100" y="368" fill="#6f86aa">live</text>
+    <text x="902" y="347">make test-browser-external</text><text x="1100" y="347" fill="#6f86aa">sys</text>
+    <text x="902" y="368">make test-status</text><text x="1100" y="368" fill="#6f86aa">sys</text>
     <text x="902" y="389">docs/MEDIA.md</text><text x="1100" y="389" fill="#6f86aa">media</text>
   </g>
   <line x1="902" y1="410" x2="1142" y2="410" stroke="#28405f"/>

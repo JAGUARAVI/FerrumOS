@@ -25,33 +25,31 @@ produced them, and the non-claim.
 | `x11-session.png` | QMP capture | `docs/screenshot-dm-x11.png` (committed 2026-11-28) | `make test-dm-x11`; X11 colour client inside the opt-in DM X11 session | `05536a6a…` | An X11 client in the greeter-launched Xwayland session. The checkerboard is the parent compositor background; not an Xorg desktop. |
 | `sway-gtk-session.png` | QMP capture | `/tmp/ferrum-sddm/build/sddm-sway.png` | `test-dm-sddm` session chooser → Sway/GTK session, QMP scanout 2026-11-28 | `7ebd132f…` | A real GTK3 client in the Sway/GTK session package. The checkerboard is the parent compositor background; this is a session proof, not a configured Sway desktop with a bar/dotfiles. |
 | `tiling-browser.png` | QMP capture | `build/wayland-tiling-browser-tile.png` (main build, 2026-11-27) | `make test-wayland-tiling`; `about:ferrum` in a tiled browser client | `a3453479…` | The native `--tiling` M1 compositor: master/stack, gaps, borders and a real browser tile. **Not Hyprland/Sway.** |
-| `larp-console.png` | QMP capture | `docs/media/larp-console.png` (QMP framebuffer) | `make test-larp` with `LARP_CAPTURE`, BIOS, 2026-11-29 | `8c355939…` | The honest LARP report on the FerrumOS framebuffer console. Live facts from the kernel. |
+| `system-status.png` | QMP capture | `docs/media/system-status.png` (QMP framebuffer) | `python3 tests/status/status_test.py --capture docs/media/system-status.png`, BIOS, 2026-11-29 | `414d6ccf…` | The live `/bin/status` report with ANSI colour: identity, usage, network, session/audit and health. Diagnostic, not a benchmark. |
 | `perf/perf-abi-entry.svg` | Generated chart | `media/perf/perf-data.csv` rows `abi_entry` | `python3 tools/perf_chart.py`; data from `docs/PERFORMANCE.md` §3.3 and `tests/perf/results/fast-opt/` | `7401a009…` | TCG cycles/call in one boot. Not wall-clock, not physical hardware. |
 | `perf/perf-vdso.svg` | Generated chart | CSV rows `vdso` | same | `bf960c8f…` | vDSO page read vs trapped syscall/ Linux syscall. Log scale. |
 | `perf/perf-ffs2.svg` | Generated chart | CSV rows `ffs2` | same; source `tests/perf/results/ffs2-commit-ab-*` | `3f683bef…` | FFS2 baseline vs batched COW commit. Log scale. |
 | `perf/perf-pipe.svg` | Generated chart | CSV rows `pipe` | same; source `tests/perf/results/pipe-waitq-final` | `98442f39…` | Pipe wait queue vs 2 ms polling. Same workload/fixture. |
-| `hero.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree; no external assets | `9fb0d22d…` | Brand banner. The terminal excerpt is an illustration of `/bin/larp`; the real report is in `larp-console.png` and the test log. |
-| `architecture.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree | `b95a28a5…` | A component map, not a screenshot. Claims in it are owned by the linked docs. |
+| `hero.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree; no external assets | `aaaff8f4…` | Brand banner. The terminal excerpt is an illustration of `/bin/status`; the real report is in `system-status.png` and the test log. |
+| `architecture.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree | `49f6b0b6…` | A component map, not a screenshot. Claims in it are owned by the linked docs. |
 
 `media/perf/perf-data.csv` is the source of record for every chart value;
 each row cites `docs/PERFORMANCE.md` and the result directory. The chart
 generator refuses to claim a measurement it cannot find in that CSV and can
 verify its output with `python3 tools/perf_chart.py --check`.
 
-## What is deliberately absent
+## Known gaps in this release
 
-- **No Hyprland screenshot.** Hyprland/Aquamarine needs GBM/EGL/dmabuf and
-  DRM paths the current compositor does not implement. A Hyprland window on a
-  host Linux desktop is not a FerrumOS capture.
-- **No YouTube screenshot.** Firefox has not rendered YouTube. The external
-  HTTPS proof is the native browser on example.com/Wikipedia; the Firefox
-  proof is a loopback HTTP/HTTPS fixture with exact request/TLS logs.
-- **No stock desktop wallpaper.** The Nocturne wallpaper is drawn by
-  `user/desktop` in the guest; the GNOME capture shows the parent compositor’s
-  checkerboard because a nested compositor has no output of its own.
-- **No "screenshot" made from a mock framebuffer.** QMP frames are the only
-  source for UI captures; serial transcripts are the source for console
-  screenshots such as `larp-console.png`.
+- Hyprland is not captured: Aquamarine needs GBM/EGL/dmabuf and DRM paths
+  the current compositor does not implement.
+- Firefox has not rendered YouTube; the external HTTPS proof is the native
+  browser on example.com/Wikipedia, and the Firefox proof is a loopback
+  HTTP/HTTPS fixture with request/TLS logs.
+- The GNOME capture shows the parent compositor’s checkerboard because a
+  nested compositor has no output of its own; the Nocturne wallpaper is drawn
+  by `user/desktop` in the guest.
+- QMP frames are the source for UI captures; serial transcripts are the
+  source for console screenshots such as `system-status.png`.
 
 ## Reproducing a capture
 

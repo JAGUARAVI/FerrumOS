@@ -4,7 +4,7 @@ FerrumOS uses release tags for public drops. This file is a short index; the
 authoritative evidence and boundaries are in the owning document and the
 `RELEASE-NOTES.md` attached to each release.
 
-## 0.1.3 — first public alpha (2026-11-28)
+## 0.1.3 — first public alpha (2026-11-29)
 
 - Repository made public; README, media gallery, architecture diagram,
   provenance table and performance charts added.
@@ -16,8 +16,10 @@ authoritative evidence and boundaries are in the owning document and the
   runtime, `ferrum-cc`/`ferrum-c++` and TLS-aware linking.
 - FerrumFS2 free/refcount/checksum fix and the Firefox network-window gate
   (HTTP → trusted HTTPS → rejected certificate; sandboxed e10s content).
-- `/bin/larp`: a deterministic report of live kernel facts with a cyberpunk
-  tone and zero fabricated metrics; gated by `make test-larp`.
+- `/bin/status`: one live report for identity, uptime, memory/storage,
+  network/DHCP, session/privilege, busiest tasks and recent audit events,
+  with ANSI colour and `--json`/`--short`/`--check`; gated by
+  `make test-status`.
 - Mesa virgl 3D UAPI: 3D feature capset, context creation and submit path
   (`make test-virgl`, renderer `virgl`).
 - ENOSYS/procfs/sysfs audit completion, open-file-description `ftruncate`/

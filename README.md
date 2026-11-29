@@ -24,9 +24,9 @@ libc in the kernel or third-party kernel crate. QEMU is the test machine; real
 x86_64 hardware is the target. This alpha makes no physical-hardware claim
 beyond the validated firmware paths.
 
-> **The 0.1.3 rule:** every headline claim below links to a test target, a
-> committed log, a QMP capture or a raw measurement. If we could not run it,
-> we say so. There is a whole section about this: [Is this a LARP?](#is-this-a-larp)
+> **The 0.1.3 rule:** where a claim can be tested, it names the gate, log,
+> QMP capture or raw measurement behind it. Where it cannot, the limitation
+> is stated. The method is described in [Claims and evidence](#claims-and-evidence).
 
 ---
 
@@ -69,8 +69,8 @@ from-scratch path honest:
 | **GNOME Shell 46 / Mutter 46.2**, nested on the FerrumOS `wl_shm` compositor through Xwayland. QMP-evidenced pixels; a partial nested-session milestone, not a GNOME desktop product. | **A real article over HTTPS.** `https://en.wikipedia.org/wiki/Ferrum` in the in-tree browser. Layout is a bounded subset; the bytes and title are real. |
 | ![Sway and GTK session](docs/media/sway-gtk-session.png) | ![X11 session](docs/media/x11-session.png) |
 | **Sway 1.9 + GTK3 session** launched through the SDDM-class chooser. The checkerboard is the parent compositor background; this is a real session proof, not a configured Sway desktop with a bar and dotfiles. | **X11/Xwayland session** launched from the greeter. A real X11 client and teardown; not an Xorg desktop or full portal stack. |
-| ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS LARP report](docs/media/larp-console.png) |
-| **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/larp`.** A deterministic report of live kernel facts with a cyberpunk tone and zero fabricated metrics. Run it yourself. |
+| ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS system status](docs/media/system-status.png) |
+| **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/status`.** One live report for identity, memory/storage pressure, network/DHCP, sessions and privilege, busiest tasks and recent audit events, with ANSI colour and `--json`/`--short`/`--check`. |
 
 More captures, including the Firefox local-page proof and the raw QMP frames
 behind the GNOME and Firefox gates, are linked from
@@ -102,6 +102,7 @@ contract.
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
 | Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
 | Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
+| System status | `/bin/status`: live identity, uptime, memory/storage pressure, network/DHCP, sessions/privilege, runnable/zombie tasks, busiest tasks and credential/session audit events; ANSI plus `--short`/`--json`/`--check` | **Implemented** | `make test-status`, [USERLAND.md](docs/USERLAND.md) |
 | Packages / services | `.fpkg` v1 local packages, repository index, transactions and rollback; `svcd`/`svc`; native D-Bus broker + logind; display manager | **Bounded** | `make test-pkg`, `make test-pkg-repo`, `make test-dbus-full`, [PACKAGING.md](docs/PACKAGING.md) |
 | Toolchain | Native C/C++/Rust SDK; in-guest TinyCC; Clang/LLVM 18, GNU binutils, GCC 13.3.0 PIE front ends, Python 3.12, Node 18, rustc 1.100; musl + libc++ runtime | **Implemented / Bounded** | `make test-sdk-full`, `make test-toolchain`, [TOOLCHAIN.md](docs/TOOLCHAIN.md) |
 | Security | DAC + ACLs, capabilities, Argon2id shadow, PAM ABI, seccomp, W^X, SMEP/SMAP, ABI gates, Linux ASLR M1 | **Bounded** | `make test-security`, `make test-auth`, [SECURITY.md](docs/SECURITY.md) |
@@ -175,7 +176,7 @@ Useful first commands:
 
 ```text
 ferrum:/# uname
-ferrum:/# larp
+ferrum:/# status
 ferrum:/# ls /disk
 ferrum:/# run /bin/browser about:ferrum
 ferrum:/# run /bin/browser https://example.com/
@@ -197,31 +198,38 @@ make test-toolchain      # Clang/LLVM, Python, Node, Rust, GNU binutils in-guest
 
 See [TOOLCHAIN.md](docs/TOOLCHAIN.md) for the native target at
 `0x10000400000`, the SDK linker scripts, the musl/libc++ runtime and the exact
-limitations (no in-guest GCC `cc1`/`cc1plus`, no `dlopen` in the musl runtime).
+limitations (the GCC 13.3 PIE front ends are present but the full toolchain KVM gate is pending; no `dlopen` in the musl runtime).
 
 ---
 
 ## A short tour
 
 ```text
-ferrum:/# larp
-  ______                     __  ____  _____
- / ____/__  ______________  / |/ / / / __/
-/ /_  / _ \/ ___/ ___/ __ \/    / /_/ /\ \
-/ __/ /  __/ /  / /  / / / / /|  / __  /___/
-/_/    \___/_/  /_/  /_/ /_/_/ |_/_/ /_//____/
-        F E R R U M O S   L A R P   R E P O R T   v0.1.3
-
-  kernel ............... FerrumOS 0.1.3 x86_64
-  native ABI ........... v2 syscall (v1 int 0x80 legacy)
-  ...
-  fabricated metrics ... 0 (every value above came from a syscall)
-  verdict .............. CERTIFIED NON-LARP: no imaginary benchmarks
+ferrum:/# status
+  FERRUMOS STATUS  v0.1.3
+  ------------------------------------------------------------
+[ok]   identity   FerrumOS 0.1.3 x86_64  |  native ABI v2  |  1 CPU
+[ok]   uptime     00:00:02 (2 s)  |  4 tasks  |  3 runnable
+[ok]   memory     1023 MiB total  |  929 MiB free  |  9% used
+[ok]   storage    /disk 369 MiB free of 384 MiB (96% free)
+[ok]   mounts     / memfs rw | /dev devtmpfs rw | /disk ferrumfs2 rw 369/384 MiB | /esp fat32 ro 50/62 MiB
+[ok]   network    up  |  10.0.2.15/24  |  gw 10.0.2.2  |  dhcp 86400 s  |  rx 4 tx 6
+[note] session    none (serial recovery console)
+[note] privilege  uid=0 euid=0 gid=0 egid=0 groups=0  |  root
+[ok]   processes  4 total  |  0 zombies  |  busiest: idle0(229 ticks), ksh(48 ticks), netd(22 ticks)
+[ok]   activity   1 event buffered  |  recent: cred-attach(pid 3 uid 0)
+[ok]   health     all checks passed  |  2 notes
 ```
 
-The sample above is abridged; run `/bin/larp` in the guest for the live
-uptime, CPU, RAM, session and mount values. `--json` emits the same facts as
-one canonical line for scripts and the `make test-larp` gate.
+This is an unedited BIOS capture from `make test-status` on 2026-11-29;
+live values vary. `status` is a diagnostic, not a benchmark: every value is
+read at run time through a native syscall, and `--json` emits one canonical
+line for scripts and the `make test-status` gate. ANSI colour is on by
+default; `--no-color` is the serial-test form.
+
+Run `/bin/status` in the guest for the live values. `--short` prints one
+line, `--json` emits one canonical line for scripts, and `--check` exits
+non-zero when a warning or a failed read is present.
 
 ```text
 ferrum:/# ls /disk
@@ -317,8 +325,7 @@ There is no Hyprland screenshot in this repository, and that is deliberate.
 Hyprland/Aquamarine needs GBM, EGL/GLES, linux-dmabuf and DRM paths that the
 current `wl_shm` compositor does not implement. A staged Hyprland closure and
 a host-side config experiment exist, but they are **not** a FerrumOS session.
-Publishing a host screenshot as "Hyprland on FerrumOS" would be the exact kind
-of LARP this release is trying to avoid.
+Publishing a host screenshot as "Hyprland on FerrumOS" would be dishonest.
 
 The native `--tiling` capture above is the honest stand-in: gaps, borders,
 master/stack and a real browser tile, implemented in this tree.
@@ -388,12 +395,11 @@ SVG/JPEG/GIF/WebP image support in the in-tree engine.
 Evidence: [BROWSER.md](docs/BROWSER.md),
 [tests/browser/evidence-2026-11-27](tests/browser/evidence-2026-11-27/).
 
-### Why no YouTube image?
+### YouTube has not been tested
 
-Because we have not loaded YouTube. A screenshot of a browser chrome with a
-YouTube URL pasted over a blank or unrelated page would be fabrication. The
-real external HTTPS proof is example.com (and Wikipedia); the Firefox proof is
-a loopback fixture with a tested TLS path. That is the honest state of 0.1.3.
+The external HTTPS proof is example.com and Wikipedia; the Firefox network
+proof is a loopback HTTP→HTTPS fixture. No YouTube capture or playback claim
+is made for 0.1.3.
 
 ---
 
@@ -478,42 +484,53 @@ sampling rules and the saved result directories.
 
 ---
 
-## Is this a LARP?
+## Claims and evidence
 
-"LARP" (live-action role-play) is the internet's word for a project that
-performs competence with screenshots instead of shipping behavior. Fair
-question. So we built a command for it.
+An operating-system release is a set of falsifiable claims. We try to state
+each claim with the smallest experiment that can fail, then publish the exact
+command and the raw result. Screenshots are useful, but they are not evidence
+of a syscall path, a filesystem invariant or a TLS handshake.
 
-`/bin/larp` prints a deterministic report from **live kernel facts**:
-`SYS_UNAME`, `SYS_INFO`, `SYS_MOUNTS`, `SYS_SESSION` and the task table. The
-tone is cyberpunk; the numbers are not invented. Same boot, same facts; only
-uptime advances. `--json` emits a canonical one-line report for automation.
+The evidence has four tiers:
 
-```text
-ferrum:/# run /bin/larp
-  ============================================================
-    F E R R U M O S   ::   L A R P   R E P O R T   v0.1.3
-  ============================================================
-    locally sourced facts, zero imaginary benchmarks
-  ------------------------------------------------------------
-  threat model ......... adversarial, but fictional
-  kernel ............... FerrumOS 0.1.3 x86_64
-  native ABI ........... v2 syscall (v1 int 0x80 legacy)
-  uptime ............... 0:00:03 (3 s)
-  silicon .............. 1 CPUs, 1823 MiB RAM, 929 MiB free
-  tasks ................ 4 alive (posers: 0)
-  session .............. none (recovery console; kernel is still real)
-  mounts ............... / memfs ro | /dev devtmpfs rw | /disk ferrumfs2 rw
-  evidence ............. make test | make test-larp
-                         docs/MEDIA.md | docs/PERFORMANCE.md
-  fabricated metrics ... 0 (every value above came from a syscall)
-  vibe ................. cyberpunk, but reproducible
-  verdict .............. CERTIFIED NON-LARP: no imaginary benchmarks
-```
+1. **Source and build guards** — ELF shape, ABI tables, linker bounds,
+   image-layout checks (`make verify`, `make test-browser-native-abi`).
+2. **Serial gates** — boot, shell, VFS, drivers and Linux-ABI probes on both
+   BIOS and UEFI (`make test`, `make test-linux`, `make test-fs`, ...).
+3. **Pixel/input gates** — real QMP frames and injected keyboard/pointer
+   events for the desktop, display manager, browser and Firefox
+   (`make test-desktop`, `make test-dm`, `make test-browser`, ...).
+4. **Measurements** — matched native-vs-Linux ABI, vDSO, batching, pipe and
+   FFS2 benchmarks, with raw result directories and a chart generator
+   (`docs/PERFORMANCE.md`, `docs/media/perf/`).
 
-The gate is `make test-larp`: it boots BIOS and UEFI, checks the version, ABI,
-mount list, JSON schema and `fabricated_metrics: 0`, and fails if the report
-claims a release the kernel does not report.
+`/bin/status` is a convenience for bug reports, not a substitute for the
+gates. It exists because the usual first ten minutes on Linux are spent
+running `uptime`, `free`, `df`, `ip`, `ps`, `whoami` and `journalctl`
+separately; one native command keeps those readings consistent. One call
+prints identity and uptime, memory and storage pressure,
+network/DHCP state and packet counters, the session and privilege, runnable
+and zombie tasks with the busiest tasks, recent credential/session audit
+events, and derived warnings. It reads `SYS_UNAME`, `SYS_INFO`, `SYS_CRED`,
+`SYS_SESSION`, `SYS_MOUNTS`, `SYS_NETCTL`, `SYS_NETINFO`, `SYS_PS` and
+`SYS_AUDIT` at run time; nothing is sampled from a host. `--short` is one
+line, `--json` is canonical, and `--check` exits non-zero on warnings or a
+failed read. The gate is `make test-status`: it boots both firmware paths,
+checks the 0.1.3 version, ABI line, live sections and JSON schema, and fails
+if the kernel and userspace disagree about the release.
+
+### Known limits in this alpha
+
+- Hyprland does not run on the native compositor yet, so there is no
+  Hyprland screenshot.
+- Firefox has not rendered YouTube; the external HTTPS proof uses
+  example.com and Wikipedia.
+- The GNOME Shell 46 session is nested and partial; it is not a GNOME OS
+  install.
+- Performance figures are QEMU TCG measurements from this host. Physical
+  hardware is the target, not a validated claim.
+- Charts are generated from the committed CSV data; `perf_chart.py --check`
+  fails if a chart drifts from it.
 
 ### The evidence contract
 
@@ -529,18 +546,6 @@ claims a release the kernel does not report.
 | Compilers run in-guest | `make test-sdk-full`, `make test-toolchain` |
 | Performance numbers | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [raw CSV](docs/media/perf/perf-data.csv), `tests/perf/results/` |
 | Media is real | [docs/MEDIA.md](docs/MEDIA.md) names the run and command for every image |
-
-### What we refuse to fake
-
-- **No Hyprland screenshot.** It does not run on this compositor yet.
-- **No YouTube screenshot.** Firefox has not rendered YouTube; the external
-  HTTPS proof is example.com/Wikipedia.
-- **No "GNOME desktop" product claim.** A nested Shell 46 session is not a
-  GNOME OS install.
-- **No synthetic benchmark bars.** Every chart row cites a raw result
-  directory; the chart generator has a `--check` mode.
-- **No "hardware ready" badge.** QEMU validated; physical hardware is the
-  target, not a claim.
 
 ---
 
@@ -633,7 +638,7 @@ FerrumOS is an alpha and the maintainers are strict about evidence:
 
 Bug reports are most useful with the exact command, firmware path, QEMU
 version, serial log and whether the host had KVM. Please include the output of
-`run /bin/larp --json` — it is the shortest honest system snapshot we have.
+`run /bin/status --json` — it is the shortest machine-readable system snapshot we have.
 
 ---
 
