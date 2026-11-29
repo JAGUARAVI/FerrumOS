@@ -9,11 +9,12 @@
 //! `mount_setattr` changes the policy bits the VFS really enforces.
 //!
 //! No heap object is allocated: the handle table is a fixed 16-entry array and
-//! the descriptor itself carries the handle id.
+//! the descriptor itself carries the handle id.  The array lives inside the
+//! lock that serialises it, so this module contains no `unsafe`.
+#![deny(unsafe_code)]
 
 use crate::mount;
-use crate::sync::IrqSpinLock;
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::IrqLock;
 
 /// File-description kind owned by this module.  The fdtable release path
 /// calls [`release`] for it.
@@ -39,31 +40,26 @@ const EMPTY: Handle = Handle {
     generation: 0,
 };
 
-static LOCK: IrqSpinLock = IrqSpinLock::new();
-static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
-static mut HANDLES: [Handle; MAX_HANDLES] = [EMPTY; MAX_HANDLES];
+static HANDLES: IrqLock<[Handle; MAX_HANDLES]> = IrqLock::new([EMPTY; MAX_HANDLES]);
 
 /// Pin one live mount and return a handle id.  `None` means the handle table
 /// is full (Linux would return ENOMEM/EMFILE for its inode allocation).
 pub fn open(mount_id: u8) -> Option<u16> {
     let generation = mount::generation(mount_id)?;
-    let _g = LOCK.lock();
-    unsafe {
-        for (i, h) in HANDLES.iter_mut().enumerate() {
-            if h.used {
-                continue;
-            }
-            let mut g = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-            if g == 0 {
-                g = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-            }
-            *h = Handle {
-                used: true,
-                mount: mount_id,
-                generation,
-            };
-            return Some(i as u16);
+    let mut handles = HANDLES.lock();
+    for (i, h) in handles.iter_mut().enumerate() {
+        if h.used {
+            continue;
         }
+        // The handle's generation is the *mount's* generation: that is the
+        // identity `mount_of` re-validates.  (The old `NEXT_GENERATION`
+        // increment here was dead: its value was never stored.)
+        *h = Handle {
+            used: true,
+            mount: mount_id,
+            generation,
+        };
+        return Some(i as u16);
     }
     None
 }
@@ -71,17 +67,14 @@ pub fn open(mount_id: u8) -> Option<u16> {
 pub fn release(id: u16) {
     let mut detached = None;
     {
-        let _g = LOCK.lock();
-        unsafe {
-            if let Some(h) = HANDLES.get_mut(id as usize) {
-                if h.used {
-                    if mount::is_detached(h.mount)
-                        && mount::generation(h.mount) == Some(h.generation)
-                    {
-                        detached = Some(h.mount);
-                    }
-                    *h = EMPTY;
+        let mut handles = HANDLES.lock();
+        if let Some(h) = handles.get_mut(id as usize) {
+            if h.used {
+                if mount::is_detached(h.mount) && mount::generation(h.mount) == Some(h.generation)
+                {
+                    detached = Some(h.mount);
                 }
+                *h = EMPTY;
             }
         }
     }
@@ -97,18 +90,16 @@ pub fn release(id: u16) {
 /// was opened reports `ENOENT`, matching a detached mount whose superblock
 /// went away.
 pub fn mount_of(id: u16) -> Result<u8, i64> {
-    let _g = LOCK.lock();
-    unsafe {
-        let Some(h) = HANDLES.get(id as usize) else {
-            return Err(EBADF);
-        };
-        if !h.used {
-            return Err(EBADF);
-        }
-        match mount::generation(h.mount) {
-            Some(g) if g == h.generation => Ok(h.mount),
-            _ => Err(ENOENT),
-        }
+    let handles = HANDLES.lock();
+    let Some(h) = handles.get(id as usize) else {
+        return Err(EBADF);
+    };
+    if !h.used {
+        return Err(EBADF);
+    }
+    match mount::generation(h.mount) {
+        Some(g) if g == h.generation => Ok(h.mount),
+        _ => Err(ENOENT),
     }
 }
 

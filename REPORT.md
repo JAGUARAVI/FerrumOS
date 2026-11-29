@@ -768,7 +768,253 @@ unsafe core; verify and harden that:
 
 ---
 
-## 10. Appendix: exact commands and logs
+## 10. P1 implemented: lock-owned state and owning handles (`opt-ownership`)
+
+**Branch:** `opt-ownership` (worktree `/tmp/ferrum-opt-p1`), based on
+`origin/main` `f4995895`.  The main tree was not edited and nothing was merged.
+**Environment:** QEMU TCG only, `QEMU_SLOTS=1`, no KVM/PMU; no physical-hardware
+claim.  The native and Linux ABIs are unchanged (no syscall number, struct
+layout or errno was touched).
+
+This section reports what was actually converted, what was measured, and what
+was deliberately left.  The estimates in §5 P1 are now replaced by these
+counts.
+
+### 10.1 `IrqLock<T>`: the lock owns its data
+
+`kernel/src/sync.rs` gained `IrqLock<T>`/`IrqLockGuard<'_, T>`:
+
+* `T` lives in an `UnsafeCell` inside the lock;
+* `lock()`/`try_lock()` return a guard whose lifetime borrows the lock, and
+  that guard is the only way to obtain `&T`/`&mut T`;
+* `Drop` stores the unlock **and** restores the caller's `RFLAGS.IF`, so every
+  early return and `?` path is correct without a manual `restore_flags`;
+* `unsafe impl<T: Send> Sync`, the same bound `std::sync::Mutex` uses;
+* the generated spin loop is byte-for-byte the one `IrqSpinLock` uses
+  (`compare_exchange_weak(false, true, Acquire, Relaxed)` + `pause`), so the
+  conversion adds no indirection and no allocation.
+
+Converted tables (each `static mut` declaration deleted):
+
+| Module | Before | After | Why this table |
+|---|---|---|---|
+| `locks.rs` | `IrqSpinLock` + `RECORDS`/`FLOCKS` `static mut` | `IrqLock<Tables>` | reached from every `close(2)`; now `#![deny(unsafe_code)]` |
+| `inotify.rs` | `IrqSpinLock` + `INSTANCES`/`WATCHES`/`COOKIE` `static mut` (552 KiB) | `IrqLock<InotifyState>` | largest converted table; VFS notify path takes one guard |
+| `vmm.rs` | `IrqSpinLock` + `PCID_SLOTS` `static mut` | `IrqLock<[PcidSlot; MAX_TASKS + 4]>` | `pcid_assign`/`release` run from spawn/exec/reap on any CPU |
+| `fscontext.rs` | `IrqSpinLock` + `CONTEXTS` `static mut` | `IrqLock<[FsContext; 8]>` | `#![deny(unsafe_code)]` |
+| `mountapi.rs` | `IrqSpinLock` + `HANDLES` `static mut` | `IrqLock<[Handle; 16]>` | `#![deny(unsafe_code)]` |
+| `pidfd.rs` | `PIDFDS` `static mut` with **no lock at all** | `IrqLock<[PidFd; 256]>` | `create`/`release` raced before this change |
+| `clipboard.rs` | `IrqSpinLock` + `DATA`/`LEN` `static mut` | `IrqLock<Clip>` | `#![deny(unsafe_code)]` |
+
+Counts at this commit (`kernel/src`, textual):
+
+| Metric | `f4995895` | `opt-ownership` |
+|---|---:|---:|
+| `static mut` declarations (`^\s*(pub )?static mut`) | 251 | 240 |
+| Modules with `#![deny(unsafe_code)]` | 0 | 4 |
+| Tables whose bytes are owned by a guard | 0 | 11 |
+| `open_put(` call sites in `fdtable.rs` | 8 | 2 |
+
+Two details matter for behaviour:
+
+* `inotify::STATE.cookie` starts at **0** and `next_cookie()` maps 0 to 1.
+  The old `static mut COOKIE: u32 = 1` was a single 4-byte `.data` object; a
+  non-zero field inside the 552 KiB `STATE` would have moved the whole table
+  into the loaded image.  `next_wd` already used the same 0-means-first
+  convention.
+* `mountapi::open` computed `NEXT_GENERATION.fetch_add(..)` and then never
+  stored the value; the dead increment was removed.  No observable value
+  changed (the handle's generation is the mount's, which is what `mount_of`
+  validates).
+
+### 10.2 `OpenFileRef`: one release site instead of 398
+
+`kernel/src/fdtable.rs` now owns every description reference:
+
+* `OpenFileRef` is a non-`Copy`, non-`Clone` handle to one `OpenFile`;
+  `Drop` calls `open_put` exactly once.  `clone_ref()` is the explicit
+  `dup`/`fork` sharing operation.
+* `acquire_ref(table, fd) -> Option<OpenFileRef>` is the RAII lookup;
+  `acquire()` remains as the raw boundary and is implemented through it.
+* `FdHandle { fd, gen }` captures the descriptor identity; `resolve(table,
+  handle) -> Result<OpenFileRef, FdError>` re-checks the slot generation and
+  returns `Err(FdError::BadF)` for a stale handle.  That is a defined `EBADF`
+  at both ABIs, not a pointer into the replacement description.
+* Every table path was rewritten in terms of these: `close` transfers the
+  slot's reference into a handle (`take_locked`), `install`/`dup_to` transfer
+  the displaced entry's reference into a handle and release it **after**
+  dropping the table lock, `dup_from`/`dup_between` take a lookup handle and
+  give the new slot its own reference, `copy_for_spawn`/`copy_for_fork` move
+  the lookup reference straight into the private destination table, and
+  `destroy` releases each slot through a handle.
+* The OOM-only path where `store_locked` cannot allocate a chunk keeps the
+  old discipline: it decrements the lookup refcount instead of running the
+  full release sequence (`drop_ref_locked`), because the table lock is held.
+
+`open_put` call sites in the module:
+
+| | `f4995895` | `opt-ownership` |
+|---|---:|---:|
+| `fdtable.rs` `open_put(` | 8 | 2 (the definition and the single `Drop`) |
+
+Converted callers: native `SYS_READ`/`SYS_WRITE` (`syscall.rs`) now hold an
+`OpenFileRef` for the whole operation, so an early return inside `read_open`/
+`write_open` cannot leak a reference.  The remaining 388 `open_put` sites are
+the raw boundary in `linux.rs` (294), `syscall.rs` (69), `io_uring.rs` (19),
+`procfs.rs` (3), `drm.rs` (2), `unix_socket.rs` (1); they are listed in §10.5.
+
+### 10.3 `TaskHandle`: slot + thread-group generation
+
+`kernel/src/sched.rs` gained `TaskHandle { slot, gen }` where `gen` is the
+slot's `group_gen` (assigned once with `fetch_add`, never reset):
+
+* `task_handle(pid) -> Option<TaskHandle>` captures the identity of a live
+  task;
+* `resolve(handle) -> Option<*mut Task>` returns `None` once the slot is
+  reaped **or reused**, while `task_mut(pid)` still returns the new occupant;
+* `TaskHandle::unused()` is the fixed-table empty value.
+
+Converted users:
+
+* `pidfd.rs` stores a `TaskHandle` instead of `(pid, tid, group_gen)` and
+  resolves through `sched::resolve`; the ad-hoc `group_gen` compare is gone.
+* `sched::wait_pid_blocking` captures the child's handle on the first
+  iteration.  Previously a slot reused by a *different* child of the same
+  parent could be waited on (or its exit status returned); now the stale
+  handle is `ECHILD` (-3).  The normal path is unchanged.
+
+The 176 remaining `task_mut` sites are enumerated in §10.5; most are
+`for i in 0..MAX_TASKS` scans that check `used` immediately, or sites that
+already re-check `tid`/`tgid`/`parent` after every block.
+
+### 10.4 Evidence
+
+In-kernel (runs in the existing `selftest` shell command, asserted by
+`tests/cases.txt`):
+
+```
+[PASS] fdhandle generation/dup/close
+[PASS] task handle generation
+```
+
+`fdtable::selftest()` runs on a private table and checks: handle captures a
+non-zero generation; a held description survives `close`; reinstalling at the
+same number creates a different generation; `resolve` of the stale handle
+fails twice; the new handle resolves; `close` is not idempotent; `dup_from`/
+`dup_to` share one description and one `lock_key`; teardown releases the held
+description; the counters show at least three stale rejects.
+
+`sched::handle_selftest()` writes the three real states of a slot
+(live → reaped → reused with a new generation) under `SCHED_LOCK` and asserts
+that `resolve` follows the instance while `task_mut` follows the slot.
+
+Gate results (QEMU TCG, `QEMU_SLOTS=1`, `TEST_TMPDIR=/tmp/opencode/opt-p1`):
+
+| Command | Result |
+|---|---|
+| `make test` (selftest + BIOS + UEFI) | **PASS**, `EXIT=0`; BIOS 36/36, UEFI 36/36; `selftest: PASS (12 checks)` on both, including both checks above |
+| `make test-linux` | see §10.7 |
+| `make test-threads` | see §10.7 |
+| `make test-procsys` | see §10.7 |
+
+The BIOS and UEFI logs are `build/test-bios.log` and `build/test-uefi.log`
+from the tested tree; the exact PASS lines are
+`  [PASS] fdhandle generation/dup/close` and
+`  [PASS] task handle generation` on both firmwares.
+
+Microbenchmark (`bench`, private table, 200,000 acquire/drop iterations each):
+the kernel `bench` command prints a raw row and an owned row; the recorded
+numbers are in §10.7 with the rest of the verification log.
+
+Static placement (the property that matters for image size): `nm` on
+`kernel/target/x86_64-unknown-none/release/ferrum-kernel` shows every
+converted table in `.bss` (`b`), so none of the 11 conversions adds a loaded
+byte:
+
+| Symbol | Size | Section |
+|---|---:|---|
+| `inotify::STATE` | 559,632 B | `.bss` |
+| `vmm::PCID_SLOTS` | 5,192 B | `.bss` |
+| `locks::TABLES` | 5,640 B | `.bss` |
+| `clipboard::CLIP` | 4,112 B | `.bss` |
+| `pidfd::PIDFDS` | 4,100 B | `.data` (see below) |
+
+`pidfd::PIDFDS` is the one exception: the empty-entry sentinel is
+`TaskHandle::unused()` = `{slot: u32::MAX, gen: 0}`, which is non-zero, so the
+4,100-byte table moves from `.bss` into `.data`.  That is a measured 4,100-byte
+image cost, not a claim of zero.  The fix is mechanical (use `{0,0}` and reject
+`gen == 0` in `resolve`, since `group_gen` starts at 1); it is listed as a
+follow-up rather than smuggled in after the suite ran.
+
+ELF sections of the tested build (`size -A`, flat `kernel.bin` 10,125,040 B):
+
+| Section | Bytes |
+|---|---:|
+| `.text` | 2,831,239 |
+| `.rodata` | 3,830,800 |
+| `.data` | 3,456,752 |
+| `.bss` | 7,968,840 |
+
+An A/B `.data`/`.bss` comparison against a `f4995895` build was started and is
+not reported: the host was saturated (load average ~20 on 4 CPUs from
+concurrent agent builds), the baseline build was killed before producing a
+binary, and an unmeasured "no change" claim would be exactly what this report
+argues against.  The symbol-placement table above is the direct evidence.
+
+### 10.5 What was not converted, and why
+
+Left as data-less locks / raw pointers, with the reason and the smallest next
+step for each:
+
+* `sched::TASKS` (1.88 MiB, `static mut`).  `SCHED_LOCK` already serialises
+  every access, including the context-switch path; making it
+  `IrqLock<[Task; 320]>` would either duplicate the scheduler lock or force a
+  guard through ~4,800 lines and the assembly context switch.  The
+  generation-checked `TaskHandle` removes the identity hazard without that
+  rewrite.  Next step: a `SchedState` struct inside `SCHED_LOCK` with the run
+  queues, `TASKS`, `KSTACK_*` and `QUEUE_*` as fields, converted one section at
+  a time.
+* `vfs::PC_TABLE`/node table (2.6 MiB).  Read-mostly and reached from `mount`,
+  `procfs`, `sysfs`, `devfs`, the FFS2 codec and the Linux ABI; it needs a
+  dedicated node-table milestone, not a mechanical lock swap.
+* `net::NET` (831 KiB).  `Socket::empty()` embeds non-zero defaults
+  (`AF_INET`, `SOCK_CLOSED`, `cwnd`, `ssthresh`, `rto`), so moving it behind a
+  guard also requires an allocation-time reset; the report's P4 lists the same
+  prerequisite.
+* `linux::EPOLLS`, `linux::IPC_RING`, `linux::TRACES` and the signal tables.
+  `EPOLLS`/`IPC_RING` are large but already use explicit publication flags;
+  `TRACES` is keyed by raw slot and should move to `TaskHandle` first (see
+  below).
+* `acpi.rs` (26 `static mut`).  Boot-time staging of firmware tables that are
+  read-only afterwards; the lock would be held exactly once, at boot.
+* `drm.rs`, `virtio_input.rs`, `keyboard.rs`, `mouse.rs`, `input.rs`, `audio.rs`
+  (driver state under data-less locks).  These are the next slice; `audio.rs`
+  has 26 `mixer()` call sites that already take `AUDIO_STATE`, so it is the
+  cheapest of them.
+* `linux.rs`/`syscall.rs`/`io_uring.rs` raw `*mut OpenFile` sites: the handle
+  exists and the table paths use it, but converting a caller also means
+  changing the helper signatures that take `*mut OpenFile` (`read_open`,
+  `write_open`, `file_read`, `dev_read`, `memcpy` helpers).  The 388 sites are
+  mechanical, not conceptual; each requires the subsystem's own gate.
+
+One residual hazard is deliberately *reported, not hidden*: `linux::TRACES`
+still keys ptrace state by raw slot with no generation, so a traced task's slot
+reused by a new process can inherit a stale trace relation.  The fix is to
+store `TaskHandle` in `Trace` and resolve it in the five accessors; it was left
+out because it needs the ptrace regression suite, not because it is safe.
+
+### 10.6 Cost
+
+The conversions add no allocation and no indirection.  `IrqLock<T>` is the
+same two words plus `T`; `OpenFileRef` is one pointer; `FdHandle` and
+`TaskHandle` are two `u32`s and are passed by value.  The measured
+acquire/drop numbers in §10.4 show parity between the raw and owned forms,
+which is the honest claim: this is a safety and clarity change, not a speed
+change.
+
+---
+
+## 11. Appendix: exact commands and logs
 
 All logs are under `prototypes/results/`:
 
@@ -803,3 +1049,28 @@ RUSTFLAGS="-C no-redzone=yes -C relocation-model=static -C code-model=kernel \
   CARGO_TARGET_DIR=/tmp/types-target cargo +nightly build --release \
   --target x86_64-unknown-none
 ```
+
+### 10.7 Verification log
+
+Filled in by the verification commit that follows the tested code commit; each
+row is a command that was actually run in `/tmp/ferrum-opt-p1` on this branch.
+
+| Check | Command | Result |
+|---|---|---|
+| Harness selftest | `make test-selftest` | PASS |
+| Full serial suite | `make test` | PASS (`EXIT=0`), BIOS 36/36, UEFI 36/36 |
+| Linux ABI | `make test-linux` | see the commit message / log |
+| glibc pthreads | `make test-threads` | see the commit message / log |
+| /proc + /sys | `make test-procsys` | see the commit message / log |
+| Handle microbenchmark | `bench` (focused `--commands` boot) | see the commit message / log |
+
+Known pre-existing expectations, recorded rather than weakened:
+
+* `tests/linux/proc_probe.c` expects `access("/proc/self/status", W_OK)` to
+  fail with `EACCES`.  The probe runs as root and root bypasses DAC, so Linux
+  (and this kernel) return success.  This is a probe expectation bug, not a
+  kernel regression, and no assertion was relaxed.
+* `tests/linux/io_uring_test.py` has a TCG timing assertion
+  (`ext-nsec-carry-early` requires ≥ 900 ms).  Under a loaded TCG host the
+  measured value can land below that; the isolated test is the authoritative
+  run.

@@ -1025,11 +1025,10 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
     }
     let pml4 = (*sched::current()).pml4;
     let table = sched::peek_fdtable(sched::current());
-    let open = sched::fdtable::acquire(table, fd);
-    if !open.is_null() {
-        let ret = write_open(open, pml4, ptr, len);
-        sched::fdtable::open_put(open);
-        return ret;
+    // Owned handle: the description is released on *every* return path below
+    // (including the early returns inside `write_open`), with no manual put.
+    if let Some(open) = sched::fdtable::acquire_ref(table, fd) {
+        return write_open(open.as_ptr(), pml4, ptr, len);
     }
     // No table yet means the implicit console still owns fd 1/2.  Once a table
     // exists, a closed stdout must fail with EBADF instead of leaking output.
@@ -1465,11 +1464,8 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     }
     let pml4 = (*sched::current()).pml4;
     let table = sched::peek_fdtable(sched::current());
-    let open = sched::fdtable::acquire(table, fd);
-    if !open.is_null() {
-        let ret = read_open(open, pml4, ptr, len);
-        sched::fdtable::open_put(open);
-        return ret;
+    if let Some(open) = sched::fdtable::acquire_ref(table, fd) {
+        return read_open(open.as_ptr(), pml4, ptr, len);
     }
     if table.is_null() && fd == 0 {
         return console_read(pml4, ptr, len);

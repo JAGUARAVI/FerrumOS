@@ -61,6 +61,12 @@ expect:root:x:0:
 # In-kernel selftest: exception handling, allocator, timer, panic path.
 selftest
 expect:(?i)(ok|pass|selftest)
+# Owned descriptor handles: a stale `(fd, gen)` is a defined EBADF, and a held
+# description survives close.  (Prints FAIL instead of PASS on regression.)
+expect:PASS.{0,24}fdhandle generation/dup/close
+# Task-slot generations: a handle captured before reap must not resolve to the
+# slot's next occupant.
+expect:PASS.{0,24}task handle generation
 
 # Scheduler introspection: at least the init/shell tasks should be listed.
 ps

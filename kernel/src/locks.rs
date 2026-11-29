@@ -4,8 +4,15 @@
 //! The tables are fixed-size (no user-controlled allocation).  Record locks
 //! are owned by a thread-group id and a VFS node; `flock` is owned by the open
 //! file description pointer.  Ranges are half-open `[start, end)`.
+//!
+//! Both tables live *inside* [`TABLES`], the [`IrqLock`] that serialises them.
+//! This module therefore contains no `unsafe` at all: the guard is the only
+//! way to reach a record, so a future edit cannot touch a lock table without
+//! taking the lock.
 
-use crate::sync::IrqSpinLock;
+#![deny(unsafe_code)]
+
+use crate::sync::IrqLock;
 
 pub const LCK_READ: u8 = 0;
 pub const LCK_WRITE: u8 = 1;
@@ -59,9 +66,20 @@ const EMPTY_FLOCK: Flock = Flock {
     typ: 0,
 };
 
-static LOCKS: IrqSpinLock = IrqSpinLock::new();
-static mut RECORDS: [Record; MAX_RECORD_LOCKS] = [EMPTY_RECORD; MAX_RECORD_LOCKS];
-static mut FLOCKS: [Flock; MAX_FLOCK] = [EMPTY_FLOCK; MAX_FLOCK];
+/// The bytes protected by `TABLES`.  One lock, two tables: `fcntl` record
+/// locks and BSD `flock` were already serialised by the same lock, so keeping
+/// them together preserves the existing lock order and takes one acquisition.
+struct Tables {
+    records: [Record; MAX_RECORD_LOCKS],
+    flocks: [Flock; MAX_FLOCK],
+}
+
+const EMPTY_TABLES: Tables = Tables {
+    records: [EMPTY_RECORD; MAX_RECORD_LOCKS],
+    flocks: [EMPTY_FLOCK; MAX_FLOCK],
+};
+
+static TABLES: IrqLock<Tables> = IrqLock::new(EMPTY_TABLES);
 
 fn range_end(start: u64, len: u64) -> u64 {
     if len == 0 {
@@ -75,8 +93,8 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-unsafe fn add_record(node: u32, pid: u32, typ: u8, start: u64, end: u64) -> bool {
-    for r in RECORDS.iter_mut() {
+fn add_record(t: &mut Tables, node: u32, pid: u32, typ: u8, start: u64, end: u64) -> bool {
+    for r in t.records.iter_mut() {
         if !r.used {
             *r = Record {
                 used: true,
@@ -95,28 +113,28 @@ unsafe fn add_record(node: u32, pid: u32, typ: u8, start: u64, end: u64) -> bool
 /// Remove this owner's locks overlapping `[start, end)`, splitting ranges
 /// around an unlock/lock request.  Returns false only if a split needs a slot
 /// and the table is full.
-unsafe fn trim_owner(node: u32, pid: u32, start: u64, end: u64) -> bool {
+fn trim_owner(t: &mut Tables, node: u32, pid: u32, start: u64, end: u64) -> bool {
     let mut i = 0;
     while i < MAX_RECORD_LOCKS {
-        let r = RECORDS[i];
+        let r = t.records[i];
         let same = r.used && r.node == node && r.pid == pid && overlaps(r.start, r.end, start, end);
         if !same {
             i += 1;
             continue;
         }
         if r.start < start {
-            RECORDS[i].end = start;
+            t.records[i].end = start;
             if r.end > end {
-                if !add_record(node, pid, r.typ, end, r.end) {
+                if !add_record(t, node, pid, r.typ, end, r.end) {
                     return false;
                 }
             }
             i += 1;
         } else if r.end > end {
-            RECORDS[i].start = end;
+            t.records[i].start = end;
             i += 1;
         } else {
-            RECORDS[i] = EMPTY_RECORD;
+            t.records[i] = EMPTY_RECORD;
             // Slot is free; do not advance.
         }
     }
@@ -128,136 +146,135 @@ unsafe fn trim_owner(node: u32, pid: u32, start: u64, end: u64) -> bool {
 /// conflicting lock, or `ENOLCK` when the table is full.
 pub fn set(node: u32, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
     let end = range_end(start, len);
-    let _g = LOCKS.lock();
-    unsafe {
-        if typ == LCK_UNLOCK {
-            return if trim_owner(node, pid, start, end) { 0 } else { ENOLCK };
-        }
-        for r in RECORDS.iter() {
-            if r.used
-                && r.node == node
-                && r.pid != pid
-                && overlaps(r.start, r.end, start, end)
-                && (r.typ == LCK_WRITE || typ == LCK_WRITE)
-            {
-                return EAGAIN;
-            }
-        }
-        if !trim_owner(node, pid, start, end) {
-            return ENOLCK;
-        }
-        if add_record(node, pid, typ, start, end) {
+    let mut t = TABLES.lock();
+    if typ == LCK_UNLOCK {
+        return if trim_owner(&mut t, node, pid, start, end) {
             0
         } else {
             ENOLCK
+        };
+    }
+    for r in t.records.iter() {
+        if r.used
+            && r.node == node
+            && r.pid != pid
+            && overlaps(r.start, r.end, start, end)
+            && (r.typ == LCK_WRITE || typ == LCK_WRITE)
+        {
+            return EAGAIN;
         }
+    }
+    if !trim_owner(&mut t, node, pid, start, end) {
+        return ENOLCK;
+    }
+    if add_record(&mut t, node, pid, typ, start, end) {
+        0
+    } else {
+        ENOLCK
     }
 }
 
 /// First conflicting lock for `F_GETLK`, as `(typ, start, len, pid)`.
 pub fn get(node: u32, pid: u32, start: u64, len: u64) -> Option<(u8, u64, u64, u32)> {
     let end = range_end(start, len);
-    let _g = LOCKS.lock();
-    unsafe {
-        for r in RECORDS.iter() {
-            if r.used
-                && r.node == node
-                && r.pid != pid
-                && overlaps(r.start, r.end, start, end)
-            {
-                // A read lock does not conflict with a read request.
-                if r.typ == LCK_READ {
-                    continue;
-                }
-                let rlen = if r.end == u64::MAX { 0 } else { r.end - r.start };
-                return Some((r.typ, r.start, rlen, r.pid));
+    let t = TABLES.lock();
+    for r in t.records.iter() {
+        if r.used && r.node == node && r.pid != pid && overlaps(r.start, r.end, start, end) {
+            // A read lock does not conflict with a read request.
+            if r.typ == LCK_READ {
+                continue;
             }
+            let rlen = if r.end == u64::MAX { 0 } else { r.end - r.start };
+            return Some((r.typ, r.start, rlen, r.pid));
         }
     }
     None
 }
 
 pub fn release_task(pid: u32) {
-    let _g = LOCKS.lock();
-    unsafe {
-        for r in RECORDS.iter_mut() {
-            if r.used && r.pid == pid {
-                *r = EMPTY_RECORD;
-            }
+    let mut t = TABLES.lock();
+    for r in t.records.iter_mut() {
+        if r.used && r.pid == pid {
+            *r = EMPTY_RECORD;
         }
     }
 }
 
 pub fn release_node(pid: u32, node: u32) {
-    let _g = LOCKS.lock();
-    unsafe {
-        for r in RECORDS.iter_mut() {
-            if r.used && r.pid == pid && r.node == node {
-                *r = EMPTY_RECORD;
-            }
+    let mut t = TABLES.lock();
+    for r in t.records.iter_mut() {
+        if r.used && r.pid == pid && r.node == node {
+            *r = EMPTY_RECORD;
         }
     }
 }
 
 /// Try a BSD flock operation.  `typ` is `LCK_READ`/`LCK_WRITE`/`LCK_UNLOCK`.
 pub fn flock_try(open: u64, file: u64, typ: u8) -> i64 {
-    let _g = LOCKS.lock();
-    unsafe {
-        if typ == LCK_UNLOCK {
-            for f in FLOCKS.iter_mut() {
-                if f.used && f.open == open {
-                    *f = EMPTY_FLOCK;
-                }
-            }
-            return 0;
-        }
-        for f in FLOCKS.iter() {
-            if f.used
-                && f.file == file
-                && f.open != open
-                && (f.typ == LCK_WRITE || typ == LCK_WRITE)
-            {
-                return EAGAIN;
-            }
-        }
-        for f in FLOCKS.iter_mut() {
+    let mut t = TABLES.lock();
+    if typ == LCK_UNLOCK {
+        for f in t.flocks.iter_mut() {
             if f.used && f.open == open {
                 *f = EMPTY_FLOCK;
             }
         }
-        for f in FLOCKS.iter_mut() {
-            if !f.used {
-                *f = Flock {
-                    used: true,
-                    open,
-                    file,
-                    typ,
-                };
-                return 0;
-            }
-        }
-        ENOLCK
+        return 0;
     }
+    for f in t.flocks.iter() {
+        if f.used && f.file == file && f.open != open && (f.typ == LCK_WRITE || typ == LCK_WRITE) {
+            return EAGAIN;
+        }
+    }
+    for f in t.flocks.iter_mut() {
+        if f.used && f.open == open {
+            *f = EMPTY_FLOCK;
+        }
+    }
+    for f in t.flocks.iter_mut() {
+        if !f.used {
+            *f = Flock {
+                used: true,
+                open,
+                file,
+                typ,
+            };
+            return 0;
+        }
+    }
+    ENOLCK
 }
 
 pub fn release_open(open: u64) {
-    let _g = LOCKS.lock();
-    unsafe {
-        for f in FLOCKS.iter_mut() {
-            if f.used && f.open == open {
-                *f = EMPTY_FLOCK;
-            }
+    let mut t = TABLES.lock();
+    for f in t.flocks.iter_mut() {
+        if f.used && f.open == open {
+            *f = EMPTY_FLOCK;
         }
     }
 }
 
 /// Test hook: number of live record locks owned by `pid` (0 when none).
 pub fn count_for_task(pid: u32) -> usize {
-    let _g = LOCKS.lock();
-    unsafe {
-        RECORDS
-            .iter()
-            .filter(|r| r.used && r.pid == pid)
-            .count()
+    let t = TABLES.lock();
+    t.records.iter().filter(|r| r.used && r.pid == pid).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both tables share one lock, so a test must not run concurrently with
+    /// another.  The kernel build never compiles this module for the host, but
+    /// keeping the tests here documents the invariants the kernel relies on.
+    #[test]
+    fn record_lock_conflicts_and_releases() {
+        assert_eq!(set(7, 1, LCK_WRITE, 0, 10), 0);
+        assert_eq!(set(7, 2, LCK_READ, 5, 1), EAGAIN);
+        assert_eq!(set(7, 2, LCK_READ, 20, 1), 0);
+        assert_eq!(count_for_task(1), 1);
+        release_task(1);
+        assert_eq!(count_for_task(1), 0);
+        assert_eq!(set(7, 2, LCK_READ, 5, 1), 0);
+        release_task(2);
     }
 }

@@ -3129,6 +3129,16 @@ fn self_test() {
     let ok = unsafe { vfs::self_test() };
     report("vfs write/read/unlink", ok, &mut pass, &mut fail);
 
+    // Owned, generation-checked descriptor handles: stale `(fd, gen)` must be
+    // a defined EBADF and a held description must survive `close`.
+    let fd_fails = unsafe { crate::sched::fdtable::selftest() };
+    report("fdhandle generation/dup/close", fd_fails == 0, &mut pass, &mut fail);
+
+    // Task slots are recycled; a handle captured before reaping must not
+    // resolve to the slot's next occupant.
+    let task_fails = unsafe { sched::handle_selftest() };
+    report("task handle generation", task_fails == 0, &mut pass, &mut fail);
+
     let t0 = crate::pit::ticks();
     sched::sleep_ms(50);
     let dt = crate::pit::ticks() - t0;

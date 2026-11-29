@@ -3,7 +3,7 @@
 use crate::bootinfo::BootInfo;
 use crate::cpu;
 use crate::pmm;
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqLock;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -127,10 +127,14 @@ struct PcidSlot {
 
 /// One slot per task reference, plus headroom for execve (the old and new
 /// image of the same task coexist for one syscall).
-static mut PCID_SLOTS: [PcidSlot; MAX_TASKS + 4] =
-    [PcidSlot { pml4: 0, pcid: 0, refs: 0 }; MAX_TASKS + 4];
-/// Assignment/release run from spawn, exec and reap on different CPUs.
-static PCID_LOCK: IrqSpinLock = IrqSpinLock::new();
+///
+/// The slots live inside the lock that serialises them; assignment/release run
+/// from spawn, exec and reap on different CPUs, so the association must be a
+/// type rather than a comment.  `IrqLock` also keeps the lock's IRQ-off
+/// discipline, which matters because `pcid_for` is reached from the TLB
+/// shootdown path.
+static PCID_SLOTS: IrqLock<[PcidSlot; MAX_TASKS + 4]> =
+    IrqLock::new([PcidSlot { pml4: 0, pcid: 0, refs: 0 }; MAX_TASKS + 4]);
 
 pub const KSTACK_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const KSTACK_SLOT: u64 = 64 * 1024;
@@ -491,9 +495,9 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
     if !pcid_hw() || pml4 == 0 {
         return Some(0);
     }
-    let _g = PCID_LOCK.lock();
+    let mut slots = PCID_SLOTS.lock();
     let mut result = None;
-    for s in PCID_SLOTS.iter_mut() {
+    for s in slots.iter_mut() {
         if s.refs != 0 && s.pml4 == pml4 {
             s.refs += 1;
             result = Some(s.pcid);
@@ -501,13 +505,13 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
         }
     }
     if result.is_none() {
-        let free = PCID_SLOTS.iter().position(|s| s.refs == 0);
+        let free = slots.iter().position(|s| s.refs == 0);
         if let Some(i) = free {
             let mut chosen = 0u16;
             for _ in 0..4095 {
                 let n = NEXT_PCID.fetch_add(1, Ordering::Relaxed);
                 let cand = ((n % 4095) + 1) as u16;
-                let used = PCID_SLOTS.iter().any(|s| s.refs != 0 && s.pcid == cand);
+                let used = slots.iter().any(|s| s.refs != 0 && s.pcid == cand);
                 if !used {
                     chosen = cand;
                     break;
@@ -517,7 +521,7 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
                 // A recycled PCID may still hold translations for its previous
                 // address space.  They must not survive into the new PML4.
                 cpu::invpcid_single(chosen);
-                PCID_SLOTS[i] = PcidSlot {
+                slots[i] = PcidSlot {
                     pml4,
                     pcid: chosen,
                     refs: 1,
@@ -539,8 +543,8 @@ pub unsafe fn pcid_for(pml4: u64) -> u16 {
     if !pcid_hw() || pml4 == 0 {
         return 0;
     }
-    let _g = PCID_LOCK.lock();
-    for s in PCID_SLOTS.iter() {
+    let slots = PCID_SLOTS.lock();
+    for s in slots.iter() {
         if s.refs != 0 && s.pml4 == pml4 {
             return s.pcid;
         }
@@ -556,9 +560,9 @@ pub unsafe fn pcid_release(pml4: u64) {
     if !pcid_hw() || pml4 == 0 {
         return;
     }
-    let _g = PCID_LOCK.lock();
+    let mut slots = PCID_SLOTS.lock();
     let mut freed = 0u16;
-    for s in PCID_SLOTS.iter_mut() {
+    for s in slots.iter_mut() {
         if s.refs != 0 && s.pml4 == pml4 {
             s.refs -= 1;
             if s.refs == 0 {
