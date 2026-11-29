@@ -120,6 +120,8 @@ TARGETS = [
      "local repository client, resolver, installed.db and transaction lock"),
     ("egl", "test-egl", True, 3000,
      "render node + Mesa softpipe EGL/GLES2 + GBM/KMS + wl_shm scanout"),
+    ("virgl", "test-virgl", True, 2400,
+     "Mesa virgl 3D UAPI, context and submit path (SKIP if host lacks virglrenderer)"),
     ("drm", "test-drm", True, 1800,
      "DRM render node, virtgpu UAPI and master/child event paths"),
     ("audio", "test-audio", True, 2400,

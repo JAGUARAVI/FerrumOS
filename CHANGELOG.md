@@ -18,6 +18,8 @@ authoritative evidence and boundaries are in the owning document and the
   (HTTP → trusted HTTPS → rejected certificate; sandboxed e10s content).
 - `/bin/larp`: a deterministic report of live kernel facts with a cyberpunk
   tone and zero fabricated metrics; gated by `make test-larp`.
+- Mesa virgl 3D UAPI: 3D feature capset, context creation and submit path
+  (`make test-virgl`, renderer `virgl`).
 - ENOSYS/procfs/sysfs audit completion, open-file-description `ftruncate`/
   `flock` fixes, and the in-guest TinyCC boundary documentation.
 
