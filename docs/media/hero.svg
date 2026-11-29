@@ -34,7 +34,7 @@
   </g>
   <g font-family="sans-serif" fill="#5c6f8d" font-size="12">
     <text x="60" y="330">QEMU is the test machine. Hardware is the target. Every headline claim links to a test, log or QMP capture.</text>
-    <text x="60" y="350">github.com/JAGUARAVI/my-own-os</text>
+    <text x="60" y="350">github.com/JAGUARAVI/FerruOS</text>
   </g>
   <g transform="translate(980 120)" opacity="0.95">
     <rect x="0" y="0" width="230" height="150" rx="14" fill="#0b1424" stroke="#2b4166"/>
