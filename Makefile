@@ -140,7 +140,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -363,6 +363,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put system/sessions/wayland-sessions/ferrum-gtk.desktop /usr/share/wayland-sessions/ferrum-gtk.desktop \
 	    --put system/sessions/wayland-sessions/sway.desktop /usr/share/wayland-sessions/sway.desktop \
 	    --put system/sessions/wayland-sessions/weston.desktop /usr/share/wayland-sessions/weston.desktop \
+	    --put system/sessions/xsessions/ferrum-x11.desktop /usr/share/xsessions/ferrum-x11.desktop \
 	    --put $(BUILD)/pam/libpam.so.0 /lib/libpam.so.0 \
 	    --put $(BUILD)/pam/libpam_unix.so /lib/libpam_unix.so \
 	    --put $(BUILD)/pam/libpam_permit.so /lib/libpam_permit.so \
@@ -1054,6 +1055,11 @@ test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
               $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP)
 	@echo "== SDDM-class greeter: typed PAM login -> installed Sway/GTK session -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/sddm_test.py
+
+test-dm-x11: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
+             $(WAYLAND_NATIVE_ELF) $(USER_STAMP)
+	@echo "== display-manager X11 session: PAM/logind -> rootless Xwayland -> logout (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/dm_x11_test.py
 
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
@@ -1821,6 +1827,7 @@ help:
 	@echo "  make test-pam      libpam.so.0 modules + real PAM client + shadow change (BIOS)"
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
+	@echo "  make test-dm-x11   display-manager X11 session via rootless Xwayland (BIOS, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
 	@echo "  make test-firefox-log-evidence  Gecko-log evidence pipeline (host, no QEMU)"
