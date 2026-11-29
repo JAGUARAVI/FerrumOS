@@ -516,11 +516,15 @@ discipline, medium for hot-path cost; **risk:** medium; **effort:** weeks.
 `epoll_create_obj` re-initialises every entry before `used = true`.  Result:
 −1,623,616 B kernel image, 36/36 BIOS.
 
-**Next:** `IPC_RING` needs a `used: AtomicBool` publication flag instead of
-`nr == u32::MAX`; `NET` needs `next_port`/`dhcp_*` defaults set in `net::init`;
+**Done since:** `IPC_RING` now uses a `used: AtomicBool` publication flag
+instead of `nr == u32::MAX` (commit `286b8398`), moving another 1,597,440 B to
+`.bss`.  **Next:** `NET` needs `next_port`/`dhcp_*` defaults set in `net::init`;
 `TASKS` needs slot-allocation initialisation (highest risk because
 `Task::new` defaults include `priority`, `cred`, `pinned_cpu` and FPU state).
-Do one table per commit with the same before/after `size -A` and boot gate.
+`Socket::empty()` also embeds `AF_INET`, `SOCK_CLOSED`, `cwnd`, `ssthresh`,
+`rto` and other non-zero constants, so moving `NET` requires an allocation-time
+reset comparable to `Socket::reset`, not just a zeroed array.  Do one table per
+commit with the same before/after `size -A` and boot gate.
 
 **Impact:** image size/boot load; **confidence:** high (measured); **risk:**
 low for inotify/epoll, medium for `NET`, high for `TASKS`; **effort:** hours
@@ -747,9 +751,9 @@ unsafe core; verify and harden that:
    paths on BIOS and UEFI.  If the high-water is <48 KiB, record it and lower
    the panic threshold; if it is >56 KiB, box `mount_here`/`SnapshotView`/
    `btree::get`/`ahci` buffers before anything else.
-2. Convert `IPC_RING` to `used`-flag publication (1.56 MiB `.bss`) and `NET`
-   to `net::init` defaults (831 KiB); keep each behind `test-bios` and
-   `test-linux`.
+2. Convert `NET` to `net::init` defaults (831 KiB) and then `TASKS` to
+   slot-allocation initialisation (1.88 MiB); keep each behind `test-bios`
+   and the non-flaky parts of `test-linux`.  `IPC_RING` is already done.
 3. Prototype `Lock<T>` in `sync.rs` and convert `PCID_SLOTS`, then
    `inotify::INSTANCES`; measure `test-smp` and the context-switch benchmark.
    Then run the stack-paint experiment on the mount-snapshot path before
