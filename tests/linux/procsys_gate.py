@@ -50,11 +50,12 @@ MARKERS = (
 class Qemu:
     """Minimal serial harness for both firmware modes."""
 
-    def __init__(self, image: str, uefi: bool):
+    def __init__(self, image: str, uefi: bool, extra_drives=()):
         self.dir = tempfile.mkdtemp(prefix="ferrum-procsys-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.uefi = uefi
+        self.extra_drives = list(extra_drives)
         self.proc = None
         self.ser = None
         self.buf = b""
@@ -84,6 +85,8 @@ class Qemu:
             "-device", "qemu-xhci,id=xhci",
             "-device", "usb-kbd,bus=xhci.0",
         ]
+        for index, path in self.extra_drives:
+            cmd += ["-drive", f"file={path},format=raw,if=ide,index={index}"]
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 300

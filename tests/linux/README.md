@@ -35,10 +35,14 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `seccomp_probe`, `sec_probe`, `timer_probe`, `admin_probe`, `proc_probe`,
 `sysfs_probe`, `abi_gap_probe`, `ns_probe`, `data_movement_probe`,
 `fileabi_probe`, `io_uring_probe`, `procabi_probe`, `procsys_gate`,
-`numa_probe`, `mountapi_probe`, `enosys_probe`, `avx512_probe` and
-`glibc_modern_probe`.  `procsys_gate` is also available as the focused
-`make test-procsys` gate, which now runs the NUMA, mount-API and ENOSYS probes
-alongside it.
+`numa_probe`, `mountapi_probe`, `enosys_probe`, `syscall_next_probe`,
+`avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
+the focused `make test-procsys` gate, which now runs the NUMA, mount-API and
+ENOSYS probes alongside it.  `syscall_next_probe` is the focused
+`make test-syscall-next` gate (BIOS + UEFI, with a scratch FFS2 volume): it
+covers openat2 resolve restrictions, mseal, membarrier registration,
+fsopen/fsconfig/fsmount/move_mount, file_getattr/file_setattr, listns,
+rseq_slice_yield, fchroot and open_tree_attr.
 
 Related gates that are not part of `make test-linux`:
 

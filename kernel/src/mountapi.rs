@@ -69,13 +69,26 @@ pub fn open(mount_id: u8) -> Option<u16> {
 }
 
 pub fn release(id: u16) {
-    let _g = LOCK.lock();
-    unsafe {
-        if let Some(h) = HANDLES.get_mut(id as usize) {
-            if h.used {
-                *h = EMPTY;
+    let mut detached = None;
+    {
+        let _g = LOCK.lock();
+        unsafe {
+            if let Some(h) = HANDLES.get_mut(id as usize) {
+                if h.used {
+                    if mount::is_detached(h.mount)
+                        && mount::generation(h.mount) == Some(h.generation)
+                    {
+                        detached = Some(h.mount);
+                    }
+                    *h = EMPTY;
+                }
             }
         }
+    }
+    // Closing an fsmount fd that was never moved destroys the detached mount,
+    // matching Linux's implicit lazy unmount.
+    if let Some(m) = detached {
+        let _ = mount::remove(m);
     }
 }
 

@@ -1022,6 +1022,201 @@ pub fn create_flagged(
     }
 }
 
+/// Instantiate a block-backed filesystem without attaching it to the
+/// namespace.  This is the storage half of `fsmount(2)`: the record has no
+/// point (`point_len == 0`), so `summary`, path matching and every listing
+/// skip it, but its volume is marked in use and a `FD_MOUNT` handle pins its
+/// generation.  `attach_detached` publishes it at a directory;
+/// `remove` destroys it if the handle is closed first.
+pub fn create_detached(
+    source: &str,
+    kind: FsKind,
+    rw: bool,
+    nosuid: bool,
+    noexec: bool,
+) -> Result<u8, Error> {
+    let volume = block::source_volume(source).map_err(|e| match e {
+        block::BlockError::NoDevice => Error::NoDevice,
+        block::BlockError::OutOfRange => Error::NotFound,
+        _ => Error::Io,
+    })?;
+    let vol = block::volume(volume).ok_or(Error::NoDevice)?;
+    let devinfo = block::device(vol.dev as usize).ok_or(Error::NoDevice)?;
+    if !block::valid_sector_size(devinfo.sector_size as usize) {
+        return Err(Error::Unsupported);
+    }
+    let effective_rw = rw;
+    if kind == FsKind::Ntfs && effective_rw {
+        ntfs::log_write_refusal();
+        return Err(Error::ReadOnly);
+    }
+    if kind == FsKind::Mem || kind == FsKind::Devtmpfs {
+        return Err(Error::Invalid);
+    }
+    if kind == FsKind::FerrumFs2 {
+        let block_sectors = 4096u64 / devinfo.sector_size as u64;
+        if block_sectors == 0 || vol.sectors % block_sectors != 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        for j in 0..MAX_MOUNTS {
+            let m = &*mnt_get(j).unwrap();
+            if !m.used || m.kind == FsKind::Mem {
+                continue;
+            }
+            if m.dev == vol.dev
+                && m.start_lba == vol.start_lba
+                && m.sectors == vol.sectors
+            {
+                return Err(Error::Busy);
+            }
+        }
+        let idx = (1..MAX_MOUNTS)
+            .find(|&i| !mnt_at![i].used)
+            .ok_or(Error::NoSpace)?;
+        let dev = VolumeDevice::new(volume, !effective_rw).ok_or(Error::NoDevice)?;
+        let (fs, root_id) = match kind {
+            FsKind::Fat32 => {
+                let mut fs = Fat32::mount(dev).map_err(Error::from)?;
+                if let Some((y, mo, d, h, mi, s)) = now_datetime() {
+                    fs.set_datetime(y, mo, d, h, mi, s);
+                }
+                let root = fat_id(fs.root_id());
+                (FsImpl::Fat(fs), root)
+            }
+            FsKind::FerrumFs2 => {
+                let fs = Fs2::mount(dev, effective_rw)?;
+                let root = fs.root_ino();
+                (FsImpl::Ffs2(fs), root)
+            }
+            FsKind::Ext4 => {
+                let mut fs = Ext4::mount(dev, effective_rw)?;
+                let root_id = fs.root_id();
+                if !fs.stat(root_id)?.is_dir() {
+                    return Err(Error::Corrupt);
+                }
+                (FsImpl::Ext(fs), root_id.0 as u64)
+            }
+            FsKind::Exfat => {
+                let fs = Exfat::mount(dev, effective_rw)?;
+                let root = exfat_id(fs.root_id());
+                (FsImpl::Exfat(fs), root)
+            }
+            FsKind::Ntfs => {
+                let fs = Ntfs::mount(dev, false)?;
+                let root_id = fs.root_id();
+                (FsImpl::Nt(fs), root_id)
+            }
+            FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
+        };
+        let mut m = Mount::empty();
+        m.used = true;
+        m.kind = kind;
+        // point_len stays 0: detached.
+        let sb = source.as_bytes();
+        let sl = sb.len().min(MOUNT_SOURCE_MAX);
+        m.source[..sl].copy_from_slice(&sb[..sl]);
+        m.source_len = sl as u8;
+        m.rw = effective_rw;
+        m.fs_writable = effective_rw;
+        m.nosuid = nosuid;
+        m.noexec = noexec;
+        m.dev = vol.dev;
+        m.start_lba = vol.start_lba;
+        m.sectors = vol.sectors;
+        m.root_node = NO_ROOT_NODE;
+        m.root_id = root_id;
+        m.generation = next_generation();
+        m.fs = fs;
+        mnt_at![idx] = m;
+        Ok(idx as u8)
+    }
+}
+
+/// True when `mount` is a detached fsmount object (no namespace point).
+pub fn is_detached(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .map(|m| m.used && m.point_len == 0)
+            .unwrap_or(false)
+    }
+}
+
+/// Give a detached mount its namespace point and host-directory identity.
+/// The caller has already proved the target is an empty directory and that
+/// the mount is still detached.
+pub fn attach_detached(
+    mount: u8,
+    point: &str,
+    host_mount: u8,
+    host_file: u64,
+) -> Result<(), Error> {
+    if !point.starts_with('/') || point.len() >= MOUNT_PATH_MAX || point == "/" {
+        return Err(Error::InvalidName);
+    }
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        if mount == 0 || mount as usize >= MAX_MOUNTS || !mnt_at![mount as usize].used {
+            return Err(Error::Invalid);
+        }
+        for j in 0..MAX_MOUNTS {
+            let m = &*mnt_get(j).unwrap();
+            if m.used && m.point_len != 0 && m.point_str_eq(point) {
+                return Err(Error::Exists);
+            }
+        }
+        let m = &mut mnt_at![mount as usize];
+        if m.point_len != 0 {
+            return Err(Error::Busy);
+        }
+        let pb = point.as_bytes();
+        m.point[..pb.len()].copy_from_slice(pb);
+        m.point_len = pb.len() as u8;
+        m.host_mount = host_mount;
+        m.host_file = host_file;
+        Ok(())
+    }
+}
+
+/// Roll back `attach_detached` when the VFS could not graft the root node.
+pub fn detach_point(mount: u8) {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        if let Some(m) = mnt_get(mount as usize) {
+            m.point.fill(0);
+            m.point_len = 0;
+            m.host_mount = 0;
+            m.host_file = 0;
+            m.root_node = NO_ROOT_NODE;
+        }
+    }
+}
+
+/// True when a block volume is already backing a live mount (including a
+/// detached fsmount object).  `fsconfig(FSCONFIG_CMD_CREATE)` uses this to
+/// report `EBUSY` before a second superblock is constructed.
+pub fn is_volume_mounted(volume: usize) -> bool {
+    let Some(v) = block::volume(volume) else { return false; };
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        for i in 1..MAX_MOUNTS {
+            let m = &*mnt_get(i).unwrap();
+            if m.used
+                && m.kind != FsKind::Mem
+                && m.dev == v.dev
+                && m.start_lba == v.start_lba
+                && m.sectors == v.sectors
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Register a synthetic, block-device-free filesystem instance (devtmpfs).
 /// It appears in the mount table and `mount` output, but path matching skips
 /// it: the nodes themselves live in the in-memory VFS tree and are never
@@ -1390,7 +1585,10 @@ pub fn find_by_dev(dev: u32) -> Option<u8> {
 pub fn summary(mount: u8) -> Option<Summary> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
-        let m = mnt_get(mount as usize).filter(|m| m.used)?;
+        // A mount slot with an empty point is a detached object created by
+        // fsmount(2); it is not visible in the namespace until move_mount.
+        let m = mnt_get(mount as usize)
+            .filter(|m| m.used && (m.point_len != 0 || mount == 0))?;
         let (free_bytes, total_bytes) = match &m.fs {
             FsImpl::Fat(fs) => (fs.free_bytes(), fs.total_bytes()),
             FsImpl::Ffs2(fs) => (

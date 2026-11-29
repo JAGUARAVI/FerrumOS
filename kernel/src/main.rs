@@ -52,6 +52,7 @@ mod io;
 mod ioapic;
 mod irq;
 mod keyboard;
+mod fscontext;
 mod mount;
 mod mountapi;
 mod msi;

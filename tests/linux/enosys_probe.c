@@ -20,8 +20,9 @@
  *   uretprobe
  *       - CONFIG_UPROBES=n model: no user return probes.
  *   fsopen/fsconfig/fsmount
- *       - no filesystem-context/superblock constructor; mounting is
- *         block-volume based (documented in docs/LINUX_ABI.md).
+ *       - now live: bounded fs_context handles, CREATE validation and
+ *         fsmount of a real block filesystem are covered by
+ *         tests/linux/syscall_next_probe.c.
  *   fanotify_init/fanotify_mark
  *       - CONFIG_FANOTIFY=n model: no fanotify group or mark table.
  *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
@@ -29,16 +30,16 @@
  *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
  *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
  *   mseal
- *       - explicit gap: the VMA table has no seal state, so the call is
- *         refused rather than accepted as a no-op.  Linux 6.10+ implements
- *         it, so this is a FerrumOS gap, not a config-out model.
+ *       - now live: a real per-VMA seal bit enforced by mprotect/munmap/
+ *         mremap/MAP_FIXED/madvise, covered by syscall_next_probe.c.
  *   map_shadow_stack
  *       - EOPNOTSUPP, the same answer Linux gives on a CPU without CET user
  *         shadow stacks.
- *   uprobe, open_tree_attr, file_getattr, file_setattr, listns,
- *   rseq_slice_yield, fchroot
- *       - numbers added in Linux 6.11-7.3 with no FerrumOS implementation.
- *         ENOSYS is a real gap, recorded in docs/LINUX_ABI.md §12/§13.
+ *   uprobe
+ *       - no uprobes/user return-probe infrastructure (CONFIG_UPROBES=n
+ *         model); open_tree_attr, file_getattr/file_setattr, listns,
+ *         rseq_slice_yield and fchroot are live and covered by
+ *         syscall_next_probe.c.
  *
  * The point is that the kernel must not return EINVAL or silently succeed for
  * these; glibc and runtimes distinguish "this kernel never implements it"
@@ -80,9 +81,6 @@
 #define SYS_finit_module 313
 #define SYS_kexec_file_load 320
 #define SYS_uretprobe 335
-#define SYS_fsopen 430
-#define SYS_fsconfig 431
-#define SYS_fsmount 432
 #define SYS_perf_event_open 298
 #define SYS_bpf 321
 #define SYS_userfaultfd 323
@@ -97,14 +95,7 @@
 #define SYS_lsm_get_self_attr 459
 #define SYS_lsm_set_self_attr 460
 #define SYS_lsm_list_modules 461
-#define SYS_mseal 462
 #define SYS_uprobe 336
-#define SYS_open_tree_attr 467
-#define SYS_file_getattr 468
-#define SYS_file_setattr 469
-#define SYS_listns 470
-#define SYS_rseq_slice_yield 471
-#define SYS_fchroot 472
 
 static int failures;
 
@@ -159,12 +150,6 @@ int main(void) {
     expect_enosys("fanotify_init", SYS_fanotify_init, 0, 0, 0, 0, 0, 0);
     expect_enosys("fanotify_mark", SYS_fanotify_mark, -1, 0, 0, 0, 0, 0);
 
-    /* No filesystem-context constructor: the new mount API's context half is
-       absent even though open_tree/fspick/mount_setattr are live. */
-    expect_enosys("fsopen", SYS_fsopen, (long)"ext4", 0, 0, 0, 0, 0);
-    expect_enosys("fsconfig", SYS_fsconfig, -1, 0, 0, 0, 0, 0);
-    expect_enosys("fsmount", SYS_fsmount, -1, 0, 0, 0, 0, 0);
-
     /* Calls with a live arm that classifies an absent facility.  These are
        not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would
        miss them; assert the same answer directly. */
@@ -184,26 +169,13 @@ int main(void) {
     expect_enosys("lsm_get_self_attr", SYS_lsm_get_self_attr, 0, 0, 0, 0, 0, 0);
     expect_enosys("lsm_set_self_attr", SYS_lsm_set_self_attr, 0, 0, 0, 0, 0, 0);
     expect_enosys("lsm_list_modules", SYS_lsm_list_modules, 0, 0, 0, 0, 0, 0);
-    /* No VMA seal state: mseal is called out as an explicit gap rather than
-       being wired to a no-op. */
-    expect_enosys("mseal", SYS_mseal, 0, 4096, 0, 0, 0, 0);
     /* CET user shadow stacks are absent; Linux returns EOPNOTSUPP when the
        CPU has no USER_SHSTK, which is also this kernel's answer. */
     expect_errno("map_shadow_stack", SYS_map_shadow_stack, EOPNOTSUPP, 0, 4096,
                  0, 0, 0, 0);
 
-    /* Linux 6.11-7.3 additions with no FerrumOS implementation.  These are
-       real gaps, not config-out models (uprobe matches CONFIG_UPROBES=n):
-       open_tree_attr, file_getattr/file_setattr, listns, rseq_slice_yield and
-       fchroot all have kernels in the 6.x/7.x line.  ENOSYS keeps feature
-       probes honest. */
+    /* uprobe matches CONFIG_UPROBES=n: no user-probe infrastructure. */
     expect_enosys("uprobe", SYS_uprobe, 0, 0, 0, 0, 0, 0);
-    expect_enosys("open_tree_attr", SYS_open_tree_attr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("file_getattr", SYS_file_getattr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("file_setattr", SYS_file_setattr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("listns", SYS_listns, 0, 0, 0, 0, 0, 0);
-    expect_enosys("rseq_slice_yield", SYS_rseq_slice_yield, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fchroot", SYS_fchroot, 0, 0, 0, 0, 0, 0);
 
     if (failures) {
         printf("ENOSYS-FAILED failures=%d\n", failures);
