@@ -880,7 +880,12 @@ x11-artifacts:
 # from the local repository, starts it through the session launcher, and
 # proves input/pixels.  The runtime closure is large, so the package
 # transactions run separately (see tests/desktop/de_session_test.py).
-test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+$(BUILD)/de-session-client: tests/desktop/de_session_client.c
+	@echo "  gcc de-session-client"
+	@set -eu; gcc -O2 -Wall -Wextra $$(pkg-config --cflags gtk+-3.0) \
+	    $< -o $@ $$(pkg-config --libs gtk+-3.0)
+
+test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN) $(BUILD)/de-session-client
 	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
 	@set -eu; python3 tests/desktop/de_session_test.py
 
@@ -1051,7 +1056,8 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@set -eu; python3 tests/desktop/gnome_test.py
 
 test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
-              $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP)
+              $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+              $(BUILD)/de-session-client
 	@echo "== SDDM-class greeter: typed PAM login -> installed Sway/GTK session -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/sddm_test.py
 
