@@ -197,6 +197,15 @@ pub unsafe fn prepare_sleep(deadline: u64) {
     if t.is_null() {
         return;
     }
+    // A wake that arrived between the caller's condition check and this
+    // publish leaves TASK_READY.  Do not overwrite it with SLEEPING: the
+    // caller will call `schedule()`, which saves this task and re-enqueues it
+    // through `sched_publish_pending`, so the syscall rechecks its condition
+    // instead of sleeping through a signal/data wake.
+    if (*t).state == TASK_READY {
+        (*t).wake_tick = deadline;
+        return;
+    }
     (*t).wake_tick = deadline;
     (*t).state = TASK_SLEEPING;
 }

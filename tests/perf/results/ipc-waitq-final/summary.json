@@ -1,0 +1,279 @@
+{
+  "args": {
+    "runs": 3,
+    "lat": 300,
+    "thr": 524288,
+    "quick": false,
+    "tag": "final",
+    "out": null,
+    "no_build": true,
+    "keep_work": false
+  },
+  "rows": [
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 0,
+      "n": 300,
+      "median_us": 37,
+      "min_us": 21,
+      "max_us": 23843,
+      "p90_us": 232,
+      "median_cyc": 501914,
+      "tsc_per_us": 13392.32
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 0,
+      "bytes": 524288,
+      "us": 102000,
+      "mb_s": 4.902
+    },
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 0,
+      "n": 300,
+      "median_us": 43,
+      "min_us": 22,
+      "max_us": 25546,
+      "p90_us": 533,
+      "median_cyc": 550984,
+      "tsc_per_us": 12842.082
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 0,
+      "bytes": 524288,
+      "us": 276000,
+      "mb_s": 1.812
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 0,
+      "n": 300,
+      "median_us": 36,
+      "min_us": 19,
+      "max_us": 12209,
+      "p90_us": 190,
+      "median_cyc": 471950,
+      "tsc_per_us": 13269.457
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 0,
+      "bytes": 524288,
+      "us": 87000,
+      "mb_s": 5.747
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 0,
+      "n": 300,
+      "median_us": 31,
+      "min_us": 18,
+      "max_us": 10152,
+      "p90_us": 73,
+      "median_cyc": 417828,
+      "tsc_per_us": 13365.368
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 0,
+      "bytes": 524288,
+      "us": 46000,
+      "mb_s": 10.87
+    },
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 1,
+      "n": 300,
+      "median_us": 39,
+      "min_us": 21,
+      "max_us": 8705,
+      "p90_us": 92,
+      "median_cyc": 525920,
+      "tsc_per_us": 13613.39
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 1,
+      "bytes": 524288,
+      "us": 333000,
+      "mb_s": 1.502
+    },
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 1,
+      "n": 300,
+      "median_us": 38,
+      "min_us": 21,
+      "max_us": 24117,
+      "p90_us": 113,
+      "median_cyc": 508976,
+      "tsc_per_us": 13325.829
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 1,
+      "bytes": 524288,
+      "us": 150000,
+      "mb_s": 3.333
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 1,
+      "n": 300,
+      "median_us": 35,
+      "min_us": 19,
+      "max_us": 24712,
+      "p90_us": 487,
+      "median_cyc": 455308,
+      "tsc_per_us": 13137.295
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 1,
+      "bytes": 524288,
+      "us": 67000,
+      "mb_s": 7.463
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 1,
+      "n": 300,
+      "median_us": 35,
+      "min_us": 19,
+      "max_us": 25525,
+      "p90_us": 208,
+      "median_cyc": 464320,
+      "tsc_per_us": 13241.465
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 1,
+      "bytes": 524288,
+      "us": 50000,
+      "mb_s": 10.0
+    },
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 2,
+      "n": 300,
+      "median_us": 41,
+      "min_us": 22,
+      "max_us": 14681,
+      "p90_us": 170,
+      "median_cyc": 539718,
+      "tsc_per_us": 13139.255
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 2,
+      "bytes": 524288,
+      "us": 103000,
+      "mb_s": 4.854
+    },
+    {
+      "kind": "pty",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 2,
+      "n": 300,
+      "median_us": 38,
+      "min_us": 21,
+      "max_us": 9285,
+      "p90_us": 105,
+      "median_cyc": 517096,
+      "tsc_per_us": 13643.908
+    },
+    {
+      "kind": "pty",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 2,
+      "bytes": 524288,
+      "us": 250000,
+      "mb_s": 2.0
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "waitq",
+      "run": 2,
+      "n": 300,
+      "median_us": 36,
+      "min_us": 19,
+      "max_us": 32373,
+      "p90_us": 585,
+      "median_cyc": 464104,
+      "tsc_per_us": 12956.71
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "waitq",
+      "run": 2,
+      "bytes": 524288,
+      "us": 30000,
+      "mb_s": 16.667
+    },
+    {
+      "kind": "unix",
+      "metric": "lat",
+      "mode": "legacy",
+      "run": 2,
+      "n": 300,
+      "median_us": 34,
+      "min_us": 19,
+      "max_us": 29604,
+      "p90_us": 133,
+      "median_cyc": 438732,
+      "tsc_per_us": 12968.86
+    },
+    {
+      "kind": "unix",
+      "metric": "thr",
+      "mode": "legacy",
+      "run": 2,
+      "bytes": 524288,
+      "us": 57000,
+      "mb_s": 8.772
+    }
+  ],
+  "failures": []
+}

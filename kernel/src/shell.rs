@@ -639,6 +639,31 @@ fn execute(text: &str) {
                 w
             );
         }
+        "waitmode" => {
+            if n > 2 {
+                match (args[1], args[2]) {
+                    ("pty", "legacy") => crate::pty::set_waitq(false),
+                    ("pty", "waitq") => crate::pty::set_waitq(true),
+                    ("unix", "legacy") => crate::unix_socket::set_waitq(false),
+                    ("unix", "waitq") => crate::unix_socket::set_waitq(true),
+                    _ => crate::kprintln!("usage: waitmode pty|unix legacy|waitq"),
+                }
+            }
+            if n == 1 || args[1] == "stats" || n > 2 {
+                let (pm, ps, pw) = crate::pty::waiter_stats();
+                let (ur, uw, ua) = crate::unix_socket::waiter_stats();
+                crate::kprintln!(
+                    "waitmode: pty={} unix={} blocked pty={}m/{}s/{}w unix={}r/{}w/{}a",
+                    if crate::pty::waitq_enabled() { "waitq" } else { "legacy" },
+                    if crate::unix_socket::waitq_enabled() { "waitq" } else { "legacy" },
+                    pm, ps, pw, ur, uw, ua
+                );
+            }
+        }
+        "waitqtest" => {
+            let failures = crate::waitq::selftest();
+            crate::kprintln!("WAITQ-RESULT failures={}", failures);
+        }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
         "vlan" => vlan_cmd(n, &args),

@@ -11446,6 +11446,9 @@ const POLLOUT: u16 = 0x004;
 const POLLERR: u16 = 0x008;
 const POLLHUP: u16 = 0x010;
 const POLLNVAL: u16 = 0x020;
+/// `EPOLLRDHUP` (0x2000) has no separate `poll` bit today, but an epoll
+/// entry can request it; treat it as a read-interest flag for the arm path.
+const POLLRDHUP: u16 = 0x2000;
 
 /// Events available on one descriptor.  Returned in `(readable, writable,
 /// hup)` form so `poll` can mask POLLIN/POLLOUT while always reporting HUP.
@@ -15425,6 +15428,10 @@ unsafe fn timerfd_poll(id: u16) -> u64 {
 /// content processes, so the old limit of 32 was reached and `epoll_create1(2)`
 /// returned `EMFILE`.
 const EPOLL_MAX: usize = 256;
+/// Per-call watch-array bound for the event-driven wait.  A larger armed set
+/// falls back to the 2 ms timer, which keeps `epoll_wait`'s stack frame small
+/// (three typed arrays instead of one giant union).
+const EPOLL_WATCH_MAX: usize = 32;
 /// Watched descriptors per epoll object.  The old value of 16 is far below
 /// Linux's behaviour: a single Gecko IPC/event-loop thread watches its
 /// transport pair, every worker signal pipe and each open socket, so
@@ -16288,6 +16295,79 @@ fn epoll_sleep_pipes(watches: &[crate::pipe::Watch], slot: u32, deadline: u64) -
     }
 }
 
+fn pty_watch_target_open(
+    open: *mut fdtable::OpenFile,
+    events: u32,
+) -> Option<crate::pty::Watch> {
+    if open.is_null() {
+        return None;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    let master = match kind {
+        crate::pipe::FD_PTY_MASTER => true,
+        crate::pipe::FD_PTY_SLAVE => false,
+        _ => return None,
+    };
+    let ev = events as u16;
+    Some(crate::pty::Watch {
+        id,
+        master,
+        want_read: ev & (POLLIN | POLLRDHUP | POLLHUP | POLLERR) != 0,
+        want_write: ev & POLLOUT != 0,
+    })
+}
+
+fn unix_watch_target_open(
+    open: *mut fdtable::OpenFile,
+    events: u32,
+) -> Option<crate::unix_socket::Watch> {
+    if open.is_null() || unsafe { (*open).kind } != crate::pipe::FD_UNIX {
+        return None;
+    }
+    let ev = events as u16;
+    Some(crate::unix_socket::Watch {
+        id: unsafe { (*open).pipe },
+        want_read: ev & (POLLIN | POLLRDHUP | POLLHUP | POLLERR) != 0,
+        want_write: ev & POLLOUT != 0,
+        write_target: u16::MAX,
+    })
+}
+
+/// Sleep on a homogeneous PTY set.  A terminal fd is bidirectional, so the
+/// arm helper registers in the read and/or write queue under one lock.
+fn epoll_sleep_pty(watches: &[crate::pty::Watch], slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = crate::pty::arm_watches(watches, slot, deadline);
+        if r == crate::pty::WAIT_SLEEPING {
+            sched::schedule();
+            crate::pty::cancel_watches(watches, slot);
+        }
+        cpu::restore_flags(flags);
+        r
+    }
+}
+
+/// Sleep on a homogeneous AF_UNIX set.  `arm_watches` fills each watch's
+/// `write_target`, which `cancel_watches` needs to find the sender queue.
+fn epoll_sleep_unix(
+    watches: &mut [crate::unix_socket::Watch],
+    slot: u32,
+    deadline: u64,
+) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = crate::unix_socket::arm_watches(watches, slot, deadline);
+        if r == crate::unix_socket::WAIT_SLEEPING {
+            sched::schedule();
+            crate::unix_socket::cancel_watches(watches, slot);
+        }
+        cpu::restore_flags(flags);
+        r
+    }
+}
+
 fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64) -> i64 {
     if maxevents <= 0 {
         return EINVAL as i64;
@@ -16385,16 +16465,34 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
             unsafe { fdtable::open_put(open) };
             return EINTR as i64;
         }
-        // Event-driven wait when every armed entry is a pipe endpoint.  Data,
-        // space and peer close wake the task directly; mixed epoll sets (or a
-        // full bounded waiter array) keep the historical 2 ms timer.
-        let mut watches = [crate::pipe::Watch {
+        // Event-driven wait when every armed entry belongs to one subsystem
+        // with a wait queue: pipes, PTYs or AF_UNIX.  Data, space and peer
+        // close wake the task directly.  Mixed sets and other descriptor
+        // kinds keep the historical 2 ms timer.
+        const WK_NONE: u8 = 0;
+        const WK_PIPE: u8 = 1;
+        const WK_PTY: u8 = 2;
+        const WK_UNIX: u8 = 3;
+        let mut pipe_watches = [crate::pipe::Watch {
             id: 0,
             read: true,
             want: false,
-        }; EPOLL_ENTRIES];
+        }; EPOLL_WATCH_MAX];
+        let mut pty_watches = [crate::pty::Watch {
+            id: 0,
+            master: false,
+            want_read: false,
+            want_write: false,
+        }; EPOLL_WATCH_MAX];
+        let mut unix_watches = [crate::unix_socket::Watch {
+            id: 0,
+            want_read: false,
+            want_write: false,
+            write_target: u16::MAX,
+        }; EPOLL_WATCH_MAX];
         let mut nwatches = 0usize;
-        let mut pipes_only = true;
+        let mut kind = WK_NONE;
+        let mut same_kind = true;
         unsafe {
             for i in 0..EPOLL_ENTRIES {
                 let e = &EPOLLS[id].entries[i];
@@ -16413,22 +16511,50 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                         continue;
                     }
                 }
-                match pipe_watch_target_open(e.open, e.events) {
-                    Some(w) if nwatches < watches.len() => {
-                        watches[nwatches] = w;
-                        nwatches += 1;
-                    }
-                    _ => {
-                        pipes_only = false;
+                if nwatches >= EPOLL_WATCH_MAX {
+                    same_kind = false;
+                    break;
+                }
+                if let Some(w) = pipe_watch_target_open(e.open, e.events) {
+                    if kind != WK_NONE && kind != WK_PIPE {
+                        same_kind = false;
                         break;
                     }
+                    kind = WK_PIPE;
+                    pipe_watches[nwatches] = w;
+                    nwatches += 1;
+                } else if let Some(w) = pty_watch_target_open(e.open, e.events) {
+                    if kind != WK_NONE && kind != WK_PTY {
+                        same_kind = false;
+                        break;
+                    }
+                    kind = WK_PTY;
+                    pty_watches[nwatches] = w;
+                    nwatches += 1;
+                } else if let Some(w) = unix_watch_target_open(e.open, e.events) {
+                    if kind != WK_NONE && kind != WK_UNIX {
+                        same_kind = false;
+                        break;
+                    }
+                    kind = WK_UNIX;
+                    unix_watches[nwatches] = w;
+                    nwatches += 1;
+                } else {
+                    same_kind = false;
+                    break;
                 }
             }
             fdtable::open_put(open);
         }
-        if pipes_only && nwatches > 0 {
-            match epoll_sleep_pipes(&watches[..nwatches], slot, deadline) {
-                crate::pipe::WAIT_READY => {
+        if same_kind && nwatches > 0 {
+            let r = match kind {
+                WK_PIPE => epoll_sleep_pipes(&pipe_watches[..nwatches], slot, deadline),
+                WK_PTY => epoll_sleep_pty(&pty_watches[..nwatches], slot, deadline),
+                WK_UNIX => epoll_sleep_unix(&mut unix_watches[..nwatches], slot, deadline),
+                _ => crate::pipe::WAIT_READY,
+            };
+            match r {
+                0 => {
                     ready_retries += 1;
                     if ready_retries <= 1 {
                         continue;
@@ -16436,7 +16562,7 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                     ready_retries = 0;
                     block_ticks(1);
                 }
-                crate::pipe::WAIT_SLEEPING => {
+                1 => {
                     ready_retries = 0;
                     continue;
                 }

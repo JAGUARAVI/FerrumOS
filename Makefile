@@ -148,7 +148,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime \
+        test-waitq test-procsys bench-ipc-waitq
 
 # ---- primary targets -----------------------------------------------------
 
@@ -651,6 +652,17 @@ test-linux: $(BIOS_IMG) ffs2-tools
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
+
+# Pinned intrusive wait queues: kernel queue selftest plus real PTY/AF_UNIX
+# wake, signal-cancel and lost-wakeup boundaries on BIOS and UEFI.
+test-waitq: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== pinned wait queues: selftest + PTY/AF_UNIX wake/cancel (BIOS + UEFI)"
+	@set -eu; python3 tests/waitq/waitq_test.py
+
+# Matched before/after PTY + AF_UNIX wait-queue benchmark in one boot.
+bench-ipc-waitq: $(BIOS_IMG) $(FFS2_IMG) hostfs
+	@echo "== PTY / AF_UNIX wait-queue benchmark (same boot, QEMU/TCG)"
+	@set -eu; python3 tests/perf/ipc_waitq_bench.py --runs 3 --lat 300 --multi 100 --thr 4194304 --tag final
 
 # Focused syscall-next gate: openat2 restrictions, mseal, membarrier,
 # fsopen/fsconfig/fsmount/move_mount, file_*attr, listns, fchroot,
@@ -1864,6 +1876,8 @@ help:
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
+	@echo "  make test-waitq    pinned wait queues: PTY/AF_UNIX wake/cancel (BIOS+UEFI)"
+	@echo "  make bench-ipc-waitq  PTY/AF_UNIX waitq vs legacy, same boot"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
 	@echo "  make test-nativedyn native static-PIE/shared-library loader + ABI benchmark (BIOS+UEFI)"

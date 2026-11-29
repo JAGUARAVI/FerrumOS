@@ -73,6 +73,7 @@ mod locks;
 mod memfd;
 mod native_sig;
 mod pipe;
+mod waitq;
 mod pidfd;
 mod pmm;
 mod procfs;

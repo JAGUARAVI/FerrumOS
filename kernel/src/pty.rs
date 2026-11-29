@@ -23,12 +23,33 @@
 //! `TCFLSH` and `FIONREAD` are handled.  I/O blocks with a bounded timeout
 //! (see `unix_socket` for the same rule); non-blocking fds return `EAGAIN`.
 
+use crate::cpu;
 use crate::linux;
 use crate::sched;
 use crate::sync::IrqSpinLock;
+use crate::waitq::{Waiter, WaitQueue, WakeList};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Result of an atomic test-and-register: the condition is ready, or the
+/// caller is registered and marked sleeping.
+pub const WAIT_READY: u8 = 0;
+pub const WAIT_SLEEPING: u8 = 1;
+pub const WAIT_NOROOM: u8 = 2;
+
+/// Pinned wait-queue path for blocking PTY reads/writes.  The legacy
+/// single-waiter + `block_ticks(2)` path is selectable only for the matched
+/// before/after benchmark; the default is the queue.
+static PTY_WAITQ: AtomicBool = AtomicBool::new(true);
+
+pub fn waitq_enabled() -> bool {
+    PTY_WAITQ.load(Ordering::Relaxed)
+}
+
+pub fn set_waitq(on: bool) {
+    PTY_WAITQ.store(on, Ordering::Relaxed);
+}
 
 pub const MAX_PTYS: usize = 256;
 pub const QUEUE: usize = 4096;
@@ -140,9 +161,16 @@ struct Pty {
     /// Set by a master close or session-leader exit; slave reads then fail
     /// with EIO once queued input is drained.
     hung_up: bool,
+    /// Legacy single-waiter slots, used only when the runtime A/B switch is
+    /// in `legacy` mode.  The queue path leaves these zero.
     rwait_master: u32,
     rwait_slave: u32,
     wwait: u32,
+    /// Pinned intrusive queues: master reads, slave reads and slave writes.
+    /// Master writes only feed the line discipline and never block.
+    read_master: WaitQueue,
+    read_slave: WaitQueue,
+    write_slave: WaitQueue,
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +229,9 @@ fn new_pty() -> Box<Pty> {
         rwait_master: 0,
         rwait_slave: 0,
         wwait: 0,
+        read_master: WaitQueue::new(),
+        read_slave: WaitQueue::new(),
+        write_slave: WaitQueue::new(),
     })
 }
 
@@ -326,46 +357,52 @@ pub fn drain_hangup() -> Option<(u32, u32)> {
 /// `(master pid, slave pid)` wake work is deferred because `release` can be
 /// reached from descriptor teardown while `SCHED_LOCK` is held.
 pub fn release(id: u16, master: bool) {
-    let mut wake_pid = 0u32;
-    {
-        let _g = PTY_LOCK.lock();
-        if let Some(Some(p)) = unsafe { PTYS.get_mut(id as usize) } {
-            if master {
-                p.master_refs = p.master_refs.saturating_sub(1);
-            } else {
-                p.slave_refs = p.slave_refs.saturating_sub(1);
-            }
-            if master && p.master_refs == 0 {
-                // Closing the last master hangs the terminal up.  Any session
-                // that had it as its controlling terminal loses it and gets
-                // SIGHUP/SIGCONT to the foreground group.
-                let old_fg = p.fg_pgrp;
-                let old_sid = p.sid;
-                p.hung_up = true;
-                clear_session_locked(p);
-                if old_sid != 0 {
-                    queue_hangup_locked(id, old_fg, old_sid);
+    let mut first = true;
+    loop {
+        let mut wakes = WakeList::new();
+        let mut more;
+        {
+            let _g = PTY_LOCK.lock();
+            let Some(Some(p)) = (unsafe { PTYS.get_mut(id as usize) }) else { return };
+            if first {
+                if master {
+                    p.master_refs = p.master_refs.saturating_sub(1);
+                } else {
+                    p.slave_refs = p.slave_refs.saturating_sub(1);
                 }
-                wake_pid = p.rwait_slave;
-                p.rwait_slave = 0;
-            } else if !master && p.slave_refs == 0 {
-                wake_pid = p.rwait_master;
-                p.rwait_master = 0;
+                if master && p.master_refs == 0 {
+                    // Closing the last master hangs the terminal up.  Any
+                    // session that had it as its controlling terminal loses
+                    // it and gets SIGHUP/SIGCONT to the foreground group.
+                    let old_fg = p.fg_pgrp;
+                    let old_sid = p.sid;
+                    p.hung_up = true;
+                    clear_session_locked(p);
+                    if old_sid != 0 {
+                        queue_hangup_locked(id, old_fg, old_sid);
+                    }
+                }
+                if p.master_refs == 0 && p.slave_refs == 0 {
+                    p.used = false;
+                    p.line.clear();
+                    p.ready.clear();
+                    p.out.clear();
+                    p.sid = 0;
+                    p.fg_pgrp = 0;
+                    p.hung_up = false;
+                }
+                first = false;
             }
-            if p.master_refs == 0 && p.slave_refs == 0 {
-                p.used = false;
-                p.line.clear();
-                p.ready.clear();
-                p.out.clear();
-                p.sid = 0;
-                p.fg_pgrp = 0;
-                p.hung_up = false;
-            }
+            // Every close changes a readiness condition on at least one side
+            // (EOF/EIO or writer space); waking all three queues is simpler
+            // and each woken task re-tests before it sleeps.
+            more = drain_all(p, &mut wakes);
         }
-    }
-    if wake_pid != 0 {
         // Never take SCHED_LOCK here: this path may already be under it.
-        sched::defer_wake(wake_pid);
+        wakes.wake_deferred();
+        if !more {
+            break;
+        }
     }
 }
 
@@ -375,9 +412,9 @@ pub fn hangup_for_session(sid: u32) -> bool {
     if sid == 0 {
         return false;
     }
-    let mut wake_master = 0u32;
-    let mut wake_slave = 0u32;
     let mut found = false;
+    let mut wakes = WakeList::new();
+    let mut more = false;
     {
         let _g = PTY_LOCK.lock();
         for i in 0..MAX_PTYS {
@@ -388,20 +425,49 @@ pub fn hangup_for_session(sid: u32) -> bool {
             if let Some(Some(p)) = unsafe { PTYS.get_mut(i) } {
                 p.hung_up = true;
                 clear_session_locked(p);
-                wake_master = wake_master.max(p.rwait_master);
-                wake_slave = wake_slave.max(p.rwait_slave);
-                p.rwait_master = 0;
-                p.rwait_slave = 0;
+                more |= drain_all(p, &mut wakes);
             }
             queue_hangup_locked(i as u16, old_fg, old_sid);
             found = true;
         }
     }
-    if wake_master != 0 {
-        sched::defer_wake(wake_master);
-    }
-    if wake_slave != 0 {
-        sched::defer_wake(wake_slave);
+    wakes.wake_deferred();
+    // Rare: more than one wake batch across the matched terminals.  The state
+    // is already hung up, so no new waiter can register; drain the remainder
+    // in batches after dropping the lock (the lock order rule).
+    while more {
+        let mut rest = WakeList::new();
+        let mut left = false;
+        {
+            let _g = PTY_LOCK.lock();
+            for i in 0..MAX_PTYS {
+                if let Some(Some(p)) = unsafe { PTYS.get_mut(i) } {
+                    if p.hung_up {
+                        p.read_master.drain_into(&mut rest);
+                        p.read_slave.drain_into(&mut rest);
+                        p.write_slave.drain_into(&mut rest);
+                        for leg in [&mut p.rwait_master, &mut p.rwait_slave, &mut p.wwait] {
+                            if *leg != 0 {
+                                if rest.is_full() {
+                                    left = true;
+                                } else {
+                                    rest.push(*leg);
+                                    *leg = 0;
+                                }
+                            }
+                        }
+                        left |= !p.read_master.is_empty()
+                            || !p.read_slave.is_empty()
+                            || !p.write_slave.is_empty();
+                    }
+                }
+            }
+        }
+        if rest.is_empty() && !left {
+            break;
+        }
+        rest.wake_deferred();
+        more = left;
     }
     found
 }
@@ -706,6 +772,244 @@ pub fn readiness(id: u16, master: bool) -> Option<Readiness> {
     }
 }
 
+fn read_ready(p: &Pty, master: bool) -> bool {
+    if master {
+        !p.out.is_empty() || p.slave_refs == 0 || p.hung_up
+    } else {
+        !p.ready.is_empty() || p.eof_pending || p.master_refs == 0 || p.hung_up
+    }
+}
+
+fn write_ready(p: &Pty, master: bool, len: usize) -> bool {
+    if master {
+        // Master input enters the line discipline and never blocks; a full
+        // line/ready buffer drops bytes exactly as before.
+        true
+    } else {
+        p.master_refs == 0 || p.hung_up || p.out.len() + len <= QUEUE
+    }
+}
+
+/// Drain every waiter (queue and legacy scalar) into `out`; returns true when
+/// more queue nodes remain and the caller must loop after unlocking.
+fn drain_all(p: &mut Pty, out: &mut WakeList) -> bool {
+    p.read_master.drain_into(out);
+    p.read_slave.drain_into(out);
+    p.write_slave.drain_into(out);
+    let mut legacy_left = false;
+    if p.rwait_master != 0 {
+        if out.is_full() {
+            legacy_left = true;
+        } else {
+            out.push(p.rwait_master);
+            p.rwait_master = 0;
+        }
+    }
+    if p.rwait_slave != 0 {
+        if out.is_full() {
+            legacy_left = true;
+        } else {
+            out.push(p.rwait_slave);
+            p.rwait_slave = 0;
+        }
+    }
+    if p.wwait != 0 {
+        if out.is_full() {
+            legacy_left = true;
+        } else {
+            out.push(p.wwait);
+            p.wwait = 0;
+        }
+    }
+    legacy_left
+        || !p.read_master.is_empty()
+        || !p.read_slave.is_empty()
+        || !p.write_slave.is_empty()
+}
+
+fn wait_queue(p: &mut Pty, master: bool, read: bool) -> &mut WaitQueue {
+    if read {
+        if master {
+            &mut p.read_master
+        } else {
+            &mut p.read_slave
+        }
+    } else {
+        // Only the slave side can block on a write.
+        &mut p.write_slave
+    }
+}
+
+/// Atomically test readiness and enqueue the current task.  The caller holds
+/// no PTY lock; on `WAIT_SLEEPING` the task is already marked sleeping and the
+/// caller only has to `schedule()` and then `cancel_wait`.
+pub fn prepare_wait(
+    id: u16,
+    master: bool,
+    read: bool,
+    len: usize,
+    slot: u32,
+    deadline: u64,
+) -> u8 {
+    let _g = PTY_LOCK.lock();
+    let Some(Some(p)) = (unsafe { PTYS.get_mut(id as usize) }) else {
+        return WAIT_READY;
+    };
+    if !p.used {
+        return WAIT_READY;
+    }
+    let ready = if read {
+        read_ready(p, master)
+    } else {
+        write_ready(p, master, len)
+    };
+    if ready {
+        return WAIT_READY;
+    }
+    let q = wait_queue(p, master, read);
+    if !q.enqueue(Waiter::new(slot)) {
+        return WAIT_NOROOM;
+    }
+    // The readiness test and the enqueue are under the same lock as the read
+    // and write paths; publish SLEEPING before releasing it.
+    unsafe { sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+/// Remove a timed-out or signal-woken registration.  A data wake already
+/// removed (and freed) it, so this is usually a no-op.
+pub fn cancel_wait(id: u16, master: bool, read: bool, slot: u32) {
+    let _g = PTY_LOCK.lock();
+    if let Some(Some(p)) = unsafe { PTYS.get_mut(id as usize) } {
+        wait_queue(p, master, read).remove_slot(slot);
+    }
+}
+
+/// (blocked master readers, slave readers, slave writers); diagnostics only.
+pub fn waiter_stats() -> (usize, usize, usize) {
+    let _g = PTY_LOCK.lock();
+    let mut m = 0;
+    let mut s = 0;
+    let mut w = 0;
+    for i in 0..MAX_PTYS {
+        if let Some(Some(p)) = unsafe { PTYS.get(i) } {
+            if p.used {
+                m += p.read_master.len();
+                s += p.read_slave.len();
+                w += p.write_slave.len();
+            }
+        }
+    }
+    (m, s, w)
+}
+
+/// Drop every registration owned by an exiting task.  Called by
+/// `pipe::forget_task`, which the scheduler invokes on every teardown path.
+pub fn forget_task(slot: u32) {
+    let _g = PTY_LOCK.lock();
+    for i in 0..MAX_PTYS {
+        if let Some(Some(p)) = unsafe { PTYS.get_mut(i) } {
+            p.read_master.remove_slot(slot);
+            p.read_slave.remove_slot(slot);
+            p.write_slave.remove_slot(slot);
+        }
+    }
+}
+
+/// One PTY endpoint watched by epoll/poll.  A terminal fd is bidirectional,
+/// so the two directions are independent bits rather than a single `read`
+/// flag like `pipe::Watch`.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pub id: u16,
+    pub master: bool,
+    pub want_read: bool,
+    pub want_write: bool,
+}
+
+/// Atomically test every watched PTY and register the task on all of them.
+/// `WAIT_READY` means at least one watched direction is already satisfied;
+/// `WAIT_SLEEPING` means the caller must `schedule()` and then
+/// `cancel_watches`.
+pub fn arm_watches(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
+    let _g = PTY_LOCK.lock();
+    for w in watches {
+        let Some(Some(p)) = (unsafe { PTYS.get(w.id as usize) }) else {
+            return WAIT_READY;
+        };
+        if !p.used {
+            return WAIT_READY;
+        }
+        if (w.want_read && read_ready(p, w.master))
+            || (w.want_write && write_ready(p, w.master, 1))
+        {
+            return WAIT_READY;
+        }
+    }
+    let mut armed = 0usize;
+    for w in watches {
+        let Some(Some(p)) = (unsafe { PTYS.get_mut(w.id as usize) }) else {
+            for prev in &watches[..armed] {
+                cancel_watch_locked(prev, slot);
+            }
+            return WAIT_READY;
+        };
+        if w.want_read && !wait_queue(p, w.master, true).enqueue(Waiter::new(slot)) {
+            for prev in &watches[..armed] {
+                cancel_watch_locked(prev, slot);
+            }
+            return WAIT_NOROOM;
+        }
+        if w.want_write && !wait_queue(p, w.master, false).enqueue(Waiter::new(slot)) {
+            if w.want_read {
+                wait_queue(p, w.master, true).remove_slot(slot);
+            }
+            for prev in &watches[..armed] {
+                cancel_watch_locked(prev, slot);
+            }
+            return WAIT_NOROOM;
+        }
+        armed += 1;
+    }
+    unsafe { sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+fn cancel_watch_locked(w: &Watch, slot: u32) {
+    if let Some(Some(p)) = (unsafe { PTYS.get_mut(w.id as usize) }) {
+        if w.want_read {
+            wait_queue(p, w.master, true).remove_slot(slot);
+        }
+        if w.want_write {
+            wait_queue(p, w.master, false).remove_slot(slot);
+        }
+    }
+}
+
+/// Cancel every registration made by `arm_watches`.
+pub fn cancel_watches(watches: &[Watch], slot: u32) {
+    let _g = PTY_LOCK.lock();
+    for w in watches {
+        cancel_watch_locked(w, slot);
+    }
+}
+
+/// Blocking helper used by `read`/`write`: register under the PTY lock, then
+/// schedule with interrupts disabled and cancel on return.  This mirrors
+/// `linux::pipe_block` and closes the "registered but not yet asleep" window.
+fn block(id: u16, master: bool, read: bool, len: usize, slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = prepare_wait(id, master, read, len, slot, deadline);
+        if r == WAIT_SLEEPING {
+            sched::schedule();
+            cancel_wait(id, master, read, slot);
+        }
+        cpu::restore_flags(flags);
+        r
+    }
+}
+
 fn take_ready(p: &mut Pty, out: &mut [u8]) -> Option<usize> {
     if p.ready.is_empty() {
         if p.eof_pending {
@@ -729,10 +1033,13 @@ pub unsafe fn read(
     nonblock: bool,
 ) -> i64 {
     let deadline = crate::pit::ticks() + 60_000;
+    let slot = crate::sched::current_pid();
+    let use_wq = waitq_enabled();
     loop {
         let mut n: Option<usize> = None;
         let mut gone = false;
         let mut hung = false;
+        let mut wakes = WakeList::new();
         {
             let _g = PTY_LOCK.lock();
             if let Some(Some(p)) = PTYS.get_mut(id as usize) {
@@ -746,17 +1053,24 @@ pub unsafe fn read(
                             out[..count].copy_from_slice(&p.out[..count]);
                             p.out.drain(..count);
                             n = Some(count);
+                            // Draining master output makes room for a slave
+                            // writer that returned EAGAIN/QUEUE-full.
+                            p.write_slave.drain_into(&mut wakes);
+                            if p.wwait != 0 {
+                                wakes.push(p.wwait);
+                                p.wwait = 0;
+                            }
                         }
                     } else {
                         n = take_ready(p, out);
                         gone = p.master_refs == 0;
                         hung = p.hung_up;
                     }
-                    if n.is_none() && !gone && !hung {
+                    if n.is_none() && !gone && !hung && !use_wq {
                         if master {
-                            p.rwait_master = crate::sched::current_pid();
+                            p.rwait_master = slot;
                         } else {
-                            p.rwait_slave = crate::sched::current_pid();
+                            p.rwait_slave = slot;
                         }
                     }
                 } else {
@@ -766,6 +1080,7 @@ pub unsafe fn read(
                 gone = true;
             }
         }
+        wakes.wake_now();
         if let Some(count) = n {
             if count == 0 {
                 return 0;
@@ -790,17 +1105,22 @@ pub unsafe fn read(
         if crate::pit::ticks() >= deadline {
             return EAGAIN as i64;
         }
-        linux::block_ticks(2);
+        if use_wq {
+            block(id, master, true, 0, slot, deadline);
+        } else {
+            linux::block_ticks(2);
+        }
     }
 }
 
 pub unsafe fn write(id: u16, master: bool, data: &[u8], nonblock: bool) -> i64 {
     let deadline = crate::pit::ticks() + 60_000;
+    let slot = crate::sched::current_pid();
     loop {
-        let mut wake = 0u32;
         let mut full = false;
         let mut done = 0usize;
         let mut actions = Actions::new();
+        let mut wakes = WakeList::new();
         {
             let _g = PTY_LOCK.lock();
             if let Some(Some(p)) = PTYS.get_mut(id as usize) {
@@ -821,23 +1141,27 @@ pub unsafe fn write(id: u16, master: bool, data: &[u8], nonblock: bool) -> i64 {
                     }
                 }
                 if done > 0 {
-                    if master {
-                        wake = p.rwait_slave;
-                        p.rwait_slave = 0;
-                    } else {
-                        wake = p.rwait_master;
+                    // Both master input (line/echo) and slave output make
+                    // something readable on the opposite side.  Waking both
+                    // read queues is harmless: each task re-tests.
+                    p.read_master.drain_into(&mut wakes);
+                    p.read_slave.drain_into(&mut wakes);
+                    if p.rwait_master != 0 {
+                        wakes.push(p.rwait_master);
                         p.rwait_master = 0;
+                    }
+                    if p.rwait_slave != 0 {
+                        wakes.push(p.rwait_slave);
+                        p.rwait_slave = 0;
                     }
                 }
             } else {
                 return EIO as i64;
             }
         }
+        wakes.wake_now();
         if done > 0 {
             actions.send();
-            if wake != 0 {
-                crate::sched::wake_task(wake);
-            }
             return done as i64;
         }
         if !full {
@@ -852,7 +1176,11 @@ pub unsafe fn write(id: u16, master: bool, data: &[u8], nonblock: bool) -> i64 {
         if crate::pit::ticks() >= deadline {
             return EAGAIN as i64;
         }
-        linux::block_ticks(2);
+        if waitq_enabled() {
+            block(id, master, false, data.len(), slot, deadline);
+        } else {
+            linux::block_ticks(2);
+        }
     }
 }
 
