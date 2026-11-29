@@ -1,0 +1,85 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FerrumOS window audio page</title>
+<style>
+  /* Audio-gate fixture.  It keeps the same viewport-relative layout as
+     window-page.html, so the existing QMP red/green/blue/white/text proof
+     still applies, and adds a local WAV element whose playback is the audio
+     half of the gate.  No network resource is used. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ffffff;
+    color: #000000;
+  }
+  body { font-family: "DejaVu Sans", sans-serif; }
+  #band {
+    height: 30vh;
+    background: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #band h1 {
+    margin: 0;
+    padding: 0;
+    color: #000000;
+    font-size: 44px;
+    line-height: 1;
+    letter-spacing: 1px;
+    font-weight: bold;
+    white-space: nowrap;
+  }
+  #blocks {
+    height: 70vh;
+    display: flex;
+  }
+  #blocks div { flex: 1 1 0; }
+  #red   { background: #d00000; }
+  #green { background: #00a000; }
+  #blue  { background: #0000d0; }
+  #audio { display: none; }
+</style>
+</head>
+<body>
+<div id="band"><h1>FERRUM WINDOW AUDIO M1</h1></div>
+<div id="blocks">
+  <div id="red"></div>
+  <div id="green"></div>
+  <div id="blue"></div>
+</div>
+<audio id="audio" preload="auto" src="file:///disk/firefox-audio.wav"></audio>
+<script>
+  /* The title carries the playback state to the parent and from there to the
+     xdg_toplevel title, so the harness can prove that the media element
+     advanced and reached the end, not merely that a page loaded. */
+  var a = document.getElementById("audio");
+  document.title = "FERRUM-AUDIO LOADING";
+  a.addEventListener("playing", function () {
+    document.title = "FERRUM-AUDIO PLAYING";
+  });
+  a.addEventListener("timeupdate", function () {
+    if (a.currentTime > 1.0 && document.title !== "FERRUM-AUDIO PLAYING") {
+      document.title = "FERRUM-AUDIO PLAYING";
+    }
+  });
+  a.addEventListener("ended", function () {
+    document.title = "FERRUM-AUDIO DONE";
+  });
+  a.addEventListener("error", function () {
+    document.title = "FERRUM-AUDIO ERROR " + (a.error && a.error.code);
+  });
+  var p = a.play();
+  if (p && p.catch) {
+    p.catch(function (e) {
+      document.title = "FERRUM-AUDIO PLAYFAIL " + e.name;
+    });
+  }
+</script>
+</body>
+</html>

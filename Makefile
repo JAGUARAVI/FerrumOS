@@ -147,7 +147,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-window-audio test-firefox-window-nss test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
 
 # ---- primary targets -----------------------------------------------------
@@ -1429,6 +1429,50 @@ test-firefox-window-net: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(STA
 	    --net-image "$${FIREFOX_WINDOW_NET_IMAGE:-build/firefox-window-net-bios.img}" \
 	    --evidence-dir "$${FIREFOX_WINDOW_NET_EVIDENCE:-}"
 
+# Audio window gate: the sandboxed e10s content process decodes a local WAV
+# and plays it through the real host libpulse.so.0/cubeb client into the
+# native FerrumOS PulseAudio server (protocol v20) and the emulated HDA
+# codec.  PASS requires the page's title to reach the media ended state, the
+# unchanged red/green/blue/white/text pixel proof, and QEMU's independent WAV
+# capture to contain a sustained tone at the fixture frequency (rms/peak and
+# Goertzel target-vs-neighbour checks).  QEMU uses `hda-output` because
+# hda-duplex asks the wav backend for an absent ADC on QEMU 11.1.2.  BIOS-only.
+test-firefox-window-audio: test-firefox-log-evidence $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland audio window (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 audio page in the Wayland window (q35, HDA WAV, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window-audio \
+	    --timeout "$${FIREFOX_WINDOW_AUDIO_TIMEOUT:-1800}" \
+	    --audio-image "$${FIREFOX_WINDOW_AUDIO_IMAGE:-build/firefox-window-audio-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_AUDIO_EVIDENCE:-}"
+
+# Guest NSS SQL gate: an HTTPS listener requires a client certificate signed
+# by the gate CA.  The disposable profile's cert9.db holds the CA and the
+# personal certificate, key4.db holds the matching private key, and Firefox
+# must open both to complete the handshake.  The server records the peer
+# certificate subject, so a synthetic or pre-handshake claim cannot pass.
+# BIOS-only.
+test-firefox-window-nss: test-firefox-log-evidence $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland NSS window (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 guest cert9.db/key4.db mutual TLS (q35, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window-nss \
+	    --timeout "$${FIREFOX_WINDOW_NSS_TIMEOUT:-1800}" \
+	    --nss-image "$${FIREFOX_WINDOW_NSS_IMAGE:-build/firefox-window-nss-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_NSS_EVIDENCE:-}"
+
 # Experimental, not part of the OS image: a pinned upstream Blitz build that
 # parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and
 # paints with the CPU Vello backend.  The host target is a fast reference.
@@ -1823,6 +1867,8 @@ help:
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
+	@echo "  make test-firefox-window-audio sandboxed page audio through native PulseAudio + HDA"
+	@echo "  make test-firefox-window-nss guest cert9.db/key4.db used for mutual TLS"
 	@echo "  make test-firefox-log-evidence  Gecko-log evidence pipeline (host, no QEMU)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"

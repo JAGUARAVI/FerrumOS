@@ -11,6 +11,10 @@ user_pref("ferrum.window.milestone", "m1");
 // this kernel does not implement).  The harness asserts the content process's
 // /proc/<pid>/status Seccomp: 2 and the MOZ_SANDBOX_LOGGING serial lines.
 user_pref("security.sandbox.content.level", 3);
+// The NSS client-auth gate stages one personal certificate with its private
+// key in key4.db; NSS must select it without a UI prompt.  Ordinary server
+// certificate verification is unchanged.
+user_pref("security.default_personal_cert", "Select Automatically");
 user_pref("media.cubeb.sandbox", true);
 // Diagnostic-only content-viewport probe (FERRUM_FIREFOX_PAGE_DIMS=1): the
 // probe fixture reports window.innerWidth/Height from the content process via
