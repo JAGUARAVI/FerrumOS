@@ -166,7 +166,7 @@ layout, syscall entry and subsystem map.
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 
 git clone https://github.com/JAGUARAVI/FerruOS.git
-cd my-own-os
+cd FerruOS
 make -j4                 # userland → initrd → kernel → loaders → BIOS + UEFI images
 make run                 # BIOS image in QEMU (KVM when available, TCG otherwise)
 make run-uefi            # UEFI image in QEMU with OVMF
