@@ -490,14 +490,21 @@ and returns `EINTR`.  `pty::arm_watches` / `unix_socket::arm_watches` extend
 **Tests:** `make test-waitq` **PASS** on BIOS + UEFI (kernel queue selftest,
 reader wake, four-reader wake, signal cancellation and reuse, write-before-read
 lost-wakeup, EOF, blocked socket/PTY writers, PTY multi-waiter and blocked
-`accept`).  `make test-shelljobs` **PASS** BIOS + UEFI (14 checks each) and
-`make test-nativepty` BIOS **PASS** (24 checks); the UEFI nativepty probe also
-passed (20 `NATIVEPTY-OK`, `NATIVEPTY-RESULT PASS`) when rerun with
+`accept`); the committed transcript is
+`tests/waitq/results/waitq-gate.log` (`WAITQ-RESULT failures=0` on lines 82
+and 237, `IPCWAIT-RESULT PASS failures=0` on lines 118 and 273).
+`make test-shelljobs` **PASS** BIOS + UEFI (14 checks each).
+`make test-nativepty` BIOS **PASS** (24 checks); the UEFI probe also passed
+(20 `NATIVEPTY-OK`, `NATIVEPTY-RESULT PASS`) when rerun with
 `--boot-timeout 600`, because the test's default 120 s boot timeout is too
-short for this loaded TCG host.  `make test-procsys` and `make test-linux`
-results are recorded in the commit message/log; the pipe and wait-queue paths
-were also exercised by the 33-command benchmark boots.  The earlier host
-prototype (`prototypes/rust-leverage/src/wait.rs`, 100 waiters,
+short for this loaded TCG host.  Two broader gates are **not claimed**: under
+13 concurrent TCG guests, `make test-procsys` sat in its BIOS boot for
+>10 minutes without reaching the shell and was stopped, and `make test-linux`
+aborted in its serial echo handshake (`serial echo timeout after 'linux'
+(byte 0x6c)`) before running any probe.  Both are harness/host-load aborts,
+not probe assertion failures; focused Linux IPC re-runs are recorded in the
+same log set.  The earlier host prototype
+(`prototypes/rust-leverage/src/wait.rs`, 100 waiters,
 FIFO/remove-middle/drop-queue under Miri) remains the model.
 
 **Measured (same boot, QEMU/TCG, `bench-ipc-waitq`):** PTY and AF_UNIX 1-byte
