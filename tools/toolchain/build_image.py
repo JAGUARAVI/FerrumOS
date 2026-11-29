@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,12 @@ SDK_BUILD = os.path.join(ROOT, "tools", "ferrum-sdk", "build")
 SDK_LLVM = os.path.join(ROOT, "third_party", "llvm")
 SDK_MUSL_CRT = os.path.join(ROOT, "third_party", "musl", "ferrum", "crt0.S")
 
+# Host-PIE GCC 13.3.0 install tree (tools/toolchain/build_gcc.sh).  Its
+# cc1/cc1plus are ET_DYN, so the Linux loader can place them in the high
+# arena; the distro front ends are 30-36 MiB non-PIE main images and do not
+# fit the 4..16 MiB window.
+GCC_PIE = os.path.join(BUILD, "gcc-pie", "root", "disk", "tc", "gcc")
+
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
@@ -80,6 +87,8 @@ GNU_RUNTIME_LIBS = (
     "libbfd-2.42-system.so", "libopcodes-2.42-system.so",
     "libsframe.so.1", "libctf.so.0", "libctf-nobfd.so.0",
     "libjansson.so.4",
+    # The host-PIE GCC front ends link these directly.
+    "libgmp.so.10", "libmpfr.so.6", "libmpc.so.3",
 )
 
 # Runtime libraries required by the staged binaries.  They are copied into
@@ -254,6 +263,53 @@ def stage_native_sdk(stage):
              os.path.join(native, "src", name), 0o644)
 
 
+def copy_tree_exec(src, dst):
+    """Copy a tree preserving each file's mode (compiler executables)."""
+    src = os.path.realpath(src)
+    need(src, "staged executable tree")
+    count = 0
+    for dp, _dirs, files in os.walk(src):
+        rel = os.path.relpath(dp, src)
+        target = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(target, exist_ok=True)
+        for name in sorted(files):
+            s = os.path.join(dp, name)
+            d = os.path.join(target, name)
+            if not os.path.isfile(os.path.realpath(s)):
+                continue
+            shutil.copyfile(os.path.realpath(s), d)
+            os.chmod(d, os.stat(os.path.realpath(s)).st_mode & 0o7777)
+            count += 1
+    return count
+
+
+def stage_gcc(stage):
+    """Stage the host-PIE GCC 13.3.0 install tree and the gcc/g++ wrappers.
+
+    The driver is configured with --prefix=/disk/tc/gcc, so it finds its own
+    cc1/cc1plus/collect2 under /disk/tc/gcc/libexec and libgcc/headers under
+    /disk/tc/gcc/lib.  The wrapper adds the glibc/libstdc++ sysroot and the
+    GNU binutils directory (as/ld.bfd).
+    """
+    need(GCC_PIE, "host-PIE GCC install (run tools/toolchain/build_gcc.sh)")
+    cc1s = []
+    for dp, _dirs, files in os.walk(os.path.join(GCC_PIE, "libexec")):
+        for name in files:
+            if name in ("cc1", "cc1plus"):
+                cc1s.append(os.path.join(dp, name))
+    if len(cc1s) < 2:
+        raise SystemExit("toolchain: host-PIE GCC is missing cc1/cc1plus")
+    for cc1 in cc1s:
+        hdr = out(["readelf", "-h", cc1])
+        if not re.search(r"Type:\s+DYN", hdr):
+            raise SystemExit(
+                f"toolchain: {cc1} is not ET_DYN; rebuild GCC with "
+                "--enable-host-pie (tools/toolchain/build_gcc.sh)")
+    dest = os.path.join(stage, "tc", "gcc")
+    n = copy_tree_exec(GCC_PIE, dest)
+    print(f"toolchain: staged host-PIE GCC ({n} files)", flush=True)
+
+
 def stage_language_headers(stage, node_root):
     """Stage CPython and Node headers for in-guest native extension builds."""
     copy_tree("/usr/include/python3.12",
@@ -331,8 +387,9 @@ def stage_tree():
         copy(os.path.join(linux_rt, name),
              os.path.join(res, "lib", "linux", name), 0o644)
 
-    # ---- GNU binutils and the native-ABI C/C++ runtime -------------------
+    # ---- GNU binutils, host-PIE GCC and the native-ABI runtime -----------
     stage_binutils(STAGE)
+    stage_gcc(STAGE)
     stage_native_sdk(STAGE)
 
     # ---- runtime libraries (default LD_LIBRARY_PATH = /disk/lib) ---------
@@ -517,6 +574,25 @@ def stage_tree():
         ("ferrum-c++", '#!/disk/bin/dash\n'
                        'exec /disk/tc/wrap/python3 '
                        '/disk/tc/native/guest_native_cc.py --cxx "$@"\n'),
+        # Host-PIE GCC 13.3.0.  cc1/cc1plus are ET_DYN; the driver is
+        # configured for /disk/tc/gcc and finds its own libexec/lib tree.
+        # -B adds the GNU assembler and BFD linker.
+        ("gcc", '#!/disk/bin/dash\n'
+                'S=/disk/tc/sysroot\n'
+                'exec /disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0 '
+                '--sysroot="$S" \\\n'
+                '  -isystem "$S/usr/include/c++/13" \\\n'
+                '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
+                '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
+                '  -B/disk/tc/binutils/bin -fuse-ld=bfd "$@"\n'),
+        ("g++", '#!/disk/bin/dash\n'
+                'S=/disk/tc/sysroot\n'
+                'exec /disk/tc/gcc/bin/x86_64-pc-linux-gnu-g++ '
+                '--sysroot="$S" \\\n'
+                '  -isystem "$S/usr/include/c++/13" \\\n'
+                '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
+                '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
+                '  -B/disk/tc/binutils/bin -fuse-ld=bfd "$@"\n'),
     ):
         p = os.path.join(wrap, name)
         with open(p, "w") as fh:
@@ -613,10 +689,14 @@ def stage_tree():
             "wrapper drives the real assembler and BFD linker:\n\n"
             "  linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \\\n"
             "      -o /disk/tc/out/gnuhello /disk/tc/src/hello.c\n\n"
-            "There is no GCC C/C++ front end: cc1/cc1plus are 30+ MiB\n"
-            "non-PIE main images and exceed the kernel's 12 MiB Linux\n"
-            "main-image window.  Clang/LLVM is the C/C++ compiler in this\n"
-            "volume.\n\n"
+            "GCC 13.3.0 is in /disk/tc/gcc.  Its cc1/cc1plus are PIE\n"
+            "(ET_DYN) so they load above 4 GiB instead of in the 4..16 MiB\n"
+            "main-image window:\n\n"
+            "  linux /disk/bin/dash /disk/tc/wrap/gcc -O2 \\\n"
+            "      -o /disk/tc/out/gcchello /disk/tc/src/hello.c\n"
+            "  linux /disk/tc/out/gcchello\n"
+            "  linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 \\\n"
+            "      -pthread -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp\n\n"
             "LLVM IR:\n"
             "  linux /disk/bin/dash /disk/tc/wrap/clang -emit-llvm -c /disk/tc/src/llvm.c -o /disk/tc/out/llvm.bc\n"
             "  linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc\n"

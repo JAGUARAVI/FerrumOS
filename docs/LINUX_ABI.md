@@ -90,12 +90,19 @@ toggles `CR4.PGE`), otherwise the kernel identity map would shadow user pages. D
 page cache, frame accounting and COW internals are documented in `MEMORY.md`; this section lists
 only the ABI surface.
 
-The ELF loader accepts ET_EXEC, ET_DYN (PIE) and `PT_INTERP`. Images larger than 8 MiB are rejected
-before loading. A PIE main image is biased to `0x400000`; the in-tree interpreter is mapped at
-`LD_BASE = 0xE00000` (14 MiB) and `brk` is capped one page below it at `0xDFF000`, so a PIE heap
-cannot overwrite `ld.so`. Dynamic programs use `/disk/lib64/ld-linux-x86-64.so.2` with libraries in
-`/disk/lib`, `/disk/lib64` and `/disk/usr/lib/x86_64-linux-gnu`. The shell exposes `linux` (static
-or in-tree dynamic) and `linux-dyn` (explicit `ld.so`).
+The ELF loader accepts ET_EXEC, ET_DYN (PIE) and `PT_INTERP`. An ET_EXEC main image is still fixed
+inside the `4..16 MiB` window. A PIE main image whose relative extent fits below the interpreter
+guard keeps the historical `0x400000` bias; a larger PIE (the policy accepts a 1 GiB relative span; exec file reads are capped at 128 MiB) is based at
+`HIGH_START = 0x4000_0000_0000`, the bottom of the high arena, with per-exec ASLR in its first
+GiB. Its initial `brk` starts after the BSS and is capped 256 MiB higher, while the downward
+`mmap` cursor remains near `HIGH_END`; the two regions cannot meet under the bounded image/heap.
+This is what lets a host-PIE GCC `cc1`/`cc1plus` (30-40 MiB) run without widening the low window.
+Small PIE images keep the old layout, and the in-tree interpreter is mapped at
+`LD_BASE = 0xE00000` (14 MiB); the small-PIE `brk` cap is one page below the selected interpreter
+base (`0xDFF000` without ASLR), so a PIE heap cannot overwrite `ld.so`. Dynamic programs use
+`/disk/lib64/ld-linux-x86-64.so.2` with libraries in `/disk/lib`, `/disk/lib64` and
+`/disk/usr/lib/x86_64-linux-gnu`. The shell exposes `linux` (static or in-tree dynamic) and
+`linux-dyn` (explicit `ld.so`).
 
 Per-mapping limits in `sys_mmap_inner` (`kernel/src/linux.rs:3191`):
 
