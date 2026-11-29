@@ -683,6 +683,33 @@ Evidence: `kernel/src/acpi.rs` (`valid_rsdp`, `find_table`, `parse_madt`,
 `parse_s5`, `init`, `poweroff`, `reboot`); `make test` (every suite ends with
 `shutdown`), `make test-irq`, `make test-smp`.
 
+## Kernel state ownership
+
+Two ownership rules divide the kernel's mutable state.  They are enforced by
+types, not by convention:
+
+1. **A lock either owns its data or it does not.**  `sync::IrqLock<T>` owns
+   `T` in an `UnsafeCell`; the only way to reach `T` is the guard returned by
+   `lock()`/`try_lock()`, whose lifetime borrows the lock.  A module that uses
+   it needs no `static mut` and can be marked `#![deny(unsafe_code)]`
+   (`locks.rs`, `clipboard.rs`, `fscontext.rs`, `mountapi.rs` are).
+   `sync::IrqSpinLock` remains the data-less form for the large hot tables
+   whose conversion is still outstanding; every remaining use is listed in
+   §"Hard invariants" of `REPORT.md` §10.
+2. **A reference to a heap description is an owned value.**  `fdtable::
+   OpenFileRef` is a non-`Copy` handle that releases exactly one reference in
+   `Drop`; `fdtable::FdHandle` adds the descriptor generation so a handle
+   captured before `close`/`dup2` resolves to `EBADF` instead of the slot's
+   next occupant.  `OpenFileRef::as_ptr()` is the raw boundary for code that
+   has not been converted; it carries no release obligation.
+
+Descriptors and tasks are the two objects whose *slot numbers* are reused, so
+both have a generation check: a descriptor slot stores the description's
+generation (`FdEntry::gen`), and a task slot stores the thread group's
+generation (`Task::group_gen`).  `sched::TaskHandle` is the task-side value;
+`sched::resolve` returns `None` after reap or slot reuse even though
+`sched::task_mut(slot)` still returns the new occupant.
+
 ## Safety and security posture
 
 The kernel enforces the following boundaries:
@@ -692,7 +719,7 @@ The kernel enforces the following boundaries:
 | Privilege separation | Implemented | ring 3, private PML4 per process, kernel pages `U/S = 0`; no KPTI |
 | SMEP/SMAP/NX/WP | Implemented when CPU supports | CR4 bits set by `vmm::init`; kernel direct map is RWX, Linux PML4 has finer supervisor permissions |
 | User copies / loaders | Implemented | page-table walks, range and permission checks, size caps; ELF/initrd bounds and CRC32C |
-| Interrupt-safe locking | Implemented | `IrqSpinLock` disables interrupts while held; scheduler lock follows the same rule |
+| Interrupt-safe locking | Implemented | `IrqSpinLock` (data-less) and `IrqLock<T>` (owns its data) both disable interrupts while held and restore `RFLAGS.IF` in the guard's `Drop`; the scheduler lock follows the same rule |
 | DAC and capabilities | Bounded | uid/gid families, 16 supplementary groups, umask, mode bits, sticky directories, FFS2 POSIX ACLs; Linux ABI models five capability sets (`capget`/`capset`, ambient) but there are no file capabilities or user namespaces and classic DAC checks still use `euid == 0`; no LSM labels, filesystem quotas or login/PAM |
 | Seccomp | Bounded | strict and classic-BPF filter modes, TSYNC install path; `SECCOMP_RET_USER_NOTIF` returns `ENOSYS` |
 | W^X for native user images | Implemented | `user.ld` R+X/R+W segments, `validate.sh` rejects W+X |

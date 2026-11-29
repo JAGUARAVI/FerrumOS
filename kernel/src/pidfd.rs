@@ -14,6 +14,7 @@
 
 use crate::linux::ABI_LINUX;
 use crate::sched;
+use crate::sync::IrqLock;
 
 // 256 slots fit the existing `u8` slot index (0..=255) exactly.  Only the
 // numeric cap changes here: another stream owns this file for task-capacity
@@ -23,9 +24,11 @@ pub const MAX_PIDFDS: usize = 256;
 #[derive(Clone, Copy)]
 struct PidFd {
     used: bool,
-    pid: u32,
+    /// Slot number plus thread-group generation: resolves to this exact task,
+    /// never to a later occupant of the same slot.
+    handle: sched::TaskHandle,
+    /// Thread id captured at open time (0 = not yet known).
     tid: u32,
-    group_gen: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,40 +37,47 @@ pub enum CreateError {
     TableFull,
 }
 
-static mut PIDFDS: [PidFd; MAX_PIDFDS] = [PidFd {
+/// A zero generation never matches a live slot, so an unused entry cannot be
+/// resolved even if its slot number is valid.
+static EMPTY_HANDLE: sched::TaskHandle = sched::TaskHandle::unused();
+
+const EMPTY_PIDFD: PidFd = PidFd {
     used: false,
-    pid: 0,
+    handle: EMPTY_HANDLE,
     tid: 0,
-    group_gen: 0,
-}; MAX_PIDFDS];
+};
+
+/// The handle table is owned by the lock that serialises it.  Before this
+/// conversion `create`/`release` wrote the array with no lock at all.
+static PIDFDS: IrqLock<[PidFd; MAX_PIDFDS]> = IrqLock::new([EMPTY_PIDFD; MAX_PIDFDS]);
 
 /// Capture a Linux thread-group leader by raw scheduler slot.  Returns the
 /// pidfd table index, `NoTask` when the target is absent/native/not a leader,
 /// or `TableFull` when the bounded table is exhausted.
 pub fn create(pid: u32) -> Result<u8, CreateError> {
-    unsafe {
-        let Some(t) = sched::task_mut(pid) else {
+    // Resolve and validate the target before taking the table lock: the
+    // scheduler is never called with a pidfd-table guard held.
+    let (handle, tid) = unsafe {
+        let Some(h) = sched::task_handle(pid) else {
             return Err(CreateError::NoTask);
         };
-        if (*t).abi != ABI_LINUX
-            || (*t).thread != 0
-            || (*t).id != pid
-            || (*t).tgid != pid
-        {
+        let Some(t) = sched::resolve(h) else {
+            return Err(CreateError::NoTask);
+        };
+        if (*t).abi != ABI_LINUX || (*t).thread != 0 || (*t).id != pid || (*t).tgid != pid {
             return Err(CreateError::NoTask);
         }
-        let tid = (*t).tid;
-        let group_gen = (*t).group_gen;
-        for i in 0..MAX_PIDFDS {
-            if !PIDFDS[i].used {
-                PIDFDS[i] = PidFd {
-                    used: true,
-                    pid,
-                    tid,
-                    group_gen,
-                };
-                return Ok(i as u8);
-            }
+        (h, (*t).tid)
+    };
+    let mut table = PIDFDS.lock();
+    for (i, slot) in table.iter_mut().enumerate() {
+        if !slot.used {
+            *slot = PidFd {
+                used: true,
+                handle,
+                tid,
+            };
+            return Ok(i as u8);
         }
     }
     Err(CreateError::TableFull)
@@ -78,18 +88,25 @@ pub fn create(pid: u32) -> Result<u8, CreateError> {
 /// resolve to `None`; zombies still resolve so signal delivery can report the
 /// same success as `kill(2)` on a zombie.
 pub fn task(id: u8) -> Option<*mut sched::Task> {
-    unsafe {
-        let i = id as usize;
-        if i >= MAX_PIDFDS || !PIDFDS[i].used {
+    // Copy the captured identity out, drop the lock, then resolve the task:
+    // no scheduler or signal path ever runs under the pidfd-table lock.
+    let p = {
+        let table = PIDFDS.lock();
+        let p = *table.get(id as usize)?;
+        if !p.used {
             return None;
         }
-        let p = PIDFDS[i];
-        let t = sched::task_mut(p.pid)?;
+        p
+    };
+    unsafe {
+        // `resolve` rejects a reaped or reused slot; the remaining checks pin
+        // the PID identity and the leader/thread shape.
+        let t = sched::resolve(p.handle)?;
+        let pid = p.handle.slot();
         if (*t).abi != ABI_LINUX
             || (*t).thread != 0
-            || (*t).id != p.pid
-            || (*t).tgid != p.pid
-            || (*t).group_gen != p.group_gen
+            || (*t).id != pid
+            || (*t).tgid != pid
             || (p.tid != 0 && (*t).tid != p.tid)
         {
             return None;
@@ -103,11 +120,9 @@ pub fn pid(id: u8) -> Option<u32> {
 }
 
 pub fn release(id: u8) {
-    unsafe {
-        let i = id as usize;
-        if i < MAX_PIDFDS {
-            PIDFDS[i].used = false;
-        }
+    let mut table = PIDFDS.lock();
+    if let Some(slot) = table.get_mut(id as usize) {
+        slot.used = false;
     }
 }
 

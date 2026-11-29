@@ -23,13 +23,21 @@
 //! a temporary reference on the open file description, drops the table lock,
 //! performs the I/O and finally drops the reference.  Descriptions are
 //! refcounted with atomics because two tables may share them (fd inheritance).
+//!
+//! Lifetime discipline: every reference to a description is an owned
+//! [`OpenFileRef`].  It is neither `Copy` nor `Clone`; `Drop` is the single
+//! place a reference is released, so "forgot to put" and "put twice" are no
+//! longer expressible in the table paths.  A [`FdHandle`] adds the descriptor
+//! identity (`fd` + description generation) on top: resolving a handle whose
+//! slot was closed and reused returns `Err(FdError::BadF)` instead of a pointer
+//! into the replacement object.
 
 use crate::heap;
 use crate::net;
 use crate::pipe;
 use crate::sync::IrqSpinLock;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Default `RLIMIT_NOFILE` soft limit (highest usable descriptor + 1).
 pub const FD_SOFT_DEFAULT: u32 = 1024;
@@ -206,6 +214,22 @@ pub type FdResult<T> = Result<T, FdError>;
 
 static NEXT_GEN: AtomicU32 = AtomicU32::new(1);
 
+/// Handle-path counters.  They exist so a test can prove that a stale
+/// generation is rejected on the *lookup* path rather than silently aliasing a
+/// reused description, and so the benchmark can report real work per call.
+static STAT_ACQUIRE: AtomicU64 = AtomicU64::new(0);
+static STAT_STALE: AtomicU64 = AtomicU64::new(0);
+static STAT_RELEASE: AtomicU64 = AtomicU64::new(0);
+
+/// `(successful acquires, stale-generation rejects, description releases)`.
+pub fn handle_stats() -> (u64, u64, u64) {
+    (
+        STAT_ACQUIRE.load(Ordering::Relaxed),
+        STAT_STALE.load(Ordering::Relaxed),
+        STAT_RELEASE.load(Ordering::Relaxed),
+    )
+}
+
 #[inline]
 fn chunk_index(fd: u32) -> usize {
     (fd >> FD_CHUNK_BITS) as usize
@@ -374,6 +398,200 @@ pub unsafe fn open_refs(open: *mut OpenFile) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Owning description handles
+// ---------------------------------------------------------------------------
+
+/// One owned reference to an [`OpenFile`].
+///
+/// The kernel used to pass `*mut OpenFile` and rely on 398 manual `open_put`
+/// call sites.  A missed put leaked the description and its pipe/socket side
+/// effects; a double put was a use-after-free that only a magic-number check
+/// on the *next* use could notice.  This type moves the release into `Drop`:
+///
+/// * it is not `Copy` and not `Clone` — duplicating a reference requires
+///   [`OpenFileRef::clone_ref`], which is visible in the source;
+/// * `Drop` calls [`open_put`] exactly once;
+/// * the table paths take a reference (`acquire_ref`) or transfer the slot's
+///   reference (`take_locked`) — never a bare pointer.
+///
+/// The load/store accessors below are the safe surface.  `get_mut` is the
+/// documented escape hatch for the parts of the tree that still mutate a
+/// description through a raw pointer; it is `unsafe` because the caller must
+/// uphold the single-writer discipline that the C-shaped code assumed.
+pub struct OpenFileRef {
+    open: *mut OpenFile,
+}
+
+impl OpenFileRef {
+    /// Adopt one existing reference.  `None` for null.
+    ///
+    /// # Safety
+    /// `open` must be a live description and the caller must transfer exactly
+    /// one reference to the returned value.
+    #[inline]
+    pub unsafe fn from_raw(open: *mut OpenFile) -> Option<Self> {
+        if open.is_null() {
+            None
+        } else {
+            Some(OpenFileRef { open })
+        }
+    }
+
+    /// Give up ownership without releasing.  Used only at the raw syscall
+    /// boundary, where the caller then owes one `open_put`.
+    #[inline]
+    pub fn into_raw(self) -> *mut OpenFile {
+        let p = self.open;
+        core::mem::forget(self);
+        p
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *mut OpenFile {
+        self.open
+    }
+
+    /// Shared view of the description.
+    ///
+    /// # Safety
+    /// The description's mutable fields (`flags`, `offset`, `ra`) are not
+    /// atomics; the caller must not read them concurrently with a write from
+    /// another context.  Read-only fields (`kind`, `pipe`, `node`, `node_gen`,
+    /// `gen`) and `refs` are safe through this view.
+    #[inline]
+    pub unsafe fn get(&self) -> &OpenFile {
+        // SAFETY: the handle owns a reference, so the description cannot be
+        // freed while `&self` exists.
+        unsafe { &*self.open }
+    }
+
+    /// Exclusive access to the description.
+    ///
+    /// # Safety
+    /// The caller must ensure no other context can mutate the same
+    /// description concurrently (the current kernel satisfies this for the
+    /// BSP-pinned syscall paths; IRQ context never touches an `OpenFile`).
+    #[inline]
+    pub unsafe fn get_mut(&mut self) -> &mut OpenFile {
+        &mut *self.open
+    }
+
+    /// Take one more owned reference.  This is `dup`/`fork` sharing.
+    #[inline]
+    pub fn clone_ref(&self) -> OpenFileRef {
+        // SAFETY: `self` owns a reference, so the description is live and the
+        // refcount is an atomic.  The new handle owns the reference added
+        // here.
+        unsafe { open_ref(self.open) };
+        OpenFileRef { open: self.open }
+    }
+
+    /// Immutable identities: fixed when the description was created.
+    #[inline]
+    pub fn gen(&self) -> u32 {
+        // SAFETY: `gen` is written only by `open_new_result` before the
+        // description is published.
+        unsafe { self.get().gen }
+    }
+    #[inline]
+    pub fn kind(&self) -> u8 {
+        unsafe { self.get().kind }
+    }
+    #[inline]
+    pub fn pipe(&self) -> u16 {
+        unsafe { self.get().pipe }
+    }
+    #[inline]
+    pub fn node(&self) -> u32 {
+        unsafe { self.get().node }
+    }
+    #[inline]
+    pub fn node_gen(&self) -> u32 {
+        unsafe { self.get().node_gen }
+    }
+
+    /// # Safety
+    /// See [`OpenFileRef::get`]: `flags` is mutable through another handle.
+    #[inline]
+    pub unsafe fn flags(&self) -> u32 {
+        self.get().flags
+    }
+    /// # Safety
+    /// See [`OpenFileRef::get`]: `offset` is mutable through another handle.
+    #[inline]
+    pub unsafe fn offset(&self) -> u64 {
+        self.get().offset
+    }
+    /// # Safety
+    /// See [`OpenFileRef::get`]: `ra` is mutable through another handle.
+    #[inline]
+    pub unsafe fn ra(&self) -> &RaState {
+        &self.get().ra
+    }
+
+    /// `F_SETFL`: replace only the mutable file-status bits.
+    #[inline]
+    pub unsafe fn set_status_bits(&mut self, keep: u32, value: u32) {
+        let f = &mut self.get_mut_priv().flags;
+        *f = (*f & !keep) | (value & keep);
+    }
+    #[inline]
+    pub unsafe fn set_offset(&mut self, off: u64) {
+        self.get_mut_priv().offset = off;
+    }
+    #[inline]
+    pub fn refs(&self) -> u32 {
+        // SAFETY: `refs` is an atomic.
+        unsafe { self.get().refs.load(Ordering::Relaxed) }
+    }
+
+    /// The `flock` identity of this description.  Stable for the description's
+    /// lifetime and shared by `dup`/`fork`, exactly like a POSIX open file
+    /// description.
+    #[inline]
+    pub fn lock_key(&self) -> u64 {
+        self.open as usize as u64
+    }
+
+    #[inline]
+    fn get_mut_priv(&mut self) -> &mut OpenFile {
+        // SAFETY: as `get_mut`; all in-tree callers are the owning syscall.
+        unsafe { &mut *self.open }
+    }
+}
+
+impl Drop for OpenFileRef {
+    fn drop(&mut self) {
+        STAT_RELEASE.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: this handle owns exactly one reference; `open_put` is the
+        // unique release path and is idempotence-checked by the magic value.
+        unsafe { open_put(self.open) };
+    }
+}
+
+/// A generation-checked descriptor identity.
+///
+/// `gen` is the *description* generation that was installed in the slot.  It
+/// survives close and slot reuse, so resolving a handle after the descriptor
+/// was closed reports `BadF` rather than reaching the replacement object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FdHandle {
+    fd: u32,
+    gen: u32,
+}
+
+impl FdHandle {
+    #[inline]
+    pub fn fd(self) -> u32 {
+        self.fd
+    }
+    #[inline]
+    pub fn gen(self) -> u32 {
+        self.gen
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Table lifecycle
 // ---------------------------------------------------------------------------
 
@@ -430,16 +648,15 @@ pub unsafe fn create() -> Option<*mut FdTable> {
         (2, FD_CONSOLE_OUT, O_WRONLY),
     ];
     for (fd, kind, flags) in stdio {
-        let open = open_new(kind, 0, 0, flags);
-        if open.is_null() {
+        let Some(open) = OpenFileRef::from_raw(open_new(kind, 0, 0, flags)) else {
+            put(t);
+            return None;
+        };
+        if install_ref(t, fd, &open, 0).is_err() {
             put(t);
             return None;
         }
-        if install(t, fd, open, 0).is_err() {
-            open_put(open);
-            put(t);
-            return None;
-        }
+        // `open` is dropped here: the slot took its own reference.
     }
     Some(t)
 }
@@ -472,11 +689,14 @@ unsafe fn destroy(t: *mut FdTable) {
             }
             for e in (*ch).entries.iter_mut() {
                 if !e.open.is_null() {
-                    let open = e.open;
+                    // Transfer the slot's reference into a handle; dropping it
+                    // after the entry is cleared is the same release order the
+                    // manual `open_put` had.
+                    let open = OpenFileRef::from_raw(e.open);
                     e.open = ptr::null_mut();
                     e.gen = 0;
                     e.flags = 0;
-                    open_put(open);
+                    drop(open);
                 }
             }
             heap::kfree(ch as *mut u8);
@@ -584,24 +804,29 @@ unsafe fn find_free(t: *mut FdTable, min: u32) -> Option<u32> {
     }
 }
 
-/// Store `open` at `fd` without taking a reference.  Caller holds the lock.
-/// Returns the description that was displaced, to be put after unlocking.
+/// Store a **new** reference at `fd`: the slot takes its own reference on
+/// `open`, so the caller keeps ownership of the handle it passed.  Caller holds
+/// the lock.  Returns the displaced handle, whose reference is released by the
+/// caller *after* unlocking (dropping it while the table lock is held could
+/// re-enter this table through `release_kind`).
 unsafe fn store_locked(
     t: *mut FdTable,
     fd: u32,
-    open: *mut OpenFile,
+    open: &OpenFileRef,
     flags: u32,
-) -> FdResult<*mut OpenFile> {
+) -> FdResult<Option<OpenFileRef>> {
     let ch = ensure_chunk(t, fd);
     if ch.is_null() {
         return Err(FdError::NoMem);
     }
     let slot = chunk_slot(fd);
     let e = &mut (*ch).entries[slot];
-    let old = e.open;
+    // Transfer the *slot's* reference out before overwriting it.
+    let old = OpenFileRef::from_raw(e.open);
     let was_used = (*ch).used & (1u64 << slot) != 0;
-    e.open = open;
-    e.gen = (*open).gen;
+    open_ref(open.as_ptr());
+    e.open = open.as_ptr();
+    e.gen = (*open.as_ptr()).gen;
     e.flags = flags;
     (*ch).used |= 1u64 << slot;
     if !was_used {
@@ -613,16 +838,67 @@ unsafe fn store_locked(
     Ok(old)
 }
 
+/// Remove the entry at `fd` and transfer the slot's reference into a handle.
+/// Caller holds the lock.  `Err(BadF)` for an unused or stale slot; a stale
+/// slot is cleared rather than returned.
+unsafe fn take_locked(t: *mut FdTable, fd: u32) -> FdResult<OpenFileRef> {
+    let e = entry_locked(t, fd);
+    if !entry_valid(e) {
+        return Err(FdError::BadF);
+    }
+    let open = (*e).open;
+    (*e).open = ptr::null_mut();
+    (*e).gen = 0;
+    (*e).flags = 0;
+    let ci = chunk_index(fd);
+    let ch = *(*t).chunks.add(ci);
+    (*ch).used &= !(1u64 << chunk_slot(fd));
+    (*t).used_count -= 1;
+    if fd < (*t).hint {
+        (*t).hint = fd;
+    }
+    Ok(OpenFileRef { open })
+}
+
+/// Drop a lookup reference without running the final release sequence.
+///
+/// The `dup` paths hold the table lock while `store_locked` can still fail
+/// (chunk allocation).  Running `Drop` there would call `open_put`, which may
+/// touch pipe/socket/`locks` state; the pre-handle code only decremented the
+/// refcount on that path, and so does this.  The description always has at
+/// least its table reference, so this can never be the last one.
+unsafe fn drop_ref_locked(open: OpenFileRef) {
+    let p = open.as_ptr();
+    core::mem::forget(open);
+    (*p).refs.fetch_sub(1, Ordering::AcqRel);
+    STAT_RELEASE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Take one temporary reference on the live description at `fd`.
+/// Caller holds the lock.
+unsafe fn lookup_locked(t: *mut FdTable, fd: u32) -> FdResult<OpenFileRef> {
+    let e = entry_locked(t, fd);
+    if !entry_valid(e) {
+        return Err(FdError::BadF);
+    }
+    let open = (*e).open;
+    (*open).refs.fetch_add(1, Ordering::Relaxed);
+    STAT_ACQUIRE.fetch_add(1, Ordering::Relaxed);
+    Ok(OpenFileRef { open })
+}
+
+
 unsafe fn insert_new_locked(
     t: *mut FdTable,
     min: u32,
-    open: *mut OpenFile,
+    open: &OpenFileRef,
     flags: u32,
 ) -> FdResult<i32> {
     let Some(fd) = find_free(t, min) else {
         return Err(FdError::MFile);
     };
-    store_locked(t, fd, open, flags)?;
+    // `find_free` only returns a free slot, so nothing is displaced.
+    let _ = store_locked(t, fd, open, flags)?;
     if min <= (*t).hint {
         (*t).hint = if fd + 1 >= (*t).soft_limit {
             (*t).soft_limit
@@ -657,9 +933,31 @@ unsafe fn entry_valid(e: *mut FdEntry) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Allocate the lowest free descriptor >= `min` and install `open` (ownership
-/// of the caller's reference is transferred).  Used by `open`, `pipe`, `socket`.
+/// of the caller's reference is transferred **on success**; on error the
+/// caller still owns it and must `open_put`).  Used by `open`, `pipe`, `socket`.
 pub unsafe fn alloc(t: *mut FdTable, open: *mut OpenFile, flags: u32, min: u32) -> FdResult<i32> {
-    if t.is_null() || open.is_null() {
+    let Some(h) = OpenFileRef::from_raw(open) else {
+        return Err(FdError::BadF);
+    };
+    match alloc_ref(t, &h, flags, min) {
+        // The slot took its own reference; dropping `h` releases the caller's.
+        Ok(fd) => Ok(fd),
+        Err(e) => {
+            let _ = h.into_raw();
+            Err(e)
+        }
+    }
+}
+
+/// As [`alloc`], but the caller keeps its handle: the slot takes a second
+/// reference.  This is the RAII form used by every converted caller.
+pub unsafe fn alloc_ref(
+    t: *mut FdTable,
+    open: &OpenFileRef,
+    flags: u32,
+    min: u32,
+) -> FdResult<i32> {
+    if t.is_null() {
         return Err(FdError::BadF);
     }
     let _g = (*t).lock.lock();
@@ -669,56 +967,136 @@ pub unsafe fn alloc(t: *mut FdTable, open: *mut OpenFile, flags: u32, min: u32) 
     insert_new_locked(t, min, open, flags)
 }
 
+/// Install a reference at exactly `fd`, replacing any existing entry.  The
+/// caller keeps its handle; the slot takes its own reference.
+pub unsafe fn install_ref(
+    t: *mut FdTable,
+    fd: i32,
+    open: &OpenFileRef,
+    flags: u32,
+) -> FdResult<()> {
+    if t.is_null() || fd < 0 {
+        return Err(FdError::BadF);
+    }
+    let fdu = fd as u32;
+    if fdu >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let displaced = {
+        let _g = (*t).lock.lock();
+        if (*t).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        store_locked(t, fdu, open, flags)?
+    };
+    // `displaced` is released here, after the table lock is dropped: its
+    // `Drop` may close a pipe/socket and call back into the descriptor layer.
+    drop(displaced);
+    Ok(())
+}
+
 /// Install `open` at exactly `fd`, replacing any existing entry.  Ownership of
-/// the caller's reference is transferred.  Used for spawn-time redirection.
+/// the caller's reference is transferred **on success**; on error the caller
+/// still owns it.  Used for spawn-time redirection.
 pub unsafe fn install(
     t: *mut FdTable,
     fd: i32,
     open: *mut OpenFile,
     flags: u32,
 ) -> FdResult<()> {
-    if t.is_null() || open.is_null() || fd < 0 {
+    let Some(h) = OpenFileRef::from_raw(open) else {
         return Err(FdError::BadF);
+    };
+    match install_ref(t, fd, &h, flags) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = h.into_raw();
+            Err(e)
+        }
     }
-    let fdu = fd as u32;
-    let _g = (*t).lock.lock();
-    if (*t).magic != TABLE_MAGIC {
-        return Err(FdError::BadF);
-    }
-    if fdu >= FD_HARD_MAX {
-        return Err(FdError::BadF);
-    }
-    let old = store_locked(t, fdu, open, flags)?;
-    drop(_g);
-    if !old.is_null() {
-        open_put(old);
-    }
-    Ok(())
 }
 
 /// Take a temporary reference on the description at `fd`.  The caller must
 /// release it with [`open_put`] after dropping the table lock (the lock is
 /// already dropped when this returns).  Returns null for an invalid descriptor.
+///
+/// This is the raw form kept for the not-yet-converted call sites.  New code
+/// should use [`acquire_ref`] or [`resolve`], which cannot leak the reference.
 #[inline]
 pub unsafe fn acquire(t: *mut FdTable, fd: i32) -> *mut OpenFile {
+    match acquire_ref(t, fd) {
+        Some(r) => r.into_raw(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Take an owning reference on the live description at `fd`.  `None` covers
+/// every failure (null table, negative/too-large number, unused slot, stale
+/// generation), which the syscall layers all map to `EBADF`.
+#[inline]
+pub unsafe fn acquire_ref(t: *mut FdTable, fd: i32) -> Option<OpenFileRef> {
     if t.is_null() || fd < 0 {
-        return ptr::null_mut();
+        return None;
     }
     let fdu = fd as u32;
     if fdu >= FD_HARD_MAX {
-        return ptr::null_mut();
+        return None;
     }
     let _g = (*t).lock.lock();
     if (*t).magic != TABLE_MAGIC {
-        return ptr::null_mut();
+        return None;
+    }
+    lookup_locked(t, fdu).ok()
+}
+
+/// Validate `fd` and return its generation-checked identity.  This is the
+/// "hand the descriptor number to a longer-lived structure" form: the handle
+/// is a value, so it can outlive the call, and [`resolve`] re-checks it.
+pub unsafe fn fd_handle(t: *mut FdTable, fd: i32) -> FdResult<FdHandle> {
+    if t.is_null() || fd < 0 {
+        return Err(FdError::BadF);
+    }
+    let fdu = fd as u32;
+    if fdu >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
     }
     let e = entry_locked(t, fdu);
     if !entry_valid(e) {
-        return ptr::null_mut();
+        return Err(FdError::BadF);
+    }
+    Ok(FdHandle {
+        fd: fdu,
+        gen: (*e).gen,
+    })
+}
+
+/// Resolve a generation-checked handle to an owned reference.
+///
+/// This is the defined-error boundary: a handle captured before
+/// `close`/`dup2`/`exec` that names a slot now occupied by a *different*
+/// description returns `Err(FdError::BadF)`.  It never returns a pointer into
+/// the replacement object.
+pub unsafe fn resolve(t: *mut FdTable, h: FdHandle) -> FdResult<OpenFileRef> {
+    if t.is_null() || h.fd >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    let e = entry_locked(t, h.fd);
+    if !entry_valid(e) || (*e).gen != h.gen || (*e).open.is_null() {
+        STAT_STALE.fetch_add(1, Ordering::Relaxed);
+        return Err(FdError::BadF);
     }
     let open = (*e).open;
     (*open).refs.fetch_add(1, Ordering::Relaxed);
-    open
+    STAT_ACQUIRE.fetch_add(1, Ordering::Relaxed);
+    Ok(OpenFileRef { open })
 }
 
 /// True when `fd` names a live description.  Does not take a reference.
@@ -747,39 +1125,26 @@ pub unsafe fn close(t: *mut FdTable, fd: i32) -> FdResult<()> {
     if fdu >= FD_HARD_MAX {
         return Err(FdError::BadF);
     }
-    let open;
-    {
+    let open = {
         let _g = (*t).lock.lock();
         if (*t).magic != TABLE_MAGIC {
             return Err(FdError::BadF);
         }
-        let e = entry_locked(t, fdu);
-        if !entry_valid(e) {
-            return Err(FdError::BadF);
-        }
-        open = (*e).open;
-        (*e).open = ptr::null_mut();
-        (*e).gen = 0;
-        (*e).flags = 0;
-        let ci = chunk_index(fdu);
-        let ch = *(*t).chunks.add(ci);
-        (*ch).used &= !(1u64 << chunk_slot(fdu));
-        (*t).used_count -= 1;
-        if fdu < (*t).hint {
-            (*t).hint = fdu;
-        }
-    }
-    if (*open).kind == pipe::FD_FILE {
+        take_locked(t, fdu)?
+    };
+    if open.kind() == pipe::FD_FILE {
         // POSIX: closing any descriptor for a file releases the calling
         // process's record locks on that file.
-        crate::locks::release_node(crate::sched::current_tgid(), (*open).node);
+        crate::locks::release_node(crate::sched::current_tgid(), open.node());
     }
-    open_put(open);
+    // The slot's reference is now owned by `open`; dropping it releases the
+    // description when this was the last reference.
+    drop(open);
     Ok(())
 }
 
 /// `dup`/`F_DUPFD`: duplicate `oldfd` into the lowest free descriptor at or
-/// above `min`.  Takes a reference on the shared description, no allocation.
+/// above `min`.  Takes a reference on the shared description.
 pub unsafe fn dup_from(
     t: *mut FdTable,
     oldfd: i32,
@@ -793,10 +1158,7 @@ pub unsafe fn dup_from(
     if (*t).magic != TABLE_MAGIC {
         return Err(FdError::BadF);
     }
-    let e = entry_locked(t, oldfd as u32);
-    if !entry_valid(e) {
-        return Err(FdError::BadF);
-    }
+    let src = lookup_locked(t, oldfd as u32)?;
     if min >= (*t).soft_limit {
         return Err(if min == FD_MIN_ALLOC {
             FdError::MFile
@@ -807,11 +1169,10 @@ pub unsafe fn dup_from(
     let Some(fd) = find_free(t, min) else {
         return Err(FdError::MFile);
     };
-    let open = (*e).open;
-    (*open).refs.fetch_add(1, Ordering::Relaxed);
     let flags = if cloexec { FD_CLOEXEC } else { 0 };
-    if let Err(err) = store_locked(t, fd, open, flags) {
-        (*open).refs.fetch_sub(1, Ordering::AcqRel);
+    // The new slot takes its own reference; `src` is dropped with the guard.
+    if let Err(err) = store_locked(t, fd, &src, flags) {
+        drop_ref_locked(src);
         return Err(err);
     }
     if min <= (*t).hint {
@@ -844,13 +1205,7 @@ pub unsafe fn dup_between(
         if (*src).magic != TABLE_MAGIC {
             return Err(FdError::BadF);
         }
-        let e = entry_locked(src, oldfd as u32);
-        if !entry_valid(e) {
-            return Err(FdError::BadF);
-        }
-        let open = (*e).open;
-        (*open).refs.fetch_add(1, Ordering::Relaxed);
-        open
+        lookup_locked(src, oldfd as u32)?
     };
     let result = {
         let _g = (*dst).lock.lock();
@@ -864,7 +1219,7 @@ pub unsafe fn dup_between(
             })
         } else if let Some(fd) = find_free(dst, min) {
             let flags = if cloexec { FD_CLOEXEC } else { 0 };
-            match store_locked(dst, fd, open, flags) {
+            match store_locked(dst, fd, &open, flags) {
                 Ok(_) => {
                     if min <= (*dst).hint {
                         (*dst).hint = if fd + 1 >= (*dst).soft_limit {
@@ -881,9 +1236,6 @@ pub unsafe fn dup_between(
             Err(FdError::MFile)
         }
     };
-    if result.is_err() {
-        (*open).refs.fetch_sub(1, Ordering::AcqRel);
-    }
     result
 }
 
@@ -919,8 +1271,7 @@ pub unsafe fn dup_to(
         // an existing FD_CLOEXEC flag.
         return Ok(newfd);
     }
-    let displaced;
-    {
+    let displaced = {
         let _g = (*t).lock.lock();
         if (*t).magic != TABLE_MAGIC {
             return Err(FdError::BadF);
@@ -928,24 +1279,18 @@ pub unsafe fn dup_to(
         if newu >= (*t).soft_limit || newu >= (*t).hard_limit {
             return Err(FdError::BadF);
         }
-        let e = entry_locked(t, oldu);
-        if !entry_valid(e) {
-            return Err(FdError::BadF);
-        }
-        let old_open = (*e).open;
-        (*old_open).refs.fetch_add(1, Ordering::Relaxed);
+        let src = lookup_locked(t, oldu)?;
         let flags = if cloexec { FD_CLOEXEC } else { 0 };
-        match store_locked(t, newu, old_open, flags) {
-            Ok(old) => displaced = old,
+        match store_locked(t, newu, &src, flags) {
+            Ok(old) => old,
             Err(err) => {
-                (*old_open).refs.fetch_sub(1, Ordering::AcqRel);
+                drop_ref_locked(src);
                 return Err(err);
             }
         }
-    }
-    if !displaced.is_null() {
-        open_put(displaced);
-    }
+    };
+    // Released after the lock: the displaced description may close a pipe.
+    drop(displaced);
     Ok(newfd)
 }
 
@@ -983,24 +1328,19 @@ pub unsafe fn get_fd_flags(t: *mut FdTable, fd: i32) -> FdResult<u32> {
 
 /// `F_GETFL`: shared file-status flags of the description behind `fd`.
 pub unsafe fn get_status(t: *mut FdTable, fd: i32) -> FdResult<u32> {
-    let open = acquire(t, fd);
-    if open.is_null() {
-        return Err(FdError::BadF);
+    match acquire_ref(t, fd) {
+        Some(open) => Ok(open.flags()),
+        None => Err(FdError::BadF),
     }
-    let flags = (*open).flags;
-    open_put(open);
-    Ok(flags)
 }
 
 /// `F_SETFL`: only `O_APPEND` and `O_NONBLOCK` are mutable, as on Linux.
 pub unsafe fn set_status(t: *mut FdTable, fd: i32, flags: u32) -> FdResult<()> {
-    let open = acquire(t, fd);
-    if open.is_null() {
+    let Some(mut open) = acquire_ref(t, fd) else {
         return Err(FdError::BadF);
-    }
+    };
     let keep = O_APPEND | O_NONBLOCK;
-    (*open).flags = ((*open).flags & !keep) | (flags & keep);
-    open_put(open);
+    open.set_status_bits(keep, flags);
     Ok(())
 }
 
@@ -1045,6 +1385,26 @@ pub unsafe fn close_range(
     Ok(n)
 }
 
+/// Move a freshly-taken reference into a *private* table (no destination
+/// lock).  Used by the spawn/fork copy paths, where `dst` is not yet visible
+/// to another task.
+unsafe fn copy_entry_unlocked(dst: *mut FdTable, fd: u32, open: OpenFileRef, flags: u32) {
+    let ch = ensure_chunk(dst, fd);
+    if ch.is_null() {
+        // `open` is dropped here, releasing the reference it owns.
+        return;
+    }
+    let slot = chunk_slot(fd);
+    (*ch).entries[slot].open = open.into_raw();
+    (*ch).entries[slot].gen = (*(*ch).entries[slot].open).gen;
+    (*ch).entries[slot].flags = flags;
+    (*ch).used |= 1u64 << slot;
+    (*dst).used_count += 1;
+    if fd >= (*dst).high_water {
+        (*dst).high_water = fd + 1;
+    }
+}
+
 /// Copy the non-`CLOEXEC` descriptors and both limits into a newly allocated
 /// table.  This is the spawn/exec inheritance hook; `CLOEXEC` entries are
 /// deliberately skipped.
@@ -1068,23 +1428,11 @@ pub unsafe fn copy_for_spawn(src: *mut FdTable) -> Option<*mut FdTable> {
         if !entry_valid(e) || ((*e).flags & FD_CLOEXEC) != 0 {
             continue;
         }
-        let open = (*e).open;
-        (*open).refs.fetch_add(1, Ordering::Relaxed);
-        // `dst` is private here, so no dst lock is needed.
-        let ch = ensure_chunk(dst, fd);
-        if ch.is_null() {
-            (*open).refs.fetch_sub(1, Ordering::AcqRel);
+        let Ok(open) = lookup_locked(src, fd) else {
             continue;
-        }
-        let slot = chunk_slot(fd);
-        (*ch).entries[slot].open = open;
-        (*ch).entries[slot].gen = (*open).gen;
-        (*ch).entries[slot].flags = 0;
-        (*ch).used |= 1u64 << slot;
-        (*dst).used_count += 1;
-        if fd >= (*dst).high_water {
-            (*dst).high_water = fd + 1;
-        }
+        };
+        // `dst` is private here, so no dst lock is needed.
+        copy_entry_unlocked(dst, fd, open, 0);
     }
     (*dst).soft_limit = soft;
     (*dst).hard_limit = hard;
@@ -1115,22 +1463,11 @@ pub unsafe fn copy_for_fork(src: *mut FdTable) -> Option<*mut FdTable> {
         if !entry_valid(e) {
             continue;
         }
-        let open = (*e).open;
-        (*open).refs.fetch_add(1, Ordering::Relaxed);
-        let ch = ensure_chunk(dst, fd);
-        if ch.is_null() {
-            (*open).refs.fetch_sub(1, Ordering::AcqRel);
+        let flags = (*e).flags & FD_CLOEXEC;
+        let Ok(open) = lookup_locked(src, fd) else {
             continue;
-        }
-        let slot = chunk_slot(fd);
-        (*ch).entries[slot].open = open;
-        (*ch).entries[slot].gen = (*open).gen;
-        (*ch).entries[slot].flags = (*e).flags & FD_CLOEXEC;
-        (*ch).used |= 1u64 << slot;
-        (*dst).used_count += 1;
-        if fd >= (*dst).high_water {
-            (*dst).high_water = fd + 1;
-        }
+        };
+        copy_entry_unlocked(dst, fd, open, flags);
     }
     (*dst).soft_limit = soft;
     (*dst).hard_limit = hard;
@@ -1187,4 +1524,112 @@ pub unsafe fn open_readiness(open: *mut OpenFile) -> Option<(bool, bool, bool)> 
         FD_CONSOLE_OUT => Some((false, true, false)),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Self-test: generation checked handle
+// ---------------------------------------------------------------------------
+
+/// Exercise the handle contract on a private table.
+///
+/// The stale-generation case is the one the raw pointer model could not
+/// express: a descriptor number is closed, a new description is installed at
+/// the same number, and the old `(fd, gen)` pair must resolve to `BadF`
+/// instead of the replacement object.  Returns the number of failed checks so
+/// the shell `selftest` can report it.
+pub unsafe fn selftest() -> u32 {
+    let mut fails = 0u32;
+    macro_rules! check {
+        ($cond:expr $(, $msg:literal)?) => {
+            if !$cond {
+                fails += 1;
+                crate::kprintln!(
+                    "  fdhandle: FAIL {}{}",
+                    stringify!($cond),
+                    concat!($($msg)?)
+                );
+            }
+        };
+    }
+
+    let Some(t) = create() else {
+        crate::kprintln!("  fdhandle: no table");
+        return 1;
+    };
+
+    // 1. A handle captures the description generation.
+    let h1 = fd_handle(t, 1);
+    check!(h1.is_ok());
+    let h1 = match h1 {
+        Ok(h) => h,
+        Err(_) => {
+            put(t);
+            return fails + 1;
+        }
+    };
+    check!(h1.fd() == 1);
+    check!(h1.gen() != 0);
+
+    // 2. An owned handle keeps the description alive across close.
+    let held = acquire_ref(t, 1);
+    check!(held.is_some());
+    let held = held.unwrap();
+    let refs_before = held.refs();
+    check!(refs_before >= 1);
+    check!(close(t, 1).is_ok());
+    check!(held.refs() >= 1, "description must survive close while held");
+
+    // 3. Reinstall at the same number: a *different* description.
+    let fresh = open_new(FD_CONSOLE_OUT, 0, 0, O_WRONLY);
+    check!(!fresh.is_null());
+    let fresh_gen = (*fresh).gen;
+    check!(install(t, 1, fresh, 0).is_ok());
+    check!(fresh_gen != h1.gen());
+
+    // 4. The stale handle is a defined error, not an alias.
+    check!(resolve(t, h1).is_err());
+    check!(resolve(t, h1).is_err(), "repeat resolve must stay rejected");
+    let h2 = fd_handle(t, 1);
+    check!(h2.is_ok());
+    if let Ok(h2) = h2 {
+        check!(h2.gen() == fresh_gen);
+        let r = resolve(t, h2);
+        check!(r.is_ok());
+        drop(r);
+    }
+
+    // 5. close is not idempotent.
+    check!(close(t, 1).is_ok());
+    check!(close(t, 1).is_err());
+    check!(resolve(t, h1).is_err());
+
+    // 6. dup: two descriptors, one description, one offset.
+    let a = alloc(t, open_new(FD_CONSOLE_OUT, 0, 0, O_WRONLY), 0, 3);
+    check!(a == Ok(3));
+    check!(dup_from(t, 3, 3, false) == Ok(4));
+    check!(dup_to(t, 3, 4, false, false) == Ok(4));
+    if let (Some(mut ra), Some(rb)) = (acquire_ref(t, 3), acquire_ref(t, 4)) {
+        check!(ra.lock_key() == rb.lock_key());
+        check!(ra.pipe() == rb.pipe());
+        // dup shares the open file description, so the offset is shared too.
+        ra.set_offset(4096);
+        check!(rb.offset() == 4096);
+        check!(ra.refs() >= 2);
+    } else {
+        check!(false);
+    }
+    // dup2 over a live descriptor releases the displaced one.
+    check!(dup_to(t, 3, 3, false, false) == Ok(3));
+    check!(close(t, 3).is_ok());
+    check!(close(t, 4).is_ok());
+
+    // 7. Table teardown releases the description still held by `held`.
+    drop(held);
+    put(t);
+
+    // 8. The stale counter actually moved.
+    let (_, stale, released) = handle_stats();
+    check!(stale >= 3);
+    check!(released > 0);
+    fails
 }

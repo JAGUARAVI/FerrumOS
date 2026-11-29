@@ -1033,6 +1033,124 @@ pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
     }
 }
 
+/// A generation-checked reference to one task slot.
+///
+/// `task_mut(pid)` resolves a *slot number*, and slots are recycled: the same
+/// number can name a different process two syscalls later.  This value carries
+/// the slot's `group_gen`, which is assigned once at spawn and never reused
+/// (it is `fetch_add`ed, not reset), so [`resolve`] can tell "the task I meant"
+/// from "whatever now occupies its slot".
+///
+/// It is a value, not a borrow: it can be stored in a side table and resolved
+/// later, which is exactly what the pidfd and wait paths need.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskHandle {
+    slot: u32,
+    gen: u32,
+}
+
+impl TaskHandle {
+    /// A handle that never resolves.  Useful as the "unused entry" value of a
+    /// fixed table: the slot number is out of range, so `resolve` rejects it
+    /// before touching `TASKS`.
+    pub const fn unused() -> Self {
+        TaskHandle {
+            slot: u32::MAX,
+            gen: 0,
+        }
+    }
+    #[inline]
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+    #[inline]
+    pub fn gen(self) -> u32 {
+        self.gen
+    }
+}
+
+/// Capture the identity of the live task in `pid`'s slot.
+pub unsafe fn task_handle(pid: u32) -> Option<TaskHandle> {
+    if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
+        return None;
+    }
+    Some(TaskHandle {
+        slot: pid,
+        gen: TASKS[pid as usize].group_gen,
+    })
+}
+
+/// Resolve a handle, returning `None` once the slot was reaped or reused.
+///
+/// This is the checked form of [`task_mut`]: a stale handle is a defined
+/// "gone" answer instead of a pointer into the replacement task.
+pub unsafe fn resolve(h: TaskHandle) -> Option<*mut Task> {
+    if h.slot as usize >= MAX_TASKS {
+        return None;
+    }
+    let t = &mut TASKS[h.slot as usize];
+    if t.used == 0 || t.group_gen != h.gen {
+        return None;
+    }
+    Some(t as *mut Task)
+}
+
+/// Prove that a handle names one task *instance*, not one slot.
+///
+/// White-box on purpose: forcing a real spawn onto a chosen slot would make
+/// the test depend on allocator order.  The states written here (`live`,
+/// `reaped`, `reused with a new generation`) are exactly what spawn and reap
+/// produce; the scheduler lock is held for the whole window so a tick cannot
+/// observe the synthetic slot.
+pub unsafe fn handle_selftest() -> u32 {
+    let _g = SCHED_LOCK.lock();
+    let mut slot = None;
+    for i in 0..MAX_TASKS {
+        if TASKS[i].used == 0 && TASKS[i].state == TASK_UNUSED {
+            slot = Some(i);
+            break;
+        }
+    }
+    let Some(i) = slot else {
+        return 1;
+    };
+    let saved_gen = TASKS[i].group_gen;
+    let saved_used = TASKS[i].used;
+
+    // 1. Live task: handle and raw slot both resolve.
+    TASKS[i].group_gen = 0x5A5A_0001;
+    TASKS[i].used = 1;
+    let h = task_handle(i as u32);
+    let mut ok = h.is_some()
+        && h.unwrap().slot() == i as u32
+        && h.unwrap().gen() != 0
+        && resolve(h.unwrap()).is_some()
+        && task_mut(i as u32).is_some();
+
+    // 2. Reaped: handle stops resolving.
+    TASKS[i].used = 0;
+    ok = ok && resolve(h.unwrap()).is_none();
+
+    // 3. Slot reused by a different process: the stale handle is still
+    //    rejected, while the raw `task_mut` form cannot tell the difference.
+    TASKS[i].group_gen = 0x5A5A_0002;
+    TASKS[i].used = 1;
+    ok = ok
+        && resolve(h.unwrap()).is_none()
+        && task_mut(i as u32).is_some()
+        && resolve(task_handle(i as u32).unwrap()).is_some();
+
+    TASKS[i].used = saved_used;
+    TASKS[i].group_gen = saved_gen;
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+
+
 /// Drop this task's reference on its descriptor table.  When the last
 /// `CLONE_FILES` thread (or the sole process) exits, the table closes every
 /// remaining open file description.  Idempotent: the pointer is cleared first.
@@ -3995,26 +4113,39 @@ pub unsafe fn wait_native_child_event(
 /// 5 ms sleep.  This is the hot path of the native fork benchmark.
 pub unsafe fn wait_pid_blocking(pid: u32, parent: u32) -> i64 {
     let me = current();
+    // Capture the child's identity once.  A slot number is reused immediately,
+    // so a bare `pid` can name a *different* child after the first was reaped;
+    // the handle makes that case `ECHILD` instead of blocking on (or returning
+    // the exit status of) the replacement.
+    let mut handle: Option<TaskHandle> = None;
     loop {
-        {
-            let _g = SCHED_LOCK.lock();
-            if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
-                return -3;
-            }
-            let t = &TASKS[pid as usize];
-            if t.parent != parent || t.thread != 0 {
-                return -3;
-            }
-            if t.state == TASK_ZOMBIE {
-                return t.exit_code as i64;
-            }
-            if me.is_null() {
-                return -3;
-            }
-            (*me).wake_tick = 0;
-            (*me).wait_kind = WAIT_NONE;
-            (*me).state = TASK_BLOCKED;
+        let _g = SCHED_LOCK.lock();
+        let h = match handle {
+            Some(h) => h,
+            None => match task_handle(pid) {
+                Some(h) => {
+                    handle = Some(h);
+                    h
+                }
+                None => return -3,
+            },
+        };
+        let Some(t) = resolve(h) else {
+            return -3;
+        };
+        if (*t).used == 0 || (*t).parent != parent || (*t).thread != 0 {
+            return -3;
         }
+        if (*t).state == TASK_ZOMBIE {
+            return (*t).exit_code as i64;
+        }
+        if me.is_null() {
+            return -3;
+        }
+        (*me).wake_tick = 0;
+        (*me).wait_kind = WAIT_NONE;
+        (*me).state = TASK_BLOCKED;
+        drop(_g);
         schedule();
     }
 }
