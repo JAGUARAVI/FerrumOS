@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""In-guest full toolchain gate (BIOS, QEMU TCG).
+"""In-guest full toolchain gate (BIOS + UEFI, QEMU TCG/KVM).
 
 Boots the toolchain image and, from the FerrumOS shell, compiles and runs:
 
-  * C with Clang 18.1.3 (structs, qsort, function pointers, malloc);
-  * C++17 with Clang++ and libstdc++ (vector/string/map, exceptions, RTTI,
-    virtual dispatch, std::function);
+  * C with GCC 13.3.0 (PIE cc1) and Clang 18.1.3;
+  * C++17 with GCC/g++ and Clang++ (exceptions, RTTI, STL, pthreads);
+  * GNU binutils directly and through Clang+as/ld.bfd;
   * an LLVM IR pipeline: clang -emit-llvm -> opt -> llc -> link -> run;
-  * CPython 3.12.3 and Node.js 18.19.1;
-  * rustc 1.100.0 with the std sysroot.
+  * CPython 3.12.3 and Node.js 18.19.1, including a C extension and N-API
+    addon built inside the guest;
+  * rustc 1.100.0 with the std sysroot (threads, HashMap, fs);
+  * native-ABI C/C++ programs built with ferrum-cc/ferrum-c++ and run by
+    the FerrumOS native loader.
 
 Nothing on the host compiles a guest program.  The host only builds the
 image (``tools/toolchain/build_image.py`` copies pinned binaries and headers)
@@ -16,9 +19,11 @@ and, after the guest shuts down, inspects the artifacts the guest produced.
 
 Usage:
     python3 tests/toolchain/guest_toolchain_test.py [--rebuild]
-        [--image PATH] [--timeout SECONDS] [--keep]
+        [--image PATH] [--toolchain-fs PATH] [--mode bios|uefi|both]
+        [--mem MIB] [--timeout SECONDS] [--keep]
 
-Exit status 0 only when every guest command exits 0 and every marker appears.
+Exit status 0 only when every guest command exits 0 and every marker appears
+on every requested firmware.
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ NODE_IMG = os.path.join(BUILD, "toolchain-node.img")
 BUILDER = os.path.join(ROOT, "tools", "toolchain", "build_image.py")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 QEMU = os.path.join(ROOT, "tools", "qemu-slots", "qemu-system-x86_64")
+OVMF_CODE = os.environ.get("FERRUM_OVMF_CODE",
+                           "/usr/share/edk2/x64/OVMF_CODE.4m.fd")
+OVMF_VARS = os.environ.get("FERRUM_OVMF_VARS",
+                           "/usr/share/edk2/x64/OVMF_VARS.4m.fd")
 LLVM_DIS = "/usr/lib/llvm-18/bin/llvm-dis"
 if not os.path.exists(LLVM_DIS):
     LLVM_DIS = shutil.which("llvm-dis") or LLVM_DIS
@@ -128,13 +137,25 @@ COMMANDS = [
     ("binutils-readelf",
      "linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello",
      ["Class:", "Type:", "Machine:"], 300),
+    ("binutils-objdump",
+     "linux /disk/tc/binutils/bin/objdump -f /disk/tc/out/gnuhello",
+     ["file format elf64-x86-64"], 300),
+    ("gcc-cc1-pie",
+     "linux /disk/tc/binutils/bin/readelf -h "
+     "/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1",
+     ["Type:", "DYN"], 300),
+    ("gcc-cc1plus-pie",
+     "linux /disk/tc/binutils/bin/readelf -h "
+     "/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1plus",
+     ["Type:", "DYN"], 300),
     ("gcc-version",
      "linux /disk/bin/dash /disk/tc/wrap/gcc --version",
      ["x86_64-pc-linux-gnu-gcc-13.3.0 (GCC) 13.3.0"], 300),
     ("gcc-compile",
      "linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 "
      "-o /disk/tc/out/gcchello /disk/tc/src/hello.c",
-     ["gcc version 13.3.0", "GNU assembler", "ld.bfd"], 1200),
+     ["gcc version 13.3.0", "GNU assembler", "collect2",
+      "-fuse-ld=bfd"], 1200),
     ("gcc-run",
      "linux /disk/tc/out/gcchello",
      ["C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42"],
@@ -270,6 +291,8 @@ def prepare_images(a):
     image = a.image or os.environ.get("FERRUM_TOOLCHAIN_BOOT")
     toolchain_fs = a.toolchain_fs or os.environ.get("FERRUM_TOOLCHAIN_FS")
     node_fs = a.node_fs or os.environ.get("FERRUM_TOOLCHAIN_NODE")
+    if node_fs == "none":
+        node_fs = False
     if image and toolchain_fs:
         for p, what in ((image, "boot image"),
                         (toolchain_fs, "toolchain volume")):
@@ -327,15 +350,18 @@ def prepare_images(a):
 
 class Session:
     def __init__(self, image: str, work: str, toolchain_fs: str | None = None,
-                 node_fs: str | None = None, mem: int = 1536):
+                 node_fs: str | None = None, mem: int = 4096,
+                 mode: str = "bios"):
         self.dir = tempfile.mkdtemp(prefix="ferrum-toolchain-", dir=work)
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.toolchain_fs = toolchain_fs
         self.node_fs = node_fs
         self.mem = mem
+        self.mode = mode
         self.proc = None
         self.serial = None
+        self.vars = None
 
     def start(self) -> None:
         # A remote KVM host can run the guest while this process keeps the
@@ -363,20 +389,34 @@ class Session:
                     time.sleep(0.2)
             raise Fail(f"remote QEMU serial {remote} did not accept: {last}")
         accel = os.environ.get("FERRUM_QEMU_ACCEL", "").strip()
-        cpu = "host" if accel == "kvm" else "max"
+        cpu = "host" if accel == "kvm" else os.environ.get("FERRUM_QEMU_CPU", "max")
+        machine = os.environ.get("FERRUM_QEMU_MACHINE", "q35")
         cmd = [
-            QEMU, "-M", "q35", "-cpu", cpu, "-m", str(self.mem),
-            "-smp", "1", "-display", "none", "-no-reboot", "-vga", "std",
+            QEMU, "-M", machine, "-cpu", cpu, "-m", str(self.mem),
+            "-smp", "1", "-display", "none", "-no-reboot", "-vga",
+            os.environ.get("FERRUM_QEMU_VGA", "std"),
             "-serial", f"unix:{self.serial_path},server=on,wait=on",
             "-nic", "none",
-            "-drive", f"file={self.image},format=raw,if=ide,snapshot=on",
         ]
+        if self.mode == "uefi":
+            for fw, what in ((OVMF_CODE, "OVMF code"),
+                             (OVMF_VARS, "OVMF vars")):
+                if not os.path.exists(fw):
+                    raise Fail(f"missing {what} firmware: {fw}")
+            self.vars = os.path.join(self.dir, "OVMF_VARS.4m.fd")
+            shutil.copyfile(OVMF_VARS, self.vars)
+            cmd += [
+                "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+                "-drive", f"if=pflash,format=raw,file={self.vars}",
+            ]
+        cmd += ["-drive", f"file={self.image},format=raw,if=ide,snapshot=on"]
         if self.toolchain_fs:
             cmd += ["-drive", f"file={self.toolchain_fs},format=raw,if=ide"]
-        if self.node_fs:
-            cmd += ["-drive", f"file={self.node_fs},format=raw,if=ide"]
-        else:
-            cmd += ["-drive", f"file={NODE_IMG},format=raw,if=ide"]
+        if self.node_fs is not False:
+            if self.node_fs:
+                cmd += ["-drive", f"file={self.node_fs},format=raw,if=ide"]
+            else:
+                cmd += ["-drive", f"file={NODE_IMG},format=raw,if=ide"]
         env = dict(os.environ)
         env.setdefault("QEMU_SLOTS", "1")
         env.setdefault("QEMU_SLOT_DIR", os.path.join(self.dir, "slots"))
@@ -544,12 +584,13 @@ def host_checks(disk_img: str, work: str,
 
 def run_gate(image: str, work: str, timeout: float, keep: bool,
              toolchain_fs: str | None = None,
-             node_fs: str | None = None, mem: int = 1536,
-             artifact_fs: str | None = None) -> bool:
-    s = Session(image, work, toolchain_fs, node_fs, mem)
+             node_fs: str | None = None, mem: int = 4096,
+             artifact_fs: str | None = None, mode: str = "bios") -> bool:
+    s = Session(image, work, toolchain_fs, node_fs, mem, mode)
     transcript = bytearray()
     timings = []
     ok = False
+    log = os.path.join(BUILD, f"toolchain-{mode}.log")
     try:
         s.start()
         boot_limit = float(os.environ.get("FERRUM_BOOT_TIMEOUT", "420"))
@@ -603,15 +644,22 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                              out.decode("utf-8", "replace")):
                 raise Fail("could not create the Node builtin mount point\n"
                            + out.decode("utf-8", "replace")[-1200:])
-            s.serial.send("mount ffs2 ahci2:0 /usr/share/nodejs ro")
-            out = s.serial.read_until(PROMPT, 300)
-            transcript += out
-            text = out.decode("utf-8", "replace")
-            if ("mount: ahci2:0 on /usr/share/nodejs (ferrumfs2, ro)"
-                    not in text):
-                raise Fail(f"Node builtin support mount failed\n{text[-1200:]}")
-            print(">>> node-support mount: ahci2:0 -> /usr/share/nodejs (ro)",
-                  flush=True)
+            mounted = False
+            tried = []
+            for src in ("ahci2:0", "ata1m", "ata1:0", "ata1m:0"):
+                tried.append(src)
+                s.serial.send(f"mount ffs2 {src} /usr/share/nodejs ro")
+                out = s.serial.read_until(PROMPT, 300)
+                transcript += out
+                text = out.decode("utf-8", "replace")
+                if f"mount: {src} on /usr/share/nodejs (ferrumfs2, ro)" in text:
+                    print(f">>> node-support mount: {src} -> "
+                          "/usr/share/nodejs (ro)", flush=True)
+                    mounted = True
+                    break
+            if not mounted:
+                raise Fail("Node builtin support mount failed; tried "
+                           + "/".join(tried) + f"\n{text[-1200:]}")
 
         for label, cmd, markers, limit in COMMANDS:
             print(f">>> {label}: {cmd}", flush=True)
@@ -659,9 +707,9 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
         ok = True
     finally:
         s.stop()
-        with open(LOG, "wb") as fh:
+        with open(log, "wb") as fh:
             fh.write(transcript)
-        print(f"toolchain: transcript {LOG}", flush=True)
+        print(f"toolchain: transcript {log}", flush=True)
         if timings:
             print("toolchain: guest wall-clock timings (QEMU TCG, serial "
                   "included):", flush=True)
@@ -689,27 +737,42 @@ def main(argv: list[str]) -> int:
                     help="raw FFS2 toolchain volume mounted at /disk")
     ap.add_argument("--node-fs", default=None,
                     help="raw FFS2 Node builtin volume mounted at "
-                         "/usr/share/nodejs")
+                         "/usr/share/nodejs; 'none' skips the volume")
+    ap.add_argument("--no-node-mount", action="store_true",
+                    help="do not attach/mount the Node support volume "
+                         "(for a machine with no third IDE slot)")
     ap.add_argument("--artifact-fs", default=None,
                     help="optional small FFS2 export volume at ahci3:1; the "
                          "guest copies /tc/out there so a remote KVM run can "
                          "keep the host-side artifact checks")
-    ap.add_argument("--mem", type=int, default=1536)
+    ap.add_argument("--mem", type=int, default=4096,
+                    help="guest RAM MiB; Clang/LLVM + libLLVM need at least 4 GiB")
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--timeout", type=float, default=2700.0,
                     help="per-command ceiling (seconds)")
+    ap.add_argument("--mode", choices=("bios", "uefi", "both"),
+                    default=os.environ.get("FERRUM_TOOLCHAIN_MODE", "both"),
+                    help="firmware target(s); both runs BIOS and UEFI")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args(argv[1:])
     # The extracted FFS2 partition is ~1.5 GiB; /dev/shm is often smaller.
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
+    modes = ["bios", "uefi"] if a.mode == "both" else [a.mode]
+    passed = True
     try:
         image, toolchain_fs, node_fs = prepare_images(a)
-        passed = run_gate(image, work, a.timeout, a.keep,
-                          toolchain_fs, node_fs, a.mem,
-                          a.artifact_fs or
-                          os.environ.get("FERRUM_ARTIFACT_FS"))
+        if a.no_node_mount:
+            node_fs = False
+        for mode in modes:
+            print(f"== toolchain gate: {mode.upper()} ==", flush=True)
+            if not run_gate(image, work, a.timeout, a.keep,
+                            toolchain_fs, node_fs, a.mem,
+                            a.artifact_fs or
+                            os.environ.get("FERRUM_ARTIFACT_FS"), mode):
+                passed = False
+                break
     except Fail as exc:
         print(f"TOOLCHAIN: FAIL: {exc}", flush=True)
         passed = False
@@ -720,10 +783,10 @@ def main(argv: list[str]) -> int:
         if not a.keep:
             shutil.rmtree(work, ignore_errors=True)
     if passed:
-        print("TOOLCHAIN: PASS (GCC C/C++, Clang C/C++17, LLVM IR, GNU "
-              "binutils, Python, Node and Rust compiled and run inside "
-              "FerrumOS; native-ABI C/C++/TLS/pthread images built and run "
-              "on the OS itself)")
+        print(f"TOOLCHAIN: PASS ({' + '.join(m.upper() for m in modes)}: "
+              "GCC C/C++, Clang C/C++17, LLVM IR, GNU binutils, Python, "
+              "Node and Rust compiled and run inside FerrumOS; native-ABI "
+              "C/C++/TLS/pthread images built and run on the OS itself)")
         return 0
     print("TOOLCHAIN: FAIL")
     return 1

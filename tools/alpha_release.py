@@ -1098,7 +1098,7 @@ def main() -> int:
                 "`node.img` as the Node support volume at /usr.  The boot image\n"
                 "already contains a no-D-Bus initrd so /usr is empty for the\n"
                 "Node mount.  Boot with:\n\n"
-                "  qemu-system-x86_64 -M q35 -accel kvm -cpu host -m 1536 \\\n"
+                "  qemu-system-x86_64 -M q35 -accel kvm -cpu host -m 4096 \\\n"
                 "    -drive file=boot.img,format=raw,if=ide \\\n"
                 "    -drive file=ffs2.img,format=raw,if=none,id=tc \\\n"
                 "    -device ahci,id=ahci1 -device ide-hd,drive=tc,bus=ahci1.0 \\\n"
