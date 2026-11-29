@@ -1,0 +1,42 @@
+   Compiling rust-leverage v0.1.0 (/tmp/ferrum-rust-research/prototypes/rust-leverage)
+    Finished `release` profile [optimized] target(s) in 1.57s
+     Running unittests src/lib.rs (target/release/build/rust-leverage/0b51b63c391a8824/out/rust_leverage-0b51b63c391a8824)
+
+running 16 tests
+test fd::tests::no_leak_on_close_without_readers ... ok
+test fd::tests::stale_descriptor_after_reuse_fails ... ok
+test frame::tests::dma_and_frame_mixed ... ok
+test frame::tests::range_and_dma_direction ... ok
+test lock::tests::get_mut_needs_no_lock ... ok
+test layout::tests::niche_sizes_hold ... ok
+test fd::tests::dup_shares_offset_and_survives_close ... ok
+test frame::tests::frame_is_freed_once ... ok
+test lock::tests::try_lock_is_nonblocking ... ok
+test user::tests::read_and_write_typed ... ok
+test user::tests::fault_is_reported_before_copy ... ok
+test user::tests::inout_can_both ... ok
+test lock::tests::mutual_exclusion_and_visibility ... ok
+test wait::tests::dropping_queue_frees_waiters ... ok
+test wait::tests::fifo_order_and_ownership ... ok
+test wait::tests::remove_middle_and_tail ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/layout.rs (target/release/build/rust-leverage/0a11308d2bfeeedb/out/layout-0a11308d2bfeeedb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rust_leverage
+
+running 6 tests
+test src/frame.rs - frame::DmaBuf (line 164) - compile fail ... ok
+test src/user.rs - user::UserPtr<T> (line 43) - compile fail ... ok
+test src/user.rs - user::UserPtr<T> (line 51) - compile fail ... ok
+test src/frame.rs - frame::DmaBuf (line 157) - compile fail ... ok
+test src/wait.rs - wait::Waiter (line 25) - compile fail ... ok
+test src/user.rs - user::UserPtr<T> (line 58) - compile fail ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+

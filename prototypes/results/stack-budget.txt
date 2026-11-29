@@ -1,0 +1,55 @@
+Conservative maximum direct-call stack chain (bytes):
+   75984  _start
+   75976  kernel_main
+   68032  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell3run
+   67416  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell7execute
+   63984  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3net18ipv4_frag_selftest
+   57680  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5bench7run_all
+   56552  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3net12tcp_selftest
+   52520  isr128
+   52512  linux_syscall_entry
+   52368  dispatch_native_frame
+   52288  msi_common
+   52288  isr_common
+   52288  interrupt_dispatch
+   52288  apic_common
+   52168  linux_syscall_dispatch
+   51960  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall9sys_mount
+   51728  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5linux9sys_mount
+   50168  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall10sys_writev
+   49960  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall9sys_write
+   49792  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell14mount_cmd_with
+   49696  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall10write_open
+   49376  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3vfs18mount_volume_flags
+   48984  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell8http_cmd
+   48840  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5linux11sys_pread64
+   48568  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3vfs10mount_here
+   48200  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell8ping_cmd
+   48192  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall8sys_ping
+   48184  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall8sys_send
+   48064  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3net15ping_echo_sized
+   48024  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall8sys_recv
+
+Largest single frames:
+   26600  kernel_main
+   24152  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3net18ipv4_frag_selftest
+   17816  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5bench7run_all
+   16680  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3vfs10mount_here
+   16584  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel3net12tcp_selftest
+   15368  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall6sys_ps
+   14712  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5mount15create_detached
+   11128  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5block4init
+    9360  _RINvNtCsd7xxVz328ug_9ffs2_core8snapshot12collect_pinsNtNtCs6XrLj2SWMCg_13ferrum_kernel4ffs27Ffs2DevEBT_
+    9304  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5linux12sys_getdents
+    8808  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel7syscall10write_open
+    8760  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5shell8http_cmd
+    8744  _RNvMs3_NtCs6XrLj2SWMCg_13ferrum_kernel5fat32NtB5_5Fat325mount
+    8744  _RINvNtCsd7xxVz328ug_9ffs2_core6volume15load_tree_rootsNtNtCs6XrLj2SWMCg_13ferrum_kernel4ffs27Ffs2DevEBU_
+    8680  _RNvMs2_NtCsd7xxVz328ug_9ffs2_core8snapshotINtB5_12SnapshotViewNtNtCs6XrLj2SWMCg_13ferrum_kernel4ffs27Ffs2DevE4openB12_
+    8632  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel5linux14read_proc_open
+    8616  _RINvMNtNtCs6XrLj2SWMCg_13ferrum_kernel7ffs2_rw3opsNtNtB5_5state6Writer5writeNtNtB7_4ffs27Ffs2DevEB7_
+    8584  _RNvMs1_NtCs6XrLj2SWMCg_13ferrum_kernel5exfatNtB5_5Exfat5mount
+    8488  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel4ahci5shell
+    8472  _RNvNtCs6XrLj2SWMCg_13ferrum_kernel4ahci9read_dump
+
+STACK BUDGET FAIL: 75984 B > 65536 B at _start

@@ -1,0 +1,17 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `target/release/layout`
+Option<NonNull<u8>>                              8 B  align   8
+Option<&u8>                                      8 B  align   8
+Option<Box<u8>>                                  8 B  align   8
+Option<NonZeroU32>                               4 B  align   4
+Option<bool>                                     1 B  align   1
+Result<(), NonZeroU32>                           4 B  align   4
+Result<(), u32>                                  8 B  align   4
+PlainOption (None | Some(u64))                  16 B  align   8
+Option<NonNull<u64>>                             8 B  align   8
+FdEntryRaw                                      16 B  align   8
+FdEntryNiche                                    16 B  align   8
+ReprCState                                       8 B  align   4
+Option<ReprCState>                               8 B  align   4
+RustState                                        8 B  align   4
+Option<RustState>                                8 B  align   4
