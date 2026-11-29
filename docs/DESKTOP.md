@@ -997,7 +997,9 @@ compositor, launches the session through `/disk/bin/ferrum-session`, and
 requires QMP pixels for Hyprland's `0xff203040` background and the GTK
 client's green/blue then red/yellow quadrants, plus pointer and keyboard
 markers.  The nested output is `WAYLAND-1`; the parent window is
-`aquamarine - WAYLAND-1`.
+`aquamarine - WAYLAND-1`.  The gate client processes the `c` update
+synchronously (`gdk_window_process_updates`) so the pixel assertion is not
+racing GTK's frame clock; this is not a general GTK frame-clock guarantee.
 
 Non-claims: this is a software-rendered wl_shm nested session, not a GPU or
 DRM/GBM/dmabuf path.  There is no Xwayland, layer-shell desktop, portal,
