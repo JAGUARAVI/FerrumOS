@@ -95,7 +95,7 @@ contract.
 | Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, Intel HDA playback + ALSA UAPI | **Bounded** | `make test-drm`, `make test-egl`, `make test-audio`, [GRAPHICS.md](docs/GRAPHICS.md) |
 | Desktop | Native Nocturne toolkit/shell, Settings app, `wl_shm`/xdg-shell compositor, clipboard, D-Bus/logind, opt-in tiling M1 | **Implemented / Bounded** | `make test-desktop`, `make test-settings-gui`, `make test-wayland-tiling`, [DESKTOP.md](docs/DESKTOP.md) |
 | Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → desktop → logout | **Implemented** | `make test-dm`, `make test-pam`, [SECURITY.md](docs/SECURITY.md) |
-| GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, [DESKTOP.md](docs/DESKTOP.md) |
+| GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless; opt-in X11 session from the greeter | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, `make test-dm-x11`, [DESKTOP.md](docs/DESKTOP.md) |
 | Hyprland | Not available. Staged closure and config experiments exist, but full Hyprland/Aquamarine needs GBM/EGL/dmabuf and DRM paths the compositor does not provide | **Not implemented** | [Desktop environments](#desktop-environments) |
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
 | Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
@@ -295,6 +295,11 @@ reboot persistence, session launch and QMP pointer/keyboard/pixel checks on
 QEMU/KVM. It is a session proof, not a full Sway desktop with a configured bar
 and dotfiles.
 
+An opt-in `ferrum-x11.desktop` session starts the X11/Xwayland path from the
+greeter. `make test-dm-x11` gates the session, teardown and QMP pixels, and
+`make test-x11` covers the rootless Xwayland server, X11 WM and `xeyes`.
+There is still no Xorg server or full desktop portal stack.
+
 ### Hyprland: not available
 
 There is no Hyprland screenshot in this repository, and that is deliberate.
@@ -311,8 +316,16 @@ master/stack and a real browser tile, implemented in this tree.
 
 Xwayland 24.1.6 runs rootless on the native compositor; `xeyes`, an X11 probe
 and an X11 WM render. GTK3 and GTK4 hello windows run as real toolkit clients.
-There is no Xorg server, XWM, GLX/DRI3 or full desktop portal stack. Gates:
-`make test-x11`, `make test-gtk`, `make test-wayland-clipboard`.
+The display manager can launch the `ferrum-x11.desktop` session and tear it
+down cleanly. There is no Xorg server, XWM, GLX/DRI3 or full desktop portal
+stack. Gates: `make test-dm-x11`, `make test-x11`, `make test-gtk`,
+`make test-wayland-clipboard`.
+
+![X11 session through the display manager](docs/media/x11-session.png)
+
+*An X11 colour client inside the opt-in X11 session, captured from the
+`test-dm-x11` QMP scanout. The checkerboard is the parent compositor
+background; this is a session proof, not an Xorg desktop.*
 
 ---
 

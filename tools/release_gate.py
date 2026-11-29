@@ -108,6 +108,8 @@ TARGETS = [
      "graphical greeter -> PAM -> kernel/logind session -> desktop -> logout"),
     ("dm-sddm", "test-dm-sddm", True, 3600,
      "typed SDDM-class greeter -> installed session chooser -> Sway/GTK -> logout"),
+    ("dm-x11", "test-dm-x11", True, 3600,
+     "display-manager X11/Xwayland session, teardown and QMP pixels"),
     ("gnome", "test-gnome", False, 5400,
      "real GNOME Shell 46 mapped/painted nested on the native compositor"),
     ("dbus-full", "test-dbus-full", True, 2400,
