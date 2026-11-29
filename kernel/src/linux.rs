@@ -191,6 +191,65 @@ fn pick_pie_base(load_max: u64, limit: u64, randomize: bool) -> u64 {
     LOW_START + random_page_offset(span)
 }
 
+/// Largest PIE main image the high-arena policy accepts.  This is the bound
+/// for the relative `p_vaddr` range, so a malformed image cannot claim a
+/// multi-terabyte extent.  `read_vfs_file` has a stricter 128 MiB I/O bound
+/// (enough for the 38-40 MiB GCC front ends) so a malformed path cannot make
+/// the kernel allocate an unbounded exec buffer.
+const PIE_HIGH_MAX_IMAGE: u64 = 1024 * 1024 * 1024;
+/// ASLR window at the bottom of the high arena.  A large PIE is based in
+/// `[HIGH_START, HIGH_START + 1 GiB - load_max)`; the downward mmap cursor
+/// starts near `HIGH_END` (127 TiB), so the image and heap cannot collide
+/// with ordinary mappings.
+const PIE_HIGH_RANDOM_SPAN: u64 = 1024 * 1024 * 1024;
+/// Heap headroom above an oversized PIE's BSS.  glibc's brk allocator uses
+/// this range; large allocations still go to the mmap arena.
+const PIE_HIGH_HEAP: u64 = 256 * 1024 * 1024;
+
+/// Main-image load policy for a Linux `ET_DYN`/`ET_EXEC`.  The previous
+/// low-window policy rejected any PIE whose *relative* extent exceeded
+/// 16 MiB, which made a host-PIE compiler front end unloadable even though
+/// the chosen bias is allowed to be anywhere.  `min_user`/`max_user` now
+/// bound the relative vaddrs; `load_segment_at` still enforces the actual
+/// low-window or high-arena placement.
+fn main_image_policy() -> LoadPolicy {
+    let mut p = LoadPolicy::LINUX_USER;
+    p.min_user = 0;
+    p.max_user = PIE_HIGH_MAX_IMAGE;
+    p.max_image_size = PIE_HIGH_MAX_IMAGE;
+    p
+}
+
+/// True when a PIE with this relative extent still fits the 4..16 MiB window
+/// below the heap ceiling / interpreter guard.
+fn pie_fits_low(load_max: u64) -> bool {
+    LOW_START
+        .checked_add(load_max)
+        .map_or(false, |end| end <= BRK_LIMIT)
+}
+
+/// Load bias for a PIE too large for the low window.  The image starts at
+/// the bottom of the high arena; ASLR moves it within the first GiB.
+fn pick_pie_base_high(load_max: u64, randomize: bool) -> u64 {
+    let span = PIE_HIGH_RANDOM_SPAN.saturating_sub(load_max) & !0xfff;
+    let off = if randomize { random_page_offset(span) } else { 0 };
+    HIGH_START + off
+}
+
+fn pick_pie_base_ex(load_max: u64, high: bool, randomize: bool) -> u64 {
+    if high {
+        pick_pie_base_high(load_max, randomize)
+    } else {
+        pick_pie_base(load_max, BRK_LIMIT, randomize)
+    }
+}
+
+/// Heap ceiling for a high-arena PIE.  It starts at the page after its BSS
+/// and leaves bounded headroom before the (far-away) mmap cursor.
+fn high_pie_brk_limit(base: u64, load_max: u64) -> u64 {
+    (base + load_max + PIE_HIGH_HEAP + 0xfff) & !0xfff
+}
+
 /// Dynamic interpreter base.  It is placed in the upper 1 MiB of the low
 /// window, always above the main image plus a guard page, so the heap ceiling
 /// (`ld_base - 0x1000`) can never overlap the loader.  The historical fixed
@@ -2983,8 +3042,7 @@ fn firefox_env(name: &str, argv: &[&str]) -> &'static [&'static [u8]] {
 }
 
 pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Result<u32, i32> {
-    let mut probe_policy = LoadPolicy::FERRUM_LOW_WINDOW;
-    probe_policy.allow_dyn = true;
+    let probe_policy = main_image_policy();
     let mut probe_segs = [LoadSegment {
         file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
     }; 32];
@@ -3011,13 +3069,13 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
     // `spawn` handles a static PIE too: the probe above only routes images
     // with a PT_INTERP to the dynamic path, while a static PIE is ET_DYN with
     // no interpreter and still needs a load bias.
-    let mut policy = LoadPolicy::FERRUM_LOW_WINDOW;
-    policy.allow_dyn = true;
+    let policy = main_image_policy();
     let (image, n) = elf::load_segments(file, &policy, &mut segs)
         .map_err(|_| ENOEXEC)?;
     let randomize = aslr_enabled(parent);
+    let high = image.e_type == elf::ET_DYN && !pie_fits_low(image.load_max);
     let base = if image.e_type == elf::ET_DYN {
-        pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+        pick_pie_base_ex(image.load_max, high, randomize)
     } else {
         0
     };
@@ -3025,7 +3083,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
     let mmap_next = pick_mmap_next(randomize);
     let pml4 = build_low_pml4().ok_or(ENOMEM)?;
     for seg in segs[..n].iter() {
-        if let Err(e) = load_segment_at(pml4, file, seg, base, true) {
+        if let Err(e) = load_segment_at(pml4, file, seg, base, !high) {
             destroy_low_address_space(pml4);
             return Err(e);
         }
@@ -3094,7 +3152,11 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         // Anonymous mmap grows down from the randomized high-arena cursor;
         // thread stacks and TLS blocks fit comfortably there.
         (*t).mmap_next = mmap_next;
-        (*t).brk_limit = BRK_LIMIT;
+        (*t).brk_limit = if high {
+            high_pie_brk_limit(base, image.load_max)
+        } else {
+            BRK_LIMIT
+        };
         (*t).auxv_addr = initial_auxv_addr(rsp, argc, 0);
         (*t).auxv_pairs = INITIAL_AUXV_PAIRS;
         (*t).mm_held = 1;
@@ -3341,16 +3403,14 @@ pub unsafe fn spawn_dynamic_ex(
     argv: &[&[u8]], env: &[&[u8]], parent: u32,
 ) -> Result<u32, i32> {
     let mut segs = [LoadSegment { file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1 }; 32];
-    let mut main_policy = LoadPolicy::FERRUM_LOW_WINDOW;
-    main_policy.allow_dyn = true;
-    main_policy.min_user = 0;
-    main_policy.max_user = LOW_END;
+    let main_policy = main_image_policy();
     let (image, n) = elf::load_segments(file, &main_policy, &mut segs).map_err(|_| ENOEXEC)?;
     if image.interp.is_none() { return Err(ENOEXEC); }
     record_exe_path(path);
     let randomize = aslr_enabled(parent);
+    let main_high = image.e_type == elf::ET_DYN && !pie_fits_low(image.load_max);
     let main_base = if image.e_type == elf::ET_DYN {
-        pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+        pick_pie_base_ex(image.load_max, main_high, randomize)
     } else {
         0
     };
@@ -3358,7 +3418,7 @@ pub unsafe fn spawn_dynamic_ex(
     let mmap_next = pick_mmap_next(randomize);
     let pml4 = build_low_pml4().ok_or(ENOMEM)?;
     for seg in segs[..n].iter() {
-        if let Err(e) = load_segment_at(pml4, file, seg, main_base, true) {
+        if let Err(e) = load_segment_at(pml4, file, seg, main_base, !main_high) {
             destroy_low_address_space(pml4); return Err(e);
         }
     }
@@ -3409,7 +3469,11 @@ pub unsafe fn spawn_dynamic_ex(
         let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         inherit_linux_parent(t, src);
         (*t).mmap_next = mmap_next;
-        (*t).brk_limit = ld_base - 0x1000;
+        (*t).brk_limit = if main_high {
+            high_pie_brk_limit(main_base, image.load_max)
+        } else {
+            ld_base - 0x1000
+        };
         (*t).auxv_addr = initial_auxv_addr(
             rsp,
             argv.len().min(MAX_EXEC_ARGS),
@@ -7254,6 +7318,12 @@ const LINUX_ARG_STRING_MAX: usize = 128 * 1024;
 /// Linux 2 MiB ARG_MAX but keeps the transient kernel allocation bounded.
 const LINUX_ARG_TOTAL_MAX: usize = 1024 * 1024;
 
+/// Largest executable read into kernel memory for spawn/execve.  The old
+/// 8 MiB bound silently returned ENOEXEC for a 38 MiB host-PIE `cc1`; the
+/// high-arena loader is bounded to 128 MiB, which leaves room for the 38-40
+/// MiB GCC front ends without letting a malformed path exhaust the PMM.
+const MAX_EXEC_IMAGE: usize = 128 * 1024 * 1024;
+
 pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match crate::vfs::lookup_result(path) {
         Ok(i) => i,
@@ -7269,7 +7339,10 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
         return Err(crate::mount::errno(e) as i32);
     }
     let size = crate::vfs::size(idx) as usize;
-    if size == 0 || size > 8 * 1024 * 1024 {
+    if size == 0 || size > MAX_EXEC_IMAGE {
+        crate::kprintln!(
+            "linux: read_vfs_file {}: size {} exceeds MAX_EXEC_IMAGE {}",
+            path, size, MAX_EXEC_IMAGE);
         return Err(ENOEXEC);
     }
     let mut buf = match try_zeroed_vec(size) {
@@ -26497,10 +26570,7 @@ unsafe fn build_exec_image(
     }
     let result = (|| -> Result<(u64, u64, u64, u64), i32> {
         if let Some(ipath) = interp {
-            let mut pol = LoadPolicy::FERRUM_LOW_WINDOW;
-            pol.allow_dyn = true;
-            pol.min_user = 0;
-            pol.max_user = LOW_END;
+            let pol = main_image_policy();
             let mut segs = [LoadSegment {
                 file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
             }; 16];
@@ -26514,13 +26584,14 @@ unsafe fn build_exec_image(
                     return Err(ENOEXEC);
                 }
             };
+            let high = image.e_type == elf::ET_DYN && !pie_fits_low(image.load_max);
             let base = if image.e_type == elf::ET_DYN {
-                pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+                pick_pie_base_ex(image.load_max, high, randomize)
             } else {
                 0
             };
             for seg in segs[..n].iter() {
-                if let Err(e) = load_segment_at(pml4, file, seg, base, true) {
+                if let Err(e) = load_segment_at(pml4, file, seg, base, !high) {
                     crate::kprintln!(
                         "linux: exec image: dash seg vaddr={:#x} memsz={:#x} err {}",
                         seg.vaddr, seg.memsz, e
@@ -26580,11 +26651,14 @@ unsafe fn build_exec_image(
                 ld_base, ids, &av, &ev,
             )?;
             let brk = (main_end + 0xfff) & !0xfff;
-            Ok((ldimg.entry + ld_base, rsp, brk, ld_base - 0x1000))
+            let brk_limit = if high {
+                high_pie_brk_limit(base, image.load_max)
+            } else {
+                ld_base - 0x1000
+            };
+            Ok((ldimg.entry + ld_base, rsp, brk, brk_limit))
         } else {
-            let mut pol = LoadPolicy::FERRUM_LOW_WINDOW;
-            pol.allow_dyn = true;
-            pol.min_user = 0x1_0000;
+            let pol = main_image_policy();
             let mut segs = [LoadSegment {
                 file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
             }; 16];
@@ -26598,13 +26672,14 @@ unsafe fn build_exec_image(
                     return Err(ENOEXEC);
                 }
             };
+            let high = image.e_type == elf::ET_DYN && !pie_fits_low(image.load_max);
             let base = if image.e_type == elf::ET_DYN {
-                pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+                pick_pie_base_ex(image.load_max, high, randomize)
             } else {
                 0
             };
             for seg in segs[..n].iter() {
-                load_segment_at(pml4, file, seg, base, true)?;
+                load_segment_at(pml4, file, seg, base, !high)?;
             }
             map_stack(pml4, stack_base)?;
             let phdr = base
@@ -26616,7 +26691,12 @@ unsafe fn build_exec_image(
                 0, ids, &av, &ev,
             )?;
             let brk = (base + image.load_max + 0xfff) & !0xfff;
-            Ok((entry, rsp, brk, BRK_LIMIT))
+            let brk_limit = if high {
+                high_pie_brk_limit(base, image.load_max)
+            } else {
+                BRK_LIMIT
+            };
+            Ok((entry, rsp, brk, brk_limit))
         }
     })();
     match result {

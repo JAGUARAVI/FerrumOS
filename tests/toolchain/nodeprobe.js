@@ -17,10 +17,9 @@ const DASH = '/disk/bin/dash';
 
 function run(args, what) {
   try {
-    return execFileSync(DASH, args, { encoding: 'utf8' });
+    execFileSync(DASH, args, { stdio: 'inherit' });
+    return '';
   } catch (e) {
-    if (e.stdout) process.stderr.write(e.stdout);
-    if (e.stderr) process.stderr.write(e.stderr);
     throw new Error(`${what} failed: ${e.status}`);
   }
 }

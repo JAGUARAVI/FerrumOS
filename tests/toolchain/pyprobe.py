@@ -26,12 +26,12 @@ DASH = "/disk/bin/dash"
 
 
 def run(args, what):
-    proc = subprocess.run(args, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True)
+    # Inherit stdio: CPython's text-mode pipe capture is unreliable on the
+    # current FerrumOS Linux ABI (BufferedReader.read() can return None).
+    proc = subprocess.run(args)
     if proc.returncode != 0:
-        sys.stderr.write(proc.stdout)
         raise SystemExit(f"PYTHON-FAIL {what}: exit {proc.returncode}")
-    return proc.stdout
+    return ""
 
 
 def main():
