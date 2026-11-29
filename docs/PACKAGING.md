@@ -385,6 +385,8 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | In-tree native browser | initrd | **Base** (the shipping `/bin/browser`), not a package |
 | Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package. about:blank runs content sandbox level 3 (seccomp-bpf/broker; live `Seccomp: 2`/`NoNewPrivs: 1`); local-page stage is an explicit single-process render fallback |
+| Linux-ABI compositor sessions: Sway 1.9/wlroots, Hyprland 0.42/Aquamarine + Mesa softpipe, GTK3 session client, `.desktop` descriptors | `tests/desktop/de_packages.py --hyprland` local repo; guest installs for the DE gates | **Optional**; `ferrum-session`, `ferrum-de-runtime-*`, `ferrum-gtk-session`, `ferrum-sway`, `ferrum-hyprland`, `ferrum-hyprland-runtime-*` |
+| Mesa softpipe `libgallium`/drivers | `build/mesa-host`, staged into the DE test image | **Test image only**; v1 caps one entry at 8 MiB and a payload at 32 MiB, and libgallium is 42 MiB. No `.fpkg` install claim for Mesa |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
 | Editor / basic file tools | **Base** | `/bin/edit` (nano-compatible TUI) plus `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`, `which` and `less`; `make test-userland` drives them through real PTYs on BIOS+UEFI |
