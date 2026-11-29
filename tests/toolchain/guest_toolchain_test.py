@@ -393,7 +393,8 @@ class Session:
         machine = os.environ.get("FERRUM_QEMU_MACHINE", "q35")
         cmd = [
             QEMU, "-M", machine, "-cpu", cpu, "-m", str(self.mem),
-            "-smp", "1", "-display", "none", "-no-reboot", "-vga", "std",
+            "-smp", "1", "-display", "none", "-no-reboot", "-vga",
+            os.environ.get("FERRUM_QEMU_VGA", "std"),
             "-serial", f"unix:{self.serial_path},server=on,wait=on",
             "-nic", "none",
         ]
