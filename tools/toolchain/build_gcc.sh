@@ -20,6 +20,27 @@ DEST="$ROOT/build/gcc-pie/root"
 PREFIX=/disk/tc/gcc
 JOBS=${JOBS:-4}
 
+# A reused install tree may carry binutils' overstated
+# `baseline|v2|v3|v4` ISA-needed note (the code is baseline).  Replace the
+# note data in place; unlike objcopy, this does not remove the PT_GNU_PROPERTY
+# segment or otherwise change the ELF layout the kernel loader validates.
+patch_isa_note() {
+    [ -f "$1" ] || return 0
+    python3 - "$1" <<'PY'
+import sys
+p = sys.argv[1]
+try:
+    data = open(p, "rb").read()
+except OSError:
+    sys.exit(0)
+old = bytes.fromhex("028000c0040000000f000000")
+new = bytes.fromhex("028000c00400000003000000")
+if old in data:
+    with open(p, "wb") as fh:
+        fh.write(data.replace(old, new, 1))
+PY
+}
+
 # A verified install tree can come from the KVM host (the front ends cannot
 # be built on every small workstation); reuse it instead of rebuilding.
 GCC_BIN="$DEST$PREFIX/bin/x86_64-pc-linux-gnu-gcc-13.3.0"
@@ -33,6 +54,9 @@ if [ -x "$GCC_BIN" ] && [ -f "$CC1" ] && [ -f "$CC1PLUS" ] &&
     # matches the sysroot glibc type.  The guest compiles against the
     # sysroot, so drop the generated fixed headers when reusing a tree.
     rm -rf "$DEST$PREFIX"/lib/gcc/*/*/include-fixed
+    patch_isa_note "$GCC_BIN"
+    patch_isa_note "$CC1"
+    patch_isa_note "$CC1PLUS"
     echo "gcc: reusing PIE install $DEST$PREFIX"
     exit 0
 fi
@@ -117,4 +141,8 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 make install-gcc install-target-libgcc DESTDIR="$DEST"
 rm -rf "$DEST$PREFIX"/lib/gcc/*/*/include-fixed
+for f in "$DEST$PREFIX"/bin/* "$DEST$PREFIX"/libexec/gcc/*/*/cc1 \
+         "$DEST$PREFIX"/libexec/gcc/*/*/cc1plus; do
+    patch_isa_note "$f"
+done
 echo "gcc: installed $DEST$PREFIX"
