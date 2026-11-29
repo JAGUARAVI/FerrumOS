@@ -454,7 +454,7 @@ limit.
 ### Published `v0.1.2` (2026-11-28, `be11eac1`)
 
 The GitHub pre-release is
-https://github.com/JAGUARAVI/FerruOS/releases/tag/v0.1.2.  `gh release
+https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.2.  `gh release
 download` plus `sha256sum -c` verified 9/9 listed hash entries (the tenth
 asset is `SHA256SUMS` itself).  Measured sizes and hashes:
 

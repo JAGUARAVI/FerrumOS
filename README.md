@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/JAGUARAVI/FerruOS/releases/tag/v0.1.3"><img alt="release" src="https://img.shields.io/github/v/release/JAGUARAVI/FerruOS?include_prereleases&label=release&color=4f7cff"></a>
+  <a href="https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.3"><img alt="release" src="https://img.shields.io/github/v/release/JAGUARAVI/FerrumOS?include_prereleases&label=release&color=4f7cff"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-x86__64%20BIOS%20%2B%20UEFI-4f7cff">
   <img alt="kernel" src="https://img.shields.io/badge/kernel-monolithic%20Rust-4f7cff">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e">
@@ -165,8 +165,8 @@ layout, syscall entry and subsystem map.
 ```sh
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 
-git clone https://github.com/JAGUARAVI/FerruOS.git
-cd FerruOS
+git clone https://github.com/JAGUARAVI/FerrumOS.git
+cd FerrumOS
 make -j4                 # userland → initrd → kernel → loaders → BIOS + UEFI images
 make run                 # BIOS image in QEMU (KVM when available, TCG otherwise)
 make run-uefi            # UEFI image in QEMU with OVMF
@@ -597,7 +597,7 @@ BIOS gate.
 ## Releases
 
 The current release is **v0.1.3**, the first public alpha. Start with
-[the release notes](https://github.com/JAGUARAVI/FerruOS/releases/tag/v0.1.3)
+[the release notes](https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.3)
 and verify the assets with `SHA256SUMS` before booting:
 
 | Asset | What it is |
