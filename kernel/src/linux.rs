@@ -15462,10 +15462,22 @@ struct Epoll {
     entries: [EpEntry; EPOLL_ENTRIES],
 }
 
+impl EpEntry {
+    /// All-zero image used only by the static table.  `epoll_create_obj`
+    /// re-initialises every entry before `used` becomes true, so the `fd == -1`
+    /// / `armed == true` defaults are never observed from this image.
+    const fn zero() -> Self {
+        EpEntry { used: false, fd: 0, open: core::ptr::null_mut(), events: 0, data: 0,
+                  last_rev: 0, armed: false }
+    }
+}
+
 impl Epoll {
     const fn new() -> Self {
+        // All-zero so the 1 MiB table lands in .bss; creation initialises the
+        // entries with `EpEntry::new()`.
         Epoll { used: false, hot: 0u128,
-                entries: [const { EpEntry::new() }; EPOLL_ENTRIES] }
+                entries: [const { EpEntry::zero() }; EPOLL_ENTRIES] }
     }
 }
 
