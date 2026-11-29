@@ -194,12 +194,10 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     }
 
     println!("");
-    println!("  ______                     __  ____  _____");
-    println!(" / ____/__  ______________  / |/ / / / __/");
-    println!("/ /_  / _ \\/ ___/ ___/ __ \\/    / /_/ /\\ \\");
-    println!("/ __/ /  __/ /  / /  / / / / /|  / __  /___/");
-    println!("/_/    \\___/_/  /_/  /_/ /_/_/ |_/_/ /_//____/");
-    println!("        F E R R U M O S   L A R P   R E P O R T   v{}", VERSION);
+    println!("  ============================================================");
+    println!("    F E R R U M O S   ::   L A R P   R E P O R T   v{}", VERSION);
+    println!("  ============================================================");
+    println!("    locally sourced facts, zero imaginary benchmarks");
     println!("  ------------------------------------------------------------");
     println!("  threat model ......... adversarial, but fictional");
     print!("  kernel ............... ");

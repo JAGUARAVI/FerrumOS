@@ -67,6 +67,8 @@ from-scratch path honest:
 | **Real Firefox 160.0.1.** The Mozilla binary in a Wayland `xdg_toplevel`, loading the HTTP→HTTPS redirect fixture from `make test-firefox-window-net`. This is a loopback fixture, not YouTube. | **Real external HTTPS.** The in-tree browser loading `https://example.com/` through the network stack, rustls and HTTP/2. Captured by `make test-browser-external`. |
 | ![GNOME Shell 46 on FerrumOS](docs/media/gnome-shell-46.png) | ![Wikipedia in the native browser](docs/media/browser-https-wikipedia.png) |
 | **GNOME Shell 46 / Mutter 46.2**, nested on the FerrumOS `wl_shm` compositor through Xwayland. QMP-evidenced pixels; a partial nested-session milestone, not a GNOME desktop product. | **A real article over HTTPS.** `https://en.wikipedia.org/wiki/Ferrum` in the in-tree browser. Layout is a bounded subset; the bytes and title are real. |
+| ![Sway and GTK session](docs/media/sway-gtk-session.png) | ![X11 session](docs/media/x11-session.png) |
+| **Sway 1.9 + GTK3 session** launched through the SDDM-class chooser. The checkerboard is the parent compositor background; this is a real session proof, not a configured Sway desktop with a bar and dotfiles. | **X11/Xwayland session** launched from the greeter. A real X11 client and teardown; not an Xorg desktop or full portal stack. |
 | ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS LARP report](docs/media/larp-console.png) |
 | **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/larp`.** A deterministic report of live kernel facts with a cyberpunk tone and zero fabricated metrics. Run it yourself. |
 
@@ -256,6 +258,15 @@ The optional `--tiling` mode adds master/stack tiling, gaps, borders, four
 server-side workspaces and keyboard bindings. It is a **tiling M1**, not
 Hyprland or Sway parity: one output, CPU composition, no animations, no
 layer-shell.
+
+<p align="center">
+  <img src="docs/media/settings-system.png" alt="FerrumOS Settings — System pane, release 0.1.3" width="100%">
+</p>
+
+*The four-pane Settings app on 0.1.3: live hostname, release, uptime, native ABI
+and DHCP state. Its About pane states the real boundary: the serial console and
+this desktop run as uid 0, and there is no authentication or daemon separation
+behind the store.*
 
 Gates: `make test-desktop`, `make test-settings-gui`, `make test-wayland`,
 `make test-wayland-native`, `make test-wayland-tiling`.
