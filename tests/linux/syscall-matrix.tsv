@@ -78,7 +78,7 @@
 74	fsync	1	live	sys_fsync_common(regs)	pagecache_probe.c,statfs_probe.c	direct:pagecache_probe.c,statfs_probe.c;required-headless	file/FFS/FAT32 flush
 75	fdatasync	1	live	sys_fsync_common(regs)	-	-	alias of fsync on FerrumOS
 76	truncate	2	live	Some(regs.rdi)	fileabi_probe.c	direct:fileabi_probe.c	path truncate; shares ftruncate mount semantics (EFBIG/ENOSPC)
-77	ftruncate	2	live	sys_ftruncate(regs)	cow_fork.c,firefox_prereq.c,ipc.c,lock_probe.c,pagecache_pressure.c,pagecache_probe.c,process.c,shm_xproc.c,xproc_memfd.c	direct:cow_fork.c,firefox_prereq.c,ipc.c,lock_probe.c,pagecache_pressure.c,pagecache_probe.c,process.c,shm_xproc.c,xproc_memfd.c;required-headless
+77	ftruncate	2	live	sys_ftruncate(regs)	cow_fork.c,fileabi_probe.c,firefox_prereq.c,ipc.c,lock_probe.c,pagecache_pressure.c,pagecache_probe.c,process.c,shm_xproc.c,xproc_memfd.c	direct:cow_fork.c,fileabi_probe.c,firefox_prereq.c,ipc.c,lock_probe.c,pagecache_pressure.c,pagecache_probe.c,process.c,shm_xproc.c,xproc_memfd.c;required-headless
 78	getdents	3	live	sys_getdents(regs)	fileabi_probe.c	direct:fileabi_probe.c	legacy linux_dirent layout incl. d_type in the last record byte; VFS and /proc
 79	getcwd	2	live	sys_getcwd(regs)	admin_probe.c,cwd_probe.c	direct:admin_probe.c,cwd_probe.c;required-headless
 80	chdir	1	live	Some(regs.rdi)	-	-
