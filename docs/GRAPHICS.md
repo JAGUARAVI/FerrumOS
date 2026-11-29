@@ -7,27 +7,36 @@ optional device exposed as `/dev/dri/card0` and `/dev/dri/renderD128`; the
 native Wayland compositor uses it for scanout.
 
 There is no hardware GPU driver, no Vulkan runtime and no GPU compute
-implementation.  A real Mesa **softpipe** EGL/GLES2 runtime now runs through
-the Linux ABI on top of the render node's GEM/GBM path; this is a CPU
-renderer, not llvmpipe/JIT, virgl 3D or hardware acceleration.  The only
-virtio-gpu 3D operation exercised on the test machine is one measured virgl
-colour clear with fence and readback; the new Linux virtgpu execbuffer UAPI is
-implemented but has no passing transcript in the 2D QEMU configuration.  The
-test machine is QEMU 8.2.2 with TCG and no `/dev/kvm`; QEMU's virgl backend is
-software (virglrenderer + Mesa llvmpipe) and does not expose Venus.
+implementation.  Two Mesa paths run through the Linux ABI on the render node:
+
+* **softpipe** EGL/GLES2 (`make test-egl`), a CPU-only guest renderer with no
+  virgl traffic; and
+* **virtio_gpu_dri.so (virgl)** EGL/GLES2 (`make test-virgl`), where the guest
+  sends virgl resources and command buffers to QEMU's host virglrenderer and
+  reads the host-rendered pixels back through `TRANSFER_FROM_HOST_3D`.
+
+The test machine is QEMU 8.2.2 with TCG and no `/dev/kvm`; its virgl backend
+is software (virglrenderer + Mesa llvmpipe), so no physical-GPU or Venus claim
+is made.  The guest renderer string is `virgl (<host renderer>)` and the
+kernel submit counter advances; that is what distinguishes this path from a
+local softpipe fallback.  `make test-virgl` reports `VIRGL-SKIP reason=...`
+when the host has no openable DRM render node or QEMU cannot initialize
+virglrenderer.
 
 Status: framebuffer console **Implemented**; virtio-gpu 2D KMS **Implemented,
 Bounded**; primary-node master/auth **Implemented, Bounded**; caps and
 read-only plane/property enumeration **Implemented, Bounded**;
 GEM/PRIME/syncobj **Implemented, Bounded**; render-node virtgpu UAPI
 **Implemented, Bounded**; Mesa softpipe EGL/GLES2 through the Linux ABI
-**Implemented, Bounded**; GBM linear BO create/map **Implemented, Bounded**;
-Wayland EGL-readback -> `wl_shm` presentation **Implemented, Bounded**; virgl
-clear **Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
-Vulkan compute **Partial / not verified in this tree**; GBM EGL platform,
-GBM PRIME export, dmabuf Wayland presentation, llvmpipe/JIT, atomic KMS,
-vblank events, real GPU drivers, display hotplug and a Vulkan runtime **Not
-implemented**.
+**Implemented, Bounded**; Mesa virgl EGL/GLES2 3D through the Linux ABI
+**Implemented, Bounded** (host virglrenderer required); GBM linear BO
+create/map **Implemented, Bounded**; Wayland EGL-readback -> `wl_shm`
+presentation **Implemented, Bounded**; virgl clear and Mesa 3D submit/readback
+**Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
+Vulkan compute **Partial / not verified in this tree**; direct 3D scanout,
+fence-fd/syncobj execbuffer, blob/host-visible resources, GBM PRIME export,
+dmabuf Wayland presentation, llvmpipe-in-guest, atomic KMS, vblank events,
+real GPU drivers, display hotplug and a Vulkan runtime **Not implemented**.
 
 ## Framebuffer console
 
@@ -541,6 +550,77 @@ are not implemented.
 
 Evidence: `kernel/src/drm.rs` (`probe_capsets`, `gpu_3d_clear`,
 `send_submit_3d`, `mark_3d`), `tests/gpu/gpu_test.py`.
+
+### Mesa virgl UAPI and 3D resources
+
+The render node now implements the Linux virtgpu ioctl surface Mesa's virgl
+winsys uses, not just the private clear path.  `DRM_IOCTL_VERSION` reports
+driver name `virtio_gpu`, major 0, minor 0.  Major 0 is what Mesa's
+`virgl_drm_winsys` requires; minor 0 deliberately selects its legacy fence
+path because this driver submits synchronously and does not implement
+dma-fence fds.  The DRI loader therefore loads the staged
+`virtio_gpu_dri.so` instead of a software driver.
+
+| ioctl | Implemented contract |
+|---|---|
+| `VIRTGPU_GETPARAM` | `3D_FEATURES=1` when `VIRTIO_GPU_F_VIRGL` was negotiated; `CAPSET_QUERY_FIX=1`; `CONTEXT_INIT=1`; `SUPPORTED_CAPSET_IDS` is the real bitmask (virgl/virgl2); blob, host-visible, cross-device and explicit-debug-name report 0.  Unknown parameters return `EINVAL`; an unwritable value pointer returns `EFAULT`. |
+| `VIRTGPU_GET_CAPS` | Returns the capset payload downloaded by the boot probe.  The caller's size is bounded by 4000 bytes and the host size; a caller may request version 0 as Mesa does.  No capsets -> `ENOSYS`; unknown id/version -> `EINVAL`. |
+| `VIRTGPU_CONTEXT_INIT` | Accepts `CAPSET_ID` 1 (virgl) or 2 (virgl2) only when advertised, creates the single context 1 with the Linux `context_init` bitmask, and returns `EEXIST` if it is already live.  `NUM_RINGS` must be 0; poll rings and nonzero rings return `EOPNOTSUPP`.  A debug-name parameter is accepted but not forwarded, matching `EXPLICIT_DEBUG_NAME=0`. |
+| `VIRTGPU_RESOURCE_CREATE` | Accepts `PIPE_BUFFER` (0) through `PIPE_TEXTURE_1D_ARRAY` (6), an opaque virgl format, pipe bind flags, and explicit depth/array/level/sample fields.  `size` is the guest backing byte count (Mesa sends `1` for staging textures); when zero the kernel derives a bounded size.  The backing is one contiguous run, page-rounded for the host attach, attached to the context, and returned as a GEM handle plus host resource id. |
+| `VIRTGPU_RESOURCE_INFO` | Returns the host resource id, logical size and `blob_mem=0`. |
+| `VIRTGPU_TRANSFER_TO_HOST` / `FROM_HOST` | Validates box bounds, level, offset and stride against the resource geometry/backing, ensures the shared context has the resource attached, then sends the 3D transfer. |
+| `VIRTGPU_EXECBUFFER` | Copies up to 72 KiB of opaque virgl commands, accepts up to 64 BO handles, materializes/attaches each resource, submits `SUBMIT_3D` with a nonzero virtio-gpu fence, waits for the used ring and verifies the returned fence id.  Fence-fd flags, multiple rings and syncobjs return `EOPNOTSUPP`; malformed sizes/pointers return `EINVAL`/`EFAULT`. |
+| `VIRTGPU_WAIT` | A live GEM handle has no outstanding asynchronous work because submit is synchronous; unknown handles return `ENOENT` and invalid flags `EINVAL`.  `NOWAIT` never reports a fabricated `EBUSY`. |
+| `VIRTGPU_MAP`, `GEM_CLOSE`, `PRIME_*` | `MAP` returns the synthetic mmap token; `GEM_CLOSE` drops the object and, on the last reference, sends `CTX_DETACH_RESOURCE` and `RESOURCE_UNREF` for a host resource; PRIME handle<->dma-buf uses the existing refcounted GEM allocation.  A PRIME alias has no inherited host resource and creates its own on first use. |
+
+Limits are 128 GEM objects, 64 MiB per object and 128 MiB total.  The command
+run is one contiguous 72 KiB allocation; a larger submit is rejected before
+the queue, so a malicious `EXECBUFFER` cannot exceed the descriptor or walk
+past the command buffer.  A host timeout marks the device broken and returns
+`ETIMEDOUT`; closing resources after that skips host release instead of
+freeing a dangling id.
+
+The DRM sysfs topology also carries the PCI `vendor`, `device`, `revision`,
+`subsystem_vendor`, `subsystem_device` and `device` alias under
+`/sys/dev/char/226:{0,128}/device`.  libdrm's `drmGetDevice2` needs those to
+classify the render node as render-capable; without them Mesa treats it as a
+display-only device and asks for a separate compatible render node.  The gate
+requires `drmGetDevice2=0` and one folded device with `nodes=0x5`.
+
+This is not a complete virtgpu implementation: there are no blob resources,
+host-visible resources, resource UUIDs/EDIDs, multiple contexts, context
+destroyed per client, fence-fd or syncobj execbuffer, ring indices, GPU
+scheduler, or direct 3D scanout.  Mesa renders into a pbuffer or GBM window
+and the gate reads the result back; presentation still goes through the
+ordinary dumb-buffer copy used by the compositor.
+
+Evidence from `make test-virgl` on QEMU 8.2.2 TCG with
+`-display egl-headless -device virtio-gpu-gl-pci`:
+
+```
+VIRGL-DRM name=virtio_gpu major=0 minor=0 desc=FerrumOS virtio-gpu virgl/KMS
+VIRGL-GETPARAM 3D_FEATURES=1
+VIRGL-GETPARAM CAPSET_IDS=0x6
+VIRGL-GETPARAM CONTEXT_INIT=1
+VIRGL-SYSFS drmGetDevice2=0
+VIRGL-SYSFS dev[0] bustype=0 nodes=0x5 card=/dev/dri/card0 render=/dev/dri/renderD128
+VIRGL-RAW-RESOURCE handle=268435456 res=16385 size=64 stride=64
+VIRGL-RAW-WAIT OK
+VIRGL-EGL platform=gbm version=1.5 vendor=Mesa Project
+VIRGL-CONFIG surface=window n=1
+VIRGL-EGL-SURFACE gbm-window
+VIRGL-EGL-GL vendor=Mesa renderer=virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+VIRGL-PIXEL ... five exact quadrant/centre pixels OK
+VIRGL-GPU-INFO after flags=0x0007937f capsets=2 stage=5 fences=3
+VIRGL-PROBE-PASS
+```
+
+The guest renderer is the host virglrenderer (Mesa llvmpipe on this machine),
+not the guest softpipe driver.  The submit counter advanced from 0 to 3 and
+the five readbacks came from the host-rendered GBM window surface.  The
+independent `make test-egl` softpipe gate was re-run on the same kernel and
+still passes its five offscreen, KMS and Wayland `wl_shm` pixels.  This is one
+tested GLES2 draw/readback path, not a Firefox/WebGL or hardware claim.
 
 ## Vulkan loader/ICD probe
 

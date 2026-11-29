@@ -947,6 +947,16 @@ fn resolve_drm_device_tail(tail: Option<&str>) -> Option<Entry> {
         Some("drm") => Entry::new(K_PCI_DRM_DIR, 0),
         Some("uevent") => Entry::new(K_PCI_UEVENT, drm_pci_index()?),
         Some("subsystem") => Entry::new(K_DRM_SUBSYSTEM_LINK, 0),
+        // libdrm's drmGetDevice2/drmGetDevices2 read these five attributes
+        // under /sys/dev/char/226:{0,128}/device before it will treat the
+        // node as a DRM device.  Without them Mesa's loader falls back to
+        // "display-only" and asks for a separate compatible render node.
+        Some("vendor") => Entry::new(K_PCI_VENDOR, drm_pci_index()?),
+        Some("device") => Entry::new(K_PCI_DEVICE, drm_pci_index()?),
+        Some("revision") => Entry::new(K_PCI_REVISION, drm_pci_index()?),
+        Some("subsystem_vendor") => Entry::new(K_PCI_SUBSYS_VENDOR, drm_pci_index()?),
+        Some("subsystem_device") => Entry::new(K_PCI_SUBSYS_DEVICE, drm_pci_index()?),
+        Some("irq") => Entry::new(K_PCI_IRQ, drm_pci_index()?),
         Some("drm/card0") => Entry::new(K_DRM_CARD_DIR, 0),
         Some("drm/card0/dev") => Entry::new(K_DRM_DEV, 0),
         Some("drm/card0/uevent") => Entry::new(K_DRM_UEVENT, 0),
@@ -982,6 +992,11 @@ fn resolve_drm_card(rest: &str, dir_kind: u8) -> Option<Entry> {
             None => Entry::new(K_DRM_RENDER_DIR, 0),
             Some("dev") => Entry::new(K_DRM_RENDER_DEV, 0),
             Some("uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
+            // The render class/dir symlink resolves to
+            // `/sys/devices/virtual/drm/renderD128`; libdrm appends `/device`
+            // and expects the same PCI parent as card0.  Keep `device` as the
+            // PCI *device id* file for `.../device/device`.
+            Some("device") => Entry::new(K_DRM_DEVICE_LINK, 0),
             Some(t) => resolve_drm_device_tail(Some(t))?,
         };
         return Some(entry);
