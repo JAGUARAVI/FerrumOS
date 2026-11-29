@@ -70,11 +70,11 @@ The status is the measured state, not a completion claim.
 
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | **PASS** (`make test-x11`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes; lane merged |
+| X11 | `x11-full` | **PASS** (`make test-x11`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout |
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
-| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK/logout |
+| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm` on `2b8ff86c`/`make test-dm-x11` on `717b3d89`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK and rootless Xwayland X11 sessions/logout |
 | /proc, /sys, 47 ENOSYS | `abi47` | **merged `012900c4`**: 386-entry Linux table, 348 dispatched, 38 documented no-dispatch ENOSYS (`sys_ni_syscall`/config-out/new gaps) plus 14 handler-level ENOSYS; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI, DRM/X11 probes PASS |
 | GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
 | Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+red/yellow/white pixels on QEMU/KVM; the DE DM chooser path is still a blocker; real Hyprland/GNOME installability and the SDDM-class login-manager lane are active |
