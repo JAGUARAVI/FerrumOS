@@ -92,7 +92,7 @@ Run the matching gate for the area you change:
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-ipv4-frag`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-nativedyn`, `make test-nativefork`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
-| Evidence / media | `make test-status`, `python3 tools/perf_chart.py --check`, `docs/MEDIA.md` |
+| Evidence / media | `make test-larp`, `make test-status`, `make test-tui`, `python3 tools/perf_chart.py --check`, `docs/MEDIA.md` |
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo`, `make test-bash-plugins`, `make test-zsh-module` |
 | Desktop/Wayland | `make test-desktop`, `make test-settings-gui`, `make test-dm`, `make test-dm-sddm`, `make test-dm-x11`, `make test-gnome`, `make test-de`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
 | Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-boa`, `make test-browser-img`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |

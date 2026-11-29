@@ -62,7 +62,6 @@ fn pump(master: usize) {
         if n > 0 {
             let n = n as usize;
             tappend(&buf[..n]);
-            write_all(1, &buf[..n]);
             continue;
         }
         if n == EINTR { continue; }
@@ -221,7 +220,7 @@ fn flex_test() -> bool {
         None => { marker(b"FLEX-SPAWN", false); return false; }
     };
     let ready = wait_needle(t.master, 0, b"FLEX // FERRUMOS", 60000);
-    let art = wait_needle(t.master, 0, b"#####", 30000);
+    let art = wait_needle(t.master, 0, b"S Y S T E M   O N L I N E", 30000);
     let panel = wait_needle(t.master, 0, b"MEM", 30000);
     sleep(700);
     pump(t.master);

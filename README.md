@@ -26,7 +26,7 @@ beyond the validated firmware paths.
 
 > **The 0.1.3 rule:** where a claim can be tested, it names the gate, log,
 > QMP capture or raw measurement behind it. Where it cannot, the limitation
-> is stated. The method is described in [Claims and evidence](#claims-and-evidence).
+> is stated. The method is described in [Claims and evidence](#claims-and-evidence) and [Is this a LARP?](#is-this-a-larp).
 
 ---
 
@@ -102,6 +102,7 @@ contract.
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
 | Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
 | Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
+| Live facts / LARP | `/bin/larp`: deterministic live `SYS_UNAME`/`SYS_INFO`/`SYS_MOUNTS`/`SYS_SESSION` report with `--json` and `fabricated_metrics: 0` | **Implemented** | `make test-larp`, [USERLAND.md](docs/USERLAND.md) |
 | System status | `/bin/status`: live identity, uptime, memory/storage pressure, network/DHCP, sessions/privilege, runnable/zombie tasks, busiest tasks and credential/session audit events; ANSI plus `--fetch`/`--short`/`--json`/`--check` | **Implemented** | `make test-status`, [USERLAND.md](docs/USERLAND.md) |
 | Terminal TUIs | `/bin/htop` live process/resource view and `/bin/flex` animated neon dashboard; real PTY input, `q` exit and termios restore | **Implemented / Bounded** | `make test-tui`, [USERLAND.md](docs/USERLAND.md) |
 | Packages / services | `.fpkg` v1 local packages, repository index, transactions and rollback; `svcd`/`svc`; native D-Bus broker + logind; display manager | **Bounded** | `make test-pkg`, `make test-pkg-repo`, `make test-dbus-full`, [PACKAGING.md](docs/PACKAGING.md) |
@@ -132,9 +133,16 @@ pass the same handoff. The linker asserts the 16 MiB base and a 64 MiB
 image+stack bound. `make verify` checks the stage2 header, kernel non-overlap,
 the FAT32 ESP and the FFS2 partition extents on both images.
 
-The kernel image is roughly 14 MiB because it embeds the initrd, including the
-Boa-linked browser. The PMM excludes the linked kernel range and the loader's
-full 16–80 MiB reservation, then places metadata above it.
+The kernel image was reduced from 13,268,224 to 10,047,168 bytes
+(**-3,221,056 bytes, -24.28%**) on main `40945029` by moving the inotify
+instance table, the epoll table and the diagnostic IPC ring from `.data` to
+`.bss` (`.data` 6,665,472 -> 3,452,608 bytes). The final 0.1.3 release image
+adds the LARP/status/FLEX/htop userland to the embedded initrd and measures
+**10,104,512 bytes**, still 3,163,712 bytes (**-23.84%**) below the pre-`.bss`
+image. The PMM excludes the linked kernel range and the loader's
+full 16–80 MiB reservation, then places metadata above it. The Rust research
+report and its host prototypes are in [REPORT.md](REPORT.md); its stack-budget
+and ownership/wait-queue items are recommendations, not implemented fixes.
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the init order, page-table
 layout, syscall entry and subsystem map.
@@ -177,6 +185,7 @@ Useful first commands:
 
 ```text
 ferrum:/# uname
+ferrum:/# larp
 ferrum:/# status
 ferrum:/# ls /disk
 ferrum:/# run /bin/browser about:ferrum
@@ -245,6 +254,8 @@ both restore the terminal on `q`/Ctrl-C. They need a real terminal (desktop
 terminal or PTY); the serial recovery console is not a termios terminal. The
 gate is `make test-tui`, which drives both through native PTYs on BIOS and
 UEFI and checks the first frame, keys and exact termios restore.
+
+![FerrumOS FLEX animated dashboard](docs/media/flex-dashboard.png)
 
 ```text
 ferrum:/# ls /disk
@@ -561,6 +572,25 @@ if the kernel and userspace disagree about the release.
 | Compilers run in-guest | `make test-sdk-full`, `make test-toolchain` |
 | Performance numbers | [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [raw CSV](docs/media/perf/perf-data.csv), `tests/perf/results/` |
 | Media is real | [docs/MEDIA.md](docs/MEDIA.md) names the run and command for every image |
+
+---
+
+## Is this a LARP?
+
+"LARP" is the internet's word for a project that performs competence with
+screenshots instead of shipping behavior. Fair question. So we kept a command
+for it: `/bin/larp` reads `SYS_UNAME`, `SYS_INFO`, `SYS_MOUNTS`,
+`SYS_SESSION` and the task table, prints a deterministic report, and its
+`--json` form carries `fabricated_metrics: 0`. The tone is cyberpunk; the
+values are live kernel facts. It is a diagnostic, not a substitute for the
+gates; `/bin/status` is the calmer triage companion added alongside it.
+
+The gate is `make test-larp`: it boots BIOS and UEFI, checks the 0.1.3
+version, native ABI line, mount list and JSON schema, and fails if the report
+claims a release the kernel does not report. The capture below comes from that
+BIOS gate.
+
+![FerrumOS live LARP report](docs/media/larp-console.png)
 
 ---
 

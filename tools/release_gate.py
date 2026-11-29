@@ -84,6 +84,8 @@ TARGETS = [
     ("shell-edit", "test-shell-edit", True, 1800, "line editor/history"),
     ("bash", "test-bash-plugins", True, 1800, "dash/BusyBox through Linux ABI"),
     ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
+    ("larp", "test-larp", True, 1800,
+     "/bin/larp prints live kernel facts, non-claims and --json"),
     ("status", "test-status", True, 1800,
      "/bin/status prints live usage, network, sessions, audit and --json"),
     ("tui", "test-tui", True, 1800,
@@ -178,7 +180,7 @@ TARGETS = [
 ]
 
 QUICK = ["core", "verify", "auth", "net", "net-e1000e", "shell",
-         "browser-native", "desktop", "wayland", "tiling", "status", "tui", "docs"]
+         "browser-native", "desktop", "wayland", "tiling", "larp", "status", "tui", "docs"]
 
 
 def log(msg: str) -> None:

@@ -489,8 +489,7 @@ fn draw(rows: usize, cols: usize, frame: usize, view: &View, ansi: bool,
         put_color(ansi, TUI_WHITE);
         put(b"FerrumOS ");
         put(VERSION.as_bytes());
-        put(b"  //  native ABI v2  //  ");
-        put(&view.uname[..view.uname_len]);
+        put(b"  //  native ABI v2");
         reset_color(ansi);
         tui_move(10, cols.saturating_sub(30));
         put_color(ansi, TUI_DIM);
@@ -506,19 +505,20 @@ fn draw(rows: usize, cols: usize, frame: usize, view: &View, ansi: bool,
         draw_network(13, cols, view, ansi);
         draw_status(14, cols, view, ansi);
         draw_health(15, cols, view, ansi);
-        // Signal box.
+        // Signal box: top 16, waveform 17, trace 18, bottom 19, audit 20.
+        let box_bottom = rows.saturating_sub(5);
         put_color(ansi, TUI_CYAN);
-        tui_box(16, 3, rows.saturating_sub(6), cols.saturating_sub(2));
+        tui_box(16, 3, box_bottom, cols.saturating_sub(2));
         reset_color(ansi);
         tui_move(16, 6);
         put_color(ansi, TUI_DIM);
         put(b" SIGNAL ");
         reset_color(ansi);
-        let wave_row = 17.min(rows.saturating_sub(6));
+        let wave_row = 17.min(box_bottom.saturating_sub(1));
         draw_wave(wave_row, cols, frame, view, ansi);
-        let trace_row = 18.min(rows.saturating_sub(6));
+        let trace_row = 18.min(box_bottom.saturating_sub(1));
         draw_trace(trace_row, cols, frame, view, ansi);
-        let audit_row = rows.saturating_sub(5);
+        let audit_row = box_bottom.saturating_add(1);
         begin(cols, audit_row, ansi);
         label(ansi, b"AUDIT FEED  ");
         if view.audit_n > 0 {

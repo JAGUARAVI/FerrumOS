@@ -16,6 +16,9 @@ authoritative evidence and boundaries are in the owning document and the
   runtime, `ferrum-cc`/`ferrum-c++` and TLS-aware linking.
 - FerrumFS2 free/refcount/checksum fix and the Firefox network-window gate
   (HTTP → trusted HTTPS → rejected certificate; sandboxed e10s content).
+- `/bin/larp`: the deterministic live system report behind the README
+  "Is this a LARP?" section, with a canonical `--json` form and
+  `fabricated_metrics: 0`; gated by `make test-larp`.
 - `/bin/status`: one live report for identity, uptime, memory/storage,
   network/DHCP, session/privilege, busiest tasks and recent audit events,
   with ANSI colour, a neofetch-style `--fetch` layout, and
@@ -24,6 +27,10 @@ authoritative evidence and boundaries are in the owning document and the
   share, memory/disk bars, sort/scroll, termios restore) and `/bin/flex`: an
   animated FLEX neon dashboard with a load-derived signal trace and live
   system panels. Both are PTY gates in `make test-tui`.
+- Kernel image `.bss` win from main `40945029`: 13,268,224 -> 10,047,168
+  bytes (-24.28%) by moving inotify, epoll and the diagnostic IPC ring out of
+  `.data`; the Rust research report is [REPORT.md](REPORT.md) and its P0/P1/P2
+  recommendations are not claimed as implemented.
 - Mesa virgl 3D UAPI: 3D feature capset, context creation and submit path
   (`make test-virgl`, renderer `virgl`).
 - ENOSYS/procfs/sysfs audit completion, open-file-description `ftruncate`/
