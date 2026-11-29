@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""FerrumOS installable-GNOME gate: `.fpkg` -> `ferrum-session` -> pixels.
+
+This is the package-level counterpart of `gnome_test.py`.  It starts from a
+fresh BIOS image with only the native base tools and the local `.fpkg`
+repository, installs the desktop runtime, the session launcher and the real
+GNOME package with the guest `pkg` manager, then starts the packaged session
+through `ferrum-session --session gnome` and requires the mapped GNOME
+toplevel in QMP pixels.
+
+What the gate proves:
+
+  * `pkg repo add` + `pkg install` of a ~250 MiB `FERRPKG2` package and its
+    `ferrum-de-runtime-*` dependencies from a local repository;
+  * the installed `gnome.desktop` descriptor is listed by the session parser
+    at `/disk/usr/share/wayland-sessions`;
+  * the session bus, outer Xwayland, X11 redirect WM, EGL probe and the real
+    Ubuntu GNOME Shell 46.0 / mutter 46.2 / GJS 1.80.2 are started by the
+    packaged `gnome-launch --gnome-session`;
+  * the GNOME toplevel is mapped by the native `wl_shm` compositor and the
+    QMP scanout has the dark top bar, bright Activities text and wallpaper;
+  * killing the shell returns the session and the FerrumOS shell prompt, and
+    `shutdown` ends the boot cleanly.
+
+Run:
+    tests/desktop/gnome_pkg_test.py [--keep] [--accel auto|kvm|tcg]
+        [--image PATH] [--prebuilt-packages DIR] [--evidence DIR]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+
+os.environ["PATH"] = (os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep
+                      + os.environ.get("PATH", ""))
+os.environ.setdefault("QEMU_SLOTS", "1")
+
+import wayland_test as w  # noqa: E402
+
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+PKG_ELF = os.path.join(BUILD, "user", "pkg.elf")
+SESSION_ELF = os.path.join(BUILD, "user", "session.elf")
+DBUSD = os.path.join(BUILD, "diskbin", "dbusd")
+FERRUM_SESSION = os.path.join(BUILD, "diskbin", "ferrum-session")
+FERRUM_KILL = os.path.join(BUILD, "ferrum-kill")
+HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
+MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
+DE_PACKAGES = os.path.join(ROOT, "tests", "desktop", "de_packages.py")
+
+BASE_IMAGE = os.path.join(BUILD, "gnome-pkg-base.img")
+BASE_STAMP = BASE_IMAGE + ".manifest"
+REPO = os.path.join(BUILD, "packages")
+LOG = os.path.join(BUILD, "gnome-pkg-test.log")
+REPORT = os.path.join(BUILD, "gnome-pkg-report.json")
+PACKAGES_JSON = os.path.join(BUILD, "gnome-pkg-packages.json")
+VRAM_MB = 1536
+FS_MB = 1280
+DISK_MB = 1536
+
+
+class Fail(Exception):
+    pass
+
+
+def log(msg: str = "") -> None:
+    print(msg, flush=True)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(msg + "\n")
+
+
+def run(cmd: list[str], *, timeout: float = 3600,
+        quiet: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                       env=env)
+    if r.returncode != 0:
+        raise Fail("command failed: %s\n%s\n%s" %
+                   (" ".join(cmd), (r.stdout or "")[-4000:],
+                    (r.stderr or "")[-4000:]))
+    if not quiet and (r.stdout.strip() or r.stderr.strip()):
+        log("  " + (r.stdout + r.stderr).strip()[-1200:])
+    return r
+
+
+def require(path: str, hint: str = "") -> None:
+    if not os.path.exists(path):
+        raise Fail(f"missing {path}" + (f" ({hint})" if hint else ""))
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_tools() -> None:
+    """Build the guest pieces this gate installs/injects when make did not."""
+    require(STAGE1, "run make")
+    require(STAGE2, "run make")
+    require(KERNEL, "run make kernel")
+    require(HOSTFS, "run make hostfs")
+    env = dict(os.environ)
+    env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env.get("PATH", "")
+    if not os.path.exists(PKG_ELF) or not os.path.exists(SESSION_ELF):
+        log("  build pkg + session from source")
+        flags = [
+            "--edition", "2021", "--crate-type", "bin",
+            "--target", "x86_64-unknown-linux-gnu",
+            "-C", "opt-level=2", "-C", "panic=abort", "-C", "debuginfo=0",
+            "-C", "strip=debuginfo", "-C", "codegen-units=1",
+            "-C", "relocation-model=static", "-C", "code-model=large",
+            "-C", "no-redzone=yes", "-C", "force-frame-pointers=no",
+            "-C", f"link-arg=-T{os.path.join(ROOT, 'user/user.ld')}",
+            "-C", "link-arg=-nostdlib", "-C", "link-arg=-no-pie",
+            "-C", "link-arg=-Wl,--no-dynamic-linker",
+            "-C", "link-arg=-Wl,--build-id=none",
+            "-C", "link-arg=-Wl,-z,noexecstack",
+            "-C", "link-arg=-Wl,--gc-sections",
+        ]
+        os.makedirs(os.path.dirname(PKG_ELF), exist_ok=True)
+        run(["rustc", *flags, os.path.join(ROOT, "user/programs/pkg.rs"),
+             "-o", PKG_ELF], env=env)
+        run(["rustc", *flags, os.path.join(ROOT, "user/programs/session.rs"),
+             "-o", SESSION_ELF], env=env)
+    for path, hint in ((DBUSD, "run make"),
+                       (FERRUM_SESSION, "run make test-dm")):
+        require(path, hint)
+    native = os.path.join(BUILD, "diskbin", "wayland-native")
+    if not os.path.exists(native):
+        run([os.path.join(ROOT, "user/wayland/build.sh")], env=env, timeout=1800)
+    if not os.path.exists(FERRUM_KILL):
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             os.path.join(ROOT, "tests/desktop/ferrum_kill.c"), "-o", FERRUM_KILL])
+    launcher = os.path.join(BUILD, "de-launch")
+    if not os.path.exists(launcher):
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             os.path.join(ROOT, "tests/desktop/de_launch.c"), "-o", launcher])
+    client = os.path.join(BUILD, "de-session-client")
+    if not os.path.exists(client):
+        if not shutil.which("pkg-config"):
+            raise Fail("pkg-config missing; install libgtk-3-dev")
+        cflags = subprocess.run(["pkg-config", "--cflags", "gtk+-3.0"],
+                                capture_output=True, text=True, check=True).stdout.split()
+        libs = subprocess.run(["pkg-config", "--libs", "gtk+-3.0"],
+                              capture_output=True, text=True, check=True).stdout.split()
+        run(["gcc", "-O2", "-Wall", "-Wextra", *cflags,
+             os.path.join(ROOT, "tests/desktop/de_session_client.c"),
+             "-o", client, *libs])
+
+
+def package_names(packages: str) -> list[str]:
+    return sorted(n for n in os.listdir(packages) if n.endswith(".fpkg"))
+
+
+def build_packages(packages: str, rebuild: bool) -> None:
+    if rebuild and os.path.isdir(packages):
+        shutil.rmtree(packages, ignore_errors=True)
+    require(os.path.join(packages, "index.json"),
+            "run tests/desktop/de_packages.py --gnome")
+    names = package_names(packages)
+    for want in ("ferrum-de-runtime-1", "ferrum-de-runtime-2",
+                 "ferrum-session", "ferrum-gnome"):
+        if not any(n.startswith(want + "-") for n in names):
+            raise Fail(f"{packages} has no {want} package")
+    log("  packages: " + ", ".join(names))
+
+
+def build_gnome_package(rebuild: bool) -> None:
+    names = package_names(REPO) if os.path.isdir(REPO) else []
+    if not any(n.startswith("ferrum-gnome-") for n in names):
+        log("  build the .fpkg repository (including ferrum-gnome)")
+        cmd = [sys.executable, DE_PACKAGES, "--out", REPO, "--gnome"]
+        if rebuild:
+            cmd.append("--gnome-force")
+        run(cmd, timeout=7200)
+
+
+def base_manifest(packages: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"fs={FS_MB}\n".encode())
+    for path in (KERNEL, STAGE1, STAGE2, PKG_ELF, DBUSD, FERRUM_SESSION,
+                 FERRUM_KILL):
+        st = os.stat(path)
+        h.update(f"{path}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+    fonts = os.path.join(ROOT, "system/fonts/fonts.conf")
+    st = os.stat(fonts)
+    h.update(f"{fonts}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+    for name in package_names(packages):
+        path = os.path.join(packages, name)
+        st = os.stat(path)
+        h.update(f"{name}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
+def build_base_image(work: str, packages: str, force: bool) -> str:
+    """Create (or reuse) the pre-install BIOS disk image."""
+    manifest = base_manifest(packages)
+    if (not force and os.path.exists(BASE_IMAGE) and os.path.exists(BASE_STAMP)
+            and open(BASE_STAMP, encoding="utf-8").read().strip() == manifest):
+        log(f"  reuse {BASE_IMAGE} (manifest match)")
+        return BASE_IMAGE
+    fs = os.path.join(work, "base-ffs2.img")
+    log(f"  mkffs2 {FS_MB} MiB base filesystem")
+    run([sys.executable, MKFFS2, "--out", fs, "--size-mb", str(FS_MB),
+         "--label", "GNOME",
+         "--put", PKG_ELF, "/bin/pkg",
+         "--put", DBUSD, "/bin/dbusd",
+         "--put", FERRUM_SESSION, "/bin/ferrum-session",
+         "--put", FERRUM_KILL, "/bin/ferrum-kill",
+         "--put", os.path.join(ROOT, "system/fonts/fonts.conf"),
+         "/etc/fonts/fonts.conf"], quiet=True)
+    pairs = []
+    for name in sorted(os.listdir(packages)):
+        if name.endswith((".fpkg", ".json")):
+            pairs.append((os.path.join(packages, name),
+                          "/var/lib/pkg/repo/" + name))
+    put_list = os.path.join(work, "repo-put.txt")
+    with open(put_list, "w", encoding="utf-8") as f:
+        for host, guest in pairs:
+            f.write(f"{host}\t{guest}\n")
+    log(f"  inject {len(pairs)} repository files "
+        f"({sum(os.path.getsize(h) for h, _ in pairs) // (1 << 20)} MiB)")
+    run([HOSTFS, "--image", fs, "--put-list", put_list], timeout=3600)
+    disk = os.path.join(work, "base-disk.img")
+    run([sys.executable, MKDISK, "--stage1", STAGE1, "--stage2", STAGE2,
+         "--kernel", KERNEL, "--fs", fs, "--out", disk,
+         "--size-mb", str(DISK_MB)], quiet=True)
+    shutil.copyfile(disk, BASE_IMAGE)
+    with open(BASE_STAMP, "w", encoding="utf-8") as f:
+        f.write(manifest + "\n")
+    log(f"  {BASE_IMAGE} ({os.path.getsize(BASE_IMAGE) // (1 << 20)} MiB apparent)")
+    return BASE_IMAGE
+
+
+def prompt(s, timeout: float = 600) -> bytes:
+    return s.serial.read_until(b"ferrum:/#", timeout)
+
+
+def cmd(s, line: str, timeout: float = 600) -> bytes:
+    time.sleep(0.5)
+    s.serial.send(line)
+    return prompt(s, timeout)
+
+
+def expect(blob: bytes, needle: bytes, label: str) -> None:
+    if needle not in blob:
+        raise Fail(f"{label}: missing {needle!r}\n"
+                   + blob.decode("utf-8", "replace")[-8000:])
+
+
+def crop(src: str, dst: str, x: int, y: int, w: int, h: int) -> bool:
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:  # noqa: BLE001 - optional evidence crop
+        return False
+    im = Image.open(src)
+    im.crop((x, y, x + w, y + h)).save(dst)
+    return True
+
+
+def analyse(px, sw: int, sh: int, wx: int, wy: int, ww: int, wh: int) -> dict:
+    """Count the gate's three pixel assertions in the mapped window."""
+    bar_dark = 0
+    label = 0
+    for y in range(wy, min(wy + 26, sh)):
+        for x in range(wx, min(wx + 400, sw)):
+            r, g, b = w.pixel(px, sw, x, y)
+            if r < 60 and g < 60 and b < 60:
+                bar_dark += 1
+            if r > 200 and g > 200 and b > 200:
+                label += 1
+    below = 0
+    for y in range(wy + 120, min(wy + 220, sh)):
+        for x in range(wx, min(wx + 400, sw)):
+            r, g, b = w.pixel(px, sw, x, y)
+            if r > 60 or g > 60 or b > 60:
+                below += 1
+    palette = Counter()
+    for y in range(0, sh, 8):
+        for x in range(0, sw, 8):
+            palette[w.pixel(px, sw, x, y)] += 1
+    return {
+        "scanout": [sw, sh],
+        "window": [wx, wy, ww, wh],
+        "bar_dark": bar_dark,
+        "label_bright": label,
+        "wallpaper": below,
+        "palette": [[list(c), n] for c, n in palette.most_common(8)],
+    }
+
+
+FATAL = [
+    b"JS ERROR", b"Gjs-ERROR", b"** ERROR **", b"Trace/breakpoint trap",
+    b"Segmentation fault", b"GNOME Shell already running",
+]
+
+
+def run_gate(image: str, keep: bool, evidence: str | None,
+             accel: str, kernel_sha: str | None = None,
+             kernel_size: int | None = None) -> int:
+    if accel == "kvm":
+        os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
+    elif accel == "tcg":
+        os.environ.pop("FERRUM_QEMU_ACCEL", None)
+    s = w.Session(image, virtio=True, keep=keep)
+    report: dict = {
+        "host": platform.node(),
+        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "accel": accel,
+        "image": os.path.abspath(image),
+        "image_sha256": sha256(image) if os.path.getsize(image) < (2 << 30) else None,
+        "kernel_sha256": kernel_sha or sha256(KERNEL),
+        "kernel_size": kernel_size if kernel_size is not None else os.path.getsize(KERNEL),
+        "packages": json.load(open(PACKAGES_JSON, encoding="utf-8"))
+                    if os.path.exists(PACKAGES_JSON) else {},
+        "screenshots": [],
+    }
+    try:
+        s.start()
+        boot = prompt(s, 900)
+        if b"FerrumOS" not in boot:
+            raise Fail("kernel did not boot:\n"
+                       + boot.decode("utf-8", "replace")[-4000:])
+        log("  booted FerrumOS")
+        r = cmd(s, "df /disk", 120)
+        expect(r, b"/disk", "df /disk")
+        log("  " + r.decode("utf-8", "replace").strip().replace("\n", " | "))
+        if b"free" in r:
+            nums = [int(v) for v in re.findall(rb"(\d+)\s*MB", r)]
+            if nums and max(nums) < 900:
+                raise Fail(f"not enough free space for the GNOME install: {nums}")
+
+        log("== register the local repository")
+        r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 600)
+        if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
+            raise Fail("pkg repo add failed:\n"
+                       + r.decode("utf-8", "replace")[-5000:])
+        log("  PASS local .fpkg repository registered")
+
+        installs = [
+            ("ferrum-de-runtime-1", 3600),
+            ("ferrum-de-runtime-2", 3600),
+            ("ferrum-session", 1200),
+        ]
+        for name, timeout in installs:
+            log(f"== pkg install {name}")
+            r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
+            expect(r, f"pkg: installed {name}".encode(), f"{name} install")
+            log(f"  PASS {name} installed")
+        log("== pkg install ferrum-gnome (FERRPKG2, resolves its dependencies)")
+        r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
+        expect(r, b"pkg: installed ferrum-gnome", "ferrum-gnome install")
+        log("  PASS ferrum-gnome installed from the repository")
+        r = cmd(s, "run /disk/bin/pkg info ferrum-gnome", 120)
+        expect(r, b"files:", "pkg info ferrum-gnome")
+        log("  " + r.decode("utf-8", "replace").strip().replace("\n", " | "))
+        m = re.search(rb"files: (\d+)", r)
+        if m:
+            report["installed_files"] = int(m.group(1))
+        r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 3600)
+        expect(r, b"pkg: verify OK", "pkg verify ferrum-gnome")
+        log("  PASS pkg verify OK (every payload CRC-32C)")
+
+        log("== session descriptor + parser")
+        r = cmd(s, "run /disk/bin/session list --all --verbose", 120)
+        text = r.decode("utf-8", "replace")
+        if "SESSION id=gnome" not in text:
+            raise Fail("gnome.desktop is not listed:\n" + text[-6000:])
+        if "SESSION id=gnome name=\"GNOME\" type=wayland available=yes" not in text:
+            raise Fail("gnome session is not available:\n" + text[-6000:])
+        if "file=/disk/usr/share/wayland-sessions/gnome.desktop" not in text:
+            raise Fail("gnome descriptor is not at the DM path:\n" + text[-6000:])
+        if "SESSION id=ferrum available=yes" not in text:
+            raise Fail("ferrum desktop session disappeared:\n" + text[-6000:])
+        log("  PASS session list: gnome available at "
+            "/disk/usr/share/wayland-sessions/gnome.desktop")
+
+        log("== native host compositor")
+        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0 "
+                      "--width 1280 --height 800")
+        r = s.serial.read_until(b"WAYLAND-READY", 600)
+        expect(r, b"WAYLAND-READY", "native compositor")
+        time.sleep(0.5)
+
+        start = len(s.serial.all)
+        log("== ferrum-session --session gnome")
+        s.serial.send("run /disk/bin/ferrum-session --session gnome "
+                      "--socket /run/wayland-0")
+        for needle, label, timeout in (
+            (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
+             "native session bus", 300),
+            (b"SESSION-START id=gnome", "session start", 300),
+            (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
+            (b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket",
+             "session bus connect", 300),
+            (b"GNOME-SESSION-XWAYLAND", "outer Xwayland", 300),
+            (b"GNOME-SESSION-WM-READY", "X11 redirect WM", 1200),
+            (b"GNOME-SESSION-EGLPROBE-OK", "EGL probe", 1200),
+            (b"GNOME-SESSION-SHELL pid=", "shell spawn", 300),
+            (b"Running GNOME Shell", "GNOME Shell init", 1800),
+            (b"WAYLAND-XWAYLAND-SURFACE", "Xwayland surface", 1800),
+            (b"WAYLAND-MAP", "mapped toplevel", 1200),
+            (b"GNOME Shell started", "GNOME Shell started", 1800),
+        ):
+            r = s.serial.read_until(needle, timeout)
+            expect(r, needle, label)
+            log(f"  PASS {label}")
+
+        all_text = bytes(s.serial.all)
+        maps = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ "
+                          rb"x=(\d+) y=(\d+) w=(\d+) h=(\d+)", all_text)
+        if maps:
+            wx, wy, ww, wh = (int(v) for v in maps[-1])
+        else:
+            raise Fail("no WAYLAND-MAP rectangle for the GNOME toplevel")
+        if ww < 400 or wh < 240:
+            raise Fail(f"GNOME window too small: {ww}x{wh}+{wx}+{wy}")
+        log(f"  GNOME stage window {ww}x{wh}+{wx}+{wy}")
+        pid_m = re.findall(rb"GNOME-SESSION-SHELL pid=(\d+)", all_text)
+        shell_pid = int(pid_m[-1]) if pid_m else None
+        if shell_pid is None:
+            raise Fail("no GNOME-SESSION-SHELL pid marker")
+
+        # The session bus must own org.gnome.Shell.  gnome-launch supplies the
+        # broker address for this helper exactly as it does for the shell.
+        s.serial.send("linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus "
+                      "call --session --dest org.freedesktop.DBus "
+                      "--object-path /org/freedesktop/DBus "
+                      "--method org.freedesktop.DBus.ListNames")
+        names = s.serial.read_until(b"ferrum:/#", 600)
+        if b"org.gnome.Shell" not in names:
+            raise Fail("org.gnome.Shell is not on the session bus:\n"
+                       + names.decode("utf-8", "replace")[-4000:])
+        log("  PASS org.gnome.Shell owns its session-bus name")
+        all_text = bytes(s.serial.all)
+        if b"GNOME-SESSION-DONE" in all_text[start:]:
+            raise Fail("the GNOME shell exited before the pixel checks")
+
+        fatal = [pat for pat in FATAL if pat in all_text[start:]]
+        if fatal:
+            pos = all_text.find(fatal[0], start)
+            raise Fail(f"fatal shell error {fatal[0]!r}:\n"
+                       + all_text[max(0, pos - 1000):pos + 3000].decode(
+                           "utf-8", "replace"))
+
+        time.sleep(4)
+        ppm = os.path.join(BUILD, "gnome-pkg-session.ppm")
+        s.qmp.screendump(ppm)
+        sw, sh, px = w.read_ppm(ppm)
+        png = os.path.join(BUILD, "gnome-pkg-session.png")
+        w.save_png(ppm, png)
+        for p in (ppm, png):
+            report["screenshots"].append(p)
+        win_png = os.path.join(BUILD, "gnome-pkg-window.png")
+        if crop(png, win_png, wx, wy, ww, wh):
+            report["screenshots"].append(win_png)
+        metrics = analyse(px, sw, sh, wx, wy, ww, wh)
+        report["pixels"] = metrics
+        log("  frame colours: " + ", ".join(
+            f"({c[0]},{c[1]},{c[2]}):{n}" for c, n in metrics["palette"][:8]))
+        if metrics["bar_dark"] < 1000:
+            raise Fail(f"no dark GNOME top bar ({metrics['bar_dark']} pixels)")
+        if metrics["label_bright"] < 40:
+            raise Fail(f"no bright Activities text ({metrics['label_bright']} pixels)")
+        if metrics["wallpaper"] < 1000:
+            raise Fail("no rendered GNOME content below the top bar")
+        log(f"  PASS QMP GNOME pixels: top-bar-dark={metrics['bar_dark']} "
+            f"label-bright={metrics['label_bright']} "
+            f"wallpaper={metrics['wallpaper']}")
+
+        log("== stop the shell and return to FerrumOS")
+        s.serial.send(f"linux /disk/bin/ferrum-kill {shell_pid} 15")
+        r = s.serial.read_until(b"GNOME-SESSION-DONE", 600)
+        expect(r, b"GNOME-SESSION-DONE", "session supervisor exit")
+        r = s.serial.read_until(b"SESSION-DONE", 300)
+        expect(r, b"SESSION-CLIENT-EXIT", "session client exit")
+        time.sleep(0.5)
+        prompt(s, 300)
+        log("  PASS session exited and the shell prompt returned")
+        s.serial.send("shutdown")
+        time.sleep(1)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if s.proc and s.proc.poll() is not None:
+                break
+            time.sleep(0.25)
+        if s.proc and s.proc.poll() is not None:
+            log("  PASS QEMU exited after shutdown")
+        else:
+            raise Fail("QEMU did not exit after shutdown")
+        s.qmp = None
+        report["result"] = "PASS"
+        return 0
+    finally:
+        try:
+            s.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        report["log"] = LOG
+        report["result"] = "PASS" if report.get("result") == "PASS" else "FAIL"
+        with open(REPORT, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+            f.write("\n")
+        if evidence:
+            os.makedirs(evidence, exist_ok=True)
+            for name in ("gnome-pkg-session.png", "gnome-pkg-window.png"):
+                src = os.path.join(BUILD, name)
+                if os.path.exists(src):
+                    shutil.copy2(src, os.path.join(evidence, name))
+            for name in (REPORT, LOG):
+                if os.path.exists(name):
+                    shutil.copy2(name, os.path.join(evidence, os.path.basename(name)))
+            with open(os.path.join(evidence, "RUN.txt"), "w", encoding="utf-8") as f:
+                f.write("command: python3 tests/desktop/gnome_pkg_test.py --accel "
+                        f"{accel}\n")
+                f.write(f"host: {platform.node()}\n")
+                f.write(f"kernel sha256: {report['kernel_sha256']}\n")
+                f.write(f"image: {report['image']}\n")
+            log(f"  evidence {evidence}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
+    ap.add_argument("--image", default=None,
+                    help="prepared disk image (skips package/base build)")
+    ap.add_argument("--prebuilt-packages", default=None,
+                    help="existing .fpkg repository to install")
+    ap.add_argument("--evidence", default=None,
+                    help="copy screenshots, log and report here")
+    ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--prepare-only", action="store_true",
+                    help="build the packages and pre-install image, then stop")
+    ap.add_argument("--kernel-sha256", default=None,
+                    help="recorded kernel hash when --image is external")
+    ap.add_argument("--kernel-size", type=int, default=None,
+                    help="recorded kernel size when --image is external")
+    args = ap.parse_args()
+
+    open(LOG, "w").close()
+    if args.accel == "auto":
+        args.accel = "kvm" if os.access("/dev/kvm", os.R_OK) else "tcg"
+    work = tempfile.mkdtemp(prefix="ferrum-gnome-pkg-")
+    try:
+        packages = os.path.abspath(args.prebuilt_packages or REPO)
+        if args.image:
+            image = os.path.abspath(args.image)
+            require(image)
+        else:
+            log("== build guest tools")
+            build_tools()
+            log("== build .fpkg repository")
+            if not args.prebuilt_packages:
+                build_gnome_package(args.rebuild)
+            build_packages(packages, args.rebuild and not args.prebuilt_packages)
+            pkg_report = {}
+            for name in package_names(packages):
+                path = os.path.join(packages, name)
+                report_pkg = {
+                    "size": os.path.getsize(path),
+                    "sha256": sha256(path),
+                }
+                side = path[:-5] + ".meta.json"
+                if os.path.exists(side):
+                    with open(side, encoding="utf-8") as f:
+                        meta = json.load(f)
+                    report_pkg["installed_size"] = meta.get("installed_size")
+                    report_pkg["files"] = len(meta.get("files", []))
+                    report_pkg["package_format"] = meta.get("package_format")
+                pkg_report[name] = report_pkg
+                log(f"  {name}: {report_pkg['size']} bytes "
+                    f"sha256 {report_pkg['sha256']}")
+            with open(PACKAGES_JSON, "w", encoding="utf-8") as f:
+                json.dump(pkg_report, f, indent=2, sort_keys=True)
+                f.write("\n")
+            log("== prepare the pre-install BIOS image")
+            image = build_base_image(work, packages, args.rebuild)
+            if args.prepare_only:
+                log(f"GNOME-PKG: PREPARED {image}")
+                return 0
+        log(f"== boot {image} (accel {args.accel})")
+        return run_gate(image, args.keep, args.evidence, args.accel,
+                        args.kernel_sha256, args.kernel_size)
+    except Fail as exc:
+        log(f"GNOME-PKG: FAIL: {exc}")
+        return 1
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

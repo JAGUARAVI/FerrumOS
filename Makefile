@@ -168,6 +168,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
+        test-gnome-pkg \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
@@ -1214,6 +1215,17 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@echo "== real GNOME Shell 46 nested via the Linux ABI (BIOS, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/gnome_stage.py
 	@set -eu; python3 tests/desktop/gnome_test.py
+
+# Installable GNOME: the same real shell closure as a `.fpkg` v2 repository
+# package, installed with the guest `pkg` manager into a fresh FFS2 image,
+# listed by the session parser at the display-manager path and started with
+# `ferrum-session --session gnome`.  QMP pixels prove the mapped top bar,
+# Activities text and wallpaper; the session exits and the shell returns.
+# The package is ~250 MiB and installing it needs a KVM host (or a long TCG
+# run); the gate records the exact accel it used.
+test-gnome-pkg: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(USER_STAMP) $(DM_STAMP) $(WAYLAND_NATIVE_ELF)
+	@echo "== installable ferrum-gnome .fpkg + ferrum-session login (BIOS, virtio-gpu, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/gnome_pkg_test.py --evidence tests/desktop/evidence-gnome-pkg-2026-11-28
 
 test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
               $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \

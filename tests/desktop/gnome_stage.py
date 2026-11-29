@@ -463,8 +463,13 @@ def write_fontconfig(path: str) -> None:
         f.write(conf)
 
 
-def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
-    """Return ({guest path: (host path, mode)}, provenance info)."""
+def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]], dict]:
+    """Return ({guest path: (host path, mode)}, provenance info).
+
+    ``include_hyprland=False`` is used by the GNOME package builder: the
+    Hyprland closure is an optional desktop lane, not a GNOME dependency, and
+    a GNOME runtime package must not carry 35 MiB of unrelated compositor.
+    """
     ensure_mesa()
     build_launcher()
     files: dict[str, tuple[str, int]] = {}
@@ -558,7 +563,7 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
 
     # --- Hyprland (noble PPA build, glibc 2.38 ABI) ------------------------
     hypr = os.environ.get("FERRUM_HYPR_ROOT", "/tmp/opencode/hyprdeb/root")
-    if os.path.isdir(hypr):
+    if include_hyprland and os.path.isdir(hypr):
         add("/bin/hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
         add("/bin/hyprctl", os.path.join(hypr, "usr/bin/hyprctl"), 0o755)
         add("/usr/bin/Hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
@@ -710,6 +715,15 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     add_closure(files, [gallium[0],
                         os.path.join(m, "src/egl/libEGL_mesa.so.0"),
                         os.path.join(m, "src/gbm/backends/dri/dri_gbm.so")])
+    # libgallium has DT_NEEDED libLLVM.so.20.1, so the closure walk above
+    # resolves the *host* 143 MiB LLVM and would silently replace the
+    # symbol-only stub staged at /lib/libLLVM.so.20.1.  softpipe never calls
+    # LLVM; put the stub back after the closure walk (the documented Mesa
+    # staging contract in tests/gpu/stage_mesa.py).  Earlier images carried
+    # the real LLVM despite the evidence text; this makes the staged bytes
+    # match the claim and cuts the image/runtime by 143 MiB.
+    stub_llvm = os.path.join(m, "src/gallium/targets/dri/libLLVM.so.20.1")
+    add("/lib/libLLVM.so.20.1", stub_llvm, 0o755)
 
     # --- GNOME data files --------------------------------------------------
     walk(files, "/usr/share/gnome-shell", "/usr/share/gnome-shell")
