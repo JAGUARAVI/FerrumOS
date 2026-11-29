@@ -1,0 +1,19 @@
+ferrum:/# PULSE-SERVER-READY path=/tmp/pulse/native version=20 hda=yes capture=no
+[Parent 4: Main Thread]: D/cubeb Starting cubeb server...
+lt-diag t=286314 rename pid=92 tgid=4 tid=1214 from=linux-thread to=AudioIPC Server
+lt-diag t=286322 rename pid=92 tgid=4 tid=1214 from=AudioIPC Server to=AudioIP~ver RPC
+lt-diag t=286329 rename pid=93 tgid=4 tid=1215 from=linux-thread to=AudioIPC Server
+lt-diag t=286718 rename pid=93 tgid=4 tid=1215 from=AudioIPC Server to=AudioIP~allback
+WAYLAND-TITLE client=0 id=51 title="FERRUM-AUDIO LOADING — Mozilla Firefox"
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=129
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/libavcodec.so.63 for pid=129
