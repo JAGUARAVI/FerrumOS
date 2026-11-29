@@ -22,7 +22,8 @@ static CURRENT_VDSO_PML4: AtomicU64 = AtomicU64::new(0);
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000; // 1 TiB, PML4 index 2
 pub const USER_LIMIT: u64 = USER_BASE + 64 * 1024 * 1024;
 pub const USER_STACK_TOP: u64 = USER_BASE + 0x01E0_0000; // 30 MiB
-pub const USER_STACK_SIZE: u64 = 0x20_0000; // 2 MiB (Boa parser/VM recursion)
+pub const USER_STACK_SIZE: u64 = 0x40_0000; // 4 MiB: Boa recursion and the
+                                            // 512-entry pkg resolver/Pkg stack
 pub const USER_HEAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_SIZE - 0x1000;
 pub const USER_MMAP_BASE: u64 = USER_BASE + 0x01FF_F000; // 32 MiB - 4 KiB (32 MiB window up to vDSO)
 

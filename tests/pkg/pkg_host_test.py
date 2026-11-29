@@ -404,30 +404,31 @@ def test_builder_rejects(report: Report):
                     "--out", os.path.join(work, "emptydir.fpkg")], expect=1)
         report.contains(text, "empty directories", "reject empty directory")
 
-        # Per-entry and total limits.  Sparse files keep the test fast.
+        # Per-entry and total limits.  Sparse files keep the test fast; the
+        # builder checks sizes before reading payload bytes.
         root = os.path.join(work, "big-root")
         os.makedirs(os.path.join(root, "big"), exist_ok=True)
         with open(os.path.join(root, "big", "one.bin"), "wb") as f:
-            f.truncate(8 * 1024 * 1024 + 1)
+            f.truncate(256 * 1024 * 1024 + 1)
         manifest = os.path.join(work, "big.json")
         write_manifest(manifest, base_meta(name="big"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "big.fpkg")], expect=1)
-        report.contains(text, "per-entry limit", "reject 8 MiB + 1 entry")
+        report.contains(text, "per-entry limit", "reject 256 MiB + 1 entry")
 
         root = os.path.join(work, "total-root")
         os.makedirs(os.path.join(root, "big"), exist_ok=True)
-        for i in range(5):
+        for i in range(3):
             with open(os.path.join(root, "big", f"f{i}.bin"), "wb") as f:
-                f.truncate(7 * 1024 * 1024)
+                f.truncate(171 * 1024 * 1024)
         manifest = os.path.join(work, "total.json")
         write_manifest(manifest, base_meta(name="bigtotal"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "total.fpkg")], expect=1)
-        report.contains(text, "total limit", "reject 32 MiB total")
+        report.contains(text, "total limit", "reject 512 MiB total")
 
         root = os.path.join(work, "many-root")
-        for i in range(129):
+        for i in range(513):
             full = os.path.join(root, f"d{i % 8}", f"f{i}.txt")
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "wb") as f:
@@ -436,7 +437,28 @@ def test_builder_rejects(report: Report):
         write_manifest(manifest, base_meta(name="many"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "many.fpkg")], expect=1)
-        report.contains(text, "v1 limit 128", "reject 129 entries")
+        report.contains(text, "v1 limit 512", "reject 513 entries")
+
+        # A real 9 MiB entry is larger than the old 8 MiB cap and proves the
+        # raised v1 bounds are not just validation constants.
+        root = os.path.join(work, "large-root")
+        os.makedirs(os.path.join(root, "big"), exist_ok=True)
+        payload = (b"large-entry-crc-proof\n"
+                   * (9 * 1024 * 1024 // 22 + 1))[:9 * 1024 * 1024]
+        with open(os.path.join(root, "big", "nine.bin"), "wb") as f:
+            f.write(payload)
+        manifest = os.path.join(work, "large.json")
+        write_manifest(manifest, base_meta(name="large"))
+        large = os.path.join(work, "large.fpkg")
+        text = run([MKPKG, "--root", root, "--manifest", manifest,
+                    "--out", large])
+        report.contains(text, "large.fpkg", "build a 9 MiB entry")
+        text = run([MKPKG, "--verify", large])
+        report.contains(text, "verify OK", "verify a 9 MiB entry")
+        with open(large, "rb") as f:
+            parsed = fpkg.parse_package(f.read())
+        report.expect(parsed["files"][0]["size"] == 9 * 1024 * 1024,
+                      "reference parser accepts a 9 MiB entry")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

@@ -45,6 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 STAGE = os.path.join(BUILD, "toolchain-stage")
+NODE_ROOT_STAGE = os.path.join(BUILD, "toolchain-node-root")
 CACHE = os.path.join(BUILD, "toolchain-cache")
 DEFAULT_OUT = os.path.join(BUILD, "toolchain-boot.img")
 DEFAULT_FS = os.path.join(BUILD, "toolchain-ffs2.img")
@@ -436,6 +437,17 @@ def stage_tree():
         copy(cares, os.path.join(lib_dir, "libcares.so.2"), 0o644)
     else:
         raise SystemExit("toolchain: libcares2 did not provide libcares.so.2")
+    # The five builtins are looked up at the absolute /usr/share/nodejs path
+    # compiled into libnode.  Stage them under their root-relative paths so
+    # the package can be installed with `pkg install --root /`; a dedicated
+    # support volume is no longer required.
+    if os.path.isdir(NODE_ROOT_STAGE):
+        shutil.rmtree(NODE_ROOT_STAGE)
+    builtins = os.path.join(node_root, "usr", "share", "nodejs")
+    for rel in NODE_BUILTINS:
+        copy(os.path.join(builtins, rel),
+             os.path.join(NODE_ROOT_STAGE, "usr", "share", "nodejs", rel),
+             0o644)
 
     # ---- rustc 1.100 + std sysroot ---------------------------------------
     sysroot_rust = out(["rustc", "--print", "sysroot"]).strip()
@@ -530,6 +542,15 @@ def stage_tree():
                  "native_hello.c", "native_tls.c"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
+    # Sources for the installable-package gate live in the same volume so the
+    # guest does not depend on host-injected files after `pkg install`.
+    gate = os.path.join(src, "gate")
+    for name in ("pkg_compile.c", "pkg_cxx17.cpp", "pkg_script.py",
+                 "pkg_server.js", "pkg_hello.rs"):
+        copy(os.path.join(ROOT, "tests", "toolchain", name),
+             os.path.join(gate, name), 0o644)
+    copy(os.path.join(ROOT, "tests", "toolchain", "llvm.c"),
+         os.path.join(gate, "pkg_llvm.c"), 0o644)
     outdir = os.path.join(STAGE, "tc", "out")
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, ".keep"), "w") as fh:

@@ -23,17 +23,21 @@ const MAX_VERSION: usize = 32;
 const MAX_DESC: usize = 256;
 const MAX_DEPS: usize = 16;
 const MAX_RELS: usize = 32;
-const MAX_ENTRIES: usize = 128;
-const MAX_DIRS: usize = 128;
+// v1 alpha.2 resource bounds.  The wire grammar is unchanged; the original
+// demo caps (128 entries / 8 MiB entry / 32 MiB payload / 40 MiB package)
+// cannot carry a compiler toolchain.  tools/mkpkg.py and tests/pkg/fpkg.py
+// use the same numbers.
+const MAX_ENTRIES: usize = 512;
+const MAX_DIRS: usize = 384;
 const MAX_PATH: usize = 200;
 /// One path component.  This is the **package-format** rule (`tools/mkpkg.py`
 /// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
 /// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
-const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
-const MANIFEST_MAX: usize = 64 * 1024;
+const MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = 640 * 1024 * 1024;
+const MANIFEST_MAX: usize = 192 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
@@ -43,7 +47,7 @@ const MAX_PACKAGES: usize = 256;
 /// 2 MiB user stack.  The old 32 was a real truncation (it silently hid
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
-const MAX_FILES_IN_MANIFEST: usize = 128;
+const MAX_FILES_IN_MANIFEST: usize = 512;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
@@ -838,7 +842,11 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        let mut buf = [0u8; 4096];
+        // FFS2 commits every write(2) as one COW transaction.  Staging a
+        // 1 GiB toolchain 4 KiB at a time queued a full metadata commit per
+        // block; a 512 KiB buffer cuts the commit count 128x while staying
+        // inside the 2 MiB native stack shared with two Pkg records.
+        let mut buf = [0u8; 512 * 1024];
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {
@@ -1701,6 +1709,13 @@ fn root_free_bytes(root: &Path) -> Option<u64> {
             continue;
         }
         if mp.len() != rb.len() && rb.get(mp.len()) != Some(&b'/') && mp != b"/" {
+            continue;
+        }
+        // A memfs mount (the writable root, /tmp) reports kind FsImpl::None
+        // and zero totals: it has no byte quota to estimate against, so the
+        // free-space precheck is skipped rather than treating it as full.
+        // ENOSPC from an actual write still rolls the transaction back.
+        if m.free_bytes == 0 && m.total_bytes == 0 {
             continue;
         }
         let better = match best {

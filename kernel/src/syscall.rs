@@ -1108,6 +1108,13 @@ const FILE_READ_CHUNK: usize = 64 * 1024;
 const FILE_WRITE_CHUNK: usize = 64 * 1024;
 const FILE_IO_STACK: usize = 4096;
 
+/// Largest native `read(2)`/`write(2)` chunk copied through a kernel buffer.
+/// The old read path used a 512-byte stack buffer, so one `pkg` staging read
+/// of 512 KiB became 1024 VFS calls and defeated the page-cache readahead; a
+/// bounded heap chunk keeps one syscall to one VFS run without charging the
+/// 2 MiB user stack.
+const FILE_IO_CHUNK: usize = 256 * 1024;
+
 unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     if !sched::fdtable::file_node_valid(open) {
         return EBADF;
@@ -1115,12 +1122,11 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
         return EBADF;
     }
-    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
+    let want = len.min(FILE_IO_CHUNK);
+    let mut buf = alloc::vec![0u8; want];
     let node = (*open).node;
     let off = (*open).offset;
-    match vfs::read_at_ra(node, off, buf, &mut (*open).ra) {
+    match vfs::read_at_ra(node, off, &mut buf, &mut (*open).ra) {
         Ok(n) => {
             if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
                 return EFAULT;
@@ -1149,10 +1155,11 @@ unsafe fn file_write(
     let append = (*open).flags & sched::fdtable::O_APPEND != 0;
     let mut off = if append { vfs::size(node) } else { (*open).offset };
     let mut done = 0usize;
-    // One VFS/FFS2 transaction per 64 KiB instead of one per 2 KiB.  The
-    // old loop issued 32 COW commits for a 64 KiB native write; the heap
-    // buffer is bounded and matches the Linux write path's materialization.
-    let want = len.min(64 * 1024);
+    // One VFS/FFS2 transaction per bounded heap chunk instead of one per
+    // 2 KiB (or one per 4 KiB staging buffer).  The old loop issued 32 COW
+    // commits for a 64 KiB native write; 256 KiB keeps a 1 GiB package
+    // install to thousands of commits instead of hundreds of thousands.
+    let want = len.min(FILE_IO_CHUNK);
     let mut buf = alloc::vec![0u8; want];
     while done < len {
         let chunk = (len - done).min(want);

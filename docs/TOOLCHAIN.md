@@ -478,17 +478,50 @@ same test runs under TCG otherwise.
 
 ### Packaging
 
-`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` layers that fit the
-format: `ferrum-toolchain-drivers` (Clang/LLVM/lld drivers, compiler-rt
-builtins, wrappers; 22 files, 8.3 MiB) and `ferrum-toolchain-meta`
-(toolchain manifest, licenses, check script; 15 files, 0.96 MiB).  The v1
-wire format caps a package at **128 entries**, one entry at 8 MiB and a
-payload at 32 MiB.  `libLLVM`, `libclang-cpp`, `libnode`, the Rust
-driver/LLVM and the Rust std sysroot exceed the size caps, and the
-glibc/libstdc++ header trees exceed the entry cap, so those layers are the
-toolchain image's base content (`/disk/lib`, `/disk/tc/sysroot`,
-`/disk/tc/rust`), not v1 packages.  Guest install commands and the
-repository `SHA256SUMS` are written to `build/toolchain-repo/README.txt`.
+`tools/toolchain/make_pkg.py` builds the complete toolchain as installable
+v1 `.fpkg` packages.  The wire grammar is unchanged; the alpha.2 resource
+bounds raised the demo caps to **512 entries**, **256 MiB per entry**,
+**512 MiB payload** and **640 MiB package file**, which lets the real
+libraries ship as packages:
+
+| Package | Contents |
+|---|---|
+| `ferrum-toolchain-libs-01..04` | glibc/loader, libLLVM, libnode, libstdc++, dash and the other runtime libraries |
+| `ferrum-toolchain-llvm` | `clang`/`clang++`/`lld`/`opt`/`llc`/`lli`, compiler-rt, headers and wrappers |
+| `ferrum-toolchain-binutils` | GNU `as`, `ld.bfd`, `ar`, `nm`, `objcopy`, `readelf`, … |
+| `ferrum-toolchain-native-01..03` | native-ABI musl/libc++ runtime, headers and `ferrum-cc` |
+| `ferrum-toolchain-sysroot-01..05` | glibc 2.39 and libstdc++ 13 headers, crt objects and linker stubs |
+| `ferrum-toolchain-python-runtime-01..03` | CPython 3.12.3 and its standard library |
+| `ferrum-toolchain-node` | Node.js 18.19.1, libnode and the V8 headers |
+| `ferrum-toolchain-rustc` | rustc 1.100.0 and the x86_64-unknown-linux-gnu std sysroot |
+| `ferrum-toolchain-meta` | manifest, licenses and the post-install `check.sh` |
+| `ferrum-toolchain-c`, `-python`, `-node-group`, `-rust` | dependency groups over the payload packages |
+| `ferrum-toolchain` | umbrella over the four groups plus the meta package |
+| `ferrum-toolchain-nodejs-builtins` | the five libnode externalized builtins under `/usr/share/nodejs` |
+
+The repository directory (`build/toolchain-repo/`) carries the 26 packages,
+`index.json`, the v2 sidecars, `SHA256SUMS` and `README.txt`.
+`make toolchain-pkg` also writes three images:
+
+* `build/toolchain-repo.img` — raw FFS2 repository, mounted read-only;
+* `build/toolchain-pkg-data.img` — a **fresh empty** 2560 MiB FFS2 data
+  volume with an MBR type-0x99 partition at LBA 135168 and no toolchain bytes;
+* `build/toolchain-pkg-boot.img` — BIOS+ESP boot image with no data
+  partition (the kernel auto-mounts the fresh data volume as `/disk`).
+
+`tests/toolchain/toolchain_pkg_test.py` (`make test-toolchain-pkg`) boots that
+image, proves the data volume is fresh (`pkg list` is empty and `/tc` is
+absent), installs every dependency-free payload by local file path, then
+resolves the groups and umbrella from `index.json`.  The large payloads are
+installed from local files so the guest does not hash the ~1 GiB repository a
+second time under TCG; every payload's CRC-32C is still checked twice by the
+guest installer, and the repository index/sidecars supply the group plan.
+The builtins package installs under `/disk/usr/share/nodejs` and the gate
+creates the `/usr/share/nodejs` environment symlink.  It then runs
+`/disk/tc/pkg/check.sh`, `pkg check`, and compiles/runs C, C++17, LLVM
+IR/`lli`, a CPython C extension, a Node N-API addon plus its HTTP server, a
+Rust `std` program and a native-ABI C program.  All artifacts are read back
+from the FFS2 with `hostfs` and checked on the host.
 
 ### The block-AIO poll window
 
@@ -540,10 +573,11 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   extension and a Node N-API addon are compiled and loaded inside the
   guest; package managers, the npm registry, TLS/network and the full
   Python/Node test suites are not claimed.
-* Node needs the five externalized builtin files on the support volume at
-  `/usr/share/nodejs`; without that mount, requiring the affected builtins
-  aborts in `BuiltinLoader`.  Simple scripts that never touch them can still
-  start, but the gate always mounts the support volume.
+* Node needs the five externalized builtin files at `/usr/share/nodejs`;
+  without them, requiring the affected builtins aborts in `BuiltinLoader`.
+  The installable package set puts them under `/disk/usr/share/nodejs` and
+  the gate creates `/usr/share/nodejs -> /disk/usr/share/nodejs`.  This is an
+  environment symlink, not a second package install.
 * All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
   validation.  Timings are emulator wall-clock and are recorded in the
   transcript, not presented as hardware performance.
@@ -565,6 +599,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
 | `make test-toolchain` | in-guest Clang/LLVM C, C++17, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
+| `make test-toolchain-pkg` | fresh FFS2 + `pkg install` of the 26-package repository, builtins symlink, `check.sh`, `pkg check`, then C/C++17/LLVM/Python-extension/Node-addon+Rust/native builds and runs |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.

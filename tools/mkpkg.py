@@ -60,6 +60,18 @@ import struct
 import sys
 import tempfile
 
+try:
+    from crc32c_fast import crc32c as _fast_crc32c
+except ImportError:  # tools/ is not on sys.path when imported as a module
+    import importlib.util
+
+    _spec = importlib.util.spec_from_file_location(
+        "crc32c_fast", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "crc32c_fast.py"))
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    _fast_crc32c = _mod.crc32c
+
 MAGIC = b"FERRPKG1"
 TRAILER = b"ENDP"
 FORMAT_VERSION = 1
@@ -69,13 +81,17 @@ MAX_NAME = 48
 MAX_VERSION = 32
 MAX_DESC = 256
 MAX_DEPS = 16
-MAX_ENTRIES = 128
-MAX_DIRS = 128
+# v1's original caps (128 entries, 8 MiB entry, 32 MiB payload, 40 MiB file)
+# could not carry a compiler toolchain.  The wire grammar is unchanged; the
+# resource bounds are the alpha.2 limits below.  The guest parser in
+# user/programs/pkg.rs must use the same numbers.
+MAX_ENTRIES = 512
+MAX_DIRS = 384
 MAX_PATH = 200
 MAX_COMPONENT = 63
-MAX_ENTRY_SIZE = 8 * 1024 * 1024
-MAX_TOTAL_SIZE = 32 * 1024 * 1024
-MAX_PACKAGE_FILE = 40 * 1024 * 1024
+MAX_ENTRY_SIZE = 256 * 1024 * 1024
+MAX_TOTAL_SIZE = 512 * 1024 * 1024
+MAX_PACKAGE_FILE = 640 * 1024 * 1024
 MAX_RELATIONS = 32
 MAX_META_FIELD = 256
 METADATA_VERSION = 2
@@ -103,6 +119,9 @@ _CRC_TABLE = _make_crc_table()
 
 
 def crc32c(data: bytes) -> int:
+    fast = _fast_crc32c(data)
+    if fast is not None:
+        return fast
     c = 0xFFFFFFFF
     for b in data:
         c = _CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)

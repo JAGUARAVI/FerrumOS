@@ -390,10 +390,12 @@ used to prove rollback.
 bounded name/version/description, dependency names, entries
 `(path, mode, size, CRC-32C, payload)`, and the exact trailer `ENDP` followed
 by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
-16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
+16 dependencies, 512 entries, 384 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
-or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
-per entry, 32 MiB total payload, 40 MiB package file.  The index (v3) and
+or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 256 MiB
+per entry, 512 MiB total payload, 640 MiB package file.  The larger alpha.2
+bounds carry the in-guest compiler toolchain (a 208 MiB Rust libLLVM and
+thousands of headers) with the same wire grammar.  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a
@@ -405,7 +407,7 @@ of replaced and obsolete files, and an old-manifest copy. Payloads are staged
 and CRC-checked twice before the tree is touched; a later failure restores
 replaced files, removes committed new files, restores removed obsolete files,
 removes created directories deepest-first, and restores the old manifest and
-installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB and
+installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 192 KiB and
 remains per package for compatibility.  The authoritative database is the
 single `var/lib/pkg/installed.db` (`FPDB 1`, a three-digit `packages NNN`
 count, then name/version/relations/files records, bounded at 128 packages and
@@ -414,7 +416,8 @@ commands take `var/lib/pkg/.lock` with `O_CREAT|O_EXCL`; an owner whose PID is
 gone, whose recorded uptime is older than ten minutes, or whose lock is
 malformed is stale and is replaced.  A free-space precheck compares the mount
 table's `free_bytes` with the new payload, old backup bytes, metadata and 10%
-headroom before the transaction.  There is no `fsync` or automatic crash
+headroom before the transaction; a memfs root with no reported quota skips
+the estimate.  There is no `fsync` or automatic crash
 replay; FFS2's COW commit is the durability story and `check` reports
 inconsistencies.
 

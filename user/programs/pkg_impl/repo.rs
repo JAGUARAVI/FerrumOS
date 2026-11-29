@@ -17,10 +17,10 @@ use super::*;
 use core::cmp::Ordering;
 
 pub const MAX_REPOS: usize = 8;
-const MAX_INDEX_BYTES: usize = 1024 * 1024;
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DB_PACKAGES: usize = 128;
-const MAX_PLAN: usize = 24;
+const MAX_PLAN: usize = 32;
 const LOCK_STALE_MS: u64 = 10 * 60 * 1000;
 // The native VFS errno space uses the Linux values for open/unlink/rename
 // errors (-2 ENOENT, -17 EEXIST), while `SYS_STAT` and the native table use
