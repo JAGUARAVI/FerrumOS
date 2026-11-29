@@ -1142,7 +1142,7 @@ fn handle_memblock(ci: usize, channel: u32, _offset: u64, flags: u32, data: &[u8
     let frames = data.len() / fb;
     let mut off = 0usize;
     for _ in 0..frames {
-        let (l, r) = match decode_frame(s.format, &data[off..off + fb]) {
+        let (l, r) = match decode_frame(s.format, s.channels, &data[off..off + fb]) {
             Some(v) => v,
             None => break,
         };
@@ -1159,38 +1159,55 @@ fn handle_memblock(ci: usize, channel: u32, _offset: u64, flags: u32, data: &[u8
     s.write_offset = s.write_offset.saturating_add(data.len() as u64);
 }
 
-fn decode_frame(format: u8, b: &[u8]) -> Option<(i32, i32)> {
+fn decode_frame(format: u8, channels: u8, b: &[u8]) -> Option<(i32, i32)> {
+    let mono = channels == 1;
     match format {
         FMT_U8 => {
-            if b.len() < 2 {
+            if b.len() < channels as usize {
                 return None;
             }
             let l = ((b[0] as i32) - 128) << 8;
-            let r = ((b[1] as i32) - 128) << 8;
+            let r = if mono {
+                l
+            } else {
+                ((b[1] as i32) - 128) << 8
+            };
             Some((l, r))
         }
         FMT_S16LE => {
-            if b.len() < 4 {
+            if b.len() < 2 * channels as usize {
                 return None;
             }
             let l = i16::from_le_bytes([b[0], b[1]]) as i32;
-            let r = i16::from_le_bytes([b[2], b[3]]) as i32;
+            let r = if mono {
+                l
+            } else {
+                i16::from_le_bytes([b[2], b[3]]) as i32
+            };
             Some((l, r))
         }
         FMT_FLOAT32LE => {
-            if b.len() < 8 {
+            if b.len() < 4 * channels as usize {
                 return None;
             }
             let l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let r = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let r = if mono {
+                l
+            } else {
+                f32::from_le_bytes([b[4], b[5], b[6], b[7]])
+            };
             Some((float_to_i16(l) as i32, float_to_i16(r) as i32))
         }
         FMT_S32LE => {
-            if b.len() < 8 {
+            if b.len() < 4 * channels as usize {
                 return None;
             }
             let l = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 16;
-            let r = i32::from_le_bytes([b[4], b[5], b[6], b[7]]) >> 16;
+            let r = if mono {
+                l
+            } else {
+                i32::from_le_bytes([b[4], b[5], b[6], b[7]]) >> 16
+            };
             Some((l, r))
         }
         _ => None,

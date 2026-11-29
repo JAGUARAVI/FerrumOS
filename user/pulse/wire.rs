@@ -241,8 +241,15 @@ impl W {
         self.b.push(b'P');
         for (k, v) in entries {
             self.string(k);
-            self.u32(v.len() as u32);
-            self.arbitrary(v);
+            // libpulse stores proplist values NUL-terminated and includes
+            // that byte in the wire length (`pa_proplist_get` returns the
+            // size including the terminator).  Emitting only the text made
+            // pactl render every server property as `hex:...`.
+            self.u32(v.len() as u32 + 1);
+            self.b.push(b'x');
+            push_be32(&mut self.b, v.len() as u32 + 1);
+            self.b.extend_from_slice(v);
+            self.b.push(0);
         }
         self.string_null();
     }
@@ -473,7 +480,16 @@ impl<'a> R<'a> {
                 None => break,
                 Some(key) => {
                     let _length = self.u32()?;
-                    let data = self.arbitrary()?;
+                    let mut data = self.arbitrary()?;
+                    // libpulse stores proplist values with a trailing NUL in
+                    // the wire length on some versions.  The tagstruct string
+                    // encoding is already NUL-terminated, so keeping it here
+                    // would emit "name\0\0" and desynchronise the client's
+                    // tag parser (observed as PA_ERR_PROTOCOL on a
+                    // GET_CLIENT_INFO_LIST reply).  Normalise once, at read.
+                    if let Some((&0, rest)) = data.split_last() {
+                        data = rest;
+                    }
                     if key == b"application.name" || key == b"application.process.binary" {
                         let take = data.len().min(out.len());
                         out[..take].copy_from_slice(&data[..take]);

@@ -638,6 +638,19 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
                          "list sinks short")
         if b"ferrum_hda" not in out:
             failures.append("pulse: real pactl list sinks did not see ferrum_hda")
+        # GET_CLIENT_INFO_LIST: the reply's proplist values must not keep the
+        # trailing NUL that libpulse puts in the wire length, or the client's
+        # tag parser desynchronises after the first string and reports
+        # PA_ERR_PROTOCOL.  This is the regression that the real audio gate
+        # (cubeb connects and enumerates clients) also depends on.
+        out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/pactl "
+                         "list short clients")
+        if b"pactl" not in out or b"Protocol error" in out:
+            failures.append("pulse: real pactl list short clients failed "
+                            "(GET_CLIENT_INFO_LIST proplist framing)")
+        if not re.search(rb"linux: pid \d+ exited \(0\)", out):
+            failures.append("pulse: real pactl list short clients did not "
+                            "exit 0")
         out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/paplay "
                          "/disk/audio/pulse-tone.wav")
         if not re.search(rb"linux: pid \d+ exited \(0\)", out):
