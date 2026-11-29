@@ -1384,7 +1384,11 @@ const IPC_RING_SLOTS: usize = 48;
 const IPC_RING_PATH: usize = 40;
 
 struct IpcRingRow {
-    /// Syscall number, or `u32::MAX` when the row is unused.
+    /// Published last.  A separate flag keeps the all-zero static image
+    /// (.bss) instead of using `u32::MAX` in `nr`, which put the whole
+    /// 1.5 MiB ring in .data.
+    used: AtomicBool,
+    /// Syscall number.
     nr: AtomicU32,
     /// Return value.  Negative values are failures; `errno` is then `-ret`.
     ret: AtomicU64,
@@ -1405,7 +1409,8 @@ struct IpcRingRow {
 impl IpcRingRow {
     const fn new() -> Self {
         IpcRingRow {
-            nr: AtomicU32::new(u32::MAX),
+            used: AtomicBool::new(false),
+            nr: AtomicU32::new(0),
             ret: AtomicU64::new(0),
             errno: AtomicU32::new(0),
             a0: AtomicU64::new(0),
@@ -1498,8 +1503,9 @@ fn ipc_ring_record(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, ret: i64) {
         }
         let head = IPC_RING_HEAD[slot].fetch_add(1, Ordering::Relaxed) as usize;
         let row = &IPC_RING[slot][head % IPC_RING_SLOTS];
-        // A pathname is captured before the row is published, so a dump never
-        // pairs one call's numbers with another call's string.
+        // Unpublish while overwriting a reused row, then publish last, so a
+        // dump never pairs one call's numbers with another call's string.
+        row.used.store(false, Ordering::Relaxed);
         row.path_len.store(0, Ordering::Relaxed);
         if let Some(ptr) = ipc_ring_path_arg(nr, a0, a1) {
             let mut buf = [0u8; IPC_RING_PATH];
@@ -1517,8 +1523,9 @@ fn ipc_ring_record(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, ret: i64) {
         row.errno.store(if ret < 0 { (-ret) as u32 } else { 0 }, Ordering::Relaxed);
         row.tick.store(crate::pit::ticks(), Ordering::Relaxed);
         row.tid.store((*t).id, Ordering::Relaxed);
-        // Publish last: a dump that sees the number sees the whole row.
-        row.nr.store(nr as u32, Ordering::Release);
+        // Publish last: a dump that sees `used` sees the whole row.
+        row.nr.store(nr as u32, Ordering::Relaxed);
+        row.used.store(true, Ordering::Release);
     }
 }
 
@@ -1584,10 +1591,10 @@ unsafe fn ipc_ring_dump_n(t: *mut sched::Task, why: &str, max_rows: usize) {
     let start = head - shown;
     for i in start..head {
         let row = &IPC_RING[slot][i % IPC_RING_SLOTS];
-        let nr = row.nr.load(Ordering::Acquire);
-        if nr == u32::MAX {
+        if !row.used.load(Ordering::Acquire) {
             continue;
         }
+        let nr = row.nr.load(Ordering::Relaxed);
         let ret = row.ret.load(Ordering::Relaxed) as i64;
         let errno = row.errno.load(Ordering::Relaxed);
         let len = row.path_len.load(Ordering::Relaxed).min(IPC_RING_PATH as u32) as usize;
