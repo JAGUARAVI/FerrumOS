@@ -239,9 +239,11 @@ class QMP:
 
 
 class Session:
-    def __init__(self, image: str, virtio: bool, keep: bool = False):
+    def __init__(self, image: str, virtio: bool, keep: bool = False,
+                 disk_if: str = "ide"):
         self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
         self.keep = keep
+        self.disk_if = disk_if
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
@@ -262,8 +264,12 @@ class Session:
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
             "-nic", "none",
             "-device", "virtio-tablet-pci",
-            "-drive", f"file={self.image},format=raw,if=ide",
         ]
+        if self.disk_if == "virtio":
+            cmd += ["-drive", f"file={self.image},format=raw,if=none,id=vd0",
+                    "-device", "virtio-blk-pci,drive=vd0"]
+        else:
+            cmd += ["-drive", f"file={self.image},format=raw,if=ide"]
         if self.virtio:
             cmd += ["-vga", "none", "-device", "virtio-gpu-pci"]
         else:

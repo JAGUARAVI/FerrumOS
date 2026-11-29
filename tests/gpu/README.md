@@ -58,3 +58,37 @@ Requires host Mesa runtime (`libegl-mesa0`, `libgl1-mesa-dri`, `libgbm1`),
 runs automatically if `build/mesa-host` is absent.  For the optional in-tree
 minimal Mesa build, set `FERRUM_MESA_BUILD` to a Mesa 25.2.8 build configured
 with `-Dgallium-drivers=softpipe -Dllvm=disabled -Dglvnd=false`.
+
+## Virgl 3D gate (`make test-virgl`)
+
+`make test-virgl` is the accelerated 3D gate.  It stages Mesa's real
+`virtio_gpu_dri.so` (the virgl gallium driver), `libgallium`, `libEGL`,
+`libGLESv2` and `libgbm`, then boots a kernel-only BIOS image with
+`-display egl-headless -device virtio-gpu-gl-pci` and a 256 MiB FFS2 data disk
+over virtio-blk.
+
+`tests/gpu/virgl_probe.c`:
+
+* validates `DRM_IOCTL_VERSION` (`name=virtio_gpu`, major 0),
+  `VIRTGPU_GETPARAM` 3D/context/capset bits, `drmGetDevice2`/`drmGetDevices2`
+  (`nodes=0x5`), and a raw `PIPE_BUFFER` `RESOURCE_CREATE` + `WAIT` +
+  `GEM_CLOSE`;
+* creates a GBM device on `renderD128`, an EGL GBM display, a GLES2 context
+  and a real shader program (pbuffer, or a GBM window if the config has no
+  pbuffer support);
+* draws a known quad and reads the host-rendered pixels back through the
+  virgl transfer path;
+* requires `GL_RENDERER` to start with `virgl` (the host-side renderer can be
+  `llvmpipe` inside virglrenderer) and rejects a guest `softpipe` fallback;
+* checks that the kernel GPU-info `fences_waited` counter advanced, proving
+  `VIRTGPU_EXECBUFFER` reached the host queue.
+
+If the host has no openable `/dev/dri/renderD*`, QEMU lacks
+`virtio-gpu-gl-pci`/`egl-headless`, or QEMU exits while initializing
+virglrenderer, the gate prints one `VIRGL-SKIP reason=...` line and exits 0.
+It does not fake a pass; `make test-egl` remains the independent softpipe
+gate.
+
+Non-claims: the test machine's host renderer is software virglrenderer +
+Mesa llvmpipe, there is no physical GPU, no compute/Venus, no direct 3D
+scanout and no dmabuf presentation path.

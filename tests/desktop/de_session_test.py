@@ -198,7 +198,7 @@ def main() -> int:
     try:
         disk = args.image or stage_image(work, skip_packages, prebuilt)
         out(f"  work={work}")
-        s = w.Session(disk, virtio=True, keep=args.keep)
+        s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
         s.start()
         boot = wait_prompt(s, 300)
         out("  booted FerrumOS")
@@ -206,8 +206,19 @@ def main() -> int:
             Fail(f"{label}: missing {needle!r}\n" + blob.decode(errors="replace")[-6000:]))
 
         if not skip_packages:
-            out("== remove the base image's pre-staged native compositor")
-            cmd(s, "run /bin/rm /disk/bin/wayland-native", 60)
+            out("== clear the base image's pre-staged DE payload")
+            # The default image ships a pre-staged compositor/session and
+            # session descriptors.  pkg refuses to overwrite untracked files,
+            # so remove the paths the repository packages own; the package
+            # transactions below recreate them from .fpkg payloads.
+            for path in ("/disk/bin/session", "/disk/bin/wayland-native",
+                         "/disk/bin/de-launch", "/disk/bin/sway",
+                         "/disk/bin/weston", "/disk/bin/Hyprland",
+                         "/disk/bin/hyprctl", "/disk/bin/de-session-client",
+                         "/disk/usr", "/disk/lib", "/disk/lib64",
+                         "/disk/share", "/disk/etc",
+                         "/disk/var/lib/pkg/installed.db"):
+                cmd(s, f"run /bin/rm -rf {path}", 60)
             out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
             r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
             if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
@@ -258,7 +269,7 @@ def main() -> int:
             out("  PASS GNOME/Hyprland blocker packages install (descriptors only)")
             out("== reboot: packages must persist across a real boot")
             s.stop()
-            s = w.Session(disk, virtio=True, keep=args.keep)
+            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
             s.start()
             wait_prompt(s, 300)
             out("  PASS package files persisted across reboot")

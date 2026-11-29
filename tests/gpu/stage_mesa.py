@@ -35,7 +35,7 @@ OUT = os.path.join(BUILD, "mesa-host")
 HOSTLIB = "/usr/lib/x86_64-linux-gnu"
 HOSTDRI = os.path.join(HOSTLIB, "dri")
 HOSTGBM = os.path.join(HOSTLIB, "gbm")
-STAGE_VERSION = 1
+STAGE_VERSION = 2
 
 
 def die(msg: str) -> "NoReturn":
@@ -114,13 +114,14 @@ def main() -> int:
     libgbm = find([os.path.join(HOSTLIB, "libgbm.so.1.*")], "libgbm")
     libgallium = find([os.path.join(HOSTLIB, "libgallium-*.so")], "libgallium")
     dril = find([os.path.join(HOSTDRI, "libdril_dri.so")], "libdril_dri")
+    virgl = find([os.path.join(HOSTDRI, "virtio_gpu_dri.so")], "virtio_gpu_dri")
     gbm_backend = find([os.path.join(HOSTGBM, "dri_gbm.so")], "dri_gbm")
 
     stamp = {
         "version": STAGE_VERSION,
         "libs": [os.path.realpath(p) + ":" + str(os.path.getsize(p))
                  for p in (libegl, libegl_mesa, libgles, libgbm, libgallium,
-                           dril, gbm_backend)],
+                           dril, virgl, gbm_backend)],
     }
     digest = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()
     stamp_path = os.path.join(OUT, "stamp")
@@ -138,6 +139,10 @@ def main() -> int:
                                   os.path.basename(os.path.realpath(libgallium))))
     copy(dril, os.path.join(OUT, "src/gallium/targets/dri/swrast_dri.so"))
     copy(dril, os.path.join(OUT, "src/gallium/targets/dri/kms_swrast_dri.so"))
+    # Ubuntu's DRI targets are symlinks into the megadriver.  Copy the real
+    # ELF so the guest FFS2 has a loadable virtio_gpu_dri.so for Mesa's virgl
+    # winsys.
+    copy(virgl, os.path.join(OUT, "src/gallium/targets/dri/virtio_gpu_dri.so"))
     copy(gbm_backend, os.path.join(OUT, "src/gbm/backends/dri/dri_gbm.so"))
     for link, target in (("src/egl/libEGL.so", "libEGL.so.1"),
                          ("src/gles/libGLESv2.so", "libGLESv2.so.2"),
