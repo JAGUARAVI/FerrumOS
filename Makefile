@@ -1061,6 +1061,12 @@ test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
 	@echo "== SDDM-class greeter: typed PAM login -> installed Sway/GTK session -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/sddm_test.py
 
+test-dm-x11: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
+             $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+             $(BUILD)/de-session-client
+	@echo "== DM rootless Xwayland X11 session: greeter -> PAM/logind -> X11 WM/client -> logout (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/dm_x11_test.py
+
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
 	@set -eu; tests/auth/run.sh
