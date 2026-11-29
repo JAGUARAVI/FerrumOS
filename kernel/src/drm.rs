@@ -67,6 +67,7 @@
 //!   every sleep rather than returning a canned success.
 
 use crate::pci::{self, PciDevice};
+use alloc::vec::Vec;
 use crate::pmm;
 use crate::sync::IrqSpinLock;
 use crate::vmm;
@@ -136,6 +137,7 @@ const VIRTIO_GPU_CAPSET_VIRGL: u32 = 1;
 const VIRTIO_GPU_CAPSET_VIRGL2: u32 = 2;
 
 // virgl gallium targets/formats/binds used by the minimal 3D bring-up path.
+const PIPE_BUFFER: u32 = 0;
 const PIPE_TEXTURE_2D: u32 = 2;
 const VIRGL_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 const VIRGL_FORMAT_B8G8R8X8_UNORM: u32 = 2;
@@ -156,7 +158,7 @@ const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
-const MAX_GEMS: usize = 16;
+const MAX_GEMS: usize = 128;
 const MAX_GEM_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GEM_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const GEM_STRIDE_ALIGN: u32 = 64;
@@ -168,6 +170,12 @@ const MAP_KIND_DUMB: u8 = 0;
 const MAP_KIND_GEM: u8 = 1;
 const MAX_CAPSET_BYTES: u32 = 4000;
 const GPU_3D_TIMEOUT_HZ: u64 = 10; // seconds of TSC budget for one 3D command
+/// Mesa's virgl command buffer is `64 KiB + 4 KiB` dwords; the control
+/// command carries a `CmdSubmit` header before that stream and QEMU needs one
+/// descriptor of the whole command.  One contiguous 72 KiB page run is
+/// reserved at probe time (18 pages).  `EXECBUFFER` rejects anything larger.
+const MAX_VIRTGPU_CMD_BYTES: usize = 72 * 1024;
+const VIRTGPU_CMD_PAGES: usize = MAX_VIRTGPU_CMD_BYTES.div_ceil(4096);
 
 const MAX_SYNCOBJS: usize = 16;
 const SYNCOBJ_HANDLE_BASE: u32 = 0x2000_0000;
@@ -242,8 +250,13 @@ const VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK: u64 = 3;
 const VIRTGPU_CONTEXT_PARAM_DEBUG_NAME: u64 = 4;
 
 const VIRTGPU_WAIT_NOWAIT: u32 = 1;
-const MAX_VIRTGPU_CONTEXT_PARAMS: u32 = 8;
-const MAX_VIRTGPU_BO_HANDLES: u32 = 32;
+const VIRTGPU_EXECBUF_FENCE_FD_IN: u32 = 1 << 0;
+const VIRTGPU_EXECBUF_FENCE_FD_OUT: u32 = 1 << 1;
+const VIRTGPU_EXECBUF_RING_IDX: u32 = 1 << 2;
+const VIRTGPU_EXECBUF_FLAGS: u32 =
+    VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT | VIRTGPU_EXECBUF_RING_IDX;
+const MAX_VIRTGPU_CONTEXT_PARAMS: u32 = 4;
+const MAX_VIRTGPU_BO_HANDLES: u32 = 64;
 
 // Ferrum private GPU ioctls, accepted on card0 and renderD128.
 const DRM_IOCTL_FERRUM_GPU_INFO: u8 = 0xe0;
@@ -356,6 +369,7 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const ENOTTY: i32 = -25;
 const EOPNOTSUPP: i32 = -95;
+const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
 
 const DRM_NODE_CARD: u8 = 0;
@@ -637,6 +651,13 @@ struct GpuState {
     /// True while the single virgl 3D context (id 1) is live.  The private
     /// clear path and the virtgpu execbuffer UAPI share it.
     ctx_live: bool,
+    /// Capset id negotiated by `VIRTGPU_CONTEXT_INIT` (1 = virgl, 2 = virgl2).
+    ctx_capset: u32,
+    /// Debug name copied from `VIRTGPU_CONTEXT_PARAM_DEBUG_NAME`, bounded.
+    ctx_debug: [u8; 64],
+    ctx_debug_len: u32,
+    /// Capacity of the contiguous control-command run at `cmd_pa`.
+    cmd_bytes: usize,
     next_gem_handle: u32,
     next_syncobj_handle: u32,
     gem_total_bytes: u64,
@@ -680,6 +701,10 @@ impl GpuState {
             verified_handle: 0,
             next_3d_resource: 1,
             ctx_live: false,
+            ctx_capset: 0,
+            ctx_debug: [0; 64],
+            ctx_debug_len: 0,
+            cmd_bytes: 0,
             next_gem_handle: GEM_HANDLE_BASE,
             next_syncobj_handle: SYNCOBJ_HANDLE_BASE,
             gem_total_bytes: 0,
@@ -755,6 +780,18 @@ struct Gem {
     res_created: bool,
     /// True after the resource has been attached to the single 3D context.
     ctx_attached: bool,
+    /// Virgl pipe resource type (0 buffer, 2 texture 2D, ...) and format
+    /// token.  `format` above stays the Ferrum DRM fourcc used by the private
+    /// dumb/GEM path; `virgl_format` is the opaque pipe format requested by
+    /// Mesa.  `bind`/`vflags` are likewise host pipe binding flags.
+    target: u32,
+    virgl_format: u32,
+    bind: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    vflags: u32,
 }
 
 impl Gem {
@@ -778,6 +815,14 @@ impl Gem {
             res_id: 0,
             res_created: false,
             ctx_attached: false,
+            target: 0,
+            virgl_format: 0,
+            bind: 0,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            vflags: 0,
         }
     }
 }
@@ -1692,7 +1737,7 @@ unsafe fn map_cap_bar(
 
 unsafe fn submit_timeout(cmd_len: usize, expected: u32, timeout_hz: u64) -> Result<(), i32> {
     let g = &mut *ptr::addr_of_mut!(GPU);
-    if !g.present || g.broken || cmd_len > 4096 {
+    if !g.present || g.broken || g.cmd_bytes == 0 || cmd_len > g.cmd_bytes {
         return Err(EIO);
     }
     let desc = g.desc_pa as *mut Desc;
@@ -1761,6 +1806,9 @@ unsafe fn response_fence_value() -> u64 {
 
 unsafe fn send<T>(value: &T, expected: u32) -> Result<(), i32> {
     let g = &*ptr::addr_of!(GPU);
+    if core::mem::size_of::<T>() > g.cmd_bytes {
+        return Err(EINVAL);
+    }
     ptr::copy_nonoverlapping(
         value as *const T as *const u8,
         g.cmd_pa as *mut u8,
@@ -2024,9 +2072,8 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
         pmm::alloc_zeroed_page(),
         pmm::alloc_zeroed_page(),
         pmm::alloc_zeroed_page(),
-        pmm::alloc_zeroed_page(),
     ];
-    let mut pages = [0u64; 5];
+    let mut pages = [0u64; 4];
     for (i, a) in allocs.iter().enumerate() {
         match a {
             Some(p) => pages[i] = *p,
@@ -2038,18 +2085,26 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
             }
         }
     }
+    // One contiguous run holds the largest Mesa virgl submit (64 KiB of
+    // commands plus the 4 KiB temporary-buffer area) and the control header.
+    let Some(cmd_pa) = pmm::alloc_contig(VIRTGPU_CMD_PAGES) else {
+        for p in pages {
+            pmm::free_page(p);
+        }
+        return Err(ENOMEM);
+    };
+    ptr::write_bytes(cmd_pa as *mut u8, 0, VIRTGPU_CMD_PAGES * 4096);
     let desc_pa = pages[0];
     let avail_pa = pages[1];
     let used_pa = pages[2];
-    let cmd_pa = pages[3];
-    let resp_pa = pages[4];
+    let resp_pa = pages[3];
 
     let desc = desc_pa as *mut Desc;
     ptr::write(
         desc.add(0),
         Desc {
             addr: cmd_pa,
-            len: 4096,
+            len: MAX_VIRTGPU_CMD_BYTES as u32,
             flags: VIRTQ_DESC_F_NEXT,
             next: 1,
         },
@@ -2085,6 +2140,7 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
         for p in pages {
             pmm::free_page(p);
         }
+        pmm::free_pages(cmd_pa, VIRTGPU_CMD_PAGES);
         return Err(EINVAL);
     }
     wr8(common + 0x14, 3 | 8 | 4); // DRIVER_OK
@@ -2105,6 +2161,7 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
     g.used_pa = used_pa;
     g.cmd_pa = cmd_pa;
     g.resp_pa = resp_pa;
+    g.cmd_bytes = MAX_VIRTGPU_CMD_BYTES;
     g.device_features = device_features;
     g.negotiated_features = ((1u64) << 32) | nego_lo as u64;
     g.has_virgl = has_virgl;
@@ -2667,7 +2724,6 @@ unsafe fn gem_add_ref(index: usize) -> bool {
 /// shared physical allocation is freed only when no other PRIME alias object
 /// still references it.
 unsafe fn gem_release_ref(index: usize) -> bool {
-    let gpu = &mut *ptr::addr_of_mut!(GPU);
     let gems = &mut *ptr::addr_of_mut!(GEMS);
     let Some(gem) = gems.get_mut(index) else {
         return false;
@@ -2678,6 +2734,22 @@ unsafe fn gem_release_ref(index: usize) -> bool {
     gem.refs -= 1;
     if gem.refs != 0 {
         return false;
+    }
+    // Last reference to this object: release the host resource before the
+    // guest pages go away.  Linux does this from the GEM close callback; the
+    // control queue is polled synchronously here, so a broken device merely
+    // skips the release instead of leaking a dangling host id forever.
+    let res_id = gem.res_id;
+    let res_created = gem.res_created;
+    let ctx_attached = gem.ctx_attached;
+    let gpu = &*ptr::addr_of!(GPU);
+    let gpu_live = gpu.present && !gpu.broken;
+    let ctx_live = gpu.ctx_live;
+    if res_created && gpu_live {
+        if ctx_attached && ctx_live {
+            let _ = ctx_resource(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, res_id);
+        }
+        let _ = resource_unref(res_id);
     }
     let alloc = gem.alloc;
     *gem = Gem::empty();
@@ -2691,6 +2763,7 @@ unsafe fn gem_release_ref(index: usize) -> bool {
                 let size = a.size;
                 *a = GemAlloc::empty();
                 pmm::free_pages(pa, pages);
+                let gpu = &mut *ptr::addr_of_mut!(GPU);
                 gpu.gem_total_bytes = gpu.gem_total_bytes.saturating_sub(size);
             }
         }
@@ -2742,6 +2815,14 @@ unsafe fn gem_import_locked(src_index: usize) -> Result<usize, i32> {
         res_id: 0,
         res_created: false,
         ctx_attached: false,
+        target: src.target,
+        virgl_format: src.virgl_format,
+        bind: src.bind,
+        depth: src.depth,
+        array_size: src.array_size,
+        last_level: src.last_level,
+        nr_samples: src.nr_samples,
+        vflags: src.vflags,
     };
     Ok(index)
 }
@@ -2820,11 +2901,108 @@ unsafe fn gem_create_locked(
         res_id: 0,
         res_created: false,
         ctx_attached: false,
+        target: PIPE_TEXTURE_2D,
+        virgl_format: match format {
+            DRM_FORMAT_XRGB8888 => VIRGL_FORMAT_B8G8R8X8_UNORM,
+            _ => VIRGL_FORMAT_B8G8R8A8_UNORM,
+        },
+        bind: VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        depth: 1,
+        array_size: 1,
+        last_level: 0,
+        nr_samples: 0,
+        vflags: 0,
     };
     Ok(index)
 }
 
-// ---- dma-buf (PRIME) descriptor ------------------------------------------
+/// Allocate a generic virgl resource backing of `size` bytes (page
+/// rounded internally) with host pipe geometry.  This is the allocation
+/// Linux's virtio-gpu `VIRTGPU_RESOURCE_CREATE` performs: it accepts a byte
+/// size from Mesa, not a fourcc/width/height tuple, and supports buffer,
+/// texture and render-target resources with arbitrary pipe formats.
+unsafe fn gem_create_virgl(
+    size: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    target: u32,
+    virgl_format: u32,
+    bind: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    vflags: u32,
+) -> Result<usize, i32> {
+    let size = if size == 0 { 4096 } else { size };
+    if size > MAX_GEM_BYTES {
+        return Err(ENOMEM);
+    }
+    let pages = size.div_ceil(4096) as usize;
+    let rounded = (pages as u64) * 4096;
+    let gems = &*ptr::addr_of!(GEMS);
+    let Some(index) = gems.iter().position(|g| !g.used) else {
+        return Err(ENOMEM);
+    };
+    let allocs = &*ptr::addr_of!(GEM_ALLOCS);
+    let Some(alloc) = allocs.iter().position(|a| !a.used) else {
+        return Err(ENOMEM);
+    };
+    let gpu = &mut *ptr::addr_of_mut!(GPU);
+    if gpu.gem_total_bytes.saturating_add(rounded) > MAX_GEM_TOTAL_BYTES {
+        return Err(ENOMEM);
+    }
+    let Some(pa) = pmm::alloc_contig(pages) else {
+        return Err(ENOMEM);
+    };
+    ptr::write_bytes(pa as *mut u8, 0, pages * 4096);
+    if gpu.next_gem_handle < GEM_HANDLE_BASE {
+        gpu.next_gem_handle = GEM_HANDLE_BASE;
+    }
+    let handle = gpu.next_gem_handle;
+    gpu.next_gem_handle = gpu.next_gem_handle.wrapping_add(1);
+    gpu.gem_total_bytes += rounded;
+    let allocs = &mut *ptr::addr_of_mut!(GEM_ALLOCS);
+    allocs[alloc] = GemAlloc {
+        used: true,
+        pa,
+        pages,
+        size: rounded,
+        refs: 1,
+    };
+    let gems = &mut *ptr::addr_of_mut!(GEMS);
+    gems[index] = Gem {
+        used: true,
+        handle,
+        handle_live: true,
+        owner: owner(),
+        width,
+        height,
+        format: 0,
+        flags: 0,
+        stride,
+        size,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+        pa,
+        pages,
+        refs: 1,
+        alloc: alloc as u16,
+        res_id: 0,
+        res_created: false,
+        ctx_attached: false,
+        target,
+        virgl_format,
+        bind,
+        depth,
+        array_size,
+        last_level,
+        nr_samples,
+        vflags,
+    };
+    Ok(index)
+}
+
 
 /// Install one GEM reference as a `FD_DMABUF` descriptor.  Consumes the
 /// reference on both success and failure.  Must be called without `DRM_LOCK`:
@@ -3064,7 +3242,10 @@ fn virgl_cmd(cmd: u32, obj: u32, len: u32) -> u32 {
 unsafe fn send_submit_3d(fence_id: u64, stream: &[u32]) -> Result<(), i32> {
     let g = &*ptr::addr_of!(GPU);
     let bytes = stream.len() * 4;
-    if bytes + core::mem::size_of::<CmdSubmit>() > 4096 {
+    if bytes == 0
+        || bytes + core::mem::size_of::<CmdSubmit>() > g.cmd_bytes
+        || bytes > MAX_VIRTGPU_CMD_BYTES
+    {
         return Err(EINVAL);
     }
     let mut cmd = CmdSubmit {
@@ -3094,20 +3275,60 @@ unsafe fn send_submit_3d(fence_id: u64, stream: &[u32]) -> Result<(), i32> {
     )
 }
 
-unsafe fn ctx_create() -> Result<(), i32> {
+/// Choose the best capset the device actually advertised: virgl2 (id 2) when
+/// available, otherwise virgl (id 1).  Returns 0 when neither exists.
+unsafe fn default_capset() -> u32 {
+    let g = &*ptr::addr_of!(GPU);
+    for rec in g.capsets.iter().take(g.cap_count as usize) {
+        if rec.id == VIRTIO_GPU_CAPSET_VIRGL2 {
+            return rec.id;
+        }
+    }
+    for rec in g.capsets.iter().take(g.cap_count as usize) {
+        if rec.id == VIRTIO_GPU_CAPSET_VIRGL {
+            return rec.id;
+        }
+    }
+    0
+}
+
+/// Send CTX_CREATE with the Linux `context_init` capset bitmask.  The value
+/// is the capset id itself (`1 << (id - 1)` for the only two capset ids the
+/// virtio-gpu spec defines), exactly what the Linux kernel forwards for
+/// `VIRTGPU_CONTEXT_PARAM_CAPSET_ID`.
+unsafe fn ctx_create_with(capset: u32, debug: &[u8]) -> Result<(), i32> {
     let mut cmd = CtxCreate {
         hdr: CtrlHdr::default(),
-        nlen: 6,
-        context_init: 0,
+        nlen: 0,
+        context_init: capset,
         debug_name: [0; 64],
     };
     cmd.hdr.type_ = VIRTIO_GPU_CMD_CTX_CREATE;
     cmd.hdr.ctx_id = 1;
-    cmd.debug_name[..6].copy_from_slice(b"ferrum");
+    let n = debug.len().min(cmd.debug_name.len());
+    cmd.debug_name[..n].copy_from_slice(&debug[..n]);
+    cmd.nlen = n as u32;
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)?;
     let g = &mut *ptr::addr_of_mut!(GPU);
     g.ctx_live = true;
+    g.ctx_capset = capset;
+    let m = debug.len().min(g.ctx_debug.len());
+    g.ctx_debug[..m].copy_from_slice(&debug[..m]);
+    g.ctx_debug_len = m as u32;
     Ok(())
+}
+
+unsafe fn ctx_create() -> Result<(), i32> {
+    let capset = {
+        let g = &*ptr::addr_of!(GPU);
+        if g.ctx_capset != 0 {
+            g.ctx_capset
+        } else {
+            default_capset()
+        }
+    };
+    let capset = if capset == 0 { VIRTIO_GPU_CAPSET_VIRGL } else { capset };
+    ctx_create_with(capset, b"ferrum")
 }
 
 unsafe fn ctx_destroy() {
@@ -3140,26 +3361,67 @@ unsafe fn ctx_resource(type_: u32, resource_id: u32) -> Result<(), i32> {
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
 }
 
-unsafe fn resource_create_3d(resource_id: u32, gem: &Gem, virgl_format: u32) -> Result<(), i32> {
+/// Create one host 3D resource from explicit pipe parameters.  The guest
+/// backing is one contiguous run; the attach length is page rounded because
+/// the host validates the whole run, not the requested logical byte count
+/// (Mesa asks for a one-byte texture backing when it uses staging transfers).
+unsafe fn resource_create_3d(
+    resource_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    gem: &Gem,
+) -> Result<(), i32> {
     let cmd = Create3D {
-        hdr: CtrlHdr::default(),
+        hdr: CtrlHdr {
+            type_: VIRTIO_GPU_CMD_RESOURCE_CREATE_3D,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 0,
+            padding: 0,
+        },
         resource_id,
-        target: PIPE_TEXTURE_2D,
-        format: virgl_format,
-        bind: VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
-        width: gem.width,
-        height: gem.height,
-        depth: 1,
-        array_size: 1,
-        last_level: 0,
-        nr_samples: 0,
-        flags: 0,
+        target,
+        format,
+        bind,
+        width,
+        height,
+        depth,
+        array_size,
+        last_level,
+        nr_samples,
+        flags,
         padding: 0,
     };
-    let mut cmd = cmd;
-    cmd.hdr.type_ = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)?;
-    resource_attach(resource_id, gem.pa, gem.size)
+    let attach_bytes = (gem.pages as u64) * 4096;
+    resource_attach(resource_id, gem.pa, attach_bytes)
+}
+
+/// Private GEM objects carry their host resource geometry in the object
+/// itself.  The Mesa UAPI path supplies the same fields explicitly.
+unsafe fn resource_create_3d_gem(resource_id: u32, gem: &Gem, virgl_format: u32) -> Result<(), i32> {
+    resource_create_3d(
+        resource_id,
+        PIPE_TEXTURE_2D,
+        virgl_format,
+        VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        gem.width,
+        gem.height,
+        1,
+        1,
+        0,
+        0,
+        0,
+        gem,
+    )
 }
 
 unsafe fn transfer_from_host_3d(resource_id: u32, gem: &Gem) -> Result<(), i32> {
@@ -3188,58 +3450,151 @@ unsafe fn transfer_from_host_3d(resource_id: u32, gem: &Gem) -> Result<(), i32> 
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
 }
 
-/// Make one GEM object a host 3D resource.  `VIRTGPU_RESOURCE_CREATE` is the
-/// Linux UAPI entry point; the private clear path uses the same helper so the
-/// resource/format rules cannot drift apart.
-unsafe fn gem_ensure_3d(index: usize) -> Result<u32, i32> {
-    let gems = &mut *ptr::addr_of_mut!(GEMS);
-    let Some(gem) = gems.get(index).copied().filter(|g| g.used && g.refs != 0) else {
+/// Allocate a host resource id that is not live.  The 0x4000 band is the
+/// documented GEM/virgl band; the text console's 0x00c0ffee and dumb handles
+/// below 0x1000 stay disjoint.
+unsafe fn alloc_resource_id() -> Result<u32, i32> {
+    let g = &mut *ptr::addr_of_mut!(GPU);
+    let gems = &*ptr::addr_of!(GEMS);
+    for _ in 0..4096u32 {
+        let id = 0x4000u32.wrapping_add(g.next_3d_resource & 0x0fff);
+        g.next_3d_resource = g.next_3d_resource.wrapping_add(1);
+        if !gems.iter().any(|gem| gem.used && gem.res_created && gem.res_id == id) {
+            return Ok(id);
+        }
+    }
+    Err(ENOMEM)
+}
+
+/// Make one GEM object a host 3D resource using explicit pipe parameters.
+/// `VIRTGPU_RESOURCE_CREATE` is the Linux UAPI entry point and must forward
+/// the user's target/format/bind/dimensions verbatim: Mesa creates buffers,
+/// textures, render targets and depth resources through the same ioctl.
+unsafe fn gem_host_create(
+    index: usize,
+    target: u32,
+    virgl_format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    vflags: u32,
+) -> Result<u32, i32> {
+    let gem = {
+        let gems = &*ptr::addr_of!(GEMS);
+        gems.get(index).copied().filter(|g| g.used && g.refs != 0)
+    };
+    let Some(gem) = gem else {
         return Err(ENOENT);
     };
     if gem.res_created {
-        return Ok(gem.res_id);
+        return Err(EEXIST);
     }
     let g = &*ptr::addr_of!(GPU);
     if !g.virgl_negotiated {
         return Err(EOPNOTSUPP);
     }
-    let virgl_format = match gem.format {
-        DRM_FORMAT_XRGB8888 => VIRGL_FORMAT_B8G8R8X8_UNORM,
-        DRM_FORMAT_ARGB8888 => VIRGL_FORMAT_B8G8R8A8_UNORM,
-        _ => return Err(EINVAL),
-    };
-    let resource_id = {
-        let g = &mut *ptr::addr_of_mut!(GPU);
-        let id = 0x4000u32.wrapping_add(g.next_3d_resource & 0x0fff);
-        g.next_3d_resource = g.next_3d_resource.wrapping_add(1);
-        id
-    };
-    resource_create_3d(resource_id, &gem, virgl_format)?;
-    let gems = &mut *ptr::addr_of_mut!(GEMS);
-    gems[index].res_id = resource_id;
-    gems[index].res_created = true;
+    let resource_id = alloc_resource_id()?;
+    resource_create_3d(
+        resource_id,
+        target,
+        virgl_format,
+        bind,
+        width,
+        height,
+        depth,
+        array_size,
+        last_level,
+        nr_samples,
+        vflags,
+        &gem,
+    )?;
+    {
+        let gems = &mut *ptr::addr_of_mut!(GEMS);
+        gems[index].res_id = resource_id;
+        gems[index].res_created = true;
+        gems[index].target = target;
+        gems[index].virgl_format = virgl_format;
+        gems[index].bind = bind;
+        gems[index].depth = depth;
+        gems[index].array_size = array_size;
+        gems[index].last_level = last_level;
+        gems[index].nr_samples = nr_samples;
+        gems[index].vflags = vflags;
+    }
+    if let Err(e) = gem_attach_3d(index) {
+        let gems = &mut *ptr::addr_of_mut!(GEMS);
+        gems[index].res_created = false;
+        let _ = resource_unref(resource_id);
+        return Err(e);
+    }
     mark_3d(FERRUM_GPU_CAP_3D_RESOURCE, FERRUM_GPU_STAGE_RESOURCE);
     Ok(resource_id)
 }
 
 /// Ensure the single virgl context exists and attach this resource once.
 unsafe fn gem_attach_3d(index: usize) -> Result<u32, i32> {
-    let resource_id = gem_ensure_3d(index)?;
+    let resource_id = {
+        let gems = &*ptr::addr_of!(GEMS);
+        let gem = gems.get(index).filter(|g| g.used && g.refs != 0).ok_or(ENOENT)?;
+        if !gem.res_created {
+            return Err(EINVAL);
+        }
+        gem.res_id
+    };
     {
         let g = &*ptr::addr_of!(GPU);
         if !g.ctx_live {
-            drop(g);
             ctx_create()?;
             mark_3d(FERRUM_GPU_CAP_3D_CONTEXT, FERRUM_GPU_STAGE_CONTEXT);
         }
     }
-    let gems = &*ptr::addr_of!(GEMS);
-    if !gems[index].ctx_attached {
+    let attached = {
+        let gems = &*ptr::addr_of!(GEMS);
+        gems[index].ctx_attached
+    };
+    if !attached {
         ctx_resource(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, resource_id)?;
         let gems = &mut *ptr::addr_of_mut!(GEMS);
         gems[index].ctx_attached = true;
     }
     Ok(resource_id)
+}
+
+/// Make one GEM object a host 3D resource using its stored pipe geometry.
+/// Kept for the private clear path; the Mesa UAPI path passes explicit args.
+unsafe fn gem_ensure_3d(index: usize) -> Result<u32, i32> {
+    let gem = {
+        let gems = &*ptr::addr_of!(GEMS);
+        gems.get(index).copied().filter(|g| g.used && g.refs != 0)
+    };
+    let Some(gem) = gem else {
+        return Err(ENOENT);
+    };
+    if gem.res_created {
+        return Ok(gem.res_id);
+    }
+    let virgl_format = match gem.format {
+        DRM_FORMAT_XRGB8888 => VIRGL_FORMAT_B8G8R8X8_UNORM,
+        DRM_FORMAT_ARGB8888 => VIRGL_FORMAT_B8G8R8A8_UNORM,
+        _ => gem.virgl_format,
+    };
+    gem_host_create(
+        index,
+        gem.target,
+        virgl_format,
+        gem.bind,
+        gem.width,
+        gem.height,
+        gem.depth,
+        gem.array_size,
+        gem.last_level,
+        gem.nr_samples,
+        gem.vflags,
+    )
 }
 
 /// A bounded 3D transfer with the caller's box/level/stride.  This is the
@@ -3332,7 +3687,7 @@ unsafe fn gpu_3d_clear(handle: u32, rgba: u32) -> Result<FerrumGpuClear, i32> {
     }
     mark_3d(FERRUM_GPU_CAP_3D_CONTEXT, FERRUM_GPU_STAGE_CONTEXT);
 
-    if let Err(e) = resource_create_3d(resource_id, &gem, virgl_format) {
+    if let Err(e) = resource_create_3d_gem(resource_id, &gem, virgl_format) {
         if owned_ctx { ctx_destroy(); }
         return Err(fail_3d(e));
     }
@@ -3486,16 +3841,22 @@ unsafe fn gpu_3d_clear(handle: u32, rgba: u32) -> Result<FerrumGpuClear, i32> {
 // ---- Userspace DRM ioctls ------------------------------------------------
 
 fn ioctl_version(pml4: u64, arg: u64) -> i64 {
-    const NAME: &[u8] = b"ferrum";
-    const DATE: &[u8] = b"20261123";
-    const DESC: &[u8] = b"FerrumOS virtio-gpu KMS/render M1";
+    // Linux's virtio_gpu driver reports major 0.  Mesa's virgl winsys uses
+    // `version_major == 0` to accept the device and `version_minor >= 1` to
+    // select dma-fence-fd execbuffer.  This driver implements synchronous
+    // submit + WAIT but not fence fds, so it reports 0.0 and Mesa takes its
+    // legacy fence path.  The name must be `virtio_gpu` so the DRI loader
+    // picks `virtio_gpu_dri.so`.
+    const NAME: &[u8] = b"virtio_gpu";
+    const DATE: &[u8] = b"20261128";
+    const DESC: &[u8] = b"FerrumOS virtio-gpu virgl/KMS";
     let mut v: DrmVersion = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    v.major = 1;
+    v.major = 0;
     v.minor = 0;
-    v.patchlevel = 0;
+    v.patchlevel = 1;
     for (text, len, ptr) in [
         (NAME, &mut v.name_len, v.name),
         (DATE, &mut v.date_len, v.date),
@@ -4343,9 +4704,9 @@ fn ioctl_gpu_3d_clear(pml4: u64, arg: u64) -> i64 {
 }
 
 /// `DRM_IOCTL_VIRTGPU_GETPARAM`: the Linux virtgpu parameter query.  Values
-/// are honest: 3D is reported only when the virgl feature was negotiated and
-/// the execbuffer path is enabled, and blob/host-visible/cross-device stay 0
-/// because those resources are not implemented.
+/// are honest: 3D and CONTEXT_INIT are reported only when the virgl feature
+/// was negotiated; blob/host-visible/cross-device stay 0 because those
+/// resource classes are not implemented.
 fn ioctl_virtgpu_getparam(pml4: u64, arg: u64) -> i64 {
     let p: DrmVirtgpuGetparam = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
@@ -4371,7 +4732,10 @@ fn ioctl_virtgpu_getparam(pml4: u64, arg: u64) -> i64 {
             }
             mask
         }
-        VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME => 1,
+        // We accept a DEBUG_NAME context parameter but do not copy the user
+        // string into CTX_CREATE, so the explicit-debug-name capability is
+        // honestly absent (Mesa falls back to its default name).
+        VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME => 0,
         _ => return EINVAL as i64,
     };
     if unsafe { crate::linux::write_user(pml4, p.value, &value.to_le_bytes()) }.is_err() {
@@ -4380,41 +4744,35 @@ fn ioctl_virtgpu_getparam(pml4: u64, arg: u64) -> i64 {
     0
 }
 
-/// `DRM_IOCTL_VIRTGPU_GET_CAPS`: copy one downloaded capset payload.  The
-/// caller must pass a buffer at least as large as the capset; Mesa passes the
-/// size returned by the virtio-gpu `GET_CAPSET_INFO` response.
+/// `DRM_IOCTL_VIRTGPU_GET_CAPS`: copy the capset payload downloaded by the
+/// probe.  Linux copies `min(caller size, host size)` and accepts a version no
+/// newer than the advertised maximum; Mesa passes the size of its
+/// `union virgl_caps` and expects the shorter host blob to win.
 fn ioctl_virtgpu_get_caps(pml4: u64, arg: u64) -> i64 {
     let c: DrmVirtgpuGetCaps = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    if c.pad != 0 || c.addr == 0 {
+    if c.pad != 0 || c.addr == 0 || c.size == 0 {
         return EINVAL as i64;
     }
     let g = unsafe { &*ptr::addr_of!(GPU) };
     if g.cap_count == 0 {
-        return EOPNOTSUPP as i64;
+        return ENOSYS as i64;
     }
     let mut found = None;
     for (i, rec) in g.capsets.iter().take(g.cap_count as usize).enumerate() {
-        if rec.id == c.cap_set_id && rec.version == c.cap_set_ver {
+        if rec.id == c.cap_set_id && rec.version >= c.cap_set_ver {
             found = Some((i, rec.size));
             break;
         }
     }
     let Some((index, size)) = found else {
-        return ENOENT as i64;
-    };
-    if c.size < size {
         return EINVAL as i64;
-    }
-    let base = ptr::addr_of!(CAPSET_DATA) as *const u8;
-    let data = unsafe {
-        core::slice::from_raw_parts(
-            base.add(index * MAX_CAPSET_BYTES as usize),
-            size as usize,
-        )
     };
+    let copy = c.size.min(size) as usize;
+    let base = ptr::addr_of!(CAPSET_DATA) as *const u8;
+    let data = unsafe { core::slice::from_raw_parts(base.add(index * MAX_CAPSET_BYTES as usize), copy) };
     if unsafe { crate::linux::write_user(pml4, c.addr, data) }.is_err() {
         return EFAULT as i64;
     }
@@ -4443,55 +4801,112 @@ fn ioctl_virtgpu_map(pml4: u64, arg: u64) -> i64 {
     0
 }
 
-fn virtgpu_format_to_drm(format: u32) -> Option<u32> {
-    match format {
-        VIRGL_FORMAT_B8G8R8X8_UNORM => Some(DRM_FORMAT_XRGB8888),
-        VIRGL_FORMAT_B8G8R8A8_UNORM => Some(DRM_FORMAT_ARGB8888),
-        _ => None,
+/// Compute the guest backing size for a `RESOURCE_CREATE` request.  Mesa
+/// supplies the exact byte size for buffers/staging resources and for
+/// textures it either supplies `total_size` or asks for a one-byte staging
+/// placeholder.  When no size is given, derive a conservative level-0
+/// allocation from the supplied stride/width/dimensions.
+fn virtgpu_backing_size(c: &DrmVirtgpuResourceCreate) -> Option<u64> {
+    if c.size != 0 {
+        return Some(c.size as u64);
     }
+    let row = if c.stride != 0 {
+        c.stride as u64
+    } else {
+        (c.width as u64).saturating_mul(4).max(1)
+    };
+    let height = c.height.max(1) as u64;
+    let depth = c.depth.max(1) as u64;
+    let layers = if c.array_size == 0 { 1 } else { c.array_size as u64 };
+    let levels = (c.last_level as u64).saturating_add(1).min(16);
+    let size = row
+        .checked_mul(height)?
+        .checked_mul(depth)?
+        .checked_mul(layers)?
+        .checked_mul(levels)?;
+    Some(size.max(4096))
 }
 
-/// `DRM_IOCTL_VIRTGPU_RESOURCE_CREATE`: allocate a linear GEM object (when
-/// `bo_handle == 0`) and create/attach a virgl 3D resource for it.  Only the
-/// 2D texture target and the two formats the Ferrum GEM allocator supports
-/// are accepted; no blob, mipmap, array or multisample resource is claimed.
+/// `DRM_IOCTL_VIRTGPU_RESOURCE_CREATE`: allocate a guest backing and create
+/// the host pipe resource with the caller's exact target/format/bind and
+/// dimensions.  Buffers (`PIPE_BUFFER`, target 0), textures, render targets
+/// and depth resources all use this one Linux UAPI entry point; the kernel
+/// treats the virgl format token as opaque.  Blob/multi-plane imports are not
+/// part of this path and use `RESOURCE_CREATE_BLOB`, which stays unimplemented.
 fn ioctl_virtgpu_resource_create(pml4: u64, arg: u64) -> i64 {
     let mut c: DrmVirtgpuResourceCreate = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let Some(drm_format) = virtgpu_format_to_drm(c.format) else {
-        return EINVAL as i64;
-    };
-    if c.target != PIPE_TEXTURE_2D
-        || c.depth != 1
-        || c.array_size != 1
-        || c.last_level != 0
-        || c.nr_samples != 0
-        || c.flags != 0
+    // PIPE_BUFFER(0) through PIPE_TEXTURE_RECT(5)/PIPE_TEXTURE_1D_ARRAY(6).
+    if c.target > 6
         || c.width == 0
-        || c.height == 0
-        || c.width > MAX_DUMB_DIM
         || c.height > MAX_DUMB_DIM
+        || c.depth > 256
+        || c.array_size > 256
+        || c.last_level > 15
+        || c.nr_samples > 16
+        || c.width > MAX_GEM_BYTES as u32
     {
         return EINVAL as i64;
     }
+    let Some(size) = virtgpu_backing_size(&c) else {
+        return ENOMEM as i64;
+    };
+    if size == 0 || size > MAX_GEM_BYTES {
+        return ENOMEM as i64;
+    }
     let index = if c.bo_handle == 0 {
-        match unsafe { gem_create_locked(c.width, c.height, drm_format, 0, DRM_FORMAT_MOD_LINEAR) } {
+        match unsafe {
+            gem_create_virgl(
+                size,
+                c.width,
+                c.height,
+                c.stride,
+                c.target,
+                c.format,
+                c.bind,
+                c.depth,
+                c.array_size,
+                c.last_level,
+                c.nr_samples,
+                c.flags,
+            )
+        } {
             Ok(i) => i,
             Err(e) => return e as i64,
         }
     } else {
         match unsafe { find_gem(c.bo_handle) } {
-            Some(i) => i,
+            Some(i) => {
+                let gems = unsafe { &*ptr::addr_of!(GEMS) };
+                if gems[i].res_created {
+                    return EEXIST as i64;
+                }
+                i
+            }
             None => return ENOENT as i64,
         }
     };
-    let resource_id = match unsafe { gem_ensure_3d(index) } {
+    let resource_id = match unsafe {
+        gem_host_create(
+            index,
+            c.target,
+            c.format,
+            c.bind,
+            c.width,
+            c.height,
+            c.depth,
+            c.array_size,
+            c.last_level,
+            c.nr_samples,
+            c.flags,
+        )
+    } {
         Ok(id) => id,
         Err(e) => {
             // A resource-create failure must not leak a freshly allocated
-            // GEM object.
+            // GEM object or its pages.
             if c.bo_handle == 0 {
                 unsafe {
                     let gems = &mut *ptr::addr_of_mut!(GEMS);
@@ -4506,8 +4921,10 @@ fn ioctl_virtgpu_resource_create(pml4: u64, arg: u64) -> i64 {
         let gems = &*ptr::addr_of!(GEMS);
         c.bo_handle = gems[index].handle;
         c.res_handle = resource_id;
-        c.size = gems[index].size as u32;
-        c.stride = gems[index].stride;
+        c.size = gems[index].size.min(u32::MAX as u64) as u32;
+        if c.stride == 0 {
+            c.stride = gems[index].stride;
+        }
     }
     if let Err(e) = unsafe { write_struct(pml4, arg, &c) } {
         return e as i64;
@@ -4526,7 +4943,7 @@ fn ioctl_virtgpu_resource_info(pml4: u64, arg: u64) -> i64 {
     unsafe {
         let gems = &*ptr::addr_of!(GEMS);
         i.res_handle = gems[index].res_id;
-        i.size = gems[index].size as u32;
+        i.size = gems[index].size.min(u32::MAX as u64) as u32;
         i.blob_mem = 0;
     }
     match unsafe { write_struct(pml4, arg, &i) } {
@@ -4535,19 +4952,25 @@ fn ioctl_virtgpu_resource_info(pml4: u64, arg: u64) -> i64 {
     }
 }
 
-/// `DRM_IOCTL_VIRTGPU_CONTEXT_INIT`: the one context this driver supports.
-/// Mesa passes `VIRTGPU_CONTEXT_PARAM_CAPSET_ID`; `NUM_RINGS`/poll rings and
-/// debug-name-only params are accepted as no-ops because there is one control
-/// queue and one context.
+/// `DRM_IOCTL_VIRTGPU_CONTEXT_INIT`: select a capset and create the one
+/// virgl context this driver supports.  `NUM_RINGS` is accepted only as zero;
+/// poll rings and debug-name copying are explicitly unsupported and report
+/// the matching errno (`EOPNOTSUPP` / ignored) instead of pretending.  Mesa
+/// tolerates `EEXIST` after a compositor already created the context.
 fn ioctl_virtgpu_context_init(pml4: u64, arg: u64) -> i64 {
     let c: DrmVirtgpuContextInit = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    if c.pad != 0 || c.num_params == 0 || c.num_params > MAX_VIRTGPU_CONTEXT_PARAMS {
+    if c.pad != 0
+        || c.num_params == 0
+        || c.num_params > MAX_VIRTGPU_CONTEXT_PARAMS
+        || c.ctx_set_params == 0
+    {
         return EINVAL as i64;
     }
     let mut capset = 0u64;
+    let mut seen_capset = false;
     for n in 0..c.num_params {
         let p: DrmVirtgpuContextSetParam = match unsafe {
             read_struct(pml4, c.ctx_set_params + n as u64 * 16)
@@ -4556,10 +4979,16 @@ fn ioctl_virtgpu_context_init(pml4: u64, arg: u64) -> i64 {
             Err(e) => return e as i64,
         };
         match p.param {
-            VIRTGPU_CONTEXT_PARAM_CAPSET_ID => capset = p.value,
+            VIRTGPU_CONTEXT_PARAM_CAPSET_ID => {
+                if seen_capset {
+                    return EINVAL as i64;
+                }
+                seen_capset = true;
+                capset = p.value;
+            }
             VIRTGPU_CONTEXT_PARAM_NUM_RINGS => {
                 if p.value != 0 {
-                    return EINVAL as i64;
+                    return EOPNOTSUPP as i64;
                 }
             }
             VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK => {
@@ -4567,40 +4996,68 @@ fn ioctl_virtgpu_context_init(pml4: u64, arg: u64) -> i64 {
                     return EOPNOTSUPP as i64;
                 }
             }
-            VIRTGPU_CONTEXT_PARAM_DEBUG_NAME => {}
+            VIRTGPU_CONTEXT_PARAM_DEBUG_NAME => {
+                // Accepted but not forwarded: `VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME`
+                // reports 0, so a correct Mesa never supplies this.
+            }
             _ => return EINVAL as i64,
         }
-    }
-    if capset != 0 && capset != VIRTIO_GPU_CAPSET_VIRGL as u64 && capset != VIRTIO_GPU_CAPSET_VIRGL2 as u64 {
-        return EINVAL as i64;
     }
     let g = unsafe { &*ptr::addr_of!(GPU) };
     if !g.virgl_negotiated {
         return EOPNOTSUPP as i64;
     }
+    let offered = |id: u32| g.capsets.iter().take(g.cap_count as usize).any(|r| r.id == id);
+    let capset = if capset == 0 {
+        if offered(VIRTIO_GPU_CAPSET_VIRGL2) {
+            VIRTIO_GPU_CAPSET_VIRGL2
+        } else if offered(VIRTIO_GPU_CAPSET_VIRGL) {
+            VIRTIO_GPU_CAPSET_VIRGL
+        } else {
+            return EOPNOTSUPP as i64;
+        }
+    } else if capset == VIRTIO_GPU_CAPSET_VIRGL as u64 || capset == VIRTIO_GPU_CAPSET_VIRGL2 as u64 {
+        let id = capset as u32;
+        if !offered(id) {
+            return EINVAL as i64;
+        }
+        id
+    } else {
+        return EINVAL as i64;
+    };
     if g.ctx_live {
         return EEXIST as i64;
     }
-    match unsafe { ctx_create() } {
+    match unsafe { ctx_create_with(capset, b"mesa-virgl") } {
         Ok(()) => 0,
         Err(e) => e as i64,
     }
 }
 
 /// `DRM_IOCTL_VIRTGPU_EXECBUFFER`: pass a bounded virgl command stream to the
-/// host with a fence.  Every listed GEM handle is made a host 3D resource and
-/// attached to the single context first; the stream itself is opaque to the
-/// kernel (as on Linux), so shader/draw semantics are the host
+/// host with a fence.  Every listed GEM handle is ensured to be a host 3D
+/// resource attached to the single context first; the stream itself is opaque
+/// to the kernel (as on Linux), so shader/draw semantics are the host
 /// virglrenderer's.  Submissions are synchronous, which is why WAIT below can
-/// be a no-op.
+/// be a no-op.  Fence fds, syncobjs and multiple rings are not implemented and
+/// return `EOPNOTSUPP`; Mesa's legacy path (DRM version 0.0) only uses WAIT.
 fn ioctl_virtgpu_execbuffer(pml4: u64, arg: u64) -> i64 {
     let e: DrmVirtgpuExecbuffer = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(x) => return x as i64,
     };
-    if e.flags != 0
-        || e.size == 0
-        || e.size > 4096
+    if e.flags & !VIRTGPU_EXECBUF_FLAGS != 0 {
+        return EINVAL as i64;
+    }
+    if e.flags & (VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT | VIRTGPU_EXECBUF_RING_IDX) != 0
+        || e.num_in_syncobjs != 0
+        || e.num_out_syncobjs != 0
+        || e.syncobj_stride != 0
+    {
+        return EOPNOTSUPP as i64;
+    }
+    if e.size == 0
+        || e.size as usize > MAX_VIRTGPU_CMD_BYTES
         || e.size & 3 != 0
         || e.command == 0
         || e.num_bo_handles > MAX_VIRTGPU_BO_HANDLES
@@ -4608,15 +5065,15 @@ fn ioctl_virtgpu_execbuffer(pml4: u64, arg: u64) -> i64 {
     {
         return EINVAL as i64;
     }
-    let mut stream = [0u32; 1024];
     let words = (e.size / 4) as usize;
-    {
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(stream.as_mut_ptr() as *mut u8, words * 4)
-        };
-        if unsafe { crate::linux::copy_from_user(pml4, e.command, bytes) }.is_err() {
-            return EFAULT as i64;
-        }
+    let mut stream: Vec<u32> = Vec::new();
+    if stream.try_reserve_exact(words).is_err() {
+        return ENOMEM as i64;
+    }
+    stream.resize(words, 0);
+    let bytes = unsafe { core::slice::from_raw_parts_mut(stream.as_mut_ptr() as *mut u8, words * 4) };
+    if unsafe { crate::linux::copy_from_user(pml4, e.command, bytes) }.is_err() {
+        return EFAULT as i64;
     }
     let mut handles = [0u32; MAX_VIRTGPU_BO_HANDLES as usize];
     if e.num_bo_handles != 0 {
@@ -4634,8 +5091,26 @@ fn ioctl_virtgpu_execbuffer(pml4: u64, arg: u64) -> i64 {
         let Some(index) = (unsafe { find_gem(*h) }) else {
             return ENOENT as i64;
         };
-        if let Err(err) = unsafe { gem_attach_3d(index) } {
+        // Mesa creates these through RESOURCE_CREATE, but a private caller
+        // may pass a GEM created by FERRUM_GEM_CREATE; materialize it with
+        // the object's own pipe geometry instead of rejecting it.
+        let created = unsafe { (*ptr::addr_of!(GEMS))[index].res_created };
+        let r = if created {
+            unsafe { gem_attach_3d(index) }
+        } else {
+            unsafe { gem_ensure_3d(index) }
+        };
+        if let Err(err) = r {
             return err as i64;
+        }
+    }
+    {
+        let g = unsafe { &*ptr::addr_of!(GPU) };
+        if !g.ctx_live {
+            if let Err(err) = unsafe { ctx_create() } {
+                return err as i64;
+            }
+            unsafe { mark_3d(FERRUM_GPU_CAP_3D_CONTEXT, FERRUM_GPU_STAGE_CONTEXT) };
         }
     }
     let fence_id = {
@@ -4643,7 +5118,7 @@ fn ioctl_virtgpu_execbuffer(pml4: u64, arg: u64) -> i64 {
         g.last_fence = g.last_fence.wrapping_add(1).max(1);
         g.last_fence
     };
-    if let Err(err) = unsafe { send_submit_3d(fence_id, &stream[..words]) } {
+    if let Err(err) = unsafe { send_submit_3d(fence_id, &stream) } {
         return err as i64;
     }
     if unsafe { response_fence_value() } != fence_id {
@@ -4660,6 +5135,63 @@ fn ioctl_virtgpu_execbuffer(pml4: u64, arg: u64) -> i64 {
     0
 }
 
+/// Validate a transfer box against the guest backing.  Textures are checked
+/// against their dimensions; buffer transfers treat `box.x..box.x+w` as a
+/// byte range.  `stride`/`layer_stride` are accepted only within the backing
+/// and are bounded, so a malformed ioctl cannot make the host walk past the
+/// allocation.
+fn virtgpu_box_valid(gem: &Gem, b: &DrmVirtgpu3dBox, level: u32, offset: u32, stride: u32, layer_stride: u32) -> bool {
+    if b.w == 0 || b.h == 0 || b.d == 0 || level > gem.last_level {
+        return false;
+    }
+    if b.x.checked_add(b.w).is_none()
+        || b.y.checked_add(b.h).is_none()
+        || b.z.checked_add(b.d).is_none()
+    {
+        return false;
+    }
+    if offset as u64 > gem.size {
+        return false;
+    }
+    let bytes_per_pixel = if gem.width != 0 && gem.stride != 0 {
+        ((gem.stride as u64) + gem.width as u64 - 1) / gem.width as u64
+    } else {
+        4
+    };
+    let span = |w: u32, h: u32, d: u32, stride: u32| -> Option<u64> {
+        let row = if stride != 0 {
+            stride as u64
+        } else {
+            (w as u64).checked_mul(bytes_per_pixel.max(1))?.max(1)
+        };
+        row.checked_mul(h.max(1) as u64)?
+            .checked_mul(d.max(1) as u64)?
+            .checked_add(offset as u64)
+    };
+    if gem.target == PIPE_BUFFER {
+        return (offset as u64)
+            .checked_add(b.x as u64)
+            .and_then(|o| o.checked_add(b.w as u64))
+            .map_or(false, |end| end <= gem.size && b.y == 0 && b.z == 0);
+    }
+    if b.x + b.w > gem.width || b.y + b.h > gem.height || b.z + b.d > gem.depth.max(1) {
+        return false;
+    }
+    let Some(need) = span(b.w, b.h, b.d, stride) else {
+        return false;
+    };
+    if layer_stride != 0 {
+        let Some(ls) = (layer_stride as u64).checked_mul(b.d.max(1) as u64) else {
+            return false;
+        };
+        if ls > gem.size {
+            return false;
+        }
+        return need <= gem.size;
+    }
+    need <= gem.size
+}
+
 fn ioctl_virtgpu_transfer(pml4: u64, arg: u64, from_host: bool) -> i64 {
     let t: DrmVirtgpuTransfer = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
@@ -4668,13 +5200,20 @@ fn ioctl_virtgpu_transfer(pml4: u64, arg: u64, from_host: bool) -> i64 {
     let Some(index) = (unsafe { find_gem(t.bo_handle) }) else {
         return ENOENT as i64;
     };
-    let resource_id = unsafe {
-        let gems = &*ptr::addr_of!(GEMS);
-        if !gems[index].res_created {
-            return EINVAL as i64;
-        }
-        gems[index].res_id
-    };
+    let gem = unsafe { (*ptr::addr_of!(GEMS))[index] };
+    if !gem.res_created {
+        return EINVAL as i64;
+    }
+    if !virtgpu_box_valid(&gem, &t.box_, t.level, t.offset, t.stride, t.layer_stride) {
+        return EINVAL as i64;
+    }
+    // Linux attaches resources when the GEM handle is created.  FerrumOS
+    // creates the host resource through RESOURCE_CREATE and attaches it there,
+    // but accept a transfer on a resource opened by another client by making
+    // sure the single shared context has it attached.
+    if let Err(e) = unsafe { gem_attach_3d(index) } {
+        return e as i64;
+    }
     let box_ = GpuBox {
         x: t.box_.x,
         y: t.box_.y,
@@ -4683,12 +5222,9 @@ fn ioctl_virtgpu_transfer(pml4: u64, arg: u64, from_host: bool) -> i64 {
         h: t.box_.h,
         d: t.box_.d,
     };
-    if box_.w == 0 || box_.h == 0 {
-        return EINVAL as i64;
-    }
     match unsafe {
         transfer_3d(
-            resource_id,
+            gem.res_id,
             box_,
             t.level,
             t.offset as u64,
@@ -4704,7 +5240,9 @@ fn ioctl_virtgpu_transfer(pml4: u64, arg: u64, from_host: bool) -> i64 {
 
 /// `DRM_IOCTL_VIRTGPU_WAIT`: submissions are synchronous (the control queue
 /// completion is waited with a fence before `EXECBUFFER` returns), so a live
-/// resource has no outstanding work.  The handle is still validated.
+/// resource has no outstanding work.  The handle is still validated and an
+/// unknown handle returns `ENOENT`, matching the Linux UAPI.  `NOWAIT` never
+/// reports `EBUSY` because there is no asynchronous queue in this driver.
 fn ioctl_virtgpu_wait(pml4: u64, arg: u64) -> i64 {
     let w: DrmVirtgpu3dWait = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
@@ -4715,7 +5253,7 @@ fn ioctl_virtgpu_wait(pml4: u64, arg: u64) -> i64 {
     }
     match unsafe { find_gem(w.handle) } {
         Some(_) => 0,
-        None => EINVAL as i64,
+        None => ENOENT as i64,
     }
 }
 

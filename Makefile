@@ -147,7 +147,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
 
 # ---- primary targets -----------------------------------------------------
@@ -1560,6 +1560,13 @@ test-egl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa softpipe EGL/GLES2 + GBM + render node + Wayland shm (BIOS, TCG)"
 	@set -eu; python3 tests/gpu/egl_test.py
 
+# Virgl 3D: real Mesa virtio_gpu_dri.so through EGL/GBM on the virtio-gpu
+# render node.  Skips with an explicit reason when the host has no openable
+# render node or QEMU cannot initialize virglrenderer; it does not fake a pass.
+test-virgl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
+	@echo "== Mesa virgl EGL/GLES2 3D + host readback (BIOS, TCG, virtio-gpu-gl)"
+	@set -eu; python3 tests/gpu/virgl_test.py
+
 test-vulkan: $(BIOS_IMG) ffs2-tools
 	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
 	@set -eu; python3 tests/vulkan/vk_test.py
@@ -1813,6 +1820,7 @@ help:
 	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
+	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
