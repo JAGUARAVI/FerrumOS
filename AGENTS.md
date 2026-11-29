@@ -293,9 +293,16 @@ The user's explicit steering for this repository:
   level 3 (seccomp-bpf + broker): the live `Web Content` leader reports
   `Seccomp: 2` and `NoNewPrivs: 1`, `MOZ_DISABLE_CONTENT_SANDBOX`/
   `MOZ_FORCE_DISABLE_E10S` are unset, and the recorded frame has 58 sandboxed
-  tasks.  The local-page stage keeps its explicit single-process render
-  fallback because e10s content paint is not working; that path makes no
-  sandbox claim.  GPU sandbox/process remain disabled.  The disposable window
+  tasks.  The page-cache reverse-map reclaim fix (`6ffb3056`) removed the
+  content-frame stall: the local-page stage now paints under the same
+  sandboxed e10s path (`tests/firefox/evidence-2026-11-28-mmapfix/`, one
+  `file:// Content` process, Seccomp 2, 189588/189036/170940 block px); the
+  single-process launcher flag remains diagnostic only.  `make
+  test-firefox-window-audio` and `make test-firefox-window-nss` are
+  implemented but BLOCKED on the loaded TCG host: audio stops at
+  `FERRUM-AUDIO LOADING` with no Pulse client/AudioIPC client thread, and the
+  mutual-TLS listener receives no guest request before Firefox startup is
+  starved by FFS2 commits.  GPU sandbox/process remain disabled.  The disposable window
   profile bypasses Firefox's first-run Terms-of-Use/data-reporting modal (its
   subdialog does not paint and its 50% backdrop would dim the page).  Neither
   stage is a network/TLS/NSS/input/Zen/WebKit/Chrome or physical-hardware

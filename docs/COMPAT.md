@@ -27,8 +27,9 @@ claimed.
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
-| Firefox local page inside the Wayland window | **e10s gate red on current main**: the page renders (QMP red/green/blue + white band + dark text, 18%/18%/18% of the visible toplevel) only on the explicit single-process diagnostic path; the default sandboxed e10s launch paints 0 px, and so does the same fixture over `http://` (so this is the universal e10s content-frame handoff, not `file://`).  The command line is **not** the blocker: with the log clip fixed, the parent logs `OpenDocument [uri=file:///disk/window-page.html]` → `TriggerRedirectToRealChannel`, and the `file` content process accepts the redirect (`OnRedirectVerifyCallback aRv=0`) before its replacement channel fails with bare `NS_ERROR_FAILURE` (`ShutdownListeners status=80004005`).  The 2026-11-25 PASS predates this gate and used the then-mandatory single-process environment | `make test-firefox-window-page` (FAIL) |
-| Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
+| Firefox local page inside the Wayland window | **BIOS guest-proven under the real e10s content sandbox 2026-11-28**: the page-cache reverse-map reclaim fix removed the content-frame stall; the `file:// Content` process reports `Seccomp: 2` / `NoNewPrivs: 1`, one content process, and QMP paints 189,588 red / 189,036 green / 170,940 blue px plus a 16,668-px dark-text band. Committed evidence is `tests/firefox/evidence-2026-11-28-mmapfix/` (KVM); the audio-page TCG runs map the same e10s path but do not paint because media startup blocks (see audio row) | `make test-firefox-window-page` (PASS evidence; rerun on the loaded TCG host is slow) |
+| Firefox HTML audio through the native PulseAudio server | **BLOCKED**: the audio page loads and sets the title `FERRUM-AUDIO LOADING`, but the media element never reaches `playing`/`ended`; the native server reports ready (`version=20 hda=yes`) and receives **no** `PULSE-CLIENT-ACCEPT`; no `AudioIPC Client` thread is created. The content traps `lstat`/`stat`/`openat` for `/disk/firefox-audio.wav` and the SIGSYS handler exchanges broker messages, while the decoder process is denied host `libavcodec.so.63` paths. The server's proplist framing bug (which broke `pactl list short clients`) is fixed and probe-verified | `make test-firefox-window-audio` (BLOCKED) |
+| Firefox profile/NSS store | Host-proven: `pk12util` imports the client identity into `cert9.db`/`key4.db`, `certutil -K` lists the RSA key, and the test CA has `C,,` trust. Guest mutual-TLS gate **BLOCKED**: the client-certificate listener received no request; guest startup/profile copy was starved by 100 s FFS2 COW commits on this loaded host | `make test-firefox-window-nss` (BLOCKED) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | WebKitGTK / WebKit2 | Not attempted | none |
@@ -182,9 +183,11 @@ headless about:blank and local-page stages are PASS in
 does not use the network.
 The blank Firefox Wayland `xdg_toplevel` M1 and the opt-in local-page stage
 (`file:///disk/window-page.html`, QMP red/green/blue blocks plus white band and
-dark text inside the visible toplevel) are proven on BIOS/QEMU TCG. There is no
-X11 surface, network/HTTP page, tabs, cookies, guest certificate/trust decision,
-Zen run or site compatibility claim.  The window test profile bypasses
+dark text inside the visible toplevel) are proven on BIOS/QEMU TCG. The
+network gate (`window-net`) separately proves one HTTP→HTTPS redirect, a
+test-CA-trusted HTTPS load and a rejected-certificate page. There is no X11
+surface, tabs, cookies, public-Web-PKI, Zen run or site compatibility claim.
+The window test profile bypasses
 Firefox's first-run Terms-of-Use/data-reporting window modal
 (`termsofuse.bypassNotification`, `datareporting.policy.*`) because the modal
 subdialog does not paint on the M1 compositor and its 50% backdrop would cover
@@ -200,16 +203,16 @@ sha256 `8d7cf2b039001941619f989a6421164ee6695fc1529fe09620c255cb3805d466`,
 `.log` `083e6f51c6b6d9ed8d9877adc180e1274f75ad966c30aa451729392c5797171b`,
 `.json` `3af51a8e2306ad9c1135dd2679796063943e61124e83c7b7c3bd9eb16e0f53cd`;
 image sha256 `7baada5447ce638df883944d2e0c8d6352414f56e937468148d78164325553b7`.
-**Caveat:** that PASS is not evidence for the current gate.  It ran before the
-content-sandbox proof existed, when the kernel set
-`MOZ_DISABLE_CONTENT_SANDBOX=1` + `MOZ_FORCE_DISABLE_E10S=1` for every Firefox
-launch (see `c50dfe38`), i.e. single-process; its log has no `Sandbox:` lines,
-no `[Child ...]` lines and no content process.  On current main the same page
-under the default sandboxed e10s launch paints 0 px; only
-`--ferrum-singleprocess` reproduces the 2026-11-25 result (measured
-2026-11-26: 18.07 / 18.01 / 18.07 %, 20,386 text px).
-The `about:blank` gate re-ran **PASS** after this change with the same QMP
-metrics and `window-map.png` sha256 `2ce58979...`.
+That 2026-11-25 PASS predates the sandbox gate (the kernel then forced
+`MOZ_DISABLE_CONTENT_SANDBOX=1` + `MOZ_FORCE_DISABLE_E10S=1`), so it is kept
+only as historical colour evidence.  The current e10s proof is
+`tests/firefox/evidence-2026-11-28-mmapfix/`: the page-cache reverse-map
+reclaim fix removed the content-frame stall, and the default sandboxed
+multi-process launch now paints the same fixture from a `file:// Content`
+process with `Seccomp: 2` and `NoNewPrivs: 1` (189,588 / 189,036 / 170,940
+block px, 16,668 text px; `window-page.png` sha256
+`96fd6a59ed6482e6bed9d75239d78d73d95a0009582b4167ba80f8c58c1ece9b`).
+The real page is still a test fixture, not a website-parity result.
 
 Evidence: `tests/firefox/firefox_test.py` (`headless`, `page`, `window-page`,
 `all`), `tests/firefox/README.md`, `tests/firefox/evidence-2026-11-23.txt`,
@@ -240,12 +243,33 @@ of the profile exits 0, writes `cert9.db` (its SHA-256 changes), still lists 120
 roots and produces a 1366x768 white `about:blank` PNG.  This proves the
 generated database is one real Firefox opens and writes, on the host.
 
-**Guest state:** the profile and binary SQLite files are injected into FFS2 and
-survive the guest run; the harness extracts them afterwards and requires the
-same root count with host `certutil`.  Guest NSS initialization is not
-demonstrated in the recorded run because Firefox blocks before a page/PNG, so
-"guest Firefox opened the NSS store" is **not proven**, and no certificate/
-trust claim is made for a guest-rendered page.
+**Guest NSS mutual-TLS gate (`make test-firefox-window-nss`, BLOCKED):** the
+gate imports a generated PKCS#12 client identity into the disposable profile's
+real `cert9.db`/`key4.db` (`pk12util`, then `certutil -M -t u,u,u`), imports
+the test CA with `C,,` trust, and starts the HTTPS listener with
+`ssl.CERT_REQUIRED`. A successful GET would prove the guest opened both SQL
+databases, selected the client certificate and signed the handshake; the
+server log records the peer subject. The host half is proven: `certutil -L`
+shows `Ferrum Client u,u,u`, `certutil -K` shows its RSA key, and the CA is
+`C,,`. The guest run is blocked before the listener receives a request on this
+loaded TCG host; the last attempt also hit FFS2 COW commits of 97–112 s and
+did not complete Firefox startup. No guest trust/client-certificate claim is
+made.
+
+**HTML audio through the native PulseAudio server
+(`make test-firefox-window-audio`, BLOCKED):** the image adds
+`window-audio.html`, a deterministic 784 Hz/48 kHz WAV, the native
+`/disk/bin/pulseaudio` (protocol v20) and the host libpulse closure. The
+harness starts the server (`PULSE-SERVER-READY ... version=20 hda=yes`), loads
+the page in the sandboxed e10s window, waits for the media element's
+`playing`/`ended` title and then requires QEMU's independent 48 kHz WAV capture
+to pass RMS/peak and Goertzel target-bin checks. The page reaches
+`FERRUM-AUDIO LOADING` but no further state, the server records **no**
+`PULSE-CLIENT-ACCEPT`, no `AudioIPC Client` thread is created, and the media
+decoder is denied host `libavcodec.so.63` paths by its own broker policy. The
+native server proplist framing fix is separately probe-verified
+(`pactl list short clients/sinks` exit 0). This is a Firefox media/AudioIPC
+sandbox blocker, not a Pulse protocol failure.
 
 Preferences disable disk cache, telemetry, safebrowsing/update endpoints and
 OCSP; force software WebRender; and disable audio.  The content sandbox is a
@@ -258,18 +282,17 @@ policy and `using seccomp tsync` lines.  There is still no GPU process/EGL,
 so `MOZ_DISABLE_GPU_SANDBOX=1`/`MOZ_DISABLE_GPU_PROCESS=1` remain and are
 never presented as content-sandbox parity.
 
-The local-page gate does **not** claim a sandbox pass: e10s content processes
-start and stay sandboxed (`Seccomp: 2`, `NoNewPrivs: 1` are proved on every
-run), but the local document is not painted through e10s yet, so the gate
-itself is red.  The only green page render is the explicit
-`moz-launch --ferrum-singleprocess` diagnostic path, which is not a gate pass.
+The local-page gate now claims a real e10s sandbox pass: the
+`tests/firefox/evidence-2026-11-28-mmapfix/` run paints the fixture from a
+`file:// Content` process with `Seccomp: 2` and `NoNewPrivs: 1`; the earlier
+single-process diagnostic is no longer the only green page render.
 Linux level 1 was removed upstream (it is clamped to 2), and level 4 needs
 user namespaces, id maps and the chroot helper, which this kernel does not
 implement; level 3 is the highest real level demonstrated.
 The kernel's Firefox environment still forces single-process for the
 direct/headless path and does not disable the content sandbox.
 
-#### Where the multi-process local page stops (measured 2026-11-26)
+#### Historical: where the multi-process local page stopped (measured 2026-11-26; superseded)
 
 An earlier reading of this blocker was "the content process parks in `poll`
 right after binding the Wayland globals, so either the parent never sends the
