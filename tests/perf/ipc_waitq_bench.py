@@ -41,17 +41,22 @@ KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 SOURCE = os.path.join(ROOT, "tests", "perf", "ipc_waitq.c")
+# Prefer the repository's slot wrapper so a benchmark never runs outside the
+# same QEMU admission policy as the test suite.
+QEMU_BIN = os.path.join(ROOT, "tools", "qemu-slots", "qemu-system-x86_64")
 
 LAT_RE = re.compile(
-    rb"IPCWAIT lat kind=(pty|unix) n=(\d+) median_us=(\d+) min_us=(\d+) "
-    rb"max_us=(\d+) p90_us=(\d+) median_cyc=(\d+) tsc_per_us=([0-9.]+)"
+    rb"IPCWAIT lat kind=(pty|unix)(?: load=(\d+))? n=(\d+) median_us=(\d+) "
+    rb"min_us=(\d+) max_us=(\d+) p90_us=(\d+) median_cyc=(\d+) "
+    rb"tsc_per_us=([0-9.]+)"
 )
 THR_RE = re.compile(
     rb"IPCWAIT thr kind=(pty|unix) bytes=(\d+) us=(\d+) mb_s=([0-9.]+)"
+    rb"(?: cpu_us=(\d+))?"
 )
 MULTI_RE = re.compile(
     rb"IPCWAIT multi kind=(pty|unix) n=(\d+) median_us=(\d+) min_us=(\d+) "
-    rb"max_us=(\d+) p90_us=(\d+)"
+    rb"max_us=(\d+) p90_us=(\d+)(?: cpu_us=(\d+))?"
 )
 EXIT_RE = re.compile(rb"linux: pid \d+ exited \(0\)")
 
@@ -69,7 +74,7 @@ class Qemu:
     def start(self):
         self.proc = subprocess.Popen(
             [
-                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1024",
+                QEMU_BIN, "-M", "pc", "-cpu", "max", "-m", "512",
                 "-smp", "1",
                 "-drive", f"file={self.image},format=raw,if=ide",
                 "-nic", "none", "-display", "none", "-no-reboot",
@@ -272,13 +277,13 @@ def main() -> int:
                         else:
                             rows.append({
                                 "kind": kind, "metric": "lat", "mode": mode,
-                                "run": r, "n": int(m.group(2)),
-                                "median_us": int(m.group(3)),
-                                "min_us": int(m.group(4)),
-                                "max_us": int(m.group(5)),
-                                "p90_us": int(m.group(6)),
-                                "median_cyc": int(m.group(7)),
-                                "tsc_per_us": float(m.group(8)),
+                                "run": r, "n": int(m.group(3)),
+                                "median_us": int(m.group(4)),
+                                "min_us": int(m.group(5)),
+                                "max_us": int(m.group(6)),
+                                "p90_us": int(m.group(7)),
+                                "median_cyc": int(m.group(8)),
+                                "tsc_per_us": float(m.group(9)),
                             })
                         if not EXIT_RE.search(out):
                             failures.append(f"run {r} {kind} {mode}: lat process failed")
@@ -298,6 +303,7 @@ def main() -> int:
                                 "min_us": int(m.group(4)),
                                 "max_us": int(m.group(5)),
                                 "p90_us": int(m.group(6)),
+                                "cpu_us": int(m.group(7)) if m.group(7) else 0,
                             })
                         if not EXIT_RE.search(out):
                             failures.append(f"run {r} {kind} {mode}: multi process failed")
@@ -315,6 +321,7 @@ def main() -> int:
                                 "run": r, "bytes": int(m.group(2)),
                                 "us": int(m.group(3)),
                                 "mb_s": float(m.group(4)),
+                                "cpu_us": int(m.group(5)) if m.group(5) else 0,
                             })
                         if not EXIT_RE.search(out):
                             failures.append(f"run {r} {kind} {mode}: thr process failed")
@@ -359,12 +366,12 @@ def main() -> int:
 
         print()
         print(f"  {kind} multi-waiter delivery (4 readers, one endpoint)")
-        print("  mode    run   n     median_us  min_us  p90_us  max_us")
+        print("  mode    run   n     median_us  min_us  p90_us  max_us  cpu_us")
         multi = [r for r in rows if r["kind"] == kind and r["metric"] == "multi"]
         for r in multi:
             print(f"  {r['mode']:<7} {r['run']:<5} {r['n']:<5} "
                   f"{r['median_us']:>9} {r['min_us']:>7} {r['p90_us']:>7} "
-                  f"{r['max_us']:>7}")
+                  f"{r['max_us']:>7} {r['cpu_us']:>7}")
         for mode in ("waitq", "legacy"):
             vals = [r["median_us"] for r in multi if r["mode"] == mode]
             if vals:
@@ -377,10 +384,11 @@ def main() -> int:
 
         print()
         print(f"  {kind} throughput: {a.thr} bytes")
-        print("  mode    run   us        MiB/s")
+        print("  mode    run   us        MiB/s     cpu_us")
         thr = [r for r in rows if r["kind"] == kind and r["metric"] == "thr"]
         for r in thr:
-            print(f"  {r['mode']:<7} {r['run']:<5} {r['us']:>9} {r['mb_s']:>9.3f}")
+            print(f"  {r['mode']:<7} {r['run']:<5} {r['us']:>9} {r['mb_s']:>9.3f} "
+                  f"{r['cpu_us']:>9}")
         for mode in ("waitq", "legacy"):
             vals = [r["mb_s"] for r in thr if r["mode"] == mode]
             if vals:
