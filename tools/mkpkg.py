@@ -61,8 +61,10 @@ import sys
 import tempfile
 
 MAGIC = b"FERRPKG1"
+MAGIC2 = b"FERRPKG2"
 TRAILER = b"ENDP"
 FORMAT_VERSION = 1
+FORMAT_VERSION2 = 2
 FLAGS = 0
 
 MAX_NAME = 48
@@ -73,6 +75,7 @@ MAX_ENTRIES = 128
 MAX_DIRS = 128
 MAX_PATH = 200
 MAX_COMPONENT = 63
+MAX_COMPONENT2 = 255
 MAX_ENTRY_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_SIZE = 32 * 1024 * 1024
 MAX_PACKAGE_FILE = 40 * 1024 * 1024
@@ -81,6 +84,35 @@ MAX_META_FIELD = 256
 METADATA_VERSION = 2
 GENERATOR = "tools/mkpkg.py"
 GENERATOR_VERSION = 1
+
+# The v2 entry encoding is identical to v1; only the counts and size bounds
+# grow, so one real desktop runtime (GNOME Shell + mutter + mozjs + Mesa) can
+# be carried by one package.  The guest parser (user/programs/pkg.rs) accepts
+# both magics and enforces the matching bound set.
+FORMATS = {
+    1: {
+        "magic": MAGIC,
+        "version": FORMAT_VERSION,
+        "entries": MAX_ENTRIES,
+        "dirs": MAX_DIRS,
+        "component": MAX_COMPONENT,
+        "entry_size": MAX_ENTRY_SIZE,
+        "total_size": MAX_TOTAL_SIZE,
+        "package_file": MAX_PACKAGE_FILE,
+        "label": "v1",
+    },
+    2: {
+        "magic": MAGIC2,
+        "version": FORMAT_VERSION2,
+        "entries": 4096,
+        "dirs": 1024,
+        "component": MAX_COMPONENT2,
+        "entry_size": 128 * 1024 * 1024,
+        "total_size": 512 * 1024 * 1024,
+        "package_file": 512 * 1024 * 1024,
+        "label": "v2",
+    },
+}
 
 _NAME_BYTES = set(b"abcdefghijklmnopqrstuvwxyz0123456789._+-")
 _VERSION_BYTES = set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
@@ -103,10 +135,15 @@ _CRC_TABLE = _make_crc_table()
 
 
 def crc32c(data: bytes) -> int:
-    c = 0xFFFFFFFF
+    return crc32c_update(0xFFFFFFFF, data) ^ 0xFFFFFFFF
+
+
+def crc32c_update(state: int, data: bytes) -> int:
+    """Streaming CRC-32C state update (no state inversion)."""
+    c = state
     for b in data:
         c = _CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
-    return c ^ 0xFFFFFFFF
+    return c
 
 
 def u32(v: int) -> bytes:
@@ -165,13 +202,13 @@ def valid_description(text: str) -> bool:
     return all(0x20 <= b <= 0x7E for b in raw)
 
 
-def valid_rel_path(path: str) -> bool:
+def valid_rel_path(path: str, max_component: int = MAX_COMPONENT) -> bool:
     if not path or len(path) > MAX_PATH or path.startswith("/") or path.endswith("/"):
         return False
     if any(b not in _PATH_BYTES for b in path.encode("ascii", "replace")):
         return False
     for comp in path.split("/"):
-        if not comp or comp in (".", "..") or len(comp) > MAX_COMPONENT:
+        if not comp or comp in (".", "..") or len(comp) > max_component:
             return False
     return True
 
@@ -359,13 +396,16 @@ def load_manifest(path: str) -> dict:
     }
 
 
-def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
+def collect_tree(root: str, allowlist: list[str] | None,
+                 fmt: int = 1) -> list[dict]:
     """Return sorted regular-file records; reject everything v1 cannot carry.
 
     Symlinks, special files, setuid/setgid/sticky modes, mode 0000 and empty
     directories are rejected loudly: silently dropping them would produce a
-    package that does not match the staged tree.
+    package that does not match the staged tree.  v2 raises only the
+    count/size bounds; the entry encoding and path rules are unchanged.
     """
+    lim = FORMATS[fmt]
     if not os.path.isdir(root):
         raise BuildError(f"staging root is not a directory: {root}")
     files: list[dict] = []
@@ -402,11 +442,11 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
                     f"{rel}: mode 0000 cannot be encoded (v1 uses mode 0 as "
                     "'do not chmod')"
                 )
-            if not valid_rel_path(rel):
+            if not valid_rel_path(rel, lim["component"]):
                 raise BuildError(
-                    f"unsafe or invalid staged path {rel!r}: v1 requires a relative "
-                    f"path <= {MAX_PATH} bytes with components <= {MAX_COMPONENT} "
-                    "and [A-Za-z0-9._+/-]"
+                    f"unsafe or invalid staged path {rel!r}: {lim['label']} "
+                    f"requires a relative path <= {MAX_PATH} bytes with "
+                    f"components <= {lim['component']} and [A-Za-z0-9._+/-]"
                 )
             if reserved_rel_path(rel):
                 raise BuildError(f"staged path is inside the package database: {rel}")
@@ -417,8 +457,10 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
             + ", ".join(sorted(empty_dirs))
         )
     files.sort(key=lambda f: f["path"].encode("ascii"))
-    if len(files) > MAX_ENTRIES:
-        raise BuildError(f"staged tree has {len(files)} files (v1 limit {MAX_ENTRIES})")
+    if len(files) > lim["entries"]:
+        raise BuildError(
+            f"staged tree has {len(files)} files ({lim['label']} limit {lim['entries']})"
+        )
     if not files:
         raise BuildError("staged tree has no regular files")
     seen = set()
@@ -426,18 +468,20 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
         if f["path"] in seen:
             raise BuildError(f"duplicate staged path {f['path']}")
         seen.add(f["path"])
-        if f["size"] > MAX_ENTRY_SIZE:
+        if f["size"] > lim["entry_size"]:
             raise BuildError(
-                f"{f['path']} is {f['size']} bytes (v1 per-entry limit {MAX_ENTRY_SIZE})"
+                f"{f['path']} is {f['size']} bytes "
+                f"({lim['label']} per-entry limit {lim['entry_size']})"
             )
     total = sum(f["size"] for f in files)
-    if total > MAX_TOTAL_SIZE:
+    if total > lim["total_size"]:
         raise BuildError(
-            f"payload is {total} bytes (v1 total limit {MAX_TOTAL_SIZE})"
+            f"payload is {total} bytes "
+            f"({lim['label']} total limit {lim['total_size']})"
         )
     if allowlist is not None:
         for path in allowlist:
-            if not valid_rel_path(path):
+            if not valid_rel_path(path, lim["component"]):
                 raise BuildError(f"manifest lists an unsafe path: {path!r}")
         wanted = set(allowlist)
         got = {f["path"] for f in files}
@@ -450,36 +494,55 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
     return files
 
 
-def implied_directories(files: list[dict]) -> list[str]:
+def implied_directories(files: list[dict], fmt: int = 1) -> list[str]:
+    lim = FORMATS[fmt]
     dirs = set()
     for f in files:
         parts = f["path"].split("/")[:-1]
         for i in range(1, len(parts) + 1):
             dirs.add("/".join(parts[:i]))
-    if len(dirs) > MAX_DIRS:
-        raise BuildError(f"package implies {len(dirs)} directories (v1 limit {MAX_DIRS})")
+    if len(dirs) > lim["dirs"]:
+        raise BuildError(
+            f"package implies {len(dirs)} directories "
+            f"({lim['label']} limit {lim['dirs']})"
+        )
     return sorted(dirs)
+
+
+def digest_file(path: str, expect_size: int) -> tuple[str, int]:
+    """Stream one file once and return (sha256 hex, CRC-32C).
+
+    A real desktop package is ~250 MiB and contains a 43 MiB DSO; holding
+    every payload in a Python list doubled the builder's peak memory.  This
+    keeps only one 1 MiB chunk live.
+    """
+    h = hashlib.sha256()
+    crc = 0xFFFFFFFF
+    size = 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+            crc = crc32c_update(crc, chunk)
+            size += len(chunk)
+    if size != expect_size:
+        raise BuildError(f"{path} changed while it was being read")
+    return h.hexdigest(), crc ^ 0xFFFFFFFF
 
 
 def build_package_bytes(
     root: str,
     meta: dict,
+    fmt: int = 1,
 ) -> tuple[bytes, list[dict], list[str]]:
-    files = collect_tree(root, meta["files"])
-    dirs = implied_directories(files)
-    payloads: list[bytes] = []
+    lim = FORMATS[fmt]
+    files = collect_tree(root, meta["files"], fmt)
+    dirs = implied_directories(files, fmt)
     for f in files:
-        with open(f["host"], "rb") as fh:
-            data = fh.read()
-        if len(data) != f["size"]:
-            raise BuildError(f"{f['path']} changed while it was being read")
-        f["sha256"] = sha256_bytes(data)
-        f["crc32c"] = crc32c(data)
-        payloads.append(data)
+        f["sha256"], f["crc32c"] = digest_file(f["host"], f["size"])
 
     out = bytearray()
-    out += MAGIC
-    out += u32(FORMAT_VERSION)
+    out += lim["magic"]
+    out += u32(lim["version"])
     out += u32(FLAGS)
     for value in (meta["name"], meta["version"], meta["description"]):
         raw = value.encode("ascii")
@@ -491,18 +554,21 @@ def build_package_bytes(
         out += u32(len(raw))
         out += raw
     out += u32(len(files))
-    for f, data in zip(files, payloads):
+    for f in files:
         path = f["path"].encode("ascii")
         out += u32(len(path))
         out += path
         out += u32(f["mode"])
-        out += u64(len(data))
+        out += u64(f["size"])
         out += u32(f["crc32c"])
-        out += data
+        with open(f["host"], "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                out += chunk
     out += TRAILER
-    if len(out) > MAX_PACKAGE_FILE:
+    if len(out) > lim["package_file"]:
         raise BuildError(
-            f"package would be {len(out)} bytes (v1 file limit {MAX_PACKAGE_FILE})"
+            f"package would be {len(out)} bytes "
+            f"({lim['label']} file limit {lim['package_file']})"
         )
     return bytes(out), files, dirs
 
@@ -514,6 +580,7 @@ def make_sidecar(
     dirs: list[str],
     filename: str,
     source_date_epoch: int,
+    fmt: int = 1,
 ) -> dict:
     entries = []
     for f in files:
@@ -533,7 +600,7 @@ def make_sidecar(
         )
     return {
         "metadata_version": METADATA_VERSION,
-        "package_format": "fpkg-v1",
+        "package_format": "fpkg-v2" if fmt == 2 else "fpkg-v1",
         "name": meta["name"],
         "version": meta["version"],
         "arch": meta["arch"],
@@ -560,9 +627,9 @@ def make_sidecar(
 
 
 def parse_package_bytes(raw: bytes) -> dict:
-    """Strict v1 parser mirroring the guest's reader (and docs/USERLAND.md)."""
-    if len(raw) < 32 or len(raw) > MAX_PACKAGE_FILE:
-        raise BuildError(f"package size {len(raw)} is outside 32..{MAX_PACKAGE_FILE}")
+    """Strict v1/v2 parser mirroring the guest's reader."""
+    if len(raw) < 32 or len(raw) > FORMATS[2]["package_file"]:
+        raise BuildError("package size is outside the format bounds")
     off = 0
 
     def take(n: int) -> bytes:
@@ -589,9 +656,19 @@ def parse_package_bytes(raw: bytes) -> dict:
         except UnicodeDecodeError as exc:
             raise BuildError(f"{field} is not ASCII") from exc
 
-    if take(8) != MAGIC:
+    magic = take(8)
+    if magic == MAGIC:
+        fmt = 1
+    elif magic == MAGIC2:
+        fmt = 2
+    else:
         raise BuildError("bad package magic")
-    if u32read() != FORMAT_VERSION:
+    lim = FORMATS[fmt]
+    if len(raw) > lim["package_file"]:
+        raise BuildError(
+            f"package size {len(raw)} exceeds the {lim['label']} file limit"
+        )
+    if u32read() != lim["version"]:
         raise BuildError("unsupported package format version")
     if u32read() != FLAGS:
         raise BuildError("unsupported package flags")
@@ -614,14 +691,14 @@ def parse_package_bytes(raw: bytes) -> dict:
             raise BuildError("invalid dependency name")
         deps.append(dep)
     entry_count = u32read()
-    if entry_count > MAX_ENTRIES:
-        raise BuildError("too many entries")
+    if entry_count > lim["entries"]:
+        raise BuildError(f"too many entries ({lim['label']} limit {lim['entries']})")
     files = []
     total = 0
     seen = set()
     for _ in range(entry_count):
         path = string(MAX_PATH, "entry path")
-        if not valid_rel_path(path):
+        if not valid_rel_path(path, lim["component"]):
             raise BuildError("unsafe or invalid entry path")
         if reserved_rel_path(path):
             raise BuildError("entry path is inside the package database")
@@ -632,11 +709,11 @@ def parse_package_bytes(raw: bytes) -> dict:
         if mode > 0o777:
             raise BuildError("mode has non-permission bits")
         size = u64read()
-        if size > MAX_ENTRY_SIZE:
-            raise BuildError("entry size exceeds limit")
+        if size > lim["entry_size"]:
+            raise BuildError(f"entry size exceeds the {lim['label']} limit")
         total += size
-        if total > MAX_TOTAL_SIZE:
-            raise BuildError("total package payload exceeds limit")
+        if total > lim["total_size"]:
+            raise BuildError(f"total package payload exceeds the {lim['label']} limit")
         crc = u32read()
         data = take(size)
         got = crc32c(data)
@@ -662,6 +739,7 @@ def parse_package_bytes(raw: bytes) -> dict:
         "version": version,
         "description": description,
         "depends": deps,
+        "format": fmt,
         "files": files,
         "size": len(raw),
         "sha256": sha256_bytes(raw),
@@ -708,10 +786,15 @@ def build(args) -> int:
     if epoch < 0:
         raise BuildError("source date epoch must be non-negative")
 
-    raw, files, dirs = build_package_bytes(args.root, meta)
+    if args.format not in FORMATS:
+        raise BuildError(f"unsupported --format {args.format} (use 1 or 2)")
+    fmt = args.format
+    raw, files, dirs = build_package_bytes(args.root, meta, fmt)
     # Re-parse the bytes we are about to write: the builder must never emit a
     # package its own strict validator rejects.
     parsed = parse_package_bytes(raw)
+    if parsed["format"] != fmt:
+        raise BuildError("internal error: parsed format differs")
     want_deps = [r["name"] for r in meta["depends"]]
     if (parsed["name"], parsed["version"], parsed["depends"]) != (
         meta["name"],
@@ -721,7 +804,7 @@ def build(args) -> int:
         raise BuildError("internal error: parsed package metadata differs")
 
     filename = os.path.basename(args.out)
-    side = make_sidecar(meta, raw, files, dirs, filename, epoch)
+    side = make_sidecar(meta, raw, files, dirs, filename, epoch, fmt)
     side_path = args.sidecar or sidecar_for(args.out)
     write_atomic(args.out, raw)
     write_atomic(side_path, canonical_json(side))
@@ -746,7 +829,7 @@ def build(args) -> int:
 def verify(args) -> int:
     try:
         with open(args.verify, "rb") as f:
-            raw = f.read(MAX_PACKAGE_FILE + 1)
+            raw = f.read(FORMATS[2]["package_file"] + 1)
     except OSError as exc:
         print(f"mkpkg: cannot read {args.verify}: {exc}", file=sys.stderr)
         return 2
@@ -832,11 +915,14 @@ def self_check() -> int:
                 f,
             )
         out = os.path.join(tmp, "selftest-1.0.0-x86_64.fpkg")
-        raw, files, dirs = build_package_bytes(root, load_manifest(manifest))
+        raw, files, dirs = build_package_bytes(root, load_manifest(manifest), 1)
         parsed = parse_package_bytes(raw)
         assert parsed["name"] == "selftest"
         assert parsed["depends"] == ["base"]
         assert [f["mode"] for f in parsed["files"]] == [0o755, 0o600]
+        raw2, _, _ = build_package_bytes(root, load_manifest(manifest), 2)
+        parsed2 = parse_package_bytes(raw2)
+        assert parsed2["format"] == 2 and parsed2["name"] == "selftest"
         assert dirs == ["bin", "etc"]
         with open(out, "wb") as f:
             f.write(raw)
@@ -851,6 +937,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--manifest", help="package.json manifest")
     ap.add_argument("--out", help="output .fpkg path")
     ap.add_argument("--sidecar", help="metadata sidecar (default <stem>.meta.json)")
+    ap.add_argument(
+        "--format",
+        type=int,
+        default=1,
+        help="package wire format: 1 (FERRPKG1, default) or 2 (FERRPKG2)",
+    )
     ap.add_argument(
         "--source-date-epoch",
         type=int,

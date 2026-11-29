@@ -1221,8 +1221,9 @@ pub fn db_rebuild(root: &Path) -> Result<(), &'static str> {
         b.push(b"000\n");
         let mut count = 0usize;
         for i in 0..names.count {
-            let mut pkg = Pkg::empty();
-            read_manifest_by_name(root, names.name(i), &mut pkg)?;
+            let _m = ArenaMark::new();
+            let pkg = new_pkg();
+            read_manifest_by_name(root, names.name(i), pkg)?;
             if pkg.name_bytes() != names.name(i) {
                 return Err("installed manifest name mismatch");
             }
@@ -1294,7 +1295,7 @@ pub fn db_pkg(root: &Path, name: &[u8], pkg: &mut Pkg) -> Result<bool, &'static 
 }
 
 fn db_pkg_to_pkg(data: &[u8], dp: &DbPkg, pkg: &mut Pkg) -> Result<(), &'static str> {
-    *pkg = Pkg::empty();
+    pkg_reset(pkg);
     pkg.name_len = copy_into(&mut pkg.name, dp.name_bytes());
     pkg.version_len = copy_into(&mut pkg.version, dp.version_bytes());
     let mut off = dp.start;
@@ -1518,8 +1519,9 @@ pub fn db_check_manifests(root: &Path) -> Result<(), &'static str> {
     }
     let data = &map.slice()[..n];
     for i in 0..names.count {
-        let mut pkg = Pkg::empty();
-        read_manifest_by_name(root, names.name(i), &mut pkg)?;
+        let _m = ArenaMark::new();
+        let pkg = new_pkg();
+        read_manifest_by_name(root, names.name(i), pkg)?;
         let dp = db_find(data, names.name(i))?
             .ok_or("installed manifest is absent from the database")?;
         if dp.version_bytes() != pkg.version_bytes() {
@@ -1976,8 +1978,9 @@ fn parse_pkg_object(j: &mut Json, repo: &[u8], cand: &mut Cand) -> Result<(), &'
             b"package_format" => {
                 let mut v = [0u8; 16];
                 let n = j.string(&mut v)?;
-                if &v[..n] != b"fpkg-v1" {
-                    return Err("index package_format is not fpkg-v1");
+                let f = &v[..n];
+                if f != b"fpkg-v1" && f != b"fpkg-v2" {
+                    return Err("index package_format is not fpkg-v1/fpkg-v2");
                 }
             }
             b"name" => {
@@ -2021,7 +2024,7 @@ fn parse_pkg_object(j: &mut Json, repo: &[u8], cand: &mut Cand) -> Result<(), &'
             b"size" => {
                 cand.size = j.number_u64()?;
                 if cand.size > MAX_PACKAGE_FILE {
-                    return Err("index package size exceeds the v1 limit");
+                    return Err("index package size exceeds the package format limit");
                 }
             }
             b"sha256" => {
@@ -2034,7 +2037,7 @@ fn parse_pkg_object(j: &mut Json, repo: &[u8], cand: &mut Cand) -> Result<(), &'
             b"installed_size" => {
                 cand.installed_size = j.number_u64()?;
                 if cand.installed_size > MAX_TOTAL_SIZE {
-                    return Err("index installed_size exceeds the v1 limit");
+                    return Err("index installed_size exceeds the package format limit");
                 }
             }
             b"depends" => parse_rel_array(j, &mut cand.deps, &mut cand.dep_count)?,
@@ -2751,7 +2754,8 @@ impl<'a> Resolver<'a> {
                 if old.name_bytes() == cand.name_bytes() {
                     continue;
                 }
-                let mut target = Pkg::empty();
+                let _m = ArenaMark::new();
+                let target = new_pkg();
                 target.name_len = copy_into(&mut target.name, old.name_bytes());
                 target.version_len = copy_into(&mut target.version, old.version_bytes());
                 let mut dep = [0u8; 64];

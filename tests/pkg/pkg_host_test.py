@@ -441,6 +441,68 @@ def test_builder_rejects(report: Report):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_v2_builder(report: Report):
+    """`FERRPKG2` carries one >8 MiB entry; v1 still rejects it.
+
+    The guest parser/installer is exercised by `make test-gnome-pkg`; this
+    host check pins the builder bytes, sidecar format and v1 back-compat.
+    """
+    work = mkdtemp("ferrum-pkg-host-v2-")
+    try:
+        root = os.path.join(work, "v2-root")
+        os.makedirs(os.path.join(root, "lib"), exist_ok=True)
+        with open(os.path.join(root, "lib", "big.bin"), "wb") as f:
+            f.truncate(9 * 1024 * 1024)
+        stage(root, {"share/v2.txt": (b"v2\n", 0o644)})
+        manifest = os.path.join(work, "v2.json")
+        write_manifest(manifest, base_meta(name="v2demo"))
+        out = os.path.join(work, "v2demo-1.0.0-x86_64.fpkg")
+        text = run([MKPKG, "--root", root, "--manifest", manifest,
+                    "--out", out, "--format", "2"])
+        report.contains(text, "mkpkg: " + out, "build FERRPKG2 package")
+        with open(out, "rb") as f:
+            raw = f.read()
+        report.expect(raw[:8] == b"FERRPKG2", "v2 magic placed on the wire")
+        report.expect(int.from_bytes(raw[8:12], "little") == 2,
+                      "v2 format version placed on the wire")
+        text = run([MKPKG, "--verify", out])
+        report.contains(text, "name=v2demo version=1.0.0 files=2",
+                        "v2 verify parses both entries")
+        side = out[:-5] + ".meta.json"
+        with open(side, encoding="utf-8") as f:
+            meta = json.load(f)
+        report.expect(meta["package_format"] == "fpkg-v2",
+                      "v2 sidecar records the payload format")
+        big = next(f for f in meta["files"] if f["path"] == "lib/big.bin")
+        report.expect(big["size"] == 9 * 1024 * 1024,
+                      "v2 sidecar records a >8 MiB entry")
+        text = run([MKPKG, "--root", root, "--manifest", manifest,
+                    "--out", os.path.join(work, "v1.fpkg")], expect=1)
+        report.contains(text, "v1 per-entry limit",
+                        "v1 still rejects a >8 MiB entry")
+        # A mixed v1/v2 repository index must keep each package's format.
+        repo = os.path.join(work, "repo")
+        os.makedirs(repo)
+        shutil.copy2(out, repo)
+        shutil.copy2(side, repo)
+        v1out, _ = build(report, work, "mixv1", base_meta(name="mixv1"))
+        shutil.copy2(v1out, repo)
+        shutil.copy2(v1out[:-5] + ".meta.json", repo)
+        index = os.path.join(repo, "index.json")
+        text = run([MKPKGINDEX, "--dir", repo, "--out", index,
+                    "--repo-name", "mix", "--base", "ferrum-test",
+                    "--generated", "2026-11-28T00:00:00Z", "--strict"])
+        report.contains(text, "2 packages", "mixed v1/v2 index built")
+        with open(index, encoding="utf-8") as f:
+            idx = json.load(f)
+        formats = {p["name"]: p["package_format"] for p in idx["packages"]}
+        report.expect(formats.get("v2demo") == "fpkg-v2"
+                      and formats.get("mixv1") == "fpkg-v1",
+                      "index preserves per-package formats", str(formats))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def make_repo(report: Report, work: str) -> str:
     repo = os.path.join(work, "repo")
     os.makedirs(repo, exist_ok=True)
@@ -720,6 +782,7 @@ def main() -> int:
         test_reference_compatibility(report)
         test_corruption(report)
         test_builder_rejects(report)
+        test_v2_builder(report)
         test_index(report)
         test_index_relations(report)
         test_relations(report)

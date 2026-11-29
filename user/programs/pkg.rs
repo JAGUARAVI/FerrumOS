@@ -23,17 +23,37 @@ const MAX_VERSION: usize = 32;
 const MAX_DESC: usize = 256;
 const MAX_DEPS: usize = 16;
 const MAX_RELS: usize = 32;
-const MAX_ENTRIES: usize = 128;
-const MAX_DIRS: usize = 128;
+/// Storage capacity for the largest wire format this build understands.  A
+/// v1 package is still held to its 128-entry/32 MiB declared limits by the
+/// parser; the arrays are sized for `FERRPKG2` so one `Pkg` shape serves both.
+const MAX_ENTRIES: usize = 4096;
+const MAX_DIRS: usize = 1024;
 const MAX_PATH: usize = 200;
-/// One path component.  This is the **package-format** rule (`tools/mkpkg.py`
-/// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
-/// limit of 255; it is not a readdir or name-resolution limitation.
-const MAX_COMPONENT: usize = 63;
-const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
-const MANIFEST_MAX: usize = 64 * 1024;
+/// One path component.  The VFS/FFS2 limit is 255; v1 packages are held to
+/// the documented 63-byte grammar and v2 allows the filesystem maximum (real
+/// MIME/icon file names exceed 63 bytes).
+const MAX_COMPONENT: usize = 255;
+// `.fpkg` v1 wire bounds (`FERRPKG1`, format version 1).
+const V1_MAX_ENTRIES: usize = 128;
+const V1_MAX_DIRS: usize = 128;
+const V1_MAX_COMPONENT: usize = 63;
+const V1_MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
+const V1_MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
+const V1_MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
+const V1_MANIFEST_MAX: usize = 64 * 1024;
+// `.fpkg` v2 wire bounds (`FERRPKG2`, format version 2).  The entry encoding
+// is identical; v2 raises only the counts and sizes so a real desktop
+// runtime (GNOME Shell + mutter + mozjs + Mesa) can be one package.
+const V2_MAX_ENTRY_SIZE: u64 = 128 * 1024 * 1024;
+const V2_MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
+const V2_MAX_PACKAGE_FILE: u64 = 512 * 1024 * 1024;
+const V2_MANIFEST_MAX: usize = 2 * 1024 * 1024;
+/// Parser/storage ceiling shared by the v2 package and manifest paths.  The
+/// v1-specific `V1_*` checks are applied after the magic/format is known.
+const MAX_ENTRY_SIZE: u64 = V2_MAX_ENTRY_SIZE;
+const MAX_TOTAL_SIZE: u64 = V2_MAX_TOTAL_SIZE;
+const MAX_PACKAGE_FILE: u64 = V2_MAX_PACKAGE_FILE;
+const MANIFEST_MAX: usize = V2_MANIFEST_MAX;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
@@ -43,7 +63,13 @@ const MAX_PACKAGES: usize = 256;
 /// 2 MiB user stack.  The old 32 was a real truncation (it silently hid
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
-const MAX_FILES_IN_MANIFEST: usize = 128;
+const MAX_FILES_IN_MANIFEST: usize = MAX_ENTRIES;
+/// Transaction scratch arena for the large `Pkg` records and manifest text.
+/// The 4096-entry `Pkg` is ~1.2 MiB; keeping it on the 2 MiB user stack next
+/// to the second (installed) record is not safe.  The arena is demand-zero,
+/// one mapping per process, and reset by an [`ArenaMark`] at the end of each
+/// command.
+const PKG_ARENA_SIZE: usize = 16 * 1024 * 1024;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
@@ -55,6 +81,7 @@ const REL_LT: u8 = 3;
 const REL_LE: u8 = 4;
 
 const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
+const PKG_MAGIC2: &[u8; 8] = b"FERRPKG2";
 const PKG_TRAILER: &[u8; 4] = b"ENDP";
 const MANIFEST_MAGIC: &[u8] = b"FPMANIFEST 1";
 const CRC32C_POLY: u32 = 0x82F6_3B78;
@@ -69,6 +96,84 @@ const EXIT_NOT_INSTALLED: i32 = 6;
 
 const EACCES_LOCAL: isize = -13;
 const ENAMETOOLONG_LOCAL: isize = -36;
+
+// ---------------------------------------------------------------------------
+// transaction arena
+//
+// `Pkg` carries the whole installed file list (4096 entries in the v2
+// storage shape), which is larger than the 2 MiB native user stack once the
+// installed record and a manifest buffer are also live.  Allocate it from a
+// demand-zero mapping instead.  `ArenaMark` releases everything a command
+// allocated on every return path; there is no per-file heap and no libc.
+// ---------------------------------------------------------------------------
+
+static mut PKG_ARENA_BASE: usize = 0;
+static mut PKG_ARENA_CUR: usize = 0;
+static mut PKG_ARENA_END: usize = 0;
+
+fn pkg_arena_alloc(size: usize, align: usize) -> *mut u8 {
+    unsafe {
+        if PKG_ARENA_BASE == 0 {
+            let r = mmap_lazy(PKG_ARENA_SIZE, PROT_READ | PROT_WRITE);
+            if r <= 0 {
+                eprintln!("pkg: cannot map the transaction arena");
+                exit(EXIT_DB as usize);
+            }
+            PKG_ARENA_BASE = r as usize;
+            PKG_ARENA_CUR = PKG_ARENA_BASE;
+            PKG_ARENA_END = PKG_ARENA_BASE + PKG_ARENA_SIZE;
+        }
+        let a = align.max(8);
+        let p = (PKG_ARENA_CUR + a - 1) & !(a - 1);
+        if p.checked_add(size).map_or(true, |e| e > PKG_ARENA_END) {
+            eprintln!("pkg: transaction arena exhausted ({} bytes)", Dec(size as i64));
+            exit(EXIT_DB as usize);
+        }
+        PKG_ARENA_CUR = p + size;
+        p as *mut u8
+    }
+}
+
+struct ArenaMark(usize);
+
+impl ArenaMark {
+    fn new() -> Self {
+        unsafe { ArenaMark(PKG_ARENA_CUR) }
+    }
+}
+
+impl Drop for ArenaMark {
+    fn drop(&mut self) {
+        unsafe {
+            if PKG_ARENA_BASE != 0 && self.0 >= PKG_ARENA_BASE {
+                PKG_ARENA_CUR = self.0;
+            }
+        }
+    }
+}
+
+/// A zeroed `Pkg`.  Zero is the empty record: every length/count is 0, every
+/// path/size/CRC is 0, and no empty relation slot is read.  Constructing it
+/// in place avoids a ~1.2 MiB stack temporary.
+fn new_pkg() -> &'static mut Pkg {
+    let p = pkg_arena_alloc(core::mem::size_of::<Pkg>(), 16) as *mut Pkg;
+    unsafe {
+        core::ptr::write_bytes(p as *mut u8, 0, core::mem::size_of::<Pkg>());
+        &mut *p
+    }
+}
+
+fn arena_bytes(size: usize) -> &'static mut [u8] {
+    let p = pkg_arena_alloc(size, 8);
+    unsafe { core::slice::from_raw_parts_mut(p, size) }
+}
+
+/// Reset a record in place without constructing a large stack temporary.
+fn pkg_reset(pkg: &mut Pkg) {
+    unsafe {
+        core::ptr::write_bytes(pkg as *mut Pkg as *mut u8, 0, core::mem::size_of::<Pkg>());
+    }
+}
 
 // ---------------------------------------------------------------------------
 // small byte helpers
@@ -116,14 +221,14 @@ fn valid_desc(b: &[u8]) -> bool {
 }
 
 /// A package path is relative, printable ASCII, at most MAX_PATH bytes, with
-/// no empty/"."/".." component and no component longer than 63 bytes.  This
-/// deliberately excludes spaces so the manifest stays line-oriented.
-fn valid_rel_path(b: &[u8]) -> bool {
+/// no empty/"."/".." component and no component longer than `max_component`.
+/// This deliberately excludes spaces so the manifest stays line-oriented.
+fn valid_rel_path_limit(b: &[u8], max_component: usize) -> bool {
     if b.is_empty() || b.len() > MAX_PATH || b[0] == b'/' || b[b.len() - 1] == b'/' {
         return false;
     }
     for comp in b.split(|&c| c == b'/') {
-        if comp.is_empty() || comp == b"." || comp == b".." || comp.len() > MAX_COMPONENT {
+        if comp.is_empty() || comp == b"." || comp == b".." || comp.len() > max_component {
             return false;
         }
         if !comp.iter().all(|&c| is_path_byte(c)) {
@@ -131,6 +236,12 @@ fn valid_rel_path(b: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Internal/database form: the filesystem maximum.  Package-format parses use
+/// `valid_rel_path_limit` with the format's own bound.
+fn valid_rel_path(b: &[u8]) -> bool {
+    valid_rel_path_limit(b, MAX_COMPONENT)
 }
 
 /// Never let a package forge the package database.
@@ -560,6 +671,9 @@ const DIR_EMPTY: DirRec = DirRec {
 };
 
 struct Pkg {
+    /// Wire format of the record: 1 for `FERRPKG1`/legacy manifests, 2 for
+    /// `FERRPKG2`.  Written as a `format` manifest line only for v2.
+    format: u32,
     name: [u8; MAX_NAME],
     name_len: usize,
     version: [u8; MAX_VERSION],
@@ -582,30 +696,6 @@ struct Pkg {
 }
 
 impl Pkg {
-    fn empty() -> Self {
-        Pkg {
-            name: [0; MAX_NAME],
-            name_len: 0,
-            version: [0; MAX_VERSION],
-            version_len: 0,
-            desc: [0; MAX_DESC],
-            desc_len: 0,
-            deps: [REL_EMPTY; MAX_RELS],
-            dep_count: 0,
-            provides: [REL_EMPTY; MAX_RELS],
-            provide_count: 0,
-            conflicts: [REL_EMPTY; MAX_RELS],
-            conflict_count: 0,
-            replaces: [REL_EMPTY; MAX_RELS],
-            replace_count: 0,
-            entries: [ENTRY_EMPTY; MAX_ENTRIES],
-            entry_count: 0,
-            dirs: [DIR_EMPTY; MAX_DIRS],
-            dir_count: 0,
-            total_size: 0,
-        }
-    }
-
     fn name_bytes(&self) -> &[u8] {
         &self.name[..self.name_len]
     }
@@ -838,7 +928,16 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        let mut buf = [0u8; 4096];
+        // A 4 KiB staging buffer made FFS2 commit once per block: a 245 MiB
+        // package became ~60,000 COW commits.  One 256 KiB write per chunk
+        // lets the FFS2 write path issue a data run and commit once, which
+        // matters on TCG and still preserves the 4 KiB chunk contract for
+        // payload validation elsewhere.
+        static mut PAYLOAD_CHUNK: [u8; 256 * 1024] = [0; 256 * 1024];
+        let chunk_ptr = core::ptr::addr_of_mut!(PAYLOAD_CHUNK) as *mut u8;
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(chunk_ptr, 256 * 1024)
+        };
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {
@@ -905,18 +1004,50 @@ fn parse_package(
     };
 
     let mut magic = [0u8; 8];
-    if !rd.take(&mut magic) || magic != *PKG_MAGIC {
+    if !rd.take(&mut magic) {
         close(fd);
         return Err("bad package magic");
     }
-    if rd.u32()? != 1 {
+    let (format, max_entries, max_component, max_entry_size, max_total, max_file) =
+        if magic == *PKG_MAGIC {
+            if rd.u32()? != 1 {
+                close(fd);
+                return Err("unsupported package format version");
+            }
+            (
+                1u32,
+                V1_MAX_ENTRIES,
+                V1_MAX_COMPONENT,
+                V1_MAX_ENTRY_SIZE,
+                V1_MAX_TOTAL_SIZE,
+                V1_MAX_PACKAGE_FILE,
+            )
+        } else if magic == *PKG_MAGIC2 {
+            if rd.u32()? != 2 {
+                close(fd);
+                return Err("unsupported package format version");
+            }
+            (
+                2u32,
+                MAX_ENTRIES,
+                MAX_COMPONENT,
+                V2_MAX_ENTRY_SIZE,
+                V2_MAX_TOTAL_SIZE,
+                V2_MAX_PACKAGE_FILE,
+            )
+        } else {
+            close(fd);
+            return Err("bad package magic");
+        };
+    if st.size > max_file {
         close(fd);
-        return Err("unsupported package format version");
+        return Err("package size out of bounds");
     }
     if rd.u32()? != 0 {
         close(fd);
         return Err("unsupported package flags");
     }
+    pkg.format = format;
 
     pkg.name_len = rd.bytes(MAX_NAME, &mut pkg.name)?;
     if !valid_pkg_name(&pkg.name[..pkg.name_len]) {
@@ -951,7 +1082,7 @@ fn parse_package(
     }
 
     pkg.entry_count = rd.u32()? as usize;
-    if pkg.entry_count > MAX_ENTRIES {
+    if pkg.entry_count > max_entries {
         close(fd);
         return Err("too many entries");
     }
@@ -959,7 +1090,7 @@ fn parse_package(
     for i in 0..pkg.entry_count {
         let mut pathbuf = [0u8; MAX_PATH];
         let plen = rd.bytes(MAX_PATH, &mut pathbuf)?;
-        if !valid_rel_path(&pathbuf[..plen]) {
+        if !valid_rel_path_limit(&pathbuf[..plen], max_component) {
             close(fd);
             return Err("unsafe or invalid entry path");
         }
@@ -981,12 +1112,12 @@ fn parse_package(
             return Err("mode has non-permission bits");
         }
         let size = rd.u64()?;
-        if size > MAX_ENTRY_SIZE {
+        if size > max_entry_size {
             close(fd);
             return Err("entry size exceeds limit");
         }
         pkg.total_size = match pkg.total_size.checked_add(size) {
-            Some(v) if v <= MAX_TOTAL_SIZE => v,
+            Some(v) if v <= max_total => v,
             _ => {
                 close(fd);
                 return Err("total package payload exceeds limit");
@@ -1082,19 +1213,15 @@ fn txn_named(txn: &Path, name: &[u8], out: &mut Path) -> bool {
 // manifest text buffer
 // ---------------------------------------------------------------------------
 
-struct Buf {
-    d: [u8; MANIFEST_MAX],
+struct Buf<'a> {
+    d: &'a mut [u8],
     n: usize,
     full: bool,
 }
 
-impl Buf {
-    fn new() -> Self {
-        Buf {
-            d: [0; MANIFEST_MAX],
-            n: 0,
-            full: false,
-        }
+impl<'a> Buf<'a> {
+    fn new(d: &'a mut [u8]) -> Self {
+        Buf { d, n: 0, full: false }
     }
 
     fn push(&mut self, b: &[u8]) {
@@ -1188,9 +1315,13 @@ fn write_rel_line(b: &mut Buf, prefix: &[u8], rel: &Rel) {
 }
 
 fn write_manifest(pkg: &Pkg, path: &[u8]) -> Result<(), &'static str> {
-    let mut b = Buf::new();
+    let cap = if pkg.format >= 2 { V2_MANIFEST_MAX } else { V1_MANIFEST_MAX };
+    let mut b = Buf::new(arena_bytes(cap));
     b.push(MANIFEST_MAGIC);
     b.byte(b'\n');
+    if pkg.format >= 2 {
+        b.push(b"format 2\n");
+    }
     b.push(b"name ");
     b.push(pkg.name_bytes());
     b.byte(b'\n');
@@ -1307,6 +1438,7 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     pkg.entry_count = 0;
     pkg.dir_count = 0;
     pkg.total_size = 0;
+    pkg.format = 1;
     let fd = open(path, O_RDONLY);
     if fd < 0 {
         return Err("cannot open manifest");
@@ -1321,9 +1453,9 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
         close(fd);
         return Err("manifest size out of bounds");
     }
-    let mut data = [0u8; MANIFEST_MAX];
     let n = st.size as usize;
-    if !read_full(fd, &mut data[..n]) {
+    let data = arena_bytes(n);
+    if !read_full(fd, data) {
         close(fd);
         return Err("truncated manifest");
     }
@@ -1341,6 +1473,7 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     let mut declared_provides: Option<usize> = None;
     let mut declared_conflicts: Option<usize> = None;
     let mut declared_replaces: Option<usize> = None;
+    let mut seen_format = false;
     let mut first = true;
     pkg.total_size = 0;
     while off < n {
@@ -1374,7 +1507,17 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
             line_no += 1;
             continue;
         }
-        if f[0] == b"name" {
+        if f[0] == b"format" {
+            if seen_format || nf != 2 {
+                return Err("bad manifest format");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest format")?;
+            if v != 1 && v != 2 {
+                return Err("unsupported manifest format");
+            }
+            pkg.format = v as u32;
+            seen_format = true;
+        } else if f[0] == b"name" {
             if seen_name || nf != 2 || !valid_pkg_name(f[1]) {
                 return Err("bad manifest name");
             }
@@ -1492,7 +1635,7 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
                 _ => return Err("manifest total too large"),
             };
             let crc = parse_hex8(f[3]).ok_or("bad manifest crc")?;
-            if !valid_rel_path(f[4]) || reserved_rel_path(f[4]) {
+            if !valid_rel_path_limit(f[4], MAX_COMPONENT) || reserved_rel_path(f[4]) {
                 return Err("unsafe manifest path");
             }
             for j in 0..pkg.entry_count {
@@ -1513,7 +1656,7 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
             if nf != 2 || pkg.dir_count >= MAX_DIRS {
                 return Err("bad manifest dir line");
             }
-            if !valid_rel_path(f[1]) || reserved_rel_path(f[1]) {
+            if !valid_rel_path_limit(f[1], MAX_COMPONENT) || reserved_rel_path(f[1]) {
                 return Err("unsafe manifest dir path");
             }
             let mut dup = false;
@@ -1546,6 +1689,32 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
         || declared_replaces.unwrap_or(0) != pkg.replace_count
     {
         return Err("manifest count mismatch");
+    }
+    // Legacy manifests stay held to the documented v1 bounds even though the
+    // parser storage is sized for v2.  A v2 manifest raises them explicitly.
+    if pkg.format == 1 {
+        if pkg.entry_count > V1_MAX_ENTRIES {
+            return Err("too many manifest files (v1 limit 128)");
+        }
+        if pkg.dir_count > V1_MAX_DIRS {
+            return Err("too many manifest dirs (v1 limit 128)");
+        }
+        if pkg.total_size > V1_MAX_TOTAL_SIZE {
+            return Err("manifest total too large (v1 limit 32 MiB)");
+        }
+        for i in 0..pkg.entry_count {
+            if pkg.entries[i].size > V1_MAX_ENTRY_SIZE {
+                return Err("manifest entry too large (v1 limit 8 MiB)");
+            }
+            if !valid_rel_path_limit(pkg.entry_path(i), V1_MAX_COMPONENT) {
+                return Err("manifest entry path exceeds the v1 component limit");
+            }
+        }
+        for i in 0..pkg.dir_count {
+            if !valid_rel_path_limit(pkg.dir_path(i), V1_MAX_COMPONENT) {
+                return Err("manifest dir path exceeds the v1 component limit");
+            }
+        }
     }
     Ok(())
 }
@@ -1667,11 +1836,12 @@ fn find_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usiz
 }
 
 fn dependent_of(root: &Path, target: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
-    let mut pkg = Pkg::empty();
-    if !db_pkg(root, target, &mut pkg)? {
+    let _mark = ArenaMark::new();
+    let pkg = new_pkg();
+    if !db_pkg(root, target, pkg)? {
         return Ok(None);
     }
-    db_dependents(root, &pkg, out)
+    db_dependents(root, pkg, out)
 }
 
 /// Longest mounted filesystem whose mount point is a path prefix of `root`.
@@ -2123,13 +2293,14 @@ fn install_package(
     pid: usize,
     cand: Option<&Cand>,
 ) -> i32 {
-    let mut pkg = Pkg::empty();
-    if let Err(e) = parse_package(file, &mut pkg, None, pid) {
+    let _mark = ArenaMark::new();
+    let pkg = new_pkg();
+    if let Err(e) = parse_package(file, pkg, None, pid) {
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
     }
     if let Some(c) = cand {
-        if let Err(e) = apply_candidate(&mut pkg, c) {
+        if let Err(e) = apply_candidate(pkg, c) {
             eprintln!("pkg: rejected {}: {}", as_str(file), e);
             return EXIT_BAD_PKG;
         }
@@ -2150,13 +2321,13 @@ fn install_package(
         eprintln!("pkg: manifest path too long");
         return EXIT_BAD_PKG;
     }
-    let mut old = Pkg::empty();
+    let old = new_pkg();
     let installed = path_exists(mpath.as_bytes());
     let mut old_version = [0u8; MAX_VERSION];
     let mut old_version_len = 0usize;
     let op;
     if installed {
-        match read_manifest(mpath.as_bytes(), &mut old) {
+        match read_manifest(mpath.as_bytes(), old) {
             Ok(()) => {}
             Err(e) => {
                 eprintln!("pkg: cannot read installed manifest: {}", e);
@@ -2469,14 +2640,14 @@ fn install_package(
         return EXIT_BAD_PKG;
     }
     if path_is_dir(txn.as_bytes()) {
-        cleanup_txn(&txn, MAX_ENTRIES, old.entry_count);
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
     }
     if mkdir(txn.as_bytes()) < 0 {
         eprintln!("pkg: cannot create transaction directory");
         return EXIT_BAD_PKG;
     }
 
-    if let Err(e) = parse_package(file, &mut pkg, Some(txn.as_bytes()), pid) {
+    if let Err(e) = parse_package(file, pkg, Some(txn.as_bytes()), pid) {
         cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
@@ -2485,7 +2656,7 @@ fn install_package(
     // Re-overlay the index relations so the manifest and installed.db keep
     // the version constraints/provides/conflicts/replaces.
     if let Some(c) = cand {
-        if let Err(e) = apply_candidate(&mut pkg, c) {
+        if let Err(e) = apply_candidate(pkg, c) {
             cleanup_txn(&txn, pkg.entry_count, old.entry_count);
             eprintln!("pkg: rejected {}: {}", as_str(file), e);
             return EXIT_BAD_PKG;
@@ -2516,7 +2687,7 @@ fn install_package(
         }
         let mut full = Path::new();
         if join_path(root, rel, &mut full) && path_is_dir(full.as_bytes()) {
-            record_dir(&mut pkg, rel);
+            record_dir(pkg, rel);
         }
     }
     let dirs_start = pkg.dir_count;
@@ -2582,7 +2753,7 @@ fn install_package(
         let mut rel = [0u8; MAX_PATH];
         let rel_len = pkg.entries[i].path_len;
         rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
-        if let Err(e) = ensure_parent_dirs(root, &rel[..rel_len], &mut pkg) {
+        if let Err(e) = ensure_parent_dirs(root, &rel[..rel_len], pkg) {
             eprintln!("pkg: {}: {}", as_str(&rel[..rel_len]), e);
             install_rollback(
                 root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
@@ -2806,8 +2977,9 @@ fn remove_package(
     pid: usize,
     skip_owner: Option<&[u8]>,
 ) -> i32 {
-    let mut pkg = Pkg::empty();
-    match db_pkg(root, name, &mut pkg) {
+    let _mark = ArenaMark::new();
+    let pkg = new_pkg();
+    match db_pkg(root, name, pkg) {
         Ok(true) => {}
         Ok(false) => {
             eprintln!("pkg: {} is not installed", as_str(name));
@@ -3132,8 +3304,10 @@ fn check_package(root: &Path) -> i32 {
     let mut files = 0usize;
     let mut bytes = 0u64;
     for i in 0..names.count {
-        let mut pkg = Pkg::empty();
-        match read_manifest_by_name(root, names.name(i), &mut pkg) {
+        let _mark = ArenaMark::new();
+        let pkg = new_pkg();
+        let prior = new_pkg();
+        match read_manifest_by_name(root, names.name(i), pkg) {
             Ok(()) if pkg.name_bytes() == names.name(i) => {}
             Ok(()) => {
                 eprintln!(
@@ -3151,8 +3325,7 @@ fn check_package(root: &Path) -> i32 {
         // against earlier manifests by re-reading them: the 32-entry readdir
         // window keeps this bounded, and one Pkg fits on the stack.
         for j in 0..i {
-            let mut prior = Pkg::empty();
-            if read_manifest_by_name(root, names.name(j), &mut prior).is_err() {
+            if read_manifest_by_name(root, names.name(j), prior).is_err() {
                 eprintln!(
                     "pkg: check FAIL: cannot re-read manifest {}",
                     as_str(names.name(j))
@@ -3298,8 +3471,9 @@ fn check_package(root: &Path) -> i32 {
 }
 
 fn verify_package(root: &Path, name: &[u8]) -> i32 {
-    let mut pkg = Pkg::empty();
-    match read_manifest_by_name(root, name, &mut pkg) {
+    let _mark = ArenaMark::new();
+    let pkg = new_pkg();
+    match read_manifest_by_name(root, name, pkg) {
         Ok(()) => {}
         Err(e) => {
             eprintln!("pkg: {}: {}", as_str(name), e);
@@ -3393,8 +3567,9 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
 }
 
 fn info_package(root: &Path, name: &[u8]) -> i32 {
-    let mut pkg = Pkg::empty();
-    match read_manifest_by_name(root, name, &mut pkg) {
+    let _mark = ArenaMark::new();
+    let pkg = new_pkg();
+    match read_manifest_by_name(root, name, pkg) {
         Ok(()) => {}
         Err(e) => {
             eprintln!("pkg: {}: {}", as_str(name), e);
