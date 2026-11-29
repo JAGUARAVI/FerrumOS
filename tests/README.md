@@ -51,6 +51,17 @@ a prompt; `sleep:` shows as `SKIP`.
 `expect:` values are Python regular expressions (MULTILINE), not literals:
 escape `.` `(` `)` `+`.
 
+## Pinned wait-queue gate
+
+`tests/waitq/waitq_test.py` builds `tests/perf/ipc_waitq.c`, injects it into a
+scratch FFS2 image and boots BIOS and UEFI.  It runs the kernel `waitqtest`
+queue selftest (FIFO, head/middle/tail removal, duplicate task slots, batch
+drain and waiter accounting) and then the probe's `gate` mode: reader wake,
+multi-waiter wake, signal cancellation and reuse, write-before-read
+lost-wakeup boundary, EOF, blocked socket/PTY writers, PTY multi-waiter and a
+blocked `accept`.  Run it with `make test-waitq`.  The matched before/after
+timing is separate (`make bench-ipc-waitq`).
+
 ## Prerequisites
 
 * `qemu-system-x86_64` (Arch: `qemu-system-x86`; Debian: `qemu-system-x86`)

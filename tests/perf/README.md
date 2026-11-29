@@ -36,6 +36,18 @@ and runs multi-waiter/EOF/EPIPE/nonblock/poll gate checks first.  See
 `docs/PERFORMANCE.md`; `make test-pipe` is the quick gate, `make bench-pipe`
 the full 3x run.
 
+## PTY / AF_UNIX wait queues (`ipc_waitq_bench.py`)
+
+`ipc_waitq_bench.py` is the P2 counterpart for terminals and local sockets.  It
+injects the static `ipc_waitq.c` probe and, in one boot, alternates
+`waitmode pty waitq|legacy` and `waitmode unix waitq|legacy` around the same
+1-byte ping-pong and throughput workload.  The `legacy` mode is the historical
+one-waiter + `block_ticks(2)` path.  It runs a wake/cancel/lost-wakeup gate
+first (reader/multi-waiter wake, signal cancellation and reuse, write-before-
+read, EOF, blocked writer on a socket and a PTY, PTY multi-waiter, blocked
+`accept`).  Raw serial logs and `summary.md`/`summary.json` land under
+`results/ipc-waitq-<tag>/`; `make bench-ipc-waitq` is the 3x run.
+
 ## Fast-path benchmark (`run_fast.py`)
 
 `run_fast.py` is the entry-point microbenchmark for ABI v2. It injects three

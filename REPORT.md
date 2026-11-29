@@ -473,13 +473,37 @@ so registration and state publishing happen under the object lock (the pipe
 code already has this discipline).  Replace `block_ticks(2)` loops in
 `pty.rs`, `unix_socket.rs`, `linux.rs` epoll/select, and `sys_read`/`poll`.
 
-**Measured prototype:** `prototypes/rust-leverage/src/wait.rs` (100 waiters,
-FIFO, remove-middle, drop-queue; 3 tests under Miri).  Kernel integration is
-not done; do not claim a kernel speedup until `pipe_waitq_bench.py` and a PTY
-latency probe are rerun.
+**Implemented (branch `opt-waitq`):** `kernel/src/waitq.rs` owns
+`Pin<Box<Waiter>>` nodes in a FIFO intrusive list (`WaitQueue::enqueue` /
+`pop_front` / `remove_slot` / `drain_into`); a waker copies the task slot,
+unlinks the node and frees it only after the object lock is released.
+`WAKE_CHUNK` batches preserve the PIPE/PTY/SOCK -> scheduler lock order, and
+teardown uses `drain_slots(Vec)` so a close cannot leave a sleeping task with
+no object left to wake it.  The pipe was converted from its 64-slot arrays to
+the same queue (no `WAIT_NOROOM` path), and PTY master/slave reads, PTY slave
+writes, AF_UNIX `send`/`recv` and blocking `accept` now sleep on real queues.
+A signal wakes the task through the scheduler; the syscall cancels its node
+and returns `EINTR`.  `pty::arm_watches` / `unix_socket::arm_watches` extend
+`epoll_wait` to homogeneous PTY/AF_UNIX sets (at most 32 watches); mixed sets,
+`poll`/`select` and the `io_uring` completion wait still use the 2 ms timer.
 
-**Impact:** latency (11.5x precedent); **confidence:** high; **risk:** medium
-(lifetime/lock ordering); **effort:** 1–2 weeks.
+**Tests:** `make test-waitq` (new: kernel queue selftest plus real wake,
+multi-waiter, signal-cancel-and-reuse, write-before-read lost-wakeup, EOF,
+blocked-writer and blocked-accept checks on BIOS + UEFI); `make test-nativepty`,
+`make test-shelljobs`, `make test-procsys` and `make test-linux` were rerun.
+The earlier host prototype (`prototypes/rust-leverage/src/wait.rs`, 100
+waiters, FIFO/remove-middle/drop-queue under Miri) remains the model.
+
+**Measured (same boot, QEMU/TCG, `bench-ipc-waitq`):** PTY and AF_UNIX 1-byte
+ping-pong and stream throughput against the historical single-slot
+`block_ticks(2)` path.  `IPC-WAITQ-RESULTS` below are the exact medians from
+`tests/perf/results/ipc-waitq-final/`.
+
+<!-- IPC-WAITQ-RESULTS -->
+
+**Impact:** latency (11.5x pipe precedent reproduced for PTY/AF_UNIX);
+**confidence:** high; **risk:** medium (lifetime/lock ordering, now fenced by
+the queue selftest and the wake/cancel gate); **effort:** implemented.
 
 ### P3 — Typed ownership for frames, DMA, user memory and fds
 

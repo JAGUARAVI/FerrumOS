@@ -355,16 +355,19 @@ descriptions until close/free/exit; neither has a large-array result.
 ## 6. Pipes, wait queues and wakeups
 
 A pipe is a heap-allocated object with a 4 KiB ring. The global pipe table holds
-128 pipes (`MAX_PIPES`); each has 8 reader and 8 writer waiter slots. Registration and the
-readiness test happen under `PIPE_LOCK`, and the task is marked `TASK_SLEEPING`
-with its deadline before the lock is released, so a writer/reader cannot lose
-the wakeup between "ring empty/full" and "task queued". Data, space, last-reader
-close (EPIPE/SIGPIPE) and last-writer close (EOF) wake the relevant waiters;
-teardown wakes are deferred out of the scheduler lock and drained from
-`on_tick()`/`schedule()`. A task beyond the 8-waiter bound falls back to a 1 ms
-retry; the legacy `block_ticks(2)` loop remains selectable for A/B measurement,
-and the default is the wait-queue path. Blocking waits keep a 60 s deadline and
-return `EAGAIN` on expiry.
+4096 pipes (`MAX_PIPES`); each direction owns a pinned intrusive `WaitQueue`
+(`kernel/src/waitq.rs`). Registration and the readiness test happen under
+`PIPE_LOCK`, and the task is marked `TASK_SLEEPING` with its deadline before
+the lock is released, so a writer/reader cannot lose the wakeup between "ring
+empty/full" and "task queued". Data, space, last-reader close (EPIPE/SIGPIPE)
+and last-writer close (EOF) wake the relevant waiters; teardown wakes are
+deferred out of the scheduler lock and drained from `on_tick()`/`schedule()`.
+The queue owns each `Pin<Box<Waiter>>`: a waker pops the node, copies the task
+slot and frees it after the object lock is dropped; a timed-out or signal-woken
+task cancels its registration. There is no fixed waiter bound and no
+`WAIT_NOROOM` fallback. The legacy `block_ticks(2)` loop remains selectable
+for A/B measurement, and the default is the wait-queue path. Blocking waits
+keep a 60 s deadline and return `EAGAIN` on expiry.
 
 Measured on QEMU TCG, one boot, the two modes alternating inside that boot:
 
@@ -382,21 +385,43 @@ A second three-run sample (`pipe-waitq-2026-11-22`) measured 140 us versus
 regression. The legacy minimum (306 us) happens when the peer's 2 ms tick was
 already due; medians and ranges are reported rather than a best case.
 
-`epoll_wait` uses the same waiter arrays when every armed descriptor is a pipe
-end: `pipe::arm_pipes` tests readiness, registers the task and publishes
-`TASK_SLEEPING` under `PIPE_LOCK`. The committed epoll A/B probe shows the
-expected direction, but it was a single session and is not quoted as a multiple.
+### 6.1 PTY and AF_UNIX
 
-Remaining gaps: `poll`/`select` and epoll waits with non-pipe descriptors still
-sleep in a 2 ms retry; PTY and AF_UNIX keep their own timed paths; a pipe
-registers at most 8 readers and 8 writers; the 60 s deadline returns `EAGAIN`
-instead of blocking indefinitely as Linux would.
+PTY master/slave reads, PTY slave writes, AF_UNIX `send`/`recv` and a blocking
+`accept` now use the same pinned intrusive queues. Each object owns the queues
+(PTY: master-read, slave-read, slave-write; AF_UNIX: read, write-on-this-queue,
+accept) and wake paths drain them after the object lock is released. A signal
+wakes the task through the scheduler without touching the queue; the syscall
+then cancels its node, rechecks for `EINTR`, and returns. `waitmode pty` and
+`waitmode unix` select the historical single-slot + `block_ticks(2)` path in
+the same boot for the matched benchmark; the default is the queue.
 
-**Evidence:** `kernel/src/pipe.rs` (`PIPE_SIZE`, `MAX_PIPES`, `MAX_WAITERS`,
-`ring_write`/`ring_read`, `prepare_wait`, `arm_pipes`), `kernel/src/linux.rs`
-(`pipe_block`, `epoll_sleep_pipes`); `tests/perf/pipe_waitq.c`;
-`tests/perf/pipe_waitq_bench.py`; `tests/perf/results/pipe-waitq-final/` and
-`pipe-waitq-2026-11-22/`; gate target `make test-pipe`.
+<!-- IPC-WAITQ-RESULTS -->
+
+`epoll_wait` is event-driven when every armed descriptor belongs to one
+supported subsystem (pipe, PTY or AF_UNIX, at most 32 watches): the arm helper
+tests readiness, registers the task and publishes `TASK_SLEEPING` under that
+subsystem's lock. PTY and socket watches are bidirectional and may register in
+both queues. The committed epoll A/B probe shows the expected direction, but
+it was a single session and is not quoted as a multiple.
+
+Remaining gaps: `poll`/`select`, mixed epoll sets (for example a socket plus an
+eventfd), and the `io_uring` completion wait still sleep in a 2 ms retry; a
+signal cancellation that arrives between the last syscall-level check and the
+queue's `prepare_sleep` is only closed for same-CPU wake sources (user IPC
+tasks are BSP-pinned, but a cross-CPU kernel signal has a small window); the
+60 s deadline returns `EAGAIN` instead of blocking indefinitely as Linux would.
+
+**Evidence:** `kernel/src/waitq.rs` (`Waiter`, `WaitQueue`, `WakeList`,
+`selftest`), `kernel/src/pipe.rs` (`PIPE_SIZE`, `MAX_PIPES`, `prepare_wait`,
+`arm_pipes`), `kernel/src/pty.rs` (`prepare_wait`, `arm_watches`),
+`kernel/src/unix_socket.rs` (`wait_send`/`wait_recv`/`wait_accept`,
+`arm_watches`), `kernel/src/linux.rs` (`pipe_block`, `epoll_sleep_pipes`,
+`epoll_sleep_pty`, `epoll_sleep_unix`); `tests/perf/pipe_waitq.c`;
+`tests/perf/pipe_waitq_bench.py`; `tests/perf/ipc_waitq.c`;
+`tests/perf/ipc_waitq_bench.py`; `tests/waitq/waitq_test.py`;
+`tests/perf/results/pipe-waitq-final/` and `pipe-waitq-2026-11-22/`; gate
+targets `make test-pipe`, `make test-waitq` and `make bench-ipc-waitq`.
 
 ## 7. FFS2 write path and storage
 
