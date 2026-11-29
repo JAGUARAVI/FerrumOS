@@ -12,6 +12,15 @@ python3 tools/test_qemu.py --image build/ferrum-bios.img --mode uefi \
         --screenshot build/screenshot.ppm --log build/test.log
 ```
 
+## Hardware acceleration
+
+The default remains QEMU TCG so a local run never changes emulation silently.
+On a host with `/dev/kvm`, pass `--accel kvm` or set
+`FERRUM_QEMU_ACCEL=kvm`; the harness then adds `-accel kvm -cpu host` instead
+of the TCG CPU model, and the shared `tools/qemu-slots` wrapper honours the
+same environment variable.  The BIOS and UEFI serial cases are identical in
+both modes.
+
 ## What a run does
 
 1. Starts `qemu-system-x86_64` (`-M q35 -cpu max -m 1024 -smp 1 -display none

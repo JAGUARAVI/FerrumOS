@@ -508,7 +508,17 @@ class QemuSession:
         cmd = [
             a.qemu,
             "-M", "q35",
-            "-cpu", "max",
+        ]
+        accel = getattr(a, "accel", "")
+        if accel == "kvm":
+            # Hardware acceleration on a host with /dev/kvm: `max` is a TCG
+            # CPU model, so KVM needs the host model and an explicit accelerator.
+            cmd += ["-accel", "kvm", "-cpu", "host"]
+        else:
+            cmd += ["-cpu", "max"]
+            if accel == "tcg":
+                cmd += ["-accel", "tcg,tb-size=256"]
+        cmd += [
             "-m", str(a.memory),
             "-smp", "1",
             "-display", "none",
@@ -1303,6 +1313,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help=f"case list (default: {DEFAULT_CASES})")
     p.add_argument("--qemu", metavar="PATH", default="qemu-system-x86_64",
                    help="QEMU binary (default: qemu-system-x86_64)")
+    p.add_argument("--accel", choices=("", "tcg", "kvm"),
+                   default=os.environ.get("FERRUM_QEMU_ACCEL", ""),
+                   help="accelerator: kvm uses -accel kvm -cpu host; tcg uses "
+                        "the bounded TB cache; empty keeps the QEMU/wrapper "
+                        "default (default: $FERRUM_QEMU_ACCEL)")
     p.add_argument("--memory", type=int, default=1024, metavar="MIB",
                    help="guest RAM in MiB (default: 1024)")
     p.add_argument("--keep", action="store_true",
