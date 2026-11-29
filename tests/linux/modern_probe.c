@@ -339,12 +339,22 @@ static void test_openat2(void) {
     how.resolve = 1ULL << 63;
     CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)), EINVAL,
               "openat2 unknown resolve");
+    /* RESOLVE_IN_ROOT treats the dirfd as `/`; a relative name inside it
+       resolves normally. */
     how.resolve = RESOLVE_IN_ROOT;
-    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)),
-              EOPNOTSUPP, "openat2 RESOLVE_IN_ROOT unsupported");
+    fd = syscall(SYS_openat2, dirfd, name, &how, sizeof(how));
+    CHECK(fd >= 0, "openat2 RESOLVE_IN_ROOT relative success");
+    if (fd >= 0) close(fd);
+    /* RESOLVE_NO_XDEV accepts a walk inside one mount and rejects a mount
+       crossing with EXDEV. */
     how.resolve = RESOLVE_NO_XDEV;
-    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)),
-              EOPNOTSUPP, "openat2 RESOLVE_NO_XDEV unsupported");
+    fd = syscall(SYS_openat2, dirfd, name, &how, sizeof(how));
+    CHECK(fd >= 0, "openat2 RESOLVE_NO_XDEV same-mount success");
+    if (fd >= 0) close(fd);
+    how.flags = O_RDONLY | O_DIRECTORY;
+    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, "/disk/etc", &how,
+                      sizeof(how)), EXDEV, "openat2 RESOLVE_NO_XDEV mount crossing");
+    how.flags = O_RDONLY;
     how.resolve = RESOLVE_CACHED;
     fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
     CHECK(fd >= 0, "openat2 RESOLVE_CACHED hint accepted");

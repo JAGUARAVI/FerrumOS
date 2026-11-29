@@ -2604,7 +2604,7 @@ unsafe fn load_segment_at(
     // mprotect on text/data split the region instead of leaving stale state.
     if !vma_add(Vma {
         used: true, readable: true, writable, exec, shared: false, kind: VMA_ANON,
-        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
+        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -2640,7 +2640,7 @@ unsafe fn map_stack(pml4: u64, base: u64) -> Result<(), i32> {
         used: true, readable: true, writable: true, exec: false, shared: false,
         kind: VMA_STACK,
         pml4, start: base, end: base + STACK_SIZE,
-        file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
+        file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -4651,7 +4651,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
             let ok = vma_add(Vma {
                 used: true, readable: true, writable: true, exec: false,
                 shared: false, kind: VMA_ANON, pml4, start: brk_start, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16],
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
             });
             if !ok {
                 mm_unmap_pages(pml4, old_end, end);
@@ -4704,6 +4704,11 @@ struct Vma {
     start: u64, end: u64, file_off: u64, size: u64, node: u32,
     /// `VMA_RA_*` advice; advisory and applied to the whole VMA.
     ra_flags: u8,
+    /// `mseal(2)` seal.  A sealed VMA cannot be changed by `mprotect`,
+    /// `munmap`, `mremap`, `MAP_FIXED` or the destructive `madvise`
+    /// operations.  Seals are inherited by `fork` and dropped by `exec`
+    /// because the new image builds a fresh address space.
+    sealed: bool,
     /// `PR_SET_VMA_ANON_NAME` label, NUL-padded.  Firefox labels its
     /// anonymous mappings for `about:memory`; the label is surfaced in
     /// `/proc/<pid>/maps` and nowhere else, so a bounded field is enough.
@@ -4759,6 +4764,8 @@ struct VmaSpace {
     /// one node, so only bit 0 can be set.
     mempolicy_mode: u16,
     mempolicy_nodes: u64,
+    /// `MEMBARRIER_CMD_REGISTER_*` bits; per-mm and copied by fork.
+    membarrier: u32,
 }
 
 static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
@@ -4845,6 +4852,7 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
         last_fault_page: u64::MAX,
         mempolicy_mode: MPOL_DEFAULT,
         mempolicy_nodes: 0,
+        membarrier: 0,
     });
     Some(VMA_SPACES.len() - 1)
 }
@@ -4893,6 +4901,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
         last_fault_page: u64::MAX,
         mempolicy_mode: VMA_SPACES[source].mempolicy_mode,
         mempolicy_nodes: VMA_SPACES[source].mempolicy_nodes,
+        membarrier: VMA_SPACES[source].membarrier,
     });
     true
 }
@@ -5036,6 +5045,118 @@ unsafe fn vma_set_prot(
         return false;
     }
     VMA_SPACES[si].vmas = out;
+    true
+}
+
+/// True when any VMA overlapping `[start, end)` carries an `mseal(2)` seal.
+/// `mprotect`, `munmap`, `mremap`, `MAP_FIXED` and the destructive `madvise`
+/// operations use this before changing a mapping; Linux's `can_modify_mm`
+/// returns `EPERM` for exactly this case.
+unsafe fn vma_any_sealed(pml4: u64, start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false; };
+    VMA_SPACES[si]
+        .vmas
+        .iter()
+        .any(|v| v.sealed && v.end > start && v.start < end)
+}
+
+/// True when every page in `[start, end)` is covered by a VMA.  Linux's
+/// `mseal` refuses a range with a hole (`ENOMEM`) instead of sealing the
+/// pieces around it.
+unsafe fn vma_range_covered(pml4: u64, start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let snapshot = vma_snapshot(pml4);
+    let mut cur = start;
+    for v in snapshot.iter() {
+        if v.end <= cur {
+            continue;
+        }
+        if v.start > cur {
+            return false;
+        }
+        cur = v.end;
+        if cur >= end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split the range at every boundary and set `sealed` on each covered piece.
+/// Capacity is reserved before mutation so an allocation failure leaves the
+/// table unchanged.  The caller has already proved the range is fully mapped
+/// and contains no sealed VMA.
+unsafe fn vma_seal_range(pml4: u64, start: u64, end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false; };
+    let old_len = VMA_SPACES[si].vmas.len();
+    let mut overlaps = 0usize;
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.end > start && v.start < end {
+            overlaps += 1;
+        }
+    }
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(old_len + overlaps * 2).is_err() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < old_len {
+        let v = VMA_SPACES[si].vmas[i];
+        i += 1;
+        if v.end <= start || v.start >= end {
+            out.push(v);
+            continue;
+        }
+        let ov_start = v.start.max(start);
+        let ov_end = v.end.min(end);
+        let mut mid = v;
+        mid.start = ov_start;
+        mid.end = ov_end;
+        mid.file_off = v.file_off + (ov_start - v.start);
+        mid.sealed = true;
+        if v.start < ov_start {
+            let mut left = v;
+            left.end = ov_start;
+            out.push(left);
+        }
+        out.push(mid);
+        if ov_end < v.end {
+            let mut right = v;
+            right.start = ov_end;
+            right.file_off = v.file_off + (ov_end - v.start);
+            out.push(right);
+        }
+    }
+    if out.len() > VMA_MAX_PER_SPACE {
+        return false;
+    }
+    VMA_SPACES[si].vmas = out;
+    true
+}
+
+/// Per-address-space `membarrier(2)` registration bits.  The kernel has one
+/// user-executing CPU and x86 TSO ordering, so the expedited commands are
+/// real barriers but need no cross-CPU IPI; registration still has to be
+/// tracked because Linux uses `EPERM` to enforce the contract.
+unsafe fn membarrier_state(pml4: u64) -> u32 {
+    let _g = VMA_LOCK.lock();
+    match vma_space_pos(pml4) {
+        Some(si) => VMA_SPACES[si].membarrier,
+        None => 0,
+    }
+}
+
+unsafe fn membarrier_set_bits(pml4: u64, bits: u32) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_ensure(pml4) else { return false; };
+    VMA_SPACES[si].membarrier |= bits;
     true
 }
 
@@ -5572,6 +5693,9 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
     unsafe {
         let t = group_task();
         let pml4 = (*t).pml4;
+        if vma_any_sealed(pml4, addr, end) {
+            return EPERM as i64;
+        }
         // VMA permissions drive demand paging and fork clones.  A PROT_NONE
         // reservation later mprotect'ed to R/RX must not leave a stale
         // non-executable VMA behind, or a fork child faults on first fetch.
@@ -5798,6 +5922,10 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         let end = base + len;
         if fixed {
+            if vma_any_sealed((*t).pml4, base, end) {
+                drop(keep_file);
+                return EPERM as i64;
+            }
             // Replacing a dirty MAP_SHARED range must not lose its writes.
             let _ = crate::vfs::pagecache_sync_range((*t).pml4, base, len as usize);
             if vma_uring_present((*t).pml4, base, end) {
@@ -5826,7 +5954,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 file_off: off,
                 size: len,
                 node: id as u32,
-                ra_flags: 0, anon_name: [0; 16],
+                ra_flags: 0, sealed: false, anon_name: [0; 16],
             });
             if !tracked {
                 mm_unmap_pages((*t).pml4, base, end);
@@ -5840,22 +5968,22 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             vma_add(Vma { used: true, readable, writable, exec,
                 shared: flags & MAP_SHARED != 0, kind: VMA_FILE,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: n, ra_flags: 0, anon_name: [0; 16] })
+                file_off: off, size: file_size, node: n, ra_flags: 0, sealed: false, anon_name: [0; 16] })
         } else if track_memfd {
             let id = memfd.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: id as u32, ra_flags: 0, anon_name: [0; 16] })
+                file_off: off, size: file_size, node: id as u32, ra_flags: 0, sealed: false, anon_name: [0; 16] })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16] })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16] })
         } else if anon {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON,
                 pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, anon_name: [0; 16] })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16] })
         } else {
             true
         };
@@ -6093,6 +6221,9 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
     unsafe {
         let t = group_task();
         let pml4 = (*t).pml4;
+        if vma_any_sealed(pml4, start, end) {
+            return EPERM as i64;
+        }
         // Drop dirty MAP_SHARED cache pages before the PTEs disappear.  Linux
         // munmap cannot report an I/O error, so a failed writeback only
         // increments the cache's write-error counter; msync is the call that
@@ -6130,6 +6261,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
     unsafe {
         let t = group_task();
         let pml4 = (*t).pml4;
+        if vma_any_sealed(pml4, src_start, src_end) {
+            return EPERM as i64;
+        }
         // A shared page is owned by an object; moving its PTE is safe, but
         // sharing one VMA's page with another object mapping is not.  Keep
         // rejecting present SHARED leaves.
@@ -6197,6 +6331,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             if d != r.r8 { return EINVAL as i64; }
             let Some(de) = d.checked_add(new_len) else { return ENOMEM as i64; };
             if !mm_user_window(d, de) { return EINVAL as i64; }
+            if vma_any_sealed(pml4, d, de) { return EPERM as i64; }
             // Overlapping source/destination is not supported.
             let src_lo = vma_src.map(|v| v.start).unwrap_or(src_start);
             let src_hi = vma_src.map(|v| v.end).unwrap_or(src_end);
@@ -6230,7 +6365,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             used: true, readable: new_read, writable: new_write, exec: new_exec,
             shared: vma_src.map(|v| v.shared).unwrap_or(false),
             kind: new_kind, pml4, start: dst, end: dst + new_len,
-            file_off, size, node, ra_flags: 0, anon_name: [0; 16],
+            file_off, size, node, ra_flags: 0, sealed: false, anon_name: [0; 16],
         });
         if !vma_ok {
             return ENOMEM as i64;
@@ -6615,6 +6750,16 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
     };
     if !mm_user_window(start, end) { return EINVAL as i64; }
     let advice = r.rdx;
+    // Linux's mseal contract covers the advice that discards or rewrites
+    // user pages; an advisory hint on a sealed VMA is still allowed.
+    if matches!(advice, 4 | 8 | 9) {
+        unsafe {
+            let pml4 = (*group_task()).pml4;
+            if vma_any_sealed(pml4, start, end) {
+                return EPERM as i64;
+            }
+        }
+    }
     match advice {
         // NORMAL: clear both stream hints; the next read starts a fresh
         // adaptive window.
@@ -7327,6 +7472,13 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         Ok(p) => p,
         Err(_) => return EINVAL as i64,
     };
+    do_open_path(pml4, path, flags, mode)
+}
+
+/// Open an already-decoded path.  `openat2` hands this function a canonical
+/// path produced by the resolve walk, so the restrictions checked there
+/// cannot be undone by a second textual lookup.
+unsafe fn do_open_path(pml4: u64, path: &str, flags: u64, mode: u64) -> i64 {
     // Pseudo-terminals are not VFS nodes: allocate a PTY on /dev/ptmx and
     // return its slave for /dev/pts/N.
     let status = (flags as u32)
@@ -7416,6 +7568,20 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             Err(e) => return crate::mount::errno(e),
         }
     };
+    do_open_node(pml4, idx, flags, mode)
+}
+
+/// Final half of `open(2)`: open an already-resolved VFS node with the
+/// requested access mode and flags.  Kept separate so `openat2` can hand in
+/// the node its resolve walk proved safe instead of a re-resolved path.
+unsafe fn do_open_node(pml4: u64, idx: u32, flags: u64, mode: u64) -> i64 {
+    let _ = mode;
+    let status = (flags as u32)
+        & (fdtable::O_ACCMODE
+            | O_APPEND as u32
+            | O_NONBLOCK as u32
+            | fdtable::O_PATH);
+    let ce = flags & O_CLOEXEC != 0;
     // Synthetic devtmpfs nodes are character devices, never regular files.
     // They are rejected by the native ABI; the Linux ABI opens them through
     // FD_DEV so blocking reads, poll and evdev ioctls have a real description.
@@ -7484,6 +7650,9 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
                 }
             };
         }
+    }
+    if !crate::vfs::is_dir(idx) && flags & O_DIRECTORY != 0 {
+        return ENOTDIR as i64;
     }
     if crate::vfs::is_dir(idx) && flags & O_DIRECTORY == 0 && flags & 0x3 != 0 {
         return EISDIR as i64;
@@ -7659,13 +7828,11 @@ fn sys_openat2(r: &LinuxRegs) -> i64 {
     {
         return EINVAL as i64;
     }
-    if resolve & (RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT) != 0 {
-        return EOPNOTSUPP as i64;
+    if resolve & RESOLVE_BENEATH != 0 && resolve & RESOLVE_IN_ROOT != 0 {
+        // Linux treats the two root-scoping modes as mutually exclusive.
+        return EINVAL as i64;
     }
 
-    // Read the caller-visible path for the bounded resolve checks.  A relative
-    // path is interpreted against `dirfd`, so it is not "beneath" that fd when
-    // it is absolute; the joined absolute path is used for symlink checks.
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
         Ok(n) => n,
@@ -7675,34 +7842,161 @@ fn sys_openat2(r: &LinuxRegs) -> i64 {
     if user_path.is_empty() {
         return ENOENT as i64;
     }
-    if resolve & RESOLVE_BENEATH != 0 {
-        if user_path[0] == b'/' {
-            return EXDEV as i64;
-        }
-        if user_path.split(|&c| c == b'/').any(|c| c == b"..") {
-            return EXDEV as i64;
-        }
+    if resolve & RESOLVE_BENEATH != 0 && user_path[0] == b'/' {
+        return EXDEV as i64;
     }
-    if resolve & RESOLVE_NO_SYMLINKS != 0 {
-        let mut araw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-        let an = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut araw) } {
-            Ok(n) => n,
+    if resolve & RESOLVE_NO_MAGICLINKS != 0 && proc_magiclink(user_path) {
+        return ELOOP as i64;
+    }
+
+    // The tracked resolver needs a starting directory.  A relative path starts
+    // at dirfd/cwd; an absolute path starts at `/` unless RESOLVE_IN_ROOT
+    // makes dirfd the root.  Linux ignores dirfd for an absolute path, so do
+    // not reject a bad dirfd in that case.
+    let mut path_buf = [0u8; LINUX_PATH_MAX];
+    let mut path_len = n;
+    path_buf[..n].copy_from_slice(user_path);
+    let absolute = path_buf[0] == b'/';
+    let mut base = if absolute && resolve & RESOLVE_IN_ROOT == 0 {
+        0
+    } else {
+        match unsafe { openat2_base(pml4, r.rdi as i32) } {
+            Ok(b) => b,
             Err(e) => return e,
-        };
-        let apath = unsafe { path_str(&araw, an) };
-        let Ok(apath) = core::str::from_utf8(apath) else {
-            return EINVAL as i64;
-        };
-        match unsafe { crate::vfs::lookup_nofollow_result(apath) } {
-            Ok(idx) if crate::vfs::is_symlink(idx) => return ELOOP as i64,
-            Ok(_) => {}
-            // A missing final component is fine for O_CREAT (and do_open will
-            // report ENOENT otherwise).
-            Err(crate::mount::Error::NotFound) => {}
-            Err(e) => return crate::mount::errno(e),
+        }
+    };
+    let tracked_flags = resolve
+        & (RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH | RESOLVE_IN_ROOT);
+    if tracked_flags == 0 {
+        // No component-tracking flags: keep the legacy path lookup, but the
+        // magic-link rejection above still applies.
+        return unsafe { do_open(pml4, r.rdi as i32, r.rsi, flags, mode) };
+    }
+    if path_buf[0] == b'/' && resolve & RESOLVE_IN_ROOT == 0 {
+        // Absolute paths honour chroot(2) and private mount-namespace
+        // translation before the walk; the walk itself starts at the VFS
+        // root.
+        let mut rooted = [0u8; LINUX_PATH_MAX];
+        match unsafe { chroot_apply(&path_buf[..path_len], &mut rooted) } {
+            Ok(v) => {
+                path_len = v;
+                path_buf[..v].copy_from_slice(&rooted[..v]);
+            }
+            Err(e) => return e,
+        }
+        let mut translated = [0u8; LINUX_PATH_MAX];
+        match unsafe { ns_translate(&path_buf[..path_len], &mut translated) } {
+            Ok(v) => {
+                path_len = v;
+                path_buf[..v].copy_from_slice(&translated[..v]);
+            }
+            Err(e) => return e,
+        }
+        if resolve & RESOLVE_NO_MAGICLINKS != 0
+            && proc_magiclink(&path_buf[..path_len])
+        {
+            return ELOOP as i64;
+        }
+        base = 0;
+    }
+    let follow_final = flags & O_NOFOLLOW == 0;
+    let resolved = match unsafe {
+        crate::vfs::resolve_at2(
+            base,
+            &path_buf[..path_len],
+            follow_final,
+            resolve & RESOLVE_NO_XDEV != 0,
+            resolve & RESOLVE_NO_SYMLINKS != 0,
+            resolve & RESOLVE_BENEATH != 0,
+            resolve & RESOLVE_IN_ROOT != 0,
+        )
+    } {
+        Ok(r) => r,
+        Err(e) => return crate::mount::errno(e),
+    };
+    match resolved {
+        crate::vfs::ResolveAt2::Node(idx) => {
+            if crate::vfs::is_symlink(idx)
+                && flags & O_NOFOLLOW != 0
+                && flags & O_PATH == 0
+            {
+                return ELOOP as i64;
+            }
+            unsafe { do_open_node(pml4, idx, flags, mode) }
+        }
+        crate::vfs::ResolveAt2::Missing { parent, name, name_len } => {
+            if flags & O_CREAT == 0 {
+                return ENOENT as i64;
+            }
+            let idx = match unsafe {
+                crate::vfs::create_file_in(parent, &name[..name_len], mode as u16)
+            } {
+                Ok(i) => i,
+                Err(e) => return crate::mount::errno(e),
+            };
+            unsafe { do_open_node(pml4, idx, flags, mode) }
         }
     }
-    unsafe { do_open(pml4, r.rdi as i32, r.rsi, flags, mode) }
+}
+
+/// `/proc/<pid>/{fd/<n>,exe,cwd,root}` are the magic links this Linux ABI
+/// exposes.  `RESOLVE_NO_MAGICLINKS` rejects them with ELOOP even though the
+/// procfs open path is synthetic and bypasses ordinary VFS symlinks.
+fn proc_magiclink(path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(b"/proc/") else { return false };
+    if !rest.contains(&b'/') {
+        return false;
+    }
+    if rest.windows(4).any(|w| w == b"/fd/") {
+        return true;
+    }
+    for tail in [b"/exe".as_slice(), b"/cwd".as_slice(), b"/root".as_slice()] {
+        if rest.ends_with(tail) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the `dirfd` argument of `openat2` to a VFS directory node.
+unsafe fn openat2_base(pml4: u64, dirfd: i32) -> Result<u32, i64> {
+    let _ = pml4;
+    if dirfd == AT_FDCWD {
+        let t = sched::current();
+        if t.is_null() {
+            return Err(EBADF as i64);
+        }
+        let idx = (*t).cwd;
+        if idx == 0 {
+            return Ok(0);
+        }
+        if !crate::vfs::node_used(idx)
+            || crate::vfs::node_generation(idx) != Some((*t).cwd_gen)
+        {
+            return Err(ENOENT as i64);
+        }
+        if !crate::vfs::is_dir(idx) {
+            return Err(ENOTDIR as i64);
+        }
+        return Ok(idx);
+    }
+    if dirfd < 0 {
+        return Err(EBADF as i64);
+    }
+    let open = fd_open(dirfd);
+    if open.is_null() {
+        return Err(EBADF as i64);
+    }
+    let kind = (*open).kind;
+    let node = (*open).node;
+    fdtable::open_put(open);
+    if kind != crate::pipe::FD_FILE {
+        return Err(ENOTDIR as i64);
+    }
+    if !crate::vfs::node_used(node) || !crate::vfs::is_dir(node) {
+        return Err(ENOTDIR as i64);
+    }
+    Ok(node)
 }
 
 fn sys_open(r: &LinuxRegs) -> i64 {
@@ -16306,6 +16600,184 @@ fn sys_setns(r: &LinuxRegs) -> i64 {
     unsafe { ns_setns(r.rdi as i32, r.rsi) }
 }
 
+/// Synthetic, globally unique namespace IDs.  Linux allocates these from an
+/// nstree; FerrumOS has at most `nsabi::MAX_NS` records of four kinds, so a
+/// kind tag in the high word plus the slot number is stable while the record
+/// is live and never collides across types.
+fn ns_record_id(kind: nsabi::NsKind, index: u16) -> u64 {
+    let tag = match kind {
+        nsabi::NsKind::Mnt => 1u64,
+        nsabi::NsKind::Uts => 2,
+        nsabi::NsKind::Pid => 3,
+        nsabi::NsKind::Ipc => 4,
+    };
+    (tag << 32) | (index as u64 + 1)
+}
+
+fn ns_kind_from_id(id: u64) -> Option<(nsabi::NsKind, u16)> {
+    let tag = id >> 32;
+    let idx = (id & 0xffff_ffff) as u64;
+    if idx == 0 || idx > nsabi::MAX_NS as u64 {
+        return None;
+    }
+    let kind = match tag {
+        1 => nsabi::NsKind::Mnt,
+        2 => nsabi::NsKind::Uts,
+        3 => nsabi::NsKind::Pid,
+        4 => nsabi::NsKind::Ipc,
+        _ => return None,
+    };
+    Some((kind, (idx - 1) as u16))
+}
+
+unsafe fn ns_record_used(kind: nsabi::NsKind, index: u16) -> bool {
+    if index as usize >= nsabi::MAX_NS {
+        return false;
+    }
+    match kind {
+        nsabi::NsKind::Mnt => MNT_NS[index as usize].used,
+        nsabi::NsKind::Uts => UTS_NS[index as usize].used,
+        nsabi::NsKind::Pid => PID_NS[index as usize].used,
+        nsabi::NsKind::Ipc => IPC_NS[index as usize].used,
+    }
+}
+
+/// `listns(2)` (Linux 6.19).  Returns the IDs of live mount/UTS/PID/IPC
+/// namespace records, with Linux's request-size, spare-word, type-mask and
+/// pagination rules.  There is no user namespace in this kernel; both
+/// `user_ns_id == 0` and `LISTNS_CURRENT_USER` mean the single implicit user
+/// namespace, and any other owner ID is `EINVAL`.  Non-root callers see only
+/// the namespaces they currently belong to, matching Linux's
+/// "current namespace" visibility rule.
+fn sys_listns(r: &LinuxRegs) -> i64 {
+    const NS_ID_REQ_SIZE: usize = 32;
+    const NS_ALL: u32 = (1 << 7)       // TIME_NS
+        | (1 << 17)                    // MNT_NS
+        | (1 << 25)                    // CGROUP_NS
+        | (1 << 26)                    // UTS_NS
+        | (1 << 27)                    // IPC_NS
+        | (1 << 28)                    // USER_NS
+        | (1 << 29)                    // PID_NS
+        | (1 << 30); // NET_NS
+    const LISTNS_CURRENT_USER: u64 = u64::MAX;
+    const MAX_COUNT: u64 = 1_000_000;
+
+    if r.r10 != 0 {
+        return EINVAL as i64;
+    }
+    let nr = r.rdx;
+    if nr > MAX_COUNT {
+        return EOVERFLOW as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rdi == 0 {
+        return EFAULT as i64;
+    }
+    let mut head = [0u8; 4];
+    if unsafe { copy_from_user(pml4, r.rdi, &mut head) }.is_err() {
+        return EFAULT as i64;
+    }
+    let size = u32::from_le_bytes(head) as usize;
+    if size > 4096 {
+        return E2BIG as i64;
+    }
+    if size < NS_ID_REQ_SIZE {
+        return EINVAL as i64;
+    }
+    let mut req = [0u8; NS_ID_REQ_SIZE];
+    if unsafe { copy_from_user(pml4, r.rdi, &mut req) }.is_err() {
+        return EFAULT as i64;
+    }
+    // Trailing bytes of an extended request must be zero, like Linux's
+    // copy_struct_from_user.  The scan is bounded by the 4096-byte cap.
+    let mut off = NS_ID_REQ_SIZE;
+    while off < size {
+        let n = (size - off).min(64);
+        let mut chunk = [0u8; 64];
+        if unsafe { copy_from_user(pml4, r.rdi + off as u64, &mut chunk[..n]) }.is_err() {
+            return EFAULT as i64;
+        }
+        if chunk[..n].iter().any(|&b| b != 0) {
+            return E2BIG as i64;
+        }
+        off += n;
+    }
+    let spare = u32::from_le_bytes(req[4..8].try_into().unwrap());
+    let cursor = u64::from_le_bytes(req[8..16].try_into().unwrap());
+    let ns_type = u32::from_le_bytes(req[16..20].try_into().unwrap());
+    let spare2 = u32::from_le_bytes(req[20..24].try_into().unwrap());
+    let owner = u64::from_le_bytes(req[24..32].try_into().unwrap());
+    if spare != 0 || spare2 != 0 {
+        return EINVAL as i64;
+    }
+    if ns_type & !NS_ALL != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    if owner != 0 && owner != LISTNS_CURRENT_USER {
+        // No user namespaces exist, so no other owner can be named.
+        return EINVAL as i64;
+    }
+    let root = unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) };
+    let cur = unsafe { ns_current_proc() };
+    let cur_kind = |kind: nsabi::NsKind| -> u16 {
+        match cur {
+            Some(e) => unsafe {
+                match kind {
+                    nsabi::NsKind::Mnt => (*e).ns_mnt,
+                    nsabi::NsKind::Uts => (*e).ns_uts,
+                    nsabi::NsKind::Pid => (*e).ns_pid,
+                    nsabi::NsKind::Ipc => (*e).ns_ipc,
+                }
+            },
+            None => 0,
+        }
+    };
+    let mut written = 0u64;
+    let mut saw_any = false;
+    let mut wrote_after_cursor = false;
+    for kind in [
+        nsabi::NsKind::Mnt,
+        nsabi::NsKind::Uts,
+        nsabi::NsKind::Pid,
+        nsabi::NsKind::Ipc,
+    ] {
+        if ns_type != 0 && ns_type & (kind.flag() as u32) == 0 {
+            continue;
+        }
+        for i in 0..nsabi::MAX_NS as u16 {
+            if !unsafe { ns_record_used(kind, i) } {
+                continue;
+            }
+            let id = ns_record_id(kind, i);
+            if cursor != 0 && id <= cursor {
+                continue;
+            }
+            if !root && i != cur_kind(kind) {
+                continue;
+            }
+            saw_any = true;
+            wrote_after_cursor = true;
+            if written >= nr {
+                // More results exist; the caller paginates from the last ID.
+                break;
+            }
+            if unsafe { write_user(pml4, r.rsi + written * 8, &id.to_le_bytes()) }.is_err() {
+                return EFAULT as i64;
+            }
+            written += 1;
+        }
+    }
+    // Linux's lookup_ns_id_at returns ENOENT when a non-zero cursor names no
+    // later namespace of the requested type; an empty first page is 0.
+    if cursor != 0 && !wrote_after_cursor && !saw_any {
+        return ENOENT as i64;
+    }
+    if cursor != 0 && !saw_any {
+        return ENOENT as i64;
+    }
+    written as i64
+}
+
 fn sys_sethostname(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let len = r.rsi as usize;
@@ -16461,6 +16933,254 @@ unsafe fn mount_handle_target(
     crate::vfs::node_mount(node).ok_or(ENOENT as i64)
 }
 
+/// Read a bounded NUL-terminated string from user memory.  Returns `None`
+/// for a missing pointer; an embedded NUL simply ends the string.
+unsafe fn read_fsconfig_string(
+    pml4: u64,
+    ptr: u64,
+    out: &mut [u8],
+) -> Result<usize, i64> {
+    if ptr == 0 {
+        return Err(EINVAL as i64);
+    }
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let n = read_cstr(pml4, ptr, &mut raw).map_err(|e| e as i64)?;
+    if n > out.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    out[..n].copy_from_slice(path_str(&raw, n));
+    Ok(n)
+}
+
+/// `fsopen(2)`: create a bounded filesystem context for one of the block
+/// filesystem types this kernel actually mounts.  Unknown types are `ENODEV`
+/// (there is no tmpfs/proc constructor), and `CAP_SYS_ADMIN` is required as on
+/// Linux.
+fn sys_fsopen(r: &LinuxRegs) -> i64 {
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) } {
+        return EPERM as i64;
+    }
+    if r.rsi & !1 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut name = [0u8; 64];
+    let n = match unsafe { read_fsconfig_string(pml4, r.rdi, &mut name) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if n == 0 {
+        return ENODEV as i64;
+    }
+    let kind = match unsafe { ns_kind_from_fstype(&name[..n]) } {
+        Ok(Some(k)) => k,
+        Ok(None) => return ENODEV as i64,
+        Err(e) => return e,
+    };
+    let Some(id) = crate::fscontext::open(kind) else {
+        return ENOMEM as i64;
+    };
+    unsafe {
+        install_kind(
+            crate::fscontext::FD_FSCONTEXT,
+            id,
+            0,
+            0,
+            r.rsi & 1 != 0,
+        )
+    }
+}
+
+/// `fsconfig(2)`: parse the bounded parameter set and run
+/// `FSCONFIG_CMD_CREATE`.  CREATE validates the block source and on-disk
+/// format; `fsmount` performs the instantiation.
+fn sys_fsconfig(r: &LinuxRegs) -> i64 {
+    const FSCONFIG_SET_FLAG: u64 = 0;
+    const FSCONFIG_SET_STRING: u64 = 1;
+    const FSCONFIG_SET_BINARY: u64 = 2;
+    const FSCONFIG_SET_PATH: u64 = 3;
+    const FSCONFIG_SET_PATH_EMPTY: u64 = 4;
+    const FSCONFIG_SET_FD: u64 = 5;
+    const FSCONFIG_CMD_CREATE: u64 = 6;
+    const FSCONFIG_CMD_RECONFIGURE: u64 = 7;
+    const FSCONFIG_CMD_CREATE_EXCL: u64 = 8;
+
+    let fd = r.rdi as i32;
+    if fd < 0 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    unsafe { fdtable::open_put(open) };
+    if kind != crate::fscontext::FD_FSCONTEXT {
+        return EINVAL as i64;
+    }
+    let Some(ctx) = crate::fscontext::snapshot(id) else {
+        return EBADF as i64;
+    };
+    let cmd = r.rsi;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    match cmd {
+        FSCONFIG_SET_FLAG => {
+            let mut key = [0u8; 32];
+            let kn = match unsafe { read_fsconfig_string(pml4, r.rdx, &mut key) } {
+                Ok(n) if n != 0 => n,
+                Ok(_) => return EINVAL as i64,
+                Err(e) => return e,
+            };
+            match crate::fscontext::set_flag(id, &key[..kn]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        FSCONFIG_SET_STRING => {
+            let mut key = [0u8; 32];
+            let kn = match unsafe { read_fsconfig_string(pml4, r.rdx, &mut key) } {
+                Ok(n) if n != 0 => n,
+                Ok(_) => return EINVAL as i64,
+                Err(e) => return e,
+            };
+            if key[..kn] != *b"source" {
+                return EINVAL as i64;
+            }
+            if r.r10 == 0 {
+                return EINVAL as i64;
+            }
+            let mut value = [0u8; crate::fscontext::SOURCE_MAX];
+            let vn = match unsafe { read_fsconfig_string(pml4, r.r10 as u64, &mut value) } {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
+            match crate::fscontext::set_source(id, &value[..vn]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        FSCONFIG_SET_BINARY | FSCONFIG_SET_PATH | FSCONFIG_SET_PATH_EMPTY
+        | FSCONFIG_SET_FD => EOPNOTSUPP as i64,
+        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => {
+            if r.rdx != 0 || r.r10 != 0 || r.r8 != 0 {
+                return EINVAL as i64;
+            }
+            if ctx.phase != crate::fscontext::PHASE_PARAMS {
+                return EBUSY as i64;
+            }
+            let source = crate::fscontext::source_str(&ctx);
+            if source.is_empty() {
+                return EINVAL as i64;
+            }
+            let Ok(source) = core::str::from_utf8(source) else {
+                return EINVAL as i64;
+            };
+            let volume = match crate::block::source_volume(source) {
+                Ok(v) => v,
+                Err(crate::block::BlockError::OutOfRange) => return ENODEV as i64,
+                Err(_) => return ENODEV as i64,
+            };
+            if crate::mount::is_volume_mounted(volume) {
+                return EBUSY as i64;
+            }
+            let detected = match crate::mount::probe_kind(volume) {
+                Some(k) => k,
+                None => return EINVAL as i64,
+            };
+            if detected != ctx.kind {
+                return EINVAL as i64;
+            }
+            if ctx.kind == crate::mount::FsKind::Ntfs && ctx.rw {
+                return EROFS as i64;
+            }
+            match crate::fscontext::finish_create(id) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        FSCONFIG_CMD_RECONFIGURE => EOPNOTSUPP as i64,
+        _ => EOPNOTSUPP as i64,
+    }
+}
+
+/// `fsmount(2)`: instantiate the created context as a detached mount and
+/// return its `FD_MOUNT` handle.  `move_mount` is the only way to publish it.
+/// Only `FSMOUNT_CLOEXEC` and the four policy flags the VFS enforces are
+/// accepted.
+fn sys_fsmount(r: &LinuxRegs) -> i64 {
+    const FSMOUNT_CLOEXEC: u64 = 1;
+    const MS_RDONLY: u64 = 1;
+    const MS_NOSUID: u64 = 2;
+    const MS_NODEV: u64 = 4;
+    const MS_NOEXEC: u64 = 8;
+
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) } {
+        return EPERM as i64;
+    }
+    if r.rsi & !FSMOUNT_CLOEXEC != 0 {
+        return EINVAL as i64;
+    }
+    if r.rdx & !(MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV) != 0 {
+        return EINVAL as i64;
+    }
+    if r.rdx & MS_NODEV != 0 {
+        // The VFS has no device-node policy bit to enforce.
+        return EINVAL as i64;
+    }
+    let fd = r.rdi as i32;
+    if fd < 0 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    unsafe { fdtable::open_put(open) };
+    if kind != crate::fscontext::FD_FSCONTEXT {
+        return EINVAL as i64;
+    }
+    let Some(ctx) = crate::fscontext::snapshot(id) else {
+        return EBADF as i64;
+    };
+    if ctx.phase != crate::fscontext::PHASE_CREATED {
+        return EBUSY as i64;
+    }
+    let source = crate::fscontext::source_str(&ctx);
+    let Ok(source) = core::str::from_utf8(source) else {
+        return EINVAL as i64;
+    };
+    let rw = ctx.rw && r.rdx & MS_RDONLY == 0;
+    let nosuid = ctx.nosuid || r.rdx & MS_NOSUID != 0;
+    let noexec = ctx.noexec || r.rdx & MS_NOEXEC != 0;
+    let mount = match crate::mount::create_detached(source, ctx.kind, rw, nosuid, noexec) {
+        Ok(m) => m,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let Some(handle) = crate::mountapi::open(mount) else {
+        let _ = crate::mount::remove(mount);
+        return ENOMEM as i64;
+    };
+    match crate::fscontext::finish_mount(id) {
+        Ok(()) => {}
+        Err(e) => {
+            crate::mountapi::release(handle);
+            return e;
+        }
+    }
+    unsafe {
+        install_kind(
+            crate::mountapi::FD_MOUNT,
+            handle,
+            mount as u32,
+            fdtable::O_PATH,
+            r.rsi & FSMOUNT_CLOEXEC != 0,
+        )
+    }
+}
+
 fn sys_open_tree(r: &LinuxRegs) -> i64 {
     let flags = r.rdx;
     if flags
@@ -16503,6 +17223,153 @@ fn sys_open_tree(r: &LinuxRegs) -> i64 {
             handle,
             mount as u32,
             status,
+            flags & OPEN_TREE_CLOEXEC != 0,
+        )
+    }
+}
+
+/// Apply a validated `mount_attr` set/clear pair to one live mount.  Only the
+/// three policy bits the VFS actually enforces are accepted; the caller has
+/// already checked the ABI-level flags.
+fn apply_mount_attr_bits(mount: u8, attr_set: u64, attr_clr: u64) -> i64 {
+    const SUPPORTED: u64 = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC;
+    if (attr_set | attr_clr) & !SUPPORTED != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    let Some((cur_ro, cur_nosuid, cur_noexec)) = crate::mount::mount_flags(mount) else {
+        return ENOENT as i64;
+    };
+    let ro = if attr_set & MOUNT_ATTR_RDONLY != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_RDONLY != 0 {
+        false
+    } else {
+        cur_ro
+    };
+    let nosuid = if attr_set & MOUNT_ATTR_NOSUID != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_NOSUID != 0 {
+        false
+    } else {
+        cur_nosuid
+    };
+    let noexec = if attr_set & MOUNT_ATTR_NOEXEC != 0 {
+        true
+    } else if attr_clr & MOUNT_ATTR_NOEXEC != 0 {
+        false
+    } else {
+        cur_noexec
+    };
+    match crate::mount::set_mount_flags(mount, ro, nosuid, noexec) {
+        Ok(()) => 0,
+        Err(_) => EROFS as i64,
+    }
+}
+
+/// Parse and validate a `struct mount_attr` for `open_tree_attr(2)`.  The
+/// same ABI rules as `mount_setattr(2)` apply: exactly 32 bytes, no
+/// set/clear overlap, known attribute bits only, and propagation/idmap are
+/// refused because this VFS has neither.
+unsafe fn read_mount_attr(
+    pml4: u64,
+    ptr: u64,
+    size: u64,
+) -> Result<(u64, u64), i64> {
+    if size != 32 {
+        return Err(EINVAL as i64);
+    }
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut raw = [0u8; 32];
+    if copy_from_user(pml4, ptr, &mut raw).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let attr_set = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let attr_clr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let propagation = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let userns_fd = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    const KNOWN: u64 = MOUNT_ATTR_RDONLY
+        | MOUNT_ATTR_NOSUID
+        | MOUNT_ATTR_NODEV
+        | MOUNT_ATTR_NOEXEC
+        | MOUNT_ATTR_NOATIME
+        | MOUNT_ATTR_STRICTATIME
+        | MOUNT_ATTR_NODIRATIME
+        | MOUNT_ATTR_IDMAP
+        | MOUNT_ATTR_NOSYMFOLLOW;
+    if attr_set & !KNOWN != 0 || attr_clr & !KNOWN != 0 || attr_set & attr_clr != 0 {
+        return Err(EINVAL as i64);
+    }
+    if propagation != 0 || userns_fd != 0 {
+        return Err(EOPNOTSUPP as i64);
+    }
+    Ok((attr_set, attr_clr))
+}
+
+/// `open_tree_attr(2)` (Linux 6.15): `open_tree` plus an atomic
+/// `mount_setattr`.  `OPEN_TREE_CLONE` is still `EOPNOTSUPP` because this
+/// flat VFS has no detached mount object; without that flag the handle names
+/// the live mount owning the path and the policy bits are applied to it.
+fn sys_open_tree_attr(r: &LinuxRegs) -> i64 {
+    let flags = r.rdx;
+    if flags
+        & !(OPEN_TREE_CLONE
+            | OPEN_TREE_CLOEXEC
+            | AT_SYMLINK_NOFOLLOW as u64
+            | AT_EMPTY_PATH
+            | AT_RECURSIVE
+            | AT_NO_AUTOMOUNT)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    let uattr = r.r10;
+    let usize = r.r8;
+    if uattr == 0 && usize != 0 {
+        return EINVAL as i64;
+    }
+    if flags & AT_RECURSIVE != 0 && flags & OPEN_TREE_CLONE == 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut bits: Option<(u64, u64)> = None;
+    if uattr != 0 {
+        bits = match unsafe { read_mount_attr(pml4, uattr, usize) } {
+            Ok(v) => Some(v),
+            Err(e) => return e,
+        };
+    }
+    if flags & OPEN_TREE_CLONE != 0 {
+        let t = unsafe { sched::current() };
+        if t.is_null() || unsafe { !cap_effective(t, caps::CAP_SYS_ADMIN) } {
+            return EPERM as i64;
+        }
+    }
+    let mount = match unsafe {
+        mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & AT_EMPTY_PATH != 0)
+    } {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    if flags & OPEN_TREE_CLONE != 0 {
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    if let Some((set, clr)) = bits {
+        let ret = apply_mount_attr_bits(mount, set, clr);
+        if ret < 0 {
+            return ret;
+        }
+    }
+    let Some(handle) = crate::mountapi::open(mount) else {
+        return ENOMEM as i64;
+    };
+    unsafe {
+        install_kind(
+            crate::mountapi::FD_MOUNT,
+            handle,
+            mount as u32,
+            fdtable::O_PATH,
             flags & OPEN_TREE_CLOEXEC != 0,
         )
     }
@@ -16557,6 +17424,7 @@ fn sys_move_mount(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     // Validate the source.  A path source must exist; an empty source needs
     // MOVE_MOUNT_F_EMPTY_PATH and a live mount descriptor.
+    let mut source_mount: Option<u8> = None;
     let src_empty = match unsafe { path_is_empty(pml4, r.rsi) } {
         Ok(v) => v,
         Err(e) => return e,
@@ -16575,19 +17443,24 @@ fn sys_move_mount(r: &LinuxRegs) -> i64 {
         if kind != crate::mountapi::FD_MOUNT {
             return EINVAL as i64;
         }
-        if let Err(e) = crate::mountapi::mount_of(id) {
-            return e;
+        match crate::mountapi::mount_of(id) {
+            Ok(m) => source_mount = Some(m),
+            Err(e) => return e,
         }
     } else if let Err(e) = unsafe {
         mount_handle_target(pml4, r.rdi as i32, r.rsi, flags & MOVE_MOUNT_F_EMPTY_PATH != 0)
     } {
         return e;
     }
-    // Validate the target path: it must name a directory.
+    // Validate the target path: it must name a directory.  Keep its VFS node
+    // and canonical path for the attach below.
     let dst_empty = match unsafe { path_is_empty(pml4, r.r10) } {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let mut target_node: Option<u32> = None;
+    let mut target_path = [0u8; crate::vfs::PATH_MAX];
+    let mut target_len = 0usize;
     if !dst_empty {
         let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
         let n = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut raw) } {
@@ -16605,6 +17478,8 @@ fn sys_move_mount(r: &LinuxRegs) -> i64 {
         if !crate::vfs::is_dir(node) {
             return ENOTDIR as i64;
         }
+        target_len = crate::vfs::path_string(node, &mut target_path);
+        target_node = Some(node);
     } else {
         if flags & MOVE_MOUNT_T_EMPTY_PATH == 0 {
             return ENOENT as i64;
@@ -16614,16 +17489,39 @@ fn sys_move_mount(r: &LinuxRegs) -> i64 {
             return EBADF as i64;
         }
         let kind = unsafe { (*open).kind };
+        let node = unsafe { (*open).node };
         unsafe { fdtable::open_put(open) };
-        if kind != crate::mountapi::FD_MOUNT {
+        if kind != crate::pipe::FD_FILE || !crate::vfs::is_dir(node) {
             return EINVAL as i64;
         }
+        target_len = crate::vfs::path_string(node, &mut target_path);
+        target_node = Some(node);
     }
-    // Attaching or detaching a mount is a mount-tree operation this VFS does
-    // not have.  Every argument has been validated first, so the caller sees
-    // the same EINVAL/ENOENT/ENOTDIR/EBADF Linux would report before this
-    // point.
-    crate::mountapi::EOPNOTSUPP
+    // The only mount-tree operation this VFS can perform is publishing a
+    // detached fsmount object at a directory.  A live mount move still needs
+    // a mount-tree object and reports EOPNOTSUPP after every argument has
+    // been validated.
+    let Some(mount) = source_mount else {
+        return crate::mountapi::EOPNOTSUPP;
+    };
+    if !crate::mount::is_detached(mount) {
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    if unsafe { ns_current_mnt() } != 0 {
+        // Attaching in a private mount namespace would need the alias-tree
+        // graft that only mount(2) implements; do not leak a global mount.
+        return crate::mountapi::EOPNOTSUPP;
+    }
+    let (Some(node), true) = (target_node, target_len != 0) else {
+        return EINVAL as i64;
+    };
+    let Ok(point) = core::str::from_utf8(&target_path[..target_len]) else {
+        return EINVAL as i64;
+    };
+    match unsafe { crate::vfs::attach_mount(node, mount, point) } {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
 }
 
 fn sys_mount_setattr(r: &LinuxRegs) -> i64 {
@@ -19060,10 +19958,47 @@ fn sys_lsm_list_modules(_r: &LinuxRegs) -> i64 {
     ENOSYS as i64
 }
 
-/// `mseal(2)`: the VMA model has no seal bit and `mprotect`/`munmap` do not
-/// consult one, so sealing a range would be a lie.  The syscall is absent.
-fn sys_mseal(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `mseal(2)`: seal a fully mapped range against `mprotect`, `munmap`,
+/// `mremap`, `MAP_FIXED` and the destructive `madvise` operations.
+///
+/// Linux semantics implemented here: `flags` must be zero, the start address
+/// must be page-aligned and `len` must be non-zero (it is rounded up); a hole
+/// in the range is `ENOMEM`; an already-sealed VMA is `EPERM`.  Seals are
+/// plain VMA metadata, so `fork` inherits them through the VMA copy and
+/// `exec` naturally drops them with the old address space.
+fn sys_mseal(r: &LinuxRegs) -> i64 {
+    if r.rdx != 0 {
+        return EINVAL as i64;
+    }
+    let start = r.rdi;
+    if start & 0xfff != 0 {
+        return EINVAL as i64;
+    }
+    let Some(len) = r.rsi.checked_add(0xfff).map(|v| v & !0xfff) else {
+        return EINVAL as i64;
+    };
+    if len == 0 {
+        return EINVAL as i64;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return EINVAL as i64;
+    };
+    if end <= start {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let pml4 = (*group_task()).pml4;
+        if !vma_range_covered(pml4, start, end) {
+            return ENOMEM as i64;
+        }
+        if vma_any_sealed(pml4, start, end) {
+            return EPERM as i64;
+        }
+        if !vma_seal_range(pml4, start, end) {
+            return ENOMEM as i64;
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -20411,13 +21346,155 @@ fn sys_getcpu(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_membarrier(r: &LinuxRegs) -> i64 {
-    // QUERY returns the supported command mask.  The kernel has no registered
-    // private-expedited users, so report no optional commands; glibc treats
-    // that as "not available" and falls back to its normal barriers.
-    if r.rdi == 0 {
-        0
-    } else {
-        ENOSYS as i64
+    const QUERY: u64 = 0;
+    const GLOBAL: u64 = 1;
+    const GLOBAL_EXPEDITED: u64 = 1 << 1;
+    const REGISTER_GLOBAL_EXPEDITED: u64 = 1 << 2;
+    const PRIVATE_EXPEDITED: u64 = 1 << 3;
+    const REGISTER_PRIVATE_EXPEDITED: u64 = 1 << 4;
+    const PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 5;
+    const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 1 << 6;
+    const PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 7;
+    const REGISTER_PRIVATE_EXPEDITED_RSEQ: u64 = 1 << 8;
+    const GET_REGISTRATIONS: u64 = 1 << 9;
+    const FLAG_CPU: u64 = 1;
+    // Every command this implementation answers.  `QUERY` is the zero bit
+    // and is not part of the returned mask.
+    const SUPPORTED: u64 = GLOBAL
+        | GLOBAL_EXPEDITED
+        | REGISTER_GLOBAL_EXPEDITED
+        | PRIVATE_EXPEDITED
+        | REGISTER_PRIVATE_EXPEDITED
+        | PRIVATE_EXPEDITED_SYNC_CORE
+        | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | PRIVATE_EXPEDITED_RSEQ
+        | REGISTER_PRIVATE_EXPEDITED_RSEQ
+        | GET_REGISTRATIONS;
+    const REG_MASK: u32 = (REGISTER_GLOBAL_EXPEDITED
+        | REGISTER_PRIVATE_EXPEDITED
+        | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | REGISTER_PRIVATE_EXPEDITED_RSEQ) as u32;
+
+    let cmd = r.rdi;
+    let flags = r.rsi;
+    let pml4 = unsafe { (*group_task()).pml4 };
+    match cmd {
+        QUERY => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            SUPPORTED as i64
+        }
+        GLOBAL => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        GLOBAL_EXPEDITED => {
+            if flags & !FLAG_CPU != 0 {
+                return EINVAL as i64;
+            }
+            if flags & FLAG_CPU != 0 && r.rdx != 0 {
+                // Ring-3 execution is pinned to CPU 0.
+                return EINVAL as i64;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        REGISTER_GLOBAL_EXPEDITED => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe { !membarrier_set_bits(pml4, REGISTER_GLOBAL_EXPEDITED as u32) } {
+                return ENOMEM as i64;
+            }
+            0
+        }
+        PRIVATE_EXPEDITED => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe { membarrier_state(pml4) } & REGISTER_PRIVATE_EXPEDITED as u32 == 0 {
+                return EPERM as i64;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        REGISTER_PRIVATE_EXPEDITED => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe { !membarrier_set_bits(pml4, REGISTER_PRIVATE_EXPEDITED as u32) } {
+                return ENOMEM as i64;
+            }
+            0
+        }
+        PRIVATE_EXPEDITED_SYNC_CORE => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe { membarrier_state(pml4) }
+                & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32
+                == 0
+            {
+                return EPERM as i64;
+            }
+            // x86 has a core-serializing instruction and ring-3 runs on one
+            // CPU in this kernel, so syscall return already orders sibling
+            // code fetch after this point.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe {
+                !membarrier_set_bits(
+                    pml4,
+                    REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32,
+                )
+            } {
+                return ENOMEM as i64;
+            }
+            0
+        }
+        PRIVATE_EXPEDITED_RSEQ => {
+            if flags & !FLAG_CPU != 0 {
+                return EINVAL as i64;
+            }
+            if flags & FLAG_CPU != 0 && r.rdx != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe { membarrier_state(pml4) }
+                & REGISTER_PRIVATE_EXPEDITED_RSEQ as u32
+                == 0
+            {
+                return EPERM as i64;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        REGISTER_PRIVATE_EXPEDITED_RSEQ => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            if unsafe {
+                !membarrier_set_bits(pml4, REGISTER_PRIVATE_EXPEDITED_RSEQ as u32)
+            } {
+                return ENOMEM as i64;
+            }
+            0
+        }
+        GET_REGISTRATIONS => {
+            if flags != 0 {
+                return EINVAL as i64;
+            }
+            (unsafe { membarrier_state(pml4) } & REG_MASK) as i64
+        }
+        _ => EINVAL as i64,
     }
 }
 
@@ -20518,6 +21595,15 @@ fn sys_rseq(r: &LinuxRegs) -> i64 {
             sig: r.r10 as u32,
         };
     }
+    0
+}
+
+/// `rseq_slice_yield(2)` (Linux 7.0): yield a voluntarily-granted time-slice
+/// extension.  FerrumOS does not implement slice extension (`rseq` is CPU-id
+/// registration only), so no task has ever been granted one and the Linux
+/// return for that state is 0.  This is a real state answer, not a fake
+/// success: the call never claims a slice was yielded.
+fn sys_rseq_slice_yield(_r: &LinuxRegs) -> i64 {
     0
 }
 
@@ -29944,6 +31030,189 @@ fn sys_chroot(r: &LinuxRegs) -> i64 {    if current_euid() != 0 {
     0
 }
 
+/// `fchroot(2)` (Linux 7.3): set the process root to the directory named by
+/// `fd` without re-resolving a pathname.  The descriptor must be a live VFS
+/// directory; `flags` must be zero and `CAP_SYS_CHROOT` is required.
+///
+/// This VFS still stores a process root as a path prefix.  `fchroot`
+/// therefore closes the race on which object the caller selected, but the
+/// stored prefix can still be affected by a later rename of that directory;
+/// the same lexical-root limitation documented for `chroot(2)` applies.
+fn sys_fchroot(r: &LinuxRegs) -> i64 {
+    if r.rsi != 0 {
+        return EINVAL as i64;
+    }
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_CHROOT) } {
+        return EPERM as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let node = unsafe { (*open).node };
+    unsafe { fdtable::open_put(open) };
+    if kind != crate::pipe::FD_FILE {
+        return EBADF as i64;
+    }
+    if !crate::vfs::node_used(node) {
+        return EBADF as i64;
+    }
+    if !crate::vfs::is_dir(node) {
+        return ENOTDIR as i64;
+    }
+    let mut path = [0u8; crate::vfs::PATH_MAX];
+    let n = crate::vfs::path_string(node, &mut path);
+    if n == 0 || n >= path.len() {
+        return ENOENT as i64;
+    }
+    // chroot(2) stores the path without a trailing slash; `/` is stored as
+    // the empty root.
+    let mut root = &path[..n];
+    while root.len() > 1 && root[root.len() - 1] == b'/' {
+        root = &root[..root.len() - 1];
+    }
+    if root == b"/" {
+        root = b"";
+    }
+    if !unsafe { set_current_root(root) } {
+        return ENAMETOOLONG as i64;
+    }
+    0
+}
+
+/// Common target lookup for `file_getattr`/`file_setattr` (Linux 6.17).
+/// `AT_EMPTY_PATH` accepts an empty or NULL pathname and operates on `dfd`
+/// directly, which may name any file type.
+unsafe fn file_attr_target(
+    pml4: u64,
+    dfd: i32,
+    ptr: u64,
+    at_flags: u64,
+) -> Result<u32, i64> {
+    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL as i64);
+    }
+    let empty = ptr == 0
+        || (at_flags & AT_EMPTY_PATH != 0 && path_is_empty(pml4, ptr).unwrap_or(false));
+    if empty {
+        if at_flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT as i64);
+        }
+        let open = fd_open(dfd);
+        if open.is_null() {
+            return Err(EBADF as i64);
+        }
+        let kind = (*open).kind;
+        let node = (*open).node;
+        fdtable::open_put(open);
+        if kind != crate::pipe::FD_FILE {
+            // memfd/socket/pipe inodes have no VFS node and no fileattr
+            // implementation.
+            return Err(EOPNOTSUPP as i64);
+        }
+        return Ok(node);
+    }
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = read_at_path(pml4, dfd, ptr, &mut raw)?;
+    let path = str_of(&raw, n)?;
+    let idx = if at_flags & AT_SYMLINK_NOFOLLOW != 0 {
+        crate::vfs::lookup_nofollow_result(path)
+    } else {
+        crate::vfs::lookup_result(path)
+    };
+    idx.map_err(crate::mount::errno)
+}
+
+/// `file_attr` size: `FILE_ATTR_SIZE_VER0`, the only published version.
+const FILE_ATTR_SIZE: u64 = 24;
+
+/// `file_getattr(2)`: report the file attributes this VFS models.  No node
+/// carries immutable/append/project/extent attributes, so the answer is a
+/// zeroed 24-byte `struct file_attr`; this is an accurate report, not a
+/// fabricated capability.  A `file_setattr` request that tries to set any of
+/// the unsupported attributes is refused with `EOPNOTSUPP`.
+fn sys_file_getattr(r: &LinuxRegs) -> i64 {
+    let usize = r.r10;
+    let at_flags = r.r8;
+    if usize > 4096 {
+        return E2BIG as i64;
+    }
+    if usize < FILE_ATTR_SIZE {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { file_attr_target(pml4, r.rdi as i32, r.rsi, at_flags) } {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    if !crate::vfs::node_used(idx) {
+        return ENOENT as i64;
+    }
+    if r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    // Fill `usize` bytes with zeros: all fields unsupported/clear and any
+    // extension tail is zero as copy_struct_to_user requires.
+    let mut zeros = [0u8; 256];
+    let mut off = 0u64;
+    while off < usize {
+        let n = ((usize - off).min(zeros.len() as u64)) as usize;
+        if unsafe { write_user(pml4, r.rdx + off, &zeros[..n]) }.is_err() {
+            return EFAULT as i64;
+        }
+        off += n as u64;
+    }
+    0
+}
+
+/// `file_setattr(2)`: the VFS has no mutable inode attributes, so a
+/// completely zero request is a validated no-op and any non-zero attribute is
+/// `EOPNOTSUPP` rather than a silent success.  `fa_nextents` is read-only and
+/// ignored, as on Linux.
+fn sys_file_setattr(r: &LinuxRegs) -> i64 {
+    let usize = r.r10;
+    let at_flags = r.r8;
+    if usize > 4096 {
+        return E2BIG as i64;
+    }
+    if usize < FILE_ATTR_SIZE {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if let Err(e) = unsafe { file_attr_target(pml4, r.rdi as i32, r.rsi, at_flags) } {
+        return e;
+    }
+    if r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    let mut raw = [0u8; FILE_ATTR_SIZE as usize];
+    if unsafe { copy_from_user(pml4, r.rdx, &mut raw) }.is_err() {
+        return EFAULT as i64;
+    }
+    let mut off = FILE_ATTR_SIZE;
+    while off < usize {
+        let n = ((usize - off).min(64)) as usize;
+        let mut chunk = [0u8; 64];
+        if unsafe { copy_from_user(pml4, r.rdx + off, &mut chunk[..n]) }.is_err() {
+            return EFAULT as i64;
+        }
+        if chunk[..n].iter().any(|&b| b != 0) {
+            return E2BIG as i64;
+        }
+        off += n as u64;
+    }
+    let xflags = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let extsize = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    // raw[12..16] is fa_nextents (read-only).
+    let projid = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let cowextsize = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    if xflags != 0 || extsize != 0 || projid != 0 || cowextsize != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    0
+}
+
 fn sys_vhangup(_r: &LinuxRegs) -> i64 {
     if current_euid() != 0 {
         return EPERM as i64;
@@ -32498,6 +33767,9 @@ fn sys_remap_file_pages(r: &LinuxRegs) -> i64 {
     if v.kind != VMA_FILE || !v.shared || start < v.start || end > v.end {
         return EINVAL as i64;
     }
+    if v.sealed {
+        return EPERM as i64;
+    }
     let cur_off = v.file_off + (start - v.start);
     let new_off = pgoff * 4096;
     if new_off == cur_off {
@@ -33397,6 +34669,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         435 => sys_clone3(regs),
         428 => sys_open_tree(regs),
         429 => sys_move_mount(regs),
+        430 => sys_fsopen(regs),
+        431 => sys_fsconfig(regs),
+        432 => sys_fsmount(regs),
         433 => sys_fspick(regs),
         442 => sys_mount_setattr(regs),
         438 => sys_pidfd_getfd(regs),
@@ -33611,6 +34886,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         460 => sys_lsm_set_self_attr(regs),
         461 => sys_lsm_list_modules(regs),
         462 => sys_mseal(regs),
+        467 => sys_open_tree_attr(regs),
+        468 => sys_file_getattr(regs),
+        469 => sys_file_setattr(regs),
+        470 => sys_listns(regs),
+        471 => sys_rseq_slice_yield(regs),
+        472 => sys_fchroot(regs),
         159 => sys_adjtimex(regs),
         136 => sys_ustat(regs),
         154 => sys_modify_ldt(regs),

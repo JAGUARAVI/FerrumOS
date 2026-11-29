@@ -648,6 +648,14 @@ test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
 
+# Focused syscall-next gate: openat2 restrictions, mseal, membarrier,
+# fsopen/fsconfig/fsmount/move_mount, file_*attr, listns, fchroot,
+# open_tree_attr and the ENOSYS classification on BIOS and UEFI.
+test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== syscall-next semantics gate (BIOS + UEFI, Linux ABI)"
+	@set -eu; python3 tests/linux/syscall_matrix.py --check
+	@set -eu; python3 tests/linux/syscall_next_test.py
+
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
 # `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it
 # belongs to the thread that executed the trapped syscall, never to the thread
