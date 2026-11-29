@@ -239,9 +239,15 @@ class QMP:
 
 
 class Session:
-    def __init__(self, image: str, virtio: bool, keep: bool = False):
+    def __init__(self, image: str, virtio: bool, keep: bool = False,
+                 disk_if: str = "ide"):
         self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
         self.keep = keep
+        # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
+        # DMA path: the polled AHCI driver is far slower for package-install
+        # writes under TCG.  The image still boots through BIOS INT13 and
+        # mounts the same FFS2 partition.
+        self.disk_if = disk_if
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
@@ -254,16 +260,26 @@ class Session:
         self.tablet_index = None
 
     def start(self):
+        serial_chardev = f"unix:{self.serial_path},server=on,wait=on"
+        # Optional live mirror for long tests: the gate reads the socket, but
+        # a QEMU-side logfile lets a developer tail the guest while it runs.
+        serial_mirror = os.environ.get("FERRUM_SERIAL_LOG")
+        if serial_mirror:
+            serial_chardev += f",logfile={serial_mirror}"
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1536",
             "-smp", "1", "-display", "none", "-no-reboot",
-            "-serial", f"unix:{self.serial_path},server=on,wait=on",
+            "-serial", serial_chardev,
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
             "-nic", "none",
             "-device", "virtio-tablet-pci",
-            "-drive", f"file={self.image},format=raw,if=ide",
         ]
+        if self.disk_if == "virtio":
+            cmd += ["-drive", f"file={self.image},format=raw,if=none,id=vd0",
+                    "-device", "virtio-blk-pci,drive=vd0"]
+        else:
+            cmd += ["-drive", f"file={self.image},format=raw,if=ide"]
         if self.virtio:
             cmd += ["-vga", "none", "-device", "virtio-gpu-pci"]
         else:

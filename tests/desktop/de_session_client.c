@@ -98,6 +98,13 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer data) {
     if (e->keyval == GDK_KEY_c) {
         state = !state;
         gtk_widget_queue_draw(drawing);
+        /* Commit the toggle deterministically: a nested compositor with a
+         * software frame clock may not deliver the next GTK frame tick while
+         * the gate is sampling pixels, and this client's contract is that
+         * the key changes the visible frame immediately. */
+        GdkWindow *gw = gtk_widget_get_window(drawing);
+        if (gw)
+            gdk_window_process_updates(gw, TRUE);
         return TRUE;
     }
     if (e->keyval == GDK_KEY_s) {

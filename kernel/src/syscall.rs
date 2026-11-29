@@ -1115,9 +1115,13 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
         return EBADF;
     }
-    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
+    // Native file reads return up to 64 KiB per call: the VFS page-cache
+    // path copies in 4 KiB chunks, so materialising one buffer per syscall
+    // removes the old 512-byte cap (a package checksum otherwise costs
+    // thousands of reads and dominates install time under TCG).
+    let want = len.min(FILE_READ_CHUNK);
+    let mut vec = alloc::vec![0u8; want];
+    let buf = &mut vec[..];
     let node = (*open).node;
     let off = (*open).offset;
     match vfs::read_at_ra(node, off, buf, &mut (*open).ra) {

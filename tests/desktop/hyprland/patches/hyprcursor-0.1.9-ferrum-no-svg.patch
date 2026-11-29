@@ -1,0 +1,73 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8917490..56b1e6d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,7 +20,7 @@ configure_file(hyprcursor.pc.in hyprcursor.pc @ONLY)
+ set(CMAKE_CXX_STANDARD 23)
+ 
+ find_package(PkgConfig REQUIRED)
+-pkg_check_modules(deps REQUIRED IMPORTED_TARGET hyprlang>=0.4.2 libzip cairo librsvg-2.0 tomlplusplus)
++pkg_check_modules(deps REQUIRED IMPORTED_TARGET hyprlang>=0.4.2 libzip cairo tomlplusplus)
+ 
+ if(CMAKE_BUILD_TYPE MATCHES Debug OR CMAKE_BUILD_TYPE MATCHES DEBUG)
+     message(STATUS "Configuring hyprcursor in Debug")
+diff --git a/libhyprcursor/hyprcursor.cpp b/libhyprcursor/hyprcursor.cpp
+index b6793ec..379aef7 100644
+--- a/libhyprcursor/hyprcursor.cpp
++++ b/libhyprcursor/hyprcursor.cpp
+@@ -7,7 +7,6 @@
+ #include <cstring>
+ #include <algorithm>
+ #include <cmath>
+-#include <librsvg/rsvg.h>
+ 
+ #include "manifest.hpp"
+ #include "meta.hpp"
+@@ -501,44 +500,9 @@ bool CHyprcursorManager::loadThemeStyle(const SCursorStyleInfo& info) {
+                 cairo_destroy(PCAIRO);
+             }
+         } else if (shape->shapeType == SHAPE_SVG) {
+-            const auto FRAMES = impl->getFramesFor(shape.get(), 0);
+-
+-            Debug::log(HC_LOG_TRACE, logFn, "loadThemeStyle: svg shape {} has {} frames", shape->directory, FRAMES.size());
+-
+-            for (auto& f : FRAMES) {
+-                auto& newImage           = impl->loadedShapes[shape.get()].images.emplace_back(std::make_unique<SLoadedCursorImage>());
+-                newImage->artificial     = true;
+-                newImage->side           = info.size;
+-                newImage->artificialData = new char[info.size * info.size * 4];
+-                newImage->cairoSurface   = cairo_image_surface_create_for_data((unsigned char*)newImage->artificialData, CAIRO_FORMAT_ARGB32, info.size, info.size, info.size * 4);
+-                newImage->delay          = f->delay;
+-
+-                const auto PCAIRO = cairo_create(newImage->cairoSurface);
+-
+-                cairo_save(PCAIRO);
+-                cairo_set_operator(PCAIRO, CAIRO_OPERATOR_CLEAR);
+-                cairo_paint(PCAIRO);
+-                cairo_restore(PCAIRO);
+-
+-                GError*     error  = nullptr;
+-                RsvgHandle* handle = rsvg_handle_new_from_data((unsigned char*)f->data, f->dataLen, &error);
+-
+-                if (!handle) {
+-                    Debug::log(HC_LOG_ERR, logFn, "Failed reading svg: {}", error->message);
+-                    return false;
+-                }
+-
+-                RsvgRectangle rect = {0, 0, (double)info.size, (double)info.size};
+-
+-                if (!rsvg_handle_render_document(handle, PCAIRO, &rect, &error)) {
+-                    Debug::log(HC_LOG_ERR, logFn, "Failed rendering svg: {}", error->message);
+-                    return false;
+-                }
+-
+-                // done
+-                cairo_surface_flush(newImage->cairoSurface);
+-                cairo_destroy(PCAIRO);
+-            }
++            // FerrumOS: librsvg/libicudata are not packaged.  SVG shapes are
++            // skipped; Hyprland falls back to the Xcursor theme.
++            Debug::log(HC_LOG_TRACE, logFn, "loadThemeStyle: svg shape {} skipped (no librsvg)", shape->directory);
+         } else {
+             Debug::log(HC_LOG_ERR, logFn, "Invalid shapetype in loadThemeStyle");
+             return false;

@@ -148,6 +148,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
+        test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
 
 # ---- primary targets -----------------------------------------------------
@@ -883,6 +884,19 @@ x11-artifacts:
 test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
 	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
 	@set -eu; python3 tests/desktop/de_session_test.py
+
+# Fetch/build the pinned Hyprland 0.42 + Aquamarine 0.2 source closure with
+# the FerrumOS wl_shm backend patch, install it into build/hyprland-root and
+# stage the Mesa softpipe runtime.  The gate itself only consumes the prefix.
+hyprland-stage:
+	@set -eu; tests/desktop/hyprland/build.sh
+
+# Real Hyprland session: .fpkg install from the local repo, DM-facing
+# ferrum-session, nested Aquamarine WAYLAND-1 output on the native wl_shm
+# compositor, QMP pixels/input and clean exit.
+test-de-hyprland: $(STAGE1) $(STAGE2) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN) hyprland-stage
+	@echo "== Hyprland + Aquamarine nested session, .fpkg + QMP (BIOS, TCG)"
+	@set -eu; python3 tests/desktop/de_hyprland_test.py
 
 # Opt-in tiling M1: --tiling master/stack layout, gaps/borders, focus/raise,
 # layout and floating move/resize, two workspaces, floating toggle and
@@ -1821,6 +1835,7 @@ help:
 	@echo "  make test-pam      libpam.so.0 modules + real PAM client + shadow change (BIOS)"
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
+	@echo "  make test-de-hyprland  Hyprland/Aquamarine nested wl_shm session (.fpkg, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
 	@echo "  make test-firefox-log-evidence  Gecko-log evidence pipeline (host, no QEMU)"

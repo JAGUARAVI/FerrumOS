@@ -17,7 +17,8 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
 | GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
-| KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
+| Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; Mesa softpipe EGL/GLES2 renders into an output FBO that is read back into a `wl_shm` swapchain; GTK3 session client. `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, GBM EGL platform, GPU, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
+| KDE/Xfce | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
 | GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
@@ -971,8 +972,41 @@ fixed.
 Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
 daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
 accessibility bus, GPU/GBM/EGL hardware, Firefox/Zen or physical-hardware
-validation.  KDE, Xfce, Hyprland, Sway, Weston and other GTK/Qt session
-desktops remain absent.
+validation.  KDE, Xfce and other GTK/Qt session desktops remain absent.  Sway
+and Hyprland exist only as the bounded nested Linux-ABI sessions documented
+below and in their gates.
+
+## Hyprland 0.42 nested (bounded M1)
+
+`make test-de-hyprland` builds the pinned Hyprland 0.42.0 / Aquamarine 0.2.0
+closure (`tests/desktop/hyprland/build.sh`) and runs the real `.fpkg`
+packages through the guest `pkg` manager.  The FerrumOS patches make
+linux-dmabuf optional, add a wl_shm output allocator, defer the first attach
+until the parent's xdg configure, drive the nested frame queue from
+Aquamarine's timerfd, fall back to a surfaceless EGL platform, and read the
+output FBO back into the wl_shm buffer.  Hyprland is built with
+`-Dxwayland=disabled -Dsystemd=disabled`; the session runs as
+`Hyprland --i-am-really-stupid` on the serial root shell because the greeting
+path is not claimed here.
+
+The gate installs `ferrum-session`, the `ferrum-de-runtime-*` closure,
+`ferrum-gtk-session`, `ferrum-hyprland-runtime-*` and `ferrum-hyprland` from a
+local `.fpkg` repository, checks the post-install FFS2 image, reboots,
+verifies the descriptor with `session list`, starts the native 800x600
+compositor, launches the session through `/disk/bin/ferrum-session`, and
+requires QMP pixels for Hyprland's `0xff203040` background and the GTK
+client's green/blue then red/yellow quadrants, plus pointer and keyboard
+markers.  The nested output is `WAYLAND-1`; the parent window is
+`aquamarine - WAYLAND-1`.
+
+Non-claims: this is a software-rendered wl_shm nested session, not a GPU or
+DRM/GBM/dmabuf path.  There is no Xwayland, layer-shell desktop, portal,
+D-Bus session, IME/accessibility, multi-output or physical-hardware
+validation.  Mesa's `libgallium` is 42 MiB and the v1 package format caps one
+entry at 8 MiB and a payload at 32 MiB, so the Mesa softpipe runtime is staged
+into the test image (as in the EGL gate) rather than installed from a `.fpkg`;
+the Hyprland packages themselves are real repository packages.  This is not
+Hyprland/Sway/GNOME/KDE parity.
 
 ## Coverage and limits
 
