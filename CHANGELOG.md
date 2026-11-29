@@ -18,8 +18,12 @@ authoritative evidence and boundaries are in the owning document and the
   (HTTP → trusted HTTPS → rejected certificate; sandboxed e10s content).
 - `/bin/status`: one live report for identity, uptime, memory/storage,
   network/DHCP, session/privilege, busiest tasks and recent audit events,
-  with ANSI colour and `--json`/`--short`/`--check`; gated by
-  `make test-status`.
+  with ANSI colour, a neofetch-style `--fetch` layout, and
+  `--json`/`--short`/`--check`; gated by `make test-status`.
+- `/bin/htop`: native interactive process/resource view (scheduler-tick CPU
+  share, memory/disk bars, sort/scroll, termios restore) and `/bin/flex`: an
+  animated FLEX neon dashboard with a load-derived signal trace and live
+  system panels. Both are PTY gates in `make test-tui`.
 - Mesa virgl 3D UAPI: 3D feature capset, context creation and submit path
   (`make test-virgl`, renderer `virgl`).
 - ENOSYS/procfs/sysfs audit completion, open-file-description `ftruncate`/

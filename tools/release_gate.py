@@ -86,6 +86,8 @@ TARGETS = [
     ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
     ("status", "test-status", True, 1800,
      "/bin/status prints live usage, network, sessions, audit and --json"),
+    ("tui", "test-tui", True, 1800,
+     "/bin/htop and /bin/flex through PTYs, keys and termios restore"),
     ("pkg-host", "test-pkg-host", True, 900, ".fpkg builder + v2 index host tests"),
     ("pkg", "test-pkg", True, 1800, ".fpkg install/list/remove"),
     # The native SDK is a shipped claim: `make` builds the C/C++/Rust
@@ -176,7 +178,7 @@ TARGETS = [
 ]
 
 QUICK = ["core", "verify", "auth", "net", "net-e1000e", "shell",
-         "browser-native", "desktop", "wayland", "tiling", "status", "docs"]
+         "browser-native", "desktop", "wayland", "tiling", "status", "tui", "docs"]
 
 
 def log(msg: str) -> None:

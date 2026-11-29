@@ -70,7 +70,7 @@ from-scratch path honest:
 | ![Sway and GTK session](docs/media/sway-gtk-session.png) | ![X11 session](docs/media/x11-session.png) |
 | **Sway 1.9 + GTK3 session** launched through the SDDM-class chooser. The checkerboard is the parent compositor background; this is a real session proof, not a configured Sway desktop with a bar and dotfiles. | **X11/Xwayland session** launched from the greeter. A real X11 client and teardown; not an Xorg desktop or full portal stack. |
 | ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS system status](docs/media/system-status.png) |
-| **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/status`.** One live report for identity, memory/storage pressure, network/DHCP, sessions and privilege, busiest tasks and recent audit events, with ANSI colour and `--json`/`--short`/`--check`. |
+| **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/status`.** One live report for identity, memory/storage pressure, network/DHCP, sessions and privilege, busiest tasks and recent audit events, with ANSI colour, a neofetch-style `--fetch` layout and `--json`/`--short`/`--check`. |
 
 More captures, including the Firefox local-page proof and the raw QMP frames
 behind the GNOME and Firefox gates, are linked from
@@ -102,7 +102,8 @@ contract.
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
 | Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
 | Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
-| System status | `/bin/status`: live identity, uptime, memory/storage pressure, network/DHCP, sessions/privilege, runnable/zombie tasks, busiest tasks and credential/session audit events; ANSI plus `--short`/`--json`/`--check` | **Implemented** | `make test-status`, [USERLAND.md](docs/USERLAND.md) |
+| System status | `/bin/status`: live identity, uptime, memory/storage pressure, network/DHCP, sessions/privilege, runnable/zombie tasks, busiest tasks and credential/session audit events; ANSI plus `--fetch`/`--short`/`--json`/`--check` | **Implemented** | `make test-status`, [USERLAND.md](docs/USERLAND.md) |
+| Terminal TUIs | `/bin/htop` live process/resource view and `/bin/flex` animated neon dashboard; real PTY input, `q` exit and termios restore | **Implemented / Bounded** | `make test-tui`, [USERLAND.md](docs/USERLAND.md) |
 | Packages / services | `.fpkg` v1 local packages, repository index, transactions and rollback; `svcd`/`svc`; native D-Bus broker + logind; display manager | **Bounded** | `make test-pkg`, `make test-pkg-repo`, `make test-dbus-full`, [PACKAGING.md](docs/PACKAGING.md) |
 | Toolchain | Native C/C++/Rust SDK; in-guest TinyCC; Clang/LLVM 18, GNU binutils, GCC 13.3.0 PIE front ends, Python 3.12, Node 18, rustc 1.100; musl + libc++ runtime | **Implemented / Bounded** | `make test-sdk-full`, `make test-toolchain`, [TOOLCHAIN.md](docs/TOOLCHAIN.md) |
 | Security | DAC + ACLs, capabilities, Argon2id shadow, PAM ABI, seccomp, W^X, SMEP/SMAP, ABI gates, Linux ASLR M1 | **Bounded** | `make test-security`, `make test-auth`, [SECURITY.md](docs/SECURITY.md) |
@@ -227,9 +228,23 @@ read at run time through a native syscall, and `--json` emits one canonical
 line for scripts and the `make test-status` gate. ANSI colour is on by
 default; `--no-color` is the serial-test form.
 
-Run `/bin/status` in the guest for the live values. `--short` prints one
-line, `--json` emits one canonical line for scripts, and `--check` exits
-non-zero when a warning or a failed read is present.
+Run `/bin/status` in the guest for the live values. `--fetch` prints the
+same readings in a neofetch-style logo layout, `--short` prints one line,
+`--json` emits one canonical line for scripts, and `--check` exits non-zero
+when a warning or a failed read is present.
+
+### htop and flex
+
+`/bin/htop` is a native process/resource view: memory and `/disk` bars,
+runnable/zombie counts, and a sortable task table whose CPU% is the observed
+share of scheduler ticks between samples. `/bin/flex` is the animated FLEX
+dashboard: a neon FERRUMOS block wordmark, scanline/glitch frames, a
+load-derived signal waveform plus live memory, disk, network, task, session,
+audit and health panels. Both use the alternate screen and raw termios, and
+both restore the terminal on `q`/Ctrl-C. They need a real terminal (desktop
+terminal or PTY); the serial recovery console is not a termios terminal. The
+gate is `make test-tui`, which drives both through native PTYs on BIOS and
+UEFI and checks the first frame, keys and exact termios restore.
 
 ```text
 ferrum:/# ls /disk

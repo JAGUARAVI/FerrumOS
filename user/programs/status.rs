@@ -175,6 +175,55 @@ fn pct(part: u64, whole: u64) -> u64 {
     if whole == 0 { 0 } else { part.saturating_mul(100) / whole }
 }
 
+const LOGO_WIDTH: usize = 22;
+
+/// A small isometric iron cube plus the wordmark.  ASCII only, fixed width,
+/// so it renders in the 8x16 console font as well as a modern terminal.
+const LOGO: [&[u8]; 8] = [
+    b"        +---------+",
+    b"       /         /|",
+    b"      +---------+ |",
+    b"      | FERRUM  | |",
+    b"      |   Fe    | +",
+    b"      | OS 0.1.3|/ ",
+    b"      +---------+",
+    b" F E R R U M O S",
+];
+
+fn logo_at(i: usize) -> &'static [u8] {
+    if i < LOGO.len() { LOGO[i] } else { b"" }
+}
+
+fn fetch_prefix(on: bool, logo: &[u8]) {
+    if logo.is_empty() {
+        for _ in 0..LOGO_WIDTH {
+            write_all(1, b" ");
+        }
+        return;
+    }
+    color(on, ACCENT);
+    color(on, BOLD);
+    write_all(1, logo);
+    color(on, RESET);
+    for _ in logo.len()..LOGO_WIDTH {
+        write_all(1, b" ");
+    }
+}
+
+fn fetch_label(on: bool, logo: &[u8], label: &[u8]) {
+    fetch_prefix(on, logo);
+    color(on, LABEL);
+    write_all(1, label);
+    color(on, VALUE);
+}
+
+fn fetch_text(on: bool, logo: &[u8], text: &[u8]) {
+    fetch_prefix(on, logo);
+    color(on, VALUE);
+    write_all(1, text);
+    end_value(on);
+}
+
 fn name_of(e: &PsEntry) -> [u8; 32] {
     let mut name = [0u8; 32];
     let mut n = 0usize;
@@ -264,11 +313,12 @@ fn json_mounts() {
 }
 
 fn usage() -> i32 {
-    println!("usage: status [--json] [--short] [--check] [--no-color]");
+    println!("usage: status [--fetch] [--json] [--short] [--check] [--no-color]");
     println!("  One live report for identity, uptime, memory, storage, network,");
     println!("  session/privilege, processes and recent audit events. Values come");
     println!("  from SYS_UNAME/SYS_INFO/SYS_CRED/SYS_SESSION/SYS_MOUNTS/");
     println!("  SYS_NETCTL/SYS_NETINFO/SYS_PS/SYS_AUDIT at run time.");
+    println!("  --fetch     neofetch-style logo + live info (alias: fetch)");
     println!("  --short     one summary line");
     println!("  --json      canonical one-line facts");
     println!("  --check     exit 1 when warnings or read failures are present");
@@ -279,6 +329,7 @@ fn usage() -> i32 {
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut json = false;
+    let mut fetch = false;
     let mut short = false;
     let mut check = false;
     let mut ansi = true;
@@ -288,6 +339,8 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             return usage();
         } else if a == b"--json" {
             json = true;
+        } else if a == b"--fetch" || a == b"--neofetch" || a == b"fetch" {
+            fetch = true;
         } else if a == b"--short" {
             short = true;
         } else if a == b"--check" {
@@ -309,6 +362,12 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         trim_newline(&ubuf[..un as usize])
     } else {
         b"FerrumOS (uname unavailable)"
+    };
+
+    let mut hbuf = [0u8; 64];
+    let host = match hostname_get(&mut hbuf) {
+        Ok(n) if n > 0 => trim_newline(&hbuf[..n]),
+        _ => b"ferrum",
     };
 
     let mut si = SysInfo::zeroed();
@@ -505,6 +564,147 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         write_all(1, b",\"notes\":");
         print_u64(notes as u64);
         write_all(1, b",\"source\":\"syscalls\"}\n");
+        return if check && (warnings > 0 || failures > 0) { 1 } else { 0 };
+    }
+
+    if fetch {
+        fetch_prefix(ansi, LOGO[0]);
+        color(ansi, GREEN);
+        color(ansi, BOLD);
+        if cred_ok && cred.euid == 0 {
+            write_all(1, b"root");
+        } else if cred_ok {
+            print!("uid{}", Dec(cred.euid as i64));
+        } else {
+            write_all(1, b"user");
+        }
+        write_all(1, b"@");
+        write_all(1, host);
+        end_value(ansi);
+
+        fetch_text(ansi, LOGO[1], b"-----------");
+
+        fetch_label(ansi, LOGO[2], b"OS: ");
+        write_all(1, uname_s);
+        end_value(ansi);
+
+        fetch_text(ansi, LOGO[3], b"Kernel: monolithic Rust | ABI v2");
+
+        fetch_label(ansi, LOGO[4], b"Uptime: ");
+        print_hms(secs);
+        if info_ok {
+            print!(" | {} task{}", Dec(si.tasks as i64),
+                   if si.tasks == 1 { "" } else { "s" });
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, LOGO[5], b"CPU: ");
+        if info_ok {
+            print!("{}x x86_64 | {} runnable", Dec(si.cpu_count as i64),
+                   Dec(runnable as i64));
+        } else {
+            write_all(1, b"unavailable");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, LOGO[6], b"Memory: ");
+        if info_ok {
+            print!("{} / {} MiB ({} used)",
+                   Dec((si.free_mem / (1024 * 1024)) as i64),
+                   Dec((si.total_mem / (1024 * 1024)) as i64),
+                   Dec(pct(si.total_mem.saturating_sub(si.free_mem), si.total_mem) as i64));
+        } else {
+            write_all(1, b"unavailable");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, LOGO[7], b"Disk: ");
+        if disk_total > 0 {
+            print!("/disk {} / {} MiB ({} free)",
+                   Dec((disk_free / (1024 * 1024)) as i64),
+                   Dec((disk_total / (1024 * 1024)) as i64),
+                   Dec(pct(disk_free, disk_total) as i64));
+        } else {
+            write_all(1, b"not mounted");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(8), b"Display: ");
+        if info_ok && si.fb_width > 0 {
+            print!("{}x{}x{}", Dec(si.fb_width as i64),
+                   Dec(si.fb_height as i64), Dec(si.fb_bpp as i64));
+        } else {
+            write_all(1, b"console");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(9), b"Network: ");
+        if net_ok {
+            write_all(1, if net.link != 0 { b"up " } else { b"down " });
+            octets(net.ip_octets());
+            print!("/{}", Dec(mask_bits(net.mask) as i64));
+            if net.dhcp_leased != 0 {
+                print!(" (dhcp {}s)", Dec(net.lease_remaining_s as i64));
+            } else {
+                write_all(1, b" (static)");
+            }
+        } else if netinfo_ok {
+            write_all(1, if ni.link != 0 { b"up " } else { b"down " });
+            octets(ni.ip_octets());
+        } else {
+            write_all(1, b"no NIC");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(10), b"Session: ");
+        if have_session {
+            print!("id={} uid={}", Dec(session.id as i64), Dec(session.uid as i64));
+        } else {
+            write_all(1, b"serial recovery");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(11), b"Tasks: ");
+        if info_ok {
+            print!("{} total | {} zombie{}", Dec(si.tasks as i64),
+                   Dec(zombies as i64), if zombies == 1 { "" } else { "s" });
+        } else {
+            write_all(1, b"unavailable");
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(12), b"Audit: ");
+        if audit_n < 0 {
+            write_all(1, b"unavailable");
+        } else if audit_n == 0 {
+            write_all(1, b"0 credential/session events");
+        } else {
+            let total = (audit_n as usize).min(audit.len());
+            let e = &audit[total - 1];
+            print!("{} event{} | last ", Dec(audit_n as i64),
+                   if audit_n == 1 { "" } else { "s" });
+            write_all(1, audit_name(e.kind));
+        }
+        end_value(ansi);
+
+        fetch_label(ansi, logo_at(13), b"Health: ");
+        if warnings == 0 && failures == 0 {
+            color(ansi, GREEN);
+            write_all(1, b"OK");
+            color(ansi, RESET);
+        } else if warnings > 0 {
+            color(ansi, YELLOW);
+            print!("{} warning{}", Dec(warnings as i64),
+                   if warnings == 1 { "" } else { "s" });
+            color(ansi, RESET);
+        } else {
+            color(ansi, RED);
+            print!("{} failure{}", Dec(failures as i64),
+                   if failures == 1 { "" } else { "s" });
+            color(ansi, RESET);
+        }
+        end_value(ansi);
+
         return if check && (warnings > 0 || failures > 0) { 1 } else { 0 };
     }
 

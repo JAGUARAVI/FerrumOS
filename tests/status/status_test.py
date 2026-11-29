@@ -40,10 +40,16 @@ expect:"top":\\[
 run /bin/status --no-color --help
 expect:live report for identity
 expect:disable ANSI colour
+expect:neofetch-style
 
 run /bin/status --short --no-color
 expect:FerrumOS 0\\.1\\.3
 expect:task
+
+run /bin/status --fetch --no-color
+expect:F E R R U M O S
+expect:OS: FerrumOS 0\\.1\\.3
+expect:Health:
 
 clear
 run /bin/status --no-color
@@ -64,8 +70,8 @@ expect:(ferrumfs2|serial recovery console)
 
 CAPTURE_CASES = """
 clear
-run /bin/status
-expect:FERRUMOS STATUS
+run /bin/status --fetch
+expect:Health:
 """
 
 

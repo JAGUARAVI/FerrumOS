@@ -114,7 +114,7 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
 KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 
 # Source sets that drive each build step.
-USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) \
+USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) user/tui.rs \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
@@ -140,7 +140,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-status test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-status test-tui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -1139,6 +1139,13 @@ test-status: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== system status report (BIOS + UEFI)"
 	@set -eu; python3 tests/status/status_test.py
 
+# /bin/htop and /bin/flex: full-screen terminals driven through a native PTY
+# probe.  It checks first-frame markers, real key bytes (s/g/space/q) and exact
+# termios restoration on BIOS and UEFI.
+test-tui: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== htop + flex TUI (PTY, BIOS + UEFI)"
+	@set -eu; python3 tests/tui/tui_test.py
+
 # Native per-task working directory: chdir/getcwd (106/107), relative-path
 # resolution in the VFS, cwd inheritance across fork/spawn, and the native
 # tools that were broken on relative operands.  Real PTYs, BIOS and UEFI.
@@ -1881,6 +1888,7 @@ help:
 	@echo "  make test-shell-edit native sh -i line editor + persistent history (BIOS+UEFI)"
 	@echo "  make test-userland basic native tools + nano-like editor TUI (PTY, BIOS+UEFI)"
 	@echo "  make test-status   live system status: usage, network, sessions, audit (BIOS+UEFI)"
+	@echo "  make test-tui      animated flex + interactive htop through PTYs (BIOS+UEFI)"
 	@echo "  make test-cwd      native cwd/relative-path ABI (PTY, BIOS+UEFI)"
 	@echo "  make test-name-max 255-byte VFS names: exact list/read, 256 refused (BIOS+UEFI)"
 	@echo "  make sdk           build the native C/C++/Rust SDK sysroot + samples"
