@@ -491,7 +491,24 @@ uptime advances. `--json` emits a canonical one-line report for automation.
 
 ```text
 ferrum:/# run /bin/larp
-<!-- LARP-OUTPUT -->
+  ============================================================
+    F E R R U M O S   ::   L A R P   R E P O R T   v0.1.3
+  ============================================================
+    locally sourced facts, zero imaginary benchmarks
+  ------------------------------------------------------------
+  threat model ......... adversarial, but fictional
+  kernel ............... FerrumOS 0.1.3 x86_64
+  native ABI ........... v2 syscall (v1 int 0x80 legacy)
+  uptime ............... 0:00:03 (3 s)
+  silicon .............. 1 CPUs, 1823 MiB RAM, 929 MiB free
+  tasks ................ 4 alive (posers: 0)
+  session .............. none (recovery console; kernel is still real)
+  mounts ............... / memfs ro | /dev devtmpfs rw | /disk ferrumfs2 rw
+  evidence ............. make test | make test-larp
+                         docs/MEDIA.md | docs/PERFORMANCE.md
+  fabricated metrics ... 0 (every value above came from a syscall)
+  vibe ................. cyberpunk, but reproducible
+  verdict .............. CERTIFIED NON-LARP: no imaginary benchmarks
 ```
 
 The gate is `make test-larp`: it boots BIOS and UEFI, checks the version, ABI,
