@@ -769,8 +769,14 @@ static void test_absent(void) {
     check(syscall(SYS_lsm_list_modules, 0, &lsm_size, 0, 0) == -1 && errno == ENOSYS,
           "lsm_list_modules is ENOSYS");
     errno = 0;
-    check(syscall(SYS_mseal, pg, 4096, 0, 0, 0) == -1 && errno == ENOSYS,
-          "mseal is ENOSYS (no VMA seal state)");
+    check(syscall(SYS_mseal, pg, 4096, 0, 0, 0) == 0,
+          "mseal seals an anonymous page");
+    errno = 0;
+    check(mprotect(pg, 4096, PROT_READ) == -1 && errno == EPERM,
+          "mprotect on a sealed VMA is EPERM");
+    errno = 0;
+    check(munmap(pg, 4096) == -1 && errno == EPERM,
+          "munmap on a sealed VMA is EPERM");
     /* None of the calls may have produced a descriptor. */
     for (int fd = 3; fd < 10; fd++) {
         errno = 0;

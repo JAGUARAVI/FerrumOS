@@ -90,12 +90,19 @@ toggles `CR4.PGE`), otherwise the kernel identity map would shadow user pages. D
 page cache, frame accounting and COW internals are documented in `MEMORY.md`; this section lists
 only the ABI surface.
 
-The ELF loader accepts ET_EXEC, ET_DYN (PIE) and `PT_INTERP`. Images larger than 8 MiB are rejected
-before loading. A PIE main image is biased to `0x400000`; the in-tree interpreter is mapped at
-`LD_BASE = 0xE00000` (14 MiB) and `brk` is capped one page below it at `0xDFF000`, so a PIE heap
-cannot overwrite `ld.so`. Dynamic programs use `/disk/lib64/ld-linux-x86-64.so.2` with libraries in
-`/disk/lib`, `/disk/lib64` and `/disk/usr/lib/x86_64-linux-gnu`. The shell exposes `linux` (static
-or in-tree dynamic) and `linux-dyn` (explicit `ld.so`).
+The ELF loader accepts ET_EXEC, ET_DYN (PIE) and `PT_INTERP`. An ET_EXEC main image is still fixed
+inside the `4..16 MiB` window. A PIE main image whose relative extent fits below the interpreter
+guard keeps the historical `0x400000` bias; a larger PIE (the policy accepts a 1 GiB relative span; exec file reads are capped at 128 MiB) is based at
+`HIGH_START = 0x4000_0000_0000`, the bottom of the high arena, with per-exec ASLR in its first
+GiB. Its initial `brk` starts after the BSS and is capped 256 MiB higher, while the downward
+`mmap` cursor remains near `HIGH_END`; the two regions cannot meet under the bounded image/heap.
+This is what lets a host-PIE GCC `cc1`/`cc1plus` (30-40 MiB) run without widening the low window.
+Small PIE images keep the old layout, and the in-tree interpreter is mapped at
+`LD_BASE = 0xE00000` (14 MiB); the small-PIE `brk` cap is one page below the selected interpreter
+base (`0xDFF000` without ASLR), so a PIE heap cannot overwrite `ld.so`. Dynamic programs use
+`/disk/lib64/ld-linux-x86-64.so.2` with libraries in `/disk/lib`, `/disk/lib64` and
+`/disk/usr/lib/x86_64-linux-gnu`. The shell exposes `linux` (static or in-tree dynamic) and
+`linux-dyn` (explicit `ld.so`).
 
 Per-mapping limits in `sys_mmap_inner` (`kernel/src/linux.rs:3191`):
 
@@ -1015,13 +1022,17 @@ Administrative calls:
 | `modify_ldt` | per-task bounded LDT (8192 descriptors, lazy allocation) with read/write/read-default and `entry_number == -1` allocation; no i386 compat mode, and `set_thread_area`/`get_thread_area` remain x86_64 `sys_ni_syscall` |
 | `pivot_root` | `CAP_SYS_ADMIN`; `new_root` must be a live mount point and `put_old` a directory beneath it; grafts namespace aliases and remaps existing entries; not a VFS mount-tree move |
 
-The mount-construction fd API is split: `open_tree`/`fspick` return
+The mount-construction fd API is bounded: `open_tree`/`fspick` return
 generation-tagged handles for a live mount, `mount_setattr` changes the
 `RDONLY`/`NOSUID`/`NOEXEC` policy bits the VFS enforces (with `AT_RECURSIVE`
-walking child mounts), and `move_mount` validates its arguments but reports
-`EOPNOTSUPP` for a real move because the flat VFS mount table has no
-detached-mount/mount-tree graft. `fsopen`/`fsconfig`/`fsmount` remain `ENOSYS`:
-there is no filesystem-context or superblock constructor.
+walking child mounts), and `open_tree_attr` applies the same atomic attribute
+set to a non-`CLONE` handle. `fsopen`/`fsconfig` name one of the block
+filesystem types, accept `source=` plus the three policy flags and validate a
+`FSCONFIG_CMD_CREATE` against the on-disk format; `fsmount` builds a real
+detached mount object and `move_mount` publishes it at an empty directory in
+the initial mount namespace. `open_tree(OPEN_TREE_CLONE)`, live-mount moves,
+bind mounts and mount-tree propagation remain `EOPNOTSUPP` because the flat
+VFS has no mount-tree object. See §12.1.
 
 x86-64-v4 startup: `enable_xsave` now enables XCR0 bits 5..7 (opmask,
 ZMM_Hi256, Hi16_ZMM) when CPUID leaf 0xD advertises the AVX-512 group and
@@ -1077,23 +1088,20 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 348 |
-| Numbers whose dispatch is `ENOSYS` | 38 |
-| Numbers referenced directly by a probe | 285 |
+| Numbers with a live dispatch arm | 357 |
+| Numbers whose dispatch is `ENOSYS` | 29 |
+| Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
-Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 15
+Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 14
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
 validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`free`,
 `landlock_create_ruleset`/`add_rule`/`restrict_self`, `memfd_secret`, `map_shadow_stack`,
-`lsm_get_self_attr`/`set_self_attr`/`list_modules`, `mseal`), and `quotactl`/`quotactl_fd` validate
-then return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow
-contract for every bounded call and is the authoritative per-call summary. `mseal` is the one
-classification that is a FerrumOS gap rather than a modelled Linux configuration: Linux 6.10+
-implements it unconditionally, while this VMA table has no seal bit and no seal checks. It stays
-`ENOSYS` so a caller is not told a range was sealed when it was not; the gap is recorded in §13.
+`lsm_get_self_attr`/`set_self_attr`/`list_modules`), and `quotactl`/`quotactl_fd` validate then
+return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
+for every bounded call and is the authoritative per-call summary.
 
-The 38 numbers whose dispatch is `ENOSYS`, grouped:
+The 29 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
@@ -1102,19 +1110,82 @@ The 38 numbers whose dispatch is `ENOSYS`, grouped:
 | Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
 | kexec (`CONFIG_KEXEC=n`) | `kexec_load`, `kexec_file_load` |
 | fanotify (`CONFIG_FANOTIFY=n`) | `fanotify_init`, `fanotify_mark` |
-| Filesystem-context constructor | `fsopen`, `fsconfig`, `fsmount` |
-| Linux 6.11–7.3 additions with no implementation | `uprobe`, `open_tree_attr`, `file_getattr`, `file_setattr`, `listns`, `rseq_slice_yield`, `fchroot` |
+| uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
 `EINVAL`/success. Five of them (`lookup_dcookie`, `epoll_ctl_old`/`epoll_wait_old`,
-`fanotify_init`/`fanotify_mark`) have an explicit dispatch arm that returns `ENOSYS`; the rest fall
-through the default. The six NUMA calls and the four mount-handle calls that used to be in this list
-are now live: the NUMA family is a single-node implementation (`set_mempolicy` stores a per-address-
-space mode, `get_mempolicy` returns it, node masks naming anything but node 0 are `EINVAL`,
-`move_pages` fills per-page `-ENOENT`/`-EINVAL` statuses, and the `CAP_SYS_NICE` gates are real),
-and `open_tree`/`fspick`/`mount_setattr` operate on generation-tagged mount handles while
-`move_mount` validates and returns `EOPNOTSUPP` for a real move. `tests/linux/numa_probe.c` and
-`tests/linux/mountapi_probe.c` exercise both.
+`fanotify_init`/`fanotify_mark`) have an explicit dispatch arm that returns `ENOSYS`; the other 24
+fall through the default. The six NUMA calls, the four mount-handle calls and the former
+filesystem-context/new-syscall block are now live: the NUMA family is a single-node
+implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node
+masks naming anything but node 0 are `EINVAL`, `move_pages` fills per-page
+`-ENOENT`/`-EINVAL` statuses, and the `CAP_SYS_NICE` gates are real); `open_tree`/`fspick`/
+`mount_setattr` operate on generation-tagged mount handles; `fsopen`/`fsconfig`/`fsmount`/
+`move_mount` implement the bounded context-to-detached-mount path; `mseal` has real per-VMA seal
+state; `openat2` has a component-tracking resolver; `listns`, `fchroot`, `rseq_slice_yield`,
+`file_getattr`/`file_setattr` and `open_tree_attr` are live. `tests/linux/numa_probe.c`,
+`tests/linux/mountapi_probe.c` and `tests/linux/syscall_next_probe.c` exercise them.
+
+### 12.1 syscall-next contract (2026-11-29)
+
+The Linux 6.x/7.x syscalls added in this milestone are not stubs. Their exact bounds:
+
+* **`openat2`** validates the 24-byte `open_how`, rejects unknown flag/resolve bits with `EINVAL`,
+  and uses a node-tracking resolver for `RESOLVE_NO_XDEV` (mount-id change → `EXDEV`),
+  `RESOLVE_NO_SYMLINKS` (any symlink component → `ELOOP`), `RESOLVE_BENEATH` (absolute path or
+  absolute symlink target or `..` past the dirfd → `EXDEV`) and `RESOLVE_IN_ROOT` (dirfd is the
+  root; absolute targets restart there and `..` clamps). `RESOLVE_NO_MAGICLINKS` rejects
+  `/proc/<pid>/{fd/N,exe,cwd,root}` with `ELOOP`; the procfs open path has no other magic links.
+  `RESOLVE_CACHED` is accepted as a hint because VFS metadata lookup is synchronous. Paths under
+  synthetic procfs/sysfs are still opened through the legacy path path when no component-tracking
+  flag is used; with a tracking flag they resolve through the VFS and synthetic files are not
+  addressable, an honest limitation rather than a silent success. `O_CREAT` creates through the
+  resolved parent node, not by re-resolving text.
+* **`mseal`** has one `sealed` bit per VMA. `flags != 0`, unaligned `addr`, zero `len` or overflow
+  is `EINVAL`; a hole is `ENOMEM`; an already-sealed VMA is `EPERM`. `mprotect`, `munmap`,
+  `mremap`, `MAP_FIXED` and `MADV_DONTNEED`/`FREE`/`REMOVE` check the bit first and return
+  `EPERM`; other advice is still allowed. `fork` copies the bit through the VMA table and `exec`
+  drops it with the old address space.
+* **`membarrier`** reports `QUERY=0x3ff` and implements `GLOBAL`, `GLOBAL_EXPEDITED`
+  (`FLAG_CPU` only for CPU 0), the registered private commands, and `GET_REGISTRATIONS`.
+  Registration is per address space (copied by `fork`, cleared by `exec`); an unregistered
+  `PRIVATE_EXPEDITED*` command is `EPERM`. Ring-3 execution is pinned to one CPU and x86 TSO
+  orders user memory, so the barrier is a real compiler/CPU fence with no cross-CPU IPI claim.
+* **`fsopen`/`fsconfig`/`fsmount`/`move_mount`** implement a bounded new-mount-API path:
+  a context names `ffs2`/`fat32`/`ext4`/`exfat`/`ntfs` (`CAP_SYS_ADMIN`, unknown type `ENODEV`);
+  `source=` and `ro`/`nosuid`/`noexec` are accepted; `FSCONFIG_CMD_CREATE`/`CREATE_EXCL`
+  validate the block volume, its detected format and that it is not already mounted, then move
+  the context to `CREATED`; `fsmount` creates a real detached mount object (one use,
+  `FSMOUNT_CLOEXEC`, `MS_RDONLY`/`MS_NOSUID`/`MS_NOEXEC`), and `move_mount` publishes it at an
+  empty directory in the initial mount namespace. Closing an unattached fsmount handle destroys
+  the object. `SET_BINARY`/`SET_PATH`/`SET_FD`/`RECONFIGURE` are `EOPNOTSUPP`; parameters after
+  CREATE are `EBUSY`. `open_tree(OPEN_TREE_CLONE)` and live-mount moves remain `EOPNOTSUPP`
+  because the flat VFS has no mount-tree object. `open_tree_attr` without `CLONE` applies the
+  same atomic `mount_attr` rules to the live mount; `CLONE` is `EOPNOTSUPP`.
+* **`file_getattr`/`file_setattr`** validate `FILE_ATTR_SIZE_VER0` (24 bytes), the two `AT_*`
+  flags, `AT_EMPTY_PATH` and path resolution. No VFS inode has immutable/append/project/extent
+  attributes: `file_getattr` reports a zeroed structure (an accurate report, not a capability
+  claim) and `file_setattr` accepts an all-zero request as a no-op but returns `EOPNOTSUPP` for
+  any non-zero attribute.
+* **`listns`** implements the 32-byte `ns_id_req` rules (size, spare words, type mask, owner and
+  cursor pagination) and enumerates live mount/UTS/PID/IPC records with stable kind-tagged IDs.
+  There is no user namespace, so any `user_ns_id` other than 0/`LISTNS_CURRENT_USER` is `EINVAL`;
+  non-root callers see only their current namespaces.
+* **`rseq_slice_yield`** returns 0: `rseq` is CPU-id registration only, no slice extension has
+  ever been granted. **`fchroot`** takes a live VFS directory fd, `flags == 0`, requires
+  `CAP_SYS_CHROOT`, and sets the same lexical per-process root as `chroot` without re-resolving
+  the pathname. It still shares `chroot`'s absolute-symlink escape and rename limitations.
+* **`membarrier`/`mseal` are not classified gaps any more.** The remaining no-op block is the
+  29 entries above (removed/config-out only).
+
+Evidence: `make test-syscall-next` on 2026-11-29 ran
+`tests/linux/syscall_next_test.py --mode both` with `QEMU_SLOTS=1`,
+`TEST_TMPDIR=/tmp/opencode/syscall-next` and `TMPDIR=/tmp/opencode/syscall-next`.
+Both BIOS and UEFI printed `SYSCALL-NEXT-OK`, `ENOSYS-OK` and
+`SYSCALL-NEXT-GATE-PASS`; `tests/linux/procsys_gate.py` also passed both
+firmware modes with the updated ENOSYS probe. The focused gate injects a
+64 MiB scratch FFS2 volume and discovers its device name (`ata0s`/`ata1s` on
+the PIIX path, `ahci1` on q35) instead of hardcoding one.
 
 Runtime evidence for that classification (2026-11-28): `strace -f` over the pinned Firefox 160.0.1
 bundle (headless `about:blank`), Node 22.14 (`worker_threads`, `os.cpus()`, file I/O), CPython 3.12
@@ -1122,19 +1193,19 @@ bundle (headless `about:blank`), Node 22.14 (`worker_threads`, `os.cpus()`, file
 from the missing/classed list above. The observed sets are the 100-call Firefox checklist plus
 `io_uring_setup`/`io_uring_enter` from Node; libuv's own feature probe requires
 `IORING_FEAT_RSRC_TAGS` and disables its ring when the kernel does not advertise it, so the bounded
-FerrumOS ring is a fallback, not an `ENOSYS` path. No staged runtime issued `fsopen`/`fsconfig`/
-`fsmount`, `fanotify_*`, `perf_event_open`, `bpf`, `userfaultfd`, `pkey_*`, `landlock_*`,
-`memfd_secret`, `mseal`, or the module/swap/kexec calls. They stay `ENOSYS` (or, for
-`map_shadow_stack`, `EOPNOTSUPP` where Linux reports it) so a future caller gets Linux's own answer
-instead of a fake success. Firefox does `access("/proc/self/ns/{net,user}")`; those files are absent
+FerrumOS ring is a fallback, not an `ENOSYS` path. No staged runtime issued `fanotify_*`,
+`perf_event_open`, `bpf`, `userfaultfd`, `pkey_*`, `landlock_*`, `memfd_secret`, the
+module/swap/kexec calls or the newly live `fsopen`/`fsconfig`/`fsmount`/`mseal`/`listns` calls;
+the latter are covered by `tests/linux/syscall_next_probe.c`, not by Firefox. Firefox does
+`access("/proc/self/ns/{net,user}")`; those files are absent
 exactly as on a Linux built with `CONFIG_NET_NS=n`/`CONFIG_USER_NS=n`, because FerrumOS has no such
 namespaces, so `ENOENT` is the correct result here too.
 
 Notable live calls with bounded contracts (all detailed in §3–§11): `clone` and `clone3` subsets,
 `waitid` subset, `ioctl` (driver-specific, no generic TTY range), `futex`/futex2, `madvise`,
 `mremap`, `mmap` (no `MAP_HUGETLB`/`MAP_SYNC`), `mlock` (modeled), `sched_*` (`SCHED_OTHER` only),
-`eventfd`/`timerfd`/`epoll` (fixed slots), `openat2` (resolve subset; `RESOLVE_CACHED` is an
-accepted hint), `memfd_create` (16 MiB), `fallocate` (no preallocation),
+`eventfd`/`timerfd`/`epoll` (fixed slots), `openat2` (all five component-tracking resolve flags;
+`RESOLVE_CACHED` is an accepted hint), `memfd_create` (16 MiB), `fallocate` (no preallocation),
 `sendfile`/`splice`/`tee`/`copy_file_range` (copy, not zero-copy), `process_vm_*` (1024 iovecs, 64
 MiB), `pidfd_*` (leader-only), `mount`/`umount2` (block sources, `MS_RDONLY`/`MS_NOSUID`/`MS_NOEXEC`),
 `unshare`/`setns` (mount/UTS/PID/IPC only), and the keyring/mqueue/SysV tables above.
@@ -1150,21 +1221,26 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 1. **VM/reclaim maturity.** No swap, no anonymous reclaim, no reverse map, no dirty-page
    eviction and no writeback daemon. The ELF loader reads the whole image eagerly and rejects
    anything over 8 MiB, so a large `libxul` cannot load yet. No `MAP_HUGEPAGE`/`MAP_SYNC`,
-   `MADV_HUGEPAGE`/`COLLAPSE`, `mseal`, `userfaultfd`, protection keys (`pkey_*`),
-   `memfd_secret`, `landlock` or CET shadow stacks (`map_shadow_stack`). See `MEMORY.md`.
+   `MADV_HUGEPAGE`/`COLLAPSE`, `userfaultfd`, protection keys (`pkey_*`), `memfd_secret`,
+   `landlock` or CET shadow stacks (`map_shadow_stack`). `mseal` now has real VMA seal state.
+   See `MEMORY.md`.
 2. **Sandbox and namespaces.** No user, network, cgroup or time namespace. No seccomp listener
    fd or user-notification delivery, no audit log, no LSM. Mount namespaces expose a private
-   alias tree that absolute symlinks can escape; `/proc/*/mounts` is not namespace-aware;
-   the mount-construction fd API has handles and `mount_setattr` but no detached clone or
-   mount-tree move (`open_tree(OPEN_TREE_CLONE)`/`move_mount` are `EOPNOTSUPP`,
-   `fsopen`/`fsconfig`/`fsmount` are `ENOSYS`); `pivot_root` is a bounded namespace-alias graft;
-   `chroot` is a lexical root with symlink and fd escapes (`fchroot` is `ENOSYS`), and `listns`/
-   `open_tree_attr` are also `ENOSYS`.
+   alias tree that absolute symlinks can escape; `/proc/*/mounts` is not namespace-aware.
+   The mount-construction fd API is bounded: `fsopen`/`fsconfig`/`fsmount` create a detached
+   object from a real block filesystem and `move_mount` publishes it at an empty directory in the
+   initial namespace; `open_tree(OPEN_TREE_CLONE)`, live-mount moves, bind mounts and mount-tree
+   propagation remain `EOPNOTSUPP`. `pivot_root` is a bounded namespace-alias graft; `chroot`
+   and the fd-based `fchroot` are lexical roots with absolute-symlink and rename limitations;
+   `listns` sees only the four implemented namespace records; `open_tree_attr` is live only
+   without `CLONE`.
 3. **Process model.** No full PID namespace (no init reaping/kill-on-init, no per-namespace
    `/proc`), no `PIDFD_THREAD`, no pidfd ioctls, no `clone3` `set_tid`/`cgroup`/non-`SIGCHLD`
    exit signals, no namespace flags through `clone`/`clone3`. `ptrace` is a bounded subset (no
-   seize, single-step, regsets, hardware breakpoints or fork/clone events), there is no
-   `perf_event_open`, and `rseq_slice_yield`/`file_getattr`/`file_setattr` are `ENOSYS`.
+   seize, single-step, regsets, hardware breakpoints or fork/clone events), and there is no
+   `perf_event_open`. `rseq_slice_yield` is live but always 0 because no time-slice extension is
+   granted. `file_getattr` reports no inode attributes (all zero) and `file_setattr` refuses any
+   non-zero attribute with `EOPNOTSUPP`.
 4. **Signals.** No `SA_RESTART`/restart blocks, partial `SA_ONSTACK`, no `SI_TIMER` or
    page-fault detail in `siginfo`, thread-directed sends share one process queue, and
    `sigaltstack` is stored but only partially used. `SECCOMP_RET_TRAP` now delivers the full
@@ -1201,10 +1277,11 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
    implemented; the serial console still starts as an unauthenticated root shell. Keyrings
    are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 31 no-arm `ENOSYS` numbers above exclude the 15 named stub arms
-    and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
-    semantic completeness. The partial arms are in §12; `ioctl` is a driver-specific subset
-    (console, PTY, evdev, DRM/KMS, audio), not a generic Linux ioctl range.
+10. **ABI surface.** The 24 no-arm `ENOSYS` numbers above exclude the five explicit `ENOSYS`
+    arms and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
+    semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
+    `ioctl` is a driver-specific subset (console, PTY, evdev, DRM/KMS, audio), not a generic
+    Linux ioctl range.
 
 ### 13.1 Machine-wide fixed tables
 

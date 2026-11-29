@@ -768,6 +768,11 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         print("  PASS PageDown returns to the live edge (indicator=live)")
 
         # Scrolled back, typing must snap forward so the user sees the echo.
+        # Re-focus the terminal body explicitly: the HMP wheel move does not
+        # change keyboard focus, and a loaded TCG guest can otherwise lose the
+        # PTY focus between the PageDown and the typed command.
+        click(s, fx + fw // 2, fy + fh // 2, sw, sh)
+        sleep(0.3)
         snap_wheel = len(s.serial.all)
         s.monitor.command("mouse_move 0 0 3")
         expect(s, b"DESKTOP-TERM-SCROLL view=", snap_wheel, 30)

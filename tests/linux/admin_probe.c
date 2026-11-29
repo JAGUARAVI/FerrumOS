@@ -1078,9 +1078,30 @@ static void test_unsupported(void) {
     expect_enosys("tuxcall", SYS_tuxcall, 0, 0, 0, 0, 0, 0);
     expect_enosys("security", SYS_security, 0, 0, 0, 0, 0, 0);
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsopen", SYS_fsopen, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsconfig", SYS_fsconfig, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsmount", SYS_fsmount, 0, 0, 0, 0, 0, 0);
+    /* The filesystem-context API is live but bounded: an unknown type is
+       ENODEV, a bad flag EINVAL, CREATE without source EINVAL and fsmount
+       before CREATE EBUSY. */
+    errno = 0;
+    CHECK(syscall(SYS_fsopen, "no-such-filesystem", 0) == -1 && errno == ENODEV,
+          "fsopen unknown type ENODEV");
+    errno = 0;
+    CHECK(syscall(SYS_fsopen, "ffs2", 2) == -1 && errno == EINVAL,
+          "fsopen bad flag EINVAL");
+    long fsfd = syscall(SYS_fsopen, "ffs2", 0);
+    CHECK(fsfd >= 0, "fsopen ffs2");
+    if (fsfd >= 0) {
+        errno = 0;
+        CHECK(syscall(SYS_fsconfig, (int)fsfd, 6 /* CREATE */, 0, 0, 0) == -1 &&
+                  errno == EINVAL,
+              "fsconfig CREATE without source EINVAL");
+        errno = 0;
+        CHECK(syscall(SYS_fsmount, (int)fsfd, 0, 0) == -1 && errno == EBUSY,
+              "fsmount before CREATE EBUSY");
+        close((int)fsfd);
+    }
+    errno = 0;
+    CHECK(syscall(SYS_fsconfig, -1, 6, 0, 0, 0) == -1 && errno == EINVAL,
+          "fsconfig bad fd EINVAL");
 
     errno = 0;
     CHECK(syscall(SYS_vhangup) == -1 && errno == ENXIO,

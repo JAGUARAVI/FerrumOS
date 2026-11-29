@@ -207,6 +207,14 @@ def main() -> int:
 
         if not skip_packages:
             out("== clear the base image's pre-staged DE payload")
+            # The native compositor needs the real XKB keymap, but the
+            # desktop package closure does not install /share/xkb/us.xkb.
+            # Preserve it in the heap-backed /tmp across the package
+            # transactions and put it back before the reboot.
+            r = cmd(s, "run /bin/cp /disk/share/xkb/us.xkb /tmp/us.xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not preserve the XKB keymap:\n"
+                           + r.decode(errors="replace")[-2000:])
             # The default image ships a pre-staged compositor/session and
             # session descriptors.  pkg refuses to overwrite untracked files,
             # so remove the paths the repository packages own; the package
@@ -267,6 +275,15 @@ def main() -> int:
             r = cmd(s, "run /disk/bin/pkg install ferrum-hyprland", 300)
             expect(r, b"pkg: installed ferrum-hyprland", "hyprland package")
             out("  PASS GNOME/Hyprland blocker packages install (descriptors only)")
+            out("== restore the real XKB keymap")
+            r = cmd(s, "run /bin/mkdir -p /disk/share/xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not create /disk/share/xkb:\n"
+                           + r.decode(errors="replace")[-2000:])
+            r = cmd(s, "run /bin/cp /tmp/us.xkb /disk/share/xkb/us.xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not restore the XKB keymap:\n"
+                           + r.decode(errors="replace")[-2000:])
             out("== reboot: packages must persist across a real boot")
             s.stop()
             s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")

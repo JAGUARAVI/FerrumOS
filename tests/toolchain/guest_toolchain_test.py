@@ -128,6 +128,25 @@ COMMANDS = [
     ("binutils-readelf",
      "linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello",
      ["Class:", "Type:", "Machine:"], 300),
+    ("gcc-version",
+     "linux /disk/bin/dash /disk/tc/wrap/gcc --version",
+     ["x86_64-pc-linux-gnu-gcc-13.3.0 (GCC) 13.3.0"], 300),
+    ("gcc-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 "
+     "-o /disk/tc/out/gcchello /disk/tc/src/hello.c",
+     ["gcc version 13.3.0", "GNU assembler", "ld.bfd"], 1200),
+    ("gcc-run",
+     "linux /disk/tc/out/gcchello",
+     ["C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42"],
+     300),
+    ("gcc-cxx-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread "
+     "-o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp",
+     [], 1500),
+    ("gcc-cxx-run",
+     "linux /disk/tc/out/gcccxx",
+     ["CXXTHREAD counter=5000 done=1 map=2 twice=42 "
+      "caught=cxx-thread-boom", "CXXTHREAD OK"], 600),
     ("python",
      "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py",
      ["PYTHON 3.12.3 ", "PYTHON-OK True", "PYTHON-TIME "], 600),
@@ -461,6 +480,8 @@ def host_checks(disk_img: str, work: str,
                       ("cprobe", "cprobe"),
                       ("cxxthreads", "cxxthreads"),
                       ("gnuhello", "gnuhello"),
+                      ("gcchello", "gcchello"),
+                      ("gcccxx", "gcccxx"),
                       ("native-hello", "native-hello"),
                       ("native-cxx", "native-cxx"),
                       ("native-threads", "native-threads"),
@@ -479,7 +500,8 @@ def host_checks(disk_img: str, work: str,
         if dis.returncode != 0 or "define" not in dis.stdout:
             raise Fail(f"guest llvm.bc is not valid LLVM bitcode:\n{dis.stderr}")
         checks.append("llvm.bc parses with host llvm-dis")
-    for name in ("cxx17", "rusthello", "cprobe", "cxxthreads", "gnuhello"):
+    for name in ("cxx17", "rusthello", "cprobe", "cxxthreads", "gnuhello",
+                 "gcchello", "gcccxx"):
         hdr = subprocess.run(["readelf", "-h", "-l", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -698,9 +720,10 @@ def main(argv: list[str]) -> int:
         if not a.keep:
             shutil.rmtree(work, ignore_errors=True)
     if passed:
-        print("TOOLCHAIN: PASS (C, C++17, LLVM IR, GNU binutils, Python, "
-              "Node and Rust compiled and run inside FerrumOS; native-ABI "
-              "C/C++/TLS/pthread images built and run on the OS itself)")
+        print("TOOLCHAIN: PASS (GCC C/C++, Clang C/C++17, LLVM IR, GNU "
+              "binutils, Python, Node and Rust compiled and run inside "
+              "FerrumOS; native-ABI C/C++/TLS/pthread images built and run "
+              "on the OS itself)")
         return 0
     print("TOOLCHAIN: FAIL")
     return 1

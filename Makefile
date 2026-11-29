@@ -572,13 +572,17 @@ TOOLCHAIN_IMAGE := $(BUILD)/toolchain-boot.img
 TOOLCHAIN_FS_IMAGE := $(BUILD)/toolchain-ffs2.img
 TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
 
-toolchain-image: $(HOSTFS_BIN) sdk-musl
-	@echo "== in-guest toolchain volumes (Clang/LLVM, Python, Node, Rust)"
+gcc-pie:
+	@echo "== host-PIE GCC 13.3.0 (cc1/cc1plus ET_DYN)"
+	@set -eu; tools/toolchain/build_gcc.sh
+
+toolchain-image: $(HOSTFS_BIN) sdk-musl gcc-pie
+	@echo "== in-guest toolchain volumes (GCC, Clang/LLVM, Python, Node, Rust)"
 	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
 	    --fs-out $(TOOLCHAIN_FS_IMAGE)
 
-test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
-	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG)"
+test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-pie
+	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG/KVM)"
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
 toolchain-pkg: $(HOSTFS_BIN)
@@ -647,6 +651,14 @@ test-linux: $(BIOS_IMG) ffs2-tools
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
+
+# Focused syscall-next gate: openat2 restrictions, mseal, membarrier,
+# fsopen/fsconfig/fsmount/move_mount, file_*attr, listns, fchroot,
+# open_tree_attr and the ENOSYS classification on BIOS and UEFI.
+test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== syscall-next semantics gate (BIOS + UEFI, Linux ABI)"
+	@set -eu; python3 tests/linux/syscall_matrix.py --check
+	@set -eu; python3 tests/linux/syscall_next_test.py
 
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
 # `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it

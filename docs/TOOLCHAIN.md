@@ -353,6 +353,7 @@ Linux ABI**, with no host compiler or host libc at run time:
 
 | Component | Version | Guest path |
 |---|---|---|
+| GCC C/C++ (host-PIE `cc1`/`cc1plus`) | 13.3.0 | `/disk/tc/gcc`, wrappers `/disk/tc/wrap/gcc`/`g++` |
 | Clang / LLVM / lld | 18.1.3 (Ubuntu 24.04, glibc 2.39) | `/disk/tc/bin`, `/disk/tc/lib/clang/18` |
 | glibc + libstdc++ 13 sysroot | glibc 2.39, GCC 13.3.0 | `/disk/tc/sysroot` |
 | GNU binutils (`as`/`ld.bfd`/`ar`/`objcopy`/...) | 2.42 | `/disk/tc/binutils/bin` |
@@ -376,13 +377,28 @@ interpreter.  A static Clang/`cc1` has >30 MiB of text and cannot fit the
 The C/C++ drivers therefore produce ordinary dynamic Linux ELF through the
 Linux ABI.
 
-The same window is why the distro GCC C/C++ front ends cannot run directly:
-Ubuntu 24.04's `cc1` is a 30.5 MiB non-PIE `ET_EXEC` whose `PT_LOAD`s span
+The distro GCC C/C++ front ends cannot run directly: Ubuntu 24.04's `cc1`
+is a 30.5 MiB non-PIE `ET_EXEC` whose `PT_LOAD`s span
 `0x400000..0x22e0000` (gcc-14: 34.4 MiB to `0x26c0000`, `cc1plus` 36.6 MiB
-to `0x28d0000`).  The kernel's Linux main-image window is `4..16 MiB`, so a
-`cc1` under that limit does not exist in any distro package.  A GCC built
-with `--enable-host-pie` would be a PIE and could live above 4 GiB like
-Clang; that build is not part of this volume and is not claimed.
+to `0x28d0000`), and the Linux main-image window is `4..16 MiB`.  The volume
+therefore carries **GCC 13.3.0 built from source with PIE host front ends**:
+`tools/toolchain/build_gcc.sh` configures with explicit build/host/target
+triples and flips GCC 13's generated `NO_PIE_CFLAGS`/`NO_PIE_FLAG` from
+`-fno-PIE`/`-no-pie` to `-fPIE`/`-pie` (GCC 13.3 predates
+`--enable-host-pie`).  The resulting `cc1` and `cc1plus` are `ET_DYN` and
+load in the high arena like Clang's libraries; the OS bases a PIE whose
+relative extent exceeds the 4..16 MiB window at 4 TiB and gives it a
+256 MiB `brk` headroom after its BSS (`docs/LINUX_ABI.md`), so the 38 MiB
+front ends do not need a widened low window.  The driver is configured for
+`/disk/tc/gcc`, so it finds its own `libexec` and `lib` trees, and the
+wrappers add the Ubuntu glibc/libstdc++ 13.3 sysroot and the GNU assembler
+and BFD linker.  `make gcc-pie` builds it; `stage_gcc` refuses to stage a
+front end that is not `ET_DYN`.  The build disables fixincludes (and removes
+a generated `include-fixed` tree when reusing an install): its `pthread.h`
+otherwise shadows the sysroot glibc header and makes libstdc++'s
+`PTHREAD_COND_INITIALIZER` fail in C++17 thread code.  The host tools are
+linked with `-z x86-64-v2` so a static libstdc++ input cannot make the ELF
+note claim AVX-512 support the baseline code does not use.
 
 The same volume also carries the **native-ABI** path: `ferrum-cc` and
 `ferrum-c++` run Clang inside the guest to compile C/C++ against the musl +
@@ -445,6 +461,14 @@ run /disk/tc/out/native-cxx
 linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \
     -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
 linux /disk/tc/out/gnuhello
+
+# GCC 13.3.0 with PIE cc1/cc1plus (high arena), GNU as/ld.
+linux /disk/bin/dash /disk/tc/wrap/gcc -O2 \
+    -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+linux /disk/tc/out/gcchello
+linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread \
+    -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+linux /disk/tc/out/gcccxx
 ```
 
 The wrappers are `#!/disk/bin/dash` scripts because the kernel's `linux`
@@ -459,6 +483,7 @@ Build the volumes (host-side staging only) and run the gate:
 
 ```sh
 make sdk-musl             # musl + libc++ native runtime (staged in the volume)
+make gcc-pie              # GCC 13.3.0 with ET_DYN cc1/cc1plus
 make toolchain-image      # tools/toolchain/build_image.py
 make test-toolchain       # tests/toolchain/guest_toolchain_test.py
 ```
@@ -468,13 +493,13 @@ a named missing file rather than staging an incomplete volume.
 
 `make test-toolchain` builds the three volumes if missing, boots the BIOS
 image, mounts the toolchain and Node volumes, compiles and runs C, C++17,
-pthreads/libm/dlopen, LLVM IR, GNU `as`+`ld.bfd`, Python, Node and Rust, and
-then reads the guest-produced `.bc` and ELF files back with `hostfs` for a
-host-side `llvm-dis`/`readelf` check.  The gate also builds a CPython C
-extension, a Node N-API addon, and native-ABI C/C++/pthread/TLS programs
-inside the guest and loads or runs each one.  Nothing on the host compiles a
-guest program.  Set `FERRUM_QEMU_ACCEL=kvm` on a host with `/dev/kvm`; the
-same test runs under TCG otherwise.
+pthreads/libm/dlopen, LLVM IR, GNU `as`+`ld.bfd`, GCC C and C++17, Python,
+Node and Rust, and then reads the guest-produced `.bc` and ELF files back
+with `hostfs` for a host-side `llvm-dis`/`readelf` check.  The gate also
+builds a CPython C extension, a Node N-API addon, and native-ABI
+C/C++/pthread/TLS programs inside the guest and loads or runs each one.
+Nothing on the host compiles a guest program.  Set `FERRUM_QEMU_ACCEL=kvm`
+on a host with `/dev/kvm`; the same test runs under TCG otherwise.
 
 ### Packaging
 
@@ -526,11 +551,11 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   FerrumOS `ET_EXEC`.  The `ferrum-cc`/`ferrum-c++` path produces static
   native `ET_EXEC` and runs them on the bare syscall ABI; neither path is a
   native port of LLVM itself.
-* This is **not GCC's `cc1`/`cc1plus`**.  Clang 18.1.3 is the C/C++ front
-  end; GNU binutils provides `as`/`ld.bfd` and the binary utilities.  The
-  distro GCC front ends are non-PIE main images larger than the 12 MiB
-  Linux window (see above), so they are not staged.  A host-PIE GCC build is
-  the smallest next step and is not claimed.
+* The GCC in this volume is **GCC 13.3.0 with PIE host front ends**, built
+  with `--disable-bootstrap`; it is not a distro `cc1`.  `cc1`/`cc1plus`
+  are `ET_DYN` and load in the high arena.  libstdc++/libgcc and the C++
+  headers come from the Ubuntu 13.3 sysroot; `libgfortran`, LTO/plugins,
+  sanitizers, `-m32` and the GCC testsuite are not built or claimed.
 * Rust targets `x86_64-unknown-linux-gnu`, not `x86_64-ferrum`; Rust `std`
   for the native ABI is a separate SDK workstream.
 * No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
