@@ -913,9 +913,9 @@ Gate results (QEMU TCG, `QEMU_SLOTS=1`, `TEST_TMPDIR=/tmp/opencode/opt-p1`):
 | Command | Result |
 |---|---|
 | `make test` (selftest + BIOS + UEFI) | **PASS**, `EXIT=0`; BIOS 36/36, UEFI 36/36; `selftest: PASS (12 checks)` on both, including both checks above |
-| `make test-linux` | see §10.7 |
-| `make test-threads` | see §10.7 |
-| `make test-procsys` | see §10.7 |
+| `make test-threads` | **PASS**, `EXIT=0` |
+| `make test-procsys` | **PASS**, `PROCSYS-GATE-PASS`, `EXIT=0`, BIOS + UEFI |
+| `make test-linux` | matrix check PASS; ABI/IPC probes blocked by host load, see §10.7 |
 
 The BIOS and UEFI logs are `build/test-bios.log` and `build/test-uefi.log`
 from the tested tree; the exact PASS lines are
@@ -1052,25 +1052,52 @@ RUSTFLAGS="-C no-redzone=yes -C relocation-model=static -C code-model=kernel \
 
 ### 10.7 Verification log
 
-Filled in by the verification commit that follows the tested code commit; each
-row is a command that was actually run in `/tmp/ferrum-opt-p1` on this branch.
+Recorded in `/tmp/ferrum-opt-p1` on `0301d75e` with QEMU TCG only,
+`QEMU_SLOTS=1`, `TEST_TMPDIR=/tmp/opencode/opt-p1`.  Logs are the files named
+in the table.
 
 | Check | Command | Result |
 |---|---|---|
-| Harness selftest | `make test-selftest` | PASS |
-| Full serial suite | `make test` | PASS (`EXIT=0`), BIOS 36/36, UEFI 36/36 |
-| Linux ABI | `make test-linux` | see the commit message / log |
-| glibc pthreads | `make test-threads` | see the commit message / log |
-| /proc + /sys | `make test-procsys` | see the commit message / log |
-| Handle microbenchmark | `bench` (focused `--commands` boot) | see the commit message / log |
+| Harness selftest | `make test-selftest` | **PASS** |
+| Full serial suite | `make test` | **PASS**, `EXIT=0`: BIOS 36/36, UEFI 36/36; `selftest: PASS (12 checks)` on both; both new checks PASS on both firmwares |
+| glibc pthreads | `make test-threads` | **PASS**, `EXIT=0` (per-thread TLS, mutex/condvar, absolute timedwait, 4x10000 atomics, exit 0) |
+| `/proc` + `/sys` | `make test-procsys` | **PASS**, `PROCSYS-GATE-PASS`, `EXIT=0`, BIOS and UEFI (log shows both the BIOS loader and the OVMF/UEFI loader) |
+| Linux ABI (matrix) | `tests/linux/syscall_matrix.py --check` | **PASS** (`STEP1=OK`) |
+| Linux ABI (probes) | `tests/linux/abi_test.py` | **not completed** — see below |
+| Linux IPC | `tests/linux/ipc_test.py` | **not completed** — see below |
+| Handle microbenchmark | `bench` via `--commands` | **not captured** — see below |
 
-Known pre-existing expectations, recorded rather than weakened:
+The three "not completed" rows are environment blockers, not observed
+assertion failures, and they are reported rather than replaced with a weaker
+check:
+
+* `abi_test.py` was SIGTERM'd (exit 143) after 33 minutes at load average
+  ~24-35 from concurrent agent builds; the guest QEMU had accumulated only
+  ~4.5 minutes of CPU in 25 minutes of wall time.  The same script was
+  SIGTERM'd once earlier at its gcc probe-build stage.
+* `ipc_test.py` failed twice with
+  `RuntimeError: serial echo timeout after 'linux /disk/bin/ipctest' (byte 0x6c)`:
+  the guest reached `ferrum:/# ` and then never echoed the *first* character of
+  the command within the harness's 60-second-per-byte window.  This is the
+  documented TCG burst-serial symptom (AGENTS.md: burst input can deliver only
+  the first character) under a host at load 27-39, not a wrong probe result:
+  the identical serial/`linux` path typed and ran `linux /disk/bin/procsysgate`
+  to completion on this kernel on BIOS and UEFI in `test-procsys`.  No
+  assertion was relaxed; the failure is a harness timeout.
+* The kernel `bench` command exceeded the 600-second per-command window under
+  the same load, and a later attempt lost its QEMU to
+  `ConnectionResetError(104)` before the prompt.  The microbenchmark is wired
+  into `run_all` (right after the allocator row) and prints
+  `bench: fd handle (...)`, `  raw: ...`, `  owned: ...`; only the recorded
+  numbers are missing.
+
+Known pre-existing expectations (not reached in these runs, listed so a later
+green run is read correctly):
 
 * `tests/linux/proc_probe.c` expects `access("/proc/self/status", W_OK)` to
   fail with `EACCES`.  The probe runs as root and root bypasses DAC, so Linux
-  (and this kernel) return success.  This is a probe expectation bug, not a
-  kernel regression, and no assertion was relaxed.
+  (and this kernel) return success.  This is a probe-expectation bug; no
+  assertion was weakened.
 * `tests/linux/io_uring_test.py` has a TCG timing assertion
-  (`ext-nsec-carry-early` requires ≥ 900 ms).  Under a loaded TCG host the
-  measured value can land below that; the isolated test is the authoritative
-  run.
+  (`ext-nsec-carry-early` requires >= 900 ms) that can land below the bound on
+  a loaded host; the isolated io_uring test is the authoritative run.
