@@ -1,0 +1,1189 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.05s
+== Linux x86_64 ABI test (static ET_EXEC + static glibc)
+syscall matrix is current (/tmp/ferrum-rust-research/tests/linux/syscall-matrix.tsv)
+/tmp/ferrum-rust-research/tests/linux/utime_probe.c: In function ‘main’:
+/tmp/ferrum-rust-research/tests/linux/utime_probe.c:274:20: warning: ‘utimensat’ reading 32 bytes from a region of size 0 [-Wstringop-overread]
+  274 |         } else if (utimensat(AT_FDCWD, tmp_path,
+      |                    ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  275 |                              (const struct timespec *)1, 0) != -1 ||
+      |                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/utime_probe.c:274:20: note: referencing argument 3 of type ‘const struct timespec[2]’
+In file included from /tmp/ferrum-rust-research/tests/linux/utime_probe.c:22:
+/usr/include/x86_64-linux-gnu/sys/stat.h:433:12: note: in a call to function ‘utimensat’
+  433 | extern int utimensat (int __fd, const char *__path,
+      |            ^~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c: In function ‘check_sysfs_extra.isra’:
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1274:64: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 235 [-Wformat-truncation=]
+ 1274 |             snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s", e->d_name);
+      |                                                                ^~
+In file included from /usr/include/stdio.h:980,
+                 from /tmp/ferrum-rust-research/tests/linux/procsys_gate.c:23:
+In function ‘snprintf’,
+    inlined from ‘check_sysfs_extra.isra’ at /tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1274:13:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 22 and 277 bytes into a destination of size 256
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c: In function ‘check_sysfs_extra.isra’:
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1289:68: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 235 [-Wformat-truncation=]
+ 1289 |                 snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor",
+      |                                                                    ^~
+In function ‘snprintf’,
+    inlined from ‘check_sysfs_extra.isra’ at /tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1289:17:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 31 and 286 bytes into a destination of size 256
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c: In function ‘check_sysfs_extra.isra’:
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1302:68: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 235 [-Wformat-truncation=]
+ 1302 |                 snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/speed",
+      |                                                                    ^~
+In function ‘snprintf’,
+    inlined from ‘check_sysfs_extra.isra’ at /tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1302:17:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 28 and 283 bytes into a destination of size 256
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c: In function ‘check_sysfs_extra.isra’:
+/tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1281:68: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 235 [-Wformat-truncation=]
+ 1281 |                 snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/bNumPorts",
+      |                                                                    ^~
+In function ‘snprintf’,
+    inlined from ‘check_sysfs_extra.isra’ at /tmp/ferrum-rust-research/tests/linux/procsys_gate.c:1281:17:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 32 and 287 bytes into a destination of size 256
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:56: warning: "SYS_uselib" redefined
+   56 | #define SYS_uselib 134
+      | 
+In file included from /usr/include/x86_64-linux-gnu/sys/syscall.h:29,
+                 from /tmp/ferrum-rust-research/tests/linux/enosys_probe.c:53:
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2503: note: this is the location of the previous definition
+ 2503 | # define SYS_uselib __NR_uselib
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:57: warning: "SYS_sysfs" redefined
+   57 | #define SYS_sysfs 139
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2363: note: this is the location of the previous definition
+ 2363 | # define SYS_sysfs __NR_sysfs
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:58: warning: "SYS__sysctl" redefined
+   58 | #define SYS__sysctl 156
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:31: note: this is the location of the previous definition
+   31 | # define SYS__sysctl __NR__sysctl
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:59: warning: "SYS_swapon" redefined
+   59 | #define SYS_swapon 167
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2311: note: this is the location of the previous definition
+ 2311 | # define SYS_swapon __NR_swapon
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:60: warning: "SYS_swapoff" redefined
+   60 | #define SYS_swapoff 168
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2307: note: this is the location of the previous definition
+ 2307 | # define SYS_swapoff __NR_swapoff
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:61: warning: "SYS_create_module" redefined
+   61 | #define SYS_create_module 174
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:255: note: this is the location of the previous definition
+  255 | # define SYS_create_module __NR_create_module
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:62: warning: "SYS_init_module" redefined
+   62 | #define SYS_init_module 175
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:727: note: this is the location of the previous definition
+  727 | # define SYS_init_module __NR_init_module
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:63: warning: "SYS_delete_module" redefined
+   63 | #define SYS_delete_module 176
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:259: note: this is the location of the previous definition
+  259 | # define SYS_delete_module __NR_delete_module
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:64: warning: "SYS_get_kernel_syms" redefined
+   64 | #define SYS_get_kernel_syms 177
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:527: note: this is the location of the previous definition
+  527 | # define SYS_get_kernel_syms __NR_get_kernel_syms
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:65: warning: "SYS_query_module" redefined
+   65 | #define SYS_query_module 178
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1755: note: this is the location of the previous definition
+ 1755 | # define SYS_query_module __NR_query_module
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:66: warning: "SYS_nfsservctl" redefined
+   66 | #define SYS_nfsservctl 180
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1095: note: this is the location of the previous definition
+ 1095 | # define SYS_nfsservctl __NR_nfsservctl
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:67: warning: "SYS_getpmsg" redefined
+   67 | #define SYS_getpmsg 181
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:631: note: this is the location of the previous definition
+  631 | # define SYS_getpmsg __NR_getpmsg
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:68: warning: "SYS_putpmsg" redefined
+   68 | #define SYS_putpmsg 182
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1739: note: this is the location of the previous definition
+ 1739 | # define SYS_putpmsg __NR_putpmsg
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:69: warning: "SYS_afs_syscall" redefined
+   69 | #define SYS_afs_syscall 183
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:67: note: this is the location of the previous definition
+   67 | # define SYS_afs_syscall __NR_afs_syscall
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:70: warning: "SYS_tuxcall" redefined
+   70 | #define SYS_tuxcall 184
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2459: note: this is the location of the previous definition
+ 2459 | # define SYS_tuxcall __NR_tuxcall
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:71: warning: "SYS_security" redefined
+   71 | #define SYS_security 185
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1983: note: this is the location of the previous definition
+ 1983 | # define SYS_security __NR_security
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:72: warning: "SYS_set_thread_area" redefined
+   72 | #define SYS_set_thread_area 205
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2047: note: this is the location of the previous definition
+ 2047 | # define SYS_set_thread_area __NR_set_thread_area
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:73: warning: "SYS_get_thread_area" redefined
+   73 | #define SYS_get_thread_area 211
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:539: note: this is the location of the previous definition
+  539 | # define SYS_get_thread_area __NR_get_thread_area
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:74: warning: "SYS_lookup_dcookie" redefined
+   74 | #define SYS_lookup_dcookie 212
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:887: note: this is the location of the previous definition
+  887 | # define SYS_lookup_dcookie __NR_lookup_dcookie
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:75: warning: "SYS_epoll_ctl_old" redefined
+   75 | #define SYS_epoll_ctl_old 214
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:291: note: this is the location of the previous definition
+  291 | # define SYS_epoll_ctl_old __NR_epoll_ctl_old
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:76: warning: "SYS_epoll_wait_old" redefined
+   76 | #define SYS_epoll_wait_old 215
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:307: note: this is the location of the previous definition
+  307 | # define SYS_epoll_wait_old __NR_epoll_wait_old
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:77: warning: "SYS_vserver" redefined
+   77 | #define SYS_vserver 236
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2563: note: this is the location of the previous definition
+ 2563 | # define SYS_vserver __NR_vserver
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:78: warning: "SYS_kexec_load" redefined
+   78 | #define SYS_kexec_load 246
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:823: note: this is the location of the previous definition
+  823 | # define SYS_kexec_load __NR_kexec_load
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:79: warning: "SYS_fanotify_init" redefined
+   79 | #define SYS_fanotify_init 300
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:363: note: this is the location of the previous definition
+  363 | # define SYS_fanotify_init __NR_fanotify_init
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:80: warning: "SYS_fanotify_mark" redefined
+   80 | #define SYS_fanotify_mark 301
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:367: note: this is the location of the previous definition
+  367 | # define SYS_fanotify_mark __NR_fanotify_mark
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:81: warning: "SYS_finit_module" redefined
+   81 | #define SYS_finit_module 313
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:415: note: this is the location of the previous definition
+  415 | # define SYS_finit_module __NR_finit_module
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:82: warning: "SYS_kexec_file_load" redefined
+   82 | #define SYS_kexec_file_load 320
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:819: note: this is the location of the previous definition
+  819 | # define SYS_kexec_file_load __NR_kexec_file_load
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:84: warning: "SYS_perf_event_open" redefined
+   84 | #define SYS_perf_event_open 298
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1619: note: this is the location of the previous definition
+ 1619 | # define SYS_perf_event_open __NR_perf_event_open
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:85: warning: "SYS_bpf" redefined
+   85 | #define SYS_bpf 321
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:123: note: this is the location of the previous definition
+  123 | # define SYS_bpf __NR_bpf
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:86: warning: "SYS_userfaultfd" redefined
+   86 | #define SYS_userfaultfd 323
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:2507: note: this is the location of the previous definition
+ 2507 | # define SYS_userfaultfd __NR_userfaultfd
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:87: warning: "SYS_pkey_mprotect" redefined
+   87 | #define SYS_pkey_mprotect 329
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1667: note: this is the location of the previous definition
+ 1667 | # define SYS_pkey_mprotect __NR_pkey_mprotect
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:88: warning: "SYS_pkey_alloc" redefined
+   88 | #define SYS_pkey_alloc 330
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1659: note: this is the location of the previous definition
+ 1659 | # define SYS_pkey_alloc __NR_pkey_alloc
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:89: warning: "SYS_pkey_free" redefined
+   89 | #define SYS_pkey_free 331
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:1663: note: this is the location of the previous definition
+ 1663 | # define SYS_pkey_free __NR_pkey_free
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:90: warning: "SYS_landlock_create_ruleset" redefined
+   90 | #define SYS_landlock_create_ruleset 444
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:839: note: this is the location of the previous definition
+  839 | # define SYS_landlock_create_ruleset __NR_landlock_create_ruleset
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:91: warning: "SYS_landlock_add_rule" redefined
+   91 | #define SYS_landlock_add_rule 445
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:835: note: this is the location of the previous definition
+  835 | # define SYS_landlock_add_rule __NR_landlock_add_rule
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:92: warning: "SYS_landlock_restrict_self" redefined
+   92 | #define SYS_landlock_restrict_self 446
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:843: note: this is the location of the previous definition
+  843 | # define SYS_landlock_restrict_self __NR_landlock_restrict_self
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:93: warning: "SYS_memfd_secret" redefined
+   93 | #define SYS_memfd_secret 447
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:931: note: this is the location of the previous definition
+  931 | # define SYS_memfd_secret __NR_memfd_secret
+      | 
+/tmp/ferrum-rust-research/tests/linux/enosys_probe.c:94: warning: "SYS_map_shadow_stack" redefined
+   94 | #define SYS_map_shadow_stack 453
+      | 
+/usr/include/x86_64-linux-gnu/bits/syscall.h:915: note: this is the location of the previous definition
+  915 | # define SYS_map_shadow_stack __NR_map_shadow_stack
+      | 
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c: In function ‘test_sigsuspend_pause’:
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:268:9: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  268 |         write(pfd[1], &c, 1);
+      |         ^~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:297:9: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  297 |         write(pfd[1], &c, 1);
+      |         ^~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c: In function ‘test_tkill’:
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:338:9: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  338 |         write(pfd[1], &c, 1);
+      |         ^~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c: In function ‘test_ptrace’:
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:493:13: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  493 |             write(pfd[1], &c, 1);
+      |             ^~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c: In function ‘test_futex2’:
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:864:13: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  864 |             write(pfd[1], &c, 1);
+      |             ^~~~~~~~~~~~~~~~~~~~
+/tmp/ferrum-rust-research/tests/linux/procabi_probe.c:867:13: warning: ignoring return value of ‘write’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+  867 |             write(pfd[1], &r, sizeof(r));
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
+  paging: low identity map 0..8 GiB, pml4=0x1caa000
+frame: dense DB 262112 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 942 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 942 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.534 GHz
+  usb: no xHCI controller
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 138 nodes, /tmp writable
+  initrd: 10616528 bytes from 3545222 embedded (LZ4, crc32c 0x1f7cc3ec)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: e1000 at PCI 00:03.0 mac 52:54:00:12:34:56 link up
+  net: eth0 e1000 mac 52:54:00:12:34:56 link up
+  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net, eth0)
+  net: ipv6 link-local=fe80::5054:ff:fe12:3456 router=fe80::2 global=fec0::5054:ff:fe12:3456 slaac=yes
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  ata0m: bus-master DMA enabled (BAR 0xc040, 64 KiB bounce, LBA48)
+  ata0s: bus-master DMA enabled (BAR 0xc040, 64 KiB bounce, LBA48)
+  ata1m: bus-master DMA enabled (BAR 0xc048, 64 KiB bounce, LBA48)
+  ata1s: bus-master DMA enabled (BAR 0xc048, 64 KiB bounce, LBA48)
+  ata0m: first DMA read ok (lba=0, 1 sectors)
+  ata0s: first DMA read ok (lba=0, 1 sectors)
+  ata1m: first DMA read ok (lba=0, 1 sectors)
+  ata1s: first DMA read ok (lba=0, 1 sectors)
+  disk: FerrumFS2 mounted at /disk (384 MiB, 85669 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 2720 ms
+
+
+  net: settings net.mode=dhcp (defaults) - bounded boot DHCP
+  net: boot DHCP (bounded 3000 ms)
+  net: boot DHCP-OK ip 10.0.2.15
+  net: boot DHCP gw 10.0.2.2
+  net: boot DHCP dns 10.0.2.3
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=11
+linux: build_stack exit sp=0x7fffff9e2d50
+linux: pid 3 started (linux-hello)
+FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000
+fixture: write/exit syscall path complete
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffdfabad30
+linux: pid 3 started (/disk/bin/hello-glibc)
+FerrumOS: hello from a static glibc Linux binary
+pid=3 uid=0
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffdfd4ed30
+linux: pid 3 started (/disk/bin/glibcmodern)
+GLIBC-MODERN-OK static
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffdd59fd30
+linux: pid 3 started (/disk/bin/avx512probe)
+AVX512-SKIP no avx512f
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7fffca542d30
+linux: pid 3 started (/disk/bin/argexec-probe)
+linux: build_stack enter argc=2 envc=1 argv0_len=23
+linux: build_stack exit sp=0x7fffd6f5ed10
+ARGEXEC-OK 8191
+linux: pid 3 exited (42)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffffc89ece0
+linux-dyn: pid 3 started (/disk/bin/hello-dyn)
+FerrumOS: hello from a static glibc Linux binary
+pid=3 uid=0
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7fffdfb39ce0
+linux-dyn: pid 3 started (/disk/bin/hello-pie)
+FerrumOS: hello from a static glibc Linux binary
+pid=3 uid=0
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7fffc1613ce0
+linux: pid 3 started (/disk/bin/brk-probe)
+BRK-PROBE old=0x41e000
+BRK-OK old=0x41e000 grew=0x41e000
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7fffcc300ce0
+linux-dyn: pid 3 started (/disk/bin/high-mmap)
+HIGH-ANON-OK 0x7efee95d7000 2088960
+HIGH-FILE-OK 0x7efee93d7000 213085058
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=17
+linux: build_stack exit sp=0x7fffcc052d40
+linux: pid 3 started (/disk/bin/mmprobe)
+MINCORE-OK 0x7eff6e35e000
+MLOCK-OK
+MADV-OK
+MREMAP-GROW-OK 0x7eff6e356000 0x7eff6e356000
+MREMAP-SHRINK-OK 0x7eff6e356000
+MREMAP-MOVE-OK 0x7eff6e34a000
+FILE-MREMAP-OK 0x7eff6e348000
+MM-PROBE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffe1bf2d30
+linux: pid 3 started (/disk/bin/demand-mmap)
+DEMAND-LAZY-OK drop=0
+DEMAND-MINCORE-OK
+DEMAND-ZERO-OK used=16822272
+DEMAND-PROT-OK
+DEMAND-MREMAP-OK
+DEMAND-MADV-OK
+DEMAND-MAPS-OK
+DEMAND-FREE before=961724416 after=961679360
+DEMAND-MMAP-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=24
+linux: build_stack exit sp=0x7fffe2b34ce0
+linux: pid 3 started (/disk/bin/mprotect-probe)
+MPROTECT-RW-OK 0x5a
+MPROTECT-SEGV-OK store-to-read-only-faulted
+MPROTECT-MAPS-OK r--p
+linux: mprotect FAIL addr=0x7efee16fa000 len=0x4000 prot=1 -> -12
+MPROTECT-ENOMEM-OK hole
+linux: mprotect FAIL addr=0x7efee16f6000 len=0x3000 prot=1 -> -12
+MPROTECT-ENOMEM-MID-OK hole
+MPROTECT-EXEC-OK ret=42
+MPROTECT-MAPS-EXEC-OK r-xp
+MPROTECT-NX-OK exec-after-drop-faulted
+MPROTECT-REMOVE-ANON-OK errno=22
+  ata0m: first DMA write ok (lba=397312, 8 sectors)
+MPROTECT-REMOVE-HOLE-OK errno=12
+MPROTECT-REMOVE-UNMAPPED-OK errno=12
+MPROTECT-REMOVE-PRIVATE-OK errno=13
+MPROTECT-REMOVE-SHARED-ANON-OK r=-1 errno=22
+MPROTECT-REMOVE-RSS-OK 784 -> 783
+MPROTECT-REMOVE-OK
+MPROTECT-REMOVE-FILE-OK zeroed
+MPROTECT-REMOVE-SIZE-OK size=32768
+MPROTECT-REMOVE-UNALIGNED-OK size=12425
+MPROTECT-DONTNEED-OK rss 793 -> 785
+MPROTECT-RSS before=784 after=785
+MPROTECT RESULT PASS
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffdc004d40
+linux: pid 3 started (/disk/bin/cow-fork)
+COW-WRITE-OK during=944123904 used=8617984
+COW-EXIT-FREE-OK before=952741888 after=952680448
+COW-MEMFD-SHARED-OK
+COW-ANON-SHARED-OK
+COW-LAZY-FORK-OK drop=172032
+COW-CYCLES-OK before=950575104 after=950575104 leak=0
+COW-FORK-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffc635ad40
+linux: pid 3 started (/disk/bin/vma-fork)
+VMA-PROBE start NMAP=6000 NREG=600 CYCLES=12
+VMA-MAPS-OK base=8 full=7208 entries=7200
+VMA-COW-OK entries=7208 free_kb=881984
+VMA-UNMAP-OK maps=8
+VMA-CYCLES-OK cycles=12 entries=7208 free_kb=881984
+VMA-LEAK-OK final_maps=8 free_kb=910784 base_free_kb=937752
+VMA-FORK-OK
+linux: pid 3 exited (0)
+ferrum:/# mount: ata0s on /mnt/pc (ferrumfs2, rw)
+ferrum:/# linux: build_stack enter argc=3 envc=0 argv0_len=25
+linux: build_stack exit sp=0x7fffd1a75d10
+linux: pid 3 started (/disk/bin/pagecache-probe)
+  ata0s: first DMA write ok (lba=262144, 8 sectors)
+PC-CAPACITY-OK capacity=32751 totalram_pages=262015 min=8192 max=49152
+PC-LAZY-OK map_drop=0 touch_drop=36864 cache_pages=2421 capacity=32751
+PC-MINCORE-OK
+PC-SHARE-OK drop=0 hits_delta=2
+PC-COW-OK drop=8192
+PC-DONTNEED-OK
+PC-EOF-OK
+PC-FORK-OK before=954703872 after=954703872 delta=0
+PC-TRUNC-OK resident_before=3476 resident_after=3460
+PC-SHARED-WRITE-OK writebacks=5 dirty=0
+PC-EVICT-OK resident=32751 capacity=32751 evictions=7540 evict_len=150925312 free_before=954691584 free_after=834650112
+PC-RELOAD-OK misses_delta=4
+PC-PMM start=958951424 final=968798208
+PC-PHASE1-OK
+linux: pid 3 exited (0)
+ferrum:/# umount: /mnt/pc detached
+ferrum:/# mount: ata0s on /mnt/pc (ferrumfs2, rw)
+ferrum:/# linux: build_stack enter argc=3 envc=0 argv0_len=25
+linux: build_stack exit sp=0x7ffffd8d0d10
+linux: pid 3 started (/disk/bin/pagecache-probe)
+PC-STALE-OK first=P resident=231
+PC-PHASE2-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffc1161d30
+linux: pid 3 started (/disk/bin/pidfdprobe)
+PIDFD-SELF-OK
+PIDFD-REUSE-OK reused=1
+PIDFD-SIGINFO-OK
+PIDFD-PERM-OK errno=1
+PIDFD-TERM-OK child=4 code=2 status=15
+PIDFD-KILL-OK child=4 code=2 status=9
+PIDFD-CLONE3-OK child=4 code=2 status=15
+PIDFD-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffff5cc2ce0
+linux-dyn: pid 3 started (/disk/bin/timeprobe)
+TIME t=1795962965 realtime=1795962965.386000000 gettimeofday=1795962965.387000 mono=205.527000000 delta_ns=254000000
+TIME-OK
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=17
+linux: build_stack exit sp=0x7fffeb21ccf0
+linux-dyn: pid 3 started (/disk/bin/atprobe)
+DIR-OK entries=11
+AT-OK
+RENAME2-OK noreplace=EEXIST
+RENAME2-OK noreplace-free
+RENAME2-OK exchange-swapped
+RENAME2-OK exchange-missing=ENOENT
+RENAME2-OK whiteout=EOPNOTSUPP
+RENAME2-OK unknown-flag=EINVAL
+PRCTL-OK name=atprobe
+PDEATHSIG-OK roundtrip=15
+PDEATHSIG-OK sigkill=EINVAL
+PDEATHSIG-OK delivered-on-parent-exit
+RUSAGE-OK maxrss=3000 minflt=82 majflt=0 nvcsw=1 nivcsw=40
+RUSAGE-CPU utime=0.135000 stime=0.336000
+WAIT4-RUSAGE-OK cpu_us=45000 maxrss=3000
+RUSAGE-FAULTS minflt_delta=65 majflt_delta=0
+RUSAGE-SWITCHES nvcsw_delta=2 nivcsw=41
+RUSAGE-CHILDREN-OK cutime=0 cstime=0
+SYSINFO-OK uptime=208 totalram=1073213440 procs=5 mem_unit=1
+SYSINFO-LOADS-LIVE a=137344 b=74816 c=30592
+SYSINFO-LOADS-OK a=121792 b=69760 c=28416
+AT-PROBE-OK
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=22
+linux: build_stack exit sp=0x7fffe5097ce0
+linux-dyn: pid 3 started (/disk/bin/proctabprobe)
+PROCTAB-OK io wchar=0->4096 syscw=0->1
+PROCTAB-OK wchan=running
+PROCTAB-OK status peak=4576 hwm=2968 rss=2968 anon=2464
+PROCTAB-OK uptime up=216.74 idle=13.32
+PROCTAB-PROBE-OK
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffd1ee6ce0
+linux-dyn: pid 3 started (/disk/bin/statxprobe)
+STATX-OK size=785456 mode=100775 mask=17ff
+STATX-EMPTY-OK ino=77 size=785456
+STATX-EMPTY-PROBE-OK
+CPU-OK cpu=0 node=0
+MEMBARRIER-QUERY=1023
+AFFINITY-OK
+STATX-PROBE-OK
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=21
+linux: build_stack exit sp=0x7fffc2910ce0
+linux-dyn: pid 3 started (/disk/bin/selectprobe)
+POLL-BIG-OK 1100 descriptors
+SELECT-OK
+linux-dyn: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffc8915d30
+linux: pid 3 started (/disk/bin/inotifyprobe)
+INOTIFY-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffcb2c3d40
+linux: pid 3 started (/disk/bin/cwdprobe)
+CWD-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffc7749d40
+linux: pid 3 started (/disk/bin/lockprobe)
+LOCK-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffe3ebed30
+linux: pid 3 started (/disk/bin/pwriteprobe)
+PWRITE-OK all positioned-write checks passed
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffc836bd30
+linux: pid 3 started (/disk/bin/statfsprobe)
+STATFS / type=0x1021994 bsize=4096 blocks=1024 free=847 files=1024
+STATFS /disk type=0x46465332 bsize=4096 blocks=98304 free=85668 files=0
+STATFS /tmp type=0x1021994 bsize=4096 blocks=1024 free=847 files=1024
+STATFS-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffea20ad30
+linux: pid 3 started (/disk/bin/randomprobe)
+RANDOM-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffde3c0d30
+linux: pid 3 started (/disk/bin/unlinkopen)
+UNLINK-OPEN-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffd1c99d40
+linux: pid 3 started (/disk/bin/permprobe)
+ffs2: write operation failed: Invalid
+  ata1m: first DMA write ok (lba=128, 8 sectors)
+PERM-PROBE start uid=0 gid=0
+PERM-OK uid=0 euid=0 gid=0 egid=0 checks=68
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffc8b12d40
+linux: pid 3 started (/disk/bin/linkprobe)
+linux: build_stack enter argc=1 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffdcd84d40
+FerrumOS: hello from a static glibc Linux binary
+pid=4 uid=0
+LINK-PROBE start
+LINK-DISK-OK
+LINK-TMP-OK
+LINK-PROBE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=17
+linux: build_stack exit sp=0x7fffeaad8d40
+linux: pid 3 started (/disk/bin/fdtable)
+FD-TABLE start pid=3
+FD-OPEN-OK 200 first=3 last=202
+FD-FD10-OK
+FD-OPEN-CLOEXEC-OK
+FD-DUP-OK d0=10 d2=500 d3=600 d4=700 d5=800
+FD-CLOSE-RANGE-OK
+FD-CLOEXEC-RANGE-OK
+FD-EMFILE-OK opened=61 errno=24
+FD-RLIMIT-OK soft=1024 hard=65536
+FD-THREAD-OK fd=3
+FD-BENCH getpid=7000 openclose=45500 dupclose=42500 ns/op
+FD-TABLE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffddc25d30
+linux: pid 4 started (/disk/bin/modernprobe)
+MODERN-PROBE start
+CLONE3-PIDFD-OK
+SIGNALFD-OK
+OPENAT2-OK
+CLONE3-OK
+PIDFD-GETFD-OK
+EPOLL-OK
+MODERN-OK
+linux: pid 4 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffccae0d30
+linux: pid 3 started (/disk/bin/seccompprobe)
+SECCOMP-PROBE start
+SECCOMP-NNP-REQUIRED-OK
+SECCOMP-FLAGS-OK
+SECCOMP-NNP-INHERIT-OK
+SECCOMP-STRICT-KILL-OK
+SECCOMP-STRICT-ALLOWED-OK
+SECCOMP-ACTION-OK
+SECCOMP-NOTIF-SIZES-OK
+SECCOMP-FILTER-INVALID-OK
+SECCOMP-FILTER-ERRNO-OK
+SECCOMP-FILTER-ERRNO-OK
+SECCOMP-FILTER-ARG-OK
+SECCOMP-FILTER-ARG-OK
+SECCOMP-FILTER-ARCH-OK
+SECCOMP-FILTER-ARCH-OK
+SECCOMP-FILTER-KILL-OK
+SECCOMP-FILTER-TRAP-OK
+SECCOMP-FILTER-TRAP-OK
+SECCOMP-FILTER-TRAP-PAYLOAD-OK
+SECCOMP-FILTER-INHERIT-OK
+SECCOMP-FILTER-INHERIT-OK
+linux: build_stack enter argc=2 envc=0 argv0_len=12
+linux: build_stack exit sp=0x7ffffc338d30
+SECCOMP-FILTER-EXEC-OK
+SECCOMP-FILTER-STACK-OK
+SECCOMP-FILTER-STACK-OK
+SECCOMP-FILTER-COW-OK
+SECCOMP-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7ffff3fdbd30
+linux: pid 3 started (/disk/bin/sigsysprobe)
+SECCOMP-SIGSYS-INFO-OK
+SECCOMP-SIGSYS-EMULATE-OK
+SECCOMP-SIGSYS-BLOCKED-FATAL-OK
+SECCOMP-SIGSYS-SIBLING-BLOCK-OK
+SECCOMP-SIGSYS-IGNORED-FATAL-OK
+SECCOMP-SIGSYS-REPEAT-OK
+SECCOMP-SIGSYS-ZERODATA-OK
+SECCOMP-SIGSYS-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffe7c52d30
+linux: pid 3 started (/disk/bin/sigmaskprobe)
+SIGMASK-PROBE start
+SIGMASK-CONTROL-OK
+SIGMASK-THREAD-BLOCK-OK
+SIGMASK-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffffa1aed40
+linux: pid 3 started (/disk/bin/secprobe)
+SEC-FSUID-OK
+linux: build_stack enter argc=2 envc=0 argv0_len=8
+linux: build_stack exit sp=0x7ffff5e10d30
+SEC-CAP-EXEC-CHILD-OK
+SEC-CAP-EXEC-OK
+SEC-CAP-OK
+SEC-KEY-OK
+SEC-KEY-QUOTA-OK
+linux: mprotect FAIL addr=0x7eff14ec4000 len=0x1000 prot=1 -> -1
+SEC-ABSENT-OK
+SEC-SECCOMP-OK
+SEC-PROBE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffd00a6d30
+linux: pid 4 started (/disk/bin/timerprobe)
+TIMER-PROBE start
+TIMER-INVALID-OK
+TIMER-ONE-SHOT-OK
+TIMER-INTERVAL-OK
+TIMER-ABSOLUTE-OK
+TIMER-NONE-OK
+TIMER-OVERRUN-OK
+TIMER-FORK-OK
+linux: build_stack enter argc=3 envc=0 argv0_len=10
+linux: build_stack exit sp=0x7fffc98a5d30
+TIMER-EXEC-OK
+TIMER-BOUNDED-OK
+TIMER-OK
+linux: pid 4 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffeaecdd30
+linux: pid 3 started (/disk/bin/adminprobe)
+ADMIN-PROBE start
+ADMIN-ITIMER-OK
+ADMIN-TIMES-OK
+ADMIN-CLOCK-OK
+ADMIN-SCHED-OK
+ADMIN-SYSLOG-OK
+ADMIN-QUOTA-OK
+ADMIN-REBOOT-ERRNO-OK
+ADMIN-CHROOT-OK
+ADMIN-IOPRIO-OK
+ADMIN-LIVE-OK
+ADMIN-NUMA-MOUNT-OK
+ADMIN-UNSUPPORTED-OK
+ADMIN-MOUNTINFO-OK
+ADMIN-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffd4a67d40
+linux: pid 3 started (/disk/bin/procprobe)
+linux: build_stack enter argc=4 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffff904acc0
+PROC-STATUS-OK pid=3 tgid=3 ppid=1 threads=1 vmsize_kb=3056 vmrss_kb=3056 fdsize=4
+PROC-STAT-OK pid=3 comm=procprobe state=R ppid=1
+PROC-STATM-OK size=764 resident=764
+PROC-CMDLINE-OK argc=4 bytes=72
+PROC-CMDLINE-ARGV-OK a b spaces
+PROC-CMDLINE-CHUNKED-OK bytes=72 chunk=8
+PROC-ENVIRON-OK entries=1 bytes=41
+PROC-ENVIRON-CHUNKED-OK bytes=41 chunk=8
+PROC-CMDLINE-INHERIT-OK bytes=72
+PROC-CMDLINE-NOEXEC-OK bytes=0
+PROC-MAPS-OK bytes=369
+PROC-MEMINFO-OK total_kb=1048060 free_kb=924780 avail_kb=943196 cached_kb=18416
+PROC-CPUINFO-OK bytes=585
+PROC-VERSION-OK Linux version 6.1.0-ferrum (ferrum@ferrum) (rustc) #1 SMP PREEMPT FerrumOS
+PROC-UPTIME-OK up=260.15 idle=24.69
+PROC-LOADAVG-OK a=2.23 b=1.33 c=0.56 run=4 total=5 last=5
+PROC-STAT-SYSTEM-OK user=5863 system=4433 idle=2469 btime=1795963017
+PROC-MOUNTS-OK bytes=110
+PROC-LIMITS-OK nofile_soft=1024 nofile_hard=65536 stack=2097152
+PROC-1-STATUS-OK pid=1
+PROC-FAIL access-write: errno=0 want EACCES
+PROC-SHORT-READ-OK
+PROC-LSEEK-OK
+PROC-STAT-META-OK
+PROC-FD-DIR-OK count=7 target_fd=3
+PROC-READLINK-EXE-OK /disk/bin/procprobe
+PROC-READLINK-FD-OK /tmp/proc-fd-target
+PROC-OPEN-THROUGH-OK
+PROC-ENOENT-OK
+PROC-NET-DEV-OK bytes=280
+PROC-NET-ROUTE-OK bytes=171
+PROC-NET-ARP-OK bytes=79
+PROC-NET-TCP-OK bytes=97
+PROC-NET-IFINET6-OK bytes=108
+PROC-NET-UDP-OK bytes=115
+PROC-NET-UDP6-OK bytes=115
+PROC-NET-UNIX-OK bytes=56
+PROC-PARTITIONS-OK bytes=191
+PROC-DISKSTATS-OK bytes=272 reads=17833 sectors_read=162307
+PROC-SYS-HOSTNAME-OK ferrum
+PROC-SYS-OSTYPE-OK ostype=Linux osrelease=6.1.0-ferrumPROC-SYS-pid_max-OK 320
+PROC-SYS-threads-max-OK 320
+PROC-SYS-file-max-OK 65536
+PROC-SYS-overcommit_memory-OK 0
+PROC-SYS-BOOTID-OK 40696a53-edc7-e480-4c22-767224569e1c
+PROC-FAILURES 1
+linux: pid 3 exited (1)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffd2fe4d30
+linux: pid 3 started (/disk/bin/sysfsprobe)
+SYSFS-OSRELEASE-OK 6.1.0-ferrum
+SYSFS-DIRS-OK root_entries=9
+SYSFS-NET-OK lo ifindex=2 mtu=65536
+SYSFS-NET-ETH-OK addr=52:54:00:12:34:56
+SYSFS-NET-STATS-OK lo rx_bytes 0 -> 401 entries=9
+SYSFS-BLOCK-OK name=ata0m dev=240:0 size512=1048576 ro=0
+SYSFS-BLOCK-OK name=ata0s dev=240:1 size512=1048576 ro=0
+SYSFS-BLOCK-OK name=ata1m dev=240:2 size512=131072 ro=0
+SYSFS-BLOCK-OK name=ata1s dev=240:3 size512=131072 ro=0
+SYSFS-CHAR-OK count=10
+SYSFS-DRM-SKIP no DRM card0
+SYSFS-ERRORS-OK
+SYSFS-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffe39d5d30
+linux: pid 3 started (/disk/bin/procsysgate)
+PROCSYS-DIRS-OK pid=3 tid=3
+PROCSYS-STATUS-OK pid=3 rss=3072 hwm=3072 data=168 stk=2048 pte=52
+PROCSYS-STAT-OK pid=3 comm=/disk/bin/procsysgate state=R threads=1 start=26420 vsize=3145728 rss=768
+PROCSYS-COMM-OK comm=/disk/bin/procsysgate
+PROCSYS-MAPS-OK lines=9
+PROCSYS-SMAPS-OK rss_sum=3076 vmrss=3080
+PROCSYS-LIMITS-OK rows=16
+PROCSYS-FDINFO-OK pos=0 flags=0 ino=4850181442090565632
+PROCSYS-MOUNTINFO-OK rootdev=0:0
+PROCSYS-CGROUP-NS-OK
+PROCSYS-MEMINFO-OK total=1048060 free=921700 avail=941992
+PROCSYS-PROCSTAT-OK intr=133244 ctxt=28681 btime=1795963017 processes=183 running=5
+PROCSYS-MISC-OK uptime=264.67 load=2.13
+PROCSYS-BLOCK-OK dev=ata0m size512=1048576 blocks_kb=524288
+PROCSYS-SYSCACHE-SKIP
+PROCSYS-SYSCPU-OK online=0 kernel_max=15
+
+PROCSYS-SYSPCI-OK dev=0000:00:00.0 vendor=8086 device=1237 class=060000
+PROCSYS-SYSFS-OK osrelease=6.1.0-ferrum
+PROCSYS-TASKEXTRA-OK child=4
+PROCSYS-IRQ-OK sum=133326
+PROCSYS-SYSCTL-OK files=42
+PROCSYS-SYSSOUND-SKIP
+PROCSYS-SYSUSB-SKIP
+PROCSYS-SYSEXTRA-OK
+PROCSYS-SYSINPUT-OK name=FerrumOS PS/2 Keyboard
+PROCSYS-TASKFILES-OK
+PROCSYS-NEGATIVE-OK
+PROCSYS-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7ffff1b5ad30
+linux: pid 3 started (/disk/bin/abi-gap-probe)
+GAP-RSEQ-OK
+GAP-EPOLL-PWAIT2-OK
+GAP-FACCESSAT2-OK
+GAP-FCHMODAT2-OK
+GAP-SCHED-OK
+PRIO-NICE low raw=40 glibc=-20
+GAP-PRIORITY-OK
+GAP-SENDMMSG-OK
+GAP-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffc3a75d30
+linux: pid 4 started (/disk/bin/numa-probe)
+NUMA-OK
+linux: pid 4 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=24
+linux: build_stack exit sp=0x7fffdab7ad30
+linux: pid 3 started (/disk/bin/mountapi-probe)
+MOUNTAPI-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffc3a65d30
+linux: pid 3 started (/disk/bin/enosys-probe)
+ENOSYS-OK
+linux: pid 3 exited (0)
+ferrum:/# mount: ata0s on /mnt/pc (ferrumfs2, rw)
+ferrum:/# linux: build_stack enter argc=2 envc=0 argv0_len=29
+linux: build_stack exit sp=0x7fffc8b74d10
+linux: pid 3 started (/disk/bin/data-movement-probe)
+DM-DIR /mnt/pc
+DM-SENDFILE-OK
+DM-SPLICE-OK
+DM-COPY-RANGE-OK
+DM-FALLOCATE-OK
+DM-PROCESS-VM-OK
+DM-OK
+linux: pid 3 exited (0)
+ferrum:/# umount: /mnt/pc detached
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7fffc96fbd30
+linux: pid 3 started (/disk/bin/fileabi-probe)
+FILEABI-TRUNCATE-OK
+FILEABI-OPEN-FTRUNCATE-OK
+FILEABI-MKNOD-OK
+FILEABI-GETDENTS-OK
+FILEABI-ADVICE-OK
+FILEABI-UTIMES-OK
+FILEABI-EVENTFD-OK
+FILEABI-VMSPLICE-OK
+FILEABI-VECTORED-OK
+FILEABI-REMAP-OK
+FILEABI-CACHESTAT-OK
+FILEABI-HANDLES-OK
+FILEABI-AIO-OK
+FILEABI-PERM-OK
+FILEABI-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=17
+linux: build_stack exit sp=0x7ffff8c52d40
+linux: pid 3 started (/disk/bin/nsprobe)
+NS-BASE-OK
+NS-NSFD-OK
+NS-NEG-OK
+NS-UTS-CHILD-OK
+NS-UTS-INHERIT-OK
+NS-UTS-PARENT-OK
+NS-SETNS-UTS-OK
+NS-SETNS-UTS-RESTORE-OK
+NS-MNT-CHILD-OK
+NS-MNT-PARENT-OK
+NS-SETNS-MNT-OK
+NS-SETNS-MNT-RESTORE-OK
+NS-MNT-UMOUNT-OK
+NS-IPC-DIFF-OK
+NS-IPC-OK
+NS-PID-CALLER-OK
+NS-PID-CHILD-OK
+NS-PID-KILL-OK
+NS-PID-GRAND-OK
+NS-PID-WAIT-OK
+NS-PID-PARENT-OK
+NS-PROBE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=24
+linux: build_stack exit sp=0x7fffc6eb7d30
+linux: pid 3 started (/disk/bin/io-uring-probe)
+linux: build_stack enter argc=3 envc=0 argv0_len=14
+linux: build_stack exit sp=0x7fffda4ead20
+URING-EXEC-OK
+URING-SETUP-OK
+URING-NOP-OK
+URING-ORDER-OK
+URING-WRITEV-OK
+URING-READV-OK
+URING-FSYNC-OK
+URING-FILES-OK
+URING-BUFFERS-OK
+URING-POLL-OK
+URING-ERROR-OK
+URING-EXTARG-TIMEOUT-OK ms=106
+URING-EXTARG-BLOCKED-OK ms=103
+URING-EXTARG-MASK-OK ms=1
+URING-EXTARG-OK
+URING-FILES-UPDATE-OK
+URING-POLL-REMOVE-OK
+URING-THREAD-OK
+URING-CLOSE-OK
+URING-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7fffd824bd30
+linux: pid 3 started (/disk/bin/procabi-probe)
+PROCABI-PHASE signals
+PROCABI-PHASE sigsuspend
+PROCABI-PHASE tkill
+PROCABI-PHASE ptrace
+linux: build_stack enter argc=2 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7fffee457d10
+PROCABI-PHASE robust
+PROCABI-PHASE sched
+PROCABI-PHASE mrelease
+PROCABI-PHASE futex
+PROCABI-OK 142
+linux: pid 3 exited (0)
+ferrum:/# mount: ata1m on /mnt/ffs (ferrumfs2, rw)
+ferrum:/# mount: ata1s on /mnt/fat (fat32, rw)
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffd8539d30
+linux: pid 3 started (/disk/bin/utimeprobe)
+  ata1s: first DMA write ok (lba=32, 1 sectors)
+UTIME-FRESH TMP atime=1795963045 mtime=1795963045 ctime=1795963045
+UTIME-TMP-OK
+UTIME-SET-OK atime=1600000000 mtime=1600000100 ctime=1795963045
+UTIME-STATX-OK a=1600000000 m=1600000100 c=1795963045
+UTIME-FUTIMENS-OK atime=1600000050 mtime=1795963045
+UTIME-LEGACY-OK atime=1600000200 mtime=1600000210
+UTIME-ERR-OK
+UTIME-NULL-OK atime=1795963045 mtime=1795963045
+UTIME-EMPTY-OK atime=1600000300 mtime=1600000310
+UTIME-FRESH DISK atime=1795963050 mtime=1795963050 ctime=1795963050
+UTIME-DISK-OK mtime=1600000100 ctime=1795963050
+UTIME-FFS-OK atime=1600000000 mtime=1600000100 ctime=1795963050
+UTIME-FAT-OK atime=1600000100 mtime=1600000100 ctime=1600000100
+UTIME-PROBE-OK
+linux: pid 3 exited (0)
+ferrum:/# linux: build_stack enter argc=1 envc=1 argv0_len=21
+linux: build_stack exit sp=0x7ffff4b4ace0
+linux-dyn: pid 3 started (/disk/bin/passwdprobe)
+PASSWD-OK root/ferrum uid/gid/shell
+linux-dyn: pid 3 exited (0)
+ferrum:/# stat: /mnt/ffs/utime-ffs ino=2 type=file mode=0o100644 size=6 links=1 blocks=0 mtime=1600000100 uid=0 gid=0
+ferrum:/# stat: /mnt/fat/UTIME.TXT ino=8589934594 type=file mode=0o100644 size=6 links=1 blocks=0 mtime=1600000100 uid=0 gid=0
+ferrum:/# inode 2: type=file mode=0o100644 uid=0 gid=0 nlink=1 size=6 blocks=0 flags=0x0 parent=1 generation=10
+inline_len: 6
+timestamps_ns: atime=1600000000000000000 mtime=1600000100000000000 ctime=1795963050000000000 btime=1795963050000000000
+extents: 0
+
+Linux ABI test
+  FAIL proc probe: PROC-OK missing; got:
+argv0_len=19
+linux: build_stack exit sp=0x7fffd4a67d40
+linux: pid 3 started (/disk/bin/procprobe)
+linux: build_stack enter argc=4 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffff904acc0
+PROC-STATUS-OK pid=3 tgid=3 ppid=1 threads=1 vmsize_kb=3056 vmrss_kb=3056 fdsize=4
+PROC-STAT-OK pid=3 comm=procprobe state=R ppid=1
+PROC-STATM-OK size=764 resident=764
+PROC-CMDLINE-OK argc=4 bytes=72
+PROC-CMDLINE-ARGV-OK a b spaces
+PROC-CMDLINE-CHUNKED-OK bytes=72 chunk=8
+PROC-ENVIRON-OK entries=1 bytes=41
+PROC-ENVIRON-CHUNKED-OK bytes=41 chunk=8
+PROC-CMDLINE-INHERIT-OK bytes=72
+PROC-CMDLINE-NOEXEC-OK bytes=0
+PROC-MAPS-OK bytes=369
+PROC-MEMINFO-OK total_kb=1048060 free_kb=924780 avail_kb=943196 cached_kb=18416
+PROC-CPUINFO-OK bytes=585
+PROC-VERSION-OK Linux version 6.1.0-ferrum (ferrum@ferrum) (rustc) #1 SMP PREEMPT FerrumOS
+PROC-UPTIME-OK up=260.15 idle=24.69
+PROC-LOADAVG-OK a=2.23 b=1.33 c=0.56 run=4 total=5 last=5
+PROC-STAT-SYSTEM-OK user=5863 system=4433 idle=2469 btime=1795963017
+PROC-MOUNTS-OK bytes=110
+PROC-LIMITS-OK nofile_soft=1024 nofile_hard=65536 stack=2097152
+PROC-1-STATUS-OK pid=1
+PROC-FAIL access-write: errno=0 want EACCES
+PROC-SHORT-READ-OK
+PROC-LSEEK-OK
+PROC-STAT-META-OK
+PROC-FD-DIR-OK count=7 target_fd=3
+PROC-READLINK-EXE-OK /disk/bin/procprobe
+PROC-READLINK-FD-OK /tmp/proc-fd-target
+PROC-OPEN-THROUGH-OK
+PROC-ENOENT-OK
+PROC-NET-DEV-OK bytes=280
+PROC-NET-ROUTE-OK bytes=171
+PROC-NET-ARP-OK bytes=79
+PROC-NET-TCP-OK bytes=97
+PROC-NET-IFINET6-OK bytes=108
+PROC-NET-UDP-OK bytes=115
+PROC-NET-UDP6-OK bytes=115
+PROC-NET-UNIX-OK bytes=56
+PROC-PARTITIONS-OK bytes=191
+PROC-DISKSTATS-OK bytes=272 reads=17833 sectors_read=162307
+PROC-SYS-HOSTNAME-OK ferrum
+PROC-SYS-OSTYPE-OK ostype=Linux osrelease=6.1.0-ferrumPROC-SYS-pid_max-OK 320
+PROC-SYS-threads-max-OK 320
+PROC-SYS-file-max-OK 65536
+PROC-SYS-overcommit_memory-OK 0
+PROC-SYS-BOOTID-OK 40696a53-edc7-e480-4c22-767224569e1c
+PROC-FAILURES 1
+linux: pid 3 exited (1)
+ferrum:/# 
+  FAIL proc probe reported a failure; got:
+argv0_len=19
+linux: build_stack exit sp=0x7fffd4a67d40
+linux: pid 3 started (/disk/bin/procprobe)
+linux: build_stack enter argc=4 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffff904acc0
+PROC-STATUS-OK pid=3 tgid=3 ppid=1 threads=1 vmsize_kb=3056 vmrss_kb=3056 fdsize=4
+PROC-STAT-OK pid=3 comm=procprobe state=R ppid=1
+PROC-STATM-OK size=764 resident=764
+PROC-CMDLINE-OK argc=4 bytes=72
+PROC-CMDLINE-ARGV-OK a b spaces
+PROC-CMDLINE-CHUNKED-OK bytes=72 chunk=8
+PROC-ENVIRON-OK entries=1 bytes=41
+PROC-ENVIRON-CHUNKED-OK bytes=41 chunk=8
+PROC-CMDLINE-INHERIT-OK bytes=72
+PROC-CMDLINE-NOEXEC-OK bytes=0
+PROC-MAPS-OK bytes=369
+PROC-MEMINFO-OK total_kb=1048060 free_kb=924780 avail_kb=943196 cached_kb=18416
+PROC-CPUINFO-OK bytes=585
+PROC-VERSION-OK Linux version 6.1.0-ferrum (ferrum@ferrum) (rustc) #1 SMP PREEMPT FerrumOS
+PROC-UPTIME-OK up=260.15 idle=24.69
+PROC-LOADAVG-OK a=2.23 b=1.33 c=0.56 run=4 total=5 last=5
+PROC-STAT-SYSTEM-OK user=5863 system=4433 idle=2469 btime=1795963017
+PROC-MOUNTS-OK bytes=110
+PROC-LIMITS-OK nofile_soft=1024 nofile_hard=65536 stack=2097152
+PROC-1-STATUS-OK pid=1
+PROC-FAIL access-write: errno=0 want EACCES
+PROC-SHORT-READ-OK
+PROC-LSEEK-OK
+PROC-STAT-META-OK
+PROC-FD-DIR-OK count=7 target_fd=3
+PROC-READLINK-EXE-OK /disk/bin/procprobe
+PROC-READLINK-FD-OK /tmp/proc-fd-target
+PROC-OPEN-THROUGH-OK
+PROC-ENOENT-OK
+PROC-NET-DEV-OK bytes=280
+PROC-NET-ROUTE-OK bytes=171
+PROC-NET-ARP-OK bytes=79
+PROC-NET-TCP-OK bytes=97
+PROC-NET-IFINET6-OK bytes=108
+PROC-NET-UDP-OK bytes=115
+PROC-NET-UDP6-OK bytes=115
+PROC-NET-UNIX-OK bytes=56
+PROC-PARTITIONS-OK bytes=191
+PROC-DISKSTATS-OK bytes=272 reads=17833 sectors_read=162307
+PROC-SYS-HOSTNAME-OK ferrum
+PROC-SYS-OSTYPE-OK ostype=Linux osrelease=6.1.0-ferrumPROC-SYS-pid_max-OK 320
+PROC-SYS-threads-max-OK 320
+PROC-SYS-file-max-OK 65536
+PROC-SYS-overcommit_memory-OK 0
+PROC-SYS-BOOTID-OK 40696a53-edc7-e480-4c22-767224569e1c
+PROC-FAILURES 1
+linux: pid 3 exited (1)
+ferrum:/# 
+  FAIL proc probe did not exit 0
+  RESULT: FAIL
+  log: /tmp/ferrum-rust-research/build/linux-abi.log
+make: *** [Makefile:645: test-linux] Error 1
