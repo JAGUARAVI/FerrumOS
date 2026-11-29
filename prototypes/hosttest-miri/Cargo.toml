@@ -1,0 +1,10 @@
+[package]
+name = "hosttest-miri"
+version = "0.1.0"
+edition = "2021"
+
+[[test]]
+name = "hosttest"
+path = "../../compat/hosttest.rs"
+
+[workspace]

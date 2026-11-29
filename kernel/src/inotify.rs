@@ -105,7 +105,9 @@ struct Instance {
 
 const EMPTY_INSTANCE: Instance = Instance {
     used: false,
-    next_wd: 1,
+    // Zero keeps the whole 552 KiB table in .bss instead of .data.  The
+    // first watch sets this to 1 (see `add_watch`).
+    next_wd: 0,
     head: 0,
     count: 0,
     overflow: false,

@@ -1,0 +1,49 @@
+[7/7] UEFI disk image
+wrote build/ferrum-uefi.img: 512 MiB, kernel 10047168 bytes / 19624 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+19624 sectors), ESP LBA 2048
+verify: build/ferrum-bios.img
+  ok    size 512 MiB
+  ok    MBR signature 0x55AA
+  ok    partition 1 (0xef) LBA 2048 +133120 fits
+  ok    partition 2 (0x99) LBA 135168 +786432 fits
+  ok    one EFI System Partition at LBA 2048
+  ok    ESP marked bootable
+  ok    ESP extent 2048 +133120 fits the image
+  ok    FFS2 at LBA 135168 +786432 does not overlap the ESP
+  ok    FerrumFS2 superblock magic at LBA 135168
+  ok    stage2 header magic 'KERN'
+  ok    stage2 load address 0x1000000
+  ok    kernel extent LBA 921600 +19624 sectors fits
+  ok    kernel does not overlap the ESP
+  ok    kernel does not overlap FFS2
+  ok    kernel sector count matches build/kernel.bin (10047168 bytes)
+  ok    kernel bytes at LBA 921600 match build/kernel.bin
+  ok    FAT32 boot sector at LBA 2048 (OEM 'mkfs.fat')
+  ok    ESP contains /EFI
+  ok    ESP contains /EFI/BOOT/BOOTX64.EFI
+  ok    ESP contains /kernel.bin
+  ok    ESP kernel.bin matches build/efi-fat.img (10047168 bytes)
+verify: 21 passed, 0 failed
+verify: build/ferrum-uefi.img
+  ok    size 512 MiB
+  ok    MBR signature 0x55AA
+  ok    partition 1 (0xef) LBA 2048 +133120 fits
+  ok    partition 2 (0x99) LBA 135168 +786432 fits
+  ok    one EFI System Partition at LBA 2048
+  ok    ESP marked bootable
+  ok    ESP extent 2048 +133120 fits the image
+  ok    FFS2 at LBA 135168 +786432 does not overlap the ESP
+  ok    FerrumFS2 superblock magic at LBA 135168
+  ok    stage2 header magic 'KERN'
+  ok    stage2 load address 0x1000000
+  ok    kernel extent LBA 921600 +19624 sectors fits
+  ok    kernel does not overlap the ESP
+  ok    kernel does not overlap FFS2
+  ok    kernel sector count matches build/kernel.bin (10047168 bytes)
+  ok    kernel bytes at LBA 921600 match build/kernel.bin
+  ok    FAT32 boot sector at LBA 2048 (OEM 'mkfs.fat')
+  ok    ESP contains /EFI
+  ok    ESP contains /EFI/BOOT/BOOTX64.EFI
+  ok    ESP contains /kernel.bin
+  ok    ESP kernel.bin matches build/efi-fat.img (10047168 bytes)
+verify: 21 passed, 0 failed
