@@ -793,6 +793,15 @@ make verify                         # image layout
 make check-docs                     # documentation links
 ```
 
+The separate installable-toolchain gate (`make test-toolchain-pkg`) installs
+the 26-package toolchain repository into a fresh FFS2 volume and runs the
+in-guest C/C++17/LLVM/Python/Node/Rust/native builds.  All 26 installs and
+those build/run commands passed on QEMU TCG; the final whole-tree `pkg check`
+did **not** complete inside the gate's 3600 s per-command ceiling on the
+shared host.  This is a recorded performance blocker, not a completed
+`pkg check` and not a release claim; see the "Package-gate status" section in
+`docs/TOOLCHAIN.md`.
+
 Source of truth: `tools/mkpkg.py`, `tools/mkpkgindex.py`,
 `tests/pkg/pkg_host_test.py`, `tests/pkg/fpkg.py`, `tests/pkg/pkg_test.py`,
 `user/programs/pkg.rs`, `docs/FILESYSTEM.md` and the `Makefile` targets named

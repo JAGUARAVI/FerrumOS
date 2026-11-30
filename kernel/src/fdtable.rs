@@ -56,6 +56,11 @@ pub const O_WRONLY: u32 = 0o1;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
+/// Native `O_NOREADAHEAD`: keep this descriptor's reads out of the VFS
+/// speculative readahead window.  Useful for whole-tree auditors such as
+/// `pkg check`, where the page cache is larger than the working set and
+/// readahead pages are evicted before the sequential reader reaches them.
+pub const O_NOREADAHEAD: u32 = 0x4000_0000;
 /// Linux `O_PATH`: the descriptor names a path for `*at`/`fstat`/`fchdir`;
 /// read, write, pread, pwrite and mmap reject it with `EBADF`.
 pub const O_PATH: u32 = 0o10000000;

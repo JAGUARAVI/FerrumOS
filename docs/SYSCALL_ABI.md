@@ -674,7 +674,9 @@ Linux threads.
 
 `open` flags: `O_RDONLY=0`, `O_WRONLY=1`, `O_RDWR=2`, `O_CREAT=0x40`,
 `O_NOCTTY=0x100`, `O_TRUNC=0x200`, `O_APPEND=0x400`, `O_NONBLOCK=0x800`,
-`O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`.
+`O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`,
+`O_NOREADAHEAD=0x40000000` (native-only: skip speculative readahead for this
+descriptor; the page cache remains coherent).
 `O_CREAT` uses mode `0666` filtered by umask. `O_TRUNC` requires write access.
 `O_NOFOLLOW` returns `ELOOP` for a symlink. `O_DIRECTORY` returns `ENOTDIR`
 for a non-directory; opening a directory without it returns `EISDIR`.

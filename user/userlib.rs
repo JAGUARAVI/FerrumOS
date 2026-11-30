@@ -203,6 +203,10 @@ pub const O_APPEND: usize = 0x400;
 pub const O_DIRECTORY: usize = 0x10000;
 pub const O_NOFOLLOW: usize = 0x20000;
 pub const O_CLOEXEC: usize = 0x80000;
+/// Native-only: skip speculative readahead for this descriptor.  The page
+/// cache remains coherent; whole-tree auditors use it to avoid readahead
+/// pages being evicted before a sequential reader reaches them.
+pub const O_NOREADAHEAD: usize = 0x4000_0000;
 
 pub const SEEK_SET: usize = 0;
 pub const SEEK_CUR: usize = 1;

@@ -343,6 +343,9 @@ const O_NONBLOCK: usize = 0x800;
 const O_DIRECTORY: usize = 0x10000;
 const O_NOFOLLOW: usize = 0x20000;
 const O_CLOEXEC: usize = 0x80000;
+/// Native-only flag: disable the per-descriptor VFS readahead window.  The
+/// page cache remains coherent; only speculative I/O is skipped.
+const O_NOREADAHEAD: usize = 0x4000_0000;
 const O_VALID: usize = O_ACCMODE
     | O_CREAT
     | O_EXCL
@@ -352,7 +355,8 @@ const O_VALID: usize = O_ACCMODE
     | O_NONBLOCK
     | O_DIRECTORY
     | O_NOFOLLOW
-    | O_CLOEXEC;
+    | O_CLOEXEC
+    | O_NOREADAHEAD;
 
 const SEEK_SET: usize = 0;
 const SEEK_CUR: usize = 1;
@@ -1131,7 +1135,12 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     let mut buf = alloc::vec![0u8; want];
     let node = (*open).node;
     let off = (*open).offset;
-    match vfs::read_at_ra(node, off, &mut buf, &mut (*open).ra) {
+    let read = if (*open).flags & sched::fdtable::O_NOREADAHEAD != 0 {
+        vfs::read_at_result(node, off, &mut buf)
+    } else {
+        vfs::read_at_ra(node, off, &mut buf, &mut (*open).ra)
+    };
+    match read {
         Ok(n) => {
             if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
                 return EFAULT;
@@ -1768,6 +1777,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
     let mut oflags = acc as u32;
     if flags & O_APPEND != 0 {
         oflags |= sched::fdtable::O_APPEND;
+    }
+    if flags & O_NOREADAHEAD != 0 {
+        oflags |= sched::fdtable::O_NOREADAHEAD;
     }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {

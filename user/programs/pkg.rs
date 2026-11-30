@@ -632,8 +632,31 @@ impl Pkg {
 }
 
 // ---------------------------------------------------------------------------
-// CRC-32C (Castagnoli), bitwise and streaming
+// CRC-32C (Castagnoli), table-driven and streaming
 // ---------------------------------------------------------------------------
+
+/// Reflected Castagnoli table, identical to `ffs2/core/src/crc.rs` and the
+/// host `tools/mkpkg.py`/`tools/mkinitrd.py` tables.  `pkg check` and
+/// `pkg verify` hash the whole installed payload; the eight-shift bit loop
+/// was the dominant cost of a ~1 GiB audit under TCG.
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (CRC32C_POLY & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
 
 struct Crc32c {
     state: u32,
@@ -647,16 +670,7 @@ impl Crc32c {
     fn update(&mut self, data: &[u8]) {
         let mut c = self.state;
         for &b in data {
-            c ^= b as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ CRC32C_POLY
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
+            c = (c >> 8) ^ CRC32C_TABLE[((c ^ b as u32) & 0xff) as usize];
         }
         self.state = c;
     }
@@ -1922,6 +1936,16 @@ fn restore_backup(backup: &Path, dst: &Path, mode: u32) -> bool {
     true
 }
 
+/// FNV-1a 64-bit path fingerprint for the duplicate-owner table.
+fn path_hash(data: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn entry_in_pkg(pkg: &Pkg, rel: &[u8]) -> bool {
     (0..pkg.entry_count).any(|i| pkg.entry_path(i) == rel)
 }
@@ -3181,6 +3205,16 @@ fn check_package(root: &Path) -> i32 {
     let mut checked = 0usize;
     let mut files = 0usize;
     let mut bytes = 0u64;
+    // Exact duplicate-ownership table.  The old nested scan re-read every
+    // earlier manifest for every package and compared every entry, which is
+    // quadratic in the installed file count and dominated a 1 GiB `pkg check`
+    // under TCG.  This fixed open-addressed table keeps the same rejection
+    // rule without an allocator: a hash hit re-reads the prior manifest and
+    // compares the actual path, so a hash collision cannot create a false
+    // duplicate.
+    const OWNER_SLOTS: usize = 16384;
+    let mut owner_hash = [0u64; OWNER_SLOTS];
+    let mut owner_pkg = [0u16; OWNER_SLOTS];
     for i in 0..names.count {
         let mut pkg = Pkg::empty();
         match read_manifest_by_name(root, names.name(i), &mut pkg) {
@@ -3197,28 +3231,33 @@ fn check_package(root: &Path) -> i32 {
                 return EXIT_DB;
             }
         }
-        // Exact duplicate ownership is a database inconsistency.  Compare
-        // against earlier manifests by re-reading them: the 32-entry readdir
-        // window keeps this bounded, and one Pkg fits on the stack.
-        for j in 0..i {
-            let mut prior = Pkg::empty();
-            if read_manifest_by_name(root, names.name(j), &mut prior).is_err() {
-                eprintln!(
-                    "pkg: check FAIL: cannot re-read manifest {}",
-                    as_str(names.name(j))
-                );
-                return EXIT_DB;
-            }
-            for e in 0..pkg.entry_count {
-                if entry_in_pkg(&prior, pkg.entry_path(e)) {
-                    eprintln!(
-                        "pkg: check FAIL: {} is owned by both {} and {}",
-                        as_str(pkg.entry_path(e)),
-                        as_str(names.name(j)),
-                        as_str(names.name(i))
-                    );
-                    return EXIT_DB;
+        // Exact duplicate ownership is a database inconsistency.
+        for e in 0..pkg.entry_count {
+            let path = pkg.entry_path(e);
+            let hash = path_hash(path) | 1;
+            let mut slot = (hash as usize) & (OWNER_SLOTS - 1);
+            loop {
+                if owner_hash[slot] == 0 {
+                    owner_hash[slot] = hash;
+                    owner_pkg[slot] = i as u16;
+                    break;
                 }
+                if owner_hash[slot] == hash {
+                    let prev = owner_pkg[slot] as usize;
+                    let mut prior = Pkg::empty();
+                    if read_manifest_by_name(root, names.name(prev), &mut prior).is_ok()
+                        && entry_in_pkg(&prior, path)
+                    {
+                        eprintln!(
+                            "pkg: check FAIL: {} is owned by both {} and {}",
+                            as_str(path),
+                            as_str(names.name(prev)),
+                            as_str(names.name(i))
+                        );
+                        return EXIT_DB;
+                    }
+                }
+                slot = (slot + 1) & (OWNER_SLOTS - 1);
             }
         }
         for e in 0..pkg.entry_count {
@@ -3242,7 +3281,7 @@ fn check_package(root: &Path) -> i32 {
                 );
                 return EXIT_DB;
             }
-            let fd = open(full.as_bytes(), O_RDONLY);
+            let fd = open(full.as_bytes(), O_RDONLY | O_NOREADAHEAD);
             if fd < 0 {
                 eprintln!(
                     "pkg: check FAIL {}: {}",
@@ -3384,7 +3423,7 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
             );
             return EXIT_DB;
         }
-        let fd = open(full.as_bytes(), O_RDONLY);
+        let fd = open(full.as_bytes(), O_RDONLY | O_NOREADAHEAD);
         if fd < 0 {
             eprintln!(
                 "pkg: verify FAIL {}: {}",

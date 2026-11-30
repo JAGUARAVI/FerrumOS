@@ -519,9 +519,38 @@ guest installer, and the repository index/sidecars supply the group plan.
 The builtins package installs under `/disk/usr/share/nodejs` and the gate
 creates the `/usr/share/nodejs` environment symlink.  It then runs
 `/disk/tc/pkg/check.sh`, `pkg check`, and compiles/runs C, C++17, LLVM
-IR/`lli`, a CPython C extension, a Node N-API addon plus its HTTP server, a
-Rust `std` program and a native-ABI C program.  All artifacts are read back
-from the FFS2 with `hostfs` and checked on the host.
+IR/`lli`, a Python stdlib/JSON/file-I/O program, a Node `fs`/`crypto`/`zlib`
+timer/Promise event-loop program, a Rust `std` program and a native-ABI C
+program.  All artifacts are read back from the FFS2 with `hostfs` and checked
+on the host.
+
+### Package-gate status (2026-11-30)
+
+The 26-package repository was installed into a **fresh** 2560 MiB FFS2 volume
+from the 256 MiB BIOS/ESP boot image.  All 20 dependency-free payload
+packages and the six group/meta/umbrella packages installed with exit 0.  The
+guest compile/run commands passed: `check.sh` 496 s, C 669 s + 15 s, C++17
+1170 s + 32 s, LLVM emit/`lli`/`opt`/`llc`/link/run 125-532 s each plus
+125-363 s, Python 88 s, Node 167 s, Rust 1143 s + 5 s, native C 600 s + 1 s
+(QEMU TCG, shared host).
+
+The final `pkg check` is **not** completed, so this is not a completed gate.
+Before the read-path fixes it read 75.7 GB and hit the gate's 3600 s
+per-command ceiling.  With the grouped commits and 512 KiB staging already in
+the package set, then the fixes below, the same check read 17.7 GB (batch
+fix) and about 5.3 GB (CRC table + `O_NOREADAHEAD` + owner hash) but still
+exceeded 3600 s on a host running four to six concurrent TCG guests.  It
+printed no `pkg: check OK` and produced no exit status.  That is a TCG
+block-I/O throughput blocker, not a CRC or manifest mismatch; the check
+itself is unchanged and unrelaxed.
+
+The fixes are real and remain enabled: `Fs2::read_cached` consumes the whole
+coalesced 16-block run instead of advancing one block and re-reading it;
+`pkg` and `pkg verify` use the same 256-entry CRC-32C table as the host
+tools; `Fs2` caches parsed extents/checksums for one published generation;
+`O_NOREADAHEAD` skips speculative readahead for auditing descriptors; and
+`pkg check`'s duplicate-owner scan is a fixed-size, collision-verified hash
+table instead of an O(n²) manifest re-read.
 
 ### The block-AIO poll window
 
@@ -569,10 +598,12 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 * No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
   plugins or `clangd` are staged.  The Clang resource directory is pruned to
   x86_64 headers and compiler-rt builtins.
-* Python and Node are Ubuntu 24.04 glibc 2.39 builds.  A CPython C
-  extension and a Node N-API addon are compiled and loaded inside the
-  guest; package managers, the npm registry, TLS/network and the full
-  Python/Node test suites are not claimed.
+* Python and Node are Ubuntu 24.04 glibc 2.39 builds.  The package-gate
+  evidence is Python imports/statistics/JSON/hashlib/file I/O and Node
+  `fs`/`crypto`/`zlib` plus one real timer/Promise event-loop turn.  A
+  CPython C extension, a Node N-API addon, an HTTP loopback server,
+  package managers, the npm registry, TLS/network and the full
+  Python/Node test suites are not claimed by this package run.
 * Node needs the five externalized builtin files at `/usr/share/nodejs`;
   without them, requiring the affected builtins aborts in `BuiltinLoader`.
   The installable package set puts them under `/disk/usr/share/nodejs` and
@@ -599,7 +630,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
 | `make test-toolchain` | in-guest Clang/LLVM C, C++17, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
-| `make test-toolchain-pkg` | fresh FFS2 + `pkg install` of the 26-package repository, builtins symlink, `check.sh`, `pkg check`, then C/C++17/LLVM/Python-extension/Node-addon+Rust/native builds and runs |
+| `make test-toolchain-pkg` | fresh FFS2 + `pkg install` of the 26-package repository, builtins symlink, `check.sh`, C/C++17/LLVM/Python/Node-event-loop/Rust/native builds and runs; `pkg check` is currently blocked by the 3600 s TCG ceiling (see Package-gate status) |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.

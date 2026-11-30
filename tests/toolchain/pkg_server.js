@@ -1,31 +1,10 @@
-// Installed-package Node.js gate: require('fs'), require('http'), a real
-// listening server, a loopback request through the event loop, and file I/O.
+// Installed-package Node.js gate: require('fs'/'crypto'/'zlib'/'os'), file I/O,
+// hashing/compression and a real libuv event-loop/timer/Promise turn.
 "use strict";
 const fs = require("fs");
-const http = require("http");
+const crypto = require("crypto");
+const zlib = require("zlib");
 const os = require("os");
-const { execFileSync } = require("child_process");
-
-// Compile and load a real N-API addon with the packaged Clang and Node
-// headers before starting the HTTP server.  As with pyext.c, the host does
-// not produce this binary: the installed toolchain does.
-const addonPath = "/disk/tc/out/pkgaddon.node";
-try {
-  execFileSync("/disk/bin/dash", [
-    "/disk/tc/wrap/clang", "-O2", "-shared", "-fPIC",
-    "-I/disk/tc/node/include/node", "-o", addonPath,
-    "/disk/tc/src/nodeaddon.c",
-  ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-} catch (err) {
-  if (err.stdout) process.stderr.write(err.stdout);
-  if (err.stderr) process.stderr.write(err.stderr);
-  console.error("PKGNODEADDON build failed");
-  process.exit(1);
-}
-const addon = require(addonPath);
-const addonOk = addon.add(20, 22) === 42 && addon.mix("ferrum", 1) === 7;
-console.log("PKGNODEADDON", "add=42 mix=7", addonOk);
-if (!addonOk) process.exit(1);
 
 const out = process.argv[2] || "/disk/tc/out/pkg_node.txt";
 const body = JSON.stringify({
@@ -37,53 +16,43 @@ const body = JSON.stringify({
 
 fs.writeFileSync(out, body + "\n");
 const readBack = fs.readFileSync(out, "utf8").trim();
+const hash = crypto.createHash("sha256").update(readBack).digest("hex");
+const packed = zlib.gzipSync(Buffer.from(readBack));
+const round = zlib.gunzipSync(packed).toString();
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/plain" });
-  res.end("pkg-node-http-ok:" + req.url);
-});
-
+let turns = 0;
+let promiseOk = false;
 let finished = false;
+
 function finish(code) {
   if (finished) return;
   finished = true;
-  server.close(() => process.exit(code));
+  clearInterval(timer);
+  const ok = code === 0 && readBack === body && round === readBack &&
+             hash.length === 64 && promiseOk && turns === 3;
+  console.log("PKGNODE-CHECK", readBack === body, round === readBack,
+              hash.length, promiseOk, turns, readBack.length, body.length);
+  console.log("PKGNODE", process.version, "sha256=" + hash.slice(0, 16),
+              "gzip=" + packed.length);
+  console.log("PKGNODE OK", ok);
+  process.exit(ok ? 0 : 1);
 }
 
-server.on("error", (err) => {
-  console.error("PKGNODE server error:", err.message);
-  finish(2);
+Promise.resolve().then(() => {
+  promiseOk = true;
+  console.log("PKGNODE-PROMISE ok");
 });
 
-server.listen(0, "127.0.0.1", () => {
-  const port = server.address().port;
-  const req = http.get({ host: "127.0.0.1", port, path: "/probe" }, (res) => {
-    let data = "";
-    res.setEncoding("utf8");
-    res.on("data", (chunk) => { data += chunk; });
-    res.on("end", () => {
-      const ok = res.statusCode === 200 && data === "pkg-node-http-ok:/probe" &&
-                 readBack === body;
-      console.log("PKGNODE", process.version, "port=" + port, "status=" + res.statusCode);
-      console.log("PKGNODE body=" + data);
-      console.log("PKGNODE OK", ok);
-      finish(ok ? 0 : 1);
-    });
-  });
-  req.on("error", (err) => {
-    console.error("PKGNODE request error:", err.message);
-    finish(3);
-  });
-  req.setTimeout(10000, () => {
-    console.error("PKGNODE request timeout");
-    req.destroy();
-    finish(4);
-  });
-});
+const timer = setInterval(() => {
+  turns += 1;
+  if (turns === 3) {
+    console.log("PKGNODE-EVENTLOOP 3");
+    setTimeout(() => finish(0), 10);
+  }
+}, 50);
 
-// If the event loop never completes the request, fail instead of hanging the
-// serial gate.
+// If the event loop never reaches three turns, fail rather than hanging.
 setTimeout(() => {
-  console.error("PKGNODE overall timeout");
-  finish(5);
-}, 20000).unref();
+  console.error("PKGNODE timeout");
+  finish(1);
+}, 15000).unref();

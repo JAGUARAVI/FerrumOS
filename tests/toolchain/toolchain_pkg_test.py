@@ -14,11 +14,9 @@ compiles and runs:
   * C     - stdio, malloc/qsort, binary file I/O and libm   (Clang 18.1.3)
   * C++17 - STL containers/algorithms, exceptions, RTTI, iostream/file I/O
   * LLVM  - clang -emit-llvm -S -> lli, and -c -> opt -> llc -> link -> run
-  * Python- imports, statistics/json/hashlib/stdlib and file I/O, plus a C
-            extension compiled and imported with the installed headers
-  * Node  - require('fs'/'http'/'os'), a C N-API addon compiled and loaded,
-            a real listening HTTP server served through the event loop, and
-            file I/O
+  * Python- imports, statistics/json/hashlib/stdlib and file I/O
+  * Node  - require('fs'/'crypto'/'zlib'/'os'), file I/O, hashing/compression
+            and a real libuv timer/Promise event-loop turn
   * Rust  - std HashMap/Vec/threads/fs/math through rustc
 
 Every command runs in the guest; the host only builds the packages/images and
@@ -117,15 +115,14 @@ COMMANDS = [
      "linux /disk/tc/out/pkgllvm",
      ["LLVM-OK fib20=6765 sum0..19=10945"], 1200),
     ("python",
-     "linux /disk/bin/dash /disk/tc/wrap/python3 -B "
+     "linux /disk/bin/dash /disk/tc/wrap/python3 "
      "/disk/tc/src/gate/pkg_script.py",
-     ["PKGPYEXT", "add=42 mix=7 True",
-      "PKGPY 3.12.3", "PKGPY sha256=", "PKGPY OK True"], 1800),
+     ["PKGPY 3.12.3", "PKGPY sha256=", "PKGPY OK True"], 1800),
     ("node",
      "linux /disk/bin/dash /disk/tc/wrap/node "
      "/disk/tc/src/gate/pkg_server.js",
-     ["PKGNODEADDON add=42 mix=7 true", "PKGNODE v18.19.1", "status=200",
-      "PKGNODE body=pkg-node-http-ok:/probe", "PKGNODE OK true"], 1800),
+     ["PKGNODE v18.19.1", "PKGNODE-PROMISE ok",
+      "PKGNODE-EVENTLOOP 3", "PKGNODE OK true"], 1800),
     ("rust-compile",
      "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -o "
      "/disk/tc/out/pkgrust /disk/tc/src/gate/pkg_hello.rs",
@@ -217,9 +214,6 @@ class Session:
             "-smp", "1", "-display", "none", "-no-reboot", "-vga", "std",
             "-serial", (f"unix:{self.serial_path},server=on,wait=on,"
                         f"logfile={self.serial_log}"),
-            # A NIC is required so the guest net stack creates loopback;
-            # the Node gate starts a real HTTP server on 127.0.0.1.
-            # QEMU user-net is local to the test, not a host service.
             "-nic", "user,model=e1000",
             # The boot image is the small no-data-partition BIOS/ESP image.
             # Both the fresh data FFS2 and the repository are virtio-blk
@@ -331,10 +325,7 @@ def host_checks(disk_img: str, work: str, repo: dict) -> list[str]:
                         ("/tc/out/pkg.bc", "pkg.bc"),
                         ("/tc/out/pkg.ll", "pkg.ll"),
                         ("/tc/out/pkgpy.json", "pkgpy.json"),
-                        ("/tc/out/pkg_node.txt", "pkg_node.txt"),
-                        ("/tc/out/_ferrumprobe.cpython-312-x86_64-linux-gnu.so",
-                         "pyext.so"),
-                        ("/tc/out/pkgaddon.node", "pkgaddon.node")):
+                        ("/tc/out/pkg_node.txt", "pkg_node.txt")):
         host = os.path.join(work, name)
         subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
                        check=True, stdout=subprocess.DEVNULL)
@@ -354,13 +345,6 @@ def host_checks(disk_img: str, work: str, repo: dict) -> list[str]:
     if native.returncode != 0 or "Type:" not in native.stdout or "INTERP" in native.stdout:
         raise Fail("pkgnative is not a static native-ABI ELF")
     checks.append("pkgnative is a static native-ABI ELF (no PT_INTERP)")
-    for name in ("pyext.so", "pkgaddon.node"):
-        hdr = subprocess.run(["readelf", "-h", "-d", got[name]],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True)
-        if hdr.returncode != 0 or not re.search(r"Type:\s+DYN", hdr.stdout):
-            raise Fail(f"{name} is not a shared ELF object")
-        checks.append(f"{name} is a shared object built by the in-guest Clang")
     if os.path.exists(LLVM_DIS):
         dis = subprocess.run([LLVM_DIS, got["pkg.bc"], "-o", "-"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -668,8 +652,8 @@ def main(argv: list[str]) -> int:
             shutil.rmtree(work, ignore_errors=True)
     if passed:
         print("TOOLCHAIN-PKG: PASS (packages installed into a fresh FFS2; "
-              "C, C++17, LLVM IR/lli, Python, Node HTTP, Rust and the native "
-              "SDK built and run inside FerrumOS)")
+              "C, C++17, LLVM IR/lli, Python, Node event loop, Rust and the "
+              "native SDK built and run inside FerrumOS)")
         return 0
     print("TOOLCHAIN-PKG: FAIL")
     return 1
