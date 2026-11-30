@@ -352,7 +352,7 @@ FATAL = [
 def run_gate(image: str, keep: bool, evidence: str | None,
              accel: str, kernel_sha: str | None = None,
              kernel_size: int | None = None, installed: bool = False,
-             verify: bool = False) -> int:
+             verify: bool = False, session_foreground: bool = False) -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
@@ -462,11 +462,14 @@ def run_gate(image: str, keep: bool, evidence: str | None,
 
         start = len(s.serial.all)
         log("== ferrum-session --session gnome")
-        # Spawn, not run: the session stays foreground on the serial console,
-        # so a foreground `run` would leave the kernel prompt unavailable and
-        # the following gdbus check could never execute.
-        send_checked(s, "spawn /disk/bin/ferrum-session --session gnome "
-                        "--socket /run/wayland-0")
+        # Spawn by default: the session stays on the serial console, so a
+        # foreground `run` would leave the kernel prompt unavailable and the
+        # following gdbus check could never execute.  --session-foreground is
+        # a diagnostic path: it still takes the QMP frame before the bus
+        # check, but the bus helper cannot run until the session exits.
+        session_cmd = ("run " if session_foreground else "spawn ") + \
+            "/disk/bin/ferrum-session --session gnome --socket /run/wayland-0"
+        send_checked(s, session_cmd)
         for needle, label, timeout in (
             (b"SESSION-START id=gnome", "session start", 300),
             (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
@@ -537,6 +540,14 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         log(f"  PASS QMP GNOME pixels: top-bar-dark={metrics['bar_dark']} "
             f"label-bright={metrics['label_bright']} "
             f"wallpaper={metrics['wallpaper']}")
+
+        if session_foreground:
+            now = bytes(s.serial.all)
+            report["dbus_name_observed"] = (
+                b"DBUSD-NAME request=org.gnome.Shell" in now)
+            raise Fail("foreground diagnostic: mapped QMP captured; "
+                       "the foreground session cannot accept the bus helper "
+                       "or clean-logout command")
 
         # The session bus must own org.gnome.Shell.  gnome-launch supplies the
         # broker address for this helper exactly as it does for the shell.
@@ -632,6 +643,9 @@ def main() -> int:
                          "the session descriptor and the session, no install")
     ap.add_argument("--verify", action="store_true",
                     help="timed pkg verify over the installed ferrum-gnome")
+    ap.add_argument("--session-foreground", action="store_true",
+                    help="diagnostic: run ferrum-session foreground (QMP is "
+                         "captured before the bus helper, which then cannot run)")
     args = ap.parse_args()
     if args.installed and not args.image:
         ap.error("--installed requires --image")
@@ -681,7 +695,8 @@ def main() -> int:
             + (", installed" if args.installed else "") + ")")
         return run_gate(image, args.keep, args.evidence, args.accel,
                         args.kernel_sha256, args.kernel_size,
-                        installed=args.installed, verify=args.verify)
+                        installed=args.installed, verify=args.verify,
+                        session_foreground=args.session_foreground)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1
