@@ -11,7 +11,10 @@ KMS and Wayland `wl_shm` pixel checks.
 | `egl_probe.c` | Linux-ABI dynamic probe: render-node VERSION/GET_CAP/GETPARAM/GET_CAPS, Ferrum GEM + PRIME round trip, EGL surfaceless + GLES2 shader render, GBM linear BO map, KMS dumb-buffer presentation |
 | `egl_wl_client.c` | real `libwayland-client` + xdg-shell client: EGL render -> `glReadPixels` -> `wl_shm` -> compositor scanout |
 | `stage_mesa.py` | stages the host Mesa runtime into `build/mesa-host`, generates the softpipe LLVM symbol stub, writes `provenance.json` |
+| `virgl_probe.c` | Linux-ABI virgl probe: GBM/EGL window or pbuffer, GLES2 draw, host readback |
+| `egl_gbm_kms.c` | Linux-ABI virgl EGL/GBM window -> `drmModeAddFB2` -> `drmModeSetCrtc`/`PageFlip` direct scanout (QMP cannot capture a GL scanout) |
 | `egl_test.py` | gate: builds clients, stages FFS2 over virtio-blk, boots QEMU, checks serial markers and QMP pixels |
+| `virgl_test.py` | gate: virgl EGL/GLES2 host readback (`--egl-gbm` selects the ADDFB2/KMS gate) |
 
 ## Provenance / license
 
@@ -90,5 +93,26 @@ It does not fake a pass; `make test-egl` remains the independent softpipe
 gate.
 
 Non-claims: the test machine's host renderer is software virglrenderer +
-Mesa llvmpipe, there is no physical GPU, no compute/Venus, no direct 3D
-scanout and no dmabuf presentation path.
+Mesa llvmpipe, there is no physical GPU, no compute/Venus and no dmabuf
+presentation path.
+
+## EGL/GBM direct scanout gate (`make test-egl-gbm`)
+
+`make test-egl-gbm` runs `tests/gpu/egl_gbm_kms.c` on the same virgl guest.
+The client creates a real GBM window surface, renders the GLES2 pattern,
+verifies the GL readback and the front-buffer CPU map, registers the front
+buffer with `ADDFB2`, and binds it to scanout 0 with `SETCRTC` + `PAGE_FLIP`.
+`GETFB`/`GETCRTC`/`GETPLANE` must report the ADDFB2 id, and the kernel GPU
+submit counter must advance.
+
+QEMU 8.2's egl-headless keeps every `virtio-gpu-gl` scanout in
+`SCANOUT_TEXTURE` (its virgl `SET_SCANOUT` handler always calls
+`dpy_gl_scanout_texture`, even for a 2D resource), so QMP `screendump` returns
+`no surface`.  The gate therefore proves the direct binding from the live KMS
+ids and QEMU's `virtio_gpu_cmd_set_scanout`/`res_flush` trace and records the
+QMP error.  It does not substitute a 2D copy or claim QMP direct pixels; the
+2D softpipe gate `make test-egl` is the QMP pixel gate.
+
+Non-claims: one full-display plane and texture only, no atomic KMS, scaling,
+overlay/cursor plane, flip event, fence-fd, GBM PRIME export or compositor
+integration.

@@ -19,7 +19,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
 | KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
-| GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
+| GPU-composited desktop, compositor EGL/dmabuf buffers | **Not implemented** | The compositor is CPU-only and uses no GEM/EGL/dmabuf. A separate Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`); the compositor does not use them. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
@@ -604,7 +604,7 @@ the path the browser uses for F11; the gate boots `/bin/browser` under
 F10 is the test client's fullscreen request, not a compositor binding.
 
 The implementation is still one BSP-pinned output and one `wl_shm`/CPU
-composition path. There is no GBM/EGL/GLES, DRM atomic modesetting, vblank/frame
+composition path. There is no GBM/EGL/GLES in the compositor, DRM atomic modesetting, vblank/frame
 pacing, layer-shell, dmabuf, IME, accessibility, multi-output, animation,
 drag-to-float, per-workspace configuration or Hyprland/Sway config/layout
 parity. This is a tiling M1, not Hyprland.
@@ -618,8 +618,9 @@ The compositor opens `/dev/dri/card0` and uses raw DRM UAPI ioctls:
 connector's preferred mode, creates one 32-bpp XRGB8888 dumb buffer at that
 mode, maps it, binds it to the CRTC, and paints the whole scene into it on the
 CPU. `DIRTYFB` is synchronous; there is no page-flip event, ADD_FB object
-layer, GEM handle path in the compositor, DRM master/auth/lease, hardware cursor/overlay
-plane or hotplug; the compositor cursor is software.
+layer in the compositor, GEM handle path in the compositor, DRM
+master/auth/lease, hardware cursor/overlay plane or hotplug; the compositor
+cursor is software.
 
 Composition is 32-bit integer alpha blending for ARGB and opaque copy for
 XRGB; client buffers are never scanned out directly. Shadows and glows are

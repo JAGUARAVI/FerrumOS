@@ -45,6 +45,9 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 PROBE_SRC = os.path.join(ROOT, "tests", "gpu", "virgl_probe.c")
 PROBE = os.path.join(BUILD, "diskbin", "virgl_probe")
+EGL_GBM_SRC = os.path.join(ROOT, "tests", "gpu", "egl_gbm_kms.c")
+EGL_GBM = os.path.join(BUILD, "diskbin", "egl_gbm")
+EGL_GBM_PPM = os.path.join(BUILD, "egl-gbm-qmp.ppm")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
@@ -186,19 +189,21 @@ def ldd_closure(paths: list[str]) -> list[tuple[str, str]]:
 
 def build_probe() -> None:
     need(PROBE_SRC, "virgl_probe.c")
+    need(EGL_GBM_SRC, "egl_gbm_kms.c")
     os.makedirs(os.path.dirname(PROBE), exist_ok=True)
     libdirs = [os.path.join(MESA, d) for d in ("src/egl", "src/gles", "src/gbm",
                                                "src/gallium/targets/dri")]
     ld = []
     for d in libdirs:
         ld += ["-L" + d, "-Wl,-rpath-link," + d]
-    cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-o", PROBE, PROBE_SRC,
-           "-I/usr/include/libdrm"] + ld + [
-        "-lEGL", "-lGLESv2", "-lgbm", "-ldrm", "-lm", "-lpthread",
-    ]
-    r = run(cmd)
-    if r.returncode != 0:
-        fail("virgl_probe build failed:\n" + r.stderr[-5000:])
+    for src, out in ((PROBE_SRC, PROBE), (EGL_GBM_SRC, EGL_GBM)):
+        cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-o", out, src,
+               "-I/usr/include/libdrm"] + ld + [
+            "-lEGL", "-lGLESv2", "-lgbm", "-ldrm", "-lm", "-lpthread",
+        ]
+        r = run(cmd)
+        if r.returncode != 0:
+            fail(f"{os.path.basename(src)} build failed:\n" + r.stderr[-5000:])
 
 
 def stage_tree(m: dict[str, str]) -> list[tuple[str, str, int]]:
@@ -209,6 +214,7 @@ def stage_tree(m: dict[str, str]) -> list[tuple[str, str, int]]:
         files[guest] = (os.path.realpath(host), mode)
 
     add("/bin/virgl_probe", PROBE, 0o755)
+    add("/bin/egl_gbm", EGL_GBM, 0o755)
     add("/lib/libEGL.so.1", m["libEGL"], 0o755)
     add("/lib/libEGL_mesa.so.0", m["libEGL_mesa"], 0o755)
     add("/lib/libGLESv2.so.2", m["libGLESv2"], 0o755)
@@ -413,13 +419,77 @@ class QMP:
             if "return" in resp:
                 return resp["return"]
 
+    def screendump(self, path: str):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self.cmd("screendump", {"filename": path})
+        end = time.time() + 15
+        while not os.path.exists(path):
+            if time.time() > end:
+                raise Fail(f"screendump missing: {path}")
+            time.sleep(0.05)
+
+
+def read_ppm(path: str):
+    data = open(path, "rb").read()
+    if not data.startswith(b"P6"):
+        fail(f"{path}: not a P6 PPM")
+    pos = 2
+    fields = []
+    while len(fields) < 3:
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            while data[pos:pos + 1] not in b"\r\n":
+                pos += 1
+            continue
+        start = pos
+        while not data[pos:pos + 1].isspace():
+            pos += 1
+        fields.append(int(data[start:pos]))
+    pos += 1
+    w, h, mx = fields
+    if mx != 255:
+        fail(f"{path}: unsupported maxval {mx}")
+    px = data[pos:pos + w * h * 3]
+    if len(px) != w * h * 3:
+        fail(f"{path}: truncated pixel data")
+    return w, h, px
+
+
+def pixel(px, w, x, y):
+    o = (y * w + x) * 3
+    return px[o], px[o + 1], px[o + 2]
+
+
+def check_rgb(px, w, h, x, y, want, tag):
+    if not (0 <= x < w and 0 <= y < h):
+        fail(f"{tag}: pixel ({x},{y}) outside {w}x{h}")
+    got = pixel(px, w, x, y)
+    if got != want:
+        fail(f"{tag}: pixel ({x},{y}) = {got}, want {want}")
+    print(f"  PASS {tag} ({x},{y}) = {got}")
+
+
+def save_png(ppm: str, png: str) -> bool:
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    Image.open(ppm).save(png)
+    return True
+
 
 class Session:
-    def __init__(self, keep=False):
+    def __init__(self, keep=False, trace=False):
         self.dir = tempfile.mkdtemp(prefix="ferrum-virgl-")
         self.keep = keep
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
+        self.trace_path = os.path.join(self.dir, "trace.log") if trace else None
+        self.trace_file = os.path.join(self.dir, "trace.simple") if trace else None
         self.proc = None
         self.serial = None
         self.qmp = None
@@ -437,6 +507,14 @@ class Session:
             "-serial", f"unix:{self.serial_path},server=on,wait=on",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
         ]
+        if self.trace_path:
+            # Prove the direct virgl SET_SCANOUT independently of QMP, whose
+            # 8.2 egl-headless backend refuses a GL-texture scanout ("no
+            # surface").  QEMU's trace records the bound resource id.  Cover
+            # both the log backend (-D) and the simpletrace file backend so
+            # the gate works with either Debian QEMU build.
+            cmd += ["-D", self.trace_path,
+                    "-trace", f"enable=virtio_gpu_cmd_*,file={self.trace_file}"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
         self.serial = Serial(connect_unix(self.serial_path, 300))
@@ -448,12 +526,25 @@ class Session:
                 self.qmp.cmd("quit")
         except Exception:
             pass
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        if self.proc is not None:
             try:
-                self.proc.wait(5)
+                self.proc.wait(10)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                self.proc.terminate()
+                try:
+                    self.proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        if self.trace_path:
+            dest = os.path.join(BUILD, "egl-gbm-trace.log")
+            for src in (self.trace_path, self.trace_file):
+                try:
+                    if src and os.path.getsize(src) > 0:
+                        shutil.copyfile(src, dest)
+                        print(f"  wrote {dest} ({os.path.getsize(dest)} bytes)")
+                        break
+                except OSError:
+                    continue
         if self.keep:
             print(f"  kept session dir {self.dir}")
         else:
@@ -473,7 +564,7 @@ def run_gate(args, caps: dict) -> None:
     try:
         s = Session(keep=args.keep)
         s.start()
-        boot = s.serial.read_until_any([PROMPT], 300)
+        boot = s.serial.read_until_any([PROMPT], 600)
         transcript.append(boot)
         text = ANSI.sub(b"", boot).decode("utf-8", "replace")
         if "FerrumOS" not in text:
@@ -545,6 +636,166 @@ def run_gate(args, caps: dict) -> None:
             pass
 
 
+def run_egl_gbm_gate(args, caps: dict) -> None:
+    stage_mesa_if_needed()
+    m = mesa_paths()
+    build_probe()
+    files = stage_tree(m)
+    build_ffs2(files, force=args.force_image)
+    build_disks()
+    print(f"  staged {len(files)} files into {FFS2_IMG}; backend={caps['backend']} node={caps['render_node']}")
+    s = None
+    transcript: list[bytes] = []
+    try:
+        s = Session(keep=args.keep, trace=True)
+        s.start()
+        boot = s.serial.read_until_any([PROMPT], 600)
+        transcript.append(boot)
+        text = ANSI.sub(b"", boot).decode("utf-8", "replace")
+        if "FerrumOS" not in text:
+            fail("kernel did not boot; tail:\n" + text[-3000:])
+        if "virtio-gpu" not in text:
+            fail("boot log has no virtio-gpu lines:\n" + text[-3000:])
+        print("  booted; /disk mounted over virtio-blk")
+        s.serial.send("linux-dyn /disk/bin/egl_gbm")
+        out = s.serial.read_until_any([b"EGL-GBM-KMS-PRESENT", b"EGL-GBM-FAILED",
+                                       PROMPT], 1800)
+        transcript.append(out)
+        clean = ANSI.sub(b"", out).decode("utf-8", "replace")
+        if b"EGL-GBM-KMS-PRESENT" not in out:
+            fail("egl_gbm did not bind the EGL/GBM front buffer to KMS; tail:\n" +
+                 clean[-10000:])
+        # QEMU 8.2 egl-headless cannot screendump a virtio-gpu-gl scanout:
+        # the virgl SET_SCANOUT path always leaves the console in
+        # SCANOUT_TEXTURE, and qemu_console_surface() returns NULL.  Record
+        # the exact host error instead of claiming QMP pixels.
+        qmp_error = None
+        time.sleep(0.5)
+        try:
+            s.qmp.screendump(EGL_GBM_PPM)
+        except Fail as e:
+            qmp_error = str(e)
+            print(f"  QMP unavailable for the direct virgl scanout: {qmp_error}")
+        # Wait for the post-hold counter/capture marker.  PASS is optional:
+        # resource teardown after the hold is not part of the scanout proof.
+        out += s.serial.read_until_any([b"EGL-GBM-HOLD-DONE",
+                                        b"EGL-GBM-PASS", b"EGL-GBM-FAILED",
+                                        PROMPT], 240)
+        transcript.append(out)
+        clean += ANSI.sub(b"", out).decode("utf-8", "replace")
+        checks = [
+            ("surface", "EGL-GBM-SURFACE window" in clean),
+            ("renderer", "renderer=virgl" in clean),
+            ("not-softpipe", "softpipe" not in clean),
+            ("readback-pixels", all(marker in clean for marker in (
+                "EGL-GBM-PIXEL-BL-RED", "EGL-GBM-PIXEL-BR-GREEN",
+                "EGL-GBM-PIXEL-TL-BLUE", "EGL-GBM-PIXEL-TR-WHITE",
+                "EGL-GBM-PIXEL-CENTRE"))),
+            ("front-buffer", "EGL-GBM-FRONT handle=" in clean and
+             "EGL-GBM-FRONT-MATCH layout=" in clean),
+            ("getfb", "EGL-GBM-GETFB fb=" in clean),
+            ("addfb2", "EGL-GBM-ADDFB2 fb=" in clean),
+            ("getcrtc-fb", "EGL-GBM-GETCRTC fb=" in clean),
+            ("getplane-fb", "EGL-GBM-GETPLANE plane=" in clean),
+            ("direct-scanout", "EGL-GBM-DIRECT-SCANOUT fb=" in clean),
+            ("kms-present", "EGL-GBM-KMS-PRESENT" in clean),
+            ("after-counter", "EGL-GBM-GPU-INFO after fences=" in clean),
+        ]
+        missing = [name for name, ok in checks if not ok]
+        if missing:
+            fail("missing/incorrect markers: " + ", ".join(missing) +
+                 "\n--- guest tail ---\n" + clean[-12000:])
+        g = re.search(r"EGL-GBM-GETFB fb=(\d+) handle=(\d+) (\d+)x(\d+) "
+                      r"pitch=(\d+) bpp=(\d+) depth=(\d+)", clean)
+        if not g:
+            fail("GETFB did not return a full framebuffer description")
+        fb_id, fb_handle, fb_w, fb_h, fb_pitch, fb_bpp, fb_depth = \
+            (int(x) for x in g.groups())
+        disp = re.search(r"EGL-GBM-GPU-INFO display=(\d+)x(\d+)", clean)
+        if not disp:
+            fail("no display geometry in the GPU info line")
+        dw, dh = int(disp.group(1)), int(disp.group(2))
+        if (fb_w, fb_h, fb_bpp, fb_depth) != (dw, dh, 32, 24):
+            fail(f"GETFB geometry {fb_w}x{fb_h} bpp={fb_bpp} depth={fb_depth}, "
+                 f"want {dw}x{dh} bpp=32 depth=24")
+        crtc = re.search(r"EGL-GBM-GETCRTC fb=(\d+) want=(\d+)", clean)
+        if not crtc or crtc.group(1) != crtc.group(2) or int(crtc.group(1)) != fb_id:
+            fail(f"GETCRTC fb id mismatch: {crtc.group(0) if crtc else 'missing'} "
+                 f"(ADDFB2 fb={fb_id})")
+        plane = re.search(r"EGL-GBM-GETPLANE plane=\d+ crtc=\d+ fb=(\d+) want=(\d+)",
+                          clean)
+        if not plane or plane.group(1) != plane.group(2) or int(plane.group(1)) != fb_id:
+            fail(f"GETPLANE fb id mismatch: {plane.group(0) if plane else 'missing'} "
+                 f"(ADDFB2 fb={fb_id})")
+        before = re.search(r"EGL-GBM-GPU-INFO display=.*fences=(\d+)", clean)
+        after = re.search(r"EGL-GBM-GPU-INFO after fences=(\d+)", clean)
+        if not before or not after or int(after.group(1)) <= int(before.group(1)):
+            fail("GPU submit counter did not advance (no host execbuffer):\n" +
+                 clean[-8000:])
+        mres = re.search(r"EGL-GBM-KMS-PRESENT w=(\d+) h=(\d+)", clean)
+        if not mres:
+            fail("no KMS presentation geometry")
+        sw, sh = map(int, mres.groups())
+        if (dw, dh) != (sw, sh):
+            fail(f"GETFB display {dw}x{dh} != KMS mode {sw}x{sh}")
+        # The QMP pixel check belongs to the 2D softpipe gate (`make test-egl`);
+        # for this GL scanout the host reports no 2D surface.
+        if qmp_error is None:
+            print("  QMP unexpectedly captured a GL scanout; verifying pixels")
+            w, h, px = read_ppm(EGL_GBM_PPM)
+            tl = pixel(px, w, 20, 20)
+            if tl != (0, 0, 255):
+                fail(f"QMP direct-scanout top-left {tl}, want blue")
+        # Stop QEMU so the trace backend flushes, then prove the direct virgl
+        # resource id was the one QEMU bound to scanout 0 and flushed.  This
+        # is the direct-scanout evidence QMP cannot provide for a GL texture
+        # on QEMU 8.2.
+        if s.serial:
+            s.serial.close()
+        s.stop()
+        s = None
+        trace_file = os.path.join(BUILD, "egl-gbm-trace.log")
+        res = re.search(r"EGL-GBM-RESOURCE handle=\d+ res=(\d+)", clean)
+        if not res:
+            fail("guest did not report the virgl host resource id")
+        res_id = int(res.group(1))
+        try:
+            tlines = open(trace_file, encoding="utf-8",
+                          errors="replace").read().splitlines()
+        except OSError:
+            fail(f"QEMU trace file missing: {trace_file}")
+        scans = [l for l in tlines if "virtio_gpu_cmd_set_scanout" in l
+                 and "blob" not in l]
+        flushes = [l for l in tlines if "virtio_gpu_cmd_res_flush" in l]
+        print(f"  QEMU trace {len(tlines)} events, {len(scans)} set_scanout, "
+              f"{len(flushes)} res_flush")
+        for l in scans[:4]:
+            print(f"    {l}")
+        needle_hex = f"0x{res_id:x}"
+        if not any(needle_hex in l or str(res_id) in l for l in scans):
+            fail(f"QEMU trace has no SET_SCANOUT for virgl resource {res_id}; "
+                 "direct scanout not proven")
+        if not any(needle_hex in l or str(res_id) in l for l in flushes):
+            fail(f"QEMU trace has no RESOURCE_FLUSH for virgl resource {res_id}")
+        print(f"  PASS QEMU bound virgl resource {res_id} to scanout 0 and flushed it")
+        if qmp_error is not None:
+            print("  QMP direct-scanout capture unavailable on this QEMU "
+                  "(no 2D surface for SCANOUT_TEXTURE)")
+        print("  PASS Mesa virgl EGL/GBM window -> ADDFB2 -> direct virgl scanout")
+        print(f"  submit counter {before.group(1)} -> {after.group(1)}")
+    finally:
+        if s is not None:
+            if s.serial:
+                s.serial.close()
+            s.stop()
+        try:
+            with open(LOG, "wb") as f:
+                for part in transcript:
+                    f.write(part)
+        except OSError:
+            pass
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -554,8 +805,13 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--stage-only", action="store_true")
     ap.add_argument("--force-image", action="store_true")
+    ap.add_argument("--egl-gbm", action="store_true",
+                    help="run the EGL/GBM window -> ADDFB2 -> KMS gate")
     args = ap.parse_args()
-    print("== FerrumOS virgl 3D gate (Mesa virgl EGL/GLES2, virtio-gpu-gl)")
+    title = ("== FerrumOS EGL/GBM KMS gate (Mesa virgl window, virtio-gpu-gl)"
+             if args.egl_gbm else
+             "== FerrumOS virgl 3D gate (Mesa virgl EGL/GLES2, virtio-gpu-gl)")
+    print(title)
     try:
         caps = host_capabilities()
         print(f"  host: QEMU {caps['backend']} on {caps['render_node']}")
@@ -567,7 +823,10 @@ def main() -> int:
             build_ffs2(files, force=args.force_image)
             print(f"  staged {len(files)} files into {FFS2_IMG}")
             return 0
-        run_gate(args, caps)
+        if args.egl_gbm:
+            run_egl_gbm_gate(args, caps)
+        else:
+            run_gate(args, caps)
     except Skip as e:
         print(f"  VIRGL-SKIP reason={e}")
         print("  RESULT: SKIP (host has no working virgl/EGL backend)")
