@@ -26,8 +26,10 @@ The source changes are table-driven CRC-32C in `user/programs/pkg.rs`
 slice and checksum ranges (`ffs2/core/src/btree.rs`,
 `kernel/src/ffs2.rs`), and a batched page-cache fill for buffered reads
 (`kernel/src/vfs.rs`).  Host `ffs2-core` tests pass, including read-count
-assertions for refcount and checksum key ranges; `make test-ffs2` passes
-(53 snapshot checks + the fragmented-tree suite).
+assertions for refcount and checksum key ranges.  `make test-ffs2` was
+rerun with its exit code preserved: **rc=0**, 80 `PASS` lines and no
+failures, including 18/9/53-check suites and the fragmented-tree suite
+(`test-ffs2.log`).
 
 ## Runs
 
