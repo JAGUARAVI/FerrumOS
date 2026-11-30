@@ -930,6 +930,10 @@ def main(argv):
     ap.add_argument("--stage-only", action="store_true")
     ap.add_argument("--fs-only", action="store_true",
                     help="build only the FFS2 image (for a remote disk build)")
+    ap.add_argument("--boot-only", action="store_true",
+                    help="build only the boot image from the existing kernel "
+                         "and ESP (used by the package gate; does not touch "
+                         "the staged tree or the FFS2 volume)")
     ap.add_argument("--hybrid", action="store_true",
                     help="also build the old single-image hybrid disk")
     ap.add_argument("--reuse-stage", action="store_true",
@@ -954,6 +958,9 @@ def main(argv):
     else:
         print(f"toolchain: reusing {STAGE} (pass --rebuild to restage)")
     if a.stage_only:
+        return 0
+    if a.boot_only:
+        build_boot_image(a.out)
         return 0
     build_ffs2(a.fs_out, a.size_mb)
     if a.fs_only:

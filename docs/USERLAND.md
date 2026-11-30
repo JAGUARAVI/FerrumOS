@@ -393,7 +393,20 @@ by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
 16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
 or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
-per entry, 32 MiB total payload, 40 MiB package file.  The index (v3) and
+per entry, 32 MiB total payload, 40 MiB package file.
+
+`FERRPKG2` is the large-package wire: the same little-endian identity,
+dependency and entry grammar with magic `FERRPKG2` and format version 2.
+Its ceilings are 8192 entries, 1024 recorded directories, 256 MiB per entry,
+2 GiB total payload and a 2304 MiB package file; paths, modes, CRC-32C,
+`ENDP` and the transaction are identical to v1.  The parser accepts both
+magics and applies the v1 caps only to `FERRPKG1`.  Large packages are
+installed from a local file exactly like v1; there is no compression,
+signature or uid/gid in either wire.  The in-guest `Pkg` tables live in a
+20 MiB `mmap` arena (8192 entry and 1024 directory slots) rather than the
+user stack, and payload CRC-32C uses a 256-entry table.
+
+The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a
@@ -405,8 +418,9 @@ of replaced and obsolete files, and an old-manifest copy. Payloads are staged
 and CRC-checked twice before the tree is touched; a later failure restores
 replaced files, removes committed new files, restores removed obsolete files,
 removes created directories deepest-first, and restores the old manifest and
-installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB and
-remains per package for compatibility.  The authoritative database is the
+installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB
+for v1 and 2 MiB for v2 (the toolchain manifest is ~404 KiB) and remains per
+package for compatibility.  The authoritative database is the
 single `var/lib/pkg/installed.db` (`FPDB 1`, a three-digit `packages NNN`
 count, then name/version/relations/files records, bounded at 128 packages and
 2 MiB), written to a temporary name and renamed.  Mutating

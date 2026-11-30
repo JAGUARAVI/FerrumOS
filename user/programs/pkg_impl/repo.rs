@@ -1221,7 +1221,8 @@ pub fn db_rebuild(root: &Path) -> Result<(), &'static str> {
         b.push(b"000\n");
         let mut count = 0usize;
         for i in 0..names.count {
-            let mut pkg = Pkg::empty();
+            let mut slot = PkgSlot::acquire().ok_or("out of memory")?;
+            let mut pkg = slot.get();
             read_manifest_by_name(root, names.name(i), &mut pkg)?;
             if pkg.name_bytes() != names.name(i) {
                 return Err("installed manifest name mismatch");
@@ -1294,7 +1295,7 @@ pub fn db_pkg(root: &Path, name: &[u8], pkg: &mut Pkg) -> Result<bool, &'static 
 }
 
 fn db_pkg_to_pkg(data: &[u8], dp: &DbPkg, pkg: &mut Pkg) -> Result<(), &'static str> {
-    *pkg = Pkg::empty();
+    pkg.reset();
     pkg.name_len = copy_into(&mut pkg.name, dp.name_bytes());
     pkg.version_len = copy_into(&mut pkg.version, dp.version_bytes());
     let mut off = dp.start;
@@ -1518,7 +1519,8 @@ pub fn db_check_manifests(root: &Path) -> Result<(), &'static str> {
     }
     let data = &map.slice()[..n];
     for i in 0..names.count {
-        let mut pkg = Pkg::empty();
+        let mut slot = PkgSlot::acquire().ok_or("out of memory")?;
+        let mut pkg = slot.get();
         read_manifest_by_name(root, names.name(i), &mut pkg)?;
         let dp = db_find(data, names.name(i))?
             .ok_or("installed manifest is absent from the database")?;
@@ -2751,7 +2753,15 @@ impl<'a> Resolver<'a> {
                 if old.name_bytes() == cand.name_bytes() {
                     continue;
                 }
-                let mut target = Pkg::empty();
+                let mut slot = match PkgSlot::acquire() {
+                    Some(s) => s,
+                    None => {
+                        eprintln!("pkg: out of memory");
+                        return Err(EXIT_DB);
+                    }
+                };
+                let mut target = slot.get();
+                target.reset();
                 target.name_len = copy_into(&mut target.name, old.name_bytes());
                 target.version_len = copy_into(&mut target.version, old.version_bytes());
                 let mut dep = [0u8; 64];

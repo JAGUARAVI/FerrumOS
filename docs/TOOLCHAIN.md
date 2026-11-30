@@ -509,19 +509,78 @@ program.  Use `--mode bios|uefi|both` to select one firmware;
 available.  The gate uses **4 GiB** of guest RAM: the first Clang start
 loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 
-### Packaging
+### Installable `.fpkg`: `ferrum-toolchain`
 
-`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` layers that fit the
-format: `ferrum-toolchain-drivers` (Clang/LLVM/lld drivers, compiler-rt
-builtins, wrappers; 22 files, 8.3 MiB) and `ferrum-toolchain-meta`
-(toolchain manifest, licenses, check script; 15 files, 0.96 MiB).  The v1
-wire format caps a package at **128 entries**, one entry at 8 MiB and a
-payload at 32 MiB.  `libLLVM`, `libclang-cpp`, `libnode`, the Rust
-driver/LLVM and the Rust std sysroot exceed the size caps, and the
-glibc/libstdc++ header trees exceed the entry cap, so those layers are the
-toolchain image's base content (`/disk/lib`, `/disk/tc/sysroot`,
-`/disk/tc/rust`), not v1 packages.  Guest install commands and the
-repository `SHA256SUMS` are written to `build/toolchain-repo/README.txt`.
+The v1 wire format caps a package at 128 entries, 8 MiB per file and 32 MiB
+of payload.  The staged toolchain is 5,624 files / 1,175,632,108 payload
+bytes with a 199 MiB Rust LLVM file, so it is shipped as a real
+**`FERRPKG2`** package: the same identity/dependency/entry grammar with
+8192 entries, 256 MiB per file and a 2 GiB payload (docs/PACKAGING.md
+section 1.2).  v1 packages keep every v1 limit; the guest accepts both
+magics.
+
+| Property | Value |
+|---|---|
+| Package | `ferrum-toolchain-1.0.0-x86_64.fpkg` |
+| Wire | `FERRPKG2`, format 2, CRC-32C per file, `ENDP` |
+| Size | 1,176,021,550 bytes (~1121.5 MiB) |
+| Payload | 1,175,632,108 bytes in 5,624 files, 357 directories |
+| SHA-256 | `c409b8f1b7f380d294e817974dd9ffd488a7b38acdbd20505c589cd5a6351017` |
+| License | MIT + Apache-2.0 WITH LLVM-exception + LGPL-2.1 + GPL-3.0 WITH GCC-exception + PSF-2.0 |
+| Depends | none (self-contained except the kernel's Linux ABI) |
+| Provides | `cc`, `c++`, `rustc`, `python3`, `node` |
+
+The package contains the glibc/libstdc++ sysroot, GCC 13.3.0 (PIE
+`cc1`/`cc1plus`), Clang/LLVM/lld and binutils, the native-ABI musl/libc++
+runtime and `ferrum-cc`/`ferrum-c++` drivers, CPython, Node, rustc with its
+std sysroot, all runtime libraries, `dash`, and the five externalized
+libnode builtin JS files under `usr/share/nodejs`.  It installs at `/disk`:
+`/disk/tc`, `/disk/lib`, `/disk/lib64`, `/disk/bin/dash`.
+
+Build and test:
+
+```sh
+make toolchain-pkg            # the .fpkg + sidecar + report
+make toolchain-pkg-volumes    # also the 1.25 GiB repo and 2 GiB pristine target FFS2
+make test-toolchain-package   # install into a fresh FFS2 and compile/run
+```
+
+From the guest, with the repository volume at `ahci2`:
+
+```sh
+run /bin/mkdir -p /mnt/repo
+mount ffs2 ahci2:0 /mnt/repo ro
+run /bin/pkg install /mnt/repo/ferrum-toolchain-1.0.0-x86_64.fpkg
+run /bin/pkg info ferrum-toolchain
+run /bin/pkg verify ferrum-toolchain
+run /bin/cp -r /disk/usr/share/nodejs /usr/share
+```
+
+Then use the installed wrappers exactly as in the image layout section
+above, e.g.:
+
+```sh
+linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+linux /disk/tc/out/hello
+linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -o /disk/tc/out/cxx /disk/tc/src/cxx_threads.cpp
+linux /disk/tc/out/cxx
+linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+linux /disk/tc/out/rusthello
+```
+
+The gate uses a fresh 2 GiB FFS2 target with QEMU `snapshot=on`, so the
+pristine target image stays empty and every run starts from an uninstalled
+filesystem.  `pkg verify` reads every installed file and its CRC inside the
+guest; a 128 MiB FFS2 export volume carries the compiled ELFs, the installed
+`ferrum-toolchain.manifest` and `installed.db` back to the host checks.
+
+Measured install/verify times and the BIOS/UEFI results are recorded in
+`tests/toolchain/evidence-2026-11-30-package/`.
+
+Limits: FERRPKG2 is still uncompressed, unsigned, local-only and root-run;
+the target needs a 2 GiB FFS2 image (1.18 GiB payload); Node's externalized
+builtins must be copied to `/usr/share/nodejs` once per boot; the package
+does not install a kernel, loader or base `/bin`.
 
 ### The block-AIO poll window
 
@@ -607,6 +666,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
 | `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
+| `make test-toolchain-package` | installs `ferrum-toolchain-1.0.0-x86_64.fpkg` into a fresh 2 GiB FFS2 image and compiles/runs the same language matrix from the installed tree |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.

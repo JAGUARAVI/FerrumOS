@@ -57,12 +57,15 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 
 MAGIC = b"FERRPKG1"
+MAGIC_V2 = b"FERRPKG2"
 TRAILER = b"ENDP"
 FORMAT_VERSION = 1
+FORMAT_VERSION_V2 = 2
 FLAGS = 0
 
 MAX_NAME = 48
@@ -77,6 +80,37 @@ MAX_ENTRY_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_SIZE = 32 * 1024 * 1024
 MAX_PACKAGE_FILE = 40 * 1024 * 1024
 MAX_RELATIONS = 32
+# FERRPKG2 keeps the identical entry grammar and only raises the ceilings.
+# The guest uses 8192 entry slots / 1024 directory slots; 256 MiB per file and
+# 2 GiB of payload cover the staged in-guest toolchain (largest file 199 MiB).
+V2_MAX_ENTRIES = 8192
+V2_MAX_DIRS = 1024
+V2_MAX_ENTRY_SIZE = 256 * 1024 * 1024
+V2_MAX_TOTAL_SIZE = 2 * 1024 * 1024 * 1024
+V2_MAX_PACKAGE_FILE = 2304 * 1024 * 1024
+
+LIMITS = {
+    1: {
+        "magic": MAGIC,
+        "version": FORMAT_VERSION,
+        "entries": MAX_ENTRIES,
+        "dirs": MAX_DIRS,
+        "entry": MAX_ENTRY_SIZE,
+        "total": MAX_TOTAL_SIZE,
+        "package": MAX_PACKAGE_FILE,
+        "label": "v1",
+    },
+    2: {
+        "magic": MAGIC_V2,
+        "version": FORMAT_VERSION_V2,
+        "entries": V2_MAX_ENTRIES,
+        "dirs": V2_MAX_DIRS,
+        "entry": V2_MAX_ENTRY_SIZE,
+        "total": V2_MAX_TOTAL_SIZE,
+        "package": V2_MAX_PACKAGE_FILE,
+        "label": "v2",
+    },
+}
 MAX_META_FIELD = 256
 METADATA_VERSION = 2
 GENERATOR = "tools/mkpkg.py"
@@ -138,6 +172,76 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_HOSTHASH_TOOL: str | None = None
+
+
+def hosthash_tool() -> str | None:
+    """Compile tools/hosthash.c on demand for fast multi-GiB hashing."""
+    global _HOSTHASH_TOOL
+    if _HOSTHASH_TOOL is not None:
+        return _HOSTHASH_TOOL or None
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    src = os.path.join(here, "hosthash.c")
+    outdir = os.path.join(root, "build", "host-tools")
+    out = os.path.join(outdir, "hosthash")
+    if not os.path.exists(src):
+        _HOSTHASH_TOOL = ""
+        return None
+    if (os.path.exists(out)
+            and os.path.getmtime(out) >= os.path.getmtime(src)):
+        _HOSTHASH_TOOL = out
+        return out
+    try:
+        os.makedirs(outdir, exist_ok=True)
+        subprocess.run(["gcc", "-O2", "-o", out, src], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        _HOSTHASH_TOOL = ""
+        return None
+    _HOSTHASH_TOOL = out
+    return out
+
+
+def hash_files_fast(paths: list[str]) -> dict[str, tuple[int, str, int]] | None:
+    tool = hosthash_tool()
+    if not tool:
+        return None
+    result: dict[str, tuple[int, str, int]] = {}
+    for i in range(0, len(paths), 256):
+        batch = paths[i : i + 256]
+        proc = subprocess.run([tool, *batch], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise BuildError(
+                f"hosthash failed: {proc.stderr.strip() or proc.returncode}")
+        for line in proc.stdout.splitlines():
+            size, sha, crc, path = line.split(" ", 3)
+            result[path] = (int(size), sha, int(crc, 16))
+    return result
+
+
+def hash_ranges_fast(path: str,
+                     ranges: list[tuple[int, int]]) -> list[tuple[str, int]] | None:
+    tool = hosthash_tool()
+    if not tool:
+        return None
+    text = "".join(f"{off} {length}\n" for off, length in ranges)
+    proc = subprocess.run([tool, "--ranges", path], input=text,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True)
+    if proc.returncode != 0:
+        raise BuildError(
+            f"hosthash ranges failed: {proc.stderr.strip() or proc.returncode}")
+    out = []
+    for line in proc.stdout.splitlines():
+        sha, crc = line.split(" ", 1)
+        out.append((sha, int(crc, 16)))
+    if len(out) != len(ranges):
+        raise BuildError("hosthash returned the wrong range count")
+    return out
 
 
 def valid_name(text: str) -> bool:
@@ -359,7 +463,7 @@ def load_manifest(path: str) -> dict:
     }
 
 
-def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
+def collect_tree(root: str, allowlist: list[str] | None, fmt: int = 1) -> list[dict]:
     """Return sorted regular-file records; reject everything v1 cannot carry.
 
     Symlinks, special files, setuid/setgid/sticky modes, mode 0000 and empty
@@ -417,8 +521,11 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
             + ", ".join(sorted(empty_dirs))
         )
     files.sort(key=lambda f: f["path"].encode("ascii"))
-    if len(files) > MAX_ENTRIES:
-        raise BuildError(f"staged tree has {len(files)} files (v1 limit {MAX_ENTRIES})")
+    lim = LIMITS[fmt]
+    if len(files) > lim["entries"]:
+        raise BuildError(
+            f"staged tree has {len(files)} files "
+            f"({lim['label']} limit {lim['entries']})")
     if not files:
         raise BuildError("staged tree has no regular files")
     seen = set()
@@ -426,14 +533,16 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
         if f["path"] in seen:
             raise BuildError(f"duplicate staged path {f['path']}")
         seen.add(f["path"])
-        if f["size"] > MAX_ENTRY_SIZE:
+        if f["size"] > lim["entry"]:
             raise BuildError(
-                f"{f['path']} is {f['size']} bytes (v1 per-entry limit {MAX_ENTRY_SIZE})"
+                f"{f['path']} is {f['size']} bytes "
+                f"({lim['label']} per-entry limit {lim['entry']})"
             )
     total = sum(f["size"] for f in files)
-    if total > MAX_TOTAL_SIZE:
+    if total > lim["total"]:
         raise BuildError(
-            f"payload is {total} bytes (v1 total limit {MAX_TOTAL_SIZE})"
+            f"payload is {total} bytes "
+            f"({lim['label']} total limit {lim['total']})"
         )
     if allowlist is not None:
         for path in allowlist:
@@ -450,23 +559,134 @@ def collect_tree(root: str, allowlist: list[str] | None) -> list[dict]:
     return files
 
 
-def implied_directories(files: list[dict]) -> list[str]:
+def implied_directories(files: list[dict], fmt: int = 1) -> list[str]:
     dirs = set()
     for f in files:
         parts = f["path"].split("/")[:-1]
         for i in range(1, len(parts) + 1):
             dirs.add("/".join(parts[:i]))
-    if len(dirs) > MAX_DIRS:
-        raise BuildError(f"package implies {len(dirs)} directories (v1 limit {MAX_DIRS})")
+    lim = LIMITS[fmt]
+    if len(dirs) > lim["dirs"]:
+        raise BuildError(
+            f"package implies {len(dirs)} directories "
+            f"({lim['label']} limit {lim['dirs']})")
     return sorted(dirs)
+
+
+def hash_file(path: str) -> tuple[int, str, int]:
+    """Stream one file once for sidecar SHA-256 and wire CRC-32C."""
+    h = hashlib.sha256()
+    crc = 0xFFFFFFFF
+    size = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            h.update(chunk)
+            c = crc
+            for b in chunk:
+                c = _CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
+            crc = c
+    return size, h.hexdigest(), crc ^ 0xFFFFFFFF
+
+
+def write_header(out, meta: dict, count: int, fmt: int) -> None:
+    lim = LIMITS[fmt]
+    out.write(lim["magic"])
+    out.write(u32(lim["version"]))
+    out.write(u32(FLAGS))
+    for value in (meta["name"], meta["version"], meta["description"]):
+        raw = value.encode("ascii")
+        out.write(u32(len(raw)))
+        out.write(raw)
+    out.write(u32(len(meta["depends"])))
+    for dep in meta["depends"]:
+        raw = dep["name"].encode("ascii")
+        out.write(u32(len(raw)))
+        out.write(raw)
+    out.write(u32(count))
+
+
+def build_package_v2_file(
+    root: str,
+    meta: dict,
+    out_path: str,
+) -> tuple[int, str, list[dict], list[str]]:
+    """Stream a FERRPKG2 package to `out_path` without holding it in RAM.
+
+    The wire grammar is the v1 entry grammar with higher ceilings.  Each file
+    is read once to compute its CRC-32C/SHA-256, then copied in 1 MiB chunks.
+    """
+    lim = LIMITS[2]
+    files = collect_tree(root, meta["files"], 2)
+    dirs = implied_directories(files, 2)
+    fast = hash_files_fast([f["host"] for f in files])
+    if fast is not None:
+        for f in files:
+            size, digest, crc = fast[f["host"]]
+            if size != f["size"]:
+                raise BuildError(
+                    f"{f['path']} changed while it was being read")
+            f["sha256"] = digest
+            f["crc32c"] = crc
+    else:
+        for f in files:
+            size, digest, crc = hash_file(f["host"])
+            if size != f["size"]:
+                raise BuildError(
+                    f"{f['path']} changed while it was being read")
+            f["sha256"] = digest
+            f["crc32c"] = crc
+    directory = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".mkpkg2-", dir=directory)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            write_header(out, meta, len(files), 2)
+            for f in files:
+                path = f["path"].encode("ascii")
+                out.write(u32(len(path)))
+                out.write(path)
+                out.write(u32(f["mode"]))
+                out.write(u64(f["size"]))
+                out.write(u32(f["crc32c"]))
+                with open(f["host"], "rb") as src:
+                    left = f["size"]
+                    while left:
+                        chunk = src.read(min(1024 * 1024, left))
+                        if not chunk:
+                            raise BuildError(
+                                f"{f['path']} changed while it was being copied")
+                        out.write(chunk)
+                        left -= len(chunk)
+            out.write(TRAILER)
+        total = os.path.getsize(tmp)
+        if total > lim["package"]:
+            raise BuildError(
+                f"package would be {total} bytes "
+                f"({lim['label']} file limit {lim['package']})")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return total, sha256_file(out_path), files, dirs
 
 
 def build_package_bytes(
     root: str,
     meta: dict,
+    fmt: int = 1,
 ) -> tuple[bytes, list[dict], list[str]]:
-    files = collect_tree(root, meta["files"])
-    dirs = implied_directories(files)
+    files = collect_tree(root, meta["files"], fmt)
+    dirs = implied_directories(files, fmt)
+    lim = LIMITS[fmt]
     payloads: list[bytes] = []
     for f in files:
         with open(f["host"], "rb") as fh:
@@ -478,8 +698,8 @@ def build_package_bytes(
         payloads.append(data)
 
     out = bytearray()
-    out += MAGIC
-    out += u32(FORMAT_VERSION)
+    out += lim["magic"]
+    out += u32(lim["version"])
     out += u32(FLAGS)
     for value in (meta["name"], meta["version"], meta["description"]):
         raw = value.encode("ascii")
@@ -500,20 +720,22 @@ def build_package_bytes(
         out += u32(f["crc32c"])
         out += data
     out += TRAILER
-    if len(out) > MAX_PACKAGE_FILE:
+    if len(out) > lim["package"]:
         raise BuildError(
-            f"package would be {len(out)} bytes (v1 file limit {MAX_PACKAGE_FILE})"
-        )
+            f"package would be {len(out)} bytes "
+            f"({lim['label']} file limit {lim['package']})")
     return bytes(out), files, dirs
 
 
 def make_sidecar(
     meta: dict,
-    raw: bytes,
+    raw_size: int,
+    raw_sha256: str,
     files: list[dict],
     dirs: list[str],
     filename: str,
     source_date_epoch: int,
+    fmt: int = 1,
 ) -> dict:
     entries = []
     for f in files:
@@ -533,7 +755,7 @@ def make_sidecar(
         )
     return {
         "metadata_version": METADATA_VERSION,
-        "package_format": "fpkg-v1",
+        "package_format": "fpkg-v2" if fmt == 2 else "fpkg-v1",
         "name": meta["name"],
         "version": meta["version"],
         "arch": meta["arch"],
@@ -541,8 +763,8 @@ def make_sidecar(
         "description": meta["description"],
         "maintainer": meta["maintainer"],
         "filename": filename,
-        "size": len(raw),
-        "sha256": sha256_bytes(raw),
+        "size": raw_size,
+        "sha256": raw_sha256,
         "installed_size": sum(f["size"] for f in files),
         "ownership_enforced": False,
         "files": entries,
@@ -560,9 +782,10 @@ def make_sidecar(
 
 
 def parse_package_bytes(raw: bytes) -> dict:
-    """Strict v1 parser mirroring the guest's reader (and docs/USERLAND.md)."""
-    if len(raw) < 32 or len(raw) > MAX_PACKAGE_FILE:
-        raise BuildError(f"package size {len(raw)} is outside 32..{MAX_PACKAGE_FILE}")
+    """Strict parser mirroring the guest's v1/v2 reader."""
+    if len(raw) < 32 or len(raw) > V2_MAX_PACKAGE_FILE:
+        raise BuildError(
+            f"package size {len(raw)} is outside 32..{V2_MAX_PACKAGE_FILE}")
     off = 0
 
     def take(n: int) -> bytes:
@@ -589,9 +812,19 @@ def parse_package_bytes(raw: bytes) -> dict:
         except UnicodeDecodeError as exc:
             raise BuildError(f"{field} is not ASCII") from exc
 
-    if take(8) != MAGIC:
+    magic = take(8)
+    if magic == MAGIC:
+        fmt = 1
+    elif magic == MAGIC_V2:
+        fmt = 2
+    else:
         raise BuildError("bad package magic")
-    if u32read() != FORMAT_VERSION:
+    lim = LIMITS[fmt]
+    if len(raw) > lim["package"]:
+        raise BuildError(
+            f"package size {len(raw)} exceeds the {lim['label']} limit "
+            f"{lim['package']}")
+    if u32read() != lim["version"]:
         raise BuildError("unsupported package format version")
     if u32read() != FLAGS:
         raise BuildError("unsupported package flags")
@@ -614,7 +847,7 @@ def parse_package_bytes(raw: bytes) -> dict:
             raise BuildError("invalid dependency name")
         deps.append(dep)
     entry_count = u32read()
-    if entry_count > MAX_ENTRIES:
+    if entry_count > lim["entries"]:
         raise BuildError("too many entries")
     files = []
     total = 0
@@ -632,10 +865,10 @@ def parse_package_bytes(raw: bytes) -> dict:
         if mode > 0o777:
             raise BuildError("mode has non-permission bits")
         size = u64read()
-        if size > MAX_ENTRY_SIZE:
+        if size > lim["entry"]:
             raise BuildError("entry size exceeds limit")
         total += size
-        if total > MAX_TOTAL_SIZE:
+        if total > lim["total"]:
             raise BuildError("total package payload exceeds limit")
         crc = u32read()
         data = take(size)
@@ -666,6 +899,152 @@ def parse_package_bytes(raw: bytes) -> dict:
         "size": len(raw),
         "sha256": sha256_bytes(raw),
         "installed_size": total,
+        "format": fmt,
+    }
+
+
+def verify_package_file(path: str) -> dict:
+    """Strict streaming verifier for v1 and v2 packages.
+
+    It never loads a toolchain-sized payload into memory: each entry is
+    copied through a 1 MiB buffer while its CRC-32C and SHA-256 are checked.
+    """
+    size_on_disk = os.path.getsize(path)
+    if size_on_disk < 32 or size_on_disk > V2_MAX_PACKAGE_FILE:
+        raise BuildError(
+            f"package size {size_on_disk} is outside 32..{V2_MAX_PACKAGE_FILE}")
+    with open(path, "rb") as f:
+        def take(n: int, what: str = "package") -> bytes:
+            data = f.read(n)
+            if len(data) != n:
+                raise BuildError(f"truncated {what}")
+            return data
+
+        def u32read() -> int:
+            return struct.unpack("<I", take(4))[0]
+
+        def u64read() -> int:
+            return struct.unpack("<Q", take(8))[0]
+
+        def string(max_len: int, field: str) -> str:
+            n = u32read()
+            if n > max_len:
+                raise BuildError(f"{field} length exceeds format limit")
+            data = take(n, field)
+            try:
+                return data.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise BuildError(f"{field} is not ASCII") from exc
+
+        magic = take(8, "magic")
+        if magic == MAGIC:
+            fmt = 1
+        elif magic == MAGIC_V2:
+            fmt = 2
+        else:
+            raise BuildError("bad package magic")
+        lim = LIMITS[fmt]
+        if size_on_disk > lim["package"]:
+            raise BuildError(
+                f"package size {size_on_disk} exceeds the {lim['label']} "
+                f"limit {lim['package']}")
+        if u32read() != lim["version"]:
+            raise BuildError("unsupported package format version")
+        if u32read() != FLAGS:
+            raise BuildError("unsupported package flags")
+        name = string(MAX_NAME, "name")
+        if not valid_name(name):
+            raise BuildError("invalid package name")
+        version = string(MAX_VERSION, "version")
+        if not valid_version(version):
+            raise BuildError("invalid package version")
+        description = string(MAX_DESC, "description")
+        if not valid_description(description):
+            raise BuildError("invalid package description")
+        dep_count = u32read()
+        if dep_count > MAX_DEPS:
+            raise BuildError("too many dependencies")
+        deps = []
+        for _ in range(dep_count):
+            dep = string(MAX_NAME, "dependency")
+            if not valid_name(dep):
+                raise BuildError("invalid dependency name")
+            deps.append(dep)
+        entry_count = u32read()
+        if entry_count > lim["entries"]:
+            raise BuildError("too many entries")
+        files = []
+        ranges: list[tuple[int, int]] = []
+        total = 0
+        seen = set()
+        for _ in range(entry_count):
+            epath = string(MAX_PATH, "entry path")
+            if not valid_rel_path(epath):
+                raise BuildError("unsafe or invalid entry path")
+            if reserved_rel_path(epath):
+                raise BuildError("entry path is inside the package database")
+            if epath in seen:
+                raise BuildError("duplicate entry path")
+            seen.add(epath)
+            mode = u32read()
+            if mode > 0o777:
+                raise BuildError("mode has non-permission bits")
+            esize = u64read()
+            if esize > lim["entry"]:
+                raise BuildError("entry size exceeds limit")
+            total += esize
+            if total > lim["total"]:
+                raise BuildError("total package payload exceeds limit")
+            crc = u32read()
+            off = f.tell()
+            if off + esize > size_on_disk:
+                raise BuildError("truncated package payload")
+            f.seek(esize, os.SEEK_CUR)
+            ranges.append((off, esize))
+            files.append({
+                "path": epath,
+                "mode": mode,
+                "size": esize,
+                "crc32c": crc,
+                "sha256": None,
+            })
+        if take(4, "trailer") != TRAILER:
+            raise BuildError("missing package trailer")
+        if f.read(1):
+            raise BuildError("trailing bytes after package trailer")
+        fast = hash_ranges_fast(path, ranges)
+        if fast is None:
+            fast = []
+            for off, length in ranges:
+                f.seek(off, os.SEEK_SET)
+                h = hashlib.sha256()
+                c = 0xFFFFFFFF
+                left = length
+                while left:
+                    chunk = f.read(min(1024 * 1024, left))
+                    if not chunk:
+                        raise BuildError("truncated package payload")
+                    h.update(chunk)
+                    for b in chunk:
+                        c = _CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
+                    left -= len(chunk)
+                fast.append((h.hexdigest(), c ^ 0xFFFFFFFF))
+        for ent, (digest, got) in zip(files, fast):
+            if got != ent["crc32c"]:
+                raise BuildError(
+                    f"payload CRC32C mismatch for {ent['path']}: "
+                    f"{got:08x} != {ent['crc32c']:08x}")
+            ent["sha256"] = digest
+    return {
+        "name": name,
+        "version": version,
+        "description": description,
+        "depends": deps,
+        "files": files,
+        "size": size_on_disk,
+        "sha256": sha256_file(path),
+        "installed_size": total,
+        "format": fmt,
     }
 
 
@@ -708,33 +1087,58 @@ def build(args) -> int:
     if epoch < 0:
         raise BuildError("source date epoch must be non-negative")
 
-    raw, files, dirs = build_package_bytes(args.root, meta)
-    # Re-parse the bytes we are about to write: the builder must never emit a
-    # package its own strict validator rejects.
-    parsed = parse_package_bytes(raw)
-    want_deps = [r["name"] for r in meta["depends"]]
-    if (parsed["name"], parsed["version"], parsed["depends"]) != (
-        meta["name"],
-        meta["version"],
-        want_deps,
-    ):
-        raise BuildError("internal error: parsed package metadata differs")
-
+    fmt_arg = getattr(args, "format", "1")
+    fmt = 0 if fmt_arg == "auto" else int(fmt_arg)
+    if fmt == 0:
+        # auto: use v2 only when the staged tree exceeds a v1 ceiling.
+        try:
+            probe = collect_tree(args.root, meta["files"], 1)
+            implied_directories(probe, 1)
+            fmt = 1
+        except BuildError:
+            fmt = 2
     filename = os.path.basename(args.out)
-    side = make_sidecar(meta, raw, files, dirs, filename, epoch)
     side_path = args.sidecar or sidecar_for(args.out)
-    write_atomic(args.out, raw)
-    write_atomic(side_path, canonical_json(side))
-    with open(args.out, "rb") as f:
-        written = f.read()
-    if len(written) != len(raw) or sha256_bytes(written) != parsed["sha256"]:
-        raise BuildError(f"{args.out}: write verification failed")
-    with open(side_path, "rb") as f:
-        if f.read() != canonical_json(side):
-            raise BuildError(f"{side_path}: write verification failed")
+    want_deps = [r["name"] for r in meta["depends"]]
+
+    if fmt == 2:
+        total, digest, files, dirs = build_package_v2_file(
+            args.root, meta, args.out)
+        parsed = verify_package_file(args.out)
+        if (parsed["name"], parsed["version"], parsed["depends"]) != (
+            meta["name"], meta["version"], want_deps
+        ):
+            raise BuildError("internal error: parsed package metadata differs")
+        side = make_sidecar(meta, total, digest, files, dirs, filename,
+                            epoch, 2)
+        write_atomic(side_path, canonical_json(side))
+        with open(side_path, "rb") as f:
+            if f.read() != canonical_json(side):
+                raise BuildError(f"{side_path}: write verification failed")
+    else:
+        raw, files, dirs = build_package_bytes(args.root, meta, 1)
+        # Re-parse the bytes we are about to write: the builder must never
+        # emit a package its own strict validator rejects.
+        parsed = parse_package_bytes(raw)
+        if (parsed["name"], parsed["version"], parsed["depends"]) != (
+            meta["name"], meta["version"], want_deps
+        ):
+            raise BuildError("internal error: parsed package metadata differs")
+        side = make_sidecar(meta, len(raw), sha256_bytes(raw), files, dirs,
+                            filename, epoch, 1)
+        write_atomic(args.out, raw)
+        write_atomic(side_path, canonical_json(side))
+        with open(args.out, "rb") as f:
+            written = f.read()
+        if len(written) != len(raw) or sha256_bytes(written) != parsed["sha256"]:
+            raise BuildError(f"{args.out}: write verification failed")
+        with open(side_path, "rb") as f:
+            if f.read() != canonical_json(side):
+                raise BuildError(f"{side_path}: write verification failed")
     print(
-        f"mkpkg: {args.out} ({len(raw)} bytes, {len(files)} files, "
-        f"{parsed['installed_size']} payload bytes, sha256 {parsed['sha256']})"
+        f"mkpkg: {args.out} ({parsed['size']} bytes, {len(files)} files, "
+        f"{parsed['installed_size']} payload bytes, "
+        f"{LIMITS[fmt]['label']}, sha256 {parsed['sha256']})"
     )
     print(
         f"mkpkg: {side_path} (metadata v2, {len(dirs)} directories, "
@@ -745,12 +1149,10 @@ def build(args) -> int:
 
 def verify(args) -> int:
     try:
-        with open(args.verify, "rb") as f:
-            raw = f.read(MAX_PACKAGE_FILE + 1)
+        parsed = verify_package_file(args.verify)
     except OSError as exc:
         print(f"mkpkg: cannot read {args.verify}: {exc}", file=sys.stderr)
         return 2
-    parsed = parse_package_bytes(raw)
     side_path = args.sidecar or sidecar_for(args.verify)
     if os.path.exists(side_path):
         try:
@@ -856,6 +1258,13 @@ def main(argv: list[str]) -> int:
         type=int,
         default=None,
         help="deterministic timestamp for the sidecar (default $SOURCE_DATE_EPOCH or 0)",
+    )
+    ap.add_argument(
+        "--format",
+        choices=("1", "2", "auto"),
+        default="1",
+        help="wire format: 1 (128-entry/32 MiB caps), 2 (toolchain ceilings), "
+             "or auto (v2 only when the tree exceeds a v1 cap)",
     )
     ap.add_argument("--verify", help="parse and verify an existing .fpkg")
     ap.add_argument("--self-check", action="store_true")

@@ -144,7 +144,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
-        toolchain-image test-toolchain toolchain-pkg \
+        toolchain-image test-toolchain toolchain-pkg toolchain-pkg-volumes test-toolchain-package \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
@@ -585,8 +585,22 @@ test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-p
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
 toolchain-pkg: $(HOSTFS_BIN)
-	@echo "== .fpkg wrapper/manifest package for the toolchain"
+	@echo "== installable FERRPKG2 ferrum-toolchain package"
 	@set -eu; python3 tools/toolchain/make_pkg.py
+
+toolchain-pkg-volumes: $(HOSTFS_BIN)
+	@echo "== toolchain .fpkg + repository and fresh target FFS2 volumes"
+	@set -eu; python3 tools/toolchain/make_pkg.py --volumes
+
+# Boot the package gate image with this branch's kernel, install the package
+# into a fresh FFS2 image (QEMU snapshot overlay) and compile/run from the
+# installed tree.  Set FERRUM_QEMU_ACCEL=kvm on a host with /dev/kvm; the
+# local-TCG BIOS Clang first-load blocker is independent of this package.
+test-toolchain-package: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) toolchain-pkg-volumes
+	@echo "== toolchain package install + compile/run gate"
+	@set -eu; python3 tools/toolchain/build_image.py --reuse-stage --boot-only
+	@set -eu; python3 tests/toolchain/guest_toolchain_test.py --package \
+	    --mode both --timeout 1800 --install-timeout 7200
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -1855,7 +1869,8 @@ help:
 	@echo "  make gcc-pie         build host-PIE GCC 13.3.0 (ET_DYN cc1/cc1plus)"
 	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
-	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
+	@echo "  make toolchain-pkg   build the installable FERRPKG2 toolchain package"
+	@echo "  make test-toolchain-package install it into fresh FFS2 and compile/run (BIOS+UEFI)"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

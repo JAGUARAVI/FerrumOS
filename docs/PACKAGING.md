@@ -14,7 +14,8 @@ means some paths work, and **Design only** means no shipped implementation.
 | Area | Status | Evidence / boundary |
 |---|---|---|
 | `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
-| v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
+| `.fpkg` v2 large-package wire and guest parser | **Implemented** | `user/programs/pkg.rs` (`FERRPKG2`), `tools/mkpkg.py --format 2`, `tests/pkg/pkg_host_test.py`, `make test-toolchain-package` |
+| v1/v2 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture; the toolchain package is the v2 integration proof |
 | v2 metadata sidecar (`.meta.json`) | **Implemented**; the guest consumes relation objects from the index, not the sidecar file | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
 | deterministic repository `index.json` | **Implemented** host artifact + **guest repository client** (`pkg repo/search/list --available/install/upgrade`) | `tools/mkpkgindex.py`, `tests/pkg/pkg_repo_test.py`, `make test-pkg-repo` |
 | signatures / trust root | **Not implemented**; the tools emit `signature: null` and refuse `--sign-key` | no signing code in the tree; no fake signatures |
@@ -76,6 +77,44 @@ format**.  It is suitable for a demo package and for optional `/disk`
 additions whose bytes are shipped with the release.  It is not a secure
 distribution mechanism.
 
+### 1.2 FERRPKG2: the large-package wire (Implemented)
+
+`FERRPKG2` is the same little-endian identity/dependency/entry grammar as
+v1 with a new magic (`FERRPKG2`), format version `2` and higher ceilings.  The
+guest accepts both magics in the same parser and keeps every v1 limit when the
+magic is `FERRPKG1`, so existing packages are never reinterpreted.
+
+| Element | FERRPKG1 | FERRPKG2 |
+|---|---|---|
+| Entries | 128 | 8192 |
+| Entry size | 8 MiB | 256 MiB |
+| Total payload | 32 MiB | 2 GiB |
+| Package file | 40 MiB | 2304 MiB |
+| Directories (manifest/install) | 128 | 1024 |
+| Paths, modes, CRC-32C, trailer | identical | identical |
+| Compression / signatures / uid-gid | absent | absent |
+
+The installer transaction, CRC staging, `FPMANIFEST 1` recording,
+`installed.db` commit, free-space precheck, rollback and `pkg verify` are
+shared with v1.  The only in-guest memory change is that `Pkg` (8192 entry
+slots + 1024 directory slots, ~2.1 MiB) and the 2 MiB manifest buffer live in
+a bounded 20 MiB `mmap` arena instead of the 2 MiB user stack; four concurrent
+`Pkg` slots cover install (candidate + old), `check` (current + prior) and the
+nested dependency lookup.  Entry CRC-32C uses a 256-entry table (the v1
+bitwise loop is gone), so a 1.1 GiB install does not spend its time in the
+checksum.
+
+The integration package is `ferrum-toolchain-1.0.0-x86_64.fpkg`: 5,624 files,
+1,175,632,108 payload bytes, 1,176,021,550 package bytes, SHA-256
+`c409b8f1b7f380d294e817974dd9ffd488a7b38acdbd20505c589cd5a6351017`.
+`make test-toolchain-package` installs it into a fresh 2 GiB FFS2 image and
+compiles/runs from the installed tree.
+
+FERRPKG2 does **not** add compression, per-file SHA-256 on the wire,
+signatures, uid/gid, symlinks, hard links or install scripts.  It is still a
+local, trusted, root-run format; the repository index SHA-256 remains the
+package-level integrity check for indexed repository installs.
+
 ## 2. Metadata v2 and `.fpkg` v2 decision
 
 ### 2.1 Decision: v1 payload plus a v2 metadata envelope
@@ -92,15 +131,15 @@ the guest reads for search, resolution and SHA-256/size verification; the
 per-package sidecar remains a host artifact.  This is deliberate:
 
 * the v1 parser already has a tested transaction and rollback path;
-* inventing a `FERRPKG2` binary without a guest parser and test gate would be
-  an unverified claim;
+* `FERRPKG2` now exists as the large-package wire (section 1.2) with the same
+  entry grammar and a tested guest parser; it does not change the metadata
+  envelope, compression or signatures;
 * the 40 MiB package cap and 8 MiB entry cap make a Firefox-sized binary
-  package impossible under v1 anyway, so v2 must eventually be a new format,
-  not a cosmetic header change.
+  package impossible under v1, which is why the toolchain needed v2 rather
+  than a cosmetic header change.
 
-A future `FERRPKG2` may embed the same fields in the payload and support
-compression, large files and detached signatures.  That format is **Design
-only** here.
+`FERRPKG2` still has no compression and no detached signatures; those remain
+**Design only** and are not claimed by the v2 wire.
 
 ### 2.2 Sidecar fields
 
@@ -772,7 +811,8 @@ limit sees.
 
 **Design only, not claimed**
 
-* `FERRPKG2` wire format, compression and large files;
+* `FERRPKG2` payload compression and delta packages (the v2 wire itself is
+  implemented; large files are supported);
 * guest signature verification or `trusted-keys.d`;
 * HTTPS client in `pkg`, freshness/rollback floor, signature verification;
 * automatic `ffs2snap`, automatic crash recovery, multi-version installs and

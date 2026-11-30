@@ -711,6 +711,68 @@ def test_relations(report: Report):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_v2_format(report: Report):
+    """FERRPKG2 keeps the v1 entry grammar with toolchain-sized ceilings."""
+    work = mkdtemp("mkpkg-v2-")
+    try:
+        root = os.path.join(work, "root")
+        os.makedirs(os.path.join(root, "a", "b"))
+        big = b"v2-large-entry\n" * (600 * 1024)  # 9.6 MiB, over the v1 cap
+        with open(os.path.join(root, "a", "b", "big.bin"), "wb") as f:
+            f.write(big)
+        os.chmod(os.path.join(root, "a", "b", "big.bin"), 0o644)
+        with open(os.path.join(root, "a", "small.txt"), "wb") as f:
+            f.write(b"small\n")
+        os.chmod(os.path.join(root, "a", "small.txt"), 0o640)
+        manifest = os.path.join(work, "pkg.json")
+        write_manifest(manifest, base_meta(name="v2demo"))
+        out = os.path.join(work, "v2demo-1.0.0-x86_64.fpkg")
+        side = os.path.join(work, "v2demo-1.0.0-x86_64.meta.json")
+        text = run([MKPKG, "--format", "2", "--root", root,
+                    "--manifest", manifest, "--out", out, "--sidecar", side])
+        report.contains(text, "v2", "mkpkg builds a v2 package")
+        with open(out, "rb") as f:
+            header = f.read(16)
+        report.expect(header[:8] == b"FERRPKG2",
+                      "v2 package carries the FERRPKG2 magic", repr(header[:8]))
+        report.expect(int.from_bytes(header[8:12], "little") == 2,
+                      "v2 package carries format version 2")
+        with open(side) as f:
+            meta = json.load(f)
+        report.expect(meta["package_format"] == "fpkg-v2",
+                      "v2 sidecar names fpkg-v2")
+        files = {f["path"]: f for f in meta["files"]}
+        report.expect(files["a/b/big.bin"]["size"] == len(big),
+                      "v2 sidecar records the 9.6 MiB entry")
+        report.expect(files["a/small.txt"]["mode"] == "0640",
+                      "v2 sidecar preserves the 0640 mode")
+        verified = run([MKPKG, "--verify", out, "--sidecar", side])
+        report.contains(verified, "verify OK", "mkpkg --verify accepts v2")
+        # The same tree must still be rejected as v1: its entry is > 8 MiB.
+        v1 = run([MKPKG, "--root", root, "--manifest", manifest,
+                  "--out", os.path.join(work, "v1.fpkg")], expect=1)
+        report.contains(v1, "per-entry limit", "v1 rejects the 9.6 MiB entry")
+        # auto selects v2 for the same tree.
+        auto = os.path.join(work, "auto.fpkg")
+        run([MKPKG, "--format", "auto", "--root", root,
+             "--manifest", manifest, "--out", auto])
+        with open(auto, "rb") as f:
+            report.expect(f.read(8) == b"FERRPKG2",
+                          "mkpkg --format auto selects v2 above v1 caps")
+        # A corrupted v2 payload is rejected.
+        with open(out, "rb") as f:
+            raw = bytearray(f.read())
+        raw[-len(big) - 40] ^= 0x01
+        bad = os.path.join(work, "bad.fpkg")
+        with open(bad, "wb") as f:
+            f.write(raw)
+        rejected = run([MKPKG, "--verify", bad], expect=1)
+        report.contains(rejected, "CRC32C mismatch",
+                        "mkpkg rejects a corrupted v2 payload")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     report = Report()
     try:
@@ -723,6 +785,7 @@ def main() -> int:
         test_index(report)
         test_index_relations(report)
         test_relations(report)
+        test_v2_format(report)
     except Exception as exc:  # noqa: BLE001 - report the exact harness failure
         report.fail(f"host test exception: {exc}")
     print(f"pkg host test: {report.checks} checks, {len(report.failures)} failure(s)")
