@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Focused syscall-next gate on FerrumOS, BIOS and UEFI.
 
-Builds the static glibc `syscall_next_probe.c`, injects it into a scratch
-FFS2 copy, attaches a second FFS2 volume as `ata1s` for the fsopen/fsmount
-path, and runs the probe plus the ENOSYS classification probe under QEMU TCG
+Builds the static glibc `syscall_next_probe.c`, `fanotify_probe.c` and
+`enosys_probe.c`, injects them into a scratch FFS2 copy, attaches a second FFS2
+volume as `ata1s` for the fsopen/fsmount path, and runs all three under QEMU TCG
 in both firmware modes.
 
 Usage: python3 tests/linux/syscall_next_test.py [--mode bios|uefi|both]
@@ -62,6 +62,8 @@ def run_mode(mode: str, probes: dict[str, str], transcript: list[bytes],
             commands = (
                 ("linux /disk/bin/syscall-next-probe", b"SYSCALL-NEXT-OK",
                  (b"SYSCALL-NEXT-FAIL", b"SYSCALL-NEXT-FAILED")),
+                ("linux /disk/bin/fanotify-probe", b"FANOTIFY-OK",
+                 (b"FANOTIFY-FAIL",)),
                 ("linux /disk/bin/enosys-probe", b"ENOSYS-OK",
                  (b"ENOSYS-FAIL", b"ENOSYS-FAILED")),
             )
@@ -109,6 +111,7 @@ def main() -> int:
         probes: dict[str, str] = {}
         for src, name in (
             ("syscall_next_probe.c", "syscall-next-probe"),
+            ("fanotify_probe.c", "fanotify-probe"),
             ("enosys_probe.c", "enosys-probe"),
         ):
             exe = os.path.join(work, name)

@@ -873,3 +873,30 @@ survives.
 **Evidence:** `kernel/src/linux.rs` (`sys_mmap_inner`, `sys_mremap`,
 `sys_madvise`, `sys_mlock*`, `read_vfs_file`, `handle_user_page_fault`),
 `kernel/src/{vfs,pmm,heap,procfs}.rs`.
+
+### Why swap stays `ENOSYS`
+
+`swapon`/`swapoff` keep the Linux `CONFIG_SWAP=n` answer because a sound swap
+implementation needs three pieces this memory subsystem does not have, and an
+activation-only `swapon` would be a fake success:
+
+1. **A swap PTE encoding.**  `map_user_page_ex` (`kernel/src/linux.rs`) writes
+   only `PRESENT|USER|WRITE|NX|SHARED`.  Every non-present PTE is interpreted by
+   the fault path as demand-zero, file-backed or COW; there is no tag or side
+   table that says "swap type/slot N".  Writing a swap entry and having the
+   fault path recognise it is a page-table format change, not a syscall.
+2. **A reverse map.**  `kernel/src/frame.rs` stores per-frame `refs`, flags and
+   an owner tag (a page-cache slot), and explicitly cannot enumerate the PTEs
+   that map a frame.  To evict a page the kernel must rewrite every PTE in
+   every address space, including COW siblings, before reusing the frame.
+   Without rmap it cannot find them; the same gap is why truncate/write cannot
+   zap live mappings today.
+3. **A swap-area allocator and pager.**  There is no swap-header parser, slot
+   bitmap, cluster/extent allocator, swap readahead, or block-layer path for a
+   swap device independent of the VFS mount table, and no fault-path block I/O
+   with EIO handling.  `MADV_PAGEOUT` is a counted no-op on the self path and
+   accepts the advice for a remote pidfd, but has no page to write.
+
+Consequently `tests/linux/enosys_probe.c` pins `ENOSYS` for both calls, and
+`docs/ROADMAP.md` carries swap as a memory-subsystem project (PTE encoding +
+rmap + pager), not a dispatch-table entry.

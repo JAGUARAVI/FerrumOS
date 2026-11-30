@@ -30,7 +30,7 @@ At the tree used for this consolidation:
   logout-to-greeter) are live (`make test-pam`, `make test-dm`,
   `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
   LSM, userns or multi-tenant security parity.
-- Linux ABI matrix: 379 table entries, 338 live, 41 `ENOSYS`, 277 with a
+- Linux ABI matrix: 386 table entries, 359 live, 27 `ENOSYS`, 286 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
 - FFS2 is the `/disk` filesystem: 384 MiB partition in a 512 MiB image,
@@ -161,7 +161,9 @@ mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
 The 38 remaining no-dispatch `ENOSYS` entries are the short list. Highest-value families:
 
-- BPF, perf events, userfaultfd, protection keys, Landlock, fanotify, ptrace;
+- BPF, perf events, userfaultfd, protection keys, Landlock, ptrace;
+- permission-class fanotify (`FAN_CLASS_CONTENT`/`*_PERM`) and FID reporting,
+  which need the permission-event response path and exportfs handles;
 - the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,
   `fspick`, `mount_setattr`) and mount-construction file descriptors;
 - `memfd_secret`, `mseal`, `openat2` and the remaining memory-policy calls;
