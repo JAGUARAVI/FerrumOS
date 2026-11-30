@@ -32,7 +32,9 @@ static int state;
  * standalone DE gate's first run, not a default session lifetime. */
 static int hold_seconds = 0;
 static guint quit_timer;
+static int repaint_ticks;
 static void on_settings_clicked(GtkButton *b, gpointer data);
+static gboolean force_repaint(gpointer data);
 
 static void logline(const char *fmt, ...) {
     va_list ap;
@@ -105,6 +107,8 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer data) {
         GdkWindow *gw = gtk_widget_get_window(drawing);
         if (gw)
             gdk_window_process_updates(gw, TRUE);
+        repaint_ticks = 0;
+        g_timeout_add(250, force_repaint, NULL);
         return TRUE;
     }
     if (e->keyval == GDK_KEY_s) {
@@ -140,11 +144,30 @@ static void on_settings_clicked(GtkButton *b, gpointer data) {
     gtk_widget_destroy(dialog);
 }
 
+static gboolean force_repaint(gpointer data) {
+    (void)data;
+    gtk_widget_queue_draw(drawing);
+    GdkWindow *gw = gtk_widget_get_window(drawing);
+    if (gw)
+        gdk_window_process_updates(gw, TRUE);
+    repaint_ticks++;
+    /* Repeat for a few seconds: a nested software compositor can miss the
+     * first map/redraw frame entirely on a loaded TCG host.  The client is a
+     * test surface, not a desktop shell, so a bounded repaint burst is
+     * preferable to a pixel assertion that races a frame clock. */
+    return repaint_ticks < 24 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
 static gboolean on_map(GtkWidget *w, GdkEvent *e, gpointer data) {
     (void)e; (void)data;
     int width = gtk_widget_get_allocated_width(w);
     int height = gtk_widget_get_allocated_height(w);
     logline("DE-SESSION-MAP-OK %dx%d", width, height);
+    /* A nested software compositor can miss the first GTK frame if the
+     * surface commits before its output frame clock is ready.  Queue a
+     * bounded draw/commit burst after the map round trip. */
+    repaint_ticks = 0;
+    g_timeout_add(250, force_repaint, NULL);
     return FALSE;
 }
 
@@ -170,6 +193,15 @@ int main(int argc, char **argv) {
         return 2;
     }
     logline("DE-SESSION-INIT-OK backend=wayland");
+    logline("DE-SESSION-ENV XDG_SESSION_TYPE=%s XDG_SESSION_ID=%s "
+            "XDG_SESSION_DESKTOP=%s XDG_CURRENT_DESKTOP=%s "
+            "XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s",
+            getenv("XDG_SESSION_TYPE") ? getenv("XDG_SESSION_TYPE") : "",
+            getenv("XDG_SESSION_ID") ? getenv("XDG_SESSION_ID") : "",
+            getenv("XDG_SESSION_DESKTOP") ? getenv("XDG_SESSION_DESKTOP") : "",
+            getenv("XDG_CURRENT_DESKTOP") ? getenv("XDG_CURRENT_DESKTOP") : "",
+            getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "",
+            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "");
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "Ferrum GTK Session");

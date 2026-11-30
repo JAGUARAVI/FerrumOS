@@ -246,7 +246,7 @@ index c6631e5..af3b19a 100644
      double w = 0, h = 0;
      libinput_device_get_size(dev->device, &w, &h);
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index bd8fb5b..f0dd046 100644
+index bd8fb5b..5c158e0 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -1,4 +1,6 @@
@@ -344,7 +344,7 @@ index bd8fb5b..f0dd046 100644
      dispatchEvents();
  
      createOutput();
-@@ -145,20 +174,62 @@ bool Aquamarine::CWaylandBackend::createOutput(const std::string& szName) {
+@@ -145,20 +174,53 @@ bool Aquamarine::CWaylandBackend::createOutput(const std::string& szName) {
  }
  
  std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> Aquamarine::CWaylandBackend::pollFDs() {
@@ -385,15 +385,6 @@ index bd8fb5b..f0dd046 100644
 +        }
  
 -    return {makeShared<SPollFD>(wl_display_get_fd(waylandState.display), [this]() { dispatchEvents(); })};
-+        // A nested output has no hardware vblank.  Drive the compositor's
-+        // frame clock from the timer while the parent has no frame callback
-+        // pending; this also lets clients (GTK) receive the frame callbacks
-+        // they need to commit the next buffer after a redraw.  The parent's
-+        // callback still paces the loop when one is in flight.
-+        for (auto& o : outputs) {
-+            if (!o->waylandState.frameCallback)
-+                o->sendFrameAndSetCallback();
-+        }
 +    }
  }
  
@@ -410,7 +401,7 @@ index bd8fb5b..f0dd046 100644
  
      int ret = 0;
      do {
-@@ -166,12 +237,15 @@ bool Aquamarine::CWaylandBackend::dispatchEvents() {
+@@ -166,12 +228,15 @@ bool Aquamarine::CWaylandBackend::dispatchEvents() {
          wl_display_flush(waylandState.display);
      } while (ret > 0);
  
@@ -430,7 +421,7 @@ index bd8fb5b..f0dd046 100644
      }
  
      return true;
-@@ -428,11 +502,16 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
+@@ -428,11 +493,16 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
  }
  
  std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
@@ -449,7 +440,7 @@ index bd8fb5b..f0dd046 100644
  }
  
  SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
-@@ -458,7 +537,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -458,7 +528,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
  
      waylandState.xdgSurface->setConfigure([this](CCXdgSurface* r, uint32_t serial) {
          backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure surface with {}", name, serial));
@@ -458,14 +449,15 @@ index bd8fb5b..f0dd046 100644
          r->sendAckConfigure(serial);
 +        if (FIRST) {
 +            // Hyprland may commit a monitor state before the parent's first
-+            // configure.  Ask for one render after this ack; the backend's
-+            // timerfd services that idle even when the parent fd is quiet.
-+            backend->backend->addIdleEvent(makeShared<std::function<void(void)>>([this]() { sendFrameAndSetCallback(); }));
++            // configure.  Render synchronously after this ack: an idle event
++            // can be starved when the parent's Wayland fd is quiet, leaving
++            // the nested output unmapped (no attach after the configure).
++            sendFrameAndSetCallback();
 +        }
      });
  
      waylandState.xdgToplevel = makeShared<CCXdgToplevel>(waylandState.xdgSurface->sendGetToplevel());
-@@ -550,6 +637,13 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -550,6 +628,13 @@ bool Aquamarine::CWaylandOutput::commit() {
          return true;
      }
  
@@ -479,7 +471,7 @@ index bd8fb5b..f0dd046 100644
      if (!swapchain->reconfigure(SSwapchainOptions{.length = 2, .size = pixelSize, .format = format})) {
          backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: swapchain failed reconfiguring", name));
          return false;
-@@ -580,8 +674,12 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -580,8 +665,12 @@ bool Aquamarine::CWaylandOutput::commit() {
      wlBuffer->pendingRelease = true;
  
      waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
@@ -493,20 +485,24 @@ index bd8fb5b..f0dd046 100644
  
      readyForFrameCallback = true;
  
-@@ -618,6 +716,12 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
+@@ -618,6 +707,16 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
  }
  
  void Aquamarine::CWaylandOutput::sendFrameAndSetCallback() {
 +    // Before the parent configures this xdg_surface every commit is deferred,
 +    // so rendering here only burns CPU and can starve the clients that are
 +    // still starting.  The configure callback queues the first real frame.
-+    if (!waylandState.configured)
++    if (!waylandState.configured) {
++        // Do not leave frameScheduled stuck true: the configure handler
++        // queues the first real frame.
++        frameScheduled = false;
 +        return;
++    }
 +
      events.frame.emit();
      frameScheduled = false;
      if (waylandState.frameCallback || !readyForFrameCallback)
-@@ -625,22 +729,22 @@ void Aquamarine::CWaylandOutput::sendFrameAndSetCallback() {
+@@ -625,22 +724,22 @@ void Aquamarine::CWaylandOutput::sendFrameAndSetCallback() {
  
      waylandState.frameCallback = makeShared<CCWlCallback>(waylandState.surface->sendFrame());
      waylandState.frameCallback->setDone([this](CCWlCallback* r, uint32_t ms) { onFrameDone(); });
@@ -539,7 +535,7 @@ index bd8fb5b..f0dd046 100644
  }
  
  bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
-@@ -694,7 +798,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -694,7 +793,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
          pool.reset();
  
          close(fd);
@@ -548,7 +544,7 @@ index bd8fb5b..f0dd046 100644
          auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
  
          for (int i = 0; i < attrs.planes; ++i) {
-@@ -717,6 +821,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -717,6 +816,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
      cursorState.cursorSurface->sendAttach(cursorState.cursorWlBuffer.get(), 0, 0);
      cursorState.cursorSurface->sendDamage(0, 0, INT32_MAX, INT32_MAX);
      cursorState.cursorSurface->sendCommit();
@@ -556,7 +552,7 @@ index bd8fb5b..f0dd046 100644
  
      // this may fail if we are not in focus
      if (!backend->pointers.empty() && cursorState.serial)
-@@ -755,10 +860,38 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+@@ -755,10 +855,38 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
      if (waylandState.frameCallback)
          frameScheduledWhileWaiting = true;
      else

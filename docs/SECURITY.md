@@ -169,17 +169,25 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   `/bin/ferrum-session`, `/bin/dm-auth`): an opt-in boot service
   (`/disk/etc/ferrum/dm.enabled` or the `dm` shell command) starts one
   Wayland compositor, an unprivileged greeter (uid 999) with a typed account
-  field, masked password field, installed-session chooser and error text, and
-  a short-lived PAM session worker.  On success dm creates a kernel session,
-  registers it with `org.freedesktop.login1` (`loginctl` shows it), forks a
-  leader, applies the account uid/gid/groups/Principal, and execs
-  `ferrum-session` as the user; the selected installed session starts a
-  nested compositor and client as uid 1000 (the gate runs Sway 1.9 + GTK3,
-  and the first-party desktop/kiosk use the same launcher).  Session exit
-  releases the logind session and returns to a fresh greeter.  The parent
-  DM compositor still runs as root because devtmpfs DRM nodes are 0644 in
-  this kernel; the greeter and session clients are separate unprivileged
-  clients, but this is not GDM's per-session compositor isolation.
+  field, masked password field, installed-session chooser/list and error
+  text, and a short-lived PAM session worker.  dm independently re-parses
+  and re-validates the selected descriptor (including `TryExec`) before PAM.
+  On success dm creates a kernel session, registers it with
+  `org.freedesktop.login1` (`loginctl` shows it), forks a leader, applies the
+  account uid/gid/groups/Principal, and execs `ferrum-session` as the user;
+  the selected installed session starts a nested compositor and client as
+  uid 1000 (the gates run Sway 1.9 and Hyprland 0.42 + GTK3, and the
+  first-party desktop/kiosk use the same launcher).  Session exit — including
+  a client fault — releases the logind session and returns to a fresh
+  greeter; dm also asks the shared parent compositor to drop the session's
+  Wayland clients and repaint, so a Linux-ABI thread that outlives the
+  session leader cannot leave a stale nested surface over the greeter.
+  The greeter's Power off/Reboot controls are forwarded by root dm
+  to logind `PowerOff`/`Reboot` (`--allow-power`); the unprivileged greeter
+  never opens the D-Bus socket itself.  The parent DM compositor still runs
+  as root because devtmpfs DRM nodes are 0644 in this kernel; the greeter
+  and session clients are separate unprivileged clients, but this is not
+  GDM's per-session compositor isolation.
   `pam_limits` parses `limits.conf` and publishes `PAM_LIMITS_*` in the PAM
   environment; the native ABI has no `setrlimit`, so it reports
   `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.  The greeter has

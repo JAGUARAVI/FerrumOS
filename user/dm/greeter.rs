@@ -61,6 +61,8 @@ const GK_ESC: u32 = 1;
 const GK_BACKSPACE: u32 = 14;
 const GK_TAB: u32 = 15;
 const GK_ENTER: u32 = 28;
+const GK_F10: u32 = 68;
+const GK_F11: u32 = 87;
 const GK_F12: u32 = 88;
 const GK_UP: u32 = 103;
 const GK_DOWN: u32 = 108;
@@ -84,6 +86,9 @@ struct SessionEntry {
     id_len: usize,
     label: [u8; MAX_NAME],
     label_len: usize,
+    /// Raw `DesktopNames` value (semicolon list) or the id when absent.
+    desktop: [u8; MAX_NAME],
+    desktop_len: usize,
     x11: bool,
 }
 
@@ -94,6 +99,8 @@ impl SessionEntry {
             id_len: 0,
             label: [0; MAX_NAME],
             label_len: 0,
+            desktop: [0; MAX_NAME],
+            desktop_len: 0,
             x11: false,
         }
     }
@@ -102,6 +109,9 @@ impl SessionEntry {
     }
     fn label(&self) -> &[u8] {
         &self.label[..self.label_len]
+    }
+    fn desktop(&self) -> &[u8] {
+        &self.desktop[..self.desktop_len]
     }
 }
 
@@ -122,6 +132,9 @@ struct Greeter {
     logged: bool,
     submitted: u32,
     done: bool,
+    /// A POWEROFF/REBOOT request is waiting for dm/logind.  The control
+    /// reply is handled in the GUI loop, never by the authentication path.
+    power_pending: bool,
 }
 
 impl Greeter {
@@ -143,6 +156,7 @@ impl Greeter {
             logged: false,
             submitted: 0,
             done: false,
+            power_pending: false,
         }
     }
     fn username_bytes(&self) -> &[u8] {
@@ -177,9 +191,12 @@ impl Greeter {
             (self.selected + 1) % self.nsessions
         };
         dlog!(
-            "GREETER-SESSION-SELECT id={} label={} n={}",
+            "GREETER-SESSION-SELECT id={} label={} desktop={} n={}",
             core::str::from_utf8(self.session_name()).unwrap_or("?"),
             core::str::from_utf8(self.session_label()).unwrap_or("?"),
+            core::str::from_utf8(
+                self.session_entry().map(|s| s.desktop()).unwrap_or(b"?")
+            ).unwrap_or("?"),
             self.selected
         );
     }
@@ -290,6 +307,7 @@ fn parse_session(id: &[u8], x11: bool, data: &[u8]) -> Option<SessionEntry> {
     let mut name: &[u8] = b"";
     let mut exec: &[u8] = b"";
     let mut try_exec: &[u8] = b"";
+    let mut desktop_names: &[u8] = b"";
     let mut ty: &[u8] = b"Application";
     let mut hidden = false;
     let mut no_display = false;
@@ -315,6 +333,7 @@ fn parse_session(id: &[u8], x11: bool, data: &[u8]) -> Option<SessionEntry> {
             b"Name" => name = value,
             b"Exec" => exec = value,
             b"TryExec" => try_exec = value,
+            b"DesktopNames" => desktop_names = value,
             b"Type" => ty = value,
             b"Hidden" => hidden = value.eq_ignore_ascii_case(b"true"),
             b"NoDisplay" => no_display = value.eq_ignore_ascii_case(b"true"),
@@ -336,6 +355,10 @@ fn parse_session(id: &[u8], x11: bool, data: &[u8]) -> Option<SessionEntry> {
     s.id[..n].copy_from_slice(&id[..n]);
     s.id_len = n;
     s.label_len = copy_label(&mut s.label, if name.is_empty() { id } else { name });
+    s.desktop_len = copy_label(
+        &mut s.desktop,
+        if desktop_names.is_empty() { id } else { desktop_names },
+    );
     s.x11 = x11;
     Some(s)
 }
@@ -382,9 +405,10 @@ fn scan_sessions(g: &mut Greeter) {
             dlog!("GREETER-SCAN-FILE len={}", len);
             if let Some(s) = parse_session(id, x11, &buf[..len]) {
                 dlog!(
-                    "GREETER-SESSION-ENTRY id={} label={} type={}",
+                    "GREETER-SESSION-ENTRY id={} label={} desktop={} type={}",
                     core::str::from_utf8(s.id()).unwrap_or("?"),
                     core::str::from_utf8(s.label()).unwrap_or("?"),
+                    core::str::from_utf8(s.desktop()).unwrap_or("?"),
                     if s.x11 { "x11" } else { "wayland" }
                 );
                 g.sessions[g.nsessions] = s;
@@ -410,6 +434,8 @@ fn scan_sessions(g: &mut Greeter) {
         s.id_len = 6;
         s.label[..14].copy_from_slice(b"Ferrum Desktop");
         s.label_len = 14;
+        s.desktop[..6].copy_from_slice(b"Ferrum");
+        s.desktop_len = 6;
         g.sessions[0] = s;
         g.nsessions = 1;
         dlog!("GREETER-SESSION-FALLBACK id=desktop");
@@ -457,6 +483,9 @@ fn ctl_read_line(fd: i32, out: &mut [u8], block: bool) -> Option<usize> {
         }
         let mut b = [0u8; 1];
         let r = read(fd as usize, &mut b);
+        if r == EINTR {
+            continue;
+        }
         if r <= 0 {
             return if n == 0 { None } else { Some(n) };
         }
@@ -468,6 +497,24 @@ fn ctl_read_line(fd: i32, out: &mut [u8], block: bool) -> Option<usize> {
             n += 1;
         }
     }
+}
+
+fn request_power(g: &mut Greeter, reboot: bool) -> bool {
+    if g.power_pending {
+        return false;
+    }
+    let line: &[u8] = if reboot { b"REBOOT\n" } else { b"POWEROFF\n" };
+    if write_all(0, line) != line.len() {
+        g.set_error(b"cannot reach the login service");
+        return true;
+    }
+    g.power_pending = true;
+    g.clear_error();
+    dlog!(
+        "GREETER-POWER action={}",
+        if reboot { "reboot" } else { "poweroff" }
+    );
+    true
 }
 
 fn submit(g: &mut Greeter) -> bool {
@@ -562,6 +609,9 @@ struct Layout {
     session: Rect,
     button: Rect,
     error: Rect,
+    power: Rect,
+    reboot: Rect,
+    session_list: Rect,
 }
 
 fn layout(w: i32, h: i32) -> Layout {
@@ -575,6 +625,12 @@ fn layout(w: i32, h: i32) -> Layout {
         session: Rect::new(card.x + 500, card.y + 264, cw - 536, 44),
         button: Rect::new(card.x + cw - 216, card.y + 350, 180, 48),
         error: Rect::new(card.x + 36, card.y + 420, cw - 72, 64),
+        // Session-manager affordances, visible before authentication.  They
+        // are deliberately small and away from the credential fields.
+        power: Rect::new(card.x + cw - 250, card.y + 42, 104, 30),
+        reboot: Rect::new(card.x + cw - 138, card.y + 42, 102, 30),
+        // Four visible rows in the left half, clear of the Sign in button.
+        session_list: Rect::new(card.x + 36, card.y + 312, 450, 96),
     }
 }
 
@@ -602,6 +658,19 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
     // A slim accent strip gives the card a display-manager identity.
     c.fill(Rect::new(l.card.x + 36, l.card.y + 30, 96, 3), color::ACCENT);
     c.text(l.card.x + 36, l.card.y + 48, "FERRUMOS", color::TEXT, 3);
+    for (rect, label, fg) in [
+        (l.power, "Power off", color::RED),
+        (l.reboot, "Reboot", color::SUBTEXT),
+    ] {
+        c.round_rect(rect, 7, color::SURFACE1);
+        c.text_centered(
+            rect.x + rect.w / 2,
+            rect.y + (rect.h - 16) / 2,
+            label,
+            fg,
+            1,
+        );
+    }
     c.text(
         l.card.x + 36,
         l.card.y + 112,
@@ -656,6 +725,38 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
         idx[2] = b'0' + (g.nsessions % 10) as u8;
         c.text(l.session.x + l.session.w - 62, l.session.y + 14, core::str::from_utf8(&idx[..3]).unwrap_or(""), color::FAINT, 1);
     }
+    // The full installed-session list is visible while the chooser has
+    // focus.  Keyboard arrows and a pointer click both select a row.
+    if g.focus == Focus::Session && g.nsessions > 1 {
+        c.round_rect(l.session_list, 8, color::SURFACE0);
+        c.round_rect(l.session_list.inset(1), 7, color::MANTLE);
+        let visible = 4usize.min(g.nsessions);
+        let start = g
+            .selected
+            .saturating_sub(1)
+            .min(g.nsessions.saturating_sub(visible));
+        for row in 0..visible {
+            let i = start + row;
+            let r = Rect::new(
+                l.session_list.x + 4,
+                l.session_list.y + 4 + (row as i32) * 22,
+                l.session_list.w - 8,
+                20,
+            );
+            if i == g.selected {
+                c.round_rect(r, 5, color::ACCENT_DIM);
+            }
+            let lab = g.sessions[i].label();
+            let n = lab.len().min(50);
+            c.text(
+                r.x + 8,
+                r.y + 4,
+                core::str::from_utf8(&lab[..n]).unwrap_or("?"),
+                if i == g.selected { color::TEXT } else { color::SUBTEXT },
+                1,
+            );
+        }
+    }
 
     let btn_bg = if g.focus == Focus::Button { color::ACCENT_HI } else { color::ACCENT };
     c.round_rect(l.button, 9, btn_bg);
@@ -669,6 +770,14 @@ fn draw(c: &mut Canvas, g: &mut Greeter) {
 
     if g.error_len > 0 {
         c.text(l.error.x, l.error.y, core::str::from_utf8(&g.error[..g.error_len]).unwrap_or("error"), color::RED, 1);
+    } else if g.power_pending {
+        c.text(
+            l.error.x,
+            l.error.y,
+            "Requesting power operation from logind...",
+            color::SUBTEXT,
+            1,
+        );
     } else if g.waiting {
         c.text(l.error.x, l.error.y, "Authenticating with the login service...", color::SUBTEXT, 1);
     } else {
@@ -719,10 +828,11 @@ fn log_layout(g: &Greeter) {
     );
     for i in 0..g.nsessions.min(MAX_SESSIONS) {
         dlog!(
-            "GREETER-SESSION-ENTRY n={} id={} label={} type={} selected={}",
+            "GREETER-SESSION-ENTRY n={} id={} label={} desktop={} type={} selected={}",
             i,
             core::str::from_utf8(g.sessions[i].id()).unwrap_or("?"),
             core::str::from_utf8(g.sessions[i].label()).unwrap_or("?"),
+            core::str::from_utf8(g.sessions[i].desktop()).unwrap_or("?"),
             if g.sessions[i].x11 { "x11" } else { "wayland" },
             if i == g.selected { 1 } else { 0 }
         );
@@ -754,6 +864,27 @@ fn log_layout(g: &Greeter) {
         l.error.y,
         l.error.w,
         l.error.h
+    );
+    dlog!(
+        "GREETER-POWER-BUTTON x={} y={} w={} h={}",
+        l.power.x,
+        l.power.y,
+        l.power.w,
+        l.power.h
+    );
+    dlog!(
+        "GREETER-REBOOT-BUTTON x={} y={} w={} h={}",
+        l.reboot.x,
+        l.reboot.y,
+        l.reboot.w,
+        l.reboot.h
+    );
+    dlog!(
+        "GREETER-SESSION-LIST x={} y={} w={} h={} rows=4",
+        l.session_list.x,
+        l.session_list.y,
+        l.session_list.w,
+        l.session_list.h
     );
 }
 
@@ -814,6 +945,8 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
             g.clear_error();
             true
         }
+        GK_F10 => request_power(g, false),
+        GK_F11 => request_power(g, true),
         GK_F12 => {
             let _ = write_all(0, b"QUIT\n");
             false
@@ -875,6 +1008,12 @@ fn handle_key(g: &mut Greeter, key: u32, mods: u32) -> bool {
 
 fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     let l = layout(g.width, g.height);
+    if l.power.contains(x, y) {
+        return request_power(g, false);
+    }
+    if l.reboot.contains(x, y) {
+        return request_power(g, true);
+    }
     if l.user.contains(x, y) {
         g.focus = Focus::Username;
         return true;
@@ -886,6 +1025,31 @@ fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     if l.session.contains(x, y) {
         g.focus = Focus::Session;
         g.cycle_session(false);
+        return true;
+    }
+    if g.focus == Focus::Session
+        && g.nsessions > 1
+        && l.session_list.contains(x, y)
+    {
+        let visible = 4usize.min(g.nsessions);
+        let start = g
+            .selected
+            .saturating_sub(1)
+            .min(g.nsessions.saturating_sub(visible));
+        let row = ((y - l.session_list.y - 4) / 22).max(0) as usize;
+        if row < visible {
+            g.selected = start + row;
+            g.clear_error();
+            dlog!(
+                "GREETER-SESSION-SELECT id={} label={} desktop={} n={}",
+                core::str::from_utf8(g.session_name()).unwrap_or("?"),
+                core::str::from_utf8(g.session_label()).unwrap_or("?"),
+                core::str::from_utf8(
+                    g.session_entry().map(|s| s.desktop()).unwrap_or(b"?")
+                ).unwrap_or("?"),
+                g.selected
+            );
+        }
         return true;
     }
     if l.button.contains(x, y) {
@@ -1031,18 +1195,30 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     loop {
         // Control messages are rare (QUIT before a submit); a non-blocking
         // poll keeps the greeter responsive while the compositor pumps.
+        let mut dirty = false;
         let mut cbuf = [0u8; 64];
         if let Some(n) = ctl_read_line(0, &mut cbuf, false) {
-            if n >= 4 && &cbuf[..4] == b"QUIT" {
+            let line = &cbuf[..n];
+            if line == b"QUIT" {
                 dlog!("GREETER-QUIT");
                 return 0;
+            }
+            if line.starts_with(b"POWER-OK") {
+                dlog!("GREETER-POWER-OK");
+            } else if let Some(msg) = line.strip_prefix(b"POWER-FAIL ") {
+                g.power_pending = false;
+                dlog!(
+                    "GREETER-POWER-FAIL msg={}",
+                    core::str::from_utf8(msg).unwrap_or("?")
+                );
+                g.set_error(msg);
+                dirty = true;
             }
         }
         if !d.pump(50) {
             dlog!("GREETER-DISCONNECT");
             return 1;
         }
-        let mut dirty = false;
         for ev in d.take_events() {
             match ev {
                 Event::Key { key, pressed, mods } => {
