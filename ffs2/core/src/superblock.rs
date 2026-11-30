@@ -5,7 +5,7 @@
 //! the reserved final 1 MiB of the volume.
 
 use crate::block::{Block, BLOCK_SIZE};
-use crate::crc::{crc32c, CRC32C_SEED};
+use crate::crc::{crc32c, crc32c_zeroed, CRC32C_SEED};
 use crate::error::{Error, Result};
 use crate::le::{get_u32, get_u64, put_u32, put_u64};
 use crate::uuid::Uuid;
@@ -141,9 +141,7 @@ impl Superblock {
             return Err(Error::Corrupt("superblock block_size is not 4096"));
         }
         let stored = get_u32(buf, OFF_CHECKSUM);
-        let mut tmp = *buf;
-        tmp[OFF_CHECKSUM..OFF_CHECKSUM + 4].fill(0);
-        let computed = crc32c(&tmp);
+        let computed = crc32c_zeroed(buf, OFF_CHECKSUM, 4);
         if stored != computed {
             return Err(Error::BadCrc {
                 what: "superblock",
@@ -281,9 +279,7 @@ pub fn make_label(text: &str) -> Result<[u8; LABEL_LEN]> {
 /// Fixed-seed CRC of a superblock slot as it would be stored (checksum field
 /// zeroed). Useful to host probes; `decode` uses the same rule.
 pub fn slot_crc(buf: &Block) -> u32 {
-    let mut tmp = *buf;
-    tmp[OFF_CHECKSUM..OFF_CHECKSUM + 4].fill(0);
-    crc32c(&tmp)
+    crc32c_zeroed(buf, OFF_CHECKSUM, 4)
 }
 
 /// Read the stored CRC field even when the slot is otherwise invalid.

@@ -447,6 +447,37 @@ struct Mount {
 }
 
 impl Mount {
+    /// Reset an existing slot in place.  `Mount` is ~4.5 KiB (the inline
+    /// `FsImpl` dominates), and `let mut m = Mount::empty(); ... mnt_at![i] = m`
+    /// made the mount path build and copy two more 4.5 KiB temporaries on the
+    /// 64 KiB kernel stack.  Assigning the fields through a repository slot
+    /// keeps the copy count at zero; the one unavoidable temporary is the
+    /// chosen `FsImpl` variant below.
+    fn reset(&mut self) {
+        self.used = false;
+        self.kind = FsKind::Mem;
+        self.point = [0; MOUNT_PATH_MAX];
+        self.point_len = 0;
+        self.source = [0; MOUNT_SOURCE_MAX];
+        self.source_len = 0;
+        self.snapshot = [0; 64];
+        self.snapshot_len = 0;
+        self.rw = false;
+        self.fs_writable = false;
+        self.nosuid = false;
+        self.noexec = false;
+        self.dev = 0;
+        self.start_lba = 0;
+        self.sectors = 0;
+        self.refs = 0;
+        self.host_mount = 0;
+        self.host_file = 0;
+        self.root_node = NO_ROOT_NODE;
+        self.root_id = 0;
+        self.generation = 0;
+        self.fs = FsImpl::None;
+    }
+
     const fn empty() -> Self {
         Mount {
             used: false,
@@ -838,6 +869,7 @@ pub fn create(
 /// [`create`] with the `nosuid`/`noexec` mount-policy bits.  They are stored
 /// in the mount record and enforced by the VFS; the Linux `mount(2)` parser
 /// must pass `MS_NOSUID`/`MS_NOEXEC` through to reach this path.
+#[inline(never)]
 pub fn create_flagged(
     point: &str,
     source: &str,
@@ -946,22 +978,28 @@ pub fn create_flagged(
             .find(|&i| !mnt_at![i].used)
             .ok_or(Error::NoSpace)?;
         let dev = VolumeDevice::new(volume, !effective_rw).ok_or(Error::NoDevice)?;
-        let (fs, root_id) = match fs_kind {
+        // Initialise the repository slot in place.  Writing the filesystem
+        // into `m.fs` in each arm avoids the `(FsImpl, u64)` result temporary
+        // that made this path allocate three large stack copies.
+        let m = mnt_get(idx).ok_or(Error::NoSpace)?;
+        m.reset();
+        m.kind = fs_kind;
+        match fs_kind {
             FsKind::Fat32 => {
                 let mut fs = Fat32::mount(dev).map_err(Error::from)?;
                 if let Some((y, mo, d, h, mi, s)) = now_datetime() {
                     fs.set_datetime(y, mo, d, h, mi, s);
                 }
-                let root = fat_id(fs.root_id());
-                (FsImpl::Fat(fs), root)
+                m.root_id = fat_id(fs.root_id());
+                m.fs = FsImpl::Fat(fs);
             }
             FsKind::FerrumFs2 => {
                 let fs = match snapshot {
                     Some(name) => Fs2::mount_snapshot(dev, name.as_bytes())?,
                     None => Fs2::mount(dev, effective_rw)?,
                 };
-                let root = fs.root_ino();
-                (FsImpl::Ffs2(fs), root)
+                m.root_id = fs.root_ino();
+                m.fs = FsImpl::Ffs2(fs);
             }
             FsKind::Ext4 => {
                 let mut fs = Ext4::mount(dev, effective_rw)?;
@@ -971,26 +1009,24 @@ pub fn create_flagged(
                 if !fs.stat(root_id)?.is_dir() {
                     return Err(Error::Corrupt);
                 }
-                (FsImpl::Ext(fs), root_id.0 as u64)
+                m.root_id = root_id.0 as u64;
+                m.fs = FsImpl::Ext(fs);
             }
             FsKind::Exfat => {
                 let fs = Exfat::mount(dev, effective_rw)?;
-                let root = exfat_id(fs.root_id());
-                (FsImpl::Exfat(fs), root)
+                m.root_id = exfat_id(fs.root_id());
+                m.fs = FsImpl::Exfat(fs);
             }
             FsKind::Ntfs => {
                 // `effective_rw` is always false here: a writable request was
                 // refused above.  `Ntfs::mount` validates the boot sector,
                 // $MFT, $Volume (dirty flag), root directory and $UpCase.
                 let fs = Ntfs::mount(dev, false)?;
-                let root_id = fs.root_id();
-                (FsImpl::Nt(fs), root_id)
+                m.root_id = fs.root_id();
+                m.fs = FsImpl::Nt(fs);
             }
             FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
-        };
-        let mut m = Mount::empty();
-        m.used = true;
-        m.kind = fs_kind;
+        }
         let pb = point.as_bytes();
         m.point[..pb.len()].copy_from_slice(pb);
         m.point_len = pb.len() as u8;
@@ -1014,11 +1050,9 @@ pub fn create_flagged(
         m.host_mount = host_mount;
         m.host_file = host_file;
         m.root_node = NO_ROOT_NODE;
-        m.root_id = root_id;
         m.generation = next_generation();
-        m.fs = fs;
-        mnt_at![idx] = m;
-        Ok((idx as u8, root_id))
+        m.used = true;
+        Ok((idx as u8, m.root_id))
     }
 }
 
@@ -1077,19 +1111,23 @@ pub fn create_detached(
             .find(|&i| !mnt_at![i].used)
             .ok_or(Error::NoSpace)?;
         let dev = VolumeDevice::new(volume, !effective_rw).ok_or(Error::NoDevice)?;
-        let (fs, root_id) = match kind {
+        let m = mnt_get(idx).ok_or(Error::NoSpace)?;
+        m.reset();
+        m.kind = kind;
+        // point_len stays 0: detached.
+        match kind {
             FsKind::Fat32 => {
                 let mut fs = Fat32::mount(dev).map_err(Error::from)?;
                 if let Some((y, mo, d, h, mi, s)) = now_datetime() {
                     fs.set_datetime(y, mo, d, h, mi, s);
                 }
-                let root = fat_id(fs.root_id());
-                (FsImpl::Fat(fs), root)
+                m.root_id = fat_id(fs.root_id());
+                m.fs = FsImpl::Fat(fs);
             }
             FsKind::FerrumFs2 => {
                 let fs = Fs2::mount(dev, effective_rw)?;
-                let root = fs.root_ino();
-                (FsImpl::Ffs2(fs), root)
+                m.root_id = fs.root_ino();
+                m.fs = FsImpl::Ffs2(fs);
             }
             FsKind::Ext4 => {
                 let mut fs = Ext4::mount(dev, effective_rw)?;
@@ -1097,24 +1135,21 @@ pub fn create_detached(
                 if !fs.stat(root_id)?.is_dir() {
                     return Err(Error::Corrupt);
                 }
-                (FsImpl::Ext(fs), root_id.0 as u64)
+                m.root_id = root_id.0 as u64;
+                m.fs = FsImpl::Ext(fs);
             }
             FsKind::Exfat => {
                 let fs = Exfat::mount(dev, effective_rw)?;
-                let root = exfat_id(fs.root_id());
-                (FsImpl::Exfat(fs), root)
+                m.root_id = exfat_id(fs.root_id());
+                m.fs = FsImpl::Exfat(fs);
             }
             FsKind::Ntfs => {
                 let fs = Ntfs::mount(dev, false)?;
-                let root_id = fs.root_id();
-                (FsImpl::Nt(fs), root_id)
+                m.root_id = fs.root_id();
+                m.fs = FsImpl::Nt(fs);
             }
             FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
-        };
-        let mut m = Mount::empty();
-        m.used = true;
-        m.kind = kind;
-        // point_len stays 0: detached.
+        }
         let sb = source.as_bytes();
         let sl = sb.len().min(MOUNT_SOURCE_MAX);
         m.source[..sl].copy_from_slice(&sb[..sl]);
@@ -1127,10 +1162,8 @@ pub fn create_detached(
         m.start_lba = vol.start_lba;
         m.sectors = vol.sectors;
         m.root_node = NO_ROOT_NODE;
-        m.root_id = root_id;
         m.generation = next_generation();
-        m.fs = fs;
-        mnt_at![idx] = m;
+        m.used = true;
         Ok(idx as u8)
     }
 }
@@ -1247,8 +1280,8 @@ pub fn add_synthetic(
         let idx = (1..MAX_MOUNTS)
             .find(|&i| !mnt_at![i].used)
             .ok_or("no free mount slots")?;
-        let mut m = Mount::empty();
-        m.used = true;
+        let m = mnt_get(idx).ok_or("no free mount slots")?;
+        m.reset();
         m.kind = kind;
         let pb = point.as_bytes();
         m.point[..pb.len()].copy_from_slice(pb);
@@ -1261,7 +1294,7 @@ pub fn add_synthetic(
         m.fs_writable = true;
         m.root_node = root_node;
         m.generation = next_generation();
-        mnt_at![idx] = m;
+        m.used = true;
         Ok(idx as u8)
     }
 }

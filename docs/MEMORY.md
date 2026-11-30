@@ -18,6 +18,7 @@ the machinery and limits.  All gates run on QEMU TCG.  This workspace has no
 | Dense frame database, refcounts, page-cache owner tags | Implemented | boot self-test, `make test-linux` |
 | 64 GiB identity map | Implemented, bounded | boot banners, `memtest` |
 | Slab + large + huge kernel heap | Implemented, bounded | boot `heap::stress(32)`, `make test` |
+| Task stacks: 64 KiB slot, 4 KiB guard, high-water meter | Implemented, bounded | `make check-stack`, `make test-stack` |
 | Linux anonymous demand paging and 4 KiB COW fork | Implemented, bounded | `make test-linux` |
 | Bounded file page cache, file-backed mmap | Implemented, bounded | `make test-linux` |
 | Adaptive readahead, 16-page fault-around | Implemented, synchronous | opt-in `tests/perf/readahead_bench.py` (no committed result) |
@@ -306,6 +307,45 @@ page, which is why each task gets private low page tables.
 **Evidence:** `kernel/src/vmm.rs` (`init`, `init_high`, `map_page`,
 `unmap_page`, `walk`), `kernel/src/linux.rs` (`build_low_pml4`,
 `destroy_low_address_space`), `kernel/src/smp.rs`.
+
+## Kernel task stacks and the stack budget
+
+Every native and Linux task runs on a 64 KiB slot in the `PML4[256]` window:
+the lowest 4 KiB page is an unmapped guard and the upper 60 KiB are usable.
+`kernel/src/kstack.rs` paints the usable region with an address-dependent
+pattern when a slot is handed out, scans for the lowest differing word when
+the task is reaped (or on demand), and keeps per-slot and global high-water
+marks.  The shell `stack [reset|mark LABEL|trace on|off]` command prints the
+meter, the live table and the most recent exit samples.  A reset repaints only
+the region below the current `%rsp`, so a reported number includes the shell's
+own command frames; it is an absolute depth from `kstack_top`, not a delta.
+
+Two gates keep the budget honest.  `make check-stack` (part of `make test`)
+runs `prototypes/analyze_kernel.py gate`, which sums every `sub rsp` on the
+deepest direct-call chain from task entry points (shell, netd, kernel workers,
+native/Linux syscall dispatch and IRQ dispatch) and fails above
+`STACK_BUDGET` (48 KiB, 80% of the usable stack).  The estimator is
+conservative in one direction (it counts mutually exclusive branches) and
+incomplete in another (indirect calls, tail calls and IRQ nesting are not
+modelled), which is why the hard limit is not the slot size.  `make
+test-stack` is the measured counterpart: it boots the BIOS image, resets the
+shell stack and drives the snapshot-mount, `mount(2)`, `ps` and IPv4-fragment
+paths.  On the reference build the worst static task chain is 35,552 B and
+the measured peaks are 5,088 B shell baseline, 11,080 B `ps` shell path,
+29,192 B snapshot mount, 10,632 B shell `mount(2)` result mark and 14,184 B
+IPv4-fragment self-test; the highest live task sample is 16,504 B (netd).
+The reaped `ps` child used 2,248 B and the reaped `mount(2)` child 16,712 B.
+Repeat runs vary by a few hundred bytes with scheduler/serial timing; the
+numbers above are one full passing `make test-stack` transcript.  The guard
+page remains the hard fault barrier; a path that overruns the usable 60 KiB
+traps there instead of corrupting the next slot.
+
+The boot stack used by `_start`/`kernel_main` is a separate 512 KiB stack and
+is deliberately not painted or charged to this budget.
+
+**Evidence:** `kernel/src/kstack.rs`, `kernel/src/sched.rs`
+(`alloc_kstack`, `finalize_reap`, `kstack_rows`), `tests/stack/`,
+`prototypes/analyze_kernel.py`, `Makefile` (`check-stack`, `test-stack`).
 
 ## Native versus Linux user memory
 
@@ -734,7 +774,9 @@ slab pages, so `MemFree = MemAvailable` includes evictable cache pages.  Use
 
 | Target | What it proves |
 |---|---|
-| `make test` | harness selftest plus BIOS/UEFI suites; kernel `selftest` includes heap stress and the PMM self-test |
+| `make test` | harness selftest, static task-stack gate, plus BIOS/UEFI suites; kernel `selftest` includes heap stress and the PMM self-test |
+| `make check-stack` | static conservative task-stack chain from task entry points, <= 48 KiB |
+| `make test-stack` | runtime painted high-water meter on the BIOS image (mount/`mount(2)`/`ps`/IPv4 fragments) |
 | `make test-pmm` | boots BIOS, runs `mem`, `pmmselftest`, `pmmbench 3`; requires PASS, >=15 checks, zero failures, four `PMMBENCH` rows, allocator metadata, no refused/double free |
 | `make test-pmm-ab` | matched baseline/candidate `pmmbench 5` and 64 GiB `PROT_NONE` probe; requires `PMM_BASELINE_KERNEL` |
 | `make test-linux` | `mmprobe`, `demand-mmap`, `cow-fork`, `vma-fork`, page-cache phases 1/2, high mmap, glibc and the wider ABI matrix |
@@ -764,6 +806,13 @@ survives.
 
 ## Limits and honest gaps
 
+* **The stack meter is aggregate, not a profiler.**  It reports one high-water
+  depth per task slot, does not attribute bytes to functions, and does not
+  scan a stack that is executing on another CPU.  The static gate models
+  direct calls only: indirect calls, tail calls, recursive B-tree depth and
+  IRQ nesting on top of a syscall are not in its number.  The 4 KiB guard page
+  is the hard fault barrier; the first real overflow is a kernel fault, not a
+  silent recovery.
 * **No swap, no anonymous reclaim, no OOM killer.**  Touched anonymous pages
   stay resident until `munmap`, `madvise` or teardown; allocation fails ENOMEM.
 * **No reverse map.**  Truncate/unlink/write cannot zap PTEs in other address

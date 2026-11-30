@@ -248,6 +248,7 @@ fn execute(text: &str) {
             crate::kprintln!("  sockstat             TCP socket states, window scaling, TIME_WAIT age");
             crate::kprintln!("  tcpselftest          window-scale + TIME_WAIT kernel self-test");
             crate::kprintln!("  ipv4fragselftest     IPv4 fragment reassembly/drop-path self-test");
+            crate::kprintln!("  stack [reset|mark <label>|trace on|off]  kernel-stack high-water meter");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
             crate::kprintln!("  usb                  xHCI controller, HID, hubs and mass-storage devices");
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
@@ -361,6 +362,7 @@ fn execute(text: &str) {
         }
         "ps" => ps(),
         "top" => top(),
+        "stack" => stack_cmd(n, &args),
         "ls" => {
             let (show_long, path) = if n > 1 && args[1] == "-l" {
                 (true, if n > 2 { args[2] } else { "/" })
@@ -1386,8 +1388,99 @@ fn memtest(mib: u64) {
 }
 
 
+/// `stack`: report the painted kernel-stack high-water marks.
+///
+/// The current task is rescanned first, so `stack reset` followed by a command
+/// and `stack` shows exactly how much stack that command used.  Dead-task
+/// samples are kept in a small ring; a child such as `/bin/ps` is therefore
+/// still visible after it has exited and its slot was released.
+fn stack_cmd(n: usize, args: &[&str]) {
+    if n >= 2 && args[1] == "reset" {
+        unsafe {
+            crate::kstack::reset_current();
+            crate::kstack::record_current();
+        }
+        crate::kprintln!(
+            "STACK-RESET pid={} used={} (usable={} B)",
+            crate::sched::current_pid(),
+            crate::kstack::slot_high_water(
+                unsafe { (*crate::sched::current()).kstack_slot as usize }
+            ),
+            crate::kstack::describe().1
+        );
+        return;
+    }
+    if n >= 3 && args[1] == "trace" {
+        let on = args[2] == "on";
+        if on || args[2] == "off" {
+            crate::kstack::set_sampling(on);
+            crate::kprintln!("STACK-TRACE {}", if on { "on" } else { "off" });
+            return;
+        }
+    }
+    if n >= 3 && args[1] == "mark" {
+        unsafe {
+            crate::kstack::record_current();
+            let slot = (*crate::sched::current()).kstack_slot as usize;
+            crate::kprintln!(
+                "STACK-MARK label={} used={} pid={}",
+                args[2],
+                crate::kstack::slot_high_water(slot),
+                crate::sched::current_pid()
+            );
+        }
+        return;
+    }
+    if n >= 2 && args[1] == "help" {
+        crate::kprintln!("usage: stack [reset|mark <label>|trace on|off]");
+        crate::kprintln!("  reset         repaint the unused stack below the current frame");
+        crate::kprintln!("  trace on|off  scan after every syscall (focused measurement)");
+        return;
+    }
+    unsafe {
+        crate::kstack::record_current();
+    }
+    let (slot_bytes, usable) = crate::kstack::describe();
+    crate::kprintln!(
+        "STACK-METER slot={} usable={} guard=4096 trace={} peak={}",
+        slot_bytes,
+        usable,
+        if crate::kstack::sampling() { "on" } else { "off" },
+        crate::kstack::GLOBAL_PEAK.load(core::sync::atomic::Ordering::Acquire)
+    );
+    // A 128-entry KstackInfo array is ~6 KiB.  Keeping it on the shell's own
+    // stack would dominate the number this command is trying to measure, so
+    // the live-task table is heap-backed like the ps scratch arrays.
+    let mut rows = alloc::vec![crate::sched::KstackInfo::empty(); 128];
+    let n = crate::sched::kstack_rows(&mut rows[..]);
+    for r in &rows[..n] {
+        if r.slot as usize >= crate::sched::MAX_TASKS {
+            continue;
+        }
+        let name = core::str::from_utf8(&r.name).unwrap_or("?").trim_end_matches('\0');
+        crate::kprintln!(
+            "STACK-ROW pid={} slot={} state={} used={} name={}",
+            r.pid,
+            r.slot,
+            crate::sched::state_name(r.state),
+            r.used,
+            name
+        );
+    }
+    let mut last = [(0u32, 0u32, [0u8; 32]); 8];
+    let ln = crate::kstack::last_samples(&mut last);
+    for (used, pid, name) in &last[..ln] {
+        let name = core::str::from_utf8(name).unwrap_or("?").trim_end_matches('\0');
+        crate::kprintln!("STACK-LAST pid={} used={} name={}", pid, used, name);
+    }
+    crate::kprintln!(
+        "STACK-PEAK used={}",
+        crate::kstack::GLOBAL_PEAK.load(core::sync::atomic::Ordering::Acquire)
+    );
+}
+
 fn ps() {
-    let mut tasks = [TaskInfo::empty(); 128];
+    let mut tasks = alloc::vec![TaskInfo::empty(); 128];
     let n = sched::get_tasks(&mut tasks);
     crate::kprintln!("  PID  PPID  STATE     PRI  CPU%   NAME");
     let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
@@ -1414,7 +1507,7 @@ fn ps() {
 }
 
 fn top() {
-    let mut tasks = [TaskInfo::empty(); 128];
+    let mut tasks = alloc::vec![TaskInfo::empty(); 128];
     let n = sched::get_tasks(&mut tasks);
     let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
     crate::kprintln!("FerrumOS top - uptime {} ms", crate::pit::uptime_ms());

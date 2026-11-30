@@ -149,6 +149,11 @@ for name in "${programs[@]}"; do
         validate_env=()
     fi
     if ! env "${validate_env[@]}" "$ROOT/user/validate.sh" "$elf"; then
+        # A validation failure must name its iteration: the P0 stack branch
+        # once ended with a bare "user build: FAILED" after concurrent builds
+        # removed an ELF between `rustc` and `validate.sh`, and the missing
+        # program was not identifiable from the log.
+        echo "  VALIDATION FAILED: $name ($elf)" >&2
         # Never leave an unvalidated binary where mkinitrd would pack it.
         rm -f "$elf"
         status=1
