@@ -206,11 +206,23 @@ pub fn arm_watches(watches: &mut [Watch], slot: u32, deadline: u64) -> u8 {
             }
             return WAIT_READY;
         };
-        if w.want_read && !e.read_waiters.enqueue(Waiter::new(slot)) {
-            for prev in &watches[..armed] {
-                cancel_watch_locked(prev, slot);
+        if w.want_read {
+            // A listening endpoint signals new connections on its accept
+            // queue, not its data-read queue.  Arming the latter here left
+            // Xwayland's epoll sleep blind to a connection that arrived
+            // after the watch was armed: the X11 probe (and later xeyes)
+            // sat in connect/XOpenDisplay with the listener pending.
+            let ok = if e.listening {
+                e.accept_waiters.enqueue(Waiter::new(slot))
+            } else {
+                e.read_waiters.enqueue(Waiter::new(slot))
+            };
+            if !ok {
+                for prev in &watches[..armed] {
+                    cancel_watch_locked(prev, slot);
+                }
+                return WAIT_NOROOM;
             }
-            return WAIT_NOROOM;
         }
         if w.want_write {
             let ok = match unsafe { ENDPOINTS.get_mut(w.write_target as usize) } {
@@ -236,7 +248,11 @@ pub fn arm_watches(watches: &mut [Watch], slot: u32, deadline: u64) -> u8 {
 fn cancel_watch_locked(w: &Watch, slot: u32) {
     if w.want_read {
         if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.id as usize) }) {
-            e.read_waiters.remove_slot(slot);
+            if e.listening {
+                e.accept_waiters.remove_slot(slot);
+            } else {
+                e.read_waiters.remove_slot(slot);
+            }
         }
     }
     if w.want_write && w.write_target != NONE {
@@ -354,6 +370,17 @@ pub fn cancel_accept(id: u16, slot: u32) {
     let _g = SOCK_LOCK.lock();
     if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
         e.accept_waiters.remove_slot(slot);
+    }
+}
+
+/// True while a listening endpoint has a connection waiting in its accept
+/// queue.  Edge-triggered epoll uses this to distinguish a listener that was
+/// drained and refilled from a stale readiness bit.
+pub fn listener_has_pending(id: u16) -> bool {
+    let _g = SOCK_LOCK.lock();
+    match unsafe { ENDPOINTS.get(id as usize) } {
+        Some(Some(e)) if e.used && e.listening => !e.pending.is_empty(),
+        _ => false,
     }
 }
 

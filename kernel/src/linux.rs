@@ -16869,9 +16869,23 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                         continue;
                     }
                     if e.events & EPOLLET != 0 && rev == e.last_rev {
-                        // Same readiness as the previous delivery: the caller
-                        // has an edge it has not consumed/observed changing.
-                        continue;
+                        // An AF_UNIX listener can be drained and refilled
+                        // between two calls.  Its readiness bit then looks
+                        // unchanged, but Linux's edge callback fires on the
+                        // new connection.  Deliver the read event again while
+                        // connections are pending; the ET caller accepts
+                        // until EAGAIN and the next poll sees it empty.
+                        let refilled = rev & POLLIN != 0
+                            && unsafe { (*e.open).kind == crate::pipe::FD_UNIX }
+                            && crate::unix_socket::listener_has_pending(unsafe {
+                                (*e.open).pipe
+                            });
+                        if !refilled {
+                            // Same readiness as the previous delivery: the
+                            // caller has an edge it has not consumed/observed
+                            // changing.
+                            continue;
+                        }
                     }
                     let off = (n as usize) * 12;
                     evbuf[off..off + 4].copy_from_slice(&(rev as u32).to_le_bytes());
