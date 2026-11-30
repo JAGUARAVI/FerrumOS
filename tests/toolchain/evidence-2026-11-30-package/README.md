@@ -97,12 +97,22 @@ additional check` / then offline).  This is a measured blocker, not a
 package-format failure: the same v2 parser/installer completed the 9 MiB
 package above.
 
-**Compiler proof:** the full BIOS+UEFI compiler matrix is the separate
-`../evidence-2026-11-29-kvm/gate2.log` PASS (Clang/GCC C/C++, LLVM IR,
-binutils, Python, Node, Rust, native ABI) on the same staged toolchain
-payload.  The missing result is specifically a full **package-installed**
-run on a fast host; it must not be claimed until `pkg install` exits 0 and
-the compile/run commands exit 0.
+**Split-package install + compile (PASS for install and compilers; `pkg
+check` blocked):** `install-compile/` preserves the 21-payload +
+umbrella/resolver install (26 packages / 5,296 files) and the runtime-lane
+serial logs for `check.sh`, C, C++17, LLVM IR, Python, Node, Rust and the
+native ABI, all from the installed tree.  `run /bin/pkg check` did **not**
+finish within the gate's 3600 s ceiling (last marker `run: pid 2 started`;
+gate `TOOLCHAIN-PKG: FAIL: pkg-check-disk: non-zero or missing exit`), so a
+package PASS is not claimed.  The measured cost is the guest CRC-32C pass;
+this branch's table CRC/256 KiB buffer is the candidate fix but is not yet
+run against this tree.
+
+**Compiler proof:** the full BIOS+UEFI compiler matrix (including GCC) is
+the separate `../evidence-2026-11-29-kvm/gate2.log` PASS on the staged
+toolchain payload.  The missing result is a full **package-installed**
+run that includes GCC and a completed `pkg check`; it must not be claimed
+until `pkg install` and `pkg check` exit 0 and every compile/run exits 0.
 
 ## Limits
 

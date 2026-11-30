@@ -1,0 +1,77 @@
+>>> booted; verifying the data partition is fresh
+>>> fresh FFS2: no packages, no /tc
+>>> mount ffs2 vd1 /repo ro: mounted
+>>> pkg install: 20 payload packages by path
+    ferrum-toolchain-binutils (5290542 bytes)
+    17.6s
+    ferrum-toolchain-libs-01 (123345114 bytes)
+    180.9s
+    ferrum-toolchain-libs-02 (213043873 bytes)
+    468.4s
+    ferrum-toolchain-libs-03 (168840606 bytes)
+    214.1s
+    ferrum-toolchain-libs-04 (172427294 bytes)
+    298.5s
+    ferrum-toolchain-llvm (11872311 bytes)
+    367.4s
+    ferrum-toolchain-native-01 (6522309 bytes)
+    618.8s
+    ferrum-toolchain-native-02 (2809985 bytes)
+    712.3s
+    ferrum-toolchain-native-03 (3573764 bytes)
+    282.9s
+    ferrum-toolchain-node (777124 bytes)
+    98.9s
+    ferrum-toolchain-nodejs-builtins (801006 bytes)
+    14.6s
+    ferrum-toolchain-python-runtime-01 (17166856 bytes)
+    888.5s
+    ferrum-toolchain-python-runtime-02 (9597536 bytes)
+    1309.7s
+    ferrum-toolchain-python-runtime-03 (6553130 bytes)
+    728.0s
+    ferrum-toolchain-rustc (168911050 bytes)
+    571.5s
+    ferrum-toolchain-sysroot-01 (8096780 bytes)
+    1262.4s
+    ferrum-toolchain-sysroot-02 (6887227 bytes)
+    1388.1s
+    ferrum-toolchain-sysroot-03 (2903457 bytes)
+    1405.2s
+    ferrum-toolchain-sysroot-04 (3502259 bytes)
+    1777.9s
+    ferrum-toolchain-sysroot-05 (67661169 bytes)
+    882.7s
+>>> pkg install ferrum-toolchain --repo /repo
+    250.6s
+>>> node-support-mkdir: run /bin/mkdir -p /usr/share
+>>> node-support-link: run /bin/ln -s /disk/usr/share/nodejs /usr/share/nodejs
+>>> pkg-check-disk: run /bin/pkg check
+toolchain-pkg: transcript /tmp/ferrum-own/build/toolchain-pkg-bios.log
+toolchain-pkg: guest wall-clock timings (QEMU TCG, serial included):
+  install ferrum-toolchain-binutils     17.6 s
+  install ferrum-toolchain-libs-01    180.9 s
+  install ferrum-toolchain-libs-02    468.4 s
+  install ferrum-toolchain-libs-03    214.1 s
+  install ferrum-toolchain-libs-04    298.5 s
+  install ferrum-toolchain-llvm       367.4 s
+  install ferrum-toolchain-native-01    618.8 s
+  install ferrum-toolchain-native-02    712.3 s
+  install ferrum-toolchain-native-03    282.9 s
+  install ferrum-toolchain-node        98.9 s
+  install ferrum-toolchain-nodejs-builtins     14.6 s
+  install ferrum-toolchain-python-runtime-01    888.5 s
+  install ferrum-toolchain-python-runtime-02   1309.7 s
+  install ferrum-toolchain-python-runtime-03    728.0 s
+  install ferrum-toolchain-rustc      571.5 s
+  install ferrum-toolchain-sysroot-01   1262.4 s
+  install ferrum-toolchain-sysroot-02   1388.1 s
+  install ferrum-toolchain-sysroot-03   1405.2 s
+  install ferrum-toolchain-sysroot-04   1777.9 s
+  install ferrum-toolchain-sysroot-05    882.7 s
+  pkg-install-groups-umbrella         250.6 s
+TOOLCHAIN-PKG: FAIL: pkg-check-disk: non-zero or missing exit
+run /bin/pkg check
+run: pid 2 started
+
+TOOLCHAIN-PKG: FAIL
