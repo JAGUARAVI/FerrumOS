@@ -1,12 +1,19 @@
 //! PulseAudio native-protocol server core for FerrumOS.
 //!
-//! Bounded M1: one playback sink backed by `/dev/snd/pcmC0D0p`, up to eight
-//! simultaneous clients and eight playback streams, 48 kHz S16LE output with
+//! Bounded M1: one playback sink backed by `/dev/snd/pcmC0D0p` and one monitor
+//! source backed by `/dev/snd/pcmC0D0c`, up to eight simultaneous clients,
+//! eight playback streams and eight record streams, 48 kHz S16LE output with
 //! server-side linear resampling from 8..192 kHz and mono/stereo U8/S16LE/
 //! F32LE/S32LE input.  Sink and per-stream volume/mute, memblock credits
 //! (`PA_COMMAND_REQUEST`), drain/flush/cork, latency and subscription events
-//! are real protocol operations.  Capture is absent because the HDA ADC path
-//! is absent; record commands return `PA_ERR_NOTSUPPORTED`.
+//! are real protocol operations.
+//!
+//! Capture is a sink monitor: the kernel capture node delivers the post-gain
+//! frames actually played into the HDA DMA engine (from this server, libasound
+//! or the native `/dev/audio` mixer), paced by the playback position.  The
+//! source is `ferrum_hda.monitor` and record streams are in-band PCM
+//! memblocks.  There is no codec ADC/microphone and no server-side record
+//! resampler (48 kHz S16LE, mono or stereo only).
 //!
 //! The server negotiates protocol v20 (no SHM/memfd transport), so every
 //! memblock is carried in-band on the AF_UNIX stream.  This avoids the
@@ -17,7 +24,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::alsa::Backend;
+use crate::alsa::{Backend, Capture};
 use crate::wire::*;
 use crate::{
     accept, bind, close, listen, open, poll, read, signal, socket, uptime, Dec,
@@ -26,8 +33,13 @@ use crate::{
 
 pub const MAX_CLIENTS: usize = 8;
 pub const MAX_STREAMS: usize = 8;
+pub const MAX_RECORDS: usize = 8;
 pub const RING_FRAMES: usize = 8192;
 pub const MAX_INBUF: usize = MAX_PACKET + 4096;
+/// One server feed chunk: 1024 stereo frames.  A record fragsize may split it.
+const CAPTURE_CHUNK_FRAMES: usize = 1024;
+const DEFAULT_FRAGSIZE: u32 = 3840;
+const MAX_RECORD_LENGTH: u32 = 4 * 1024 * 1024;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -96,23 +108,54 @@ struct Stream {
     media_len: usize,
 }
 
+/// One record stream (a PulseAudio source output) from the monitor source.
+/// Record memblocks are sent unsolicited, as the native protocol specifies;
+/// the server has no record-side credit queue.
+struct Record {
+    client: usize,
+    index: u32,
+    format: u8,
+    channels: u8,
+    rate: u32,
+    map: [u8; 2],
+    fragsize: u32,
+    maxlength: u32,
+    corked: bool,
+    started: bool,
+    sent: u64,
+    dropped: u64,
+    media: [u8; 64],
+    media_len: usize,
+}
+
 static mut LISTEN_FD: i32 = -1;
 static mut COOKIE: [u8; COOKIE_LEN] = [0; COOKIE_LEN];
 static mut COOKIE_U32: u32 = 0;
 static mut ANONYMOUS: bool = false;
 static mut SINK_NAME: [u8; 32] = [0; 32];
 static mut SINK_NAME_LEN: usize = 0;
+static mut SOURCE_NAME: [u8; 40] = [0; 40];
+static mut SOURCE_NAME_LEN: usize = 0;
 static mut SINK_VOL: [u32; 2] = [0x10000, 0x10000];
 static mut SINK_MUTE: bool = false;
 static mut CLIENTS: [Option<Client>; MAX_CLIENTS] = [const { None }; MAX_CLIENTS];
 static mut STREAMS: [Option<Stream>; MAX_STREAMS] = [const { None }; MAX_STREAMS];
+static mut RECORDS: [Option<Record>; MAX_RECORDS] = [const { None }; MAX_RECORDS];
 static mut NEXT_STREAM: u32 = 1;
+static mut NEXT_RECORD: u32 = 1;
 static mut NEXT_CLIENT: u32 = 1;
 static mut ALSA: Backend = Backend::new();
+static mut CAPTURE: Capture = Capture::new();
+static mut SOURCE_VOL: [u32; 2] = [0x10000, 0x10000];
+static mut SOURCE_MUTE: bool = false;
 static mut START_MS: u64 = 0;
 
 fn sink_name() -> &'static [u8] {
     unsafe { &SINK_NAME[..SINK_NAME_LEN] }
+}
+
+fn source_name() -> &'static [u8] {
+    unsafe { &SOURCE_NAME[..SOURCE_NAME_LEN] }
 }
 
 fn client_ref(i: usize) -> Option<&'static Client> {
@@ -133,6 +176,26 @@ fn stream_mut(i: usize) -> Option<&'static mut Stream> {
 
 fn alsa() -> &'static mut Backend {
     unsafe { &mut *core::ptr::addr_of_mut!(ALSA) }
+}
+
+fn capture() -> &'static mut Capture {
+    unsafe { &mut *core::ptr::addr_of_mut!(CAPTURE) }
+}
+
+fn record_ref(i: usize) -> Option<&'static Record> {
+    unsafe { RECORDS[i].as_ref() }
+}
+
+fn record_mut(i: usize) -> Option<&'static mut Record> {
+    unsafe { RECORDS[i].as_mut() }
+}
+
+fn source_vol() -> [u32; 2] {
+    unsafe { SOURCE_VOL }
+}
+
+fn source_mute() -> bool {
+    unsafe { SOURCE_MUTE }
 }
 
 fn sink_vol() -> [u32; 2] {
@@ -202,6 +265,37 @@ fn any_streams() -> bool {
     (0..MAX_STREAMS).any(|i| stream_ref(i).is_some())
 }
 
+fn any_records() -> bool {
+    (0..MAX_RECORDS).any(|i| record_ref(i).is_some())
+}
+
+fn free_record_slot() -> Option<usize> {
+    (0..MAX_RECORDS).find(|&i| unsafe { RECORDS[i].is_none() })
+}
+
+fn find_record(client: usize, channel: u32) -> Option<usize> {
+    (0..MAX_RECORDS).find(|&i| {
+        record_ref(i)
+            .map(|r| r.client == client && r.index == channel)
+            .unwrap_or(false)
+    })
+}
+
+fn remove_record(ri: usize) {
+    let (index, client) = match record_ref(ri) {
+        Some(r) => (r.index, r.client),
+        None => return,
+    };
+    unsafe {
+        RECORDS[ri] = None;
+    }
+    println!("PULSE-RECORD-DEL index={}", Dec(index as i64));
+    notify(FACILITY_SOURCE_OUTPUT, EVENT_REMOVE, index);
+    if !any_records() {
+        capture().close_capture();
+    }
+}
+
 fn remove_stream(si: usize) {
     let (index, client) = match stream_ref(si) {
         Some(s) => (s.index, s.client),
@@ -244,6 +338,19 @@ fn close_client(ci: usize) {
     for &si in owned.iter().take(n) {
         remove_stream(si);
     }
+    let mut owned_rec = [usize::MAX; MAX_RECORDS];
+    let mut rn = 0usize;
+    for i in 0..MAX_RECORDS {
+        if let Some(r) = record_ref(i) {
+            if r.client == ci {
+                owned_rec[rn] = i;
+                rn += 1;
+            }
+        }
+    }
+    for &ri in owned_rec.iter().take(rn) {
+        remove_record(ri);
+    }
     let _ = close(fd as usize);
     unsafe {
         CLIENTS[ci] = None;
@@ -267,7 +374,7 @@ fn send_server_info(fd: usize, tag: u32) {
     w.string(b"ferrum");
     w.sample_spec(FMT_S16LE, 2, 48000);
     w.string(sink_name());
-    w.string_null(); // no default source: capture is unavailable
+    w.string(source_name());
     let cookie = unsafe { COOKIE_U32 };
     w.u32(cookie);
     w.channel_map(2, &[POS_FRONT_LEFT, POS_FRONT_RIGHT]);
@@ -284,8 +391,8 @@ fn fill_sink_info(w: &mut W) {
     w.u32(INVALID_INDEX); // module
     w.cvolume(2, &v);
     w.boolean(sink_mute());
-    w.u32(INVALID_INDEX); // monitor source: no capture
-    w.string_null();
+    w.u32(0); // monitor source index
+    w.string(source_name());
     w.usec(20_000); // configured sink latency
     w.string(b"Ferrum HDA");
     w.u32(0); // sink flags
@@ -310,6 +417,45 @@ fn fill_sink_info(w: &mut W) {
 fn send_sink_info(fd: usize, tag: u32) {
     let mut w = W::reply(tag);
     fill_sink_info(&mut w);
+    let _ = send_w(fd, &w);
+}
+
+fn fill_source_info(w: &mut W) {
+    let v = source_vol();
+    w.u32(0); // source index
+    w.string(source_name());
+    w.string(b"Monitor of Ferrum HDA Analog Stereo");
+    w.sample_spec(FMT_S16LE, 2, 48000);
+    w.channel_map(2, &[POS_FRONT_LEFT, POS_FRONT_RIGHT]);
+    w.u32(INVALID_INDEX); // module
+    w.cvolume(2, &v);
+    w.boolean(source_mute());
+    w.u32(0); // monitor_of_sink
+    w.string(sink_name());
+    w.usec(20_000); // source latency
+    w.string(b"FerrumHDA");
+    w.u32(0); // source flags
+    w.proplist(&[
+        (b"device.description", b"Monitor of Ferrum HDA Analog Stereo"),
+        (b"device.class", b"monitor"),
+        (b"device.api", b"alsa"),
+        (b"alsa.driver_name", b"FerrumHDA"),
+    ]);
+    w.usec(0); // requested latency
+    w.volume(0x10000); // base volume
+    w.u32(0); // PA_SOURCE_RUNNING
+    w.u32(101); // volume steps
+    w.u32(INVALID_INDEX); // card
+    w.u32(1); // ports
+    w.string(b"monitor");
+    w.string(b"Monitor Source");
+    w.u32(100);
+    w.string(b"monitor"); // active port
+}
+
+fn send_source_info(fd: usize, tag: u32) {
+    let mut w = W::reply(tag);
+    fill_source_info(&mut w);
     let _ = send_w(fd, &w);
 }
 
@@ -357,6 +503,46 @@ fn fill_sink_input_info(w: &mut W, si: usize) {
 fn send_sink_input_info(fd: usize, tag: u32, si: usize) {
     let mut w = W::reply(tag);
     fill_sink_input_info(&mut w, si);
+    let _ = send_w(fd, &w);
+}
+
+fn fill_source_output_info(w: &mut W, ri: usize) {
+    let r = match record_ref(ri) {
+        Some(r) => r,
+        None => return,
+    };
+    let client_index = client_ref(r.client).map(|c| c.index).unwrap_or(INVALID_INDEX);
+    let media = if r.media_len > 0 {
+        &r.media[..r.media_len]
+    } else {
+        b"PulseAudio record stream" as &[u8]
+    };
+    w.u32(r.index);
+    w.string(media);
+    w.u32(INVALID_INDEX); // module
+    w.u32(client_index);
+    w.u32(0); // source
+    w.sample_spec(r.format, r.channels, r.rate);
+    w.channel_map(r.channels, &r.map);
+    w.usec(0); // latency
+    w.usec(20_000); // source latency
+    w.string(b"trivial");
+    w.string(b"protocol-native.c");
+    w.proplist(&[
+        (b"media.name", media),
+        (
+            b"application.name",
+            client_ref(r.client)
+                .map(|c| c.app_str().as_bytes())
+                .unwrap_or(b"client" as &[u8]),
+        ),
+    ]);
+    w.boolean(r.corked); // v19+
+}
+
+fn send_source_output_info(fd: usize, tag: u32, ri: usize) {
+    let mut w = W::reply(tag);
+    fill_source_output_info(&mut w, ri);
     let _ = send_w(fd, &w);
 }
 
@@ -684,6 +870,165 @@ fn handle_create_playback(ci: usize, fd: usize, version: u32, tag: u32, r: &mut 
     );
 }
 
+
+fn handle_create_record(ci: usize, fd: usize, version: u32, tag: u32, r: &mut R) {
+    let ss = match r.sample_spec() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let (map, map_ch) = match r.channel_map() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let source_index = match r.u32() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let source_name_in = match r.string() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let maxlength = r.u32().unwrap_or(MAX_RECORD_LENGTH);
+    let corked = r.boolean().unwrap_or(false);
+    let fragsize = r.u32().unwrap_or(DEFAULT_FRAGSIZE);
+    let mut ok = true;
+    if version >= 12 {
+        for _ in 0..7 {
+            ok &= r.boolean().is_some();
+        }
+    }
+    if version >= 13 {
+        ok &= r.boolean().is_some(); // peak_detect
+        ok &= r.boolean().is_some(); // adjust_latency
+        ok &= r.skip_proplist().is_some();
+        ok &= r.u32().is_some(); // direct_on_input index
+    }
+    if version >= 14 {
+        ok &= r.boolean().is_some(); // early_requests
+    }
+    if version >= 15 {
+        ok &= r.boolean().is_some(); // dont_inhibit_auto_suspend
+        ok &= r.boolean().is_some(); // fail_on_suspend
+    }
+    if !ok || !r.eof() {
+        send_error(fd, tag, ERR_INVALID);
+        return;
+    }
+    let (format, channels, rate) = ss;
+    if format != FMT_S16LE
+        || !(channels == 1 || channels == 2)
+        || rate != 48000
+        || map_ch != channels
+    {
+        println!(
+            "PULSE-RECORD-FORMAT-UNSUPPORTED fmt={} ch={} rate={}",
+            Dec(format as i64),
+            Dec(channels as i64),
+            Dec(rate as i64)
+        );
+        send_error(fd, tag, ERR_INVALID);
+        return;
+    }
+    let named_ok = match source_name_in {
+        Some(n) => n == source_name(),
+        None => true,
+    };
+    if (source_index != INVALID_INDEX && source_index != 0) || !named_ok {
+        println!(
+            "PULSE-UNKNOWN-SOURCE name={}",
+            source_name_in
+                .map(|n| core::str::from_utf8(n).unwrap_or("?"))
+                .unwrap_or("(null)")
+        );
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    }
+    let Some(slot) = free_record_slot() else {
+        send_error(fd, tag, ERR_INVALID);
+        return;
+    };
+    if !capture().open_capture() {
+        send_error(fd, tag, ERR_NOTSUPPORTED);
+        return;
+    }
+    let fb = frame_bytes(format, channels) as u32;
+    let frag = if fragsize == 0 || fragsize == u32::MAX {
+        DEFAULT_FRAGSIZE
+    } else {
+        fragsize.clamp(256, 65536)
+    };
+    let frag = (frag / fb).max(1) * fb;
+    let maxlen = if maxlength == 0 || maxlength == u32::MAX {
+        MAX_RECORD_LENGTH
+    } else {
+        maxlength.max(frag).min(MAX_RECORD_LENGTH)
+    };
+    let index = unsafe {
+        let v = NEXT_RECORD;
+        NEXT_RECORD = NEXT_RECORD.wrapping_add(1).max(1);
+        v
+    };
+    let mut media = [0u8; 64];
+    let default_media = b"PulseAudio record stream";
+    media[..default_media.len()].copy_from_slice(default_media);
+    let rec = Record {
+        client: ci,
+        index,
+        format,
+        channels,
+        rate,
+        map,
+        fragsize: frag,
+        maxlength: maxlen,
+        corked,
+        started: false,
+        sent: 0,
+        dropped: 0,
+        media,
+        media_len: default_media.len(),
+    };
+    unsafe {
+        RECORDS[slot] = Some(rec);
+    }
+    let client_index = client_ref(ci).map(|c| c.index).unwrap_or(INVALID_INDEX);
+    let mut w = W::reply(tag);
+    w.u32(index); // stream channel
+    w.u32(index); // source output index
+    w.u32(maxlen);
+    w.u32(frag);
+    w.sample_spec(format, channels, rate);
+    w.channel_map(channels, &map);
+    w.u32(0); // source index
+    w.string(source_name());
+    w.boolean(false); // suspended
+    w.usec(20_000); // configured source latency
+    let _ = send_w(fd, &w);
+    notify(FACILITY_SOURCE_OUTPUT, EVENT_NEW, index);
+    println!(
+        "PULSE-RECORD-NEW index={} client={} rate={} ch={} fmt={} frag={} max={} source={}",
+        Dec(index as i64),
+        Dec(client_index as i64),
+        Dec(rate as i64),
+        Dec(channels as i64),
+        Dec(format as i64),
+        Dec(frag as i64),
+        Dec(maxlen as i64),
+        core::str::from_utf8(source_name()).unwrap_or("?")
+    );
+}
+
 fn handle_delete_playback(ci: usize, fd: usize, tag: u32, r: &mut R) {
     let channel = r.u32().unwrap_or(INVALID_INDEX);
     let Some(si) = find_stream(ci, channel) else {
@@ -692,6 +1037,169 @@ fn handle_delete_playback(ci: usize, fd: usize, tag: u32, r: &mut R) {
     };
     send_empty(fd, tag);
     remove_stream(si);
+}
+
+
+fn handle_delete_record(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let channel = r.u32().unwrap_or(INVALID_INDEX);
+    let Some(ri) = find_record(ci, channel) else {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    };
+    send_empty(fd, tag);
+    remove_record(ri);
+}
+
+fn handle_cork_record(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let channel = r.u32().unwrap_or(INVALID_INDEX);
+    let cork = r.boolean().unwrap_or(false);
+    let Some(ri) = find_record(ci, channel) else {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    };
+    if let Some(rec) = record_mut(ri) {
+        rec.corked = cork;
+        if !cork {
+            rec.started = true;
+        }
+    }
+    send_empty(fd, tag);
+    println!(
+        "PULSE-RECORD-CORK index={} corked={}",
+        Dec(channel as i64),
+        if cork { "yes" } else { "no" }
+    );
+}
+
+fn handle_flush_record(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let channel = r.u32().unwrap_or(INVALID_INDEX);
+    if find_record(ci, channel).is_none() {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    }
+    send_empty(fd, tag);
+}
+
+fn handle_get_record_latency(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let channel = r.u32().unwrap_or(INVALID_INDEX);
+    let tv = r.timeval().unwrap_or((0, 0));
+    let Some(ri) = find_record(ci, channel) else {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    };
+    let playing = record_ref(ri).map(|x| !x.corked).unwrap_or(false);
+    let now_ms = uptime();
+    let now_s = now_ms / 1000;
+    let now_us = (now_ms % 1000) * 1000;
+    let mut w = W::reply(tag);
+    w.usec(20_000); // monitor latency
+    w.usec(0); // on-the-fly latency
+    w.boolean(playing);
+    w.timeval(tv.0, tv.1);
+    w.timeval(now_s as u32, now_us as u32);
+    w.s64(0); // write index
+    w.s64(0); // read index
+    let _ = send_w(fd, &w);
+}
+
+fn handle_set_record_name(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let channel = r.u32().unwrap_or(INVALID_INDEX);
+    let name = r.string().unwrap_or(None);
+    let Some(ri) = find_record(ci, channel) else {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    };
+    if let Some(rec) = record_mut(ri) {
+        if let Some(n) = name {
+            let take = n.len().min(rec.media.len());
+            rec.media[..take].copy_from_slice(&n[..take]);
+            rec.media_len = take;
+        }
+    }
+    send_empty(fd, tag);
+}
+
+fn handle_get_source_info(fd: usize, tag: u32, r: &mut R) {
+    let idx = r.u32().unwrap_or(INVALID_INDEX);
+    let name = r.string().unwrap_or(None);
+    let ok_idx = idx == INVALID_INDEX || idx == 0;
+    let ok_name = match name {
+        Some(n) => n == source_name(),
+        None => true,
+    };
+    if !ok_idx || !ok_name {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    }
+    send_source_info(fd, tag);
+}
+
+fn handle_get_source_output_info(ci: usize, fd: usize, tag: u32, r: &mut R) {
+    let idx = r.u32().unwrap_or(INVALID_INDEX);
+    let Some(ri) = find_record(ci, idx) else {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    };
+    send_source_output_info(fd, tag, ri);
+}
+
+fn handle_set_source_volume(fd: usize, tag: u32, r: &mut R) {
+    let idx = r.u32().unwrap_or(INVALID_INDEX);
+    let name = match r.string() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let Some((v, ch)) = r.cvolume() else {
+        send_error(fd, tag, ERR_INVALID);
+        return;
+    };
+    let named_ok = match name {
+        Some(n) => n == source_name(),
+        None => true,
+    };
+    if (idx != INVALID_INDEX && idx != 0) || !named_ok || ch != 2 {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    }
+    unsafe {
+        SOURCE_VOL = v;
+    }
+    send_empty(fd, tag);
+    notify(FACILITY_SOURCE, EVENT_CHANGE, 0);
+    println!(
+        "PULSE-SOURCE-VOLUME l={} r={}",
+        Dec(v[0] as i64),
+        Dec(v[1] as i64)
+    );
+}
+
+fn handle_set_source_mute(fd: usize, tag: u32, r: &mut R) {
+    let idx = r.u32().unwrap_or(INVALID_INDEX);
+    let name = match r.string() {
+        Some(v) => v,
+        None => {
+            send_error(fd, tag, ERR_INVALID);
+            return;
+        }
+    };
+    let mute = r.boolean().unwrap_or(false);
+    let named_ok = match name {
+        Some(n) => n == source_name(),
+        None => true,
+    };
+    if (idx != INVALID_INDEX && idx != 0) || !named_ok {
+        send_error(fd, tag, ERR_NOENTITY);
+        return;
+    }
+    unsafe {
+        SOURCE_MUTE = mute;
+    }
+    send_empty(fd, tag);
+    notify(FACILITY_SOURCE, EVENT_CHANGE, 0);
+    println!("PULSE-SOURCE-MUTE mute={}", if mute { "yes" } else { "no" });
 }
 
 fn handle_drain(ci: usize, fd: usize, tag: u32, r: &mut R) {
@@ -995,8 +1503,12 @@ fn handle_packet(ci: usize, payload: &[u8]) {
             fill_sink_info(&mut w);
             let _ = send_w(fd, &w);
         }
-        CMD_GET_SOURCE_INFO => send_error(fd, tag, ERR_NOENTITY),
-        CMD_GET_SOURCE_INFO_LIST => send_empty(fd, tag),
+        CMD_GET_SOURCE_INFO => handle_get_source_info(fd, tag, &mut r),
+        CMD_GET_SOURCE_INFO_LIST => {
+            let mut w = W::reply(tag);
+            fill_source_info(&mut w);
+            let _ = send_w(fd, &w);
+        }
         CMD_GET_MODULE_INFO => send_error(fd, tag, ERR_NOENTITY),
         CMD_GET_MODULE_INFO_LIST => send_empty(fd, tag),
         CMD_GET_CLIENT_INFO => handle_get_client_info(fd, tag, &mut r),
@@ -1019,8 +1531,16 @@ fn handle_packet(ci: usize, payload: &[u8]) {
             }
             let _ = send_w(fd, &w);
         }
-        CMD_GET_SOURCE_OUTPUT_INFO => send_error(fd, tag, ERR_NOENTITY),
-        CMD_GET_SOURCE_OUTPUT_INFO_LIST => send_empty(fd, tag),
+        CMD_GET_SOURCE_OUTPUT_INFO => handle_get_source_output_info(ci, fd, tag, &mut r),
+        CMD_GET_SOURCE_OUTPUT_INFO_LIST => {
+            let mut w = W::reply(tag);
+            for i in 0..MAX_RECORDS {
+                if record_ref(i).is_some() {
+                    fill_source_output_info(&mut w, i);
+                }
+            }
+            let _ = send_w(fd, &w);
+        }
         CMD_GET_SAMPLE_INFO => send_error(fd, tag, ERR_NOENTITY),
         CMD_GET_SAMPLE_INFO_LIST => send_empty(fd, tag),
         CMD_STAT => handle_stat(fd, tag),
@@ -1029,7 +1549,8 @@ fn handle_packet(ci: usize, payload: &[u8]) {
         CMD_SET_SINK_MUTE => handle_set_sink_mute(fd, tag, &mut r),
         CMD_SET_SINK_INPUT_VOLUME => handle_set_sink_input_volume(ci, fd, tag, &mut r),
         CMD_SET_SINK_INPUT_MUTE => handle_set_sink_input_mute(ci, fd, tag, &mut r),
-        CMD_SET_SOURCE_VOLUME | CMD_SET_SOURCE_MUTE => send_error(fd, tag, ERR_NOENTITY),
+        CMD_SET_SOURCE_VOLUME => handle_set_source_volume(fd, tag, &mut r),
+        CMD_SET_SOURCE_MUTE => handle_set_source_mute(fd, tag, &mut r),
         CMD_CORK_PLAYBACK => handle_cork(ci, fd, tag, &mut r),
         CMD_FLUSH_PLAYBACK => handle_flush(ci, fd, tag, &mut r),
         CMD_TRIGGER_PLAYBACK | CMD_PREBUF_PLAYBACK => {
@@ -1050,9 +1571,20 @@ fn handle_packet(ci: usize, payload: &[u8]) {
             let _ = r.string();
             send_empty(fd, tag);
         }
-        CMD_SET_DEFAULT_SOURCE => send_error(fd, tag, ERR_NOENTITY),
+        CMD_SET_DEFAULT_SOURCE => {
+            let name = r.string().unwrap_or(None);
+            let ok = match name {
+                Some(n) => n == source_name(),
+                None => true,
+            };
+            if ok {
+                send_empty(fd, tag);
+            } else {
+                send_error(fd, tag, ERR_NOENTITY);
+            }
+        }
         CMD_SET_PLAYBACK_NAME => handle_set_playback_name(ci, fd, tag, &mut r),
-        CMD_SET_RECORD_NAME => send_error(fd, tag, ERR_NOENTITY),
+        CMD_SET_RECORD_NAME => handle_set_record_name(ci, fd, tag, &mut r),
         CMD_LOOKUP_SINK => {
             let name = r.string().unwrap_or(None);
             if name.map(|n| n == sink_name()).unwrap_or(false) {
@@ -1063,12 +1595,25 @@ fn handle_packet(ci: usize, payload: &[u8]) {
                 send_error(fd, tag, ERR_NOENTITY);
             }
         }
-        CMD_LOOKUP_SOURCE => send_error(fd, tag, ERR_NOENTITY),
-        CMD_CREATE_RECORD | CMD_DELETE_RECORD | CMD_GET_RECORD_LATENCY | CMD_CORK_RECORD
-        | CMD_FLUSH_RECORD => {
-            println!("PULSE-RECORD-UNAVAILABLE cmd={}", Dec(cmd as i64));
-            send_error(fd, tag, ERR_NOTSUPPORTED);
+        CMD_LOOKUP_SOURCE => {
+            let name = r.string().unwrap_or(None);
+            if name.map(|n| n == source_name()).unwrap_or(false) {
+                let mut w = W::reply(tag);
+                w.u32(0);
+                let _ = send_w(fd, &w);
+            } else {
+                send_error(fd, tag, ERR_NOENTITY);
+            }
         }
+        CMD_CREATE_RECORD => handle_create_record(ci, fd, version, tag, &mut r),
+        CMD_DELETE_RECORD => handle_delete_record(ci, fd, tag, &mut r),
+        CMD_GET_RECORD_LATENCY => handle_get_record_latency(ci, fd, tag, &mut r),
+        CMD_CORK_RECORD => handle_cork_record(ci, fd, tag, &mut r),
+        CMD_FLUSH_RECORD => handle_flush_record(ci, fd, tag, &mut r),
+        // The native protocol has no client-side record credit request; the
+        // descriptor's NULL handler means "silently accept".  Playback credits
+        // are server -> client and never reach this match.
+        CMD_REQUEST => {}
         CMD_KILL_CLIENT => {
             let idx = r.u32().unwrap_or(INVALID_INDEX);
             let target = (0..MAX_CLIENTS).find(|&i| {
@@ -1099,7 +1644,20 @@ fn handle_packet(ci: usize, payload: &[u8]) {
                 send_error(fd, tag, ERR_NOENTITY);
             }
         }
-        CMD_KILL_SOURCE_OUTPUT => send_error(fd, tag, ERR_NOENTITY),
+        CMD_KILL_SOURCE_OUTPUT => {
+            let idx = r.u32().unwrap_or(INVALID_INDEX);
+            let target = (0..MAX_RECORDS).find(|&i| {
+                record_ref(i)
+                    .map(|x| x.index == idx)
+                    .unwrap_or(false)
+            });
+            if let Some(t) = target {
+                send_empty(fd, tag);
+                remove_record(t);
+            } else {
+                send_error(fd, tag, ERR_NOENTITY);
+            }
+        }
         CMD_EXIT => {
             send_empty(fd, tag);
             close_client(ci);
@@ -1365,6 +1923,120 @@ fn feed_audio() {
     }
 }
 
+
+/// Convert one captured stereo chunk to the record stream's format (S16LE,
+/// mono or stereo) with the monitor source volume/mute applied, then send it
+/// as one or more native-protocol memblocks.  A record stream is unidirectional
+/// server -> client, so no playback credit accounting is involved.
+fn deliver_record(samples: &[i16]) {
+    let vol = source_vol();
+    let mute = source_mute();
+    let frames = samples.len() / 2;
+    let mut dropped = [usize::MAX; MAX_RECORDS];
+    let mut dropped_n = 0usize;
+    let mut fatal = [usize::MAX; MAX_RECORDS];
+    let mut fatal_n = 0usize;
+    for i in 0..MAX_RECORDS {
+        let (client, fd, index, channels, fragsize, corked) = match record_ref(i) {
+            Some(r) => (
+                r.client,
+                client_ref(r.client).map(|c| c.fd as usize).unwrap_or(usize::MAX),
+                r.index,
+                r.channels,
+                r.fragsize as usize,
+                r.corked,
+            ),
+            None => continue,
+        };
+        if corked || fd == usize::MAX || fragsize < 2 {
+            continue;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(frames * channels as usize * 2);
+        for f in 0..frames {
+            let l = (samples[f * 2] as i64 * vol[0] as i64 / 65536) as i32;
+            let r = (samples[f * 2 + 1] as i64 * vol[1] as i64 / 65536) as i32;
+            let (l, r) = if mute { (0, 0) } else { (l, r) };
+            if channels == 2 {
+                out.extend_from_slice(&(l.clamp(-32768, 32767) as i16).to_le_bytes());
+                out.extend_from_slice(&(r.clamp(-32768, 32767) as i16).to_le_bytes());
+            } else {
+                let m = (l + r) / 2;
+                out.extend_from_slice(&(m.clamp(-32768, 32767) as i16).to_le_bytes());
+            }
+        }
+        let mut sent = 0usize;
+        let mut ok = true;
+        for chunk in out.chunks(fragsize) {
+            match send_memblock_try(fd, index, 0, chunk) {
+                1 => sent += chunk.len(),
+                0 => {
+                    ok = false;
+                    break;
+                }
+                _ => {
+                    // A partial packet cannot be resynchronised; drop the
+                    // connection only in this truly corrupt case.
+                    fatal[fatal_n] = client;
+                    fatal_n += 1;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            if let Some(rec) = record_mut(i) {
+                rec.sent = rec.sent.saturating_add(sent as u64);
+                rec.started = true;
+            }
+        } else {
+            // A momentarily full or unread record socket is not a reason to
+            // kill the client: the record direction has no credit protocol
+            // and the next feed can continue.  EOF/HUP is what removes a
+            // disconnected client.
+            if let Some(rec) = record_mut(i) {
+                rec.dropped = rec.dropped.saturating_add((out.len() - sent) as u64);
+            }
+            dropped[dropped_n] = i;
+            dropped_n += 1;
+        }
+    }
+    for &ri in dropped.iter().take(dropped_n) {
+        if let Some(rec) = record_ref(ri) {
+            println!(
+                "PULSE-RECORD-DROP index={} client={}",
+                Dec(rec.index as i64),
+                Dec(rec.client as i64)
+            );
+        }
+    }
+    for &ci in fatal.iter().take(fatal_n) {
+        if ci != usize::MAX {
+            println!("PULSE-RECORD-FATAL client={}", Dec(ci as i64));
+            close_client(ci);
+        }
+    }
+}
+
+fn feed_capture() {
+    if !capture().open {
+        return;
+    }
+    if !any_records() {
+        capture().close_capture();
+        return;
+    }
+    let mut buf = [0i16; CAPTURE_CHUNK_FRAMES * 2];
+    let mut fed = 0u32;
+    while fed < 4 && capture().readable() {
+        let n = capture().read_frames(&mut buf);
+        if n <= 0 {
+            break;
+        }
+        deliver_record(&buf[..(n as usize) * 2]);
+        fed += 1;
+    }
+}
+
 fn service_drains() {
     for i in 0..MAX_STREAMS {
         let (ready, fd, tag, index) = {
@@ -1571,6 +2243,12 @@ fn set_sink_name(name: &[u8]) {
         SINK_NAME = [0; 32];
         SINK_NAME[..n].copy_from_slice(&name[..n]);
         SINK_NAME_LEN = n;
+        // PulseAudio's monitor convention: "<sink>.monitor".
+        let m = (n + 8).min(39);
+        SOURCE_NAME = [0; 40];
+        SOURCE_NAME[..n].copy_from_slice(&SINK_NAME[..n]);
+        SOURCE_NAME[n..m].copy_from_slice(b".monitor");
+        SOURCE_NAME_LEN = m;
     }
 }
 
@@ -1582,6 +2260,7 @@ fn shutdown_and_exit() -> ! {
         }
     }
     println!("PULSE-EXIT-CLIENTS");
+    capture().close_capture();
     alsa().close_pcm();
     println!("PULSE-EXIT-ALSA");
     if unsafe { LISTEN_FD } >= 0 {
@@ -1642,7 +2321,7 @@ pub fn run(socket_path: &[u8], cookie_path: &[u8], anonymous: bool, sink: &[u8])
         }
     }
     println!(
-        "PULSE-SERVER-READY path={} version={} hda={} capture=no",
+        "PULSE-SERVER-READY path={} version={} hda={} capture=monitor",
         core::str::from_utf8(socket_path).unwrap_or("?"),
         Dec(PROTOCOL_VERSION as i64),
         if hda { "yes" } else { "no" }
@@ -1660,6 +2339,12 @@ pub fn run(socket_path: &[u8], cookie_path: &[u8], anonymous: bool, sink: &[u8])
         }
         let alsa_idx = if alsa().open {
             fds.push(PollFd::new(alsa().fd, POLLOUT));
+            Some(fds.len() - 1)
+        } else {
+            None
+        };
+        let cap_idx = if capture().open {
+            fds.push(PollFd::new(capture().fd, POLLIN));
             Some(fds.len() - 1)
         } else {
             None
@@ -1688,6 +2373,11 @@ pub fn run(socket_path: &[u8], cookie_path: &[u8], anonymous: bool, sink: &[u8])
             }
         }
         let _ = alsa_idx;
+        let _ = cap_idx;
+        feed_audio();
+        feed_capture();
+        // A record send may have consumed this iteration's time budget; top
+        // the playback ring up again before going back to poll.
         feed_audio();
         service_drains();
     }
@@ -1697,6 +2387,7 @@ pub fn run(socket_path: &[u8], cookie_path: &[u8], anonymous: bool, sink: &[u8])
             close_client(i);
         }
     }
+    capture().close_capture();
     alsa().close_pcm();
     if unsafe { LISTEN_FD } >= 0 {
         let _ = close(unsafe { LISTEN_FD } as usize);

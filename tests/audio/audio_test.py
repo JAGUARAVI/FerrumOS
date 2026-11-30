@@ -113,6 +113,19 @@ class Serial:
     def send(self, text: str):
         self.sock.sendall(text.encode() + b"\n")
 
+    def send_slow(self, text: str, delay: float = 0.004):
+        """Feed a command without overrunning the guest UART RX queue.
+
+        The serial harness can deliver a whole line faster than a TCG guest
+        services its console IRQ while audio clients are printing; losing the
+        first byte then turns `run` into an unknown command.  A few ms per
+        character keeps the input path reliable without changing the guest.
+        """
+        for ch in text:
+            self.sock.sendall(ch.encode())
+            time.sleep(delay)
+        self.sock.sendall(b"\n")
+
 
 class QMP:
     def __init__(self, sock):
@@ -521,7 +534,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
             failures.append("audio: boot log missing software-mix statement")
 
         # Baseline single-client path through /bin/tone.
-        s.serial.send("run /bin/tone")
+        s.serial.send_slow("run /bin/tone")
         out = s.serial.read_until(b"TONE-OK", 120)
         for marker in (b"TONE-FORMAT 48000 16 2", b"TONE-OPEN-OK",
                        b"TONE-CLIENT id=",
@@ -562,7 +575,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
         time.sleep(1.0)
 
         def control(cmd: str, note: str):
-            s.serial.send(cmd)
+            s.serial.send_slow(cmd)
             marker = b"AUDIOCONTROL-" + note
             out = s.serial.read_until(marker, 30)
             transcript.append(out)
@@ -634,7 +647,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
 
         # Final mixer state: zero clients, bounded-write overruns observed, then
         # replace the remaining queued audio with silence before shutdown.
-        s.serial.send("run /bin/audiocontrol info")
+        s.serial.send_slow("run /bin/audiocontrol info")
         out = s.serial.read_until(b"AUDIOCONTROL-INFO", 30)
         out += s.serial.read_until(b"\n", 5)
         transcript.append(out)
@@ -657,7 +670,7 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
             if overruns == 0:
                 failures.append("audio: mixer never observed a full-client overrun")
 
-        s.serial.send("run /bin/audiocontrol silence")
+        s.serial.send_slow("run /bin/audiocontrol silence")
         out = s.serial.read_until(b"AUDIOCONTROL-SILENCE-OK", 30)
         transcript.append(out)
         if b"AUDIOCONTROL-SILENCE-OK" not in out:
@@ -704,7 +717,7 @@ def run_fallback(image: str, transcript: list[bytes]) -> list[str]:
             failures.append("fallback: audio driver logged without the device")
         if b"audio: mixer ready" in boot:
             failures.append("fallback: mixer initialised without the device")
-        s.serial.send("run /bin/tone")
+        s.serial.send_slow("run /bin/tone")
         out = s.serial.read_until(PROMPT, 60)
         transcript.append(out)
         if b"TONE-OPEN-FAIL" not in out:

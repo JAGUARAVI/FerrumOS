@@ -24,7 +24,7 @@ The interrupt machinery behind NVMe and the ISA routes is in
 | Block | USB BOT/SCSI | polled from PIT | `usbN`, VFS mount, `usb` shell |
 | USB | xHCI host controller | polled from PIT | HID and storage children |
 | USB | HID keyboard/mouse/tablet | polled | `crate::input`, `/dev/input/eventN` |
-| Audio | Intel HDA playback | polled by mixer task | `/dev/audio`, `/dev/audioctl` |
+| Audio | Intel HDA playback + monitor capture | polled by mixer task; capture paced by LPIB | `/dev/audio`, `/dev/audioctl`, `/dev/snd/*` |
 | Input | PS/2 keyboard/mouse | IRQ1/IRQ12 | `crate::input`, evdev |
 | Input | virtio-tablet | polled from PIT | `crate::input`, evdev |
 | GPU | virtio-gpu 1.0 (2D KMS + virgl 3D) | polled control queue | `/dev/dri/card0`, `/dev/dri/renderD128`, EGL/GLES2 |
@@ -357,9 +357,10 @@ Evidence: `kernel/src/wifi.rs`, `kernel/src/usb_wifi.rs`,
 
 ## Intel HDA audio
 
-**Implemented, Bounded (playback only).** `kernel/src/hda.rs` brings up the
-controller and one output stream; `kernel/src/audio.rs` is the bounded
-software mixer.
+**Implemented, Bounded (playback + sink-monitor capture).** `kernel/src/hda.rs`
+brings up the controller and one output stream; `kernel/src/audio.rs` is the
+bounded software mixer.  There is no codec ADC/microphone path; capture is the
+explicit sink-monitor loopback described under the ALSA UAPI below.
 
 * Discovery: Intel vendor `0x8086`, PCI class `04:03`, with a device-ID
   allow-list (`0x2668`, `0x293E`, `0x15C8`, `0x1C98`, `0x0F04`, `0x811C`,
@@ -396,22 +397,26 @@ software mixer.
   `AUDIOCTL_IOC_GET_INFO 0x4110`, `SET_MASTER 0x4111`, `SET_CLIENT 0x4112`,
   `QUERY_CLIENT 0x4113`, `FLUSH_SILENCE 0x4114`, `SET_CLIENT_FORMAT 0x4115`.
   Unknown ioctls return `ENOTTY`; malformed pointers return `EFAULT`.
-* Not implemented: capture/microphone/ADC, HDMI/DP/S/PDIF/USB/Bluetooth
+* Not implemented: codec ADC/microphone/line-in, HDMI/DP/S/PDIF/USB/Bluetooth
   audio, jack or codec hotplug, runtime power management, more than stereo,
   a hardware mixer matrix, DSP effects, non-S16LE formats, seek/timestamps
-  and interrupt-driven HDA completion.
+  and interrupt-driven HDA completion.  The capture node does not claim a
+  microphone: it captures the post-gain frames handed to the output DMA
+  engine (see the ALSA section).
 
 ### ALSA UAPI and libasound
 
-**Implemented, Bounded (playback only).** `kernel/src/alsa.rs` exposes the
-Linux ALSA character-device surface that a real `libasound.so.2` client uses
-in RW-interleaved mode.  The PCM write path copies user frames into the same
-HDA DMA ring the software mixer uses; the mixer is quiesced while an ALSA
-substream owns the stream.
+**Implemented, Bounded (playback + monitor capture).** `kernel/src/alsa.rs`
+exposes the Linux ALSA character-device surface that a real `libasound.so.2`
+client uses in RW-interleaved mode.  The playback write path copies user
+frames into the same HDA DMA ring the software mixer uses; the mixer is
+quiesced while an ALSA playback substream owns the stream.  The capture path
+is independent and may be open at the same time.
 
-* Nodes: `/dev/snd/controlC0` (char 116:0), `/dev/snd/pcmC0D0p` (116:16) and
-  `/dev/snd/timer` (116:33).  `controlC0` and `pcmC0D0p` exist only when the
-  HDA controller is usable; `timer` is independent.
+* Nodes: `/dev/snd/controlC0` (char 116:0), `/dev/snd/pcmC0D0p` (116:16),
+  `/dev/snd/pcmC0D0c` (116:32) and `/dev/snd/timer` (116:33).
+  `controlC0`/`pcmC0D0p`/`pcmC0D0c` exist only when the HDA controller is
+  usable; `timer` is independent.
 * PCM: one playback substream, 48 kHz S16LE stereo,
   `SNDRV_PCM_ACCESS_RW_INTERLEAVED`, 2048-frame periods, an 8192..32768-frame
   ring (4..16 BDL periods).  `INFO`, `PVERSION`, `HW_REFINE`, `HW_PARAMS`,
@@ -419,12 +424,39 @@ substream owns the stream.
   `PAUSE`/`RESUME`, `WRITEI_FRAMES`, `SYNC_PTR`, `STATUS`, `STATUS_EXT`,
   `DELAY`, `HWSYNC`, `TSTAMP`/`TTSTAMP` are implemented.  `SYNC_PTR` is the
   status/control path libasound's hw plugin uses even without mmap.
-* Limits: no capture node (`pcmC0D0c` is absent, so a capture open fails with
-  `ENOENT`), no mmap mode (`SNDRV_PCM_INFO_MMAP*` is clear), no 44.1/24/32-bit
-  formats, no rate conversion, no multiple substreams, no
-  `REWIND`/`FORWARD`, and no hardware capture.  `READI_FRAMES`/`read(2)` on
-  the playback node return `EBADFD`.  A second PCM open, or an ALSA open while
-  `/dev/audio` mixer clients are active, returns `EBUSY`.
+* Capture: `pcmC0D0c` is one monitor substream with the same 48 kHz S16LE
+  stereo format, 2048-frame periods and an 8192..131072-frame UAPI buffer
+  (2.7 s) over a 1 MiB kernel monitor FIFO.
+  `INFO` reports `stream=CAPTURE`; `HW_REFINE`/`HW_PARAMS`/`HW_FREE`,
+  `SW_PARAMS`, `PREPARE`/`START`/`DROP`/`RESET`, `PAUSE`/`RESUME`, `STATUS`,
+  `STATUS_EXT`, `SYNC_PTR`, `DELAY` (0), `HWSYNC`, `READI_FRAMES` and
+  `read(2)` are implemented.  `WRITEI_FRAMES`/`write(2)` on the capture node
+  return `EBADFD`.  Every frame pushed to the HDA DMA ring by the software
+  mixer, the ALSA playback path or the PulseAudio server is also appended to
+  a 1 MiB kernel monitor FIFO; frames become readable only after `LPIB`
+  shows the matching playback bytes were consumed, so reads and poll wakeups
+  are paced by real playback instead of a producer burst.  Idle sinks produce
+  no frames (a capture read blocks / poll stays clear); the path never
+  substitutes synthetic zero buffers.  An overrun or FIFO flood reports
+  `EPIPE`/XRUN and requires PREPARE, like a real capture overrun.
+* Limits: this is a sink monitor, not an ADC — there is no microphone,
+  line-in, codec input widget, capture mixer or hardware capture.  The UAPI
+  is 48 kHz S16LE stereo only (no 44.1/24/32-bit, rate conversion or channel
+  remix), one capture substream, no `REWIND`/`FORWARD`, no linked streams.
+  A second capture open returns `EBUSY`; playback and capture may be open
+  together.  Playback remains exclusive: a second playback open, or an ALSA
+  playback open while `/dev/audio` mixer clients are active, returns `EBUSY`.
+* mmap PCM is deliberately not implemented and the
+  `SNDRV_PCM_INFO_MMAP`, `MMAP_VALID` and `MMAP_SHM` bits stay clear on both
+  substreams.  The playback buffer is the kernel-owned HDA DMA ring that is
+  also shared with the software mixer; the capture buffer is a kernel FIFO
+  paced by LPIB.  Exposing either would require pinning the physical buffer
+  into a client address space plus a shared status/control page carrying live
+  hw/appl pointers and appl_ptr writes through `SYNC_PTR`.  The Linux ABI's
+  `mmap` supports anonymous and file-backed mappings only, so advertising
+  mmap would be false.  libasound therefore uses RW-interleaved transfers.
+  A truthful implementation would need a pinned client buffer, status and
+  control pages at the ALSA mmap offsets, and pointer coherence; none exists.
 * Control: `CARD_INFO`, `PCM_INFO`, `PCM_NEXT_DEVICE`, `PCM_PREFER_SUBDEVICE`,
   `ELEM_LIST/INFO/READ/WRITE`, `SUBSCRIBE_EVENTS` (no events), `POWER` and
   `PVERSION`.  One element: `Master Playback Volume` (numid 1, 2 x 0..100).
@@ -446,33 +478,50 @@ substream owns the stream.
   checks 1 kHz at volume 100, 440 Hz at volume 25 (measurably quieter),
   660 Hz at volume 0 (silent), the absence of the 919/404 Hz rate-confused
   bins, the native `/dev/audio` 523 Hz mixer after ALSA release, and the
-  `EBUSY` second-open case.  A second boot without `intel-hda` proves
-  `controlC0`/`pcmC0D0p` are absent while `timer` remains.
+  `EBUSY` second-open case.  It also runs `alsa-probe capture` through the
+  real libasound hw plugin while a native 1 kHz mixer client plays: the
+  probe writes 72,000 stereo frames to `/disk/alsa-cap.raw`, the test
+  extracts the FFS2 partition from the guest disk image afterwards and
+  verifies the raw samples have a non-zero peak/mean, a dominant 1 kHz
+  Goertzel bin and an 8x-or-better rejection of the 919 Hz rate-confused
+  bin.  A second boot without `intel-hda` proves
+  `controlC0`/`pcmC0D0p`/`pcmC0D0c` are absent while `timer` remains, and
+  the capture open fails cleanly.
 ### PulseAudio native protocol and libpulse
 
-**Implemented, Bounded (playback only).** `/bin/pulseaudio` is a native
-ring-3 server (`user/programs/pulseaudio.rs`, `user/pulse/{wire,alsa,server}.rs`)
-speaking the PulseAudio native protocol over AF_UNIX.  It negotiates protocol
-v20 and carries PCM in-band (no SHM/memfd transport), so it does not need a
-`/dev/shm` mount.
+**Implemented, Bounded (playback + monitor capture).** `/bin/pulseaudio` is a
+native ring-3 server (`user/programs/pulseaudio.rs`,
+`user/pulse/{wire,alsa,server}.rs`) speaking the PulseAudio native protocol
+over AF_UNIX.  It negotiates protocol v20 and carries PCM in-band (no
+SHM/memfd transport), so it does not need a `/dev/shm` mount.
 
 * Transport/auth: AF_UNIX `SOCK_STREAM`, default `/tmp/pulse/native`, 256-byte
   cookie at `/disk/etc/pulse/cookie`; a wrong cookie gets `PA_ERR_ACCESS`.
   `--anonymous` is explicit, never the default.
-* Protocol: `AUTH`, `SET_CLIENT_NAME`, server info, sink/source enumeration
-  (the source list is empty), create/delete playback stream, in-band memblock
-  frames, `PA_COMMAND_REQUEST` credits, drain/flush/cork/trigger, per-stream
-  and sink volume/mute, playback latency, subscription events and clean
-  `PA_COMMAND_EXIT`.  Unknown commands get `PA_ERR_NOTSUPPORTED`; record
-  commands get `PA_ERR_NOTSUPPORTED`.
+* Protocol: `AUTH`, `SET_CLIENT_NAME`, server info, sink/source and
+  sink-input/source-output enumeration, create/delete playback and record
+  streams, in-band PCM memblocks in both directions, playback
+  `PA_COMMAND_REQUEST` credits, drain/flush/cork/trigger, sink, source,
+  per-playback-stream volume/mute, playback and record latency, subscription
+  events and clean `PA_COMMAND_EXIT`.  Unknown commands get
+  `PA_ERR_NOTSUPPORTED`.  Record memblocks are sent unsolicited as the
+  native v20 protocol specifies (record streams have no client credit
+  request).
 * Audio: one sink `ferrum_hda`, 48 kHz S16LE stereo, backed by
   `/dev/snd/pcmC0D0p`; server-side linear resampling from 8..192 kHz and
   mono/stereo U8/S16LE/F32LE/S32LE input, an 8192-frame per-stream ring, and
   sink volume/mute through the `/dev/snd/controlC0` `Master Playback Volume`
-  element.  The server owns the exclusive ALSA substream while it has clients.
-* Capture: the HDA path has no ADC/capture node, so the source list is empty
-  and record streams are refused.  Playback-only is a hardware/driver limit,
-  not a stub.
+  element.  The server owns the exclusive playback substream while it has
+  playback clients.
+* Capture: one monitor source `<sink>.monitor` (default
+  `ferrum_hda.monitor`) and the default source, backed by
+  `/dev/snd/pcmC0D0c`.  It is the real sink monitor: the kernel loopback
+  captures post-gain played frames from this server, libasound or the native
+  mixer.  Record streams are S16LE 48 kHz mono or stereo (no server-side
+  record resampler), delivered as in-band memblocks.  Source volume/mute are
+  applied by the server to the captured samples; source info, source output
+  info, lookup/default-source, cork/flush and record latency are implemented.
+  The source is not an ADC and exposes no microphone/line-in port.
 * Client ABI: `user/pulse-client/` builds `libpulse.so.0` and
   `libpulse-simple.so.0` as Linux-ABI DSOs with `pa_simple_*` and a
   synchronous context/stream subset (connect, server/sink info, create,
@@ -480,24 +529,41 @@ v20 and carries PCM in-band (no SHM/memfd transport), so it does not need a
   also runs the host's **real** `libpulse.so.0` / `libpulse-simple.so.0`
   (async `pa_stream`, REQUEST flow, latency, drain) as the full-ABI oracle.
 * Gate: `make test-pulse` boots BIOS q35 + `intel-hda`, starts the server, runs
-  the real host libpulse client, real `pactl info`/`pactl list sinks short` and
-  `paplay` from pulseaudio-utils, and the in-tree library client, then checks
-  the QEMU WAV: 1 kHz/440 Hz volume, 660 Hz mute, 44.1 kHz 880 Hz resampling
-  (not 958 Hz), 523/392/294/700 Hz, wrong-cookie/unknown-sink/record
-  negatives, abrupt client EOF reap and `PA_COMMAND_EXIT`.  The same gate
-  runs a UEFI boot with the server and real libpulse 1 kHz playback.
-* Limits: no SHM/memfd transport, capture, module set, cards or more than one
-  sink; no per-stream channel remix beyond mono/stereo, timer-based
+  the real host libpulse client, real `pactl info`/`pactl list sinks short`/
+  `pactl list sources short`, `paplay` and `parecord` from pulseaudio-utils,
+  and the in-tree library client, then checks the QEMU WAV: 1 kHz/440 Hz
+  volume, 660 Hz mute, 44.1 kHz 880 Hz resampling (not 958 Hz), 523/392/294/
+  700 Hz, wrong-cookie/unknown-sink negatives, abrupt client EOF reap and
+  `PA_COMMAND_EXIT`.  The monitor loop starts real `parecord` on
+  `ferrum_hda.monitor`, plays 700 Hz at source volume 100, 500 Hz at 25% and
+  400 Hz with the source muted (using real `pactl` while record and playback
+  clients are both live), then extracts the raw recording from the guest FFS2
+  image and verifies 700 Hz, a ~0.25 amplitude ratio at 500 Hz and a silent
+  400 Hz phase.  A real libpulse-simple client and the in-tree
+  `libpulse`/`libpulse-simple` record a native 700 Hz tone and verify
+  non-zero samples and frequency in-process.  The same gate runs a UEFI boot
+  with the server and real libpulse 1 kHz playback (capture is not separately
+  exercised there; UEFI shares the same kernel).
+* Limits: no SHM/memfd transport, codec ADC/microphone, record resampling,
+  module set, cards or more than one sink; no per-source-output volume/mute
+  (protocol v22+), per-stream channel remix beyond mono/stereo, timer-based
   scheduling/SRBCHANNEL, D-Bus/logind integration, or physical-hardware
-  validation.  `pacat`'s stdin path is not exercised separately; `paplay`
-  uses the same libpulse stream API.  It is not PulseAudio daemon parity.
+  validation.  The capture gate's monitor loop uses the virtual QEMU HDA
+  sink; there is no `module-null-sink` or module-loading emulation, so the
+  test topology is a sink-monitor loop rather than a loaded null-sink module.
+  `pacat`'s stdin path is not exercised separately; `paplay` and `parecord`
+  use the same libpulse stream API.  It is not PulseAudio daemon or
+  module-ecosystem parity.
 
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
-`STREAM_FORMAT_48K_S16_2CH`, `alsa_*`), `kernel/src/alsa.rs` (ALSA UAPI and
-the `Master Playback Volume` element), `kernel/src/audio.rs` (`MAX_CLIENTS`,
+`STREAM_FORMAT_48K_S16_2CH`, `alsa_*`, `capture_tap` call sites),
+`kernel/src/alsa.rs` (playback/capture ALSA UAPI, `CAP_RING_BYTES`, the
+`Master Playback Volume` element), `kernel/src/audio.rs` (`MAX_CLIENTS`,
 `CLIENT_FRAMES`, `TARGET_BYTES`, ioctl constants, 250/5000/3000 ms bounds),
-`kernel/src/devfs.rs`, `tests/audio/audio_test.py` (`make test-audio`),
-`tests/audio/alsa_test.py` (`make test-audio-alsa`).
+`kernel/src/devfs.rs`, `user/pulse/` (source/record protocol),
+`tests/audio/audio_test.py` (`make test-audio`), `tests/audio/alsa_test.py`
+(`make test-audio-alsa`), `tests/pulse/pulse_test.py` (`make test-pulse`),
+`tests/pulse/pulse_monitor.c`.
 
 ## Input devices
 

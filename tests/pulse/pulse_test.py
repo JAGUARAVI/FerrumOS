@@ -16,9 +16,19 @@ The QEMU WAV capture is the independent audio oracle:
   * a real `pa_simple_*` client's 523 Hz tone is present;
   * the server survives an abrupt client exit (stream reaped, next client OK).
 
+Capture is a sink monitor source (`ferrum_hda.monitor`) backed by the kernel
+`/dev/snd/pcmC0D0c` loopback:
+  * real `parecord` records while real `paplay` plays 700/500/400 Hz tones and
+    `pactl` changes the source volume to 25% and mutes it; the raw file is
+    extracted from the guest FFS2 image and analysed on the host;
+  * a real libpulse-simple client and the in-tree libpulse client record the
+    same monitor while a native `/dev/audio` tone plays, and verify frequency
+    and non-zero samples in-process;
+  * `pactl list sources` and `pactl list source-outputs` enumerate the monitor
+    and a live record stream (multiple simultaneous clients).
+
 Negative checks: a wrong 256-byte cookie gets PA_ERR_ACCESS, an unknown sink
-gets PA_ERR_NOENTITY, and a record stream is refused with PA_ERR_NOTSUPPORTED
-(the HDA path has no capture node).
+or source gets PA_ERR_NOENTITY, and unsupported record formats are refused.
 
 Usage:
     tests/pulse/pulse_test.py
@@ -256,8 +266,8 @@ def build_ferrum_client() -> tuple[str, str]:
     out = os.path.join(BUILD, "ferrum-pulse-probe")
     subprocess.run(
         ["gcc", "-O2", "-o", out, FERRUM_PROBE_SRC, "-L" + libdir,
-         "-lpulse", "-lpulse-simple", "-Wl,--disable-new-dtags,-rpath,/disk/lib/ferrum",
-         "-lc"],
+         "-lpulse", "-lpulse-simple", "-lm",
+         "-Wl,--disable-new-dtags,-rpath,/disk/lib/ferrum", "-lc"],
         check=True,
     )
     return out, libdir
@@ -329,8 +339,15 @@ def prepare_disk(work: str, uefi: bool = False) -> str:
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run([hostfs, "--image", fs, "--put", wrapper, "/bin/pulse-cli"],
                    check=True, stdout=subprocess.DEVNULL)
+    monitor_src = os.path.join(ROOT, "tests", "pulse", "pulse_monitor.c")
+    monitor = os.path.join(BUILD, "pulse-monitor")
+    subprocess.run(["gcc", "-O2", "-static", "-o", monitor, monitor_src],
+                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([hostfs, "--image", fs, "--put", monitor, "/bin/pulse-monitor"],
+                   check=True, stdout=subprocess.DEVNULL)
     pactl = shutil.which("pactl")
     pacat = shutil.which("pacat")
+    parecord = shutil.which("parecord")
     if pactl:
         subprocess.run([hostfs, "--image", fs, "--put", os.path.realpath(pactl),
                         "/bin/pactl"], check=True, stdout=subprocess.DEVNULL)
@@ -356,6 +373,25 @@ def prepare_disk(work: str, uefi: bool = False) -> str:
             w.writeframes(bytes(frames))
         subprocess.run([hostfs, "--image", fs, "--put", wav,
                         "/audio/pulse-tone.wav"], check=True,
+                       stdout=subprocess.DEVNULL)
+    if parecord:
+        subprocess.run([hostfs, "--image", fs, "--put",
+                        os.path.realpath(parecord), "/bin/parecord"],
+                       check=True, stdout=subprocess.DEVNULL)
+        stage_libs(hostfs, fs, parecord, seen_libs)
+    for freq in (700, 500, 400):
+        wav = os.path.join(work, f"mon-{freq}.wav")
+        with wave.open(wav, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            frames = bytearray()
+            for i in range(43200):  # 900 ms
+                v = int(12000 * math.sin(2 * math.pi * freq * i / 48000))
+                frames += struct.pack("<hh", v, v)
+            w.writeframes(bytes(frames))
+        subprocess.run([hostfs, "--image", fs, "--put", wav,
+                        f"/audio/mon-{freq}.wav"], check=True,
                        stdout=subprocess.DEVNULL)
     # Real libpulse reads $PULSE_COOKIE (set by the probe) or
     # ~/.config/pulse/cookie.  The server reads /disk/etc/pulse/cookie.
@@ -546,6 +582,89 @@ def analyse_wav(path: str = WAV) -> tuple[list[str], dict]:
     return failures, metrics
 
 
+def extract_ffs2(disk: str, dest: str) -> str:
+    """Extract the second MBR partition (FFS2) from a hybrid FerrumOS image."""
+    with open(disk, "rb") as f:
+        mbr = f.read(512)
+    if len(mbr) != 512 or mbr[510:512] != b"\x55\xaa":
+        raise Fail(f"{disk}: no MBR signature")
+    ent = mbr[446 + 16:446 + 32]
+    lba = int.from_bytes(ent[8:12], "little")
+    count = int.from_bytes(ent[12:16], "little")
+    if lba <= 0 or count <= 0:
+        raise Fail(f"{disk}: no FFS2 partition entry")
+    if lba % 2048 or count % 2048:
+        raise Fail(f"{disk}: FFS2 extents are not MiB aligned (lba={lba} count={count})")
+    subprocess.run(
+        ["dd", f"if={disk}", f"of={dest}", "bs=1M", f"skip={lba // 2048}",
+         f"count={count // 2048}", "conv=sparse", "status=none"],
+        check=True,
+    )
+    return dest
+
+
+def analyse_monitor_raw(path: str) -> tuple[list[str], dict]:
+    """Verify real parecord captured 700 Hz (100%), 500 Hz (25%) and silence
+    for the muted 400 Hz phase.  The raw file comes from the guest FFS2 image,
+    so this is not the server's own in-process view of the samples."""
+    failures: list[str] = []
+    metrics: dict = {}
+    try:
+        if not os.path.exists(path):
+            raise Fail(f"missing extracted parecord raw file {path}")
+        data = open(path, "rb").read()
+        if len(data) < 48000:
+            raise Fail(f"{path}: only {len(data)} bytes")
+        if len(data) % 4:
+            failures.append(f"monitor: raw size {len(data)} is not stereo S16 frames")
+        samples = array.array("h")
+        samples.frombytes(data[: len(data) & ~3])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        freqs = [700.0, 500.0, 400.0, 523.0, 919.0]
+        windows = window_bands(samples, 48000, freqs)
+        peaks = band_peaks(windows, freqs)
+        peak = max(abs(v) for v in samples[::97])
+        mean = sum(abs(v) for v in samples[::97]) / max(len(samples[::97]), 1)
+        amp_500 = math.sqrt(peaks[500.0] / max(peaks[700.0], 1e-9))
+        mute_400 = math.sqrt(peaks[400.0] / max(peaks[700.0], 1e-9))
+        metrics = {
+            "path": path,
+            "bytes": len(data),
+            "frames": len(samples) // 2,
+            "peak": peak,
+            "mean": mean,
+            "p700": peaks[700.0],
+            "p500": peaks[500.0],
+            "p400": peaks[400.0],
+            "amp_500": amp_500,
+            "mute_400": mute_400,
+        }
+        print(
+            f"  monitor {path}: {len(data)} bytes, {len(samples)//2} frames, "
+            f"peak={peak} mean={mean:.1f} p700={peaks[700.0]:.0f} "
+            f"p500={peaks[500.0]:.0f} p400={peaks[400.0]:.0f} "
+            f"amp500={amp_500:.2f} mute400={mute_400:.3f}"
+        )
+        if peak < 500:
+            failures.append("monitor: captured peak is too small (zero/fake input?)")
+        if mean < 50:
+            failures.append(f"monitor: mean |sample| {mean:.1f} is too small")
+        if peaks[700.0] <= 0:
+            failures.append("monitor: 700 Hz tone is missing")
+        if peaks[500.0] <= 0:
+            failures.append("monitor: 500 Hz tone is missing")
+        if not (0.08 <= amp_500 <= 0.60):
+            failures.append(
+                f"monitor: source volume 25% produced amplitude ratio {amp_500:.2f}")
+        if mute_400 > 0.10:
+            failures.append(
+                f"monitor: muted 400 Hz phase is audible (ratio {mute_400:.3f})")
+    except Fail as exc:
+        failures.append(f"monitor: {exc}")
+    return failures, metrics
+
+
 def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
              wav: str = WAV, full: bool = True) -> list[str]:
     failures: list[str] = []
@@ -557,7 +676,8 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         if b"FerrumOS" not in boot:
             failures.append("pulse: kernel did not boot")
         for marker in (b"hda: Intel HDA", b"hda: /dev/audio ready",
-                       b"alsa: /dev/snd/controlC0 + pcmC0D0p + timer ready"):
+                       b"alsa: /dev/snd/controlC0 + pcmC0D0p + pcmC0D0c + timer ready",
+                       b"pcmC0D0c is a sink-monitor loopback"):
             if marker not in boot:
                 failures.append(f"pulse: boot log missing {marker.decode()}")
 
@@ -597,11 +717,15 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         server_pid = m.group(1).decode() if m else None
         if b"version=20" not in ready + tail:
             failures.append("pulse: server did not negotiate protocol v20")
+        if b"capture=monitor" not in ready + tail:
+            failures.append("pulse: server did not advertise monitor capture")
 
         out = run("linux-dyn /disk/bin/pulse-probe info", b"PULSE-INFO-OK")
         for marker in (b"PULSE-INFO-PACKAGE=FerrumOS PulseAudio",
                        b"PULSE-INFO-SINK index=0 name=ferrum_hda",
-                       b"PULSE-INFO-OK sinks=1 sources=0"):
+                       b"PULSE-INFO-SOURCE index=0 name=ferrum_hda.monitor monitor_of_sink=0",
+                       b"DEFAULT-SOURCE=ferrum_hda.monitor",
+                       b"PULSE-INFO-OK sinks=1 sources=1"):
             if marker not in out:
                 failures.append(f"pulse: info missing {marker.decode()}")
         if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
@@ -638,6 +762,10 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
                          "list sinks short")
         if b"ferrum_hda" not in out:
             failures.append("pulse: real pactl list sinks did not see ferrum_hda")
+        out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/pactl "
+                         "list sources short")
+        if b"ferrum_hda.monitor" not in out:
+            failures.append("pulse: real pactl list sources did not see the monitor")
         out = run_prompt("linux /disk/bin/pulse-cli /disk/bin/paplay "
                          "/disk/audio/pulse-tone.wav")
         if not re.search(rb"linux: pid \d+ exited \(0\)", out):
@@ -678,10 +806,10 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         out = run("linux-dyn /disk/bin/ferrum-pulse-probe", b"FERRUM-PULSE-OK")
         for marker in (b"FERRUM-PULSE-INFO name=FerrumOS PulseAudio",
                        b"FERRUM-PULSE-SINK index=0 name=ferrum_hda",
+                       b"FERRUM-PULSE-SOURCE index=0 name=ferrum_hda.monitor",
                        b"FERRUM-PULSE-ASYNC-OK frames=28800",
                        b"FERRUM-PULSE-SIMPLE-OK frames=14400",
-                       b"FERRUM-PULSE-RECORD-ERR err=19",
-                       b"FERRUM-PULSE-OK info=1 sink=1"):
+                       b"FERRUM-PULSE-OK info=1 sink=1 source=1"):
             if marker not in out:
                 failures.append(f"pulse: in-tree libpulse missing {marker.decode()}")
         if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
@@ -698,11 +826,65 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         if b"err=5" not in out:
             failures.append("pulse: unknown sink did not get PA_ERR_NOENTITY")
 
-        out = run("linux-dyn /disk/bin/pulse-probe record", b"PULSE-RECORD-ERR")
-        if b"PULSE-RECORD-ERR" not in out:
-            failures.append("pulse: record was not refused")
-        elif b"err=19" not in out and b"err=5" not in out:
-            failures.append("pulse: record failed with the wrong error")
+        # Real libpulse-simple records the monitor while a native mixer tone
+        # plays.  This is the independent sample/frequency proof for capture;
+        # the 700 Hz power must dominate a 900 Hz control bin.
+        def spawn_tone(ms: int) -> str | None:
+            s.serial.send(f"spawn /bin/audiotone 700 {ms} 2 48000 12000 100 100 0 0")
+            out = s.serial.read_until(b"AUDIOTONE-CLIENT", 60)
+            out += s.serial.read_until(b"\n", 5)
+            transcript.append(out)
+            if b"AUDIOTONE-CLIENT" not in out:
+                failures.append("pulse: record tone client did not start")
+                return None
+            m = re.search(rb"spawn: pid (\d+)", out)
+            return m.group(1).decode() if m else None
+
+        def stop_tone(pid: str | None):
+            if not pid:
+                return
+            s.serial.send(f"kill {pid}")
+            out = s.serial.read_until(PROMPT, 30)
+            transcript.append(out)
+
+        pid = spawn_tone(20000)
+        out = run("linux-dyn /disk/bin/pulse-probe record 700 1200",
+                  b"PULSE-RECORD-OK", 180)
+        for marker in (b"PULSE-RECORD-STATS", b"PULSE-RECORD-OK frames=57600 hz=700"):
+            if marker not in out:
+                failures.append(f"pulse: real libpulse record missing {marker.decode()}")
+        if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
+            failures.append("pulse: real libpulse record did not exit 0")
+        stop_tone(pid)
+
+        # A fresh tone covers the second (in-tree libpulse) Linux-ABI startup.
+        pid = spawn_tone(20000)
+        out = run("linux-dyn /disk/bin/ferrum-pulse-probe record 700 1200",
+                  b"FERRUM-PULSE-RECORD-OK", 180)
+        for marker in (b"FERRUM-PULSE-RECORD-STATS",
+                       b"FERRUM-PULSE-RECORD-OK frames=57600 hz=700"):
+            if marker not in out:
+                failures.append(f"pulse: in-tree record missing {marker.decode()}")
+        stop_tone(pid)
+
+        # Real parecord + paplay + pactl monitor loop.  The raw recording is
+        # extracted from the guest FFS2 image after shutdown and analysed on
+        # the host (700 Hz at 100%, 500 Hz at 25%, 400 Hz muted).
+        out = run_prompt("linux /disk/bin/pulse-monitor "
+                         "/disk/pulse-monitor.raw /disk/audio/mon-700.wav "
+                         "/disk/audio/mon-500.wav /disk/audio/mon-400.wav", 300)
+        for marker in (b"MONITOR-START", b"MONITOR-PHASE-1", b"MONITOR-CHILD-OK paplay-1",
+                       b"MONITOR-PHASE-SOURCE-OUTPUTS", b"MONITOR-CHILD-OK pactl-source-outputs",
+                       b"MONITOR-PHASE-2", b"MONITOR-CHILD-OK pactl-volume-25",
+                       b"MONITOR-PHASE-3", b"MONITOR-CHILD-OK pactl-mute", b"MONITOR-OK"):
+            if marker not in out:
+                failures.append(f"pulse: monitor loop missing {marker.decode()}")
+        if b"MONITOR-FAIL" in out:
+            failures.append("pulse: monitor loop reported a child failure")
+        if b"ferrum_hda.monitor" not in out:
+            failures.append("pulse: pactl list source-outputs did not name the monitor")
+        if b"pulse-monitor-rec" not in out:
+            failures.append("pulse: pactl list source-outputs did not name parecord client")
 
         out = run("linux-dyn /disk/bin/pulse-probe abrupt", b"PULSE-ABRUPT-OK")
         if b"PULSE-ABRUPT-OK" not in out:
@@ -717,7 +899,7 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         if b"PULSE-CLIENT-CLOSE" not in reaped:
             failures.append("pulse: server did not reap the abrupt client")
         out = run("linux-dyn /disk/bin/pulse-probe info", b"PULSE-INFO-OK")
-        if b"PULSE-INFO-OK sinks=1 sources=0" not in out:
+        if b"PULSE-INFO-OK sinks=1 sources=1" not in out:
             failures.append("pulse: server did not survive the abrupt client")
 
         out = run("linux-dyn /disk/bin/pulse-probe exit-daemon",
@@ -769,6 +951,14 @@ def main() -> int:
         failures += run_boot(disk, transcript)
         wav_fail, metrics = analyse_wav()
         failures += wav_fail
+        fs_img = extract_ffs2(disk, os.path.join(work, "guest-fs.img"))
+        raw = os.path.join(work, "pulse-monitor.raw")
+        subprocess.run([build_hostfs(), "--image", fs_img, "--get",
+                        "/pulse-monitor.raw", raw], check=True,
+                       stdout=subprocess.DEVNULL)
+        mon_fail, mon_metrics = analyse_monitor_raw(raw)
+        failures += mon_fail
+        metrics["monitor"] = mon_metrics
         if (os.path.exists(EFI_FAT) and os.path.exists(OVMF_CODE) and
                 os.path.exists(OVMF_VARS)):
             udisk = prepare_disk(work, uefi=True)
@@ -816,7 +1006,11 @@ def main() -> int:
     print("  PASS sink volume/mute reaches the HDA codec (QEMU WAV capture)")
     print("  PASS 44.1 kHz stream resampled to 48 kHz (880 Hz, not 958 Hz)")
     print("  PASS wrong cookie -> PA_ERR_ACCESS, unknown sink -> PA_ERR_NOENTITY")
-    print("  PASS record refused (no HDA capture path)")
+    print("  PASS source enumeration: ferrum_hda.monitor is the sink monitor")
+    print("  PASS real parecord + paplay + pactl monitor loop, raw capture analysed")
+    print("  PASS source volume 25% and mute affect recorded samples")
+    print("  PASS real libpulse and in-tree libpulse monitor recording (700 Hz)")
+    print("  PASS multiple simultaneous clients (parecord, paplay, pactl)")
     print("  PASS abrupt client EOF reaped, server remains healthy")
     if os.path.exists(WAV_UEFI):
         print("  PASS UEFI boot: server + real libpulse 1 kHz playback (WAV)")

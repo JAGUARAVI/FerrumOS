@@ -13,7 +13,7 @@
  *                                real pa_simple_* playback
  *   bad-auth                     wrong 256-byte cookie -> PA_ERR_ACCESS
  *   unknown-sink                 connect to a sink that does not exist
- *   record                       capture is unavailable on this HDA path
+ *   record <hz> <ms>             real libpulse-simple monitor recording
  *   abrupt                       exit without delete/drain; server reaps it
  *
  * The QEMU WAV backend is the independent audio oracle; the probe itself
@@ -156,8 +156,9 @@ static void source_info_cb(pa_context *c, const pa_source_info *i, int eol, void
     if (!i)
         return;
     st->sources++;
-    printf("PULSE-INFO-SOURCE index=%u name=%s\n", i->index,
-           i->name ? i->name : "?");
+    printf("PULSE-INFO-SOURCE index=%u name=%s monitor_of_sink=%u sink=%s\n",
+           i->index, i->name ? i->name : "?", i->monitor_of_sink,
+           i->monitor_of_sink_name ? i->monitor_of_sink_name : "(null)");
 }
 
 static void client_info_cb(pa_context *c, const pa_client_info *i, int eol, void *userdata)
@@ -190,7 +191,7 @@ static int mode_info(pa_mainloop *m, pa_context *c)
     wait_op(m, pa_context_get_source_info_list(c, source_info_cb, &st), "source-list");
     printf("PULSE-INFO-OK sinks=%d sources=%d clients=%d sink_inputs=%d\n",
            st.sinks, st.sources, st.clients, st.sink_inputs);
-    return st.sinks == 1 && st.sources == 0;
+    return st.sinks == 1 && st.sources == 1;
 }
 
 /* --------------------------------------------------------------- playback */
@@ -446,20 +447,76 @@ static int mode_unknown_sink(pa_mainloop *m, pa_context *c)
     return ps.failed && e == PA_ERR_NOENTITY;
 }
 
-static int mode_record(void)
+static int mode_record(int hz, int ms)
 {
     pa_sample_spec ss = {PA_SAMPLE_S16LE, 48000, 2};
     int err = 0;
     pa_simple *p = pa_simple_new(g_server, "pulse-probe-record",
-                                 PA_STREAM_RECORD, NULL, "record", &ss, NULL,
-                                 NULL, &err);
-    if (p) {
-        printf("PULSE-RECORD-UNEXPECTED-OK\n");
+                                 PA_STREAM_RECORD, SINK_NAME ".monitor",
+                                 "monitor", &ss, NULL, NULL, &err);
+    if (!p) {
+        printf("PULSE-RECORD-CONNECT-FAIL err=%d (%s)\n", err,
+               pa_strerror(err));
+        return 0;
+    }
+    uint64_t total = (uint64_t)48000 * (uint64_t)ms / 1000;
+    uint64_t got = 0;
+    int16_t *cap = malloc((size_t)total * 2 * sizeof(int16_t));
+    int16_t buf[1024 * 2];
+    if (!cap) {
         pa_simple_free(p);
         return 0;
     }
-    printf("PULSE-RECORD-ERR err=%d (%s)\n", err, pa_strerror(err));
-    return err == PA_ERR_NOTSUPPORTED || err == PA_ERR_NOENTITY;
+    while (got < total) {
+        size_t frames = (size_t)(total - got);
+        if (frames > 1024)
+            frames = 1024;
+        if (pa_simple_read(p, buf, frames * 4, &err) < 0) {
+            printf("PULSE-RECORD-READ-FAIL err=%d (%s) frames=%llu\n", err,
+                   pa_strerror(err), (unsigned long long)got);
+            free(cap);
+            pa_simple_free(p);
+            return 0;
+        }
+        memcpy(cap + got * 2, buf, frames * 4);
+        got += frames;
+    }
+    pa_simple_free(p);
+    double w = 2.0 * M_PI * hz / 48000.0;
+    double c = 2.0 * cos(w);
+    double s1 = 0.0, s2 = 0.0;
+    double ww = 2.0 * M_PI * (hz + 200.0) / 48000.0;
+    double cw = 2.0 * cos(ww);
+    double t1 = 0.0, t2 = 0.0;
+    int peak = 0;
+    long sum = 0;
+    for (int i = 0; i < (int)got; i++) {
+        double x = (double)cap[i * 2];
+        double s0 = x + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+        double u0 = x + cw * t1 - t2;
+        t2 = t1;
+        t1 = u0;
+        int v = cap[i * 2];
+        if (v < 0)
+            v = -v;
+        if (v > peak)
+            peak = v;
+        sum += v;
+    }
+    double p_hz = s1 * s1 + s2 * s2 - c * s1 * s2;
+    double p_wrong = t1 * t1 + t2 * t2 - cw * t1 * t2;
+    double ratio = sqrt(p_hz / (p_wrong > 1e-9 ? p_wrong : 1e-9));
+    double mean = got ? (double)sum / (double)got : 0.0;
+    printf("PULSE-RECORD-STATS frames=%llu peak=%d mean=%.1f hz=%d "
+           "ratio=%.1f\n",
+           (unsigned long long)got, peak, mean, hz, ratio);
+    int ok = got == total && peak > 500 && mean > 100.0 && ratio > 4.0;
+    printf("PULSE-RECORD-%s frames=%llu hz=%d\n", ok ? "OK" : "FAIL",
+           (unsigned long long)got, hz);
+    free(cap);
+    return ok;
 }
 
 static int mode_exit_daemon(pa_mainloop *m, pa_context *c)
@@ -508,7 +565,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s info|play|simple|bad-auth|unknown-sink|record|abrupt ...\n",
+        fprintf(stderr, "usage: %s info|play|simple|bad-auth|unknown-sink|record <hz> <ms>|abrupt ...\n",
                 argv[0]);
         return 2;
     }
@@ -519,8 +576,11 @@ int main(int argc, char **argv)
     const char *mode = argv[1];
     if (!strcmp(mode, "bad-auth"))
         return mode_bad_auth() ? 0 : 1;
-    if (!strcmp(mode, "record"))
-        return mode_record() ? 0 : 1;
+    if (!strcmp(mode, "record")) {
+        int hz = argc > 2 ? atoi(argv[2]) : 700;
+        int ms = argc > 3 ? atoi(argv[3]) : 1200;
+        return mode_record(hz, ms) ? 0 : 1;
+    }
 
     if (!strcmp(mode, "play") || !strcmp(mode, "simple")) {
         if (argc < 6) {

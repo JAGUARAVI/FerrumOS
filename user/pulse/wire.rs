@@ -89,7 +89,9 @@ pub const MAX_PACKET: usize = 1 << 20;
 
 // Subscription facilities (pulse/def.h).
 pub const FACILITY_SINK: u32 = 0;
+pub const FACILITY_SOURCE: u32 = 1;
 pub const FACILITY_SINK_INPUT: u32 = 2;
+pub const FACILITY_SOURCE_OUTPUT: u32 = 3;
 pub const FACILITY_CLIENT: u32 = 5;
 pub const EVENT_NEW: u32 = 0x00;
 pub const EVENT_CHANGE: u32 = 0x10;
@@ -468,14 +470,21 @@ impl<'a> R<'a> {
     pub fn proplist_app(&mut self, out: &mut [u8]) -> Option<usize> {
         self.tag(b'P')?;
         let mut n = 0usize;
+        let mut have_name = false;
         loop {
             match self.string()? {
                 None => break,
                 Some(key) => {
                     let _length = self.u32()?;
                     let data = self.arbitrary()?;
-                    if key == b"application.name" || key == b"application.process.binary" {
-                        let take = data.len().min(out.len());
+                    let take = data.len().min(out.len());
+                    if key == b"application.name" {
+                        out[..take].copy_from_slice(&data[..take]);
+                        n = take;
+                        have_name = true;
+                    } else if key == b"application.process.binary" && !have_name {
+                        // Fallback only: a client that set --client-name must be
+                        // identified by it, not by the exec'd binary name.
                         out[..take].copy_from_slice(&data[..take]);
                         n = take;
                     }
@@ -525,6 +534,40 @@ pub fn send_packet(fd: usize, payload: &[u8]) -> bool {
         return false;
     }
     write_bounded(fd, payload)
+}
+
+/// Send one in-band PCM memblock on a stream channel.  The server uses this
+/// for record streams; playback memblocks travel client -> server instead.
+pub fn send_memblock(fd: usize, channel: u32, offset: u64, payload: &[u8]) -> bool {
+    let h = header(payload.len(), channel, offset, 0);
+    if !write_bounded(fd, &h) {
+        return false;
+    }
+    write_bounded(fd, payload)
+}
+
+/// Non-blocking record memblock send.  The server's single event loop must
+/// never block on a slow recorder while it is also feeding playback DMA.
+/// Returns 1 when the whole packet was written, 0 when the socket has no room
+/// (the caller drops this fragment), and -1 when the protocol stream cannot
+/// be resynchronised (a partial packet was written).
+pub fn send_memblock_try(fd: usize, channel: u32, offset: u64, payload: &[u8]) -> i32 {
+    let h = header(payload.len(), channel, offset, 0);
+    let mut packet = Vec::with_capacity(20 + payload.len());
+    packet.extend_from_slice(&h);
+    packet.extend_from_slice(payload);
+    let mut p = [PollFd::new(fd as i32, POLLOUT)];
+    if poll(&mut p, 0) <= 0 {
+        return 0;
+    }
+    let n = write(fd, &packet);
+    if n == packet.len() as isize {
+        1
+    } else if n < 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 fn write_bounded(fd: usize, mut data: &[u8]) -> bool {

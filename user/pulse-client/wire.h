@@ -126,6 +126,18 @@ int fp_create_playback(struct fp_conn *c, uint8_t format, uint8_t channels,
                        const struct fp_attr *attr, uint32_t *stream,
                        uint32_t *missing, struct fp_attr *chosen);
 int fp_delete_playback(struct fp_conn *c, uint32_t stream);
+int fp_create_record(struct fp_conn *c, uint8_t format, uint8_t channels,
+                     uint32_t rate, const uint8_t *map, const char *source,
+                     uint32_t maxlength, uint32_t fragsize, uint32_t *stream,
+                     uint32_t *chosen_maxlength, uint32_t *chosen_fragsize);
+int fp_delete_record(struct fp_conn *c, uint32_t stream);
+int fp_cork_record(struct fp_conn *c, uint32_t stream, int cork);
+int fp_flush_record(struct fp_conn *c, uint32_t stream);
+int fp_recv_record(struct fp_conn *c, uint32_t stream, uint8_t **data,
+                   size_t *len, int timeout_ms);
+int fp_set_source_volume(struct fp_conn *c, const char *source, uint32_t left,
+                         uint32_t right);
+int fp_set_source_mute(struct fp_conn *c, const char *source, int mute);
 int fp_drain(struct fp_conn *c, uint32_t stream);
 int fp_flush(struct fp_conn *c, uint32_t stream);
 int fp_cork(struct fp_conn *c, uint32_t stream, int cork);
