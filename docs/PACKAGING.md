@@ -14,7 +14,7 @@ means some paths work, and **Design only** means no shipped implementation.
 | Area | Status | Evidence / boundary |
 |---|---|---|
 | `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
-| `.fpkg` v2 (`FERRPKG2`) wire format and guest parser | **Implemented** | `tools/mkpkg.py --format 2`, `user/programs/pkg.rs`; host `test_v2_builder`, guest `make test-pkg` fixture, and the 2663-entry `ferrum-gnome` install in `make test-gnome-pkg` |
+| `.fpkg` v2 (`FERRPKG2`) wire format and guest parser | **Implemented** | `tools/mkpkg.py --format 2`, `user/programs/pkg.rs`; host `test_v2_builder`, guest `make test-pkg` fixture, and the 2665-entry `ferrum-gnome` install in `make test-gnome-pkg` |
 | installable GNOME package/session | **Bounded M1** | `tests/desktop/gnome_pkg.py`, `system/sessions/wayland-sessions/gnome.desktop`, `make test-gnome-pkg`; not a GNOME OS/GDM claim |
 | v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
 | v2 metadata sidecar (`.meta.json`) | **Implemented**; the guest consumes relation objects from the index, not the sidecar file | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
@@ -259,8 +259,8 @@ currently image content, not packages (section 5).
 ### 2.6 Installable desktop package: `ferrum-gnome`
 
 The first real v2 package is `ferrum-gnome-46.2-x86_64.fpkg`
-(243,945,117 bytes, 2663 files, 243,764,410 bytes installed, SHA-256
-`2f01c7b9d5dbe625f4f793f059f86316a173cbaa70b16a7718ee0dab9b3c11ba`).
+(255,692,909 bytes, 2665 files, 255,512,080 bytes installed, SHA-256
+`04284337d95ad41d965c46ceb6f51a1a8081e60742e1a85e04d91c15d98f5693`).
 `tests/desktop/gnome_pkg.py` builds it from the same Ubuntu 24.04 GNOME
 Shell 46.0 / mutter 46.2 / GJS 1.80.2 closure as `make test-gnome` and
 depends on `ferrum-session`, `ferrum-de-runtime-1` and
@@ -283,10 +283,16 @@ Guest evidence: the 2026-11-29 fresh-install run performed real
 run restored the four-package database, listed the installed
 `gnome.desktop` descriptor and started the session through
 `ferrum-session --session gnome` up to GNOME Shell init and
-`org.gnome.Shell` ownership.  The full 243 MiB `pkg verify` did not complete
-within 3600 s under TCG, and the session did not map its nested Wayland
-surface within 1800 s, so no full gate or package-session QMP pass is
-claimed; see `tests/desktop/evidence-gnome-pkg-2026-11-30/`.  The package's
+`org.gnome.Shell` ownership; a foreground diagnostic run then reached
+`WAYLAND-XAYLAND-SURFACE`/`WAYLAND-MAP` and captured an 800x600 QMP frame
+with the GNOME top bar (`bar_dark=8708`, `label_bright=356`).  The package
+did not yet stage the default background, so that frame's wallpaper count is
+zero; the final 2665-file artifact now stages the Ubuntu fallback under
+`adwaita-l.jpg`/`adwaita-d.jpg`.  The full `pkg verify` did not complete
+within 3600 s under TCG, and the normal background session start still hits
+the Clutter frame-clock warning loop; no full gate or deterministic
+package-session QMP pass is claimed.  See
+`tests/desktop/evidence-gnome-pkg-2026-11-30/`.  The package's
 v2 parser/long-component path is also covered by the small `v2tiny` install
 probe (a 65-byte MIME component and a 1 MiB payload installed and verified
 in-guest) recorded with the gate evidence.
@@ -822,10 +828,9 @@ limit sees.
   binaries; not committed);
 * `tests/desktop/gnome_pkg_test.py` / `make test-gnome-pkg`: real
   `pkg repo add` + four `pkg install` transactions for the v1 runtime/session
-  and the 2663-entry v2 `ferrum-gnome` package, the installed-image reboot
+  and the 2665-entry v2 `ferrum-gnome` package, the installed-image reboot
   path (`--installed`), the `ferrum-session --session gnome` start path and
-  the `org.gnome.Shell` bus name.  As of 2026-11-30 the full 243 MiB
-  `pkg verify` and the mapped QMP frame are not yet observed; see the
+  the `org.gnome.Shell` bus name.  As of 2026-11-30 the full `pkg verify` and a wallpaper-bearing deterministic QMP frame are not yet observed; see the
   evidence directory above.  `tests/pkg/pkg_host_test.py::test_v2_builder`
   pins the builder, sidecar and mixed v1/v2 index bytes.
 

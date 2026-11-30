@@ -1,0 +1,151 @@
+{
+  "accel": "tcg",
+  "date": "2026-11-30T21:28:00Z",
+  "host": "ip-172-26-9-139",
+  "image": "/tmp/opencode/gnome-pkg/diag-fixed.img",
+  "image_sha256": "beeab04775e20d52bc9b936c0750a987c06c22ad6e7fbf3531e3a8621274da2d",
+  "installed_files": 2663,
+  "kernel_sha256": "32daa7f627125b5d0f1745989bccc963b617e430811c307b72b4646b28eebf44",
+  "kernel_size": 10450056,
+  "log": "/tmp/ferrum-gnome-pkg/build/gnome-pkg-test.log",
+  "mode": "installed",
+  "packages": {
+    "ferrum-de-runtime-1-0.1.1-x86_64.fpkg": {
+      "files": 70,
+      "installed_size": 20971037,
+      "package_format": "fpkg-v1",
+      "sha256": "e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7",
+      "size": 20973934
+    },
+    "ferrum-de-runtime-2-0.1.1-x86_64.fpkg": {
+      "files": 71,
+      "installed_size": 16320216,
+      "package_format": "fpkg-v1",
+      "sha256": "f689aa0ee170defa6ddd8945ae9f1068d33bbcce444eb33a8eda5d4016b688b5",
+      "size": 16323435
+    },
+    "ferrum-gnome-46.2-x86_64.fpkg": {
+      "files": 2663,
+      "installed_size": 243764410,
+      "package_format": "fpkg-v2",
+      "sha256": "2f01c7b9d5dbe625f4f793f059f86316a173cbaa70b16a7718ee0dab9b3c11ba",
+      "size": 243945117
+    },
+    "ferrum-gtk-session-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 27228,
+      "package_format": "fpkg-v1",
+      "sha256": "f7fd3ddf33911308811fc66cf90389b8eabf9ef1e5d416c7a53d950dc0cc27a0",
+      "size": 27531
+    },
+    "ferrum-hyprland-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 612,
+      "package_format": "fpkg-v1",
+      "sha256": "4df35899de9ab5714c94a1cea6cfbeee636596116e9ffacb79270d357047284c",
+      "size": 868
+    },
+    "ferrum-session-0.1.1-x86_64.fpkg": {
+      "files": 4,
+      "installed_size": 1296385,
+      "package_format": "fpkg-v1",
+      "sha256": "bdf95df2ddac0f2a24eef8a0b89d68356b8c11e3a26f818b37a5935a23e5d8b1",
+      "size": 1296669
+    },
+    "ferrum-sway-0.1.1-x86_64.fpkg": {
+      "files": 3,
+      "installed_size": 601153,
+      "package_format": "fpkg-v1",
+      "sha256": "9ce03819fcd7bafd416cac1064d8b5d39cfa7806eb94c59cfdd08763dc75b7a4",
+      "size": 601492
+    }
+  },
+  "pixels": {
+    "bar_dark": 8708,
+    "label_bright": 356,
+    "palette": [
+      [
+        [
+          40,
+          40,
+          40
+        ],
+        7449
+      ],
+      [
+        [
+          24,
+          32,
+          40
+        ],
+        4011
+      ],
+      [
+        [
+          32,
+          40,
+          48
+        ],
+        4009
+      ],
+      [
+        [
+          56,
+          80,
+          104
+        ],
+        480
+      ],
+      [
+        [
+          97,
+          97,
+          97
+        ],
+        25
+      ],
+      [
+        [
+          0,
+          0,
+          0
+        ],
+        5
+      ],
+      [
+        [
+          245,
+          245,
+          245
+        ],
+        3
+      ],
+      [
+        [
+          243,
+          243,
+          243
+        ],
+        3
+      ]
+    ],
+    "scanout": [
+      1280,
+      800
+    ],
+    "wallpaper": 0,
+    "window": [
+      100,
+      116,
+      800,
+      600
+    ]
+  },
+  "result": "FAIL",
+  "screenshots": [
+    "/tmp/ferrum-gnome-pkg/build/gnome-pkg-session.ppm",
+    "/tmp/ferrum-gnome-pkg/build/gnome-pkg-session.png",
+    "/tmp/ferrum-gnome-pkg/build/gnome-pkg-window.png"
+  ],
+  "serial_log": "/tmp/ferrum-gnome-pkg/build/gnome-pkg-serial.log"
+}

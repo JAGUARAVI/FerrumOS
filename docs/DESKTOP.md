@@ -17,7 +17,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME Shell 46 (packaged) | **Bounded M1** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2663 files, 243,764,410 bytes installed), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  QMP pixels of the mapped top bar/Activities/wallpaper are recorded from a KVM run, not yet from a deterministic package gate; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
+| GNOME Shell 46 (packaged) | **Bounded M1** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2665 files, 255,512,080 bytes installed), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  A QMP frame of the mapped 800x600 top bar/clock is recorded from the installed-image foreground run; the wallpaper asset is staged but a deterministic full package gate is still blocked by the Clutter frame-clock loop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
 | Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; Mesa softpipe EGL/GLES2 renders into an output FBO that is read back into a `wl_shm` swapchain; GTK3 session client. `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, GBM EGL platform, GPU, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
 | KDE/Xfce | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
@@ -974,19 +974,20 @@ Runtime/data workarounds are documented in `gnome_stage.py`:
 - system-bus consumers use the test session broker (there is no system bus);
 - `--no-x11` disables Mutter's unused inner Xwayland.
 
-Known gap: the automated gate is not yet deterministic on this host.  Repeated
-KVM runs reached `EGLPROBE-DONE` and then the shell entered the
-`clutter_frame_clock_dispatch: code should not be reached` warning loop
-(327,548 warnings in 10 minutes) and did not map within the 40-minute window;
-the mapped/painted evidence above is from an earlier run of the same image.
-Static disassembly of the installed Ubuntu 46.2 `libmutter-14.so.0` corrects
-the earlier patch analysis: the nested-X11
-`meta_stage_x11_redraw_view` sets `PENDING_PRESENTED` with `mov $1,%esi` at
-file offset `0x108699`, while `0x1a6467` and `0x1a657c` are native-KMS stage
-code.  The stager's one-site patch at `0x1a6467` therefore does not affect the
-nested-X11 frame result, and the mapped KVM run is attributed to the SysV SHM
-fix, not to that patch.  No full `gnome_test.py` pass is claimed until the
-frame result or real presentation feedback is resolved.
+Known gap: the AF_UNIX listener/EPOLLET fix merged from main
+(`49925655`/`4e642a66`) did not make the nested surface deterministic.  A
+background `spawn ferrum-session` run on the fixed kernel still entered the
+`clutter_frame_clock_dispatch: code should not be reached` warning loop before
+any `WAYLAND-XAYLAND-SURFACE`.  A foreground `run ferrum-session` on the same
+kernel reached `WAYLAND-XAYLAND-SURFACE`, `WAYLAND-MAP` and an 800x600 shell
+window at (100,116); the QMP frame has a dark top bar/clock
+(`bar_dark=8708`, `label_bright=356`) but `wallpaper=0`, because the package
+did not stage GNOME's default `adwaita-l.jpg` background.  The stager patch is
+now the real nested-X11 `meta_stage_x11_redraw_view` `PENDING_PRESENTED`
+setter at `0x108699` (the `0x1a6467`/`0x1a657c` sites are native-KMS code),
+and `gnome_pkg.py` now stages `/usr/share/backgrounds/gnome/adwaita-{l,d}.jpg`
+from the Ubuntu fallback image.  No full gate is claimed until the warning
+loop is resolved and a wallpaper-bearing frame is captured.
 
 Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
 daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
@@ -1053,8 +1054,8 @@ Hyprland/Sway/GNOME/KDE parity.
 
 The nested GNOME session above is also packaged as a real `.fpkg`, not only
 staged by `gnome_stage.py`.  The package is `ferrum-gnome-46.2` (`.fpkg` v2,
-2663 files, 243,945,117 bytes, 243,764,410 bytes installed, SHA-256
-`2f01c7b9d5dbe625f4f793f059f86316a173cbaa70b16a7718ee0dab9b3c11ba`).  It
+2665 files, 255,692,909 bytes, 255,512,080 bytes installed, SHA-256
+`04284337d95ad41d965c46ceb6f51a1a8081e60742e1a85e04d91c15d98f5693`).  It
 depends on `ferrum-session`, `ferrum-de-runtime-1` and
 `ferrum-de-runtime-2`.
 
@@ -1070,7 +1071,7 @@ matching bounds.  A v2 manifest carries a `format 2` line.  There is no
 compression and no signature in either format.  The v2 path was first
 exercised in-guest with a 1 MiB, two-file package containing a 65-byte path
 component: `pkg install`/`pkg verify` both returned OK; the full desktop
-package exercises the same parser at 2663 entries.
+package exercises the same parser at 2665 entries.
 
 ### Builder and contents
 
@@ -1145,40 +1146,48 @@ QMP pixels (dark top bar, bright Activities text, wallpaper below).  It then
 SIGTERMs the shell, requires `GNOME-SESSION-DONE`/`SESSION-DONE` and the
 FerrumOS prompt, and shuts the guest down.
 
-### Gate result (2026-11-30, TCG)
+### Gate result (2026-11-30/12-01, TCG)
 
 No full gate pass is claimed.  The verified stages are:
 
 * **Fresh install:** the 2026-11-29 run installed
   `ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-session` and the
-  2663-file `ferrum-gnome` package with real `pkg repo add`/`pkg install`
-  transactions (`fresh-install-2026-11-29.log`).  That run was stopped in
-  `pkg verify` and produced no screenshots.
-* **Reboot persistence:** an installed disk image copied from that run boots
+  then-current 2663-file `ferrum-gnome` package with real `pkg repo
+  add`/`pkg install` transactions (`fresh-install-2026-11-29.log`).  That run
+  was stopped in `pkg verify` and produced no screenshots.
+* **Reboot persistence:** the installed disk image copied from that run boots
   without reinstalling; `pkg list` reports the four packages, including
   `ferrum-gnome 46.2 files=2663 deps=3`
   (`installed-db.txt`, `reboot-session.log`).
 * **Session descriptor:** `session list --all --verbose` lists the installed
   `/disk/usr/share/wayland-sessions/gnome.desktop` as
   `SESSION id=gnome ... available=yes`.
-* **Session start:** `ferrum-session --session gnome` starts the native
-  session bus, outer Xwayland, X11 redirect WM, EGL probe and the real shell.
-  The serial log records `Running GNOME Shell`,
-  `DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1` and
-  `Using Wayland display name 'wayland-gnome'`
-  (`reboot-session.log`).  It does **not** record
-  `WAYLAND-XWAYLAND-SURFACE` or `WAYLAND-MAP` within the 1800 s surface
-  window, so there is no package-session QMP screenshot and the process
-  result is FAIL (`reboot-session-report.json`).
+* **Session start and mapped frame:** `ferrum-session --session gnome`
+  starts the native session bus, outer Xwayland, X11 redirect WM, EGL probe
+  and the real shell.  The serial log records
+  `DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1`,
+  `Using Wayland display name 'wayland-gnome'`,
+  `WAYLAND-XWAYLAND-SURFACE`, `WAYLAND-MAP` and an 800x600 stage window at
+  (100,116) in the foreground diagnostic run.  QMP reports
+  `bar_dark=8708`, `label_bright=356`, `wallpaper=0`; the frame is
+  `qmp-topbar-1280x800.png` / `qmp-topbar-800x600.png`, with the full serial
+  in `qmp-serial.log`.  The wallpaper is the staged-background fix above and
+  was not present in that capture.  The normal background `spawn` path still
+  hit the Clutter frame-clock warning loop before the surface, so this is not
+  a full gate pass.
 * **Verification:** the installed `pkg verify` was attempted with the 64 KiB
   read path twice with a 3600 s timeout; both runs were still reading the
-  243 MiB payload when stopped (`verify-64k-timeout.log`).  No
-  `pkg verify OK` for `ferrum-gnome` is claimed.
+  payload when stopped (`verify-64k-timeout.log`).  No `pkg verify OK` for
+  `ferrum-gnome` is claimed.  The final 2665-file artifact (with wallpaper)
+  and the AF_UNIX-fixed kernel were rebuilt, but the final package was not
+  reinstalled in a full transaction.
 
-The remaining blocker is the shell's nested stage never reaching the first
-mapped Xwayland surface.  The 2026-11-28 KVM evidence under
-`tests/desktop/evidence-gnome-2026-11-28/mapped/` remains the mapped/painted
-reference; it is not a package-gate pass.  Evidence for this run is in
+The remaining blockers are the nondeterministic Clutter frame-clock warning
+loop for the background session start and the full-payload verify, not a
+missing Xwayland surface: the foreground run maps and paints the top bar.
+The 2026-11-28 KVM evidence under
+`tests/desktop/evidence-gnome-2026-11-28/mapped/` remains a separate mapped
+reference.  Evidence for these runs is in
 `tests/desktop/evidence-gnome-pkg-2026-11-30/`.
 
 ## Coverage and limits
