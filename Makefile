@@ -139,7 +139,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
-        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
+        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb test-swap \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -647,6 +647,13 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@set -eu; python3 tests/linux/abi_test.py
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
+
+# Real swap: create/activate an FFS2 swap file, allocate over guest RAM,
+# force PAGEOUT and the fault-pressure path, verify every byte after swap-in,
+# check cross-process disclosure, /proc/swaps/meminfo/VmSwap, and swapoff.
+test-swap: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools hostfs
+	@echo "== swap: FFS2 area, reclaim, swap-in, /proc, swapoff (BIOS)"
+	@set -eu; python3 tests/swap/swap_test.py
 
 # Focused /proc and /sys live-invariant gate.  The same probe runs inside
 # `make test-linux`; this target skips the other ABI probes while iterating.

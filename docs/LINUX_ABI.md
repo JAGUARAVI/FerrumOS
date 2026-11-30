@@ -134,20 +134,25 @@ Memory-related syscalls are live: `mmap`, `munmap`, `mprotect`, `brk`, `mremap` 
 no `DONTUNMAP`), `mincore`, `mlock`, `mlock2`, `mlockall`, `munlock`, `munlockall`, `madvise`,
 `msync`, `remap_file_pages`, `process_madvise`, `process_mrelease`, `readahead` and `cachestat`.
 `mlock`/`mlock2`/`mlockall` are modeled (accounting/no-op); there is no pinning guarantee. `madvise`
-covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE and related hints, with no
-`MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_REMOVE` accepts only a `MAP_SHARED` page-cache file
-mapping, zeroes the range through the VFS write path (FFS2 cannot punch a sparse hole) and drops
-its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES` as on Linux 7.0, while
-`MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager (Linux succeeds
-there). `mremap` grows in place when the following range is free and
-otherwise moves present PTEs; shared mappings and overlapping fixed moves are rejected. Anonymous
-private mappings are demand-paged with zero-fill faults; file-backed mappings are cache-backed
-through the bounded page cache; `MAP_POPULATE` fills without creating private copies. `fork` is
-copy-on-write for private pages; SHARED memfd/file/DRM pages keep one physical page and are never
-COW'd. The per-address-space VMA table holds up to 65,530 entries. There is no swap, no anonymous
-reclaim, no reverse map and no writeback daemon; an already-present PTE in another address space
-keeps its old bytes after a file change until it is unmapped. Those limits are expanded in
-`MEMORY.md`.
+covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE, COLD/PAGEOUT and related hints, with
+no `MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_PAGEOUT` writes private anonymous pages to an active
+swap area; without one it is a successful no-op for anonymous memory. `MADV_REMOVE` accepts only a
+`MAP_SHARED` page-cache file mapping, zeroes the range through the VFS write path (FFS2 cannot
+punch a sparse hole) and drops its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES`
+as on Linux 7.0, while `MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager
+(Linux succeeds there). `mremap` swaps a source range back in, grows in place when the following
+range is free and otherwise moves present PTEs; shared mappings and overlapping fixed moves are
+rejected. Anonymous private mappings are demand-paged with zero-fill faults; file-backed mappings
+are cache-backed through the bounded page cache; `MAP_POPULATE` fills without creating private
+copies. `fork` is copy-on-write for private pages; a parent with swapped entries is first swapped
+back in, then the existing COW/share path runs. SHARED memfd/file/DRM pages keep one physical page
+and are never COW'd. The per-address-space VMA table holds up to 65,530 entries. `swapon(2)` and
+`swapoff(2)` are live on FFS2-file areas (header + 4 KiB slots, truthful `/proc/swaps`,
+`SwapTotal`/`SwapFree`, `VmSwap` and `smaps` `Swap`); the pressure path reclaims anonymous pages
+below the PMM watermark. There is still no swap partition/readahead/cache, no OOM killer, no
+general file-truncate reverse map and no dirty writeback daemon; an already-present file PTE in
+another address space keeps its old bytes after a file change until it is unmapped. Those limits
+are expanded in `MEMORY.md`; `make test-swap` is the gate.
 
 ### ASLR (M1)
 
@@ -683,10 +688,11 @@ after a successful extent transfer. Minor numbering is `240:<device index>` for 
 longest mount-point prefix, and the root/source/options; it is not yet namespace-scoped.
 
 `/proc/devices` and `/proc/misc` are built from devtmpfs and the block layer; `/proc/modules` is
-empty because no module loader exists. `/proc/swaps` is the Linux header with no rows (no swap
-subsystem). `/proc/vmstat` emits only counters the kernel actually maintains: free/cached pages,
-page-cache pages, dirty pages, `pgpgin`/`pgpgout` from block sectors, and `pgfault`/`pgmajfault`
-summed from live task counters.
+empty because no module loader exists. `/proc/swaps` lists live FFS2-file swap areas with real
+1 KiB `Size`/`Used`/priority values. `/proc/vmstat` emits only counters the kernel actually
+maintains: free/cached pages, page-cache pages, dirty pages, `pgpgin`/`pgpgout` from block sectors,
+`pgfault`/`pgmajfault` summed from live task counters, and `pswpin`/`pswpout` from the swap
+subsystem.
 
 `/proc/stat` has the aggregate `cpu` line, one `cpuN` line per online CPU from real per-CPU
 user/system/idle timer ticks, `intr` from the IRQ vector counters, `ctxt` from completed context
@@ -1088,8 +1094,8 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 357 |
-| Numbers whose dispatch is `ENOSYS` | 29 |
+| Numbers with a live dispatch arm | 359 |
+| Numbers whose dispatch is `ENOSYS` | 27 |
 | Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
@@ -1101,20 +1107,19 @@ validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`fr
 return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
-The 29 numbers whose dispatch is `ENOSYS`, grouped:
+The 27 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
 | Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
 | Module loader (`CONFIG_MODULES=n`) | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
-| Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
 | kexec (`CONFIG_KEXEC=n`) | `kexec_load`, `kexec_file_load` |
 | fanotify (`CONFIG_FANOTIFY=n`) | `fanotify_init`, `fanotify_mark` |
 | uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
 `EINVAL`/success. Five of them (`lookup_dcookie`, `epoll_ctl_old`/`epoll_wait_old`,
-`fanotify_init`/`fanotify_mark`) have an explicit dispatch arm that returns `ENOSYS`; the other 24
+`fanotify_init`/`fanotify_mark`) have an explicit dispatch arm that returns `ENOSYS`; the other 22
 fall through the default. The six NUMA calls, the four mount-handle calls and the former
 filesystem-context/new-syscall block are now live: the NUMA family is a single-node
 implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node

@@ -9,8 +9,6 @@
  *   nfsservctl/getpmsg/putpmsg/afs_syscall/tuxcall/security/
  *   set_thread_area/get_thread_area/epoll_ctl_old/epoll_wait_old/vserver
  *       - upstream x86_64 has no implementation for these numbers.
- *   swapon/swapoff
- *       - CONFIG_SWAP=n model: no swap subsystem.
  *   init_module/finit_module/delete_module
  *       - CONFIG_MODULES=n model: no module loader.
  *   kexec_load/kexec_file_load
@@ -137,9 +135,12 @@ int main(void) {
     expect_enosys("epoll_wait_old", SYS_epoll_wait_old, -1, 0, 1, 0, 0, 0);
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
 
-    /* Compiled-out subsystems, matching the documented Linux config model. */
-    expect_enosys("swapon", SYS_swapon, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, (long)"/nonexistent", 0, 0, 0, 0, 0);
+    /* swapon/swapoff are live now; their error paths are covered by the swap
+     * gate.  The remaining compiled-out subsystems follow the config model. */
+    expect_errno("swapon", SYS_swapon, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
+    expect_errno("swapoff", SYS_swapoff, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
     expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
     expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);

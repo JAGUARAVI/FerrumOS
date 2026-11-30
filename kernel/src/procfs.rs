@@ -1590,7 +1590,12 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     out.line(format_args!("VmExe:\t{} kB\n", text_end.saturating_sub(text_start) / 1024));
     out.line(format_args!("VmLib:\t{} kB\n", crate::linux::proc_vma_lib_bytes((*t).pml4) / 1024));
     out.line(format_args!("VmPTE:\t{} kB\n", pte_pages * (PAGE / 1024)));
-    out.line(format_args!("VmSwap:\t0 kB\n"));
+    let swap_kb = if (*t).abi == 1 && (*t).mm_held != 0 {
+        crate::swap::count_swap_space((*t).pml4) * (PAGE / 1024)
+    } else {
+        0
+    };
+    out.line(format_args!("VmSwap:\t{} kB\n", swap_kb));
     out.line(format_args!("CoreDumping:\t0\n"));
     Ok(())
 }
@@ -1977,11 +1982,19 @@ fn emit_meminfo(out: &mut Sink) {
     // nonzero `Buffers` would be invented.
     out.line(format_args!("Buffers:        0 kB\n"));
     out.line(format_args!("Cached:         {} kB\n", cached_kb));
-    // Swap is not implemented, and `Writeback` is always 0 because writes are
-    // synchronous (there is no writeback daemon); both are honest zeros.
+    // Swap totals come from the live area table.  Swapped-in pages are not
+    // kept in an additional cache, so `SwapCached` is a real zero; `Writeback`
+    // is zero because writes are synchronous (no writeback daemon).
+    let (swap_total_kb, swap_used_kb) = crate::swap::totals_kb();
     out.line(format_args!("SwapCached:     0 kB\n"));
-    out.line(format_args!("SwapTotal:      0 kB\n"));
-    out.line(format_args!("SwapFree:       0 kB\n"));
+    out.line(format_args!(
+        "SwapTotal:      {} kB\n",
+        swap_total_kb
+    ));
+    out.line(format_args!(
+        "SwapFree:       {} kB\n",
+        swap_total_kb.saturating_sub(swap_used_kb)
+    ));
     out.line(format_args!("Dirty:          {} kB\n", dirty_kb));
     out.line(format_args!("Writeback:      0 kB\n"));
     // `Slab`/`SReclaimable`/`SUnreclaim` describe a slab allocator; the kernel
@@ -2958,11 +2971,24 @@ fn emit_misc(out: &mut Sink) {
     }
 }
 
-/// `/proc/swaps`: this kernel has no swap subsystem, so the table is the
-/// Linux header with no rows.  That is the same output as a Linux kernel with
-/// `CONFIG_SWAP=n` and no configured swap.
+/// `/proc/swaps`: one row per live swap area.  Sizes and usage are in 1 KiB
+/// units, as in Linux; the row is generated from the live area state.
 fn emit_swaps(out: &mut Sink) {
     out.put(b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    for info in crate::swap::info_snapshot().iter() {
+        let path = info.path_bytes();
+        if path.is_empty() {
+            continue;
+        }
+        out.put(path);
+        out.put(b"\tfile\t\t");
+        out.line(format_args!(
+            "{}\t\t{}\t\t{}\n",
+            info.total_bytes / 1024,
+            info.used_bytes / 1024,
+            info.priority
+        ));
+    }
 }
 
 /// `/proc/vmstat`: only counters the kernel actually maintains are emitted.
@@ -2998,8 +3024,9 @@ fn emit_vmstat(out: &mut Sink) {
     out.line(format_args!("pgpgout {}\n", sectors_written / 8));
     out.line(format_args!("pgfault {}\n", minf.saturating_add(majf)));
     out.line(format_args!("pgmajfault {}\n", majf));
-    out.line(format_args!("pswpin 0\n"));
-    out.line(format_args!("pswpout 0\n"));
+    let (pswpin, pswpout) = crate::swap::stats();
+    out.line(format_args!("pswpin {}\n", pswpin));
+    out.line(format_args!("pswpout {}\n", pswpout));
 }
 
 fn tcp_socket_count() -> u64 {

@@ -1242,6 +1242,20 @@ pub fn device(index: usize) -> Option<Device> {
     }
 }
 
+/// Locate a volume by its backing `(device, start_lba, sectors)` tuple.  The
+/// swap path records a volume index but only the mount table knows the tuple,
+/// so this is the one-time bridge from a mounted FFS2 file to raw block I/O.
+pub fn find_volume(dev: u8, start_lba: u64, sectors: u64) -> Option<usize> {
+    for i in 0..volume_count() {
+        if let Some(v) = volume(i) {
+            if v.dev == dev && v.start_lba == start_lba && v.sectors == sectors {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 pub fn volume_count() -> usize {
     unsafe { VOLUME_COUNT }
 }

@@ -3551,6 +3551,8 @@ unsafe fn free_user_pml4_range(pml4: u64, start: u64, end: u64) {
                 for e1 in pt.entries.iter() {
                     if *e1 & vmm::PRESENT != 0 && *e1 & vmm::USER != 0 {
                         release_user_page(*e1 & ADDR_MASK, *e1);
+                    } else {
+                        crate::swap::release_entry(*e1);
                     }
                 }
                 pmm::free_page(pt_pa);
@@ -3590,6 +3592,8 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
                 for entry in pt.entries.iter() {
                     if *entry & vmm::PRESENT != 0 && *entry & vmm::USER != 0 {
                         release_user_page(*entry & 0x000F_FFFF_FFFF_F000, *entry);
+                    } else {
+                        crate::swap::release_entry(*entry);
                     }
                 }
                 pmm::free_page(pt_pa);
@@ -4837,6 +4841,10 @@ struct VmaSpace {
     mempolicy_nodes: u64,
     /// `MEMBARRIER_CMD_REGISTER_*` bits; per-mm and copied by fork.
     membarrier: u32,
+    /// Next virtual address the swap reclaimer should inspect.  Kept per
+    /// address space so a large process is scanned incrementally instead of
+    /// re-walking from the first VMA on every pressure event.
+    swap_cursor: u64,
 }
 
 static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
@@ -4924,6 +4932,7 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
         mempolicy_mode: MPOL_DEFAULT,
         mempolicy_nodes: 0,
         membarrier: 0,
+        swap_cursor: 0,
     });
     Some(VMA_SPACES.len() - 1)
 }
@@ -4973,6 +4982,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
         mempolicy_mode: VMA_SPACES[source].mempolicy_mode,
         mempolicy_nodes: VMA_SPACES[source].mempolicy_nodes,
         membarrier: VMA_SPACES[source].membarrier,
+        swap_cursor: 0,
     });
     true
 }
@@ -5250,6 +5260,166 @@ unsafe fn vma_total_count() -> usize {
     n
 }
 
+// ---------------------------------------------------------------------------
+// Swap integration helpers
+// ---------------------------------------------------------------------------
+
+/// One resident page selected for swapout.  The fields are a snapshot: the
+/// swap path revalidates the full PTE under `VMA_LOCK` before replacing it.
+pub(crate) struct SwapCandidate {
+    pub pml4: u64,
+    pub va: u64,
+    pub pa: u64,
+    pub flags: u64,
+}
+
+pub(crate) unsafe fn swap_space_count() -> usize {
+    let _g = VMA_LOCK.lock();
+    VMA_SPACES.len()
+}
+
+/// Collect at most `limit` resident, uniquely-owned private pages from one
+/// address space, advancing that space's `swap_cursor`.  Returns the next
+/// space index so the caller can round-robin.  Only pages that `swapoff` can
+/// represent without a second reference (no CACHE/SHARED/REF, COW refs <= 1)
+/// are offered.
+pub(crate) unsafe fn swap_scan_space(
+    space_index: usize,
+    limit: usize,
+    out: &mut alloc::vec::Vec<SwapCandidate>,
+) -> usize {
+    let _g = VMA_LOCK.lock();
+    if VMA_SPACES.is_empty() || limit == 0 {
+        return 0;
+    }
+    let si = space_index % VMA_SPACES.len();
+    let pml4 = VMA_SPACES[si].pml4;
+    let cursor = VMA_SPACES[si].swap_cursor;
+    let n = VMA_SPACES[si].vmas.len();
+    // Read the live vector in place instead of cloning it: reclaim runs on the
+    // page-fault path and must not perform a heap allocation.  `out` was
+    // reserved by the caller, so pushing a candidate cannot allocate either.
+    let vmas = VMA_SPACES[si].vmas.as_ptr();
+    let mut next = cursor;
+    let mut last_end = 0u64;
+    for i in 0..n {
+        if out.len() >= limit {
+            break;
+        }
+        let v = *vmas.add(i);
+        last_end = v.end;
+        if v.end <= cursor {
+            continue;
+        }
+        if v.kind == VMA_ANON_SHARED || v.kind == VMA_URING {
+            next = v.end;
+            continue;
+        }
+        let mut va = v.start.max(cursor) & !0xfff;
+        while va < v.end {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(pte) = vmm::leaf_pte_ptr(pml4, va) {
+                let e = *pte;
+                if e & (vmm::PRESENT | vmm::USER) == (vmm::PRESENT | vmm::USER)
+                    && e & (vmm::CACHE | vmm::SHARED | vmm::REF) == 0
+                {
+                    let pa = e & ADDR_MASK;
+                    if e & vmm::COW == 0 || crate::pageref::refs(pa) <= 1 {
+                        out.push(SwapCandidate {
+                            pml4,
+                            va,
+                            pa,
+                            // The CPU may set A/D between selection and
+                            // commit; those bits are not part of the PTE's
+                            // identity and must not fail revalidation.
+                            flags: e & !(vmm::ACCESSED | vmm::DIRTY),
+                        });
+                    }
+                }
+            }
+            va += 4096;
+        }
+        next = va;
+        if next < v.end {
+            break;
+        }
+    }
+    VMA_SPACES[si].swap_cursor = if next >= last_end { 0 } else { next };
+    (si + 1) % VMA_SPACES.len()
+}
+
+/// Replace one revalidated PTE with a swap entry and release its frame.  The
+/// caller has already written the page to disk.  Runs under `VMA_LOCK`, which
+/// is also the lock the page-cache reverse-map and VMA teardown take, so a
+/// concurrent table change either happens before the check (and the swap is
+/// refused) or after the swap entry is published.
+pub(crate) unsafe fn swap_commit_out(
+    pml4: u64,
+    va: u64,
+    expected_pa: u64,
+    expected_flags: u64,
+    entry: u64,
+) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(pte) = vmm::leaf_pte_ptr(pml4, va) else {
+        return false;
+    };
+    let e = *pte;
+    if (e & !(vmm::ACCESSED | vmm::DIRTY)) != expected_flags
+        || (e & ADDR_MASK) != expected_pa
+    {
+        return false;
+    }
+    if e & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
+        return false;
+    }
+    if e & (vmm::CACHE | vmm::SHARED | vmm::REF) != 0 {
+        return false;
+    }
+    if e & vmm::COW != 0 && crate::pageref::refs(expected_pa) > 1 {
+        return false;
+    }
+    *pte = entry;
+    vmm::flush_page(va);
+    if pml4 != cpu::read_cr3_base() {
+        let pcid = vmm::pcid_for(pml4);
+        if pcid != 0 {
+            cpu::invpcid_single(pcid);
+        }
+    }
+    release_user_page(expected_pa, e);
+    true
+}
+
+/// Protection recorded in the VMA that owns `va`.  Swap-in uses the live VMA
+/// rather than the stale PTE bits, so an `mprotect` while the page was swapped
+/// out takes effect on the first touch.
+pub(crate) unsafe fn swap_vma_perm(pml4: u64, va: u64) -> Option<(bool, bool)> {
+    let _g = VMA_LOCK.lock();
+    let si = vma_space_pos(pml4)?;
+    VMA_SPACES[si].find(va).map(|v| (v.writable, v.exec))
+}
+
+/// Every live Linux PML4, one entry each.  Reads the address-space reference
+/// table under the same interrupt-off section as its writers; `swapoff` uses
+/// this to find pages in a process that is not current.
+pub(crate) unsafe fn all_address_spaces() -> alloc::vec::Vec<u64> {
+    let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let flags = cpu::save_and_disable();
+    for e in MM_REFS.iter() {
+        if e.refs == 0 || e.pml4 == 0 {
+            continue;
+        }
+        if !out.contains(&e.pml4) {
+            let _ = out.push(e.pml4);
+        }
+    }
+    cpu::restore_flags(flags);
+    out
+}
+
 unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
     // Anonymous demand pages are already zero from `alloc_zeroed_page`.
     if v.kind != VMA_FILE && v.kind != VMA_MEMFD {
@@ -5475,6 +5645,14 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
         }
         return false;
     }
+    if let Some(pte) = vmm::leaf_pte_ptr(pml4, page) {
+        if crate::swap::decode(*pte).is_some() {
+            if writable && !v.writable {
+                return false;
+            }
+            return crate::swap::swap_in_range(pml4, page, page + 4096);
+        }
+    }
     if v.kind == VMA_FILE && crate::vfs::node_cacheable(v.node) {
         let off = v.file_off.saturating_add(page - v.start);
         if map_file_cache_page(pml4, page, v.node, off, v.writable, v.exec, v.shared) {
@@ -5487,7 +5665,16 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
             return false;
         }
     }
-    let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
+    let pa = match pmm::alloc_zeroed_page() {
+        Some(p) => p,
+        None => {
+            crate::swap::pressure_relief();
+            match pmm::alloc_zeroed_page() {
+                Some(p) => p,
+                None => return false,
+            }
+        }
+    };
     if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
     if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
     true
@@ -5660,6 +5847,9 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         let t = sched::current();
         if t.is_null() || (*t).abi != ABI_LINUX || (*t).pml4 == 0 { return false; }
         let pml4 = (*t).pml4;
+        // Swap reclaim runs before a demand fault allocates.  It only acts
+        // when an active swap area exists and the PMM is below its watermark.
+        crate::swap::pressure_gate();
         // Present + write is the COW path.  A present page with any other
         // error (NX violation, leaked read-only user alias) is a real fault.
         if error & 1 != 0 {
@@ -5671,6 +5861,17 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
                 note_user_fault(false);
             }
             return ok;
+        }
+        // A non-present leaf may be a swap entry.  Restore it before the
+        // ordinary VMA checks; the VMA is still authoritative for protection.
+        if let Some(pte) = vmm::leaf_pte_ptr(pml4, page) {
+            if crate::swap::decode(*pte).is_some() {
+                if crate::swap::swap_in_range(pml4, page, page + 4096) {
+                    note_user_fault(true);
+                    return true;
+                }
+                return false;
+            }
         }
         let Some(v) = vma_find(pml4, page) else { return false; };
         if error & 2 != 0 && !v.writable { return false; }
@@ -5717,7 +5918,14 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
             // Private fallback below allocates an anonymous copy if the
             // bounded cache is completely unavailable.
         }
-        let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
+        let pa = match pmm::alloc_zeroed_page() {
+            Some(p) => p,
+            None => {
+                crate::swap::pressure_relief();
+                let Some(p) = pmm::alloc_zeroed_page() else { return false; };
+                p
+            }
+        };
         if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
         if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
         // A demand-zero or COW fault never touches the backing store.
@@ -6239,9 +6447,16 @@ fn mm_user_window(start: u64, end: u64) -> bool {
 unsafe fn mm_unmap_pages(pml4: u64, start: u64, end: u64) {
     let mut va = start;
     while va < end {
-        if let Some(pte) = vmm::walk(pml4, va) {
-            if let Some(pa) = vmm::unmap_page(pml4, va) {
-                release_user_page(pa, pte);
+        if let Some(leaf) = vmm::leaf_pte_ptr(pml4, va) {
+            let e = *leaf;
+            if e & vmm::PRESENT != 0 && e & vmm::USER != 0 {
+                if let Some(pa) = vmm::unmap_page(pml4, va) {
+                    release_user_page(pa, e);
+                }
+            } else if crate::swap::decode(e).is_some() {
+                *leaf = 0;
+                vmm::flush_page(va);
+                crate::swap::release_entry(e);
             }
         }
         va += 4096;
@@ -6334,6 +6549,11 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         let pml4 = (*t).pml4;
         if vma_any_sealed(pml4, src_start, src_end) {
             return EPERM as i64;
+        }
+        // A swap PTE has no frame to move.  Bring the source back resident so
+        // the existing PTE move keeps COW/refcount ownership unchanged.
+        if !crate::swap::swap_in_range(pml4, src_start, src_end) {
+            return ENOMEM as i64;
         }
         // A shared page is owned by an object; moving its PTE is safe, but
         // sharing one VMA's page with another object mapping is not.  Keep
@@ -6791,7 +7011,16 @@ unsafe fn madvise_remove_file(
 unsafe fn madvise_drop_range(pml4: u64, start: u64, end: u64) {
     let mut va = start;
     while va < end {
-        if let Some(pte) = vmm::walk(pml4, va) {
+        if let Some(leaf) = vmm::leaf_pte_ptr(pml4, va) {
+            if crate::swap::decode(*leaf).is_some() {
+                let e = *leaf;
+                *leaf = 0;
+                vmm::flush_page(va);
+                crate::swap::release_entry(e);
+                va += 4096;
+                continue;
+            }
+            let pte = *leaf;
             if pte & vmm::PRESENT != 0 && pte & vmm::USER != 0 {
                 if pte & vmm::SHARED != 0 {
                     va += 4096;
@@ -6865,11 +7094,19 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
             }
             0
         }
+        // PAGEOUT: move private anonymous pages of the range to swap now.
+        21 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                crate::swap::pageout_range(pml4, start, end);
+            }
+            0
+        }
         // Known and harmless: DONTFORK, DOFORK, MERGEABLE/UNMERGEABLE,
         // HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP, WIPEONFORK/KEEPONFORK,
-        // COLD/PAGEOUT, POPULATE_READ/WRITE.
+        // COLD, POPULATE_READ/WRITE.
         10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
-        | 20 | 21 | 22 | 23 => 0,
+        | 20 | 22 | 23 => 0,
         4 | 8 => {
             unsafe {
                 let pml4 = (*group_task()).pml4;
@@ -9007,8 +9244,15 @@ pub(crate) fn proc_emit_smaps(
         out.line(format_args!("FilePmdMapped:  {:8} kB\n", 0));
         out.line(format_args!("Shared_Hugetlb: {:8} kB\n", 0));
         out.line(format_args!("Private_Hugetlb:{:8} kB\n", 0));
-        out.line(format_args!("Swap:           {:8} kB\n", 0));
-        out.line(format_args!("SwapPss:        {:8} kB\n", 0));
+        let swap_kb = if linux_mm {
+            crate::swap::count_swap_range(pml4, v.start, v.end) * page_kb
+        } else {
+            0
+        };
+        out.line(format_args!("Swap:           {:8} kB\n", swap_kb));
+        // Every swapped page has exactly one PTE in this kernel, so SwapPss
+        // equals Swap rather than inventing a share ratio.
+        out.line(format_args!("SwapPss:        {:8} kB\n", swap_kb));
         out.line(format_args!("Locked:         {:8} kB\n", 0));
         out.line(format_args!("THPeligible:    {:8}\n", 0));
         out.line(format_args!(
@@ -9080,8 +9324,13 @@ pub(crate) fn proc_smaps_rollup(pml4: u64, linux_mm: bool, out: &mut crate::proc
     out.line(format_args!("FilePmdMapped:  {:8} kB\n", 0));
     out.line(format_args!("Shared_Hugetlb: {:8} kB\n", 0));
     out.line(format_args!("Private_Hugetlb:{:8} kB\n", 0));
-    out.line(format_args!("Swap:           {:8} kB\n", 0));
-    out.line(format_args!("SwapPss:        {:8} kB\n", 0));
+    let swap_kb = if linux_mm {
+        crate::swap::count_swap_space(pml4) * page_kb
+    } else {
+        0
+    };
+    out.line(format_args!("Swap:           {:8} kB\n", swap_kb));
+    out.line(format_args!("SwapPss:        {:8} kB\n", swap_kb));
     out.line(format_args!("Locked:         {:8} kB\n", 0));
     out.line(format_args!("THPeligible:    {:8}\n", 0));
     out.line(format_args!("VmFlags: rd wr mr mw me ac sd\n"));
@@ -17059,6 +17308,46 @@ fn sys_umount2(r: &LinuxRegs) -> i64 {
     let target = unsafe { path_str(&traw, tn) };
     let _ = tabs;
     unsafe { ns_umount(target, r.rsi) }
+}
+
+/// `swapon(2)`: activate (or create) a swap file.  Requires CAP_SYS_ADMIN,
+/// modeled as euid 0 like the other privileged administrative calls here.
+fn sys_swapon(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match core::str::from_utf8(unsafe { path_str(&raw, n) }) {
+        Ok(p) => p,
+        Err(_) => return EINVAL as i64,
+    };
+    let t = unsafe { sched::current() };
+    if t.is_null() || unsafe { (*t).cred.euid } != 0 {
+        return EPERM as i64;
+    }
+    unsafe { crate::swap::swapon(path, r.rsi) }
+}
+
+/// `swapoff(2)`: swap the named area's pages back in, wipe its slots and
+/// deactivate it.
+fn sys_swapoff(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match core::str::from_utf8(unsafe { path_str(&raw, n) }) {
+        Ok(p) => p,
+        Err(_) => return EINVAL as i64,
+    };
+    let t = unsafe { sched::current() };
+    if t.is_null() || unsafe { (*t).cred.euid } != 0 {
+        return EPERM as i64;
+    }
+    unsafe { crate::swap::swapoff(path) }
 }
 
 // ---------------------------------------------------------------------------
@@ -26217,6 +26506,13 @@ unsafe fn clone_user_pages(src: u64, dst: u64) -> bool {
 }
 
 unsafe fn clone_address_space(src: u64) -> Option<u64> {
+    // Swap entries are not cloned with a second reference count.  Bring the
+    // parent back resident first so the existing COW/share path handles both
+    // processes; a fork under swap pressure can therefore fail with ENOMEM,
+    // which Linux also permits, instead of inventing asymmetric swap sharing.
+    if !crate::swap::swap_in_space(src) {
+        return None;
+    }
     let dst = build_low_pml4()?;
     if !clone_user_pages(src, dst) {
         destroy_low_address_space(dst);
@@ -33178,6 +33474,8 @@ fn sys_process_madvise(r: &LinuxRegs) -> i64 {
             }
             if matches!(advice, MADV_DONTNEED | MADV_FREE) {
                 madvise_drop_range(pml4, start, end);
+            } else if advice == MADV_PAGEOUT {
+                crate::swap::pageout_range(pml4, start, end);
             }
             total = total.saturating_add(len as i64);
         }
@@ -33212,15 +33510,16 @@ unsafe fn reap_space_pages(pml4: u64) -> bool {
                 let pt = table(e2 & ADDR_MASK);
                 for i1 in 0..512usize {
                     let e1 = pt.entries[i1];
-                    if e1 & vmm::PRESENT == 0 || e1 & vmm::USER == 0 {
-                        continue;
-                    }
                     let va = ((i4 as u64) << 39)
                         | ((i3 as u64) << 30)
                         | ((i2 as u64) << 21)
                         | ((i1 as u64) << 12);
-                    if let Some(pa) = vmm::unmap_page(pml4, va) {
-                        release_user_page(pa, e1);
+                    if e1 & vmm::PRESENT != 0 && e1 & vmm::USER != 0 {
+                        if let Some(pa) = vmm::unmap_page(pml4, va) {
+                            release_user_page(pa, e1);
+                        }
+                    } else {
+                        crate::swap::release_entry(e1);
                     }
                 }
             }
@@ -34863,6 +35162,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         306 => sys_syncfs(regs),
         165 => sys_mount(regs),
         166 => sys_umount2(regs),
+        167 => sys_swapon(regs),
+        168 => sys_swapoff(regs),
         170 => sys_sethostname(regs),
         171 => sys_setdomainname(regs),
         90 => sys_chmod(regs),

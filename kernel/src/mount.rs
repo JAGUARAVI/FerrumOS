@@ -1524,6 +1524,9 @@ pub fn remove(mount: u8) -> Result<(), Error> {
         if mount == 0 || mount as usize >= MAX_MOUNTS || !mnt_at![mount as usize].used {
             return Err(Error::Invalid);
         }
+        if crate::swap::uses_mount(mount) {
+            return Err(Error::Busy);
+        }
         let generation;
         {
             let m = &mut mnt_at![mount as usize];
@@ -1999,6 +2002,48 @@ pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(),
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
+    }
+}
+
+/// True when the live mount is a writable FerrumFS2 volume.  `swapon` accepts
+/// only an FFS2 file because the swap block map is built from its extents.
+pub fn is_ffs2(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        match mnt_get(mount as usize) {
+            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_)),
+            _ => false,
+        }
+    }
+}
+
+/// Reserve a swap file's blocks and return the backing volume plus its
+/// `(logical, physical, length)` runs.  The mount lock is held for the single
+/// FFS2 transaction and released before any swap I/O starts.
+pub fn swap_prepare_file(
+    mount: u8,
+    id: u64,
+    blocks: u64,
+) -> Result<(u8, alloc::vec::Vec<(u64, u64, u32)>), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        let volume = block::find_volume(m.dev, m.start_lba, m.sectors)
+            .ok_or(Error::NoDevice)?;
+        let runs = match &mut m.fs {
+            FsImpl::Ffs2(fs) => {
+                fs.swap_prepare(id, blocks)?;
+                fs.swap_runs(id, blocks)?
+            }
+            _ => return Err(Error::NotMounted),
+        };
+        Ok((volume as u8, runs))
     }
 }
 

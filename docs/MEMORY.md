@@ -21,12 +21,13 @@ the machinery and limits.  All gates run on QEMU TCG.  This workspace has no
 | Linux anonymous demand paging and 4 KiB COW fork | Implemented, bounded | `make test-linux` |
 | Bounded file page cache, file-backed mmap | Implemented, bounded | `make test-linux` |
 | Adaptive readahead, 16-page fault-around | Implemented, synchronous | opt-in `tests/perf/readahead_bench.py` (no committed result) |
-| Swap, anonymous reclaim, reverse map, dirty writeback daemon | Not implemented | — |
+| FFS2-file swap, anonymous reclaim, PTE slot reverse map | Implemented, bounded | `make test-swap` |
+| Dirty writeback daemon | Not implemented | — |
 | THP, user huge leaves, NUMA, hotplug, memory cgroups | Not implemented | — |
 | Native demand paging, lazy `PT_LOAD` loading | Not implemented | — |
 
 **Evidence:** `kernel/src/{pmm,frame,heap,vmm,linux,vfs}.rs`; `Makefile`
-targets `test-pmm`, `test-pmm-ab`, `test-linux`.
+targets `test-pmm`, `test-pmm-ab`, `test-linux`, `test-swap`.
 
 ## Physical address map and the 64 GiB ceiling
 
@@ -411,20 +412,20 @@ resident.  `memfd` mappings re-read the memfd object; `MAP_SHARED` anonymous
 memory is eager and refcounted because there is no shared-anonymous pager.
 
 `mincore` walks PTEs and reports `1` for present pages, so untouched
-reservations are non-resident.  `madvise(MADV_DONTNEED)` on a private VMA
-unmaps and releases COW/REF/cache references, so the next touch is zero or
-re-reads the file; a shared cache mapping is left alone (Linux does not evict
-a shared file page on `MADV_DONTNEED` either).  `madvise(MADV_REMOVE)` on a
-`MAP_SHARED` file mapping zeroes `[start, end)` through the VFS write path and
-drops the range's PTEs and cache references, so the bytes read as zeros and
-the range is non-resident afterwards; FFS2 has no sparse block deallocation,
-so the blocks are not reclaimed on disk.  Anonymous, private and
-shared-anonymous mappings are refused (`EINVAL`/`EACCES`, matching Linux on
-7.0 for anonymous and private file maps), and a hole in the range is
-`ENOMEM`.  There is no swap or anonymous reclaim, so a touched anonymous page
-stays resident until `munmap`, `madvise` or teardown.  The ELF loader is eager
-(whole-file read plus copied `PT_LOAD`), so large executables are not
-demand-mapped.
+reservations and swapped-out pages are non-resident.  `madvise(MADV_DONTNEED)`
+on a private VMA unmaps and releases COW/REF/cache references (and a swap
+slot), so the next touch is zero or re-reads the file; a shared cache mapping
+is left alone (Linux does not evict a shared file page on `MADV_DONTNEED`
+either).  `madvise(MADV_REMOVE)` on a `MAP_SHARED` file mapping zeroes
+`[start, end)` through the VFS write path and drops the range's PTEs and cache
+references, so the bytes read as zeros and the range is non-resident
+afterwards; FFS2 has no sparse block deallocation, so the blocks are not
+reclaimed on disk.  Anonymous, private and shared-anonymous mappings are
+refused (`EINVAL`/`EACCES`, matching Linux on 7.0 for anonymous and private
+file maps), and a hole in the range is `ENOMEM`.  `MADV_PAGEOUT` moves private
+anonymous pages into the active swap area now; the demand-fault path also
+reclaims below the PMM watermark.  The ELF loader is eager (whole-file read
+plus copied `PT_LOAD`), so large executables are not demand-mapped.
 
 **Evidence:** `kernel/src/linux.rs` (`handle_user_page_fault`,
 `fault_in_page`, `vma_read_page`, `install_fault_page`,
@@ -500,6 +501,54 @@ reference.  Kernel identity, stacks and MMIO are never `USER`, COW'd or freed.
 **Evidence:** `kernel/src/linux.rs` (`share_leaf`, `clone_user_pages`,
 `break_cow_page`, `release_user_page`, `destroy_low_address_space`),
 `kernel/src/frame.rs`, `tests/linux/cow_fork.c`, `tests/linux/vma_fork.c`.
+
+## Swap and anonymous reclaim
+
+`kernel/src/swap.rs` implements a real swap area on one or more regular
+FerrumFS2 files (up to four live areas).  The file is reserved as
+`EXTENT_UNWRITTEN` extents in one FFS2 transaction; generic reads of the file
+therefore return zeroes and never verify a block checksum, while the swap path
+writes the physical 4 KiB blocks directly through the block layer.  A
+per-page filesystem COW transaction is impossible here: reclaim runs on the
+page-fault path and must not allocate metadata or take the mount lock.
+
+Layout: logical block 0 is a header (`FSWAP001`, version, 4 KiB page size,
+slot count, UUID, CRC32C), logical blocks 1..N are page slots.  `swapon`
+validates the header, creates/sizes a missing or empty file to a bounded
+default, refuses a second activation with `EBUSY` and a file with written
+extents with `EINVAL`.  `swapoff` first brings every entry back in, then
+zeroes every data slot with 64 KiB writes and flushes the volume; on
+allocation failure it restores the active state and returns `ENOMEM`.
+
+A swapped PTE is **not present** and carries `vmm::SWAP` (bit 56), a 32-bit
+slot number in bits 12..43, a 4-bit area number in bits 44..47, and the
+page's write/NX permission.  Demand-zero (`ZERO`), guard (`GUARD`), COW,
+CACHE and SHARED markers cannot be confused with it.  Only uniquely-owned
+private pages (`pageref::refs <= 1`, no CACHE/SHARED/REF) are reclaimed, so a
+slot has exactly one PTE owner; `madvise(MADV_PAGEOUT)` walks a range and the
+fault-pressure gate reclaims 64-page batches below `total/32` free memory.
+`fork` swaps the parent's entries back in before cloning, then uses the
+existing COW/share path; `munmap`, `MADV_DONTNEED`, `exec`, exit and
+`process_mrelease` release the slot; `mremap` swaps the source back in before
+moving PTEs.  `swap_in` consults the live VMA for protection, so an
+`mprotect` applied while a page was out takes effect on the first touch.
+
+`/proc/swaps` lists live areas, `/proc/meminfo` reports real
+`SwapTotal`/`SwapFree`, `/proc/<pid>/status` reports `VmSwap`, `smaps`/rollup
+report per-VMA `Swap`/`SwapPss`, and `/proc/vmstat` reports `pswpin`/
+`pswpout`.  The VFS refuses write/truncate/unlink/rename of an active swap
+file and umount of its mount.
+
+Limits: no swap partition/direct block-device area, no swap readahead, no
+swap cache, no shared-anonymous or shared-COW swap reference count (fork
+swaps in instead of cloning swap entries), no THP swap, no `mlock` pinning
+against reclaim, and no hibernation.  The gate is a 320 MiB TCG guest with a
+192 MiB FFS2 area allocating `RAM + 48 MiB`; it verifies every byte after
+swap-in, forks a parent with live swap entries, and checks the second-process
+zero view.  The recorded run (`build/swap-test.log`) reached
+`VmSwap=175,800 kB`, `smaps Swap=175,796 kB`, `/proc/swaps Used=175,788 kB`
+and `SwapFree=20,772 kB`, with `pswpin=145,935` / `pswpout=189,161`, then
+swapped off and created a fresh default-sized area.  See `make test-swap`.
 
 ## File-backed page cache
 
@@ -719,7 +768,9 @@ passes on a cached stream.  The probe's `minflt` is not evidence because guest
 | shell `mem` / `free` | PMM totals, free above 8 GiB, reserved/managed/cap bytes, bitmap, metadata, cached bytes, refused/double/invalid free counters, heap/cache rows |
 | shell `memtest <MiB>` | allocates/writes/verifies/frees 1–16,384 MiB, including high pages; reports leaks |
 | shell `pmmselftest` / `pmmbench` | allocator self-test and four TSC rows |
-| `/proc/meminfo` | `MemTotal`, `MemFree`, `MemAvailable`; other fields 0 |
+| `/proc/meminfo` | `MemTotal`, `MemFree`, `MemAvailable`, `Cached`, real `SwapTotal`/`SwapFree` |
+| `/proc/swaps` | live file areas (`Filename`, `file`, 1 KiB `Size`/`Used`, priority) |
+| `/proc/<pid>/status`, `smaps` | live `VmSwap`, per-VMA `Swap`/`SwapPss` |
 | `/proc/pagecache` | live cache counters |
 | `/proc/self/maps`, `/proc/self/statm` | VMA ranges and page counts |
 
@@ -738,6 +789,7 @@ slab pages, so `MemFree = MemAvailable` includes evictable cache pages.  Use
 | `make test-pmm` | boots BIOS, runs `mem`, `pmmselftest`, `pmmbench 3`; requires PASS, >=15 checks, zero failures, four `PMMBENCH` rows, allocator metadata, no refused/double free |
 | `make test-pmm-ab` | matched baseline/candidate `pmmbench 5` and 64 GiB `PROT_NONE` probe; requires `PMM_BASELINE_KERNEL` |
 | `make test-linux` | `mmprobe`, `demand-mmap`, `cow-fork`, `vma-fork`, page-cache phases 1/2, high mmap, glibc and the wider ABI matrix |
+| `make test-swap` | 320 MiB BIOS guest, 192 MiB FFS2 area, RAM+48 MiB anon mapping, PAGEOUT + pressure reclaim, every byte verified, fork with live swap entries, cross-process zero view, `/proc` and swapoff |
 | `make test-threads` | glibc pthread clone/TLS/futex/condvar; shared address-space lifetime, not COW |
 | `make test-fs` | FFS2/FAT32 VFS; page-cache integration is in `test-linux` |
 | `tests/perf/readahead_bench.py` | read/mmap/fadvise probe, candidate versus baseline; opt-in |
@@ -764,11 +816,15 @@ survives.
 
 ## Limits and honest gaps
 
-* **No swap, no anonymous reclaim, no OOM killer.**  Touched anonymous pages
-  stay resident until `munmap`, `madvise` or teardown; allocation fails ENOMEM.
-* **No reverse map.**  Truncate/unlink/write cannot zap PTEs in other address
-  spaces; a live mapping keeps old bytes until unmapped.  Without rmap there is
-  no correct reclaim or swap.
+* **Bounded swap, no OOM killer.**  Up to four FFS2-file areas; touched
+  anonymous pages can be reclaimed, but a failing allocation still returns
+  ENOMEM (or the fault is SIGSEGV) rather than invoking an OOM killer.  No
+  swap partition, swap readahead/cache, THP swap or hibernation.
+* **No general reverse map for file truncate/unlink/write.**  Swap has a
+  bounded PTE walk of every live Linux address space, and the page cache has
+  its clean-mapped-page callback, but a live file mapping still keeps old
+  bytes after `truncate`/`unlink`/`write(2)` until unfaulted.  Fork of a
+  swapped-out parent first swaps it back in rather than cloning swap entries.
 * **No dirty-page writeback daemon.**  Dirty shared pages are written only by
   explicit `msync`/`munmap`; dirty pages are never evicted; `MS_ASYNC` is
   synchronous; no dirty throttling.
@@ -814,8 +870,9 @@ survives.
 * **Heap limits.**  One global lock, no per-CPU caches/slab reclaim/compaction,
   alignment > 16 refused, large/huge allocations capped by `MAX_CONTIG_PAGES`
   (256 MiB) and contiguous PMM availability.
-* **`/proc/meminfo` is incomplete:** `Cached`, `Slab`, `PageTables`, `Dirty`,
-  `Writeback`, `SwapTotal` are zero; `MemFree` includes cached pages.
+* **`/proc/meminfo` is incomplete:** `Slab`, `PageTables`, `Writeback` and
+  `SwapCached` are zero; `MemFree` includes cached pages; `SwapTotal`/
+  `SwapFree` are live.
 * **No physical-hardware validation and no Firefox/Zen parity.**  All evidence
   is QEMU TCG; no `/dev/kvm` here, and no claim about real DRAM, IOMMU,
   DMA/cache coherency, ECC or firmware.  Demand paging and COW remove two

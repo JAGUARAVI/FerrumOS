@@ -1061,8 +1061,12 @@ static void test_unsupported(void) {
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
     expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
-    expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
+    errno = 0;
+    CHECK(syscall(SYS_swapon, (long)"/nonexistent", 0) == -1 && errno == ENOENT,
+          "swapon missing path ENOENT");
+    errno = 0;
+    CHECK(syscall(SYS_swapoff, (long)"/nonexistent") == -1 && errno == ENOENT,
+          "swapoff missing path ENOENT");
     expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);

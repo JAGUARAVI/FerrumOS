@@ -52,6 +52,13 @@ pub const ZERO: u64 = 1 << 54;
 /// has no frame; any access faults and is delivered as a real protection
 /// violation (thread-stack overflow guard).
 pub const GUARD: u64 = 1 << 55;
+/// Software bit: Linux anonymous page parked in a swap slot.  The leaf is
+/// deliberately **not present**; bits 12..43 hold the slot index and bits
+/// 44..47 the swap-area index.  A demand-zero, guard or absent leaf never has
+/// this bit, so the page-fault and teardown paths can tell a swap entry from
+/// every other non-present marker.  Linux-only; native PTE markers are
+/// `ZERO`/`GUARD`.
+pub const SWAP: u64 = 1 << 56;
 pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
