@@ -29,12 +29,14 @@ use ffs2_core::volume;
 
 struct RamDev {
     blocks: Vec<Block>,
+    reads: usize,
 }
 
 impl RamDev {
     fn new(n: usize) -> Self {
         Self {
             blocks: vec![[0u8; BLOCK_SIZE]; n],
+            reads: 0,
         }
     }
 }
@@ -47,6 +49,7 @@ impl BlockDevice for RamDev {
         if lba as usize >= self.blocks.len() {
             return Err(IoError::new("read", lba, -1));
         }
+        self.reads += 1;
         *buf = self.blocks[lba as usize];
         Ok(())
     }
@@ -332,6 +335,83 @@ fn btree_insert_get_iterate_and_splits() {
     .unwrap();
     assert_eq!(from_count, 300, "iterate_from must skip keys below the cursor");
 
+    let mut range_keys = Vec::new();
+    let mut range_start = [0u8; MAX_KEY_LEN];
+    let range_start_len = make_refcount_key(1300, 1, &mut range_start).unwrap();
+    let mut range_end = [0u8; MAX_KEY_LEN];
+    let range_end_len = make_refcount_key(1600, 1, &mut range_end).unwrap();
+    btree::iterate_range(
+        &mut dev,
+        TREE_REFCOUNT,
+        &root,
+        Some(&range_start[..range_start_len]),
+        Some(&range_end[..range_end_len]),
+        seed,
+        &mut |k, _v| {
+            range_keys.push(u64::from_le_bytes(k[4..12].try_into().unwrap()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(range_keys.len(), 300, "iterate_range must be end-exclusive");
+    assert_eq!(range_keys.first(), Some(&1300));
+    assert_eq!(range_keys.last(), Some(&1599));
+
+    let mut open_start = 0usize;
+    btree::iterate_range(
+        &mut dev,
+        TREE_REFCOUNT,
+        &root,
+        None,
+        Some(&range_end[..range_end_len]),
+        seed,
+        &mut |_k, _v| {
+            open_start += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(open_start, 600, "an open start must not drop keys");
+
+    let mut empty = 0usize;
+    btree::iterate_range(
+        &mut dev,
+        TREE_REFCOUNT,
+        &root,
+        Some(&range_end[..range_end_len]),
+        Some(&range_start[..range_start_len]),
+        seed,
+        &mut |_k, _v| {
+            empty += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(empty, 0, "an inverted range must be empty");
+
+    // Pruning is about I/O, not only output: a middle range must touch fewer
+    // B-tree nodes than the full walk.  Without this the per-file extent and
+    // checksum lookups still scan every node on a large volume.
+    let before = dev.reads;
+    btree::iterate_range(
+        &mut dev,
+        TREE_REFCOUNT,
+        &root,
+        Some(&range_start[..range_start_len]),
+        Some(&range_end[..range_end_len]),
+        seed,
+        &mut |_k, _v| Ok(()),
+    )
+    .unwrap();
+    let range_reads = dev.reads - before;
+    let before = dev.reads;
+    btree::iterate(&mut dev, TREE_REFCOUNT, &root, seed, &mut |_k, _v| Ok(())).unwrap();
+    let full_reads = dev.reads - before;
+    assert!(
+        range_reads < full_reads,
+        "iterate_range read {range_reads} nodes, full walk read {full_reads}"
+    );
+
     let mut key = [0u8; MAX_KEY_LEN];
     let klen = make_refcount_key(1000, 1, &mut key).unwrap();
     let value = [0u8; 4];
@@ -475,4 +555,67 @@ fn key_constructors_reject_bad_names() {
         ffs2_core::key::validate_key(TREE_CHECKSUM, &ck[..n]),
         Err(Error::Corrupt(_))
     ));
+}
+
+#[test]
+fn btree_checksum_range_prunes() {
+    let mut dev = RamDev::new(8192);
+    let seed = 0x55aa_1234;
+    let mut root = btree::create_empty_tree(&mut dev, TREE_CHECKSUM, 8, 4, seed).unwrap();
+    let mut next = 100u64;
+    let mut alloc = || {
+        let b = next;
+        next += 1;
+        Ok(b)
+    };
+    for i in 0..600u64 {
+        let physical = i * 16;
+        let mut key = [0u8; MAX_KEY_LEN];
+        let klen = make_checksum_key(physical, 1, 1, &mut key).unwrap();
+        let item = ChecksumItem::single(physical, 0x1000 + i as u32);
+        let mut value = [0u8; 4];
+        item.encode_value(&mut value).unwrap();
+        btree::insert(
+            &mut dev,
+            TREE_CHECKSUM,
+            &mut root,
+            &key[..klen],
+            &value,
+            seed,
+            &mut alloc,
+        )
+        .unwrap();
+    }
+    assert!(root.level > 0);
+
+    let mut range_start = [0u8; MAX_KEY_LEN];
+    let range_start_len = make_checksum_key(3008, 1, 1, &mut range_start).unwrap();
+    let mut range_end = [0u8; MAX_KEY_LEN];
+    let range_end_len = make_checksum_key(4000, 1, 1, &mut range_end).unwrap();
+
+    let before = dev.reads;
+    let mut seen = 0usize;
+    btree::iterate_range(
+        &mut dev,
+        TREE_CHECKSUM,
+        &root,
+        Some(&range_start[..range_start_len]),
+        Some(&range_end[..range_end_len]),
+        seed,
+        &mut |_k, _v| {
+            seen += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let range_reads = dev.reads - before;
+    assert_eq!(seen, 62, "range must select 62 packed checksum items");
+
+    let before = dev.reads;
+    btree::iterate(&mut dev, TREE_CHECKSUM, &root, seed, &mut |_k, _v| Ok(())).unwrap();
+    let full_reads = dev.reads - before;
+    assert!(
+        range_reads < full_reads,
+        "checksum iterate_range read {range_reads} nodes, full walk read {full_reads}"
+    );
 }

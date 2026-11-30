@@ -473,6 +473,127 @@ pub fn iterate_from<D: BlockDevice, F: FnMut(&[u8], &[u8]) -> Result<()>>(
     Ok(count)
 }
 
+/// In-order iteration over `[start, end)`.  Unlike [`iterate_from`], internal
+/// nodes whose whole subtree is outside the range are pruned before they are
+/// read.  This matters for per-file lookups in large volumes: scanning the
+/// whole extent or checksum tree once per file turns a linear walk into
+/// O(files * tree nodes) block reads.
+fn iterate_range_node<D: BlockDevice, F: FnMut(&[u8], &[u8]) -> Result<()>>(
+    dev: &mut D,
+    tree_id: u8,
+    block: u64,
+    expected_level: u8,
+    seed: u32,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    f: &mut F,
+    count: &mut usize,
+    path: &mut [u64; MAX_TREE_DEPTH as usize + 2],
+    depth: usize,
+) -> Result<()> {
+    if depth >= path.len() {
+        return Err(Error::TreeTooDeep);
+    }
+    if path[..depth].contains(&block) {
+        return Err(Error::Corrupt("B-tree cycle detected"));
+    }
+    path[depth] = block;
+    let mut buf: Block = [0u8; BLOCK_SIZE];
+    read_block(dev, block, &mut buf)?;
+    let node = NodeView::parse_seeded(&buf, tree_id, seed)?;
+    if node.level() != expected_level {
+        return Err(Error::Corrupt("B-tree level mismatch"));
+    }
+    if expected_level == 0 {
+        for i in 0..node.len() {
+            let (k, v) = node.item(i)?;
+            if let Some(s) = start {
+                if cmp_keys(tree_id, k, s) == Ordering::Less {
+                    continue;
+                }
+            }
+            if let Some(e) = end {
+                if cmp_keys(tree_id, k, e) != Ordering::Less {
+                    break;
+                }
+            }
+            f(k, v)?;
+            *count += 1;
+        }
+    } else {
+        // Item `i` is both the lower bound of child `i` and the separator
+        // below child `i + 1`; a child's subtree is `[key(i), key(i + 1))`
+        // (the last child is unbounded above).
+        for i in 0..node.len() {
+            let lower = node.key(i)?;
+            if let Some(e) = end {
+                if cmp_keys(tree_id, lower, e) != Ordering::Less {
+                    break;
+                }
+            }
+            if let Some(s) = start {
+                if i + 1 < node.len() {
+                    let next = node.key(i + 1)?;
+                    if cmp_keys(tree_id, next, s) != Ordering::Greater {
+                        continue;
+                    }
+                }
+            }
+            iterate_range_node(
+                dev,
+                tree_id,
+                node.child(i)?,
+                expected_level - 1,
+                seed,
+                start,
+                end,
+                f,
+                count,
+                path,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// In-order iteration over keys in `[start, end)`, pruning subtrees that are
+/// wholly outside the range.  `None` means unbounded on that side.
+pub fn iterate_range<D: BlockDevice, F: FnMut(&[u8], &[u8]) -> Result<()>>(
+    dev: &mut D,
+    tree_id: u8,
+    root: &TreeRoot,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    seed: u32,
+    f: &mut F,
+) -> Result<usize> {
+    if root.level > MAX_TREE_DEPTH {
+        return Err(Error::TreeTooDeep);
+    }
+    if let (Some(s), Some(e)) = (start, end) {
+        if cmp_keys(tree_id, s, e) != Ordering::Less {
+            return Ok(0);
+        }
+    }
+    let mut path = [0u64; MAX_TREE_DEPTH as usize + 2];
+    let mut count = 0usize;
+    iterate_range_node(
+        dev,
+        tree_id,
+        root.block,
+        root.level,
+        seed,
+        start,
+        end,
+        f,
+        &mut count,
+        &mut path,
+        0,
+    )?;
+    Ok(count)
+}
+
 pub fn iterate<D: BlockDevice, F: FnMut(&[u8], &[u8]) -> Result<()>>(
     dev: &mut D,
     tree_id: u8,
