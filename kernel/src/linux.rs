@@ -4328,7 +4328,10 @@ unsafe fn read_proc_open(
         return ESRCH as i64;
     }
     let want = len.min(crate::procfs::read_limit());
-    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 8192];
+    // One synthesized generation is up to 8 KiB.  It is transient and the
+    // caller's read length bounds it, so it lives on the heap instead of
+    // making every `/proc` read a 8 KiB kernel-stack frame.
+    let mut raw = alloc::vec![core::mem::MaybeUninit::<u8>::uninit(); want];
     let off = explicit_offset.unwrap_or((*open).offset);
     let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
     let buf = stack_buf(&mut raw, want);
@@ -35320,6 +35323,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         // report this thread as parked in a syscall it already returned from.
         ipc_park_exit();
     }
+    unsafe { crate::kstack::sample_after_syscall(); }
     ret as u64
 }
 

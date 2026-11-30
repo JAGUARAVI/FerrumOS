@@ -426,6 +426,35 @@ every other online CPU, waits up to 200 ms for acknowledgements, and only then
 returns the physical pages to the PMM. The SMP details are in
 [SMP.md](SMP.md).
 
+#### Task-stack budget
+
+Every task stack is a 64 KiB slot: page 0 is an unmapped guard and pages 1..15
+(60 KiB) are usable.  `kernel/src/kstack.rs` paints the usable region with an
+address-dependent 64-bit pattern when a slot is allocated or reused, scans for
+the lowest word that differs on task reap and on demand, and keeps per-slot and
+global high-water marks (8-byte resolution).  The shell command
+`stack [reset|mark LABEL|trace on|off]` prints the meter, live tasks and the
+most recent exit samples; `reset` repaints only below the current `%rsp`, so a
+report is an absolute depth from the stack top and includes the shell command's
+own frames.  Per-syscall scanning is opt-in (`trace on`) because a 60 KiB scan
+on every syscall would dominate a benchmark; ordinary paths are measured from
+the paint that survives until the slot is reused.
+
+`make check-stack` (a prerequisite of `make test`) runs
+`prototypes/analyze_kernel.py gate`: it sums every `sub rsp` on the deepest
+direct-call chain from task entry points (shell, netd, benchmark/audio/SMP
+workers, native/Linux syscall dispatch, IRQ dispatch) and fails above
+`STACK_BUDGET` (48 KiB).  The estimator counts mutually exclusive branches and
+does not model indirect calls, tail calls or IRQ nesting, so the gate limit is
+not the full usable stack; the guard page remains the hard barrier.
+`make test-stack` is the runtime counterpart and boots the BIOS image to drive
+the snapshot-mount, `mount(2)`, `ps` and IPv4-fragment paths.  `check-stack`
+and `test-stack` are documented in [MEMORY.md](MEMORY.md).
+
+Evidence: `kernel/src/kstack.rs`, `kernel/src/sched.rs` (`alloc_kstack`,
+`finalize_reap`, `kstack_rows`), `tests/stack/`,
+`prototypes/analyze_kernel.py`; `make check-stack`, `make test-stack`.
+
 Evidence: `kernel/src/sched.rs` (`Task`, `TASK_*`, `PRIO_LEVELS`,
 `SchedLock`, `schedule`, `sched_publish_pending`, `on_tick`,
 `release_kstack_cached`, `finalize_reap`), `kernel/src/sched_asm.s`;

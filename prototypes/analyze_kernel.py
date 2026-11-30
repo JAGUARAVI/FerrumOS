@@ -4,8 +4,21 @@
 Usage:
   python3 prototypes/analyze_kernel.py types  PATH_TO_print-type-sizes.txt
   python3 prototypes/analyze_kernel.py stack  PATH_TO_kernel.elf [BUDGET_BYTES]
+  python3 prototypes/analyze_kernel.py gate   PATH_TO_kernel.elf [BUDGET_BYTES]
   python3 prototypes/analyze_kernel.py bounds PATH_TO_kernel.elf
   python3 prototypes/analyze_kernel.py path   PATH_TO_kernel.elf FUNCTION
+
+`gate` is the CI form: it evaluates only call chains rooted at task entry
+points (shell, netd, kernel workers, the native/Linux syscall dispatchers and
+the interrupt dispatcher) and exits 1 when the conservative sum exceeds the
+budget.  Boot-only roots (`_start`, `kernel_main`) are deliberately excluded
+because the linker gives them a 512 KiB boot stack; their numbers are still
+printed by the plain `stack` mode.  The estimator is conservative in one
+direction (it sums every `sub rsp` in a function, including mutually exclusive
+branches) and not conservative in another (indirect calls, tail calls and IRQ
+nesting on top of a syscall are not modelled), which is why the gate budget is
+below the 64 KiB slot and the runtime meter in `kernel/src/kstack.rs` exists.
+
 
 The kernel ELF is `kernel/target/x86_64-unknown-none/release/ferrum-kernel`.
 The type-sizes file is produced by a nightly build with
@@ -149,6 +162,101 @@ def cmd_stack(elf, budget=None):
         print(f"\nSTACK BUDGET OK: worst {worst} B <= {budget} B")
 
 
+# Kernel-task entry points.  These run on a 64 KiB slot (60 KiB usable above
+# the guard page).  Boot-only roots are intentionally absent.
+TASK_ROOTS = (
+    "dispatch_native_frame",
+    "linux_syscall_dispatch",
+    "interrupt_dispatch",
+    "5shell3run",
+    "9netd_main",
+    "11stress_task",
+    "13stress_worker",
+    "10ctx_worker",
+    "12bench_worker",
+    "9pump_task",
+)
+
+
+def _chains(stack, edges):
+    best = {}
+    best_next = {}
+    sys.setrecursionlimit(1_000_000)
+    visiting = set()
+
+    def dfs(n):
+        if n in best:
+            return best[n]
+        if n in visiting:
+            return 0
+        visiting.add(n)
+        m = 0
+        nxt = None
+        for t in edges.get(n, ()):
+            if t not in stack:
+                continue
+            v = dfs(t)
+            if v > m:
+                m, nxt = v, t
+        visiting.discard(n)
+        best[n] = stack.get(n, 0) + m
+        best_next[n] = nxt
+        return best[n]
+
+    for n in stack:
+        dfs(n)
+    return best, best_next
+
+
+def cmd_gate(elf, budget=48 * 1024):
+    stack, edges, _ = disassemble(elf)
+    best, best_next = _chains(stack, edges)
+    roots = []
+    missing = []
+    for pat in TASK_ROOTS:
+        hits = [n for n in stack if pat in n]
+        if not hits:
+            missing.append(pat)
+        for h in hits:
+            if h not in roots:
+                roots.append(h)
+    if missing:
+        for pat in missing:
+            print(f"STACK-GATE FAIL: task root not found: {pat}")
+        raise SystemExit(1)
+    roots.sort(key=lambda n: best[n], reverse=True)
+    print("Task-stack roots (conservative direct-call sum):")
+    for n in roots:
+        print(f"  {best[n]:8d} B  {n[:110]}")
+    worst_root = roots[0]
+    worst = best[worst_root]
+    print(f"\nWorst task chain: {worst} B at {worst_root}")
+    n = worst_root
+    total = 0
+    while n is not None:
+        total += stack.get(n, 0)
+        print(f"  {stack.get(n, 0):7d} B  cumulative {total:7d}  {n[:110]}")
+        n = best_next.get(n)
+    # Warn before the hard fail so a growing chain is visible in CI logs
+    # while it still fits.  The hard budget is 48 KiB (80% of the 60 KiB
+    # usable stack); the runtime meter is the measured evidence.
+    warn = budget * 5 // 6
+    if worst > warn:
+        print(f"STACK-GATE WARN: {worst} B > {warn} B warning threshold")
+    if worst > budget:
+        print(f"STACK-GATE FAIL: {worst} B > {budget} B task-stack budget")
+        raise SystemExit(1)
+    print(
+        f"STACK-GATE OK: worst task chain {worst} B <= {budget} B "
+        f"(usable stack 61440 B, guard page 4096 B)"
+    )
+    print(
+        "NOTE: sums every sub rsp (over-counts exclusive branches); does not "
+        "model indirect calls/tail calls/IRQ nesting. The runtime meter "
+        "(kernel/src/kstack.rs) is the measured counterpart."
+    )
+
+
 def cmd_bounds(elf):
     _, _, bounds = disassemble(elf)
     total = sum(bounds.values())
@@ -202,6 +310,8 @@ def main():
         cmd_types(path)
     elif what == "stack":
         cmd_stack(path, int(sys.argv[3]) if len(sys.argv) == 4 else None)
+    elif what == "gate":
+        cmd_gate(path, int(sys.argv[3]) if len(sys.argv) == 4 else 60 * 1024)
     elif what == "bounds":
         cmd_bounds(path)
     elif what == "path" and len(sys.argv) == 4:

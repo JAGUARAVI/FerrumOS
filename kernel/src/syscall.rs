@@ -536,6 +536,7 @@ pub struct SpawnLinuxReq {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PsEntry {
     pub pid: u32,
     pub ppid: u32,
@@ -546,6 +547,22 @@ pub struct PsEntry {
     pub _pad: u8,
     pub name: [u8; 32],
     pub _pad2: [u8; 8],
+}
+
+impl PsEntry {
+    const fn empty() -> Self {
+        PsEntry {
+            pid: 0,
+            ppid: 0,
+            cpu_ticks: 0,
+            state: 0,
+            user: 0,
+            prio: 0,
+            _pad: 0,
+            name: [0; 32],
+            _pad2: [0; 8],
+        }
+    }
 }
 
 pub fn dispatch(frame: &mut TrapFrame) {
@@ -612,6 +629,7 @@ pub unsafe extern "C" fn dispatch_native_frame(frame: *mut NativeRegs) -> i64 {
     // for user tasks, and Linux syscalls already return without one.  Keeping
     // the paths identical makes the native/Linux comparison honest and saves
     // an atomic swap on every fast syscall.
+    crate::kstack::sample_after_syscall();
     f.rax as i64
 }
 
@@ -899,6 +917,7 @@ unsafe fn init_prefix<'a>(raw: &'a mut [MaybeUninit<u8>], len: usize) -> &'a mut
     &mut *(&mut raw[..len] as *mut [MaybeUninit<u8>] as *mut [u8])
 }
 
+#[inline(never)]
 unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; 256];
     let mut done = 0usize;
@@ -913,6 +932,7 @@ unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
     done as i64
 }
 
+#[inline(never)]
 unsafe fn pipe_write(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let mut done = 0usize;
@@ -961,6 +981,7 @@ unsafe fn udp_write_one(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     }
 }
 
+#[inline(never)]
 unsafe fn socket_write(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     if crate::net::socket_is_udp(id) {
         return udp_write_one(id, pml4, ptr, len);
@@ -1038,6 +1059,7 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
     EBADF
 }
 
+#[inline(never)]
 unsafe fn console_read(pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; 256];
     let max = len.min(buf.len());
@@ -1062,6 +1084,7 @@ unsafe fn console_read(pml4: u64, ptr: u64, len: usize) -> i64 {
     n as i64
 }
 
+#[inline(never)]
 unsafe fn pipe_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let want = len.min(buf.len());
@@ -1079,6 +1102,7 @@ unsafe fn pipe_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     }
 }
 
+#[inline(never)]
 unsafe fn socket_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut buf = [0u8; 4096];
     let want = len.min(buf.len());
@@ -1107,6 +1131,7 @@ const FILE_READ_CHUNK: usize = 64 * 1024;
 const FILE_WRITE_CHUNK: usize = 64 * 1024;
 const FILE_IO_STACK: usize = 4096;
 
+#[inline(never)]
 unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     if !sched::fdtable::file_node_valid(open) {
         return EBADF;
@@ -1135,6 +1160,7 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     }
 }
 
+#[inline(never)]
 unsafe fn file_write(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1203,6 +1229,7 @@ fn native_err(e: i64) -> i64 {
     }
 }
 
+#[inline(never)]
 unsafe fn unix_read(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     if len == 0 {
         return 0;
@@ -1228,6 +1255,7 @@ unsafe fn unix_read(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
     }
 }
 
+#[inline(never)]
 unsafe fn unix_write(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     // One segment per 64 KiB (the AF_UNIX stream limit) also keeps a 1 MiB
     // write inside the 64-segment queue bound instead of producing 512
@@ -1264,6 +1292,7 @@ unsafe fn unix_write(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -
     done as i64
 }
 
+#[inline(never)]
 unsafe fn memfd_read(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1295,6 +1324,7 @@ unsafe fn memfd_read(
     total as i64
 }
 
+#[inline(never)]
 unsafe fn memfd_write(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1341,6 +1371,7 @@ unsafe fn memfd_write(
     done as i64
 }
 
+#[inline(never)]
 unsafe fn dev_read(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1355,6 +1386,7 @@ unsafe fn dev_read(
     native_err(r)
 }
 
+#[inline(never)]
 unsafe fn dev_write(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1377,6 +1409,7 @@ fn map_pty_result(r: i64) -> i64 {
     }
 }
 
+#[inline(never)]
 unsafe fn pty_read_native(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -1403,6 +1436,7 @@ unsafe fn pty_read_native(
     })
 }
 
+#[inline(never)]
 unsafe fn pty_write_native(
     open: *mut sched::fdtable::OpenFile,
     pml4: u64,
@@ -3904,42 +3938,45 @@ unsafe fn sys_random(ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn sys_ps(ptr: u64, max: usize) -> i64 {
-    // PS_ENTRIES bounds the kernel-side scratch array, which lives on the
-    // 64 KiB kernel stack; the requested count is clamped to it.  Keep the
-    // userspace buffer at or below this so nothing is silently dropped:
-    // with MAX_TASKS at 320, a 64-entry cap hid most of the table.
+    // PS_ENTRIES bounds the scratch arrays.  They used to be two fixed
+    // 128-entry arrays on the kernel stack (15,368 B of the 64 KiB slot); a
+    // `ps` call should not spend a quarter of the stack on a reusable
+    // snapshot, so both live on the heap and fail closed on ENOMEM.
     const PS_ENTRIES: usize = 128;
     let max = max.min(PS_ENTRIES);
-    let mut tasks = [sched::TaskInfo::empty(); PS_ENTRIES];
-    let n = sched::get_tasks(&mut tasks[..max]);
-    let mut out: [PsEntry; PS_ENTRIES] = [const {
-        PsEntry {
-            pid: 0,
-            ppid: 0,
-            cpu_ticks: 0,
-            state: 0,
-            user: 0,
-            prio: 0,
-            _pad: 0,
-            name: [0; 32],
-            _pad2: [0; 8],
-        }
-    }; PS_ENTRIES];
-    for i in 0..n {
-        out[i].pid = tasks[i].pid;
-        out[i].ppid = tasks[i].ppid;
-        out[i].cpu_ticks = tasks[i].cpu_ticks;
-        out[i].state = tasks[i].state;
-        out[i].user = tasks[i].user as u8;
-        out[i].prio = tasks[i].priority;
-        out[i].name = tasks[i].name;
+    if max == 0 {
+        return 0;
     }
-    let bytes = core::slice::from_raw_parts(out.as_ptr() as *const u8, n * core::mem::size_of::<PsEntry>());
+    let mut tasks: alloc::vec::Vec<sched::TaskInfo> = alloc::vec::Vec::new();
+    if tasks.try_reserve_exact(max).is_err() {
+        return ENOMEM;
+    }
+    tasks.resize(max, sched::TaskInfo::empty());
+    let n = sched::get_tasks(&mut tasks[..max]);
+    let mut out: alloc::vec::Vec<PsEntry> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(n).is_err() {
+        return ENOMEM;
+    }
+    for t in &tasks[..n] {
+        let mut e = PsEntry::empty();
+        e.pid = t.pid;
+        e.ppid = t.ppid;
+        e.cpu_ticks = t.cpu_ticks;
+        e.state = t.state;
+        e.user = t.user as u8;
+        e.prio = t.priority;
+        e.name = t.name;
+        out.push(e);
+    }
+    let bytes = core::slice::from_raw_parts(
+        out.as_ptr() as *const u8,
+        out.len() * core::mem::size_of::<PsEntry>(),
+    );
     let pml4 = (*sched::current()).pml4;
     if user::copy_to_user(pml4, ptr, bytes).is_err() {
         return EFAULT;
     }
-    n as i64
+    out.len() as i64
 }
 
 unsafe fn sys_mkdir(path_ptr: u64, path_len: usize) -> i64 {

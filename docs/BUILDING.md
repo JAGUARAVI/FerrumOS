@@ -89,7 +89,8 @@ Evidence: `Makefile` targets `$(USER_STAMP)`, `$(INITRD)`, `$(KERNEL_BIN)`,
 | `make ffs2-image` / `make fs` | FerrumFS2 image; `fs` runs the host checker. |
 | `make ffs2-inspect` / `make hostfs` | Host `ffs2-read`/`fsck.ffs2` inspection, or the host FFS2 `--put/--get/--ls/--check` tool. |
 | `make run` / `make run-uefi` | Boot the BIOS or UEFI image in QEMU. |
-| `make test` / `test-bios` / `test-uefi` | Harness selftest plus both firmware suites, or one suite. |
+| `make test` / `test-bios` / `test-uefi` | Harness selftest, the static task-stack gate and both firmware suites, or one suite. |
+| `make test-stack` | Runtime kernel task-stack high-water meter (BIOS, QEMU TCG). |
 | `make verify` | Static MBR, partition, kernel-placement and ESP checks for both images. |
 | `make test-fonts` | Host check of the generated console table, font licenses, families and fontconfig aliases. |
 | `make test-aslr` | Linux ASLR M1 variation and `ADDR_NO_RANDOMIZE` fixed layouts (BIOS, TCG). |
@@ -247,6 +248,7 @@ matching subsystem target for a change in that area:
 | Graphics, desktop, audio | `test-drm`, `test-gpu`, `test-wayland`, `test-wayland-native`, `test-gui-shell`, `test-desktop`, `test-gtk`, `test-gui`, `test-audio`, `test-vulkan` |
 | Devices and SMP | `test-usb`, `test-usb-storage`, `test-usb-hub`, `test-usb3`, `test-irq`, `test-smp`, `test-pmm` |
 | Services and packaging | `test-dbus`, `test-svcd`, `test-pkg`, `test-pkg-repo` |
+| Kernel stack budget | `check-stack` (static, in `make test`), `test-stack` (runtime high-water) |
 
 Many of these compile a static glibc probe on the host, inject it into a copy
 of `build/ffs2.img`, assemble a scratch disk image and boot QEMU. They need

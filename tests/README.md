@@ -85,6 +85,19 @@ timing is separate (`make bench-ipc-waitq`).
 BIOS mode uses QEMU's built-in SeaBIOS: the image's MBR must be bootable
 (see `docs/ARCHITECTURE.md`). UEFI mode needs `EFI/BOOT/BOOTX64.EFI` on a FAT ESP.
 
+## Kernel-stack runtime meter
+
+`tests/stack/stack_meter_test.py` (`make test-stack`) boots the BIOS image,
+repaints the shell task's 60 KiB kernel stack with `stack reset`, drives the
+mount, `mount(2)`, `ps` and IPv4-fragment paths, and reads the
+`STACK-MARK`/`STACK-ROW`/`STACK-LAST` lines from the shell's `stack` command.
+The numbers are absolute bytes from `kstack_top` (they include the shell
+command frames), not estimates.  The test runs on a disposable copy of the
+image because `ffs2snap create` mutates `/disk`.
+
+The static counterpart is `make check-stack` (part of `make test`); see
+`docs/MEMORY.md` for the estimator's limits.
+
 ## Options
 
 | flag | default | notes |

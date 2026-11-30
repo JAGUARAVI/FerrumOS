@@ -1983,7 +1983,9 @@ unsafe fn alloc_kstack() -> Option<(usize, u64)> {
             {
                 KSTACK_CACHED[slot] = false;
                 KSTACK_OWNED[slot] = true;
-                vmm::kstack_clear(slot);
+                // Paint, don't just zero: this is both the isolation clear
+                // (no previous task data survives) and the high-water meter.
+                crate::kstack::prepare_slot(slot);
                 return Some((slot, vmm::kstack_top(slot)));
             }
         }
@@ -1993,6 +1995,7 @@ unsafe fn alloc_kstack() -> Option<(usize, u64)> {
             let top = vmm::map_kstack(i, &mut || pmm::alloc_zeroed_page())?;
             KSTACK_MAPPED[i] = true;
             KSTACK_OWNED[i] = true;
+            crate::kstack::prepare_slot(i);
             return Some((i, top));
         }
     }
@@ -3534,6 +3537,8 @@ pub fn reap(pid: u32) -> bool {
 unsafe fn finalize_reap(pid: u32) -> bool {
     let t = &mut TASKS[pid as usize] as *mut Task;
     let mut kslot: Option<usize> = None;
+    let mut kname = [0u8; 32];
+    let mut kpid = 0u32;
     let mut ldt_free: *mut u8 = core::ptr::null_mut();
     let mut io_free: *mut u8 = core::ptr::null_mut();
     {
@@ -3576,6 +3581,8 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         let s = (*t).kstack_slot as usize;
         if s < MAX_TASKS && KSTACK_OWNED[s] && (*t).kstack_slot != IDLE_KSTACK {
             kslot = Some(s);
+            kpid = (*t).id;
+            kname = (*t).name;
         }
         if (*t).sig_state != 0 {
             crate::linux::free_sig_state((*t).sig_state);
@@ -3612,6 +3619,12 @@ unsafe fn finalize_reap(pid: u32) -> bool {
     }
     if !io_free.is_null() {
         crate::heap::kfree(io_free);
+    }
+    // The task is no longer running (checked above) and its slot still holds
+    // this task's stack bytes.  Record the painted high-water mark before the
+    // slot can be repainted for a new task.
+    if let Some(slot) = kslot {
+        crate::kstack::record_dead_task(slot, kpid, &kname);
     }
     if let Some(slot) = kslot {
         let cached;
@@ -4791,6 +4804,70 @@ pub struct TaskInfo {
     pub user: bool,
     pub exit_code: i32,
     pub name: [u8; 32],
+}
+
+/// One live task's kernel-stack accounting for the shell `stack` command.
+#[derive(Clone, Copy)]
+pub struct KstackInfo {
+    pub pid: u32,
+    pub slot: u16,
+    pub state: u8,
+    pub used: u32,
+    pub name: [u8; 32],
+}
+
+impl KstackInfo {
+    pub const fn empty() -> Self {
+        Self {
+            pid: 0,
+            slot: 0,
+            state: TASK_UNUSED,
+            used: 0,
+            name: [0; 32],
+        }
+    }
+}
+
+/// Snapshot live tasks and their recorded kernel-stack high-water marks.  The
+/// values are the maximum seen since the slot was last painted; the caller may
+/// refresh the current task first with `kstack::record_current`.
+pub fn kstack_rows(out: &mut [KstackInfo]) -> usize {
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        let me = current();
+        let mut n = 0;
+        for t in TASKS.iter() {
+            if t.used == 0 || n >= out.len() {
+                continue;
+            }
+            let slot = t.kstack_slot;
+            let used = if (slot as usize) < MAX_TASKS {
+                let ptr = t as *const Task as *mut Task;
+                // A task that is not running on any CPU has a stable saved
+                // stack.  Scan it now so `stack` also reports sleeping kernel
+                // tasks (netd, workers), not just the shell and dead tasks.
+                // The current task was already rescanned by the caller.
+                if ptr != me && t.on_cpu < 0 && t.state != TASK_UNUSED {
+                    let u = crate::kstack::scan_slot(slot as usize);
+                    crate::kstack::record_used(slot as usize, u);
+                    u
+                } else {
+                    crate::kstack::slot_high_water(slot as usize)
+                }
+            } else {
+                0
+            };
+            out[n] = KstackInfo {
+                pid: t.id,
+                slot,
+                state: t.state,
+                used,
+                name: t.name,
+            };
+            n += 1;
+        }
+        n
+    }
 }
 
 pub fn state_name(s: u8) -> &'static str {

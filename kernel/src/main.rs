@@ -86,6 +86,7 @@ mod rtl8139;
 mod unix_socket;
 mod rtc;
 mod clipboard;
+mod kstack;
 mod sched;
 mod serial_input;
 mod session;

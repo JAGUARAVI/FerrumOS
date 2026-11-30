@@ -1187,6 +1187,10 @@ impl Ntfs {
         })
     }
 
+    // NTFS lookup carries several 4 KiB index/attribute buffers.  Out of
+    // line it is only charged to the NTFS path; inlined into
+    // `mount::lookup` it made every FAT/FFS2 lookup reserve those bytes too.
+    #[inline(never)]
     pub fn lookup(&self, dir: u64, name: &[u8]) -> Result<Option<Entry>, Error> {
         let (seq, recno) = split_id(dir);
         let rec = self.read_record(recno, Some(seq))?;

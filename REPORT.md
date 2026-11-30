@@ -1162,3 +1162,189 @@ green run is read correctly):
 * `tests/linux/io_uring_test.py` has a TCG timing assertion
   (`ext-nsec-carry-early` requires >= 900 ms) that can land below the bound on
   a loaded host; the isolated io_uring test is the authoritative run.
+---
+
+## 11. P0 follow-up: measured and enforced task-stack budget (`opt-stack`)
+
+**Tree:** `opt-stack` worktree `/tmp/ferrum-opt-p0`, based on `origin/main`
+`f4995895`.  **Date:** 2026-11-29.  **Status:** implementation + static gate +
+runtime measurement + frame reductions; QEMU TCG, `QEMU_SLOTS=1`.  The branch
+is not merged to main.
+
+This section replaces the "estimate only" status of §4.6 for the measured
+paths.  It does not claim that every indirect call or IRQ nesting case is
+covered; see "Limits" below.
+
+### 11.1 Runtime painting and high-water meter
+
+`kernel/src/kstack.rs`:
+
+* Every `alloc_kstack` path (fresh map and cached slot) calls
+  `prepare_slot`, which paints the 60 KiB usable region with
+  `0xA5A5_5A5A_C3C3_3C3C ^ index * 0x9E3779B97F4A7C15`.  A frame that stores
+  the wrong value at a deep address cannot masquerade as paint.
+* Painting replaces `kstack_clear`'s 60 KiB zero fill, so it costs the same and
+  still erases the previous task's data.
+* `scan_slot` reads 64-bit words upward from the bottom and returns
+  `kstack_top - first_differing_word` (8-byte resolution).  Paint is not
+  cleared by ordinary calls, so a scan at reap or on demand observes the peak
+  of the whole task lifetime, not the current frame.
+* `finalize_reap` scans a dead task's slot before it can be repainted and
+  records the sample in a small ring.  `kstack_rows` also scans live tasks that
+  are not running on any CPU (netd/workers); the current task is scanned by the
+  caller.  `GLOBAL_PEAK` keeps the highest value seen.
+* `dispatch_native_frame` and `linux_syscall_dispatch` call an optional
+  per-syscall sample.  It is off by default and enabled by `stack trace on`;
+  always-on would put a 60 KiB scan on every syscall and dominate benchmarks.
+* Shell command: `stack [reset|mark LABEL|trace on|off]`.  `reset` repaints
+  only below the current `%rsp` (interrupts disabled), so a measurement is an
+  absolute depth from `kstack_top` and includes the shell's own frames.
+
+The boot stack (`_start`/`kernel_main`, 512 KiB) and AP boot stacks are not
+painted and not charged to this budget.
+
+### 11.2 Static gate
+
+`prototypes/analyze_kernel.py gate <elf> [budget]` evaluates only chains
+rooted at task entry points: `dispatch_native_frame`,
+`linux_syscall_dispatch`, `interrupt_dispatch`, `shell::run`, `netd_main`,
+`stress_task`/`stress_worker`, `bench_worker`/`ctx_worker`, and the audio pump
+task.  It fails above 48 KiB (`STACK_BUDGET=49152`), prints a warning at 5/6 of that
+budget (40,960 B), and is a prerequisite of `make test` (`make check-stack`).
+Boot-only roots are deliberately excluded; `_start` is 53,464 B and
+`kernel_main` 53,456 B on this build and runs on the 512 KiB boot stack.
+
+| Measurement | Before (`f4995895` main ELF) | After (`opt-stack`) |
+|---|---:|---:|
+| `vfs::mount_here` | 16,680 | **144** |
+| `mount::create_flagged` | inlined into `mount_here` | 6,920 |
+| `mount::create_detached` | 14,712 | 6,408 |
+| `syscall::sys_ps` | 15,368 | **120** |
+| `net::ipv4_frag_selftest` | 24,152 | **3,448** |
+| `SnapshotView::open` | 8,680 | 4,776 |
+| `ffs2_core::btree::get` | 8,440 | 4,344 |
+| `ahci::read_port_sectors` | 8,392 | **232** |
+| `syscall::write_open` | 8,808 | **0** (tail-jump thunk) |
+| `sys_mount` deepest chain | 51,960 | **29,440** |
+| worst task-entry chain (`shell::run`) | 68,032 | **35,552** |
+| `STACK-GATE` result | 75,984 B boot / no gate | **OK 35,552 B <= 49,152 B** |
+
+What changed (all behavior-preserving):
+
+1. `mount_here` now calls `mount::create_flagged` out of line; the mount
+   record is reset and filled **in the repository slot** instead of building
+   and copying two `Mount` temporaries.  `create_detached` uses the same
+   in-place path.  `FsImpl` variant construction remains the one 4 KiB-class
+   temporary (6,920 B frame; a future `Box<FsImpl>` would remove it).
+2. `sys_ps` uses heap `Vec`s for the `TaskInfo` snapshot and `PsEntry` output
+   and fails closed on ENOMEM instead of reserving 15,368 B on the stack.
+3. `ipv4_frag_selftest`'s payload/datagram/icmp/overlap/bad buffers are heap
+   `Vec<u8>`s; the fixed 1,600-byte malformed-frame buffer stays.
+4. `ffs2_core` B-tree and superblock checksums no longer copy the whole 4 KiB
+   block to zero the checksum field.  `crc32c_seeded_zeroed` feeds the block
+   in three segments and is bit-identical (unit test added).  This removed the
+   second 4 KiB stack buffer from `SnapshotView::open` and `btree::get`, and
+   the superblock copy from the mount/volume path.
+5. `ahci::snapshot()` returns `&'static Controller` from an `AtomicPtr`
+   published once at init instead of copying the 4,352-byte controller into
+   every block-read frame.
+6. `write_open`/`read_open` helpers are `#[inline(never)]`; `write_open` is
+   now a tail-jump dispatch thunk and each 4 KiB arm owns its frame.
+7. Additional reductions on the same branch: one block buffer in
+   `load_tree_roots`, one FAT sector buffer reused for the FAT12 straddle,
+   `scan_dir`/`scan_root`/NTFS `lookup` out of line, heap-backed
+   `Exfat::fat_cache`, and the 17,000-byte console benchmark stream on the
+   heap.
+
+Kernel size (same thin-LTO release profile): `build/kernel.bin`
+10,051,264 B -> 10,137,280 B (+86,016 B, +0.86%); `.text` 2,813,751 ->
+2,848,295, `.rodata` 3,783,776 -> 3,830,208, `.data` 3,452,608 (unchanged),
+`.bss` 7,972,880 -> 7,974,512.  The meter, heap Vecs and checksum/segment code
+account for the increase; it is not a performance claim.
+
+### 11.3 Runtime high-water (one passing `make test-stack` transcript)
+
+The test repaints the shell stack, drives one path, and reads the next
+`STACK-MARK`; it runs on a disposable copy of the BIOS image because
+`ffs2snap create` mutates `/disk`.
+
+| Path | Measured peak (B) | Notes |
+|---|---:|---|
+| shell baseline after reset | 5,088 | includes `stack`/shell frames |
+| shell `run /bin/ps` | 11,080 | fork/wait/console |
+| snapshot mount, shell | 29,192 | `ahci0:2@stackm`, FFS2 snapshot -> btree -> AHCI |
+| `mount(2)` child (`/bin/mount ahci0:2 ...`) | 16,712 | reaped sample, SYS_MOUNT path |
+| `ps` child | 2,248 | reaped sample, `sys_ps` heap path |
+| IPv4 fragment self-test, shell | 14,184 | all 17 sub-checks pass |
+| highest live task sample | 16,504 | netd, after boot DHCP |
+| global painted peak | 29,192 | final run |
+
+All measured paths are below the 60 KiB usable stack and far below the
+64 KiB slot; the guard page is the hard fault barrier.  The mount figure is
+the deepest observed path and is consistent with the ~30 KiB static mount
+chain plus the shell's command frames.
+
+### 11.4 Gates run
+
+* `make check-stack` (part of `make test`): **OK**, worst 35,552 B <= 49,152 B.
+* `make test-stack` (BIOS, QEMU TCG, disposable image): **24/24 passed**;
+  `STACK-METER-OK base<=8192 mount<=32768 sysmount<=16384 ps<=16384 frag<=16384 ps-child<=16384 mount-child<=24576 usable<60000`.
+* `make test-bios`: **36/36 passed** on the final build.  An earlier run
+  during a host-load spike delivered outputs one command late
+  (`cat /etc/passwd`, `selftest`, `apitest`, `id`, `date`, `env`, `df`,
+  `ps`); the clean rerun on the same image passed every case, and the stack
+  test uses a one-second serial settle for the same reason.
+* `make test-uefi`: **36/36 passed** on the final build.
+* `make test-stack` and `make test-bios` boot the same final
+  `build/ferrum-bios.img`; no kernel source changed between them.
+* Host `cargo test --manifest-path ffs2/core/Cargo.toml`: 23 tests passed,
+  including the new zeroed-range CRC equivalence test.
+* Supplemental gates on the same final kernel: `make test-procsys`
+  **PROCSYS-GATE-PASS** (BIOS+UEFI) and `make test-syscall-next`
+  **SYSCALL-NEXT-GATE-PASS** (BIOS+UEFI).  Full `make test-linux` exited 2
+  with the documented pre-existing failures: `PROC-FAIL access-write`
+  (root bypasses DAC, errno 0 is correct), io_uring timing
+  (`ext-nsec-carry-early` 597 ms in the full run and 866 ms standalone,
+  requires >=900 ms) and one 30 s fixture `read_until` miss; a focused
+  `tools/test_qemu.py` run of the same embedded `linux` command passed the
+  banner/second-write/exit checks (`build/fixture.log`).  These are
+  supplemental ABI gates, not stack-gate passes.
+
+### 11.5 Logs and remaining catches
+
+Logs: `build/test-stack.log`, `build/test-bios.log`,
+`build/test-uefi.log`, `/tmp/opencode/opt-p0/build-kernel4.log`,
+`/tmp/opencode/opt-p0/results/gate-final.txt`,
+`/tmp/opencode/opt-p0/results/stack-final.txt`,
+`/tmp/opencode/opt-p0/results/test-stack-final3.out`,
+`/tmp/opencode/opt-p0/results/test-bios-final2.out`,
+`/tmp/opencode/opt-p0/results/test-uefi-final.out`,
+`/tmp/opencode/opt-p0/test-procsys.log`,
+`/tmp/opencode/opt-p0/test-syscall-next.log`,
+`/tmp/opencode/opt-p0/test-linux.log`,
+`/tmp/opencode/opt-p0/io-uring-standalone.log`,
+`/tmp/opencode/opt-p0/fixture-run.log`.
+
+Remaining catches, in order:
+
+1. `mount::create_flagged` 6,920 B / `create_detached` 6,408 B: the mount
+   match still builds three 2,208-byte `FsImpl` temporaries (one per arm).
+   Boxing the largest variants is the next safe reduction, but it touches
+   every `m.fs` match.
+2. FAT32 `fat_set` 8,296 B and `fat_get_copy` 4,120 B remain on the shell's
+   FAT lookup path; they are per-arm buffers, not a correctness risk.
+3. `bench::run_all` and `net::tcp_selftest` were the two largest diagnostic
+   frames (17,816 B and 16,584 B); their stream/payload buffers are now heap
+   `Vec`s, so they are no longer near the static worst.  The remaining large
+   non-mount frames are `linux::sys_getdents` 9,216 B, `shell::http_cmd`
+   8,760 B and FAT32 `fat_set` 8,296 B; none is above the 48 KiB gate.
+4. The runtime meter is 8-byte granular and does not scan a task that is
+   currently executing on another CPU; it also includes its own caller frames.
+   A paint scan cannot prove that an indirect call never goes deeper, only
+   that the paths actually run did not.
+5. Boot-stack paths (`_start` 53,464 B static) are not gated; they run on the
+   512 KiB linker stack.  A future raise of the task slot must re-run both
+   gates and the runtime probe.
+6. `make test-linux`'s root-DAC `access-write` expectation and the TCG
+   io_uring timing flake are pre-existing gate defects; they are not caused by
+   this stack work and were not rebaselined on main.
