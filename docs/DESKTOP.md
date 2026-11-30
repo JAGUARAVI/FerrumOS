@@ -11,15 +11,17 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Framebuffer desktop `/bin/desktop` | **Implemented** | Direct `SYS_FB_MAP`/`SYS_INPUT` window manager with four applications. BIOS and UEFI gates; timing-sensitive under TCG. |
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
+| D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
 | Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
 | GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
-| KDE/Xfce/Hyprland/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
+| Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; Mesa softpipe EGL/GLES2 renders into an output FBO that is read back into a `wl_shm` swapchain; GTK3 session client. `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, GBM EGL platform, GPU, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
+| KDE/Xfce | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
-| GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
+| GPU-composited desktop, compositor EGL/dmabuf buffers | **Not implemented** | The compositor is CPU-only and uses no GEM/EGL/dmabuf. A separate Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`); the compositor does not use them. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
@@ -347,16 +349,31 @@ queued segments, 108-byte names and 200 descriptors per message; memfds are
 capped at 16 MiB each. The compositor wire layer accepts at most 16
 descriptors per receive and a 65,532-byte message.
 
-Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`) is a
-separate IPC service at `/run/dbus/system_bus_socket` with a broker, CLI,
-login1 subset, notification service and `.service` activation. The real
-libdbus-1.so.3 client interoperates through the Linux ABI. It is **not**
-integrated with the compositor or desktop shell yet: no xdg-desktop-portal,
-separate session bus, logind handoff into the desktop, policy/mediation or
-notification toast UI. `org.ferrum.Notifications1.InvokeAction` is the
-explicit action trigger; there is no clickable panel integration.
-`svcd`/`svc` provide an independent service supervisor. See
-[USERLAND.md](USERLAND.md).
+Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`,
+`make test-dbus-services`) is a separate IPC service. `dbusd --system` listens
+on `/run/dbus/system_bus_socket`; `dbusd --session` uses
+`/run/user/<uid>/bus` (or `--address`). Both run the same wire/auth/name
+implementation. The system bus loads a bounded `.busconfig` subset from
+`/disk/etc/dbus-1/system.conf` or `/usr/share/dbus-1/system.conf` with ordered
+`allow`/`deny` rules for `own`, `send` and `receive` selected by user or
+group; the session bus defaults to allow. This is not PolicyKit or an LSM and
+the serial console/desktop still run as root. `.service` activation reads
+`/usr/share/dbus-1/services` plus the admin
+`/disk/etc/dbus-1/{system,}services` directories, and handles Exec failure,
+early child exit, pending-call delivery and restart after exit.
+
+The real libdbus-1.so.3 and GLib/GDBus clients interoperate through the Linux
+ABI. Desktop-facing services are `org.freedesktop.login1` (real session
+records; ListSessions/GetSession/Lock/Unlock/PowerOff/Reboot, with power
+requiring `logind --allow-power`), `org.ferrum.Network1` (read-only bridge to
+the kernel `SYS_NETCTL` snapshot and UTS hostname) and
+`org.ferrum.Settings1` (bridge to `/disk/etc/ferrum/settings.conf`), alongside
+the existing notification service. They are **not** integrated with the
+compositor or desktop shell yet: no xdg-desktop-portal, logind handoff into
+the desktop, polkit mediation, per-user session store or notification toast
+UI. `org.ferrum.Notifications1.InvokeAction` is the explicit action trigger;
+there is no clickable panel integration. `svcd`/`svc` provide an independent
+service supervisor. See [USERLAND.md](USERLAND.md).
 
 Clipboard gaps: no primary selection, images or rich MIME conversion, manager
 or history, DnD source/target UI, external-toolkit clipboards, input method or
@@ -604,7 +621,7 @@ the path the browser uses for F11; the gate boots `/bin/browser` under
 F10 is the test client's fullscreen request, not a compositor binding.
 
 The implementation is still one BSP-pinned output and one `wl_shm`/CPU
-composition path. There is no GBM/EGL/GLES, DRM atomic modesetting, vblank/frame
+composition path. There is no GBM/EGL/GLES in the compositor, DRM atomic modesetting, vblank/frame
 pacing, layer-shell, dmabuf, IME, accessibility, multi-output, animation,
 drag-to-float, per-workspace configuration or Hyprland/Sway config/layout
 parity. This is a tiling M1, not Hyprland.
@@ -618,8 +635,9 @@ The compositor opens `/dev/dri/card0` and uses raw DRM UAPI ioctls:
 connector's preferred mode, creates one 32-bpp XRGB8888 dumb buffer at that
 mode, maps it, binds it to the CRTC, and paints the whole scene into it on the
 CPU. `DIRTYFB` is synchronous; there is no page-flip event, ADD_FB object
-layer, GEM handle path in the compositor, DRM master/auth/lease, hardware cursor/overlay
-plane or hotplug; the compositor cursor is software.
+layer in the compositor, GEM handle path in the compositor, DRM
+master/auth/lease, hardware cursor/overlay plane or hotplug; the compositor
+cursor is software.
 
 Composition is 32-bit integer alpha blending for ARGB and opaque copy for
 XRGB; client buffers are never scanned out directly. Shadows and glows are
@@ -971,8 +989,62 @@ fixed.
 Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
 daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
 accessibility bus, GPU/GBM/EGL hardware, Firefox/Zen or physical-hardware
-validation.  KDE, Xfce, Hyprland, Sway, Weston and other GTK/Qt session
-desktops remain absent.
+validation.  KDE, Xfce and other GTK/Qt session desktops remain absent.  Sway
+and Hyprland exist only as the bounded nested Linux-ABI sessions documented
+below and in their gates.
+
+## Hyprland 0.42 nested (bounded M1)
+
+`make test-de-hyprland` builds the pinned Hyprland 0.42.0 / Aquamarine 0.2.0
+closure (`tests/desktop/hyprland/build.sh`) and runs the real `.fpkg`
+packages through the guest `pkg` manager.  The FerrumOS patches make
+linux-dmabuf optional, add a wl_shm output allocator, defer the first attach
+until the parent's xdg configure, drive the nested frame queue from
+Aquamarine's timerfd, fall back to a surfaceless EGL platform, and read the
+output FBO back into the wl_shm buffer.  Hyprland is built with
+`-Dxwayland=disabled -Dsystemd=disabled`.
+
+There are two launch gates.  `make test-de-hyprland` verifies the package and
+compositor from the serial root shell.  `make test-dm-hyprland` is the
+installable-session login gate: it installs `ferrum-session`, the
+`ferrum-de-runtime-*` closure, `ferrum-gtk-session`,
+`ferrum-hyprland-runtime-*` and `ferrum-hyprland` into a fresh FFS2 image
+with the guest `pkg` manager, validates the post-install FFS2 generation,
+reboots, and lets the graphical display manager list and select the
+packaged `hyprland.desktop`.  The user types the account/password into the
+greeter, PAM authenticates, dm creates the kernel/logind session with
+`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=hyprland`,
+`XDG_CURRENT_DESKTOP=Hyprland` and a per-login `XDG_RUNTIME_DIR`, and the
+session runs as uid 1000.  The gate requires QMP pixels for Hyprland's
+`0xff203040` background and the GTK client's green/blue quadrants,
+pointer/keyboard delivery, the client's `q` exit, `SESSION-DONE`,
+`DM-SESSION-END ... code=0`, a fresh mapped and painted greeter after
+logout, `loginctl` count 0, and that returned greeter's Power off button
+reaching logind `PowerOff` (QEMU exits).  The nested output is `WAYLAND-1`;
+the parent window is `aquamarine - WAYLAND-1`.  The gate client processes
+the `c` update synchronously (`gdk_window_process_updates`) so the pixel
+assertion is not racing GTK's frame clock; this is not a general GTK
+frame-clock guarantee.
+
+Session teardown asks the shared parent compositor for the display-manager
+logout hook (SIGUSR1), which disconnects every session client, clears the
+output and repaints before the replacement greeter maps.  This matters
+because native `SYS_KILL` still targets one Linux task: a Linux-ABI
+Hyprland thread can outlive the session leader, and its nested `wl_surface`
+must not remain above the greeter.  DM's blocking control read also retries
+`EINTR`; otherwise a delivered `SIGCHLD` from the old session could be
+mistaken for the replacement greeter closing its socket and restart it.
+The gate asserts the returned greeter's card/field/button pixels and then
+uses that greeter's Power off control, not a serial-side logind call.
+
+Non-claims: this is a software-rendered wl_shm nested session, not a GPU or
+DRM/GBM/dmabuf path.  There is no Xwayland, layer-shell desktop, portal,
+D-Bus session, IME/accessibility, multi-output or physical-hardware
+validation.  Mesa's `libgallium` is 42 MiB and the v1 package format caps one
+entry at 8 MiB and a payload at 32 MiB, so the Mesa softpipe runtime is staged
+into the test image (as in the EGL gate) rather than installed from a `.fpkg`;
+the Hyprland packages themselves are real repository packages.  This is not
+Hyprland/Sway/GNOME/KDE parity.
 
 ## Coverage and limits
 
@@ -994,8 +1066,10 @@ desktops remain absent.
   GPU acceleration.  The display-manager gate installs third-party
   Sway/Weston/GTK session payloads as `.fpkg` files to prove the installed
   session path; that is integration evidence, not parity with those desktops.
-  KDE, Xfce, Hyprland, wlroots/smithay and other GTK/Qt desktop sessions
-  remain absent from this tree.
+  KDE, Xfce, wlroots/smithay and other GTK/Qt desktop sessions remain absent
+  from this tree.  Hyprland 0.42 exists only as the bounded nested
+  Linux-ABI session above (installable as `ferrum-hyprland`), not as a
+  DRM/GBM/EGL desktop or a hardware session.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
   installed session -> logout, with an opt-in
@@ -1023,8 +1097,12 @@ desktops remain absent.
    The greeter draws a full-output Ferrum Nocturne login card with a typed
    account field, masked password field, a chooser built from the installed
    `/usr/share/wayland-sessions/*.desktop` and `/usr/share/xsessions/*.desktop`
-   entries (honouring `Hidden`, `NoDisplay`, `Type`, `TryExec`, and an
-   executable `Exec`), a Sign in button and error text.  It never reads
+   entries (honouring `Name`, `Exec`, `TryExec`, `DesktopNames`, `Hidden`,
+   `NoDisplay`, `Type` and an executable `Exec`), a visible installed-session
+   list, Sign in, Power off and Reboot controls and error text.  dm
+   independently re-parses and re-validates the selected id before PAM, so a
+   stale/forged chooser value is rejected with `FAIL 3 unknown session` or
+   `FAIL 4 session unavailable`.  The greeter never reads
    `/disk/etc/shadow` and has no account list to enumerate users.
 2. A submit is hex-encoded on the inherited socketpair.  dm spawns
    `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
@@ -1032,18 +1110,28 @@ desktops remain absent.
    the long-lived manager.  The `ferrum-dm` stack is
    `pam_unix` + `pam_nologin` + `pam_limits` + `pam_env`.
 3. On success dm creates a kernel session, registers it with
-   `org.freedesktop.login1` (`loginctl list-sessions` shows the uid/seat),
-   forks a blocked leader, writes the real `XDG_SESSION_ID`, and the child
-   applies the account uid/gid/groups/Principal before exec'ing
-   `/bin/ferrum-session`.  The launcher supplies `XDG_RUNTIME_DIR`,
-   `XDG_SESSION_*`, `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM
-   environment, then execs `/bin/session` with the selected descriptor name.
-   `/bin/session` re-parses the installed descriptor and starts its real
-   nested compositor and client (the gate uses Sway 1.9 + a GTK3 client; the
-   native desktop and browser kiosk remain the first-party paths).
-4. When the installed session exits, the session leader exits, dm reaps it,
-   releases the logind session and starts a fresh greeter.  The Sway/GTK
-   gate logs out with the session's own `q` binding.
+   `org.freedesktop.login1` using the descriptor's `DesktopNames` as the
+   logind desktop (`loginctl list-sessions` shows the uid/seat), forks a
+   blocked leader, writes the real `XDG_SESSION_ID`, and the child applies
+   the account uid/gid/groups/Principal before exec'ing
+   `/bin/ferrum-session`.  The launcher supplies `XDG_SESSION_TYPE`,
+   `XDG_SESSION_DESKTOP`, `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`,
+   `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM environment, then execs
+   `/bin/session` with the selected descriptor name.  `/bin/session`
+   re-parses the installed descriptor and starts its real nested compositor
+   and client (the gates use Sway 1.9 and Hyprland 0.42 with GTK3 clients;
+   the native desktop and browser kiosk remain the first-party paths).
+4. When the installed session exits — normally or by faulting — the session
+   leader exits, dm reaps it, records `DM-SESSION-END` (and
+   `DM-SESSION-CRASH` for a nonzero status), releases the logind session and
+   starts a fresh greeter.  The Sway/Hyprland gates log out with the
+   session's own `q` binding; `make test-dm` also logs in the faulting
+   `zz-crash` descriptor.
+5. The greeter's Power off/Reboot buttons (and F10/F11) are forwarded by dm
+   to logind's `CanPowerOff`/`PowerOff` or `CanReboot`/`Reboot`; logind is
+   started with `--allow-power` by the display manager.  This is an M1
+   single-machine path through `SYS_SHUTDOWN`, not systemd-logind or ACPI
+   S-state parity.
 
 Enable it on a writable image with either:
 
@@ -1057,10 +1145,60 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
-`tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
+`tests/desktop/dm_hyprland_test.py`, `tests/desktop/sddm_test.py`,
+`tests/desktop/dm_x11_test.py`, `tests/desktop/dm_image.py`,
+`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-hyprland`,
 `make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.  `make test-dm`
-drives the native desktop path.  The SDDM-class gate was run on
+drives the native desktop path plus the missing-TryExec/Hidden filters,
+unknown account, crashing session, poweroff and reboot controls.
+`make test-dm-hyprland` drives the installed `.fpkg` Hyprland descriptor
+through PAM/logind, QMP pixels/input, logout and logind poweroff.  The
+extended `make test-dm` gate was run on 2026-11-30 as
+`python3 tests/desktop/dm_test.py` (BIOS, QMP, exit 0, log
+`build/dm-test.log`, captures `build/dm-greeter-first.png`,
+`build/dm-desktop.png`, `build/dm-greeter-return.png`,
+`build/dm-greeter-power.png`, `build/dm-greeter-reboot.png`).  It listed the
+installed sessions while filtering a missing `TryExec` and a `Hidden=true`
+entry, rejected a wrong password and the unknown `nosuchuser` account
+through PAM, logged in the native desktop as uid 1000, showed the logind
+session, logged out with Meta+Q, logged in the faulting `zz-crash`
+descriptor (`SESSION-CLIENT-EXIT`, `SESSION-DONE id=zz-crash status=5`,
+`DM-SESSION-END ... id=zz-crash code=5`, `DM-SESSION-CRASH ... code=5`),
+returned to the greeter, clicked Power off (`DM-POWER-CAN action=PowerOff
+result=yes`, `LOGIND-POWER action=poweroff uid=0`) and a second boot's
+Reboot button (`DM-POWER-CAN action=Reboot result=yes`, `LOGIND-POWER
+action=reboot uid=0`) with QEMU exiting both times.  This is not a
+GDM/SDDM source port or a VT/lock-screen implementation.  The installable
+Hyprland gate was run on 2026-11-30 as
+`python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
+installed six packages in the guest (repo closure: 8 packages, 60,044,240
+bytes; evidence `build/dm-hyprland-packages.json`), passed the host FFS2
+check, rebooted, listed the installed `hyprland.desktop`, and recorded
+`DM-AUTH-OK`, `DM-LOGIND-SESSION id=1`, `DM-SESSION-ENV ... desktop=Hyprland`,
+`FERRUM-SESSION-EXEC session=hyprland
+descriptor=/disk/usr/share/wayland-sessions/hyprland.desktop`,
+`SESSION-START id=hyprland ... abi=linux`, `DE-SESSION-MAP-OK 800x500`,
+`DE-SESSION-KEY keyval=113` (`q`), `SESSION-DONE id=hyprland status=0`,
+`DM-SESSION-END ... code=0`, `DM-COMPOSITOR-DROP-CLIENTS`,
+`WAYLAND-CLIENTS-DROPPED slots=1`, a second mapped/painted greeter
+(`GREETER-READY`, `GREETER-CARD`, checked QMP card/field/button pixels),
+`LOGINCTL-SESSIONS count=0`, `GREETER-POWER action=poweroff`,
+`DM-POWER-CAN action=PowerOff result=yes`, `LOGIND-POWER action=poweroff
+uid=0`, `DM-POWER action=PowerOff` and a QEMU exit.  The serial log is
+`build/dm-hyprland-serial.log`; captures are
+`build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png` and
+`build/dm-hyprland-greeter-return.png`.  Central package SHA-256 values:
+`ferrum-hyprland` 7,442,486 bytes / `2b129740ea6956caf63cd06551b3f4aa29085848492d8c4031978fdf7a889ffe`;
+`ferrum-hyprland-runtime-1` 11,314,454 bytes /
+`36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573`;
+`ferrum-session` 1,296,861 bytes /
+`35327ae95a90809c809b43b283151c4daa2c93973371029100bec01002963937`.
+The gate also fails on a `Config error in file` line: Hyprland 0.42 has no
+`decoration:shadow:enabled` key, so the shipped config uses
+`decoration:drop_shadow = false`.
+The guest installer transaction is the product path, not host-side payload
+extraction; the `--stage` mode remains a development fallback and is not an
+install claim.  The SDDM-class gate was run on
 2026-11-28 as:
 
 ```text

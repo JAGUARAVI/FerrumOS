@@ -47,6 +47,7 @@ BASE = [
     "-mno-red-zone",
     "-mcmodel=large",
     "-fno-omit-frame-pointer",
+    "-pthread",
     "-O2",
     "-D_GNU_SOURCE",
 ]

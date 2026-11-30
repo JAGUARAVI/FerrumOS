@@ -229,9 +229,13 @@ pub fn load_tree_roots<D: BlockDevice>(
             limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
         });
     }
-    let mut root_buf: Block = [0u8; BLOCK_SIZE];
-    read_block(dev, sb.root_tree, &mut root_buf)?;
-    let root_node = NodeView::parse_seeded(&root_buf, TREE_ROOT, sb.checksum_seed)?;
+    // One block buffer for the root node and every live tree root below.
+    // The root `NodeView` is dropped before the loop, so the second 4 KiB
+    // buffer the old code declared (and kept live across the whole
+    // function) is unnecessary.
+    let mut buf: Block = [0u8; BLOCK_SIZE];
+    read_block(dev, sb.root_tree, &mut buf)?;
+    let root_node = NodeView::parse_seeded(&buf, TREE_ROOT, sb.checksum_seed)?;
     if root_node.owner() != 0 {
         return Err(Error::Corrupt("root tree owner is not 0"));
     }
@@ -272,7 +276,6 @@ pub fn load_tree_roots<D: BlockDevice>(
                 limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
             });
         }
-        let mut buf: Block = [0u8; BLOCK_SIZE];
         read_block(dev, e.root, &mut buf)?;
         let node = NodeView::parse_seeded(&buf, id, sb.checksum_seed)?;
         if node.owner() != 0 {
@@ -301,7 +304,6 @@ pub fn load_tree_roots<D: BlockDevice>(
                 limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
             });
         }
-        let mut buf: Block = [0u8; BLOCK_SIZE];
         read_block(dev, e.root, &mut buf)?;
         let node = NodeView::parse_seeded(&buf, crate::key::TREE_XATTR, sb.checksum_seed)?;
         if node.owner() != 0 {
@@ -329,7 +331,6 @@ pub fn load_tree_roots<D: BlockDevice>(
                 limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
             });
         }
-        let mut buf: Block = [0u8; BLOCK_SIZE];
         read_block(dev, e.root, &mut buf)?;
         let node = NodeView::parse_seeded(&buf, crate::key::TREE_SNAPSHOT, sb.checksum_seed)?;
         if node.owner() != 0 {

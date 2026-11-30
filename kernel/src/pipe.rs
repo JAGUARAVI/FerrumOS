@@ -6,22 +6,11 @@
 
 use crate::sched;
 use crate::sync::IrqSpinLock;
+use crate::waitq::{Waiter, WaitQueue, WakeList};
 use alloc::boxed::Box;
 
 pub const MAX_PIPES: usize = 4096;
 pub const PIPE_SIZE: usize = 4096;
-/// Bounded number of blocked readers and of blocked writers per pipe.  The
-/// arrays live inside the heap-allocated `Pipe`, so a user cannot grow kernel
-/// memory by piling waiters on a pipe; a task beyond the bound falls back to
-/// the timed poll path instead of sleeping untracked.
-///
-/// The old value of 8 was low enough that a thread pool of a real browser
-/// could not all block on one pipe: the 9th waiter fell back to the timed
-/// `block_ticks` poll, which costs a 1-2 tick wakeup and repeated readiness
-/// checks.  64 costs 512 bytes per allocated pipe (the 64 KiB buffer
-/// dominates), so a fully populated 4096-pipe table grows by 2 MiB only when
-/// those pipes and waiters actually exist.  `WAIT_NOROOM` remains the bound.
-pub const MAX_WAITERS: usize = 64;
 
 /// Result of an atomic "check readiness and register waiter" operation.
 pub const WAIT_READY: u8 = 0;
@@ -59,11 +48,12 @@ struct Pipe {
     count: u16,
     readers: u8,
     writers: u8,
-    /// Task slot + 1, 0 is empty.  A slot is only ever blocked in one syscall,
-    /// but the same task may legitimately wait on the read side of one pipe
-    /// and the write side of another.
-    read_waiters: [u32; MAX_WAITERS],
-    write_waiters: [u32; MAX_WAITERS],
+    /// Pinned intrusive queues, one per direction.  The queues own their
+    /// `Pin<Box<Waiter>>` nodes, so the old 64-slot arrays and the two
+    /// "waiter array full" fallback paths are gone.  A task slot may appear on
+    /// several queues (epoll); cancellation is per `(pipe, direction)`.
+    read_waiters: WaitQueue,
+    write_waiters: WaitQueue,
     buf: [u8; PIPE_SIZE],
 }
 
@@ -76,89 +66,10 @@ impl Pipe {
             count: 0,
             readers: 0,
             writers: 0,
-            read_waiters: [0; MAX_WAITERS],
-            write_waiters: [0; MAX_WAITERS],
+            read_waiters: WaitQueue::new(),
+            write_waiters: WaitQueue::new(),
             buf: [0; PIPE_SIZE],
         })
-    }
-}
-
-/// Bounded set of task slots to wake after releasing `PIPE_LOCK`.  Waking a
-/// task takes the scheduler lock, while task teardown holds the scheduler lock
-/// and then closes descriptors (which takes `PIPE_LOCK`); collecting first and
-/// waking after the pipe lock is dropped keeps that order one-way.
-struct WakeList {
-    slots: [u32; 2 * MAX_WAITERS],
-    len: usize,
-}
-
-impl WakeList {
-    const fn new() -> Self {
-        WakeList {
-            slots: [0; 2 * MAX_WAITERS],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, slot: u32) {
-        if self.len < self.slots.len() {
-            self.slots[self.len] = slot;
-            self.len += 1;
-        }
-    }
-
-    /// Data-path wake: the caller does not hold the scheduler lock.
-    fn wake_now(&self) {
-        for &slot in &self.slots[..self.len] {
-            sched::wake_task_slot(slot);
-        }
-    }
-
-    /// Teardown wake: a close can run underneath the scheduler lock from
-    /// `kill`/`kill_threads`, so only mark the task and let the scheduler drain
-    /// the mark at its next safe point.
-    fn wake_deferred(&self) {
-        for &slot in &self.slots[..self.len] {
-            sched::defer_wake(slot);
-        }
-    }
-}
-
-fn waiter_add(waiters: &mut [u32; MAX_WAITERS], slot: u32) -> bool {
-    let tag = slot.wrapping_add(1);
-    if tag == 0 {
-        return false;
-    }
-    for w in waiters.iter() {
-        if *w == tag {
-            return true;
-        }
-    }
-    for w in waiters.iter_mut() {
-        if *w == 0 {
-            *w = tag;
-            return true;
-        }
-    }
-    false
-}
-
-fn waiter_remove(waiters: &mut [u32; MAX_WAITERS], slot: u32) {
-    let tag = slot.wrapping_add(1);
-    for w in waiters.iter_mut() {
-        if *w == tag {
-            *w = 0;
-            return;
-        }
-    }
-}
-
-fn take_waiters(waiters: &mut [u32; MAX_WAITERS], out: &mut WakeList) {
-    for w in waiters.iter_mut() {
-        if *w != 0 {
-            out.push(*w - 1);
-            *w = 0;
-        }
     }
 }
 
@@ -202,37 +113,42 @@ pub fn open_write(id: u16) {
 }
 
 fn close_common(id: u16, read: bool) {
-    let mut wakes = WakeList::new();
-    {
-        let _g = PIPE_LOCK.lock();
-        if let Some(p) = get_mut(id) {
-            if read {
-                p.readers = p.readers.saturating_sub(1);
-                if p.readers == 0 {
-                    // Writers now see EPIPE/SIGPIPE, including ones already
-                    // asleep on a full ring.
-                    take_waiters(&mut p.write_waiters, &mut wakes);
+    let mut first = true;
+    let mut destroy = false;
+    loop {
+        let mut wakes = WakeList::new();
+        let mut more;
+        {
+            let _g = PIPE_LOCK.lock();
+            let Some(p) = get_mut(id) else { return };
+            if first {
+                if read {
+                    p.readers = p.readers.saturating_sub(1);
+                } else {
+                    p.writers = p.writers.saturating_sub(1);
                 }
-            } else {
-                p.writers = p.writers.saturating_sub(1);
-                if p.writers == 0 {
-                    // Readers now see EOF, including ones already asleep on
-                    // an empty ring.
-                    take_waiters(&mut p.read_waiters, &mut wakes);
-                }
+                // The last reader makes every writer see EPIPE and the last
+                // writer makes every reader see EOF; destroying the pipe
+                // wakes both.  Waking both queues on any close is harmless
+                // (the woken task re-tests readiness) and avoids three
+                // conditional drain paths.
+                destroy = p.readers == 0 && p.writers == 0;
+                first = false;
             }
-            if p.readers == 0 && p.writers == 0 {
-                // Destroying the pipe wakes both sides: nobody can make
-                // progress afterwards.
-                take_waiters(&mut p.read_waiters, &mut wakes);
-                take_waiters(&mut p.write_waiters, &mut wakes);
+            p.read_waiters.drain_into(&mut wakes);
+            p.write_waiters.drain_into(&mut wakes);
+            more = !p.read_waiters.is_empty() || !p.write_waiters.is_empty();
+            if !more && destroy {
                 unsafe {
                     PIPES[id as usize] = None;
                 }
             }
         }
+        wakes.wake_deferred();
+        if !more {
+            break;
+        }
     }
-    wakes.wake_deferred();
 }
 
 pub fn close_read(id: u16) {
@@ -290,7 +206,11 @@ pub fn write(id: u16, data: &[u8]) -> usize {
         let Some(p) = get_mut(id) else { return 0 };
         n = ring_write(p, data);
         if n > 0 {
-            take_waiters(&mut p.read_waiters, &mut wakes);
+            // A queued reader consumes the data; any number of additional
+            // readers merely re-test and block again.  One batch is enough
+            // per write (see `WAKE_CHUNK`); a >32-reader burst is drained by
+            // later writes or the 60 s deadline.
+            p.read_waiters.drain_into(&mut wakes);
         }
     }
     wakes.wake_now();
@@ -310,7 +230,7 @@ pub fn read(id: u16, out: &mut [u8]) -> Option<usize> {
         let n = ring_read(p, out);
         ret = Some(n);
         if n > 0 {
-            take_waiters(&mut p.write_waiters, &mut wakes);
+            p.write_waiters.drain_into(&mut wakes);
         }
     }
     wakes.wake_now();
@@ -357,9 +277,9 @@ pub fn has_readers(id: u16) -> bool {
 /// as its timeout, so the caller only has to call `schedule()`.
 ///
 /// `WAIT_READY` means the condition is already satisfied (data, space, EOF or
-/// EPIPE) and the caller must retry without sleeping.  `WAIT_NOROOM` means the
-/// bounded queue is full; the caller must use a timed retry, never sleep
-/// untracked.
+/// EPIPE) and the caller must retry without sleeping.  `WAIT_NOROOM` is
+/// retained for source compatibility but is never returned: the intrusive
+/// queue has no fixed bound.
 pub fn prepare_wait(id: u16, read: bool, slot: u32, deadline: u64) -> u8 {
     let _g = PIPE_LOCK.lock();
     let Some(p) = get_mut(id) else {
@@ -379,7 +299,7 @@ pub fn prepare_wait(id: u16, read: bool, slot: u32, deadline: u64) -> u8 {
     } else {
         &mut p.write_waiters
     };
-    if !waiter_add(waiters, slot) {
+    if !waiters.enqueue(Waiter::new(slot)) {
         return WAIT_NOROOM;
     }
     // Publish the sleeping state while the pipe lock is still held.  A waker
@@ -390,14 +310,15 @@ pub fn prepare_wait(id: u16, read: bool, slot: u32, deadline: u64) -> u8 {
 }
 
 /// Remove a waiter that timed out or was woken by a signal.  A normal data
-/// wake already removed the entry; this is a no-op then.
+/// wake already removed the entry (and freed its pinned node); this is a no-op
+/// then.
 pub fn cancel_wait(id: u16, read: bool, slot: u32) {
     let _g = PIPE_LOCK.lock();
     if let Some(p) = get_mut(id) {
         if read {
-            waiter_remove(&mut p.read_waiters, slot);
+            p.read_waiters.remove_slot(slot);
         } else {
-            waiter_remove(&mut p.write_waiters, slot);
+            p.write_waiters.remove_slot(slot);
         }
     }
 }
@@ -419,10 +340,9 @@ pub struct Watch {
 /// under `PIPE_LOCK`, which the writer/reader/close paths also take before
 /// collecting waiters: a wakeup cannot be lost between the test and the sleep.
 ///
-/// Returns `WAIT_READY` when any watch is already satisfied, `WAIT_SLEEPING`
-/// when the caller must call `schedule()` and then `cancel_wait` each id, and
-/// `WAIT_NOROOM` when a bounded waiter array is full (the caller must fall
-/// back to a timed retry, never sleep untracked).
+/// Returns `WAIT_READY` when any watch is already satisfied and `WAIT_SLEEPING`
+/// when the caller must call `schedule()` and then `cancel_wait` each id.
+/// `WAIT_NOROOM` is never returned (the queue is unbounded).
 pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
     let _g = PIPE_LOCK.lock();
     for w in watches {
@@ -443,9 +363,9 @@ pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
             for prev in &watches[..added] {
                 let Some(q) = get_mut(prev.id) else { continue };
                 if prev.read {
-                    waiter_remove(&mut q.read_waiters, slot);
+                    q.read_waiters.remove_slot(slot);
                 } else {
-                    waiter_remove(&mut q.write_waiters, slot);
+                    q.write_waiters.remove_slot(slot);
                 }
             }
             return WAIT_READY;
@@ -455,13 +375,13 @@ pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
         } else {
             &mut p.write_waiters
         };
-        if !waiter_add(list, slot) {
+        if !list.enqueue(Waiter::new(slot)) {
             for prev in &watches[..added] {
                 let Some(q) = get_mut(prev.id) else { continue };
                 if prev.read {
-                    waiter_remove(&mut q.read_waiters, slot);
+                    q.read_waiters.remove_slot(slot);
                 } else {
-                    waiter_remove(&mut q.write_waiters, slot);
+                    q.write_waiters.remove_slot(slot);
                 }
             }
             return WAIT_NOROOM;
@@ -474,15 +394,22 @@ pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
 }
 
 /// Drop every waiter registration owned by a task that is exiting.  Called on
-/// every teardown path next to `linux::futex_forget_task`.
+/// every teardown path next to `linux::futex_forget_task`.  This one hook also
+/// covers PTY and AF_UNIX queues so the scheduler's many teardown sites do not
+/// each need three calls; the lock order is PIPE -> PTY -> SOCK, the same
+/// order the epoll arm path uses.
 pub fn forget_task(slot: u32) {
-    let _g = PIPE_LOCK.lock();
-    for i in 0..MAX_PIPES {
-        if let Some(p) = get_mut(i as u16) {
-            waiter_remove(&mut p.read_waiters, slot);
-            waiter_remove(&mut p.write_waiters, slot);
+    {
+        let _g = PIPE_LOCK.lock();
+        for i in 0..MAX_PIPES {
+            if let Some(p) = get_mut(i as u16) {
+                p.read_waiters.remove_slot(slot);
+                p.write_waiters.remove_slot(slot);
+            }
         }
     }
+    crate::pty::forget_task(slot);
+    crate::unix_socket::forget_task(slot);
 }
 
 /// (blocked readers, blocked writers) across live pipes; diagnostics only.
@@ -492,8 +419,8 @@ pub fn waiter_stats() -> (usize, usize) {
     let mut w = 0;
     for i in 0..MAX_PIPES {
         if let Some(p) = get_mut(i as u16) {
-            r += p.read_waiters.iter().filter(|&&x| x != 0).count();
-            w += p.write_waiters.iter().filter(|&&x| x != 0).count();
+            r += p.read_waiters.len();
+            w += p.write_waiters.len();
         }
     }
     (r, w)

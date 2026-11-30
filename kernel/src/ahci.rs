@@ -13,7 +13,7 @@ use crate::pmm;
 use crate::sync::{IrqSpinLock, SpinLock};
 use crate::vmm;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicU32, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU8, AtomicU64, Ordering};
 
 /// Allocate a zeroed DMA page usable by this controller.  A CAP.S64=0 HBA
 /// cannot address physical memory above 4 GiB; refuse rather than program a
@@ -1107,7 +1107,11 @@ pub fn init() {
 
     let _g = AHCI_LOCK.lock();
     unsafe {
-        *core::ptr::addr_of_mut!(AHCI) = Some(ctrl);
+        let slot = &mut *core::ptr::addr_of_mut!(AHCI);
+        *slot = Some(ctrl);
+        if let Some(c) = slot.as_ref() {
+            AHCI_PTR.store(c as *const Controller as *mut Controller, Ordering::Release);
+        }
     }
 }
 
@@ -1251,12 +1255,22 @@ fn find_controller() -> Option<PciDevice> {
 
 static AHCI_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut AHCI: Option<Controller> = None;
+/// Published once after `init`; `Controller` is immutable from then on and
+/// lives in `.bss`, so callers can borrow it without copying 4,352 bytes
+/// onto their stack (the old `snapshot() -> Option<Controller>` did that in
+/// every block read, and two overlapping copies made
+/// `read_port_sectors` an 8,392-byte frame).
+static AHCI_PTR: AtomicPtr<Controller> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Copy the controller state out under the lock.  Ports are immutable after
-/// `init`, so long DMA commands run without interrupts disabled.
-fn snapshot() -> Option<Controller> {
-    let _g = AHCI_LOCK.lock();
-    unsafe { (*core::ptr::addr_of!(AHCI)).as_ref().copied() }
+/// Borrow the controller.  The pointer is published with Release after the
+/// one-time initialisation and never changes, so an Acquire load is enough.
+fn snapshot() -> Option<&'static Controller> {
+    let p = AHCI_PTR.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p })
+    }
 }
 
 pub fn present() -> bool {

@@ -1,0 +1,353 @@
+diff --git a/src/Compositor.cpp b/src/Compositor.cpp
+index 4940859..b5b7463 100644
+--- a/src/Compositor.cpp
++++ b/src/Compositor.cpp
+@@ -237,9 +237,11 @@ void CCompositor::initServer(std::string socketName, int socketFd) {
+     option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_HEADLESS;
+     option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_MANDATORY;
+     implementations.emplace_back(option);
+-    option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_DRM;
+-    option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_IF_AVAILABLE;
+-    implementations.emplace_back(option);
++    if (!getenv("HYPRLAND_FORCE_WAYLAND_BACKEND")) {
++        option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_DRM;
++        option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_IF_AVAILABLE;
++        implementations.emplace_back(option);
++    }
+     option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_WAYLAND;
+     option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_FALLBACK;
+     implementations.emplace_back(option);
+@@ -267,6 +269,13 @@ void CCompositor::initServer(std::string socketName, int socketFd) {
+     m_bInitialized = true;
+ 
+     m_iDRMFD = m_pAqBackend->drmFD();
++    if (m_iDRMFD < 0) {
++        // The nested backend has no DRM fd.  Use the virtio-gpu render node
++        // for EGL when it exists; otherwise OpenGL falls back to surfaceless.
++        const char* node = getenv("HYPRLAND_DRM_RENDER_NODE");
++        m_iDRMFD = open(node ? node : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++        Debug::log(LOG, "Nested Aquamarine backend: no parent DRM fd; opened render node {} -> {}", node ? node : "/dev/dri/renderD128", m_iDRMFD);
++    }
+     Debug::log(LOG, "Running on DRMFD: {}", m_iDRMFD);
+ 
+     if (!socketName.empty() && socketFd != -1) {
+diff --git a/src/debug/HyprCtl.cpp b/src/debug/HyprCtl.cpp
+index d91a1ce..12c9a28 100644
+--- a/src/debug/HyprCtl.cpp
++++ b/src/debug/HyprCtl.cpp
+@@ -1827,7 +1827,18 @@ void CHyprCtl::startHyprCtlSocket() {
+ 
+     m_socketPath = g_pCompositor->m_szInstancePath + "/.socket.sock";
+ 
+-    strcpy(SERVERADDRESS.sun_path, m_socketPath.c_str());
++    // FerrumOS session runtime dirs can make the instance path longer than
++    // sockaddr_un.sun_path (108).  The upstream strcpy() then overflows the
++    // stack, which _FORTIFY_SOURCE turns into an abort; skip the optional IPC
++    // socket instead and keep the compositor running.
++    if (m_socketPath.size() >= sizeof(SERVERADDRESS.sun_path)) {
++        Debug::log(ERR, "Hyprland socket path is too long ({}). IPC will not work.", m_socketPath.length());
++        close(m_iSocketFD);
++        m_iSocketFD = -1;
++        return;
++    }
++
++    strncpy(SERVERADDRESS.sun_path, m_socketPath.c_str(), sizeof(SERVERADDRESS.sun_path) - 1);
+ 
+     if (bind(m_iSocketFD, (sockaddr*)&SERVERADDRESS, SUN_LEN(&SERVERADDRESS)) < 0) {
+         Debug::log(ERR, "Couldn't start the Hyprland Socket. (2) IPC will not work.");
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index c355f4f..7373af7 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -22,6 +22,16 @@ inline void loadGLProc(void* pProc, const char* name) {
+     *(void**)pProc = proc;
+ }
+ 
++// Optional EGL entry points: Mesa softpipe on the FerrumOS Linux ABI exposes
++// no dmabuf/native-fence extensions.  The renderer falls back to CPU readback.
++inline bool loadGLProcOptional(void* pProc, const char* name) {
++    void* proc = (void*)eglGetProcAddress(name);
++    if (proc == NULL)
++        return false;
++    *(void**)pProc = proc;
++    return true;
++}
++
+ static enum LogLevel eglLogToLevel(EGLint type) {
+     switch (type) {
+         case EGL_DEBUG_MSG_CRITICAL_KHR: return CRIT;
+@@ -92,7 +102,7 @@ static int openRenderNode(int drmFd) {
+     return renderFD;
+ }
+ 
+-void CHyprOpenGLImpl::initEGL(bool gbm) {
++void CHyprOpenGLImpl::initEGL(bool gbm, bool surfaceless) {
+     std::vector<EGLint> attrs;
+     if (m_sExts.KHR_display_reference) {
+         attrs.push_back(EGL_TRACK_REFERENCES_KHR);
+@@ -101,7 +111,14 @@ void CHyprOpenGLImpl::initEGL(bool gbm) {
+ 
+     attrs.push_back(EGL_NONE);
+ 
+-    m_pEglDisplay = m_sProc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_pGbmDevice : m_pEglDevice, attrs.data());
++    if (surfaceless) {
++        // EGL_PLATFORM_SURFACELESS_MESA: offscreen rendering without a DRM fd.
++        if (m_sProc.eglGetPlatformDisplayEXT)
++            m_pEglDisplay = m_sProc.eglGetPlatformDisplayEXT((EGLenum)0x31DD, EGL_DEFAULT_DISPLAY, attrs.data());
++        else
++            m_pEglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    } else
++        m_pEglDisplay = m_sProc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_pGbmDevice : m_pEglDevice, attrs.data());
+     if (m_pEglDisplay == EGL_NO_DISPLAY)
+         RASSERT(false, "EGL: failed to create a platform display");
+ 
+@@ -111,7 +128,8 @@ void CHyprOpenGLImpl::initEGL(bool gbm) {
+     if (eglInitialize(m_pEglDisplay, &major, &minor) == EGL_FALSE)
+         RASSERT(false, "EGL: failed to initialize a platform display");
+ 
+-    const std::string EGLEXTENSIONS = (const char*)eglQueryString(m_pEglDisplay, EGL_EXTENSIONS);
++    const char* eglextsPtr = eglQueryString(m_pEglDisplay, EGL_EXTENSIONS);
++    const std::string EGLEXTENSIONS = eglextsPtr ? eglextsPtr : "";
+ 
+     m_sExts.IMG_context_priority               = EGLEXTENSIONS.contains("IMG_context_priority");
+     m_sExts.EXT_create_context_robustness      = EGLEXTENSIONS.contains("EXT_create_context_robustness");
+@@ -231,7 +249,8 @@ EGLDeviceEXT CHyprOpenGLImpl::eglDeviceFromDRMFD(int drmFD) {
+ }
+ 
+ CHyprOpenGLImpl::CHyprOpenGLImpl() {
+-    const std::string EGLEXTENSIONS = (const char*)eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
++    const char* clientExts = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
++    const std::string EGLEXTENSIONS = clientExts ? clientExts : "";
+ 
+     Debug::log(LOG, "Supported EGL extensions: ({}) {}", std::count(EGLEXTENSIONS.begin(), EGLEXTENSIONS.end(), ' '), EGLEXTENSIONS);
+ 
+@@ -239,22 +258,18 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() {
+ 
+     m_sExts.KHR_display_reference = EGLEXTENSIONS.contains("KHR_display_reference");
+ 
+-    loadGLProc(&m_sProc.glEGLImageTargetRenderbufferStorageOES, "glEGLImageTargetRenderbufferStorageOES");
+-    loadGLProc(&m_sProc.eglCreateImageKHR, "eglCreateImageKHR");
+-    loadGLProc(&m_sProc.eglDestroyImageKHR, "eglDestroyImageKHR");
+-    loadGLProc(&m_sProc.eglQueryDmaBufFormatsEXT, "eglQueryDmaBufFormatsEXT");
+-    loadGLProc(&m_sProc.eglQueryDmaBufModifiersEXT, "eglQueryDmaBufModifiersEXT");
+-    loadGLProc(&m_sProc.glEGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES");
+-    loadGLProc(&m_sProc.eglDebugMessageControlKHR, "eglDebugMessageControlKHR");
+-    loadGLProc(&m_sProc.eglGetPlatformDisplayEXT, "eglGetPlatformDisplayEXT");
+-    loadGLProc(&m_sProc.eglCreateSyncKHR, "eglCreateSyncKHR");
+-    loadGLProc(&m_sProc.eglDestroySyncKHR, "eglDestroySyncKHR");
+-    loadGLProc(&m_sProc.eglDupNativeFenceFDANDROID, "eglDupNativeFenceFDANDROID");
+-    loadGLProc(&m_sProc.eglWaitSyncKHR, "eglWaitSyncKHR");
+-
+-    RASSERT(m_sProc.eglCreateSyncKHR, "Display driver doesn't support eglCreateSyncKHR");
+-    RASSERT(m_sProc.eglDupNativeFenceFDANDROID, "Display driver doesn't support eglDupNativeFenceFDANDROID");
+-    RASSERT(m_sProc.eglWaitSyncKHR, "Display driver doesn't support eglWaitSyncKHR");
++    loadGLProcOptional(&m_sProc.glEGLImageTargetRenderbufferStorageOES, "glEGLImageTargetRenderbufferStorageOES");
++    loadGLProcOptional(&m_sProc.eglCreateImageKHR, "eglCreateImageKHR");
++    loadGLProcOptional(&m_sProc.eglDestroyImageKHR, "eglDestroyImageKHR");
++    loadGLProcOptional(&m_sProc.eglQueryDmaBufFormatsEXT, "eglQueryDmaBufFormatsEXT");
++    loadGLProcOptional(&m_sProc.eglQueryDmaBufModifiersEXT, "eglQueryDmaBufModifiersEXT");
++    loadGLProcOptional(&m_sProc.glEGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES");
++    loadGLProcOptional(&m_sProc.eglDebugMessageControlKHR, "eglDebugMessageControlKHR");
++    loadGLProcOptional(&m_sProc.eglGetPlatformDisplayEXT, "eglGetPlatformDisplayEXT");
++    loadGLProcOptional(&m_sProc.eglCreateSyncKHR, "eglCreateSyncKHR");
++    loadGLProcOptional(&m_sProc.eglDestroySyncKHR, "eglDestroySyncKHR");
++    loadGLProcOptional(&m_sProc.eglDupNativeFenceFDANDROID, "eglDupNativeFenceFDANDROID");
++    loadGLProcOptional(&m_sProc.eglWaitSyncKHR, "eglWaitSyncKHR");
+ 
+     if (EGLEXTENSIONS.contains("EGL_EXT_device_base") || EGLEXTENSIONS.contains("EGL_EXT_device_enumeration"))
+         loadGLProc(&m_sProc.eglQueryDevicesEXT, "eglQueryDevicesEXT");
+@@ -275,7 +290,7 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() {
+     RASSERT(eglBindAPI(EGL_OPENGL_ES_API) != EGL_FALSE, "Couldn't bind to EGL's opengl ES API. This means your gpu driver f'd up. This is not a hyprland issue.");
+ 
+     bool success = false;
+-    if (EGLEXTENSIONS.contains("EXT_platform_device") || !m_sProc.eglQueryDevicesEXT || !m_sProc.eglQueryDeviceStringEXT) {
++    if (m_iDRMFD >= 0 && (EGLEXTENSIONS.contains("EXT_platform_device") || (m_sProc.eglQueryDevicesEXT && m_sProc.eglQueryDeviceStringEXT))) {
+         m_pEglDevice = eglDeviceFromDRMFD(m_iDRMFD);
+ 
+         if (m_pEglDevice != EGL_NO_DEVICE_EXT) {
+@@ -284,23 +299,25 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() {
+         }
+     }
+ 
+-    if (!success) {
+-        Debug::log(WARN, "EGL: EXT_platform_device or EGL_EXT_device_query not supported, using gbm");
++    if (!success && m_iDRMFD >= 0) {
++        Debug::log(WARN, "EGL: device platform unavailable, trying gbm");
+         if (EGLEXTENSIONS.contains("KHR_platform_gbm")) {
+-            success  = true;
+             m_iGBMFD = openRenderNode(m_iDRMFD);
+-            if (m_iGBMFD < 0)
+-                RASSERT(false, "Couldn't open a gbm fd");
+-
+-            m_pGbmDevice = gbm_create_device(m_iGBMFD);
+-            if (!m_pGbmDevice)
+-                RASSERT(false, "Couldn't open a gbm device");
+-
+-            initEGL(true);
++            m_pGbmDevice = m_iGBMFD >= 0 ? gbm_create_device(m_iGBMFD) : nullptr;
++            if (m_pGbmDevice) {
++                success = true;
++                initEGL(true);
++            }
+         }
+     }
+ 
+-    RASSERT(success, "EGL does not support KHR_platform_gbm or EXT_platform_device, this is an issue with your gpu driver.");
++    if (!success) {
++        Debug::log(WARN, "EGL: falling back to the surfaceless platform for offscreen rendering");
++        success = true;
++        initEGL(false, true);
++    }
++
++    RASSERT(success, "EGL has no usable platform (device, gbm or surfaceless), this is an issue with your gpu driver.");
+ 
+     auto* const EXTENSIONS = (const char*)glGetString(GL_EXTENSIONS);
+     RASSERT(EXTENSIONS, "Couldn't retrieve openGL extensions!");
+@@ -492,6 +509,11 @@ void CHyprOpenGLImpl::initDRMFormats() {
+ }
+ 
+ EGLImageKHR CHyprOpenGLImpl::createEGLImage(const Aquamarine::SDMABUFAttrs& attrs) {
++    if (!m_sProc.eglCreateImageKHR) {
++        Debug::log(ERR, "createEGLImage: EGL has no eglCreateImageKHR");
++        return EGL_NO_IMAGE_KHR;
++    }
++
+     std::vector<uint32_t> attribs;
+ 
+     attribs.push_back(EGL_WIDTH);
+@@ -2865,6 +2887,9 @@ std::vector<SDRMFormat> CHyprOpenGLImpl::getDRMFormats() {
+ }
+ 
+ SP<CEGLSync> CHyprOpenGLImpl::createEGLSync(int fenceFD) {
++    if (!m_sProc.eglCreateSyncKHR || !m_sProc.eglDupNativeFenceFDANDROID)
++        return nullptr;
++
+     std::vector<EGLint> attribs;
+     int                 dupFd = -1;
+     if (fenceFD > 0) {
+@@ -3004,6 +3029,8 @@ bool CEGLSync::wait() {
+     if (sync == EGL_NO_SYNC_KHR)
+         return false;
+ 
++    if (!g_pHyprOpenGL->m_sProc.eglWaitSyncKHR)
++        return false;
+     if (g_pHyprOpenGL->m_sProc.eglWaitSyncKHR(g_pHyprOpenGL->m_pEglDisplay, sync, 0) != EGL_TRUE) {
+         Debug::log(ERR, "eglWaitSyncKHR failed");
+         return false;
+diff --git a/src/render/OpenGL.hpp b/src/render/OpenGL.hpp
+index f405cb7..c8973ce 100644
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -285,7 +285,7 @@ class CHyprOpenGLImpl {
+     void                    createBGTextureForMonitor(CMonitor*);
+     void                    initShaders();
+     void                    initDRMFormats();
+-    void                    initEGL(bool gbm);
++    void                    initEGL(bool gbm, bool surfaceless = false);
+     EGLDeviceEXT            eglDeviceFromDRMFD(int drmFD);
+     void                    createBackgroundTexture(const std::string& path);
+ 
+diff --git a/src/render/Renderbuffer.cpp b/src/render/Renderbuffer.cpp
+index 58ed88d..2eecf76 100644
+--- a/src/render/Renderbuffer.cpp
++++ b/src/render/Renderbuffer.cpp
+@@ -13,16 +13,39 @@ CRenderbuffer::~CRenderbuffer() {
+ 
+     g_pHyprRenderer->makeEGLCurrent();
+ 
++    if (m_bSoftware) {
++        m_sFramebuffer.release();
++        return;
++    }
++
+     unbind();
+     m_sFramebuffer.release();
+     glDeleteRenderbuffers(1, &m_iRBO);
+ 
+-    g_pHyprOpenGL->m_sProc.eglDestroyImageKHR(g_pHyprOpenGL->m_pEglDisplay, m_iImage);
++    if (g_pHyprOpenGL->m_sProc.eglDestroyImageKHR && m_iImage)
++        g_pHyprOpenGL->m_sProc.eglDestroyImageKHR(g_pHyprOpenGL->m_pEglDisplay, m_iImage);
+ }
+ 
+ CRenderbuffer::CRenderbuffer(SP<Aquamarine::IBuffer> buffer, uint32_t format) : m_pHLBuffer(buffer), m_uDrmFormat(format) {
+     auto dma = buffer->dmabuf();
+ 
++    if (!dma.success && buffer->shm().success) {
++        // FerrumOS's native compositor advertises wl_shm only.  Render into
++        // an ordinary GL texture/FBO, then read the pixels back into the
++        // wl_shm mapping in unbind().  Software presentation, not dmabuf.
++        m_bSoftware = true;
++        if (!m_sFramebuffer.alloc((int)buffer->size.x, (int)buffer->size.y, format)) {
++            Debug::log(ERR, "rb: software framebuffer allocation failed");
++            return;
++        }
++        m_sFramebuffer.m_vSize = buffer->size;
++        m_vReadback.resize((size_t)buffer->size.x * (size_t)buffer->size.y * 4);
++
++        listeners.destroyBuffer = buffer->events.destroy.registerListener([this](std::any d) { g_pHyprRenderer->onRenderbufferDestroy(this); });
++        m_bGood = true;
++        return;
++    }
++
+     m_iImage = g_pHyprOpenGL->createEGLImage(dma);
+     if (m_iImage == EGL_NO_IMAGE_KHR) {
+         Debug::log(ERR, "rb: createEGLImage failed");
+@@ -56,6 +79,10 @@ bool CRenderbuffer::good() {
+ }
+ 
+ void CRenderbuffer::bind() {
++    if (m_bSoftware) {
++        m_sFramebuffer.bind();
++        return;
++    }
+     glBindRenderbuffer(GL_RENDERBUFFER, m_iRBO);
+     bindFB();
+ }
+@@ -65,6 +92,34 @@ void CRenderbuffer::bindFB() {
+ }
+ 
+ void CRenderbuffer::unbind() {
++    if (m_bSoftware) {
++        auto buffer = m_pHLBuffer.lock();
++        if (buffer && !m_vReadback.empty()) {
++            const auto SIZE = buffer->size;
++            auto       shm  = buffer->shm();
++            auto [pixels, fmt, len] = buffer->beginDataPtr(0);
++            if (pixels) {
++                glBindFramebuffer(GL_FRAMEBUFFER, m_sFramebuffer.m_iFb);
++                glPixelStorei(GL_PACK_ALIGNMENT, 4);
++                glReadPixels(0, 0, (GLsizei)SIZE.x, (GLsizei)SIZE.y, GL_RGBA, GL_UNSIGNED_BYTE, m_vReadback.data());
++
++                const size_t STRIDE = shm.success ? (size_t)shm.stride : (size_t)SIZE.x * 4;
++                for (int y = 0; y < (int)SIZE.y; ++y) {
++                    const uint8_t* src = m_vReadback.data() + (size_t)y * (size_t)SIZE.x * 4;
++                    uint8_t*       dst = pixels + (size_t)y * STRIDE;
++                    for (int x = 0; x < (int)SIZE.x; ++x) {
++                        dst[x * 4 + 0] = src[x * 4 + 2];
++                        dst[x * 4 + 1] = src[x * 4 + 1];
++                        dst[x * 4 + 2] = src[x * 4 + 0];
++                        dst[x * 4 + 3] = 0xff;
++                    }
++                }
++            }
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        return;
++    }
++
+     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+ #ifndef GLES2
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+diff --git a/src/render/Renderbuffer.hpp b/src/render/Renderbuffer.hpp
+index e6bfa90..3af2701 100644
+--- a/src/render/Renderbuffer.hpp
++++ b/src/render/Renderbuffer.hpp
+@@ -28,6 +28,8 @@ class CRenderbuffer {
+     CFramebuffer m_sFramebuffer;
+     uint32_t     m_uDrmFormat = 0;
+     bool         m_bGood      = false;
++    bool         m_bSoftware  = false;
++    std::vector<uint8_t> m_vReadback;
+ 
+     struct {
+         CHyprSignalListener destroyBuffer;

@@ -4,7 +4,7 @@
 // documented in docs/USERLAND.md.  This program uses only the native syscall ABI
 // (open/read/write/mkdir/unlink/rename/stat/readlink/chmod) and never loads
 // an entire package into memory: payload bytes are checked and copied in
-// 4 KiB chunks.
+// 64 KiB chunks.
 #![no_std]
 #![no_main]
 
@@ -838,7 +838,10 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        let mut buf = [0u8; 4096];
+        // FFS2 commits one COW metadata transaction per write.  64 KiB
+        // staging chunks keep a 21 MiB runtime package at ~330 commits
+        // instead of ~5,200, and stay inside the 2 MiB user stack.
+        let mut buf = [0u8; 64 * 1024];
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {

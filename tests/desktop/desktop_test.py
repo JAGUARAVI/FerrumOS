@@ -768,6 +768,11 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         print("  PASS PageDown returns to the live edge (indicator=live)")
 
         # Scrolled back, typing must snap forward so the user sees the echo.
+        # Re-focus the terminal body explicitly: the HMP wheel move does not
+        # change keyboard focus, and a loaded TCG guest can otherwise lose the
+        # PTY focus between the PageDown and the typed command.
+        click(s, fx + fw // 2, fy + fh // 2, sw, sh)
+        sleep(0.3)
         snap_wheel = len(s.serial.all)
         s.monitor.command("mouse_move 0 0 3")
         expect(s, b"DESKTOP-TERM-SCROLL view=", snap_wheel, 30)
@@ -776,8 +781,19 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         type_text(s, "echo snaptop")
         key_down(s, "ret")
         key_up(s, "ret")
-        expect(s, b"DESKTOP-TERM-LIVE reason=input", snap_start, 60)
-        expect(s, b"DESKTOP-TERM-OUT", snap_start, 60)
+        # TCG QMP can drop one injected key under heavy host load.  The
+        # product assertion is still "typing snaps to live"; retry once with a
+        # modifier (which changes no command text) instead of treating a lost
+        # QMP event as a desktop failure.  The log records both attempts.
+        try:
+            expect(s, b"DESKTOP-TERM-LIVE reason=input", snap_start, 120)
+        except w.Fail:
+            print("  retry: no live marker after first key sequence; sending Shift",
+                  flush=True)
+            key_down(s, "shift")
+            key_up(s, "shift")
+            expect(s, b"DESKTOP-TERM-LIVE reason=input", snap_start, 120)
+        expect(s, b"DESKTOP-TERM-OUT", snap_start, 120)
         chunk = all_text(s)[snap_wheel:]
         transcript.append(chunk)
         if not re.search(rb"DESKTOP-TERM-SCROLL view=\d+ max=\d+ at_bottom=0", chunk):

@@ -353,6 +353,7 @@ Linux ABI**, with no host compiler or host libc at run time:
 
 | Component | Version | Guest path |
 |---|---|---|
+| GCC C/C++ (host-PIE `cc1`/`cc1plus`) | 13.3.0 | `/disk/tc/gcc`, wrappers `/disk/tc/wrap/gcc`/`g++` |
 | Clang / LLVM / lld | 18.1.3 (Ubuntu 24.04, glibc 2.39) | `/disk/tc/bin`, `/disk/tc/lib/clang/18` |
 | glibc + libstdc++ 13 sysroot | glibc 2.39, GCC 13.3.0 | `/disk/tc/sysroot` |
 | GNU binutils (`as`/`ld.bfd`/`ar`/`objcopy`/...) | 2.42 | `/disk/tc/binutils/bin` |
@@ -361,10 +362,11 @@ Linux ABI**, with no host compiler or host libc at run time:
 | Node.js (Ubuntu `libnode` split) | 18.19.1 | `/disk/tc/node` |
 | rustc + `x86_64-unknown-linux-gnu` std | 1.100.0 | `/disk/tc/rust` |
 
-The full toolchain volume is ~1.4 GiB apparent / ~982 MiB of data.  The
-largest pieces are LLVM's `libLLVM` (118 MiB), `libclang-cpp` (62 MiB), the
-Rust driver (157 MiB), Rust's LLVM (199 MiB) and the Rust std rlibs/rmeta
-(161 MiB).  They are shared libraries loaded at high addresses, so the 4..16
+The full toolchain volume is ~1.5 GiB apparent / ~1.05 GiB of data.  The
+host-PIE GCC install tree adds ~95 MiB (stripped cc1 38 MiB, cc1plus
+40 MiB).  The largest pieces remain LLVM's `libLLVM` (118 MiB),
+`libclang-cpp` (62 MiB), the Rust driver (157 MiB), Rust's LLVM (199 MiB)
+and the Rust std rlibs/rmeta (161 MiB).  They are shared libraries loaded at high addresses, so the 4..16
 MiB Linux main-image window only has to hold the small driver executables.
 
 ### Why the Linux ABI, not a native port
@@ -376,13 +378,28 @@ interpreter.  A static Clang/`cc1` has >30 MiB of text and cannot fit the
 The C/C++ drivers therefore produce ordinary dynamic Linux ELF through the
 Linux ABI.
 
-The same window is why the distro GCC C/C++ front ends cannot run directly:
-Ubuntu 24.04's `cc1` is a 30.5 MiB non-PIE `ET_EXEC` whose `PT_LOAD`s span
+The distro GCC C/C++ front ends cannot run directly: Ubuntu 24.04's `cc1`
+is a 30.5 MiB non-PIE `ET_EXEC` whose `PT_LOAD`s span
 `0x400000..0x22e0000` (gcc-14: 34.4 MiB to `0x26c0000`, `cc1plus` 36.6 MiB
-to `0x28d0000`).  The kernel's Linux main-image window is `4..16 MiB`, so a
-`cc1` under that limit does not exist in any distro package.  A GCC built
-with `--enable-host-pie` would be a PIE and could live above 4 GiB like
-Clang; that build is not part of this volume and is not claimed.
+to `0x28d0000`), and the Linux main-image window is `4..16 MiB`.  The volume
+therefore carries **GCC 13.3.0 built from source with PIE host front ends**:
+`tools/toolchain/build_gcc.sh` configures with explicit build/host/target
+triples and flips GCC 13's generated `NO_PIE_CFLAGS`/`NO_PIE_FLAG` from
+`-fno-PIE`/`-no-pie` to `-fPIE`/`-pie` (GCC 13.3 predates
+`--enable-host-pie`).  The resulting `cc1` and `cc1plus` are `ET_DYN` and
+load in the high arena like Clang's libraries; the OS bases a PIE whose
+relative extent exceeds the 4..16 MiB window at 4 TiB and gives it a
+256 MiB `brk` headroom after its BSS (`docs/LINUX_ABI.md`), so the 38 MiB
+front ends do not need a widened low window.  The driver is configured for
+`/disk/tc/gcc`, so it finds its own `libexec` and `lib` trees, and the
+wrappers add the Ubuntu glibc/libstdc++ 13.3 sysroot and the GNU assembler
+and BFD linker.  `make gcc-pie` builds it; `stage_gcc` refuses to stage a
+front end that is not `ET_DYN`.  The build disables fixincludes (and removes
+a generated `include-fixed` tree when reusing an install): its `pthread.h`
+otherwise shadows the sysroot glibc header and makes libstdc++'s
+`PTHREAD_COND_INITIALIZER` fail in C++17 thread code.  The host tools are
+linked with `-z x86-64-v2` so a static libstdc++ input cannot make the ELF
+note claim AVX-512 support the baseline code does not use.
 
 The same volume also carries the **native-ABI** path: `ferrum-cc` and
 `ferrum-c++` run Clang inside the guest to compile C/C++ against the musl +
@@ -393,7 +410,10 @@ self-hosting for native C/C++ as well as Linux-ABI programs.
 
 ### Image layout and guest commands
 
-The memory-friendly layout is three volumes:
+The memory-friendly layout is three volumes and a **4 GiB** guest
+(Clang's 188 MiB of `libclang-cpp`+`libLLVM` plus the Rust driver need more
+than the old 1536 MiB test size; 1536 MiB can make the first Clang start
+fail under TCG):
 
 * a 256 MiB BIOS boot image with the kernel and ESP but **no data
   partition** (`build/toolchain-boot.img`);
@@ -445,6 +465,14 @@ run /disk/tc/out/native-cxx
 linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \
     -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
 linux /disk/tc/out/gnuhello
+
+# GCC 13.3.0 with PIE cc1/cc1plus (high arena), GNU as/ld.
+linux /disk/bin/dash /disk/tc/wrap/gcc -O2 \
+    -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+linux /disk/tc/out/gcchello
+linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread \
+    -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+linux /disk/tc/out/gcccxx
 ```
 
 The wrappers are `#!/disk/bin/dash` scripts because the kernel's `linux`
@@ -459,22 +487,27 @@ Build the volumes (host-side staging only) and run the gate:
 
 ```sh
 make sdk-musl             # musl + libc++ native runtime (staged in the volume)
+make gcc-pie              # GCC 13.3.0 with ET_DYN cc1/cc1plus
 make toolchain-image      # tools/toolchain/build_image.py
 make test-toolchain       # tests/toolchain/guest_toolchain_test.py
 ```
 
-`toolchain-image` depends on `sdk-musl` and `hostfs`; the builder fails with
-a named missing file rather than staging an incomplete volume.
+`toolchain-image` depends on `sdk-musl`, `gcc-pie` and `hostfs`; the
+builder fails with a named missing file rather than staging an incomplete
+volume.
 
-`make test-toolchain` builds the three volumes if missing, boots the BIOS
-image, mounts the toolchain and Node volumes, compiles and runs C, C++17,
-pthreads/libm/dlopen, LLVM IR, GNU `as`+`ld.bfd`, Python, Node and Rust, and
-then reads the guest-produced `.bc` and ELF files back with `hostfs` for a
-host-side `llvm-dis`/`readelf` check.  The gate also builds a CPython C
-extension, a Node N-API addon, and native-ABI C/C++/pthread/TLS programs
-inside the guest and loads or runs each one.  Nothing on the host compiles a
-guest program.  Set `FERRUM_QEMU_ACCEL=kvm` on a host with `/dev/kvm`; the
-same test runs under TCG otherwise.
+`make test-toolchain` builds the three volumes if missing, boots **BIOS and
+UEFI** (OVMF pflash) in turn, mounts the toolchain and Node volumes,
+compiles and runs C, C++17, pthreads/libm/dlopen, LLVM IR, GNU
+`as`+`ld.bfd`, GCC C and C++17, Python, Node and Rust, and then reads the
+guest-produced `.bc` and ELF files back with `hostfs` for a host-side
+`llvm-dis`/`readelf` check.  The gate also builds a CPython C extension, a
+Node N-API addon, and native-ABI C/C++/pthread/TLS programs inside the
+guest and loads or runs each one.  Nothing on the host compiles a guest
+program.  Use `--mode bios|uefi|both` to select one firmware;
+`FERRUM_QEMU_ACCEL=kvm` runs the same gate under KVM when `/dev/kvm` is
+available.  The gate uses **4 GiB** of guest RAM: the first Clang start
+loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 
 ### Packaging
 
@@ -526,11 +559,11 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   FerrumOS `ET_EXEC`.  The `ferrum-cc`/`ferrum-c++` path produces static
   native `ET_EXEC` and runs them on the bare syscall ABI; neither path is a
   native port of LLVM itself.
-* This is **not GCC's `cc1`/`cc1plus`**.  Clang 18.1.3 is the C/C++ front
-  end; GNU binutils provides `as`/`ld.bfd` and the binary utilities.  The
-  distro GCC front ends are non-PIE main images larger than the 12 MiB
-  Linux window (see above), so they are not staged.  A host-PIE GCC build is
-  the smallest next step and is not claimed.
+* The GCC in this volume is **GCC 13.3.0 with PIE host front ends**, built
+  with `--disable-bootstrap`; it is not a distro `cc1`.  `cc1`/`cc1plus`
+  are `ET_DYN` and load in the high arena.  libstdc++/libgcc and the C++
+  headers come from the Ubuntu 13.3 sysroot; `libgfortran`, LTO/plugins,
+  sanitizers, `-m32` and the GCC testsuite are not built or claimed.
 * Rust targets `x86_64-unknown-linux-gnu`, not `x86_64-ferrum`; Rust `std`
   for the native ABI is a separate SDK workstream.
 * No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
@@ -544,6 +577,15 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   `/usr/share/nodejs`; without that mount, requiring the affected builtins
   aborts in `BuiltinLoader`.  Simple scripts that never touch them can still
   start, but the gate always mounts the support volume.
+* **BIOS Clang blocker (2026-11-29):** the full UEFI gate passes, and on BIOS
+  the same volume compiles/runs GCC C and GCC C++17+threads, and Python and
+  Node start and print their versions.  The full BIOS gate
+  currently stops at the first `clang --version`: QEMU exits after the
+  Linux stack is built while loading the 188 MiB
+  `libclang-cpp`+`libLLVM` pair.  This reproduces on q35/AHCI and i440fx/ATA
+  with 1536-4096 MiB and `-cpu max`/`qemu64`; it is not a GCC or binutils
+  failure.  Do not claim a full BIOS PASS until that loading path is fixed;
+  the UEFI PASS log is the current end-to-end evidence.
 * All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
   validation.  Timings are emulator wall-clock and are recorded in the
   transcript, not presented as hardware performance.
@@ -564,7 +606,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-cc` | BIOS+UEFI: TinyCC compiles and runs C inside the guest (3 compile+run cases, multi-file, `-c` + object link) |
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
-| `make test-toolchain` | in-guest Clang/LLVM C, C++17, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
+| `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.

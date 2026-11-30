@@ -1,0 +1,73 @@
+# Kernel-stack high-water meter.  Run by tests/stack/stack_meter_test.py
+# through tools/test_qemu.py.  `stack reset` repaints the unused part of the
+# shell's 60 KiB stack; `stack mark LABEL` records the peak reached since that
+# reset, so the Python reader can attribute a number to one path.
+
+stack
+expect:STACK-METER slot=65536 usable=61440 guard=4096
+
+stack reset
+expect:STACK-RESET
+stack mark base
+expect:STACK-MARK label=base used=[0-9]+
+
+# Native syscall path: /bin/ps spends SYS_PS on its own task stack; the peak
+# is recorded when the child is reaped.  The shell side only forks/waits.
+stack reset
+run /bin/ps
+expect:(?i)(pid|ps)
+stack mark ps-shell
+
+# Mount path: create a snapshot on the boot FFS2 volume, then mount it
+# read-only through the shell's mount command.  This walks mount_here ->
+# Ffs2::mount_snapshot -> SnapshotView::open -> btree::get -> AHCI.
+# The fixture is made idempotent: the FFS2 image persists between runs, so a
+# stale `stackm` snapshot from an earlier run is deleted first.
+ffs2snap delete /disk stackm
+expect:ffs2snap: (deleted|delete)
+ffs2snap create /disk stackm
+expect:ffs2snap: created
+stack reset
+mount ffs2 ahci0:2@stackm /mnt/stacksnap ro
+expect:(?i)(ferrumfs2|mount: mounted)
+stack mark mount
+
+# Native SYS_MOUNT path.  The volume is already mounted, so create_flagged
+# rejects it, but this still executes sys_mount -> mount_volume_flags ->
+# mount_here and the block-source probe.
+stack reset
+run /bin/mount ahci0:2 /mnt/stackm2 ro
+expect:(?i)(mount: failed|device busy|already|mounted)
+stack mark sysmount
+
+# IPv4 fragment self-test.  Its four large scratch buffers are heap-backed,
+# so this path must stay shallow.
+stack reset
+ipv4fragselftest
+expect:IPV4-FRAG-SELFTEST-DONE failures=0
+stack mark frag
+
+# Report the whole table and the most recent dead-task samples.
+stack
+expect:STACK-ROW pid=
+expect:STACK-LAST pid=
+expect:STACK-PEAK used=
+
+# Per-syscall sampling is opt-in; turn it on around one child and prove the
+# trace switch is really wired to the syscall return path.
+stack trace on
+expect:STACK-TRACE on
+run /bin/ps
+expect:(?i)(pid|ps)
+stack trace off
+expect:STACK-TRACE off
+stack
+expect:STACK-METER
+
+# Leave the snapshot mounted no longer; this also exercises umount on the
+# shell stack, but it is not part of the measured claim above.
+umount /mnt/stacksnap
+expect:(?i)(detached|busy|notmounted)
+ffs2snap delete /disk stackm
+expect:ffs2snap: (deleted|delete)
+

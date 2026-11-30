@@ -1,0 +1,1186 @@
+[4/7] BIOS stage1+stage2
+stage1: 512 bytes
+stage2: 7968 bytes
+[5/7] UEFI loader
+      boot/uefi/BOOTX64.EFI 19968 bytes
+[6/7] FAT32 ESP (64 MiB)
+      ESP: 2 files          11 644 608 bytes
+[5a/7] FerrumFS2 host tools
+   Compiling ffs2-core v0.1.0 (/tmp/ferrum-rust-research/ffs2/core)
+   Compiling ffs2-fsck v0.1.0 (/tmp/ferrum-rust-research/ffs2/fsck)
+   Compiling ffs2-mkfs v0.1.0 (/tmp/ferrum-rust-research/ffs2/mkfs)
+   Compiling ffs2-writer v0.1.0 (/tmp/ferrum-rust-research/ffs2/writer)
+   Compiling ffs2-crashdev v0.1.0 (/tmp/ferrum-rust-research/ffs2/crashdev)
+   Compiling ffs2-reader v0.1.0 (/tmp/ferrum-rust-research/ffs2/reader)
+    Finished `release` profile [optimized] target(s) in 46.48s
+[5a/7] auth seed generator
+warning: constant `MIN_M_KIB` is never used
+  --> tests/auth/../../user/auth/argon2.rs:34:11
+   |
+34 | pub const MIN_M_KIB: u32 = 8;
+   |           ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RECOMMENDED_M_KIB` is never used
+  --> tests/auth/../../user/auth/argon2.rs:44:11
+   |
+44 | pub const RECOMMENDED_M_KIB: u32 = 64 * 1024;
+   |           ^^^^^^^^^^^^^^^^^
+
+warning: constant `RECOMMENDED_T` is never used
+  --> tests/auth/../../user/auth/argon2.rs:45:11
+   |
+45 | pub const RECOMMENDED_T: u32 = 3;
+   |           ^^^^^^^^^^^^^
+
+warning: constant `RECOMMENDED_P` is never used
+  --> tests/auth/../../user/auth/argon2.rs:46:11
+   |
+46 | pub const RECOMMENDED_P: u32 = 1;
+   |           ^^^^^^^^^^^^^
+
+warning: function `eq` is never used
+  --> tests/auth/../../user/auth/ct.rs:19:8
+   |
+19 | pub fn eq(a: &[u8], b: &[u8]) -> bool {
+   |        ^^
+
+warning: constant `MAX_RULES` is never used
+  --> tests/auth/../../user/auth/pam.rs:27:11
+   |
+27 | pub const MAX_RULES: usize = 64;
+   |           ^^^^^^^^^
+
+warning: constant `MAX_ARGS` is never used
+  --> tests/auth/../../user/auth/pam.rs:28:11
+   |
+28 | pub const MAX_ARGS: usize = 4;
+   |           ^^^^^^^^
+
+warning: constant `MAX_LINE` is never used
+  --> tests/auth/../../user/auth/pam.rs:29:11
+   |
+29 | pub const MAX_LINE: usize = 512;
+   |           ^^^^^^^^
+
+warning: constant `MAX_ARG_KEY` is never used
+  --> tests/auth/../../user/auth/pam.rs:30:11
+   |
+30 | pub const MAX_ARG_KEY: usize = 32;
+   |           ^^^^^^^^^^^
+
+warning: constant `MAX_ARG_VALUE` is never used
+  --> tests/auth/../../user/auth/pam.rs:31:11
+   |
+31 | pub const MAX_ARG_VALUE: usize = 64;
+   |           ^^^^^^^^^^^^^
+
+warning: constant `SERVICES` is never used
+  --> tests/auth/../../user/auth/pam.rs:35:11
+   |
+35 | pub const SERVICES: [&str; 3] = ["login", "su", "passwd"];
+   |           ^^^^^^^^
+
+warning: constant `GUEST_AUTH_BLOCK` is never used
+  --> tests/auth/../../user/auth/pam.rs:39:11
+   |
+39 | pub const GUEST_AUTH_BLOCK: &str = "guest PAM stack execution blocked: this is a bounded parser/evaluator with host tests only; logi...
+   |           ^^^^^^^^^^^^^^^^
+
+warning: enum `PamType` is never used
+  --> tests/auth/../../user/auth/pam.rs:42:10
+   |
+42 | pub enum PamType {
+   |          ^^^^^^^
+
+warning: associated items `parse` and `name` are never used
+  --> tests/auth/../../user/auth/pam.rs:50:12
+   |
+49 | impl PamType {
+   | ------------ associated items in this implementation
+50 |     pub fn parse(s: &str) -> Option<Self> {
+   |            ^^^^^
+...
+60 |     pub fn name(self) -> &'static str {
+   |            ^^^^
+
+warning: enum `Control` is never used
+  --> tests/auth/../../user/auth/pam.rs:71:10
+   |
+71 | pub enum Control {
+   |          ^^^^^^^
+
+warning: associated items `parse` and `name` are never used
+  --> tests/auth/../../user/auth/pam.rs:79:12
+   |
+78 | impl Control {
+   | ------------ associated items in this implementation
+79 |     pub fn parse(s: &str) -> Option<Self> {
+   |            ^^^^^
+...
+89 |     pub fn name(self) -> &'static str {
+   |            ^^^^
+
+warning: enum `Module` is never used
+   --> tests/auth/../../user/auth/pam.rs:100:10
+    |
+100 | pub enum Module {
+    |          ^^^^^^
+
+warning: associated items `parse` and `name` are never used
+   --> tests/auth/../../user/auth/pam.rs:111:12
+    |
+110 | impl Module {
+    | ----------- associated items in this implementation
+111 |     pub fn parse(s: &str) -> Option<Self> {
+    |            ^^^^^
+...
+124 |     pub fn name(self) -> &'static str {
+    |            ^^^^
+
+warning: struct `Arg` is never constructed
+   --> tests/auth/../../user/auth/pam.rs:138:12
+    |
+138 | pub struct Arg<'a> {
+    |            ^^^
+
+warning: struct `Rule` is never constructed
+   --> tests/auth/../../user/auth/pam.rs:144:12
+    |
+144 | pub struct Rule<'a> {
+    |            ^^^^
+
+warning: associated items `placeholder`, `args`, and `arg` are never used
+   --> tests/auth/../../user/auth/pam.rs:155:18
+    |
+152 | impl<'a> Rule<'a> {
+    | ----------------- associated items in this implementation
+...
+155 |     pub const fn placeholder() -> Self {
+    |                  ^^^^^^^^^^^
+...
+165 |     pub fn args(&self) -> &[Option<Arg<'a>>] {
+    |            ^^^^
+...
+169 |     pub fn arg(&self, i: usize) -> Option<Arg<'a>> {
+    |            ^^^
+
+warning: enum `Error` is never used
+   --> tests/auth/../../user/auth/pam.rs:179:10
+    |
+179 | pub enum Error {
+    |          ^^^^^
+
+warning: function `parse` is never used
+   --> tests/auth/../../user/auth/pam.rs:199:8
+    |
+199 | pub fn parse<'a>(data: &'a [u8], out: &mut [Rule<'a>]) -> Result<usize, Error> {
+    |        ^^^^^
+
+warning: function `parse_arg` is never used
+   --> tests/auth/../../user/auth/pam.rs:252:4
+    |
+252 | fn parse_arg(token: &str) -> Result<Arg<'_>, Error> {
+    |    ^^^^^^^^^
+
+warning: function `validate_module_args` is never used
+   --> tests/auth/../../user/auth/pam.rs:279:4
+    |
+279 | fn validate_module_args(module: Module, args: &[Option<Arg<'_>>]) -> Result<(), Error> {
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `validate_module_arg` is never used
+   --> tests/auth/../../user/auth/pam.rs:292:4
+    |
+292 | fn validate_module_arg(module: Module, arg: Arg<'_>) -> Result<(), Error> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `same_args` is never used
+   --> tests/auth/../../user/auth/pam.rs:319:4
+    |
+319 | fn same_args(rule: &Rule<'_>, args: &[Option<Arg<'_>>]) -> bool {
+    |    ^^^^^^^^^
+
+warning: enum `Outcome` is never used
+   --> tests/auth/../../user/auth/pam.rs:336:10
+    |
+336 | pub enum Outcome {
+    |          ^^^^^^^
+
+warning: enum `StackResult` is never used
+   --> tests/auth/../../user/auth/pam.rs:343:10
+    |
+343 | pub enum StackResult {
+    |          ^^^^^^^^^^^
+
+warning: trait `Handler` is never used
+   --> tests/auth/../../user/auth/pam.rs:348:11
+    |
+348 | pub trait Handler {
+    |           ^^^^^^^
+
+warning: function `evaluate` is never used
+   --> tests/auth/../../user/auth/pam.rs:358:8
+    |
+358 | pub fn evaluate<H: Handler>(rules: &[Rule<'_>], kind: PamType, handler: &mut H) -> StackResult {
+    |        ^^^^^^^^
+
+warning: struct `Parsed` is never constructed
+  --> tests/auth/../../user/auth/phc.rs:38:12
+   |
+38 | pub struct Parsed {
+   |            ^^^^^^
+
+warning: methods `params`, `salt`, and `tag` are never used
+  --> tests/auth/../../user/auth/phc.rs:47:12
+   |
+46 | impl Parsed {
+   | ----------- methods in this implementation
+47 |     pub fn params(&self) -> Params {
+   |            ^^^^^^
+...
+51 |     pub fn salt(&self) -> &[u8] {
+   |            ^^^^
+...
+55 |     pub fn tag(&self) -> &[u8] {
+   |            ^^^
+
+warning: variants `Version` and `Params` are never constructed
+  --> tests/auth/../../user/auth/phc.rs:65:5
+   |
+61 | pub enum Error {
+   |          ----- variants in this enum
+...
+65 |     Version,
+   |     ^^^^^^^
+66 |     /// Parameter syntax/duplicate/unknown parameter.
+67 |     Params,
+   |     ^^^^^^
+   |
+   = note: `Error` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: enum `Verify` is never used
+  --> tests/auth/../../user/auth/phc.rs:80:10
+   |
+80 | pub enum Verify {
+   |          ^^^^^^
+
+warning: function `parse` is never used
+  --> tests/auth/../../user/auth/phc.rs:90:8
+   |
+90 | pub fn parse(input: &[u8]) -> Result<Parsed, Error> {
+   |        ^^^^^
+
+warning: function `verify` is never used
+   --> tests/auth/../../user/auth/phc.rs:251:8
+    |
+251 | pub fn verify(password: &[u8], phc: &[u8], work: &mut [u64]) -> Result<Verify, Error> {
+    |        ^^^^^^
+
+warning: function `b64_value` is never used
+   --> tests/auth/../../user/auth/phc.rs:283:4
+    |
+283 | fn b64_value(c: u8) -> Option<u8> {
+    |    ^^^^^^^^^
+
+warning: function `b64_decode` is never used
+   --> tests/auth/../../user/auth/phc.rs:294:4
+    |
+294 | fn b64_decode(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    |    ^^^^^^^^^^
+
+warning: constant `SHADOW_PATH` is never used
+  --> tests/auth/../../user/auth/shadow.rs:33:11
+   |
+33 | pub const SHADOW_PATH: &str = "/etc/shadow";
+   |           ^^^^^^^^^^^
+
+warning: constant `SHADOW_MODE` is never used
+  --> tests/auth/../../user/auth/shadow.rs:34:11
+   |
+34 | pub const SHADOW_MODE: u32 = 0o600;
+   |           ^^^^^^^^^^^
+
+warning: constant `SHADOW_UID` is never used
+  --> tests/auth/../../user/auth/shadow.rs:35:11
+   |
+35 | pub const SHADOW_UID: u32 = 0;
+   |           ^^^^^^^^^^
+
+warning: constant `SHADOW_GID` is never used
+  --> tests/auth/../../user/auth/shadow.rs:36:11
+   |
+36 | pub const SHADOW_GID: u32 = 0;
+   |           ^^^^^^^^^^
+
+warning: constant `MAX_NAME` is never used
+  --> tests/auth/../../user/auth/shadow.rs:37:11
+   |
+37 | pub const MAX_NAME: usize = 32;
+   |           ^^^^^^^^
+
+warning: constant `MAX_HASH` is never used
+  --> tests/auth/../../user/auth/shadow.rs:38:11
+   |
+38 | pub const MAX_HASH: usize = 128;
+   |           ^^^^^^^^
+
+warning: constant `MAX_LINE` is never used
+  --> tests/auth/../../user/auth/shadow.rs:39:11
+   |
+39 | pub const MAX_LINE: usize = 256;
+   |           ^^^^^^^^
+
+warning: struct `Entry` is never constructed
+  --> tests/auth/../../user/auth/shadow.rs:42:12
+   |
+42 | pub struct Entry<'a> {
+   |            ^^^^^
+
+warning: associated items `new` and `with_hash` are never used
+  --> tests/auth/../../user/auth/shadow.rs:55:18
+   |
+53 | impl<'a> Entry<'a> {
+   | ------------------ associated items in this implementation
+54 |     /// Construct an entry with an explicit hash and no aging fields.
+55 |     pub const fn new(name: &'a str, hash: &'a str) -> Self {
+   |                  ^^^
+...
+68 |     pub fn with_hash(self, hash: &'a str) -> Self {
+   |            ^^^^^^^^^
+
+warning: enum `Error` is never used
+  --> tests/auth/../../user/auth/shadow.rs:74:10
+   |
+74 | pub enum Error {
+   |          ^^^^^
+
+warning: enum `MetadataError` is never used
+  --> tests/auth/../../user/auth/shadow.rs:94:10
+   |
+94 | pub enum MetadataError {
+   |          ^^^^^^^^^^^^^
+
+warning: enum `HashState` is never used
+   --> tests/auth/../../user/auth/shadow.rs:101:10
+    |
+101 | pub enum HashState {
+    |          ^^^^^^^^^
+
+warning: enum `LoginState` is never used
+   --> tests/auth/../../user/auth/shadow.rs:117:10
+    |
+117 | pub enum LoginState {
+    |          ^^^^^^^^^^
+
+warning: enum `VerifyState` is never used
+   --> tests/auth/../../user/auth/shadow.rs:132:10
+    |
+132 | pub enum VerifyState {
+    |          ^^^^^^^^^^^
+
+warning: function `parse_line` is never used
+   --> tests/auth/../../user/auth/shadow.rs:147:8
+    |
+147 | pub fn parse_line(line: &str) -> Result<Entry<'_>, Error> {
+    |        ^^^^^^^^^^
+
+warning: function `parse_file` is never used
+   --> tests/auth/../../user/auth/shadow.rs:181:8
+    |
+181 | pub fn parse_file<'a>(data: &'a [u8], out: &mut [Entry<'a>]) -> Result<usize, Error> {
+    |        ^^^^^^^^^^
+
+warning: function `find` is never used
+   --> tests/auth/../../user/auth/shadow.rs:203:8
+    |
+203 | pub fn find<'a, 'b>(entries: &'b [Entry<'a>], name: &str) -> Option<&'b Entry<'a>> {
+    |        ^^^^
+
+warning: function `validate_name` is never used
+   --> tests/auth/../../user/auth/shadow.rs:207:4
+    |
+207 | fn validate_name(name: &str) -> Result<(), Error> {
+    |    ^^^^^^^^^^^^^
+
+warning: function `validate_hash` is never used
+   --> tests/auth/../../user/auth/shadow.rs:227:4
+    |
+227 | fn validate_hash(hash: &str) -> Result<(), Error> {
+    |    ^^^^^^^^^^^^^
+
+warning: function `parse_opt_u32` is never used
+   --> tests/auth/../../user/auth/shadow.rs:239:4
+    |
+239 | fn parse_opt_u32(field: &str) -> Result<Option<u32>, Error> {
+    |    ^^^^^^^^^^^^^
+
+warning: function `hash_state` is never used
+   --> tests/auth/../../user/auth/shadow.rs:250:8
+    |
+250 | pub fn hash_state(hash: &str) -> HashState {
+    |        ^^^^^^^^^^
+
+warning: function `locked_without_hash` is never used
+   --> tests/auth/../../user/auth/shadow.rs:270:8
+    |
+270 | pub fn locked_without_hash(hash: &str) -> bool {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: function `utc_day_from_unix_secs` is never used
+   --> tests/auth/../../user/auth/shadow.rs:276:8
+    |
+276 | pub fn utc_day_from_unix_secs(secs: u64) -> u32 {
+    |        ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `account_expired` is never used
+   --> tests/auth/../../user/auth/shadow.rs:280:8
+    |
+280 | pub fn account_expired(entry: &Entry<'_>, today: u32) -> bool {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `login_state` is never used
+   --> tests/auth/../../user/auth/shadow.rs:291:8
+    |
+291 | pub fn login_state(entry: &Entry<'_>, today: u32) -> LoginState {
+    |        ^^^^^^^^^^^
+
+warning: function `password_change_allowed` is never used
+   --> tests/auth/../../user/auth/shadow.rs:323:8
+    |
+323 | pub fn password_change_allowed(entry: &Entry<'_>, today: u32) -> bool {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `password_warn_days` is never used
+   --> tests/auth/../../user/auth/shadow.rs:335:8
+    |
+335 | pub fn password_warn_days(entry: &Entry<'_>, today: u32) -> Option<u32> {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: function `verify_password` is never used
+   --> tests/auth/../../user/auth/shadow.rs:352:8
+    |
+352 | pub fn verify_password(entry: &Entry<'_>, password: &[u8], work: &mut [u64]) -> VerifyState {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `lock_hash` is never used
+   --> tests/auth/../../user/auth/shadow.rs:371:8
+    |
+371 | pub fn lock_hash(hash: &str, out: &mut [u8]) -> Result<usize, Error> {
+    |        ^^^^^^^^^
+
+warning: function `unlock_hash` is never used
+   --> tests/auth/../../user/auth/shadow.rs:399:8
+    |
+399 | pub fn unlock_hash(hash: &str, out: &mut [u8]) -> Result<usize, Error> {
+    |        ^^^^^^^^^^^
+
+warning: function `write_entry` is never used
+   --> tests/auth/../../user/auth/shadow.rs:410:8
+    |
+410 | pub fn write_entry(entry: &Entry<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    |        ^^^^^^^^^^^
+
+warning: function `write_file` is never used
+   --> tests/auth/../../user/auth/shadow.rs:434:8
+    |
+434 | pub fn write_file(entries: &[Entry<'_>], out: &mut [u8]) -> Result<usize, Error> {
+    |        ^^^^^^^^^^
+
+warning: function `append` is never used
+   --> tests/auth/../../user/auth/shadow.rs:446:4
+    |
+446 | fn append(out: &mut [u8], pos: &mut usize, bytes: &[u8]) -> Result<(), Error> {
+    |    ^^^^^^
+
+warning: function `append_opt_u32` is never used
+   --> tests/auth/../../user/auth/shadow.rs:455:4
+    |
+455 | fn append_opt_u32(out: &mut [u8], pos: &mut usize, value: Option<u32>) -> Result<(), Error> {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `check_mode_owner` is never used
+   --> tests/auth/../../user/auth/shadow.rs:480:8
+    |
+480 | pub fn check_mode_owner(mode: u32, uid: u32, gid: u32) -> Result<(), MetadataError> {
+    |        ^^^^^^^^^^^^^^^^
+
+warning: trait `Store` is never used
+   --> tests/auth/../../user/auth/shadow.rs:513:11
+    |
+513 | pub trait Store {
+    |           ^^^^^
+
+warning: enum `AtomicError` is never used
+   --> tests/auth/../../user/auth/shadow.rs:525:10
+    |
+525 | pub enum AtomicError<E> {
+    |          ^^^^^^^^^^^
+
+warning: function `atomic_replace` is never used
+   --> tests/auth/../../user/auth/shadow.rs:535:8
+    |
+535 | pub fn atomic_replace<S: Store>(store: &mut S, data: &[u8]) -> Result<(), AtomicError<S::Error>> {
+    |        ^^^^^^^^^^^^^^
+
+warning: 77 warnings emitted
+
+auth-seed: build/auth-etc/etc (shadow 246 bytes, argon2id m=31744 t=3 p=1, test password documented)
+[pam] libpam.so.0 + 6 modules + C client
+  pam: libpam_unix.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_unix.so.build.log)
+    ok dso libpam_unix.so (2 LOAD, entry 0x120)
+  pam: libpam_permit.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_permit.so.build.log)
+    ok dso libpam_permit.so (2 LOAD, entry 0x120)
+  pam: libpam_deny.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_deny.so.build.log)
+    ok dso libpam_deny.so (2 LOAD, entry 0x120)
+  pam: libpam_limits.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_limits.so.build.log)
+    ok dso libpam_limits.so (2 LOAD, entry 0x120)
+  pam: libpam_env.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_env.so.build.log)
+    ok dso libpam_env.so (2 LOAD, entry 0x120)
+  pam: libpam_nologin.so
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam_nologin.so.build.log)
+    ok dso libpam_nologin.so (2 LOAD, entry 0x120)
+  pam: libpam.so.0
+    (warnings: /tmp/ferrum-rust-research/build/pam/libpam.so.0.build.log)
+    ok dso libpam.so.0 (2 LOAD, entry 0x120)
+    ok interp pamtest (2 LOAD, entry 0x170)
+pam: libpam.so.0 + 6 modules + pamtest OK -> /tmp/ferrum-rust-research/build/pam
+[dm] greeter + ferrum-session + dm-auth + dm
+wayland: built with warnings (full log: build/diskbin/wayland.build.log)
+wayland-native: built with warnings (full log: build/diskbin/wayland-native.build.log)
+wlclient-native: built with warnings (full log: build/diskbin/wlclient-native.build.log)
+wl_shm_client: built with warnings (full log: build/diskbin/wl_shm_client.build.log)
+    ok static wayland-native (2 LOAD, entry 0x10000400000)
+    ok static wlclient-native (2 LOAD, entry 0x10000400000)
+validate /tmp/ferrum-rust-research/build/diskbin/wayland: static ET_EXEC LOAD 0x400000..0x592008 OK
+validate /tmp/ferrum-rust-research/build/diskbin/wl_shm_client: static ET_EXEC LOAD 0x400000..0x4e1228 OK
+ferrum-desktop: built with warnings (full log: build/diskbin/ferrum-desktop.build.log)
+    ok static ferrum-desktop (2 LOAD, entry 0x10000400000)
+ferrum-desktop: 393336 bytes
+  dbusd        built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:818:1
+        |
+    818 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:836:1
+        |
+    836 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:871:1
+        |
+    871 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:893:1
+        |
+    893 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:918:1
+        |
+    918 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:925:1
+        |
+    925 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3421:39
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3733:31
+         |
+    3733 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3733 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 9 warnings emitted
+    
+    ok static dbusd (2 LOAD, entry 0x10000400000)
+  dbus         built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: field `flags` is never read
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:777:9
+        |
+    775 | pub struct Message {
+        |            ------- field in this struct
+    776 |     pub kind: u8,
+    777 |     pub flags: u8,
+        |         ^^^^^
+    
+    warning: methods `take_fds` and `wants_reply` are never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:796:12
+        |
+    792 | impl Message {
+        | ------------ methods in this implementation
+    ...
+    796 |     pub fn take_fds(&mut self) -> Vec<i32> {
+        |            ^^^^^^^^
+    ...
+    799 |     pub fn wants_reply(&self) -> bool {
+        |            ^^^^^^^^^^^
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:818:1
+        |
+    818 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:836:1
+        |
+    836 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:871:1
+        |
+    871 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:893:1
+        |
+    893 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:918:1
+        |
+    918 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:925:1
+        |
+    925 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3421:39
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3733:31
+         |
+    3733 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3733 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 11 warnings emitted
+    
+    ok static dbus (2 LOAD, entry 0x10000400000)
+  dbus-demo    built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: field `flags` is never read
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:777:9
+        |
+    775 | pub struct Message {
+        |            ------- field in this struct
+    776 |     pub kind: u8,
+    777 |     pub flags: u8,
+        |         ^^^^^
+    
+    warning: methods `take_fds` and `wants_reply` are never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:796:12
+        |
+    792 | impl Message {
+        | ------------ methods in this implementation
+    ...
+    796 |     pub fn take_fds(&mut self) -> Vec<i32> {
+        |            ^^^^^^^^
+    ...
+    799 |     pub fn wants_reply(&self) -> bool {
+        |            ^^^^^^^^^^^
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:818:1
+        |
+    818 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:836:1
+        |
+    836 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:871:1
+        |
+    871 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:893:1
+        |
+    893 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:918:1
+        |
+    918 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:925:1
+        |
+    925 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3421:39
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3733:31
+         |
+    3733 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3733 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 11 warnings emitted
+    
+    ok static dbus-demo (2 LOAD, entry 0x10000400000)
+  dbus-selftest built (with warnings)
+    warning: method `as_i32` is never used
+       --> /tmp/ferrum-rust-research/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- method in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:818:1
+        |
+    818 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:836:1
+        |
+    836 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:871:1
+        |
+    871 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:893:1
+        |
+    893 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:918:1
+        |
+    918 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:925:1
+        |
+    925 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3421:39
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3421 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /tmp/ferrum-rust-research/user/dbus/../userlib.rs:3733:31
+         |
+    3733 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3733 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 9 warnings emitted
+    
+    ok static dbus-selftest (2 LOAD, entry 0x10000400000)
+  dm: greeter
+    (warnings: /tmp/ferrum-rust-research/build/diskbin/greeter.build.log)
+    ok static greeter (2 LOAD, entry 0x10000400000)
+  dm: ferrum-session
+    (warnings: /tmp/ferrum-rust-research/build/diskbin/ferrum-session.build.log)
+    ok static ferrum-session (2 LOAD, entry 0x10000400000)
+  dm: dm-auth (dynamic libpam session worker)
+    (warnings: /tmp/ferrum-rust-research/build/diskbin/dm-auth.build.log)
+    ok interp dm-auth (2 LOAD, entry 0x170)
+  dm: dm (static manager)
+    (warnings: /tmp/ferrum-rust-research/build/diskbin/dm.build.log)
+    ok static dm (2 LOAD, entry 0x10000400000)
+dm: greeter + ferrum-session + dm-auth + dm OK -> /tmp/ferrum-rust-research/build/diskbin
+[5b/7] FerrumFS2 image (384 MiB) + /disk/bin/js + system fonts + auth seed
+mkfs.ffs2: image build/ffs2.img
+mkfs.ffs2: size 384 MiB, 98304 blocks of 4096 bytes
+mkfs.ffs2: uuid adf22784-504a-4ff1-a240-ad170b154c37
+mkfs.ffs2: label "FERRUM"
+mkfs.ffs2: format 2 generation 4, sequences 0..3 (primary + backup)
+mkfs.ffs2: roots root=8 inode=9 extent=10 dir=11 free=12 refcount=13 checksum=14 data=15
+mkfs.ffs2: fixtures hello.txt (inline 18 B), data.bin (1 block), sub/ (empty)
+mkfs.ffs2: done
+[7/7] BIOS disk image
+wrote build/ferrum-bios.img: 512 MiB, kernel 11644608 bytes / 22744 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+22744 sectors), ESP LBA 2048
+== BIOS serial test
+booting build/ferrum-bios.img (bios) ...
+boot prompt seen
+  ... [1/36] help
+  PASS help
+  ... [2/36] uname
+  PASS uname
+  ... [3/36] cpuinfo
+  PASS cpuinfo
+  ... [4/36] mem
+  PASS mem
+  ... [5/36] run /bin/hello
+  PASS run /bin/hello
+  ... [6/36] run /bin/bench
+  PASS run /bin/bench
+  ... [7/36] ls
+  PASS ls
+  ... [8/36] cat /etc/motd
+  PASS cat /etc/motd
+  ... [9/36] cat /etc/passwd
+  PASS cat /etc/passwd
+  ... [10/36] cat /etc/group
+  PASS cat /etc/group
+  ... [11/36] selftest
+  PASS selftest
+  ... [12/36] ps
+  PASS ps
+  ... [13/36] run /bin/apitest
+  PASS run /bin/apitest
+  ... [14/36] cat /etc/os-release
+  PASS cat /etc/os-release
+  ... [15/36] cat /etc/shells
+  PASS cat /etc/shells
+  ... [16/36] cat /etc/hostname
+  PASS cat /etc/hostname
+  ... [17/36] run /bin/id
+  PASS run /bin/id
+  ... [18/36] run /bin/whoami
+  PASS run /bin/whoami
+  ... [19/36] run /bin/date
+  PASS run /bin/date
+  ... [20/36] run /bin/uname
+  PASS run /bin/uname
+  ... [21/36] run /bin/sh -c '/bin/env'
+  PASS run /bin/sh -c '/bin/env'
+  ... [22/36] run /bin/sleep 1
+  PASS run /bin/sleep 1
+  ... [23/36] run /bin/df
+  PASS run /bin/df
+  ... [24/36] run /bin/free
+  PASS run /bin/free
+  ... [25/36] run /bin/ps
+  PASS run /bin/ps
+  ... [26/36] run /bin/ifconfig
+  PASS run /bin/ifconfig
+  ... [27/36] run /bin/hostname
+  PASS run /bin/hostname
+  ... [28/36] run /bin/uptime
+  PASS run /bin/uptime
+  ... [29/36] run /bin/mount
+  PASS run /bin/mount
+  ... [30/36] run /bin/umount /nonexistent
+  PASS run /bin/umount /nonexistent
+  ... [31/36] run /bin/wc /etc/version
+  PASS run /bin/wc /etc/version
+  ... [32/36] run /bin/head -n 1 /etc/version
+  PASS run /bin/head -n 1 /etc/version
+  ... [33/36] run /bin/grep FerrumOS /etc/os-release
+  PASS run /bin/grep FerrumOS /etc/os-release
+  ... [34/36] run /bin/cat /etc/version
+  PASS run /bin/cat /etc/version
+  ... [35/36] run /bin/tail -n 1 /etc/version
+  PASS run /bin/tail -n 1 /etc/version
+  ... [36/36] shutdown
+  PASS shutdown
+warning: no screenshot was captured
+
+============================================================
+FerrumOS QEMU test summary
+============================================================
+  PASS line  21  help
+  PASS line  25  uname
+  PASS line  30  cpuinfo
+  PASS line  34  mem
+  PASS line  39  run /bin/hello
+  PASS line  43  run /bin/bench
+  PASS line  47  ls
+  PASS line  51  cat /etc/motd
+  PASS line  55  cat /etc/passwd
+  PASS line  57  cat /etc/group
+  PASS line  62  selftest
+  PASS line  66  ps
+  PASS line  71  run /bin/apitest
+  PASS line  75  cat /etc/os-release
+  PASS line  77  cat /etc/shells
+  PASS line  79  cat /etc/hostname
+  PASS line  83  run /bin/id
+  PASS line  85  run /bin/whoami
+  PASS line  89  run /bin/date
+  PASS line  91  run /bin/uname
+  PASS line  93  run /bin/sh -c '/bin/env'
+  PASS line  95  run /bin/sleep 1
+  PASS line  99  run /bin/df
+  PASS line 103  run /bin/free
+  PASS line 107  run /bin/ps
+  PASS line 111  run /bin/ifconfig
+  PASS line 115  run /bin/hostname
+  PASS line 117  run /bin/uptime
+  PASS line 121  run /bin/mount
+  PASS line 123  run /bin/umount /nonexistent
+  PASS line 127  run /bin/wc /etc/version
+  PASS line 129  run /bin/head -n 1 /etc/version
+  PASS line 131  run /bin/grep FerrumOS /etc/os-release
+  PASS line 135  run /bin/cat /etc/version
+  PASS line 137  run /bin/tail -n 1 /etc/version
+  PASS line 143  shutdown
+         note: console closed (guest exited)
+------------------------------------------------------------
+  36 passed, 0 failed, 0 skipped
+  log: build/test-bios.log
+  RESULT: PASS
+============================================================
+wrote log: build/test-bios.log
+142.61user 9.55system 3:45.96elapsed 67%CPU (0avgtext+0avgdata 621944maxresident)k
+94904inputs+209864outputs (103major+1089089minor)pagefaults 0swaps

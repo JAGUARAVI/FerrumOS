@@ -10,7 +10,7 @@ Archive v1::
     struct Header {
         u64 magic;    // 0x54494E4952524546 "FERRINIT"
         u32 version;  // 1
-        u32 count;    // <= 128
+        u32 count;    // <= 192
         u64 reserved; // 0
     };
     struct Entry {    // 88 bytes, immediately after Header
@@ -35,7 +35,7 @@ Container v2 (this file's default output)::
     u8 payload[enc_size];   // LZ4 block
 
 Data starts after the entry table, aligned to 8.  Names are ASCII, <= 63
-bytes; at most 128 entries.  Output is deterministic: entries are sorted
+bytes; at most 192 entries.  Output is deterministic: entries are sorted
 bytewise by name, the LZ4 matcher is deterministic, and no timestamps or
 randomness enter the image.
 
@@ -59,7 +59,7 @@ from dataclasses import dataclass
 
 MAGIC = 0x54494E4952524546  # "FERRINIT" little-endian
 VERSION = 1
-MAX_ENTRIES = 128
+MAX_ENTRIES = 192
 NAME_MAX = 63  # 64 bytes incl. NUL
 ALIGN = 8
 
@@ -103,7 +103,7 @@ DEFAULT_MOTD = (
     "Try: hello world, bench, files, spin, crash\n"
     "Desktop: type 'gui' at the shell prompt.\n"
 )
-DEFAULT_VERSION = "FerrumOS 0.1.2 (initrd v1)\n"
+DEFAULT_VERSION = "FerrumOS 0.1.3 (initrd v1)\n"
 DEFAULT_RESOLV = "nameserver 10.0.2.3\n"
 DEFAULT_HOSTS = "127.0.0.1 localhost\n10.0.2.15 ferrum\n"
 DEFAULT_NSSWITCH = "passwd: files\ngroup: files\nhosts: files dns\n"
@@ -115,8 +115,8 @@ DEFAULT_GROUP = "root:x:0:\nferrum:x:1000:\n"
 DEFAULT_OS_RELEASE = (
     'NAME="FerrumOS"\n'
     'ID=ferrumos\n'
-    'VERSION_ID="0.1.2"\n'
-    'PRETTY_NAME="FerrumOS 0.1.2 (x86_64)"\n'
+    'VERSION_ID="0.1.3"\n'
+    'PRETTY_NAME="FerrumOS 0.1.3 (x86_64)"\n'
 )
 DEFAULT_SHELLS = "/bin/sh\n"
 DEFAULT_HOSTNAME = "ferrum\n"
@@ -691,6 +691,20 @@ def collect_items(
             items.append(Item(
                 f"/usr/share/dbus-1/services/{filename}",
                 read_file(path, 8192),
+            ))
+        config_src = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "system", "dbus-1", "system.conf",
+        )
+        if os.path.isfile(config_src):
+            st = os.lstat(config_src)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SystemExit(f"error: bad bus config: {config_src}")
+            if st.st_size > 128 * 1024:
+                raise SystemExit(f"error: bus config too large: {config_src}")
+            items.append(Item(
+                "/usr/share/dbus-1/system.conf",
+                read_file(config_src, 128 * 1024),
             ))
 
     if not os.path.isdir(user_dir):

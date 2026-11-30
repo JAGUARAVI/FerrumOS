@@ -198,7 +198,7 @@ def main() -> int:
     try:
         disk = args.image or stage_image(work, skip_packages, prebuilt)
         out(f"  work={work}")
-        s = w.Session(disk, virtio=True, keep=args.keep)
+        s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
         s.start()
         boot = wait_prompt(s, 300)
         out("  booted FerrumOS")
@@ -206,8 +206,27 @@ def main() -> int:
             Fail(f"{label}: missing {needle!r}\n" + blob.decode(errors="replace")[-6000:]))
 
         if not skip_packages:
-            out("== remove the base image's pre-staged native compositor")
-            cmd(s, "run /bin/rm /disk/bin/wayland-native", 60)
+            out("== clear the base image's pre-staged DE payload")
+            # The native compositor needs the real XKB keymap, but the
+            # desktop package closure does not install /share/xkb/us.xkb.
+            # Preserve it in the heap-backed /tmp across the package
+            # transactions and put it back before the reboot.
+            r = cmd(s, "run /bin/cp /disk/share/xkb/us.xkb /tmp/us.xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not preserve the XKB keymap:\n"
+                           + r.decode(errors="replace")[-2000:])
+            # The default image ships a pre-staged compositor/session and
+            # session descriptors.  pkg refuses to overwrite untracked files,
+            # so remove the paths the repository packages own; the package
+            # transactions below recreate them from .fpkg payloads.
+            for path in ("/disk/bin/session", "/disk/bin/wayland-native",
+                         "/disk/bin/de-launch", "/disk/bin/sway",
+                         "/disk/bin/weston", "/disk/bin/Hyprland",
+                         "/disk/bin/hyprctl", "/disk/bin/de-session-client",
+                         "/disk/usr", "/disk/lib", "/disk/lib64",
+                         "/disk/share", "/disk/etc",
+                         "/disk/var/lib/pkg/installed.db"):
+                cmd(s, f"run /bin/rm -rf {path}", 60)
             out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
             r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
             if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
@@ -256,9 +275,18 @@ def main() -> int:
             r = cmd(s, "run /disk/bin/pkg install ferrum-hyprland", 300)
             expect(r, b"pkg: installed ferrum-hyprland", "hyprland package")
             out("  PASS GNOME/Hyprland blocker packages install (descriptors only)")
+            out("== restore the real XKB keymap")
+            r = cmd(s, "run /bin/mkdir -p /disk/share/xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not create /disk/share/xkb:\n"
+                           + r.decode(errors="replace")[-2000:])
+            r = cmd(s, "run /bin/cp /tmp/us.xkb /disk/share/xkb/us.xkb", 60)
+            if b"exited (0)" not in r:
+                raise Fail("could not restore the XKB keymap:\n"
+                           + r.decode(errors="replace")[-2000:])
             out("== reboot: packages must persist across a real boot")
             s.stop()
-            s = w.Session(disk, virtio=True, keep=args.keep)
+            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
             s.start()
             wait_prompt(s, 300)
             out("  PASS package files persisted across reboot")

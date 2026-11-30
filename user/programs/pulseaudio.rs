@@ -74,7 +74,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             return 0;
         }
         if a == b"--version" {
-            println!("FerrumOS PulseAudio server 0.1.2 (native protocol v20)");
+            println!("FerrumOS PulseAudio server 0.1.3 (native protocol v20)");
             return 0;
         }
         println!(

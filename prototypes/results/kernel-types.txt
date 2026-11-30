@@ -1,0 +1,402 @@
+7747 types
+
+Largest types:
+   831728 B  align   8  net::NetState
+    18496 B  align   8  linux::SigState
+    16584 B  align   8  console::Console
+     9240 B  align   4  net::ReasmSlot
+     8728 B  align   8  inotify::Instance
+     8297 B  align   1  gdt::Tss
+     8224 B  align   8  linux::AioCtx
+     6152 B  align   8  linux_abi::fd::FdTable
+     5888 B  align  64  sched::Task
+     4620 B  align   4  pipe::Pipe
+     4520 B  align   8  mount::Mount
+     4280 B  align   8  core::ops::ControlFlow<core::result::Result<!, exfat::Error>, exfat::Exfat>
+     4280 B  align   8  core::result::Result<exfat::Exfat, exfat::Error>
+     4280 B  align   8  exfat::Exfat
+     4280 B  align   8  mount::FsImpl
+     4144 B  align   8  ahci::Controller
+     4144 B  align   8  core::ops::ControlFlow<core::option::Option<!>, ahci::Controller>
+     4144 B  align   8  core::ops::ControlFlow<core::result::Result<!, ahci::AhciError>, ahci::Controller>
+     4144 B  align   8  core::option::Option<ahci::Controller>
+     4144 B  align   8  core::result::Result<ahci::Controller, ahci::AhciError>
+     4144 B  align   8  hda::audio::Mixer
+     4128 B  align  16  linux::Epoll
+     4112 B  align   8  core::result::Result<net::HttpResponse, &str>
+     4108 B  align   4  core::option::Option<(u32, u32, [u8; 4096])>
+     4104 B  align   8  net::HttpResponse
+     4097 B  align   1  core::ops::ControlFlow<core::result::Result<!, ffs2_rw::WError>, [u8; 4096]>
+     4097 B  align   1  core::result::Result<[u8; 4096], ffs2_rw::WError>
+     4096 B  align   8  core::slice::sort::stable::AlignedStorage<ext4::ExtentItem, 4096>
+     4096 B  align   8  core::slice::sort::stable::AlignedStorage<ntfs::Attribute, 4096>
+     4096 B  align   8  core::slice::sort::stable::AlignedStorage<u64, 4096>
+
+Selected layouts:
+
+sched::Task: 5888 B, align 64
+  .state                            1 B
+  .user                             1 B
+  .wait_kind                        1 B
+  .priority                         1 B
+  .nice                             1 B
+  <padding>                         3 B
+  .id                               4 B
+  .parent                           4 B
+  .kill                             1 B
+  .used                             1 B
+  <padding>                         2 B
+  .ticks_left                       4 B
+  .quantum                          4 B
+  <padding>                         4 B
+  .cpu_ticks                        8 B
+  .user_ticks                       8 B
+  .sys_ticks                        8 B
+  .min_flt                          8 B
+  .maj_flt                          8 B
+  .nvcsw                            8 B
+  .nivcsw                           8 B
+  .max_rss_pages                    8 B
+  .child_utime                      8 B
+  .child_stime                      8 B
+  .child_min_flt                    8 B
+  .child_maj_flt                    8 B
+  .child_nvcsw                      8 B
+  .child_nivcsw                     8 B
+  .child_max_rss_pages              8 B
+  .rchar                            8 B
+  .wchar                            8 B
+  .syscr                            8 B
+  .syscw                            8 B
+  .wake_tick                        8 B
+  .rsp                              8 B
+  .kernel_stack_top                 8 B
+  .kstack_slot                      2 B
+  ._pad2                            2 B
+  <padding>                         4 B
+  .pml4                             8 B
+  .entry                            8 B
+  .user_stack                       8 B
+  .brk_start                        8 B
+  .brk                              8 B
+  .brk_limit                        8 B
+  .exit_code                        4 B
+  .fb_mapped                        1 B
+  ._pad3                            3 B
+  .mmap_next                        8 B
+  .mmap_used                     1024 B
+  .vdso_pa                          8 B
+  .vdso_mono_ms                     8 B
+  .vdso_real_ms                     8 B
+  .vdso_uid                         4 B
+  .vdso_gid                         4 B
+  .entry_fn                         8 B
+  .abi                              1 B
+  <padding>                         3 B
+  .tgid                             4 B
+  .tid                              4 B
+  <padding>                         4 B
+  .fs_base                          8 B
+  .gs_base                          8 B
+  .clear_tid                        8 B
+  .thread                           1 B
+  .detached                         1 B
+  .mm_held                          1 B
+  <padding>                         1 B
+  .pcid                             2 B
+  .fpu_live                         1 B
+  .fpu_active                       1 B
+  .group_gen                        4 B
+  .pgid                             4 B
+  .session                          4 B
+  .parent_gen                       4 B
+  .stop_sig                         1 B
+  .stop_unreported                  1 B
+  .cont_unreported                  1 B
+  .orphaned                         1 B
+  ._pad7                            1 B
+  <padding>                         3 B
+  .zombie_since                     8 B
+  .start_ms                         8 B
+  .vm_peak_bytes                    8 B
+  .auxv_addr                        8 B
+  .auxv_pairs                       4 B
+  .oom_score_adj                    2 B
+  .oom_score_adj_min                2 B
+  .ldt                              8 B
+  .ldt_entries                      2 B
+  ._pad_ldt                         6 B
+  .io_bitmap                        8 B
+  .cred                           100 B
+  .exit_sig                         1 B
+  .vfork_done                       1 B
+  .nnp                              1 B
+  .dumpable                         1 B
+  .seccomp                          1 B
+  .pdeathsig                        1 B
+  <padding>                         6 B
+  .seccomp_filter                   8 B
+  .cwd                              4 B
+  .cwd_gen                          4 B
+  .sig_state                        8 B
+  .sig_blocked                      8 B
+  .sig_force                        8 B
+  .name                            32 B
+  .next                             8 B
+  .fdtable                          8 B
+  <padding>                        48 B
+  .fpu                           4096 B
+  .pinned_cpu                       1 B
+  .on_cpu                           1 B
+  .on_rq                            1 B
+  ._pad6                            1 B
+
+net::NetState: 831728 B, align 8
+  .dns_rx                         512 B
+  .frag                           128 B
+  .dhcp_rx                        576 B
+  .nics                           992 B
+  .nic_rx_packets                  16 B
+  .nic_tx_packets                  16 B
+  .nic_rx_bytes                    16 B
+  .nic_tx_bytes                    16 B
+  .nic_tag_drops                   16 B
+  .nic_changes                      8 B
+  .nic_last_change_ms               8 B
+  .nic_up_since_ms                  8 B
+  .cur                              8 B
+  .lo_rx_packets                    8 B
+  .lo_rx_bytes                      8 B
+  .lo_tx_packets                    8 B
+  .lo_tx_bytes                      8 B
+  .icmp_replies                     8 B
+  .icmp_drops                       8 B
+  .icmp6_replies                    8 B
+  .icmp6_requests                   8 B
+  .ipv6_rx                          8 B
+  .ipv6_tx                          8 B
+  .ipv6_drops                       8 B
+  .ndp_rs_tx                        8 B
+  .ndp_ra_rx                        8 B
+  .ndp_ns_tx                        8 B
+  .ndp_na_rx                        8 B
+  .ndp_na_tx                        8 B
+  .ndp_dad_conflicts                8 B
+  .sockets                     786432 B
+  .ifaces                        5760 B
+  .link_changes                     4 B
+  .link_last_change_ms              4 B
+  .link_up_since_ms                 4 B
+  .link_event_gen                   4 B
+  .link_dhcp_gen                    4 B
+  .dhcp_attempts                    4 B
+  .dhcp_failures                    4 B
+  .icmp_last_ms                     4 B
+  .icmp_reply_tag                   4 B
+  .icmp6_last_ms                    4 B
+  .reasm                        36960 B
+  .nic_tracker                     32 B
+  .link_tracker                    16 B
+  .next_port                        2 B
+  .dns_port                         2 B
+  .dns_id                           2 B
+  .dns_rx_len                       2 B
+  .dhcp_rx_len                      2 B
+  .icmp_seq                         2 B
+  .icmp_reply_len                   2 B
+  .icmp6_seq                        2 B
+  .dhcp_rx_iface                    1 B
+  .nic_present                      2 B
+  .nic_link                         2 B
+  .present                          1 B
+  .link                             1 B
+  .link_up_pending                  1 B
+  .link_dhcp_busy                   1 B
+  .dhcp_on_link_up                  1 B
+  .link_service_armed               1 B
+  .boot_settings_applied            1 B
+  .boot_dhcp_pending                1 B
+  .boot_net_ready                   1 B
+
+net::Socket: 768 B, align 8
+  .queue                          256 B
+  .local_ip6                       16 B
+  .remote_ip6                      16 B
+  .last_src_ip6                    16 B
+  .rx                               8 B
+  .snd_buf                          8 B
+  .local_ip                         4 B
+  .nl_pid                           4 B
+  .nl_groups                        4 B
+  .remote_ip                        4 B
+  .seq                              4 B
+  .ack                              4 B
+  .snd_una                          4 B
+  .snd_end                          4 B
+  .snd_wnd                          4 B
+  .snd_wl1                          4 B
+  .snd_wl2                          4 B
+  .cwnd                             4 B
+  .ssthresh                         4 B
+  .srtt                             4 B
+  .rttvar                           4 B
+  .rto                              4 B
+  .rto_start                        4 B
+  .rcv_wnd                          4 B
+  .tw_time                          4 B
+  .probe_time                       4 B
+  .rx_head                          4 B
+  .rx_tail                          4 B
+  .rx_count                         4 B
+  .last_src_ip                      4 B
+  .syn_time                         4 B
+  .retransmits                      4 B
+  .orphan_time                      4 B
+  .fin_seq                          4 B
+  .fin_time                         4 B
+  .segs                           288 B
+  .local_port                       2 B
+  .remote_port                      2 B
+  .peer_mss                         2 B
+  .parent                           2 B
+  .last_src_port                    2 B
+  .proto                            1 B
+  .family                           1 B
+  .state                            1 B
+  .dupacks                          1 B
+  .rto_backoff                      1 B
+  .rto_events                       1 B
+  .seg_head                         1 B
+  .seg_count                        1 B
+  .snd_scale                        1 B
+  .rcv_scale                        1 B
+  .backlog                          1 B
+  .q_head                           1 B
+  .q_count                          1 B
+  .fin_retries                      1 B
+  .used                             1 B
+  .bound                            1 B
+  .retrans_mode                     1 B
+  .ws_offer                         1 B
+  .ws_ok                            1 B
+  .fin_seen                         1 B
+  .in_output                        1 B
+  .output_again                     1 B
+  .shut_rd                          1 B
+  .shut_wr                          1 B
+  .reuseaddr                        1 B
+  .reuseport                        1 B
+  .orphan                           1 B
+  .fin_pending                      1 B
+  .fin_valid                        1 B
+
+pipe::Pipe: 4620 B, align 4
+  .buf                           4096 B
+  .read_waiters                   256 B
+  .write_waiters                  256 B
+  .head                             2 B
+  .tail                             2 B
+  .count                            2 B
+  .readers                          1 B
+  .writers                          1 B
+  .used                             1 B
+
+linux::SigState: 18496 B, align 8
+  .queue                        16384 B
+  .actions                       2080 B
+  .pending                          8 B
+  .alt_sp                           8 B
+  .alt_size                         8 B
+  .alt_flags                        4 B
+
+linux::Epoll: 4128 B, align 16
+  .hot                             16 B
+  .entries                       4096 B
+  .used                             1 B
+
+mount::Mount: 4520 B, align 8
+  .fs                            4280 B
+  .point                           96 B
+  .source                          24 B
+  .snapshot                        64 B
+  .start_lba                        8 B
+  .sectors                          8 B
+  .host_file                        8 B
+  .root_id                          8 B
+  .refs                             4 B
+  .root_node                        4 B
+  .generation                       4 B
+  .used                             1 B
+  .rw                               1 B
+  .fs_writable                      1 B
+  .nosuid                           1 B
+  .noexec                           1 B
+  .kind                             1 B
+  .point_len                        1 B
+  .source_len                       1 B
+  .snapshot_len                     1 B
+  .dev                              1 B
+  .host_mount                       1 B
+
+mount::FsImpl: 4280 B, align 8
+  .0                             4280 B
+  <padding>                         8 B
+  .0                             2208 B
+  <padding>                         8 B
+  .0                             1456 B
+  <padding>                         8 B
+  .0                              336 B
+  <padding>                         8 B
+  .0                               88 B
+
+ahci::Controller: 4144 B, align 8
+  .ports                         4096 B
+  .bar                              8 B
+  .bar_size                         8 B
+  .mmio                             8 B
+  .version                          4 B
+  .cap                              4 B
+  .pi                               4 B
+  .vendor                           2 B
+  .device                           2 B
+  .bus                              1 B
+  .dev                              1 B
+  .func                             1 B
+  .slots                            1 B
+  .mapped                           1 B
+  .s64                              1 B
+
+net::HttpResponse: 4104 B, align 8
+  .data                          4096 B
+  .len                              8 B
+
+sched::fdtable::OpenFile: 80 B, align 8
+  .magic                            4 B
+  .gen                              4 B
+  .refs                             4 B
+  .kind                             1 B
+  ._pad0                            1 B
+  .pipe                             2 B
+  .node                             4 B
+  .node_gen                         4 B
+  .flags                            4 B
+  <padding>                         4 B
+  .offset                           8 B
+  .ra                              40 B
+
+linux::Vma: 72 B, align 8
+  .anon_name                       16 B
+  .pml4                             8 B
+  .start                            8 B
+  .end                              8 B
+  .file_off                         8 B
+  .size                             8 B
+  .node                             4 B
+  .kind                             1 B
+  .ra_flags                         1 B
+  .used                             1 B
+  .readable                         1 B
+  .writable                         1 B
+  .exec                             1 B
+  .shared                           1 B
+  .sealed                           1 B

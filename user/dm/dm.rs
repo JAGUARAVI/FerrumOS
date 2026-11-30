@@ -2,13 +2,18 @@
 //!
 //! Responsibilities:
 //!   * start a dedicated greeter compositor as uid 999 and the greeter client;
+//!   * enumerate the installed freedesktop session descriptors
+//!     (`wayland-sessions` and `xsessions`) and validate the selected id;
 //!   * authenticate through libpam (`pam_unix` + `pam_nologin` + limits/env)
 //!     while the password travels only over an inherited socketpair;
-//!   * create a kernel session, register it with `org.freedesktop.login1`,
+//!   * create a kernel session, register it with `org.freedesktop.login1`
+//!     with the descriptor's `DesktopNames` as `XDG_CURRENT_DESKTOP`,
 //!     fork a session leader, transition it to the authenticated account and
 //!     exec `/bin/ferrum-session` as that user;
-//!   * on desktop exit, release the logind session, tear down the session
-//!     compositor and return to the greeter.
+//!   * on session exit (including a crash), release the logind session and
+//!     return to the greeter;
+//!   * forward greeter poweroff/reboot requests to logind's privileged
+//!     `PowerOff`/`Reboot` methods.
 //!
 //! This is a display manager, not a compositor: the greeter and the user
 //! session each get their own `/bin/wayland-native` process, both unprivileged
@@ -76,6 +81,15 @@ const DBUS_ADDR: &[u8] = b"/run/dbus/system_bus_socket";
 
 const PAM_SERVICE: &[u8] = b"ferrum-dm";
 
+const SESSION_DIRS: [&[u8]; 4] = [
+    b"/disk/usr/share/wayland-sessions",
+    b"/usr/share/wayland-sessions",
+    b"/disk/usr/share/xsessions",
+    b"/usr/share/xsessions",
+];
+const MAX_SESSIONS: usize = 64;
+const MAX_SESSION_ID: usize = 64;
+
 struct Auth {
     user: String,
     uid: u32,
@@ -85,8 +99,34 @@ struct Auth {
     env: Vec<String>,
 }
 
+/// The subset of a freedesktop session descriptor that the display manager
+/// needs.  The session launcher remains the authority that starts the real
+/// compositor/client; dm validates availability before it allows a login and
+/// uses `DesktopNames` for the logind/session environment.
+#[derive(Clone)]
+struct SessionDesc {
+    id: String,
+    name: String,
+    exec: String,
+    try_exec: String,
+    desktop_names: String,
+    x11: bool,
+}
+
+impl SessionDesc {
+    /// `DesktopNames` is a semicolon-separated list; the first non-empty name
+    /// is the conventional `XDG_CURRENT_DESKTOP` value.  Fall back to the
+    /// descriptor id (the `gdm`/`sddm` behaviour for files without it).
+    fn current_desktop(&self) -> &str {
+        self.desktop_names
+            .split(';')
+            .find(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
 enum GreeterResult {
-    Login(Auth, String),
+    Login(Auth, SessionDesc),
     Retry,
     Exit,
 }
@@ -94,6 +134,10 @@ enum GreeterResult {
 struct Dm {
     logind: Option<Conn>,
     logind_enabled: bool,
+    /// Installed session descriptors, sorted by id.  The greeter has its own
+    /// render list; dm re-parses the same files so a malformed/stale choice
+    /// cannot reach PAM or the credential transition.
+    sessions: Vec<SessionDesc>,
     /// One compositor serves the greeter and then the user session.  Keeping
     /// it alive across login avoids a DRM master handoff and is the M1
     /// single-seat model; the greeter and desktop are separate clients with
@@ -216,6 +260,219 @@ fn cstr(dst: &mut [u8], s: &[u8]) -> usize {
     dst[..n].copy_from_slice(&s[..n]);
     dst[n] = 0;
     n
+}
+
+// ---------------------------------------------------------------------------
+// installed desktop-entry sessions
+// ---------------------------------------------------------------------------
+
+fn trim_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn first_token(s: &[u8]) -> &[u8] {
+    let t = trim_bytes(s);
+    let mut end = 0usize;
+    while end < t.len() && t[end] != b' ' && t[end] != b'\t' {
+        end += 1;
+    }
+    let mut tok = &t[..end];
+    if tok.len() >= 2 && tok[0] == b'"' && tok[tok.len() - 1] == b'"' {
+        tok = &tok[1..tok.len() - 1];
+    }
+    tok
+}
+
+fn path_exists(p: &[u8]) -> bool {
+    !p.is_empty() && stat(p) >= 0
+}
+
+fn find_in_path(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name[0] == b'/' {
+        return path_exists(name);
+    }
+    for dir in [
+        b"/disk/bin/".as_slice(),
+        b"/bin/".as_slice(),
+        b"/disk/usr/bin/".as_slice(),
+        b"/usr/bin/".as_slice(),
+    ] {
+        let mut p = [0u8; 160];
+        let n = dir.len() + name.len();
+        if n >= p.len() {
+            continue;
+        }
+        p[..dir.len()].copy_from_slice(dir);
+        p[dir.len()..n].copy_from_slice(name);
+        if path_exists(&p[..n]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
+    let mut name: &[u8] = b"";
+    let mut exec: &[u8] = b"";
+    let mut try_exec: &[u8] = b"";
+    let mut desktop_names: &[u8] = b"";
+    let mut ty: &[u8] = b"Application";
+    let mut hidden = false;
+    let mut no_display = false;
+    let mut in_entry = false;
+    for raw in data.split(|&b| b == b'\n') {
+        let line = trim_bytes(raw);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if line[0] == b'[' && line[line.len() - 1] == b']' {
+            in_entry = line == b"[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key = trim_bytes(&line[..eq]);
+        let value = trim_bytes(&line[eq + 1..]);
+        match key {
+            b"Name" => name = value,
+            b"Exec" => exec = value,
+            b"TryExec" => try_exec = value,
+            b"DesktopNames" => desktop_names = value,
+            b"Type" => ty = value,
+            b"Hidden" => hidden = value.eq_ignore_ascii_case(b"true"),
+            b"NoDisplay" => no_display = value.eq_ignore_ascii_case(b"true"),
+            _ => {}
+        }
+    }
+    if hidden || no_display || ty != b"Application" {
+        return None;
+    }
+    Some(SessionDesc {
+        id: id.to_string(),
+        name: if name.is_empty() {
+            id.to_string()
+        } else {
+            String::from_utf8_lossy(name).to_string()
+        },
+        exec: String::from_utf8_lossy(exec).to_string(),
+        try_exec: String::from_utf8_lossy(try_exec).to_string(),
+        desktop_names: String::from_utf8_lossy(desktop_names).to_string(),
+        x11,
+    })
+}
+
+/// Why a descriptor cannot be logged into.  `None` means available.
+fn unavailable_reason(s: &SessionDesc) -> Option<&'static str> {
+    if !s.try_exec.is_empty() && !find_in_path(first_token(s.try_exec.as_bytes())) {
+        return Some("tryexec");
+    }
+    let cmd = first_token(s.exec.as_bytes());
+    if cmd.is_empty() {
+        return Some("exec");
+    }
+    // The Exec field may legitimately be a Linux-ABI component invoked by
+    // `/bin/session`; its first token still has to exist.
+    if !find_in_path(cmd) {
+        return Some("exec-missing");
+    }
+    None
+}
+
+fn scan_sessions() -> Vec<SessionDesc> {
+    let mut out: Vec<SessionDesc> = Vec::new();
+    for (di, dir) in SESSION_DIRS.iter().enumerate() {
+        let x11 = di >= 2;
+        let mut ents = [Dirent::zeroed(); MAX_SESSIONS];
+        let n = readdir(dir, &mut ents);
+        if n <= 0 {
+            continue;
+        }
+        for e in &ents[..(n as usize).min(ents.len())] {
+            let fname = e.name_bytes();
+            if fname.len() <= 8 || !fname.ends_with(b".desktop") {
+                continue;
+            }
+            if fname == b"." || fname == b".." {
+                continue;
+            }
+            let id_bytes = &fname[..fname.len() - 8];
+            if id_bytes.is_empty() || id_bytes.len() >= MAX_SESSION_ID {
+                continue;
+            }
+            let Ok(id) = core::str::from_utf8(id_bytes) else {
+                continue;
+            };
+            if out.iter().any(|s| s.id == id) {
+                continue;
+            }
+            let mut p = [0u8; 200];
+            let need = dir.len() + 1 + fname.len();
+            if need >= p.len() {
+                continue;
+            }
+            p[..dir.len()].copy_from_slice(dir);
+            p[dir.len()] = b'/';
+            p[dir.len() + 1..need].copy_from_slice(fname);
+            let mut buf = [0u8; 8192];
+            let Some(len) = read_file(&p[..need], &mut buf) else {
+                continue;
+            };
+            if let Some(s) = parse_session(id, x11, &buf[..len]) {
+                let reason = unavailable_reason(&s).unwrap_or("ok");
+                dm_log!(
+                    "DM-SESSION-DESC id={} name=\"{}\" type={} exec=\"{}\" tryexec=\"{}\" desktop=\"{}\" available={} reason={}",
+                    s.id,
+                    s.name,
+                    if s.x11 { "x11" } else { "wayland" },
+                    s.exec,
+                    s.try_exec,
+                    s.desktop_names,
+                    if reason == "ok" { "yes" } else { "no" },
+                    reason
+                );
+                out.push(s);
+            } else {
+                dm_log!("DM-SESSION-DESC id={} skipped=filtered", id);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    if out.is_empty() {
+        // Recovery descriptor for an image that has no session files.  The
+        // greeter paints the same fallback row.
+        out.push(SessionDesc {
+            id: "desktop".to_string(),
+            name: "Ferrum Desktop".to_string(),
+            exec: "/disk/bin/ferrum-desktop".to_string(),
+            try_exec: String::new(),
+            desktop_names: "Ferrum".to_string(),
+            x11: false,
+        });
+        dm_log!("DM-SESSION-FALLBACK id=desktop");
+    }
+    dm_log!("DM-SESSIONS count={}", out.len());
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +669,24 @@ fn spawn_compositor(socket: &[u8], uid: u32, gid: u32, tiling: bool) -> Option<u
     Some(pid as u32)
 }
 
+/// Ask the shared compositor to disconnect every session client and repaint
+/// the background before the next greeter.  A Linux-ABI session compositor can
+/// leave a thread behind after the native session launcher's SIGKILL (native
+/// kill does not terminate a Linux thread group); its stale wl_surface would
+/// otherwise remain above the greeter.  The compositor keeps its DRM master
+/// and input state, so this avoids a DRM handoff/restart.
+fn drop_session_clients(dm: &mut Dm) -> bool {
+    if dm.comp == 0 {
+        return true;
+    }
+    let pid = dm.comp;
+    dm_log!("DM-COMPOSITOR-DROP-CLIENTS pid={}", Dec(pid as i64));
+    // SIGUSR1 is the compositor's display-manager logout hook.
+    let _ = kill(pid, 10);
+    sleep(300);
+    true
+}
+
 fn ctl_line(fd: i32, out: &mut [u8]) -> Option<usize> {
     let mut n = 0usize;
     loop {
@@ -420,6 +695,12 @@ fn ctl_line(fd: i32, out: &mut [u8]) -> Option<usize> {
         }
         let mut b = [0u8; 1];
         let r = read(fd as usize, &mut b);
+        if r == EINTR {
+            // A delivered SIGCHLD from the previous session must not be
+            // mistaken for the replacement greeter closing its control
+            // socket.
+            continue;
+        }
         if r <= 0 {
             return if n == 0 { None } else { Some(n) };
         }
@@ -505,6 +786,19 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
             let _ = kill(pid as u32, 9);
             return GreeterResult::Exit;
         }
+        if l == b"POWEROFF" || l == b"REBOOT" {
+            let reboot = l == b"REBOOT";
+            dm_log!(
+                "DM-POWER-REQUEST action={}",
+                if reboot { "reboot" } else { "poweroff" }
+            );
+            if logind_power(dm, reboot) {
+                send_line(ctl, b"POWER-OK");
+            } else {
+                send_line(ctl, b"POWER-FAIL logind unavailable");
+            }
+            continue;
+        }
         let mut toks = [&[][..]; 4];
         let mut nt = 0usize;
         for t in l.split(|&b| b == b' ') {
@@ -542,6 +836,26 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
             send_line(ctl, b"FAIL 3 unknown session");
             continue;
         }
+        // The greeter lists the files, but dm is the security boundary: a
+        // stale/forged id must not authenticate and then fail in the launcher.
+        let Some(desc) = dm
+            .sessions
+            .iter()
+            .find(|s| s.id.as_bytes() == session)
+            .cloned()
+        else {
+            dm_log!(
+                "DM-SESSION-REJECT id={} reason=unknown",
+                String::from_utf8_lossy(session)
+            );
+            send_line(ctl, b"FAIL 3 unknown session");
+            continue;
+        };
+        if let Some(reason) = unavailable_reason(&desc) {
+            dm_log!("DM-SESSION-REJECT id={} reason={}", desc.id, reason);
+            send_line(ctl, b"FAIL 4 session unavailable");
+            continue;
+        }
         dm_log!(
             "DM-AUTH-START user={} session={}",
             String::from_utf8_lossy(&user[..un]),
@@ -562,10 +876,7 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
                 // above the user session.
                 let _ = wait(pid as u32);
                 dm_log!("DM-GREETER-OK-SENT pid={}", Dec(pid as i64));
-                return GreeterResult::Login(
-                    auth,
-                    String::from_utf8_lossy(session).to_string(),
-                );
+                return GreeterResult::Login(auth, desc);
             }
             None => {
                 send_line(ctl, b"FAIL 7 Authentication failure");
@@ -625,28 +936,39 @@ fn start_logind(dm: &mut Dm) {
             dm_log!("DM-DBUSD-FAIL err={}", Dec(pid as i64));
         }
     }
-    let mut c = connect_bus();
-    if c.as_mut().map(|c| logind_ready(c)).unwrap_or(false) {
-        dm_log!("DM-LOGIND-READY");
-        dm.logind = c;
-        return;
-    }
+    // Start logind ourselves with --allow-power *before* the first bus
+    // method.  dbusd's service activation would otherwise launch the vendor
+    // `.service` entry (`/bin/logind` without the flag) in response to our
+    // first `ListSessions`, leaving CanPowerOff honest but permanently "no".
     let pid = spawn_ex(
         LOGIND,
-        &[b"logind".as_ref(), b"--address".as_ref(), DBUS_ADDR],
+        &[
+            b"logind".as_ref(),
+            b"--address".as_ref(),
+            DBUS_ADDR,
+            b"--allow-power".as_ref(),
+        ],
         &[],
         -1,
         1,
         2,
     );
     if pid > 0 {
-        dm_log!("DM-LOGIND-START pid={}", Dec(pid as i64));
+        dm_log!(
+            "DM-LOGIND-START pid={} allow-power=1",
+            Dec(pid as i64)
+        );
     } else {
         dm_log!("DM-LOGIND-FAIL err={}", Dec(pid as i64));
     }
     for _ in 0..40 {
         if let Some(mut c) = connect_bus() {
-            if logind_ready(&mut c) {
+            // `NameHasOwner` does not perform service activation, unlike
+            // calling a login1 method.  Wait for the --allow-power process we
+            // just spawned instead of letting dbusd activate the vendor unit.
+            if c.name_has_owner(login1::LOGIN1_NAME).unwrap_or(false)
+                && logind_ready(&mut c)
+            {
                 dm_log!("DM-LOGIND-READY");
                 dm.logind = Some(c);
                 return;
@@ -657,20 +979,82 @@ fn start_logind(dm: &mut Dm) {
     dm_log!("DM-LOGIND-UNAVAILABLE");
 }
 
-fn logind_create(dm: &mut Dm, pid: u32, auth: &Auth, session: &str) -> Option<String> {
-    let c = dm.logind.as_mut()?;
-    let desktop = match session {
-        "browser" => "ferrum-browser",
-        "desktop" => "ferrum-desktop",
-        other => other,
+/// Ask the live logind service to power the machine off/reboot.  dm is root
+/// and logind was started with `--allow-power`; the unprivileged greeter only
+/// sends the request over its inherited control socket.  Powering off from
+/// the greeter is a normal display-manager affordance, not a user session.
+fn logind_power(dm: &mut Dm, reboot: bool) -> bool {
+    let (can_method, action) = if reboot {
+        ("CanReboot", "Reboot")
+    } else {
+        ("CanPowerOff", "PowerOff")
     };
+    let Some(c) = dm.logind.as_mut() else {
+        dm_log!("DM-POWER-FAIL action={} reason=no-logind", action);
+        return false;
+    };
+    let can = match login1::call_manager(c, can_method, "", &[]) {
+        Ok(m) if m.kind != wire::TYPE_ERROR => m
+            .values()
+            .ok()
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s.to_string()))
+            .unwrap_or_else(|| "?".to_string()),
+        Ok(m) => {
+            dm_log!(
+                "DM-POWER-FAIL action={} can={} text={}",
+                action,
+                m.error_name.as_deref().unwrap_or(""),
+                conn::error_text(&m)
+            );
+            return false;
+        }
+        Err(e) => {
+            dm_log!("DM-POWER-FAIL action={} transport={}", action, e);
+            return false;
+        }
+    };
+    dm_log!("DM-POWER-CAN action={} result={}", action, can);
+    match login1::call_manager(c, action, "b", &[Value::Bool(false)]) {
+        Ok(m) if m.kind != wire::TYPE_ERROR => {
+            dm_log!("DM-POWER action={}", action);
+            true
+        }
+        Ok(m) => {
+            dm_log!(
+                "DM-POWER-FAIL action={} name={} text={}",
+                action,
+                m.error_name.as_deref().unwrap_or(""),
+                conn::error_text(&m)
+            );
+            false
+        }
+        Err(e) => {
+            dm_log!("DM-POWER-FAIL action={} transport={}", action, e);
+            false
+        }
+    }
+}
+
+fn logind_create(
+    dm: &mut Dm,
+    pid: u32,
+    auth: &Auth,
+    session: &SessionDesc,
+) -> Option<String> {
+    let c = dm.logind.as_mut()?;
+    let desktop = match session.id.as_str() {
+        "browser" => "ferrum-browser".to_string(),
+        "desktop" => "ferrum-desktop".to_string(),
+        _ => session.current_desktop().to_string(),
+    };
+    let session_type = if session.x11 { "x11" } else { "wayland" };
     let vals = [
         Value::U32(auth.uid),
         Value::U32(pid),
         Value::String("ferrum-dm".to_string()),
-        Value::String("wayland".to_string()),
+        Value::String(session_type.to_string()),
         Value::String("user".to_string()),
-        Value::String(desktop.to_string()),
+        Value::String(desktop),
         Value::String("seat0".to_string()),
         Value::U32(0),
         Value::String(String::new()),
@@ -731,33 +1115,48 @@ fn logind_release(dm: &mut Dm, id: &str) {
 // session
 // ---------------------------------------------------------------------------
 
-fn build_session_env(auth: &Auth, session_id: &str, socket: &[u8]) -> Vec<String> {
+fn env_set(env: &mut Vec<String>, key: &str, value: &str) {
+    let mut prefix = String::with_capacity(key.len() + 1);
+    prefix.push_str(key);
+    prefix.push('=');
+    env.retain(|s| !s.starts_with(&prefix));
+    env.push(format!("{}{}", prefix, value));
+}
+
+fn build_session_env(
+    auth: &Auth,
+    session_id: &str,
+    socket: &[u8],
+    desc: &SessionDesc,
+) -> Vec<String> {
     let mut env: Vec<String> = auth.env.clone();
-    let push = |env: &mut Vec<String>, k: &str, v: &str| {
-        env.push(format!("{}={}", k, v));
-    };
-    push(&mut env, "XDG_SESSION_TYPE", "wayland");
-    push(&mut env, "XDG_SESSION_CLASS", "user");
-    push(&mut env, "XDG_SEAT", "seat0");
-    push(&mut env, "XDG_VTNR", "0");
-    push(&mut env, "XDG_SESSION_ID", session_id);
-    push(&mut env, "XDG_RUNTIME_DIR", "/tmp/ferrum-dm-session");
-    push(&mut env, "WAYLAND_DISPLAY", core::str::from_utf8(socket).unwrap_or("/tmp/ferrum-dm-greeter/greeter.sock"));
-    push(&mut env, "WAYLAND_SOCKET", core::str::from_utf8(socket).unwrap_or("/tmp/ferrum-dm-greeter/greeter.sock"));
-    push(&mut env, "HOME", &auth.home);
-    push(&mut env, "USER", &auth.user);
-    push(&mut env, "LOGNAME", &auth.user);
-    push(&mut env, "SHELL", &auth.shell);
+    let socket = core::str::from_utf8(socket).unwrap_or("/tmp/ferrum-dm-session/session.sock");
+    env_set(&mut env, "XDG_SESSION_TYPE", if desc.x11 { "x11" } else { "wayland" });
+    env_set(&mut env, "XDG_SESSION_CLASS", "user");
+    env_set(&mut env, "XDG_SEAT", "seat0");
+    env_set(&mut env, "XDG_VTNR", "0");
+    env_set(&mut env, "XDG_SESSION_ID", session_id);
+    env_set(&mut env, "XDG_SESSION_DESKTOP", &desc.id);
+    env_set(&mut env, "XDG_CURRENT_DESKTOP", desc.current_desktop());
+    env_set(&mut env, "DESKTOP_SESSION", &desc.id);
+    env_set(&mut env, "XDG_RUNTIME_DIR", "/tmp/ferrum-dm-session");
+    env_set(&mut env, "WAYLAND_DISPLAY", socket);
+    env_set(&mut env, "WAYLAND_SOCKET", socket);
+    env_set(&mut env, "HOME", &auth.home);
+    env_set(&mut env, "USER", &auth.user);
+    env_set(&mut env, "LOGNAME", &auth.user);
+    env_set(&mut env, "SHELL", &auth.shell);
     if !env.iter().any(|s| s.starts_with("PATH=")) {
-        push(&mut env, "PATH", "/bin:/disk/bin");
+        env_set(&mut env, "PATH", "/bin:/disk/bin");
     }
     if !env.iter().any(|s| s.starts_with("LANG=")) {
-        push(&mut env, "LANG", "C.UTF-8");
+        env_set(&mut env, "LANG", "C.UTF-8");
     }
     env
 }
 
-fn run_session(dm: &mut Dm, auth: &Auth, session: &str) {
+fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
+    let session = desc.id.as_str();
     ensure_dir(SESSION_DIR, auth.uid, auth.gid);
     if dm.comp == 0 || dm.socket_len == 0 {
         dm_log!("DM-SESSION-FAIL no-compositor");
@@ -824,7 +1223,16 @@ fn run_session(dm: &mut Dm, auth: &Auth, session: &str) {
             exit(1);
         }
         let session_id = core::str::from_utf8(&sidbuf[..sn]).unwrap_or("0");
-        let env = build_session_env(auth, session_id, socket);
+        let env = build_session_env(auth, session_id, socket, desc);
+        dm_log!(
+            "DM-SESSION-ENV id={} session_id={} type={} desktop={} runtime={} wayland={}",
+            desc.id,
+            session_id,
+            if desc.x11 { "x11" } else { "wayland" },
+            desc.current_desktop(),
+            "/tmp/ferrum-dm-session",
+            core::str::from_utf8(socket).unwrap_or("?")
+        );
         let mut envs: Vec<ExecString> = Vec::new();
         for s in &env {
             envs.push(ExecString { ptr: s.as_ptr() as usize, len: s.len() });
@@ -844,7 +1252,7 @@ fn run_session(dm: &mut Dm, auth: &Auth, session: &str) {
     }
     // Parent: register the blocked leader, then release it.
     let _ = close(go[0] as usize);
-    let session_id = logind_create(dm, pid as u32, auth, session)
+    let session_id = logind_create(dm, pid as u32, auth, desc)
         .unwrap_or_else(|| "0".to_string());
     let mut sid = [0u8; 64];
     let sn = session_id.len().min(sid.len() - 2);
@@ -854,11 +1262,23 @@ fn run_session(dm: &mut Dm, auth: &Auth, session: &str) {
     let _ = close(go[1] as usize);
     let code = wait(pid as u32);
     dm_log!(
-        "DM-SESSION-END pid={} user={} code={}",
+        "DM-SESSION-END pid={} user={} id={} code={}",
         Dec(pid as i64),
         auth.user,
+        desc.id,
         Dec(code as i64)
     );
+    if code != 0 {
+        // A crashed session is still a completed login: the logind session
+        // is released and the greeter comes back, exactly like a logout.
+        dm_log!(
+            "DM-SESSION-CRASH pid={} user={} id={} code={}",
+            Dec(pid as i64),
+            auth.user,
+            desc.id,
+            Dec(code as i64)
+        );
+    }
     if session_id != "0" {
         logind_release(dm, &session_id);
     }
@@ -892,6 +1312,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut dm = Dm {
         logind: None,
         logind_enabled: !no_logind,
+        sessions: scan_sessions(),
         socket,
         socket_len: sl,
         comp: 0,
@@ -912,9 +1333,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     "DM-SESSION-START user={} uid={} session={}",
                     auth.user,
                     Dec(auth.uid as i64),
-                    session
+                    session.id
                 );
                 run_session(&mut dm, &auth, &session);
+                if !drop_session_clients(&mut dm) {
+                    dm_log!("DM-COMPOSITOR-DROP-FAIL");
+                    return 1;
+                }
                 dm_log!("DM-GREETER-RESTART");
                 if once {
                     break;

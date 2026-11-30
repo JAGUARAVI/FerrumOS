@@ -746,9 +746,11 @@ impl Fat32 {
                     buf[within + 1] as u32
                 } else {
                     // A 12-bit entry can straddle a BPB-sector boundary.
-                    let mut next = [0u8; MAX_SECTOR_SIZE];
-                    self.read_sector(sector + 1, &mut next)?;
-                    next[0] as u32
+                    // b0 is already saved, so the next sector can reuse this
+                    // buffer; a second stack sector made every FAT12 walk a
+                    // 8 KiB frame even though FAT16/32 never need it.
+                    self.read_sector(sector + 1, &mut buf)?;
+                    buf[0] as u32
                 };
                 let word = b0 | (b1 << 8);
                 if cluster & 1 == 0 {
@@ -1235,6 +1237,11 @@ impl Fat32 {
         Ok(e.first_cluster)
     }
 
+    // Keep the sector buffer in one place.  Inlining this into `lookup` and
+    // `entry_at` gave each caller its own 4 KiB reservation for the whole
+    // call, including the nested `dir_cluster_of -> entry_at` walk; out of
+    // line, only the active scan holds a sector.
+    #[inline(never)]
     fn scan_dir<F>(&mut self, first_cluster: u32, mut cb: F) -> Result<(), FatError>
     where
         F: FnMut(&FatEntry) -> bool,
@@ -1287,6 +1294,7 @@ impl Fat32 {
     /// Scan the linear FAT12/16 root directory.  Entries are numbered from 0
     /// in this region and carry `FIXED_ROOT` as their parent, so their ids
     /// cannot collide with `ROOT_ID {0, 0}`.
+    #[inline(never)]
     fn scan_root<F>(&mut self, cb: &mut F) -> Result<(), FatError>
     where
         F: FnMut(&FatEntry) -> bool,

@@ -1,0 +1,598 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bb7a4d6..84fc5c4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,7 +26,7 @@ pkg_check_modules(
+   REQUIRED
+   IMPORTED_TARGET
+   libseat>=0.8.0
+-  libinput>=1.26.0
++  libinput>=1.25.0
+   wayland-client
+   wayland-protocols
+   hyprutils>=0.1.5
+diff --git a/include/aquamarine/allocator/Shm.hpp b/include/aquamarine/allocator/Shm.hpp
+new file mode 100644
+index 0000000..29f0c74
+--- /dev/null
++++ b/include/aquamarine/allocator/Shm.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include "Allocator.hpp"
++#include <hyprutils/memory/WeakPtr.hpp>
++
++namespace Aquamarine {
++    class CShmAllocator;
++
++    class CShmBuffer : public IBuffer {
++      public:
++        CShmBuffer(const SAllocatorBufferParams& params, Hyprutils::Memory::CWeakPointer<CShmAllocator> allocator_);
++        virtual ~CShmBuffer();
++
++        virtual eBufferCapability                      caps();
++        virtual eBufferType                            type();
++        virtual void                                   update(const Hyprutils::Math::CRegion& damage);
++        virtual bool                                   isSynchronous();
++        virtual bool                                   good();
++        virtual SSHMAttrs                              shm();
++        virtual std::tuple<uint8_t*, uint32_t, size_t> beginDataPtr(uint32_t flags);
++        virtual void                                   endDataPtr();
++
++      private:
++        Hyprutils::Memory::CWeakPointer<CShmAllocator> allocator;
++        SSHMAttrs                                      attrs;
++        uint8_t*                                       data = nullptr;
++        size_t                                         len  = 0;
++    };
++
++    class CShmAllocator : public IAllocator {
++      public:
++        static Hyprutils::Memory::CSharedPointer<CShmAllocator> create(Hyprutils::Memory::CSharedPointer<CBackend> backend_);
++
++        CShmAllocator(Hyprutils::Memory::CSharedPointer<CBackend> backend_);
++        virtual ~CShmAllocator();
++
++        virtual Hyprutils::Memory::CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams& params,
++                                                                   Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain);
++        virtual Hyprutils::Memory::CSharedPointer<CBackend> getBackend();
++        virtual int                                         drmFD();
++
++      private:
++        Hyprutils::Memory::CWeakPointer<CBackend>          backend;
++        Hyprutils::Memory::CWeakPointer<CShmAllocator>     self;
++    };
++}
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index e2e1e20..61ed701 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -86,6 +86,7 @@ namespace Aquamarine {
+             Hyprutils::Memory::CSharedPointer<CCXdgSurface>  xdgSurface;
+             Hyprutils::Memory::CSharedPointer<CCXdgToplevel> xdgToplevel;
+             Hyprutils::Memory::CSharedPointer<CCWlCallback>  frameCallback;
++            bool                                             configured = false;
+         } waylandState;
+ 
+         friend class CWaylandBackend;
+@@ -144,6 +145,7 @@ namespace Aquamarine {
+         void initSeat();
+         void initShell();
+         bool initDmabuf();
++        void onFrameTimer();
+ 
+         //
+         Hyprutils::Memory::CWeakPointer<CBackend>                        backend;
+@@ -158,6 +160,10 @@ namespace Aquamarine {
+ 
+         // state
+         size_t lastOutputID = 0;
++        // The parent Wayland fd only wakes for parent events.  A scheduled
++        // nested frame (client damage) must still be rendered when the parent
++        // is idle, so a timerfd drains the idle frame queue at 60 Hz.
++        int    frameTimerFD = -1;
+ 
+         // dmabuf formats
+         std::vector<SDRMFormat> dmabufFormats;
+diff --git a/src/allocator/Shm.cpp b/src/allocator/Shm.cpp
+new file mode 100644
+index 0000000..1bc5c27
+--- /dev/null
++++ b/src/allocator/Shm.cpp
+@@ -0,0 +1,126 @@
++// FerrumOS: wl_shm output allocator.
++//
++// The native FerrumOS compositor advertises no linux-dmabuf.  This allocator
++// hands Hyprland a plain CPU-mapped ARGB8888 buffer; the renderer writes it
++// with glReadPixels and Aquamarine forwards the same mapping to the parent
++// compositor as a wl_shm buffer.  It is not a dmabuf/GBM/scanout path.
++#include <aquamarine/allocator/Shm.hpp>
++#include <aquamarine/backend/Backend.hpp>
++#include <aquamarine/allocator/Swapchain.hpp>
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cstring>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++#define SP CSharedPointer
++
++static int allocateShmFile(size_t len) {
++    int fd = memfd_create("aquamarine-shm", MFD_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    if (ftruncate(fd, (off_t)len) < 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++Aquamarine::CShmBuffer::CShmBuffer(const SAllocatorBufferParams& params, CWeakPointer<CShmAllocator> allocator_) : allocator(allocator_) {
++    attrs.success = false;
++    attrs.format  = params.format == DRM_FORMAT_INVALID ? DRM_FORMAT_ARGB8888 : params.format;
++    attrs.size    = params.size;
++    attrs.stride  = (int)params.size.x * 4;
++    attrs.offset  = 0;
++
++    if (params.size.x <= 0 || params.size.y <= 0)
++        return;
++
++    len = (size_t)attrs.stride * (size_t)params.size.y;
++    if (len == 0)
++        return;
++
++    attrs.fd = allocateShmFile(len);
++    if (attrs.fd < 0)
++        return;
++
++    data = (uint8_t*)mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, attrs.fd, 0);
++    if (data == MAP_FAILED) {
++        data = nullptr;
++        close(attrs.fd);
++        attrs.fd = 0;
++        return;
++    }
++
++    size          = params.size;
++    attrs.success = true;
++}
++
++Aquamarine::CShmBuffer::~CShmBuffer() {
++    if (data)
++        munmap(data, len);
++    if (attrs.fd > 0)
++        close(attrs.fd);
++    events.destroy.emit();
++}
++
++eBufferCapability Aquamarine::CShmBuffer::caps() {
++    return BUFFER_CAPABILITY_DATAPTR;
++}
++
++eBufferType Aquamarine::CShmBuffer::type() {
++    return BUFFER_TYPE_SHM;
++}
++
++void Aquamarine::CShmBuffer::update(const Hyprutils::Math::CRegion& damage) {
++    ;
++}
++
++bool Aquamarine::CShmBuffer::isSynchronous() {
++    return true;
++}
++
++bool Aquamarine::CShmBuffer::good() {
++    return attrs.success;
++}
++
++SSHMAttrs Aquamarine::CShmBuffer::shm() {
++    return attrs;
++}
++
++std::tuple<uint8_t*, uint32_t, size_t> Aquamarine::CShmBuffer::beginDataPtr(uint32_t flags) {
++    return {data, (uint32_t)attrs.stride, len};
++}
++
++void Aquamarine::CShmBuffer::endDataPtr() {
++    ;
++}
++
++SP<CShmAllocator> Aquamarine::CShmAllocator::create(SP<CBackend> backend_) {
++    auto p  = SP<CShmAllocator>(new CShmAllocator(backend_));
++    p->self = p;
++    return p;
++}
++
++Aquamarine::CShmAllocator::CShmAllocator(SP<CBackend> backend_) : backend(backend_) {
++    ;
++}
++
++Aquamarine::CShmAllocator::~CShmAllocator() {
++    ;
++}
++
++SP<IBuffer> Aquamarine::CShmAllocator::acquire(const SAllocatorBufferParams& params, SP<CSwapchain> swapchain) {
++    return SP<IBuffer>(new CShmBuffer(params, self.lock()));
++}
++
++SP<CBackend> Aquamarine::CShmAllocator::getBackend() {
++    return backend.lock();
++}
++
++int Aquamarine::CShmAllocator::drmFD() {
++    return -1;
++}
+diff --git a/src/backend/Session.cpp b/src/backend/Session.cpp
+index c6631e5..af3b19a 100644
+--- a/src/backend/Session.cpp
++++ b/src/backend/Session.cpp
+@@ -956,10 +956,10 @@ const std::string& Aquamarine::CLibinputSwitch::getName() {
+ }
+ 
+ Aquamarine::CLibinputTablet::CLibinputTablet(Hyprutils::Memory::CSharedPointer<CLibinputDevice> dev) : device(dev) {
+-    if (libinput_device_get_id_bustype(device->device) == BUS_USB) {
+-        usbVendorID  = libinput_device_get_id_vendor(device->device);
+-        usbProductID = libinput_device_get_id_product(device->device);
+-    }
++    // libinput 1.25 (Ubuntu 24.04) has no device_get_id_bustype(); record
++    // the USB IDs unconditionally.  The nested gate uses the virtual tablet.
++    usbVendorID  = libinput_device_get_id_vendor(device->device);
++    usbProductID = libinput_device_get_id_product(device->device);
+ 
+     double w = 0, h = 0;
+     libinput_device_get_size(dev->device, &w, &h);
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index bd8fb5b..f0dd046 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -1,4 +1,6 @@
+ #include <aquamarine/backend/Wayland.hpp>
++#include <aquamarine/allocator/Shm.hpp>
++#include <algorithm>
+ #include <wayland.hpp>
+ #include <xdg-shell.hpp>
+ #include "Shared.hpp"
+@@ -8,6 +10,7 @@
+ #include <gbm.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#include <sys/timerfd.h>
+ #include <unistd.h>
+ 
+ using namespace Aquamarine;
+@@ -62,6 +65,8 @@ wl_shm_format shmFormatFromDRM(uint32_t drmFormat) {
+ Aquamarine::CWaylandBackend::~CWaylandBackend() {
+     if (drmState.fd >= 0)
+         close(drmState.fd);
++    if (frameTimerFD >= 0)
++        close(frameTimerFD);
+ }
+ 
+ eBackendType Aquamarine::CWaylandBackend::type() {
+@@ -82,6 +87,19 @@ bool Aquamarine::CWaylandBackend::start() {
+         return false;
+     }
+ 
++    frameTimerFD = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
++    if (frameTimerFD >= 0) {
++        itimerspec timer = {};
++        timer.it_value.tv_nsec    = 16 * 1000 * 1000;
++        timer.it_interval.tv_nsec = 16 * 1000 * 1000;
++        if (timerfd_settime(frameTimerFD, 0, &timer, nullptr) < 0) {
++            backend->log(AQ_LOG_ERROR, "Wayland backend: timerfd_settime failed");
++            close(frameTimerFD);
++            frameTimerFD = -1;
++        }
++    } else
++        backend->log(AQ_LOG_ERROR, "Wayland backend: timerfd_create failed");
++
+     waylandState.registry = makeShared<CCWlRegistry>((wl_proxy*)wl_display_get_registry(waylandState.display));
+ 
+     backend->log(AQ_LOG_DEBUG, std::format("Got registry at 0x{:x}", (uintptr_t)waylandState.registry->resource()));
+@@ -93,22 +111,22 @@ bool Aquamarine::CWaylandBackend::start() {
+ 
+         if (NAME == "wl_seat") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 9, id)));
+-            waylandState.seat = makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_seat_interface, 9));
++            waylandState.seat = makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_seat_interface, std::min(version, 9u)));
+             initSeat();
+         } else if (NAME == "xdg_wm_base") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+-            waylandState.xdg = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &xdg_wm_base_interface, 6));
++            waylandState.xdg = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &xdg_wm_base_interface, std::min(version, 6u)));
+             initShell();
+         } else if (NAME == "wl_compositor") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+-            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, 6));
++            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, std::min(version, 6u)));
+         } else if (NAME == "wl_shm") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 1, id)));
+             waylandState.shm = makeShared<CCWlShm>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_shm_interface, 1));
+         } else if (NAME == "zwp_linux_dmabuf_v1") {
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 4, id)));
+             waylandState.dmabuf =
+-                makeShared<CCZwpLinuxDmabufV1>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &zwp_linux_dmabuf_v1_interface, 4));
++                makeShared<CCZwpLinuxDmabufV1>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &zwp_linux_dmabuf_v1_interface, std::min(version, 4u)));
+             if (!initDmabuf()) {
+                 backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: zwp_linux_dmabuf_v1 init failed");
+                 waylandState.dmabufFailed = true;
+@@ -119,11 +137,22 @@ bool Aquamarine::CWaylandBackend::start() {
+ 
+     wl_display_roundtrip(waylandState.display);
+ 
+-    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
++    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || !waylandState.shm) {
+         backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols");
+         return false;
+     }
+ 
++    // The FerrumOS native compositor advertises wl_shm only.  Use a CPU-mapped
++    // ARGB8888 output allocator; the renderer reads its FBO back into it.
++    if (!waylandState.dmabuf || waylandState.dmabufFailed) {
++        backend->log(AQ_LOG_WARNING, "Parent has no usable linux-dmabuf; using wl_shm output buffers");
++        backend->primaryAllocator = CShmAllocator::create(backend.lock());
++        if (!backend->primaryAllocator) {
++            backend->log(AQ_LOG_ERROR, "Wayland backend cannot create the wl_shm allocator");
++            return false;
++        }
++    }
++
+     dispatchEvents();
+ 
+     createOutput();
+@@ -145,20 +174,62 @@ bool Aquamarine::CWaylandBackend::createOutput(const std::string& szName) {
+ }
+ 
+ std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> Aquamarine::CWaylandBackend::pollFDs() {
++    std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> fds;
++
++    if (!waylandState.display)
++        return fds;
++
++    fds.emplace_back(makeShared<SPollFD>(wl_display_get_fd(waylandState.display), [this]() { dispatchEvents(); }));
++    if (frameTimerFD >= 0)
++        fds.emplace_back(makeShared<SPollFD>(frameTimerFD, [this]() { onFrameTimer(); }));
++
++    return fds;
++}
++
++void Aquamarine::CWaylandBackend::onFrameTimer() {
++    uint64_t expirations = 0;
++    while (read(frameTimerFD, &expirations, sizeof(expirations)) < 0 && errno == EINTR) {
++        ;
++    }
++
++    // Do not enter dispatchEvents() here: its wl_display_read_events() call
++    // assumes the parent fd is readable and would block on a timer-only wake,
++    // leaving Hyprland's own server socket unserviced.  Only dispatch what
++    // is already pending and run the queued frame work.
+     if (!waylandState.display)
+-        return {};
++        return;
++    wl_display_dispatch_pending(waylandState.display);
++    wl_display_flush(waylandState.display);
++
++    if (backend->ready) {
++        for (int pass = 0; pass < 16 && !idleCallbacks.empty(); ++pass) {
++            auto callbacks = std::move(idleCallbacks);
++            idleCallbacks.clear();
++            for (auto& f : callbacks)
++                f();
++        }
+ 
+-    return {makeShared<SPollFD>(wl_display_get_fd(waylandState.display), [this]() { dispatchEvents(); })};
++        // A nested output has no hardware vblank.  Drive the compositor's
++        // frame clock from the timer while the parent has no frame callback
++        // pending; this also lets clients (GTK) receive the frame callbacks
++        // they need to commit the next buffer after a redraw.  The parent's
++        // callback still paces the loop when one is in flight.
++        for (auto& o : outputs) {
++            if (!o->waylandState.frameCallback)
++                o->sendFrameAndSetCallback();
++        }
++    }
+ }
+ 
+ bool Aquamarine::CWaylandBackend::dispatchEvents() {
+     wl_display_flush(waylandState.display);
+ 
++    // Never block here: the nested output is polled from the host event loop.
+     if (wl_display_prepare_read(waylandState.display) == 0) {
+         wl_display_read_events(waylandState.display);
+         wl_display_dispatch_pending(waylandState.display);
+     } else
+-        wl_display_dispatch(waylandState.display);
++        wl_display_dispatch_pending(waylandState.display);
+ 
+     int ret = 0;
+     do {
+@@ -166,12 +237,15 @@ bool Aquamarine::CWaylandBackend::dispatchEvents() {
+         wl_display_flush(waylandState.display);
+     } while (ret > 0);
+ 
+-    // dispatch frames
++    // Drain callbacks queued by earlier callbacks: the first configure queues
++    // a frame, and its frame callback queues the next one.
+     if (backend->ready) {
+-        for (auto& f : idleCallbacks) {
+-            f();
++        for (int pass = 0; pass < 16 && !idleCallbacks.empty(); ++pass) {
++            auto callbacks = std::move(idleCallbacks);
++            idleCallbacks.clear();
++            for (auto& f : callbacks)
++                f();
+         }
+-        idleCallbacks.clear();
+     }
+ 
+     return true;
+@@ -428,11 +502,16 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
+-    return dmabufFormats;
++    if (!dmabufFormats.empty())
++        return dmabufFormats;
++    // wl_shm output path: the parent accepts ARGB8888/XRGB8888 memory buffers.
++    return {{DRM_FORMAT_ARGB8888, {DRM_FORMAT_MOD_LINEAR}}, {DRM_FORMAT_XRGB8888, {DRM_FORMAT_MOD_LINEAR}}};
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getCursorFormats() {
+-    return dmabufFormats;
++    if (!dmabufFormats.empty())
++        return dmabufFormats;
++    return {{DRM_FORMAT_ARGB8888, {DRM_FORMAT_MOD_LINEAR}}};
+ }
+ 
+ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
+@@ -458,7 +537,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+ 
+     waylandState.xdgSurface->setConfigure([this](CCXdgSurface* r, uint32_t serial) {
+         backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure surface with {}", name, serial));
++        const bool FIRST = !waylandState.configured;
++        waylandState.configured = true;
+         r->sendAckConfigure(serial);
++        if (FIRST) {
++            // Hyprland may commit a monitor state before the parent's first
++            // configure.  Ask for one render after this ack; the backend's
++            // timerfd services that idle even when the parent fd is quiet.
++            backend->backend->addIdleEvent(makeShared<std::function<void(void)>>([this]() { sendFrameAndSetCallback(); }));
++        }
+     });
+ 
+     waylandState.xdgToplevel = makeShared<CCXdgToplevel>(waylandState.xdgSurface->sendGetToplevel());
+@@ -550,6 +637,13 @@ bool Aquamarine::CWaylandOutput::commit() {
+         return true;
+     }
+ 
++    if (!waylandState.configured) {
++        backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: buffer commit before configure; deferring attach", name));
++        events.commit.emit();
++        state->onCommit();
++        return true;
++    }
++
+     if (!swapchain->reconfigure(SSwapchainOptions{.length = 2, .size = pixelSize, .format = format})) {
+         backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: swapchain failed reconfiguring", name));
+         return false;
+@@ -580,8 +674,12 @@ bool Aquamarine::CWaylandOutput::commit() {
+     wlBuffer->pendingRelease = true;
+ 
+     waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
+-    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++    waylandState.surface->sendDamage(0, 0, INT32_MAX, INT32_MAX);
+     waylandState.surface->sendCommit();
++    // Push the attach to the parent now: the idle frame callback can be the
++    // last event before the event loop sleeps, and an unflushed commit would
++    // never map the nested toplevel.
++    wl_display_flush(backend->waylandState.display);
+ 
+     readyForFrameCallback = true;
+ 
+@@ -618,6 +716,12 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
+ }
+ 
+ void Aquamarine::CWaylandOutput::sendFrameAndSetCallback() {
++    // Before the parent configures this xdg_surface every commit is deferred,
++    // so rendering here only burns CPU and can starve the clients that are
++    // still starting.  The configure callback queues the first real frame.
++    if (!waylandState.configured)
++        return;
++
+     events.frame.emit();
+     frameScheduled = false;
+     if (waylandState.frameCallback || !readyForFrameCallback)
+@@ -625,22 +729,22 @@ void Aquamarine::CWaylandOutput::sendFrameAndSetCallback() {
+ 
+     waylandState.frameCallback = makeShared<CCWlCallback>(waylandState.surface->sendFrame());
+     waylandState.frameCallback->setDone([this](CCWlCallback* r, uint32_t ms) { onFrameDone(); });
++    // The frame request is queued after the render's attach/commit flush.
++    wl_display_flush(backend->waylandState.display);
+ }
+ 
+ void Aquamarine::CWaylandOutput::onFrameDone() {
+     waylandState.frameCallback.reset();
+     readyForFrameCallback = false;
+ 
+-    // FIXME: this is wrong, but otherwise we get bugs.
+-    // thanks @phonetic112
+-    scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME);
+-
+-    if (frameScheduledWhileWaiting)
+-        sendFrameAndSetCallback();
+-    else
+-        events.frame.emit();
+-
+-    frameScheduledWhileWaiting = false;
++    // A parent frame only means the previous attach was presented.  Render
++    // again only when damage arrived while waiting; an unconditional
++    // scheduleFrame here spins the compositor and starves client requests.
++    if (frameScheduledWhileWaiting) {
++        frameScheduledWhileWaiting = false;
++        backend->backend->addIdleEvent(makeShared<std::function<void(void)>>([this]() { sendFrameAndSetCallback(); }));
++    } else
++        frameScheduled = false;
+ }
+ 
+ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+@@ -694,7 +798,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+         pool.reset();
+ 
+         close(fd);
+-    } else if (auto attrs = buffer->dmabuf(); attrs.success) {
++    } else if (auto attrs = buffer->dmabuf(); attrs.success && backend->waylandState.dmabuf) {
+         auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
+         for (int i = 0; i < attrs.planes; ++i) {
+@@ -717,6 +821,7 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+     cursorState.cursorSurface->sendAttach(cursorState.cursorWlBuffer.get(), 0, 0);
+     cursorState.cursorSurface->sendDamage(0, 0, INT32_MAX, INT32_MAX);
+     cursorState.cursorSurface->sendCommit();
++    wl_display_flush(backend->waylandState.display);
+ 
+     // this may fail if we are not in focus
+     if (!backend->pointers.empty() && cursorState.serial)
+@@ -755,10 +860,38 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+     if (waylandState.frameCallback)
+         frameScheduledWhileWaiting = true;
+     else
+-        backend->idleCallbacks.emplace_back([this]() { sendFrameAndSetCallback(); });
++        backend->backend->addIdleEvent(makeShared<std::function<void(void)>>([this]() { sendFrameAndSetCallback(); }));
+ }
+ 
+ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {
++    if (auto attrs = buffer->shm(); attrs.success) {
++        // wl_shm path: duplicate the mapping fd for the parent's pool.
++        const size_t poolSize = (size_t)attrs.stride * (size_t)attrs.size.y;
++        int          fd       = dup(attrs.fd);
++        if (fd < 0) {
++            backend->backend->log(AQ_LOG_ERROR, "WaylandBuffer: failed to dup shm fd");
++            return;
++        }
++        auto pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(fd, poolSize));
++        if (!pool) {
++            backend->backend->log(AQ_LOG_ERROR, "WaylandBuffer: failed to create a wl_shm pool");
++            close(fd);
++            return;
++        }
++        waylandState.buffer = makeShared<CCWlBuffer>(
++            pool->sendCreateBuffer((int32_t)attrs.offset, (int32_t)attrs.size.x, (int32_t)attrs.size.y, (int32_t)attrs.stride, shmFormatFromDRM(attrs.format)));
++        if (waylandState.buffer)
++            waylandState.buffer->setRelease([this](CCWlBuffer* r) { pendingRelease = false; });
++        pool.reset();
++        close(fd);
++        return;
++    }
++
++    if (!backend->waylandState.dmabuf) {
++        backend->backend->log(AQ_LOG_ERROR, "WaylandBuffer: no shm attrs and no dmabuf global");
++        return;
++    }
++
+     auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
+     if (!params) {

@@ -84,6 +84,12 @@ TARGETS = [
     ("shell-edit", "test-shell-edit", True, 1800, "line editor/history"),
     ("bash", "test-bash-plugins", True, 1800, "dash/BusyBox through Linux ABI"),
     ("userland", "test-userland", True, 1800, "edit/coreutils/pager"),
+    ("larp", "test-larp", True, 1800,
+     "/bin/larp prints live kernel facts, non-claims and --json"),
+    ("status", "test-status", True, 1800,
+     "/bin/status prints live usage, network, sessions, audit and --json"),
+    ("tui", "test-tui", True, 1800,
+     "/bin/htop and /bin/flex through PTYs, keys and termios restore"),
     ("pkg-host", "test-pkg-host", True, 900, ".fpkg builder + v2 index host tests"),
     ("pkg", "test-pkg", True, 1800, ".fpkg install/list/remove"),
     # The native SDK is a shipped claim: `make` builds the C/C++/Rust
@@ -104,6 +110,12 @@ TARGETS = [
      "native libpam.so.0 + six modules + a real dynamically linked client"),
     ("dm", "test-dm", True, 3000,
      "graphical greeter -> PAM -> kernel/logind session -> desktop -> logout"),
+    ("dm-sddm", "test-dm-sddm", True, 3600,
+     "typed SDDM-class greeter -> installed session chooser -> Sway/GTK -> logout"),
+    ("dm-x11", "test-dm-x11", True, 3600,
+     "display-manager X11/Xwayland session, teardown and QMP pixels"),
+    ("gnome", "test-gnome", False, 5400,
+     "real GNOME Shell 46 mapped/painted nested on the native compositor"),
     ("dbus-full", "test-dbus-full", True, 2400,
      "broker + real libdbus client + activation + Properties + notifications"),
     ("pulse", "test-pulse", True, 2400,
@@ -112,6 +124,8 @@ TARGETS = [
      "local repository client, resolver, installed.db and transaction lock"),
     ("egl", "test-egl", True, 3000,
      "render node + Mesa softpipe EGL/GLES2 + GBM/KMS + wl_shm scanout"),
+    ("virgl", "test-virgl", True, 2400,
+     "Mesa virgl 3D UAPI, context and submit path (SKIP if host lacks virglrenderer)"),
     ("drm", "test-drm", True, 1800,
      "DRM render node, virtgpu UAPI and master/child event paths"),
     ("audio", "test-audio", True, 2400,
@@ -135,6 +149,8 @@ TARGETS = [
     ("browser-native-abi", "test-browser-native-abi", True, 600, "native-only browser ELF guard"),
     ("browser-tls", "test-browser-tls", True, 2400, "rustls TLS trust/redirect/recovery"),
     ("browser-http2", "test-browser-http2", True, 2400, "HTTP/2 + HPACK host/guest"),
+    ("browser-external", "test-browser-external", True, 2400,
+     "live external HTTPS (example.com) through the native stack"),
     ("browser-desktop", "test-browser-desktop", True, 1800, "browser Wayland toplevel"),
     ("desktop", "test-desktop", True, 1800, "native desktop shell"),
     ("de", "test-de", True, 3600,
@@ -158,11 +174,13 @@ TARGETS = [
     # fallback and no pixel exemption.
     ("firefox-window-page", "test-firefox-window-page", True, 3600,
      "real Firefox local page pixels + sandboxed content process"),
+    ("firefox-window-net", "test-firefox-window-net", True, 3600,
+     "real Firefox HTTP->HTTPS loopback + rejected-certificate gate"),
     ("docs", "check-docs", True, 300, "documentation links/claims"),
 ]
 
 QUICK = ["core", "verify", "auth", "net", "net-e1000e", "shell",
-         "browser-native", "desktop", "wayland", "tiling", "docs"]
+         "browser-native", "desktop", "wayland", "tiling", "larp", "status", "tui", "docs"]
 
 
 def log(msg: str) -> None:

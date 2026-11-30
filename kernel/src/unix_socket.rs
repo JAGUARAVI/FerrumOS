@@ -14,11 +14,14 @@
 //! Blocking sends/receives sleep with a bounded deadline (60 s) and are woken
 //! by the peer when space or data appears; they never spin in the kernel.
 
+use crate::cpu;
 use crate::sched::fdtable::{self, OpenFile};
 use crate::sync::IrqSpinLock;
+use crate::waitq::{Waiter, WaitQueue, WakeList};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_ENDPOINTS: usize = 2048;
 pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
@@ -32,6 +35,7 @@ pub const SOCK_SEQPACKET: u8 = 5;
 
 const NONE: u16 = u16::MAX;
 const EAGAIN: i32 = -11;
+const EINTR: i32 = -4;
 const EBADF: i32 = -9;
 const ECONNREFUSED: i32 = -111;
 const EINVAL: i32 = -22;
@@ -77,18 +81,384 @@ struct Endpoint {
     passcred: bool,
     shut_rd: bool,
     shut_wr: bool,
+    /// Legacy single-waiter slots, used only by the measurement switch.
     rwait: u32,
     wwait: u32,
+    /// Pinned intrusive queues.  `read_waiters` covers recv, `write_waiters`
+    /// covers senders blocked on *this* endpoint's receive queue, and
+    /// `accept_waiters` covers a listening endpoint.
+    read_waiters: WaitQueue,
+    write_waiters: WaitQueue,
+    accept_waiters: WaitQueue,
 }
 
 static SOCK_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut ENDPOINTS: [Option<Box<Endpoint>>; MAX_ENDPOINTS] = [const { None }; MAX_ENDPOINTS];
+
+/// Default to the pinned wait-queue path.  `legacy` is the historical
+/// single-slot + `block_ticks(2)` implementation, kept only so the matched
+/// benchmark can measure both paths in one boot.
+static UNIX_WAITQ: AtomicBool = AtomicBool::new(true);
+
+pub fn waitq_enabled() -> bool {
+    UNIX_WAITQ.load(Ordering::Relaxed)
+}
+
+pub fn set_waitq(on: bool) {
+    UNIX_WAITQ.store(on, Ordering::Relaxed);
+}
+
+/// Result of the atomic test-and-register helper.
+pub const WAIT_READY: u8 = 0;
+pub const WAIT_SLEEPING: u8 = 1;
+pub const WAIT_NOROOM: u8 = 2;
 
 fn wake_pid(pid: u32) {
     if pid != 0 {
         unsafe {
             crate::sched::wake_task(pid);
         }
+    }
+}
+
+/// EOF for a connected stream: the peer endpoint is gone or has shut down its
+/// write side.  Datagram sockets never report EOF.  The caller holds
+/// `SOCK_LOCK`.
+fn recv_eof(e: &Endpoint) -> bool {
+    if e.sock_type == SOCK_DGRAM {
+        return false;
+    }
+    match (e.connected, e.peer) {
+        (true, NONE) => true,
+        (true, p) => match unsafe { ENDPOINTS.get(p as usize) } {
+            Some(Some(p)) => !p.used || p.shut_wr,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// Readiness for epoll/poll: data, EOF, a read shutdown, or a pending
+/// connection on a listener.
+fn read_ready_now(e: &Endpoint) -> bool {
+    e.shut_rd || !e.rq.is_empty() || recv_eof(e) || (e.listening && !e.pending.is_empty())
+}
+
+/// Writability as `readiness()` reports it: a peer receive queue with space,
+/// or an unconnected datagram socket (which has no queue to fill).
+fn writable_now(e: &Endpoint) -> bool {
+    if e.shut_wr {
+        return false;
+    }
+    let target = if e.peer != NONE { e.peer } else { e.dgram_peer };
+    if target == NONE {
+        e.sock_type == SOCK_DGRAM || !e.connected
+    } else {
+        match unsafe { ENDPOINTS.get(target as usize) } {
+            Some(Some(p)) => {
+                p.used
+                    && !p.shut_rd
+                    && p.qbytes < MAX_QUEUE_BYTES
+                    && p.rq.len() < MAX_SEGMENTS
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One AF_UNIX endpoint watched by epoll/poll.  `write_target` is the peer
+/// endpoint whose receive queue determines writability; it is filled by
+/// `arm_watches` and used by `cancel_watches`.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pub id: u16,
+    pub want_read: bool,
+    pub want_write: bool,
+    pub write_target: u16,
+}
+
+/// Atomically test every watched endpoint and register the task on all of
+/// them.  Returns `WAIT_READY` if any watch is already satisfied, otherwise
+/// `WAIT_SLEEPING` with the task marked sleeping.
+pub fn arm_watches(watches: &mut [Watch], slot: u32, deadline: u64) -> u8 {
+    let _g = SOCK_LOCK.lock();
+    for w in watches.iter_mut() {
+        let e = match unsafe { ENDPOINTS.get(w.id as usize) } {
+            Some(Some(e)) if e.used => e,
+            _ => return WAIT_READY,
+        };
+        if (w.want_read && read_ready_now(e)) || (w.want_write && writable_now(e)) {
+            return WAIT_READY;
+        }
+        if w.want_write {
+            let target = if e.peer != NONE { e.peer } else { e.dgram_peer };
+            if target == NONE {
+                return WAIT_READY;
+            }
+            w.write_target = target;
+        }
+    }
+    let mut armed = 0usize;
+    for w in watches.iter() {
+        let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.id as usize) }) else {
+            for prev in &watches[..armed] {
+                cancel_watch_locked(prev, slot);
+            }
+            return WAIT_READY;
+        };
+        if w.want_read {
+            // A listening endpoint signals new connections on its accept
+            // queue, not its data-read queue.  Arming the latter here left
+            // Xwayland's epoll sleep blind to a connection that arrived
+            // after the watch was armed: the X11 probe (and later xeyes)
+            // sat in connect/XOpenDisplay with the listener pending.
+            let ok = if e.listening {
+                e.accept_waiters.enqueue(Waiter::new(slot))
+            } else {
+                e.read_waiters.enqueue(Waiter::new(slot))
+            };
+            if !ok {
+                for prev in &watches[..armed] {
+                    cancel_watch_locked(prev, slot);
+                }
+                return WAIT_NOROOM;
+            }
+        }
+        if w.want_write {
+            let ok = match unsafe { ENDPOINTS.get_mut(w.write_target as usize) } {
+                Some(Some(t)) if t.used => t.write_waiters.enqueue(Waiter::new(slot)),
+                _ => false,
+            };
+            if !ok {
+                if w.want_read {
+                    e.read_waiters.remove_slot(slot);
+                }
+                for prev in &watches[..armed] {
+                    cancel_watch_locked(prev, slot);
+                }
+                return WAIT_READY;
+            }
+        }
+        armed += 1;
+    }
+    unsafe { crate::sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+fn cancel_watch_locked(w: &Watch, slot: u32) {
+    if w.want_read {
+        if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.id as usize) }) {
+            if e.listening {
+                e.accept_waiters.remove_slot(slot);
+            } else {
+                e.read_waiters.remove_slot(slot);
+            }
+        }
+    }
+    if w.want_write && w.write_target != NONE {
+        if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.write_target as usize) }) {
+            e.write_waiters.remove_slot(slot);
+        }
+    }
+}
+
+pub fn cancel_watches(watches: &[Watch], slot: u32) {
+    let _g = SOCK_LOCK.lock();
+    for w in watches {
+        cancel_watch_locked(w, slot);
+    }
+}
+
+/// Drain all three queues plus the legacy scalars into an unbounded wake
+/// list.  Used only on teardown, where correctness beats the bounded batch.
+fn drain_endpoint(e: &mut Endpoint, out: &mut Vec<u32>) {
+    e.read_waiters.drain_slots(out);
+    e.write_waiters.drain_slots(out);
+    e.accept_waiters.drain_slots(out);
+    if e.rwait != 0 {
+        out.push(e.rwait);
+        e.rwait = 0;
+    }
+    if e.wwait != 0 {
+        out.push(e.wwait);
+        e.wwait = 0;
+    }
+}
+
+/// Atomically test "target receive queue is full" and register the sender on
+/// the target's write queue.  Returns `(state, target_id)`; the caller
+/// schedules and then cancels `target_id`.
+pub fn wait_send(
+    id: u16,
+    dest: Option<&[u8]>,
+    len: usize,
+    slot: u32,
+    deadline: u64,
+) -> (u8, u16) {
+    let _g = SOCK_LOCK.lock();
+    let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
+        Some(Some(e)) if e.used => e,
+        _ => return (WAIT_READY, NONE),
+    };
+    let target = target_of(e, dest);
+    if e.shut_wr || target == NONE {
+        return (WAIT_READY, NONE);
+    }
+    let t = match unsafe { ENDPOINTS.get_mut(target as usize) } {
+        Some(Some(t)) if t.used && !t.listening => t,
+        _ => return (WAIT_READY, NONE),
+    };
+    if t.shut_rd || (t.qbytes + len <= MAX_QUEUE_BYTES && t.rq.len() < MAX_SEGMENTS) {
+        return (WAIT_READY, target);
+    }
+    if !t.write_waiters.enqueue(Waiter::new(slot)) {
+        return (WAIT_NOROOM, target);
+    }
+    unsafe { crate::sched::prepare_sleep(deadline) };
+    (WAIT_SLEEPING, target)
+}
+
+/// Atomically test for a receive segment and register on this endpoint.
+pub fn wait_recv(id: u16, slot: u32, deadline: u64) -> u8 {
+    let _g = SOCK_LOCK.lock();
+    let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
+        Some(Some(e)) if e.used => e,
+        _ => return WAIT_READY,
+    };
+    if e.shut_rd || !e.rq.is_empty() || recv_eof(e) || e.listening {
+        return WAIT_READY;
+    }
+    if !e.read_waiters.enqueue(Waiter::new(slot)) {
+        return WAIT_NOROOM;
+    }
+    unsafe { crate::sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+/// Atomically test for a pending connection and register on the listener.
+pub fn wait_accept(id: u16, slot: u32, deadline: u64) -> u8 {
+    let _g = SOCK_LOCK.lock();
+    let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
+        Some(Some(e)) if e.used => e,
+        _ => return WAIT_READY,
+    };
+    if !e.listening || !e.pending.is_empty() {
+        return WAIT_READY;
+    }
+    if !e.accept_waiters.enqueue(Waiter::new(slot)) {
+        return WAIT_NOROOM;
+    }
+    unsafe { crate::sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+pub fn cancel_read(id: u16, slot: u32) {
+    let _g = SOCK_LOCK.lock();
+    if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
+        e.read_waiters.remove_slot(slot);
+    }
+}
+
+pub fn cancel_write(id: u16, slot: u32) {
+    let _g = SOCK_LOCK.lock();
+    if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
+        e.write_waiters.remove_slot(slot);
+    }
+}
+
+pub fn cancel_accept(id: u16, slot: u32) {
+    let _g = SOCK_LOCK.lock();
+    if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
+        e.accept_waiters.remove_slot(slot);
+    }
+}
+
+/// True while a listening endpoint has a connection waiting in its accept
+/// queue.  Edge-triggered epoll uses this to distinguish a listener that was
+/// drained and refilled from a stale readiness bit.
+pub fn listener_has_pending(id: u16) -> bool {
+    let _g = SOCK_LOCK.lock();
+    match unsafe { ENDPOINTS.get(id as usize) } {
+        Some(Some(e)) if e.used && e.listening => !e.pending.is_empty(),
+        _ => false,
+    }
+}
+
+/// (blocked readers, blocked senders, blocked acceptors); diagnostics only.
+pub fn waiter_stats() -> (usize, usize, usize) {
+    let _g = SOCK_LOCK.lock();
+    let mut r = 0;
+    let mut w = 0;
+    let mut a = 0;
+    for i in 0..MAX_ENDPOINTS {
+        if let Some(Some(e)) = unsafe { ENDPOINTS.get(i) } {
+            if e.used {
+                r += e.read_waiters.len();
+                w += e.write_waiters.len();
+                a += e.accept_waiters.len();
+            }
+        }
+    }
+    (r, w, a)
+}
+
+/// Drop every registration owned by an exiting task; called by
+/// `pipe::forget_task`.
+pub fn forget_task(slot: u32) {
+    let _g = SOCK_LOCK.lock();
+    for i in 0..MAX_ENDPOINTS {
+        if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(i) } {
+            e.read_waiters.remove_slot(slot);
+            e.write_waiters.remove_slot(slot);
+            e.accept_waiters.remove_slot(slot);
+        }
+    }
+}
+
+/// Blocking helpers: register under `SOCK_LOCK`, schedule with interrupts
+/// disabled, cancel on return.  Mirrors `linux::pipe_block`.
+pub fn block_send(
+    id: u16,
+    dest: Option<&[u8]>,
+    len: usize,
+    slot: u32,
+    deadline: u64,
+) -> (u8, u16) {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = wait_send(id, dest, len, slot, deadline);
+        if r.0 == WAIT_SLEEPING {
+            crate::sched::schedule();
+            cancel_write(r.1, slot);
+        }
+        cpu::restore_flags(flags);
+        r
+    }
+}
+
+pub fn block_recv(id: u16, slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = wait_recv(id, slot, deadline);
+        if r == WAIT_SLEEPING {
+            crate::sched::schedule();
+            cancel_read(id, slot);
+        }
+        cpu::restore_flags(flags);
+        r
+    }
+}
+
+pub fn block_accept(id: u16, slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = wait_accept(id, slot, deadline);
+        if r == WAIT_SLEEPING {
+            crate::sched::schedule();
+            cancel_accept(id, slot);
+        }
+        cpu::restore_flags(flags);
+        r
     }
 }
 
@@ -130,6 +500,9 @@ pub fn create(sock_type: u8) -> Option<u16> {
                     shut_wr: false,
                     rwait: 0,
                     wwait: 0,
+                    read_waiters: WaitQueue::new(),
+                    write_waiters: WaitQueue::new(),
+                    accept_waiters: WaitQueue::new(),
                 }));
             }
             return Some(i as u16);
@@ -152,8 +525,7 @@ pub fn retain(id: u16) {
 pub fn release(id: u16) {
     let mut fds: Vec<*mut OpenFile> = Vec::new();
     let mut pending: Vec<u16> = Vec::new();
-    let mut wake_r = 0u32;
-    let mut wake_w = 0u32;
+    let mut wakes: Vec<u32> = Vec::new();
     {
         let _g = SOCK_LOCK.lock();
         let Some(slot) = (unsafe { ENDPOINTS.get_mut(id as usize) }) else { return };
@@ -172,15 +544,16 @@ pub fn release(id: u16) {
             for p in e.pending.drain(..) {
                 pending.push(p);
             }
+            // Every task blocked on this endpoint must be woken before the
+            // box (and its wait queues) is destroyed; otherwise it would sleep
+            // until its 60 s deadline with no object left to wake it.
+            drain_endpoint(e, &mut wakes);
             if e.peer != NONE {
                 if let Some(Some(p)) = unsafe { ENDPOINTS.get_mut(e.peer as usize) } {
                     if p.used {
                         p.peer = NONE;
                         p.peer_closed = true;
-                        wake_r = p.rwait;
-                        wake_w = p.wwait;
-                        p.rwait = 0;
-                        p.wwait = 0;
+                        drain_endpoint(p, &mut wakes);
                     }
                 }
             }
@@ -190,10 +563,7 @@ pub fn release(id: u16) {
                         if let Some(Some(c)) = unsafe { ENDPOINTS.get_mut(s.peer as usize) } {
                             c.peer = NONE;
                             c.peer_closed = true;
-                            if wake_r == 0 {
-                                wake_r = c.rwait;
-                            }
-                            c.rwait = 0;
+                            drain_endpoint(c, &mut wakes);
                         }
                         s.peer = NONE;
                         s.peer_closed = true;
@@ -211,8 +581,11 @@ pub fn release(id: u16) {
     for p in pending {
         release(p);
     }
-    wake_pid(wake_r);
-    wake_pid(wake_w);
+    // A release can run underneath `SCHED_LOCK` from descriptor teardown, so
+    // defer instead of taking the scheduler lock recursively.
+    for slot in wakes {
+        crate::sched::defer_wake(slot);
+    }
 }
 
 pub fn getsock_type(id: u16) -> Option<u8> {
@@ -375,7 +748,7 @@ pub fn connect(id: u16, name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name.len() > NAME_MAX {
         return Err(EINVAL);
     }
-    let mut wake = 0u32;
+    let mut wakes = WakeList::new();
     {
         let _g = SOCK_LOCK.lock();
         let (sock_type, dgram) = match unsafe { ENDPOINTS.get(id as usize) } {
@@ -427,12 +800,18 @@ pub fn connect(id: u16, name: &[u8]) -> Result<(), i32> {
         {
             let l = unsafe { ENDPOINTS[target as usize].as_mut().unwrap() };
             l.pending.push_back(server as u16);
-            wake = l.rwait;
-            l.rwait = 0;
+            // Wake one (or all) acceptors.  A woken task that is merely
+            // returning EINTR leaves the pending entry in place, so waking
+            // every waiter cannot lose the connection.
+            l.accept_waiters.drain_into(&mut wakes);
+            if l.rwait != 0 {
+                wakes.push(l.rwait);
+                l.rwait = 0;
+            }
         }
         let _ = backlog;
     }
-    wake_pid(wake);
+    wakes.wake_now();
     Ok(())
 }
 
@@ -463,6 +842,9 @@ fn alloc_locked() -> Option<u16> {
                     shut_wr: false,
                     rwait: 0,
                     wwait: 0,
+                    read_waiters: WaitQueue::new(),
+                    write_waiters: WaitQueue::new(),
+                    accept_waiters: WaitQueue::new(),
                 }));
             }
             return Some(i as u16);
@@ -494,30 +876,38 @@ pub fn accept(id: u16) -> Result<Option<u16>, i32> {
 
 pub fn accept_wait(id: u16, timeout_ticks: u64) -> Result<Option<u16>, i32> {
     let deadline = crate::pit::ticks().saturating_add(timeout_ticks);
+    let slot = crate::sched::current_pid();
+    let use_wq = waitq_enabled();
     loop {
         match accept(id)? {
             Some(s) => return Ok(Some(s)),
             None => {
+                if crate::linux::signal_pending() {
+                    return Err(EINTR);
+                }
                 if crate::pit::ticks() >= deadline {
                     return Err(EAGAIN);
                 }
-                {
-                    let _g = SOCK_LOCK.lock();
-                    if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
-                        if e.used {
-                            e.rwait = crate::sched::current_pid();
+                if use_wq {
+                    block_accept(id, slot, deadline);
+                } else {
+                    {
+                        let _g = SOCK_LOCK.lock();
+                        if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(id as usize) } {
+                            if e.used {
+                                e.rwait = slot;
+                            }
                         }
                     }
+                    crate::linux::block_ticks(2);
                 }
-                crate::linux::block_ticks(2);
             }
         }
     }
 }
 
 pub fn shutdown(id: u16, how: i32) -> Result<(), i32> {
-    let mut wake_r = 0u32;
-    let mut wake_w = 0u32;
+    let mut wakes: Vec<u32> = Vec::new();
     {
         let _g = SOCK_LOCK.lock();
         let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
@@ -533,19 +923,34 @@ pub fn shutdown(id: u16, how: i32) -> Result<(), i32> {
             }
             _ => return Err(EINVAL),
         }
+        // A local read shutdown wakes readers blocked on this endpoint; a
+        // write shutdown gives the peer EOF and unblocks senders waiting for
+        // space in this endpoint's receive queue.
+        e.read_waiters.drain_slots(&mut wakes);
+        if e.rwait != 0 {
+            wakes.push(e.rwait);
+            e.rwait = 0;
+        }
         if e.peer != NONE {
             if let Some(Some(p)) = unsafe { ENDPOINTS.get_mut(e.peer as usize) } {
                 if p.used {
-                    wake_r = p.rwait;
-                    wake_w = p.wwait;
-                    p.rwait = 0;
-                    p.wwait = 0;
+                    p.read_waiters.drain_slots(&mut wakes);
+                    p.write_waiters.drain_slots(&mut wakes);
+                    if p.rwait != 0 {
+                        wakes.push(p.rwait);
+                        p.rwait = 0;
+                    }
+                    if p.wwait != 0 {
+                        wakes.push(p.wwait);
+                        p.wwait = 0;
+                    }
                 }
             }
         }
     }
-    wake_pid(wake_r);
-    wake_pid(wake_w);
+    for slot in wakes {
+        wake_pid(slot);
+    }
     Ok(())
 }
 
@@ -646,8 +1051,9 @@ pub fn send(
         return Err(-90); // EMSGSIZE
     }
     let deadline = crate::pit::ticks().saturating_add(60_000);
+    let slot = crate::sched::current_pid();
     loop {
-        let mut wake = 0u32;
+        let mut wakes = WakeList::new();
         let mut retry = false;
         let res = {
             let _g = SOCK_LOCK.lock();
@@ -678,7 +1084,9 @@ pub fn send(
                     Err(EPIPE)
                 } else if t.qbytes + data.len() > MAX_QUEUE_BYTES || t.rq.len() >= MAX_SEGMENTS {
                     retry = true;
-                    t.wwait = crate::sched::current_pid();
+                    if !waitq_enabled() {
+                        t.wwait = slot;
+                    }
                     Err(EAGAIN)
                 } else {
                     let c = crate::cred::current();
@@ -695,8 +1103,11 @@ pub fn send(
                     };
                     t.qbytes += seg.data.len();
                     t.rq.push_back(seg);
-                    wake = t.rwait;
-                    t.rwait = 0;
+                    t.read_waiters.drain_into(&mut wakes);
+                    if t.rwait != 0 {
+                        wakes.push(t.rwait);
+                        t.rwait = 0;
+                    }
                     if sock_type == SOCK_STREAM && t.sock_type == SOCK_STREAM {
                         // stream peers are byte-oriented
                     }
@@ -704,8 +1115,8 @@ pub fn send(
                 }
             }
         };
+        wakes.wake_now();
         if let Ok(n) = res {
-            wake_pid(wake);
             return Ok(n);
         }
         if !retry {
@@ -714,10 +1125,17 @@ pub fn send(
         if nonblock {
             return res;
         }
+        if crate::linux::signal_pending() {
+            return Err(EINTR);
+        }
         if crate::pit::ticks() >= deadline {
             return res;
         }
-        crate::linux::block_ticks(2);
+        if waitq_enabled() {
+            block_send(id, dest, data.len(), slot, deadline);
+        } else {
+            crate::linux::block_ticks(2);
+        }
     }
 }
 
@@ -725,9 +1143,12 @@ pub fn send(
 /// block (never for a non-blocking fd).
 pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> {
     let deadline = crate::pit::ticks().saturating_add(60_000);
+    let slot = crate::sched::current_pid();
+    let use_wq = waitq_enabled();
     loop {
-        let mut wake = 0u32;
+        let mut wakes = WakeList::new();
         let mut wait = false;
+        let mut ret: Option<Result<Option<Segment>, i32>> = None;
         {
             let _g = SOCK_LOCK.lock();
             let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
@@ -735,7 +1156,7 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
                 _ => return Err(EBADF),
             };
             if e.shut_rd {
-                return Ok(Some(Segment {
+                ret = Some(Ok(Some(Segment {
                     data: Vec::new(),
                     fds: Vec::new(),
                     pid: e.pid,
@@ -745,9 +1166,8 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
                     from_len: e.namelen,
                     truncated: false,
                     eof: true,
-                }));
-            }
-            if let Some(mut seg) = e.rq.pop_front() {
+                })));
+            } else if let Some(mut seg) = e.rq.pop_front() {
                 e.qbytes = e.qbytes.saturating_sub(seg.data.len());
                 if seg.data.len() > max {
                     if e.sock_type == SOCK_STREAM {
@@ -772,9 +1192,14 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
                         seg.truncated = true;
                     }
                 }
-                wake = e.wwait;
-                e.wwait = 0;
-                let out = Segment {
+                // Space is available now; wake senders blocked on this
+                // endpoint's queue.
+                e.write_waiters.drain_into(&mut wakes);
+                if e.wwait != 0 {
+                    wakes.push(e.wwait);
+                    e.wwait = 0;
+                }
+                ret = Some(Ok(Some(Segment {
                     data: seg.data,
                     fds: seg.fds,
                     pid: seg.pid,
@@ -784,21 +1209,9 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
                     from_len: seg.from_len,
                     truncated: seg.truncated,
                     eof: false,
-                };
-                wake_pid(wake);
-                return Ok(Some(out));
-            }
-            let eof = e.sock_type != SOCK_DGRAM
-                && match (e.connected, e.peer) {
-                    (true, NONE) => true,
-                    (true, p) => match unsafe { ENDPOINTS.get(p as usize) } {
-                        Some(Some(p)) => !p.used || p.shut_wr,
-                        _ => true,
-                    },
-                    _ => false,
-                };
-            if eof {
-                return Ok(Some(Segment {
+                })));
+            } else if recv_eof(e) {
+                ret = Some(Ok(Some(Segment {
                     data: Vec::new(),
                     fds: Vec::new(),
                     pid: e.pid,
@@ -808,13 +1221,19 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
                     from_len: e.namelen,
                     truncated: false,
                     eof: true,
-                }));
+                })));
+            } else if e.listening {
+                ret = Some(Err(EINVAL));
+            } else {
+                wait = true;
+                if !use_wq {
+                    e.rwait = slot;
+                }
             }
-            if e.listening {
-                return Err(EINVAL);
-            }
-            wait = true;
-            e.rwait = crate::sched::current_pid();
+        }
+        wakes.wake_now();
+        if let Some(r) = ret {
+            return r;
         }
         if !wait {
             return Err(EAGAIN);
@@ -822,10 +1241,17 @@ pub fn recv(id: u16, max: usize, nonblock: bool) -> Result<Option<Segment>, i32>
         if nonblock {
             return Ok(None);
         }
+        if crate::linux::signal_pending() {
+            return Err(EINTR);
+        }
         if crate::pit::ticks() >= deadline {
             return Ok(None);
         }
-        crate::linux::block_ticks(2);
+        if use_wq {
+            block_recv(id, slot, deadline);
+        } else {
+            crate::linux::block_ticks(2);
+        }
     }
 }
 

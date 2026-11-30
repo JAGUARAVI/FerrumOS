@@ -1,0 +1,130 @@
+[6/7] FAT32 ESP (64 MiB)
+      ESP: 2 files          10 047 168 bytes
+[7/7] BIOS disk image
+wrote build/ferrum-bios.img: 512 MiB, kernel 10047168 bytes / 19624 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+19624 sectors), ESP LBA 2048
+== BIOS serial test
+booting build/ferrum-bios.img (bios) ...
+boot prompt seen
+  ... [1/36] help
+  PASS help
+  ... [2/36] uname
+  PASS uname
+  ... [3/36] cpuinfo
+  PASS cpuinfo
+  ... [4/36] mem
+  PASS mem
+  ... [5/36] run /bin/hello
+  PASS run /bin/hello
+  ... [6/36] run /bin/bench
+  PASS run /bin/bench
+  ... [7/36] ls
+  PASS ls
+  ... [8/36] cat /etc/motd
+  PASS cat /etc/motd
+  ... [9/36] cat /etc/passwd
+  PASS cat /etc/passwd
+  ... [10/36] cat /etc/group
+  PASS cat /etc/group
+  ... [11/36] selftest
+  PASS selftest
+  ... [12/36] ps
+  PASS ps
+  ... [13/36] run /bin/apitest
+  PASS run /bin/apitest
+  ... [14/36] cat /etc/os-release
+  PASS cat /etc/os-release
+  ... [15/36] cat /etc/shells
+  PASS cat /etc/shells
+  ... [16/36] cat /etc/hostname
+  PASS cat /etc/hostname
+  ... [17/36] run /bin/id
+  PASS run /bin/id
+  ... [18/36] run /bin/whoami
+  PASS run /bin/whoami
+  ... [19/36] run /bin/date
+  PASS run /bin/date
+  ... [20/36] run /bin/uname
+  PASS run /bin/uname
+  ... [21/36] run /bin/sh -c '/bin/env'
+  PASS run /bin/sh -c '/bin/env'
+  ... [22/36] run /bin/sleep 1
+  PASS run /bin/sleep 1
+  ... [23/36] run /bin/df
+  PASS run /bin/df
+  ... [24/36] run /bin/free
+  PASS run /bin/free
+  ... [25/36] run /bin/ps
+  PASS run /bin/ps
+  ... [26/36] run /bin/ifconfig
+  PASS run /bin/ifconfig
+  ... [27/36] run /bin/hostname
+  PASS run /bin/hostname
+  ... [28/36] run /bin/uptime
+  PASS run /bin/uptime
+  ... [29/36] run /bin/mount
+  PASS run /bin/mount
+  ... [30/36] run /bin/umount /nonexistent
+  PASS run /bin/umount /nonexistent
+  ... [31/36] run /bin/wc /etc/version
+  PASS run /bin/wc /etc/version
+  ... [32/36] run /bin/head -n 1 /etc/version
+  PASS run /bin/head -n 1 /etc/version
+  ... [33/36] run /bin/grep FerrumOS /etc/os-release
+  PASS run /bin/grep FerrumOS /etc/os-release
+  ... [34/36] run /bin/cat /etc/version
+  PASS run /bin/cat /etc/version
+  ... [35/36] run /bin/tail -n 1 /etc/version
+  PASS run /bin/tail -n 1 /etc/version
+  ... [36/36] shutdown
+  PASS shutdown
+warning: no screenshot was captured
+
+============================================================
+FerrumOS QEMU test summary
+============================================================
+  PASS line  21  help
+  PASS line  25  uname
+  PASS line  30  cpuinfo
+  PASS line  34  mem
+  PASS line  39  run /bin/hello
+  PASS line  43  run /bin/bench
+  PASS line  47  ls
+  PASS line  51  cat /etc/motd
+  PASS line  55  cat /etc/passwd
+  PASS line  57  cat /etc/group
+  PASS line  62  selftest
+  PASS line  66  ps
+  PASS line  71  run /bin/apitest
+  PASS line  75  cat /etc/os-release
+  PASS line  77  cat /etc/shells
+  PASS line  79  cat /etc/hostname
+  PASS line  83  run /bin/id
+  PASS line  85  run /bin/whoami
+  PASS line  89  run /bin/date
+  PASS line  91  run /bin/uname
+  PASS line  93  run /bin/sh -c '/bin/env'
+  PASS line  95  run /bin/sleep 1
+  PASS line  99  run /bin/df
+  PASS line 103  run /bin/free
+  PASS line 107  run /bin/ps
+  PASS line 111  run /bin/ifconfig
+  PASS line 115  run /bin/hostname
+  PASS line 117  run /bin/uptime
+  PASS line 121  run /bin/mount
+  PASS line 123  run /bin/umount /nonexistent
+  PASS line 127  run /bin/wc /etc/version
+  PASS line 129  run /bin/head -n 1 /etc/version
+  PASS line 131  run /bin/grep FerrumOS /etc/os-release
+  PASS line 135  run /bin/cat /etc/version
+  PASS line 137  run /bin/tail -n 1 /etc/version
+  PASS line 143  shutdown
+         note: console closed (guest exited)
+------------------------------------------------------------
+  36 passed, 0 failed, 0 skipped
+  log: build/test-bios.log
+  RESULT: PASS
+============================================================
+wrote log: build/test-bios.log
+17.16user 1.82system 0:33.89elapsed 56%CPU (0avgtext+0avgdata 621328maxresident)k
+50984inputs+209960outputs (0major+34940minor)pagefaults 0swaps

@@ -44,6 +44,7 @@ BINARIES = [
     ("x11-wm", os.path.join(BUILD, "x11-wm")),
     ("x11-probe", os.path.join(BUILD, "x11-probe")),
     ("x11-launch", os.path.join(BUILD, "x11-launch")),
+    ("x11-procdump", os.path.join(BUILD, "x11-procdump")),
 ]
 
 

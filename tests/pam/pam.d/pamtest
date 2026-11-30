@@ -1,10 +1,25 @@
-# pamtest: the guest acceptance stack for the native libpam implementation.
-# It deliberately exercises every required module: unix (shadow/Argon2id),
-# nologin (account policy), limits and env (session), and permit (optional).
-auth     required   pam_unix.so
-account  required   pam_unix.so
+# pamtest: guest acceptance stack for the full native libpam stack.
+#
+# It deliberately uses:
+#   * type-prefixed include (auth/account);
+#   * substack (password);
+#   * bracketed [success=done ... default=ignore] control;
+#   * unix shadow/Argon2id, securetty, pwquality, loginuid, systemd, motd,
+#     mail, umask, limits, env and permit.
+auth     required   pam_securetty.so
+auth     include    ferrum-auth
+
+account  include    ferrum-account
 account  required   pam_nologin.so
-password required   pam_unix.so
+
+password substack   ferrum-password
+
+session  required   pam_unix.so
+session  required   pam_loginuid.so
+session  required   pam_systemd.so address=/test/system_bus_socket type=wayland
+session  optional   pam_motd.so
+session  optional   pam_mail.so
+session  required   pam_umask.so umask=0022 no_usergroups silent
 session  required   pam_limits.so
 session  required   pam_env.so
 session  optional   pam_permit.so

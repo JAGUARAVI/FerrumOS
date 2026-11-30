@@ -330,7 +330,7 @@ pub unsafe fn init() -> Result<(), &'static str> {
         return Err("bad initrd version");
     }
     let count = u32::from_le_bytes(initrd[12..16].try_into().unwrap()) as usize;
-    if count > 128 {
+    if count > 192 {
         return Err("initrd entry count");
     }
     let table = 24usize;
@@ -1295,6 +1295,35 @@ pub unsafe fn create_dev_node(parent: u32, name: &[u8], id: u8) -> Option<u32> {
     Some(idx)
 }
 
+/// Remove one dynamic device node installed by a loadable module.
+///
+/// Static devtmpfs rows cannot be removed, and an open description pins the
+/// node until its last close.  The caller (module unload) has already checked
+/// the module's own open count, so a busy node here means a stale descriptor
+/// the module refcount did not see and the unload must be refused.
+pub unsafe fn remove_dev_node(idx: u32) -> Result<(), Error> {
+    let Some(n) = node(idx) else {
+        return Err(Error::NotFound);
+    };
+    if n.dev == 0 || n.dev == DEVFS_DIR || n.dev < crate::devfs::FIRST_DYNAMIC_DEV + 1 {
+        return Err(Error::Invalid);
+    }
+    if n.open_refs != 0 {
+        return Err(Error::Busy);
+    }
+    detach_node(idx);
+    Ok(())
+}
+
+/// True for a device node that a loadable module installed (as opposed to the
+/// fixed devtmpfs table).  Filesystem mutation paths use this to keep dynamic
+/// module nodes out of the ordinary create/unlink surface.
+pub fn node_is_dynamic_dev(idx: u32) -> bool {
+    node(idx)
+        .map(|n| n.dev >= crate::devfs::FIRST_DYNAMIC_DEV + 1)
+        .unwrap_or(false)
+}
+
 /// Device table id for a device node, or `None` for files and devtmpfs
 /// directories.
 pub fn node_dev_id(idx: u32) -> Option<u8> {
@@ -1890,6 +1919,191 @@ unsafe fn resolve_walk(
     }
 }
 
+/// Result of the `openat2(2)` resolve walk.  A missing final component is
+/// reported with its parent and name so `O_CREAT` can create it without
+/// re-resolving the path (and without re-entering a symlink).
+pub enum ResolveAt2 {
+    Node(u32),
+    Missing {
+        parent: u32,
+        name: [u8; NAME_MAX],
+        name_len: usize,
+    },
+}
+
+/// Walk `path` from `base` with the `openat2(2)` `RESOLVE_*` restrictions.
+///
+/// * `beneath` rejects an absolute path, an absolute symlink target, and a
+///   `..` that would leave `base` (`EXDEV`).
+/// * `in_root` treats `base` as `/`: absolute paths and absolute symlink
+///   targets restart there and `..` clamps at it.
+/// * `no_xdev` rejects every step that changes `mount_id` (`EXDEV`).
+/// * `no_symlinks` rejects every symlink encountered (`ELOOP`).
+///
+/// Unlike the legacy textual path helpers this walk tracks the node it is
+/// actually standing on, so symlink targets and mount crossings are checked
+/// component by component.  It is the resolver behind `openat2` only; the
+/// older syscalls keep their path-string contract.
+pub unsafe fn resolve_at2(
+    base: u32,
+    path: &[u8],
+    follow_final: bool,
+    no_xdev: bool,
+    no_symlinks: bool,
+    beneath: bool,
+    in_root: bool,
+) -> Result<ResolveAt2, Error> {
+    if path.is_empty() {
+        return Err(Error::NotFound);
+    }
+    if path.len() >= WORK_PATH {
+        return Err(Error::NameTooLong);
+    }
+    let mut buf = [0u8; WORK_PATH];
+    let mut len;
+    let mut cur;
+    if path[0] == b'/' {
+        if beneath {
+            return Err(Error::CrossDevice);
+        }
+        if in_root {
+            let mut i = 0usize;
+            while i < path.len() && path[i] == b'/' {
+                i += 1;
+            }
+            len = path.len() - i;
+            buf[..len].copy_from_slice(&path[i..]);
+            cur = base;
+        } else {
+            len = path.len();
+            buf[..len].copy_from_slice(path);
+            cur = 0;
+        }
+    } else {
+        len = path.len();
+        buf[..len].copy_from_slice(path);
+        cur = base;
+    }
+    let auth = AuthView::current();
+    let mut pos = 0usize;
+    let mut symlinks = 0u32;
+    let mut next = [0u8; WORK_PATH];
+    loop {
+        while pos < len && buf[pos] == b'/' {
+            pos += 1;
+        }
+        if pos >= len {
+            return Ok(ResolveAt2::Node(cur));
+        }
+        let start = pos;
+        while pos < len && buf[pos] != b'/' {
+            pos += 1;
+        }
+        let comp_len = pos - start;
+        if comp_len >= NAME_MAX {
+            return Err(Error::NameTooLong);
+        }
+        let mut comp = [0u8; NAME_MAX];
+        comp[..comp_len].copy_from_slice(&buf[start..pos]);
+        let comp = &comp[..comp_len];
+        let mut q = pos;
+        while q < len && buf[q] == b'/' {
+            q += 1;
+        }
+        let final_comp = q >= len;
+
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if (beneath || in_root) && cur == base {
+                if beneath {
+                    return Err(Error::CrossDevice);
+                }
+                continue;
+            }
+            let parent = parent_of_node(cur);
+            if no_xdev && node_mount(parent) != node_mount(cur) {
+                return Err(Error::CrossDevice);
+            }
+            cur = parent;
+            continue;
+        }
+        // Every component is resolved through a directory, so search
+        // permission is required before the name.
+        check_search(cur, &auth)?;
+        let idx = match step_component(cur, comp) {
+            Ok(i) => i,
+            Err(Error::NotFound) if final_comp => {
+                let mut name = [0u8; NAME_MAX];
+                name[..comp_len].copy_from_slice(comp);
+                return Ok(ResolveAt2::Missing {
+                    parent: cur,
+                    name,
+                    name_len: comp_len,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if is_symlink(idx) {
+            if no_symlinks {
+                return Err(Error::Loop);
+            }
+            if final_comp && !follow_final {
+                return Ok(ResolveAt2::Node(idx));
+            }
+            symlinks += 1;
+            if symlinks > MAX_SYMLINK_DEPTH {
+                return Err(Error::Loop);
+            }
+            let mut target = [0u8; PATH_MAX];
+            let tlen = readlink_node(idx, &mut target)?;
+            if tlen == 0 {
+                return Err(Error::NotFound);
+            }
+            let rem_start = q;
+            let rem_len = len - rem_start;
+            if tlen + rem_len + 1 > WORK_PATH {
+                return Err(Error::NameTooLong);
+            }
+            next[..tlen].copy_from_slice(&target[..tlen]);
+            let mut total = tlen;
+            if rem_len > 0 {
+                next[total] = b'/';
+                total += 1;
+                next[total..total + rem_len].copy_from_slice(&buf[rem_start..len]);
+                total += rem_len;
+            }
+            if target[0] == b'/' {
+                if beneath {
+                    return Err(Error::CrossDevice);
+                }
+                if in_root {
+                    cur = base;
+                } else {
+                    if no_xdev && node_mount(0) != node_mount(cur) {
+                        return Err(Error::CrossDevice);
+                    }
+                    cur = 0;
+                }
+            } else {
+                cur = parent_of_node(idx);
+            }
+            buf[..total].copy_from_slice(&next[..total]);
+            len = total;
+            pos = 0;
+            continue;
+        }
+        if no_xdev && node_mount(cur) != node_mount(idx) {
+            return Err(Error::CrossDevice);
+        }
+        if final_comp {
+            return Ok(ResolveAt2::Node(idx));
+        }
+        cur = idx;
+    }
+}
+
 /// Resolve a path, following the final symlink (open/stat/execve/chdir).
 pub fn lookup_result(path: &str) -> Result<u32, Error> {
     let mut name = [0u8; NAME_MAX];
@@ -2188,6 +2402,52 @@ pub unsafe fn create_file_result(path: &str) -> Result<u32, Error> {
     create_file_mode_result(path, 0o666)
 }
 
+/// Create a regular file in an already-resolved parent directory.  This is
+/// the final step of `openat2(O_CREAT)` after the resolve walk reported a
+/// missing name; it avoids re-resolving the directory through a path string.
+pub unsafe fn create_file_in(
+    parent: u32,
+    name: &[u8],
+    requested: u16,
+) -> Result<u32, Error> {
+    if name.is_empty() || name.len() >= NAME_MAX || name.contains(&b'/') {
+        return Err(Error::InvalidName);
+    }
+    if !nodes_at![parent as usize].used || !nodes_at![parent as usize].is_dir {
+        return Err(Error::NotDirectory);
+    }
+    let auth = AuthView::current();
+    check_dir_mutate(parent, &auth)?;
+    let (mode, uid, gid) = new_child_meta_mode(parent, false, requested)?;
+    if nodes_at![parent as usize].dev != 0 {
+        return Err(Error::ReadOnly);
+    }
+    let m = nodes_at![parent as usize].mount_id;
+    let node = if m != 0 {
+        let id = mount::create_entry(
+            m,
+            nodes_at![parent as usize].file_id,
+            name,
+            false,
+            mode,
+            uid,
+            gid,
+        )?;
+        let ro = mount::is_read_only(m);
+        let node = create_fs_node(parent, m, id, name, false, 0, !ro, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
+        refresh_node_meta(node);
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        node
+    } else {
+        let node = create_node_meta(parent, name, false, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        node
+    };
+    Ok(node)
+}
+
 /// `open(O_CREAT)` with the caller's requested mode, filtered by umask.
 pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u32, Error> {
     match lookup_nofollow_result(path) {
@@ -2473,6 +2733,9 @@ unsafe fn write_node_result_common(
     if check_access {
         check_node_access(idx, MAY_WRITE)?;
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     {
         let n = &nodes_at![idx as usize];
         if n.is_dir {
@@ -2554,6 +2817,9 @@ unsafe fn write_node_at_common(
     }
     if check_access {
         check_node_access(idx, MAY_WRITE)?;
+    }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
     }
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
@@ -2674,6 +2940,9 @@ pub unsafe fn truncate_node_open_result(idx: u32, size: u64) -> Result<(), Error
     if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     mount_writable(idx)?;
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
@@ -2777,6 +3046,9 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if nodes_at![idx as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     let m = nodes_at![idx as usize].mount_id;
     if m != 0 {
         if mount::root_node(m) == Some(idx) {
@@ -2857,6 +3129,9 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
     if nodes_at![idx as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     if dname.len() >= NAME_MAX {
         return Err(Error::NameTooLong);
     }
@@ -2875,6 +3150,9 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
         return Err(Error::Perm);
     }
     if let Ok(dst) = step_component(dp, dname) {
+        if dst != idx && crate::swap::is_busy_node(dst, nodes_at![dst as usize].generation) {
+            return Err(Error::Busy);
+        }
         if dst != idx && !sticky_allows(dp, dst, &auth) {
             return Err(Error::Perm);
         }
@@ -3263,6 +3541,62 @@ unsafe fn mount_here(
     nodes_at![idx as usize].first_child = NO_NODE;
     mount::set_root_node(m, idx);
     Ok(m)
+}
+
+/// Publish a detached `fsmount(2)` object at an existing empty directory.
+/// The target is validated exactly like `mount_here`: it must be a directory,
+/// must not already be another mount's root, and must be empty.  The mount
+/// record acquires its point and host identity only after those checks, so a
+/// failed attach leaves no visible mount.
+pub unsafe fn attach_mount(idx: u32, mount_id: u8, point: &str) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    if !nodes_at![idx as usize].is_dir {
+        return Err(Error::NotDirectory);
+    }
+    for m in 1..mount::MAX_MOUNTS {
+        if mount::root_node(m as u8) == Some(idx) {
+            return Err(Error::Exists);
+        }
+    }
+    let host_mount = nodes_at![idx as usize].mount_id;
+    let host_file = nodes_at![idx as usize].file_id;
+    if host_mount == 0 {
+        if nodes_at![idx as usize].first_child != NO_NODE {
+            return Err(Error::Busy);
+        }
+    } else if !mount::dir_is_empty(host_mount, host_file)? {
+        return Err(Error::Busy);
+    }
+    mount::attach_detached(mount_id, point, host_mount, host_file)?;
+    let root_id = match mount::root_id(mount_id) {
+        Some(r) => r,
+        None => {
+            mount::detach_point(mount_id);
+            return Err(Error::Corrupt);
+        }
+    };
+    let st = match mount::stat(mount_id, root_id) {
+        Ok(st) => st,
+        Err(e) => {
+            mount::detach_point(mount_id);
+            return Err(e);
+        }
+    };
+    let ro = mount::is_read_only(mount_id);
+    let n = &mut nodes_at![idx as usize];
+    n.mount_id = mount_id;
+    n.file_id = root_id;
+    n.is_dir = true;
+    n.writable = !ro;
+    n.mode = st.mode & 0o7777;
+    n.uid = st.uid;
+    n.gid = st.gid;
+    n.size = st.size;
+    n.first_child = NO_NODE;
+    mount::set_root_node(mount_id, idx);
+    Ok(())
 }
 
 fn block_source<'a>(volume: usize, out: &'a mut [u8; 24]) -> Result<&'a str, Error> {

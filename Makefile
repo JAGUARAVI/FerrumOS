@@ -40,6 +40,14 @@ SYSTEM_FONT_FILES := $(wildcard system/fonts/*.ttf system/fonts/*.otf system/fon
 SYSTEM_FONT_LICENSES := $(wildcard system/fonts/licenses/*)
 BIOS_IMG     := $(BUILD)/ferrum-bios.img
 UEFI_IMG     := $(BUILD)/ferrum-uefi.img
+MODULE_BUILD := $(BUILD)/modules
+MODULE_KOS   := $(MODULE_BUILD)/fmodtest.ko $(MODULE_BUILD)/fmodbad.ko \
+                $(MODULE_BUILD)/fmodfail.ko
+MODULE_CLANG ?= clang
+MODULE_CFLAGS := -target x86_64-unknown-none -O2 -ffreestanding -fno-pic \
+                 -fno-pie -fno-stack-protector -mno-red-zone -mno-sse \
+                 -mno-mmx -mcmodel=kernel -fno-asynchronous-unwind-tables \
+                 -fno-unwind-tables -fno-common
 BOOT_STAMP   := $(BUILD)/.boot-stamp
 ESP_MB       := 64
 FS_MB        := 384
@@ -81,6 +89,7 @@ DBUSD_ELF := $(BUILD)/diskbin/dbusd
 DBUS_ELF := $(BUILD)/diskbin/dbus
 DBUS_DEMO_ELF := $(BUILD)/diskbin/dbus-demo
 DBUS_SELFTEST_ELF := $(BUILD)/diskbin/dbus-selftest
+DBUS_TEST_SERVICE_ELF := $(BUILD)/diskbin/dbus-test-service
 DBUS_SRCS := $(wildcard user/dbus/*.rs) user/dbus/build.sh \
              user/user.ld user/userlib.rs user/validate.sh
 USER_STAMP  := $(BUILD)/.user-stamp
@@ -96,7 +105,11 @@ PAM_STAMP     := $(BUILD)/.pam-stamp
 PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
                  $(BUILD)/pam/libpam_permit.so $(BUILD)/pam/libpam_deny.so \
                  $(BUILD)/pam/libpam_limits.so $(BUILD)/pam/libpam_env.so \
-                 $(BUILD)/pam/libpam_nologin.so $(BUILD)/pam/pamtest
+                 $(BUILD)/pam/libpam_nologin.so $(BUILD)/pam/libpam_systemd.so \
+                 $(BUILD)/pam/libpam_loginuid.so $(BUILD)/pam/libpam_securetty.so \
+                 $(BUILD)/pam/libpam_motd.so $(BUILD)/pam/libpam_mail.so \
+                 $(BUILD)/pam/libpam_umask.so $(BUILD)/pam/libpam_faillock.so \
+                 $(BUILD)/pam/libpam_pwquality.so $(BUILD)/pam/pamtest
 DM_STAMP      := $(BUILD)/.dm-stamp
 DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
                  $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
@@ -107,14 +120,22 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/pam.d/passwd $(AUTH_ETC)/etc/pam.d/ferrum-dm \
                   $(AUTH_ETC)/etc/pam.d/pamtest $(AUTH_ETC)/etc/pam.d/pamdeny \
                   $(AUTH_ETC)/etc/pam.d/pampermit $(AUTH_ETC)/etc/pam.d/pamnologin \
-                  $(AUTH_ETC)/etc/security/limits.conf $(AUTH_ETC)/etc/environment
+                  $(AUTH_ETC)/etc/pam.d/pamlock $(AUTH_ETC)/etc/pam.d/pamtty \
+                  $(AUTH_ETC)/etc/pam.d/pambad $(AUTH_ETC)/etc/pam.d/sshd \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-auth \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-account \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-password \
+                  $(AUTH_ETC)/etc/security/limits.conf \
+                  $(AUTH_ETC)/etc/security/securetty $(AUTH_ETC)/etc/login.defs \
+                  $(AUTH_ETC)/etc/environment $(AUTH_ETC)/etc/motd \
+                  $(AUTH_ETC)/var/mail/ferrum $(AUTH_ETC)/var/log/lastlog
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
 KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 
 # Source sets that drive each build step.
-USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) \
+USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) user/tui.rs \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
@@ -138,17 +159,20 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
+        test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm \
+        test-modules test-swap \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-window-audio test-firefox-audio-headless test-firefox-window-nss test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-linux-xproc-scm
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-window-audio test-firefox-audio-headless test-firefox-window-nss test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
+        test-de-hyprland hyprland-stage \
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-linux-xproc-scm \
+        test-waitq test-procsys bench-ipc-waitq
 
 # ---- primary targets -----------------------------------------------------
 
@@ -308,10 +332,15 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@touch $@
 
 $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
-                  tests/auth/pam.d/login tests/auth/pam.d/su tests/auth/pam.d/passwd \
-                  tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
+                  tests/pam/pam.d/login tests/pam/pam.d/su tests/pam/pam.d/passwd \
+                  tests/pam/pam.d/sshd tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
+                  tests/pam/pam.d/ferrum-auth tests/pam/pam.d/ferrum-account \
+                  tests/pam/pam.d/ferrum-password tests/pam/pam.d/pamlock \
+                  tests/pam/pam.d/pamtty tests/pam/pam.d/pambad \
                   tests/pam/pam.d/pamdeny tests/pam/pam.d/pampermit \
-                  tests/pam/pam.d/pamnologin tests/pam/limits.conf tests/pam/environment
+                  tests/pam/pam.d/pamnologin tests/pam/limits.conf \
+                  tests/pam/environment tests/pam/securetty tests/pam/login.defs \
+                  tests/pam/motd tests/pam/mail-ferrum tests/pam/lastlog
 	@mkdir -p $(BUILD)
 	@echo "[5a/7] auth seed generator"
 	@rustc --edition 2021 -O tests/auth/seed.rs -o $@
@@ -349,8 +378,20 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdeny /etc/pam.d/pamdeny 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pampermit /etc/pam.d/pampermit 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamnologin /etc/pam.d/pamnologin 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamlock /etc/pam.d/pamlock 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtty /etc/pam.d/pamtty 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pambad /etc/pam.d/pambad 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/sshd /etc/pam.d/sshd 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-auth /etc/pam.d/ferrum-auth 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-account /etc/pam.d/ferrum-account 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-password /etc/pam.d/ferrum-password 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/limits.conf /etc/security/limits.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/securetty /etc/securetty 0644 \
+	    --put-mode $(AUTH_ETC)/etc/login.defs /etc/login.defs 0644 \
 	    --put-mode $(AUTH_ETC)/etc/environment /etc/environment 0644 \
+	    --put-mode $(AUTH_ETC)/etc/motd /etc/motd 0644 \
+	    --put-mode $(AUTH_ETC)/var/mail/ferrum /var/mail/ferrum 0664 \
+	    --put-mode $(AUTH_ETC)/var/log/lastlog /var/log/lastlog 0644 \
 	    --put $(BUILD)/diskbin/wayland-native /bin/wayland-native \
 	    --put $(BUILD)/diskbin/ferrum-desktop /bin/ferrum-desktop \
 	    --put $(BUILD)/diskbin/greeter /bin/greeter \
@@ -363,6 +404,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put system/sessions/wayland-sessions/ferrum-gtk.desktop /usr/share/wayland-sessions/ferrum-gtk.desktop \
 	    --put system/sessions/wayland-sessions/sway.desktop /usr/share/wayland-sessions/sway.desktop \
 	    --put system/sessions/wayland-sessions/weston.desktop /usr/share/wayland-sessions/weston.desktop \
+	    --put system/sessions/xsessions/ferrum-x11.desktop /usr/share/xsessions/ferrum-x11.desktop \
 	    --put $(BUILD)/pam/libpam.so.0 /lib/libpam.so.0 \
 	    --put $(BUILD)/pam/libpam_unix.so /lib/libpam_unix.so \
 	    --put $(BUILD)/pam/libpam_permit.so /lib/libpam_permit.so \
@@ -370,6 +412,14 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_limits.so /lib/libpam_limits.so \
 	    --put $(BUILD)/pam/libpam_env.so /lib/libpam_env.so \
 	    --put $(BUILD)/pam/libpam_nologin.so /lib/libpam_nologin.so \
+	    --put $(BUILD)/pam/libpam_systemd.so /lib/libpam_systemd.so \
+	    --put $(BUILD)/pam/libpam_loginuid.so /lib/libpam_loginuid.so \
+	    --put $(BUILD)/pam/libpam_securetty.so /lib/libpam_securetty.so \
+	    --put $(BUILD)/pam/libpam_motd.so /lib/libpam_motd.so \
+	    --put $(BUILD)/pam/libpam_mail.so /lib/libpam_mail.so \
+	    --put $(BUILD)/pam/libpam_umask.so /lib/libpam_umask.so \
+	    --put $(BUILD)/pam/libpam_faillock.so /lib/libpam_faillock.so \
+	    --put $(BUILD)/pam/libpam_pwquality.so /lib/libpam_pwquality.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
@@ -491,9 +541,29 @@ run-uefi: $(UEFI_IMG)
 # tests/cases.txt, rejects panic markers, and saves a validated screenshot.
 # Both firmware paths are exercised; logs stay in build/ for inspection.
 
-test: test-selftest test-bios test-uefi
+test: check-stack test-selftest test-bios test-uefi
 	@echo
 	@echo "all test suites passed"
+
+# Task-stack budget.  `gate` evaluates only task-entry roots (shell, netd,
+# kernel workers, native/Linux syscall dispatch, IRQ dispatch) and excludes the
+# 512 KiB boot stack.  A task slot is 64 KiB with a 4 KiB guard page, so the
+# usable stack is 60 KiB (61,440 B).  The conservative direct-call estimator
+# over-counts mutually exclusive branches and does not model indirect calls,
+# tail calls or IRQ nesting, so the gate is 48 KiB (80% of usable) rather than
+# the full 60 KiB.  The measured counterpart is tests/stack/stack_meter_test.py.
+STACK_BUDGET ?= 49152
+check-stack: $(KERNEL_ELF)
+	@echo "== kernel task-stack static budget (<= $(STACK_BUDGET) B)"
+	@set -eu; python3 prototypes/analyze_kernel.py gate $(KERNEL_ELF) $(STACK_BUDGET)
+
+# Runtime counterpart: paint/scan the real 64 KiB task stacks and drive the
+# mount, sys_mount, ps and IPv4-fragment paths in QEMU TCG.
+test-stack: $(BIOS_IMG)
+	@echo "== kernel task-stack runtime high-water (BIOS)"
+	@set -eu; python3 tests/stack/stack_meter_test.py
+	@echo
+	@echo "kernel-stack runtime meter passed"
 
 # ---- native C/C++/Rust SDK ------------------------------------------------
 # tools/ferrum-sdk/ builds a static native-ABI C/C++/Rust toolchain from the
@@ -571,13 +641,17 @@ TOOLCHAIN_IMAGE := $(BUILD)/toolchain-boot.img
 TOOLCHAIN_FS_IMAGE := $(BUILD)/toolchain-ffs2.img
 TOOLCHAIN_BUILDER := tools/toolchain/build_image.py
 
-toolchain-image: $(HOSTFS_BIN) sdk-musl
-	@echo "== in-guest toolchain volumes (Clang/LLVM, Python, Node, Rust)"
+gcc-pie:
+	@echo "== host-PIE GCC 13.3.0 (cc1/cc1plus ET_DYN)"
+	@set -eu; tools/toolchain/build_gcc.sh
+
+toolchain-image: $(HOSTFS_BIN) sdk-musl gcc-pie
+	@echo "== in-guest toolchain volumes (GCC, Clang/LLVM, Python, Node, Rust)"
 	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
 	    --fs-out $(TOOLCHAIN_FS_IMAGE)
 
-test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
-	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG)"
+test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-pie
+	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG/KVM)"
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
 toolchain-pkg: $(HOSTFS_BIN)
@@ -641,11 +715,57 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
 
+# Real kexec handover + lookup_dcookie/sysfs gate.  Boots the shipped kernel,
+# loads a stripped copy of the same ELF through kexec_load and
+# kexec_file_load, executes reboot(LINUX_REBOOT_CMD_KEXEC), then requires a
+# second boot banner, second `boot complete`, four re-brought-up CPUs, a
+# working shell and a clean ACPI shutdown.  Also proves dcookie rename
+# resolution (the shell renames the registered path before the lookup).
+test-kexec: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) ffs2-tools hostfs
+	@echo "== kexec handover + lookup_dcookie gate (BIOS, 4 vCPUs)"
+	@set -eu; python3 tests/linux/kexec_test.py
+# Loadable kernel modules: build the three ET_REL fixture objects, inject them
+# and a static Linux-ABI probe into a disposable FFS2 image, then drive
+# init_module/finit_module/delete_module against the live kernel.
+$(MODULE_BUILD)/%.ko: modules/%.c modules/fmod.h
+	@mkdir -p $(MODULE_BUILD)
+	$(MODULE_CLANG) $(MODULE_CFLAGS) -c $< -o $@
+
+test-modules: $(BIOS_IMG) $(FFS2_IMG) ffs2-tools hostfs $(MODULE_KOS)
+	@echo "== loadable kernel modules (BIOS serial, ELF ET_REL)"
+	@set -eu; python3 tests/modules/module_test.py
+# Real swap: create/activate an FFS2 swap file, allocate over guest RAM,
+# force PAGEOUT and the fault-pressure path, verify every byte after swap-in,
+# check cross-process disclosure, /proc/swaps/meminfo/VmSwap, and swapoff.
+test-swap: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools hostfs
+	@echo "== swap: FFS2 area, reclaim, swap-in, /proc, swapoff (BIOS)"
+	@set -eu; python3 tests/swap/swap_test.py
+
 # Focused /proc and /sys live-invariant gate.  The same probe runs inside
 # `make test-linux`; this target skips the other ABI probes while iterating.
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
+
+# Pinned intrusive wait queues: kernel queue selftest plus real PTY/AF_UNIX
+# wake, signal-cancel and lost-wakeup boundaries on BIOS and UEFI.
+test-waitq: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== pinned wait queues: selftest + PTY/AF_UNIX wake/cancel (BIOS + UEFI)"
+	@set -eu; python3 tests/waitq/waitq_test.py
+
+# Matched before/after PTY + AF_UNIX wait-queue benchmark in one boot.
+bench-ipc-waitq: $(BIOS_IMG) $(FFS2_IMG) hostfs
+	@echo "== PTY / AF_UNIX wait-queue benchmark (same boot, QEMU/TCG)"
+	@set -eu; python3 tests/perf/ipc_waitq_bench.py --runs 3 --lat 300 --multi 100 --thr 4194304 --tag final
+
+# Focused syscall-next gate: openat2 restrictions, mseal, membarrier,
+# fsopen/fsconfig/fsmount/move_mount, file_*attr, listns, fchroot,
+# open_tree_attr, the fanotify notification-class probe and the ENOSYS
+# classification on BIOS and UEFI.
+test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== syscall-next semantics gate (BIOS + UEFI, Linux ABI)"
+	@set -eu; python3 tests/linux/syscall_matrix.py --check
+	@set -eu; python3 tests/linux/syscall_next_test.py
 
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
 # `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it
@@ -889,9 +1009,27 @@ x11-artifacts:
 # from the local repository, starts it through the session launcher, and
 # proves input/pixels.  The runtime closure is large, so the package
 # transactions run separately (see tests/desktop/de_session_test.py).
-test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+$(BUILD)/de-session-client: tests/desktop/de_session_client.c
+	@echo "  gcc de-session-client"
+	@set -eu; gcc -O2 -Wall -Wextra $$(pkg-config --cflags gtk+-3.0) \
+	    $< -o $@ $$(pkg-config --libs gtk+-3.0)
+
+test-de: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN) $(BUILD)/de-session-client
 	@echo "== session launcher, .fpkg DE packages, Sway + GTK3 session (BIOS)"
 	@set -eu; python3 tests/desktop/de_session_test.py
+
+# Fetch/build the pinned Hyprland 0.42 + Aquamarine 0.2 source closure with
+# the FerrumOS wl_shm backend patch, install it into build/hyprland-root and
+# stage the Mesa softpipe runtime.  The gate itself only consumes the prefix.
+hyprland-stage:
+	@set -eu; tests/desktop/hyprland/build.sh
+
+# Real Hyprland session: .fpkg install from the local repo, DM-facing
+# ferrum-session, nested Aquamarine WAYLAND-1 output on the native wl_shm
+# compositor, QMP pixels/input and clean exit.
+test-de-hyprland: $(STAGE1) $(STAGE2) $(FFS2_IMG) $(KERNEL_BIN) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN) hyprland-stage
+	@echo "== Hyprland + Aquamarine nested session, .fpkg + QMP (BIOS, TCG)"
+	@set -eu; python3 tests/desktop/de_hyprland_test.py
 
 # Opt-in tiling M1: --tiling master/stack layout, gaps/borders, focus/raise,
 # layout and floating move/resize, two workspaces, floating toggle and
@@ -1001,12 +1139,19 @@ test-dbus-full: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(HOSTFS_BIN)
 	@echo "== full D-Bus environment (BIOS, libdbus-1, activation, notifications)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_full_test.py
 
+# Desktop-facing services: session + system buses, .busconfig policy,
+# .service activation, a real GDBus client, login1/network/settings.
+test-dbus-services: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
+                    $(DBUS_TEST_SERVICE_ELF) $(HOSTFS_BIN)
+	@echo "== desktop D-Bus services (BIOS, q35, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_services_test.py
+
 $(DBUS_STAMP): $(DBUS_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/dbus/build.sh
 	@touch $@
 
-$(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF): $(DBUS_STAMP)
+$(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF) $(DBUS_TEST_SERVICE_ELF): $(DBUS_STAMP)
 	@test -f $@
 
 test-threads: $(BIOS_IMG)
@@ -1023,7 +1168,7 @@ $(PAM_STAMP): user/pam/build.sh $(wildcard user/pam/*.rs) \
               $(wildcard user/pam/modules/*.rs) user/pam/types.rs \
               user/pam/include/security/pam_appl.h tests/pam/pam_client.c \
               user/userlib.rs user/native_ld/lib.ld user/validate.sh
-	@echo "[pam] libpam.so.0 + 6 modules + C client"
+	@echo "[pam] libpam.so.0 + 14 modules + C client"
 	@set -eu; user/pam/build.sh
 	@touch $@
 
@@ -1040,12 +1185,23 @@ $(DM_STAMP): user/dm/build.sh $(wildcard user/dm/*.rs) $(PAM_STAMP) \
 	@touch $@
 
 test-pam: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP)
-	@echo "== libpam.so.0 + modules + real C client (BIOS, shadow change)"
+	@echo "== libpam.so.0 + 14 modules + real C client (BIOS, stack/session/lockout)"
 	@set -eu; python3 tests/auth/pam_test.py
 
 test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
 	@echo "== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/dm_test.py
+
+# Installable-session gate: build the real ferrum-hyprland .fpkg closure,
+# install it with the guest pkg manager into a fresh FFS2 image, then drive
+# the DM (PAM -> logind -> installed Hyprland -> logout -> greeter -> poweroff)
+# with QMP input and pixels.  This is not GDM/SDDM source compatibility and
+# not GPU/DRM scanout; see docs/DESKTOP.md.
+test-dm-hyprland: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
+                  $(PAM_STAMP) $(DM_STAMP) $(USER_STAMP) \
+                  $(WAYLAND_NATIVE_ELF) $(BUILD)/de-session-client hyprland-stage
+	@echo "== DM -> installed ferrum-hyprland .fpkg -> PAM/logind -> Hyprland -> logout -> poweroff (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/dm_hyprland_test.py
 
 # Real Ubuntu GNOME Shell 46 / Mutter 46.2 / GJS through the FerrumOS Linux
 # ABI, nested on the native wl_shm compositor with Xwayland and an X11 WM.
@@ -1060,9 +1216,16 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@set -eu; python3 tests/desktop/gnome_test.py
 
 test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
-              $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP)
+              $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+              $(BUILD)/de-session-client
 	@echo "== SDDM-class greeter: typed PAM login -> installed Sway/GTK session -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/sddm_test.py
+
+test-dm-x11: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
+             $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+             $(BUILD)/de-session-client
+	@echo "== DM rootless Xwayland X11 session: greeter -> PAM/logind -> X11 WM/client -> logout (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/dm_x11_test.py
 
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
@@ -1113,6 +1276,30 @@ test-shell-edit: $(BIOS_IMG) $(UEFI_IMG)
 test-userland: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native basic userland + editor (PTY, BIOS + UEFI)"
 	@set -eu; tests/userland/run.sh
+
+# /bin/larp: the live system report behind the README "Is this a LARP?"
+# section.  It prints SYS_UNAME/SYS_INFO/SYS_MOUNTS/SYS_SESSION facts with a
+# canonical --json form and a fabricated_metrics field that must stay 0.
+# BIOS + UEFI.
+test-larp: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== live LARP report (BIOS + UEFI)"
+	@set -eu; python3 tests/larp/larp_test.py
+
+# /bin/status: live system status.  It reads SYS_UNAME/SYS_INFO/SYS_CRED/
+# SYS_SESSION/SYS_MOUNTS/SYS_NETCTL/SYS_PS/SYS_AUDIT at run time and prints
+# identity, usage, network, session/privilege, processes and audit events,
+# with ANSI colour by default and canonical --json/--short/--check forms.
+# BIOS + UEFI.
+test-status: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== system status report (BIOS + UEFI)"
+	@set -eu; python3 tests/status/status_test.py
+
+# /bin/htop and /bin/flex: full-screen terminals driven through a native PTY
+# probe.  It checks first-frame markers, real key bytes (s/g/space/q) and exact
+# termios restoration on BIOS and UEFI.
+test-tui: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== htop + flex TUI (PTY, BIOS + UEFI)"
+	@set -eu; python3 tests/tui/tui_test.py
 
 # Native per-task working directory: chdir/getcwd (106/107), relative-path
 # resolution in the VFS, cwd inheritance across fork/spawn, and the native
@@ -1623,6 +1810,23 @@ test-egl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa softpipe EGL/GLES2 + GBM + render node + Wayland shm (BIOS, TCG)"
 	@set -eu; python3 tests/gpu/egl_test.py
 
+# Virgl 3D: real Mesa virtio_gpu_dri.so through EGL/GBM on the virtio-gpu
+# render node.  Skips with an explicit reason when the host has no openable
+# render node or QEMU cannot initialize virglrenderer; it does not fake a pass.
+test-virgl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
+	@echo "== Mesa virgl EGL/GLES2 3D + host readback (BIOS, TCG, virtio-gpu-gl)"
+	@set -eu; python3 tests/gpu/virgl_test.py
+
+# Full EGL/GBM window-surface -> ADDFB2 -> direct virgl scanout path.  The
+# client is a real Mesa virgl client; the kernel binds the host virgl texture
+# to scanout 0 and the gate proves the exact resource id from live KMS state
+# and the QEMU trace.  QEMU 8.2 cannot QMP-capture a GL scanout, so the gate
+# records that blocker instead of claiming QMP pixels.  Skips honestly when
+# the host has no virgl/egl-headless backend.
+test-egl-gbm: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
+	@echo "== Mesa virgl EGL/GBM window -> ADDFB2 direct scanout (BIOS, TCG, virtio-gpu-gl)"
+	@set -eu; python3 tests/gpu/virgl_test.py --egl-gbm
+
 test-vulkan: $(BIOS_IMG) ffs2-tools
 	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
 	@set -eu; python3 tests/vulkan/vk_test.py
@@ -1866,6 +2070,8 @@ help:
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-linux-xproc-scm  parent->child SCM_RIGHTS socket fd (BIOS)"
+	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
+	@echo "  make test-modules  load/exercise/unload a real ET_REL /dev module (BIOS)"
 	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
@@ -1877,13 +2083,18 @@ help:
 	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
+	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
+	@echo "  make test-egl-gbm  Mesa virgl EGL/GBM -> ADDFB2 direct scanout + QEMU trace"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
+	@echo "  make test-dbus-services  session/system buses, policy, GDBus, desktop services (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
+	@echo "  make test-waitq    pinned wait queues: PTY/AF_UNIX wake/cancel (BIOS+UEFI)"
+	@echo "  make bench-ipc-waitq  PTY/AF_UNIX waitq vs legacy, same boot"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
 	@echo "  make test-nativedyn native static-PIE/shared-library loader + ABI benchmark (BIOS+UEFI)"
@@ -1897,7 +2108,10 @@ help:
 	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
 	@echo "  make test-pam      libpam.so.0 modules + real PAM client + shadow change (BIOS)"
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
+	@echo "  make test-dm-hyprland  DM -> installed Hyprland .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
+	@echo "  make test-dm-x11   display-manager X11 session via rootless Xwayland (BIOS, QMP)"
+	@echo "  make test-de-hyprland  Hyprland/Aquamarine nested wl_shm session (.fpkg, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"
 	@echo "  make test-firefox-window-audio sandboxed page audio through native PulseAudio + HDA"
@@ -1917,6 +2131,9 @@ help:
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-shell-edit native sh -i line editor + persistent history (BIOS+UEFI)"
 	@echo "  make test-userland basic native tools + nano-like editor TUI (PTY, BIOS+UEFI)"
+	@echo "  make test-larp     live system report behind the README LARP section (BIOS+UEFI)"
+	@echo "  make test-status   live system status: usage, network, sessions, audit (BIOS+UEFI)"
+	@echo "  make test-tui      animated flex + interactive htop through PTYs (BIOS+UEFI)"
 	@echo "  make test-cwd      native cwd/relative-path ABI (PTY, BIOS+UEFI)"
 	@echo "  make test-name-max 255-byte VFS names: exact list/read, 256 refused (BIOS+UEFI)"
 	@echo "  make sdk           build the native C/C++/Rust SDK sysroot + samples"
@@ -1928,8 +2145,9 @@ help:
 	@echo "  make test-sdk-full-runtime musl ISO C/POSIX + libc++ + pthreads in the guest"
 	@echo "  make test-sdk-rust-std Rust std (Vec/String/HashMap/thread/fs) in the guest"
 	@echo "  make test-sdk-full subset + full runtime + in-guest compiler + Rust std"
-	@echo "  make toolchain-image stage Clang/LLVM, Python, Node and rustc volumes"
-	@echo "  make test-toolchain  in-guest C/C++17/LLVM IR/Python/Node/Rust (BIOS)"
+	@echo "  make gcc-pie         build host-PIE GCC 13.3.0 (ET_DYN cc1/cc1plus)"
+	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
+	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
 	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"

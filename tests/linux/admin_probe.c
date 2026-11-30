@@ -5,7 +5,7 @@
  * interval timers, times(2), the wall-clock discipline, scheduling queries,
  * syslog reads, quotactl ABI errors, reboot argument/permission checks, chroot
  * and mount-information calls.  It also asserts the Linux errno for facilities
- * this kernel deliberately does not have (module loader, swap, kexec, NUMA,
+ * this kernel deliberately does not have (swap, kexec, NUMA,
  * SysV sysfs/_sysctl, the mount-configuration fd API) and the live semantics
  * of ustat, acct, iopl/ioperm and pivot_root's argument checks.
  */
@@ -728,8 +728,8 @@ static void test_reboot(void) {
     errno = 0;
     CHECK(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                   LINUX_REBOOT_CMD_KEXEC, NULL) == -1 &&
-              errno == ENOSYS,
-          "reboot KEXEC ENOSYS");
+              errno == EINVAL,
+          "reboot KEXEC without image EINVAL");
     errno = 0;
     CHECK(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                   LINUX_REBOOT_CMD_SW_SUSPEND, NULL) == -1 &&
@@ -1059,18 +1059,26 @@ static void test_numa_mountapi(void) {
 
 static void test_unsupported(void) {
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
-    expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
-    expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
-    expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
+    /* sysfs(2), lookup_dcookie(2) and kexec are live now; this broad probe
+       checks their ABI validation, while tests/linux/kexec_probe.c proves the
+       real filesystem list, registry lookup and kernel handover. */
+    CHECK(syscall(SYS_sysfs, 3, 0, 0) >= 1, "sysfs live maxindex");
+    CHECK(syscall(SYS_kexec_load, 0x01000000UL, 0, 0, 0) == -1 &&
+              errno == EINVAL,
+          "kexec_load no segments EINVAL");
+    CHECK(syscall(SYS_kexec_file_load, -1, -1, 0, 0, 0) == -1 &&
+              errno == EBADF,
+          "kexec_file_load bad fd EBADF");
+    errno = 0;
+    CHECK(syscall(SYS_swapon, (long)"/nonexistent", 0) == -1 && errno == ENOENT,
+          "swapon missing path ENOENT");
+    errno = 0;
+    CHECK(syscall(SYS_swapoff, (long)"/nonexistent") == -1 && errno == ENOENT,
+          "swapoff missing path ENOENT");
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
     expect_enosys("query_module", SYS_query_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
     expect_enosys("nfsservctl", SYS_nfsservctl, 0, 0, 0, 0, 0, 0);
     expect_enosys("getpmsg", SYS_getpmsg, 0, 0, 0, 0, 0, 0);
     expect_enosys("putpmsg", SYS_putpmsg, 0, 0, 0, 0, 0, 0);
@@ -1078,9 +1086,30 @@ static void test_unsupported(void) {
     expect_enosys("tuxcall", SYS_tuxcall, 0, 0, 0, 0, 0, 0);
     expect_enosys("security", SYS_security, 0, 0, 0, 0, 0, 0);
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsopen", SYS_fsopen, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsconfig", SYS_fsconfig, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fsmount", SYS_fsmount, 0, 0, 0, 0, 0, 0);
+    /* The filesystem-context API is live but bounded: an unknown type is
+       ENODEV, a bad flag EINVAL, CREATE without source EINVAL and fsmount
+       before CREATE EBUSY. */
+    errno = 0;
+    CHECK(syscall(SYS_fsopen, "no-such-filesystem", 0) == -1 && errno == ENODEV,
+          "fsopen unknown type ENODEV");
+    errno = 0;
+    CHECK(syscall(SYS_fsopen, "ffs2", 2) == -1 && errno == EINVAL,
+          "fsopen bad flag EINVAL");
+    long fsfd = syscall(SYS_fsopen, "ffs2", 0);
+    CHECK(fsfd >= 0, "fsopen ffs2");
+    if (fsfd >= 0) {
+        errno = 0;
+        CHECK(syscall(SYS_fsconfig, (int)fsfd, 6 /* CREATE */, 0, 0, 0) == -1 &&
+                  errno == EINVAL,
+              "fsconfig CREATE without source EINVAL");
+        errno = 0;
+        CHECK(syscall(SYS_fsmount, (int)fsfd, 0, 0) == -1 && errno == EBUSY,
+              "fsmount before CREATE EBUSY");
+        close((int)fsfd);
+    }
+    errno = 0;
+    CHECK(syscall(SYS_fsconfig, -1, 6, 0, 0, 0) == -1 && errno == EINVAL,
+          "fsconfig bad fd EINVAL");
 
     errno = 0;
     CHECK(syscall(SYS_vhangup) == -1 && errno == ENXIO,

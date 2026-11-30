@@ -648,6 +648,21 @@ pub fn run_all() {
         ns_total,
         ns_total / 100_000
     );
+    crate::kprintln!("bench: fd handle (200k acquire/drop, raw vs owned)");
+    if let Some(((raw, raw_ns), (owned, owned_ns))) = fd_bench(200_000) {
+        crate::kprintln!(
+            "  raw:   {} cycles, {} ns total, {} ns/op",
+            raw,
+            raw_ns,
+            raw_ns / 200_000
+        );
+        crate::kprintln!(
+            "  owned: {} cycles, {} ns total, {} ns/op",
+            owned,
+            owned_ns,
+            owned_ns / 200_000
+        );
+    }
     let huge_ok = large_bench();
     let fb_ok = fallback_bench();
     crate::kprintln!(
@@ -719,4 +734,61 @@ pub fn run_all() {
     }
     console_bench();
     crate::kprintln!("bench: done");
+}
+
+/// Descriptor-handle microbenchmark.
+///
+/// Two loops do the same work on a private table: `acquire` + `open_put` with
+/// raw pointers, and `acquire_ref` + `Drop` with the owning [`OpenFileRef`].
+/// They compile to the same table lock and refcount operations, so the honest
+/// claim is "no measurable regression", not "faster".  The useful number is
+/// the absolute cost of an acquire/drop pair relative to the allocator row.
+pub fn fd_bench(iterations: u64) -> Option<((u64, u64), (u64, u64))> {
+    use crate::sched::fdtable;
+
+    unsafe {
+        let table = fdtable::create()?;
+        let open = fdtable::open_new(
+            fdtable::FD_CONSOLE_OUT,
+            0,
+            0,
+            fdtable::O_WRONLY,
+        );
+        let fd = match fdtable::alloc(table, open, 0, fdtable::FD_MIN_ALLOC) {
+            Ok(fd) => fd,
+            Err(_) => {
+                fdtable::put(table);
+                return None;
+            }
+        };
+
+        let mut sink = 0u8;
+
+        let t0 = pit::tsc();
+        for _ in 0..iterations {
+            let p = fdtable::acquire(table, fd);
+            if !p.is_null() {
+                sink ^= (*p).kind;
+                fdtable::open_put(p);
+            }
+        }
+        let raw = pit::tsc() - t0;
+
+        let t1 = pit::tsc();
+        for _ in 0..iterations {
+            if let Some(r) = fdtable::acquire_ref(table, fd) {
+                sink ^= r.kind();
+            }
+        }
+        let owned = pit::tsc() - t1;
+
+        // Keep the loops from being removed as dead code.
+        if sink == 0xff {
+            crate::sprintln!("fd bench sink {}", sink);
+        }
+
+        fdtable::close(table, fd).ok();
+        fdtable::put(table);
+        Some(((raw, ns(raw)), (owned, ns(owned))))
+    }
 }

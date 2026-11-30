@@ -1,0 +1,67 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='900' height='420' viewBox='0 0 900 420' role='img' aria-label='Native ABI v2 vs Linux ABI in the same boot'>
+<rect width='900' height='420' fill='#ffffff'/>
+<text x='28' y='34' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='20' font-weight='700' fill='#1f2328'>Native ABI v2 vs Linux ABI in the same boot</text>
+<text x='28' y='56' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='13' fill='#57606a'>Guest TSC cycles per call; lower is better. Linux/native ratio is printed in docs/PERFORMANCE.md §3.3.</text>
+<rect x='74' y='71' width='11' height='11' rx='2' fill='#4f7cff'/>
+<text x='90' y='80' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='12' fill='#1f2328'>native v2</text>
+<rect x='155' y='71' width='11' height='11' rx='2' fill='#e07b39'/>
+<text x='171' y='80' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='12' fill='#1f2328'>Linux</text>
+<line x1='74' y1='324.0' x2='870' y2='324.0' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='328.0' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>0</text>
+<line x1='74' y1='311.3' x2='870' y2='311.3' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='315.3' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>2k</text>
+<line x1='74' y1='298.6' x2='870' y2='298.6' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='302.6' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>4k</text>
+<line x1='74' y1='285.9' x2='870' y2='285.9' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='289.9' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>6k</text>
+<line x1='74' y1='273.1' x2='870' y2='273.1' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='277.1' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>8k</text>
+<line x1='74' y1='260.4' x2='870' y2='260.4' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='264.4' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>10k</text>
+<line x1='74' y1='247.7' x2='870' y2='247.7' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='251.7' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>12k</text>
+<line x1='74' y1='235.0' x2='870' y2='235.0' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='239.0' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>14k</text>
+<line x1='74' y1='222.3' x2='870' y2='222.3' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='226.3' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>16k</text>
+<line x1='74' y1='209.6' x2='870' y2='209.6' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='213.6' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>18k</text>
+<line x1='74' y1='196.9' x2='870' y2='196.9' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='200.9' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>20k</text>
+<line x1='74' y1='184.1' x2='870' y2='184.1' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='188.1' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>22k</text>
+<line x1='74' y1='171.4' x2='870' y2='171.4' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='175.4' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>24k</text>
+<line x1='74' y1='158.7' x2='870' y2='158.7' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='162.7' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>26k</text>
+<line x1='74' y1='146.0' x2='870' y2='146.0' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='150.0' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>28k</text>
+<line x1='74' y1='133.3' x2='870' y2='133.3' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='137.3' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>30k</text>
+<line x1='74' y1='120.6' x2='870' y2='120.6' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='124.6' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>32k</text>
+<line x1='74' y1='107.9' x2='870' y2='107.9' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='111.9' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>34k</text>
+<line x1='74' y1='95.1' x2='870' y2='95.1' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='99.1' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>36k</text>
+<line x1='74' y1='82.4' x2='870' y2='82.4' stroke='#d0d7de' stroke-width='1'/>
+<text x='66' y='86.4' text-anchor='end' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>38k</text>
+<rect x='154.7' y='286.1' width='49.0' height='37.9' rx='3' fill='#4f7cff'/>
+<text x='179.2' y='281.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>5,954</text>
+<rect x='206.7' y='260.2' width='49.0' height='63.8' rx='3' fill='#e07b39'/>
+<text x='231.2' y='255.2' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>10,032</text>
+<text x='206.7' y='344.0' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='12' fill='#1f2328'>getpid</text>
+<rect x='420.0' y='226.1' width='49.0' height='97.9' rx='3' fill='#4f7cff'/>
+<text x='444.5' y='221.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>15,392</text>
+<rect x='472.0' y='129.1' width='49.0' height='194.9' rx='3' fill='#e07b39'/>
+<text x='496.5' y='124.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>30,660</text>
+<text x='472.0' y='344.0' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='12' fill='#1f2328'>getppid</text>
+<rect x='685.3' y='299.3' width='49.0' height='24.7' rx='3' fill='#4f7cff'/>
+<text x='709.8' y='294.3' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>3,893</text>
+<rect x='737.3' y='249.2' width='49.0' height='74.8' rx='3' fill='#e07b39'/>
+<text x='761.8' y='244.2' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>11,767</text>
+<text x='737.3' y='344.0' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='12' fill='#1f2328'>clock_gettime</text>
+<text transform='translate(20 209.0) rotate(-90)' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='11' fill='#57606a'>cycles/op</text>
+<text x='28' y='396' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>QEMU TCG, one guest vCPU; guest TSC cycles compare within one boot - not a physical-hardware or wall-clock claim.</text>
+<text x='28' y='411' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,DejaVu Sans,sans-serif' font-size='10.5' fill='#57606a'>Raw data: docs/media/perf/perf-data.csv. Every row cites docs/PERFORMANCE.md and its tests/perf/results source.</text>
+</svg>

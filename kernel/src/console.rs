@@ -1481,8 +1481,11 @@ pub fn console_bench() -> ConsoleBench {
     c.legacy = false;
 
     // 1000 lines x (16 chars + newline) = 17000 bytes; the 16 KiB case is
-    // the same buffer without newlines and wraps at the column count.
-    let mut buf = [0u8; 17000];
+    // the same buffer without newlines and wraps at the column count.  This
+    // is benchmark data, not live state: it lives on the heap so `bench`
+    // does not reserve 17 KiB of the task stack for a frame that is only
+    // used while PIT timing is running anyway.
+    let mut buf = alloc::vec![0u8; 17000];
 
     for run in 0..CONSOLE_BENCH_RUNS {
         bench_fill_stream(&mut buf[..16384]);

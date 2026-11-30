@@ -63,6 +63,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | [USERLAND.md](USERLAND.md) | native programs, `svcd`/`svc`, `pkg`, native D-Bus, native IPC/terminal, OpenMail tooling | `user/programs/`, `user/dbus/`, `tests/{svcd,pkg,dbus}/` |
 | [SECURITY.md](SECURITY.md) | credentials and permissions, address-space protections, seccomp, CSPRNG, known gaps | `kernel/src/{cred,random,linux}.rs`, `tests/security/` |
 | [PERFORMANCE.md](PERFORMANCE.md) | measured native/Linux ABI, vDSO, batching, pipes, storage/network, methodology | `tests/perf/`, `tests/abi/`, `docs/measurements/` |
+| [MEDIA.md](MEDIA.md) | provenance and non-claims for every README image, chart and QMP capture | `docs/media/`, `docs/media/perf/perf-data.csv`, `tools/perf_chart.py` |
 | [ABI_PERFORMANCE.md](ABI_PERFORMANCE.md) | preserved A17/A13 native-vs-Linux ABI measurement history and raw before/after detail | `tests/abi/`, `tests/perf/` |
 | [TOOLCHAIN.md](TOOLCHAIN.md) | native C/C++/Rust SDK (crt0, linker script, runtime subset, Rust target + `ferrum` crate, ELF guard) and the full in-guest Linux-ABI Clang/LLVM 18, C++17, Python 3.12, Node 18 and rustc 1.100 toolchain | `tools/ferrum-sdk/`, `tools/toolchain/`, `tests/sdk/`, `tests/toolchain/`, `make test-sdk`, `make test-sdk-guest`, `make test-toolchain` |
 | [ROADMAP.md](ROADMAP.md) | verified gaps and next steps | this directory plus code |
@@ -91,8 +92,9 @@ Run the matching gate for the area you change:
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-ipv4-frag`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-nativedyn`, `make test-nativefork`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
+| Evidence / media | `make test-larp`, `make test-status`, `make test-tui`, `python3 tools/perf_chart.py --check`, `docs/MEDIA.md` |
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo`, `make test-bash-plugins`, `make test-zsh-module` |
-| Desktop/Wayland | `make test-desktop`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
+| Desktop/Wayland | `make test-desktop`, `make test-settings-gui`, `make test-dm`, `make test-dm-hyprland`, `make test-dm-sddm`, `make test-dm-x11`, `make test-gnome`, `make test-de`, `make test-de-hyprland`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
 | Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-boa`, `make test-browser-img`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |
 | Drivers/graphics | `make test-usb`, `make test-usb-storage`, `make test-usb-hub`, `make test-usb3`, `make test-virtio`, `make test-audio`, `make test-audio-alsa`, `make test-drm`, `make test-gpu`, `make test-vulkan` |
 | Security/performance | `make test-security`, `python3 tests/security/build_checks.py`, `make test-abi-perf`, `python3 tests/perf/run_bench.py` |

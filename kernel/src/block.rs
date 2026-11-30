@@ -259,6 +259,16 @@ static IO_READS: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DE
 static IO_WRITES: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
 static IO_SECTORS_READ: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
 static IO_SECTORS_WRITTEN: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+/// Completed-request time in PIT milliseconds and in-flight request counts.
+/// These are what `/proc/diskstats` and `/sys/block/<dev>/stat` publish for the
+/// ms_reading/ms_writing/ios_in_progress columns.  A synchronous driver still
+/// has a real service time; reporting it is cheaper than inventing zero and
+/// lets `iostat` show actual utilisation.  Merging is genuinely absent (each
+/// call is one extent), so merged/weighted columns use the request count.
+static IO_MS_READING: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_MS_WRITING: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_INFLIGHT_READ: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+static IO_INFLIGHT_WRITE: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
 
 /// One device's counters, as `/proc/diskstats` needs them.
 #[derive(Clone, Copy, Default)]
@@ -267,6 +277,10 @@ pub struct IoStats {
     pub writes: u64,
     pub sectors_read: u64,
     pub sectors_written: u64,
+    pub ms_reading: u64,
+    pub ms_writing: u64,
+    pub inflight_read: u64,
+    pub inflight_write: u64,
 }
 
 /// Live I/O counters for block device `di`, or `None` when the slot is unused.
@@ -279,6 +293,10 @@ pub fn io_stats(di: usize) -> Option<IoStats> {
         writes: IO_WRITES[di].load(Ordering::Relaxed),
         sectors_read: IO_SECTORS_READ[di].load(Ordering::Relaxed),
         sectors_written: IO_SECTORS_WRITTEN[di].load(Ordering::Relaxed),
+        ms_reading: IO_MS_READING[di].load(Ordering::Relaxed),
+        ms_writing: IO_MS_WRITING[di].load(Ordering::Relaxed),
+        inflight_read: IO_INFLIGHT_READ[di].load(Ordering::Relaxed),
+        inflight_write: IO_INFLIGHT_WRITE[di].load(Ordering::Relaxed),
     })
 }
 
@@ -1242,6 +1260,20 @@ pub fn device(index: usize) -> Option<Device> {
     }
 }
 
+/// Locate a volume by its backing `(device, start_lba, sectors)` tuple.  The
+/// swap path records a volume index but only the mount table knows the tuple,
+/// so this is the one-time bridge from a mounted FFS2 file to raw block I/O.
+pub fn find_volume(dev: u8, start_lba: u64, sectors: u64) -> Option<usize> {
+    for i in 0..volume_count() {
+        if let Some(v) = volume(i) {
+            if v.dev == dev && v.start_lba == start_lba && v.sectors == sectors {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 pub fn volume_count() -> usize {
     unsafe { VOLUME_COUNT }
 }
@@ -1339,14 +1371,27 @@ pub fn read_sectors(
         return Err(BlockError::OutOfRange);
     }
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
+    let di = v.dev as usize;
+    if di < MAX_DEVICES {
+        IO_INFLIGHT_READ[di].fetch_add(1, Ordering::Relaxed);
+    }
+    let started = crate::pit::ticks();
     let r = dev.read_extent(base, count, &mut out[..bytes]);
+    if di < MAX_DEVICES {
+        IO_INFLIGHT_READ[di].fetch_sub(1, Ordering::Relaxed);
+    }
     if r.is_ok() {
         // Count completed requests and logical sectors, like Linux's
-        // /proc/diskstats.  A failed request is not counted.
-        let di = v.dev as usize;
+        // /proc/diskstats.  A failed request is not counted.  Elapsed time is
+        // the PIT millisecond delta; a sub-millisecond transfer contributes 0,
+        // exactly as a Linux counter does.
         if di < MAX_DEVICES {
             IO_READS[di].fetch_add(1, Ordering::Relaxed);
             IO_SECTORS_READ[di].fetch_add(count as u64, Ordering::Relaxed);
+            IO_MS_READING[di].fetch_add(
+                crate::pit::ticks().saturating_sub(started),
+                Ordering::Relaxed,
+            );
         }
     }
     r
@@ -1376,12 +1421,23 @@ pub fn write_sectors(
         return Err(BlockError::OutOfRange);
     }
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
+    let di = v.dev as usize;
+    if di < MAX_DEVICES {
+        IO_INFLIGHT_WRITE[di].fetch_add(1, Ordering::Relaxed);
+    }
+    let started = crate::pit::ticks();
     let r = dev.write_extent(base, count, &data[..bytes]);
+    if di < MAX_DEVICES {
+        IO_INFLIGHT_WRITE[di].fetch_sub(1, Ordering::Relaxed);
+    }
     if r.is_ok() {
-        let di = v.dev as usize;
         if di < MAX_DEVICES {
             IO_WRITES[di].fetch_add(1, Ordering::Relaxed);
             IO_SECTORS_WRITTEN[di].fetch_add(count as u64, Ordering::Relaxed);
+            IO_MS_WRITING[di].fetch_add(
+                crate::pit::ticks().saturating_sub(started),
+                Ordering::Relaxed,
+            );
         }
     }
     r

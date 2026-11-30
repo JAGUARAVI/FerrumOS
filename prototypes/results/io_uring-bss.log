@@ -1,0 +1,106 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
+  paging: low identity map 0..8 GiB, pml4=0x1e30000
+frame: dense DB 262112 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 942 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 942 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.711 GHz
+  usb: no xHCI controller
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 138 nodes, /tmp writable
+  initrd: 10616528 bytes from 3545222 embedded (LZ4, crc32c 0x1f7cc3ec)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  ata0m: bus-master DMA enabled (BAR 0xc000, 64 KiB bounce, LBA48)
+  ata0m: first DMA read ok (lba=0, 1 sectors)
+  disk: FerrumFS2 mounted at /disk (384 MiB, 94372 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 1296 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# linux: build_stack enter argc=1 envc=0 argv0_len=24
+linux: build_stack exit sp=0x7fffebc13d30
+linux: pid 2 started (/disk/bin/io-uring-probe)
+linux: build_stack enter argc=3 envc=0 argv0_len=14
+linux: build_stack exit sp=0x7fffeb673d20
+URING-EXEC-OK
+URING-SETUP-OK
+URING-NOP-OK
+URING-ORDER-OK
+URING-WRITEV-OK
+URING-READV-OK
+URING-FSYNC-OK
+URING-FILES-OK
+URING-BUFFERS-OK
+URING-POLL-OK
+URING-ERROR-OK
+URING-EXTARG-TIMEOUT-OK ms=94
+URING-EXTARG-BLOCKED-OK ms=103
+URING-EXTARG-MASK-OK ms=2
+URING-EXTARG-OK
+URING-FILES-UPDATE-OK
+URING-POLL-REMOVE-OK
+URING-THREAD-OK
+URING-CLOSE-OK
+URING-OK
+linux: pid 2 exited (0)
+ferrum:/# 
+Linux io_uring test
+  PASS io_uring_setup 2..4096 entries, SINGLE_MMAP SQ/CQ ring + SQE map, SQPOLL/IOPOLL rejection
+  PASS NOP CQE user_data/result ordering
+  PASS WRITEV/READV real file data at current and explicit offsets
+  PASS FSYNC (IORING_FSYNC_DATASYNC)
+  PASS POLL_ADD readiness and invalid-fd CQE
+  PASS registered files survive close(fd); registered READ_FIXED buffer
+  PASS malformed opcode/flags/fd and enter/register error paths
+  PASS two threads sharing one ring fd submit 16 SQEs
+  PASS fork-shared ring; exec closes the CLOEXEC ring fd and frees its slot
+  PASS 20 setup/close cycles (bounded ring-slot teardown)
+  PASS IORING_ENTER_EXT_ARG relative deadline (-ETIME), nsec carry, argsz/sigmask validation and temporary sigmask masking an interrupt
+  PASS IORING_REGISTER_FILES_UPDATE/_UPDATE2 in-place slots, -2 skip, -1 clear, partial count and ENXIO on an unregistered ring
+  PASS IORING_OP_POLL_REMOVE cancel by user_data (-ECANCELED), ENOENT miss and rejected poll updates
+  PASS io_uring probe exited 0
+  RESULT: PASS
+  log: /tmp/ferrum-rust-research/build/linux-io_uring.log

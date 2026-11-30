@@ -11,7 +11,8 @@
 //! * `/sys/kernel/osrelease`
 //! * `/sys/class/net/<iface>/{address,operstate,ifindex,type,mtu,uevent}`
 //! * `/sys/class/drm/card0/{dev,uevent}` and the built-in connector status
-//! * `/sys/block/<dev>/{size,dev,ro,uevent}`
+//! * `/sys/block/<dev>/{size,dev,ro,uevent,stat,inflight,removable,queue/*}`
+//! * `/sys/fs/ferrumfs2` (and the `ffs2` alias) live space/label counters
 //! * `/sys/devices/virtual/{net,block,drm,char}/...`
 //! * `/sys/dev/{char,block}/MAJ:MIN` symlinks
 //!
@@ -22,8 +23,10 @@
 //!
 //! This is not udev, not a writable sysfs and not a mounted filesystem.  Write
 //! attributes, `uevent` triggers, hotplug netlink, partitions, PCI/platform
-//! device trees, `/sys/class/block`, `/sys/class/tty` and symlink-following
-//! beyond the explicit aliases below are out of scope.  See `docs/LINUX_ABI.md`.
+//! device trees and symlink-following beyond the explicit aliases below are
+//! out of scope.  Block attributes with no truthful backing (`rotational`,
+//! `scheduler`, `nr_requests`, `physical_block_size`) are absent rather than
+//! reported as zero.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
 
@@ -165,6 +168,13 @@ const K_CLASS_SOUND: u8 = 130;
 const K_SOUND_CARD_DIR: u8 = 131;
 const K_SOUND_CARD_NUMBER: u8 = 132;
 const K_SOUND_CARD_UEVENT: u8 = 133;
+// Live loadable-module state (`/sys/module/<name>/...`).
+const K_MODULE_DIR: u8 = 172;
+const K_MODULE_REF: u8 = 173;
+const K_MODULE_SIZE: u8 = 174;
+const K_MODULE_INITSTATE: u8 = 175;
+const K_MODULE_PARAM_DIR: u8 = 176;
+const K_MODULE_PARAM: u8 = 177;
 // USB bus and devices (xHCI topology).
 const K_BUS_USB: u8 = 134;
 const K_USB_DEVICES: u8 = 135;
@@ -262,6 +272,28 @@ const K_INPUT_PHYS: u8 = 243;
 const K_INPUT_UNIQ: u8 = 244;
 const K_INPUT_PROPERTIES: u8 = 245;
 const K_DEVICES_VIRTUAL_INPUT: u8 = 246;
+// Block queue and I/O attributes.  Linux block tools read `size`, `stat`,
+// `inflight`, `removable` and `queue/logical_block_size` before they open the
+// device; the values below are the block layer's live counters and sector
+// size, and attributes with no truthful backing (rotational, scheduler,
+// nr_requests) are deliberately absent.
+const K_BLOCK_QUEUE_DIR: u8 = 247;
+const K_BLOCK_STAT: u8 = 248;
+const K_BLOCK_INFLIGHT: u8 = 249;
+const K_BLOCK_REMOVABLE: u8 = 250;
+const K_BLOCK_QUEUE_LOGICAL: u8 = 251;
+const K_BLOCK_QUEUE_HW_SECTOR: u8 = 252;
+// `/sys/fs/ferrumfs2` (and the short `ffs2` alias): live on-disk counters from
+// the mounted FerrumFS2 instances.  Linux exposes per-filesystem knobs below
+// `/sys/fs/<type>`; these are the values this driver actually maintains.  The
+// attribute selector rides in `Entry::arg` (0 block_size, 1 free_blocks,
+// 2 total_blocks, 3 label) because the kind byte is full.
+const K_FS_FFS2_DIR: u8 = 253;
+const K_FS_FFS2_ATTR: u8 = 254;
+const FFS2_ATTR_BLOCK_SIZE: u16 = 0;
+const FFS2_ATTR_FREE_BLOCKS: u16 = 1;
+const FFS2_ATTR_TOTAL_BLOCKS: u16 = 2;
+const FFS2_ATTR_LABEL: u16 = 3;
 /// Linux's memory-block size (128 MiB).  This kernel has no memory hotplug,
 /// so the block size is a fixed presentation granularity.
 const MEMORY_BLOCK_BYTES: u64 = 128 * 1024 * 1024;
@@ -925,6 +957,26 @@ fn resolve_block(rest: &str, dir_kind: u8) -> Option<Entry> {
         Some("dev") => Entry::new(K_BLOCK_DEV, index),
         Some("ro") => Entry::new(K_BLOCK_RO, index),
         Some("uevent") => Entry::new(K_BLOCK_UEVENT, index),
+        Some("stat") => Entry::new(K_BLOCK_STAT, index),
+        Some("inflight") => Entry::new(K_BLOCK_INFLIGHT, index),
+        Some("removable") => Entry::new(K_BLOCK_REMOVABLE, index),
+        Some(queue) => {
+            let rest = queue.strip_prefix("queue")?;
+            let attr = if rest.is_empty() {
+                return Some(Entry::new(K_BLOCK_QUEUE_DIR, index));
+            } else {
+                rest.strip_prefix('/')?
+            };
+            match attr {
+                "logical_block_size" => Entry::new(K_BLOCK_QUEUE_LOGICAL, index),
+                // The block layer issues transfers in units of this device's
+                // sector size.  ATA IDENTIFY physical-sector data and
+                // virtio-blk topology are not parsed, so a distinct
+                // `physical_block_size` is not claimed.
+                "hw_sector_size" => Entry::new(K_BLOCK_QUEUE_HW_SECTOR, index),
+                _ => return None,
+            }
+        }
         Some(_) => return None,
     };
     Some(entry)
@@ -947,6 +999,16 @@ fn resolve_drm_device_tail(tail: Option<&str>) -> Option<Entry> {
         Some("drm") => Entry::new(K_PCI_DRM_DIR, 0),
         Some("uevent") => Entry::new(K_PCI_UEVENT, drm_pci_index()?),
         Some("subsystem") => Entry::new(K_DRM_SUBSYSTEM_LINK, 0),
+        // libdrm's drmGetDevice2/drmGetDevices2 read these five attributes
+        // under /sys/dev/char/226:{0,128}/device before it will treat the
+        // node as a DRM device.  Without them Mesa's loader falls back to
+        // "display-only" and asks for a separate compatible render node.
+        Some("vendor") => Entry::new(K_PCI_VENDOR, drm_pci_index()?),
+        Some("device") => Entry::new(K_PCI_DEVICE, drm_pci_index()?),
+        Some("revision") => Entry::new(K_PCI_REVISION, drm_pci_index()?),
+        Some("subsystem_vendor") => Entry::new(K_PCI_SUBSYS_VENDOR, drm_pci_index()?),
+        Some("subsystem_device") => Entry::new(K_PCI_SUBSYS_DEVICE, drm_pci_index()?),
+        Some("irq") => Entry::new(K_PCI_IRQ, drm_pci_index()?),
         Some("drm/card0") => Entry::new(K_DRM_CARD_DIR, 0),
         Some("drm/card0/dev") => Entry::new(K_DRM_DEV, 0),
         Some("drm/card0/uevent") => Entry::new(K_DRM_UEVENT, 0),
@@ -982,6 +1044,11 @@ fn resolve_drm_card(rest: &str, dir_kind: u8) -> Option<Entry> {
             None => Entry::new(K_DRM_RENDER_DIR, 0),
             Some("dev") => Entry::new(K_DRM_RENDER_DEV, 0),
             Some("uevent") => Entry::new(K_DRM_RENDER_UEVENT, 0),
+            // The render class/dir symlink resolves to
+            // `/sys/devices/virtual/drm/renderD128`; libdrm appends `/device`
+            // and expects the same PCI parent as card0.  Keep `device` as the
+            // PCI *device id* file for `.../device/device`.
+            Some("device") => Entry::new(K_DRM_DEVICE_LINK, 0),
             Some(t) => resolve_drm_device_tail(Some(t))?,
         };
         return Some(entry);
@@ -1242,6 +1309,33 @@ fn resolve_fs_name(name: &str) -> Option<Entry> {
     }
 }
 
+fn resolve_module(rest: &str) -> Option<Entry> {
+    let (name, tail) = match rest.split_once('/') {
+        Some((n, t)) => (n, Some(t)),
+        None => (rest, None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let slot = crate::module::slot_by_name(name.as_bytes())?;
+    let entry = match tail {
+        None => Entry::new(K_MODULE_DIR, slot as u16),
+        Some("refcnt") => Entry::new(K_MODULE_REF, slot as u16),
+        Some("size") => Entry::new(K_MODULE_SIZE, slot as u16),
+        Some("initstate") => Entry::new(K_MODULE_INITSTATE, slot as u16),
+        Some("parameters") => Entry::new(K_MODULE_PARAM_DIR, slot as u16),
+        Some(p) => {
+            let key = p.strip_prefix("parameters/")?;
+            if key.is_empty() || key.contains('/') {
+                return None;
+            }
+            let idx = crate::module::param_index(slot, key.as_bytes())?;
+            Entry::new(K_MODULE_PARAM, (slot as u16) | ((idx as u16) << 8))
+        }
+    };
+    Some(entry)
+}
+
 /// Resolve a supported read-only `/sys` path.  `None` means the path is not
 /// part of the implemented surface (the caller maps it to `ENOENT`).
 pub fn resolve(path: &str) -> Option<Entry> {
@@ -1278,6 +1372,24 @@ pub fn resolve(path: &str) -> Option<Entry> {
             return Some(dir_entry(K_USB_DEVICES, 0))
         }
         "/sys/fs" => return Some(dir_entry(K_FS, 0)),
+        // `/sys/fs/ffs2` is the short alias used by the shipped image and
+        // documentation; the mount table/`/proc/mounts` type is `ferrumfs2`,
+        // and both names resolve the same live counters.
+        "/sys/fs/ferrumfs2" | "/sys/fs/ffs2" => {
+            return Some(dir_entry(K_FS_FFS2_DIR, 0))
+        }
+        "/sys/fs/ferrumfs2/block_size" | "/sys/fs/ffs2/block_size" => {
+            return Some(Entry::new(K_FS_FFS2_ATTR, FFS2_ATTR_BLOCK_SIZE))
+        }
+        "/sys/fs/ferrumfs2/free_blocks" | "/sys/fs/ffs2/free_blocks" => {
+            return Some(Entry::new(K_FS_FFS2_ATTR, FFS2_ATTR_FREE_BLOCKS))
+        }
+        "/sys/fs/ferrumfs2/total_blocks" | "/sys/fs/ffs2/total_blocks" => {
+            return Some(Entry::new(K_FS_FFS2_ATTR, FFS2_ATTR_TOTAL_BLOCKS))
+        }
+        "/sys/fs/ferrumfs2/label" | "/sys/fs/ffs2/label" => {
+            return Some(Entry::new(K_FS_FFS2_ATTR, FFS2_ATTR_LABEL))
+        }
         "/sys/module" => return Some(dir_entry(K_MODULE, 0)),
         "/sys/power" => return Some(dir_entry(K_POWER, 0)),
         "/sys/power/state" => return Some(Entry::new(K_POWER_STATE, 0)),
@@ -1491,6 +1603,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
     if let Some(rest) = path.strip_prefix("/sys/fs/") {
         return resolve_fs_name(rest);
     }
+    if let Some(rest) = path.strip_prefix("/sys/module/") {
+        return resolve_module(rest);
+    }
     None
 }
 
@@ -1557,6 +1672,8 @@ pub fn is_dir(e: Entry) -> bool {
             | K_FS
             | K_FS_NAME
             | K_MODULE
+            | K_MODULE_DIR
+            | K_MODULE_PARAM_DIR
             | K_POWER
             | K_CLASS_SOUND
             | K_SOUND_CARD_DIR
@@ -1579,6 +1696,8 @@ pub fn is_dir(e: Entry) -> bool {
             | K_INPUT_CAPS_DIR
             | K_INPUT_ID_DIR
             | K_DEVICES_VIRTUAL_INPUT
+            | K_BLOCK_QUEUE_DIR
+            | K_FS_FFS2_DIR
     ) || is_link(e)
 }
 
@@ -2026,6 +2145,34 @@ fn emit_block(e: Entry, out: &mut Sink) -> Result<(), i64> {
                 "MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\n",
                 BLOCK_MAJOR, index, name
             ));
+        }
+        K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR => {
+            out.line(format_args!("{}\n", d.sector_size));
+        }
+        K_BLOCK_REMOVABLE => {
+            let removable = matches!(d.kind, crate::block::DeviceKind::Usb { .. });
+            out.line(format_args!("{}\n", removable as u8));
+        }
+        K_BLOCK_STAT => {
+            let s = crate::block::io_stats(index as usize).ok_or(ENOENT)?;
+            let scale = (d.sector_size as u64) / 512;
+            let ms = s.ms_reading.saturating_add(s.ms_writing);
+            out.line(format_args!(
+                "{} 0 {} {} {} 0 {} {} {} {} {}\n",
+                s.reads,
+                s.sectors_read.saturating_mul(scale),
+                s.ms_reading,
+                s.writes,
+                s.sectors_written.saturating_mul(scale),
+                s.ms_writing,
+                s.inflight_read.saturating_add(s.inflight_write),
+                ms,
+                ms,
+            ));
+        }
+        K_BLOCK_INFLIGHT => {
+            let s = crate::block::io_stats(index as usize).ok_or(ENOENT)?;
+            out.line(format_args!("{} {}\n", s.inflight_read, s.inflight_write));
         }
         _ => return Err(EINVAL),
     }
@@ -2492,9 +2639,39 @@ fn emit_sound(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+fn emit_module(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let slot = (e.arg & 0xff) as usize;
+    let m = crate::module::snapshot(slot).ok_or(ENOENT)?;
+    match e.kind {
+        K_MODULE_REF => out.line(format_args!("{}\n", m.refs)),
+        K_MODULE_SIZE => out.line(format_args!("{}\n", m.total)),
+        K_MODULE_INITSTATE => {
+            let s = match m.state {
+                crate::module::STATE_LOADING => "coming\n",
+                crate::module::STATE_LIVE => "live\n",
+                crate::module::STATE_UNLOADING => "going\n",
+                _ => return Err(ENOENT),
+            };
+            out.put(s.as_bytes());
+        }
+        K_MODULE_PARAM => {
+            let key = (e.arg >> 8) as usize;
+            let mut val = [0u8; 128];
+            let n = crate::module::param_value(slot, key, &mut val).ok_or(ENOENT)?;
+            out.put(&val[..n]);
+            out.put(b"\n");
+        }
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
 fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
         K_OSRELEASE => out.line(format_args!("{}\n", crate::KERNEL_RELEASE)),
+        K_MODULE_REF | K_MODULE_SIZE | K_MODULE_INITSTATE | K_MODULE_PARAM => {
+            emit_module(e, out)?
+        }
         K_CPU_POSSIBLE | K_CPU_PRESENT | K_CPU_ONLINE | K_CPU_OFFLINE
         | K_CPU_KERNEL_MAX | K_CPU_ISOLATED | K_CPU_NOHZ | K_CPU_ONLINE_FILE
         | K_CPU_CORE_ID | K_CPU_PACKAGE_ID | K_CPU_CORE_SIBLINGS
@@ -2517,7 +2694,25 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         | K_NET_STAT_TX_ERRORS | K_NET_STAT_TX_DROPPED | K_NET_STAT_MULTICAST => {
             emit_net(e, out)?
         }
-        K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT => emit_block(e, out)?,
+        K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT
+        | K_BLOCK_STAT | K_BLOCK_INFLIGHT | K_BLOCK_REMOVABLE
+        | K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR => emit_block(e, out)?,
+        K_FS_FFS2_ATTR => {
+            let info = crate::mount::ffs2_info();
+            if info.mounts == 0 {
+                return Err(ENOENT);
+            }
+            match e.arg {
+                FFS2_ATTR_BLOCK_SIZE => out.line(format_args!("{}\n", info.block_size)),
+                FFS2_ATTR_FREE_BLOCKS => out.line(format_args!("{}\n", info.free_blocks)),
+                FFS2_ATTR_TOTAL_BLOCKS => out.line(format_args!("{}\n", info.total_blocks)),
+                FFS2_ATTR_LABEL => {
+                    out.put(&info.label[..info.label_len]);
+                    out.put(b"\n");
+                }
+                _ => return Err(EINVAL),
+            }
+        }
         K_DRM_DEV | K_DRM_UEVENT | K_DRM_CONNECTOR_STATUS
         | K_DRM_CONNECTOR_MODES | K_DRM_CONNECTOR_ENABLED
         | K_DRM_RENDER_DEV | K_DRM_RENDER_UEVENT => emit_drm(e, out)?,
@@ -2628,6 +2823,43 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"kernel", ino_of(K_KERNEL, 0), 4u8);
             emit!(b"module", ino_of(K_MODULE, 0), 4u8);
             emit!(b"power", ino_of(K_POWER, 0), 4u8);
+        }
+        K_MODULE => {
+            for slot in 0..crate::module::MAX_MODULES {
+                if let Some(m) = crate::module::snapshot(slot) {
+                    emit!(
+                        &m.name[..m.name_len],
+                        ino_of(K_MODULE_DIR, slot as u16),
+                        4u8
+                    );
+                }
+            }
+        }
+        K_MODULE_DIR => {
+            let slot = e.arg as usize;
+            let Some(m) = crate::module::snapshot(slot) else {
+                return Ok((used, idx));
+            };
+            emit!(b"refcnt", ino_of(K_MODULE_REF, e.arg), 8u8);
+            emit!(b"size", ino_of(K_MODULE_SIZE, e.arg), 8u8);
+            emit!(b"initstate", ino_of(K_MODULE_INITSTATE, e.arg), 8u8);
+            if m.param_count != 0 {
+                emit!(b"parameters", ino_of(K_MODULE_PARAM_DIR, e.arg), 4u8);
+            }
+        }
+        K_MODULE_PARAM_DIR => {
+            let slot = e.arg as usize;
+            for i in 0..crate::module::param_count(slot) {
+                let mut key = [0u8; 32];
+                let Some(n) = crate::module::param_key(slot, i, &mut key) else {
+                    continue;
+                };
+                emit!(
+                    &key[..n],
+                    ino_of(K_MODULE_PARAM, (slot as u16) | ((i as u16) << 8)),
+                    8u8
+                );
+            }
         }
         K_CLASS => {
             emit!(b"block", ino_of(K_CLASS_BLOCK, 0), 4u8);
@@ -2879,9 +3111,28 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 return Err(ENOENT);
             }
             emit!(b"dev", ino_of(K_BLOCK_DEV, e.arg), 8u8);
+            emit!(b"inflight", ino_of(K_BLOCK_INFLIGHT, e.arg), 8u8);
+            emit!(b"queue", ino_of(K_BLOCK_QUEUE_DIR, e.arg), 4u8);
+            emit!(b"removable", ino_of(K_BLOCK_REMOVABLE, e.arg), 8u8);
             emit!(b"ro", ino_of(K_BLOCK_RO, e.arg), 8u8);
             emit!(b"size", ino_of(K_BLOCK_SIZE, e.arg), 8u8);
+            emit!(b"stat", ino_of(K_BLOCK_STAT, e.arg), 8u8);
             emit!(b"uevent", ino_of(K_BLOCK_UEVENT, e.arg), 8u8);
+        }
+        K_BLOCK_QUEUE_DIR => {
+            if crate::block::device(e.arg as usize).is_none() {
+                return Err(ENOENT);
+            }
+            emit!(
+                b"hw_sector_size",
+                ino_of(K_BLOCK_QUEUE_HW_SECTOR, e.arg),
+                8u8
+            );
+            emit!(
+                b"logical_block_size",
+                ino_of(K_BLOCK_QUEUE_LOGICAL, e.arg),
+                8u8
+            );
         }
         K_DRM_CARD_LINK | K_DRM_CARD_DIR => {
             if !crate::drm::present() {
@@ -3192,9 +3443,31 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_FS => {
-            for name in ["devtmpfs", "ext4", "fat32", "ferrumfs2", "tmpfs"] {
+            for name in ["devtmpfs", "ext4", "fat32", "ferrumfs2", "ffs2", "tmpfs"] {
                 emit!(name.as_bytes(), ino_of(K_FS_NAME, 0), 4u8);
             }
+        }
+        K_FS_FFS2_DIR => {
+            let info = crate::mount::ffs2_info();
+            if info.mounts == 0 {
+                return Err(ENOENT);
+            }
+            emit!(
+                b"block_size",
+                ino_of(K_FS_FFS2_ATTR, FFS2_ATTR_BLOCK_SIZE),
+                8u8
+            );
+            emit!(
+                b"free_blocks",
+                ino_of(K_FS_FFS2_ATTR, FFS2_ATTR_FREE_BLOCKS),
+                8u8
+            );
+            emit!(b"label", ino_of(K_FS_FFS2_ATTR, FFS2_ATTR_LABEL), 8u8);
+            emit!(
+                b"total_blocks",
+                ino_of(K_FS_FFS2_ATTR, FFS2_ATTR_TOTAL_BLOCKS),
+                8u8
+            );
         }
         K_POWER => {
             emit!(b"disk", ino_of(K_POWER_DISK, 0), 8u8);

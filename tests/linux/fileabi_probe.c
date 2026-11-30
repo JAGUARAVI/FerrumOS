@@ -7,9 +7,10 @@
  *   epoll_create(213) + the ENOSYS legacy epoll entry points,
  *   POSIX AIO io_setup/io_destroy/io_getevents/io_submit/io_cancel/
  *   io_pgetevents, sync_file_range(277), vmsplice(278),
- *   preadv/pwritev/preadv2/pwritev2, fanotify_init/mark (ENOSYS),
+ *   preadv/pwritev/preadv2/pwritev2, fanotify_init/mark (live),
  *   name_to_handle_at/open_by_handle_at (EOPNOTSUPP), cachestat(451),
- *   lookup_dcookie(212) and legacy eventfd(284).
+ *   lookup_dcookie(212, live registry: unknown cookie EINVAL) and legacy
+ *   eventfd(284).
  *
  * Positive and negative cases are both asserted: glibc feature-probes some of
  * these calls and treats ENOSYS differently from EINVAL/EOPNOTSUPP.  The
@@ -115,6 +116,15 @@
 #endif
 #ifndef SYS_fanotify_mark
 #define SYS_fanotify_mark 301
+#endif
+#ifndef FAN_CLASS_NOTIF
+#define FAN_CLASS_NOTIF 0
+#endif
+#ifndef FAN_MARK_ADD
+#define FAN_MARK_ADD 0x1
+#endif
+#ifndef FAN_MARK_FLUSH
+#define FAN_MARK_FLUSH 0x80
 #endif
 #ifndef SYS_name_to_handle_at
 #define SYS_name_to_handle_at 303
@@ -629,12 +639,20 @@ static void test_eventfd_epoll(void) {
               "epoll_ctl_old ENOSYS");
     CHECK_ERR(syscall(SYS_epoll_wait_old, 0, 0, 0, 0), ENOSYS,
               "epoll_wait_old ENOSYS");
-    CHECK_ERR(syscall(SYS_lookup_dcookie, 0, 0, 0), ENOSYS,
-              "lookup_dcookie ENOSYS");
-    CHECK_ERR(syscall(SYS_fanotify_init, 0, 0), ENOSYS,
-              "fanotify_init ENOSYS");
-    CHECK_ERR(syscall(SYS_fanotify_mark, 1, 0, 0, 0, 0), ENOSYS,
-              "fanotify_mark ENOSYS");
+    CHECK_ERR(syscall(SYS_lookup_dcookie, 0, 0, 0), EINVAL,
+              "lookup_dcookie unknown cookie EINVAL");
+    errno = 0;
+    long fan = syscall(SYS_fanotify_init, FAN_CLASS_NOTIF, 0);
+    CHECK(fan >= 0, "fanotify_init notification group");
+    if (fan >= 0) {
+        CHECK(syscall(SYS_fanotify_mark, fan, FAN_MARK_FLUSH, 0,
+                      AT_FDCWD, NULL) == 0,
+              "fanotify_mark flush");
+        close((int)fan);
+    }
+    CHECK_ERR(syscall(SYS_fanotify_mark, -1, FAN_MARK_ADD, 1, AT_FDCWD,
+                      "/disk"),
+              EBADF, "fanotify_mark bad fd");
     printf("FILEABI-EVENTFD-OK\n");
 }
 

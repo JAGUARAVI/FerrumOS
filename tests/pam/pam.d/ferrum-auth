@@ -1,0 +1,4 @@
+# Bracketed control: done on success (and on password-expired), ignore
+# everything else so the explicit deny below is reached.
+auth     [success=done new_authtok_reqd=done default=ignore] pam_unix.so
+auth     required   pam_deny.so
