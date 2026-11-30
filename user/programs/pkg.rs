@@ -725,6 +725,29 @@ struct Crc32c {
     state: u32,
 }
 
+/// A 256-entry reflected CRC32C table, built at compile time.  The bitwise
+/// loop made `pkg verify`/install of the 244 MiB GNOME package spend minutes
+/// of pure CRC on TCG for each of the two payload passes; the same table the
+/// FFS2 core uses makes it a per-byte lookup.
+const fn make_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (CRC32C_POLY & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC_TABLE: [u32; 256] = make_crc_table();
+
 impl Crc32c {
     fn new() -> Self {
         Crc32c { state: 0xffff_ffff }
@@ -733,16 +756,7 @@ impl Crc32c {
     fn update(&mut self, data: &[u8]) {
         let mut c = self.state;
         for &b in data {
-            c ^= b as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ CRC32C_POLY
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
+            c = (c >> 8) ^ CRC_TABLE[((c ^ b as u32) & 0xff) as usize];
         }
         self.state = c;
     }
@@ -3520,7 +3534,10 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
         let fd = fd as usize;
         let mut crc_state = Crc32c::new();
         let mut actual = 0u64;
-        let mut buf = [0u8; 4096];
+        // Read in 64 KiB chunks.  The FFS2 read path and the syscall entry
+        // dominate a 4 KiB verify over the 2663-file GNOME package; the CRC
+        // coverage and the size/CRC comparison are unchanged.
+        let mut buf = [0u8; 64 * 1024];
         let mut bad = false;
         loop {
             let r = read(fd, &mut buf);

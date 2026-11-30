@@ -25,6 +25,13 @@ What the gate proves:
 Run:
     tests/desktop/gnome_pkg_test.py [--keep] [--accel auto|kvm|tcg]
         [--image PATH] [--prebuilt-packages DIR] [--evidence DIR]
+    tests/desktop/gnome_pkg_test.py --image INSTALLED --installed [--verify]
+
+`--installed` boots an image that already contains the four packages (for a
+reboot-persistence check) and skips repo registration and installation.  It
+checks `pkg list`, the session descriptor and the session path; `--verify`
+adds the timed full-payload `pkg verify`.  The fresh-install path always runs
+the verify.
 """
 from __future__ import annotations
 
@@ -48,6 +55,10 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 os.environ["PATH"] = (os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep
                       + os.environ.get("PATH", ""))
 os.environ.setdefault("QEMU_SLOTS", "1")
+# A shared build host runs several agents; a broad cleanup that matches
+# "ferrum-*" must not take this gate's QEMU/serial socket with it.  Use a
+# neutral temp prefix for this gate only.
+os.environ.setdefault("FERRUM_QEMU_TMP_PREFIX", "qemu-gnome-")
 
 import wayland_test as w  # noqa: E402
 
@@ -257,8 +268,31 @@ def prompt(s, timeout: float = 600) -> bytes:
 
 def cmd(s, line: str, timeout: float = 600) -> bytes:
     time.sleep(0.5)
+    s.serial.drain()
     s.serial.send(line)
     return prompt(s, timeout)
+
+
+def send_checked(s, line: str, timeout: float = 60) -> bytes:
+    """Send a raw command and require the guest's echo before continuing.
+
+    TCG under host load occasionally drops the first byte of a burst after a
+    large serial burst (an observed `spawn` arrived as `pawn`).  Raw sends do
+    not wait for a prompt, so without this check the gate proceeds to a
+    readiness wait on a command that never ran.  Retrying is safe for the
+    background `spawn` and session `run` sends: neither has started if the
+    exact command line was not echoed.
+    """
+    for attempt in range(3):
+        if attempt:
+            log(f"  serial echo lost; resending {line!r}")
+        time.sleep(1.0 + 0.5 * attempt)
+        s.serial.drain()
+        s.serial.send(line)
+        r = s.serial.read_until(line.encode(), timeout)
+        if line.encode() in r:
+            return r
+    raise Fail(f"serial did not echo command: {line!r}")
 
 
 def expect(blob: bytes, needle: bytes, label: str) -> None:
@@ -316,7 +350,8 @@ FATAL = [
 
 def run_gate(image: str, keep: bool, evidence: str | None,
              accel: str, kernel_sha: str | None = None,
-             kernel_size: int | None = None) -> int:
+             kernel_size: int | None = None, installed: bool = False,
+             verify: bool = False) -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
@@ -326,6 +361,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         "host": platform.node(),
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "accel": accel,
+        "mode": "installed" if installed else "fresh-install",
         "image": os.path.abspath(image),
         "image_sha256": sha256(image) if os.path.getsize(image) < (2 << 30) else None,
         "kernel_sha256": kernel_sha or sha256(KERNEL),
@@ -349,39 +385,60 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             if nums and max(nums) < 900:
                 raise Fail(f"not enough free space for the GNOME install: {nums}")
 
-        log("== register the local repository")
-        r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 600)
-        if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
-            raise Fail("pkg repo add failed:\n"
-                       + r.decode("utf-8", "replace")[-5000:])
-        log("  PASS local .fpkg repository registered")
+        if installed:
+            log("== installed package database (no install in this boot)")
+            r = cmd(s, "run /disk/bin/pkg list", 300)
+            for want in (
+                b"ferrum-de-runtime-1 0.1.1 files=70 deps=0",
+                b"ferrum-de-runtime-2 0.1.1 files=71 deps=0",
+                b"ferrum-session 0.1.1 files=4 deps=0",
+                b"ferrum-gnome 46.2 files=2663 deps=3",
+            ):
+                expect(r, want, "installed package db")
+            log("  PASS four packages restored from installed.db after boot")
+            report["installed_files"] = 2663
+        else:
+            log("== register the local repository")
+            r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 600)
+            if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
+                raise Fail("pkg repo add failed:\n"
+                           + r.decode("utf-8", "replace")[-5000:])
+            log("  PASS local .fpkg repository registered")
 
-        installs = [
-            ("ferrum-de-runtime-1", 3600),
-            ("ferrum-de-runtime-2", 3600),
-            ("ferrum-session", 1200),
-        ]
-        for name, timeout in installs:
-            log(f"== pkg install {name}")
-            r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
-            expect(r, f"pkg: installed {name}".encode(), f"{name} install")
-            log(f"  PASS {name} installed")
-        log("== pkg install ferrum-gnome (FERRPKG2, resolves its dependencies)")
-        r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
-        expect(r, b"pkg: installed ferrum-gnome", "ferrum-gnome install")
-        log("  PASS ferrum-gnome installed from the repository")
-        r = cmd(s, "run /disk/bin/pkg info ferrum-gnome", 120)
-        expect(r, b"files:", "pkg info ferrum-gnome")
-        log("  " + r.decode("utf-8", "replace").strip().replace("\n", " | "))
-        m = re.search(rb"files: (\d+)", r)
-        if m:
-            report["installed_files"] = int(m.group(1))
-        r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 3600)
-        expect(r, b"pkg: verify OK", "pkg verify ferrum-gnome")
-        log("  PASS pkg verify OK (every payload CRC-32C)")
+            installs = [
+                ("ferrum-de-runtime-1", 3600),
+                ("ferrum-de-runtime-2", 3600),
+                ("ferrum-session", 1200),
+            ]
+            for name, timeout in installs:
+                log(f"== pkg install {name}")
+                r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
+                expect(r, f"pkg: installed {name}".encode(), f"{name} install")
+                log(f"  PASS {name} installed")
+            log("== pkg install ferrum-gnome (FERRPKG2, resolves its dependencies)")
+            r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
+            expect(r, b"pkg: installed ferrum-gnome", "ferrum-gnome install")
+            log("  PASS ferrum-gnome installed from the repository")
+            # `pkg info` dumps the whole 2663-entry manifest over the serial
+            # console; on TCG that output alone can exceed the command timeout.
+            # The sidecar already records the authoritative file count, so the
+            # gate does not spend minutes printing it.  `pkg verify` reads every
+            # payload and prints one line.
+            sidecar = os.path.join(REPO, "ferrum-gnome-46.2-x86_64.meta.json")
+            if os.path.exists(sidecar):
+                with open(sidecar, encoding="utf-8") as f:
+                    report["installed_files"] = len(json.load(f).get("files", []))
+        if verify or not installed:
+            log("== pkg verify ferrum-gnome (timed)")
+            t0 = time.time()
+            r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 3600)
+            report["verify_seconds"] = round(time.time() - t0, 1)
+            expect(r, b"pkg: verify OK", "pkg verify ferrum-gnome")
+            log(f"  PASS pkg verify OK in {report['verify_seconds']} s "
+                "(every installed payload CRC-32C)")
 
         log("== session descriptor + parser")
-        r = cmd(s, "run /disk/bin/session list --all --verbose", 120)
+        r = cmd(s, "run /disk/bin/session list --all --verbose", 600)
         text = r.decode("utf-8", "replace")
         if "SESSION id=gnome" not in text:
             raise Fail("gnome.desktop is not listed:\n" + text[-6000:])
@@ -389,26 +446,27 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             raise Fail("gnome session is not available:\n" + text[-6000:])
         if "file=/disk/usr/share/wayland-sessions/gnome.desktop" not in text:
             raise Fail("gnome descriptor is not at the DM path:\n" + text[-6000:])
-        if "SESSION id=ferrum available=yes" not in text:
+        if 'SESSION id=ferrum name="Ferrum Desktop" type=wayland ' \
+                'available=yes' not in text:
             raise Fail("ferrum desktop session disappeared:\n" + text[-6000:])
         log("  PASS session list: gnome available at "
             "/disk/usr/share/wayland-sessions/gnome.desktop")
 
         log("== native host compositor")
-        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0 "
-                      "--width 1280 --height 800")
+        send_checked(s, "spawn /disk/bin/wayland-native --socket /run/wayland-0 "
+                        "--width 1280 --height 800")
         r = s.serial.read_until(b"WAYLAND-READY", 600)
         expect(r, b"WAYLAND-READY", "native compositor")
         time.sleep(0.5)
 
         start = len(s.serial.all)
         log("== ferrum-session --session gnome")
-        s.serial.send("run /disk/bin/ferrum-session --session gnome "
-                      "--socket /run/wayland-0")
+        send_checked(s, "run /disk/bin/ferrum-session --session gnome "
+                        "--socket /run/wayland-0")
         for needle, label, timeout in (
+            (b"SESSION-START id=gnome", "session start", 300),
             (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
              "native session bus", 300),
-            (b"SESSION-START id=gnome", "session start", 300),
             (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
             (b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket",
              "session bus connect", 300),
@@ -442,11 +500,11 @@ def run_gate(image: str, keep: bool, evidence: str | None,
 
         # The session bus must own org.gnome.Shell.  gnome-launch supplies the
         # broker address for this helper exactly as it does for the shell.
-        s.serial.send("linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus "
-                      "call --session --dest org.freedesktop.DBus "
-                      "--object-path /org/freedesktop/DBus "
-                      "--method org.freedesktop.DBus.ListNames")
-        names = s.serial.read_until(b"ferrum:/#", 600)
+        names = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
+                       "/disk/bin/gdbus call --session "
+                       "--dest org.freedesktop.DBus "
+                       "--object-path /org/freedesktop/DBus "
+                       "--method org.freedesktop.DBus.ListNames", 600)
         if b"org.gnome.Shell" not in names:
             raise Fail("org.gnome.Shell is not on the session bus:\n"
                        + names.decode("utf-8", "replace")[-4000:])
@@ -488,7 +546,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             f"wallpaper={metrics['wallpaper']}")
 
         log("== stop the shell and return to FerrumOS")
-        s.serial.send(f"linux /disk/bin/ferrum-kill {shell_pid} 15")
+        send_checked(s, f"linux /disk/bin/ferrum-kill {shell_pid} 15", 30)
         r = s.serial.read_until(b"GNOME-SESSION-DONE", 600)
         expect(r, b"GNOME-SESSION-DONE", "session supervisor exit")
         r = s.serial.read_until(b"SESSION-DONE", 300)
@@ -555,7 +613,14 @@ def main() -> int:
                     help="recorded kernel hash when --image is external")
     ap.add_argument("--kernel-size", type=int, default=None,
                     help="recorded kernel size when --image is external")
+    ap.add_argument("--installed", action="store_true",
+                    help="boot an already-installed image: check installed.db, "
+                         "the session descriptor and the session, no install")
+    ap.add_argument("--verify", action="store_true",
+                    help="timed pkg verify over the installed ferrum-gnome")
     args = ap.parse_args()
+    if args.installed and not args.image:
+        ap.error("--installed requires --image")
 
     open(LOG, "w").close()
     if args.accel == "auto":
@@ -598,9 +663,11 @@ def main() -> int:
             if args.prepare_only:
                 log(f"GNOME-PKG: PREPARED {image}")
                 return 0
-        log(f"== boot {image} (accel {args.accel})")
+        log(f"== boot {image} (accel {args.accel}"
+            + (", installed" if args.installed else "") + ")")
         return run_gate(image, args.keep, args.evidence, args.accel,
-                        args.kernel_sha256, args.kernel_size)
+                        args.kernel_sha256, args.kernel_size,
+                        installed=args.installed, verify=args.verify)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1

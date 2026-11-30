@@ -1,0 +1,12 @@
+== boot /tmp/opencode/gnome-pkg/reboot.img (accel tcg, installed)
+  booted FerrumOS
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     572K    3524K  14%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | ahci0:2           ferrumfs2  1310720K  567816K  742904K  44%  /disk | ferrum:/#
+== installed package database (no install in this boot)
+  PASS four packages restored from installed.db after boot
+== pkg verify ferrum-gnome (timed)
+  evidence /tmp/opencode/gnome-pkg/evidence-final
+GNOME-PKG: FAIL: pkg verify ferrum-gnome: missing b'pkg: verify OK'
+run /disk/bin/pkg verify ferrum-gnome
+run: pid 2 started
+
+EXIT=1

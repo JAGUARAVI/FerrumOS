@@ -1,0 +1,25 @@
+== boot /tmp/opencode/gnome-pkg/patch.img (accel tcg, installed)
+  booted FerrumOS
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     572K    3524K  14%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | ahci0:2           ferrumfs2  1310720K  567816K  742904K  44%  /disk | ferrum:/#
+== installed package database (no install in this boot)
+  PASS four packages restored from installed.db after boot
+== session descriptor + parser
+  PASS session list: gnome available at /disk/usr/share/wayland-sessions/gnome.desktop
+== native host compositor
+== ferrum-session --session gnome
+  PASS session start
+  PASS native session bus
+  PASS gnome-launch
+  PASS session bus connect
+  PASS outer Xwayland
+  PASS X11 redirect WM
+  PASS EGL probe
+  PASS shell spawn
+  PASS GNOME Shell init
+  evidence /tmp/opencode/gnome-pkg/evidence-patch
+GNOME-PKG: FAIL: Xwayland surface: missing b'WAYLAND-XWAYLAND-SURFACE'
+ (using mutter 46.2) as a Wayland display server
+
+(gnome-shell:8): libmutter-WARNING **: 12:30:38.356: Could not create database of Wacom devices, expect tablets to misbehave
+
+EXIT=1
