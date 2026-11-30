@@ -357,7 +357,10 @@ FFS2 image, verifies the post-install generation, reboots, logs in through
 PAM/logind, selects the installed descriptor, and proves Hyprland's
 background and the GTK client's green/blue quadrants in QMP pixels; logout
 returns to a painted greeter and Power off reaches logind. The gallery
-capture is from that gate.
+capture is from that gate. The nested software-output session disables
+variable frame rate (`misc:vfr=false`) so a mapped client is recomposited
+into the FBO under TCG; this is a nested `wl_shm` workaround, not GPU/DRM
+parity.
 
 The nested output uses Mesa softpipe readback; there is no GBM/DRM/EGL
 compositor path, linux-dmabuf, Xwayland inside Hyprland, layer-shell,
