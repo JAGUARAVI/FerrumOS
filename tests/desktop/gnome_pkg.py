@@ -65,6 +65,11 @@ DROP = {
     "/usr/bin/Hyprland",
     "/usr/bin/hyprctl",
     "/usr/bin/gnome-shell",  # only /bin/gnome-shell is used by the launcher
+    # The native broker is base-system (the shipped image puts /bin/dbusd in
+    # the FFS2 seed) and the base fonts.conf is the untracked file that
+    # includes /disk/etc/fonts/conf.d; the package must not own either.
+    "/bin/dbusd",
+    "/etc/fonts/fonts.conf",
 }
 # The full XKB tree is staged once at /share/xkb, which is what Xwayland's
 # -xkbdir and libxkbcommon's XKB_CONFIG_ROOT use.  /usr/share/X11/xkb was a
@@ -147,10 +152,11 @@ def patched_libc() -> str:
 
 
 def runtime_sources(meta_dir: str | None) -> dict[str, str]:
-    """Path -> SHA-256 for every file owned by the runtime packages.
+    """Path -> SHA-256 for every file owned by a declared dependency.
 
     The metadata sidecars are the authoritative installed file list.  Reading
-    them (instead of re-running the closure walk) keeps the comparison exact.
+    them (instead of re-running the closure walk) keeps the comparison exact
+    and also catches a shared `bin/wayland-native` from ferrum-session.
     """
     out: dict[str, str] = {}
     if not meta_dir:
@@ -160,7 +166,9 @@ def runtime_sources(meta_dir: str | None) -> dict[str, str]:
             continue
         with open(os.path.join(meta_dir, name), encoding="utf-8") as f:
             side = json.load(f)
-        if not side.get("name", "").startswith("ferrum-de-runtime-"):
+        pkg = side.get("name", "")
+        if not (pkg.startswith("ferrum-de-runtime-") or
+                pkg in ("ferrum-session",)):
             continue
         for entry in side.get("files", []):
             out[entry["path"]] = entry.get("sha256", "")

@@ -14,6 +14,8 @@ means some paths work, and **Design only** means no shipped implementation.
 | Area | Status | Evidence / boundary |
 |---|---|---|
 | `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
+| `.fpkg` v2 (`FERRPKG2`) wire format and guest parser | **Implemented** | `tools/mkpkg.py --format 2`, `user/programs/pkg.rs`; host `test_v2_builder`, guest `make test-pkg` fixture, and the 2663-entry `ferrum-gnome` install in `make test-gnome-pkg` |
+| installable GNOME package/session | **Bounded M1** | `tests/desktop/gnome_pkg.py`, `system/sessions/wayland-sessions/gnome.desktop`, `make test-gnome-pkg`; not a GNOME OS/GDM claim |
 | v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
 | v2 metadata sidecar (`.meta.json`) | **Implemented**; the guest consumes relation objects from the index, not the sidecar file | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
 | deterministic repository `index.json` | **Implemented** host artifact + **guest repository client** (`pkg repo/search/list --available/install/upgrade`) | `tools/mkpkgindex.py`, `tests/pkg/pkg_repo_test.py`, `make test-pkg-repo` |
@@ -25,8 +27,10 @@ means some paths work, and **Design only** means no shipped implementation.
 
 ## 1. Current `.fpkg` v1 audit
 
-The only package wire format in the tree is `FERRPKG1`.  It is little-endian,
-uncompressed and installs only local files.
+The tree has two wire formats.  `FERRPKG1` is the original little-endian,
+uncompressed local-file format below; `FERRPKG2` (section 2.1) keeps the same
+entry record and raises only the count/size/path bounds.  Both install only
+local files and neither is compressed or signed.
 
 | Element | v1 behavior |
 |---|---|
@@ -78,29 +82,38 @@ distribution mechanism.
 
 ## 2. Metadata v2 and `.fpkg` v2 decision
 
-### 2.1 Decision: v1 payload plus a v2 metadata envelope
+### 2.1 `FERRPKG2`: same records, larger bounds
 
-For alpha, a package is:
+A package is one payload plus its sidecar:
 
 ```text
-<name>-<version>-<arch>.fpkg          FERRPKG1 payload (unchanged)
+<name>-<version>-<arch>.fpkg          FERRPKG1 or FERRPKG2 payload
 <name>-<version>-<arch>.meta.json     metadata v2 sidecar
 ```
 
-The guest consumes the v1 payload.  The repository index is the v3 metadata
-the guest reads for search, resolution and SHA-256/size verification; the
-per-package sidecar remains a host artifact.  This is deliberate:
+The repository index is the v3 metadata the guest reads for search,
+resolution and SHA-256/size verification; the per-package sidecar remains a
+host artifact.  `FERRPKG2` exists because the v1 40 MiB package / 8 MiB entry
+caps cannot carry a real desktop runtime (`libgallium` alone is 43.5 MiB and
+mozjs is 30 MiB), and the 63-byte component rule rejects real MIME names.
 
-* the v1 parser already has a tested transaction and rollback path;
-* inventing a `FERRPKG2` binary without a guest parser and test gate would be
-  an unverified claim;
-* the 40 MiB package cap and 8 MiB entry cap make a Firefox-sized binary
-  package impossible under v1 anyway, so v2 must eventually be a new format,
-  not a cosmetic header change.
+| Element | v1 (`FERRPKG1`) | v2 (`FERRPKG2`) |
+|---|---|---|
+| Header | magic, `u32 version=1`, `u32 flags=0` | magic, `u32 version=2`, `u32 flags=0` |
+| Entry record | `path`, mode, `u64 size`, CRC-32C, payload | identical |
+| Entries / dirs | 128 / 128 | 4096 / 1024 |
+| Entry / payload / package | 8 MiB / 32 MiB / 40 MiB | 128 MiB / 512 MiB / 512 MiB |
+| Path | 200 bytes, 63-byte components | 200 bytes, 255-byte components |
+| Manifest | `FPMANIFEST 1` | `FPMANIFEST 1` plus `format 2` |
 
-A future `FERRPKG2` may embed the same fields in the payload and support
-compression, large files and detached signatures.  That format is **Design
-only** here.
+The guest parser (`user/programs/pkg.rs`) selects the bound set from the
+magic; v1 manifests without a `format` line are still checked against the v1
+bounds.  The `Pkg` record (4096 entries / 1024 dirs) and the manifest text
+buffer live in a bounded demand-zero arena, not on the 2 MiB user stack.
+Payload staging uses 256 KiB writes so one FFS2 commit covers many blocks.
+
+There is still no compression, detached signature, delta package or HTTPS
+fetch in v2.  The wire format is not a trust mechanism.
 
 ### 2.2 Sidecar fields
 
@@ -110,7 +123,7 @@ ASCII escapes, one trailing LF).  Fields:
 | Field | Meaning |
 |---|---|
 | `metadata_version` | `2` |
-| `package_format` | `"fpkg-v1"`; says what the payload is, not what the metadata is |
+| `package_format` | `"fpkg-v1"` or `"fpkg-v2"`; says what the payload is, not what the metadata is |
 | `name`, `version`, `arch` | identity; `arch` defaults to `x86_64` |
 | `license`, `description`, `maintainer` | distribution metadata; `license` and `maintainer` are required by the builder, `description` keeps the v1 printable-ASCII grammar |
 | `filename` | basename of the package file in the repository |
@@ -242,6 +255,41 @@ that no indexed package provides and on a cross-package conflict.  The alpha
 release repository should use `--strict --require-canonical` only after
 deciding that base packages are represented in the index; base components are
 currently image content, not packages (section 5).
+
+### 2.6 Installable desktop package: `ferrum-gnome`
+
+The first real v2 package is `ferrum-gnome-46.2-x86_64.fpkg`
+(243,945,117 bytes, 2663 files, 243,764,410 bytes installed, SHA-256
+`2f01c7b9d5dbe625f4f793f059f86316a173cbaa70b16a7718ee0dab9b3c11ba`).
+`tests/desktop/gnome_pkg.py` builds it from the same Ubuntu 24.04 GNOME
+Shell 46.0 / mutter 46.2 / GJS 1.80.2 closure as `make test-gnome` and
+depends on `ferrum-session`, `ferrum-de-runtime-1` and
+`ferrum-de-runtime-2`.  It installs under `/disk` with the staged layout
+(`bin/`, `lib/`, `usr/share/`, `share/xkb`, `etc/fonts`), carries the
+license/NOTICE files under `usr/share/doc/ferrum-gnome`, and the
+`usr/share/wayland-sessions/gnome.desktop` descriptor read by
+`ferrum-session` and the display-manager greeter.
+
+The runtime packages own the shared library closure; `gnome_pkg.py` omits a
+file only when the runtime package's SHA-256 is identical (86 files), and it
+installs the same `/bin/sh -> /tmp/sh` patched glibc in the runtime rather
+than owning a second libc.  It also removes the optional Hyprland closure,
+`/usr/bin/Xwayland`, the duplicate `/usr/share/X11/xkb` tree and four
+diagnostic probes.
+
+Guest evidence: the 2026-11-29 fresh-install run performed real
+`pkg repo add` and `pkg install` transactions for the two runtime packages,
+`ferrum-session` and `ferrum-gnome`.  The 2026-11-30 installed-image reboot
+run restored the four-package database, listed the installed
+`gnome.desktop` descriptor and started the session through
+`ferrum-session --session gnome` up to GNOME Shell init and
+`org.gnome.Shell` ownership.  The full 243 MiB `pkg verify` did not complete
+within 3600 s under TCG, and the session did not map its nested Wayland
+surface within 1800 s, so no full gate or package-session QMP pass is
+claimed; see `tests/desktop/evidence-gnome-pkg-2026-11-30/`.  The package's
+v2 parser/long-component path is also covered by the small `v2tiny` install
+probe (a 65-byte MIME component and a 1 MiB payload installed and verified
+in-guest) recorded with the gate evidence.
 
 ## 3. Repository model
 
@@ -739,10 +787,11 @@ limit sees.
 * the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
-* known limits: installed.db is bounded at 128 packages / 2 MiB, 8 MiB /
-  32 MiB / 40 MiB package limits, local-directory repositories only (no
-  HTTPS/signatures), no settings daemon, no installer or recovery
-  environment. The editor and Settings GUI are present; the final
+* known limits: installed.db is bounded at 128 packages / 2 MiB; v1
+  packages are 8 MiB / 32 MiB / 40 MiB and v2 packages 128 MiB / 512 MiB /
+  512 MiB with 4096 entries and 255-byte components; repositories are local
+  directories only (no HTTPS/signatures); no settings daemon, installer or
+  recovery environment. The editor and Settings GUI are present; the final
   notes must state physical-hardware status (software 802.1Q is present;
   bridging/bonding/QinQ/hardware offload are not).
 
@@ -770,11 +819,20 @@ limit sees.
   matrix;
 * the actual `ferrum-wayland` and `ferrum-desktop` package artifacts used for
   the size figures in section 6 (built from the current `build/diskbin`
-  binaries; not committed).
+  binaries; not committed);
+* `tests/desktop/gnome_pkg_test.py` / `make test-gnome-pkg`: real
+  `pkg repo add` + four `pkg install` transactions for the v1 runtime/session
+  and the 2663-entry v2 `ferrum-gnome` package, the installed-image reboot
+  path (`--installed`), the `ferrum-session --session gnome` start path and
+  the `org.gnome.Shell` bus name.  As of 2026-11-30 the full 243 MiB
+  `pkg verify` and the mapped QMP frame are not yet observed; see the
+  evidence directory above.  `tests/pkg/pkg_host_test.py::test_v2_builder`
+  pins the builder, sidecar and mixed v1/v2 index bytes.
 
 **Design only, not claimed**
 
-* `FERRPKG2` wire format, compression and large files;
+* `FERRPKG2` compression, delta packages and large-file streaming beyond the
+  512 MiB package bound (the record format itself is implemented);
 * guest signature verification or `trusted-keys.d`;
 * HTTPS client in `pkg`, freshness/rollback floor, signature verification;
 * automatic `ffs2snap`, automatic crash recovery, multi-version installs and

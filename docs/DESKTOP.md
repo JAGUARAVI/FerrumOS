@@ -17,9 +17,9 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
+| GNOME Shell 46 (packaged) | **Bounded M1** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2663 files, 243,764,410 bytes installed), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  QMP pixels of the mapped top bar/Activities/wallpaper are recorded from a KVM run, not yet from a deterministic package gate; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
 | Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; Mesa softpipe EGL/GLES2 renders into an output FBO that is read back into a `wl_shm` swapchain; GTK3 session client. `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, GBM EGL platform, GPU, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
-| KDE/Xfce | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
+| KDE/Xfce/Sway/Weston | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
 | GPU-composited desktop, compositor EGL/dmabuf buffers | **Not implemented** | The compositor is CPU-only and uses no GEM/EGL/dmabuf. A separate Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`); the compositor does not use them. |
 
@@ -972,22 +972,21 @@ Runtime/data workarounds are documented in `gnome_stage.py`:
 - Mesa softpipe and `/disk/lib/dri` are selected (the staged libLLVM is only a
   symbol stub);
 - system-bus consumers use the test session broker (there is no system bus);
-- `--no-x11` disables Mutter's unused inner Xwayland;
-- the staged Ubuntu 46.2 libmutter is byte-patched where the nested X11 host
-  provides no presentation feedback.
+- `--no-x11` disables Mutter's unused inner Xwayland.
 
 Known gap: the automated gate is not yet deterministic on this host.  Repeated
 KVM runs reached `EGLPROBE-DONE` and then the shell entered the
 `clutter_frame_clock_dispatch: code should not be reached` warning loop
 (327,548 warnings in 10 minutes) and did not map within the 40-minute window;
 the mapped/painted evidence above is from an earlier run of the same image.
-The one-site libmutter patch is not sufficient: the binary still contains a
-`PENDING_PRESENTED` setter (`mov $1,%esi`) at offset `0x1a657c`, and a scratch
-image patching both `0x1a6467` and `0x1a657c` still looped.  The smallest next
-step is to provide real host-side `_NET_WM_FRAME_DRAWN`/presentation feedback
-from the X11 WM (or fix the frame-clock scheduling state) instead of patching
-the frame result.  No full `gnome_test.py` pass is claimed until that is
-fixed.
+Static disassembly of the installed Ubuntu 46.2 `libmutter-14.so.0` corrects
+the earlier patch analysis: the nested-X11
+`meta_stage_x11_redraw_view` sets `PENDING_PRESENTED` with `mov $1,%esi` at
+file offset `0x108699`, while `0x1a6467` and `0x1a657c` are native-KMS stage
+code.  The stager's one-site patch at `0x1a6467` therefore does not affect the
+nested-X11 frame result, and the mapped KVM run is attributed to the SysV SHM
+fix, not to that patch.  No full `gnome_test.py` pass is claimed until the
+frame result or real presentation feedback is resolved.
 
 Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
 daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
@@ -1049,6 +1048,139 @@ into the test image (as in the EGL gate) rather than installed from a `.fpkg`;
 the Hyprland packages themselves are real repository packages.  This is not
 Hyprland/Sway/GNOME/KDE parity.
 
+
+## Installable GNOME Shell 46 package (M1)
+
+The nested GNOME session above is also packaged as a real `.fpkg`, not only
+staged by `gnome_stage.py`.  The package is `ferrum-gnome-46.2` (`.fpkg` v2,
+2663 files, 243,945,117 bytes, 243,764,410 bytes installed, SHA-256
+`2f01c7b9d5dbe625f4f793f059f86316a173cbaa70b16a7718ee0dab9b3c11ba`).  It
+depends on `ferrum-session`, `ferrum-de-runtime-1` and
+`ferrum-de-runtime-2`.
+
+### Package format
+
+`tools/mkpkg.py --format 2` writes `FERRPKG2`: the same little-endian entry
+record as v1 (`path`, `u32 mode`, `u64 size`, CRC-32C, payload) with larger
+bounds.  v2 allows 4096 entries, 1024 directories, 512 MiB payload and
+package files, 128 MiB per entry and 255-byte path components; v1 stays at
+128 entries, 32 MiB total, 40 MiB package, 8 MiB entry and 63-byte
+components.  The guest `pkg` parser accepts both magics and enforces the
+matching bounds.  A v2 manifest carries a `format 2` line.  There is no
+compression and no signature in either format.  The v2 path was first
+exercised in-guest with a 1 MiB, two-file package containing a 65-byte path
+component: `pkg install`/`pkg verify` both returned OK; the full desktop
+package exercises the same parser at 2663 entries.
+
+### Builder and contents
+
+`tests/desktop/gnome_pkg.py` consumes the same
+`gnome_stage.stage_tree()` closure as `make test-gnome` and installs the
+exact working layout under `/disk`: `bin/gnome-shell`, `bin/gjs`,
+`bin/gdbus`, `bin/Xwayland`, `bin/xkbcomp`, `bin/sh` (dash), `bin/bash`,
+`bin/sleep`, `bin/gnome-launch`, `bin/gnome-x11wm` (the minimal X11 redirect
+WM) and `bin/gnome-eglprobe`, the flat library closure including Mesa
+softpipe, the GNOME Shell gresources/modes, GIO modules, gdk-pixbuf loaders,
+GTK immodules, GI typelibs (including `GjsPrivate`), GSettings schemas,
+Adwaita icons, XKB data, GWeather `Locations.bin`, iso-codes, DejaVu and
+Cantarell fonts, a C.UTF-8 locale, the Xwayland keymap and the
+`gnome.desktop` descriptor.
+
+Two reductions keep the package honest rather than duplicated:
+
+* the optional Hyprland closure (35 MiB), `/usr/bin/Xwayland` (the launcher
+  execs `/disk/bin/Xwayland`), the second copy of the XKB tree under
+  `/usr/share/X11/xkb`, and four diagnostic probes the session never runs
+  are omitted;
+* files also owned by `ferrum-de-runtime-1`/`-2` are compared by SHA-256 and
+  omitted only when the bytes are identical (86 files); a divergence fails
+  the build.  The shared glibc in the runtime packages carries the same
+  one-site `popen()`/`system()` `/bin/sh -> /tmp/sh` patch, so there is
+  exactly one libc.
+
+`usr/share/doc/ferrum-gnome/THIRD-PARTY-NOTICES.txt` and
+`usr/share/doc/ferrum-gnome/licenses/<package>.copyright` carry the upstream
+notices.  The in-tree helper programs are stripped; the Ubuntu libraries are
+already stripped and are shipped unchanged.
+
+### Session and login path
+
+`system/sessions/wayland-sessions/gnome.desktop` is installed at
+`/disk/usr/share/wayland-sessions`, the directory both `ferrum-session` and
+the display-manager greeter read.  It declares:
+
+```ini
+Exec=/disk/bin/gnome-launch --gnome-session
+TryExec=/disk/bin/gnome-shell
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Session-Bus=/disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
+X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
+```
+
+`ferrum-session --session gnome --socket ...` reads the descriptor, starts
+the native `dbusd` broker and waits for its AF_UNIX socket, composes the
+XDG/Wayland environment and execs `/disk/bin/gnome-launch --gnome-session`.
+`gnome-launch` waits for the session bus, starts the outer Xwayland, starts
+the X11 redirect WM and polls its log for `X11-WM-READY` (not a fixed
+sleep), runs the EGL probe, then forks the real
+`gnome-shell --nested --wayland --no-x11 --wayland-display=wayland-gnome`.
+On shell exit it kills both helpers and returns the shell status, so the
+session launcher observes a normal client exit and logout.  The same
+descriptor is enumerable by the SDDM-class greeter because it reads the same
+directory; the gate below starts it through `ferrum-session` directly, not
+through a PAM-authenticated login.
+
+### Gate and evidence
+
+`make test-gnome-pkg` boots a fresh BIOS image containing the native base
+tools and a local `.fpkg` repository, runs `pkg repo add`, installs
+`ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-session` and
+`ferrum-gnome` in separate real transactions, runs `pkg verify` over every
+payload, checks the session parser lists the descriptor as available, starts
+`ferrum-session --session gnome`, and requires the mapped GNOME toplevel in
+QMP pixels (dark top bar, bright Activities text, wallpaper below).  It then
+SIGTERMs the shell, requires `GNOME-SESSION-DONE`/`SESSION-DONE` and the
+FerrumOS prompt, and shuts the guest down.
+
+### Gate result (2026-11-30, TCG)
+
+No full gate pass is claimed.  The verified stages are:
+
+* **Fresh install:** the 2026-11-29 run installed
+  `ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-session` and the
+  2663-file `ferrum-gnome` package with real `pkg repo add`/`pkg install`
+  transactions (`fresh-install-2026-11-29.log`).  That run was stopped in
+  `pkg verify` and produced no screenshots.
+* **Reboot persistence:** an installed disk image copied from that run boots
+  without reinstalling; `pkg list` reports the four packages, including
+  `ferrum-gnome 46.2 files=2663 deps=3`
+  (`installed-db.txt`, `reboot-session.log`).
+* **Session descriptor:** `session list --all --verbose` lists the installed
+  `/disk/usr/share/wayland-sessions/gnome.desktop` as
+  `SESSION id=gnome ... available=yes`.
+* **Session start:** `ferrum-session --session gnome` starts the native
+  session bus, outer Xwayland, X11 redirect WM, EGL probe and the real shell.
+  The serial log records `Running GNOME Shell`,
+  `DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1` and
+  `Using Wayland display name 'wayland-gnome'`
+  (`reboot-session.log`).  It does **not** record
+  `WAYLAND-XWAYLAND-SURFACE` or `WAYLAND-MAP` within the 1800 s surface
+  window, so there is no package-session QMP screenshot and the process
+  result is FAIL (`reboot-session-report.json`).
+* **Verification:** the installed `pkg verify` was attempted with the 64 KiB
+  read path twice with a 3600 s timeout; both runs were still reading the
+  243 MiB payload when stopped (`verify-64k-timeout.log`).  No
+  `pkg verify OK` for `ferrum-gnome` is claimed.
+
+The remaining blocker is the shell's nested stage never reaching the first
+mapped Xwayland surface.  The 2026-11-28 KVM evidence under
+`tests/desktop/evidence-gnome-2026-11-28/mapped/` remains the mapped/painted
+reference; it is not a package-gate pass.  Evidence for this run is in
+`tests/desktop/evidence-gnome-pkg-2026-11-30/`.
+
 ## Coverage and limits
 
 * The desktop and compositor gates use QEMU TCG with one vCPU. No
@@ -1072,7 +1204,8 @@ Hyprland/Sway/GNOME/KDE parity.
   KDE, Xfce, wlroots/smithay and other GTK/Qt desktop sessions remain absent
   from this tree.  Hyprland 0.42 exists only as the bounded nested
   Linux-ABI session above (installable as `ferrum-hyprland`), not as a
-  DRM/GBM/EGL desktop or a hardware session.
+  DRM/GBM/EGL desktop or a hardware session.  GNOME is the bounded nested
+  `.fpkg` session above, not a GNOME OS or GDM login claim.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
   installed session -> logout, with an opt-in

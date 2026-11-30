@@ -1,0 +1,37 @@
+== boot /tmp/opencode/gnome-pkg/reboot.img (accel tcg, installed)
+  booted FerrumOS
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     572K    3524K  14%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | ahci0:2           ferrumfs2  1310720K  567816K  742904K  44%  /disk | ferrum:/#
+== installed package database (no install in this boot)
+  PASS four packages restored from installed.db after boot
+== session descriptor + parser
+  PASS session list: gnome available at /disk/usr/share/wayland-sessions/gnome.desktop
+== native host compositor
+== ferrum-session --session gnome
+  PASS session start
+  PASS native session bus
+  PASS gnome-launch
+  PASS session bus connect
+  PASS outer Xwayland
+  PASS X11 redirect WM
+  PASS EGL probe
+  PASS shell spawn
+  PASS GNOME Shell init
+  evidence /tmp/opencode/gnome-pkg/evidence-final-session2
+GNOME-PKG: FAIL: Xwayland surface: missing b'WAYLAND-XWAYLAND-SURFACE'
+ (using mutter 46.2) as a Wayland display server
+
+(gnome-shell:8): libmutter-WARNING **: 11:44:37.506: Could not create database of Wacom devices, expect tablets to misbehave
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SessionManager'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager',arg0='org.gnome.SessionManager'
+WAYLAND-POOL client=0 id=20 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=21 pool=20 offset=0 1x1 stride=4 format=0
+WAYLAND-POOL client=0 id=22 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=23 pool=22 offset=0 1x1 stride=4 format=0
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',path='/org/freedesktop/DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1
+libmutter-Message: 11:45:42.537: Using Wayland display name 'wayland-gnome'
+Window manager warning: Failed to set environment variable WAYLAND_DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+EXIT=1

@@ -135,6 +135,16 @@ class Serial:
             self.buf = b""
         return out
 
+    def drain(self):
+        """Discard data received before a new command is sent.
+
+        A caller that timed out on a huge command output can leave a stale
+        prompt or payload in the buffer; the next read_until would then match
+        that old data instead of the new command's output.
+        """
+        with self.lock:
+            self.buf = b""
+
     def send(self, text: str):
         self.sock.sendall(text.encode() + b"\n")
 
@@ -241,7 +251,8 @@ class QMP:
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
                  disk_if: str = "ide"):
-        self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
+        self.dir = tempfile.mkdtemp(
+            prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
         # DMA path: the polled AHCI driver is far slower for package-install
