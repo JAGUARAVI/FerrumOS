@@ -50,6 +50,18 @@ use crate::compositor::Server;
 const DEFAULT_SOCKET: &[u8] = b"/run/wayland-0";
 const MAX_SOCKET: usize = 107;
 
+static mut DROP_CLIENTS: bool = false;
+
+/// Display-manager logout hook: SIGUSR1 asks the compositor to disconnect
+/// every client and repaint the background, without restarting the DRM
+/// master.  A nested Linux session compositor can leave threads/surfaces
+/// behind after the native session launcher's SIGKILL.
+extern "C" fn on_drop_clients(_sig: i32) {
+    unsafe {
+        DROP_CLIENTS = true;
+    }
+}
+
 fn usage() -> ! {
     println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
     println!("  --tiling             opt-in master/stack tiling (default off)");
@@ -260,6 +272,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         has_touch,
     );
     server.set_tiling(tiling);
+    let _ = crate::signal(crate::SIGUSR1, on_drop_clients as *const () as usize);
 
     // Claim the display for the whole compositor lifetime.  `SYS_GUI` stops
     // the kernel console from painting into the framebuffer we draw into
@@ -314,6 +327,12 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
 
     let mut polled: alloc::vec::Vec<crate::PollFd> = alloc::vec::Vec::new();
     loop {
+        if unsafe { DROP_CLIENTS } {
+            unsafe {
+                DROP_CLIENTS = false;
+            }
+            server.drop_all_clients();
+        }
         polled.clear();
         polled.push(crate::PollFd::new(listener as i32, crate::POLLIN));
         for cfd in server.poll_fds() {
