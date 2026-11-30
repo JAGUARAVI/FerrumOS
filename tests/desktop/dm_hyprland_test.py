@@ -153,9 +153,24 @@ def packages_ready() -> bool:
             data = json.load(f)
     except (OSError, ValueError):
         return False
-    files = {entry.get("path") for entry in data.get("files", [])}
-    return {"bin/Hyprland",
-            "usr/share/wayland-sessions/hyprland.desktop"} <= files
+    files = {entry.get("path"): entry for entry in data.get("files", [])}
+    required_files = {
+        "bin/Hyprland",
+        "usr/share/wayland-sessions/hyprland.desktop",
+        "etc/hypr/hyprland.conf",
+    }
+    if not required_files <= files.keys():
+        return False
+    # A package built before a config fix would install the old file and the
+    # session would again paint Hyprland's config-error banner.  Compare the
+    # packaged file hash with the source config before reusing the closure.
+    try:
+        with open(os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
+                  "rb") as f:
+            config_sha = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return False
+    return files["etc/hypr/hyprland.conf"].get("sha256") == config_sha
 
 
 def build_components(rebuild_packages: bool = False) -> None:

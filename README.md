@@ -69,6 +69,8 @@ from-scratch path honest:
 | **GNOME Shell 46 / Mutter 46.2**, nested on the FerrumOS `wl_shm` compositor through Xwayland. QMP-evidenced pixels; a partial nested-session milestone, not a GNOME desktop product. | **A real article over HTTPS.** `https://en.wikipedia.org/wiki/Ferrum` in the in-tree browser. Layout is a bounded subset; the bytes and title are real. |
 | ![Sway and GTK session](docs/media/sway-gtk-session.png) | ![X11 session](docs/media/x11-session.png) |
 | **Sway 1.9 + GTK3 session** launched through the SDDM-class chooser. The checkerboard is the parent compositor background; this is a real session proof, not a configured Sway desktop with a bar and dotfiles. | **X11/Xwayland session** launched from the greeter. A real X11 client and teardown; not an Xorg desktop or full portal stack. |
+| ![Hyprland on FerrumOS](docs/media/hyprland-session.png) | |
+| **Hyprland 0.42 + Aquamarine 0.2.** Installed as a real `.fpkg` and launched by the display manager through PAM/logind; nested on the `wl_shm` compositor with Mesa softpipe. A real session, not GBM/DRM parity. | |
 | ![Native tiling compositor](docs/media/tiling-browser.png) | ![FerrumOS system status](docs/media/system-status.png) |
 | **Native tiling compositor.** `--tiling` master/stack layout with gaps, borders and a real browser tile. This is our tiling M1, not Hyprland. | **`/bin/status`.** One live report for identity, memory/storage pressure, network/DHCP, sessions and privilege, busiest tasks and recent audit events, with ANSI colour, a neofetch-style `--fetch` layout and `--json`/`--short`/`--check`. |
 
@@ -96,9 +98,9 @@ contract.
 | USB / input | xHCI boot HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x ports, BOT/SCSI storage, hotplug; PS/2 and virtio-tablet | **Bounded** | `make test-usb`, `make test-usb-hub`, `make test-usb-storage`, [DRIVERS.md](docs/DRIVERS.md) |
 | Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, virgl 3D UAPI/submit path, Intel HDA playback + ALSA UAPI | **Bounded** | `make test-drm`, `make test-egl`, `make test-virgl`, `make test-audio`, [GRAPHICS.md](docs/GRAPHICS.md) |
 | Desktop | Native Nocturne toolkit/shell, Settings app, `wl_shm`/xdg-shell compositor, clipboard, D-Bus/logind, opt-in tiling M1 | **Implemented / Bounded** | `make test-desktop`, `make test-settings-gui`, `make test-wayland-tiling`, [DESKTOP.md](docs/DESKTOP.md) |
-| Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → desktop → logout | **Implemented** | `make test-dm`, `make test-pam`, [SECURITY.md](docs/SECURITY.md) |
+| Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → installed session → logout; installable Hyprland `.fpkg` | **Implemented** | `make test-dm`, `make test-dm-hyprland`, `make test-pam`, [SECURITY.md](docs/SECURITY.md), [DESKTOP.md](docs/DESKTOP.md) |
 | GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless; opt-in X11 session from the greeter | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, `make test-dm-x11`, [DESKTOP.md](docs/DESKTOP.md) |
-| Hyprland | Not available. Staged closure and config experiments exist, but full Hyprland/Aquamarine needs GBM/EGL/dmabuf and DRM paths the compositor does not provide | **Not implemented** | [Desktop environments](#desktop-environments) |
+| Hyprland | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested on the native `wl_shm` compositor with Mesa softpipe EGL/GLES2; installed as a `ferrum-hyprland` `.fpkg` and launched by the DM (PAM/logind) | **Bounded M1** | `make test-dm-hyprland`, [DESKTOP.md](docs/DESKTOP.md) |
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
 | Firefox | Real Firefox 160.0.1 through the Linux ABI: about:blank toplevel, local-page pixels, network-window gate (HTTP, redirect, HTTPS, bad cert) | **Partial** | `make test-firefox-window`, `make test-firefox-window-net`, [COMPAT.md](docs/COMPAT.md) |
 | Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
@@ -345,16 +347,23 @@ greeter. `make test-dm-x11` gates the session, teardown and QMP pixels, and
 `make test-x11` covers the rootless Xwayland server, X11 WM and `xeyes`.
 There is still no Xorg server or full desktop portal stack.
 
-### Hyprland: not available
+### Hyprland: installable nested session
 
-There is no Hyprland screenshot in this repository, and that is deliberate.
-Hyprland/Aquamarine needs GBM, EGL/GLES, linux-dmabuf and DRM paths that the
-current `wl_shm` compositor does not implement. A staged Hyprland closure and
-a host-side config experiment exist, but they are **not** a FerrumOS session.
-Publishing a host screenshot as "Hyprland on FerrumOS" would be dishonest.
+`ferrum-hyprland` is a real `.fpkg`: Hyprland 0.42.0 + Aquamarine 0.2.0
+(built with Xwayland/systemd disabled) runs as a Linux-ABI session nested on
+the native `wl_shm` compositor. `make test-dm-hyprland` installs the package
+and its runtime/GTK dependencies with the guest `pkg` manager into a fresh
+FFS2 image, verifies the post-install generation, reboots, logs in through
+PAM/logind, selects the installed descriptor, and proves Hyprland's
+background and the GTK client's green/blue quadrants in QMP pixels; logout
+returns to a painted greeter and Power off reaches logind. The gallery
+capture is from that gate.
 
-The native `--tiling` capture above is the honest stand-in: gaps, borders,
-master/stack and a real browser tile, implemented in this tree.
+The nested output uses Mesa softpipe readback; there is no GBM/DRM/EGL
+compositor path, linux-dmabuf, Xwayland inside Hyprland, layer-shell,
+portals, IME/accessibility, multi-output or physical-hardware claim. The
+native `--tiling` capture above is still the native compositor's own tiling,
+not Hyprland.
 
 ### X11 and toolkits
 
@@ -547,8 +556,9 @@ if the kernel and userspace disagree about the release.
 
 ### Known limits in this alpha
 
-- Hyprland does not run on the native compositor yet, so there is no
-  Hyprland screenshot.
+- Hyprland runs as an installable nested Aquamarine session with Mesa
+  softpipe; it is not a GBM/DRM Hyprland desktop and has no layer-shell,
+  portals or Xwayland inside the session.
 - Firefox has not rendered YouTube; the external HTTPS proof uses
   example.com and Wikipedia.
 - The GNOME Shell 46 session is nested and partial; it is not a GNOME OS
@@ -628,8 +638,9 @@ Near-term work is intentionally concrete:
 1. **Firefox:** e10s content paint, guest NSS SQL open, input/IME, a real
    external-site gate, GPU process. No parity claim until the gates exist.
 2. **Desktop:** layer-shell/xdg-decoration, multi-output, IME/accessibility,
-   a Wayland-native settings/portal story, and a real Sway/Hyprland-class
-   session only after GBM/EGL/dmabuf and DRM atomic modeset land.
+   a Wayland-native settings/portal story; promote the installable nested
+   Hyprland/Sway sessions to a real GBM/EGL/dmabuf and DRM atomic-modeset
+   desktop.
 3. **Filesystems:** kernel fsck repair, quotas, writable snapshots/rollback,
    checksummed COW metadata work for FFS2 v2.
 4. **Network:** TLS for `pkg`, DHCPv6/MLD, broader IPv6, hardware NIC
