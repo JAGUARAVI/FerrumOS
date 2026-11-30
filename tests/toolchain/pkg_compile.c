@@ -74,7 +74,7 @@ int main(int argc, char **argv)
         return 3;
     }
     size_t wrote = fwrite(&hdr, 1, sizeof hdr, f);
-    wrote += fwrite(recs, sizeof recs[0], RECORDS, f);
+    wrote += fwrite(recs, 1, sizeof recs[0] * RECORDS, f);
     if (fclose(f) != 0 || wrote != sizeof hdr + sizeof recs[0] * RECORDS) {
         fprintf(stderr, "PKGC write failed\n");
         return 4;
@@ -88,7 +88,7 @@ int main(int argc, char **argv)
         return 5;
     }
     size_t got = fread(&back, 1, sizeof back, f);
-    got += fread(again, sizeof again[0], RECORDS, f);
+    got += fread(again, 1, sizeof again[0] * RECORDS, f);
     fclose(f);
 
     const uint64_t fnv2 = fnv1a((const unsigned char *)again,

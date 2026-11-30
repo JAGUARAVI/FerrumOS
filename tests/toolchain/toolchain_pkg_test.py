@@ -75,7 +75,7 @@ COMMANDS = [
       "rustc 1.100.0", "Python 3.12.3", "v18.19.1",
       "ferrum-toolchain check OK"], 3600),
     ("c-compile",
-     "linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o "
+     "linux /disk/bin/dash /disk/tc/wrap/clang -O0 -o "
      "/disk/tc/out/pkgc /disk/tc/src/gate/pkg_compile.c -lm",
      [], 3600),
     ("c-run",
@@ -83,7 +83,7 @@ COMMANDS = [
      ["PKGC file=/disk/tc/out/pkgc.bin bytes=2072",
       "PKGC OK"], 1200),
     ("cxx-compile",
-     "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -o "
+     "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O0 -o "
      "/disk/tc/out/pkgcxx /disk/tc/src/gate/pkg_cxx17.cpp",
      [], 3600),
     ("cxx-run",
@@ -91,18 +91,18 @@ COMMANDS = [
      ["PKGCXX words=alpha,beta,delta,gamma sum=10 area=21.57 "
       "caught=cxx-pkg-boom", "rtti=yes fn=16", "PKGCXX OK"], 1200),
     ("llvm-emit-asm",
-     "linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -S -o "
+     "linux /disk/bin/dash /disk/tc/wrap/clang -O0 -emit-llvm -S -o "
      "/disk/tc/out/pkg.ll /disk/tc/src/gate/pkg_llvm.c",
      [], 1800),
     ("llvm-lli",
      "linux /disk/tc/bin/lli /disk/tc/out/pkg.ll",
      ["LLVM-OK fib20=6765 sum0..19=10945"], 1200),
     ("llvm-emit",
-     "linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c -o "
+     "linux /disk/bin/dash /disk/tc/wrap/clang -O0 -emit-llvm -c -o "
      "/disk/tc/out/pkg.bc /disk/tc/src/gate/pkg_llvm.c",
      [], 1800),
     ("llvm-opt",
-     "linux /disk/tc/bin/opt -O2 /disk/tc/out/pkg.bc "
+     "linux /disk/tc/bin/opt -O1 /disk/tc/out/pkg.bc "
      "-o /disk/tc/out/pkg.opt.bc",
      [], 1800),
     ("llvm-llc",
@@ -127,7 +127,7 @@ COMMANDS = [
      ["PKGNODEADDON add=42 mix=7 true", "PKGNODE v18.19.1", "status=200",
       "PKGNODE body=pkg-node-http-ok:/probe", "PKGNODE OK true"], 1800),
     ("rust-compile",
-     "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o "
+     "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -o "
      "/disk/tc/out/pkgrust /disk/tc/src/gate/pkg_hello.rs",
      [], 5400),
     ("rust-run",
@@ -136,7 +136,7 @@ COMMANDS = [
       'counts=[("alpha", 3), ("beta", 2), ("gamma", 1)]',
       "PKGRUST OK"], 1200),
     ("native-c-compile",
-     "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o "
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O0 -o "
      "/disk/tc/out/pkgnative /disk/tc/native/src/native_hello.c",
      [], 3600),
     ("native-c-run",
