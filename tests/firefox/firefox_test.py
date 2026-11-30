@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.server
 import json
 import math
 import os
@@ -52,6 +53,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -106,6 +108,9 @@ AUDIO_QEMU_WAV = os.path.join(BUILD, "firefox-audio-qemu.wav")
 AUDIO_TONE_HZ = 784.0
 AUDIO_TITLE_PREFIX = "FERRUM-AUDIO "
 AUDIO_IMAGE = os.path.join(BUILD, "firefox-window-audio-bios.img")
+AUDIO_HEADLESS_PAGE = "file:///disk/window-audio-headless.html"
+AUDIO_HEADLESS_IMAGE = os.path.join(BUILD,
+                                    "firefox-audio-headless-bios.img")
 NSS_IMAGE = os.path.join(BUILD, "firefox-window-nss-bios.img")
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -530,7 +535,8 @@ class Qemu:
             if accel == "kvm":
                 accel_args = ["-enable-kvm", "-cpu", cpu]
             else:
-                accel_args = ["-accel", "tcg,tb-size=256", "-cpu", cpu]
+                tb = os.environ.get("FERRUM_FIREFOX_TCG_TB", "256")
+                accel_args = ["-accel", f"tcg,tb-size={tb}", "-cpu", cpu]
             # `-no-reboot` is the gate default so a guest reset fails the
             # run.  The diagnostic path removes it so a triple fault reboots
             # and the serial transcript keeps the exception/panic lines.
@@ -923,6 +929,327 @@ def audio_wav_proof(path: str, min_rms: float = 300.0,
         raise Fail(f"audio: {AUDIO_TONE_HZ:.0f} Hz bin does not dominate "
                    f"(ratio={a['tone_ratio']:.2f})")
     return a
+
+
+def make_audio_state_server(slow_seconds: float = 900.0):
+    """HTTP fixture for the headless audio page.
+
+    `/slow.js` is parser-blocking in the page and holds the document's load
+    event open until either the media element reports a terminal state or
+    `slow_seconds` elapses, so Firefox's `--headless --screenshot` process
+    stays alive through decoder/utility-process startup and the whole 6 s WAV.
+    `/state?name=...` records the media element's state transitions; a
+    sandboxed content child's dump() does not reach the FerrumOS serial
+    console, but its HTTP requests do.
+    """
+    events: list[dict] = []
+    lock = threading.Lock()
+    done_event = threading.Event()
+    state = {"slow_requests": 0, "state_requests": 0}
+
+    def record(name: str):
+        with lock:
+            state["state_requests"] += 1
+            events.append({"event": "state", "name": name,
+                           "t": time.time()})
+        if (name == "DONE" or name.startswith("ERROR")
+                or name.startswith("PLAYFAIL")
+                or name.startswith("TIMEOUT")):
+            done_event.set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):  # noqa: A003
+            pass
+
+        def do_POST(self):  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+            if parsed.path == "/state":
+                qs = urllib.parse.parse_qs(parsed.query)
+                record((qs.get("name") or [""])[0])
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if parsed.path == "/batch":
+                qs = urllib.parse.parse_qs(parsed.query)
+                states = (qs.get("states") or [""])[0]
+                with lock:
+                    events.append({"event": "batch",
+                                   "states": [s for s in states.split(",")
+                                              if s],
+                                   "t": time.time()})
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/slow.js":
+                with lock:
+                    state["slow_requests"] += 1
+                done_event.wait(max(0.1, slow_seconds))
+                host = self.headers.get("Host") or ""
+                body = (
+                    "/* ferrum headless audio load holder */\n"
+                    "(function(){try{"
+                    "var a=(window.__audioStates||[]).join(',');"
+                    "var x=new XMLHttpRequest();"
+                    "x.open('POST','http://" + host + "/batch?states='+"
+                    "encodeURIComponent(a),false);"
+                    "x.send('');"
+                    "}catch(e){}})();\n"
+                ).encode()
+                ctype = "application/javascript"
+            elif parsed.path == "/state":
+                qs = urllib.parse.parse_qs(parsed.query)
+                record((qs.get("name") or [""])[0])
+                body = b""
+                ctype = "image/gif"
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, events, state, lock
+
+
+def run_audio_headless_stage(image: str, timeout: float,
+                             evidence_dir: str | None = None) -> tuple[bool, dict]:
+    """Prove real Firefox playback without the Wayland/GTK window.
+
+    This is not a replacement for `window-audio`: it makes no QMP-pixel or
+    toplevel claim.  It runs the same image, native Pulse server, real
+    libpulse/cubeb, HDA codec and QEMU `-audiodev wav` capture, but launches
+    Firefox `--headless` so a CPU-starved TCG host does not have to bring up
+    GTK and the compositor before the media pipeline starts.  The fixture
+    reports `DONE` over HTTP and the independent WAV capture must contain the
+    784 Hz tone with sustained RMS/peak.
+    """
+    os.makedirs(BUILD, exist_ok=True)
+    tag = "firefox-audio-headless-bios"
+    log_path = os.path.join(BUILD, tag + ".log")
+    json_path = os.path.join(BUILD, tag + ".json")
+    try:
+        os.unlink(AUDIO_QEMU_WAV)
+    except OSError:
+        pass
+    server, events, state, lock = make_audio_state_server()
+    port = server.server_address[1]
+    base = f"http://10.0.2.2:{port}"
+    url = f"{AUDIO_HEADLESS_PAGE}?base={base}"
+    nosandbox = os.environ.get("FERRUM_AUDIO_NOSANDBOX") == "1"
+    singleprocess = os.environ.get("FERRUM_AUDIO_SINGLEPROCESS") == "1"
+    ipcdiag = os.environ.get("FERRUM_AUDIO_IPCDIAG") == "1"
+    launch_cmd = ("linux-spawn /disk/bin/moz-launch "
+                  + ("--ferrum-singleprocess " if singleprocess else
+                     ("--ferrum-no-content-sandbox " if nosandbox else ""))
+                  + ("--ferrum-ipcdiag " if ipcdiag else "")
+                  + "--ferrum-audio "
+                  "/disk/firefox/firefox-bin --headless --no-remote "
+                  "--width 1024 --height 720 "
+                  f"--profile {PROFILE} "
+                  "--screenshot /tmp/ff-audio-headless.png "
+                  + url)
+    report: dict = {
+        "mode": "bios",
+        "stage": "audio-headless",
+        "image": image,
+        "image_sha256": file_sha256(image),
+        "expected": {
+            "firefox": launch_cmd,
+            "pulse_server": "spawn /disk/bin/pulseaudio "
+                            "--socket /tmp/pulse/native "
+                            "--cookie /disk/etc/pulse-cookie",
+            "pulse_client": "real host libpulse.so.0 via cubeb",
+            "state_server": base,
+            "tone_hz": AUDIO_TONE_HZ,
+            "qemu_wav": AUDIO_QEMU_WAV,
+            "window_required": False,
+            "pixel_claim": False,
+        },
+        "result": "FAIL",
+        "content_sandbox": ("disabled-diagnostic" if nosandbox or singleprocess
+                            else "enabled"),
+        "sandbox_claim": not (nosandbox or singleprocess),
+        "e10s": "disabled-diagnostic" if singleprocess else "enabled",
+        "ipcdiag": ipcdiag,
+    }
+    boot_dir = tempfile.mkdtemp(prefix="ferrum-ff-audio-")
+    boot_image = os.path.join(boot_dir, "disk.img")
+    sparse_copy(image, boot_image)
+    report["boot_image"] = boot_image
+    report["boot_image_sha256"] = file_sha256(boot_image)
+    if report["boot_image_sha256"] != report["image_sha256"]:
+        shutil.rmtree(boot_dir, ignore_errors=True)
+        raise Fail("audio-headless: sparse boot image differs from source")
+    q = Qemu(boot_image, mode="bios",
+             memory=int(os.environ.get("FERRUM_FIREFOX_MEMORY", "2048")),
+             window=True, nic="user,model=e1000",
+             audio_wav=AUDIO_QEMU_WAV)
+    serial = bytearray()
+    try:
+        q.start()
+        boot = q.read_until(SHELL_PROMPT, 600)
+        serial += boot
+        if b"FerrumOS" not in boot or re.search(SHELL_PROMPT, boot, re.M) is None:
+            raise Fail("audio-headless: no FerrumOS shell prompt:\n"
+                       + boot.decode("utf-8", "replace")[-6000:])
+        q.send(f"cat {PROFILE}/user.js")
+        prefs_out = q.read_until(SHELL_PROMPT, 60)
+        serial += prefs_out
+        if b"ferrum.window.audio" not in prefs_out:
+            raise Fail("audio-headless: staged profile lacks the audio prefs")
+        q.send("spawn /disk/bin/pulseaudio --socket /tmp/pulse/native "
+               "--cookie /disk/etc/pulse-cookie")
+        pulse_out = q.read_until(b"PULSE-SERVER-READY", 120)
+        pulse_out += q.read_until(SHELL_PROMPT, 20)
+        serial += pulse_out
+        if b"PULSE-SERVER-READY" not in pulse_out:
+            raise Fail("audio-headless: native PulseAudio server did not "
+                       "become ready")
+        if b"version=20" not in pulse_out or b"hda=yes" not in pulse_out:
+            raise Fail("audio-headless: Pulse server not v20 with HDA bound")
+        report["pulse_server"] = pulse_out[-2000:].decode("utf-8", "replace")
+        q.send(launch_cmd)
+        pid = None
+        deadline = time.time() + timeout
+        blob = bytearray()
+        exit_seen = False
+        screenshot_seen = False
+        while time.time() < deadline:
+            chunk = q.read_until(rb"(?!)", 2.0)
+            blob += chunk
+            serial += chunk
+            m = re.search(rb"linux-spawn: pid (\d+) started", blob)
+            if m:
+                pid = int(m.group(1))
+            if b"Screenshot saved to:" in blob:
+                screenshot_seen = True
+            if pid is not None and re.search(
+                    rb"linux: pid %d exited \(0\)" % pid, blob):
+                exit_seen = True
+            if b"MOZ-LAUNCH-EXEC-FAIL" in blob:
+                raise Fail("audio-headless: launcher exec failed:\n"
+                           + blob[-4000:].decode("utf-8", "replace"))
+            with lock:
+                done_now = any(
+                    e.get("event") == "state" and e.get("name") == "DONE"
+                    for e in events) or any(
+                    e.get("event") == "batch" and "DONE" in e.get("states", [])
+                    for e in events)
+            if exit_seen:
+                break
+            # A TCG host can leave the browser winding down after the
+            # screenshot; the media evidence is already complete at this
+            # point.  Keep waiting for a clean exit until the deadline, but
+            # do not discard a DONE state plus screenshot if shutdown hangs.
+            if done_now and screenshot_seen:
+                break
+        with lock:
+            names = [e["name"] for e in events if e["event"] == "state"]
+            batches = [e["states"] for e in events if e["event"] == "batch"]
+        if batches:
+            # The page batches its local state log through the parser-blocking
+            # /slow.js response.  That channel does not depend on the async
+            # image GETs, which the content process can drop under TCG.
+            names = list(batches[-1])
+        report["state_events"] = names
+        report["state_server_requests"] = dict(state)
+        report["audio_title"] = next(
+            (n for n in reversed(names) if n == "DONE"),
+            names[-1] if names else None)
+        failures = [n for n in names
+                    if n.startswith("ERROR") or n.startswith("PLAYFAIL")
+                    or n.startswith("TIMEOUT")]
+        if failures:
+            raise Fail("audio-headless: media element failed: "
+                       + failures[-1])
+        if "DONE" not in names:
+            raise Fail("audio-headless: media element did not reach DONE; "
+                       f"states {names!r}")
+        if pid is None:
+            raise Fail("audio-headless: launcher PID was not observed")
+        if not screenshot_seen:
+            raise Fail("audio-headless: Firefox never reported the screenshot")
+        report["firefox_exit"] = 0 if exit_seen else "not-observed-after-screenshot"
+        report["clean_exit"] = exit_seen
+        report["ffmpeg_libs"] = [
+            {"name": n,
+             "sha256": file_sha256(os.path.join(window_image.FFMPEG_DIR, n))}
+            for n in window_image.FFMPEG_LIBS
+            if os.path.exists(os.path.join(window_image.FFMPEG_DIR, n))]
+    except Fail as e:
+        report["error"] = str(e)
+        return False, report
+    finally:
+        q.stop()
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(boot_dir, ignore_errors=True)
+        with open(log_path, "wb") as f:
+            f.write(bytes(serial))
+        report["log"] = log_path
+        report["log_sha256"] = file_sha256(log_path)
+        report["log_bytes"] = os.path.getsize(log_path)
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        report["json"] = json_path
+        if evidence_dir:
+            os.makedirs(evidence_dir, exist_ok=True)
+            for src, name in ((log_path, tag + ".log"),
+                              (json_path, tag + ".json"),
+                              (AUDIO_QEMU_WAV,
+                               "firefox-audio-headless-qemu.wav")):
+                if os.path.exists(src):
+                    shutil.copyfile(src, os.path.join(evidence_dir, name))
+                    print(f"  evidence: {os.path.join(evidence_dir, name)}")
+    if not os.path.exists(AUDIO_QEMU_WAV):
+        report["error"] = "QEMU produced no WAV capture"
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        return False, report
+    try:
+        report["audio"] = audio_wav_proof(AUDIO_QEMU_WAV)
+        report["audio"]["qemu_wav_sha256"] = file_sha256(AUDIO_QEMU_WAV)
+        report["audio"]["qemu_wav_bytes"] = os.path.getsize(AUDIO_QEMU_WAV)
+    except Fail as e:
+        report["error"] = str(e)
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        return False, report
+    report["result"] = "PASS"
+    with open(json_path, "w") as f:
+        json.dump(report, f, indent=1, sort_keys=True)
+        f.write("\n")
+    return True, report
 
 
 # ---- evidence classification ----------------------------------------------
@@ -1592,7 +1919,7 @@ def lifecycle_content_pids(blob: bytes) -> list[dict]:
 def window_launch_cmd(url: str, singleprocess: bool = False,
                       nosandbox: bool = False, gfxlog: bool = False,
                       ipcdiag: bool = False, audio: bool = False,
-                      gpu: bool = False) -> str:
+                      gpu: bool = False, profile: str = PROFILE) -> str:
     mode = ""
     if singleprocess:
         mode = "--ferrum-singleprocess "
@@ -1609,7 +1936,7 @@ def window_launch_cmd(url: str, singleprocess: bool = False,
     return ("linux-spawn /disk/bin/moz-launch " + mode
             + "/disk/firefox/firefox-bin "
             "--no-remote --width 1024 --height 720 "
-            f"--profile /disk/firefox-profile/default {url}")
+            f"--profile {profile} {url}")
 
 
 # Both window stages use the default multi-process launcher.  about:blank
@@ -2496,12 +2823,33 @@ def run_window_stage(image: str, timeout: float,
     json_path = os.path.join(BUILD, tag + ".json")
     ppm_path = os.path.join(BUILD, tag + ".ppm")
     png_path = os.path.join(BUILD, tag + ".png")
+    ram_profile = os.environ.get("FERRUM_FIREFOX_RAM_PROFILE") == "1"
+    profile_path = "/tmp/profile" if ram_profile else PROFILE
     if net_mode:
-        launch_cmd = window_launch_cmd(page_url)
+        launch_cmd = window_launch_cmd(page_url, profile=profile_path)
     elif audio:
-        launch_cmd = window_launch_cmd(page_url, audio=True)
+        launch_cmd = window_launch_cmd(page_url, audio=True,
+                                       profile=profile_path)
+    elif page:
+        launch_cmd = window_launch_cmd(page_url, profile=profile_path,
+                                       singleprocess=(
+                                           os.environ.get(
+                                               "FERRUM_FIREFOX_PAGE_SINGLEPROCESS")
+                                           == "1"),
+                                       nosandbox=(
+                                           os.environ.get(
+                                               "FERRUM_FIREFOX_PAGE_NOSANDBOX")
+                                           == "1"),
+                                       gfxlog=(
+                                           os.environ.get(
+                                               "FERRUM_FIREFOX_PAGE_GFXLOG")
+                                           == "1"),
+                                       ipcdiag=(
+                                           os.environ.get(
+                                               "FERRUM_FIREFOX_PAGE_IPCDIAG")
+                                           == "1"))
     else:
-        launch_cmd = WINDOW_PAGE_LAUNCH_CMD if page else WINDOW_LAUNCH_CMD
+        launch_cmd = window_launch_cmd("about:blank", profile=profile_path)
     report: dict = {
         "mode": "bios",
         "stage": stage,
@@ -2670,6 +3018,37 @@ def run_window_stage(image: str, timeout: float,
                            + pulse_out.decode("utf-8", "replace")[-6000:])
             report["pulse_server"] = pulse_out[-4000:].decode(
                 "utf-8", "replace")
+        if ram_profile:
+            # Bounded profile strategy for a TCG host whose FFS2 COW commits
+            # are slow: the DB is still the FFS2-seeded store, but the browser
+            # works on a RAM copy so every profile write does not turn into a
+            # multi-second FFS2 metadata commit before the window maps.  The
+            # report records the copy time and the source path; this is not a
+            # persistence claim for the browser's own writes.
+            q.send("run /bin/rm -rf /tmp/profile")
+            rm_out = q.read_until(SHELL_PROMPT, 120)
+            serial += rm_out
+            q.send("run /bin/cp -r /disk/firefox-profile-ram/default /tmp/profile")
+            t0 = time.time()
+            cp_out = q.read_until(SHELL_PROMPT, 600)
+            cp_seconds = time.time() - t0
+            serial += cp_out
+            if re.search(rb"(?m)^cp: ", cp_out):
+                raise Fail("window: RAM profile copy failed:\n"
+                           + cp_out.decode("utf-8", "replace")[-4000:])
+            q.send("run /bin/ls -l /tmp/profile/cert9.db "
+                   "/tmp/profile/key4.db /tmp/profile/places.sqlite")
+            ls_out = q.read_until(SHELL_PROMPT, 60)
+            serial += ls_out
+            report["profile_mode"] = "ram-copy"
+            report["profile_source"] = "/disk/firefox-profile-ram"
+            report["profile_path"] = profile_path
+            report["profile_copy_seconds"] = round(cp_seconds, 2)
+            report["profile_ls"] = ls_out.decode(
+                "utf-8", "replace")[-2000:]
+        else:
+            report["profile_mode"] = "ffs2-direct"
+            report["profile_path"] = profile_path
         q.send(launch_cmd)
 
         deadline = time.time() + timeout
@@ -2848,7 +3227,8 @@ def run_window_stage(image: str, timeout: float,
                     break
                 if audio_title and (audio_title.startswith(
                         "FERRUM-AUDIO ERROR")
-                        or audio_title.startswith("FERRUM-AUDIO PLAYFAIL")):
+                        or audio_title.startswith("FERRUM-AUDIO PLAYFAIL")
+                        or audio_title.startswith("FERRUM-AUDIO TIMEOUT")):
                     raise Fail("window-audio: the media element failed: "
                                + audio_title)
                 chunk = q.read_until(rb"(?!)", 1.0)
@@ -3576,6 +3956,67 @@ def window_nss_main(a) -> int:
             server.kill()
 
 
+def window_audio_headless_main(a) -> int:
+    print("Firefox on FerrumOS: real WAV playback via native PulseAudio "
+          "(headless audio gate)")
+    if a.mode == "uefi":
+        print("firefox_test: the headless audio stage is BIOS-only; UEFI is "
+              "not attempted", file=sys.stderr)
+        return 2
+    image = a.image or AUDIO_HEADLESS_IMAGE
+    if not a.skip_image_build:
+        try:
+            image = window_image.ensure_image(
+                out=image, rebuild=a.rebuild_image, with_audio=True)
+        except window_image.Skip as e:
+            print(f"firefox_test: SKIP headless audio image: {e}",
+                  file=sys.stderr)
+            return 2
+        except (window_image.Fail, OSError) as e:
+            print(f"firefox_test: headless audio image build failed: {e}",
+                  file=sys.stderr)
+            return 2
+    elif not os.path.exists(image):
+        print(f"firefox_test: missing headless audio image {image}",
+              file=sys.stderr)
+        return 2
+    header_ok, header_note = check_kernel_header(image)
+    print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
+    if not header_ok:
+        return 2
+    ok, rep = run_audio_headless_stage(image, a.timeout, a.evidence_dir)
+    print()
+    print("Firefox headless audio gate")
+    if ok:
+        au = rep.get("audio", {})
+        print(f"  PASS media states: {' -> '.join(rep.get('state_events', []))}")
+        print(f"  PASS PulseAudio: native server protocol v20, HDA bound, real "
+              "libpulse.so.0 client (cubeb)")
+        print(f"  PASS QEMU WAV: {au.get('seconds', 0):.2f}s @ {au.get('rate')} "
+              f"Hz {au.get('channels')}ch, rms {au.get('rms', 0):.1f}, peak "
+              f"{au.get('peak', 0)}, {au.get('target_hz')} Hz bin dominates "
+              f"{au.get('tone_ratio', 0):.2f}x, active "
+              f"{au.get('active_seconds', 0):.2f}s")
+        print(f"  PASS capture: {AUDIO_QEMU_WAV} sha256 "
+              f"{au.get('qemu_wav_sha256', '')}")
+        ex = rep.get("firefox_exit")
+        if ex == 0:
+            print("  PASS Firefox exit: 0 after the screenshot")
+        else:
+            print("  NOTE Firefox exit: not observed after the screenshot "
+                  "(audio evidence is complete; clean shutdown remains a "
+                  "separate blocker)")
+        print(f"  serial: {rep.get('log')}")
+        print(f"  json:   {rep.get('json')}")
+        print("\n  RESULT: PASS")
+        return 0
+    print(f"  FAIL {rep.get('error', 'headless audio failed')}")
+    print(f"  serial: {rep.get('log')}")
+    print(f"  json:   {rep.get('json')}")
+    print("\n  RESULT: FAIL")
+    return 1
+
+
 def window_repeat_main(a) -> int:
     print("Firefox on FerrumOS: repeated content-process launches")
     image = a.image or a.net_image
@@ -3760,7 +4201,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
                                         "window", "window-page", "window-net",
-                                        "window-audio", "window-nss",
+                                        "window-audio", "window-audio-headless",
+                                        "window-nss",
                                         "window-repeat", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
@@ -3779,6 +4221,8 @@ def main() -> int:
 
     if a.stage in ("window", "window-page", "window-audio"):
         return window_main(a)
+    if a.stage == "window-audio-headless":
+        return window_audio_headless_main(a)
     if a.stage == "window-net":
         return window_net_main(a)
     if a.stage == "window-nss":

@@ -57,29 +57,45 @@
 <script>
   /* The title carries the playback state to the parent and from there to the
      xdg_toplevel title, so the harness can prove that the media element
-     advanced and reached the end, not merely that a page loaded. */
+     advanced and reached the end, not merely that a page loaded.  The
+     intermediate states are diagnostic only: the gate still requires DONE. */
   var a = document.getElementById("audio");
-  document.title = "FERRUM-AUDIO LOADING";
-  a.addEventListener("playing", function () {
-    document.title = "FERRUM-AUDIO PLAYING";
-  });
+  var done = false;
+  function state(s) {
+    if (!done) document.title = "FERRUM-AUDIO " + s;
+  }
+  state("LOADING");
+  a.addEventListener("loadedmetadata", function () { state("METADATA"); });
+  a.addEventListener("loadeddata", function () { state("DATA"); });
+  a.addEventListener("canplay", function () { state("CANPLAY"); });
+  a.addEventListener("playing", function () { state("PLAYING"); });
   a.addEventListener("timeupdate", function () {
     if (a.currentTime > 1.0 && document.title !== "FERRUM-AUDIO PLAYING") {
-      document.title = "FERRUM-AUDIO PLAYING";
+      state("PLAYING");
     }
   });
   a.addEventListener("ended", function () {
+    done = true;
     document.title = "FERRUM-AUDIO DONE";
   });
   a.addEventListener("error", function () {
+    done = true;
     document.title = "FERRUM-AUDIO ERROR " + (a.error && a.error.code);
   });
   var p = a.play();
   if (p && p.catch) {
     p.catch(function (e) {
+      done = true;
       document.title = "FERRUM-AUDIO PLAYFAIL " + e.name;
     });
   }
+  setTimeout(function () {
+    if (!done) {
+      state("TIMEOUT rs=" + a.readyState + " ns=" + a.networkState +
+            " err=" + (a.error ? a.error.code : "none") +
+            " t=" + a.currentTime.toFixed(1));
+    }
+  }, 12000);
 </script>
 </body>
 </html>

@@ -277,19 +277,29 @@ The user's explicit steering for this repository:
   sandboxed e10s path (`tests/firefox/evidence-2026-11-28-mmapfix/`, one
   `file:// Content` process, Seccomp 2, 189588/189036/170940 block px); the
   single-process launcher flag remains diagnostic only.  `make
-  test-firefox-window-audio` and `make test-firefox-window-nss` are
-  implemented but BLOCKED on the loaded TCG host: audio stops at
-  `FERRUM-AUDIO LOADING` with no Pulse client/AudioIPC client thread, and the
-  mutual-TLS listener receives no guest request before Firefox startup is
-  starved by FFS2 commits.  GPU sandbox/process remain disabled.  The disposable window
+  test-firefox-window-nss` now **PASSES** on BIOS/q35/TCG: the guest completes
+  a mutual-TLS GET with client cert `CN=FerrumOS NSS Client`, QMP shows the
+  trusted-HTTPS fixture (189588/189036/110556 block px, 88.14% white band,
+  17466 text px) and the content process reports `Seccomp: 2`/
+  `NoNewPrivs: 1`.  The run copies the FFS2-seeded profile to `/tmp` with
+  `pkcs11.txt` `configdir='/tmp/profile'` (8.49 s, zero lazy FFS2 commits);
+  direct FFS2 profile writes showed 35–58 s commits and timed out.  A pinned
+  real FFmpeg 7.1 `libavcodec.so.61` is staged in `/disk/lib`; the headless
+  `make test-firefox-audio-headless` stage then plays the 784 Hz WAV through
+  native PulseAudio v20 and QEMU's HDA capture (RMS 4073, 250.88x
+  neighbour-bin dominance).  That audio PASS is **non-sandboxed** and headless
+  (no QMP-pixel/toplevel claim); the sandboxed `window-audio` gate still
+  reaches `PLAYING` but AudioIPC creates no client, and Firefox's clean exit
+  after the headless screenshot is not observed.  GPU sandbox/process remain
+  disabled.  The disposable window
   profile bypasses Firefox's first-run Terms-of-Use/data-reporting modal (its
-  subdialog does not paint and its 50% backdrop would dim the page).  Neither
-  stage is a network/TLS/NSS/input/Zen/WebKit/Chrome or physical-hardware
-  claim. Firefox 160.0.1
+  subdialog does not paint and its 50% backdrop would dim the page).  These
+  stages do not prove network-page render parity, Zen/WebKit/Chrome, input,
+  GPU or physical-hardware behavior. Firefox 160.0.1
   `firefox-bin --version` passes on the tested BIOS + virtio-blk + FFS2 and
   BIOS + ATA paths and
-  Firefox gets a writable profile; the NSS SQL DB is staged and
-  host-queryable, but guest NSS-open assertions and Zen remain absent.
+  Firefox gets a writable profile; guest NSS cert/key use is proven for the
+  test CA/client identity, while public-Web-PKI and Zen remain outside scope.
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
   read ok); the old PIO stall is gone. Current main (native dynamic + shell UX
   + epoll refs) passes the headless about:blank stage on BIOS with a 1200 s
