@@ -1,0 +1,22 @@
+host Firefox 160.0.1 openat() trace, LD_LIBRARY_PATH=/tmp/fflibs (built FFmpeg 7.1)
+first successful candidate: /tmp/fflibs/libavcodec.so.61; .63/.62 absent; deps resolve
+
+736293 openat(AT_FDCWD, "/tmp/ferrum-ffx-next/compat/firefox/cache/firefox/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/tmp/fflibs/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/usr/lib/x86_64-linux-gnu/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/lib/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/usr/lib/libavcodec.so.62", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/tmp/ferrum-ffx-next/compat/firefox/cache/firefox/libavcodec.so.61", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/tmp/fflibs/libavcodec.so.61", O_RDONLY|O_CLOEXEC) = 26
+736293 openat(AT_FDCWD, "/tmp/ferrum-ffx-next/compat/firefox/cache/firefox/libswresample.so.5", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/tmp/fflibs/libswresample.so.5", O_RDONLY|O_CLOEXEC) = 26
+736293 openat(AT_FDCWD, "/tmp/ferrum-ffx-next/compat/firefox/cache/firefox/libavutil.so.59", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+736293 openat(AT_FDCWD, "/tmp/fflibs/libavutil.so.59", O_RDONLY|O_CLOEXEC) = 26
+
+host media states with the same page and build (no guest):
+FFAUDIO LOADING
+FFAUDIO METADATA
+FFAUDIO DATA
+FFAUDIO CANPLAY
+FFAUDIO PLAYING

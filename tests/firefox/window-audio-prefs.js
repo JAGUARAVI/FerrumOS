@@ -18,6 +18,6 @@ user_pref("media.hardware-video-decoding.enabled", false);
 // broker.  The audio file, cookie and the staged libpulse tree are the only
 // additions.
 user_pref("security.sandbox.content.read_path_whitelist",
-          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html,/disk/window-audio.html,/disk/firefox-audio.wav,/disk/etc/pulse-cookie,/tmp/pulse/,/disk/lib/");
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html,/disk/window-audio.html,/disk/window-audio-headless.html,/disk/firefox-audio.wav,/disk/etc/pulse-cookie,/tmp/pulse/,/disk/lib/");
 user_pref("security.sandbox.content.write_path_whitelist",
           "/tmp/fc-cache/,/tmp/cache/");

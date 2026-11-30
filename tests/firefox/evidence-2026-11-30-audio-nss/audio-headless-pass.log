@@ -1,0 +1,2343 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x007fedf000 type=1
+  e820 base=0x007ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 2047 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
+  paging: low identity map 0..8 GiB, pml4=0x1fb0000
+frame: dense DB 524255 frames x 16 B = 8192 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 64 KiB @ 0x5000000
+  pmm: 2047 MiB usable, 1962 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 2047 MiB usable, 1962 MiB free (0 MiB >8 GiB), 79168 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:3:0)
+  timer: 1000 Hz PIT, TSC 2.721 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:2:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+  hda:   afg 1 widgets 2..3
+  hda:   widget 2 audio-out caps 0x0000001d pin 0x00000000
+  hda:   widget 3 pin caps 0x00400101 pin 0x00000010
+  hda:   pin 3 candidate config 0x00004010 device 0 connected=true score 120
+  hda:   selected dac 2 pin 3 (config 0x00004010)
+  hda:   dac amp caps 0x80034a4a: 74 step(s) x 74 x 0.25 dB
+  hda: codec 0 vendor 0x1af40012 afg 1 dac 2 pin 3 format 48kHz/16-bit/2ch
+  hda: Intel HDA 8086:293e at 0:4:0 BAR0 0xfeba0000 mapped=identity codec 0 dac 2 pin 3
+  hda: /dev/audio ready: S16LE 48kHz stereo, 128 KiB ring, 16 BDL entries, stream tag 1 sdi 4; GCAP 0x4401 OSS=4 (one converter, software mix)
+  audio: mixer ready: 32 client slots x 64 KiB, canonical 48000 Hz S16LE stereo -> one HDA stream
+  alsa: /dev/snd/controlC0 + pcmC0D0p + timer ready: 48 kHz S16LE stereo, 2048-frame periods, 8192..32768-frame ring, Master Playback Volume 100%/100% (hw amp yes)
+pagecache: capacity 49152 pages = 196608 KiB (RAM 2047 MiB / 8, slots 65536)
+  vfs: initrd mounted, 146 nodes, /tmp writable
+  initrd: 10608336 bytes from 3544086 embedded (LZ4, crc32c 0x0fd53f69)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: e1000 at PCI 00:01.0 mac 52:54:00:12:34:56 link up
+  net: eth0 e1000 mac 52:54:00:12:34:56 link up
+  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net, eth0)
+  net: ipv6 link-local=fe80::5054:ff:fe12:3456 router=fe80::2 global=fec0::5054:ff:fe12:3456 slaac=yes
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfeba6000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 4194304 sectors x 512 B (2048 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (1536 MiB, 282769 blocks free)
+  esp: FAT32 mounted read-only at /esp (62 MiB, 50 MiB free)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 5849 ms
+
+
+  net: settings net.mode=dhcp (defaults) - bounded boot DHCP
+  net: boot DHCP (bounded 3000 ms)
+  net: boot DHCP-OK ip 10.0.2.15
+  net: boot DHCP gw 10.0.2.2
+  net: boot DHCP dns 10.0.2.3
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# cat /disk/firefox-profile/default/user.js
+// Deterministic overrides for the disposable FerrumOS test profile.
+// The about:blank Wayland window enables Firefox's Linux content sandbox at
+// level 3 (seccomp-bpf + broker) and the harness proves Seccomp: 2 in the live
+// content process.  The local-page gate uses the same multi-process path;
+// moz_launch's --ferrum-singleprocess remains a diagnostic fallback and is
+// never used by a gate.  The NSS database is seeded by stage-profile.py, never
+// by hand.
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.page", 0);
+user_pref("browser.cache.disk.enable", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("dom.ipc.processCount", 1);
+user_pref("gfx.webrender.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("security.enterprise_roots.enabled", false);
+user_pref("security.OCSP.enabled", 0);
+
+// ---- window-milestone prefs ----
+// Window-milestone preferences, appended to the disposable profile's user.js
+// by tests/firefox/window_image.py.  This file is not passed through an
+// environment variable: FerrumOS's live execve read_str_array() currently
+// caps every argv/env string at 512 bytes (kernel/src/linux.rs,
+// LINUX_PATH_MAX), while a single Linux env string may be much larger.  The
+// profile user.js path avoids that ABI limit without a kernel change.
+user_pref("ferrum.window.milestone", "m1");
+// Real Linux content sandbox level 3: seccomp-bpf plus broker-mediated
+// filesystem reads/writes (level 2/3 are the supported Linux levels; level 1
+// was removed upstream, and the default 4 needs user namespaces/chroot which
+// this kernel does not implement).  The harness asserts the content process's
+// /proc/<pid>/status Seccomp: 2 and the MOZ_SANDBOX_LOGGING serial lines.
+user_pref("security.sandbox.content.level", 3);
+// The NSS client-auth gate stages one personal certificate with its private
+// key in key4.db; NSS must select it without a UI prompt.  Ordinary server
+// certificate verification is unchanged.
+user_pref("security.default_personal_cert", "Select Automatically");
+user_pref("media.cubeb.sandbox", true);
+// Diagnostic-only content-viewport probe (FERRUM_FIREFOX_PAGE_DIMS=1): the
+// probe fixture reports window.innerWidth/Height from the content process via
+// dump(), which needs this pref.  Harmless in the gate path, which never loads
+// the probe fixture.
+user_pref("browser.dom.window.dump.enabled", true);
+// The image stages its fonts under /disk/fonts and fontconfig under
+// /disk/etc/fonts, which are not part of Firefox's generic read policy for
+// this non-/usr prefix.  Allow reads only; writes stay denied.
+//
+// `/disk/window-page.html` is the local-page gate fixture.  A top-level
+// `file://` load normally runs in a `file` content process, and Firefox
+// already gives that remote type a global read policy
+// (SandboxBrokerPolicyFactory::GetContentPolicy's aFileProcess branch adds
+// AddTree(rdonly, "/")).  The explicit entry is therefore a no-op on that
+// path, but it is the actual allowance when the page is loaded in a normal
+// `web` content process (`browser.tabs.remote.separateFileUriProcess=false`
+// control run) and it makes a broker denial unambiguous in either case.
+user_pref("security.sandbox.content.read_path_whitelist",
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html");
+user_pref("security.sandbox.content.write_path_whitelist",
+          "/tmp/fc-cache/,/tmp/cache/");
+user_pref("gfx.webrender.software", true);
+user_pref("gfx.webrender.software.opengl", false);
+user_pref("gfx.webrender.compositor", false);
+user_pref("gfx.webrender.compositor.force-enabled", false);
+user_pref("gfx.webrender.fallback.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("webgl.disabled", true);
+user_pref("media.hardware-video-decoding.enabled", false);
+user_pref("widget.wayland.fractional-scale.enabled", false);
+user_pref("widget.wayland.session-management.enabled", false);
+user_pref("widget.gtk.global-menu.wayland.enabled", false);
+user_pref("browser.startup.page", 0);
+user_pref("browser.newtabpage.enabled", false);
+user_pref("browser.startup.homepage", "about:blank");
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.window.width", 1024);
+user_pref("browser.window.height", 720);
+user_pref("browser.tabs.inTitlebar", 1);
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", false);
+// Firefox 160 shows a first-run Terms-of-Use / data-reporting window-modal
+// dialog.  Its subdialog content does not paint on the M1 Wayland compositor,
+// leaving only the 50% #window-modal-dialog::backdrop over the page.  These
+// are the same bypasses Firefox's own remote test harness uses; they keep the
+// window usable and do not alter page rendering.
+user_pref("termsofuse.bypassNotification", true);
+user_pref("termsofuse.acceptedVersion", 4);
+user_pref("termsofuse.acceptedDate", "1");
+user_pref("termsofuse.firstAcceptedDate", "1");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.dataSubmissionPolicyAcceptedVersion", 2);
+user_pref("datareporting.policy.dataSubmissionPolicyNotifiedTime", "1");
+
+// ---- audio-gate prefs ----
+// Audio-gate preferences, appended to the disposable profile's user.js by
+// tests/firefox/window_image.py when the image is built with audio.  They are
+// scoped to the audio image: the default window/profile keeps
+// media.cubeb.backend=null.
+user_pref("ferrum.window.audio", "m1");
+// Firefox 160 on Linux has a cubeb PulseAudio backend.  The previous value
+// ("null") came from the headless milestone, where audio was not exercised.
+user_pref("media.cubeb.backend", "pulse");
+// The gate has no input device, so the page's autoplay must not be blocked by
+// the user-gesture policy.  This changes no media decoder or output path.
+user_pref("media.autoplay.default", 0);
+user_pref("media.autoplay.blocking_policy", 0);
+user_pref("media.autoplay.block-webaudio", false);
+user_pref("media.autoplay.allow-muted", true);
+user_pref("media.volume_scale", "1.0");
+user_pref("media.hardware-video-decoding.enabled", false);
+// The content process reads the WAV and the PulseAudio cookie through the
+// broker.  The audio file, cookie and the staged libpulse tree are the only
+// additions.
+user_pref("security.sandbox.content.read_path_whitelist",
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html,/disk/window-audio.html,/disk/window-audio-headless.html,/disk/firefox-audio.wav,/disk/etc/pulse-cookie,/tmp/pulse/,/disk/lib/");
+user_pref("security.sandbox.content.write_path_whitelist",
+          "/tmp/fc-cache/,/tmp/cache/");
+
+// ---- extra prefs (FERRUM_FIREFOX_WINDOW_EXTRA_PREFS) ----
+// Diagnostic-only audio A/B: run cubeb in-process instead of AudioIPC.  This
+// isolates the audio-capture path from the AudioIPC socket handshake; it makes
+// no content-sandbox or e10s claim.
+user_pref("media.cubeb.sandbox", false);
+ferrum:/# spawn /disk/bin/pulseaudio --socket /tmp/pulse/native --cookie /disk/etc/pulse-cookie
+spawn: pid 3
+ferrum:/# PULSE-SERVER-READY path=/tmp/pulse/native version=20 hda=yes capture=no
+linux-spawn /disk/bin/moz-launch --ferrum-no-content-sandbox --ferrum-audio /disk/firefox/firefox-bin --headless --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default --screenshot /tmp/ff-audio-headless.png file:///disk/window-audio-headless.html?base=http://10.0.2.2:37521
+linux: build_stack enter argc=15 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffc8723bc0
+linux-spawn: pid 4 started (/disk/bin/moz-launch)
+ferrum:/# MOZ-LAUNCH-AUDIO server=unix:/tmp/pulse/native cookie=/disk/etc/pulse-cookie backend=pulse
+MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
+MOZ-LAUNCH-SANDBOX content=diagnostic-disabled e10s=enabled gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset MOZ_FORCE_DISABLE_E10S=unset
+linux: build_stack enter argc=12 envc=40 argv0_len=25
+linux: build_stack exit sp=0x7fffec5776c0
+*** You are running in headless mode.
+linux: build_stack enter argc=5 envc=47 argv0_len=21
+linux: build_stack exit sp=0x7ffffb5cc630
+ffs2: slow commit gen=88 seq=87 +meta=163 -freed=176 free=282728 ms=5767 n=1
+ffs2: slow commit gen=103 seq=102 +meta=166 -freed=177 free=282733 ms=5933 n=2
+ffs2: slow commit gen=104 seq=103 +meta=163 -freed=164 free=282734 ms=4626 n=3
+linux: build_stack enter argc=20 envc=58 argv0_len=25
+linux: build_stack exit sp=0x7fffc26cd380
+linux: build_stack enter argc=18 envc=58 argv0_len=25
+linux: build_stack exit sp=0x7fffe95be3a0
+Warning: unrecognized command line flag -width
+Warning: unrecognized command line flag -height
+[4] Sandbox: policy for /dev/urandom: 1 -> 3
+[4] Sandbox: policy for /dev/random: 1 -> 3
+[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3
+[4] Sandbox: policy for /proc/meminfo: 1 -> 3
+[4] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35
+[4] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3
+[4] Sandbox: policy for /usr/share/: 1 -> 35
+[4] Sandbox: policy for /usr/share: 1 -> 3
+[4] Sandbox: policy for /etc/: 1 -> 35
+[4] Sandbox: policy for /etc: 1 -> 3
+[4] Sandbox: policy for /: 1 -> 1
+[4] Sandbox: Adding paths from /etc/ld.so.conf to policy.
+[4] Sandbox: Parent path is /etc
+[4] Sandbox: policy for /proc/46/statm: 1 -> 3
+[4] Sandbox: policy for /proc/46/smaps: 1 -> 3
+[4] Sandbox: policy for /proc/46/smaps_rollup: 1 -> 3
+[4] Sandbox: policy for /disk/firefox/: 1 -> 35
+[4] Sandbox: policy for /disk/firefox: 1 -> 3
+  1) LOAD 4  // Architecture
+  2) if A == 0xc000003e; then JMP 4 else JMP 3
+  3) RET 0x3001f  // Trap #31
+  4) LOAD 0  // System call number
+  5) if A & 0x40000000; then JMP 6 else JMP 7
+  6) RET 0x3001e  // Trap #30
+  7) if A >= 0x89; then JMP 8 else JMP 82
+  8) if A >= 0x10f; then JMP 9 else JMP 45
+  9) if A >= 0x133; then JMP 10 else JMP 28
+ 10) if A >= 0x14c; then JMP 11 else JMP 20
+ 11) if A >= 0x1b4; then JMP 12 else JMP 16
+ 12) if A >= 0x1b8; then JMP 13 else JMP 15
+ 13) if A >= 0x1b9; then JMP 14 else JMP 60
+ 14) if A >= 0x1ba; then JMP 60 else JMP 77
+ 15) if A >= 0x1b7; then JMP 165 else JMP 60
+ 16) if A >= 0x14e; then JMP 17 else JMP 19
+ 17) if A >= 0x14f; then JMP 18 else JMP 77
+ 18) if A >= 0x1b3; then JMP 174 else JMP 60
+ 19) if A >= 0x14d; then JMP 60 else JMP 174
+ 20) if A >= 0x13e; then JMP 21 else JMP 25
+ 21) if A >= 0x140; then JMP 22 else JMP 24
+ 22) if A >= 0x144; then JMP 23 else JMP 60
+ 23) if A >= 0x145; then JMP 60 else JMP 77
+ 24) if A >= 0x13f; then JMP 166 else JMP 77
+ 25) if A >= 0x135; then JMP 26 else JMP 27
+ 26) if A >= 0x136; then JMP 60 else JMP 77
+ 27) if A >= 0x134; then JMP 60 else JMP 130
+ 28) if A >= 0x121; then JMP 29 else JMP 37
+ 29) if A >= 0x126; then JMP 30 else JMP 34
+ 30) if A >= 0x12c; then JMP 31 else JMP 33
+ 31) if A >= 0x12e; then JMP 32 else JMP 60
+ 32) if A >= 0x12f; then JMP 60 else JMP 175
+ 33) if A >= 0x12b; then JMP 130 else JMP 60
+ 34) if A >= 0x124; then JMP 35 else JMP 36
+ 35) if A >= 0x125; then JMP 77 else JMP 60
+ 36) if A >= 0x123; then JMP 77 else JMP 60
+ 37) if A >= 0x119; then JMP 38 else JMP 42
+ 38) if A >= 0x11d; then JMP 39 else JMP 41
+ 39) if A >= 0x11e; then JMP 40 else JMP 77
+ 40) if A >= 0x120; then JMP 77 else JMP 60
+ 41) if A >= 0x11a; then JMP 60 else JMP 77
+ 42) if A >= 0x111; then JMP 43 else JMP 44
+ 43) if A >= 0x112; then JMP 60 else JMP 77
+ 44) if A >= 0x110; then JMP 60 else JMP 77
+ 45) if A >= 0xdb; then JMP 46 else JMP 64
+ 46) if A >= 0x106; then JMP 47 else JMP 55
+ 47) if A >= 0x10a; then JMP 48 else JMP 52
+ 48) if A >= 0x10c; then JMP 49 else JMP 51
+ 49) if A >= 0x10d; then JMP 50 else JMP 188
+ 50) if A >= 0x10e; then JMP 60 else JMP 187
+ 51) if A >= 0x10b; then JMP 189 else JMP 106
+ 52) if A >= 0x108; then JMP 53 else JMP 54
+ 53) if A >= 0x109; then JMP 190 else JMP 191
+ 54) if A >= 0x107; then JMP 192 else JMP 193
+ 55) if A >= 0xea; then JMP 56 else JMP 61
+ 56) if A >= 0x101; then JMP 57 else JMP 59
+ 57) if A >= 0x102; then JMP 58 else JMP 195
+ 58) if A >= 0x103; then JMP 60 else JMP 194
+ 59) if A >= 0xeb; then JMP 60 else JMP 196
+ 60) JMP 603
+ 61) if A >= 0xe4; then JMP 62 else JMP 63
+ 62) if A >= 0xe7; then JMP 77 else JMP 203
+ 63) if A >= 0xdc; then JMP 317 else JMP 77
+ 64) if A >= 0xc8; then JMP 65 else JMP 73
+ 65) if A >= 0xcd; then JMP 66 else JMP 70
+ 66) if A >= 0xd6; then JMP 67 else JMP 69
+ 67) if A >= 0xd9; then JMP 68 else JMP 317
+ 68) if A >= 0xda; then JMP 317 else JMP 77
+ 69) if A >= 0xd5; then JMP 77 else JMP 317
+ 70) if A >= 0xcb; then JMP 71 else JMP 72
+ 71) if A >= 0xcc; then JMP 174 else JMP 317
+ 72) if A >= 0xc9; then JMP 77 else JMP 274
+ 73) if A >= 0x9d; then JMP 74 else JMP 79
+ 74) if A >= 0x9f; then JMP 75 else JMP 78
+ 75) if A >= 0xba; then JMP 76 else JMP 317
+ 76) if A >= 0xbb; then JMP 317 else JMP 77
+ 77) JMP 602
+ 78) if A >= 0x9e; then JMP 275 else JMP 282
+ 79) if A >= 0x8c; then JMP 80 else JMP 81
+ 80) if A >= 0x8e; then JMP 317 else JMP 318
+ 81) if A >= 0x8a; then JMP 317 else JMP 319
+ 82) if A >= 0x38; then JMP 83 else JMP 120
+ 83) if A >= 0x59; then JMP 84 else JMP 101
+ 84) if A >= 0x69; then JMP 85 else JMP 93
+ 85) if A >= 0x77; then JMP 86 else JMP 90
+ 86) if A >= 0x79; then JMP 87 else JMP 89
+ 87) if A >= 0x83; then JMP 88 else JMP 317
+ 88) if A >= 0x84; then JMP 317 else JMP 342
+ 89) if A >= 0x78; then JMP 342 else JMP 317
+ 90) if A >= 0x6d; then JMP 91 else JMP 92
+ 91) if A >= 0x76; then JMP 342 else JMP 317
+ 92) if A >= 0x6b; then JMP 342 else JMP 317
+ 93) if A >= 0x63; then JMP 94 else JMP 98
+ 94) if A >= 0x66; then JMP 95 else JMP 97
+ 95) if A >= 0x67; then JMP 96 else JMP 342
+ 96) if A >= 0x68; then JMP 342 else JMP 317
+ 97) if A >= 0x64; then JMP 317 else JMP 106
+ 98) if A >= 0x5b; then JMP 99 else JMP 100
+ 99) if A >= 0x60; then JMP 342 else JMP 317
+100) if A >= 0x5a; then JMP 320 else JMP 321
+101) if A >= 0x4f; then JMP 102 else JMP 111
+102) if A >= 0x54; then JMP 103 else JMP 108
+103) if A >= 0x56; then JMP 104 else JMP 107
+104) if A >= 0x57; then JMP 105 else JMP 323
+105) if A >= 0x58; then JMP 106 else JMP 322
+106) JMP 547
+107) if A >= 0x55; then JMP 317 else JMP 324
+108) if A >= 0x52; then JMP 109 else JMP 110
+109) if A >= 0x53; then JMP 325 else JMP 326
+110) if A >= 0x50; then JMP 317 else JMP 327
+111) if A >= 0x3f; then JMP 112 else JMP 116
+112) if A >= 0x48; then JMP 113 else JMP 115
+113) if A >= 0x49; then JMP 114 else JMP 328
+114) if A >= 0x4d; then JMP 342 else JMP 317
+115) if A >= 0x40; then JMP 317 else JMP 342
+116) if A >= 0x3c; then JMP 117 else JMP 118
+117) if A >= 0x3d; then JMP 317 else JMP 342
+118) if A >= 0x39; then JMP 317 else JMP 119
+119) JMP 441
+120) if A >= 0x18; then JMP 121 else JMP 142
+121) if A >= 0x28; then JMP 122 else JMP 133
+122) if A >= 0x30; then JMP 123 else JMP 128
+123) if A >= 0x33; then JMP 124 else JMP 127
+124) if A >= 0x35; then JMP 125 else JMP 342
+125) if A >= 0x36; then JMP 342 else JMP 126
+126) JMP 449
+127) if A >= 0x32; then JMP 317 else JMP 342
+128) if A >= 0x2c; then JMP 129 else JMP 132
+129) if A >= 0x2e; then JMP 131 else JMP 130
+130) JMP 490
+131) JMP 483
+132) if A >= 0x29; then JMP 342 else JMP 317
+133) if A >= 0x20; then JMP 134 else JMP 138
+134) if A >= 0x23; then JMP 135 else JMP 137
+135) if A >= 0x24; then JMP 136 else JMP 342
+136) if A >= 0x27; then JMP 342 else JMP 317
+137) if A >= 0x21; then JMP 317 else JMP 342
+138) if A >= 0x1c; then JMP 139 else JMP 141
+139) if A >= 0x1d; then JMP 317 else JMP 140
+140) JMP 497
+141) if A >= 0x19; then JMP 317 else JMP 342
+142) if A >= 0xc; then JMP 143 else JMP 153
+143) if A >= 0x12; then JMP 144 else JMP 149
+144) if A >= 0x15; then JMP 145 else JMP 148
+145) if A >= 0x16; then JMP 147 else JMP 146
+146) JMP 548
+147) if A >= 0x17; then JMP 317 else JMP 342
+148) if A >= 0x13; then JMP 342 else JMP 317
+149) if A >= 0x10; then JMP 150 else JMP 152
+150) if A >= 0x11; then JMP 342 else JMP 151
+151) JMP 549
+152) if A >= 0xd; then JMP 342 else JMP 317
+153) if A >= 0x5; then JMP 154 else JMP 160
+154) if A >= 0x7; then JMP 155 else JMP 158
+155) if A >= 0x9; then JMP 156 else JMP 342
+156) if A >= 0xa; then JMP 342 else JMP 157
+157) JMP 590
+158) if A >= 0x6; then JMP 159 else JMP 342
+159) JMP 599
+160) if A >= 0x3; then JMP 161 else JMP 163
+161) if A >= 0x4; then JMP 162 else JMP 342
+162) JMP 600
+163) if A >= 0x2; then JMP 164 else JMP 342
+164) JMP 601
+165) RET 0x3001d  // Trap #29
+166) LOAD 28  // Argument 1 (MSB)
+167) if A == 0x0; then JMP 172 else JMP 168
+168) if A == 0xffffffff; then JMP 169 else JMP 171
+169) LOAD 24  // Argument 1 (LSB)
+170) if A & 0x80000000; then JMP 172 else JMP 171
+171) JMP 478
+172) LOAD 24  // Argument 1 (LSB)
+173) if A & 0xfc000004; then JMP 174 else JMP 342
+174) JMP 598
+175) LOAD 20  // Argument 0 (MSB)
+176) if A == 0x0; then JMP 181 else JMP 177
+177) if A == 0xffffffff; then JMP 178 else JMP 180
+178) LOAD 16  // Argument 0 (LSB)
+179) if A & 0x80000000; then JMP 181 else JMP 180
+180) JMP 454
+181) LOAD 16  // Argument 0 (LSB)
+182) if A == 0x0; then JMP 183 else JMP 317
+183) LOAD 36  // Argument 2 (MSB)
+184) if A == 0x0; then JMP 185 else JMP 317
+185) LOAD 32  // Argument 2 (LSB)
+186) JMP 316
+187) RET 0x3001c  // Trap #28
+188) RET 0x3001b  // Trap #27
+189) RET 0x3001a  // Trap #26
+190) RET 0x30019  // Trap #25
+191) RET 0x30018  // Trap #24
+192) RET 0x30017  // Trap #23
+193) RET 0x30016  // Trap #22
+194) RET 0x30015  // Trap #21
+195) RET 0x30014  // Trap #20
+196) LOAD 20  // Argument 0 (MSB)
+197) if A == 0x0; then JMP 201 else JMP 198
+198) if A == 0xffffffff; then JMP 199 else JMP 454
+199) LOAD 16  // Argument 0 (LSB)
+200) if A & 0x80000000; then JMP 201 else JMP 454
+201) LOAD 16  // Argument 0 (LSB)
+202) if A == 0x2e; then JMP 342 else JMP 317
+203) LOAD 20  // Argument 0 (MSB)
+204) if A == 0x0; then JMP 208 else JMP 205
+205) if A == 0xffffffff; then JMP 206 else JMP 454
+206) LOAD 16  // Argument 0 (LSB)
+207) if A & 0x80000000; then JMP 208 else JMP 454
+208) LOAD 16  // Argument 0 (LSB)
+209) if A == 0x1; then JMP 342 else JMP 210
+210) LOAD 20  // Argument 0 (MSB)
+211) if A == 0x0; then JMP 215 else JMP 212
+212) if A == 0xffffffff; then JMP 213 else JMP 454
+213) LOAD 16  // Argument 0 (LSB)
+214) if A & 0x80000000; then JMP 215 else JMP 454
+215) LOAD 16  // Argument 0 (LSB)
+216) if A == 0x6; then JMP 342 else JMP 217
+217) LOAD 20  // Argument 0 (MSB)
+218) if A == 0x0; then JMP 222 else JMP 219
+219) if A == 0xffffffff; then JMP 220 else JMP 454
+220) LOAD 16  // Argument 0 (LSB)
+221) if A & 0x80000000; then JMP 222 else JMP 454
+222) LOAD 16  // Argument 0 (LSB)
+223) if A == 0x4; then JMP 342 else JMP 224
+224) LOAD 20  // Argument 0 (MSB)
+225) if A == 0x0; then JMP 229 else JMP 226
+226) if A == 0xffffffff; then JMP 227 else JMP 454
+227) LOAD 16  // Argument 0 (LSB)
+228) if A & 0x80000000; then JMP 229 else JMP 454
+229) LOAD 16  // Argument 0 (LSB)
+230) if A == 0x2; then JMP 342 else JMP 231
+231) LOAD 20  // Argument 0 (MSB)
+232) if A == 0x0; then JMP 236 else JMP 233
+233) if A == 0xffffffff; then JMP 234 else JMP 454
+234) LOAD 16  // Argument 0 (LSB)
+235) if A & 0x80000000; then JMP 236 else JMP 454
+236) LOAD 16  // Argument 0 (LSB)
+237) if A == 0x0; then JMP 342 else JMP 238
+238) LOAD 20  // Argument 0 (MSB)
+239) if A == 0x0; then JMP 243 else JMP 240
+240) if A == 0xffffffff; then JMP 241 else JMP 454
+241) LOAD 16  // Argument 0 (LSB)
+242) if A & 0x80000000; then JMP 243 else JMP 454
+243) LOAD 16  // Argument 0 (LSB)
+244) if A == 0x5; then JMP 342 else JMP 245
+245) LOAD 20  // Argument 0 (MSB)
+246) if A == 0x0; then JMP 250 else JMP 247
+247) if A == 0xffffffff; then JMP 248 else JMP 454
+248) LOAD 16  // Argument 0 (LSB)
+249) if A & 0x80000000; then JMP 250 else JMP 454
+250) LOAD 16  // Argument 0 (LSB)
+251) if A == 0x3; then JMP 342 else JMP 252
+252) LOAD 20  // Argument 0 (MSB)
+253) if A == 0x0; then JMP 257 else JMP 254
+254) if A == 0xffffffff; then JMP 255 else JMP 454
+255) LOAD 16  // Argument 0 (LSB)
+256) if A & 0x80000000; then JMP 257 else JMP 454
+257) LOAD 16  // Argument 0 (LSB)
+258) if A == 0xfffffe8a; then JMP 342 else JMP 259
+259) LOAD 20  // Argument 0 (MSB)
+260) if A == 0x0; then JMP 264 else JMP 261
+261) if A == 0xffffffff; then JMP 262 else JMP 454
+262) LOAD 16  // Argument 0 (LSB)
+263) if A & 0x80000000; then JMP 264 else JMP 454
+264) LOAD 16  // Argument 0 (LSB)
+265) A := A & 0x7
+266) if A == 0x6; then JMP 342 else JMP 267
+267) LOAD 20  // Argument 0 (MSB)
+268) if A == 0x0; then JMP 272 else JMP 269
+269) if A == 0xffffffff; then JMP 270 else JMP 454
+270) LOAD 16  // Argument 0 (LSB)
+271) if A & 0x80000000; then JMP 272 else JMP 454
+272) LOAD 16  // Argument 0 (LSB)
+273) if A == 0x7; then JMP 342 else JMP 317
+274) RET 0x30013  // Trap #19
+275) LOAD 20  // Argument 0 (MSB)
+276) if A == 0x0; then JMP 280 else JMP 277
+277) if A == 0xffffffff; then JMP 278 else JMP 454
+278) LOAD 16  // Argument 0 (LSB)
+279) if A & 0x80000000; then JMP 280 else JMP 454
+280) LOAD 16  // Argument 0 (LSB)
+281) if A == 0x1001; then JMP 342 else JMP 317
+282) LOAD 20  // Argument 0 (MSB)
+283) if A == 0x0; then JMP 287 else JMP 284
+284) if A == 0xffffffff; then JMP 285 else JMP 454
+285) LOAD 16  // Argument 0 (LSB)
+286) if A & 0x80000000; then JMP 287 else JMP 454
+287) LOAD 16  // Argument 0 (LSB)
+288) if A == 0x53564d41; then JMP 310 else JMP 289
+289) LOAD 20  // Argument 0 (MSB)
+290) if A == 0x0; then JMP 294 else JMP 291
+291) if A == 0xffffffff; then JMP 292 else JMP 454
+292) LOAD 16  // Argument 0 (LSB)
+293) if A & 0x80000000; then JMP 294 else JMP 454
+294) LOAD 16  // Argument 0 (LSB)
+295) if A == 0xf; then JMP 342 else JMP 296
+296) LOAD 20  // Argument 0 (MSB)
+297) if A == 0x0; then JMP 301 else JMP 298
+298) if A == 0xffffffff; then JMP 299 else JMP 454
+299) LOAD 16  // Argument 0 (LSB)
+300) if A & 0x80000000; then JMP 301 else JMP 454
+301) LOAD 16  // Argument 0 (LSB)
+302) if A == 0x4; then JMP 342 else JMP 303
+303) LOAD 20  // Argument 0 (MSB)
+304) if A == 0x0; then JMP 308 else JMP 305
+305) if A == 0xffffffff; then JMP 306 else JMP 454
+306) LOAD 16  // Argument 0 (LSB)
+307) if A & 0x80000000; then JMP 308 else JMP 454
+308) LOAD 16  // Argument 0 (LSB)
+309) if A == 0x59616d61; then JMP 342 else JMP 317
+310) LOAD 28  // Argument 1 (MSB)
+311) if A == 0x0; then JMP 315 else JMP 312
+312) if A == 0xffffffff; then JMP 313 else JMP 478
+313) LOAD 24  // Argument 1 (LSB)
+314) if A & 0x80000000; then JMP 315 else JMP 478
+315) LOAD 24  // Argument 1 (LSB)
+316) if A == 0x0; then JMP 342 else JMP 317
+317) JMP 603
+318) RET 0x5000d  // errno = 13
+319) RET 0x30012  // Trap #18
+320) RET 0x30011  // Trap #17
+321) RET 0x30010  // Trap #16
+322) RET 0x3000f  // Trap #15
+323) RET 0x3000e  // Trap #14
+324) RET 0x3000d  // Trap #13
+325) RET 0x3000c  // Trap #12
+326) RET 0x3000b  // Trap #11
+327) RET 0x50002  // errno = 2
+328) LOAD 28  // Argument 1 (MSB)
+329) if A == 0x0; then JMP 333 else JMP 330
+330) if A == 0xffffffff; then JMP 331 else JMP 478
+331) LOAD 24  // Argument 1 (LSB)
+332) if A & 0x80000000; then JMP 333 else JMP 478
+333) LOAD 24  // Argument 1 (LSB)
+334) if A == 0x406; then JMP 342 else JMP 335
+335) LOAD 28  // Argument 1 (MSB)
+336) if A == 0x0; then JMP 340 else JMP 337
+337) if A == 0xffffffff; then JMP 338 else JMP 478
+338) LOAD 24  // Argument 1 (LSB)
+339) if A & 0x80000000; then JMP 340 else JMP 478
+340) LOAD 24  // Argument 1 (LSB)
+341) if A == 0x6; then JMP 342 else JMP 343
+342) JMP 602
+343) LOAD 28  // Argument 1 (MSB)
+344) if A == 0x0; then JMP 348 else JMP 345
+345) if A == 0xffffffff; then JMP 346 else JMP 478
+346) LOAD 24  // Argument 1 (LSB)
+347) if A & 0x80000000; then JMP 348 else JMP 478
+348) LOAD 24  // Argument 1 (LSB)
+349) if A == 0x6; then JMP 602 else JMP 350
+350) LOAD 28  // Argument 1 (MSB)
+351) if A == 0x0; then JMP 355 else JMP 352
+352) if A == 0xffffffff; then JMP 353 else JMP 478
+353) LOAD 24  // Argument 1 (LSB)
+354) if A & 0x80000000; then JMP 355 else JMP 478
+355) LOAD 24  // Argument 1 (LSB)
+356) if A == 0x7; then JMP 602 else JMP 357
+357) LOAD 28  // Argument 1 (MSB)
+358) if A == 0x0; then JMP 362 else JMP 359
+359) if A == 0xffffffff; then JMP 360 else JMP 478
+360) LOAD 24  // Argument 1 (LSB)
+361) if A & 0x80000000; then JMP 362 else JMP 478
+362) LOAD 24  // Argument 1 (LSB)
+363) if A == 0x7; then JMP 602 else JMP 364
+364) LOAD 28  // Argument 1 (MSB)
+365) if A == 0x0; then JMP 369 else JMP 366
+366) if A == 0xffffffff; then JMP 367 else JMP 478
+367) LOAD 24  // Argument 1 (LSB)
+368) if A & 0x80000000; then JMP 369 else JMP 478
+369) LOAD 24  // Argument 1 (LSB)
+370) if A == 0x1; then JMP 602 else JMP 371
+371) LOAD 28  // Argument 1 (MSB)
+372) if A == 0x0; then JMP 376 else JMP 373
+373) if A == 0xffffffff; then JMP 374 else JMP 478
+374) LOAD 24  // Argument 1 (LSB)
+375) if A & 0x80000000; then JMP 376 else JMP 478
+376) LOAD 24  // Argument 1 (LSB)
+377) if A == 0x2; then JMP 434 else JMP 378
+378) LOAD 28  // Argument 1 (MSB)
+379) if A == 0x0; then JMP 383 else JMP 380
+380) if A == 0xffffffff; then JMP 381 else JMP 478
+381) LOAD 24  // Argument 1 (LSB)
+382) if A & 0x80000000; then JMP 383 else JMP 478
+383) LOAD 24  // Argument 1 (LSB)
+384) if A == 0x3; then JMP 602 else JMP 385
+385) LOAD 28  // Argument 1 (MSB)
+386) if A == 0x0; then JMP 390 else JMP 387
+387) if A == 0xffffffff; then JMP 388 else JMP 478
+388) LOAD 24  // Argument 1 (LSB)
+389) if A & 0x80000000; then JMP 390 else JMP 478
+390) LOAD 24  // Argument 1 (LSB)
+391) if A == 0x4; then JMP 427 else JMP 392
+392) LOAD 28  // Argument 1 (MSB)
+393) if A == 0x0; then JMP 397 else JMP 394
+394) if A == 0xffffffff; then JMP 395 else JMP 478
+395) LOAD 24  // Argument 1 (LSB)
+396) if A & 0x80000000; then JMP 397 else JMP 478
+397) LOAD 24  // Argument 1 (LSB)
+398) if A == 0x406; then JMP 602 else JMP 399
+399) LOAD 28  // Argument 1 (MSB)
+400) if A == 0x0; then JMP 404 else JMP 401
+401) if A == 0xffffffff; then JMP 402 else JMP 478
+402) LOAD 24  // Argument 1 (LSB)
+403) if A & 0x80000000; then JMP 404 else JMP 478
+404) LOAD 24  // Argument 1 (LSB)
+405) if A == 0x403; then JMP 602 else JMP 406
+406) LOAD 28  // Argument 1 (MSB)
+407) if A == 0x0; then JMP 411 else JMP 408
+408) if A == 0xffffffff; then JMP 409 else JMP 478
+409) LOAD 24  // Argument 1 (LSB)
+410) if A & 0x80000000; then JMP 411 else JMP 478
+411) LOAD 24  // Argument 1 (LSB)
+412) if A == 0x40a; then JMP 602 else JMP 413
+413) LOAD 28  // Argument 1 (MSB)
+414) if A == 0x0; then JMP 418 else JMP 415
+415) if A == 0xffffffff; then JMP 416 else JMP 478
+416) LOAD 24  // Argument 1 (LSB)
+417) if A & 0x80000000; then JMP 418 else JMP 478
+418) LOAD 24  // Argument 1 (LSB)
+419) if A == 0x409; then JMP 420 else JMP 603
+420) LOAD 36  // Argument 2 (MSB)
+421) if A == 0x0; then JMP 425 else JMP 422
+422) if A == 0xffffffff; then JMP 423 else JMP 544
+423) LOAD 32  // Argument 2 (LSB)
+424) if A & 0x80000000; then JMP 425 else JMP 544
+425) LOAD 32  // Argument 2 (LSB)
+426) if A & 0xfffffff9; then JMP 603 else JMP 602
+427) LOAD 36  // Argument 2 (MSB)
+428) if A == 0x0; then JMP 432 else JMP 429
+429) if A == 0xffffffff; then JMP 430 else JMP 544
+430) LOAD 32  // Argument 2 (LSB)
+431) if A & 0x80000000; then JMP 432 else JMP 544
+432) LOAD 32  // Argument 2 (LSB)
+433) if A & 0xfbf773fc; then JMP 603 else JMP 602
+434) LOAD 36  // Argument 2 (MSB)
+435) if A == 0x0; then JMP 439 else JMP 436
+436) if A == 0xffffffff; then JMP 437 else JMP 544
+437) LOAD 32  // Argument 2 (LSB)
+438) if A & 0x80000000; then JMP 439 else JMP 544
+439) LOAD 32  // Argument 2 (LSB)
+440) if A & 0xfffffffe; then JMP 603 else JMP 602
+441) LOAD 20  // Argument 0 (MSB)
+442) if A == 0x0; then JMP 446 else JMP 443
+443) if A == 0xffffffff; then JMP 444 else JMP 454
+444) LOAD 16  // Argument 0 (LSB)
+445) if A & 0x80000000; then JMP 446 else JMP 454
+446) LOAD 16  // Argument 0 (LSB)
+447) A := A & 0xffbfffff
+448) if A == 0x3d0f00; then JMP 602 else JMP 603
+449) LOAD 20  // Argument 0 (MSB)
+450) if A == 0x0; then JMP 455 else JMP 451
+451) if A == 0xffffffff; then JMP 452 else JMP 454
+452) LOAD 16  // Argument 0 (LSB)
+453) if A & 0x80000000; then JMP 455 else JMP 454
+454) RET 0x3000a  // Trap #10
+455) LOAD 16  // Argument 0 (LSB)
+456) if A == 0x1; then JMP 457 else JMP 603
+457) LOAD 28  // Argument 1 (MSB)
+458) if A == 0x0; then JMP 462 else JMP 459
+459) if A == 0xffffffff; then JMP 460 else JMP 478
+460) LOAD 24  // Argument 1 (LSB)
+461) if A & 0x80000000; then JMP 462 else JMP 478
+462) LOAD 24  // Argument 1 (LSB)
+463) A := A & 0xfff7f7ff
+464) if A == 0x1; then JMP 602 else JMP 465
+465) LOAD 28  // Argument 1 (MSB)
+466) if A == 0x0; then JMP 470 else JMP 467
+467) if A == 0xffffffff; then JMP 468 else JMP 478
+468) LOAD 24  // Argument 1 (LSB)
+469) if A & 0x80000000; then JMP 470 else JMP 478
+470) LOAD 24  // Argument 1 (LSB)
+471) A := A & 0xfff7f7ff
+472) if A == 0x5; then JMP 602 else JMP 473
+473) LOAD 28  // Argument 1 (MSB)
+474) if A == 0x0; then JMP 479 else JMP 475
+475) if A == 0xffffffff; then JMP 476 else JMP 478
+476) LOAD 24  // Argument 1 (LSB)
+477) if A & 0x80000000; then JMP 479 else JMP 478
+478) RET 0x30009  // Trap #9
+479) LOAD 24  // Argument 1 (LSB)
+480) A := A & 0xfff7f7ff
+481) if A == 0x2; then JMP 482 else JMP 603
+482) RET 0x30008  // Trap #8
+483) LOAD 36  // Argument 2 (MSB)
+484) if A == 0x0; then JMP 488 else JMP 485
+485) if A == 0xffffffff; then JMP 486 else JMP 544
+486) LOAD 32  // Argument 2 (LSB)
+487) if A & 0x80000000; then JMP 488 else JMP 544
+488) LOAD 32  // Argument 2 (LSB)
+489) JMP 496
+490) LOAD 44  // Argument 3 (MSB)
+491) if A == 0x0; then JMP 495 else JMP 492
+492) if A == 0xffffffff; then JMP 493 else JMP 595
+493) LOAD 40  // Argument 3 (LSB)
+494) if A & 0x80000000; then JMP 495 else JMP 595
+495) LOAD 40  // Argument 3 (LSB)
+496) if A & 0x1; then JMP 603 else JMP 602
+497) LOAD 36  // Argument 2 (MSB)
+498) if A == 0x0; then JMP 502 else JMP 499
+499) if A == 0xffffffff; then JMP 500 else JMP 544
+500) LOAD 32  // Argument 2 (LSB)
+501) if A & 0x80000000; then JMP 502 else JMP 544
+502) LOAD 32  // Argument 2 (LSB)
+503) if A == 0x4; then JMP 602 else JMP 504
+504) LOAD 36  // Argument 2 (MSB)
+505) if A == 0x0; then JMP 509 else JMP 506
+506) if A == 0xffffffff; then JMP 507 else JMP 544
+507) LOAD 32  // Argument 2 (LSB)
+508) if A & 0x80000000; then JMP 509 else JMP 544
+509) LOAD 32  // Argument 2 (LSB)
+510) if A == 0x8; then JMP 602 else JMP 511
+511) LOAD 36  // Argument 2 (MSB)
+512) if A == 0x0; then JMP 516 else JMP 513
+513) if A == 0xffffffff; then JMP 514 else JMP 544
+514) LOAD 32  // Argument 2 (LSB)
+515) if A & 0x80000000; then JMP 516 else JMP 544
+516) LOAD 32  // Argument 2 (LSB)
+517) if A == 0x66; then JMP 602 else JMP 518
+518) LOAD 36  // Argument 2 (MSB)
+519) if A == 0x0; then JMP 523 else JMP 520
+520) if A == 0xffffffff; then JMP 521 else JMP 544
+521) LOAD 32  // Argument 2 (LSB)
+522) if A & 0x80000000; then JMP 523 else JMP 544
+523) LOAD 32  // Argument 2 (LSB)
+524) if A == 0x67; then JMP 602 else JMP 525
+525) LOAD 36  // Argument 2 (MSB)
+526) if A == 0x0; then JMP 530 else JMP 527
+527) if A == 0xffffffff; then JMP 528 else JMP 544
+528) LOAD 32  // Argument 2 (LSB)
+529) if A & 0x80000000; then JMP 530 else JMP 544
+530) LOAD 32  // Argument 2 (LSB)
+531) if A == 0xe; then JMP 602 else JMP 532
+532) LOAD 36  // Argument 2 (MSB)
+533) if A == 0x0; then JMP 537 else JMP 534
+534) if A == 0xffffffff; then JMP 535 else JMP 544
+535) LOAD 32  // Argument 2 (LSB)
+536) if A & 0x80000000; then JMP 537 else JMP 544
+537) LOAD 32  // Argument 2 (LSB)
+538) if A == 0xf; then JMP 602 else JMP 539
+539) LOAD 36  // Argument 2 (MSB)
+540) if A == 0x0; then JMP 545 else JMP 541
+541) if A == 0xffffffff; then JMP 542 else JMP 544
+542) LOAD 32  // Argument 2 (LSB)
+543) if A & 0x80000000; then JMP 545 else JMP 544
+544) RET 0x30007  // Trap #7
+545) LOAD 32  // Argument 2 (LSB)
+546) if A == 0xc; then JMP 547 else JMP 603
+547) RET 0x50001  // errno = 1
+548) RET 0x30006  // Trap #6
+549) LOAD 28  // Argument 1 (MSB)
+550) if A == 0x0; then JMP 551 else JMP 553
+551) LOAD 24  // Argument 1 (LSB)
+552) if A == 0x5451; then JMP 602 else JMP 553
+553) LOAD 28  // Argument 1 (MSB)
+554) if A == 0x0; then JMP 555 else JMP 557
+555) LOAD 24  // Argument 1 (LSB)
+556) if A == 0x5421; then JMP 602 else JMP 557
+557) LOAD 28  // Argument 1 (MSB)
+558) if A == 0x0; then JMP 559 else JMP 561
+559) LOAD 24  // Argument 1 (LSB)
+560) if A == 0x541b; then JMP 602 else JMP 561
+561) LOAD 28  // Argument 1 (MSB)
+562) if A == 0x0; then JMP 563 else JMP 565
+563) LOAD 24  // Argument 1 (LSB)
+564) if A == 0x8910; then JMP 602 else JMP 565
+565) LOAD 28  // Argument 1 (MSB)
+566) if A == 0x0; then JMP 567 else JMP 569
+567) LOAD 24  // Argument 1 (LSB)
+568) if A == 0x8913; then JMP 602 else JMP 569
+569) LOAD 28  // Argument 1 (MSB)
+570) if A == 0x0; then JMP 571 else JMP 573
+571) LOAD 24  // Argument 1 (LSB)
+572) if A == 0x8946; then JMP 602 else JMP 573
+573) LOAD 28  // Argument 1 (MSB)
+574) if A == 0x0; then JMP 575 else JMP 577
+575) LOAD 24  // Argument 1 (LSB)
+576) if A == 0x8b21; then JMP 602 else JMP 577
+577) LOAD 28  // Argument 1 (MSB)
+578) if A == 0x0; then JMP 579 else JMP 581
+579) LOAD 24  // Argument 1 (LSB)
+580) if A == 0x5401; then JMP 589 else JMP 581
+581) LOAD 28  // Argument 1 (MSB)
+582) if A == 0x0; then JMP 583 else JMP 585
+583) LOAD 24  // Argument 1 (LSB)
+584) if A == 0x5413; then JMP 589 else JMP 585
+585) LOAD 28  // Argument 1 (MSB)
+586) if A == 0x0; then JMP 587 else JMP 603
+587) LOAD 24  // Argument 1 (LSB)
+588) if A == 0x802c542a; then JMP 589 else JMP 603
+589) RET 0x50019  // errno = 25
+590) LOAD 44  // Argument 3 (MSB)
+591) if A == 0x0; then JMP 596 else JMP 592
+592) if A == 0xffffffff; then JMP 593 else JMP 595
+593) LOAD 40  // Argument 3 (LSB)
+594) if A & 0x80000000; then JMP 596 else JMP 595
+595) RET 0x30005  // Trap #5
+596) LOAD 40  // Argument 3 (LSB)
+597) if A & 0xfc040000; then JMP 598 else JMP 602
+598) RET 0x50026  // errno = 38
+599) RET 0x30004  // Trap #4
+600) RET 0x30003  // Trap #3
+601) RET 0x30002  // Trap #2
+602) RET 0x7fff0000  // Allowed
+603) RET 0x30001  // Trap #1
+[46] Sandbox: using seccomp tsync
+[4] Sandbox: policy for /dev/urandom: 1 -> 3
+[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3
+[4] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35
+[4] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3
+[4] Sandbox: policy for /sys/devices/system/node/: 1 -> 35
+[4] Sandbox: policy for /sys/devices/system/node: 1 -> 3
+[4] Sandbox: policy for /proc/70/statm: 1 -> 3
+[4] Sandbox: policy for /proc/70/smaps: 1 -> 3
+[4] Sandbox: policy for /proc/70/smaps_rollup: 1 -> 3
+[4] Sandbox: policy for /disk/firefox/: 1 -> 35
+[4] Sandbox: policy for /disk/firefox: 1 -> 3
+[4] Sandbox: policy for /dev/dri/: 1 -> 39
+[4] Sandbox: policy for /dev/dri: 1 -> 7
+[4] Sandbox: policy for /sys/devices/virtual/drm/renderD128/dev: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/renderD128/device: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/renderD128/uevent: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/renderD128: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual: 1 -> 3
+[4] Sandbox: policy for /sys/devices: 1 -> 3
+[4] Sandbox: policy for /sys: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:128/device/subsystem: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:128/device: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:128: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char: 1 -> 3
+[4] Sandbox: policy for /sys/dev: 1 -> 3
+[4] Sandbox: policy for /sys: 3 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/card0/card0-Virtual-1: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/card0/dev: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/card0/device: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/card0/uevent: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm/card0: 1 -> 3
+[4] Sandbox: policy for /sys/devices/virtual/drm: 3 -> 3
+[4] Sandbox: policy for /sys/devices/virtual: 3 -> 3
+[4] Sandbox: policy for /sys/devices: 3 -> 3
+[4] Sandbox: policy for /sys: 3 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/class: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/device: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/drm: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/irq: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/revision: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/subsystem: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/subsystem_device: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/subsystem_vendor: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/uevent: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0/vendor: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00/0000:00:02.0: 1 -> 3
+[4] Sandbox: policy for /sys/devices/pci0000:00: 1 -> 3
+[4] Sandbox: policy for /sys/devices: 3 -> 3
+[4] Sandbox: policy for /sys: 3 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:0/device/subsystem: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:0/device: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char/226:0: 1 -> 3
+[4] Sandbox: policy for /sys/dev/char: 3 -> 3
+[4] Sandbox: policy for /sys/dev: 3 -> 3
+[4] Sandbox: policy for /sys: 3 -> 3
+[4] Sandbox: policy for /etc/: 1 -> 35
+[4] Sandbox: policy for /etc: 1 -> 3
+[4] Sandbox: policy for /usr/share/: 1 -> 35
+[4] Sandbox: policy for /usr/share: 1 -> 3
+[4] Sandbox: policy for /disk/firefox/: 35 -> 35
+[4] Sandbox: policy for /disk/firefox: 3 -> 3
+[4] Sandbox: policy for /disk/lib/: 1 -> 35
+[4] Sandbox: policy for /disk/lib: 1 -> 3
+[4] Sandbox: policy for /disk/lib64/: 1 -> 35
+[4] Sandbox: policy for /disk/lib64: 1 -> 3
+console.error: services.settings: 
+  Remote Settings startup changesets bundle could not be extracted (TypeError: NetworkError: Network request failed)
+console.error: services.settings: 
+  Message: TypeError: NetworkError: Network request failed
+  Stack:
+    fetch/</request.onerror@resource://services-settings/Utils.sys.mjs:270:26
+
+console.error: services.settings: 
+  Message: TypeError: NetworkError: Network request failed
+  Stack:
+    fetch/</request.onerror@resource://services-settings/Utils.sys.mjs:270:26
+
+console.error: services.settings: 
+  Message: TypeError: NetworkError: Network request failed
+  Stack:
+    fetch/</request.onerror@resource://services-settings/Utils.sys.mjs:270:26
+
+  1) LOAD 4  // Architecture
+  2) if A == 0xc000003e; then JMP 4 else JMP 3
+  3) RET 0x30023  // Trap #35
+  4) LOAD 0  // System call number
+  5) if A & 0x40000000; then JMP 6 else JMP 7
+  6) RET 0x30022  // Trap #34
+  7) if A >= 0x86; then JMP 8 else JMP 89
+  8) if A >= 0x10b; then JMP 9 else JMP 48
+  9) if A >= 0x136; then JMP 10 else JMP 29
+ 10) if A >= 0x14c; then JMP 11 else JMP 20
+ 11) if A >= 0x1b4; then JMP 12 else JMP 16
+ 12) if A >= 0x1b8; then JMP 13 else JMP 15
+ 13) if A >= 0x1b9; then JMP 14 else JMP 117
+ 14) if A >= 0x1ba; then JMP 117 else JMP 149
+ 15) if A >= 0x1b7; then JMP 193 else JMP 117
+ 16) if A >= 0x14e; then JMP 17 else JMP 19
+ 17) if A >= 0x14f; then JMP 18 else JMP 149
+ 18) if A >= 0x1b3; then JMP 201 else JMP 117
+ 19) if A >= 0x14d; then JMP 117 else JMP 201
+ 20) if A >= 0x13e; then JMP 21 else JMP 25
+ 21) if A >= 0x140; then JMP 22 else JMP 24
+ 22) if A >= 0x144; then JMP 23 else JMP 117
+ 23) if A >= 0x145; then JMP 117 else JMP 149
+ 24) if A >= 0x13f; then JMP 194 else JMP 149
+ 25) if A >= 0x139; then JMP 26 else JMP 28
+ 26) if A >= 0x13a; then JMP 27 else JMP 117
+ 27) if A >= 0x13c; then JMP 117 else JMP 84
+ 28) if A >= 0x138; then JMP 202 else JMP 117
+ 29) if A >= 0x11b; then JMP 30 else JMP 39
+ 30) if A >= 0x122; then JMP 31 else JMP 35
+ 31) if A >= 0x12e; then JMP 32 else JMP 34
+ 32) if A >= 0x12f; then JMP 33 else JMP 223
+ 33) if A >= 0x135; then JMP 149 else JMP 117
+ 34) if A >= 0x126; then JMP 117 else JMP 149
+ 35) if A >= 0x11d; then JMP 36 else JMP 38
+ 36) if A >= 0x120; then JMP 37 else JMP 149
+ 37) if A >= 0x121; then JMP 117 else JMP 148
+ 38) if A >= 0x11c; then JMP 117 else JMP 149
+ 39) if A >= 0x110; then JMP 40 else JMP 44
+ 40) if A >= 0x112; then JMP 41 else JMP 43
+ 41) if A >= 0x119; then JMP 42 else JMP 117
+ 42) if A >= 0x11a; then JMP 117 else JMP 149
+ 43) if A >= 0x111; then JMP 149 else JMP 117
+ 44) if A >= 0x10d; then JMP 45 else JMP 47
+ 45) if A >= 0x10e; then JMP 46 else JMP 234
+ 46) if A >= 0x10f; then JMP 149 else JMP 117
+ 47) if A >= 0x10c; then JMP 235 else JMP 236
+ 48) if A >= 0xd9; then JMP 49 else JMP 68
+ 49) if A >= 0xf0; then JMP 50 else JMP 59
+ 50) if A >= 0x106; then JMP 51 else JMP 55
+ 51) if A >= 0x108; then JMP 52 else JMP 54
+ 52) if A >= 0x109; then JMP 53 else JMP 238
+ 53) if A >= 0x10a; then JMP 111 else JMP 237
+ 54) if A >= 0x107; then JMP 239 else JMP 240
+ 55) if A >= 0x102; then JMP 56 else JMP 58
+ 56) if A >= 0x103; then JMP 57 else JMP 241
+ 57) if A >= 0x104; then JMP 117 else JMP 111
+ 58) if A >= 0x101; then JMP 242 else JMP 117
+ 59) if A >= 0xe7; then JMP 60 else JMP 64
+ 60) if A >= 0xeb; then JMP 61 else JMP 63
+ 61) if A >= 0xee; then JMP 62 else JMP 117
+ 62) if A >= 0xef; then JMP 149 else JMP 201
+ 63) if A >= 0xea; then JMP 243 else JMP 149
+ 64) if A >= 0xdb; then JMP 65 else JMP 67
+ 65) if A >= 0xdd; then JMP 66 else JMP 149
+ 66) if A >= 0xe4; then JMP 250 else JMP 117
+ 67) if A >= 0xda; then JMP 117 else JMP 149
+ 68) if A >= 0x9e; then JMP 69 else JMP 78
+ 69) if A >= 0xc9; then JMP 70 else JMP 74
+ 70) if A >= 0xcd; then JMP 71 else JMP 73
+ 71) if A >= 0xd5; then JMP 72 else JMP 117
+ 72) if A >= 0xd6; then JMP 117 else JMP 149
+ 73) if A >= 0xcb; then JMP 84 else JMP 149
+ 74) if A >= 0xba; then JMP 75 else JMP 77
+ 75) if A >= 0xbb; then JMP 76 else JMP 149
+ 76) if A >= 0xc8; then JMP 322 else JMP 117
+ 77) if A >= 0x9f; then JMP 117 else JMP 323
+ 78) if A >= 0x8c; then JMP 79 else JMP 85
+ 79) if A >= 0x92; then JMP 80 else JMP 82
+ 80) if A >= 0x94; then JMP 81 else JMP 149
+ 81) if A >= 0x9d; then JMP 330 else JMP 117
+ 82) if A >= 0x8e; then JMP 84 else JMP 83
+ 83) JMP 389
+ 84) JMP 381
+ 85) if A >= 0x8a; then JMP 86 else JMP 87
+ 86) if A >= 0x8b; then JMP 117 else JMP 149
+ 87) if A >= 0x89; then JMP 88 else JMP 117
+ 88) JMP 390
+ 89) if A >= 0x39; then JMP 90 else JMP 139
+ 90) if A >= 0x58; then JMP 91 else JMP 113
+ 91) if A >= 0x69; then JMP 92 else JMP 101
+ 92) if A >= 0x78; then JMP 93 else JMP 97
+ 93) if A >= 0x83; then JMP 94 else JMP 96
+ 94) if A >= 0x84; then JMP 95 else JMP 149
+ 95) if A >= 0x85; then JMP 111 else JMP 117
+ 96) if A >= 0x79; then JMP 117 else JMP 149
+ 97) if A >= 0x6d; then JMP 98 else JMP 100
+ 98) if A >= 0x76; then JMP 99 else JMP 117
+ 99) if A >= 0x77; then JMP 117 else JMP 149
+100) if A >= 0x6b; then JMP 149 else JMP 117
+101) if A >= 0x63; then JMP 102 else JMP 106
+102) if A >= 0x66; then JMP 103 else JMP 105
+103) if A >= 0x67; then JMP 104 else JMP 149
+104) if A >= 0x68; then JMP 149 else JMP 117
+105) if A >= 0x64; then JMP 117 else JMP 111
+106) if A >= 0x5a; then JMP 107 else JMP 110
+107) if A >= 0x5b; then JMP 109 else JMP 108
+108) JMP 391
+109) if A >= 0x60; then JMP 149 else JMP 117
+110) if A >= 0x59; then JMP 112 else JMP 111
+111) JMP 614
+112) JMP 392
+113) if A >= 0x49; then JMP 114 else JMP 130
+114) if A >= 0x53; then JMP 115 else JMP 124
+115) if A >= 0x55; then JMP 116 else JMP 121
+116) if A >= 0x56; then JMP 118 else JMP 117
+117) JMP 669
+118) if A >= 0x57; then JMP 120 else JMP 119
+119) JMP 394
+120) JMP 393
+121) if A >= 0x54; then JMP 123 else JMP 122
+122) JMP 396
+123) JMP 395
+124) if A >= 0x4f; then JMP 125 else JMP 129
+125) if A >= 0x50; then JMP 127 else JMP 126
+126) JMP 398
+127) if A >= 0x52; then JMP 128 else JMP 380
+128) JMP 397
+129) if A >= 0x4d; then JMP 149 else JMP 380
+130) if A >= 0x3f; then JMP 131 else JMP 136
+131) if A >= 0x41; then JMP 132 else JMP 135
+132) if A >= 0x44; then JMP 133 else JMP 149
+133) if A >= 0x48; then JMP 134 else JMP 380
+134) JMP 399
+135) if A >= 0x40; then JMP 165 else JMP 149
+136) if A >= 0x3c; then JMP 137 else JMP 138
+137) if A >= 0x3d; then JMP 380 else JMP 149
+138) if A >= 0x3a; then JMP 380 else JMP 201
+139) if A >= 0x19; then JMP 140 else JMP 169
+140) if A >= 0x2a; then JMP 141 else JMP 157
+141) if A >= 0x31; then JMP 142 else JMP 150
+142) if A >= 0x35; then JMP 143 else JMP 147
+143) if A >= 0x36; then JMP 145 else JMP 144
+144) JMP 499
+145) if A >= 0x38; then JMP 146 else JMP 149
+146) JMP 491
+147) if A >= 0x33; then JMP 149 else JMP 148
+148) JMP 532
+149) JMP 668
+150) if A >= 0x2c; then JMP 151 else JMP 155
+151) if A >= 0x2e; then JMP 153 else JMP 152
+152) JMP 540
+153) if A >= 0x30; then JMP 406 else JMP 154
+154) JMP 533
+155) if A >= 0x2b; then JMP 380 else JMP 156
+156) JMP 547
+157) if A >= 0x23; then JMP 158 else JMP 163
+158) if A >= 0x27; then JMP 159 else JMP 162
+159) if A >= 0x28; then JMP 160 else JMP 406
+160) if A >= 0x29; then JMP 161 else JMP 380
+161) JMP 548
+162) if A >= 0x24; then JMP 380 else JMP 406
+163) if A >= 0x1d; then JMP 164 else JMP 167
+164) if A >= 0x1e; then JMP 166 else JMP 165
+165) JMP 549
+166) if A >= 0x22; then JMP 380 else JMP 406
+167) if A >= 0x1c; then JMP 168 else JMP 380
+168) JMP 557
+169) if A >= 0xc; then JMP 170 else JMP 181
+170) if A >= 0x13; then JMP 171 else JMP 176
+171) if A >= 0x16; then JMP 172 else JMP 174
+172) if A >= 0x17; then JMP 173 else JMP 406
+173) if A >= 0x18; then JMP 406 else JMP 380
+174) if A >= 0x15; then JMP 175 else JMP 406
+175) JMP 615
+176) if A >= 0x10; then JMP 177 else JMP 180
+177) if A >= 0x11; then JMP 179 else JMP 178
+178) JMP 616
+179) if A >= 0x12; then JMP 380 else JMP 406
+180) if A >= 0xd; then JMP 406 else JMP 380
+181) if A >= 0x5; then JMP 182 else JMP 188
+182) if A >= 0x7; then JMP 183 else JMP 186
+183) if A >= 0x9; then JMP 184 else JMP 406
+184) if A >= 0xa; then JMP 406 else JMP 185
+185) JMP 656
+186) if A >= 0x6; then JMP 187 else JMP 406
+187) JMP 665
+188) if A >= 0x3; then JMP 189 else JMP 191
+189) if A >= 0x4; then JMP 190 else JMP 406
+190) JMP 666
+191) if A >= 0x2; then JMP 192 else JMP 406
+192) JMP 667
+193) RET 0x30021  // Trap #33
+194) LOAD 28  // Argument 1 (MSB)
+195) if A == 0x0; then JMP 199 else JMP 196
+196) if A == 0xffffffff; then JMP 197 else JMP 214
+197) LOAD 24  // Argument 1 (LSB)
+198) if A & 0x80000000; then JMP 199 else JMP 214
+199) LOAD 24  // Argument 1 (LSB)
+200) if A & 0xfc000004; then JMP 201 else JMP 406
+201) JMP 664
+202) LOAD 20  // Argument 0 (MSB)
+203) if A == 0x0; then JMP 207 else JMP 204
+204) if A == 0xffffffff; then JMP 205 else JMP 297
+205) LOAD 16  // Argument 0 (LSB)
+206) if A & 0x80000000; then JMP 207 else JMP 297
+207) LOAD 16  // Argument 0 (LSB)
+208) if A == 0x46; then JMP 209 else JMP 380
+209) LOAD 28  // Argument 1 (MSB)
+210) if A == 0x0; then JMP 215 else JMP 211
+211) if A == 0xffffffff; then JMP 212 else JMP 214
+212) LOAD 24  // Argument 1 (LSB)
+213) if A & 0x80000000; then JMP 215 else JMP 214
+214) JMP 527
+215) LOAD 24  // Argument 1 (LSB)
+216) if A == 0x46; then JMP 217 else JMP 380
+217) LOAD 36  // Argument 2 (MSB)
+218) if A == 0x0; then JMP 232 else JMP 219
+219) if A == 0xffffffff; then JMP 220 else JMP 222
+220) LOAD 32  // Argument 2 (LSB)
+221) if A & 0x80000000; then JMP 232 else JMP 222
+222) JMP 611
+223) LOAD 20  // Argument 0 (MSB)
+224) if A == 0x0; then JMP 228 else JMP 225
+225) if A == 0xffffffff; then JMP 226 else JMP 297
+226) LOAD 16  // Argument 0 (LSB)
+227) if A & 0x80000000; then JMP 228 else JMP 297
+228) LOAD 16  // Argument 0 (LSB)
+229) if A == 0x0; then JMP 230 else JMP 380
+230) LOAD 36  // Argument 2 (MSB)
+231) if A == 0x0; then JMP 232 else JMP 380
+232) LOAD 32  // Argument 2 (LSB)
+233) JMP 379
+234) RET 0x30020  // Trap #32
+235) RET 0x3001f  // Trap #31
+236) RET 0x3001e  // Trap #30
+237) RET 0x3001d  // Trap #29
+238) RET 0x3001c  // Trap #28
+239) RET 0x3001b  // Trap #27
+240) RET 0x3001a  // Trap #26
+241) RET 0x30019  // Trap #25
+242) RET 0x30018  // Trap #24
+243) LOAD 20  // Argument 0 (MSB)
+244) if A == 0x0; then JMP 248 else JMP 245
+245) if A == 0xffffffff; then JMP 246 else JMP 297
+246) LOAD 16  // Argument 0 (LSB)
+247) if A & 0x80000000; then JMP 248 else JMP 297
+248) LOAD 16  // Argument 0 (LSB)
+249) if A == 0x46; then JMP 406 else JMP 380
+250) LOAD 20  // Argument 0 (MSB)
+251) if A == 0x0; then JMP 255 else JMP 252
+252) if A == 0xffffffff; then JMP 253 else JMP 297
+253) LOAD 16  // Argument 0 (LSB)
+254) if A & 0x80000000; then JMP 255 else JMP 297
+255) LOAD 16  // Argument 0 (LSB)
+256) if A == 0x1; then JMP 406 else JMP 257
+257) LOAD 20  // Argument 0 (MSB)
+258) if A == 0x0; then JMP 262 else JMP 259
+259) if A == 0xffffffff; then JMP 260 else JMP 297
+260) LOAD 16  // Argument 0 (LSB)
+261) if A & 0x80000000; then JMP 262 else JMP 297
+262) LOAD 16  // Argument 0 (LSB)
+263) if A == 0x6; then JMP 406 else JMP 264
+264) LOAD 20  // Argument 0 (MSB)
+265) if A == 0x0; then JMP 269 else JMP 266
+266) if A == 0xffffffff; then JMP 267 else JMP 297
+267) LOAD 16  // Argument 0 (LSB)
+268) if A & 0x80000000; then JMP 269 else JMP 297
+269) LOAD 16  // Argument 0 (LSB)
+270) if A == 0x4; then JMP 406 else JMP 271
+271) LOAD 20  // Argument 0 (MSB)
+272) if A == 0x0; then JMP 276 else JMP 273
+273) if A == 0xffffffff; then JMP 274 else JMP 297
+274) LOAD 16  // Argument 0 (LSB)
+275) if A & 0x80000000; then JMP 276 else JMP 297
+276) LOAD 16  // Argument 0 (LSB)
+277) if A == 0x2; then JMP 406 else JMP 278
+278) LOAD 20  // Argument 0 (MSB)
+279) if A == 0x0; then JMP 283 else JMP 280
+280) if A == 0xffffffff; then JMP 281 else JMP 297
+281) LOAD 16  // Argument 0 (LSB)
+282) if A & 0x80000000; then JMP 283 else JMP 297
+283) LOAD 16  // Argument 0 (LSB)
+284) if A == 0x0; then JMP 406 else JMP 285
+285) LOAD 20  // Argument 0 (MSB)
+286) if A == 0x0; then JMP 290 else JMP 287
+287) if A == 0xffffffff; then JMP 288 else JMP 297
+288) LOAD 16  // Argument 0 (LSB)
+289) if A & 0x80000000; then JMP 290 else JMP 297
+290) LOAD 16  // Argument 0 (LSB)
+291) if A == 0x5; then JMP 406 else JMP 292
+292) LOAD 20  // Argument 0 (MSB)
+293) if A == 0x0; then JMP 298 else JMP 294
+294) if A == 0xffffffff; then JMP 295 else JMP 297
+295) LOAD 16  // Argument 0 (LSB)
+296) if A & 0x80000000; then JMP 298 else JMP 297
+297) JMP 554
+298) LOAD 16  // Argument 0 (LSB)
+299) if A == 0x3; then JMP 406 else JMP 300
+300) LOAD 20  // Argument 0 (MSB)
+301) if A == 0x0; then JMP 305 else JMP 302
+302) if A == 0xffffffff; then JMP 303 else JMP 554
+303) LOAD 16  // Argument 0 (LSB)
+304) if A & 0x80000000; then JMP 305 else JMP 554
+305) LOAD 16  // Argument 0 (LSB)
+306) if A == 0xfffffdca; then JMP 406 else JMP 307
+307) LOAD 20  // Argument 0 (MSB)
+308) if A == 0x0; then JMP 312 else JMP 309
+309) if A == 0xffffffff; then JMP 310 else JMP 554
+310) LOAD 16  // Argument 0 (LSB)
+311) if A & 0x80000000; then JMP 312 else JMP 554
+312) LOAD 16  // Argument 0 (LSB)
+313) A := A & 0x7
+314) if A == 0x6; then JMP 406 else JMP 315
+315) LOAD 20  // Argument 0 (MSB)
+316) if A == 0x0; then JMP 320 else JMP 317
+317) if A == 0xffffffff; then JMP 318 else JMP 554
+318) LOAD 16  // Argument 0 (LSB)
+319) if A & 0x80000000; then JMP 320 else JMP 554
+320) LOAD 16  // Argument 0 (LSB)
+321) if A == 0x7; then JMP 406 else JMP 380
+322) RET 0x30017  // Trap #23
+323) LOAD 20  // Argument 0 (MSB)
+324) if A == 0x0; then JMP 328 else JMP 325
+325) if A == 0xffffffff; then JMP 326 else JMP 554
+326) LOAD 16  // Argument 0 (LSB)
+327) if A & 0x80000000; then JMP 328 else JMP 554
+328) LOAD 16  // Argument 0 (LSB)
+329) if A == 0x1001; then JMP 406 else JMP 380
+330) LOAD 20  // Argument 0 (MSB)
+331) if A == 0x0; then JMP 335 else JMP 332
+332) if A == 0xffffffff; then JMP 333 else JMP 554
+333) LOAD 16  // Argument 0 (LSB)
+334) if A & 0x80000000; then JMP 335 else JMP 554
+335) LOAD 16  // Argument 0 (LSB)
+336) if A == 0x53564d41; then JMP 373 else JMP 337
+337) LOAD 20  // Argument 0 (MSB)
+338) if A == 0x0; then JMP 342 else JMP 339
+339) if A == 0xffffffff; then JMP 340 else JMP 554
+340) LOAD 16  // Argument 0 (LSB)
+341) if A & 0x80000000; then JMP 342 else JMP 554
+342) LOAD 16  // Argument 0 (LSB)
+343) if A == 0x15; then JMP 406 else JMP 344
+344) LOAD 20  // Argument 0 (MSB)
+345) if A == 0x0; then JMP 349 else JMP 346
+346) if A == 0xffffffff; then JMP 347 else JMP 554
+347) LOAD 16  // Argument 0 (LSB)
+348) if A & 0x80000000; then JMP 349 else JMP 554
+349) LOAD 16  // Argument 0 (LSB)
+350) if A == 0xf; then JMP 406 else JMP 351
+351) LOAD 20  // Argument 0 (MSB)
+352) if A == 0x0; then JMP 356 else JMP 353
+353) if A == 0xffffffff; then JMP 354 else JMP 554
+354) LOAD 16  // Argument 0 (LSB)
+355) if A & 0x80000000; then JMP 356 else JMP 554
+356) LOAD 16  // Argument 0 (LSB)
+357) if A == 0x4; then JMP 406 else JMP 358
+358) LOAD 20  // Argument 0 (MSB)
+359) if A == 0x0; then JMP 363 else JMP 360
+360) if A == 0xffffffff; then JMP 361 else JMP 554
+361) LOAD 16  // Argument 0 (LSB)
+362) if A & 0x80000000; then JMP 363 else JMP 554
+363) LOAD 16  // Argument 0 (LSB)
+364) if A == 0x59616d61; then JMP 406 else JMP 365
+365) LOAD 20  // Argument 0 (MSB)
+366) if A == 0x0; then JMP 370 else JMP 367
+367) if A == 0xffffffff; then JMP 368 else JMP 554
+368) LOAD 16  // Argument 0 (LSB)
+369) if A & 0x80000000; then JMP 370 else JMP 554
+370) LOAD 16  // Argument 0 (LSB)
+371) if A == 0x17; then JMP 372 else JMP 380
+372) RET 0x50016  // errno = 22
+373) LOAD 28  // Argument 1 (MSB)
+374) if A == 0x0; then JMP 378 else JMP 375
+375) if A == 0xffffffff; then JMP 376 else JMP 527
+376) LOAD 24  // Argument 1 (LSB)
+377) if A & 0x80000000; then JMP 378 else JMP 527
+378) LOAD 24  // Argument 1 (LSB)
+379) if A == 0x0; then JMP 406 else JMP 380
+380) JMP 669
+381) LOAD 20  // Argument 0 (MSB)
+382) if A == 0x0; then JMP 386 else JMP 383
+383) if A == 0xffffffff; then JMP 384 else JMP 554
+384) LOAD 16  // Argument 0 (LSB)
+385) if A & 0x80000000; then JMP 386 else JMP 554
+386) LOAD 16  // Argument 0 (LSB)
+387) if A == 0x0; then JMP 406 else JMP 388
+388) RET 0x30016  // Trap #22
+389) RET 0x5000d  // errno = 13
+390) RET 0x30015  // Trap #21
+391) RET 0x30014  // Trap #20
+392) RET 0x30013  // Trap #19
+393) RET 0x30012  // Trap #18
+394) RET 0x30011  // Trap #17
+395) RET 0x30010  // Trap #16
+396) RET 0x3000f  // Trap #15
+397) RET 0x3000e  // Trap #14
+398) RET 0x50002  // errno = 2
+399) LOAD 28  // Argument 1 (MSB)
+400) if A == 0x0; then JMP 404 else JMP 401
+401) if A == 0xffffffff; then JMP 402 else JMP 527
+402) LOAD 24  // Argument 1 (LSB)
+403) if A & 0x80000000; then JMP 404 else JMP 527
+404) LOAD 24  // Argument 1 (LSB)
+405) if A == 0x409; then JMP 406 else JMP 407
+406) JMP 668
+407) LOAD 28  // Argument 1 (MSB)
+408) if A == 0x0; then JMP 412 else JMP 409
+409) if A == 0xffffffff; then JMP 410 else JMP 527
+410) LOAD 24  // Argument 1 (LSB)
+411) if A & 0x80000000; then JMP 412 else JMP 527
+412) LOAD 24  // Argument 1 (LSB)
+413) if A == 0x40a; then JMP 668 else JMP 414
+414) LOAD 28  // Argument 1 (MSB)
+415) if A == 0x0; then JMP 419 else JMP 416
+416) if A == 0xffffffff; then JMP 417 else JMP 527
+417) LOAD 24  // Argument 1 (LSB)
+418) if A & 0x80000000; then JMP 419 else JMP 527
+419) LOAD 24  // Argument 1 (LSB)
+420) if A == 0x1; then JMP 668 else JMP 421
+421) LOAD 28  // Argument 1 (MSB)
+422) if A == 0x0; then JMP 426 else JMP 423
+423) if A == 0xffffffff; then JMP 424 else JMP 527
+424) LOAD 24  // Argument 1 (LSB)
+425) if A & 0x80000000; then JMP 426 else JMP 527
+426) LOAD 24  // Argument 1 (LSB)
+427) if A == 0x2; then JMP 484 else JMP 428
+428) LOAD 28  // Argument 1 (MSB)
+429) if A == 0x0; then JMP 433 else JMP 430
+430) if A == 0xffffffff; then JMP 431 else JMP 527
+431) LOAD 24  // Argument 1 (LSB)
+432) if A & 0x80000000; then JMP 433 else JMP 527
+433) LOAD 24  // Argument 1 (LSB)
+434) if A == 0x3; then JMP 668 else JMP 435
+435) LOAD 28  // Argument 1 (MSB)
+436) if A == 0x0; then JMP 440 else JMP 437
+437) if A == 0xffffffff; then JMP 438 else JMP 527
+438) LOAD 24  // Argument 1 (LSB)
+439) if A & 0x80000000; then JMP 440 else JMP 527
+440) LOAD 24  // Argument 1 (LSB)
+441) if A == 0x4; then JMP 477 else JMP 442
+442) LOAD 28  // Argument 1 (MSB)
+443) if A == 0x0; then JMP 447 else JMP 444
+444) if A == 0xffffffff; then JMP 445 else JMP 527
+445) LOAD 24  // Argument 1 (LSB)
+446) if A & 0x80000000; then JMP 447 else JMP 527
+447) LOAD 24  // Argument 1 (LSB)
+448) if A == 0x406; then JMP 668 else JMP 449
+449) LOAD 28  // Argument 1 (MSB)
+450) if A == 0x0; then JMP 454 else JMP 451
+451) if A == 0xffffffff; then JMP 452 else JMP 527
+452) LOAD 24  // Argument 1 (LSB)
+453) if A & 0x80000000; then JMP 454 else JMP 527
+454) LOAD 24  // Argument 1 (LSB)
+455) if A == 0x403; then JMP 668 else JMP 456
+456) LOAD 28  // Argument 1 (MSB)
+457) if A == 0x0; then JMP 461 else JMP 458
+458) if A == 0xffffffff; then JMP 459 else JMP 527
+459) LOAD 24  // Argument 1 (LSB)
+460) if A & 0x80000000; then JMP 461 else JMP 527
+461) LOAD 24  // Argument 1 (LSB)
+462) if A == 0x40a; then JMP 668 else JMP 463
+463) LOAD 28  // Argument 1 (MSB)
+464) if A == 0x0; then JMP 468 else JMP 465
+465) if A == 0xffffffff; then JMP 466 else JMP 527
+466) LOAD 24  // Argument 1 (LSB)
+467) if A & 0x80000000; then JMP 468 else JMP 527
+468) LOAD 24  // Argument 1 (LSB)
+469) if A == 0x409; then JMP 470 else JMP 669
+470) LOAD 36  // Argument 2 (MSB)
+471) if A == 0x0; then JMP 475 else JMP 472
+472) if A == 0xffffffff; then JMP 473 else JMP 611
+473) LOAD 32  // Argument 2 (LSB)
+474) if A & 0x80000000; then JMP 475 else JMP 611
+475) LOAD 32  // Argument 2 (LSB)
+476) if A & 0xfffffff9; then JMP 669 else JMP 668
+477) LOAD 36  // Argument 2 (MSB)
+478) if A == 0x0; then JMP 482 else JMP 479
+479) if A == 0xffffffff; then JMP 480 else JMP 611
+480) LOAD 32  // Argument 2 (LSB)
+481) if A & 0x80000000; then JMP 482 else JMP 611
+482) LOAD 32  // Argument 2 (LSB)
+483) if A & 0xfbf773fc; then JMP 669 else JMP 668
+484) LOAD 36  // Argument 2 (MSB)
+485) if A == 0x0; then JMP 489 else JMP 486
+486) if A == 0xffffffff; then JMP 487 else JMP 611
+487) LOAD 32  // Argument 2 (LSB)
+488) if A & 0x80000000; then JMP 489 else JMP 611
+489) LOAD 32  // Argument 2 (LSB)
+490) if A & 0xfffffffe; then JMP 669 else JMP 668
+491) LOAD 20  // Argument 0 (MSB)
+492) if A == 0x0; then JMP 496 else JMP 493
+493) if A == 0xffffffff; then JMP 494 else JMP 554
+494) LOAD 16  // Argument 0 (LSB)
+495) if A & 0x80000000; then JMP 496 else JMP 554
+496) LOAD 16  // Argument 0 (LSB)
+497) A := A & 0xffbfffff
+498) if A == 0x3d0f00; then JMP 668 else JMP 614
+499) LOAD 20  // Argument 0 (MSB)
+500) if A == 0x0; then JMP 504 else JMP 501
+501) if A == 0xffffffff; then JMP 502 else JMP 554
+502) LOAD 16  // Argument 0 (LSB)
+503) if A & 0x80000000; then JMP 504 else JMP 554
+504) LOAD 16  // Argument 0 (LSB)
+505) if A == 0x1; then JMP 506 else JMP 669
+506) LOAD 28  // Argument 1 (MSB)
+507) if A == 0x0; then JMP 511 else JMP 508
+508) if A == 0xffffffff; then JMP 509 else JMP 527
+509) LOAD 24  // Argument 1 (LSB)
+510) if A & 0x80000000; then JMP 511 else JMP 527
+511) LOAD 24  // Argument 1 (LSB)
+512) A := A & 0xfff7f7ff
+513) if A == 0x1; then JMP 668 else JMP 514
+514) LOAD 28  // Argument 1 (MSB)
+515) if A == 0x0; then JMP 519 else JMP 516
+516) if A == 0xffffffff; then JMP 517 else JMP 527
+517) LOAD 24  // Argument 1 (LSB)
+518) if A & 0x80000000; then JMP 519 else JMP 527
+519) LOAD 24  // Argument 1 (LSB)
+520) A := A & 0xfff7f7ff
+521) if A == 0x5; then JMP 668 else JMP 522
+522) LOAD 28  // Argument 1 (MSB)
+523) if A == 0x0; then JMP 528 else JMP 524
+524) if A == 0xffffffff; then JMP 525 else JMP 527
+525) LOAD 24  // Argument 1 (LSB)
+526) if A & 0x80000000; then JMP 528 else JMP 527
+527) RET 0x3000d  // Trap #13
+528) LOAD 24  // Argument 1 (LSB)
+529) A := A & 0xfff7f7ff
+530) if A == 0x2; then JMP 531 else JMP 669
+531) RET 0x3000c  // Trap #12
+532) RET 0x3000b  // Trap #11
+533) LOAD 36  // Argument 2 (MSB)
+534) if A == 0x0; then JMP 538 else JMP 535
+535) if A == 0xffffffff; then JMP 536 else JMP 611
+536) LOAD 32  // Argument 2 (LSB)
+537) if A & 0x80000000; then JMP 538 else JMP 611
+538) LOAD 32  // Argument 2 (LSB)
+539) JMP 546
+540) LOAD 44  // Argument 3 (MSB)
+541) if A == 0x0; then JMP 545 else JMP 542
+542) if A == 0xffffffff; then JMP 543 else JMP 661
+543) LOAD 40  // Argument 3 (LSB)
+544) if A & 0x80000000; then JMP 545 else JMP 661
+545) LOAD 40  // Argument 3 (LSB)
+546) if A & 0xbfffbe9d; then JMP 669 else JMP 668
+547) RET 0x3000a  // Trap #10
+548) RET 0x30009  // Trap #9
+549) LOAD 20  // Argument 0 (MSB)
+550) if A == 0x0; then JMP 555 else JMP 551
+551) if A == 0xffffffff; then JMP 552 else JMP 554
+552) LOAD 16  // Argument 0 (LSB)
+553) if A & 0x80000000; then JMP 555 else JMP 554
+554) RET 0x30008  // Trap #8
+555) LOAD 16  // Argument 0 (LSB)
+556) if A == 0x44005658; then JMP 668 else JMP 669
+557) LOAD 36  // Argument 2 (MSB)
+558) if A == 0x0; then JMP 562 else JMP 559
+559) if A == 0xffffffff; then JMP 560 else JMP 611
+560) LOAD 32  // Argument 2 (LSB)
+561) if A & 0x80000000; then JMP 562 else JMP 611
+562) LOAD 32  // Argument 2 (LSB)
+563) if A == 0x19; then JMP 668 else JMP 564
+564) LOAD 36  // Argument 2 (MSB)
+565) if A == 0x0; then JMP 569 else JMP 566
+566) if A == 0xffffffff; then JMP 567 else JMP 611
+567) LOAD 32  // Argument 2 (LSB)
+568) if A & 0x80000000; then JMP 569 else JMP 611
+569) LOAD 32  // Argument 2 (LSB)
+570) if A == 0x4; then JMP 668 else JMP 571
+571) LOAD 36  // Argument 2 (MSB)
+572) if A == 0x0; then JMP 576 else JMP 573
+573) if A == 0xffffffff; then JMP 574 else JMP 611
+574) LOAD 32  // Argument 2 (LSB)
+575) if A & 0x80000000; then JMP 576 else JMP 611
+576) LOAD 32  // Argument 2 (LSB)
+577) if A == 0x8; then JMP 668 else JMP 578
+578) LOAD 36  // Argument 2 (MSB)
+579) if A == 0x0; then JMP 583 else JMP 580
+580) if A == 0xffffffff; then JMP 581 else JMP 611
+581) LOAD 32  // Argument 2 (LSB)
+582) if A & 0x80000000; then JMP 583 else JMP 611
+583) LOAD 32  // Argument 2 (LSB)
+584) if A == 0x66; then JMP 668 else JMP 585
+585) LOAD 36  // Argument 2 (MSB)
+586) if A == 0x0; then JMP 590 else JMP 587
+587) if A == 0xffffffff; then JMP 588 else JMP 611
+588) LOAD 32  // Argument 2 (LSB)
+589) if A & 0x80000000; then JMP 590 else JMP 611
+590) LOAD 32  // Argument 2 (LSB)
+591) if A == 0x67; then JMP 668 else JMP 592
+592) LOAD 36  // Argument 2 (MSB)
+593) if A == 0x0; then JMP 597 else JMP 594
+594) if A == 0xffffffff; then JMP 595 else JMP 611
+595) LOAD 32  // Argument 2 (LSB)
+596) if A & 0x80000000; then JMP 597 else JMP 611
+597) LOAD 32  // Argument 2 (LSB)
+598) if A == 0xe; then JMP 668 else JMP 599
+599) LOAD 36  // Argument 2 (MSB)
+600) if A == 0x0; then JMP 604 else JMP 601
+601) if A == 0xffffffff; then JMP 602 else JMP 611
+602) LOAD 32  // Argument 2 (LSB)
+603) if A & 0x80000000; then JMP 604 else JMP 611
+604) LOAD 32  // Argument 2 (LSB)
+605) if A == 0xf; then JMP 668 else JMP 606
+606) LOAD 36  // Argument 2 (MSB)
+607) if A == 0x0; then JMP 612 else JMP 608
+608) if A == 0xffffffff; then JMP 609 else JMP 611
+609) LOAD 32  // Argument 2 (LSB)
+610) if A & 0x80000000; then JMP 612 else JMP 611
+611) RET 0x30007  // Trap #7
+612) LOAD 32  // Argument 2 (LSB)
+613) if A == 0xc; then JMP 614 else JMP 669
+614) RET 0x50001  // errno = 1
+615) RET 0x30006  // Trap #6
+616) LOAD 24  // Argument 1 (LSB)
+617) A := A & 0xff00
+618) if A == 0x6400; then JMP 668 else JMP 619
+619) LOAD 24  // Argument 1 (LSB)
+620) A := A & 0xff00
+621) if A == 0x6200; then JMP 668 else JMP 622
+622) LOAD 24  // Argument 1 (LSB)
+623) A := A & 0xff00
+624) if A == 0x6d00; then JMP 668 else JMP 625
+625) LOAD 24  // Argument 1 (LSB)
+626) A := A & 0xff00
+627) if A == 0x7500; then JMP 668 else JMP 628
+628) LOAD 28  // Argument 1 (MSB)
+629) if A == 0x0; then JMP 630 else JMP 632
+630) LOAD 24  // Argument 1 (LSB)
+631) if A == 0x30000001; then JMP 668 else JMP 632
+632) LOAD 28  // Argument 1 (MSB)
+633) if A == 0x0; then JMP 634 else JMP 636
+634) LOAD 24  // Argument 1 (LSB)
+635) if A == 0x30000002; then JMP 668 else JMP 636
+636) LOAD 28  // Argument 1 (MSB)
+637) if A == 0x0; then JMP 638 else JMP 640
+638) LOAD 24  // Argument 1 (LSB)
+639) if A & 0xfffff800; then JMP 640 else JMP 668
+640) LOAD 24  // Argument 1 (LSB)
+641) A := A & 0xff00
+642) if A == 0x4600; then JMP 668 else JMP 643
+643) LOAD 28  // Argument 1 (MSB)
+644) if A == 0x0; then JMP 645 else JMP 647
+645) LOAD 24  // Argument 1 (LSB)
+646) if A == 0x5401; then JMP 655 else JMP 647
+647) LOAD 28  // Argument 1 (MSB)
+648) if A == 0x0; then JMP 649 else JMP 651
+649) LOAD 24  // Argument 1 (LSB)
+650) if A == 0x5413; then JMP 655 else JMP 651
+651) LOAD 28  // Argument 1 (MSB)
+652) if A == 0x0; then JMP 653 else JMP 669
+653) LOAD 24  // Argument 1 (LSB)
+654) if A == 0x802c542a; then JMP 655 else JMP 669
+655) RET 0x50019  // errno = 25
+656) LOAD 44  // Argument 3 (MSB)
+657) if A == 0x0; then JMP 662 else JMP 658
+658) if A == 0xffffffff; then JMP 659 else JMP 661
+659) LOAD 40  // Argument 3 (LSB)
+660) if A & 0x80000000; then JMP 662 else JMP 661
+661) RET 0x30005  // Trap #5
+662) LOAD 40  // Argument 3 (LSB)
+663) if A & 0xfc040000; then JMP 664 else JMP 668
+664) RET 0x50026  // errno = 38
+665) RET 0x30004  // Trap #4
+666) RET 0x30003  // Trap #3
+667) RET 0x30002  // Trap #2
+668) RET 0x7fff0000  // Allowed
+669) RET 0x30001  // Trap #1
+[70] Sandbox: using seccomp tsync
+linux: build_stack enter argc=4 envc=56 argv0_len=27
+linux: build_stack exit sp=0x7fffc62434e0
+[WARN  glean_core::core] failed to clear internal client info storage: An Rkv error occurred: key/value pair not found
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear internal storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear internal client info storage: An Rkv error occurred: key/value pair not found
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear ping lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear user lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::core] failed to clear application lifetime storage: An Rkv error occurred: I/O error: Os { code: 17, kind: AlreadyExists, message: "File exists" }
+[WARN  glean_core::database::rkv] Could not clear store for lifetime Application: Error { kind: Rkv(IoError(Os { code: 17, kind: AlreadyExists, message: "File exists" })) }
+console.error: services.settings: 
+  Message: TypeError: NetworkError: Network request failed
+  Stack:
+    fetch/</request.onerror@resource://services-settings/Utils.sys.mjs:270:26
+
+console.error: services.settings: 
+  Message: TypeError: NetworkError: Network request failed
+  Stack:
+    fetch/</request.onerror@resource://services-settings/Utils.sys.mjs:270:26
+
+[4] Sandbox: policy for /dev/urandom: 1 -> 3
+[4] Sandbox: policy for /proc/cpuinfo: 1 -> 3
+[4] Sandbox: policy for /proc/meminfo: 1 -> 3
+[4] Sandbox: policy for /sys/devices/system/cpu/: 1 -> 35
+[4] Sandbox: policy for /sys/devices/system/cpu: 1 -> 3
+[4] Sandbox: policy for /usr/share/: 1 -> 35
+[4] Sandbox: policy for /usr/share: 1 -> 3
+[4] Sandbox: policy for /etc/: 1 -> 35
+[4] Sandbox: policy for /etc: 1 -> 3
+[4] Sandbox: policy for /: 1 -> 1
+[4] Sandbox: policy for /disk/firefox/: 1 -> 35
+[4] Sandbox: policy for /disk/firefox: 1 -> 3
+[4] Sandbox: policy for /disk/lib/: 1 -> 35
+[4] Sandbox: policy for /disk/lib: 1 -> 3
+[4] Sandbox: policy for /disk/lib64/: 1 -> 35
+[4] Sandbox: policy for /disk/lib64: 1 -> 3
+[4] Sandbox: policy for /proc/108/statm: 1 -> 3
+[4] Sandbox: policy for /proc/108/smaps: 1 -> 3
+[4] Sandbox: policy for /proc/108/smaps_rollup: 1 -> 3
+[4] Sandbox: policy for /disk/firefox/: 35 -> 35
+[4] Sandbox: policy for /disk/firefox: 3 -> 3
+  1) LOAD 4  // Architecture
+  2) if A == 0xc000003e; then JMP 4 else JMP 3
+  3) RET 0x30020  // Trap #32
+  4) LOAD 0  // System call number
+  5) if A & 0x40000000; then JMP 6 else JMP 7
+  6) RET 0x3001f  // Trap #31
+  7) if A >= 0x89; then JMP 8 else JMP 77
+  8) if A >= 0x10a; then JMP 9 else JMP 43
+  9) if A >= 0x135; then JMP 10 else JMP 26
+ 10) if A >= 0x14d; then JMP 11 else JMP 19
+ 11) if A >= 0x1b4; then JMP 12 else JMP 16
+ 12) if A >= 0x1b8; then JMP 13 else JMP 15
+ 13) if A >= 0x1b9; then JMP 14 else JMP 56
+ 14) if A >= 0x1ba; then JMP 56 else JMP 39
+ 15) if A >= 0x1b7; then JMP 157 else JMP 56
+ 16) if A >= 0x14f; then JMP 17 else JMP 18
+ 17) if A >= 0x1b3; then JMP 166 else JMP 56
+ 18) if A >= 0x14e; then JMP 39 else JMP 56
+ 19) if A >= 0x140; then JMP 20 else JMP 23
+ 20) if A >= 0x145; then JMP 21 else JMP 22
+ 21) if A >= 0x14c; then JMP 166 else JMP 56
+ 22) if A >= 0x144; then JMP 39 else JMP 56
+ 23) if A >= 0x13e; then JMP 24 else JMP 25
+ 24) if A >= 0x13f; then JMP 158 else JMP 39
+ 25) if A >= 0x136; then JMP 56 else JMP 39
+ 26) if A >= 0x112; then JMP 27 else JMP 35
+ 27) if A >= 0x11e; then JMP 28 else JMP 32
+ 28) if A >= 0x124; then JMP 29 else JMP 31
+ 29) if A >= 0x125; then JMP 30 else JMP 56
+ 30) if A >= 0x126; then JMP 56 else JMP 39
+ 31) if A >= 0x123; then JMP 39 else JMP 56
+ 32) if A >= 0x11a; then JMP 33 else JMP 34
+ 33) if A >= 0x11d; then JMP 39 else JMP 56
+ 34) if A >= 0x119; then JMP 39 else JMP 56
+ 35) if A >= 0x10e; then JMP 36 else JMP 40
+ 36) if A >= 0x110; then JMP 37 else JMP 38
+ 37) if A >= 0x111; then JMP 39 else JMP 56
+ 38) if A >= 0x10f; then JMP 39 else JMP 56
+ 39) JMP 571
+ 40) if A >= 0x10c; then JMP 41 else JMP 42
+ 41) if A >= 0x10d; then JMP 167 else JMP 168
+ 42) if A >= 0x10b; then JMP 169 else JMP 95
+ 43) if A >= 0xda; then JMP 44 else JMP 61
+ 44) if A >= 0xef; then JMP 45 else JMP 53
+ 45) if A >= 0x103; then JMP 46 else JMP 50
+ 46) if A >= 0x107; then JMP 47 else JMP 49
+ 47) if A >= 0x108; then JMP 48 else JMP 172
+ 48) if A >= 0x109; then JMP 170 else JMP 171
+ 49) if A >= 0x106; then JMP 173 else JMP 56
+ 50) if A >= 0x101; then JMP 51 else JMP 52
+ 51) if A >= 0x102; then JMP 174 else JMP 175
+ 52) if A >= 0xf0; then JMP 56 else JMP 306
+ 53) if A >= 0xe7; then JMP 54 else JMP 58
+ 54) if A >= 0xeb; then JMP 55 else JMP 57
+ 55) if A >= 0xee; then JMP 166 else JMP 56
+ 56) JMP 572
+ 57) if A >= 0xea; then JMP 176 else JMP 306
+ 58) if A >= 0xdc; then JMP 59 else JMP 60
+ 59) if A >= 0xe4; then JMP 183 else JMP 314
+ 60) if A >= 0xdb; then JMP 306 else JMP 314
+ 61) if A >= 0xbb; then JMP 62 else JMP 70
+ 62) if A >= 0xcc; then JMP 63 else JMP 67
+ 63) if A >= 0xd5; then JMP 64 else JMP 66
+ 64) if A >= 0xd6; then JMP 65 else JMP 306
+ 65) if A >= 0xd9; then JMP 306 else JMP 314
+ 66) if A >= 0xcd; then JMP 314 else JMP 255
+ 67) if A >= 0xc9; then JMP 68 else JMP 69
+ 68) if A >= 0xcb; then JMP 314 else JMP 306
+ 69) if A >= 0xc8; then JMP 263 else JMP 314
+ 70) if A >= 0x9d; then JMP 71 else JMP 74
+ 71) if A >= 0x9f; then JMP 72 else JMP 73
+ 72) if A >= 0xba; then JMP 306 else JMP 314
+ 73) if A >= 0x9e; then JMP 264 else JMP 271
+ 74) if A >= 0x8c; then JMP 75 else JMP 76
+ 75) if A >= 0x8e; then JMP 314 else JMP 323
+ 76) if A >= 0x8a; then JMP 314 else JMP 324
+ 77) if A >= 0x38; then JMP 78 else JMP 113
+ 78) if A >= 0x58; then JMP 79 else JMP 96
+ 79) if A >= 0x64; then JMP 80 else JMP 88
+ 80) if A >= 0x69; then JMP 81 else JMP 85
+ 81) if A >= 0x6d; then JMP 82 else JMP 84
+ 82) if A >= 0x83; then JMP 83 else JMP 314
+ 83) if A >= 0x84; then JMP 314 else JMP 306
+ 84) if A >= 0x6b; then JMP 306 else JMP 314
+ 85) if A >= 0x67; then JMP 86 else JMP 87
+ 86) if A >= 0x68; then JMP 306 else JMP 314
+ 87) if A >= 0x66; then JMP 306 else JMP 314
+ 88) if A >= 0x60; then JMP 89 else JMP 92
+ 89) if A >= 0x62; then JMP 90 else JMP 91
+ 90) if A >= 0x63; then JMP 95 else JMP 306
+ 91) if A >= 0x61; then JMP 314 else JMP 306
+ 92) if A >= 0x5a; then JMP 93 else JMP 94
+ 93) if A >= 0x5b; then JMP 314 else JMP 325
+ 94) if A >= 0x59; then JMP 326 else JMP 95
+ 95) JMP 544
+ 96) if A >= 0x4d; then JMP 97 else JMP 105
+ 97) if A >= 0x53; then JMP 98 else JMP 102
+ 98) if A >= 0x55; then JMP 99 else JMP 101
+ 99) if A >= 0x56; then JMP 100 else JMP 314
+100) if A >= 0x57; then JMP 327 else JMP 328
+101) if A >= 0x54; then JMP 329 else JMP 330
+102) if A >= 0x50; then JMP 103 else JMP 104
+103) if A >= 0x52; then JMP 331 else JMP 314
+104) if A >= 0x4f; then JMP 332 else JMP 306
+105) if A >= 0x3f; then JMP 106 else JMP 109
+106) if A >= 0x48; then JMP 107 else JMP 108
+107) if A >= 0x49; then JMP 314 else JMP 333
+108) if A >= 0x40; then JMP 314 else JMP 306
+109) if A >= 0x3c; then JMP 110 else JMP 111
+110) if A >= 0x3d; then JMP 314 else JMP 306
+111) if A >= 0x39; then JMP 314 else JMP 112
+112) JMP 410
+113) if A >= 0x17; then JMP 114 else JMP 135
+114) if A >= 0x24; then JMP 115 else JMP 127
+115) if A >= 0x2e; then JMP 116 else JMP 123
+116) if A >= 0x35; then JMP 117 else JMP 121
+117) if A >= 0x36; then JMP 119 else JMP 118
+118) JMP 446
+119) if A >= 0x37; then JMP 120 else JMP 314
+120) JMP 418
+121) if A >= 0x30; then JMP 314 else JMP 122
+122) JMP 480
+123) if A >= 0x28; then JMP 124 else JMP 126
+124) if A >= 0x2c; then JMP 125 else JMP 314
+125) JMP 487
+126) if A >= 0x27; then JMP 306 else JMP 314
+127) if A >= 0x1d; then JMP 128 else JMP 131
+128) if A >= 0x21; then JMP 129 else JMP 130
+129) if A >= 0x23; then JMP 306 else JMP 314
+130) if A >= 0x20; then JMP 306 else JMP 314
+131) if A >= 0x19; then JMP 132 else JMP 134
+132) if A >= 0x1c; then JMP 133 else JMP 314
+133) JMP 494
+134) if A >= 0x18; then JMP 306 else JMP 314
+135) if A >= 0xa; then JMP 136 else JMP 146
+136) if A >= 0x11; then JMP 137 else JMP 142
+137) if A >= 0x13; then JMP 138 else JMP 141
+138) if A >= 0x15; then JMP 139 else JMP 306
+139) if A >= 0x16; then JMP 306 else JMP 140
+140) JMP 545
+141) if A >= 0x12; then JMP 314 else JMP 306
+142) if A >= 0xd; then JMP 143 else JMP 145
+143) if A >= 0x10; then JMP 144 else JMP 306
+144) JMP 546
+145) if A >= 0xc; then JMP 314 else JMP 306
+146) if A >= 0x5; then JMP 147 else JMP 152
+147) if A >= 0x7; then JMP 148 else JMP 150
+148) if A >= 0x9; then JMP 149 else JMP 306
+149) JMP 559
+150) if A >= 0x6; then JMP 151 else JMP 306
+151) JMP 568
+152) if A >= 0x3; then JMP 153 else JMP 155
+153) if A >= 0x4; then JMP 154 else JMP 306
+154) JMP 569
+155) if A >= 0x2; then JMP 156 else JMP 306
+156) JMP 570
+157) RET 0x3001e  // Trap #30
+158) LOAD 28  // Argument 1 (MSB)
+159) if A == 0x0; then JMP 164 else JMP 160
+160) if A == 0xffffffff; then JMP 161 else JMP 163
+161) LOAD 24  // Argument 1 (LSB)
+162) if A & 0x80000000; then JMP 164 else JMP 163
+163) JMP 475
+164) LOAD 24  // Argument 1 (LSB)
+165) if A & 0xfc000004; then JMP 166 else JMP 306
+166) JMP 567
+167) RET 0x3001d  // Trap #29
+168) RET 0x3001c  // Trap #28
+169) RET 0x3001b  // Trap #27
+170) RET 0x3001a  // Trap #26
+171) RET 0x30019  // Trap #25
+172) RET 0x30018  // Trap #24
+173) RET 0x30017  // Trap #23
+174) RET 0x30016  // Trap #22
+175) RET 0x30015  // Trap #21
+176) LOAD 20  // Argument 0 (MSB)
+177) if A == 0x0; then JMP 181 else JMP 178
+178) if A == 0xffffffff; then JMP 179 else JMP 193
+179) LOAD 16  // Argument 0 (LSB)
+180) if A & 0x80000000; then JMP 181 else JMP 193
+181) LOAD 16  // Argument 0 (LSB)
+182) if A == 0x6c; then JMP 306 else JMP 314
+183) LOAD 20  // Argument 0 (MSB)
+184) if A == 0x0; then JMP 188 else JMP 185
+185) if A == 0xffffffff; then JMP 186 else JMP 193
+186) LOAD 16  // Argument 0 (LSB)
+187) if A & 0x80000000; then JMP 188 else JMP 193
+188) LOAD 16  // Argument 0 (LSB)
+189) if A == 0x1; then JMP 306 else JMP 190
+190) LOAD 20  // Argument 0 (MSB)
+191) if A == 0x0; then JMP 196 else JMP 192
+192) if A == 0xffffffff; then JMP 194 else JMP 193
+193) JMP 451
+194) LOAD 16  // Argument 0 (LSB)
+195) if A & 0x80000000; then JMP 196 else JMP 451
+196) LOAD 16  // Argument 0 (LSB)
+197) if A == 0x6; then JMP 306 else JMP 198
+198) LOAD 20  // Argument 0 (MSB)
+199) if A == 0x0; then JMP 203 else JMP 200
+200) if A == 0xffffffff; then JMP 201 else JMP 451
+201) LOAD 16  // Argument 0 (LSB)
+202) if A & 0x80000000; then JMP 203 else JMP 451
+203) LOAD 16  // Argument 0 (LSB)
+204) if A == 0x4; then JMP 306 else JMP 205
+205) LOAD 20  // Argument 0 (MSB)
+206) if A == 0x0; then JMP 210 else JMP 207
+207) if A == 0xffffffff; then JMP 208 else JMP 451
+208) LOAD 16  // Argument 0 (LSB)
+209) if A & 0x80000000; then JMP 210 else JMP 451
+210) LOAD 16  // Argument 0 (LSB)
+211) if A == 0x2; then JMP 306 else JMP 212
+212) LOAD 20  // Argument 0 (MSB)
+213) if A == 0x0; then JMP 217 else JMP 214
+214) if A == 0xffffffff; then JMP 215 else JMP 451
+215) LOAD 16  // Argument 0 (LSB)
+216) if A & 0x80000000; then JMP 217 else JMP 451
+217) LOAD 16  // Argument 0 (LSB)
+218) if A == 0x0; then JMP 306 else JMP 219
+219) LOAD 20  // Argument 0 (MSB)
+220) if A == 0x0; then JMP 224 else JMP 221
+221) if A == 0xffffffff; then JMP 222 else JMP 451
+222) LOAD 16  // Argument 0 (LSB)
+223) if A & 0x80000000; then JMP 224 else JMP 451
+224) LOAD 16  // Argument 0 (LSB)
+225) if A == 0x5; then JMP 306 else JMP 226
+226) LOAD 20  // Argument 0 (MSB)
+227) if A == 0x0; then JMP 231 else JMP 228
+228) if A == 0xffffffff; then JMP 229 else JMP 451
+229) LOAD 16  // Argument 0 (LSB)
+230) if A & 0x80000000; then JMP 231 else JMP 451
+231) LOAD 16  // Argument 0 (LSB)
+232) if A == 0x3; then JMP 306 else JMP 233
+233) LOAD 20  // Argument 0 (MSB)
+234) if A == 0x0; then JMP 238 else JMP 235
+235) if A == 0xffffffff; then JMP 236 else JMP 451
+236) LOAD 16  // Argument 0 (LSB)
+237) if A & 0x80000000; then JMP 238 else JMP 451
+238) LOAD 16  // Argument 0 (LSB)
+239) if A == 0xfffffc9a; then JMP 306 else JMP 240
+240) LOAD 20  // Argument 0 (MSB)
+241) if A == 0x0; then JMP 245 else JMP 242
+242) if A == 0xffffffff; then JMP 243 else JMP 451
+243) LOAD 16  // Argument 0 (LSB)
+244) if A & 0x80000000; then JMP 245 else JMP 451
+245) LOAD 16  // Argument 0 (LSB)
+246) A := A & 0x7
+247) if A == 0x6; then JMP 306 else JMP 248
+248) LOAD 20  // Argument 0 (MSB)
+249) if A == 0x0; then JMP 253 else JMP 250
+250) if A == 0xffffffff; then JMP 251 else JMP 451
+251) LOAD 16  // Argument 0 (LSB)
+252) if A & 0x80000000; then JMP 253 else JMP 451
+253) LOAD 16  // Argument 0 (LSB)
+254) if A == 0x7; then JMP 306 else JMP 314
+255) LOAD 20  // Argument 0 (MSB)
+256) if A == 0x0; then JMP 260 else JMP 257
+257) if A == 0xffffffff; then JMP 258 else JMP 451
+258) LOAD 16  // Argument 0 (LSB)
+259) if A & 0x80000000; then JMP 260 else JMP 451
+260) LOAD 16  // Argument 0 (LSB)
+261) if A == 0x0; then JMP 306 else JMP 262
+262) RET 0x30014  // Trap #20
+263) RET 0x30013  // Trap #19
+264) LOAD 20  // Argument 0 (MSB)
+265) if A == 0x0; then JMP 269 else JMP 266
+266) if A == 0xffffffff; then JMP 267 else JMP 451
+267) LOAD 16  // Argument 0 (LSB)
+268) if A & 0x80000000; then JMP 269 else JMP 451
+269) LOAD 16  // Argument 0 (LSB)
+270) if A == 0x1001; then JMP 306 else JMP 314
+271) LOAD 20  // Argument 0 (MSB)
+272) if A == 0x0; then JMP 276 else JMP 273
+273) if A == 0xffffffff; then JMP 274 else JMP 451
+274) LOAD 16  // Argument 0 (LSB)
+275) if A & 0x80000000; then JMP 276 else JMP 451
+276) LOAD 16  // Argument 0 (LSB)
+277) if A == 0x53564d41; then JMP 316 else JMP 278
+278) LOAD 20  // Argument 0 (MSB)
+279) if A == 0x0; then JMP 283 else JMP 280
+280) if A == 0xffffffff; then JMP 281 else JMP 451
+281) LOAD 16  // Argument 0 (LSB)
+282) if A & 0x80000000; then JMP 283 else JMP 451
+283) LOAD 16  // Argument 0 (LSB)
+284) if A == 0xf; then JMP 306 else JMP 285
+285) LOAD 20  // Argument 0 (MSB)
+286) if A == 0x0; then JMP 290 else JMP 287
+287) if A == 0xffffffff; then JMP 288 else JMP 451
+288) LOAD 16  // Argument 0 (LSB)
+289) if A & 0x80000000; then JMP 290 else JMP 451
+290) LOAD 16  // Argument 0 (LSB)
+291) if A == 0x4; then JMP 306 else JMP 292
+292) LOAD 20  // Argument 0 (MSB)
+293) if A == 0x0; then JMP 297 else JMP 294
+294) if A == 0xffffffff; then JMP 295 else JMP 451
+295) LOAD 16  // Argument 0 (LSB)
+296) if A & 0x80000000; then JMP 297 else JMP 451
+297) LOAD 16  // Argument 0 (LSB)
+298) if A == 0x59616d61; then JMP 306 else JMP 299
+299) LOAD 20  // Argument 0 (MSB)
+300) if A == 0x0; then JMP 304 else JMP 301
+301) if A == 0xffffffff; then JMP 302 else JMP 451
+302) LOAD 16  // Argument 0 (LSB)
+303) if A & 0x80000000; then JMP 304 else JMP 451
+304) LOAD 16  // Argument 0 (LSB)
+305) if A == 0x2; then JMP 306 else JMP 307
+306) JMP 571
+307) LOAD 20  // Argument 0 (MSB)
+308) if A == 0x0; then JMP 312 else JMP 309
+309) if A == 0xffffffff; then JMP 310 else JMP 451
+310) LOAD 16  // Argument 0 (LSB)
+311) if A & 0x80000000; then JMP 312 else JMP 451
+312) LOAD 16  // Argument 0 (LSB)
+313) if A == 0x17; then JMP 315 else JMP 314
+314) JMP 572
+315) RET 0x50016  // errno = 22
+316) LOAD 28  // Argument 1 (MSB)
+317) if A == 0x0; then JMP 321 else JMP 318
+318) if A == 0xffffffff; then JMP 319 else JMP 475
+319) LOAD 24  // Argument 1 (LSB)
+320) if A & 0x80000000; then JMP 321 else JMP 475
+321) LOAD 24  // Argument 1 (LSB)
+322) if A == 0x0; then JMP 571 else JMP 572
+323) RET 0x5000d  // errno = 13
+324) RET 0x30012  // Trap #18
+325) RET 0x30011  // Trap #17
+326) RET 0x30010  // Trap #16
+327) RET 0x3000f  // Trap #15
+328) RET 0x3000e  // Trap #14
+329) RET 0x3000d  // Trap #13
+330) RET 0x3000c  // Trap #12
+331) RET 0x3000b  // Trap #11
+332) RET 0x50002  // errno = 2
+333) LOAD 28  // Argument 1 (MSB)
+334) if A == 0x0; then JMP 338 else JMP 335
+335) if A == 0xffffffff; then JMP 336 else JMP 475
+336) LOAD 24  // Argument 1 (LSB)
+337) if A & 0x80000000; then JMP 338 else JMP 475
+338) LOAD 24  // Argument 1 (LSB)
+339) if A == 0x1; then JMP 571 else JMP 340
+340) LOAD 28  // Argument 1 (MSB)
+341) if A == 0x0; then JMP 345 else JMP 342
+342) if A == 0xffffffff; then JMP 343 else JMP 475
+343) LOAD 24  // Argument 1 (LSB)
+344) if A & 0x80000000; then JMP 345 else JMP 475
+345) LOAD 24  // Argument 1 (LSB)
+346) if A == 0x2; then JMP 403 else JMP 347
+347) LOAD 28  // Argument 1 (MSB)
+348) if A == 0x0; then JMP 352 else JMP 349
+349) if A == 0xffffffff; then JMP 350 else JMP 475
+350) LOAD 24  // Argument 1 (LSB)
+351) if A & 0x80000000; then JMP 352 else JMP 475
+352) LOAD 24  // Argument 1 (LSB)
+353) if A == 0x3; then JMP 571 else JMP 354
+354) LOAD 28  // Argument 1 (MSB)
+355) if A == 0x0; then JMP 359 else JMP 356
+356) if A == 0xffffffff; then JMP 357 else JMP 475
+357) LOAD 24  // Argument 1 (LSB)
+358) if A & 0x80000000; then JMP 359 else JMP 475
+359) LOAD 24  // Argument 1 (LSB)
+360) if A == 0x4; then JMP 396 else JMP 361
+361) LOAD 28  // Argument 1 (MSB)
+362) if A == 0x0; then JMP 366 else JMP 363
+363) if A == 0xffffffff; then JMP 364 else JMP 475
+364) LOAD 24  // Argument 1 (LSB)
+365) if A & 0x80000000; then JMP 366 else JMP 475
+366) LOAD 24  // Argument 1 (LSB)
+367) if A == 0x406; then JMP 571 else JMP 368
+368) LOAD 28  // Argument 1 (MSB)
+369) if A == 0x0; then JMP 373 else JMP 370
+370) if A == 0xffffffff; then JMP 371 else JMP 475
+371) LOAD 24  // Argument 1 (LSB)
+372) if A & 0x80000000; then JMP 373 else JMP 475
+373) LOAD 24  // Argument 1 (LSB)
+374) if A == 0x403; then JMP 571 else JMP 375
+375) LOAD 28  // Argument 1 (MSB)
+376) if A == 0x0; then JMP 380 else JMP 377
+377) if A == 0xffffffff; then JMP 378 else JMP 475
+378) LOAD 24  // Argument 1 (LSB)
+379) if A & 0x80000000; then JMP 380 else JMP 475
+380) LOAD 24  // Argument 1 (LSB)
+381) if A == 0x40a; then JMP 571 else JMP 382
+382) LOAD 28  // Argument 1 (MSB)
+383) if A == 0x0; then JMP 387 else JMP 384
+384) if A == 0xffffffff; then JMP 385 else JMP 475
+385) LOAD 24  // Argument 1 (LSB)
+386) if A & 0x80000000; then JMP 387 else JMP 475
+387) LOAD 24  // Argument 1 (LSB)
+388) if A == 0x409; then JMP 389 else JMP 572
+389) LOAD 36  // Argument 2 (MSB)
+390) if A == 0x0; then JMP 394 else JMP 391
+391) if A == 0xffffffff; then JMP 392 else JMP 541
+392) LOAD 32  // Argument 2 (LSB)
+393) if A & 0x80000000; then JMP 394 else JMP 541
+394) LOAD 32  // Argument 2 (LSB)
+395) if A & 0xfffffff9; then JMP 572 else JMP 571
+396) LOAD 36  // Argument 2 (MSB)
+397) if A == 0x0; then JMP 401 else JMP 398
+398) if A == 0xffffffff; then JMP 399 else JMP 541
+399) LOAD 32  // Argument 2 (LSB)
+400) if A & 0x80000000; then JMP 401 else JMP 541
+401) LOAD 32  // Argument 2 (LSB)
+402) if A & 0xfbf773fc; then JMP 572 else JMP 571
+403) LOAD 36  // Argument 2 (MSB)
+404) if A == 0x0; then JMP 408 else JMP 405
+405) if A == 0xffffffff; then JMP 406 else JMP 541
+406) LOAD 32  // Argument 2 (LSB)
+407) if A & 0x80000000; then JMP 408 else JMP 541
+408) LOAD 32  // Argument 2 (LSB)
+409) if A & 0xfffffffe; then JMP 572 else JMP 571
+410) LOAD 20  // Argument 0 (MSB)
+411) if A == 0x0; then JMP 415 else JMP 412
+412) if A == 0xffffffff; then JMP 413 else JMP 451
+413) LOAD 16  // Argument 0 (LSB)
+414) if A & 0x80000000; then JMP 415 else JMP 451
+415) LOAD 16  // Argument 0 (LSB)
+416) A := A & 0xffbfffff
+417) if A == 0x3d0f00; then JMP 571 else JMP 572
+418) LOAD 28  // Argument 1 (MSB)
+419) if A == 0x0; then JMP 423 else JMP 420
+420) if A == 0xffffffff; then JMP 421 else JMP 475
+421) LOAD 24  // Argument 1 (LSB)
+422) if A & 0x80000000; then JMP 423 else JMP 475
+423) LOAD 24  // Argument 1 (LSB)
+424) if A == 0x1; then JMP 425 else JMP 572
+425) LOAD 36  // Argument 2 (MSB)
+426) if A == 0x0; then JMP 430 else JMP 427
+427) if A == 0xffffffff; then JMP 428 else JMP 541
+428) LOAD 32  // Argument 2 (LSB)
+429) if A & 0x80000000; then JMP 430 else JMP 541
+430) LOAD 32  // Argument 2 (LSB)
+431) if A == 0x7; then JMP 571 else JMP 432
+432) LOAD 36  // Argument 2 (MSB)
+433) if A == 0x0; then JMP 437 else JMP 434
+434) if A == 0xffffffff; then JMP 435 else JMP 541
+435) LOAD 32  // Argument 2 (LSB)
+436) if A & 0x80000000; then JMP 437 else JMP 541
+437) LOAD 32  // Argument 2 (LSB)
+438) if A == 0x27; then JMP 571 else JMP 439
+439) LOAD 36  // Argument 2 (MSB)
+440) if A == 0x0; then JMP 444 else JMP 441
+441) if A == 0xffffffff; then JMP 442 else JMP 541
+442) LOAD 32  // Argument 2 (LSB)
+443) if A & 0x80000000; then JMP 444 else JMP 541
+444) LOAD 32  // Argument 2 (LSB)
+445) if A == 0x3; then JMP 571 else JMP 572
+446) LOAD 20  // Argument 0 (MSB)
+447) if A == 0x0; then JMP 452 else JMP 448
+448) if A == 0xffffffff; then JMP 449 else JMP 451
+449) LOAD 16  // Argument 0 (LSB)
+450) if A & 0x80000000; then JMP 452 else JMP 451
+451) RET 0x3000a  // Trap #10
+452) LOAD 16  // Argument 0 (LSB)
+453) if A == 0x1; then JMP 454 else JMP 572
+454) LOAD 28  // Argument 1 (MSB)
+455) if A == 0x0; then JMP 459 else JMP 456
+456) if A == 0xffffffff; then JMP 457 else JMP 475
+457) LOAD 24  // Argument 1 (LSB)
+458) if A & 0x80000000; then JMP 459 else JMP 475
+459) LOAD 24  // Argument 1 (LSB)
+460) A := A & 0xfff7f7ff
+461) if A == 0x1; then JMP 571 else JMP 462
+462) LOAD 28  // Argument 1 (MSB)
+463) if A == 0x0; then JMP 467 else JMP 464
+464) if A == 0xffffffff; then JMP 465 else JMP 475
+465) LOAD 24  // Argument 1 (LSB)
+466) if A & 0x80000000; then JMP 467 else JMP 475
+467) LOAD 24  // Argument 1 (LSB)
+468) A := A & 0xfff7f7ff
+469) if A == 0x5; then JMP 571 else JMP 470
+470) LOAD 28  // Argument 1 (MSB)
+471) if A == 0x0; then JMP 476 else JMP 472
+472) if A == 0xffffffff; then JMP 473 else JMP 475
+473) LOAD 24  // Argument 1 (LSB)
+474) if A & 0x80000000; then JMP 476 else JMP 475
+475) RET 0x30009  // Trap #9
+476) LOAD 24  // Argument 1 (LSB)
+477) A := A & 0xfff7f7ff
+478) if A == 0x2; then JMP 479 else JMP 572
+479) RET 0x30008  // Trap #8
+480) LOAD 36  // Argument 2 (MSB)
+481) if A == 0x0; then JMP 485 else JMP 482
+482) if A == 0xffffffff; then JMP 483 else JMP 541
+483) LOAD 32  // Argument 2 (LSB)
+484) if A & 0x80000000; then JMP 485 else JMP 541
+485) LOAD 32  // Argument 2 (LSB)
+486) JMP 493
+487) LOAD 44  // Argument 3 (MSB)
+488) if A == 0x0; then JMP 492 else JMP 489
+489) if A == 0xffffffff; then JMP 490 else JMP 564
+490) LOAD 40  // Argument 3 (LSB)
+491) if A & 0x80000000; then JMP 492 else JMP 564
+492) LOAD 40  // Argument 3 (LSB)
+493) if A & 0xbfffbe9d; then JMP 572 else JMP 571
+494) LOAD 36  // Argument 2 (MSB)
+495) if A == 0x0; then JMP 499 else JMP 496
+496) if A == 0xffffffff; then JMP 497 else JMP 541
+497) LOAD 32  // Argument 2 (LSB)
+498) if A & 0x80000000; then JMP 499 else JMP 541
+499) LOAD 32  // Argument 2 (LSB)
+500) if A == 0x4; then JMP 571 else JMP 501
+501) LOAD 36  // Argument 2 (MSB)
+502) if A == 0x0; then JMP 506 else JMP 503
+503) if A == 0xffffffff; then JMP 504 else JMP 541
+504) LOAD 32  // Argument 2 (LSB)
+505) if A & 0x80000000; then JMP 506 else JMP 541
+506) LOAD 32  // Argument 2 (LSB)
+507) if A == 0x8; then JMP 571 else JMP 508
+508) LOAD 36  // Argument 2 (MSB)
+509) if A == 0x0; then JMP 513 else JMP 510
+510) if A == 0xffffffff; then JMP 511 else JMP 541
+511) LOAD 32  // Argument 2 (LSB)
+512) if A & 0x80000000; then JMP 513 else JMP 541
+513) LOAD 32  // Argument 2 (LSB)
+514) if A == 0x66; then JMP 571 else JMP 515
+515) LOAD 36  // Argument 2 (MSB)
+516) if A == 0x0; then JMP 520 else JMP 517
+517) if A == 0xffffffff; then JMP 518 else JMP 541
+518) LOAD 32  // Argument 2 (LSB)
+519) if A & 0x80000000; then JMP 520 else JMP 541
+520) LOAD 32  // Argument 2 (LSB)
+521) if A == 0x67; then JMP 571 else JMP 522
+522) LOAD 36  // Argument 2 (MSB)
+523) if A == 0x0; then JMP 527 else JMP 524
+524) if A == 0xffffffff; then JMP 525 else JMP 541
+525) LOAD 32  // Argument 2 (LSB)
+526) if A & 0x80000000; then JMP 527 else JMP 541
+527) LOAD 32  // Argument 2 (LSB)
+528) if A == 0xe; then JMP 571 else JMP 529
+529) LOAD 36  // Argument 2 (MSB)
+530) if A == 0x0; then JMP 534 else JMP 531
+531) if A == 0xffffffff; then JMP 532 else JMP 541
+532) LOAD 32  // Argument 2 (LSB)
+533) if A & 0x80000000; then JMP 534 else JMP 541
+534) LOAD 32  // Argument 2 (LSB)
+535) if A == 0xf; then JMP 571 else JMP 536
+536) LOAD 36  // Argument 2 (MSB)
+537) if A == 0x0; then JMP 542 else JMP 538
+538) if A == 0xffffffff; then JMP 539 else JMP 541
+539) LOAD 32  // Argument 2 (LSB)
+540) if A & 0x80000000; then JMP 542 else JMP 541
+541) RET 0x30007  // Trap #7
+542) LOAD 32  // Argument 2 (LSB)
+543) if A == 0xc; then JMP 544 else JMP 572
+544) RET 0x50001  // errno = 1
+545) RET 0x30006  // Trap #6
+546) LOAD 28  // Argument 1 (MSB)
+547) if A == 0x0; then JMP 548 else JMP 550
+548) LOAD 24  // Argument 1 (LSB)
+549) if A == 0x5401; then JMP 558 else JMP 550
+550) LOAD 28  // Argument 1 (MSB)
+551) if A == 0x0; then JMP 552 else JMP 554
+552) LOAD 24  // Argument 1 (LSB)
+553) if A == 0x5413; then JMP 558 else JMP 554
+554) LOAD 28  // Argument 1 (MSB)
+555) if A == 0x0; then JMP 556 else JMP 572
+556) LOAD 24  // Argument 1 (LSB)
+557) if A == 0x802c542a; then JMP 558 else JMP 572
+558) RET 0x50019  // errno = 25
+559) LOAD 44  // Argument 3 (MSB)
+560) if A == 0x0; then JMP 565 else JMP 561
+561) if A == 0xffffffff; then JMP 562 else JMP 564
+562) LOAD 40  // Argument 3 (LSB)
+563) if A & 0x80000000; then JMP 565 else JMP 564
+564) RET 0x30005  // Trap #5
+565) LOAD 40  // Argument 3 (LSB)
+566) if A & 0xfc040000; then JMP 567 else JMP 571
+567) RET 0x50026  // errno = 38
+568) RET 0x30004  // Trap #4
+569) RET 0x30003  // Trap #3
+570) RET 0x30002  // Trap #2
+571) RET 0x7fff0000  // Allowed
+572) RET 0x30001  // Trap #1
+[108] Sandbox: using seccomp tsync
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/firefox/libavcodec.so.63
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib/libavcodec.so.63
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib64/glibc-hwcaps/x86-64-v3/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/disk/lib64/glibc-hwcaps/x86-64-v3/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /disk/lib64/glibc-hwcaps/x86-64-v3/
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib64/glibc-hwcaps/x86-64-v2/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/disk/lib64/glibc-hwcaps/x86-64-v2/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /disk/lib64/glibc-hwcaps/x86-64-v2/
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib64/libavcodec.so.63
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /etc/ld.so.cache
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/x86_64-linux-gnu/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/x86_64-linux-gnu/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/x86_64-linux-gnu/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/x86_64-linux-gnu/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/x86_64-linux-gnu/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/x86_64-linux-gnu/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/x86_64-linux-gnu/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/x86_64-linux-gnu/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/glibc-hwcaps/x86-64-v3/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/glibc-hwcaps/x86-64-v3/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/glibc-hwcaps/x86-64-v2/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/glibc-hwcaps/x86-64-v2/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/lib/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /lib/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/lib/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /lib/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/glibc-hwcaps/x86-64-v3/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v3/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/glibc-hwcaps/x86-64-v3/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/glibc-hwcaps/x86-64-v2/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/glibc-hwcaps/x86-64-v2/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/glibc-hwcaps/x86-64-v2/
+[4] Sandbox: SandboxBroker: denied op=open rflags=2000000 perms=0 path=/usr/lib/libavcodec.so.63 for pid=108
+[108] Sandbox: Failed errno -13 op open flags 02000000 path /usr/lib/libavcodec.so.63
+[4] Sandbox: SandboxBroker: denied op=stat rflags=0 perms=0 path=/usr/lib/ for pid=108
+[108] Sandbox: Failed errno -13 op stat flags 00 path /usr/lib/
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/firefox/libavcodec.so.62
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib/libavcodec.so.62
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/lib64/libavcodec.so.62
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/firefox/libavcodec.so.61
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/firefox/libswresample.so.5
+[108] Sandbox: Failed errno -2 op open flags 02000000 path /disk/firefox/libavutil.so.59
+[Child 96: MediaDecoderStateMachine #1]: I/cubeb media.cubeb.sandbox: false
+[Child 96: MediaDecoderStateMachine #1]: E/cubeb context.rs:66: libpulse loaded from /disk/lib/libpulse.so.0
+
+PULSE-CLIENT-ACCEPT index=1 fd=5
+PULSE-AUTH-OK version=20 anonymous=no
+PULSE-CLIENT-NAME index=1 app=crashreporter
+[Child 96: Unnamed thread 7efea32dcc40]: E/cubeb context.rs:136: PulseAudio server info: server_name=FerrumOS PulseAudio, server_version=0.1.2, default_sink_name=ferrum_hda, default_source_name=<null>
+
+[Child 96: Unnamed thread 7efea32dcc40]: E/cubeb context.rs:119: PulseAudio default sink info: name=ferrum_hda, description=Ferrum HDA Analog Stereo, driver=Ferrum HDA, latency=20000
+
+[Child 96: MediaDecoderStateMachine #1]: I/cubeb CubebStreamInit output stream rate 48000
+alsa: pcm open pid 3 (playback, 48 kHz S16LE stereo)
+PULSE-ALSA-OPEN buffer=32768 period=2048
+PULSE-STREAM-NEW index=1 client=1 rate=48000 ch=1 fmt=5 target=32768
+[Child 96: MediaDecoderStateMachine #1]: E/cubeb stream.rs:588: Output buffer attributes maxlength 65536, tlength 32768, prebuf 32768, minreq 4800, fragsize 4294967295
+
+PULSE-UNSUPPORTED cmd=81 tag=9
+[Child 96: Unnamed thread 7efea32dcc40]: E/cubeb stream.rs:1290: stream_success ignored failure: 0
+
+PULSE-CORK index=1 corked=no
+PULSE-UNSUPPORTED cmd=81 tag=14
+[Child 96: NativeAudioCallback]: E/cubeb stream.rs:1290: stream_success ignored failure: 0
+
+PULSE-CORK index=1 corked=yes
+PULSE-CORK index=1 corked=yes
+PULSE-STREAM-DEL index=1
+alsa: pcm release
+PULSE-ALSA-CLOSE periods=563
+Screenshot saved to: /tmp/ff-audio-headless.png

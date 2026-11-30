@@ -1,0 +1,3 @@
+{"bad": 36171, "bad_cert": "/tmp/ferrum-ffx-next/build/firefox-net-certs/bad.pem", "cert": "/tmp/ferrum-ffx-next/build/firefox-net-certs/server.pem", "event": "ready", "http": 34653, "https": 33195, "require_client_cert": true, "t": 1796055044.389}
+{"bytes": 1442, "client_cert_cn": "FerrumOS NSS Client", "client_cert_serial": "46E134318F5BE3C5C50EEC00E353D785E35307BA", "client_cert_subject": {"commonName": "FerrumOS NSS Client", "organizationName": "FerrumOS"}, "event": "request", "path": "/window-net.html", "scheme": "https", "status": 200, "t": 1796055650.453}
+{"event": "request", "path": "/favicon.ico", "scheme": "https", "status": 404, "t": 1796055711.601}

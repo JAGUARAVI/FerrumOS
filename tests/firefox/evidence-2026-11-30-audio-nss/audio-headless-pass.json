@@ -1,0 +1,82 @@
+{
+ "audio": {
+  "active_seconds": 20.1,
+  "active_start_s": 1.75,
+  "bits": 16,
+  "bytes": 4489748,
+  "channels": 2,
+  "frames": 1122426,
+  "neighbour_power": 30169725.2734078,
+  "nonzero_pct": 23.0055451907131,
+  "path": "/tmp/ferrum-ffx-next/build/firefox-audio-qemu.wav",
+  "peak": 12000.0,
+  "qemu_wav_bytes": 4489748,
+  "qemu_wav_sha256": "3aa42de9c3167c42f589fc02a2747c26d4880533be8c13b1a42aae3528cb16c3",
+  "rate": 48000,
+  "result": "PASS",
+  "rms": 4073.0887052387748,
+  "seconds": 23.383875,
+  "target_hz": 784.0,
+  "target_power": 7568998030.631675,
+  "tone_ratio": 250.88057521369416
+ },
+ "audio_title": "DONE",
+ "boot_image": "/tmp/opencode/ffx-next/ferrum-ff-audio-nspycvro/disk.img",
+ "boot_image_sha256": "3df3eb2dffb2c1dc17a8889a4a6189af9e1ec4ae50d8953ca5ace03acafdc11b",
+ "clean_exit": false,
+ "content_sandbox": "disabled-diagnostic",
+ "e10s": "enabled",
+ "expected": {
+  "firefox": "linux-spawn /disk/bin/moz-launch --ferrum-no-content-sandbox --ferrum-audio /disk/firefox/firefox-bin --headless --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default --screenshot /tmp/ff-audio-headless.png file:///disk/window-audio-headless.html?base=http://10.0.2.2:37521",
+  "pixel_claim": false,
+  "pulse_client": "real host libpulse.so.0 via cubeb",
+  "pulse_server": "spawn /disk/bin/pulseaudio --socket /tmp/pulse/native --cookie /disk/etc/pulse-cookie",
+  "qemu_wav": "/tmp/ferrum-ffx-next/build/firefox-audio-qemu.wav",
+  "state_server": "http://10.0.2.2:37521",
+  "tone_hz": 784.0,
+  "window_required": false
+ },
+ "ffmpeg_libs": [
+  {
+   "name": "libavcodec.so.61",
+   "sha256": "0264198b098361d5cd34275383ac30e47feb9f27c96eb6c14d8589ae7ac9c182"
+  },
+  {
+   "name": "libavutil.so.59",
+   "sha256": "509c67c3c808f66a12b2b4b24330dd1f9cbda17471db247aa90c2362e683729f"
+  },
+  {
+   "name": "libswresample.so.5",
+   "sha256": "444ba5ceb19ee4233592dfb041b8f4833609a97dc5e42245147af078b96d16dd"
+  }
+ ],
+ "firefox_exit": "not-observed-after-screenshot",
+ "image": "build/firefox-audio-headless-nosandbox-bios.img",
+ "image_sha256": "3df3eb2dffb2c1dc17a8889a4a6189af9e1ec4ae50d8953ca5ace03acafdc11b",
+ "ipcdiag": false,
+ "json": "/tmp/ferrum-ffx-next/build/firefox-audio-headless-bios.json",
+ "log": "/tmp/ferrum-ffx-next/build/firefox-audio-headless-bios.log",
+ "log_bytes": 111020,
+ "log_sha256": "cacf170fb51c52b90cdc427f2e39e498d3a49091030f2ba61380d9d71f8c06d5",
+ "mode": "bios",
+ "pulse_server": "spawn /disk/bin/pulseaudio --socket /tmp/pulse/native --cookie /disk/etc/pulse-cookie\r\nspawn: pid 3\r\nferrum:/# PULSE-SERVER-READY path=/tmp/pulse/native version=20 hda=yes capture=no\r\n",
+ "result": "PASS",
+ "sandbox_claim": false,
+ "stage": "audio-headless",
+ "state_events": [
+  "LOADING",
+  "METADATA",
+  "DATA",
+  "CANPLAY",
+  "PLAYING",
+  "PLAYING",
+  "PLAYING",
+  "PLAYING",
+  "PLAYING",
+  "DONE"
+ ],
+ "state_server_requests": {
+  "slow_requests": 1,
+  "state_requests": 10
+ }
+}
