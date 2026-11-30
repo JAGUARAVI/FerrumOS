@@ -1761,7 +1761,21 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         if flags & O_NONBLOCK != 0 {
             oflags |= sched::fdtable::O_NONBLOCK;
         }
-        let open = sched::fdtable::open_new(crate::pipe::FD_DEV, id as u16, idx, oflags);
+        // Preserve the driver's errno (e.g. EBUSY from the exclusive ALSA PCM
+        // substream) instead of reporting every failed device open as ENOMEM.
+        let open = match sched::fdtable::open_new_result(
+            crate::pipe::FD_DEV,
+            id as u16,
+            idx,
+            oflags,
+        ) {
+            Ok(p) => p,
+            // `open_new_result` reports the Linux ENOMEM value; the native
+            // table spells ENOMEM as -2.  Every other driver errno (EBUSY,
+            // ENODEV, ...) is shared with the native table.
+            Err(-12) => return ENOMEM,
+            Err(e) => return e,
+        };
         if open.is_null() {
             return ENOMEM;
         }
