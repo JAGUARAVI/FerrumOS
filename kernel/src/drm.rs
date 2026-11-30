@@ -20,7 +20,8 @@
 //! mmap'ed, read/written, duplicated, forked and passed over `SCM_RIGHTS`, and
 //! dropping the last descriptor releases its GEM reference.  There is still no
 //! cross-device PRIME, no dma-fence attached to rendering, no syncobj fd or
-//! timeline, and no GBM/EGL/GLES/Vulkan.
+//! timeline, and no kernel-side libgbm/EGL/GLES/Vulkan.  Mesa's virgl and
+//! softpipe clients are Linux-ABI users of this UAPI, not kernel components.
 //!
 //! The primary node also carries bounded DRM master/auth client state:
 //! `GET_UNIQUE`, `GET_MAGIC`, `AUTH_MAGIC`, `SET_MASTER` and `DROP_MASTER`
@@ -34,14 +35,22 @@
 //! plane property are exposed, while atomic, vblank timestamps, vblank CRTC
 //! IDs, modifiers, async flips and stereo/aspect-ratio caps stay absent.
 //!
-//! Deliberate limits: no libgbm/EGL/GLES/Vulkan/wgpu, no cross-device dmabuf,
-//! no dma-fence or syncobj timeline/fd, no shaders or draw calls,
-//! no GPU compute, no direct 3D scanout, no atomic commit, no ADD_FB/GETFB,
-//! no lease, no hotplug, no cursor plane, no multiple CRTCs, no vblank/event
-//! delivery, no demand paging and no compositor integration.  A dumb-buffer
-//! handle doubles as the KMS framebuffer id because there is no ADD_FB object
-//! layer yet.  The driver is polled (no MSI/MSI-X) and uses the kernel identity
-//! map only for DMA memory.
+//! `ADDFB`, `ADDFB2`, `RMFB`, `GETFB` and `GETFB2` add real framebuffer
+//! objects over both dumb buffers and virgl GEM resources.  An XRGB8888 virgl
+//! texture registered with `ADDFB2` is bound to scanout 0 directly: the guest
+//! does not copy the host-rendered texture back into a dumb buffer.  This is
+//! the zero-copy path Mesa's EGL/GBM window surface uses.
+//!
+//! Deliberate limits: no kernel-implemented libgbm/EGL/GLES/Vulkan/wgpu, no
+//! cross-device dmabuf, no dma-fence or syncobj timeline/fd, no GPU compute,
+//! no atomic commit, no lease, no hotplug, no hardware cursor plane, no
+//! multiple CRTCs, no vblank/event delivery, no demand paging, no GPU
+//! compositor integration and no hardware GPU driver.  Direct 3D scanout is
+//! one full-display texture on one CRTC: no scaling, plane composition or
+//! flip events.  A dumb-buffer handle still works as a legacy framebuffer id
+//! for the in-tree compositor, while ADDFB(2) ids use their own band.  The
+//! driver is polled (no MSI/MSI-X) and uses the kernel identity map only for
+//! DMA memory.
 //!
 //! Safety rules:
 //! * all user pointers go through the checked Linux copy helpers;
@@ -50,18 +59,19 @@
 //! * the mmap offset is a synthetic per-object token, never a physical
 //!   address, and a mapping must match a live object owned by the caller;
 //! * dumb destroy unmaps only mappings in the caller's own PML4 and refuses
-//!   (`EBUSY`) when another address space still maps the buffer; a GEM mapping
-//!   holds a lifetime reference so its pages outlive a destroyed handle;
+//!   (`EBUSY`) when another address space still maps the buffer, or when an
+//!   ADDFB framebuffer still references it; a GEM mapping holds a lifetime
+//!   reference so its pages outlive a destroyed handle;
 //! * leaked dumb handles/pages are never freed implicitly on process exit, so
 //!   a leaked handle consumes a bounded slot rather than becoming a dangling
 //!   page table entry; GEM pages are freed when the last handle, dmabuf fd,
-//!   mapping or imported alias reference is dropped;
+//!   mapping, imported alias or ADDFB2 framebuffer reference is dropped;
 //! * one physical GEM allocation may back several per-process handles (PRIME
 //!   import); the allocation is freed only when its last object goes away, and
 //!   per-object references still gate handle/mapping/fd lifetime;
-//! * the render node rejects KMS/mode and dumb-buffer ioctls with `EACCES`
-//!   (matching the Linux render-node permission rule) and only accepts the
-//!   generic/render ioctl subset;
+//! * the render node rejects KMS mode/plane/property and master/auth ioctls
+//!   with `EACCES` (matching the Linux render-node rule) but allows dumb
+//!   create/map/destroy, which GBM's software backend needs;
 //! * syncobj waits are bounded at five seconds even for an infinite timeout so
 //!   a missed signal cannot wedge the BSP, and they re-check real state after
 //!   every sleep rather than returning a canned success.
@@ -163,6 +173,13 @@ const MAX_GEM_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GEM_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const GEM_STRIDE_ALIGN: u32 = 64;
 const GEM_HANDLE_BASE: u32 = 0x1000_0000;
+/// KMS framebuffer objects created by ADDFB/ADDFB2.  The id band is disjoint
+/// from dumb handles (1..), GEM handles (0x1000_0000), sync objects
+/// (0x2000_0000) and plane/property objects (0x3000_0001/2).
+const MAX_FBS: usize = 8;
+const FB_ID_BASE: u32 = 0x4000_0000;
+const FB_KIND_DUMB: u8 = 0;
+const FB_KIND_GEM: u8 = 1;
 const GEM_OFFSET_BASE: u64 = 0x0000_0200_0000_0000;
 const GEM_OFFSET_STRIDE: u64 = 0x0000_0010_0000_0000;
 const GEM_ALLOC_NONE: u16 = 0xffff;
@@ -203,6 +220,9 @@ const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
 const DRM_IOCTL_MODE_GETCRTC: u8 = 0xa1;
+const DRM_IOCTL_MODE_GETFB: u8 = 0xad;
+const DRM_IOCTL_MODE_ADDFB: u8 = 0xae;
+const DRM_IOCTL_MODE_RMFB: u8 = 0xaf;
 const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
 const DRM_IOCTL_MODE_GETENCODER: u8 = 0xa6;
 const DRM_IOCTL_MODE_GETCONNECTOR: u8 = 0xa7;
@@ -215,7 +235,9 @@ const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u8 = 0xb4;
 const DRM_IOCTL_MODE_GETPLANERESOURCES: u8 = 0xb5;
 const DRM_IOCTL_MODE_GETPLANE: u8 = 0xb6;
+const DRM_IOCTL_MODE_ADDFB2: u8 = 0xb8;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u8 = 0xb9;
+const DRM_IOCTL_MODE_GETFB2: u8 = 0xce;
 const DRM_IOCTL_SYNCOBJ_CREATE: u8 = 0xbf;
 const DRM_IOCTL_SYNCOBJ_DESTROY: u8 = 0xc0;
 const DRM_IOCTL_SYNCOBJ_WAIT: u8 = 0xc3;
@@ -339,6 +361,7 @@ const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
+const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
 
 const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
 const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
@@ -633,7 +656,14 @@ struct GpuState {
     bus: u8,
     dev: u8,
     func: u8,
-    active_handle: u32,
+    /// KMS framebuffer id currently bound to scanout 0, as reported by
+    /// GETCRTC/GETPLANE.  An ADDFB2 id is `0x4000_0000 + n`; a legacy client
+    /// that passes a dumb-buffer handle directly gets that handle back.
+    active_fb: u32,
+    /// Host resource id currently on scanout 0 (text console, dumb buffer or
+    /// virgl texture).  Used to avoid redundant SET_SCANOUT commands when the
+    /// same backing is flipped under a different framebuffer id.
+    active_res: u32,
     next_handle: u32,
     device_features: u64,
     negotiated_features: u64,
@@ -660,6 +690,7 @@ struct GpuState {
     cmd_bytes: usize,
     next_gem_handle: u32,
     next_syncobj_handle: u32,
+    next_fb_id: u32,
     gem_total_bytes: u64,
 }
 
@@ -685,7 +716,8 @@ impl GpuState {
             bus: 0,
             dev: 0,
             func: 0,
-            active_handle: 0,
+            active_fb: 0,
+            active_res: 0,
             next_handle: 1,
             device_features: 0,
             negotiated_features: 0,
@@ -707,6 +739,7 @@ impl GpuState {
             cmd_bytes: 0,
             next_gem_handle: GEM_HANDLE_BASE,
             next_syncobj_handle: SYNCOBJ_HANDLE_BASE,
+            next_fb_id: 1,
             gem_total_bytes: 0,
         }
     }
@@ -752,6 +785,42 @@ impl Buffer {
             pa: 0,
             pages: 0,
             attached: false,
+        }
+    }
+}
+
+/// One KMS framebuffer registered with `ADDFB`/`ADDFB2`.  `slot` indexes
+/// either `BUFFERS` (dumb) or `GEMS` (virgl resource) and `handle` is the
+/// original GEM/dumb handle.  A GEM framebuffer holds one `Gem::refs`
+/// reference so closing the handle before `RMFB` cannot free the resource
+/// underneath an active scanout.
+#[derive(Clone, Copy)]
+struct Fb {
+    used: bool,
+    id: u32,
+    owner: u32,
+    kind: u8,
+    slot: u8,
+    handle: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    pitch: u32,
+}
+
+impl Fb {
+    const fn empty() -> Self {
+        Fb {
+            used: false,
+            id: 0,
+            owner: 0,
+            kind: FB_KIND_DUMB,
+            slot: 0,
+            handle: 0,
+            width: 0,
+            height: 0,
+            format: 0,
+            pitch: 0,
         }
     }
 }
@@ -1173,6 +1242,35 @@ struct DrmModeCrtcPageFlip {
     user_data: u64,
 }
 
+/// Legacy `drm_mode_fb_cmd` (ADDFB/GETFB).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeFbCmd {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    depth: u32,
+    handle: u32,
+}
+
+/// Multi-plane `drm_mode_fb_cmd2` (ADDFB2/GETFB2).  This driver accepts one
+/// XRGB8888 plane, no modifiers, and an offset of zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeFbCmd2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    modifier: [u64; 4],
+}
+
 // ---- Ferrum GPU UAPI (private ioctls on /dev/dri/card0) -------------------
 
 #[repr(C)]
@@ -1455,6 +1553,8 @@ const _: () = assert!(core::mem::size_of::<DrmModeCardRes>() == 64);
 const _: () = assert!(core::mem::size_of::<DrmModeGetCrtc>() == 104);
 const _: () = assert!(core::mem::size_of::<DrmModeGetConnector>() == 80);
 const _: () = assert!(core::mem::size_of::<DrmModeCreateDumb>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmModeFbCmd>() == 28);
+const _: () = assert!(core::mem::size_of::<DrmModeFbCmd2>() == 104);
 const _: () = assert!(core::mem::size_of::<DrmModeFbDirtyCmd>() == 24);
 const _: () = assert!(core::mem::size_of::<CtrlHdr>() == 24);
 const _: () = assert!(core::mem::size_of::<Create2D>() == 40);
@@ -1478,6 +1578,7 @@ static mut CLIENTS: [DrmClient; MAX_DRM_CLIENTS] = [DrmClient::empty(); MAX_DRM_
 /// Encoded `index + 1` of the current master, or `NO_MASTER`.
 static mut MASTER_SLOT: u32 = NO_MASTER;
 static mut BUFFERS: [Buffer; MAX_BUFFERS] = [Buffer::empty(); MAX_BUFFERS];
+static mut FBS: [Fb; MAX_FBS] = [Fb::empty(); MAX_FBS];
 static mut GEMS: [Gem; MAX_GEMS] = [Gem::empty(); MAX_GEMS];
 static mut GEM_ALLOCS: [GemAlloc; MAX_GEMS] = [GemAlloc::empty(); MAX_GEMS];
 static mut SYNCOBJS: [SyncObj; MAX_SYNCOBJS] = [SyncObj::empty(); MAX_SYNCOBJS];
@@ -1897,20 +1998,24 @@ unsafe fn transfer_to_host(buf: &Buffer) -> Result<(), i32> {
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
 }
 
-unsafe fn resource_flush(buf: &Buffer) -> Result<(), i32> {
+unsafe fn resource_flush_id(resource_id: u32, width: u32, height: u32) -> Result<(), i32> {
     let mut cmd = ResourceFlush {
         hdr: CtrlHdr::default(),
         r: Rect {
             x: 0,
             y: 0,
-            width: buf.width,
-            height: buf.height,
+            width,
+            height,
         },
-        resource_id: buf.resource_id,
+        resource_id,
         padding: 0,
     };
     cmd.hdr.type_ = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
+}
+
+unsafe fn resource_flush(buf: &Buffer) -> Result<(), i32> {
+    resource_flush_id(buf.resource_id, buf.width, buf.height)
 }
 
 unsafe fn set_scanout(resource_id: u32, width: u32, height: u32) -> Result<(), i32> {
@@ -2432,7 +2537,8 @@ fn text_console_attach_mode(w: u32, h: u32) -> Option<(u64, u32, u32, u32)> {
             return None;
         }
         let g = &mut *ptr::addr_of_mut!(GPU);
-        g.active_handle = 0;
+        g.active_fb = 0;
+        g.active_res = TEXT_CONSOLE_RESOURCE;
         *tc = TextConsole {
             attached: true,
             on_screen: true,
@@ -2506,7 +2612,8 @@ pub fn text_console_resume() -> bool {
             return false;
         }
         let g = &mut *ptr::addr_of_mut!(GPU);
-        g.active_handle = 0;
+        g.active_fb = 0;
+        g.active_res = TEXT_CONSOLE_RESOURCE;
         tc.on_screen = true;
         true
     }
@@ -2633,14 +2740,90 @@ unsafe fn find_buffer(handle: u32) -> Option<usize> {
     None
 }
 
-unsafe fn live_buffers() -> usize {
-    let bufs = &*ptr::addr_of!(BUFFERS);
-    bufs.iter()
-        .filter(|b| b.used && b.owner == owner())
-        .count()
+unsafe fn find_fb(id: u32) -> Option<usize> {
+    let fbs = &*ptr::addr_of!(FBS);
+    fbs.iter()
+        .position(|f| f.used && f.id == id && f.owner == owner())
 }
 
-unsafe fn commit_buffer(index: usize) -> Result<(), i32> {
+unsafe fn live_fbs() -> usize {
+    let fbs = &*ptr::addr_of!(FBS);
+    fbs.iter().filter(|f| f.used && f.owner == owner()).count()
+}
+
+/// A framebuffer id whose backing object is still alive.  Used to refuse
+/// destroying a dumb buffer that a registered framebuffer still scans out.
+unsafe fn fb_holds(kind: u8, slot: u8) -> bool {
+    let fbs = &*ptr::addr_of!(FBS);
+    fbs.iter()
+        .any(|f| f.used && f.owner == owner() && f.kind == kind && f.slot == slot)
+}
+
+/// Resolve `SETCRTC`/`PAGE_FLIP`/`DIRTYFB` ids.  `ADDFB(2)` ids are the
+/// standard path; the pre-existing dumb-handle-as-fb form is kept for the
+/// in-tree compositor and for clients that predate framebuffer objects.
+/// A raw GEM handle is not a framebuffer id: a virgl resource must be
+/// registered through ADDFB2 so the framebuffer owns a reference while it is
+/// on screen.
+enum FbTarget {
+    Dumb(usize),
+    Gem(usize),
+}
+
+unsafe fn resolve_fb(id: u32) -> Option<(FbTarget, u32)> {
+    if let Some(index) = find_fb(id) {
+        let fb = (*ptr::addr_of!(FBS))[index];
+        let target = match fb.kind {
+            FB_KIND_GEM => FbTarget::Gem(fb.slot as usize),
+            _ => FbTarget::Dumb(fb.slot as usize),
+        };
+        return Some((target, id));
+    }
+    if let Some(index) = find_buffer(id) {
+        return Some((FbTarget::Dumb(index), id));
+    }
+    None
+}
+
+/// Present a virgl 3D resource without copying it to guest memory.  QEMU's
+/// virgl `SET_SCANOUT` imports the host GL texture and `RESOURCE_FLUSH` asks
+/// egl-headless to read it back for the 2D console/QMP surface.  This is the
+/// zero-copy path a GBM/EGL front buffer uses.
+unsafe fn commit_gem(index: usize, fb_id: u32) -> Result<(), i32> {
+    let gem = {
+        let gems = &*ptr::addr_of!(GEMS);
+        gems.get(index).copied().filter(|g| g.used && g.refs != 0)
+    };
+    let Some(gem) = gem else {
+        return Err(ENOENT);
+    };
+    let g = &mut *ptr::addr_of_mut!(GPU);
+    if gem.width != g.display_w || gem.height != g.display_h {
+        return Err(EINVAL);
+    }
+    if gem.target != PIPE_TEXTURE_2D {
+        return Err(EINVAL);
+    }
+    let resource_id = gem_ensure_3d(index)?;
+    if g.active_res != resource_id {
+        set_scanout(resource_id, gem.width, gem.height)?;
+        g.active_res = resource_id;
+        g.active_fb = fb_id;
+        text_console_scanout_taken();
+    } else {
+        g.active_fb = fb_id;
+    }
+    resource_flush_id(resource_id, gem.width, gem.height)
+}
+
+unsafe fn commit_target(target: FbTarget, fb_id: u32) -> Result<(), i32> {
+    match target {
+        FbTarget::Dumb(index) => commit_buffer(index, fb_id),
+        FbTarget::Gem(index) => commit_gem(index, fb_id),
+    }
+}
+
+unsafe fn commit_buffer(index: usize, fb_id: u32) -> Result<(), i32> {
     let g = &mut *ptr::addr_of_mut!(GPU);
     let buf = (*ptr::addr_of!(BUFFERS))[index];
     if !buf.used {
@@ -2651,12 +2834,15 @@ unsafe fn commit_buffer(index: usize) -> Result<(), i32> {
     }
     transfer_to_host(&buf)?;
     resource_flush(&buf)?;
-    if g.active_handle != buf.handle {
+    if g.active_res != buf.resource_id {
         set_scanout(buf.resource_id, buf.width, buf.height)?;
-        g.active_handle = buf.handle;
+        g.active_res = buf.resource_id;
+        g.active_fb = fb_id;
         // The scanout now shows a userland buffer: the kernel text console
         // must stop transferring frames until it is resumed.
         text_console_scanout_taken();
+    } else {
+        g.active_fb = fb_id;
     }
     Ok(())
 }
@@ -4063,7 +4249,20 @@ fn ioctl_getresources(pml4: u64, arg: u64) -> i64 {
         Ok(r) => r,
         Err(e) => return e as i64,
     };
-    let fbs = unsafe { live_buffers() };
+    let object_fbs = unsafe { live_fbs() };
+    // A dumb buffer that has been registered through ADDFB is already listed
+    // by its framebuffer id; do not report the same object twice under the
+    // legacy handle-as-fb convention.
+    let legacy_dumb = unsafe {
+        let bufs = &*ptr::addr_of!(BUFFERS);
+        bufs.iter()
+            .enumerate()
+            .filter(|(i, b)| {
+                b.used && b.owner == owner() && !fb_holds(FB_KIND_DUMB, *i as u8)
+            })
+            .count()
+    };
+    let fbs = legacy_dumb + object_fbs;
     let in_fbs = r.count_fbs.min(64);
     let in_crtcs = r.count_crtcs.min(64);
     let in_conns = r.count_connectors.min(64);
@@ -4073,13 +4272,26 @@ fn ioctl_getresources(pml4: u64, arg: u64) -> i64 {
         if r.fb_id_ptr == 0 {
             return EFAULT as i64;
         }
-        let bufs = unsafe { &*ptr::addr_of!(BUFFERS) };
         let mut n = 0u32;
-        for b in bufs.iter() {
+        // ADDFB(2) ids first, then legacy dumb handles that double as fb ids.
+        let fbs = unsafe { &*ptr::addr_of!(FBS) };
+        for f in fbs.iter() {
             if n >= in_fbs {
                 break;
             }
-            if b.used && b.owner == owner() {
+            if f.used && f.owner == owner() {
+                if let Err(e) = unsafe { write_u32(pml4, r.fb_id_ptr + n as u64 * 4, f.id) } {
+                    return e as i64;
+                }
+                n += 1;
+            }
+        }
+        let bufs = unsafe { &*ptr::addr_of!(BUFFERS) };
+        for (i, b) in bufs.iter().enumerate() {
+            if n >= in_fbs {
+                break;
+            }
+            if b.used && b.owner == owner() && !unsafe { fb_holds(FB_KIND_DUMB, i as u8) } {
                 if let Err(e) = unsafe { write_u32(pml4, r.fb_id_ptr + n as u64 * 4, b.handle) } {
                     return e as i64;
                 }
@@ -4154,16 +4366,18 @@ fn ioctl_getplane(pml4: u64, arg: u64) -> i64 {
         return ENOENT as i64;
     }
     let g = unsafe { &*ptr::addr_of!(GPU) };
-    p.crtc_id = if g.active_handle != 0 { CRTC_ID } else { 0 };
-    p.fb_id = g.active_handle;
+    p.crtc_id = if g.active_fb != 0 { CRTC_ID } else { 0 };
+    p.fb_id = g.active_fb;
     p.possible_crtcs = 1;
     p.gamma_size = 0;
     if p.count_format_types > 0 {
         if p.format_type_ptr == 0 {
             return EFAULT as i64;
         }
-        // The primary plane is the dumb-buffer scanout path, which is
-        // XRGB8888 only.  GEM's ARGB8888 objects are not KMS framebuffers.
+        // The primary plane advertises the one KMS format the driver
+        // accepts: XRGB8888.  GEM may also be created as ARGB8888 for
+        // rendering, but ADDFB rejects it because the plane does not
+        // advertise an alpha format.
         if let Err(e) = unsafe { write_u32(pml4, p.format_type_ptr, DRM_FORMAT_XRGB8888) } {
             return e as i64;
         }
@@ -4263,7 +4477,7 @@ fn ioctl_getcrtc(pml4: u64, arg: u64) -> i64 {
     }
     let g = unsafe { &*ptr::addr_of!(GPU) };
     c.crtc_id = CRTC_ID;
-    c.fb_id = g.active_handle;
+    c.fb_id = g.active_fb;
     c.x = 0;
     c.y = 0;
     c.gamma_size = 0;
@@ -4407,9 +4621,10 @@ fn ioctl_create_dumb(pml4: u64, arg: u64) -> i64 {
         c.size = size;
         if let Err(e) = write_struct(pml4, arg, &c) {
             let g = &mut *ptr::addr_of_mut!(GPU);
-            if g.active_handle == handle {
+            if g.active_res == resource_id {
                 let _ = set_scanout(0, 0, 0);
-                g.active_handle = 0;
+                g.active_fb = 0;
+                g.active_res = 0;
             }
             let _ = resource_unref(resource_id);
             pmm::free_pages(pa, pages);
@@ -4448,12 +4663,18 @@ fn ioctl_destroy_dumb(pml4: u64, arg: u64) -> i64 {
         Some(i) => i,
         None => return ENOENT as i64,
     };
+    // A registered framebuffer keeps the pages live until RMFB, matching the
+    // reference Linux's framebuffer object holds on its GEM object.
+    if unsafe { fb_holds(FB_KIND_DUMB, index as u8) } {
+        return EBUSY as i64;
+    }
     unsafe {
         let buf = (*ptr::addr_of!(BUFFERS))[index];
         let g = &mut *ptr::addr_of_mut!(GPU);
-        if g.active_handle == buf.handle {
+        if g.active_res == buf.resource_id {
             let _ = set_scanout(0, 0, 0);
-            g.active_handle = 0;
+            g.active_fb = 0;
+            g.active_res = 0;
             text_console_scanout_taken();
         }
         if buf.attached {
@@ -4470,6 +4691,279 @@ fn ioctl_destroy_dumb(pml4: u64, arg: u64) -> i64 {
     0
 }
 
+/// Register a dumb buffer or virgl GEM object as a KMS framebuffer.  The
+/// object must already have the requested geometry/stride; `ADDFB2` adds one
+/// GEM reference so the framebuffer outlives a closed handle.
+unsafe fn add_fb(
+    kind: u8,
+    slot: usize,
+    handle: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    pitch: u32,
+) -> Result<u32, i32> {
+    if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
+        return Err(EINVAL);
+    }
+    if format != DRM_FORMAT_XRGB8888 {
+        return Err(EINVAL);
+    }
+    if kind == FB_KIND_DUMB {
+        let bufs = &*ptr::addr_of!(BUFFERS);
+        let Some(buf) = bufs.get(slot).filter(|b| b.used && b.owner == owner()) else {
+            return Err(ENOENT);
+        };
+        if buf.handle != handle
+            || buf.width != width
+            || buf.height != height
+            || buf.pitch != pitch
+        {
+            return Err(EINVAL);
+        }
+    } else {
+        let gems = &*ptr::addr_of!(GEMS);
+        let Some(gem) = gems
+            .get(slot)
+            .filter(|g| g.used && g.handle_live && g.handle == handle && g.owner == owner())
+        else {
+            return Err(ENOENT);
+        };
+        let want = VIRGL_FORMAT_B8G8R8X8_UNORM;
+        if gem.width != width
+            || gem.height != height
+            || gem.stride != pitch
+            || gem.target != PIPE_TEXTURE_2D
+            || (!gem.res_created
+                && gem.format != 0
+                && gem.format != DRM_FORMAT_XRGB8888)
+            || (gem.res_created && gem.virgl_format != want)
+        {
+            return Err(EINVAL);
+        }
+        if !gem_add_ref(slot) {
+            return Err(ENOENT);
+        }
+    }
+    let fbs = &mut *ptr::addr_of_mut!(FBS);
+    let Some(index) = fbs.iter().position(|f| !f.used) else {
+        if kind == FB_KIND_GEM {
+            let _ = gem_release_ref(slot);
+        }
+        return Err(ENOMEM);
+    };
+    let id = {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        FB_ID_BASE.wrapping_add(g.next_fb_id)
+    };
+    {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.next_fb_id = g.next_fb_id.wrapping_add(1);
+        if g.next_fb_id == 0 {
+            g.next_fb_id = 1;
+        }
+    }
+    fbs[index] = Fb {
+        used: true,
+        id,
+        owner: owner(),
+        kind,
+        slot: slot as u8,
+        handle,
+        width,
+        height,
+        format,
+        pitch,
+    };
+    Ok(id)
+}
+
+unsafe fn remove_fb(id: u32) -> Result<(), i32> {
+    let Some(index) = find_fb(id) else {
+        return Err(ENOENT);
+    };
+    let fb = (*ptr::addr_of!(FBS))[index];
+    {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        if g.active_fb == fb.id {
+            let _ = set_scanout(0, 0, 0);
+            g.active_fb = 0;
+            g.active_res = 0;
+            text_console_scanout_taken();
+        }
+    }
+    if fb.kind == FB_KIND_GEM {
+        let _ = gem_release_ref(fb.slot as usize);
+    }
+    (*ptr::addr_of_mut!(FBS))[index] = Fb::empty();
+    Ok(())
+}
+
+fn ioctl_addfb(pml4: u64, arg: u64) -> i64 {
+    let mut f: DrmModeFbCmd = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if f.fb_id != 0 || f.bpp != 32 || f.depth != 24 {
+        return EINVAL as i64;
+    }
+    let format = DRM_FORMAT_XRGB8888;
+    let kind;
+    let slot;
+    unsafe {
+        if let Some(i) = find_buffer(f.handle) {
+            kind = FB_KIND_DUMB;
+            slot = i;
+        } else if let Some(i) = find_gem(f.handle) {
+            kind = FB_KIND_GEM;
+            slot = i;
+        } else {
+            return ENOENT as i64;
+        }
+    }
+    let id = match unsafe { add_fb(kind, slot, f.handle, f.width, f.height, format, f.pitch) } {
+        Ok(id) => id,
+        Err(e) => return e as i64,
+    };
+    f.fb_id = id;
+    match unsafe { write_struct(pml4, arg, &f) } {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = unsafe { remove_fb(id) };
+            e as i64
+        }
+    }
+}
+
+fn ioctl_addfb2(pml4: u64, arg: u64) -> i64 {
+    let mut f: DrmModeFbCmd2 = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    // One plane, no interlacing.  Modifiers are accepted only as LINEAR,
+    // which is the format every contiguous Ferrum allocation uses.
+    if f.fb_id != 0
+        || f.flags & !(DRM_MODE_FB_MODIFIERS) != 0
+        || f.pixel_format != DRM_FORMAT_XRGB8888
+        || f.handles[0] == 0
+        || f.handles[1..].iter().any(|h| *h != 0)
+        || f.pitches[0] == 0
+        || f.pitches[1..].iter().any(|p| *p != 0)
+        || f.offsets.iter().any(|o| *o != 0)
+        || f.modifier[0] != 0
+        || f.modifier[1..].iter().any(|m| *m != 0)
+    {
+        return EINVAL as i64;
+    }
+    let kind;
+    let slot;
+    unsafe {
+        if let Some(i) = find_gem(f.handles[0]) {
+            kind = FB_KIND_GEM;
+            slot = i;
+        } else if let Some(i) = find_buffer(f.handles[0]) {
+            kind = FB_KIND_DUMB;
+            slot = i;
+        } else {
+            return ENOENT as i64;
+        }
+    }
+    let id = match unsafe {
+        add_fb(
+            kind,
+            slot,
+            f.handles[0],
+            f.width,
+            f.height,
+            f.pixel_format,
+            f.pitches[0],
+        )
+    } {
+        Ok(id) => id,
+        Err(e) => return e as i64,
+    };
+    f.fb_id = id;
+    match unsafe { write_struct(pml4, arg, &f) } {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = unsafe { remove_fb(id) };
+            e as i64
+        }
+    }
+}
+
+fn ioctl_rmfb(pml4: u64, arg: u64) -> i64 {
+    let id: u32 = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    match unsafe { remove_fb(id) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_getfb(pml4: u64, arg: u64) -> i64 {
+    let mut f: DrmModeFbCmd = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let Some(index) = (unsafe { find_fb(f.fb_id) }) else {
+        return ENOENT as i64;
+    };
+    let fb = unsafe { (*ptr::addr_of!(FBS))[index] };
+    if !unsafe { fb_backing_live(&fb) } {
+        return ENOENT as i64;
+    }
+    f.handle = fb.handle;
+    f.width = fb.width;
+    f.height = fb.height;
+    f.pitch = fb.pitch;
+    f.bpp = 32;
+    f.depth = 24;
+    match unsafe { write_struct(pml4, arg, &f) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_getfb2(pml4: u64, arg: u64) -> i64 {
+    let mut f: DrmModeFbCmd2 = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let Some(index) = (unsafe { find_fb(f.fb_id) }) else {
+        return ENOENT as i64;
+    };
+    let fb = unsafe { (*ptr::addr_of!(FBS))[index] };
+    if !unsafe { fb_backing_live(&fb) } {
+        return ENOENT as i64;
+    }
+    f.width = fb.width;
+    f.height = fb.height;
+    f.pixel_format = fb.format;
+    f.flags = 0;
+    f.handles = [fb.handle, 0, 0, 0];
+    f.pitches = [fb.pitch, 0, 0, 0];
+    f.offsets = [0; 4];
+    f.modifier = [0; 4];
+    match unsafe { write_struct(pml4, arg, &f) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+unsafe fn fb_backing_live(fb: &Fb) -> bool {
+    match fb.kind {
+        FB_KIND_GEM => (*ptr::addr_of!(GEMS))
+            .get(fb.slot as usize)
+            .map_or(false, |g| g.used && g.refs != 0),
+        _ => (*ptr::addr_of!(BUFFERS))
+            .get(fb.slot as usize)
+            .map_or(false, |b| b.used && b.handle == fb.handle),
+    }
+}
+
 fn ioctl_dirtyfb(pml4: u64, arg: u64) -> i64 {
     let d: DrmModeFbDirtyCmd = match unsafe { read_struct(pml4, arg) } {
         Ok(d) => d,
@@ -4478,11 +4972,11 @@ fn ioctl_dirtyfb(pml4: u64, arg: u64) -> i64 {
     if d.flags != 0 {
         return EINVAL as i64;
     }
-    let index = match unsafe { find_buffer(d.fb_id) } {
-        Some(i) => i,
+    let (target, fb_id) = match unsafe { resolve_fb(d.fb_id) } {
+        Some(t) => t,
         None => return ENOENT as i64,
     };
-    match unsafe { commit_buffer(index) } {
+    match unsafe { commit_target(target, fb_id) } {
         Ok(()) => 0,
         Err(e) => e as i64,
     }
@@ -4501,7 +4995,8 @@ fn ioctl_setcrtc(pml4: u64, arg: u64) -> i64 {
             let g = &mut *ptr::addr_of_mut!(GPU);
             let r = set_scanout(0, 0, 0);
             if r.is_ok() {
-                g.active_handle = 0;
+                g.active_fb = 0;
+                g.active_res = 0;
                 text_console_scanout_taken();
             }
             return match r {
@@ -4509,11 +5004,11 @@ fn ioctl_setcrtc(pml4: u64, arg: u64) -> i64 {
                 Err(e) => e as i64,
             };
         }
-        let index = match find_buffer(c.fb_id) {
-            Some(i) => i,
+        let (target, fb_id) = match resolve_fb(c.fb_id) {
+            Some(t) => t,
             None => return ENOENT as i64,
         };
-        match commit_buffer(index) {
+        match commit_target(target, fb_id) {
             Ok(()) => 0,
             Err(e) => e as i64,
         }
@@ -4528,11 +5023,11 @@ fn ioctl_page_flip(pml4: u64, arg: u64) -> i64 {
     if f.crtc_id != CRTC_ID || f.flags & (DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC) != 0 {
         return EINVAL as i64;
     }
-    let index = match unsafe { find_buffer(f.fb_id) } {
-        Some(i) => i,
+    let (target, fb_id) = match unsafe { resolve_fb(f.fb_id) } {
+        Some(t) => t,
         None => return ENOENT as i64,
     };
-    match unsafe { commit_buffer(index) } {
+    match unsafe { commit_target(target, fb_id) } {
         Ok(()) => 0,
         Err(e) => e as i64,
     }
@@ -5550,6 +6045,11 @@ fn ioctl(node: u8, token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
         DRM_IOCTL_PRIME_FD_TO_HANDLE => ioctl_prime_fd_to_handle(pml4, arg),
         DRM_IOCTL_MODE_GETRESOURCES => ioctl_getresources(pml4, arg),
         DRM_IOCTL_MODE_GETCRTC => ioctl_getcrtc(pml4, arg),
+        DRM_IOCTL_MODE_GETFB => ioctl_getfb(pml4, arg),
+        DRM_IOCTL_MODE_ADDFB => ioctl_addfb(pml4, arg),
+        DRM_IOCTL_MODE_RMFB => ioctl_rmfb(pml4, arg),
+        DRM_IOCTL_MODE_ADDFB2 => ioctl_addfb2(pml4, arg),
+        DRM_IOCTL_MODE_GETFB2 => ioctl_getfb2(pml4, arg),
         DRM_IOCTL_MODE_SETCRTC => {
             if !kms_allowed(token) {
                 EACCES as i64
