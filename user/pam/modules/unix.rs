@@ -148,12 +148,160 @@ pub unsafe extern "C" fn pam_sm_unix_acct_mgmt(
 
 #[no_mangle]
 pub unsafe extern "C" fn pam_sm_unix_open_session(
-    _pamh: *mut c_void,
+    pamh: *mut c_void,
     _flags: c_int,
     _args: *mut *const c_char,
 ) -> c_int {
+    lastlog(pamh);
     PAM_SUCCESS
 }
+
+/// Text lastlog: one `user:epoch:tty:rhost` line per account under
+/// `/disk/var/log/lastlog` (falling back to `/var/log/lastlog`).  This is a
+/// FerrumOS format, not the Linux fixed-record ABI; the previous login is
+/// exposed as `PAM_LASTLOG_*` and the line is updated for the next session.
+unsafe fn lastlog(pamh: *mut c_void) {
+    let Some(user) = user(pamh) else { return };
+    if user.iter().any(|&c| c == b':' || c == b'/' || c == 0) {
+        return;
+    }
+    let mut path: &[u8] = b"/disk/var/log/lastlog";
+    let mut exists = true;
+    let probe = open(path, O_RDONLY);
+    if probe < 0 {
+        path = b"/var/log/lastlog";
+        let probe2 = open(path, O_RDONLY);
+        if probe2 < 0 {
+            exists = false;
+        } else {
+            close(probe2 as usize);
+        }
+    } else {
+        close(probe as usize);
+    }
+    if !exists {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    let fd = open(path, O_RDONLY);
+    if fd < 0 {
+        return;
+    }
+    let mut n = 0usize;
+    loop {
+        if n >= buf.len() {
+            break;
+        }
+        let r = read(fd as usize, &mut buf[n..]);
+        if r <= 0 {
+            break;
+        }
+        n += r as usize;
+    }
+    close(fd as usize);
+
+    let mut found = false;
+    let mut pos = 0usize;
+    while pos < n {
+        let end = buf[pos..n]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(n);
+        let line = &buf[pos..end];
+        pos = if end < n { end + 1 } else { n };
+        let name_end = line.iter().position(|&c| c == b':').unwrap_or(line.len());
+        if !eq(&line[..name_end], user) {
+            continue;
+        }
+        found = true;
+        let mut f = line.split(|&c| c == b':');
+        let _ = f.next();
+        let time = f.next().unwrap_or(b"0");
+        let prev_tty = f.next().unwrap_or(b"-");
+        let prev_host = f.next().unwrap_or(b"-");
+        let _ = putenv(pamh, b"PAM_LASTLOG_TIME", time);
+        let _ = putenv(pamh, b"PAM_LASTLOG_LINE", prev_tty);
+        let _ = putenv(pamh, b"PAM_LASTLOG_HOST", prev_host);
+    }
+
+    if !found {
+        return;
+    }
+
+    let now = clock_realtime_ns() / 1_000_000_000;
+    let tty = item(pamh, PAM_TTY).unwrap_or(b"-");
+    let rhost = item(pamh, PAM_RHOST).unwrap_or(b"-");
+    let mut out = [0u8; 4096];
+    let mut o = 0usize;
+    pos = 0;
+    while pos < n {
+        let end = buf[pos..n]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(n);
+        let line = &buf[pos..end];
+        pos = if end < n { end + 1 } else { n };
+        let name_end = line.iter().position(|&c| c == b':').unwrap_or(line.len());
+        if line.is_empty() || eq(&line[..name_end], user) {
+            continue;
+        }
+        if o + line.len() + 1 > out.len() {
+            break;
+        }
+        out[o..o + line.len()].copy_from_slice(line);
+        o += line.len();
+        out[o] = b'\n';
+        o += 1;
+    }
+    let mut dbuf = [0u8; 20];
+    let dlen = dec_bytes(now, &mut dbuf);
+    let tail: [&[u8]; 7] = [user, b":", &dbuf[..dlen], b":", tty, b":", rhost];
+    let mut need = 0usize;
+    for p in tail {
+        need += p.len();
+    }
+    if o + need + 1 <= out.len() {
+        for p in tail {
+            out[o..o + p.len()].copy_from_slice(p);
+            o += p.len();
+        }
+        out[o] = b'\n';
+        o += 1;
+    }
+    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd >= 0 {
+        let mut off = 0usize;
+        while off < o {
+            let w = write(fd as usize, &out[off..o]);
+            if w <= 0 {
+                break;
+            }
+            off += w as usize;
+        }
+        close(fd as usize);
+    }
+}
+
+fn dec_bytes(mut v: u64, out: &mut [u8; 20]) -> usize {
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    while v > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    n
+}
+
 
 #[no_mangle]
 pub unsafe extern "C" fn pam_sm_unix_close_session(

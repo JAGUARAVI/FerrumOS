@@ -1,0 +1,6 @@
+# pamtty: root TTY policy only; used to prove root is denied on an
+# unlisted tty (the permit module would otherwise allow the assertion).
+auth     required   pam_securetty.so
+auth     required   pam_permit.so
+
+account  required   pam_permit.so

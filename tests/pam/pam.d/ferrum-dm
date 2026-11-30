@@ -1,12 +1,14 @@
 # ferrum-dm: the graphical display manager's PAM service.
 #
-# dm runs as root, reads the password from its inherited greeter socket and
-# calls pam_authenticate/pam_acct_mgmt/pam_setcred/pam_open_session.  The
-# session manager copies the pam_env/pam_limits entries into the user
-# session's environment.
+# dm's short-lived dm-auth worker runs this stack; the parent dm creates the
+# actual kernel/logind session for the session leader after authentication
+# (see user/dm/dm.rs).  pam_systemd is therefore deliberately absent here.
 auth     required   pam_unix.so
 account  required   pam_unix.so
 account  required   pam_nologin.so
+password requisite  pam_pwquality.so minlen=8 difok=1
 password required   pam_unix.so
+session  required   pam_loginuid.so
+session  required   pam_umask.so
 session  required   pam_limits.so
 session  required   pam_env.so

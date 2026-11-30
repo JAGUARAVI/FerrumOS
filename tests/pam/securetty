@@ -1,0 +1,5 @@
+# TTYs on which root may log in.  /dev/ prefixes are accepted by pam_securetty.
+console
+tty1
+tty2
+tty3

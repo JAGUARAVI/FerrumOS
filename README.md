@@ -462,7 +462,7 @@ story:
 - Linux `execve` applies setuid/setgid bits, suppresses them under
   `no_new_privs`/`nosuid`, publishes real `AT_UID/EUID/GID/EGID/AT_SECURE`, and
   supports KEEPCAPS/securebits/ambient;
-- Argon2id shadow, a native `libpam.so.0` ABI with six modules, and native
+- Argon2id shadow, a native `libpam.so.0` ABI with fourteen modules, and native
   setuid `su`/`passwd`; seccomp strict and classic-BPF filters; W^X user
   images; SMEP/SMAP; Linux ASLR M1 with `ADDR_NO_RANDOMIZE` fallback.
 

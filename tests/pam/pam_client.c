@@ -6,12 +6,16 @@
  * /disk/etc/shadow itself; every decision comes back through the PAM API.
  *
  * Usage:
- *   pamtest auth      SERVICE USER PASSWORD
- *   pamtest bad       SERVICE USER PASSWORD
- *   pamtest acct      SERVICE USER
- *   pamtest session   SERVICE USER PASSWORD
- *   pamtest chauthtok SERVICE USER OLD NEW
- *   pamtest permit    SERVICE USER PASSWORD
+ *   pamtest auth        SERVICE USER PASSWORD [TTY]
+ *   pamtest bad         SERVICE USER PASSWORD [TTY]
+ *   pamtest acct        SERVICE USER
+ *   pamtest session     SERVICE USER PASSWORD [TTY]
+ *   pamtest session-hold SERVICE USER PASSWORD [TTY]
+ *   pamtest chauthtok   SERVICE USER OLD NEW
+ *   pamtest permit      SERVICE USER PASSWORD
+ *
+ * `session-hold` keeps the PAM session open until /tmp/pam-release appears,
+ * so a concurrent serial command can observe it through logind.
  *
  * Exit 0 means the requested assertion passed; 1 means it failed; 2 means a
  * usage or PAM-start error.  Serial markers are documented in
@@ -27,6 +31,7 @@ static const char *g_user = "";
 static const char *g_pass = "";
 static const char *g_old = "";
 static const char *g_new = "";
+static const char *g_tty = "console";
 
 static long syscall3(long n, long a, long b, long c) {
     long r;
@@ -37,8 +42,59 @@ static long syscall3(long n, long a, long b, long c) {
     return r;
 }
 
+static unsigned long c_len(const char *s);
+
+static long syscall1(long n, long a) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a) : "rcx", "r11", "memory");
+    return r;
+}
+
+static long syscall2(long n, long a, long b) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
 static void sys_write(int fd, const void *buf, unsigned long len) {
     syscall3(1, fd, (long)buf, (long)len);
+}
+
+static long sys_open(const char *path, long flags) {
+    unsigned long n = c_len(path);
+    return syscall3(8 /* SYS_OPEN */, (long)path, (long)n, flags);
+}
+
+static long sys_close(long fd) { return syscall1(9, fd); }
+static long sys_sleep(long ms) { return syscall1(5, ms); }
+static long sys_unlink(const char *path) {
+    return syscall2(30, (long)path, (long)c_len(path));
+}
+
+/* Native FsMeta (72 bytes): version,total_size, then five u64, then six u32. */
+struct fs_meta {
+    unsigned int version;
+    unsigned int total_size;
+    unsigned long ino;
+    unsigned long size;
+    unsigned long atime;
+    unsigned long mtime;
+    unsigned long ctime;
+    unsigned int mode;
+    unsigned int uid;
+    unsigned int gid;
+    unsigned int nlink;
+    unsigned int blocks;
+    unsigned int kind;
+    unsigned int flags;
+};
+
+static long sys_stat_meta(const char *path, struct fs_meta *m) {
+    m->version = 1;
+    m->total_size = sizeof(*m);
+    m->flags = 0;
+    return syscall3(105, (long)path, (long)c_len(path), (long)m);
 }
 
 static unsigned long c_len(const char *s) {
@@ -49,6 +105,14 @@ static unsigned long c_len(const char *s) {
 }
 
 static void out(const char *s) { sys_write(1, s, c_len(s)); }
+
+static void out_oct(unsigned long v) {
+    char b[32];
+    int i = 0;
+    if (v == 0) { out("0"); return; }
+    while (v && i < 30) { b[i++] = (char)('0' + (v & 7)); v >>= 3; }
+    while (i > 0) sys_write(1, &b[--i], 1);
+}
 
 static void out_int(long v) {
     char b[32];
@@ -127,6 +191,30 @@ static int conversation(int num_msg, const struct pam_message **msg,
 
 static struct pam_conv conv = { conversation, 0 };
 
+static const int O_WRONLY_F = 1;
+static const int O_CREAT_F = 0x40;
+static const int O_EXCL_F = 0x80;
+
+/* Prove the process umask by creating a fresh file and reading its mode. */
+static void umask_probe(void) {
+    const char *path = "/tmp/pam-umask-probe";
+    sys_unlink(path);
+    long fd = sys_open(path, O_WRONLY_F | O_CREAT_F | O_EXCL_F);
+    if (fd < 0) {
+        out("PAMTEST-UMASK open-failed\n");
+        return;
+    }
+    sys_close(fd);
+    struct fs_meta m;
+    if (sys_stat_meta(path, &m) != 0) {
+        out("PAMTEST-UMASK stat-failed\n");
+        return;
+    }
+    out("PAMTEST-UMASK mode=");
+    out_oct(m.mode & 0777);
+    out("\n");
+}
+
 static void print_env(pam_handle_t *pamh, const char *key) {
     const char *v = pam_getenv(pamh, key);
     if (!v) return;
@@ -189,17 +277,39 @@ static int do_auth(pam_handle_t *pamh, const char *mode) {
     out("\n");
     if (rc != PAM_SUCCESS) return 1;
 
-    if (eq(mode, "session")) {
+    if (eq(mode, "session") || eq(mode, "session-hold")) {
         rc = pam_open_session(pamh, 0);
         out("PAMTEST-SESSION-OPEN rc=");
         out_int(rc);
         out("\n");
         if (rc != PAM_SUCCESS) return 1;
+        print_env(pamh, "XDG_SESSION_ID");
+        print_env(pamh, "XDG_SESSION_TYPE");
+        print_env(pamh, "XDG_SEAT");
+        print_env(pamh, "XDG_RUNTIME_DIR");
+        print_env(pamh, "PAM_LOGINUID");
+        print_env(pamh, "PAM_LASTLOG_TIME");
+        print_env(pamh, "PAM_LASTLOG_LINE");
+        print_env(pamh, "PAM_UMASK");
+        print_env(pamh, "MAIL");
         print_env(pamh, "LANG");
         print_env(pamh, "PATH");
         print_env(pamh, "PAM_LIMITS_NOFILE");
         print_env(pamh, "PAM_LIMITS_NOFILE_HARD");
         print_env(pamh, "PAM_LIMITS_ENFORCE");
+        umask_probe();
+        if (eq(mode, "session-hold")) {
+            out("PAMTEST-HOLD-READY\n");
+            for (int i = 0; i < 600; i++) {
+                long fd = sys_open("/tmp/pam-release", 0);
+                if (fd >= 0) {
+                    sys_close(fd);
+                    break;
+                }
+                sys_sleep(100);
+            }
+            out("PAMTEST-HOLD-RELEASED\n");
+        }
         rc = pam_close_session(pamh, 0);
         out("PAMTEST-SESSION-CLOSE rc=");
         out_int(rc);
@@ -241,7 +351,7 @@ static int do_chauthtok(pam_handle_t *pamh) {
 
 int pam_main(long argc, char **argv) {
     if (argc < 4) {
-        out("usage: pamtest auth|bad|acct|session|chauthtok SERVICE USER [PASSWORD...]\n");
+        out("usage: pamtest auth|bad|acct|session|session-hold|chauthtok SERVICE USER [PASSWORD...]\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -254,6 +364,7 @@ int pam_main(long argc, char **argv) {
         g_pass = argv[4];
     } else if (argc > 4) {
         g_pass = argv[4];
+        if (argc > 5) g_tty = argv[5];
     }
 
     out("PAMTEST-START mode=");
@@ -274,14 +385,15 @@ int pam_main(long argc, char **argv) {
     print_item(pamh, PAM_SERVICE, "service");
     print_item(pamh, PAM_USER, "user");
     print_item(pamh, PAM_TTY, "tty");
-    pam_set_item(pamh, PAM_TTY, "console");
+    pam_set_item(pamh, PAM_TTY, g_tty);
     pam_set_item(pamh, PAM_RHOST, "local");
     pam_set_item(pamh, PAM_RUSER, "pamtest");
     print_item(pamh, PAM_TTY, "tty-after-set");
     print_item(pamh, PAM_RHOST, "rhost-after-set");
 
     int code = 1;
-    if (eq(mode, "auth") || eq(mode, "bad") || eq(mode, "session")) {
+    if (eq(mode, "auth") || eq(mode, "bad") || eq(mode, "session")
+        || eq(mode, "session-hold")) {
         code = do_auth(pamh, mode);
     } else if (eq(mode, "chauthtok")) {
         code = do_chauthtok(pamh);
