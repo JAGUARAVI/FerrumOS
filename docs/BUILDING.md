@@ -247,7 +247,7 @@ matching subsystem target for a change in that area:
 | Browser and JS | `test-browser`, `test-browser-tls`, `test-browser-http2`, `test-browser-native`, `test-browser-img`, `test-nativejs`, `test-dom` |
 | Graphics, desktop, audio | `test-drm`, `test-gpu`, `test-egl`, `test-virgl`, `test-egl-gbm`, `test-wayland`, `test-wayland-native`, `test-gui-shell`, `test-desktop`, `test-gtk`, `test-gui`, `test-audio`, `test-vulkan` |
 | Devices and SMP | `test-usb`, `test-usb-storage`, `test-usb-hub`, `test-usb3`, `test-irq`, `test-smp`, `test-pmm` |
-| Services and packaging | `test-dbus`, `test-svcd`, `test-pkg`, `test-pkg-repo` |
+| Services and packaging | `test-dbus`, `test-dbus-full`, `test-dbus-services`, `test-svcd`, `test-pkg`, `test-pkg-repo` |
 | Kernel stack budget | `check-stack` (static, in `make test`), `test-stack` (runtime high-water) |
 
 Many of these compile a static glibc probe on the host, inject it into a copy

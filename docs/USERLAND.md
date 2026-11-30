@@ -21,7 +21,7 @@ Evidence: `user/build.sh`, `user/validate.sh`, `user/user.ld`,
 `make` packs validated programs into the read-only embedded initrd as
 `/bin/<name>` (all `user/programs/*.rs` except the setuid auth pair; `js` and
 the Wayland/D-Bus tools are built separately for `/disk/bin`) plus this `/etc`
-set. The initrd is a compressed FINITRD2/LZ4 container with at most 128
+set. The initrd is a compressed FINITRD2/LZ4 container with at most 192
 entries, 63-byte names and a 16 MiB decompressed cap.
 
 | Path | Contents |
@@ -456,15 +456,22 @@ The broker is not a security boundary and is not built by the default `make`;
 | Program | Role | Placement |
 |---|---|---|
 | `dbusd`, `dbus`, `dbus-demo`, `dbus-selftest` | broker, CLI, demo service, protocol selftest | `build/diskbin`, injected by the test |
+| `dbus-test-service` | activatable UNIX_FD/signal test fixture | test image only |
 | `logind` | `org.freedesktop.login1` service | initrd |
 | `loginctl` | minimal login CLI | initrd |
 | `notifyd`, `notify-send` | `org.freedesktop.Notifications` service and client | initrd |
-| `org.freedesktop.{login1,Notifications}.service` | activation metadata | `/usr/share/dbus-1/services` in initrd |
+| `netstatus` | `org.ferrum.Network1` read-only network status service | initrd |
+| `settingsd` | `org.ferrum.Settings1` settings-store service | initrd |
+| `org.freedesktop.{login1,Notifications}.service`, `org.ferrum.{Network1,Settings1}.service` | activation metadata | `/usr/share/dbus-1/services` in initrd |
+| `system.conf` | bounded system-bus allow/deny policy | `/usr/share/dbus-1/system.conf` in initrd |
 
 Transport: AF_UNIX `SOCK_STREAM`, non-blocking accepted sockets, backlog 16,
-one poll loop, 16 clients by default (`--max-clients 1..64`). The broker
-creates `/run/dbus` and listens on the standard system-bus path
-`/run/dbus/system_bus_socket` unless `--address` is given. Auth is
+one poll loop, 16 clients by default (`--max-clients 1..64`). `dbusd
+--system` creates `/run/dbus` and listens on `/run/dbus/system_bus_socket`;
+`dbusd --session` creates `/run/user/<uid>` and listens on
+`/run/user/<uid>/bus`; `--address` overrides either. Both modes run the same
+broker and differ in default policy, service directories and
+`DBUS_STARTER_BUS_TYPE`/address environment. Auth is
 `AUTH EXTERNAL <hex-ascii-uid>` (the D-Bus encoding: uid 0 is `30`), `DATA`
 for a missing initial response, `OK <guid>`, optional `NEGOTIATE_UNIX_FD` and
 `BEGIN`; the claimed uid is checked against the kernel's `SYS_PEERCRED`
@@ -484,17 +491,35 @@ for `type`/`interface`/`member`/`path`/`path_namespace`/`sender`/`arg0`
 filters (16 rules per client; `eavesdrop` is accepted and has no separate
 policy), `GetId`, `GetConnectionUnixUser`/`UnixProcessID`/`Credentials`,
 `Peer.Ping`, `Introspect`, `org.freedesktop.DBus.Properties`
-(`Features`/`Interfaces` are honestly empty arrays), `StartServiceByName`,
-`UpdateActivationEnvironment`, `NameAcquired`/`NameLost`/`NameOwnerChanged`,
-plus the Ferrum-specific `org.ferrum.DBus1.Stats` and `Shutdown`.
+(`Features` reports `UnixFileDescriptorPassing`; `Interfaces` is honestly
+empty), `StartServiceByName`, `UpdateActivationEnvironment`,
+`NameAcquired`/`NameLost`/`NameOwnerChanged`, plus the Ferrum-specific
+`org.ferrum.DBus1.Stats` and `Shutdown`.
 
-Activation reads `[D-BUS Service]` `Name=`/`Exec=` from
-`/usr/share/dbus-1/services` (also `/disk/usr/share/...` and
-`/disk/etc/dbus-1/services` for test images), spawns the program with
-`DBUS_STARTER_ADDRESS`/`DBUS_STARTER_BUS_TYPE`, queues the first call and
-delivers it when the service owns its name. `Exec=` is not a shell. There is
-no policy enforcement, `.busconfig`, systemd unit integration, kdbus, monitor
-interface, SELinux/AppArmor mediation or per-recipient FD duplication.
+Bus policy is the dbus-daemon `.busconfig` subset in `user/dbus/policy.rs`:
+ordered `<policy user=...|group=...|context=default>` blocks with
+`<allow>`/`<deny own/send_*/receive_*>` rules and last-match-wins. Group
+membership is read from the peer's live `/proc/<pid>/status` `Groups:` line
+(primary GID plus `/etc/group` fallback). Unsupported: `<include>`,
+`<includedir>`, `<limit>`, `at_console`, `eavesdrop` policies,
+`send_requested_reply`/`receive_requested_reply` and SELinux/AppArmor
+mediation. A system bus with no config uses a built-in root-allow policy; a
+session bus defaults to allow. The policy is an M1 local-bus control, not a
+security boundary or a PolicyKit replacement, and there is no per-message
+eavesdropping/monitoring policy.
+
+Activation reads `[D-BUS Service]` `Name=`/`Exec=` from the system
+`/usr/share/dbus-1/services` plus `/disk/etc/dbus-1/system-services`, or the
+session `/usr/share/dbus-1/services` plus `/disk/etc/dbus-1/services`
+(`--service-dir` adds more). It spawns the program with
+`DBUS_STARTER_ADDRESS`/`DBUS_STARTER_BUS_TYPE` (and
+`DBUS_SYSTEM_BUS_ADDRESS`/`DBUS_SESSION_BUS_ADDRESS`), queues the first call
+and delivers it when the service owns its name. Exec failure returns
+`Spawn.ExecFailed`; a child that exits before owning its name fails pending
+calls with `Spawn.ChildExited`; a timeout kills the child and returns
+`TimedOut`. Exit releases the name, and a later call starts a fresh process.
+`Exec=` is not a shell. There is no systemd unit integration, kdbus, monitor
+interface or per-recipient FD duplication.
 
 `logind` owns `/org/freedesktop/login1` (Manager), `seat0` (Seat),
 `session/<id>` (Session) and `user/_<uid>` (User), with Peer,
@@ -522,48 +547,47 @@ desktop UI would call when the user activates an action, and `notify-send`
 is the native client. No sound, markup, image, persistence-after-reboot or
 desktop-panel integration is claimed.
 
-`loginctl` provides session/user/seat/inhibitor listing, `create-session`,
-`get-session`, `show-*`, `session-status`, lock/unlock, `activate`,
-`terminate-session`, `kill-session`, `can-*`, `poweroff`/`reboot`/`suspend`,
-`inhibit` and `exit`.
+`netstatus` exports `org.ferrum.Network1` on `/org/ferrum/Network1`:
+`GetStatus`/`Refresh` return `a{sv}` and read-only `Present`, `Link`,
+`Source`, `Address`, `Prefix`, `Gateway`, `Dns`, `DhcpServer`,
+`LeaseRemaining`, `DhcpAttempts`, `DhcpFailures` and `Hostname` properties.
+Each read samples `SYS_NETCTL` GET and `SYS_HOSTNAME`; a 2 s poll emits a real
+`PropertiesChanged` when the snapshot changes. It does not configure an
+interface, run DHCP/VLANs or read `/proc/net`.
 
-Evidence: `user/dbus/*.rs`, `user/programs/{logind,loginctl,notifyd,notify-send}.rs`,
-`system/dbus-1/services/*.service`, `user/dbus/build.sh`,
-`tests/dbus/libdbus_probe.c`, `tests/dbus/dbus_full_test.py`;
-`make test-dbus` runs the native broker, demo, CLI and selftest on BIOS (UEFI
-when the image/ESP exist), including a supervised `logind` start/stop under
-`svcd`. `make test-dbus-full` runs the real libdbus-1.so.3 client (EXTERNAL auth,
-Hello, name ownership, signal delivery) for the core two-process proof, the
-same libdbus built statically for the bounded activation/Properties/
-ObjectManager/notification helper calls, and native clients on BIOS.  The
-static link uses only two unreachable libsystemd socket-activation stubs
-(`tests/dbus/libdbus_stubs.c`); the dynamic `.so` path is the compatibility
-claim.
-
-`logind` owns `/org/freedesktop/login1` (Manager), `seat0` (Seat),
-`session/<id>` (Session) and `user/_<uid>` (User), with Peer,
-Introspectable and Properties on each. Bounds: 8 sessions, 8 inhibitors,
-64-byte names, 128-byte text. `CreateSession` requires a live native pid and a
-uid-0 caller because native `ps` does not expose a process uid and a session
-leader is later signallable. `x11`/`wayland`/`web` are stored strings, not
-proof a display server exists. `seat0` reports `CanGraphical=false`,
-`CanTTY=false` and no VT. `Kill`/`Terminate` act on session leaders only
-(`whom="all"` is `NotSupported`); there is no process-tree tracking.
-`Inhibit` creates a real pipe; a UNIX_FD-negotiated caller receives the write
-end and logind releases the inhibitor on `POLLHUP`. `Suspend`/`CanSuspend`
-are honest refusals; `PowerOff`/`Reboot` return `NotSupported` unless started
-with `--allow-power`, in which case uid 0 and no block inhibitor lead to
-`PrepareForShutdown(true)` and the real native shutdown path.
+`settingsd` exports `org.ferrum.Settings1` on `/org/ferrum/Settings1` with
+`Get`/`GetAll`/`Set` and read-write properties `Hostname`, `NetworkMode`,
+`NetworkAddress`, `NetworkPrefix`, `NetworkGateway`, `NetworkDns`, `Theme`
+and `DesktopTiling`. Reads re-open the shared `settings.conf`; writes use the
+same validators and atomic tmp+rename as `/bin/settings`, then emit `Changed`
+and `PropertiesChanged`; a poll catches writes made by the CLI/GUI. It does
+not apply network settings live, own hostname policy or provide per-user
+stores.
 
 `loginctl` provides session/user/seat/inhibitor listing, `create-session`,
 `get-session`, `show-*`, `session-status`, lock/unlock, `activate`,
 `terminate-session`, `kill-session`, `can-*`, `poweroff`/`reboot`/`suspend`,
 `inhibit` and `exit`.
 
-Evidence: `user/dbus/*.rs`, `user/programs/{logind,loginctl}.rs`,
-`user/dbus/build.sh`; `tests/dbus/dbus_test.py`; `make test-dbus` runs the
-broker, demo, CLI and selftest on BIOS (UEFI when the image/ESP exist),
-including a supervised `logind` start/stop under `svcd`.
+Evidence: `user/dbus/*.rs`,
+`user/programs/{logind,loginctl,notifyd,notify-send,netstatus,settingsd}.rs`,
+`system/dbus-1/services/*.service`, `system/dbus-1/system.conf`,
+`user/dbus/build.sh`, `tests/dbus/libdbus_probe.c`,
+`tests/dbus/gdbus_probe.c`, `tests/dbus/dbus_full_test.py`,
+`tests/dbus/dbus_services_test.py`; `make test-dbus` runs the native broker,
+demo, CLI and selftest on BIOS (UEFI when the image/ESP exists), including a
+supervised `logind` start/stop under `svcd`. `make test-dbus-full` runs the
+real libdbus-1.so.3 client (EXTERNAL auth, Hello, name ownership, signal
+delivery) for the core two-process proof, the same libdbus built statically
+for the bounded activation/Properties/ObjectManager/notification helper
+calls, and native clients on BIOS. The static link uses only two unreachable
+libsystemd socket-activation stubs (`tests/dbus/libdbus_stubs.c`); the dynamic
+`.so` path is the compatibility claim. `make test-dbus-services` boots BIOS
+with a NIC, runs independent system/session brokers, a `.busconfig` policy
+with user/group own/send/receive denials, a real GLib/GDBus C client,
+bidirectional UNIX_FD passing, failed-Exec/ChildExited activation errors,
+login1 listing/lock over GDBus, and the Network1/Settings1 bridges; it checks
+both broker exits are 0 and services exit when the bus closes.
 
 ## Development tooling: OpenMail
 

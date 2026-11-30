@@ -330,7 +330,7 @@ pub unsafe fn init() -> Result<(), &'static str> {
         return Err("bad initrd version");
     }
     let count = u32::from_le_bytes(initrd[12..16].try_into().unwrap()) as usize;
-    if count > 128 {
+    if count > 192 {
         return Err("initrd entry count");
     }
     let table = 24usize;

@@ -89,6 +89,7 @@ DBUSD_ELF := $(BUILD)/diskbin/dbusd
 DBUS_ELF := $(BUILD)/diskbin/dbus
 DBUS_DEMO_ELF := $(BUILD)/diskbin/dbus-demo
 DBUS_SELFTEST_ELF := $(BUILD)/diskbin/dbus-selftest
+DBUS_TEST_SERVICE_ELF := $(BUILD)/diskbin/dbus-test-service
 DBUS_SRCS := $(wildcard user/dbus/*.rs) user/dbus/build.sh \
              user/user.ld user/userlib.rs user/validate.sh
 USER_STAMP  := $(BUILD)/.user-stamp
@@ -1092,12 +1093,19 @@ test-dbus-full: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(HOSTFS_BIN)
 	@echo "== full D-Bus environment (BIOS, libdbus-1, activation, notifications)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_full_test.py
 
+# Desktop-facing services: session + system buses, .busconfig policy,
+# .service activation, a real GDBus client, login1/network/settings.
+test-dbus-services: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
+                    $(DBUS_TEST_SERVICE_ELF) $(HOSTFS_BIN)
+	@echo "== desktop D-Bus services (BIOS, q35, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_services_test.py
+
 $(DBUS_STAMP): $(DBUS_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/dbus/build.sh
 	@touch $@
 
-$(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF): $(DBUS_STAMP)
+$(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF) $(DBUS_TEST_SERVICE_ELF): $(DBUS_STAMP)
 	@test -f $@
 
 test-threads: $(BIOS_IMG)
@@ -1957,6 +1965,7 @@ help:
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
+	@echo "  make test-dbus-services  session/system buses, policy, GDBus, desktop services (BIOS)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-waitq    pinned wait queues: PTY/AF_UNIX wake/cancel (BIOS+UEFI)"

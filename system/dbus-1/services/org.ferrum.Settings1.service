@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.ferrum.Settings1
+Exec=/bin/settingsd
