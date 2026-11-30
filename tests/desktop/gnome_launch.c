@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -66,6 +67,19 @@ static void set_env(const char *key, const char *value) {
 static void set_default_env(const char *key, const char *value) {
   const char *cur = getenv(key);
   if (cur && *cur) return;
+  set_env(key, value);
+}
+
+/* The packaged session is also started through ferrum-session, whose generic
+ * pre-session environment uses /tmp/xdg, /tmp/home and the C locale.  Those
+ * are valid for the native shell but not for GNOME: mutter needs a real
+ * XDG_RUNTIME_DIR for its inner Wayland socket, and GNOME Shell expects a
+ * writable home and UTF-8.  Keep a DM-supplied per-user value, but replace
+ * only the generic fallback. */
+static void set_generic_fallback(const char *key, const char *generic,
+                                 const char *value) {
+  const char *cur = getenv(key);
+  if (cur && *cur && strcmp(cur, generic) != 0) return;
   set_env(key, value);
 }
 
@@ -164,6 +178,63 @@ static void stage_tmp_sh(void) {
  * a full pipe); the supervisor polls that file for X11-WM-READY, so nothing
  * is inferred from a fixed sleep.
  * ---------------------------------------------------------------------- */
+
+static int read_text_file(const char *path, char *buf, size_t size) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  ssize_t n = read(fd, buf, size - 1);
+  close(fd);
+  if (n < 0) return -1;
+  buf[n] = 0;
+  return (int)n;
+}
+
+/* A shell that starts but never creates its X11 stage window is hard to
+ * attribute from the console.  This helper samples the live Linux-ABI shell
+ * process through /proc and the X11 WM log while the supervisor waits. */
+static void dump_shell_state(pid_t pid, const char *label) {
+  char path[64], buf[4096], wchan[128] = "?", state[32] = "?";
+  char syscall[512] = "?";
+  snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+  if (read_text_file(path, wchan, sizeof(wchan)) < 0) strcpy(wchan, "-");
+  snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+  if (read_text_file(path, buf, sizeof(buf)) > 0) {
+    char *p = strstr(buf, "State:");
+    if (p) {
+      char *nl = strchr(p, '\n');
+      size_t n = nl ? (size_t)(nl - p) : strlen(p);
+      if (n >= sizeof(state)) n = sizeof(state) - 1;
+      memcpy(state, p, n);
+      state[n] = 0;
+    }
+  }
+  snprintf(path, sizeof(path), "/proc/%d/syscall", (int)pid);
+  if (read_text_file(path, syscall, sizeof(syscall)) < 0) strcpy(syscall, "-");
+  char *nl = strchr(syscall, '\n');
+  if (nl) *nl = 0;
+  printf("GNOME-SHELL-STATE %s pid=%d %s wchan=%s syscall=%s\n",
+         label, (int)pid, state, wchan, syscall);
+  fflush(stdout);
+  if (read_text_file("/tmp/gnome-x11wm.log", buf, sizeof(buf)) > 0) {
+    size_t n = strlen(buf);
+    const char *tail = buf + (n > 2000 ? n - 2000 : 0);
+    printf("GNOME-SHELL-WMLOG %s\n%s\n", label, tail);
+    fflush(stdout);
+  }
+}
+
+static void shell_diag_loop(pid_t pid) {
+  static const int delays[] = {60, 300, 900};
+  int last = 0;
+  for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+    sleep((unsigned)(delays[i] - last));
+    last = delays[i];
+    char label[16];
+    snprintf(label, sizeof(label), "t%ds", delays[i]);
+    dump_shell_state(pid, label);
+  }
+  _exit(0);
+}
 
 static pid_t spawn_child(char *const argv[], const char *stdout_path) {
   pid_t pid = fork();
@@ -325,11 +396,16 @@ static int run_nested_session(const char *display) {
   if (shell < 0) { stop_child(wm); stop_child(xw); return 1; }
   printf("GNOME-SESSION-SHELL pid=%d\n", (int)shell);
   fflush(stdout);
+  pid_t diag = fork();
+  if (diag == 0) {
+    shell_diag_loop(shell);
+  }
   int st = 0;
   while (waitpid(shell, &st, 0) < 0) {
     if (errno != EINTR) break;
   }
   int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+  if (diag > 0) kill(diag, SIGKILL);
   stop_child(wm);
   stop_child(xw);
   printf("GNOME-SESSION-DONE status=%d\n", code);
@@ -380,6 +456,11 @@ int main(int argc, char **argv) {
   publish_usr();
   mkdir_p("/run/gnome", 0700);
   mkdir_p("/disk/home/ferrum", 0755);
+  mkdir_p("/tmp/home", 0755);
+  mkdir_p("/tmp/xdg", 0700);
+  mkdir_p("/tmp/cache", 0755);
+  mkdir_p("/tmp/config", 0755);
+  mkdir_p("/tmp/share", 0755);
   mkdir_p("/tmp/xkbc", 0777);
   stage_tmp_sh();
 
@@ -403,14 +484,14 @@ int main(int argc, char **argv) {
   /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
    * does not exist in the guest; the staged drivers live in /disk/lib/dri. */
   set_default_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
-  set_default_env("XDG_RUNTIME_DIR", "/run/gnome");
+  set_generic_fallback("XDG_RUNTIME_DIR", "/tmp/xdg", "/run/gnome");
   set_default_env("WAYLAND_DISPLAY", wayland_display);
   if (display) set_env("DISPLAY", display);
   set_default_env("XDG_SESSION_TYPE", "wayland");
   set_default_env("XDG_CURRENT_DESKTOP", "GNOME");
   set_default_env("XDG_SESSION_DESKTOP", "gnome");
   set_default_env("DESKTOP_SESSION", "gnome");
-  set_default_env("HOME", "/disk/home/ferrum");
+  set_generic_fallback("HOME", "/tmp/home", "/disk/home/ferrum");
   set_default_env("USER", "ferrum");
   set_default_env("LOGNAME", "ferrum");
   set_default_env("SHELL", "/bin/sh");
@@ -435,8 +516,8 @@ int main(int argc, char **argv) {
   set_env("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
   set_env("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
   set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
-  set_default_env("LANG", "C.UTF-8");
-  set_default_env("LC_ALL", "C.UTF-8");
+  set_generic_fallback("LANG", "C", "C.UTF-8");
+  set_generic_fallback("LC_ALL", "C", "C.UTF-8");
   set_env("LIBGL_ALWAYS_SOFTWARE", "1");
   set_env("GALLIUM_DRIVER", "softpipe");
   set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
