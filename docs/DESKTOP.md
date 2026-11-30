@@ -1191,14 +1191,27 @@ uid=0`, `DM-POWER action=PowerOff` and a QEMU exit.  The serial log is
 `build/dm-hyprland-serial.log`; captures are
 `build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png` and
 `build/dm-hyprland-greeter-return.png`.  Central package SHA-256 values:
-`ferrum-hyprland` 7,442,486 bytes / `2b129740ea6956caf63cd06551b3f4aa29085848492d8c4031978fdf7a889ffe`;
+`ferrum-hyprland` 7,442,722 bytes / `9fa7436e9f7f93f2d9b7661a9bd8a3917af65596edc230dab7598f850d8816e6`;
 `ferrum-hyprland-runtime-1` 11,314,454 bytes /
 `36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573`;
-`ferrum-session` 1,296,861 bytes /
-`35327ae95a90809c809b43b283151c4daa2c93973371029100bec01002963937`.
+`ferrum-session` 1,300,957 bytes /
+`a08a3b84026b8bde0c3b412bacfa7bd122a7f5b9143e08f0f9cd83f15c81f93a`.
 The gate also fails on a `Config error in file` line: Hyprland 0.42 has no
 `decoration:shadow:enabled` key, so the shipped config uses
 `decoration:drop_shadow = false`.
+
+The shipped nested config sets `misc:vfr = false`.  On a loaded host a
+`vfr = true` run accepted the client surface (Hyprland logged the window
+rules and sometimes `Map request dispatched`) while every one of the
+parent's 58 Hyprland surface commits kept both alternating buffers at the
+`0xff203040` background; the GTK client still logged `DE-SESSION-MAP-OK`
+and 26 draws.  Re-running the same installed image with `vfr = false`
+painted the client, so this is the nested software-output frame/damage path,
+not the parent wl_shm attach path.  The gate waits up to 300 s for the
+client's first map before starting its 90 s pixel budget because client
+construction can exceed 90 s on a loaded TCG host; the Hyprland map log is
+diagnostic only (the serial chardev can drop it), while the QMP pixels remain
+the pass condition.
 The guest installer transaction is the product path, not host-side payload
 extraction; the `--stage` mode remains a development fallback and is not an
 install claim.  The SDDM-class gate was run on

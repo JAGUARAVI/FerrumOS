@@ -544,6 +544,15 @@ def main() -> int:
         else:
             out("  (client map marker not retained; QMP pixels are authoritative)")
         out("  PASS PAM -> kernel/logind -> installed Hyprland descriptor -> client starts")
+        # The client can take well over a minute to construct/map inside a
+        # loaded TCG guest.  Wait for Hyprland's own map-dispatch line before
+        # starting the pixel budget; otherwise a slow-but-correct first map is
+        # indistinguishable from a compositor that never accepts the surface.
+        map_seen = has_marker(s, b"Map request dispatched", submit, 300)
+        if map_seen:
+            out("  PASS nested Hyprland dispatched the client map")
+        else:
+            out("  (no nested Hyprland map-dispatch marker within 300 s)")
 
         # A visible Hyprland config-error banner is a shipped-session defect,
         # not a harmless warning.  The 0.42 parser reports unknown keys this
@@ -577,7 +586,16 @@ def main() -> int:
                 break
             time.sleep(0.8)
         if first is None:
-            fail("QMP never showed the Hyprland background and GTK green/blue frame")
+            text = all_text(s)[submit:]
+            fail(
+                "QMP never showed the Hyprland background and GTK green/blue "
+                f"frame (map_dispatched={map_seen}, "
+                f"client_draws={text.count(b'DE-SESSION-DRAW-OK')}, "
+                f"parent_draws={text.count(b'WAYLAND-DRAW')}); "
+                "if map_dispatched is false the client surface never reached "
+                "Hyprland; if true Hyprland/Aquamarine accepted the surface "
+                "but its nested FBO stayed background"
+            )
         width, height, green, blue, bg = first
         out(f"  PASS QMP pixels: {width}x{height}, Hyprland background "
             f"({len(bg)} samples), green={green[0]}, blue={blue[0]}")
