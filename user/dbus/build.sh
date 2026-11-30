@@ -61,6 +61,9 @@ build() {
 build dbusd "$ROOT/user/dbus/dbusd.rs"
 build dbus "$ROOT/user/dbus/dbus.rs"
 build dbus-demo "$ROOT/user/dbus/dbus-demo.rs"
+if [ -f "$ROOT/user/dbus/dbus-test-service.rs" ]; then
+    build dbus-test-service "$ROOT/user/dbus/dbus-test-service.rs"
+fi
 if [ -f "$ROOT/user/dbus/dbus-selftest.rs" ]; then
     build dbus-selftest "$ROOT/user/dbus/dbus-selftest.rs"
 fi

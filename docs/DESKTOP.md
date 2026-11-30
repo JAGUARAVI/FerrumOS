@@ -11,6 +11,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Framebuffer desktop `/bin/desktop` | **Implemented** | Direct `SYS_FB_MAP`/`SYS_INPUT` window manager with four applications. BIOS and UEFI gates; timing-sensitive under TCG. |
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
+| D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
 | Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
@@ -348,16 +349,31 @@ queued segments, 108-byte names and 200 descriptors per message; memfds are
 capped at 16 MiB each. The compositor wire layer accepts at most 16
 descriptors per receive and a 65,532-byte message.
 
-Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`) is a
-separate IPC service at `/run/dbus/system_bus_socket` with a broker, CLI,
-login1 subset, notification service and `.service` activation. The real
-libdbus-1.so.3 client interoperates through the Linux ABI. It is **not**
-integrated with the compositor or desktop shell yet: no xdg-desktop-portal,
-separate session bus, logind handoff into the desktop, policy/mediation or
-notification toast UI. `org.ferrum.Notifications1.InvokeAction` is the
-explicit action trigger; there is no clickable panel integration.
-`svcd`/`svc` provide an independent service supervisor. See
-[USERLAND.md](USERLAND.md).
+Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`,
+`make test-dbus-services`) is a separate IPC service. `dbusd --system` listens
+on `/run/dbus/system_bus_socket`; `dbusd --session` uses
+`/run/user/<uid>/bus` (or `--address`). Both run the same wire/auth/name
+implementation. The system bus loads a bounded `.busconfig` subset from
+`/disk/etc/dbus-1/system.conf` or `/usr/share/dbus-1/system.conf` with ordered
+`allow`/`deny` rules for `own`, `send` and `receive` selected by user or
+group; the session bus defaults to allow. This is not PolicyKit or an LSM and
+the serial console/desktop still run as root. `.service` activation reads
+`/usr/share/dbus-1/services` plus the admin
+`/disk/etc/dbus-1/{system,}services` directories, and handles Exec failure,
+early child exit, pending-call delivery and restart after exit.
+
+The real libdbus-1.so.3 and GLib/GDBus clients interoperate through the Linux
+ABI. Desktop-facing services are `org.freedesktop.login1` (real session
+records; ListSessions/GetSession/Lock/Unlock/PowerOff/Reboot, with power
+requiring `logind --allow-power`), `org.ferrum.Network1` (read-only bridge to
+the kernel `SYS_NETCTL` snapshot and UTS hostname) and
+`org.ferrum.Settings1` (bridge to `/disk/etc/ferrum/settings.conf`), alongside
+the existing notification service. They are **not** integrated with the
+compositor or desktop shell yet: no xdg-desktop-portal, logind handoff into
+the desktop, polkit mediation, per-user session store or notification toast
+UI. `org.ferrum.Notifications1.InvokeAction` is the explicit action trigger;
+there is no clickable panel integration. `svcd`/`svc` provide an independent
+service supervisor. See [USERLAND.md](USERLAND.md).
 
 Clipboard gaps: no primary selection, images or rich MIME conversion, manager
 or history, DnD source/target UI, external-toolkit clipboards, input method or

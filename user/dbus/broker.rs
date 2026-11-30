@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 use crate::conn::Rx;
 use crate::os;
+use crate::policy::{BusType, Policy};
 use crate::wire::{self, Build, Message, Value, MAX_FDS};
 
 pub const BUS_NAME: &str = "org.freedesktop.DBus";
@@ -45,11 +46,16 @@ const ACCEPT_BACKLOG: u32 = 16;
 const MAX_SERVICES: usize = 64;
 const MAX_PENDING: usize = 32;
 const ACTIVATION_TIMEOUT_MS: u64 = 120_000;
-// `/etc/dbus-1/system-services`-style overrides win over the vendor
-// directory, matching the usual system-bus search order.  On the shipped
-// image only the initrd `/usr/share` files exist; test images can override a
-// service with a binary on the persistent partition.
-const SERVICE_DIRS: [&[u8]; 3] = [
+// The admin directory wins over the vendor directory, matching the usual
+// system/session-bus search order.  On the shipped image the initrd
+// `/usr/share` files are the only activation metadata; test images can add a
+// `.service` under `/disk` or pass `--service-dir`.
+const SYSTEM_SERVICE_DIRS: [&[u8]; 3] = [
+    b"/disk/etc/dbus-1/system-services",
+    b"/usr/share/dbus-1/services",
+    b"/disk/usr/share/dbus-1/services",
+];
+const SESSION_SERVICE_DIRS: [&[u8]; 3] = [
     b"/disk/etc/dbus-1/services",
     b"/usr/share/dbus-1/services",
     b"/disk/usr/share/dbus-1/services",
@@ -107,6 +113,9 @@ struct Client {
     uid: u32,
     pid: u32,
     gid: u32,
+    /// Kernel supplementary groups captured from `/proc/<pid>/status` at
+    /// accept time (primary GID is always included).
+    groups: Vec<u32>,
     /// True when the kernel supplied the peer's out-of-band identity.
     /// An empty EXTERNAL authorization identity is accepted only with real
     /// peer credentials, never as a fallback for "unknown".
@@ -165,6 +174,12 @@ pub struct Options {
     pub max_clients: usize,
     pub machine_id: String,
     pub verbose: bool,
+    pub bus_type: BusType,
+    /// Parsed policy file bytes (`--config-file` or the default path chosen by
+    /// the daemon).  `None` selects the built-in system/session policy.
+    pub config: Option<Vec<u8>>,
+    /// Extra activation directories; empty means the bus-type default list.
+    pub service_dirs: Vec<Vec<u8>>,
 }
 
 pub struct Server {
@@ -173,6 +188,9 @@ pub struct Server {
     clients: Vec<Option<Client>>,
     names: Vec<NameEntry>,
     services: Vec<ServiceEntry>,
+    bus_type: BusType,
+    policy: Policy,
+    service_dirs: Vec<Vec<u8>>,
     pending: Vec<PendingCall>,
     activating: Vec<Activation>,
     activation_env: Vec<(String, String)>,
@@ -455,17 +473,40 @@ fn split_command(exec: &str) -> Vec<String> {
 
 impl Server {
     pub fn new(opts: &Options) -> Result<Server, i32> {
+        let policy = match Policy::load(opts.bus_type, opts.config.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::_print(core::format_args!(
+                    "DBUSD-CONFIG-FAIL type={} error={}\n",
+                    opts.bus_type.name(),
+                    e
+                ));
+                return Err(-1);
+            }
+        };
         let listener = os::bind_listen(&opts.address, ACCEPT_BACKLOG)?;
         let mut clients = Vec::new();
         for _ in 0..opts.max_clients.max(1) {
             clients.push(None);
         }
+        let service_dirs = if opts.service_dirs.is_empty() {
+            let dirs: &[&[u8]] = match opts.bus_type {
+                BusType::System => &SYSTEM_SERVICE_DIRS,
+                BusType::Session => &SESSION_SERVICE_DIRS,
+            };
+            dirs.iter().map(|d| d.to_vec()).collect()
+        } else {
+            opts.service_dirs.clone()
+        };
         let mut server = Server {
             listener,
             address: opts.address.clone(),
             clients,
             names: Vec::new(),
             services: Vec::new(),
+            bus_type: opts.bus_type,
+            policy,
+            service_dirs,
             pending: Vec::new(),
             activating: Vec::new(),
             activation_env: Vec::new(),
@@ -480,6 +521,15 @@ impl Server {
             activated_total: 0,
             activation_failed_total: 0,
         };
+        let rules = server.policy.rules.len();
+        let default_allow = server.policy.default_allow;
+        server.log(core::format_args!(
+            "DBUSD-POLICY type={} rules={} default_allow={} service_dirs={}",
+            opts.bus_type.name(),
+            rules,
+            if default_allow { 1 } else { 0 },
+            server.service_dirs.len()
+        ));
         server.load_services();
         Ok(server)
     }
@@ -539,6 +589,120 @@ impl Server {
         self.names
             .iter()
             .any(|n| n.name == name && n.owner == id)
+    }
+
+    fn client_ident(&self, id: usize) -> Option<(u32, u32, Vec<u32>)> {
+        self.clients
+            .get(id)
+            .and_then(|c| c.as_ref())
+            .map(|c| (c.uid, c.gid, c.groups.clone()))
+    }
+
+    fn owned_names_of(&self, id: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for n in &self.names {
+            if n.owner == id {
+                out.push(n.name.clone());
+            }
+        }
+        out
+    }
+
+    fn policy_log_deny(&self, action: &str, id: usize, text: core::fmt::Arguments<'_>) {
+        let (uid, gid) = self
+            .clients
+            .get(id)
+            .and_then(|c| c.as_ref())
+            .map(|c| (c.uid, c.gid))
+            .unwrap_or((0, 0));
+        self.log(core::format_args!(
+            "DBUSD-POLICY-DENY action={} client={} uid={} gid={} {}",
+            action, id, uid, gid, text
+        ));
+    }
+
+    fn policy_allow_own(&self, id: usize, name: &str) -> bool {
+        let Some((uid, _gid, groups)) = self.client_ident(id) else {
+            return false;
+        };
+        if self.policy.allow_own(uid, &groups, name) {
+            return true;
+        }
+        self.policy_log_deny(
+            "own",
+            id,
+            core::format_args!("name={}", name),
+        );
+        false
+    }
+
+    /// `target` is the resolved recipient, if one exists, so rules written
+    /// against a well-known name also match calls addressed by unique name.
+    fn policy_allow_send(&self, id: usize, msg: &Message, target: Option<usize>) -> bool {
+        let Some((uid, _gid, groups)) = self.client_ident(id) else {
+            return false;
+        };
+        let mut dest_names: Vec<String> = Vec::new();
+        if let Some(t) = target {
+            dest_names = self.owned_names_of(t);
+        }
+        if msg.destination.as_deref() == Some(BUS_NAME) && !dest_names.iter().any(|n| n == BUS_NAME) {
+            dest_names.push(BUS_NAME.to_string());
+        }
+        let ok = self.policy.allow_send(
+            uid,
+            &groups,
+            msg.destination.as_deref(),
+            &dest_names,
+            msg.interface.as_deref().unwrap_or(""),
+            msg.member.as_deref().unwrap_or(""),
+            msg.path.as_deref().unwrap_or(""),
+            msg.kind,
+        );
+        if !ok {
+            self.policy_log_deny(
+                "send",
+                id,
+                core::format_args!(
+                    "dest={} interface={} member={}",
+                    msg.destination.as_deref().unwrap_or("-"),
+                    msg.interface.as_deref().unwrap_or("-"),
+                    msg.member.as_deref().unwrap_or("-")
+                ),
+            );
+        }
+        ok
+    }
+
+    fn policy_allow_receive(&self, id: usize, src: usize, msg: &Message) -> bool {
+        let Some((uid, _gid, groups)) = self.client_ident(id) else {
+            return false;
+        };
+        let sender = self.unique_of(src).unwrap_or("").to_string();
+        let sender_names = self.owned_names_of(src);
+        let ok = self.policy.allow_receive(
+            uid,
+            &groups,
+            &sender,
+            &sender_names,
+            msg.interface.as_deref().unwrap_or(""),
+            msg.member.as_deref().unwrap_or(""),
+            msg.path.as_deref().unwrap_or(""),
+            msg.kind,
+        );
+        if !ok {
+            self.policy_log_deny(
+                "receive",
+                id,
+                core::format_args!(
+                    "sender={} interface={} member={}",
+                    sender,
+                    msg.interface.as_deref().unwrap_or("-"),
+                    msg.member.as_deref().unwrap_or("-")
+                ),
+            );
+        }
+        ok
     }
 
     fn enqueue(&mut self, id: usize, data: Vec<u8>, fds: Option<Rc<FdSet>>) -> bool {
@@ -1398,6 +1562,15 @@ impl Server {
                     return;
                 }
                 let name = name.to_string();
+                if !self.policy_allow_own(id, &name) {
+                    self.error_for(
+                        id,
+                        &msg,
+                        ERR_ACCESS_DENIED,
+                        "connection is not allowed to own this name",
+                    );
+                    return;
+                }
                 let reply = self.request_name(id, &name, flags);
                 self.log(core::format_args!(
                     "DBUSD-NAME request={} owner={} reply={}",
@@ -1780,7 +1953,23 @@ impl Server {
                     return;
                 }
                 match prop {
-                    "Features" | "Interfaces" => {
+                    "Features" => {
+                        let features = vec![
+                            Value::String("UnixFileDescriptorPassing".to_string()),
+                        ];
+                        self.bus_return(
+                            id,
+                            msg.serial,
+                            "v",
+                            &[Value::Variant(
+                                "as".to_string(),
+                                Box::new(Value::Array(features)),
+                            )],
+                        );
+                    }
+                    "Interfaces" => {
+                        // No org.freedesktop.DBus.Monitoring/Debug.Stats
+                        // interface is implemented, so the array is empty.
                         self.bus_return(
                             id,
                             msg.serial,
@@ -1814,7 +2003,9 @@ impl Server {
                         Value::String("Features".to_string()),
                         Value::Variant(
                             "as".to_string(),
-                            Box::new(Value::Array(Vec::new())),
+                            Box::new(Value::Array(vec![Value::String(
+                                "UnixFileDescriptorPassing".to_string(),
+                            )])),
                         ),
                     ]),
                     Value::Struct(vec![
@@ -1883,6 +2074,15 @@ impl Server {
     }
 
     fn forward_call(&mut self, src: usize, target: usize, mut msg: Message) -> bool {
+        if !self.policy_allow_receive(target, src, &msg) {
+            self.error_for(
+                src,
+                &msg,
+                ERR_ACCESS_DENIED,
+                "destination is not allowed to receive this method call",
+            );
+            return false;
+        }
         if msg.fd_count > 0 {
             let negotiated = self
                 .clients
@@ -1949,11 +2149,21 @@ impl Server {
 
     fn route_call(&mut self, src: usize, msg: Message) {
         let dest = msg.destination.clone().unwrap_or_default();
+        let target = self.lookup(&dest);
+        if !self.policy_allow_send(src, &msg, target) {
+            self.error_for(
+                src,
+                &msg,
+                ERR_ACCESS_DENIED,
+                "connection is not allowed to send this method call",
+            );
+            return;
+        }
         if dest == BUS_NAME {
             self.handle_bus_call(src, msg);
             return;
         }
-        if let Some(target) = self.lookup(&dest) {
+        if let Some(target) = target {
             self.forward_call(src, target, msg);
             return;
         }
@@ -1999,6 +2209,20 @@ impl Server {
             ));
             return;
         };
+        if !self.policy_allow_send(src, &msg, None) {
+            self.log(core::format_args!(
+                "DBUSD-DROP reply denied by send policy dest={}",
+                dest
+            ));
+            return;
+        }
+        if !self.policy_allow_receive(target, src, &msg) {
+            self.log(core::format_args!(
+                "DBUSD-DROP reply denied by receive policy dest={}",
+                dest
+            ));
+            return;
+        }
         if msg.fd_count > 0 {
             let negotiated = self
                 .clients
@@ -2050,6 +2274,9 @@ impl Server {
             Some(s) => s.to_string(),
             None => return,
         };
+        if !self.policy_allow_send(src, &msg, None) {
+            return;
+        }
         let path = msg.path.clone().unwrap_or_default();
         let iface = msg.interface.clone().unwrap_or_default();
         let member = msg.member.clone().unwrap_or_default();
@@ -2063,6 +2290,9 @@ impl Server {
             let Some(target) = self.lookup(&dest) else {
                 return;
             };
+            if !self.policy_allow_receive(target, src, &msg) {
+                return;
+            }
             if msg.fd_count > 0 {
                 let neg = self
                     .clients
@@ -2121,6 +2351,9 @@ impl Server {
                 "signal",
                 arg0.as_deref(),
             ) {
+                continue;
+            }
+            if !self.policy_allow_receive(id, src, &msg) {
                 continue;
             }
             if msg.fd_count > 0 {
@@ -2256,11 +2489,13 @@ impl Server {
                         Some(c) => (c.pid, c.uid, c.gid),
                         None => (0, 0, 0),
                     };
+                    let groups = self.policy.groups_for_peer(pid, uid, gid);
                     self.clients[slot] = Some(Client {
                         fd,
                         uid,
                         pid,
                         gid,
+                        groups,
                         peercred,
                         authed: false,
                         begun: false,
@@ -2291,7 +2526,8 @@ impl Server {
     }
 
     fn load_services(&mut self) {
-        for dir in SERVICE_DIRS {
+        let dirs = self.service_dirs.clone();
+        for dir in &dirs {
             for name in os::list_files(dir, 64) {
                 if !name.ends_with(b".service") {
                     continue;
@@ -2370,7 +2606,12 @@ impl Server {
         let mut env: Vec<String> = Vec::new();
         env.push("PATH=/bin:/disk/bin".to_string());
         env.push(format!("DBUS_STARTER_ADDRESS={}", addr));
-        env.push("DBUS_STARTER_BUS_TYPE=system".to_string());
+        env.push(format!("DBUS_STARTER_BUS_TYPE={}", self.bus_type.name()));
+        if matches!(self.bus_type, BusType::Session) {
+            env.push(format!("DBUS_SESSION_BUS_ADDRESS={}", addr));
+        } else {
+            env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={}", addr));
+        }
         env.push("HOME=/root".to_string());
         for (k, v) in &self.activation_env {
             env.push(format!("{}={}", k, v));

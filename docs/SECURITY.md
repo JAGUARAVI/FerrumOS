@@ -165,6 +165,18 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   client (`/bin/pamtest`) exercises the API, including a password change.
   There is no `dlopen`: the module set is fixed and loaded by the native
   dynamic loader, not discovered by name at runtime.
+- **Native D-Bus policy M1** (`dbusd --system|--session`): the broker derives
+  caller uid/gid from `SO_PEERCRED` and supplementary groups from the live
+  `/proc/<pid>/status` `Groups:` line, then applies an ordered `.busconfig`
+  subset (`<policy user=...|group=...>`, `allow`/`deny` for `own`, `send` and
+  `receive`, last match wins). This is not PolicyKit, an LSM or a capability
+  boundary: the serial console and shipped desktop are root, group policy
+  falls back to `/etc/group` if `/proc` is unreadable, include directives and
+  `send_requested_reply`/`receive_requested_reply` are not implemented, and
+  the broker is a single-user M1 service. The notification, settings and
+  network services do their own validation, but the bus policy is the only
+  caller gate.
+
 - **Graphical display manager M1** (`/bin/dm`, `/bin/greeter`,
   `/bin/ferrum-session`, `/bin/dm-auth`): an opt-in boot service
   (`/disk/etc/ferrum/dm.enabled` or the `dm` shell command) starts one
