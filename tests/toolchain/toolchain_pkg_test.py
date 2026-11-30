@@ -117,7 +117,7 @@ COMMANDS = [
      "linux /disk/tc/out/pkgllvm",
      ["LLVM-OK fib20=6765 sum0..19=10945"], 1200),
     ("python",
-     "linux /disk/bin/dash /disk/tc/wrap/python3 "
+     "linux /disk/bin/dash /disk/tc/wrap/python3 -B "
      "/disk/tc/src/gate/pkg_script.py",
      ["PKGPYEXT", "add=42 mix=7 True",
       "PKGPY 3.12.3", "PKGPY sha256=", "PKGPY OK True"], 1800),
