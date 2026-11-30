@@ -932,6 +932,9 @@ with q35 + virtio-gpu + virtio-tablet and proves the quadrants, key delivery
 through QMP -> evdev -> `wl_seat` -> Xwayland -> X11, the xeyes pixels, and
 click-to-raise from QMP scanout.  `make x11-artifacts` is the explicit,
 SHA-256-pinned network acquisition step; the staged closure is gitignored.
+The AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is load-bearing for
+Xwayland's second client (xeyes after the probe) and is regressed by
+`make test-waitq` on BIOS+UEFI and `make test-linux-ipc-et`.
 
 This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not GLX/EGL/GBM/DRI3,
 XTEST, XKB extension parity, multi-screen, selection transfer between X and

@@ -72,7 +72,7 @@ The status is the measured state, not a completion claim.
 
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | **PASS** (`make test-x11`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout |
+| X11 | `x11-full` | **PASS** (`make test-x11` on `49925655`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout; the AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is covered by `make test-waitq` (BIOS+UEFI) and `make test-linux-ipc-et` |
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path; **virtio-gpu virgl 3D UAPI is merged** (`make test-virgl`: `VIRGL-PROBE-PASS`, Mesa `virgl` renderer, five exact host readbacks, advancing submit counter; `test-egl` green on the same kernel, host virglrenderer + llvmpipe) |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind. **PASS** (`make test-dbus-services`): system+session buses, `.busconfig` user/group policy, GDBus auto-start/fd pass, network/settings services |
