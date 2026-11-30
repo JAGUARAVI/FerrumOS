@@ -1174,7 +1174,7 @@ action=reboot uid=0`) with QEMU exiting both times.  This is not a
 GDM/SDDM source port or a VT/lock-screen implementation.  The installable
 Hyprland gate was run on 2026-11-30 as
 `python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
-installed six packages in the guest (repo closure: 8 packages, 60,044,240
+installed six packages in the guest (repo closure: 8 packages, 58,046,789
 bytes; evidence `build/dm-hyprland-packages.json`), passed the host FFS2
 check, rebooted, listed the installed `hyprland.desktop`, and recorded
 `DM-AUTH-OK`, `DM-LOGIND-SESSION id=1`, `DM-SESSION-ENV ... desktop=Hyprland`,
