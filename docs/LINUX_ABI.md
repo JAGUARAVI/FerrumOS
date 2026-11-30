@@ -1476,9 +1476,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
    implemented; the serial console still starts as an unauthenticated root shell. Keyrings
    are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 24 no-arm `ENOSYS` numbers above exclude the three explicit `ENOSYS`
-    arms and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
-    semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
+10. **ABI surface.** The 18 `ENOSYS` numbers above comprise 15 no-arm entries and the three
+    explicit `ENOSYS` arms for the removed module numbers; they exclude subcommand-level
+    `ENOSYS`/`EOPNOTSUPP` gaps.  The matrix is a dispatch contract, not semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
     `ioctl` is a driver-specific subset (console, PTY, evdev, DRM/KMS, audio), not a generic
     Linux ioctl range.
 
