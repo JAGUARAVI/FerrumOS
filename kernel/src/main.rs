@@ -32,6 +32,7 @@ mod cpu;
 mod cred;
 mod e1000;
 mod diskfs;
+mod dcookie;
 mod drm;
 mod elf;
 mod evdev;
@@ -52,6 +53,7 @@ mod input;
 mod io;
 mod ioapic;
 mod irq;
+mod kexec;
 mod keyboard;
 mod fscontext;
 mod mount;
@@ -140,6 +142,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         sprintln!("FATAL: {}", e);
         halt();
     }
+    // Keep the loader handoff available for a later kexec: the original
+    // BootInfo/memmap pages sit below 16 MiB and survive an image copy, but
+    // the in-kernel copy removes any dependence on that placement.
+    kexec::capture_bootinfo(bi);
     let mut usable = 0u64;
     let mut entries = 0u32;
     unsafe {

@@ -1088,8 +1088,8 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 359 |
-| Numbers whose dispatch is `ENOSYS` | 27 |
+| Numbers with a live dispatch arm | 363 |
+| Numbers whose dispatch is `ENOSYS` | 23 |
 | Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
@@ -1101,19 +1101,19 @@ validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`fr
 return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
-The 27 numbers whose dispatch is `ENOSYS`, grouped:
+The 23 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
-| Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `set_thread_area`, `get_thread_area` |
+| Removed / `sys_ni_syscall` | `uselib`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
 | Module loader (`CONFIG_MODULES=n`) | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
 | Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
-| kexec (`CONFIG_KEXEC=n`) | `kexec_load`, `kexec_file_load` |
-| uprobes (`CONFIG_UPROBES=n`) | `uprobe`, `uretprobe` |
+| uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
-`EINVAL`/success. Three of them (`lookup_dcookie`, `epoll_ctl_old`/`epoll_wait_old`) have an
-explicit dispatch arm that returns `ENOSYS`; the other 24 fall through the default. The six NUMA calls, the four mount-handle calls and the former
+`EINVAL`/success. Two of them (`epoll_ctl_old`/`epoll_wait_old`) have an explicit dispatch arm that returns `ENOSYS`; the other 21
+fall through the default. `sysfs(2)`, `lookup_dcookie(2)` and both kexec calls used to be in this
+group and are now live (below). The six NUMA calls, the four mount-handle calls and the former
 filesystem-context/new-syscall block are now live: the NUMA family is a single-node
 implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node
 masks naming anything but node 0 are `EINVAL`, `move_pages` fills per-page
@@ -1174,9 +1174,72 @@ The Linux 6.x/7.x syscalls added in this milestone are not stubs. Their exact bo
   `CAP_SYS_CHROOT`, and sets the same lexical per-process root as `chroot` without re-resolving
   the pathname. It still shares `chroot`'s absolute-symlink escape and rename limitations.
 * **`membarrier`/`mseal` are not classified gaps any more.** The remaining no-op block is the
-  27 entries above (removed/config-out only).
+  23 entries above (removed/config-out only).
 
-### 12.2 fanotify notification-class contract (2026-11-29)
+### 12.2 kexec, dcookie and sysfs contracts (2026-11-30)
+
+These three calls are no longer blanket `ENOSYS`; each has a real, bounded implementation and a
+live guest gate.
+
+* **`kexec_file_load`/`kexec_load`** stage a FerrumOS ELF64 `ET_EXEC` kernel
+  (`EM_X86_64`, entry exactly `0x01000000`) in the reserved 48..80 MiB kernel window. The image
+  must have only 4 KiB-aligned, non-overlapping `PT_LOAD` segments, the first at 16 MiB, a total
+  span of at most 31 MiB (leaving the 512 KiB boot stack below the 48 MiB staging area), and the
+  `FerrumOS-kexec-image-v1` signature in a loadable  segment. `CAP_SYS_BOOT` is required. `kexec_file_load` reads the ELF from a read-only regular
+  descriptor and accepts `KEXEC_FILE_UNLOAD` and `KEXEC_FILE_NO_INITRAMFS`; a kernel command
+  line, a real initrd or `KEXEC_FILE_ON_CRASH` is refused (`EINVAL`/`EOPNOTSUPP`), not silently
+  ignored. `kexec_load` accepts the same ELF as one `kexec_segment` whose `mem` is
+  `0x01000000`; raw multi-segment Linux images and bzImage are `ENOEXEC`.
+  `reboot(LINUX_REBOOT_CMD_KEXEC)` flushes file data, stops the LAPIC timer, INITs every AP,
+  clears PCI bus mastering, installs a private 0..1 GiB identity map plus a ring-0 GDT and a
+  halt-everything IDT in the staging window, clears NX on the current Linux-task PML4 leaf that
+  maps the copied trampoline (that window is otherwise supervisor NX data), copies the image to
+  16 MiB and jumps with a copied
+  `BootInfo`/memory map. The new kernel performs a complete `vmm`/`pmm`/device/scheduler boot;
+  the gate requires a second banner, a second `boot complete`, four re-brought-up CPUs and a
+  clean ACPI shutdown. Crash-kernel reservations, signing/verification policy and physical
+  hardware validation remain absent.
+* **`lookup_dcookie(2)`** implements the pre-6.7 ABI (Linux 6.7 removed the number): a fixed
+  64-entry registry records a VFS node index and generation, `CAP_SYS_ADMIN` is required, and
+  lookup resolves the *current* path with `vfs::path_string`, so a rename is visible. Unknown,
+  stale or reused cookies return `EINVAL` (the Linux `do_lookup_dcookie` answer; also the
+  documented `lookup_dcookie(2)` error, not the `ENOENT` one might expect), a short user buffer
+  is `ERANGE`, a bad pointer is `EFAULT`. Cookies are opaque monotonic ids, never kernel
+  pointers. FerrumOS has no OProfile driver, so the in-kernel producer is the `dcookie add
+  <path>` shell diagnostic (the equivalent of `get_dcookie`); the guest probe registers, renames
+  and then looks the cookie up.
+* **`sysfs(2)`** is real with `CONFIG_SYSFS_SYSCALL=y` (the upstream default and the tested host
+  configuration). Option 1 returns the index of a name, option 2 copies the NUL-terminated name
+  for an index, option 3 returns the count; unknown names/indices/options are `EINVAL`. The list
+  is the eight types the tree actually knows: `proc`, `tmpfs`, `devtmpfs`, `ferrumfs2`,
+  `fat32`, `ext4`, `exfat`, `ntfs`. `uselib`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`,
+  `afs_syscall`, `tuxcall`, `security`, `set_thread_area`, `get_thread_area`,
+  `epoll_ctl_old`, `epoll_wait_old` and `vserver` have no `syscall_64.tbl` implementation and
+  stay `ENOSYS`.
+
+**uprobe/uretprobe parity.** `syscall_64.tbl` numbers 335 (`uretprobe`, Linux 6.11) and 336
+(`uprobe`, Linux 6.18) are *not* the tracefs/perf_event_open user-probe ABI: they are no-argument
+trampoline helpers accepted only when the kernel installed a uprobe trampoline mapping. A normal
+userspace call to 335 raises `SIGILL` (with `CONFIG_UPROBES=y` and a trampoline present) and 336
+returns `-EPROTO`; both are `ENOSYS` when `CONFIG_UPROBES=n`. This kernel reports the 6.1-era
+table (where neither number exists) and has no uprobes infrastructure, so `ENOSYS` is the
+correct comparable answer, proven by `tests/linux/enosys_probe.c`. There is no synthetic success
+and no invented ABI.
+
+Evidence: `make test-kexec` on 2026-11-30 boots the stripped build ELF on BIOS with four vCPUs,
+prints the dcookie rename/current-path round-trip, both loaders, `KEXEC-PROBE-OK`,
+`KEXEC-PROBE-REBOOTING`, `kexec: handing off 17703 KiB image; quiescing 3 AP(s)`, then a second
+`FerrumOS kernel 0.1` banner with `handoff @ 0x3007000`, a second `boot complete`,
+`4 CPU(s) online`, a working second shell and an ACPI poweroff; the gate prints
+`KEXEC-GATE-PASS`. The first attempt exposed a real bug in this design: the Linux task PML4 maps
+the 48 MiB staging window NX, so the trampoline fetch faulted at RIP/CR2 `0x03000000` after the
+APs were INITed. The final path clears NX on the current PML4 leaf, invalidates it with `invlpg`,
+then enters the copied blob; the transcript above is from the fixed build. The matrix is
+regenerated by `tests/linux/syscall_matrix.py`. Focused runs of `admin_probe.c`,
+`fileabi_probe.c` and `enosys_probe.c` on the same build printed `ADMIN-OK`, `FILEABI-OK` and
+`ENOSYS-OK` (the admin probe now expects `reboot(KEXEC)` without an image to return `EINVAL`).
+
+### 12.3 fanotify notification-class contract (2026-11-29)
 
 `fanotify_init`/`fanotify_mark` (300/301) are live for Linux's **notification class**, not as a
 stub that returns success:
@@ -1296,7 +1359,7 @@ from the missing/classed list above. The observed sets are the 100-call Firefox 
 `IORING_FEAT_RSRC_TAGS` and disables its ring when the kernel does not advertise it, so the bounded
 FerrumOS ring is a fallback, not an `ENOSYS` path. No staged runtime issued `fanotify_*`,
 `perf_event_open`, `bpf`, `userfaultfd`, `pkey_*`, `landlock_*`, `memfd_secret`, the
-module/swap/kexec calls or the newly live `fsopen`/`fsconfig`/`fsmount`/`mseal`/`listns` calls;
+module/swap calls or the newly live `fsopen`/`fsconfig`/`fsmount`/`mseal`/`listns` calls;
 the latter are covered by `tests/linux/syscall_next_probe.c`, not by Firefox. Firefox does
 `access("/proc/self/ns/{net,user}")`; those files are absent
 exactly as on a Linux built with `CONFIG_NET_NS=n`/`CONFIG_USER_NS=n`, because FerrumOS has no such
@@ -1362,7 +1425,7 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    worker offload. AF_UNIX has no `SCM_PIDFD` or credential namespace mapping.
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
    255 B and values at 2048 B; FAT32/memfs have no xattr backend. No quotas, file
-   handles/exportfs or dnotify; fanotify is notification-class only (§12.2), and
+   handles/exportfs or dnotify; fanotify is notification-class only (§12.3), and
    `O_TMPFILE`/`O_DIRECT` are not supported. `statx` has no btime/mount-id/DIO-alignment
    attributes. `truncate`/`creat` and `mknod` exist, but `mknod`
    only creates regular files (no device/FIFO/socket inodes).
@@ -1464,6 +1527,7 @@ RAM-derived, and `vfs::MAX_NODES` is an architectural 1024-node tree rather than
 | Command | Evidence |
 | --- | --- |
 | `make test-linux` | matrix `--check`, `abi_test.py` (fixture, static/dynamic/PIE glibc, ld.so, mm/COW/VMA/page cache, pidfd, time, statx, select, inotify, cwd, locks, statfs, getrandom, fdtable, modern ABI, seccomp, credentials/caps/keys, timers, admin, proc, sysfs, ABI gaps, data movement, file ABI, namespaces, io_uring, process control, timestamps, NSS) and `ipc_test.py` |
+| `make test-kexec` | dcookie rename/current-path lookup, `sysfs(2)` round-trip, both kexec loaders, `reboot(LINUX_REBOOT_CMD_KEXEC)`, a second BIOS boot banner/`boot complete` with four re-brought-up CPUs and a clean `shutdown` |
 | `make test-threads` | glibc pthreads: clone3/clone, futex, TLS, mutex/condvar, timedwait, four distinct TIDs |
 | `make test-aslr` | Linux ASLR M1: stack/mmap/PIE/ld.so variation and `ADDR_NO_RANDOMIZE` fixed layouts |
 | `make test-ptyjob` | controlling terminal, foreground pgrp, SIGTTIN/TTOU/INT/TSTP/CONT, SIGWINCH, hangup |

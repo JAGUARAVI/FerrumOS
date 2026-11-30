@@ -728,8 +728,8 @@ static void test_reboot(void) {
     errno = 0;
     CHECK(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                   LINUX_REBOOT_CMD_KEXEC, NULL) == -1 &&
-              errno == ENOSYS,
-          "reboot KEXEC ENOSYS");
+              errno == EINVAL,
+          "reboot KEXEC without image EINVAL");
     errno = 0;
     CHECK(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
                   LINUX_REBOOT_CMD_SW_SUSPEND, NULL) == -1 &&
@@ -1059,8 +1059,17 @@ static void test_numa_mountapi(void) {
 
 static void test_unsupported(void) {
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
-    expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
+    /* sysfs(2), lookup_dcookie(2) and kexec are live now; this broad probe
+       checks their ABI validation, while tests/linux/kexec_probe.c proves the
+       real filesystem list, registry lookup and kernel handover. */
+    CHECK(syscall(SYS_sysfs, 3, 0, 0) >= 1, "sysfs live maxindex");
+    CHECK(syscall(SYS_kexec_load, 0x01000000UL, 0, 0, 0) == -1 &&
+              errno == EINVAL,
+          "kexec_load no segments EINVAL");
+    CHECK(syscall(SYS_kexec_file_load, -1, -1, 0, 0, 0) == -1 &&
+              errno == EBADF,
+          "kexec_file_load bad fd EBADF");
     expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
     expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
     expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
@@ -1069,8 +1078,6 @@ static void test_unsupported(void) {
     expect_enosys("query_module", SYS_query_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
     expect_enosys("nfsservctl", SYS_nfsservctl, 0, 0, 0, 0, 0, 0);
     expect_enosys("getpmsg", SYS_getpmsg, 0, 0, 0, 0, 0, 0);
     expect_enosys("putpmsg", SYS_putpmsg, 0, 0, 0, 0, 0, 0);

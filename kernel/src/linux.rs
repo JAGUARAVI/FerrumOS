@@ -30984,11 +30984,209 @@ fn sys_reboot(r: &LinuxRegs) -> i64 {
             // is installed; pretending the cadence changed would be false.
             ENOSYS as i64
         }
-        admin::LINUX_REBOOT_CMD_KEXEC | admin::LINUX_REBOOT_CMD_SW_SUSPEND => {
-            ENOSYS as i64
+        admin::LINUX_REBOOT_CMD_KEXEC => {
+            // The image was validated and staged by kexec_load/kexec_file_load.
+            // Flush file data first: the new kernel starts with the same disk
+            // and must not observe a torn prior write.
+            let _ = sys_sync(r);
+            unsafe { crate::kexec::execute() }
         }
+        admin::LINUX_REBOOT_CMD_SW_SUSPEND => ENOSYS as i64,
         _ => EINVAL as i64,
     }
+}
+
+// ---- SysV sysfs(2) --------------------------------------------------------
+//
+// Unlike `_sysctl` and `uselib`, sysfs(2) is a real x86_64 entry point when
+// CONFIG_SYSFS_SYSCALL is enabled (the upstream default and the Ubuntu/AWS
+// kernel configuration).  It exposes the registered filesystem-type list:
+// option 1 -> index of a name, option 2 -> name of an index, option 3 ->
+// number of entries.  FerrumOS has no module autoloader, so the list is the
+// fixed set the tree can actually mount (plus proc/tmpfs, which the VFS
+// synthesizes).  The order is kernel-defined, as on Linux.
+const SYSFS_FILESYSTEMS: [&str; 8] = [
+    "proc", "tmpfs", "devtmpfs", "ferrumfs2", "fat32", "ext4", "exfat", "ntfs",
+];
+
+fn sys_sysfs(r: &LinuxRegs) -> i64 {
+    let option = r.rdi as i32;
+    match option {
+        1 => {
+            let pml4 = unsafe { (*sched::current()).pml4 };
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+                Ok(n) => n,
+                Err(e) => return e as i64,
+            };
+            let name = unsafe {
+                core::slice::from_raw_parts(raw.as_ptr() as *const u8, n)
+            };
+            for (i, fs) in SYSFS_FILESYSTEMS.iter().enumerate() {
+                if fs.as_bytes() == name {
+                    return i as i64;
+                }
+            }
+            EINVAL as i64
+        }
+        2 => {
+            let index = r.rsi as usize;
+            if index >= SYSFS_FILESYSTEMS.len() {
+                return EINVAL as i64;
+            }
+            let name = SYSFS_FILESYSTEMS[index].as_bytes();
+            let mut out = [0u8; 32];
+            out[..name.len()].copy_from_slice(name);
+            out[name.len()] = 0;
+            let pml4 = unsafe { (*sched::current()).pml4 };
+            if unsafe { write_user(pml4, r.rdx, &out[..name.len() + 1]) }.is_err() {
+                return EFAULT as i64;
+            }
+            0
+        }
+        3 => SYSFS_FILESYSTEMS.len() as i64,
+        _ => EINVAL as i64,
+    }
+}
+
+// ---- lookup_dcookie(2) ----------------------------------------------------
+//
+// The pre-6.7 Linux ABI: CAP_SYS_ADMIN, EPERM without it, EINVAL for an
+// unknown cookie, ERANGE when the caller's buffer is shorter than the path
+// including its NUL, EFAULT for a bad user pointer.  Linux 6.7 removed the
+// syscall; this kernel keeps the 6.1-era contract for its 6.1.0 release line.
+fn sys_lookup_dcookie(r: &LinuxRegs) -> i64 {
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) } {
+        return EPERM as i64;
+    }
+    let mut path = [0u8; crate::dcookie::PATH_MAX];
+    let len = match crate::dcookie::lookup(r.rdi, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if (r.rdx as usize) < len {
+        return ERANGE as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if unsafe { write_user(pml4, r.rsi, &path[..len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    len as i64
+}
+
+// ---- kexec ----------------------------------------------------------------
+//
+// Supported image shape is documented in kernel/src/kexec.rs: a FerrumOS
+// ELF64 ET_EXEC kernel whose entry is the linked physical base.  Loading only
+// validates/stages the bytes; reboot(LINUX_REBOOT_CMD_KEXEC) performs the
+// handover, exactly like Linux.  A raw bzImage, arbitrary raw segments, an
+// initrd, a kernel command line and crash kernels fail hard instead of being
+// accepted with fake success.
+fn sys_kexec_load(r: &LinuxRegs) -> i64 {
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_BOOT) } {
+        return EPERM as i64;
+    }
+    if r.rdi != crate::bootinfo::KERNEL_PHYS_BASE {
+        return ENOEXEC as i64;
+    }
+    if r.rsi == 0 {
+        return EINVAL as i64;
+    }
+    if r.rsi != 1 {
+        return ENOEXEC as i64;
+    }
+    if r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    if r.r10 as u32 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [0u8; 32];
+    if unsafe { copy_from_user(pml4, r.rdx, &mut raw) }.is_err() {
+        return EFAULT as i64;
+    }
+    let buf = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let bufsz = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mem = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let memsz = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    if buf == 0 {
+        return EFAULT as i64;
+    }
+    if mem != crate::bootinfo::KERNEL_PHYS_BASE {
+        return EINVAL as i64;
+    }
+    if bufsz == 0 || bufsz > 64 * 1024 * 1024 || memsz < bufsz {
+        return EINVAL as i64;
+    }
+    crate::kexec::load_from(bufsz, |off, out| unsafe {
+        let va = buf.checked_add(off).ok_or(EFAULT as i64)?;
+        copy_from_user(pml4, va, out).map_err(|e| e as i64)
+    })
+    .map_or_else(|e| e, |_| 0)
+}
+
+fn sys_kexec_file_load(r: &LinuxRegs) -> i64 {
+    if !unsafe { cap_effective(sched::current(), caps::CAP_SYS_BOOT) } {
+        return EPERM as i64;
+    }
+    let fd = r.rdi as i32;
+    let initrd_fd = r.rsi as i32;
+    let cmdline_len = r.rdx as usize;
+    let flags = r.r8 as u32;
+    if !crate::kexec::file_flags_supported(flags) {
+        return EINVAL as i64;
+    }
+    if flags & crate::kexec::KEXEC_FILE_UNLOAD != 0 {
+        if flags != crate::kexec::KEXEC_FILE_UNLOAD {
+            return EINVAL as i64;
+        }
+        return crate::kexec::unload();
+    }
+    // FerrumOS has no kernel command line in BootInfo and no separate initrd
+    // loader.  NO_INITRAMFS says not to attach one, which is this kernel's
+    // only mode; an actual initrd fd is refused rather than ignored.
+    if cmdline_len != 0 {
+        return EINVAL as i64;
+    }
+    if initrd_fd >= 0 && flags & crate::kexec::KEXEC_FILE_NO_INITRAMFS == 0 {
+        return EOPNOTSUPP as i64;
+    }
+    let table = unsafe { fd_table_peek() };
+    let Some(h) = (unsafe { fdtable::acquire_ref(table, fd) }) else {
+        return EBADF as i64;
+    };
+    let open = unsafe { h.get() };
+    if open.kind != crate::pipe::FD_FILE {
+        return EINVAL as i64;
+    }
+    if open.flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
+        return EBADF as i64;
+    }
+    if !unsafe { fdtable::file_node_valid(h.as_ptr()) } {
+        return ESTALE as i64;
+    }
+    let node = open.node;
+    let gen = open.node_gen;
+    let size = crate::vfs::size(node);
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return ENOEXEC as i64;
+    }
+    crate::kexec::load_from(size, |off, out| unsafe {
+        if crate::vfs::node_generation(node) != Some(gen) {
+            return Err(ESTALE as i64);
+        }
+        let mut done = 0usize;
+        while done < out.len() {
+            match crate::vfs::read_at(node, off + done as u64, &mut out[done..]) {
+                Ok(0) => return Err(ENOEXEC as i64),
+                Ok(n) => done += n,
+                Err(_) => return Err(EIO as i64),
+            }
+        }
+        Ok(())
+    })
+    .map_or_else(|e| e, |_| 0)
 }
 
 // ---- chroot(2) ------------------------------------------------------------
@@ -34939,7 +35137,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         208 => sys_io_getevents(regs),
         209 => sys_io_submit(regs),
         210 => sys_io_cancel(regs),
-        212 => ENOSYS as i64, // no OProfile/dcookie registry
+        212 => sys_lookup_dcookie(regs),
         213 => sys_epoll_create(regs),
         214 | 215 => ENOSYS as i64, // removed legacy epoll ABI
         216 => sys_remap_file_pages(regs),
@@ -35293,6 +35491,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         472 => sys_fchroot(regs),
         159 => sys_adjtimex(regs),
         136 => sys_ustat(regs),
+        139 => sys_sysfs(regs),
         154 => sys_modify_ldt(regs),
         155 => sys_pivot_root(regs),
         163 => sys_acct(regs),
@@ -35302,6 +35501,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         164 => sys_settimeofday(regs),
         169 => sys_reboot(regs),
         179 => sys_quotactl(regs),
+        246 => sys_kexec_load(regs),
+        320 => sys_kexec_file_load(regs),
         _ => ENOSYS as i64,
         },
     };

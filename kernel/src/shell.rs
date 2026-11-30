@@ -257,6 +257,7 @@ fn execute(text: &str) {
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
             crate::kprintln!("  irq [info|vectors|reset|legacy|poll|test]  IOAPIC/MSI state and counters");
             crate::kprintln!("  ping <ip> [bytes]    send 3 ICMP echo requests (fragments > 1472)");
+            crate::kprintln!("  dcookie add|list|clear  dentry-cookie registry (lookup_dcookie producer)");
             crate::kprintln!("  resolve <host>       DNS A record lookup");
             crate::kprintln!("  http <url>           HTTP GET and print the body");
             crate::kprintln!("  dmesg | date         boot log / RTC time");
@@ -707,6 +708,7 @@ fn execute(text: &str) {
                 crate::kprintln!("usage: ping <ipv4-address> [payload-bytes]");
             }
         }
+        "dcookie" => dcookie_cmd(n, &args),
         "ping6" => {
             if n > 1 {
                 ping6_cmd(args[1]);
@@ -3016,6 +3018,37 @@ pub fn set_settings_tiling(on: bool) -> bool {
 }
 
 /// Does `path` exist in the VFS, or is it a bound+listening AF_UNIX socket?
+/// Kernel-side dentry-cookie producer for `lookup_dcookie(2)`.  This is the
+/// FerrumOS equivalent of OProfile's `get_dcookie`: the shell resolves a live
+/// VFS path, stores its node generation and prints an opaque cookie id.  The
+/// Linux probe then looks the cookie up by number; no pointer is exposed.
+fn dcookie_cmd(n: usize, args: &[&str; 16]) {
+    if n < 2 {
+        crate::kprintln!("usage: dcookie add <path> | list | clear");
+        return;
+    }
+    match args[1] {
+        "add" => {
+            if n < 3 {
+                crate::kprintln!("usage: dcookie add <path>");
+                return;
+            }
+            match crate::dcookie::register_path(args[2]) {
+                Ok(cookie) => {
+                    crate::kprintln!("dcookie: cookie {} path {}", cookie, args[2])
+                }
+                Err(e) => crate::kprintln!("dcookie: add failed errno={}", -e),
+            }
+        }
+        "list" => crate::dcookie::dump(),
+        "clear" => {
+            crate::dcookie::clear();
+            crate::kprintln!("dcookie: cleared");
+        }
+        _ => crate::kprintln!("usage: dcookie add <path> | list | clear"),
+    }
+}
+
 fn path_exists(path: &str) -> bool {
     if unsafe { crate::vfs::lookup(path).is_some() } {
         return true;
