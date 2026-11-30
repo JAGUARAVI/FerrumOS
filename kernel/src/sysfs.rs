@@ -165,6 +165,13 @@ const K_CLASS_SOUND: u8 = 130;
 const K_SOUND_CARD_DIR: u8 = 131;
 const K_SOUND_CARD_NUMBER: u8 = 132;
 const K_SOUND_CARD_UEVENT: u8 = 133;
+// Live loadable-module state (`/sys/module/<name>/...`).
+const K_MODULE_DIR: u8 = 172;
+const K_MODULE_REF: u8 = 173;
+const K_MODULE_SIZE: u8 = 174;
+const K_MODULE_INITSTATE: u8 = 175;
+const K_MODULE_PARAM_DIR: u8 = 176;
+const K_MODULE_PARAM: u8 = 177;
 // USB bus and devices (xHCI topology).
 const K_BUS_USB: u8 = 134;
 const K_USB_DEVICES: u8 = 135;
@@ -1257,6 +1264,33 @@ fn resolve_fs_name(name: &str) -> Option<Entry> {
     }
 }
 
+fn resolve_module(rest: &str) -> Option<Entry> {
+    let (name, tail) = match rest.split_once('/') {
+        Some((n, t)) => (n, Some(t)),
+        None => (rest, None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let slot = crate::module::slot_by_name(name.as_bytes())?;
+    let entry = match tail {
+        None => Entry::new(K_MODULE_DIR, slot as u16),
+        Some("refcnt") => Entry::new(K_MODULE_REF, slot as u16),
+        Some("size") => Entry::new(K_MODULE_SIZE, slot as u16),
+        Some("initstate") => Entry::new(K_MODULE_INITSTATE, slot as u16),
+        Some("parameters") => Entry::new(K_MODULE_PARAM_DIR, slot as u16),
+        Some(p) => {
+            let key = p.strip_prefix("parameters/")?;
+            if key.is_empty() || key.contains('/') {
+                return None;
+            }
+            let idx = crate::module::param_index(slot, key.as_bytes())?;
+            Entry::new(K_MODULE_PARAM, (slot as u16) | ((idx as u16) << 8))
+        }
+    };
+    Some(entry)
+}
+
 /// Resolve a supported read-only `/sys` path.  `None` means the path is not
 /// part of the implemented surface (the caller maps it to `ENOENT`).
 pub fn resolve(path: &str) -> Option<Entry> {
@@ -1506,6 +1540,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
     if let Some(rest) = path.strip_prefix("/sys/fs/") {
         return resolve_fs_name(rest);
     }
+    if let Some(rest) = path.strip_prefix("/sys/module/") {
+        return resolve_module(rest);
+    }
     None
 }
 
@@ -1572,6 +1609,8 @@ pub fn is_dir(e: Entry) -> bool {
             | K_FS
             | K_FS_NAME
             | K_MODULE
+            | K_MODULE_DIR
+            | K_MODULE_PARAM_DIR
             | K_POWER
             | K_CLASS_SOUND
             | K_SOUND_CARD_DIR
@@ -2507,9 +2546,39 @@ fn emit_sound(e: Entry, out: &mut Sink) -> Result<(), i64> {
     Ok(())
 }
 
+fn emit_module(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let slot = (e.arg & 0xff) as usize;
+    let m = crate::module::snapshot(slot).ok_or(ENOENT)?;
+    match e.kind {
+        K_MODULE_REF => out.line(format_args!("{}\n", m.refs)),
+        K_MODULE_SIZE => out.line(format_args!("{}\n", m.total)),
+        K_MODULE_INITSTATE => {
+            let s = match m.state {
+                crate::module::STATE_LOADING => "coming\n",
+                crate::module::STATE_LIVE => "live\n",
+                crate::module::STATE_UNLOADING => "going\n",
+                _ => return Err(ENOENT),
+            };
+            out.put(s.as_bytes());
+        }
+        K_MODULE_PARAM => {
+            let key = (e.arg >> 8) as usize;
+            let mut val = [0u8; 128];
+            let n = crate::module::param_value(slot, key, &mut val).ok_or(ENOENT)?;
+            out.put(&val[..n]);
+            out.put(b"\n");
+        }
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
 fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
     match e.kind {
         K_OSRELEASE => out.line(format_args!("{}\n", crate::KERNEL_RELEASE)),
+        K_MODULE_REF | K_MODULE_SIZE | K_MODULE_INITSTATE | K_MODULE_PARAM => {
+            emit_module(e, out)?
+        }
         K_CPU_POSSIBLE | K_CPU_PRESENT | K_CPU_ONLINE | K_CPU_OFFLINE
         | K_CPU_KERNEL_MAX | K_CPU_ISOLATED | K_CPU_NOHZ | K_CPU_ONLINE_FILE
         | K_CPU_CORE_ID | K_CPU_PACKAGE_ID | K_CPU_CORE_SIBLINGS
@@ -2643,6 +2712,43 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"kernel", ino_of(K_KERNEL, 0), 4u8);
             emit!(b"module", ino_of(K_MODULE, 0), 4u8);
             emit!(b"power", ino_of(K_POWER, 0), 4u8);
+        }
+        K_MODULE => {
+            for slot in 0..crate::module::MAX_MODULES {
+                if let Some(m) = crate::module::snapshot(slot) {
+                    emit!(
+                        &m.name[..m.name_len],
+                        ino_of(K_MODULE_DIR, slot as u16),
+                        4u8
+                    );
+                }
+            }
+        }
+        K_MODULE_DIR => {
+            let slot = e.arg as usize;
+            let Some(m) = crate::module::snapshot(slot) else {
+                return Ok((used, idx));
+            };
+            emit!(b"refcnt", ino_of(K_MODULE_REF, e.arg), 8u8);
+            emit!(b"size", ino_of(K_MODULE_SIZE, e.arg), 8u8);
+            emit!(b"initstate", ino_of(K_MODULE_INITSTATE, e.arg), 8u8);
+            if m.param_count != 0 {
+                emit!(b"parameters", ino_of(K_MODULE_PARAM_DIR, e.arg), 4u8);
+            }
+        }
+        K_MODULE_PARAM_DIR => {
+            let slot = e.arg as usize;
+            for i in 0..crate::module::param_count(slot) {
+                let mut key = [0u8; 32];
+                let Some(n) = crate::module::param_key(slot, i, &mut key) else {
+                    continue;
+                };
+                emit!(
+                    &key[..n],
+                    ino_of(K_MODULE_PARAM, (slot as u16) | ((i as u16) << 8)),
+                    8u8
+                );
+            }
         }
         K_CLASS => {
             emit!(b"block", ino_of(K_CLASS_BLOCK, 0), 4u8);

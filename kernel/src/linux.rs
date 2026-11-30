@@ -2520,6 +2520,14 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
             if i >= kfirst && i < klast {
                 continue;
             }
+            // The loadable-module arena shares the kernel's split 4 KiB page
+            // table, so per-section RX/RW+NX permissions apply in every Linux
+            // address space and load/unload is visible without rebuilding
+            // each PML4.  The leaves stay supervisor-only (no U/S).
+            if let Some(pt) = crate::module::arena_shared_pt((i as u64) << 21) {
+                pdl.entries[i] = pt | vmm::PRESENT | vmm::WRITE;
+                continue;
+            }
             pdl.entries[i] = ((i as u64) << 21)
                 | vmm::PRESENT
                 | vmm::WRITE
@@ -34702,6 +34710,157 @@ fn sys_io_cancel(r: &LinuxRegs) -> i64 {
     EINVAL as i64
 }
 
+// ---------------------------------------------------------------------------
+// Loadable kernel modules
+// ---------------------------------------------------------------------------
+
+const MODULE_INIT_IGNORE_MODVERSIONS: u64 = 1;
+const MODULE_INIT_IGNORE_VERMAGIC: u64 = 2;
+const MODULE_INIT_COMPRESSED_FILE: u64 = 4;
+
+unsafe fn module_privileged() -> bool {
+    let t = sched::current();
+    !t.is_null() && cap_effective(t, caps::CAP_SYS_MODULE)
+}
+
+/// `init_module(2)`: copy the relocatable image out of user memory and hand it
+/// to the kernel loader.  Linux returns 0 on success; the loaded module is
+/// visible through `/proc/modules` and `/sys/module`.
+fn sys_init_module(r: &LinuxRegs) -> i64 {
+    if !unsafe { module_privileged() } {
+        return EPERM as i64;
+    }
+    let len = r.rsi as usize;
+    if len == 0 || len > crate::module::MAX_IMAGE {
+        return ENOEXEC as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut img = match try_zeroed_vec(len) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if unsafe { copy_from_user(pml4, r.rdi, &mut img) }.is_err() {
+        return EFAULT as i64;
+    }
+    let mut pbuf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let params: &[u8] = if r.rdx == 0 {
+        &[]
+    } else {
+        match unsafe { read_cstr(pml4, r.rdx, &mut pbuf) } {
+            Ok(n) => unsafe { core::slice::from_raw_parts(pbuf.as_ptr() as *const u8, n) },
+            Err(e) => return e as i64,
+        }
+    };
+    crate::module::load(&img, params, false)
+}
+
+/// `finit_module(2)`: load the module from an open regular-file descriptor.
+/// `MODULE_INIT_IGNORE_MODVERSIONS` is accepted (this ABI has no symbol CRCs),
+/// `MODULE_INIT_IGNORE_VERMAGIC` skips the release check, and compressed
+/// images are refused because no decompressor is linked into this path.
+fn sys_finit_module(r: &LinuxRegs) -> i64 {
+    if !unsafe { module_privileged() } {
+        return EPERM as i64;
+    }
+    let flags = r.rdx;
+    if flags & !(MODULE_INIT_IGNORE_MODVERSIONS
+        | MODULE_INIT_IGNORE_VERMAGIC
+        | MODULE_INIT_COMPRESSED_FILE)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    if flags & MODULE_INIT_COMPRESSED_FILE != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut pbuf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let params: &[u8] = if r.rsi == 0 {
+        &[]
+    } else {
+        match unsafe { read_cstr(pml4, r.rsi, &mut pbuf) } {
+            Ok(n) => unsafe { core::slice::from_raw_parts(pbuf.as_ptr() as *const u8, n) },
+            Err(e) => return e as i64,
+        }
+    };
+    let fd = r.rdi as i32;
+    let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let oflags = unsafe { (*open).flags };
+    if kind != crate::pipe::FD_FILE || oflags & fdtable::O_PATH != 0 {
+        unsafe { fdtable::open_put(open) };
+        return EBADF as i64;
+    }
+    if !unsafe { fdtable::file_node_valid(open) } {
+        unsafe { fdtable::open_put(open) };
+        return ESTALE as i64;
+    }
+    let node = unsafe { (*open).node };
+    let size = crate::vfs::size(node) as usize;
+    if size == 0 || size > crate::module::MAX_IMAGE {
+        unsafe { fdtable::open_put(open) };
+        return ENOEXEC as i64;
+    }
+    let mut img = match try_zeroed_vec(size) {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { fdtable::open_put(open) };
+            return e as i64;
+        }
+    };
+    let mut got = 0usize;
+    while got < size {
+        match unsafe { crate::vfs::read_at(node, got as u64, &mut img[got..]) } {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => {
+                unsafe { fdtable::open_put(open) };
+                return EIO as i64;
+            }
+        }
+    }
+    unsafe { fdtable::open_put(open) };
+    if got != size {
+        return EIO as i64;
+    }
+    crate::module::load(
+        &img,
+        params,
+        flags & MODULE_INIT_IGNORE_VERMAGIC != 0,
+    )
+}
+
+/// `delete_module(2)`: unload by name.  `O_NONBLOCK` selects
+/// `EWOULDBLOCK` instead of `EBUSY` when the module is in use.  `O_TRUNC`
+/// (forced unload) is not implemented and is refused with `EOPNOTSUPP`
+/// rather than pretending the module had no users.
+fn sys_delete_module(r: &LinuxRegs) -> i64 {
+    if !unsafe { module_privileged() } {
+        return EPERM as i64;
+    }
+    let flags = r.rsi as u32;
+    if flags & !(fdtable::O_NONBLOCK | O_TRUNC as u32) != 0 {
+        return EINVAL as i64;
+    }
+    if flags & O_TRUNC as u32 != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut nbuf = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+    let n = match unsafe { read_cstr(pml4, r.rdi, &mut nbuf) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if n == 0 {
+        return ENOENT as i64;
+    }
+    let name = unsafe { core::slice::from_raw_parts(nbuf.as_ptr() as *const u8, n) };
+    crate::module::unload(name, flags & fdtable::O_NONBLOCK != 0)
+}
+
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // ABI gate: native tasks may not reach the Linux table, even though
@@ -34754,6 +34913,13 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         3 => sys_close(regs),
         4 | 6 => sys_stat_path(regs),
         5 => sys_fstat(regs),
+        // Module loader.  174 create_module, 177 get_kernel_syms and 178
+        // query_module are `sys_ni_syscall` on x86_64 Linux: keep ENOSYS.
+        174 => ENOSYS as i64,
+        175 => sys_init_module(regs),
+        176 => sys_delete_module(regs),
+        177 | 178 => ENOSYS as i64,
+        313 => sys_finit_module(regs),
         // File-ABI completion batch
         76 => sys_truncate(regs),
         78 => sys_getdents(regs),

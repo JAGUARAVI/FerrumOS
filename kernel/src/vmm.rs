@@ -385,6 +385,102 @@ pub fn identity_huge_2m_range(pa: u64, len: u64) -> bool {
     true
 }
 
+/// Split the kernel identity map for every 2 MiB block covering
+/// `[pa, pa+len)` into 4 KiB supervisor pages.  The fresh page tables are
+/// filled with identity `PRESENT|WRITE|GLOBAL|NX` leaves, so the range becomes
+/// writable but non-executable; callers that need executable text change the
+/// individual leaf flags afterwards.
+///
+/// Only the low 8 GiB region (the `PDS` array) is supported: loadable modules
+/// are allocated below 1 GiB where the Linux PML4 also uses 2 MiB leaves.
+/// Idempotent.  Returns false for unaligned/out-of-range requests or when a
+/// page-table allocation fails.
+pub unsafe fn split_identity_2m_range(pa: u64, len: u64) -> bool {
+    if len == 0 || pa & (HUGE_2M - 1) != 0 || len & (HUGE_2M - 1) != 0 {
+        return false;
+    }
+    let end = match pa.checked_add(len) {
+        Some(e) if e <= LOW_MAP_END => e,
+        _ => return false,
+    };
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return false;
+    }
+    let mut addr = pa;
+    while addr < end {
+        let gib = (addr >> 30) as usize;
+        if gib >= 8 {
+            return false;
+        }
+        let pd = &mut *core::ptr::addr_of_mut!(PDS[gib]);
+        let pde = &mut pd.entries[pd_index(addr)];
+        if *pde & PRESENT == 0 {
+            return false;
+        }
+        if *pde & HUGE != 0 {
+            let Some(pt_pa) = pmm::alloc_zeroed_page() else {
+                return false;
+            };
+            let pt = &mut *(phys_to_virt(pt_pa) as *mut PageTable);
+            let base = addr & !(HUGE_2M - 1);
+            for (j, entry) in pt.entries.iter_mut().enumerate() {
+                *entry = (base + (j as u64) * PAGE_SIZE)
+                    | PRESENT
+                    | WRITE
+                    | GLOBAL
+                    | NX;
+            }
+            *pde = pt_pa | PRESENT | WRITE;
+            flush_tlb();
+        }
+        addr = (addr & !(HUGE_2M - 1)) + HUGE_2M;
+    }
+    true
+}
+
+/// Physical address of the split 4 KiB page table that covers `pa` in the
+/// kernel identity map, or `None` when the block is still a 2 MiB leaf.
+/// Linux PML4 construction uses this to share the module arena's leaf table
+/// with the kernel instead of duplicating it, so load/unload permission
+/// changes are visible in every address space.
+pub unsafe fn identity_pt_if_split(pa: u64) -> Option<u64> {
+    if pa >= LOW_MAP_END {
+        return None;
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return None;
+    }
+    let pd = &mut *core::ptr::addr_of_mut!(PDS[(pa >> 30) as usize]);
+    let e = pd.entries[pd_index(pa)];
+    if e & PRESENT == 0 || e & HUGE != 0 {
+        return None;
+    }
+    Some(e & 0x000F_FFFF_FFFF_F000)
+}
+
+/// Rewrite one 4 KiB leaf of the kernel identity map.  The block must already
+/// have been split by [`split_identity_2m_range`].  The physical address is
+/// preserved and `flags` replaces the old permission bits.
+pub unsafe fn set_identity_4k(pa: u64, flags: u64) -> bool {
+    if pa >= LOW_MAP_END {
+        return false;
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return false;
+    }
+    let pd = &mut *core::ptr::addr_of_mut!(PDS[(pa >> 30) as usize]);
+    let pde = pd.entries[pd_index(pa)];
+    if pde & PRESENT == 0 || pde & HUGE != 0 {
+        return false;
+    }
+    let pt = &mut *(phys_to_virt(pde & 0x000F_FFFF_FFFF_F000) as *mut PageTable);
+    pt.entries[pt_index(pa)] = (pa & 0x000F_FFFF_FFFF_F000) | flags | PRESENT;
+    true
+}
+
 /// Map `[va, va+len)` as 4 KiB supervisor pages onto `[pa, pa+len)`.  This is
 /// benchmark scaffolding for an apples-to-apples huge-vs-4K comparison; the
 /// window is reserved by `ALIAS_BASE`/`ALIAS_LIMIT` and PML4[288] is not used

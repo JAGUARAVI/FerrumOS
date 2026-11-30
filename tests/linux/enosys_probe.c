@@ -11,8 +11,9 @@
  *       - upstream x86_64 has no implementation for these numbers.
  *   swapon/swapoff
  *       - CONFIG_SWAP=n model: no swap subsystem.
- *   init_module/finit_module/delete_module
- *       - CONFIG_MODULES=n model: no module loader.
+ *   (init_module/finit_module/delete_module are live; `make test-modules`
+ *    loads and unloads a real ET_REL object.  create_module/get_kernel_syms/
+ *    query_module remain sys_ni_syscall on Linux and stay ENOSYS here.)
  *   kexec_load/kexec_file_load
  *       - CONFIG_KEXEC=n model: no kexec image loader.
  *   lookup_dcookie
@@ -140,9 +141,6 @@ int main(void) {
     /* Compiled-out subsystems, matching the documented Linux config model. */
     expect_enosys("swapon", SYS_swapon, (long)"/nonexistent", 0, 0, 0, 0, 0);
     expect_enosys("swapoff", SYS_swapoff, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
-    expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
     expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
     expect_enosys("lookup_dcookie", SYS_lookup_dcookie, 0, 0, 0, 0, 0, 0);

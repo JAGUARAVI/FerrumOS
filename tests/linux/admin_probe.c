@@ -5,7 +5,7 @@
  * interval timers, times(2), the wall-clock discipline, scheduling queries,
  * syslog reads, quotactl ABI errors, reboot argument/permission checks, chroot
  * and mount-information calls.  It also asserts the Linux errno for facilities
- * this kernel deliberately does not have (module loader, swap, kexec, NUMA,
+ * this kernel deliberately does not have (swap, kexec, NUMA,
  * SysV sysfs/_sysctl, the mount-configuration fd API) and the live semantics
  * of ustat, acct, iopl/ioperm and pivot_root's argument checks.
  */
@@ -1063,12 +1063,9 @@ static void test_unsupported(void) {
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
     expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
     expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
-    expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
     expect_enosys("query_module", SYS_query_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
     expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
     expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
     expect_enosys("nfsservctl", SYS_nfsservctl, 0, 0, 0, 0, 0, 0);

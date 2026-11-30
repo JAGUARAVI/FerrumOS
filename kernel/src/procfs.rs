@@ -3002,6 +3002,24 @@ fn emit_vmstat(out: &mut Sink) {
     out.line(format_args!("pswpout 0\n"));
 }
 
+/// `/proc/modules`: one line per loaded module in Linux's
+/// `name size refcount deps state address` layout.
+fn emit_modules(out: &mut Sink) {
+    for slot in 0..crate::module::MAX_MODULES {
+        let Some(m) = crate::module::snapshot(slot) else {
+            continue;
+        };
+        out.put(&m.name[..m.name_len]);
+        out.line(format_args!(
+            " {} {} - {} {:#018x}\n",
+            m.total,
+            m.refs,
+            crate::module::state_name(m.state),
+            m.base
+        ));
+    }
+}
+
 fn tcp_socket_count() -> u64 {
     const BATCH: usize = 16;
     let mut rows = [crate::net::TcpSockInfo::zeroed(); BATCH];
@@ -3127,7 +3145,10 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_FDINFO => emit_fdinfo(e, out),
         K_SMAPS => emit_smaps(e, out),
         K_CGROUP => Ok(()),
-        K_MODULES => Ok(()),
+        K_MODULES => {
+            emit_modules(out);
+            Ok(())
+        }
         K_DEVICES => {
             emit_devices(out);
             Ok(())
