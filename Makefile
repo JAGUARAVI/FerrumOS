@@ -40,6 +40,14 @@ SYSTEM_FONT_FILES := $(wildcard system/fonts/*.ttf system/fonts/*.otf system/fon
 SYSTEM_FONT_LICENSES := $(wildcard system/fonts/licenses/*)
 BIOS_IMG     := $(BUILD)/ferrum-bios.img
 UEFI_IMG     := $(BUILD)/ferrum-uefi.img
+MODULE_BUILD := $(BUILD)/modules
+MODULE_KOS   := $(MODULE_BUILD)/fmodtest.ko $(MODULE_BUILD)/fmodbad.ko \
+                $(MODULE_BUILD)/fmodfail.ko
+MODULE_CLANG ?= clang
+MODULE_CFLAGS := -target x86_64-unknown-none -O2 -ffreestanding -fno-pic \
+                 -fno-pie -fno-stack-protector -mno-red-zone -mno-sse \
+                 -mno-mmx -mcmodel=kernel -fno-asynchronous-unwind-tables \
+                 -fno-unwind-tables -fno-common
 BOOT_STAMP   := $(BUILD)/.boot-stamp
 ESP_MB       := 64
 FS_MB        := 384
@@ -140,6 +148,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
+        test-modules \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -677,6 +686,16 @@ test-linux: $(BIOS_IMG) ffs2-tools
 test-kexec: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) ffs2-tools hostfs
 	@echo "== kexec handover + lookup_dcookie gate (BIOS, 4 vCPUs)"
 	@set -eu; python3 tests/linux/kexec_test.py
+# Loadable kernel modules: build the three ET_REL fixture objects, inject them
+# and a static Linux-ABI probe into a disposable FFS2 image, then drive
+# init_module/finit_module/delete_module against the live kernel.
+$(MODULE_BUILD)/%.ko: modules/%.c modules/fmod.h
+	@mkdir -p $(MODULE_BUILD)
+	$(MODULE_CLANG) $(MODULE_CFLAGS) -c $< -o $@
+
+test-modules: $(BIOS_IMG) $(FFS2_IMG) ffs2-tools hostfs $(MODULE_KOS)
+	@echo "== loadable kernel modules (BIOS serial, ELF ET_REL)"
+	@set -eu; python3 tests/modules/module_test.py
 
 # Focused /proc and /sys live-invariant gate.  The same probe runs inside
 # `make test-linux`; this target skips the other ABI probes while iterating.
@@ -1913,6 +1932,7 @@ help:
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
+	@echo "  make test-modules  load/exercise/unload a real ET_REL /dev module (BIOS)"
 	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"

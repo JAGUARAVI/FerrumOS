@@ -1295,6 +1295,35 @@ pub unsafe fn create_dev_node(parent: u32, name: &[u8], id: u8) -> Option<u32> {
     Some(idx)
 }
 
+/// Remove one dynamic device node installed by a loadable module.
+///
+/// Static devtmpfs rows cannot be removed, and an open description pins the
+/// node until its last close.  The caller (module unload) has already checked
+/// the module's own open count, so a busy node here means a stale descriptor
+/// the module refcount did not see and the unload must be refused.
+pub unsafe fn remove_dev_node(idx: u32) -> Result<(), Error> {
+    let Some(n) = node(idx) else {
+        return Err(Error::NotFound);
+    };
+    if n.dev == 0 || n.dev == DEVFS_DIR || n.dev < crate::devfs::FIRST_DYNAMIC_DEV + 1 {
+        return Err(Error::Invalid);
+    }
+    if n.open_refs != 0 {
+        return Err(Error::Busy);
+    }
+    detach_node(idx);
+    Ok(())
+}
+
+/// True for a device node that a loadable module installed (as opposed to the
+/// fixed devtmpfs table).  Filesystem mutation paths use this to keep dynamic
+/// module nodes out of the ordinary create/unlink surface.
+pub fn node_is_dynamic_dev(idx: u32) -> bool {
+    node(idx)
+        .map(|n| n.dev >= crate::devfs::FIRST_DYNAMIC_DEV + 1)
+        .unwrap_or(false)
+}
+
 /// Device table id for a device node, or `None` for files and devtmpfs
 /// directories.
 pub fn node_dev_id(idx: u32) -> Option<u8> {

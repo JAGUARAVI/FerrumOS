@@ -11,8 +11,15 @@
  *       - upstream x86_64 has no implementation for these numbers.
  *   swapon/swapoff
  *       - CONFIG_SWAP=n model: no swap subsystem.
- *   init_module/finit_module/delete_module
- *       - CONFIG_MODULES=n model: no module loader.
+ *   (init_module/finit_module/delete_module are live; `make test-modules`
+ *    loads and unloads a real ET_REL object.  create_module/get_kernel_syms/
+ *    query_module remain sys_ni_syscall on Linux and stay ENOSYS here.)
+ *   (kexec_load/kexec_file_load and lookup_dcookie are live; covered by
+ *    tests/linux/kexec_probe.c.)
+ *   fsopen/fsconfig/fsmount
+ *       - now live: bounded fs_context handles, CREATE validation and
+ *         fsmount of a real block filesystem are covered by
+ *         tests/linux/syscall_next_probe.c.
  *   fanotify_init/fanotify_mark
  *       - now live: notification-class groups, inode/mount marks and the
  *         event queue are covered by tests/linux/fanotify_probe.c.
@@ -127,9 +134,6 @@ int main(void) {
     /* Compiled-out subsystems, matching the documented Linux config model. */
     expect_enosys("swapon", SYS_swapon, (long)"/nonexistent", 0, 0, 0, 0, 0);
     expect_enosys("swapoff", SYS_swapoff, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
-    expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("uretprobe", SYS_uretprobe, 0, 0, 0, 0, 0, 0);
 
     /* Calls with a live arm that classifies an absent facility.  These are

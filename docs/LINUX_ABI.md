@@ -682,8 +682,9 @@ after a successful extent transfer. Minor numbering is `240:<device index>` for 
 `/proc/<pid>/mountinfo` reports the encoded `st_dev` (`major:minor`), mount id, parent id from the
 longest mount-point prefix, and the root/source/options; it is not yet namespace-scoped.
 
-`/proc/devices` and `/proc/misc` are built from devtmpfs and the block layer; `/proc/modules` is
-empty because no module loader exists. `/proc/swaps` is the Linux header with no rows (no swap
+`/proc/devices` and `/proc/misc` are built from devtmpfs and the block layer; `/proc/modules`
+reports the live loadable-module table (`kernel/src/module.rs`, Linux's
+`name size refcount deps state address` layout). `/proc/swaps` is the Linux header with no rows (no swap
 subsystem). `/proc/vmstat` emits only counters the kernel actually maintains: free/cached pages,
 page-cache pages, dirty pages, `pgpgin`/`pgpgout` from block sectors, and `pgfault`/`pgmajfault`
 summed from live task counters.
@@ -1088,32 +1089,34 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 363 |
-| Numbers whose dispatch is `ENOSYS` | 23 |
+| Numbers with a live dispatch arm | 366 |
+| Numbers whose dispatch is `ENOSYS` | 20 |
 | Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
-Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 14
+Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 17
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
 validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`free`,
 `landlock_create_ruleset`/`add_rule`/`restrict_self`, `memfd_secret`, `map_shadow_stack`,
-`lsm_get_self_attr`/`set_self_attr`/`list_modules`), and `quotactl`/`quotactl_fd` validate then
+`lsm_get_self_attr`/`set_self_attr`/`list_modules`, plus the removed module numbers
+`create_module`/`get_kernel_syms`/`query_module`), and `quotactl`/`quotactl_fd` validate then
 return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
-The 23 numbers whose dispatch is `ENOSYS`, grouped:
+The 20 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
 | Removed / `sys_ni_syscall` | `uselib`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
-| Module loader (`CONFIG_MODULES=n`) | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
+| Removed module numbers | `create_module`, `get_kernel_syms`, `query_module` |
 | Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
 | uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
-`EINVAL`/success. Two of them (`epoll_ctl_old`/`epoll_wait_old`) have an explicit dispatch arm that returns `ENOSYS`; the other 21
-fall through the default. `sysfs(2)`, `lookup_dcookie(2)` and both kexec calls used to be in this
-group and are now live (below). The six NUMA calls, the four mount-handle calls and the former
+`EINVAL`/success. Five of them (`create_module`/`get_kernel_syms`/`query_module` and
+`epoll_ctl_old`/`epoll_wait_old`) have explicit dispatch arms that return `ENOSYS`; the other 15
+fall through the default. `init_module`/`finit_module`/`delete_module` are a real bounded module
+loader (below), and `sysfs(2)`, `lookup_dcookie(2)`, both kexec calls and fanotify are live. The six NUMA calls, the four mount-handle calls and the former
 filesystem-context/new-syscall block are now live: the NUMA family is a single-node
 implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node
 masks naming anything but node 0 are `EINVAL`, `move_pages` fills per-page
@@ -1174,7 +1177,7 @@ The Linux 6.x/7.x syscalls added in this milestone are not stubs. Their exact bo
   `CAP_SYS_CHROOT`, and sets the same lexical per-process root as `chroot` without re-resolving
   the pathname. It still shares `chroot`'s absolute-symlink escape and rename limitations.
 * **`membarrier`/`mseal` are not classified gaps any more.** The remaining no-op block is the
-  23 entries above (removed/config-out only).
+  20 entries above (removed/config-out only).
 
 ### 12.2 kexec, dcookie and sysfs contracts (2026-11-30)
 
@@ -1377,6 +1380,51 @@ MiB), `pidfd_*` (leader-only), `mount`/`umount2` (block sources, `MS_RDONLY`/`MS
 Evidence: `tests/linux/syscall-matrix.tsv` header and summary line,
 `tests/linux/syscall_matrix.py`, `Makefile:385-391`, `kernel/src/linux_abi/numbers.rs` (386 `sc!`
 entries).
+
+### 12.2 Loadable kernel modules (2026-11-29)
+
+`init_module`, `finit_module` and `delete_module` run a real bounded loader
+(`kernel/src/module.rs`), not a `CONFIG_MODULES=n` stub. `create_module`,
+`get_kernel_syms` and `query_module` stay `ENOSYS` because those numbers are
+`sys_ni_syscall` on x86_64 Linux.
+
+**Image ABI.** ELF64 `ET_REL`, `EM_X86_64`, little-endian. Allocated sections
+must be `PROGBITS` or `NOBITS`; `.text`/`SHF_EXECINSTR` becomes RX, non-writable
+alloc sections become R+NX, writable sections and `.bss` become RW+NX. TLS,
+constructor arrays, W+X sections and unknown relocation types are rejected.
+Relocations are limited to `R_X86_64_NONE/64/PC32/PLT32/32/32S/PC64`; undefined
+symbols resolve only through the kernel export table. `.modinfo` must contain
+`name=` (55 bytes, `[A-Za-z0-9_-]`) and `vermagic=6.1.0-ferrum` (`finit_module`
+with `MODULE_INIT_IGNORE_VERMAGIC` skips the latter); `version=` is stored and
+reported. The module must export global `int fmod_init(void)` and
+`void fmod_exit(void)` in executable text. Parameters are bounded
+`key=value` tokens exposed by `fmod_param_get`, not typed descriptors.
+
+**Exports.** `fmod_log`, `fmod_alloc`/`fmod_free` (kernel heap, 1 MiB cap),
+`fmod_uptime_ms`, `fmod_param_get`, `fmod_chardev_register`/
+`fmod_chardev_unregister`, plus the freestanding `memcpy`/`memmove`/`memset`/
+`memcmp`/`bcmp`/`strlen` helpers. A module registers one or more `/dev` char
+devices with a C `fmod_fops` table (`open`/`release`/`read`/`write` in module
+text); reads/writes bounce through a 4 KiB kernel buffer. Every successful
+open increments the module refcount, and `delete_module` returns `EBUSY`
+(`EWOULDBLOCK` with `O_NONBLOCK`) while it is nonzero. `O_TRUNC` forced unload
+is `EOPNOTSUPP`. Load/unload is `CAP_SYS_MODULE`; a failed init unregisters its
+devices and frees the image, and unload calls `fmod_exit`, removes leftover
+owned devices, zeroes and frees the pages.
+
+**Memory and reporting.** Images come from a boot-allocated 16 MiB arena below
+1 GiB; its identity-map 2 MiB leaves are split at boot and shared with every
+Linux PML4 so the active mapping enforces RX/RW+NX per page. `/proc/modules`
+reports `name size refcount deps state address`; `/sys/module/<name>/` exposes
+`refcnt`, `size`, `initstate`, and `parameters/<key>`. There is no signature
+verification, GPL-only export split, symbol versioning/CRC, compressed-module
+support, per-module allocator, module hotplug or physical-hardware claim.
+Module code runs with full kernel privilege and may panic the kernel. Test:
+`make test-modules` builds `modules/fmodtest.c`, `modules/fmodbad.c` and
+`modules/fmodfail.c`, loads the real device module, exercises `/dev/fmodtest`,
+verifies the busy/unload refcount boundary, the unknown-symbol rejection and
+the failed-init cleanup, and proves `/dev/fmodtest` and both `/proc`/`/sys`
+entries disappear after unload.
 
 ## 13. Explicit gaps
 

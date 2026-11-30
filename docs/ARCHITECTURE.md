@@ -622,6 +622,31 @@ Evidence: `kernel/src/vfs.rs` (`MAX_NODES`, `NAME_MAX`, `PATH_MAX`, `init`,
 `tests/initrd/verify.py`; `make test`, `make test-fs`, `make test-ffs2`,
 `make test-ffs2-rw`, `make test-largefile`.
 
+## Loadable kernel modules
+
+`kernel/src/module.rs` implements a bounded ELF64 `ET_REL` loader for
+root-loaded modules.  Images are limited to 1 MiB and come from a boot-allocated
+16 MiB physically contiguous arena below 1 GiB.  The arena's 2 MiB identity
+leaves are split once at boot and shared with every Linux PML4, so section
+permissions are real in the active address space: executable sections are
+supervisor RX, read-only allocated sections are R+NX, and `.data`/`.bss` are
+RW+NX.  Undefined symbols resolve only through a deliberate export table
+(serial log, kernel heap, uptime, parameter lookup, character-device
+registration, freestanding `mem*`).  Relocations are limited to
+`NONE/64/PC32/PLT32/32/32S/PC64`.
+
+A module must define `fmod_init`/`fmod_exit` and carry `.modinfo` with a unique
+`name=` and the live `vermagic=` release (`6.1.0-ferrum`).  Up to eight modules
+are tracked; each registered `/dev` device pins the module refcount while open.
+`init_module`/`finit_module` load, `delete_module` unloads (refusing busy
+modules), and `/proc/modules` plus `/sys/module/<name>/{refcnt,size,initstate,
+parameters/*}` report live state.  `create_module`, `get_kernel_syms` and
+`query_module` remain `ENOSYS`, matching x86_64 Linux's `sys_ni_syscall`.
+There is no signature check, GPL-only export split, symbol versioning, forced
+`O_TRUNC` unload or compressed-module support.  `make test-modules` loads a real
+`/dev/fmodtest` fixture, exercises it, unloads it, and rejects a module with an
+unknown export.  See `docs/LINUX_ABI.md` §12.2.
+
 ## Drivers
 
 Drivers are kernel modules under `kernel/src/`; they register with the block

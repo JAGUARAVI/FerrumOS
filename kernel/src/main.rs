@@ -74,6 +74,7 @@ mod linux_abi;
 mod linux;
 mod locks;
 mod memfd;
+mod module;
 mod native_sig;
 mod pipe;
 mod waitq;
@@ -205,6 +206,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         sprintln!("FATAL: vmm: {}", e);
         halt();
     }
+    // Loadable modules get one 16 MiB physically-contiguous arena below 1 GiB.
+    // This also splits the arena's identity-map 2 MiB leaves so the loader can
+    // enforce RX text / RW+NX data per page.  Failure only disables loading.
+    module::init();
     frame::init();
     let ps = pmm::stats();
     sprintln!(
