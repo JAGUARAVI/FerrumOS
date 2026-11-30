@@ -79,6 +79,7 @@ BASE_IMAGE = os.path.join(BUILD, "gnome-pkg-base.img")
 BASE_STAMP = BASE_IMAGE + ".manifest"
 REPO = os.path.join(BUILD, "packages")
 LOG = os.path.join(BUILD, "gnome-pkg-test.log")
+SERIAL_LOG = os.path.join(BUILD, "gnome-pkg-serial.log")
 REPORT = os.path.join(BUILD, "gnome-pkg-report.json")
 PACKAGES_JSON = os.path.join(BUILD, "gnome-pkg-packages.json")
 VRAM_MB = 1536
@@ -461,7 +462,10 @@ def run_gate(image: str, keep: bool, evidence: str | None,
 
         start = len(s.serial.all)
         log("== ferrum-session --session gnome")
-        send_checked(s, "run /disk/bin/ferrum-session --session gnome "
+        # Spawn, not run: the session stays foreground on the serial console,
+        # so a foreground `run` would leave the kernel prompt unavailable and
+        # the following gdbus check could never execute.
+        send_checked(s, "spawn /disk/bin/ferrum-session --session gnome "
                         "--socket /run/wayland-0")
         for needle, label, timeout in (
             (b"SESSION-START id=gnome", "session start", 300),
@@ -498,17 +502,6 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         if shell_pid is None:
             raise Fail("no GNOME-SESSION-SHELL pid marker")
 
-        # The session bus must own org.gnome.Shell.  gnome-launch supplies the
-        # broker address for this helper exactly as it does for the shell.
-        names = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
-                       "/disk/bin/gdbus call --session "
-                       "--dest org.freedesktop.DBus "
-                       "--object-path /org/freedesktop/DBus "
-                       "--method org.freedesktop.DBus.ListNames", 600)
-        if b"org.gnome.Shell" not in names:
-            raise Fail("org.gnome.Shell is not on the session bus:\n"
-                       + names.decode("utf-8", "replace")[-4000:])
-        log("  PASS org.gnome.Shell owns its session-bus name")
         all_text = bytes(s.serial.all)
         if b"GNOME-SESSION-DONE" in all_text[start:]:
             raise Fail("the GNOME shell exited before the pixel checks")
@@ -545,6 +538,20 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             f"label-bright={metrics['label_bright']} "
             f"wallpaper={metrics['wallpaper']}")
 
+        # The session bus must own org.gnome.Shell.  gnome-launch supplies the
+        # broker address for this helper exactly as it does for the shell.
+        # This runs after the QMP capture: the mapped frame is evidence even
+        # if a later bus helper is slow.
+        names = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
+                       "/disk/bin/gdbus call --session "
+                       "--dest org.freedesktop.DBus "
+                       "--object-path /org/freedesktop/DBus "
+                       "--method org.freedesktop.DBus.ListNames", 600)
+        if b"org.gnome.Shell" not in names:
+            raise Fail("org.gnome.Shell is not on the session bus:\n"
+                       + names.decode("utf-8", "replace")[-4000:])
+        log("  PASS org.gnome.Shell owns its session-bus name")
+
         log("== stop the shell and return to FerrumOS")
         send_checked(s, f"linux /disk/bin/ferrum-kill {shell_pid} 15", 30)
         r = s.serial.read_until(b"GNOME-SESSION-DONE", 600)
@@ -570,6 +577,13 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         return 0
     finally:
         try:
+            if s.serial is not None:
+                with open(SERIAL_LOG, "wb") as f:
+                    f.write(bytes(s.serial.all))
+                report["serial_log"] = SERIAL_LOG
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             s.stop()
         except Exception:  # noqa: BLE001
             pass
@@ -584,7 +598,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 src = os.path.join(BUILD, name)
                 if os.path.exists(src):
                     shutil.copy2(src, os.path.join(evidence, name))
-            for name in (REPORT, LOG):
+            for name in (REPORT, LOG, SERIAL_LOG):
                 if os.path.exists(name):
                     shutil.copy2(name, os.path.join(evidence, os.path.basename(name)))
             with open(os.path.join(evidence, "RUN.txt"), "w", encoding="utf-8") as f:

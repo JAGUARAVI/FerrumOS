@@ -816,9 +816,10 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     # frame clock dispatches in a "code should not be reached" warning loop
     # and the shell never starts.  The nested finish_frame already swaps the
     # buffer synchronously, so report IDLE instead.  Byte site verified in
-    # Ubuntu 24.04 mutter 46.2 libmutter-14.so.0:
+    # Ubuntu 24.04 mutter 46.2 libmutter-14.so.0; this is the X11 stage
+    # function, not the native-KMS 0x1a6467/0x1a657c sites:
     #   mov $1,%esi (PENDING_PRESENTED) -> xor %esi,%esi (IDLE)
-    MUTTER_PATCH_OFF = 0x1a6467
+    MUTTER_PATCH_OFF = 0x108699
     MUTTER_OLD = b"\xbe\x01\x00\x00\x00"
     MUTTER_NEW = b"\x31\xf6\x90\x90\x90"
     mutter_guest = "/lib/libmutter-14.so.0"
