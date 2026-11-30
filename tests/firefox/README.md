@@ -689,6 +689,23 @@ enabled - forcing true`).  A kernel `sendmsg` to the AudioIPC endpoint returns
 EPIPE.  This is a real AudioIPC/socket-handshake blocker, not a Pulse protocol
 failure.
 
+A merged-kernel check (2026-11-30, `ffx-next` `2a3cfc8d` = main `49925655`'s
+AF_UNIX/epoll fixes + futex fix `6cae1a9e`) with the full FFS2-seeded RAM
+profile got further: the content process (`Child 95`) and media utility
+(`Child 120`) start, the state server receives `LOADING, METADATA, DATA,
+CANPLAY, PLAYING` (`slow_requests=1`, `state_requests=6`), and Firefox saves
+the screenshot.  It still logs `media.cubeb.sandbox: true` and
+`media.audioipc.stack_size: 262144`, produces no `PULSE-CLIENT-ACCEPT`/
+`PULSE-STREAM-NEW`, and QEMU's WAV is a 44-byte header.  The AudioIPC
+content->parent handshake is still the blocker; no sandboxed-audio or
+QMP-pixel claim is added.  Evidence:
+`tests/firefox/evidence-2026-11-30-merged-audio-blocked/`.
+
+The headless stage also honors `FERRUM_FIREFOX_RAM_PROFILE=1`: it copies the
+image's full `/firefox-profile-ram/default` to `/tmp/profile` (7.68 s in the
+merged check) so profile writes are not FFS2 COW commits.  This is a bounded
+test strategy, not persistence of browser writes.
+
 **Headless audio gate: PASS** (`make test-firefox-audio-headless`).  It runs
 the same image, native Pulse server, real libpulse/cubeb, HDA codec and QEMU
 `-audiodev wav` capture, but launches Firefox `--headless` with

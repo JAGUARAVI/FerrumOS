@@ -295,8 +295,10 @@ The user's explicit steering for this repository:
   native PulseAudio v20 and QEMU's HDA capture (RMS 4073, 250.88x
   neighbour-bin dominance).  That audio PASS is **non-sandboxed** and headless
   (no QMP-pixel/toplevel claim); the sandboxed `window-audio` gate still
-  reaches `PLAYING` but AudioIPC creates no client, and Firefox's clean exit
-  after the headless screenshot is not observed.  GPU sandbox/process remain
+  reaches `PLAYING`; a 2026-11-30 merged-kernel check reaches the content/media
+  utility and the state server states but gets no Pulse client/stream and a
+  44-byte WAV, and Firefox's clean exit after the headless screenshot is not
+  observed.  GPU sandbox/process remain
   disabled.  The disposable window
   profile bypasses Firefox's first-run Terms-of-Use/data-reporting modal (its
   subdialog does not paint and its 50% backdrop would dim the page).  These

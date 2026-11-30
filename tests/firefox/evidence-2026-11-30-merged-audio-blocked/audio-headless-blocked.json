@@ -1,0 +1,44 @@
+{
+ "audio_title": "PLAYING",
+ "boot_image": "/tmp/opencode/ffx-next/ferrum-ff-audio-6deav8c3/disk.img",
+ "boot_image_sha256": "40c3f5fac06b28b8eae4169274b8505d6ff73a50d9bf9cd8875b4fed4714deed",
+ "content_sandbox": "enabled",
+ "e10s": "enabled",
+ "error": "audio-headless: media element did not reach DONE; states ['LOADING', 'METADATA', 'DATA', 'CANPLAY', 'PLAYING']",
+ "expected": {
+  "firefox": "linux-spawn /disk/bin/moz-launch --ferrum-audio /disk/firefox/firefox-bin --headless --no-remote --width 1024 --height 720 --profile /tmp/profile --screenshot /tmp/ff-audio-headless.png file:///disk/window-audio-headless.html?base=http://10.0.2.2:41053",
+  "pixel_claim": false,
+  "pulse_client": "real host libpulse.so.0 via cubeb",
+  "pulse_server": "spawn /disk/bin/pulseaudio --socket /tmp/pulse/native --cookie /disk/etc/pulse-cookie",
+  "qemu_wav": "/tmp/ferrum-ffx-next/build/firefox-audio-qemu.wav",
+  "state_server": "http://10.0.2.2:41053",
+  "tone_hz": 784.0,
+  "window_required": false
+ },
+ "image": "build/firefox-audio-merged-bios.img",
+ "image_sha256": "40c3f5fac06b28b8eae4169274b8505d6ff73a50d9bf9cd8875b4fed4714deed",
+ "ipcdiag": false,
+ "log": "/tmp/ferrum-ffx-next/build/firefox-audio-headless-bios.log",
+ "log_bytes": 219739,
+ "log_sha256": "a007ec053f95d8c92040f8eacfa957541b8e32c8fa11f8c3bd918d164e3a855c",
+ "mode": "bios",
+ "profile_copy_seconds": 7.68,
+ "profile_mode": "ram-copy",
+ "profile_path": "/tmp/profile",
+ "profile_source": "/disk/firefox-profile-ram",
+ "pulse_server": "spawn /disk/bin/pulseaudio --socket /tmp/pulse/native --cookie /disk/etc/pulse-cookie\r\nspawn: pid 3\r\nferrum:/# PULSE-SERVER-READY path=/tmp/pulse/native version=20 hda=yes capture=no\r\n",
+ "result": "FAIL",
+ "sandbox_claim": true,
+ "stage": "audio-headless",
+ "state_events": [
+  "LOADING",
+  "METADATA",
+  "DATA",
+  "CANPLAY",
+  "PLAYING"
+ ],
+ "state_server_requests": {
+  "slow_requests": 1,
+  "state_requests": 6
+ }
+}

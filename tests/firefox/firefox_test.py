@@ -1065,6 +1065,8 @@ def run_audio_headless_stage(image: str, timeout: float,
     nosandbox = os.environ.get("FERRUM_AUDIO_NOSANDBOX") == "1"
     singleprocess = os.environ.get("FERRUM_AUDIO_SINGLEPROCESS") == "1"
     ipcdiag = os.environ.get("FERRUM_AUDIO_IPCDIAG") == "1"
+    ram_profile = os.environ.get("FERRUM_FIREFOX_RAM_PROFILE") == "1"
+    profile_path = "/tmp/profile" if ram_profile else PROFILE
     launch_cmd = ("linux-spawn /disk/bin/moz-launch "
                   + ("--ferrum-singleprocess " if singleprocess else
                      ("--ferrum-no-content-sandbox " if nosandbox else ""))
@@ -1072,7 +1074,7 @@ def run_audio_headless_stage(image: str, timeout: float,
                   + "--ferrum-audio "
                   "/disk/firefox/firefox-bin --headless --no-remote "
                   "--width 1024 --height 720 "
-                  f"--profile {PROFILE} "
+                  f"--profile {profile_path} "
                   "--screenshot /tmp/ff-audio-headless.png "
                   + url)
     report: dict = {
@@ -1124,6 +1126,29 @@ def run_audio_headless_stage(image: str, timeout: float,
         serial += prefs_out
         if b"ferrum.window.audio" not in prefs_out:
             raise Fail("audio-headless: staged profile lacks the audio prefs")
+        if ram_profile:
+            # Bounded profile strategy for a TCG host whose FFS2 COW commits
+            # are slow: the DB is still the FFS2-seeded store, but the browser
+            # works on a RAM copy so profile writes do not become multi-second
+            # FFS2 metadata commits before the media pipeline starts.  This is
+            # not a persistence claim for the browser's own writes.
+            q.send("run /bin/rm -rf /tmp/profile")
+            rm_out = q.read_until(SHELL_PROMPT, 120)
+            serial += rm_out
+            q.send("run /bin/cp -r /disk/firefox-profile-ram/default /tmp/profile")
+            t0 = time.time()
+            cp_out = q.read_until(SHELL_PROMPT, 600)
+            cp_seconds = time.time() - t0
+            serial += cp_out
+            if re.search(rb"(?m)^cp: ", cp_out):
+                raise Fail("audio-headless: RAM profile copy failed:\n"
+                           + cp_out.decode("utf-8", "replace")[-4000:])
+            report["profile_mode"] = "ram-copy"
+            report["profile_source"] = "/disk/firefox-profile-ram"
+            report["profile_path"] = profile_path
+            report["profile_copy_seconds"] = round(cp_seconds, 2)
+        else:
+            report["profile_mode"] = "ffs2-direct"
         q.send("spawn /disk/bin/pulseaudio --socket /tmp/pulse/native "
                "--cookie /disk/etc/pulse-cookie")
         pulse_out = q.read_until(b"PULSE-SERVER-READY", 120)

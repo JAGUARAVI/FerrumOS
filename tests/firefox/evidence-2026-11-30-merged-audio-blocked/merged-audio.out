@@ -1,0 +1,10 @@
+Firefox on FerrumOS: real WAV playback via native PulseAudio (headless audio gate)
+kernel header: OK: kernel LBA 128, 20427 sectors, load 0x1000000
+
+Firefox headless audio gate
+  FAIL audio-headless: media element did not reach DONE; states ['LOADING', 'METADATA', 'DATA', 'CANPLAY', 'PLAYING']
+  serial: /tmp/ferrum-ffx-next/build/firefox-audio-headless-bios.log
+  json:   /tmp/ferrum-ffx-next/build/firefox-audio-headless-bios.json
+
+  RESULT: FAIL
+EXIT=1
