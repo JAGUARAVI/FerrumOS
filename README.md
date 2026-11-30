@@ -96,7 +96,7 @@ contract.
 | Storage | FerrumFS2 COW metadata, snapshots, xattrs/ACLs, crash matrix, >256 MiB files; FAT32; NTFS read-only; exFAT read/write; ext2/3/4 read-only; MBR/GPT; 512 B and 4Kn | **Implemented / Bounded** | `make test-fs`, `make test-ffs2`, `make test-largefile`, `make test-4kn`, [FILESYSTEM.md](docs/FILESYSTEM.md) |
 | Networking | e1000/e1000e, virtio-net, RTL8139; ARP, IPv4/IPv6, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; two NICs; software 802.1Q VLANs; native and Linux sockets | **Bounded** | `make test-net`, `make test-ipv6`, `make test-net-vlan`, [NETWORKING.md](docs/NETWORKING.md) |
 | USB / input | xHCI boot HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x ports, BOT/SCSI storage, hotplug; PS/2 and virtio-tablet | **Bounded** | `make test-usb`, `make test-usb-hub`, `make test-usb-storage`, [DRIVERS.md](docs/DRIVERS.md) |
-| Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, virgl 3D UAPI/submit path, Intel HDA playback + ALSA UAPI | **Bounded** | `make test-drm`, `make test-egl`, `make test-virgl`, `make test-audio`, [GRAPHICS.md](docs/GRAPHICS.md) |
+| Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, virgl 3D UAPI/submit path, Intel HDA playback + sink-monitor capture, ALSA UAPI, native PulseAudio server/monitor | **Bounded** | `make test-drm`, `make test-egl`, `make test-virgl`, `make test-audio`, `make test-audio-alsa`, `make test-pulse`, [DRIVERS.md](docs/DRIVERS.md) |
 | Desktop | Native Nocturne toolkit/shell, Settings app, `wl_shm`/xdg-shell compositor, clipboard, D-Bus/logind, opt-in tiling M1 | **Implemented / Bounded** | `make test-desktop`, `make test-settings-gui`, `make test-wayland-tiling`, [DESKTOP.md](docs/DESKTOP.md) |
 | Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → installed session → logout; installable Hyprland `.fpkg` | **Implemented** | `make test-dm`, `make test-dm-hyprland`, `make test-pam`, [SECURITY.md](docs/SECURITY.md), [DESKTOP.md](docs/DESKTOP.md) |
 | GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless; opt-in X11 session from the greeter | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, `make test-dm-x11`, [DESKTOP.md](docs/DESKTOP.md) |
@@ -559,6 +559,8 @@ if the kernel and userspace disagree about the release.
 - Hyprland runs as an installable nested Aquamarine session with Mesa
   softpipe; it is not a GBM/DRM Hyprland desktop and has no layer-shell,
   portals or Xwayland inside the session.
+- Audio capture is the post-mixer HDA sink monitor, not a microphone/ADC;
+  there is no hardware capture, HDMI/DP, USB or Bluetooth audio.
 - Firefox has not rendered YouTube; the external HTTPS proof uses
   example.com and Wikipedia.
 - The GNOME Shell 46 session is nested and partial; it is not a GNOME OS

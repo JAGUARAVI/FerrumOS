@@ -421,15 +421,20 @@ The user's explicit steering for this repository:
 
 ## Storage drivers and kernel budget
 
-- `kernel/src/hda.rs` is a playback-only Intel HDA driver (`/dev/audio`,
-  48 kHz S16LE stereo, CORB/RIRB, 16-entry BDL) with the bounded software
-  mixer in `kernel/src/audio.rs`, tested by `make test-audio` with a QEMU WAV
-  capture.  `kernel/src/alsa.rs` adds the Linux ALSA UAPI
-  (`/dev/snd/controlC0`, `pcmC0D0p`, `timer`) and a real `libasound.so.2`
-  client path through the Linux ABI, tested by `make test-audio-alsa` (QEMU
-  WAV frequency/volume/mute analysis).  It is playback-only: no capture,
-  mmap PCM, PulseAudio/PipeWire/dmix server, hotplug, HDMI/DP, USB audio or
-  physical-hardware validation.
+- `kernel/src/hda.rs` is an Intel HDA playback + post-mixer sink-monitor
+  capture driver (`/dev/audio`, 48 kHz S16LE stereo, CORB/RIRB, 16-entry BDL)
+  with the bounded software mixer in `kernel/src/audio.rs`, tested by
+  `make test-audio` with a QEMU WAV capture.  `kernel/src/alsa.rs` adds the
+  Linux ALSA UAPI (`/dev/snd/controlC0`, `pcmC0D0p`, `pcmC0D0c`, `timer`) and
+  a real `libasound.so.2` client path through the Linux ABI, tested by
+  `make test-audio-alsa` (QEMU WAV frequency/volume/mute analysis); the native
+  PulseAudio server/monitor and real libpulse path are tested by
+  `make test-pulse`.  Capture is the post-mixer sink monitor, not an ADC:
+  there is no microphone/line-in, codec capture widget, hardware capture,
+  mmap PCM, PulseAudio module ecosystem/PipeWire/dmix SHM transport, hotplug,
+  HDMI/DP, USB/Bluetooth audio or physical-hardware validation.  One capture
+  substream is available; a second open is `EBUSY`, and there is no
+  `REWIND`/`FORWARD` or linked-stream support.
 - `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both
