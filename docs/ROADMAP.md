@@ -11,24 +11,26 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
-  `0x20ac000` and `__stack_top` `0x212c000` (13,927,176-byte kernel binary;
-  re-measure after each merge).
+  `0x21af000` and `__stack_top` `0x222f000` (10,462,344-byte raw kernel
+  image, 19.1 MiB linked start..stack span; re-measure after each merge).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..105 (66 retired, 93/95-96 reserved), with vDSO v3,
+- Native ABI numbers 0..109 (66 retired, 93/95-96 reserved), with vDSO v3,
   batched I/O, registered poll sets, COW fork, native threads/join/detach,
   native futex, `mprotect` guard pages, the auth block 98-101 (`cred`,
   `session`, `audit`, `peercred`), network control 102 (`netctl`
-  GET/DHCP/SET) / 103 (`hostname` GET/SET), 104 reserved for networking and
-  versioned VFS `stat_meta` 105.  Native `Principal`/`ProcessCred`/
+  GET/DHCP/SET) / 103 (`hostname` GET/SET), 104 reserved for networking,
+  versioned VFS `stat_meta` 105, native `chdir`/`getcwd` 106/107, 108
+  reserved and the kernel-mediated ICMP echo 109 (`/bin/ping`); 110-127
+  remain reserved.  Native `Principal`/`ProcessCred`/
   `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  A
-  native libpam-compatible `libpam.so.0` with six module DSOs and a graphical
-  display manager (typed greeter, PAM session worker, logind registration,
-  installed `.desktop` session chooser, `ferrum-session`,
+  native libpam-compatible `libpam.so.0` with fourteen module DSOs and a
+  graphical display manager (typed greeter, PAM session worker, logind
+  registration, installed `.desktop` session chooser, `ferrum-session`,
   logout-to-greeter) are live (`make test-pam`, `make test-dm`,
-  `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
+  `make test-dm-sddm`, `make test-dm-hyprland`).  This is not Linux-PAM binary/module compatibility,
   LSM, userns or multi-tenant security parity.
 - Linux ABI matrix: 386 table entries, 368 live, 18 `ENOSYS`, 286 with a
   direct probe reference, 100 required-headless calls
