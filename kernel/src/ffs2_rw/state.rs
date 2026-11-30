@@ -145,6 +145,11 @@ pub struct Writer {
     /// commit does not walk the same map several times per loop iteration.
     pub refs_rev: u64,
     pub free_rev: u64,
+    /// True after a grouped (soft) commit has written metadata nodes and
+    /// updated the in-memory roots but has not yet published a superblock.
+    /// A later durable commit must flush and publish even when there are no
+    /// dirty items left.
+    pub needs_publish: bool,
 }
 
 fn cap(count: usize, max: usize) -> WResult<()> {
@@ -513,6 +518,7 @@ impl Writer {
             checksum_canonical,
             refs_rev: 1,
             free_rev: 1,
+            needs_publish: false,
         };
         w.validate_semantics(backup_start)?;
         Ok(w)

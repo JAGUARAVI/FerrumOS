@@ -343,7 +343,8 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 107 | `getcwd` | buf, len | bytes written (excludes NUL) / ERANGE |
 | 108 | `mmap_info` | `MmapArenaInfo*` (40 B) | 0 / negative errno |
 | 109 | `ping` | `PingReq*` (48 B), `PingResp*` (28 B) | 0 / negative errno |
-| 110-127 | *(reserved)* | — | — |
+| 110 | `fs_txn` | op (0 begin, 1 end/publish) | 0 / negative errno |
+| 111-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -397,7 +398,8 @@ principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
 version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
-`109` is the kernel-mediated `ping` probe.  `110-127` have no assigned native
+`109` is the kernel-mediated `ping` probe.  `110` is the grouped-commit
+filesystem transaction used by `pkg`; `111-127` have no assigned native
 call.
 
 ## Working directory (106/107)
@@ -518,6 +520,29 @@ errno into "link down" vs "no ARP reply":
 Three native errno numbers are appended by this call: `ENETUNREACH` (-101),
 `EHOSTUNREACH` (-113) and `EMSGSIZE` (-90, the value the native UDP send path
 already returns for an oversized datagram).
+
+## Grouped-commit filesystem transaction (110)
+
+`SYS_FS_TXN` batches the file mutations of one native task into one durable
+FerrumFS2 superblock publication.  `op = 0` starts the batch (0 on success,
+`EINVAL` if no writable FFS2 data mount exists or another task owns it); `op =
+1` flushes the data and metadata written since the start and publishes the
+next superblock (0 on success, a negative errno on I/O failure).  Any other
+`op` is `EINVAL`, and only a native single-threaded task may call it.
+
+Between the two calls every FFS2 mutation writes COW metadata and updates the
+in-memory roots without flushing or publishing: reads in the same task see
+their own writes, and a crash instead leaves the previous superblock valid
+(blocks allocated by the batch leak; blocks freed by it stay in the deferred
+free set and are never reallocated).  The task owns the batch: an exit or
+`SIGKILL` publishes what it wrote before the descriptor table is torn down, so
+a mount never remains in group-commit mode.
+
+`pkg` uses this to make one package install one transaction.  Without it a
+512-entry package issued thousands of separate FFS2 commits (each with three
+durability barriers), which dominated install time under TCG.  The syscall is
+not a general user transaction API: there is no rollback, no nesting, no
+cross-mount batch and no fsync-style error report beyond the final return.
 
 ## Extended VFS metadata (105)
 

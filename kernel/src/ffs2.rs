@@ -356,6 +356,13 @@ pub struct Fs2 {
     /// using the last published roots, but further writes are refused until the
     /// volume is remounted and re-validated.
     write_failed: bool,
+    /// True between `batch_begin` and `batch_end`: mutations use group commits
+    /// that write metadata but defer the superblock publication.
+    batching: bool,
+    /// Generation that was durable when the batch began.  A reload after a
+    /// failed mutation uses it to remember whether unpublished group commits
+    /// have landed and therefore still need a publish.
+    batch_base_gen: u64,
 }
 
 impl Fs2 {
@@ -404,6 +411,8 @@ impl Fs2 {
             read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
+            batching: false,
+            batch_base_gen: 0,
         };
         // A superblock with the error flag set is still readable (read-only
         // mount is the recovery path); only unsupported/unknown state is
@@ -485,6 +494,8 @@ impl Fs2 {
             read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
+            batching: false,
+            batch_base_gen: 0,
         };
         let root_inode = fs.get_inode(ROOT_INO)?;
         if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
@@ -563,7 +574,13 @@ fn ffs2_op_name(op: u8) -> &'static str {
         // if the commit later fails; a failed transaction publishes nothing.
         self.cache = None;
         match f(&mut w, &mut self.dev) {
-            Ok(value) => match ffs2_rw::commit::commit(&mut self.dev, &mut w) {
+            Ok(value) => {
+                let committed = if self.batching && op != 16 {
+                    ffs2_rw::commit::commit_group(&mut self.dev, &mut w)
+                } else {
+                    ffs2_rw::commit::commit(&mut self.dev, &mut w)
+                };
+                match committed {
                 Ok(_stats) => {
                     self.sb = w.sb;
                     self.roots = w.roots;
@@ -593,7 +610,8 @@ fn ffs2_op_name(op: u8) -> &'static str {
                     }
                     Err(mapped)
                 }
-            },
+                }
+            }
             Err(e) => {
                 crate::kprintln!("ffs2: write operation failed: {:?}", e);
                 if w.dirty_count() == 0 && w.pending_free() == 0 {
@@ -608,12 +626,48 @@ fn ffs2_op_name(op: u8) -> &'static str {
 
     fn reload_after_error(&mut self) {
         match Ffs2Writer::load(&mut self.dev, self.sb, self.roots, self.root) {
-            Ok(w) => self.writer = Some(w),
+            Ok(mut w) => {
+                // The reload target may itself be an unpublished group-commit
+                // state.  Remember that so the batch's final sync publishes it
+                // even though the writer starts with no dirty items.
+                w.needs_publish =
+                    self.batching && self.sb.generation != self.batch_base_gen;
+                self.writer = Some(w);
+            }
             Err(_) => {
                 self.writer = None;
                 self.write_failed = true;
             }
         }
+    }
+
+    /// Start a grouped-commit transaction.  Mutations write metadata and
+    /// update the in-memory roots but do not publish a superblock until
+    /// [`Fs2::finish_batch`].  Only one batch may be active per volume.
+    pub fn batch_begin(&mut self) -> Result<(), Error> {
+        if self.writer.is_none() {
+            return Err(Error::ReadOnly);
+        }
+        if self.batching {
+            return Err(Error::Busy);
+        }
+        self.batching = true;
+        self.batch_base_gen = self.sb.generation;
+        Ok(())
+    }
+
+    /// Finish a grouped-commit transaction with one durable superblock
+    /// publication.  A no-op when no batch is active.
+    pub fn finish_batch(&mut self) -> Result<(), Error> {
+        if !self.batching {
+            return Ok(());
+        }
+        self.batching = false;
+        self.sync()
+    }
+
+    pub fn batch_active(&self) -> bool {
+        self.batching
     }
 
     /// Replace a regular file's contents at offset 0 (VFS `write_file`).

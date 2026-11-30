@@ -3082,6 +3082,13 @@ pub unsafe fn task_exit(code: i32) -> ! {
     if (*t).thread == 0 {
         release_gui_for((*t).tgid);
     }
+    // A native task that exits inside a grouped-commit filesystem transaction
+    // still publishes what it wrote.  The package database is updated last, so
+    // the visible result is a clean pre-install state (plus recoverable staged
+    // files), never a mount stuck in group-commit mode.
+    if (*t).abi == 0 && (*t).thread == 0 {
+        crate::mount::ffs2_batch_release((*t).id);
+    }
     // A native process exit terminates its whole thread group.  This runs
     // before the leader's own descriptor-table reference is dropped so the
     // other threads can release theirs while the table still exists.
