@@ -1169,7 +1169,8 @@ green run is read correctly):
 **Tree:** `opt-stack` worktree `/tmp/ferrum-opt-p0`, based on `origin/main`
 `f4995895`.  **Date:** 2026-11-29.  **Status:** implementation + static gate +
 runtime measurement + frame reductions; QEMU TCG, `QEMU_SLOTS=1`.  The branch
-is not merged to main.
+was merged into main as commit `9197549d` on 2026-11-30; the merged kernel is
+re-gated separately.
 
 This section replaces the "estimate only" status of §4.6 for the measured
 paths.  It does not claim that every indirect call or IRQ nesting case is
