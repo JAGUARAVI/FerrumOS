@@ -957,9 +957,10 @@ impl Svc {
             if reboot { "reboot" } else { "poweroff" },
             Dec(uid as i64)
         );
-        // Give the broker a moment to flush the reply and signal before the
+        // Give the broker, the caller and the serial console time to flush
+        // the reply, PrepareForShutdown signal and audit line before the
         // machine actually goes down.
-        sleep(250);
+        sleep(750);
         shutdown(if reboot { 1 } else { 0 });
     }
 

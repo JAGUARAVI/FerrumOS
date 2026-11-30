@@ -9486,6 +9486,19 @@ impl Server {
         self.disconnect(ci, reason, None);
     }
 
+    /// Disconnect every client and clear the composited output.  The display
+    /// manager uses this after a session exit: a Linux-ABI session compositor
+    /// can leave a thread behind after a native SIGKILL, and its stale
+    /// wl_surface must not remain above the next greeter.
+    pub fn drop_all_clients(&mut self) {
+        let n = self.clients.len();
+        for ci in 0..n {
+            self.disconnect(ci, "display-manager-logout", None);
+        }
+        self.redraw_full();
+        logline!("WAYLAND-CLIENTS-DROPPED slots={}", n);
+    }
+
     /// Close clients whose peer stopped accepting events.  Called once per
     /// poll iteration so a failed `sendmsg` cannot leak a slot forever.
     pub fn reap_dead(&mut self) {

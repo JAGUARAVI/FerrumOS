@@ -1002,21 +1002,40 @@ linux-dmabuf optional, add a wl_shm output allocator, defer the first attach
 until the parent's xdg configure, drive the nested frame queue from
 Aquamarine's timerfd, fall back to a surfaceless EGL platform, and read the
 output FBO back into the wl_shm buffer.  Hyprland is built with
-`-Dxwayland=disabled -Dsystemd=disabled`; the session runs as
-`Hyprland --i-am-really-stupid` on the serial root shell because the greeting
-path is not claimed here.
+`-Dxwayland=disabled -Dsystemd=disabled`.
 
-The gate installs `ferrum-session`, the `ferrum-de-runtime-*` closure,
-`ferrum-gtk-session`, `ferrum-hyprland-runtime-*` and `ferrum-hyprland` from a
-local `.fpkg` repository, checks the post-install FFS2 image, reboots,
-verifies the descriptor with `session list`, starts the native 800x600
-compositor, launches the session through `/disk/bin/ferrum-session`, and
-requires QMP pixels for Hyprland's `0xff203040` background and the GTK
-client's green/blue then red/yellow quadrants, plus pointer and keyboard
-markers.  The nested output is `WAYLAND-1`; the parent window is
-`aquamarine - WAYLAND-1`.  The gate client processes the `c` update
-synchronously (`gdk_window_process_updates`) so the pixel assertion is not
-racing GTK's frame clock; this is not a general GTK frame-clock guarantee.
+There are two launch gates.  `make test-de-hyprland` verifies the package and
+compositor from the serial root shell.  `make test-dm-hyprland` is the
+installable-session login gate: it installs `ferrum-session`, the
+`ferrum-de-runtime-*` closure, `ferrum-gtk-session`,
+`ferrum-hyprland-runtime-*` and `ferrum-hyprland` into a fresh FFS2 image
+with the guest `pkg` manager, validates the post-install FFS2 generation,
+reboots, and lets the graphical display manager list and select the
+packaged `hyprland.desktop`.  The user types the account/password into the
+greeter, PAM authenticates, dm creates the kernel/logind session with
+`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=hyprland`,
+`XDG_CURRENT_DESKTOP=Hyprland` and a per-login `XDG_RUNTIME_DIR`, and the
+session runs as uid 1000.  The gate requires QMP pixels for Hyprland's
+`0xff203040` background and the GTK client's green/blue quadrants,
+pointer/keyboard delivery, the client's `q` exit, `SESSION-DONE`,
+`DM-SESSION-END ... code=0`, a fresh mapped and painted greeter after
+logout, `loginctl` count 0, and that returned greeter's Power off button
+reaching logind `PowerOff` (QEMU exits).  The nested output is `WAYLAND-1`;
+the parent window is `aquamarine - WAYLAND-1`.  The gate client processes
+the `c` update synchronously (`gdk_window_process_updates`) so the pixel
+assertion is not racing GTK's frame clock; this is not a general GTK
+frame-clock guarantee.
+
+Session teardown asks the shared parent compositor for the display-manager
+logout hook (SIGUSR1), which disconnects every session client, clears the
+output and repaints before the replacement greeter maps.  This matters
+because native `SYS_KILL` still targets one Linux task: a Linux-ABI
+Hyprland thread can outlive the session leader, and its nested `wl_surface`
+must not remain above the greeter.  DM's blocking control read also retries
+`EINTR`; otherwise a delivered `SIGCHLD` from the old session could be
+mistaken for the replacement greeter closing its socket and restart it.
+The gate asserts the returned greeter's card/field/button pixels and then
+uses that greeter's Power off control, not a serial-side logind call.
 
 Non-claims: this is a software-rendered wl_shm nested session, not a GPU or
 DRM/GBM/dmabuf path.  There is no Xwayland, layer-shell desktop, portal,
@@ -1047,8 +1066,10 @@ Hyprland/Sway/GNOME/KDE parity.
   GPU acceleration.  The display-manager gate installs third-party
   Sway/Weston/GTK session payloads as `.fpkg` files to prove the installed
   session path; that is integration evidence, not parity with those desktops.
-  KDE, Xfce, Hyprland, wlroots/smithay and other GTK/Qt desktop sessions
-  remain absent from this tree.
+  KDE, Xfce, wlroots/smithay and other GTK/Qt desktop sessions remain absent
+  from this tree.  Hyprland 0.42 exists only as the bounded nested
+  Linux-ABI session above (installable as `ferrum-hyprland`), not as a
+  DRM/GBM/EGL desktop or a hardware session.
 * The graphical display manager M1 (`dm` + `greeter` + `ferrum-session` +
   `dm-auth`) covers typed greeter -> PAM -> kernel session -> logind ->
   installed session -> logout, with an opt-in
@@ -1076,8 +1097,12 @@ Hyprland/Sway/GNOME/KDE parity.
    The greeter draws a full-output Ferrum Nocturne login card with a typed
    account field, masked password field, a chooser built from the installed
    `/usr/share/wayland-sessions/*.desktop` and `/usr/share/xsessions/*.desktop`
-   entries (honouring `Hidden`, `NoDisplay`, `Type`, `TryExec`, and an
-   executable `Exec`), a Sign in button and error text.  It never reads
+   entries (honouring `Name`, `Exec`, `TryExec`, `DesktopNames`, `Hidden`,
+   `NoDisplay`, `Type` and an executable `Exec`), a visible installed-session
+   list, Sign in, Power off and Reboot controls and error text.  dm
+   independently re-parses and re-validates the selected id before PAM, so a
+   stale/forged chooser value is rejected with `FAIL 3 unknown session` or
+   `FAIL 4 session unavailable`.  The greeter never reads
    `/disk/etc/shadow` and has no account list to enumerate users.
 2. A submit is hex-encoded on the inherited socketpair.  dm spawns
    `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
@@ -1085,18 +1110,28 @@ Hyprland/Sway/GNOME/KDE parity.
    the long-lived manager.  The `ferrum-dm` stack is
    `pam_unix` + `pam_nologin` + `pam_limits` + `pam_env`.
 3. On success dm creates a kernel session, registers it with
-   `org.freedesktop.login1` (`loginctl list-sessions` shows the uid/seat),
-   forks a blocked leader, writes the real `XDG_SESSION_ID`, and the child
-   applies the account uid/gid/groups/Principal before exec'ing
-   `/bin/ferrum-session`.  The launcher supplies `XDG_RUNTIME_DIR`,
-   `XDG_SESSION_*`, `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM
-   environment, then execs `/bin/session` with the selected descriptor name.
-   `/bin/session` re-parses the installed descriptor and starts its real
-   nested compositor and client (the gate uses Sway 1.9 + a GTK3 client; the
-   native desktop and browser kiosk remain the first-party paths).
-4. When the installed session exits, the session leader exits, dm reaps it,
-   releases the logind session and starts a fresh greeter.  The Sway/GTK
-   gate logs out with the session's own `q` binding.
+   `org.freedesktop.login1` using the descriptor's `DesktopNames` as the
+   logind desktop (`loginctl list-sessions` shows the uid/seat), forks a
+   blocked leader, writes the real `XDG_SESSION_ID`, and the child applies
+   the account uid/gid/groups/Principal before exec'ing
+   `/bin/ferrum-session`.  The launcher supplies `XDG_SESSION_TYPE`,
+   `XDG_SESSION_DESKTOP`, `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`,
+   `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM environment, then execs
+   `/bin/session` with the selected descriptor name.  `/bin/session`
+   re-parses the installed descriptor and starts its real nested compositor
+   and client (the gates use Sway 1.9 and Hyprland 0.42 with GTK3 clients;
+   the native desktop and browser kiosk remain the first-party paths).
+4. When the installed session exits — normally or by faulting — the session
+   leader exits, dm reaps it, records `DM-SESSION-END` (and
+   `DM-SESSION-CRASH` for a nonzero status), releases the logind session and
+   starts a fresh greeter.  The Sway/Hyprland gates log out with the
+   session's own `q` binding; `make test-dm` also logs in the faulting
+   `zz-crash` descriptor.
+5. The greeter's Power off/Reboot buttons (and F10/F11) are forwarded by dm
+   to logind's `CanPowerOff`/`PowerOff` or `CanReboot`/`Reboot`; logind is
+   started with `--allow-power` by the display manager.  This is an M1
+   single-machine path through `SYS_SHUTDOWN`, not systemd-logind or ACPI
+   S-state parity.
 
 Enable it on a writable image with either:
 
@@ -1110,10 +1145,57 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
-`tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
+`tests/desktop/dm_hyprland_test.py`, `tests/desktop/sddm_test.py`,
+`tests/desktop/dm_x11_test.py`, `tests/desktop/dm_image.py`,
+`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-hyprland`,
 `make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.  `make test-dm`
-drives the native desktop path.  The SDDM-class gate was run on
+drives the native desktop path plus the missing-TryExec/Hidden filters,
+unknown account, crashing session, poweroff and reboot controls.
+`make test-dm-hyprland` drives the installed `.fpkg` Hyprland descriptor
+through PAM/logind, QMP pixels/input, logout and logind poweroff.  The
+extended `make test-dm` gate was run on 2026-11-30 as
+`python3 tests/desktop/dm_test.py` (BIOS, QMP, exit 0, log
+`build/dm-test.log`, captures `build/dm-greeter-first.png`,
+`build/dm-desktop.png`, `build/dm-greeter-return.png`,
+`build/dm-greeter-power.png`, `build/dm-greeter-reboot.png`).  It listed the
+installed sessions while filtering a missing `TryExec` and a `Hidden=true`
+entry, rejected a wrong password and the unknown `nosuchuser` account
+through PAM, logged in the native desktop as uid 1000, showed the logind
+session, logged out with Meta+Q, logged in the faulting `zz-crash`
+descriptor (`SESSION-CLIENT-EXIT`, `SESSION-DONE id=zz-crash status=5`,
+`DM-SESSION-END ... id=zz-crash code=5`, `DM-SESSION-CRASH ... code=5`),
+returned to the greeter, clicked Power off (`DM-POWER-CAN action=PowerOff
+result=yes`, `LOGIND-POWER action=poweroff uid=0`) and a second boot's
+Reboot button (`DM-POWER-CAN action=Reboot result=yes`, `LOGIND-POWER
+action=reboot uid=0`) with QEMU exiting both times.  This is not a
+GDM/SDDM source port or a VT/lock-screen implementation.  The installable
+Hyprland gate was run on 2026-11-30 as
+`python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
+installed six packages in the guest (repo closure: 8 packages, 60,044,240
+bytes; evidence `build/dm-hyprland-packages.json`), passed the host FFS2
+check, rebooted, listed the installed `hyprland.desktop`, and recorded
+`DM-AUTH-OK`, `DM-LOGIND-SESSION id=1`, `DM-SESSION-ENV ... desktop=Hyprland`,
+`FERRUM-SESSION-EXEC session=hyprland
+descriptor=/disk/usr/share/wayland-sessions/hyprland.desktop`,
+`SESSION-START id=hyprland ... abi=linux`, `DE-SESSION-MAP-OK 800x500`,
+`DE-SESSION-KEY keyval=113` (`q`), `SESSION-DONE id=hyprland status=0`,
+`DM-SESSION-END ... code=0`, `DM-COMPOSITOR-DROP-CLIENTS`,
+`WAYLAND-CLIENTS-DROPPED slots=1`, a second mapped/painted greeter
+(`GREETER-READY`, `GREETER-CARD`, checked QMP card/field/button pixels),
+`LOGINCTL-SESSIONS count=0`, `GREETER-POWER action=poweroff`,
+`DM-POWER-CAN action=PowerOff result=yes`, `LOGIND-POWER action=poweroff
+uid=0`, `DM-POWER action=PowerOff` and a QEMU exit.  The serial log is
+`build/dm-hyprland-serial.log`; captures are
+`build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png` and
+`build/dm-hyprland-greeter-return.png`.  Central package SHA-256 values:
+`ferrum-hyprland` 7,442,431 bytes / `30ba5593dad6cea2cb464b77c0ac303ed31211fd905f5a0a5b626797f4b05ba2`;
+`ferrum-hyprland-runtime-1` 13,316,292 bytes /
+`1287919f84b046e6e06c758a02c49e96790dacfe18c93b8feebbe035b6d789b7`;
+`ferrum-session` 1,296,861 bytes /
+`c2f4416b82f17b23e96290b6f6ce777fa74c336995285d6669c8fadffa0503b9`.
+The guest installer transaction is the product path, not host-side payload
+extraction; the `--stage` mode remains a development fallback and is not an
+install claim.  The SDDM-class gate was run on
 2026-11-28 as:
 
 ```text

@@ -911,6 +911,11 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     if !session.runtime_dir.is_empty() {
         let _ = mkdir(session.runtime_dir.as_bytes());
         let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+        // A display-manager login supplies a per-login runtime directory
+        // through --runtime-dir.  The session client must see that directory,
+        // not the launcher's generic /tmp/xdg fallback: PAM/logind consumers
+        // (Wayland clients, PipeWire, portals) address it as XDG_RUNTIME_DIR.
+        set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
     }
     let has_compositor = !no_compositor && !session.compositor.is_empty();
     let display = if has_compositor {
