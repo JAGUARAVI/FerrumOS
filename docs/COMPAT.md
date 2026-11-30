@@ -28,7 +28,7 @@ claimed.
 | Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no network/real-page parity | `make test-firefox` (`headless`, `page`) |
 | Firefox Wayland window (blank M1) | **BIOS/QEMU TCG guest-proven 2026-11-25**: q35/virtio-gpu, 1280x800, real `xdg_toplevel` title/appid, QMP pixels; no page/network/NSS/Zen | `make test-firefox-window` |
 | Firefox local page inside the Wayland window | **BIOS guest-proven under the real e10s content sandbox 2026-11-28**: the page-cache reverse-map reclaim fix removed the content-frame stall; the `file:// Content` process reports `Seccomp: 2` / `NoNewPrivs: 1`, one content process, and QMP paints 189,588 red / 189,036 green / 170,940 blue px plus a 16,668-px dark-text band. Committed evidence is `tests/firefox/evidence-2026-11-28-mmapfix/` (KVM); the audio-page TCG runs map the same e10s path but do not paint because media startup blocks (see audio row) | `make test-firefox-window-page` (PASS evidence; rerun on the loaded TCG host is slow) |
-| Firefox HTML audio through the native PulseAudio server | **Headless PASS (2026-11-30)**: real Firefox decodes the 784 Hz WAV via a pinned FFmpeg 7.1 `libavcodec.so.61` staged at `/disk/lib`, opens the native PulseAudio v20 server with real libpulse/cubeb, and QEMU's HDA WAV capture shows RMS 4073, peak 12000, 784 Hz 250.88x its neighbours. The **sandboxed** `window-audio` gate is still blocked at AudioIPC (states reach `PLAYING`, no Pulse client); the headless PASS is non-sandboxed and makes no QMP-pixel/toplevel claim. See `tests/firefox/evidence-2026-11-30-audio-nss/` | `make test-firefox-audio-headless` (PASS); `make test-firefox-window-audio` (BLOCKED at AudioIPC) |
+| Firefox HTML audio through the native PulseAudio server | **Headless PASS (2026-11-30)**: real Firefox decodes the 784 Hz WAV via a pinned FFmpeg 7.1 `libavcodec.so.61` staged at `/disk/lib`, opens the native PulseAudio v20 server with real libpulse/cubeb, and QEMU's HDA WAV capture shows RMS 4073, peak 12000, 784 Hz 250.88x its neighbours. The **sandboxed** `window-audio` gate is still blocked at AudioIPC; a 2026-11-30 merged-kernel check (ffx-next `2a3cfc8d`) reaches the content/media utility and `PLAYING`, and the state server receives the states, but there is no Pulse client/stream and the WAV is a 44-byte header. The headless PASS is non-sandboxed and makes no QMP-pixel/toplevel claim. See `tests/firefox/evidence-2026-11-30-audio-nss/` and `tests/firefox/evidence-2026-11-30-merged-audio-blocked/` | `make test-firefox-audio-headless` (PASS); `make test-firefox-window-audio` (BLOCKED at AudioIPC) |
 | Firefox profile/NSS store | **Guest PASS (2026-11-30)**: Firefox completed a mutual-TLS HTTPS GET with client cert `CN=FerrumOS NSS Client` (serial `46E134318F5BE3C5C50EEC00E353D785E35307BA`), proving cert9.db/key4.db were opened and used; QMP 1280x800 page pixels (red/green/blue 189,588/189,036/110,556, white band 88.14%, 17,466 text px) and `Seccomp: 2`/`NoNewPrivs: 1`. The profile is an FFS2-seeded store copied to `/tmp` (8.49 s, zero lazy FFS2 commits); direct FFS2 writes showed 35–58 s commits and timed out | `make test-firefox-window-nss` (PASS) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -281,6 +281,16 @@ exit after the screenshot was not observed; that shutdown hang is a separate
 blocker.  The 6 s fixture produced ~23 s of stream under TCG while keeping the
 784 Hz pitch; that timing stretch is recorded, not hidden.  Evidence:
 `tests/firefox/evidence-2026-11-30-audio-nss/`.
+
+A 2026-11-30 merged-kernel check (`ffx-next` `2a3cfc8d` = main `49925655`'s
+AF_UNIX/epoll fixes + futex fix `6cae1a9e`) with the full FFS2-seeded RAM
+profile starts the content/media utility and gets the state server's
+`LOADING, METADATA, DATA, CANPLAY, PLAYING` (`slow_requests=1`,
+`state_requests=6`), but still logs `media.cubeb.sandbox: true`/
+`media.audioipc.stack_size: 262144`, produces no `PULSE-CLIENT-ACCEPT`/
+`PULSE-STREAM-NEW`, and leaves a 44-byte WAV.  The AudioIPC content->parent
+handshake remains the blocker.  Evidence:
+`tests/firefox/evidence-2026-11-30-merged-audio-blocked/`.
 
 
 Preferences disable disk cache, telemetry, safebrowsing/update endpoints and
