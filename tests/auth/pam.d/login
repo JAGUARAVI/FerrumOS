@@ -1,5 +1,5 @@
-# FerrumOS M1 static login stack.  Parsed by user/auth/pam.rs; no module in
-# this file is executed by the guest yet.
+# Legacy parser fixture for tests/auth/host_test.rs.  The installed image
+# uses the executable stacks in tests/pam/pam.d (see tests/auth/seed.rs).
 auth     required   unix
 account  required   unix
 account  required   loginuid

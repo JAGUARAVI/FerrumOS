@@ -27,6 +27,7 @@ The interrupt machinery behind NVMe and the ISA routes is in
 | Audio | Intel HDA playback | polled by mixer task | `/dev/audio`, `/dev/audioctl` |
 | Input | PS/2 keyboard/mouse | IRQ1/IRQ12 | `crate::input`, evdev |
 | Input | virtio-tablet | polled from PIT | `crate::input`, evdev |
+| GPU | virtio-gpu 1.0 (2D KMS + virgl 3D) | polled control queue | `/dev/dri/card0`, `/dev/dri/renderD128`, EGL/GLES2 |
 | Input | USB HID | polled from PIT | `crate::input`, evdev |
 | Net | e1000/e1000e (8254x, 82574L, I21x) | polled `netd` + optional one-vector MSI-X (e1000e) | `net`, `pci`, RX/TX/link/checksum counters |
 | Net | virtio-net 1.0 modern PCI | polled `netd` | `net`, `pci`, RX/TX/link counters |
@@ -223,6 +224,32 @@ shares the transport and is documented in [NETWORKING](NETWORKING.md).
 Evidence: `kernel/src/virtio.rs`, `kernel/src/virtio_blk.rs`
 (`QUEUE_SIZE = 8`, `BOUNCE_BYTES`, `MAX_RECOVERIES = 2`),
 `tests/virtio/virtio_blk_test.py` (`make test-virtio-blk`).
+
+## virtio-gpu / virgl
+
+`kernel/src/drm.rs` owns a modern virtio-gpu 1.0 PCI function.  The 2D path
+creates resources, attaches one contiguous backing run, transfers and scans
+out through KMS.  When `VIRTIO_GPU_F_VIRGL` is offered the same driver
+negotiates it, downloads the virgl/virgl2 capsets, creates context 1 with the
+selected capset, and exposes the Linux virtgpu render-node UAPI
+(`GETPARAM`, `CONTEXT_INIT`, `RESOURCE_CREATE`, `TRANSFER_*_3D`,
+`EXECBUFFER`, `WAIT`, `GET_CAPS`, GEM/PRIME).  `SUBMIT_3D` carries a host
+fence and the driver waits for the used-ring response before returning.
+
+The control queue is polled; there is no MSI/MSI-X, GPU scheduler, fence fd,
+syncobj execbuffer, blob resource, multiple context, context-preemption or
+direct 3D scanout.  Mesa renders into a pbuffer or GBM window and reads pixels
+back through `TRANSFER_FROM_HOST_3D`.  `make test-virgl` runs the real
+`virtio_gpu_dri.so` EGL/GLES2 path on `-display egl-headless` and skips with an
+explicit reason when the host has no openable DRM render node or virglrenderer
+cannot initialize.  The host renderer on this test machine is QEMU's software
+virglrenderer + Mesa llvmpipe; the guest string starts with `virgl`, which is
+the path assertion (a guest softpipe fallback is rejected).  No physical GPU
+is claimed.
+
+Evidence: `kernel/src/drm.rs`, `kernel/src/sysfs.rs` (libdrm device topology),
+`tests/gpu/virgl_probe.c`, `tests/gpu/virgl_test.py`,
+`tests/gpu/stage_mesa.py`, `docs/GRAPHICS.md`.
 
 ## USB: xHCI, hubs, HID and BOT storage
 
@@ -587,6 +614,7 @@ and tests, not for normal use.
 | `make test-audio-alsa` | `/dev/snd` ALSA UAPI, real libasound client, WAV frequency/volume/mute analysis |
 | `make test-pulse` | native PulseAudio server, real libpulse + in-tree client, WAV volume/mute/resample analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
+| `make test-virgl` | Mesa virgl EGL/GLES2 3D, host renderer string and pixel readback; SKIP without host virgl/EGL |
 
 The NVMe and AHCI standalone host scripts (`tests/nvme/nvme_test.py`,
 `tests/ahci/ahci_test.py`) exist but are not Makefile targets; the gates above
@@ -595,10 +623,12 @@ exercise the same drivers.
 ## Evidence
 
 * `kernel/src/block.rs`, `ata.rs`, `ahci.rs`, `nvme.rs`, `virtio.rs`,
+  `drm.rs`, `sysfs.rs`,
   `virtio_blk.rs`, `usb.rs`, `usb_hid.rs`, `hda.rs`, `audio.rs`, `input.rs`,
   `evdev.rs`, `devfs.rs`, `main.rs`, `pit.rs`, `netdev.rs`, `rtl8139.rs`,
   `e1000.rs`, `virtio_net.rs`, `net.rs`.
 * `tests/fs/`, `tests/virtio/`, `tests/usb/`, `tests/audio/`,
+  `tests/gpu/virgl_probe.c`, `tests/gpu/virgl_test.py`,
   `tests/net/msix_offload_test.py`, `tests/linux/evdev_test.py`,
   `tests/irq/irq_test.py`.
 * `Makefile` targets listed above.

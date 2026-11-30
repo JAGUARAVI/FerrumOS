@@ -153,33 +153,76 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   `pam_end`, `pam_authenticate`, `pam_setcred`, `pam_acct_mgmt`,
   `pam_open_session`, `pam_close_session`, `pam_chauthtok`, items,
   conversation, `pam_get_user`, `pam_get_authtok`, `pam_strerror`,
-  `pam_getenv`/`pam_putenv` and fixed-message `pam_error`/`pam_info`.  Six
-  real native module DSOs (`pam_unix`, `pam_permit`, `pam_deny`,
-  `pam_limits`, `pam_env`, `pam_nologin`) are DT_NEEDED dependencies selected
-  by `/disk/etc/pam.d/<service>` (or `/etc/pam.d`); the parser supports
-  `auth`/`account`/`password`/`session`, `required`/`requisite`/`sufficient`/
-  `optional`, `include` and module arguments.  `pam_unix` uses the same
-  Argon2id shadow database and strict nine-field parser as native
-  `login`/`su`/`passwd`; `pam_nologin` checks the target account, so a root
-  greeter cannot bypass the maintenance lock.  A real dynamically linked C
-  client (`/bin/pamtest`) exercises the API, including a password change.
+  `pam_getenv`/`pam_putenv` and fixed-message `pam_error`/`pam_info`.  The
+  configuration parser accepts `type control module [args]`,
+  `required`/`requisite`/`sufficient`/`optional`, Linux-PAM bracketed controls
+  such as `[success=done new_authtok_reqd=done default=ignore]` (ignore/ok/
+  done/bad/die/reset and numeric jumps), `@include`, `type include` and
+  `type substack` with type filtering, module paths under `/lib`/`/disk/lib`,
+  and reports an unregistered module as `PAM_MODULE_UNKNOWN` instead of
+  skipping it.  Fourteen native module DSOs are DT_NEEDED dependencies:
+  `pam_unix`, `pam_permit`, `pam_deny`, `pam_limits`, `pam_env`,
+  `pam_nologin`, `pam_systemd`, `pam_loginuid`, `pam_securetty`, `pam_motd`,
+  `pam_mail`, `pam_umask`, `pam_faillock` and `pam_pwquality`.  Realistic
+  `/etc/pam.d` stacks are seeded for `login`, `su`, `passwd`, `sshd` and
+  `ferrum-dm`; a `pamtest` service exercises include/substack/bracketed
+  controls against the real modules.  `pam_unix` uses the same Argon2id
+  shadow database and strict nine-field parser as native `login`/`su`/
+  `passwd`, handles account/password expiry and a text `/var/log/lastlog`;
+  `pam_nologin` checks the target account, so a root greeter cannot bypass the
+  maintenance lock.
+  `pam_systemd` creates a real `org.freedesktop.login1` session over the
+  native D-Bus broker and a kernel `SYS_SESSION`, publishes
+  `XDG_SESSION_ID`/`XDG_SESSION_TYPE`/`XDG_SEAT`/`XDG_RUNTIME_DIR`, and
+  releases both at close.  `pam_loginuid` publishes the immutable kernel
+  Principal `audit_id` and appends a kernel audit record; `pam_securetty`
+  restricts root to `/etc/securetty`; `pam_umask` applies a real kernel
+  umask; `pam_faillock` keeps a bounded, persistent failure tally with
+  `deny`/`unlock_time` lockout; and `pam_pwquality` enforces length/class/
+  credit/difok/dictionary policy before any token write.  A real dynamically
+  linked C client (`/bin/pamtest`) exercises the API, including a password
+  change, failed-auth lockout, expired accounts, root-on-TTY policy, session
+  registration visible through `loginctl`, and motd/mail/umask effects.
   There is no `dlopen`: the module set is fixed and loaded by the native
-  dynamic loader, not discovered by name at runtime.
+  dynamic loader, not discovered by name at runtime.  The parser/loader does
+  not implement Linux PAM's `.so`/`pam_sm_*` module ABI, `pam_exec`,
+  SELinux/keyring/`pam_mkhomedir`, `pam_getenvlist` allocation or the
+  variadic `pam_prompt`/conversation `free(3)` contract.
+- **Native D-Bus policy M1** (`dbusd --system|--session`): the broker derives
+  caller uid/gid from `SO_PEERCRED` and supplementary groups from the live
+  `/proc/<pid>/status` `Groups:` line, then applies an ordered `.busconfig`
+  subset (`<policy user=...|group=...>`, `allow`/`deny` for `own`, `send` and
+  `receive`, last match wins). This is not PolicyKit, an LSM or a capability
+  boundary: the serial console and shipped desktop are root, group policy
+  falls back to `/etc/group` if `/proc` is unreadable, include directives and
+  `send_requested_reply`/`receive_requested_reply` are not implemented, and
+  the broker is a single-user M1 service. The notification, settings and
+  network services do their own validation, but the bus policy is the only
+  caller gate.
+
 - **Graphical display manager M1** (`/bin/dm`, `/bin/greeter`,
   `/bin/ferrum-session`, `/bin/dm-auth`): an opt-in boot service
   (`/disk/etc/ferrum/dm.enabled` or the `dm` shell command) starts one
   Wayland compositor, an unprivileged greeter (uid 999) with a typed account
-  field, masked password field, installed-session chooser and error text, and
-  a short-lived PAM session worker.  On success dm creates a kernel session,
-  registers it with `org.freedesktop.login1` (`loginctl` shows it), forks a
-  leader, applies the account uid/gid/groups/Principal, and execs
-  `ferrum-session` as the user; the selected installed session starts a
-  nested compositor and client as uid 1000 (the gate runs Sway 1.9 + GTK3,
-  and the first-party desktop/kiosk use the same launcher).  Session exit
-  releases the logind session and returns to a fresh greeter.  The parent
-  DM compositor still runs as root because devtmpfs DRM nodes are 0644 in
-  this kernel; the greeter and session clients are separate unprivileged
-  clients, but this is not GDM's per-session compositor isolation.
+  field, masked password field, installed-session chooser/list and error
+  text, and a short-lived PAM session worker.  dm independently re-parses
+  and re-validates the selected descriptor (including `TryExec`) before PAM.
+  On success dm creates a kernel session, registers it with
+  `org.freedesktop.login1` (`loginctl` shows it), forks a leader, applies the
+  account uid/gid/groups/Principal, and execs `ferrum-session` as the user;
+  the selected installed session starts a nested compositor and client as
+  uid 1000 (the gates run Sway 1.9 and Hyprland 0.42 + GTK3, and the
+  first-party desktop/kiosk use the same launcher).  Session exit — including
+  a client fault — releases the logind session and returns to a fresh
+  greeter; dm also asks the shared parent compositor to drop the session's
+  Wayland clients and repaint, so a Linux-ABI thread that outlives the
+  session leader cannot leave a stale nested surface over the greeter.
+  The greeter's Power off/Reboot controls are forwarded by root dm
+  to logind `PowerOff`/`Reboot` (`--allow-power`); the unprivileged greeter
+  never opens the D-Bus socket itself.  The parent DM compositor still runs
+  as root because devtmpfs DRM nodes are 0644 in this kernel; the greeter
+  and session clients are separate unprivileged clients, but this is not
+  GDM's per-session compositor isolation.
   `pam_limits` parses `limits.conf` and publishes `PAM_LIMITS_*` in the PAM
   environment; the native ABI has no `setrlimit`, so it reports
   `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.  The greeter has
@@ -191,8 +234,15 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
 - No `dlopen`, arbitrary `.so` module discovery, `pam_exec`, Linux PAM
   binary/module compatibility, `pam_getenvlist` allocation, variadic
   `pam_prompt`, PAM conversation-response `free(3)` contract, or
-  `/etc/pam.d` SELinux/`pam_systemd` modules.  A PAM conversation function
-  must keep response storage alive until `pam_end`.
+  `/etc/pam.d` SELinux/keyring modules.  `pam_systemd` is a native
+  logind/kernel-session implementation, not systemd's setuid helper: it needs
+  a privileged caller for `CreateSession`/`SYS_SESSION` and uses
+  `/tmp/run-user-<uid>` because this image has no `/run` tmpfs.  The kernel
+  login identity is immutable, so `pam_loginuid` publishes/audits it rather
+  than writing a Linux `/proc/self/loginuid`.  `pam_faillock` uses a bounded
+  FerrumOS text record, not the Linux tally binary format.  `pam_pwquality`
+  is not libcrack/libpwquality.  A PAM conversation function must keep
+  response storage alive until `pam_end`.
 - No LSM (SELinux/AppArmor/TCC), user namespaces, file capabilities,
   `security.capability` exec, TPM/keychain, quotas, audit netlink or
   tamper-proof audit.  The audit ring/log is bounded kernel and userland
@@ -284,7 +334,7 @@ Evidence: `tests/security/build_checks.py` (host-only), `make verify`.
 | Area | Gap |
 |---|---|
 | Isolation | No KPTI, no native ASLR/KASLR, no stack canaries, kernel identity map RWX in the kernel's own PML4; Linux ASLR M1 is bounded |
-| Memory | No swap/reclaim-to-disk; no per-process memory quotas or OOM-kill policy; some bounded IPC/driver allocations are infallible |
+| Memory | No swap partition; bounded FFS2-file swap/reclaim; no per-process memory quotas or OOM-kill policy; some bounded IPC/driver allocations are infallible |
 | Privilege | No file capabilities, user namespaces, securebits, LSM/audit, immutable flags or login/PAM |
 | Filesystems | No quotas, fsck repair, encrypted volumes, verified snapshots or full ACL matrix |
 | Devices | No IOMMU; USB/AHCI/NVMe hardening beyond descriptor/BAR bounds is incomplete |

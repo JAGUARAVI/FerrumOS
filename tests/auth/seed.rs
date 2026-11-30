@@ -9,12 +9,13 @@
 //            build/auth-seed --out build/auth-etc
 //
 // Output:
-//   etc/passwd   0644 root:root
+//   etc/passwd   0644 root:root (root, ferrum, expired, pwexpired)
 //   etc/group    0644 root:root
 //   etc/shadow   0600 root:root (Argon2id v19, m=31 MiB, t=3, p=1)
 //   etc/hostname 0644 root:root
-//   etc/pam.d/{login,su,passwd,ferrum-dm,pamtest,...} 0644
-//   etc/security/limits.conf, etc/environment 0644
+//   etc/pam.d/{login,su,passwd,sshd,ferrum-dm,pamtest,...} 0644
+//   etc/security/{limits.conf,securetty}, etc/{environment,login.defs,motd}
+//   var/mail/ferrum 0664, var/log/lastlog 0644
 
 #[path = "../../user/auth/mod.rs"]
 mod auth;
@@ -30,8 +31,10 @@ const PASSWORD: &[u8] = b"ferrum";
 const LAST_CHANGE: u32 = 20_000; // fixed fixture date; max=99999 has no expiry
 
 const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
-ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n";
-const GROUP: &str = "root:x:0:\nferrum:x:1000:\n";
+ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n\
+expired:x:1001:1001:Expired test account:/home/expired:/bin/sh\n\
+pwexpired:x:1002:1002:Password-expired test account:/home/pwexpired:/bin/sh\n";
+const GROUP: &str = "root:x:0:\nferrum:x:1000:\nexpired:x:1001:\npwexpired:x:1002:\n";
 const HOSTNAME: &str = "ferrum\n";
 
 struct Hash {
@@ -91,10 +94,17 @@ fn main() {
     }
     let root = make_hash(b"ferrum-root-salt");
     let user = make_hash(b"ferrum-user-salt");
+    let expired = make_hash(b"ferrum-expired-salt");
+    let pwexpired = make_hash(b"ferrum-pwexpired-salt");
     let shadow = format!(
-        "root:{}:{LAST_CHANGE}:0:99999:7:::\nferrum:{}:{LAST_CHANGE}:0:99999:7:::\n",
+        "root:{}:{LAST_CHANGE}:0:99999:7:::\n\
+ferrum:{}:{LAST_CHANGE}:0:99999:7:::\n\
+expired:{}:{LAST_CHANGE}:0:99999:7::20005:\n\
+pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
         std::str::from_utf8(&root.text[..root.len]).unwrap(),
         std::str::from_utf8(&user.text[..user.len]).unwrap(),
+        std::str::from_utf8(&expired.text[..expired.len]).unwrap(),
+        std::str::from_utf8(&pwexpired.text[..pwexpired.len]).unwrap(),
     );
     let files: [(&str, &[u8], u32); 3] = [
         ("passwd", PASSWD.as_bytes(), 0o644),
@@ -108,19 +118,34 @@ fn main() {
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 8] = [
-        ("login", include_str!("pam.d/login")),
-        ("su", include_str!("pam.d/su")),
-        ("passwd", include_str!("pam.d/passwd")),
+    let pam: [(&str, &str); 14] = [
+        ("login", include_str!("../pam/pam.d/login")),
+        ("su", include_str!("../pam/pam.d/su")),
+        ("passwd", include_str!("../pam/pam.d/passwd")),
+        ("sshd", include_str!("../pam/pam.d/sshd")),
         ("ferrum-dm", include_str!("../pam/pam.d/ferrum-dm")),
         ("pamtest", include_str!("../pam/pam.d/pamtest")),
+        ("ferrum-auth", include_str!("../pam/pam.d/ferrum-auth")),
+        ("ferrum-account", include_str!("../pam/pam.d/ferrum-account")),
+        ("ferrum-password", include_str!("../pam/pam.d/ferrum-password")),
+        ("pamlock", include_str!("../pam/pam.d/pamlock")),
+        ("pamtty", include_str!("../pam/pam.d/pamtty")),
+        ("pambad", include_str!("../pam/pam.d/pambad")),
         ("pamdeny", include_str!("../pam/pam.d/pamdeny")),
         ("pampermit", include_str!("../pam/pam.d/pampermit")),
-        ("pamnologin", include_str!("../pam/pam.d/pamnologin")),
     ];
+    // pamnologin is kept separate because the list above is at its bound.
+    let pamnologin = include_str!("../pam/pam.d/pamnologin");
     for (name, data) in pam {
         let p = etc.join("pam.d").join(name);
         if let Err(e) = write_mode(&p, data.as_bytes(), 0o644) {
+            eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+    {
+        let p = etc.join("pam.d").join("pamnologin");
+        if let Err(e) = write_mode(&p, pamnologin.as_bytes(), 0o644) {
             eprintln!("auth-seed: {}: {e}", p.display());
             process::exit(1);
         }
@@ -132,7 +157,10 @@ fn main() {
     }
     for (path, data) in [
         (security.join("limits.conf"), include_str!("../pam/limits.conf")),
+        (security.join("securetty"), include_str!("../pam/securetty")),
+        (etc.join("login.defs"), include_str!("../pam/login.defs")),
         (etc.join("environment"), include_str!("../pam/environment")),
+        (etc.join("motd"), include_str!("../pam/motd")),
     ] {
         if let Err(e) = write_mode(&path, data.as_bytes(), 0o644) {
             eprintln!("auth-seed: {}: {e}", path.display());
@@ -143,6 +171,22 @@ fn main() {
     if let Err(e) = write_mode(&p, HOSTNAME.as_bytes(), 0o644) {
         eprintln!("auth-seed: {}: {e}", p.display());
         process::exit(1);
+    }
+    let var = out.join("var");
+    for (dir, path, data, mode) in [
+        ("mail", "mail/ferrum", include_str!("../pam/mail-ferrum"), 0o664),
+        ("log", "log/lastlog", include_str!("../pam/lastlog"), 0o644),
+    ] {
+        let d = var.join(dir);
+        if let Err(e) = fs::create_dir_all(&d) {
+            eprintln!("auth-seed: {}: {e}", d.display());
+            process::exit(1);
+        }
+        let p = var.join(path);
+        if let Err(e) = write_mode(&p, data.as_bytes(), mode) {
+            eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
     }
     println!(
         "auth-seed: {} (shadow {} bytes, argon2id m={} t={} p={}, test password documented)",

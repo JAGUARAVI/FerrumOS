@@ -433,6 +433,8 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | In-tree native browser | initrd | **Base** (the shipping `/bin/browser`), not a package |
 | Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package. about:blank runs content sandbox level 3 (seccomp-bpf/broker; live `Seccomp: 2`/`NoNewPrivs: 1`); local-page stage is an explicit single-process render fallback |
+| Linux-ABI compositor sessions: Sway 1.9/wlroots, Hyprland 0.42/Aquamarine + Mesa softpipe, GTK3 session client, `.desktop` descriptors | `tests/desktop/de_packages.py --hyprland` local repo; guest installs for the DE gates | **Optional**; `ferrum-session`, `ferrum-de-runtime-*`, `ferrum-gtk-session`, `ferrum-sway`, `ferrum-hyprland`, `ferrum-hyprland-runtime-*` |
+| Mesa softpipe `libgallium`/drivers | `build/mesa-host`, staged into the DE test image | **Test image only**; v1 caps one entry at 8 MiB and a payload at 32 MiB, and libgallium is 42 MiB. No `.fpkg` install claim for Mesa |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
 | Editor / basic file tools | **Base** | `/bin/edit` (nano-compatible TUI) plus `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`, `which` and `less`; `make test-userland` drives them through real PTYs on BIOS+UEFI |
@@ -453,15 +455,15 @@ Consequences:
 
 ## 6. Alpha release asset manifest
 
-**Current identity is `0.1.2`, and it is not spelled out by hand anywhere.**
+**Current identity is `0.1.3`, and it is not spelled out by hand anywhere.**
 `tools/alpha_release.py` owns `RELEASE_VERSION` and derives `RELEASE_TAG`,
 `RELEASE_TITLE`, `RELEASE_BASE` and `RELEASE_PREFIX` from it, and every asset
 filename, `.fpkg` manifest version, repo `--base` and default `--tag`/`--title`
-reads those constants.  The `0.1.2` asset names are therefore
-`ferrum-0.1.2-bios.img.xz`, `ferrum-0.1.2-uefi.img.xz`,
-`ferrum-0.1.2-test-desktop-firefox.img.xz`, `ferrum-0.1.2-packages.tar.xz`,
-`ferrum-0.1.2-toolchain.tar.xz`, `ferrum-0.1.2-sdk.tar.xz` and
-`ferrum-0.1.2-host-tools.tar.xz`; there is no `-alpha.N` infix.
+reads those constants.  The `0.1.3` asset names are therefore
+`ferrum-0.1.3-bios.img.xz`, `ferrum-0.1.3-uefi.img.xz`,
+`ferrum-0.1.3-test-desktop-firefox.img.xz`, `ferrum-0.1.3-packages.tar.xz`,
+`ferrum-0.1.3-toolchain.tar.xz`, `ferrum-0.1.3-sdk.tar.xz` and
+`ferrum-0.1.3-host-tools.tar.xz`; there is no `-alpha.N` infix.
 
 Everything in §6.1 and §6.2 below that names a **version in a command** has been
 updated to the current identity.  The measured-size table in §6.2 and the
@@ -502,7 +504,7 @@ limit.
 ### Published `v0.1.2` (2026-11-28, `be11eac1`)
 
 The GitHub pre-release is
-https://github.com/JAGUARAVI/my-own-os/releases/tag/v0.1.2.  `gh release
+https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.2.  `gh release
 download` plus `sha256sum -c` verified 9/9 listed hash entries (the tenth
 asset is `SHA256SUMS` itself).  Measured sizes and hashes:
 

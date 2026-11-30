@@ -1,0 +1,391 @@
+FerrumOS QEMU test transcript
+image    : /tmp/opencode/opt-p2/bench-run/disk.img
+mode     : bios
+qemu     : qemu-system-x86_64
+memory   : 1024 MiB
+cases    : /tmp/opencode/opt-p2/bench-run/cases2 (33 entries)
+prompt   : (?m)^ferrum:.*[#$>] ?$
+
+### boot output
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fedf000 type=1
+  e820 base=0x003ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true
+  paging: low identity map 0..8 GiB, pml4=0x1cbc000
+frame: dense DB 262111 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 942 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 942 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 18.258 GHz
+  usb: no xHCI controller
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 143 nodes, /tmp writable
+  initrd: 10813008 bytes from 3594920 embedded (LZ4, crc32c 0x74d2e5e4)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: e1000e at PCI 00:02.0 mac 52:54:00:12:34:56 link up
+  net: eth0 e1000e mac 52:54:00:12:34:56 link up
+  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net, eth0)
+  net: ipv6 link-local=fe80::5054:ff:fe12:3456 router=fe80::2 global=fec0::5054:ff:fe12:3456 slaac=yes
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebd5000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 1048576 sectors x 512 B (512 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (384 MiB, 94404 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 1893 ms
+
+
+  net: settings net.mode=dhcp (defaults) - bounded boot DHCP
+  net: boot DHCP (bounded 3000 ms)
+  net: boot DHCP-OK ip 10.0.2.15
+  net: boot DHCP gw 10.0.2.2
+  net: boot DHCP dns 10.0.2.3
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+
+### [1/33] waitmode pty waitq -> PASS
+waitmode pty waitq
+waitmode: pty=waitq unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [2/33] linux /disk/bin/ipcbench ptylat 300 -> PASS
+linux /disk/bin/ipcbench ptylat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffec252d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=pty n=300 median_us=27 min_us=15 max_us=22270 p90_us=74 median_cyc=497552 tsc_per_us=18300.013
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [3/33] linux /disk/bin/ipcbench ptymulti 100 -> PASS
+linux /disk/bin/ipcbench ptymulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffeab4ad20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=100 median_us=101 min_us=87 max_us=21937 p90_us=395 cpu_us=48000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [4/33] linux /disk/bin/ipcbench ptythr 4194304 -> PASS
+ferrum:/# linux /disk/bin/ipcbench ptythr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffdcd31d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=pty bytes=4194304 us=281000 mb_s=14.235 cpu_us=55000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [5/33] waitmode pty legacy -> PASS
+waitmode pty legacy
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [6/33] linux /disk/bin/ipcbench ptylat 300 -> PASS
+linux /disk/bin/ipcbench ptylat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff94d7d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=pty n=300 median_us=30 min_us=17 max_us=19438 p90_us=170 median_cyc=481644 tsc_per_us=16154.892
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [7/33] linux /disk/bin/ipcbench ptymulti 100 -> PASS
+linux /disk/bin/ipcbench ptymulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff8cb7d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=100 median_us=85 min_us=50 max_us=6952 p90_us=384 cpu_us=28000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [8/33] linux /disk/bin/ipcbench ptythr 4194304 -> PASS
+linux /disk/bin/ipcbench ptythr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffffe83fd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=pty bytes=4194304 us=1159000 mb_s=3.451 cpu_us=58000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [9/33] waitmode unix waitq -> PASS
+waitmode unix waitq
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [10/33] linux /disk/bin/ipcbench unixlat 300 -> PASS
+linux /disk/bin/ipcbench unixlat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffc602ad20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=unix n=300 median_us=26 min_us=14 max_us=6574 p90_us=108 median_cyc=472494 tsc_per_us=18519.306
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [11/33] linux /disk/bin/ipcbench unixmulti 100 -> PASS
+linux /disk/bin/ipcbench unixmulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffe739bd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=100 median_us=96 min_us=47 max_us=7936 p90_us=680 cpu_us=49000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [12/33] linux /disk/bin/ipcbench unixthr 4194304 -> PASS
+linux /disk/bin/ipcbench unixthr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffc470bd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=unix bytes=4194304 us=98000 mb_s=40.816 cpu_us=40000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [13/33] waitmode unix legacy -> PASS
+waitmode unix legacy
+waitmode: pty=legacy unix=legacy blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [14/33] linux /disk/bin/ipcbench unixlat 300 -> PASS
+ferrum:/# linux /disk/bin/ipcbench unixlat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff0087d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=unix n=300 median_us=23 min_us=18 max_us=17015 p90_us=30 median_cyc=435220 tsc_per_us=18719.540
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [15/33] linux /disk/bin/ipcbench unixmulti 100 -> PASS
+linux /disk/bin/ipcbench unixmulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffd72c4d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=100 median_us=117 min_us=55 max_us=16910 p90_us=841 cpu_us=77000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [16/33] linux /disk/bin/ipcbench unixthr 4194304 -> PASS
+linux /disk/bin/ipcbench unixthr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffdb2c8d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=unix bytes=4194304 us=99000 mb_s=40.404 cpu_us=27000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [17/33] waitmode unix legacy -> PASS
+waitmode unix legacy
+waitmode: pty=legacy unix=legacy blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [18/33] linux /disk/bin/ipcbench unixlat 300 -> PASS
+linux /disk/bin/ipcbench unixlat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffffefa1d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=unix n=300 median_us=29 min_us=15 max_us=8386 p90_us=264 median_cyc=478940 tsc_per_us=16479.086
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [19/33] linux /disk/bin/ipcbench unixmulti 100 -> PASS
+linux /disk/bin/ipcbench unixmulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffe68efd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=100 median_us=132 min_us=48 max_us=8186 p90_us=982 cpu_us=77000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [20/33] linux /disk/bin/ipcbench unixthr 4194304 -> PASS
+linux /disk/bin/ipcbench unixthr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffd3d1cd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=unix bytes=4194304 us=112000 mb_s=35.714 cpu_us=31000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [21/33] waitmode unix waitq -> PASS
+waitmode unix waitq
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [22/33] linux /disk/bin/ipcbench unixlat 300 -> PASS
+linux /disk/bin/ipcbench unixlat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffc0a88d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=unix n=300 median_us=27 min_us=14 max_us=17413 p90_us=405 median_cyc=487832 tsc_per_us=17806.375
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [23/33] linux /disk/bin/ipcbench unixmulti 100 -> PASS
+linux /disk/bin/ipcbench unixmulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffefc8dd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=unix n=100 median_us=91 min_us=47 max_us=7187 p90_us=143 cpu_us=53000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [24/33] linux /disk/bin/ipcbench unixthr 4194304 -> PASS
+linux /disk/bin/ipcbench unixthr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff2c28d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=unix bytes=4194304 us=185000 mb_s=21.622 cpu_us=57000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [25/33] waitmode pty legacy -> PASS
+waitmode pty legacy
+waitmode: pty=legacy unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [26/33] linux /disk/bin/ipcbench ptylat 300 -> PASS
+linux /disk/bin/ipcbench ptylat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffd4283d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=pty n=300 median_us=27 min_us=16 max_us=21857 p90_us=34 median_cyc=478730 tsc_per_us=17873.102
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [27/33] linux /disk/bin/ipcbench ptymulti 100 -> PASS
+linux /disk/bin/ipcbench ptymulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffeb573d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=100 median_us=145 min_us=60 max_us=6772 p90_us=1071 cpu_us=88000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [28/33] linux /disk/bin/ipcbench ptythr 4194304 -> PASS
+linux /disk/bin/ipcbench ptythr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7ffff41dbd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=pty bytes=4194304 us=1337000 mb_s=2.992 cpu_us=90000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [29/33] waitmode pty waitq -> PASS
+ferrum:/# waitmode pty waitq
+waitmode: pty=waitq unix=waitq blocked pty=0m/0s/0w unix=0r/0w/0a
+ferrum:/# 
+
+### [30/33] linux /disk/bin/ipcbench ptylat 300 -> PASS
+linux /disk/bin/ipcbench ptylat 300
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffded1bd20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT lat kind=pty n=300 median_us=25 min_us=14 max_us=6424 p90_us=33 median_cyc=506794 tsc_per_us=20366.554
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [31/33] linux /disk/bin/ipcbench ptymulti 100 -> PASS
+linux /disk/bin/ipcbench ptymulti 100
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffe31ded20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT multi kind=pty n=100 median_us=107 min_us=52 max_us=18776 p90_us=1119 cpu_us=48000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [32/33] linux /disk/bin/ipcbench ptythr 4194304 -> PASS
+linux /disk/bin/ipcbench ptythr 4194304
+linux: build_stack enter argc=3 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffe8889d20
+linux: pid 3 started (/disk/bin/ipcbench)
+IPCWAIT thr kind=pty bytes=4194304 us=351000 mb_s=11.396 cpu_us=81000
+linux: pid 3 exited (0)
+ferrum:/# 
+
+### [33/33] shutdown -> PASS (console closed (guest exited))
+shutdown
+powering off...
+
+
+### post-run screenshot skipped: QEMU already exited
+
+============================================================
+FerrumOS QEMU test summary
+============================================================
+  PASS line   1  waitmode pty waitq
+  PASS line   2  linux /disk/bin/ipcbench ptylat 300
+  PASS line   3  linux /disk/bin/ipcbench ptymulti 100
+  PASS line   4  linux /disk/bin/ipcbench ptythr 4194304
+  PASS line   5  waitmode pty legacy
+  PASS line   6  linux /disk/bin/ipcbench ptylat 300
+  PASS line   7  linux /disk/bin/ipcbench ptymulti 100
+  PASS line   8  linux /disk/bin/ipcbench ptythr 4194304
+  PASS line   9  waitmode unix waitq
+  PASS line  10  linux /disk/bin/ipcbench unixlat 300
+  PASS line  11  linux /disk/bin/ipcbench unixmulti 100
+  PASS line  12  linux /disk/bin/ipcbench unixthr 4194304
+  PASS line  13  waitmode unix legacy
+  PASS line  14  linux /disk/bin/ipcbench unixlat 300
+  PASS line  15  linux /disk/bin/ipcbench unixmulti 100
+  PASS line  16  linux /disk/bin/ipcbench unixthr 4194304
+  PASS line  17  waitmode unix legacy
+  PASS line  18  linux /disk/bin/ipcbench unixlat 300
+  PASS line  19  linux /disk/bin/ipcbench unixmulti 100
+  PASS line  20  linux /disk/bin/ipcbench unixthr 4194304
+  PASS line  21  waitmode unix waitq
+  PASS line  22  linux /disk/bin/ipcbench unixlat 300
+  PASS line  23  linux /disk/bin/ipcbench unixmulti 100
+  PASS line  24  linux /disk/bin/ipcbench unixthr 4194304
+  PASS line  25  waitmode pty legacy
+  PASS line  26  linux /disk/bin/ipcbench ptylat 300
+  PASS line  27  linux /disk/bin/ipcbench ptymulti 100
+  PASS line  28  linux /disk/bin/ipcbench ptythr 4194304
+  PASS line  29  waitmode pty waitq
+  PASS line  30  linux /disk/bin/ipcbench ptylat 300
+  PASS line  31  linux /disk/bin/ipcbench ptymulti 100
+  PASS line  32  linux /disk/bin/ipcbench ptythr 4194304
+  PASS line  33  shutdown
+         note: console closed (guest exited)
+------------------------------------------------------------
+  33 passed, 0 failed, 0 skipped
+  log: /tmp/opencode/opt-p2/bench-run/serial2.log
+  RESULT: PASS
+============================================================
+
+### qemu stderr
+qemu-system-x86_64: -serial unix:/tmp/opencode/opt-p2/ferrum-qemu-ift9a2uj/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/opencode/opt-p2/ferrum-qemu-ift9a2uj/serial.sock,server=on

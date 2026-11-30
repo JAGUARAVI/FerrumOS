@@ -5,40 +5,40 @@
  * because the number is `sys_ni_syscall` in the upstream table or because the
  * feature is compiled out in the configuration this kernel mirrors:
  *
- *   uselib/sysfs/_sysctl/create_module/get_kernel_syms/query_module/
+ *   uselib/_sysctl/create_module/get_kernel_syms/query_module/
  *   nfsservctl/getpmsg/putpmsg/afs_syscall/tuxcall/security/
  *   set_thread_area/get_thread_area/epoll_ctl_old/epoll_wait_old/vserver
  *       - upstream x86_64 has no implementation for these numbers.
- *   swapon/swapoff
- *       - CONFIG_SWAP=n model: no swap subsystem.
- *   init_module/finit_module/delete_module
- *       - CONFIG_MODULES=n model: no module loader.
- *   kexec_load/kexec_file_load
- *       - CONFIG_KEXEC=n model: no kexec image loader.
- *   lookup_dcookie
- *       - CONFIG_OPROFILE=n model: no dcookie registry.
- *   uretprobe
- *       - CONFIG_UPROBES=n model: no user return probes.
+ *   swapon/swapoff are live now; their error paths are covered by the swap
+ *   gate.
+ *   (init_module/finit_module/delete_module are live; `make test-modules`
+ *    loads and unloads a real ET_REL object.  create_module/get_kernel_syms/
+ *    query_module remain sys_ni_syscall on Linux and stay ENOSYS here.)
+ *   (kexec_load/kexec_file_load and lookup_dcookie are live; covered by
+ *    tests/linux/kexec_probe.c.)
  *   fsopen/fsconfig/fsmount
- *       - no filesystem-context/superblock constructor; mounting is
- *         block-volume based (documented in docs/LINUX_ABI.md).
+ *       - now live: bounded fs_context handles, CREATE validation and
+ *         fsmount of a real block filesystem are covered by
+ *         tests/linux/syscall_next_probe.c.
  *   fanotify_init/fanotify_mark
- *       - CONFIG_FANOTIFY=n model: no fanotify group or mark table.
+ *       - now live: notification-class groups, inode/mount marks and the
+ *         event queue are covered by tests/linux/fanotify_probe.c.
+ *   uretprobe/uprobe
+ *       - CONFIG_UPROBES=n model: numbers 335/336 are unassigned in the
+ *         6.1-era table this kernel reports; with uprobes enabled Linux only
+ *         accepts them from a kernel-installed trampoline.
  *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
  *       - calls with a live arm that classifies the absent facility
  *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
  *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
- *   mseal
- *       - explicit gap: the VMA table has no seal state, so the call is
- *         refused rather than accepted as a no-op.  Linux 6.10+ implements
- *         it, so this is a FerrumOS gap, not a config-out model.
- *   map_shadow_stack
- *       - EOPNOTSUPP, the same answer Linux gives on a CPU without CET user
- *         shadow stacks.
- *   uprobe, open_tree_attr, file_getattr, file_setattr, listns,
- *   rseq_slice_yield, fchroot
- *       - numbers added in Linux 6.11-7.3 with no FerrumOS implementation.
- *         ENOSYS is a real gap, recorded in docs/LINUX_ABI.md §12/§13.
+ *
+ * Live calls that used to be in this probe are covered elsewhere:
+ *   sysfs(2)             - tests/linux/kexec_probe.c (real fs-type list)
+ *   lookup_dcookie(2)    - tests/linux/kexec_probe.c (bounded registry)
+ *   kexec_load/file_load - tests/linux/kexec_probe.c (real handover)
+ *   mseal                - syscall_next_probe.c (real per-VMA seal)
+ *   map_shadow_stack     - EOPNOTSUPP on a CPU without CET user shadow stacks.
+ *   fsopen/fsconfig/fsmount - syscall_next_probe.c (bounded fs_context).
  *
  * The point is that the kernel must not return EINVAL or silently succeed for
  * these; glibc and runtimes distinguish "this kernel never implements it"
@@ -53,7 +53,6 @@
 #include <unistd.h>
 
 #define SYS_uselib 134
-#define SYS_sysfs 139
 #define SYS__sysctl 156
 #define SYS_swapon 167
 #define SYS_swapoff 168
@@ -70,19 +69,13 @@
 #define SYS_security 185
 #define SYS_set_thread_area 205
 #define SYS_get_thread_area 211
-#define SYS_lookup_dcookie 212
 #define SYS_epoll_ctl_old 214
 #define SYS_epoll_wait_old 215
 #define SYS_vserver 236
-#define SYS_kexec_load 246
-#define SYS_fanotify_init 300
-#define SYS_fanotify_mark 301
+/* kexec_load/file_load, sysfs, lookup_dcookie and fanotify are live now;
+   their probes are tests/linux/kexec_probe.c and fanotify_probe.c. */
 #define SYS_finit_module 313
-#define SYS_kexec_file_load 320
 #define SYS_uretprobe 335
-#define SYS_fsopen 430
-#define SYS_fsconfig 431
-#define SYS_fsmount 432
 #define SYS_perf_event_open 298
 #define SYS_bpf 321
 #define SYS_userfaultfd 323
@@ -97,14 +90,7 @@
 #define SYS_lsm_get_self_attr 459
 #define SYS_lsm_set_self_attr 460
 #define SYS_lsm_list_modules 461
-#define SYS_mseal 462
 #define SYS_uprobe 336
-#define SYS_open_tree_attr 467
-#define SYS_file_getattr 468
-#define SYS_file_setattr 469
-#define SYS_listns 470
-#define SYS_rseq_slice_yield 471
-#define SYS_fchroot 472
 
 static int failures;
 
@@ -129,7 +115,6 @@ int main(void) {
 
     /* Upstream x86_64 sys_ni_syscall numbers. */
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
-    expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
@@ -147,23 +132,11 @@ int main(void) {
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
 
     /* Compiled-out subsystems, matching the documented Linux config model. */
-    expect_enosys("swapon", SYS_swapon, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
-    expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
-    expect_enosys("lookup_dcookie", SYS_lookup_dcookie, 0, 0, 0, 0, 0, 0);
+    expect_errno("swapon", SYS_swapon, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
+    expect_errno("swapoff", SYS_swapoff, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
     expect_enosys("uretprobe", SYS_uretprobe, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fanotify_init", SYS_fanotify_init, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fanotify_mark", SYS_fanotify_mark, -1, 0, 0, 0, 0, 0);
-
-    /* No filesystem-context constructor: the new mount API's context half is
-       absent even though open_tree/fspick/mount_setattr are live. */
-    expect_enosys("fsopen", SYS_fsopen, (long)"ext4", 0, 0, 0, 0, 0);
-    expect_enosys("fsconfig", SYS_fsconfig, -1, 0, 0, 0, 0, 0);
-    expect_enosys("fsmount", SYS_fsmount, -1, 0, 0, 0, 0, 0);
 
     /* Calls with a live arm that classifies an absent facility.  These are
        not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would
@@ -184,26 +157,13 @@ int main(void) {
     expect_enosys("lsm_get_self_attr", SYS_lsm_get_self_attr, 0, 0, 0, 0, 0, 0);
     expect_enosys("lsm_set_self_attr", SYS_lsm_set_self_attr, 0, 0, 0, 0, 0, 0);
     expect_enosys("lsm_list_modules", SYS_lsm_list_modules, 0, 0, 0, 0, 0, 0);
-    /* No VMA seal state: mseal is called out as an explicit gap rather than
-       being wired to a no-op. */
-    expect_enosys("mseal", SYS_mseal, 0, 4096, 0, 0, 0, 0);
     /* CET user shadow stacks are absent; Linux returns EOPNOTSUPP when the
        CPU has no USER_SHSTK, which is also this kernel's answer. */
     expect_errno("map_shadow_stack", SYS_map_shadow_stack, EOPNOTSUPP, 0, 4096,
                  0, 0, 0, 0);
 
-    /* Linux 6.11-7.3 additions with no FerrumOS implementation.  These are
-       real gaps, not config-out models (uprobe matches CONFIG_UPROBES=n):
-       open_tree_attr, file_getattr/file_setattr, listns, rseq_slice_yield and
-       fchroot all have kernels in the 6.x/7.x line.  ENOSYS keeps feature
-       probes honest. */
+    /* uprobe matches CONFIG_UPROBES=n: no user-probe infrastructure. */
     expect_enosys("uprobe", SYS_uprobe, 0, 0, 0, 0, 0, 0);
-    expect_enosys("open_tree_attr", SYS_open_tree_attr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("file_getattr", SYS_file_getattr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("file_setattr", SYS_file_setattr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("listns", SYS_listns, 0, 0, 0, 0, 0, 0);
-    expect_enosys("rseq_slice_yield", SYS_rseq_slice_yield, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fchroot", SYS_fchroot, 0, 0, 0, 0, 0, 0);
 
     if (failures) {
         printf("ENOSYS-FAILED failures=%d\n", failures);

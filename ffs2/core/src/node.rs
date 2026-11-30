@@ -23,7 +23,7 @@
 use core::cmp::Ordering;
 
 use crate::block::{Block, BLOCK_SIZE};
-use crate::crc::crc32c_seeded;
+use crate::crc::{crc32c_seeded, crc32c_seeded_zeroed};
 use crate::error::{Error, Result};
 use crate::key::{
     cmp_keys, key_len, validate_key, MAX_KEY_LEN, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
@@ -112,9 +112,12 @@ impl<'a> NodeView<'a> {
     /// codec entry point; real volumes call [`NodeView::parse_seeded`].
     pub fn parse(buf: &'a Block, expected_tree: u8) -> Result<NodeView<'a>> {
         let stored = get_u32(buf, NODE_CHECKSUM_OFFSET);
-        let mut tmp = *buf;
-        tmp[NODE_CHECKSUM_OFFSET..NODE_CHECKSUM_OFFSET + 4].fill(0);
-        let computed = crc32c_seeded(0xFFFF_FFFF, &tmp);
+        let computed = crc32c_seeded_zeroed(
+            0xFFFF_FFFF,
+            buf,
+            NODE_CHECKSUM_OFFSET,
+            4,
+        );
         if stored != computed {
             return Err(Error::BadCrc {
                 what: "B-tree node",
@@ -128,9 +131,7 @@ impl<'a> NodeView<'a> {
     /// Parse with the volume checksum seed used by real images.
     pub fn parse_seeded(buf: &'a Block, expected_tree: u8, seed: u32) -> Result<NodeView<'a>> {
         let stored = get_u32(buf, NODE_CHECKSUM_OFFSET);
-        let mut tmp = *buf;
-        tmp[NODE_CHECKSUM_OFFSET..NODE_CHECKSUM_OFFSET + 4].fill(0);
-        let computed = crc32c_seeded(seed, &tmp);
+        let computed = crc32c_seeded_zeroed(seed, buf, NODE_CHECKSUM_OFFSET, 4);
         if stored != computed {
             return Err(Error::BadCrc {
                 what: "B-tree node",

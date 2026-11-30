@@ -30,7 +30,7 @@ At the tree used for this consolidation:
   logout-to-greeter) are live (`make test-pam`, `make test-dm`,
   `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
   LSM, userns or multi-tenant security parity.
-- Linux ABI matrix: 379 table entries, 338 live, 41 `ENOSYS`, 277 with a
+- Linux ABI matrix: 386 table entries, 368 live, 18 `ENOSYS`, 286 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
 - FFS2 is the `/disk` filesystem: 384 MiB partition in a 512 MiB image,
@@ -70,14 +70,14 @@ The status is the measured state, not a completion claim.
 
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | **PASS** (`make test-x11`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes; lane merged |
+| X11 | `x11-full` | **PASS** (`make test-x11`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout |
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
-| GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path |
-| D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind |
-| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK/logout |
-| /proc, /sys, 47 ENOSYS | `abi47` | **merged `012900c4`**: 386-entry Linux table, 348 dispatched, 38 documented no-dispatch ENOSYS (`sys_ni_syscall`/config-out/new gaps) plus 14 handler-level ENOSYS; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI, DRM/X11 probes PASS |
-| GCC/LLVM, Python, Node | `toolchain-full` | **PASS** on the merged fix: raw whole-disk `ahci1:0` write + `TOOLCHAIN: PASS` (C, C++17, LLVM IR, Python, Node, Rust) on the fixed kernel; `make test-toolchain` |
-| Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+red/yellow/white pixels on QEMU/KVM; the DE DM chooser path is still a blocker; real Hyprland/GNOME installability and the SDDM-class login-manager lane are active |
+| GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path; **virtio-gpu virgl 3D UAPI is merged** (`make test-virgl`: `VIRGL-PROBE-PASS`, Mesa `virgl` renderer, five exact host readbacks, advancing submit counter; `test-egl` green on the same kernel, host virglrenderer + llvmpipe) |
+| D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind. **PASS** (`make test-dbus-services`): system+session buses, `.busconfig` user/group policy, GDBus auto-start/fd pass, network/settings services |
+| libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm` on `2b8ff86c`/`make test-dm-x11` on `717b3d89`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK and rootless Xwayland X11 sessions/logout |
+| /proc, /sys, 47 ENOSYS | `abi47` | **merged `dfc189f3`**: 386-entry Linux table, 357 live dispatch arms, 29 ENOSYS (the removed/config-out set only), real `openat2` (`RESOLVE_*`), `mseal`, `membarrier`, `fsopen`/`fsconfig`/`fsmount`/`move_mount`, `open_tree_attr`, `file_getattr`/`file_setattr`, `listns`, `fchroot` and `rseq_slice_yield`; `SYSCALL-NEXT-GATE-PASS` BIOS+UEFI; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI |
+| GCC/LLVM, Python, Node | `toolchain-full` | **merged `fd794ffe`**: in-guest GCC 13.3.0 with PIE `cc1`/`cc1plus`; exact guest C and C++17-thread compile/run PASS (`3bfe9372`/`cd129b91`); Clang/LLVM 18.1.3, GNU binutils, CPython 3.12.3, Node 18.19.1 and Rust `std` remain in `make test-toolchain`; a single full-suite run after the GCC merge is pending a reachable KVM host (`ahci1:0` whole-disk write + `TOOLCHAIN: PASS` was measured before that merge) |
+| Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+pixels on QEMU/KVM (release evidence); the merged-main native desktop gate is **PASS** (`make test-desktop` on `8943a25f`); the TCG full-package path passes install/reboot/session/input but its fixed-coordinate pixel calibration needs a follow-up; the SDDM/X11 login-manager lanes are **PASS** (`make test-dm-sddm`/`make test-dm-x11`); real Hyprland/GNOME installability remains active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
 | exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
 | NTFS | `ntfs-m1` | **PASS** on merged main (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); `make test-ntfs` |
@@ -161,7 +161,9 @@ mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
 The 38 remaining no-dispatch `ENOSYS` entries are the short list. Highest-value families:
 
-- BPF, perf events, userfaultfd, protection keys, Landlock, fanotify, ptrace;
+- BPF, perf events, userfaultfd, protection keys, Landlock, ptrace;
+- permission-class fanotify (`FAN_CLASS_CONTENT`/`*_PERM`) and FID reporting,
+  which need the permission-event response path and exportfs handles;
 - the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,
   `fspick`, `mount_setattr`) and mount-construction file descriptors;
 - `memfd_secret`, `mseal`, `openat2` and the remaining memory-policy calls;

@@ -197,6 +197,15 @@ pub unsafe fn prepare_sleep(deadline: u64) {
     if t.is_null() {
         return;
     }
+    // A wake that arrived between the caller's condition check and this
+    // publish leaves TASK_READY.  Do not overwrite it with SLEEPING: the
+    // caller will call `schedule()`, which saves this task and re-enqueues it
+    // through `sched_publish_pending`, so the syscall rechecks its condition
+    // instead of sleeping through a signal/data wake.
+    if (*t).state == TASK_READY {
+        (*t).wake_tick = deadline;
+        return;
+    }
     (*t).wake_tick = deadline;
     (*t).state = TASK_SLEEPING;
 }
@@ -1023,6 +1032,124 @@ pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
         Some(&mut TASKS[pid as usize] as *mut Task)
     }
 }
+
+/// A generation-checked reference to one task slot.
+///
+/// `task_mut(pid)` resolves a *slot number*, and slots are recycled: the same
+/// number can name a different process two syscalls later.  This value carries
+/// the slot's `group_gen`, which is assigned once at spawn and never reused
+/// (it is `fetch_add`ed, not reset), so [`resolve`] can tell "the task I meant"
+/// from "whatever now occupies its slot".
+///
+/// It is a value, not a borrow: it can be stored in a side table and resolved
+/// later, which is exactly what the pidfd and wait paths need.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskHandle {
+    slot: u32,
+    gen: u32,
+}
+
+impl TaskHandle {
+    /// A handle that never resolves.  Useful as the "unused entry" value of a
+    /// fixed table: the slot number is out of range, so `resolve` rejects it
+    /// before touching `TASKS`.
+    pub const fn unused() -> Self {
+        TaskHandle {
+            slot: u32::MAX,
+            gen: 0,
+        }
+    }
+    #[inline]
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+    #[inline]
+    pub fn gen(self) -> u32 {
+        self.gen
+    }
+}
+
+/// Capture the identity of the live task in `pid`'s slot.
+pub unsafe fn task_handle(pid: u32) -> Option<TaskHandle> {
+    if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
+        return None;
+    }
+    Some(TaskHandle {
+        slot: pid,
+        gen: TASKS[pid as usize].group_gen,
+    })
+}
+
+/// Resolve a handle, returning `None` once the slot was reaped or reused.
+///
+/// This is the checked form of [`task_mut`]: a stale handle is a defined
+/// "gone" answer instead of a pointer into the replacement task.
+pub unsafe fn resolve(h: TaskHandle) -> Option<*mut Task> {
+    if h.slot as usize >= MAX_TASKS {
+        return None;
+    }
+    let t = &mut TASKS[h.slot as usize];
+    if t.used == 0 || t.group_gen != h.gen {
+        return None;
+    }
+    Some(t as *mut Task)
+}
+
+/// Prove that a handle names one task *instance*, not one slot.
+///
+/// White-box on purpose: forcing a real spawn onto a chosen slot would make
+/// the test depend on allocator order.  The states written here (`live`,
+/// `reaped`, `reused with a new generation`) are exactly what spawn and reap
+/// produce; the scheduler lock is held for the whole window so a tick cannot
+/// observe the synthetic slot.
+pub unsafe fn handle_selftest() -> u32 {
+    let _g = SCHED_LOCK.lock();
+    let mut slot = None;
+    for i in 0..MAX_TASKS {
+        if TASKS[i].used == 0 && TASKS[i].state == TASK_UNUSED {
+            slot = Some(i);
+            break;
+        }
+    }
+    let Some(i) = slot else {
+        return 1;
+    };
+    let saved_gen = TASKS[i].group_gen;
+    let saved_used = TASKS[i].used;
+
+    // 1. Live task: handle and raw slot both resolve.
+    TASKS[i].group_gen = 0x5A5A_0001;
+    TASKS[i].used = 1;
+    let h = task_handle(i as u32);
+    let mut ok = h.is_some()
+        && h.unwrap().slot() == i as u32
+        && h.unwrap().gen() != 0
+        && resolve(h.unwrap()).is_some()
+        && task_mut(i as u32).is_some();
+
+    // 2. Reaped: handle stops resolving.
+    TASKS[i].used = 0;
+    ok = ok && resolve(h.unwrap()).is_none();
+
+    // 3. Slot reused by a different process: the stale handle is still
+    //    rejected, while the raw `task_mut` form cannot tell the difference.
+    TASKS[i].group_gen = 0x5A5A_0002;
+    TASKS[i].used = 1;
+    ok = ok
+        && resolve(h.unwrap()).is_none()
+        && task_mut(i as u32).is_some()
+        && resolve(task_handle(i as u32).unwrap()).is_some();
+
+    TASKS[i].used = saved_used;
+    TASKS[i].group_gen = saved_gen;
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+
 
 /// Drop this task's reference on its descriptor table.  When the last
 /// `CLONE_FILES` thread (or the sole process) exits, the table closes every
@@ -1856,7 +1983,9 @@ unsafe fn alloc_kstack() -> Option<(usize, u64)> {
             {
                 KSTACK_CACHED[slot] = false;
                 KSTACK_OWNED[slot] = true;
-                vmm::kstack_clear(slot);
+                // Paint, don't just zero: this is both the isolation clear
+                // (no previous task data survives) and the high-water meter.
+                crate::kstack::prepare_slot(slot);
                 return Some((slot, vmm::kstack_top(slot)));
             }
         }
@@ -1866,6 +1995,7 @@ unsafe fn alloc_kstack() -> Option<(usize, u64)> {
             let top = vmm::map_kstack(i, &mut || pmm::alloc_zeroed_page())?;
             KSTACK_MAPPED[i] = true;
             KSTACK_OWNED[i] = true;
+            crate::kstack::prepare_slot(i);
             return Some((i, top));
         }
     }
@@ -3407,6 +3537,8 @@ pub fn reap(pid: u32) -> bool {
 unsafe fn finalize_reap(pid: u32) -> bool {
     let t = &mut TASKS[pid as usize] as *mut Task;
     let mut kslot: Option<usize> = None;
+    let mut kname = [0u8; 32];
+    let mut kpid = 0u32;
     let mut ldt_free: *mut u8 = core::ptr::null_mut();
     let mut io_free: *mut u8 = core::ptr::null_mut();
     {
@@ -3449,6 +3581,8 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         let s = (*t).kstack_slot as usize;
         if s < MAX_TASKS && KSTACK_OWNED[s] && (*t).kstack_slot != IDLE_KSTACK {
             kslot = Some(s);
+            kpid = (*t).id;
+            kname = (*t).name;
         }
         if (*t).sig_state != 0 {
             crate::linux::free_sig_state((*t).sig_state);
@@ -3485,6 +3619,12 @@ unsafe fn finalize_reap(pid: u32) -> bool {
     }
     if !io_free.is_null() {
         crate::heap::kfree(io_free);
+    }
+    // The task is no longer running (checked above) and its slot still holds
+    // this task's stack bytes.  Record the painted high-water mark before the
+    // slot can be repainted for a new task.
+    if let Some(slot) = kslot {
+        crate::kstack::record_dead_task(slot, kpid, &kname);
     }
     if let Some(slot) = kslot {
         let cached;
@@ -3986,26 +4126,39 @@ pub unsafe fn wait_native_child_event(
 /// 5 ms sleep.  This is the hot path of the native fork benchmark.
 pub unsafe fn wait_pid_blocking(pid: u32, parent: u32) -> i64 {
     let me = current();
+    // Capture the child's identity once.  A slot number is reused immediately,
+    // so a bare `pid` can name a *different* child after the first was reaped;
+    // the handle makes that case `ECHILD` instead of blocking on (or returning
+    // the exit status of) the replacement.
+    let mut handle: Option<TaskHandle> = None;
     loop {
-        {
-            let _g = SCHED_LOCK.lock();
-            if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
-                return -3;
-            }
-            let t = &TASKS[pid as usize];
-            if t.parent != parent || t.thread != 0 {
-                return -3;
-            }
-            if t.state == TASK_ZOMBIE {
-                return t.exit_code as i64;
-            }
-            if me.is_null() {
-                return -3;
-            }
-            (*me).wake_tick = 0;
-            (*me).wait_kind = WAIT_NONE;
-            (*me).state = TASK_BLOCKED;
+        let _g = SCHED_LOCK.lock();
+        let h = match handle {
+            Some(h) => h,
+            None => match task_handle(pid) {
+                Some(h) => {
+                    handle = Some(h);
+                    h
+                }
+                None => return -3,
+            },
+        };
+        let Some(t) = resolve(h) else {
+            return -3;
+        };
+        if (*t).used == 0 || (*t).parent != parent || (*t).thread != 0 {
+            return -3;
         }
+        if (*t).state == TASK_ZOMBIE {
+            return (*t).exit_code as i64;
+        }
+        if me.is_null() {
+            return -3;
+        }
+        (*me).wake_tick = 0;
+        (*me).wait_kind = WAIT_NONE;
+        (*me).state = TASK_BLOCKED;
+        drop(_g);
         schedule();
     }
 }
@@ -4651,6 +4804,70 @@ pub struct TaskInfo {
     pub user: bool,
     pub exit_code: i32,
     pub name: [u8; 32],
+}
+
+/// One live task's kernel-stack accounting for the shell `stack` command.
+#[derive(Clone, Copy)]
+pub struct KstackInfo {
+    pub pid: u32,
+    pub slot: u16,
+    pub state: u8,
+    pub used: u32,
+    pub name: [u8; 32],
+}
+
+impl KstackInfo {
+    pub const fn empty() -> Self {
+        Self {
+            pid: 0,
+            slot: 0,
+            state: TASK_UNUSED,
+            used: 0,
+            name: [0; 32],
+        }
+    }
+}
+
+/// Snapshot live tasks and their recorded kernel-stack high-water marks.  The
+/// values are the maximum seen since the slot was last painted; the caller may
+/// refresh the current task first with `kstack::record_current`.
+pub fn kstack_rows(out: &mut [KstackInfo]) -> usize {
+    unsafe {
+        let _g = SCHED_LOCK.lock();
+        let me = current();
+        let mut n = 0;
+        for t in TASKS.iter() {
+            if t.used == 0 || n >= out.len() {
+                continue;
+            }
+            let slot = t.kstack_slot;
+            let used = if (slot as usize) < MAX_TASKS {
+                let ptr = t as *const Task as *mut Task;
+                // A task that is not running on any CPU has a stable saved
+                // stack.  Scan it now so `stack` also reports sleeping kernel
+                // tasks (netd, workers), not just the shell and dead tasks.
+                // The current task was already rescanned by the caller.
+                if ptr != me && t.on_cpu < 0 && t.state != TASK_UNUSED {
+                    let u = crate::kstack::scan_slot(slot as usize);
+                    crate::kstack::record_used(slot as usize, u);
+                    u
+                } else {
+                    crate::kstack::slot_high_water(slot as usize)
+                }
+            } else {
+                0
+            };
+            out[n] = KstackInfo {
+                pid: t.id,
+                slot,
+                state: t.state,
+                used,
+                name: t.name,
+            };
+            n += 1;
+        }
+        n
+    }
 }
 
 pub fn state_name(s: u8) -> &'static str {

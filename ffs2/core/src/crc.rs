@@ -48,6 +48,33 @@ pub fn crc32c_seeded(seed: u32, data: &[u8]) -> u32 {
     crc32c_update_raw(seed, data) ^ CRC32C_SEED
 }
 
+/// CRC32C of `data` with `[zero_off, zero_off + zero_len)` treated as zero
+/// bytes, without copying the whole block.
+///
+/// The B-tree node codec used to checksum `let mut tmp = *buf; tmp[off..].fill(0)`,
+/// which costs a full 4 KiB stack copy in every `parse_seeded` frame.  CRC32C
+/// is a streaming update, so feeding the three segments separately is
+/// bit-identical and leaves the large stack buffer to the caller's block read
+/// alone.  `zero_off + zero_len` must be inside `data`.
+pub fn crc32c_zeroed(data: &[u8], zero_off: usize, zero_len: usize) -> u32 {
+    crc32c_seeded_zeroed(CRC32C_SEED, data, zero_off, zero_len)
+}
+
+pub fn crc32c_seeded_zeroed(seed: u32, data: &[u8], zero_off: usize, zero_len: usize) -> u32 {
+    debug_assert!(zero_off <= data.len());
+    debug_assert!(zero_len <= data.len() - zero_off);
+    let mut crc = crc32c_update_raw(seed, &data[..zero_off]);
+    let zeros = [0u8; 4];
+    let mut left = zero_len;
+    while left > 0 {
+        let n = left.min(zeros.len());
+        crc = crc32c_update_raw(crc, &zeros[..n]);
+        left -= n;
+    }
+    crc = crc32c_update_raw(crc, &data[zero_off + zero_len..]);
+    crc ^ CRC32C_SEED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +91,26 @@ mod tests {
         let a = crc32c_seeded(0xFFFF_FFFF, b"ferrum");
         let b = crc32c_seeded(0, b"ferrum");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn zeroed_range_matches_copy() {
+        let mut data = [0u8; 4096];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(9);
+        }
+        let mut copy = data;
+        copy[32..36].fill(0);
+        for seed in [0u32, 1, 0xFFFF_FFFF, 0x1234_5678] {
+            assert_eq!(
+                crc32c_seeded_zeroed(seed, &data, 32, 4),
+                crc32c_seeded(seed, &copy)
+            );
+        }
+        // A zero-length replacement is a normal CRC.
+        assert_eq!(
+            crc32c_seeded_zeroed(7, &data, 100, 0),
+            crc32c_seeded(7, &data)
+        );
     }
 }

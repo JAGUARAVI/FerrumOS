@@ -30,6 +30,9 @@ pub const ROLE_DRM_RENDER: u8 = 13;
 pub const ROLE_SND_CONTROL: u8 = 14;
 pub const ROLE_SND_PCM: u8 = 15;
 pub const ROLE_SND_TIMER: u8 = 16;
+/// Device registered at runtime by a loadable kernel module.
+pub const ROLE_MODULE: u8 = 17;
+const ROLE_UNUSED: u8 = 0xff;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
@@ -92,8 +95,210 @@ const _: () = assert!(
     FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 + 1 + 3 == DEVICES.len()
 );
 
+/// First devfs id owned by a loadable module.  The fixed table keeps ids
+/// `0..FIRST_DYNAMIC_DEV-1`; each module device gets one of the eight slots
+/// above it.  `Node::dev` is 1-based, so ids must stay below 255.
+pub const FIRST_DYNAMIC_DEV: u16 = DEVICES.len() as u16;
+pub const MAX_DYNAMIC_DEVS: usize = 8;
+
+/// Runtime row installed by `register_dynamic()`.  `name` points at the
+/// static byte array below and is never freed while the slot is live.
+static mut DYN_INFO: [DevInfo; MAX_DYNAMIC_DEVS] = [
+    DevInfo {
+        name: "",
+        parent: PARENT_DEV,
+        major: 10,
+        minor: 0,
+        mode: 0o20666,
+        role: ROLE_UNUSED,
+        evdev: NO_EV,
+    };
+    MAX_DYNAMIC_DEVS
+];
+static mut DYN_NAMES: [[u8; 32]; MAX_DYNAMIC_DEVS] = [[0u8; 32]; MAX_DYNAMIC_DEVS];
+static mut DYN_NODES: [u32; MAX_DYNAMIC_DEVS] = [vfs::NO_NODE; MAX_DYNAMIC_DEVS];
+static mut DYN_FOPS: [*const crate::module::FmodFops; MAX_DYNAMIC_DEVS] =
+    [core::ptr::null(); MAX_DYNAMIC_DEVS];
+static mut DYN_OWNER: [u8; MAX_DYNAMIC_DEVS] = [0xff; MAX_DYNAMIC_DEVS];
+static DYN_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+
+fn dyn_slot(id: u16) -> Option<usize> {
+    let slot = id.checked_sub(FIRST_DYNAMIC_DEV)? as usize;
+    if slot < MAX_DYNAMIC_DEVS {
+        unsafe {
+            if DYN_INFO[slot].role != ROLE_UNUSED {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+/// Install one module-owned device row and its `/dev` node.  The name is
+/// copied into fixed storage; the fops pointer must already have been
+/// validated against the module's text/data ranges by the caller.
+pub fn register_dynamic(
+    name: &[u8],
+    major: u16,
+    minor: u16,
+    mode: u32,
+    fops: *const crate::module::FmodFops,
+    owner: u8,
+) -> Result<u16, i64> {
+    const EINVAL: i64 = -22;
+    const EEXIST: i64 = -17;
+    const ENODEV: i64 = -19;
+    const ENOSPC: i64 = -28;
+    if name.is_empty() || name.len() >= 32 || fops.is_null() || owner as usize >= crate::module::MAX_MODULES {
+        return Err(EINVAL);
+    }
+    for &b in name {
+        if b == 0 || b == b'/' || !b.is_ascii_graphic() {
+            return Err(EINVAL);
+        }
+    }
+    let _g = DYN_LOCK.lock();
+    let mut slot = None;
+    for i in 0..MAX_DYNAMIC_DEVS {
+        unsafe {
+            if DYN_INFO[i].role == ROLE_UNUSED {
+                slot = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(slot) = slot else {
+        return Err(ENOSPC);
+    };
+    let dev = unsafe { vfs::lookup("/dev") }.ok_or(ENODEV)?;
+    let id = FIRST_DYNAMIC_DEV + slot as u16;
+    let node = unsafe { vfs::create_dev_node(dev, name, id as u8) }.ok_or(EEXIST)?;
+    unsafe {
+        DYN_NAMES[slot][..name.len()].copy_from_slice(name);
+        DYN_INFO[slot].name = core::str::from_utf8_unchecked(&DYN_NAMES[slot][..name.len()]);
+        DYN_INFO[slot].major = major;
+        DYN_INFO[slot].minor = minor;
+        DYN_INFO[slot].mode = mode;
+        DYN_INFO[slot].role = ROLE_MODULE;
+        DYN_FOPS[slot] = fops;
+        DYN_OWNER[slot] = owner;
+        DYN_NODES[slot] = node;
+    }
+    Ok(id)
+}
+
+/// Remove one module device.  Fails with `EBUSY` while a descriptor still
+/// pins the VFS node; the module loader checks its own open count first, so
+/// this is the second line of defence against freeing live callback code.
+pub fn unregister_dynamic(id: u16, owner: u8) -> i64 {
+    const EBUSY: i64 = -16;
+    const EPERM: i64 = -1;
+    const ENOENT: i64 = -2;
+    let _g = DYN_LOCK.lock();
+    let Some(slot) = dyn_slot(id) else {
+        return ENOENT;
+    };
+    unsafe {
+        if DYN_OWNER[slot] != owner {
+            return EPERM;
+        }
+        let node = DYN_NODES[slot];
+        if node != vfs::NO_NODE {
+            if let Err(e) = vfs::remove_dev_node(node) {
+                if !matches!(e, crate::mount::Error::NotFound) {
+                    return match e {
+                        crate::mount::Error::Busy => EBUSY,
+                        _ => EBUSY,
+                    };
+                }
+            }
+        }
+        DYN_INFO[slot].role = ROLE_UNUSED;
+        DYN_INFO[slot].name = "";
+        DYN_FOPS[slot] = core::ptr::null();
+        DYN_OWNER[slot] = 0xff;
+        DYN_NODES[slot] = vfs::NO_NODE;
+    }
+    0
+}
+
+/// Number of module devices still owned by one module slot.
+pub fn dynamic_owned_count(owner: u8) -> usize {
+    let _g = DYN_LOCK.lock();
+    let mut n = 0;
+    for i in 0..MAX_DYNAMIC_DEVS {
+        unsafe {
+            if DYN_INFO[i].role != ROLE_UNUSED && DYN_OWNER[i] == owner {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Force-remove every device owned by `owner`.  Used only after a failed
+/// module init or after the module's exit path.  Returns the number of owned
+/// devices that could not be removed (normally zero: a successful open pins
+/// the module refcount, so unload has already checked it).
+pub fn force_unregister_owned(owner: u8) -> usize {
+    let _g = DYN_LOCK.lock();
+    for slot in 0..MAX_DYNAMIC_DEVS {
+        unsafe {
+            if DYN_INFO[slot].role == ROLE_UNUSED || DYN_OWNER[slot] != owner {
+                continue;
+            }
+            let node = DYN_NODES[slot];
+            if node != vfs::NO_NODE {
+                if let Err(e) = vfs::remove_dev_node(node) {
+                    if !matches!(e, crate::mount::Error::NotFound) {
+                        continue;
+                    }
+                }
+            }
+            DYN_INFO[slot].role = ROLE_UNUSED;
+            DYN_INFO[slot].name = "";
+            DYN_FOPS[slot] = core::ptr::null();
+            DYN_OWNER[slot] = 0xff;
+            DYN_NODES[slot] = vfs::NO_NODE;
+        }
+    }
+    let mut left = 0;
+    for slot in 0..MAX_DYNAMIC_DEVS {
+        unsafe {
+            if DYN_INFO[slot].role != ROLE_UNUSED && DYN_OWNER[slot] == owner {
+                left += 1;
+            }
+        }
+    }
+    left
+}
+
+pub fn dynamic_fops(id: u16) -> Option<*const crate::module::FmodFops> {
+    if id < FIRST_DYNAMIC_DEV {
+        return None;
+    }
+    let slot = dyn_slot(id)?;
+    unsafe {
+        let p = DYN_FOPS[slot];
+        if p.is_null() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+}
+
+pub fn dynamic_owner(id: u16) -> Option<u8> {
+    let slot = dyn_slot(id)?;
+    unsafe { Some(DYN_OWNER[slot]) }
+}
+
 pub fn info(id: u16) -> Option<&'static DevInfo> {
-    DEVICES.get(id as usize)
+    if let Some(d) = DEVICES.get(id as usize) {
+        return Some(d);
+    }
+    let slot = dyn_slot(id)?;
+    unsafe { Some(&DYN_INFO[slot]) }
 }
 
 /// Allocate per-open driver state for a new `FD_DEV` description.
@@ -119,6 +324,7 @@ pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
             crate::alsa::pcm_open()?;
             Ok(0)
         }
+        Some(ROLE_MODULE) => crate::module::dev_open(id),
         _ => Ok(0),
     }
 }
@@ -133,6 +339,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
         Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
+        Some(ROLE_MODULE) => crate::module::dev_release(id),
         _ => {}
     }
 }
@@ -228,6 +435,7 @@ pub fn visible(id: u16) -> bool {
         // they must not be visible to `/dev` population, `/sys/dev/char` or
         // `/sys/class/sound` resolution.
         ROLE_SND_CONTROL | ROLE_SND_PCM | ROLE_SND_TIMER => crate::hda::present(),
+        ROLE_MODULE => true,
         _ => true,
     }
 }
@@ -254,6 +462,7 @@ pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
         ),
         ROLE_SND_CONTROL => (crate::alsa::ctl_pending(), true, false),
         ROLE_SND_TIMER => (crate::alsa::timer_pending(), false, false),
+        ROLE_MODULE => (true, true, false),
         _ => (false, false, false),
     })
 }
@@ -423,6 +632,7 @@ pub unsafe fn read(
         ROLE_SND_CONTROL => crate::alsa::ctl_read(),
         ROLE_SND_TIMER => crate::alsa::timer_read(pml4, ptr, len),
         ROLE_SND_PCM => crate::alsa::pcm_read(),
+        ROLE_MODULE => crate::module::dev_read(id, offset, nonblock, pml4, ptr, len),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -453,6 +663,7 @@ pub unsafe fn write(id: u16, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
         ROLE_AUDIOCTL => EINVAL,
         ROLE_SND_CONTROL | ROLE_SND_TIMER => EINVAL,
         ROLE_SND_PCM => crate::alsa::pcm_write(),
+        ROLE_MODULE => crate::module::dev_write(id, pml4, ptr, len),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }

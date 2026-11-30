@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=Hyprland
+Comment=Hyprland 0.42 + Aquamarine nested on the native wl_shm compositor
+Exec=/disk/bin/de-session-client
+TryExec=/disk/bin/Hyprland
+Type=Application
+DesktopNames=Hyprland
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 800 --height 600
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/hypr
+X-Ferrum-Compositor=/disk/bin/Hyprland --i-am-really-stupid -c /disk/etc/hypr/hyprland.conf
+X-Ferrum-Compositor-Abi=linux
+X-Ferrum-Compositor-Socket=/run/hypr/wayland-1
+X-Ferrum-Wayland-Display=/run/hypr/wayland-1
+X-Ferrum-Graphics=Mesa-softpipe-EGL-GLES2
+X-Ferrum-Wl-Shm-Output=1

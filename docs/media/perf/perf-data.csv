@@ -1,0 +1,29 @@
+chart,group,series,value,unit,source
+abi_entry,getpid,native v2,5954,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+abi_entry,getpid,Linux,10032,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+abi_entry,getppid,native v2,15392,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+abi_entry,getppid,Linux,30660,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+abi_entry,clock_gettime,native v2,3893,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+abi_entry,clock_gettime,Linux,11767,guest TSC cycles/op,docs/PERFORMANCE.md §3.3 boot A; tests/perf/results/fast-opt/summary.md
+vdso,getpid,native vDSO,17.5,guest TSC cycles/op,docs/PERFORMANCE.md §4 (m1-opt summary; 57-449x range)
+vdso,getpid,Linux syscall,7832,guest TSC cycles/op,docs/PERFORMANCE.md §4 (m1-opt summary)
+vdso,clock_gettime,native vDSO,342,guest TSC cycles/op,docs/PERFORMANCE.md §3.4; tests/abi/results/current
+vdso,clock_gettime,trapped syscall,2698,guest TSC cycles/op,docs/PERFORMANCE.md §3.4; tests/abi/results/current
+ffs2,w1,baseline,105.1,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-base-2
+ffs2,w1,write-batch,21.6,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-final-4
+ffs2,w2k,baseline,106.1,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-base-2
+ffs2,w2k,write-batch,33.7,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-final-4
+ffs2,w64k,baseline,147.8,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-base-2
+ffs2,w64k,write-batch,78.1,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-final-4
+ffs2,nw64k,baseline,4640.0,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-base-2
+ffs2,nw64k,write-batch,1020.0,guest TSC cycles/op (millions),docs/PERFORMANCE.md §9; tests/perf/results/ffs2-commit-ab-final-4
+pipe,1-byte ping-pong,legacy 2 ms poll,2004,microseconds per round trip,docs/PERFORMANCE.md §8; tests/perf/results/pipe-waitq-final
+pipe,1-byte ping-pong,wait queue,174,microseconds per round trip,docs/PERFORMANCE.md §8; tests/perf/results/pipe-waitq-final
+pipe,4 MiB stream,legacy 2 ms poll,1.95,MiB/s,docs/PERFORMANCE.md §8; tests/perf/results/pipe-waitq-final
+pipe,4 MiB stream,wait queue,8.58,MiB/s,docs/PERFORMANCE.md §8; tests/perf/results/pipe-waitq-final
+batch,8x8B write memfd,scalar,25056,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current
+batch,8x8B write memfd,writev,14578,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current
+batch,8x8B read memfd,scalar,27726,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current
+batch,8x8B read memfd,readv,17584,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current
+batch,poll(64) memfd,scalar poll,37220,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current
+batch,poll(64) memfd,registered pollset,22702,guest TSC cycles/op,docs/PERFORMANCE.md §5; tests/abi/results/current

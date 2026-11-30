@@ -4,7 +4,7 @@
 // documented in docs/USERLAND.md.  This program uses only the native syscall ABI
 // (open/read/write/mkdir/unlink/rename/stat/readlink/chmod) and never loads
 // an entire package into memory: payload bytes are checked and copied in
-// 4 KiB chunks.
+// 64 KiB chunks.
 #![no_std]
 #![no_main]
 

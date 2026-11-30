@@ -1,0 +1,4 @@
+# FerrumOS test mail spool for pam_mail.  This file is message-body-free:
+# pam_mail only looks at existence, size, mtime and atime.
+From: root
+Subject: FerrumOS PAM gate

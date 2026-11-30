@@ -248,7 +248,11 @@ pub struct Exfat {
     chain_cache: Option<(u32, u32, u32)>,
     fat_cache_lba: u64,
     fat_cache_valid: bool,
-    fat_cache: [u8; MAX_SECTOR_SIZE],
+    /// One FAT sector.  Heap-backed: as an inline array this made `Exfat`
+    /// (and therefore `mount::FsImpl`/`Mount`) 4,280 bytes, so every mount
+    /// arm and every in-place `Mount` reset reserved a second 4 KiB
+    /// temporary on the kernel stack.
+    fat_cache: Vec<u8>,
     /// Old-slot -> new-slot forwarding for renames that had to relocate an
     /// entry set.  The VFS keeps a node's `file_id` across rename, so the
     /// driver must keep the old id resolvable for the lifetime of the mount.
@@ -801,7 +805,7 @@ impl Exfat {
             chain_cache: None,
             fat_cache_lba: 0,
             fat_cache_valid: false,
-            fat_cache: [0u8; MAX_SECTOR_SIZE],
+            fat_cache: alloc::vec![0u8; MAX_SECTOR_SIZE],
             redirects: Vec::new(),
         };
         fs.root_clusters = fs.chain_clusters(fs.root_cluster)?;

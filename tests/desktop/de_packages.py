@@ -31,6 +31,18 @@ MAINTAINER = "FerrumOS desktop <desktop@ferrum.invalid>"
 # rel path -> host path; populated from every staged binary closure and the
 # curated xkb-data set, then split into two runtime packages.
 RUNTIME: dict[str, str] = {}
+# Hyprland's own closure: installed by ferrum-hyprland-runtime-*, separate from
+# the Sway/GTK runtime so the two compositors do not own the same files twice.
+HYPR_RUNTIME: dict[str, str] = {}
+HYPR_PREFIX = os.path.join(BUILD, "hyprland-root")
+MESA = os.path.join(BUILD, "mesa-host")
+# The Mesa softpipe closure is staged into the test image (v1 packages cap one
+# entry at 8 MiB and libgallium is ~42 MiB), so the Hyprland runtime package
+# must not own those paths.
+MESA_PREFIXES = (
+    "lib/libEGL", "lib/libGLES", "lib/libgbm", "lib/libgallium",
+    "lib/libLLVM", "lib/dri/", "lib/gbm/", "share/glvnd/",
+)
 
 XKB_FILES = [
     "rules/evdev",
@@ -116,6 +128,91 @@ def collect_gtk_support() -> None:
     schemas = "/usr/share/glib-2.0/schemas/gschemas.compiled"
     if os.path.exists(schemas):
         RUNTIME["share/glib-2.0/schemas/gschemas.compiled"] = schemas
+
+
+def collect_hypr_runtime(path: str) -> None:
+    """Add Hyprland's ldd closure, minus DE-runtime and Mesa-owned files."""
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = os.path.join(HYPR_PREFIX, "lib") + ":" + env.get("LD_LIBRARY_PATH", "")
+    r = subprocess.run(["ldd", path], capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise SystemExit(f"ldd {path}: {r.stderr}")
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if "=>" not in line:
+            continue
+        name, rest = line.split("=>", 1)
+        dep = rest.strip().split(" (", 1)[0].strip()
+        name = name.strip()
+        if name == "linux-vdso.so.1" or not dep or "not found" in rest:
+            continue
+        rel = "lib/" + name
+        if rel in RUNTIME or rel in HYPR_RUNTIME:
+            continue
+        if any(rel.startswith(p) for p in MESA_PREFIXES):
+            continue
+        HYPR_RUNTIME[rel] = os.path.realpath(dep)
+
+
+def package_hyprland_runtime(out: str, stage_root: str) -> list[str]:
+    items = sorted(HYPR_RUNTIME.items())
+    if not items:
+        raise SystemExit("Hyprland runtime closure is empty")
+    chunks: list[list[tuple[str, str]]] = [[]]
+    total = [0]
+    for rel, src in items:
+        size = os.path.getsize(src)
+        idx = len(chunks) - 1
+        if len(chunks[idx]) >= 110 or total[idx] + size >= 30 * 1024 * 1024:
+            chunks.append([])
+            total.append(0)
+            idx += 1
+        chunks[idx].append((rel, src))
+        total[idx] += size
+    names = []
+    for i, chunk in enumerate(chunks, 1):
+        if not chunk:
+            continue
+        name = f"ferrum-hyprland-runtime-{i}"
+        stage = make_stage(stage_root, name)
+        for rel, src in chunk:
+            copy_into(stage, src, rel)
+        write_manifest(stage, name,
+                       f"Hyprland 0.42 runtime closure {i} "
+                       "(Aquamarine/hyprutils/hyprlang/hyprcursor)")
+        emit(out, stage, name)
+        names.append(name)
+    return names
+
+
+def package_hyprland(out: str, stage_root: str) -> str:
+    hypr = os.path.join(HYPR_PREFIX, "bin", "Hyprland")
+    if not os.path.exists(hypr):
+        raise SystemExit("Hyprland prefix missing: " + hypr +
+                         " (run tests/desktop/hyprland/build.sh)")
+    stage = make_stage(stage_root, "ferrum-hyprland")
+    add_binary(stage, hypr, "bin/Hyprland", libs=False)
+    collect_hypr_runtime(hypr)
+    hyprctl = os.path.join(HYPR_PREFIX, "bin", "hyprctl")
+    if os.path.exists(hyprctl):
+        add_binary(stage, hyprctl, "bin/hyprctl", libs=False)
+        collect_hypr_runtime(hyprctl)
+    share = os.path.join(HYPR_PREFIX, "share", "hyprland")
+    if os.path.isdir(share):
+        copy_into(stage, share, "share/hyprland")
+    copy_into(stage, os.path.join(ROOT, "system/hyprland/hyprland.conf"),
+              "etc/hypr/hyprland.conf")
+    copy_into(stage,
+              os.path.join(ROOT, "system/sessions/wayland-sessions/hyprland.desktop"),
+              "usr/share/wayland-sessions/hyprland.desktop")
+    hypr_runtime = package_hyprland_runtime(out, stage_root)
+    write_manifest(stage, "ferrum-hyprland",
+                   "Hyprland 0.42 + Aquamarine nested on the native wl_shm "
+                   "compositor (Mesa softpipe EGL/GLES2, software readback)",
+                   depends=["ferrum-session", "ferrum-gtk-session",
+                            "ferrum-de-runtime-1", "ferrum-de-runtime-2"] +
+                           hypr_runtime)
+    return emit(out, stage, "ferrum-hyprland")
 
 
 def write_manifest(stage: str, name: str, desc: str,
@@ -266,6 +363,8 @@ def main() -> int:
                     help="also build the real ferrum-gnome package (v2, ~250 MiB)")
     ap.add_argument("--gnome-force", action="store_true",
                     help="rebuild ferrum-gnome even when its manifest matches")
+    ap.add_argument("--hyprland", action="store_true",
+                    help="stage the real Hyprland/Aquamarine packages")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.stage, exist_ok=True)
@@ -278,6 +377,14 @@ def main() -> int:
         os.unlink(path)
     for path in glob.glob(os.path.join(args.out, stale + "-*.meta.json")):
         os.unlink(path)
+    if args.hyprland:
+        # Remove only the session package's own old file, not the
+        # ferrum-hyprland-runtime-* closure packages.
+        for path in glob.glob(os.path.join(args.out, "ferrum-hyprland-[0-9]*.fpkg")):
+            os.unlink(path)
+        for path in glob.glob(os.path.join(args.out,
+                                           "ferrum-hyprland-[0-9]*.meta.json")):
+            os.unlink(path)
     RUNTIME.clear()
     collect_xkb()
     collect_gtk_support()
@@ -295,6 +402,8 @@ def main() -> int:
     # second libc.so.6 just to carry that patch.  This must happen after the
     # Sway/GTK add_binary() calls, which collect (and would overwrite) libc.
     RUNTIME["lib/libc.so.6"] = patched_libc()
+    if args.hyprland:
+        pkgs.append(package_hyprland(args.out, args.stage))
     pkgs.extend(package_runtime(args.out, args.stage))
     if args.gnome:
         pkgs.append(package_gnome(args.out, args.stage, args.gnome_force))
@@ -310,16 +419,17 @@ def main() -> int:
             "gnome), GSettings schemas, and PAM/logind handoff are absent.  "
             "`session list` reports this descriptor unavailable.",
             depends=["ferrum-sway"]))
-    pkgs.append(package_blocker(
-        args.out, args.stage, "ferrum-hyprland", "hyprland.desktop",
-        "Hyprland session descriptor (blocked: Hyprland/Aquamarine are not ported)",
-        "Hyprland is not available on FerrumOS.  Hyprland 0.4x needs "
-        "Aquamarine with DRM/GBM/EGL, libinput/udev/seatd/logind, DRM atomic "
-        "modesetting and planes, linux-dmabuf, hyprutils/hyprlang/hyprcursor/"
-        "hyprgraphics, and Xwayland for X11 clients.  FerrumOS has none of the "
-        "GPU/EGL/GBM stack; the native compositor is wl_shm/CPU only.  This "
-        "package installs only the honest session descriptor; `session list` "
-        "reports it unavailable."))
+    if not args.hyprland:
+        pkgs.append(package_blocker(
+            args.out, args.stage, "ferrum-hyprland", "hyprland.desktop",
+            "Hyprland session descriptor (blocked: Hyprland/Aquamarine are not ported)",
+            "Hyprland is not available on FerrumOS.  Hyprland 0.4x needs "
+            "Aquamarine with DRM/GBM/EGL, libinput/udev/seatd/logind, DRM atomic "
+            "modesetting and planes, linux-dmabuf, hyprutils/hyprlang/hyprcursor/"
+            "hyprgraphics, and Xwayland for X11 clients.  FerrumOS has none of the "
+            "GPU/EGL/GBM stack; the native compositor is wl_shm/CPU only.  This "
+            "package installs only the honest session descriptor; `session list` "
+            "reports it unavailable."))
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),

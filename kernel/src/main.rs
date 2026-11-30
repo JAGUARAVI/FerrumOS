@@ -32,12 +32,14 @@ mod cpu;
 mod cred;
 mod e1000;
 mod diskfs;
+mod dcookie;
 mod drm;
 mod elf;
 mod evdev;
 mod exfat;
 mod ext4;
 mod fat32;
+mod fanotify;
 mod ffs2;
 mod ffs2_rw;
 mod font;
@@ -51,7 +53,9 @@ mod input;
 mod io;
 mod ioapic;
 mod irq;
+mod kexec;
 mod keyboard;
+mod fscontext;
 mod mount;
 mod mountapi;
 mod msi;
@@ -70,11 +74,14 @@ mod linux_abi;
 mod linux;
 mod locks;
 mod memfd;
+mod module;
 mod native_sig;
 mod pipe;
+mod waitq;
 mod pidfd;
 mod pmm;
 mod procfs;
+mod swap;
 mod sysfs;
 mod pty;
 mod frame;
@@ -84,6 +91,7 @@ mod rtl8139;
 mod unix_socket;
 mod rtc;
 mod clipboard;
+mod kstack;
 mod sched;
 mod serial_input;
 mod session;
@@ -136,6 +144,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         sprintln!("FATAL: {}", e);
         halt();
     }
+    // Keep the loader handoff available for a later kexec: the original
+    // BootInfo/memmap pages sit below 16 MiB and survive an image copy, but
+    // the in-kernel copy removes any dependence on that placement.
+    kexec::capture_bootinfo(bi);
     let mut usable = 0u64;
     let mut entries = 0u32;
     unsafe {
@@ -195,6 +207,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         sprintln!("FATAL: vmm: {}", e);
         halt();
     }
+    // Loadable modules get one 16 MiB physically-contiguous arena below 1 GiB.
+    // This also splits the arena's identity-map 2 MiB leaves so the loader can
+    // enforce RX text / RW+NX data per page.  Failure only disables loading.
+    module::init();
     frame::init();
     let ps = pmm::stats();
     sprintln!(

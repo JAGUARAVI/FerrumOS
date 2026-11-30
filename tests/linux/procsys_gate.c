@@ -17,18 +17,24 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -39,6 +45,8 @@
 #endif
 
 static int failures;
+
+static int write_all_file(const char *path, const char *text);
 
 static int fail(const char *fmt, ...) {
     va_list ap;
@@ -164,6 +172,13 @@ static int check_proc_dirs(void) {
     if (!dir_has("/proc", "meminfo") || !dir_has("/proc", "stat") ||
         !dir_has("/proc", "net") || !dir_has("/proc", "sys"))
         return fail("/proc: system files missing");
+    if (!dir_has("/proc/self", "auxv") ||
+        !dir_has("/proc/self", "personality") ||
+        !dir_has("/proc/self", "oom_score_adj") ||
+        !dir_has("/proc/self", "net"))
+        return fail("/proc/self: auxv/personality/oom_score_adj/net missing");
+    if (!dir_has("/proc/net", "sockstat") || !dir_has("/proc/net", "sockstat6"))
+        return fail("/proc/net: sockstat/sockstat6 missing");
     snprintf(buf, sizeof(buf), "%d", (int)getpid());
     if (!dir_has("/proc", buf))
         return fail("/proc: own pid %s missing", buf);
@@ -265,6 +280,8 @@ static int check_status(void) {
     return 0;
 }
 
+static void sigusr1_nop(int sig) { (void)sig; }
+
 static int check_stat(void) {
     char *buf = malloc(8192);
     if (!buf)
@@ -273,18 +290,18 @@ static int check_stat(void) {
         free(buf);
         return fail("stat: read errno=%d", errno);
     }
-    int pid = -1, ppid = -1, pgrp = -1, session = -1, threads = -1;
+    int pid = -1;
     char comm[64] = {0}, state = 0;
-    if (sscanf(buf, "%d (%63[^)]) %c %d %d %d", &pid, comm, &state,
-               &ppid, &pgrp, &session) != 6) {
+    if (sscanf(buf, "%d (%63[^)]) %c", &pid, comm, &state) != 3) {
         free(buf);
         return fail("stat: parse");
     }
     if (pid != getpid())
         fail("stat: pid=%d want %d", pid, (int)getpid());
-    if (strchr("RSDZTt", state) == NULL)
+    if (strchr("RSDZTtX", state) == NULL)
         fail("stat: state=%c", state);
-    /* starttime is field 22, vsize 23, rss 24, num_threads 20. */
+
+    /* Parse fields 4..52 after the closing parenthesis. */
     char *p = strrchr(buf, ')');
     if (!p) {
         free(buf);
@@ -293,25 +310,173 @@ static int check_stat(void) {
     p++;
     unsigned long long f[53];
     memset(f, 0, sizeof(f));
-    /* f[0] is field 3 (state).  Parse from the token after state. */
+    int field = 3; /* token 1 is the state char; strtoull yields 0 */
     char *tok = strtok(p, " \n");
-    int idx = 3;
-    while (tok && idx <= 52) {
-        f[idx] = strtoull(tok, NULL, 10);
-        idx++;
+    while (tok && field <= 52) {
+        f[field++] = strtoull(tok, NULL, 10);
         tok = strtok(NULL, " \n");
     }
-    threads = (int)f[20];
-    unsigned long long starttime = f[22], vsize = f[23], rss = f[24];
-    if (threads < 1)
-        fail("stat: num_threads=%d", threads);
-    if (starttime == 0)
+    if (field != 53) {
+        free(buf);
+        return fail("stat: truncated at field %d (Linux prints 52)", field - 1);
+    }
+    if (f[4] != (unsigned long long)getppid())
+        fail("stat: ppid=%llu want %d", f[4], (int)getppid());
+    if (f[5] != (unsigned long long)getpgrp())
+        fail("stat: pgrp=%llu want %d", f[5], (int)getpgrp());
+    if (f[6] != (unsigned long long)getsid(0))
+        fail("stat: session=%llu want %d", f[6], (int)getsid(0));
+    if (f[18] != f[19] + 20)
+        fail("stat: priority=%llu not nice+20 (nice=%llu)", f[18], f[19]);
+    errno = 0;
+    int nice = getpriority(PRIO_PROCESS, 0);
+    if (nice != -1 || errno == 0) {
+        if (f[19] != (unsigned long long)(long)nice)
+            fail("stat: nice=%llu want %d", f[19], nice);
+    }
+    if (f[20] < 1)
+        fail("stat: num_threads=%llu", f[20]);
+    if (f[22] == 0)
         fail("stat: starttime=0");
-    if (vsize == 0 || rss == 0)
-        fail("stat: vsize=%llu rss=%llu", vsize, rss);
-    printf("PROCSYS-STAT-OK pid=%d comm=%s state=%c threads=%d start=%llu vsize=%llu rss=%llu\n",
-           pid, comm, state, threads, starttime, vsize, rss);
+    if (f[23] == 0 || f[24] == 0)
+        fail("stat: vsize=%llu rss=%llu", f[23], f[24]);
+    if (f[26] == 0 || f[27] <= f[26])
+        fail("stat: code range %llu..%llu", f[26], f[27]);
+    if (f[28] == 0)
+        fail("stat: startstack=0");
+    if (f[38] != SIGCHLD)
+        fail("stat: exit_signal=%llu want %d", f[38], SIGCHLD);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus < 1)
+        cpus = 1;
+    if (f[39] >= (unsigned long long)cpus)
+        fail("stat: processor=%llu with %ld online", f[39], cpus);
+    if (f[40] != 0)
+        fail("stat: rt_priority=%llu (no RT class)", f[40]);
+    int policy = sched_getscheduler(0);
+    if (policy >= 0 && f[41] != (unsigned long long)policy)
+        fail("stat: policy=%llu want %d", f[41], policy);
+    if (f[42] != 0)
+        fail("stat: delayacct_blkio_ticks=%llu (no delay accounting)", f[42]);
+    if (f[45] == 0 || f[46] < f[45])
+        fail("stat: data range %llu..%llu", f[45], f[46]);
+    void *brk = sbrk(0);
+    if (brk != (void *)-1 && f[47] != 0 &&
+        f[47] > (unsigned long long)(uintptr_t)brk)
+        fail("stat: start_brk=%llu above current brk=%llu", f[47],
+             (unsigned long long)(uintptr_t)brk);
+    if (f[52] != 0)
+        fail("stat: exit_code=%llu for a running task", f[52]);
+
+    /* SigBlk and SigPnd are live masks, not constants. */
+    struct sigaction sa, oldsa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigusr1_nop;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, &oldsa) != 0) {
+        free(buf);
+        return fail("stat: sigaction errno=%d", errno);
+    }
+    sigset_t set, oldset;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &set, &oldset) != 0)
+        fail("stat: sigprocmask errno=%d", errno);
+    if (raise(SIGUSR1) != 0)
+        fail("stat: raise errno=%d", errno);
+    if (read_all("/proc/self/stat", buf, 8192) <= 0) {
+        sigprocmask(SIG_SETMASK, &oldset, NULL);
+        sigaction(SIGUSR1, &oldsa, NULL);
+        free(buf);
+        return fail("stat: reread errno=%d", errno);
+    }
+    memset(f, 0, sizeof(f));
+    p = strrchr(buf, ')') + 1;
+    field = 3;
+    tok = strtok(p, " \n");
+    while (tok && field <= 52) {
+        f[field++] = strtoull(tok, NULL, 10);
+        tok = strtok(NULL, " \n");
+    }
+    unsigned long long bit = 1ull << (SIGUSR1 - 1);
+    if ((f[32] & bit) == 0)
+        fail("stat: blocked=%llx missing SIGUSR1", f[32]);
+    if ((f[31] & bit) == 0)
+        fail("stat: signal pending=%llx missing blocked SIGUSR1", f[31]);
+    sigprocmask(SIG_SETMASK, &oldset, NULL);
+    sigaction(SIGUSR1, &oldsa, NULL);
+
+    /* SigCgt follows a handler installed with sigaction(2). */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigusr1_nop;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, &oldsa);
+    if (read_all("/proc/self/stat", buf, 8192) <= 0) {
+        sigaction(SIGUSR1, &oldsa, NULL);
+        free(buf);
+        return fail("stat: third read errno=%d", errno);
+    }
+    memset(f, 0, sizeof(f));
+    p = strrchr(buf, ')') + 1;
+    field = 3;
+    tok = strtok(p, " \n");
+    while (tok && field <= 52) {
+        f[field++] = strtoull(tok, NULL, 10);
+        tok = strtok(NULL, " \n");
+    }
+    if ((f[34] & bit) == 0)
+        fail("stat: sigcatch=%llx missing SIGUSR1 handler", f[34]);
+    sigaction(SIGUSR1, &oldsa, NULL);
+
+    printf("PROCSYS-STAT-OK pid=%d comm=%s state=%c threads=%llu start=%llu vsize=%llu rss=%llu\n",
+           pid, comm, state, f[20], f[22], f[23], f[24]);
+    printf("PROCSYS-STAT52-OK fields=52 processor=%llu policy=%llu brk=%llu\n",
+           f[39], f[41], f[47]);
     free(buf);
+    return 0;
+}
+
+static int check_statm(void) {
+    char statm[512], status[32768];
+    if (read_all("/proc/self/statm", statm, sizeof(statm)) <= 0)
+        return fail("statm: read errno=%d", errno);
+    unsigned long long size = 0, resident = 0, shared = 0, text = 0, lib = 0;
+    unsigned long long data = 0, dt = 0;
+    if (sscanf(statm, "%llu %llu %llu %llu %llu %llu %llu", &size,
+               &resident, &shared, &text, &lib, &data, &dt) != 7)
+        return fail("statm: parse '%s'", statm);
+    if (read_all("/proc/self/status", status, sizeof(status)) <= 0)
+        return fail("statm: status errno=%d", errno);
+    long long vmsize = field_ll(status, "VmSize:");
+    long long vmrss = field_ll(status, "VmRSS:");
+    long long vmdata = field_ll(status, "VmData:");
+    long long rssfile = field_ll(status, "RssFile:");
+    long long rssshmem = field_ll(status, "RssShmem:");
+    if (size == 0 || resident == 0 || text == 0 || data == 0)
+        return fail("statm: zero size/resident/text/data %llu %llu %llu %llu",
+                    size, resident, text, data);
+    if (data * 4 > (unsigned long long)vmdata + 4096 ||
+        (unsigned long long)vmdata > data * 4 + 4096)
+        return fail("statm: data=%llu pages vs VmData=%lld kB", data, vmdata);
+    if (lib != 0 || dt != 0)
+        return fail("statm: lib=%llu dt=%llu (Linux reports 0)", lib, dt);
+    if (resident * 4 > (unsigned long long)vmrss + 4096 ||
+        (unsigned long long)vmrss > resident * 4 + 4096)
+        return fail("statm: resident=%llu pages vs VmRSS=%lld kB", resident,
+                    vmrss);
+    if (size * 4 > (unsigned long long)vmsize + 65536 ||
+        (unsigned long long)vmsize > size * 4 + 65536)
+        return fail("statm: size=%llu pages vs VmSize=%lld kB", size, vmsize);
+    if (shared > resident)
+        return fail("statm: shared=%llu > resident=%llu", shared, resident);
+    unsigned long long want_shared =
+        ((unsigned long long)(rssfile > 0 ? rssfile : 0) +
+         (unsigned long long)(rssshmem > 0 ? rssshmem : 0)) / 4;
+    if (shared + 512 < want_shared || shared > want_shared + 512)
+        return fail("statm: shared=%llu vs (RssFile+RssShmem)/4=%llu",
+                    shared, want_shared);
+    printf("PROCSYS-STATM-OK size=%llu resident=%llu shared=%llu text=%llu data=%llu\n",
+           size, resident, shared, text, data);
     return 0;
 }
 
@@ -381,6 +546,107 @@ static int check_maps(void) {
     return 0;
 }
 
+static int check_maps_perms(void) {
+    char *buf = malloc(1 << 20);
+    if (!buf)
+        return fail("mapsperms: no memory");
+    ssize_t n = read_all("/proc/self/maps", buf, 1 << 20);
+    if (n <= 0) {
+        free(buf);
+        return fail("mapsperms: read errno=%d", errno);
+    }
+    volatile char stack_cookie = 1;
+    char *heap_cookie = malloc(64);
+    if (!heap_cookie) {
+        free(buf);
+        return fail("mapsperms: no heap");
+    }
+    heap_cookie[0] = 1;
+    unsigned long fn = (unsigned long)(uintptr_t)&check_maps_perms;
+    unsigned long stk = (unsigned long)(uintptr_t)&stack_cookie;
+    unsigned long hp = (unsigned long)(uintptr_t)heap_cookie;
+    int found_fn = 0, found_stk = 0, found_heap = 0, found_vdso = 0;
+    for (char *p = buf; *p;) {
+        char *e = strchr(p, '\n');
+        if (!e)
+            break;
+        *e = 0;
+        unsigned long start = 0, end = 0, off = 0, ino = 0;
+        unsigned int maj = 0, min = 0;
+        char perms[8] = {0}, path[512] = {0};
+        int used = 0;
+        if (sscanf(p, "%lx-%lx %7s %lx %x:%x %lu %n", &start, &end, perms,
+                   &off, &maj, &min, &ino, &used) < 7) {
+            return fail("mapsperms: unparsable line '%s'", p);
+        }
+        const char *name = p + used;
+        if (name[0] == ' ')
+            name++;
+        snprintf(path, sizeof(path), "%s", name);
+        if (start >= end) {
+            free(heap_cookie);
+            free(buf);
+            return fail("mapsperms: bad range %lx-%lx", start, end);
+        }
+        if (strlen(perms) != 4 || (perms[0] != 'r' && perms[0] != '-') ||
+            (perms[1] != 'w' && perms[1] != '-') ||
+            (perms[2] != 'x' && perms[2] != '-') ||
+            (perms[3] != 'p' && perms[3] != 's')) {
+            free(heap_cookie);
+            free(buf);
+            return fail("mapsperms: bad perms '%s' on %s", perms, path);
+        }
+        if ((off & 0xfff) != 0) {
+            free(heap_cookie);
+            free(buf);
+            return fail("mapsperms: unaligned offset %lx on %s", off, path);
+        }
+        if (name[0] == '[' && strcmp(name, "[vdso]") == 0) {
+            found_vdso = 1;
+            if (perms[2] != 'x') {
+                free(heap_cookie);
+                free(buf);
+                return fail("mapsperms: [vdso] not executable");
+            }
+        }
+        if (fn >= start && fn < end) {
+            found_fn = 1;
+            if (perms[2] != 'x' || perms[0] != 'r' || perms[1] == 'w') {
+                free(heap_cookie);
+                free(buf);
+                return fail("mapsperms: code mapping perms '%s'", perms);
+            }
+        }
+        if (stk >= start && stk < end) {
+            found_stk = 1;
+            if (perms[0] != 'r' || perms[1] != 'w') {
+                free(heap_cookie);
+                free(buf);
+                return fail("mapsperms: stack mapping perms '%s'", perms);
+            }
+            if (strcmp(name, "[stack]") != 0) {
+                return fail("mapsperms: stack mapping name '%s'", name);
+            }
+        }
+        if (hp >= start && hp < end) {
+            found_heap = 1;
+            if (perms[0] != 'r' || perms[1] != 'w') {
+                free(heap_cookie);
+                free(buf);
+                return fail("mapsperms: heap mapping perms '%s'", perms);
+            }
+        }
+        p = e + 1;
+    }
+    free(heap_cookie);
+    free(buf);
+    if (!found_fn || !found_stk || !found_heap || !found_vdso)
+        return fail("mapsperms: code=%d stack=%d heap=%d vdso=%d", found_fn,
+                    found_stk, found_heap, found_vdso);
+    printf("PROCSYS-MAPSPERM-OK code=%lx stack=%lx heap=%lx\n", fn, stk, hp);
+    return 0;
+}
+
 static int check_smaps(void) {
     char *buf = malloc(2 << 20);
     if (!buf)
@@ -434,9 +700,25 @@ static int check_fdinfo(void) {
     int fd = open("/proc/self/status", O_RDONLY);
     if (fd < 0)
         return fail("fdinfo: open errno=%d", errno);
+    char link[512], path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t ln = readlink(path, link, sizeof(link) - 1);
+    if (ln <= 0)
+        return fail("fdinfo: readlink %s errno=%d", path, errno);
+    link[ln] = 0;
+    char want[128];
+    snprintf(want, sizeof(want), "/proc/%d/status", (int)getpid());
+    if (strcmp(link, want) != 0)
+        return fail("fdinfo: fd link '%s' want '%s'", link, want);
+    snprintf(path, sizeof(path), "%d", fd);
+    if (!dir_has("/proc/self/fd", path))
+        return fail("fdinfo: /proc/self/fd lacks %d", fd);
+    struct stat st;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return fail("fdinfo: followed fd link not regular errno=%d", errno);
     off_t pos = lseek(fd, 0, SEEK_CUR);
     int flags = fcntl(fd, F_GETFL);
-    char path[64], buf[1024];
     snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
     if (read_all(path, buf, sizeof(buf)) <= 0) {
         close(fd);
@@ -453,6 +735,62 @@ static int check_fdinfo(void) {
         fail("fdinfo: ino=%lld", ino);
     close(fd);
     printf("PROCSYS-FDINFO-OK pos=%lld flags=%lld ino=%lld\n", ipos, iflags, ino);
+    return 0;
+}
+
+static int check_fd_file(void) {
+    const char *path = "/tmp/procsys-fdinfo";
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0)
+        return fail("fdfile: create errno=%d", errno);
+    if (write(fd, "0123456789", 10) != 10) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: write errno=%d", errno);
+    }
+    if (lseek(fd, 7, SEEK_SET) != 7) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: lseek errno=%d", errno);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: fstat errno=%d", errno);
+    }
+    char link[512], info[1024], linkpath[64];
+    snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(linkpath, link, sizeof(link) - 1);
+    if (n <= 0) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: readlink errno=%d", errno);
+    }
+    link[n] = 0;
+    if (strcmp(link, path) != 0) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: link '%s' want '%s'", link, path);
+    }
+    snprintf(linkpath, sizeof(linkpath), "/proc/self/fdinfo/%d", fd);
+    if (read_all(linkpath, info, sizeof(info)) <= 0) {
+        close(fd);
+        unlink(path);
+        return fail("fdfile: fdinfo errno=%d", errno);
+    }
+    long long pos = field_ll(info, "pos:");
+    long long flags = field_ll(info, "flags:");
+    long long ino = field_ll(info, "ino:");
+    if (pos != 7)
+        fail("fdfile: pos=%lld want 7", pos);
+    if ((flags & 3) != O_RDWR)
+        fail("fdfile: flags=%lld want O_RDWR", flags);
+    if ((unsigned long long)ino != (unsigned long long)st.st_ino)
+        fail("fdfile: ino=%lld want %llu", ino, (unsigned long long)st.st_ino);
+    close(fd);
+    unlink(path);
+    printf("PROCSYS-FDFILE-OK pos=%lld flags=%lld ino=%lld\n", pos, flags, ino);
     return 0;
 }
 
@@ -484,6 +822,108 @@ static int check_mountinfo(void) {
     return 0;
 }
 
+static int mountinfo_has_row(const char *info, const char *point,
+                             const char *type) {
+    for (const char *p = info; *p;) {
+        const char *e = strchr(p, '\n');
+        if (!e)
+            e = p + strlen(p);
+        size_t n = (size_t)(e - p);
+        char *line = malloc(n + 1);
+        if (!line)
+            return 0;
+        memcpy(line, p, n);
+        line[n] = 0;
+        int ok = 0;
+        if (strstr(line, point)) {
+            char *dash = strstr(line, " - ");
+            if (dash) {
+                dash += 3;
+                size_t tl = strlen(type);
+                ok = strncmp(dash, type, tl) == 0 &&
+                     (dash[tl] == ' ' || dash[tl] == 0);
+            }
+        }
+        free(line);
+        if (ok)
+            return 1;
+        p = e;
+        if (*p == '\n')
+            p++;
+    }
+    return 0;
+}
+
+static int check_mount_consistency(void) {
+    char *mounts = malloc(1 << 20);
+    char *info = malloc(1 << 20);
+    if (!mounts || !info) {
+        free(mounts);
+        free(info);
+        return fail("mountmatch: no memory");
+    }
+    if (read_all("/proc/self/mounts", mounts, 1 << 20) <= 0 ||
+        read_all("/proc/self/mountinfo", info, 1 << 20) <= 0) {
+        free(mounts);
+        free(info);
+        return fail("mountmatch: read errno=%d", errno);
+    }
+    int mounts_rows = 0, info_rows = 0;
+    for (char *p = mounts; *p;)
+        if (*p++ == '\n')
+            mounts_rows++;
+    for (char *p = info; *p;)
+        if (*p++ == '\n')
+            info_rows++;
+    if (mounts_rows == 0 || mounts_rows != info_rows) {
+        free(mounts);
+        free(info);
+        return fail("mountmatch: rows mounts=%d mountinfo=%d", mounts_rows,
+                    info_rows);
+    }
+    /* Every /proc/mounts row must have a matching mountinfo row with the same
+       mount point and filesystem type. */
+    for (char *p = mounts; *p;) {
+        char *e = strchr(p, '\n');
+        if (!e)
+            break;
+        *e = 0;
+        char src[256] = {0}, point[256] = {0}, type[64] = {0};
+        if (sscanf(p, "%255s %255s %63s", src, point, type) == 3 &&
+            strcmp(point, "/") && strcmp(point, "/disk") &&
+            point[0] == '/') {
+            if (!mountinfo_has_row(info, point, type)) {
+                free(mounts);
+                free(info);
+                return fail("mountmatch: %s (%s) missing from mountinfo", point,
+                            type);
+            }
+        }
+        p = e + 1;
+    }
+    /* st_dev in the mountinfo major:minor column must match stat(2) for
+       existing mount points. */
+    struct stat st;
+    if (stat("/disk", &st) == 0) {
+        char dev[32];
+        snprintf(dev, sizeof(dev), "%u:%u", major(st.st_dev), minor(st.st_dev));
+        if (!strstr(info, dev)) {
+            free(mounts);
+            free(info);
+            return fail("mountmatch: /disk dev %s missing", dev);
+        }
+    }
+    if (!strstr(info, " - ferrumfs2 ")) {
+        free(mounts);
+        free(info);
+        return fail("mountmatch: ferrumfs2 mount type missing");
+    }
+    printf("PROCSYS-MOUNTMATCH-OK rows=%d\n", mounts_rows);
+    free(mounts);
+    free(info);
+    return 0;
+}
+
 static int check_cgroup_ns(void) {
     char buf[256];
     ssize_t n = read_all("/proc/self/cgroup", buf, sizeof(buf));
@@ -508,6 +948,214 @@ static int check_cgroup_ns(void) {
             return fail("ns: %s target '%s'", path, buf);
     }
     printf("PROCSYS-CGROUP-NS-OK\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Live network tables and the per-task net view                     */
+/* ------------------------------------------------------------------ */
+
+static int line_contains(const char *buf, const char *needle, const char *want) {
+    const char *p = strstr(buf, needle);
+    if (!p)
+        return 0;
+    const char *ls = p;
+    while (ls > buf && ls[-1] != '\n')
+        ls--;
+    const char *e = strchr(p, '\n');
+    if (!e)
+        e = p + strlen(p);
+    size_t n = (size_t)(e - ls);
+    char *line = malloc(n + 1);
+    if (!line)
+        return 0;
+    memcpy(line, ls, n);
+    line[n] = 0;
+    int ok = strstr(line, want) != NULL;
+    free(line);
+    return ok;
+}
+
+static int check_net_tables(void) {
+    char *dev_before = malloc(65536);
+    char *dev_after = malloc(65536);
+    char *tcp = malloc(1 << 20);
+    char *udp = malloc(1 << 20);
+    char *unixs = malloc(1 << 20);
+    char *route = malloc(65536);
+    char *inet6 = malloc(65536);
+    char *sock = malloc(65536);
+    char *sock6 = malloc(65536);
+    if (!dev_before || !dev_after || !tcp || !udp || !unixs || !route ||
+        !inet6 || !sock || !sock6)
+        return fail("nettables: no memory");
+    if (read_all("/proc/net/dev", dev_before, 65536) <= 0)
+        return fail("nettables: dev before errno=%d", errno);
+
+    int us = socket(AF_INET, SOCK_DGRAM, 0);
+    if (us < 0)
+        return fail("nettables: udp socket errno=%d", errno);
+    struct sockaddr_in ua;
+    memset(&ua, 0, sizeof(ua));
+    ua.sin_family = AF_INET;
+    ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ua.sin_port = 0;
+    if (bind(us, (struct sockaddr *)&ua, sizeof(ua)) != 0)
+        return fail("nettables: udp bind errno=%d", errno);
+    socklen_t alen = sizeof(ua);
+    if (getsockname(us, (struct sockaddr *)&ua, &alen) != 0)
+        return fail("nettables: udp getsockname errno=%d", errno);
+
+    int ts = socket(AF_INET, SOCK_STREAM, 0);
+    if (ts < 0)
+        return fail("nettables: tcp socket errno=%d", errno);
+    struct sockaddr_in ta;
+    memset(&ta, 0, sizeof(ta));
+    ta.sin_family = AF_INET;
+    ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ta.sin_port = 0;
+    if (bind(ts, (struct sockaddr *)&ta, sizeof(ta)) != 0 ||
+        listen(ts, 4) != 0)
+        return fail("nettables: tcp listen errno=%d", errno);
+    alen = sizeof(ta);
+    if (getsockname(ts, (struct sockaddr *)&ta, &alen) != 0)
+        return fail("nettables: tcp getsockname errno=%d", errno);
+
+    int ux = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ux < 0)
+        return fail("nettables: unix socket errno=%d", errno);
+    struct sockaddr_un xu;
+    memset(&xu, 0, sizeof(xu));
+    xu.sun_family = AF_UNIX;
+    const char abstract_name[] = "procsys-gate";
+    xu.sun_path[0] = 0;
+    memcpy(xu.sun_path + 1, abstract_name, sizeof(abstract_name) - 1);
+    if (bind(ux, (struct sockaddr *)&xu,
+             offsetof(struct sockaddr_un, sun_path) + 1 +
+                 sizeof(abstract_name) - 1) != 0 ||
+        listen(ux, 2) != 0)
+        return fail("nettables: unix bind/listen errno=%d", errno);
+
+    /* One real loopback datagram so the `lo` counters must move. */
+    char msg[64];
+    memset(msg, 'n', sizeof(msg));
+    if (sendto(us, msg, sizeof(msg), 0, (struct sockaddr *)&ua, sizeof(ua)) < 0)
+        return fail("nettables: udp sendto errno=%d", errno);
+    char rbuf[128];
+    (void)recv(us, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+
+    if (read_all("/proc/net/dev", dev_after, 65536) <= 0)
+        return fail("nettables: dev after errno=%d", errno);
+    unsigned long long before[16] = {0}, after[16] = {0};
+    const char *lb = strstr(dev_before, "lo:");
+    const char *la = strstr(dev_after, "lo:");
+    if (!lb || !la)
+        return fail("nettables: /proc/net/dev has no lo row");
+    if (sscanf(lb + 3, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+               &before[0], &before[1], &before[2], &before[3], &before[4],
+               &before[5], &before[6], &before[7], &before[8], &before[9],
+               &before[10], &before[11], &before[12], &before[13],
+               &before[14], &before[15]) != 16 ||
+        sscanf(la + 3, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+               &after[0], &after[1], &after[2], &after[3], &after[4],
+               &after[5], &after[6], &after[7], &after[8], &after[9],
+               &after[10], &after[11], &after[12], &after[13], &after[14],
+               &after[15]) != 16)
+        return fail("nettables: lo row parse");
+    if (after[0] <= before[0] || after[8] <= before[8])
+        return fail("nettables: lo counters did not move rx %llu->%llu tx %llu->%llu",
+                    before[0], after[0], before[8], after[8]);
+    if (dir_has("/sys/class/net", "eth0") && !strstr(dev_after, "eth0:"))
+        return fail("nettables: eth0 exists but has no /proc/net/dev row");
+
+    if (read_all("/proc/net/tcp", tcp, 1 << 20) <= 0)
+        return fail("nettables: tcp errno=%d", errno);
+    char needle[64];
+    snprintf(needle, sizeof(needle), "0100007F:%04X", ntohs(ta.sin_port));
+    if (!line_contains(tcp, needle, " 0A "))
+        return fail("nettables: tcp listener %s not LISTEN", needle);
+
+    if (read_all("/proc/net/udp", udp, 1 << 20) <= 0)
+        return fail("nettables: udp errno=%d", errno);
+    snprintf(needle, sizeof(needle), "0100007F:%04X", ntohs(ua.sin_port));
+    if (!line_contains(udp, needle, " 07 "))
+        return fail("nettables: udp socket %s missing", needle);
+
+    if (read_all("/proc/net/unix", unixs, 1 << 20) <= 0)
+        return fail("nettables: unix errno=%d", errno);
+    if (!strstr(unixs, "@procsys-gate"))
+        return fail("nettables: abstract unix socket missing");
+    if (!line_contains(unixs, "@procsys-gate", "00010000"))
+        return fail("nettables: unix listener flags missing");
+
+    if (read_all("/proc/net/route", route, 65536) <= 0)
+        return fail("nettables: route errno=%d", errno);
+    if (!line_contains(route, "lo\t", "0000007F") ||
+        !line_contains(route, "lo\t", "000000FF"))
+        return fail("nettables: loopback route missing");
+    if (read_all("/proc/net/if_inet6", inet6, 65536) <= 0)
+        return fail("nettables: if_inet6 errno=%d", errno);
+    if (!strstr(inet6, "00000000000000000000000000000001 02 80 10 80") ||
+        !strstr(inet6, " lo"))
+        return fail("nettables: ::1/lo row missing");
+
+    if (read_all("/proc/net/sockstat", sock, 65536) <= 0)
+        return fail("nettables: sockstat errno=%d", errno);
+    unsigned long long tcp_inuse = 0, tcp_orphan = 0, tcp_tw = 0, tcp_alloc = 0;
+    unsigned long long udp_inuse = 0, unix_inuse = 0;
+    char *q = strstr(sock, "TCP:");
+    if (!q || sscanf(q, "TCP: inuse %llu orphan %llu tw %llu alloc %llu",
+                     &tcp_inuse, &tcp_orphan, &tcp_tw, &tcp_alloc) != 4)
+        return fail("nettables: sockstat TCP line");
+    q = strstr(sock, "UDP:");
+    if (!q || sscanf(q, "UDP: inuse %llu", &udp_inuse) != 1)
+        return fail("nettables: sockstat UDP line");
+    q = strstr(sock, "UNIX:");
+    if (!q || sscanf(q, "UNIX: inuse %llu", &unix_inuse) != 1)
+        return fail("nettables: sockstat UNIX line");
+    if (tcp_inuse < 1 || tcp_alloc < tcp_inuse || udp_inuse < 1 ||
+        unix_inuse < 1)
+        return fail("nettables: sockstat inuse tcp=%llu alloc=%llu udp=%llu unix=%llu",
+                    tcp_inuse, tcp_alloc, udp_inuse, unix_inuse);
+    if (read_all("/proc/net/sockstat6", sock6, 65536) <= 0)
+        return fail("nettables: sockstat6 errno=%d", errno);
+    if (!strstr(sock6, "TCP6:") || !strstr(sock6, "UDP6:"))
+        return fail("nettables: sockstat6 rows missing");
+
+    printf("PROCSYS-NETTABLES-OK tcp=%04X udp=%04X lo_rx=%llu lo_tx=%llu\n",
+           ntohs(ta.sin_port), ntohs(ua.sin_port), after[0], after[8]);
+
+    /* The per-task view is the same single network namespace with the task as
+       owner; it must exist, be a directory, and expose the same tables. */
+    struct stat st;
+    if (stat("/proc/self/net", &st) != 0 || !S_ISDIR(st.st_mode))
+        return fail("pidnet: /proc/self/net not a dir errno=%d", errno);
+    char selfnet[65536], pidnet[65536], path[64];
+    if (read_all("/proc/self/net/dev", selfnet, sizeof(selfnet)) <= 0)
+        return fail("pidnet: self net/dev errno=%d", errno);
+    snprintf(path, sizeof(path), "/proc/%d/net/dev", (int)getpid());
+    if (read_all(path, pidnet, sizeof(pidnet)) <= 0)
+        return fail("pidnet: %s errno=%d", path, errno);
+    if (strstr(selfnet, "lo:") == NULL || strstr(pidnet, "lo:") == NULL)
+        return fail("pidnet: pid net/dev lo row missing");
+    snprintf(path, sizeof(path), "/proc/%d/net/tcp", (int)getpid());
+    if (read_all(path, pidnet, sizeof(pidnet)) <= 0)
+        return fail("pidnet: pid net/tcp errno=%d", errno);
+    snprintf(needle, sizeof(needle), "0100007F:%04X", ntohs(ta.sin_port));
+    if (!strstr(pidnet, needle))
+        return fail("pidnet: pid net/tcp lacks %s", needle);
+    snprintf(path, sizeof(path), "/proc/%d/net/sockstat", (int)getpid());
+    if (read_all(path, pidnet, sizeof(pidnet)) <= 0 ||
+        !strstr(pidnet, "TCP:"))
+        return fail("pidnet: pid net/sockstat errno=%d", errno);
+    if (stat(path, &st) != 0 || st.st_uid != getuid())
+        return fail("pidnet: sockstat owner errno=%d", errno);
+    printf("PROCSYS-PIDNET-OK pid=%d\n", (int)getpid());
+    printf("PROCSYS-SOCKSTAT-OK tcp=%llu udp=%llu unix=%llu\n", tcp_inuse,
+           udp_inuse, unix_inuse);
+    close(us);
+    close(ts);
+    close(ux);
     return 0;
 }
 
@@ -713,6 +1361,107 @@ static int check_block_views(void) {
         return fail("class/block: %s not a followed dir", path);
     printf("PROCSYS-BLOCK-OK dev=%s size512=%llu blocks_kb=%llu\n",
            name, sectors, blocks);
+    return 0;
+}
+
+static int check_block_queue(void) {
+    char name[64];
+    if (dir_first("/sys/block", name, sizeof(name)) != 0)
+        return fail("blockqueue: no block device");
+    char path[160], buf[4096];
+    snprintf(path, sizeof(path), "/sys/block/%s/size", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqueue: size errno=%d", errno);
+    unsigned long long sectors512 = strtoull(buf, NULL, 10);
+    if (sectors512 == 0)
+        return fail("blockqueue: size=0");
+
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/logical_block_size", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqueue: logical_block_size errno=%d", errno);
+    unsigned long long logical = strtoull(buf, NULL, 10);
+    if (logical != 512 && logical != 4096)
+        return fail("blockqueue: logical_block_size=%llu", logical);
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/hw_sector_size", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0 ||
+        strtoull(buf, NULL, 10) != logical)
+        return fail("blockqueue: hw_sector_size != logical");
+
+    snprintf(path, sizeof(path), "/sys/block/%s/removable", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqueue: removable errno=%d", errno);
+    if (strtoull(buf, NULL, 10) > 1)
+        return fail("blockqueue: removable=%s", buf);
+
+    snprintf(path, sizeof(path), "/sys/block/%s/inflight", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqueue: inflight errno=%d", errno);
+    unsigned long long ir = 0, iw = 0;
+    if (sscanf(buf, "%llu %llu", &ir, &iw) != 2)
+        return fail("blockqueue: inflight '%s'", buf);
+
+    snprintf(path, sizeof(path), "/sys/block/%s/stat", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqueue: stat errno=%d", errno);
+    unsigned long long s[11] = {0};
+    if (sscanf(buf,
+               "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+               &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7],
+               &s[8], &s[9], &s[10]) != 11)
+        return fail("blockqueue: stat has fewer than 11 fields '%s'", buf);
+    if (s[1] != 0 || s[4] != 0)
+        return fail("blockqueue: merge counts %llu/%llu (no queue)", s[1],
+                    s[4]);
+    if (s[9] > s[10])
+        return fail("blockqueue: weighted time %llu < io time %llu", s[10],
+                    s[9]);
+
+    /* The sysfs stat and /proc/diskstats are the same live counters. */
+    char *ds = malloc(65536);
+    if (!ds)
+        return fail("blockqueue: no memory");
+    if (read_all("/proc/diskstats", ds, 65536) <= 0) {
+        free(ds);
+        return fail("blockqueue: diskstats errno=%d", errno);
+    }
+    unsigned long long dr = 0, dmerge = 0, dsec = 0, dms = 0, dw = 0;
+    unsigned long long dwmerge = 0, dwsec = 0, dwms = 0, dinf = 0, dio = 0;
+    unsigned long long dweight = 0;
+    int found = 0;
+    for (char *p = ds; *p;) {
+        char *e = strchr(p, '\n');
+        if (!e)
+            break;
+        *e = 0;
+        int maj = 0, min = 0;
+        char nm[64];
+        if (sscanf(p,
+                   "%d %d %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &maj, &min, nm, &dr, &dmerge, &dsec, &dms, &dw, &dwmerge,
+                   &dwsec, &dwms, &dinf, &dio, &dweight) == 14 &&
+            strcmp(nm, name) == 0) {
+            found = 1;
+            break;
+        }
+        p = e + 1;
+    }
+    free(ds);
+    if (!found)
+        return fail("blockqueue: %s missing from diskstats", name);
+    if (s[0] != dr || s[2] != dsec || s[5] != dw || s[6] != dwsec)
+        return fail("blockqueue: sysfs stat != diskstats (%llu/%llu %llu/%llu %llu/%llu %llu/%llu)",
+                    s[0], dr, s[2], dsec, s[5], dw, s[6], dwsec);
+
+    /* Attributes with no truthful backing must be absent, not zero. */
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/rotational", name);
+    struct stat st;
+    if (stat(path, &st) != -1 || errno != ENOENT)
+        return fail("blockqueue: rotational should be absent errno=%d", errno);
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/scheduler", name);
+    if (stat(path, &st) != -1 || errno != ENOENT)
+        return fail("blockqueue: scheduler should be absent errno=%d", errno);
+    printf("PROCSYS-BLOCKQUEUE-OK dev=%s logical=%llu reads=%llu writes=%llu inflight=%llu/%llu\n",
+           name, logical, s[0], s[5], ir, iw);
     return 0;
 }
 
@@ -1187,15 +1936,90 @@ static int check_sysctls(void) {
                  sizeof(buf)) <= 0 || strtoll(buf, NULL, 10) <= 0)
         return fail("sysctl: tcp_fin_timeout '%s'", buf);
 
-    /* The tree is read-only: opening a sysctl for write is EACCES. */
-    if (open("/proc/sys/kernel/hostname", O_WRONLY) != -1 ||
+    /* Limits with no live backing are still read-only; a write that the
+       kernel cannot enforce must fail at open(2), not be accepted. */
+    if (open("/proc/sys/kernel/ostype", O_WRONLY) != -1 ||
         errno != EACCES)
-        return fail("sysctl: writable hostname errno=%d", errno);
+        return fail("sysctl: writable ostype errno=%d", errno);
     if (stat("/proc/sys/kernel/does-not-exist", &(struct stat){0}) != -1 ||
         errno != ENOENT)
         return fail("sysctl: unknown leaf errno=%d", errno);
     printf("PROCSYS-SYSCTL-OK files=%zu\n",
            sizeof(files) / sizeof(files[0]));
+    return 0;
+}
+
+/* Writable UTS sysctls: the value must reach uname(2) and survive a readback,
+   and over-long/garbage writes must not silently truncate. */
+static int check_sysctl_write(void) {
+    struct utsname u;
+    if (uname(&u) != 0)
+        return fail("sysctlwrite: uname errno=%d", errno);
+    char old_host[65], old_domain[65];
+    snprintf(old_host, sizeof(old_host), "%s", u.nodename);
+    snprintf(old_domain, sizeof(old_domain), "%s", u.domainname);
+    struct stat st;
+    if (stat("/proc/sys/kernel/hostname", &st) != 0 ||
+        (st.st_mode & 0777) != 0644)
+        return fail("sysctlwrite: hostname mode %o errno=%d",
+                    st.st_mode & 0777, errno);
+    if (stat("/proc/sys/kernel/domainname", &st) != 0 ||
+        (st.st_mode & 0777) != 0644)
+        return fail("sysctlwrite: domainname mode %o errno=%d",
+                    st.st_mode & 0777, errno);
+
+    const char *want_host = "procsys-node";
+    const char *want_domain = "procsys.test";
+    if (write_all_file("/proc/sys/kernel/hostname", "procsys-node\n") < 0)
+        return fail("sysctlwrite: hostname write errno=%d", errno);
+    if (write_all_file("/proc/sys/kernel/domainname", "procsys.test\n") < 0)
+        return fail("sysctlwrite: domainname write errno=%d", errno);
+    if (uname(&u) != 0)
+        return fail("sysctlwrite: uname2 errno=%d", errno);
+    if (strcmp(u.nodename, want_host) != 0)
+        return fail("sysctlwrite: uname nodename '%s' want '%s'", u.nodename,
+                    want_host);
+    if (strcmp(u.domainname, want_domain) != 0)
+        return fail("sysctlwrite: uname domainname '%s' want '%s'",
+                    u.domainname, want_domain);
+    char buf[256];
+    if (read_all("/proc/sys/kernel/hostname", buf, sizeof(buf)) <= 0)
+        return fail("sysctlwrite: hostname readback errno=%d", errno);
+    if (strcmp(buf, "procsys-node\n") != 0)
+        return fail("sysctlwrite: hostname readback '%s'", buf);
+    if (read_all("/proc/sys/kernel/domainname", buf, sizeof(buf)) <= 0)
+        return fail("sysctlwrite: domainname readback errno=%d", errno);
+    if (strcmp(buf, "procsys.test\n") != 0)
+        return fail("sysctlwrite: domainname readback '%s'", buf);
+
+    /* 65+ bytes is longer than UTS_LEN and must be rejected, not truncated. */
+    char big[128];
+    memset(big, 'h', sizeof(big) - 2);
+    big[sizeof(big) - 2] = '\n';
+    big[sizeof(big) - 1] = 0;
+    errno = 0;
+    if (write_all_file("/proc/sys/kernel/hostname", big) != -1 ||
+        errno != EINVAL)
+        return fail("sysctlwrite: oversized hostname errno=%d want EINVAL",
+                    errno);
+    if (uname(&u) != 0 || strcmp(u.nodename, want_host) != 0)
+        return fail("sysctlwrite: oversized write changed name to '%s'",
+                    u.nodename);
+
+    /* Restore the boot values; an empty name is a legal UTS value. */
+    char restore[80];
+    snprintf(restore, sizeof(restore), "%s\n", old_host);
+    if (write_all_file("/proc/sys/kernel/hostname", restore) < 0)
+        return fail("sysctlwrite: hostname restore errno=%d", errno);
+    snprintf(restore, sizeof(restore), "%s\n", old_domain);
+    if (write_all_file("/proc/sys/kernel/domainname", restore) < 0)
+        return fail("sysctlwrite: domainname restore errno=%d", errno);
+    if (uname(&u) != 0 || strcmp(u.nodename, old_host) != 0 ||
+        strcmp(u.domainname, old_domain) != 0)
+        return fail("sysctlwrite: restore mismatch '%s'/'%s'", u.nodename,
+                    u.domainname);
+    printf("PROCSYS-SYSCTL-WRITE-OK host=%s domain=%s\n", want_host,
+           want_domain);
     return 0;
 }
 
@@ -1386,6 +2210,48 @@ static int check_sysfs_extra(void) {
         errno != ENOENT)
         return fail("sysfs: unknown sound node errno=%d", errno);
     printf("PROCSYS-SYSEXTRA-OK\n");
+    return 0;
+}
+
+static int check_sysfs_ffs2(void) {
+    char buf[256];
+    struct stat st;
+    if (stat("/sys/fs/ferrumfs2", &st) != 0 || !S_ISDIR(st.st_mode))
+        return fail("sysffs2: ferrumfs2 dir errno=%d", errno);
+    if (stat("/sys/fs/ffs2", &st) != 0 || !S_ISDIR(st.st_mode))
+        return fail("sysffs2: ffs2 alias dir errno=%d", errno);
+    if (read_all("/sys/fs/ffs2/block_size", buf, sizeof(buf)) <= 0)
+        return fail("sysffs2: block_size errno=%d", errno);
+    unsigned long long block = strtoull(buf, NULL, 10);
+    if (block != 4096)
+        return fail("sysffs2: block_size=%llu want 4096", block);
+    if (read_all("/sys/fs/ferrumfs2/block_size", buf, sizeof(buf)) <= 0 ||
+        strtoull(buf, NULL, 10) != block)
+        return fail("sysffs2: alias block_size mismatch");
+    if (read_all("/sys/fs/ffs2/free_blocks", buf, sizeof(buf)) <= 0)
+        return fail("sysffs2: free_blocks errno=%d", errno);
+    unsigned long long freeb = strtoull(buf, NULL, 10);
+    if (read_all("/sys/fs/ffs2/total_blocks", buf, sizeof(buf)) <= 0)
+        return fail("sysffs2: total_blocks errno=%d", errno);
+    unsigned long long totalb = strtoull(buf, NULL, 10);
+    if (totalb == 0 || freeb > totalb)
+        return fail("sysffs2: blocks free=%llu total=%llu", freeb, totalb);
+    if (read_all("/sys/fs/ffs2/label", buf, sizeof(buf)) < 0)
+        return fail("sysffs2: label errno=%d", errno);
+    char *mounts = malloc(65536);
+    if (!mounts)
+        return fail("sysffs2: no memory");
+    if (read_all("/proc/self/mounts", mounts, 65536) <= 0) {
+        free(mounts);
+        return fail("sysffs2: mounts errno=%d", errno);
+    }
+    if (!strstr(mounts, "ferrumfs2")) {
+        free(mounts);
+        return fail("sysffs2: no ferrumfs2 mount");
+    }
+    free(mounts);
+    printf("PROCSYS-FFS2SYS-OK block=%llu free=%llu total=%llu\n", block, freeb,
+           totalb);
     return 0;
 }
 
@@ -1648,24 +2514,32 @@ int main(void) {
     check_proc_dirs();
     check_status();
     check_stat();
+    check_statm();
     check_comm();
     check_maps();
+    check_maps_perms();
     check_smaps();
     check_limits();
     check_fdinfo();
+    check_fd_file();
     check_mountinfo();
+    check_mount_consistency();
     check_cgroup_ns();
     check_meminfo();
     check_proc_stat();
     check_misc_files();
     check_block_views();
+    check_block_queue();
     check_sysfs_cpu();
     check_sysfs_pci();
     check_sysfs_misc();
     check_task_extra();
     check_interrupts();
+    check_net_tables();
     check_sysctls();
+    check_sysctl_write();
     check_sysfs_extra();
+    check_sysfs_ffs2();
     check_sysfs_input();
     check_task_files();
     check_negative_lifetime();

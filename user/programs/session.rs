@@ -613,6 +613,25 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "GIO_USE_VFS", "local");
     push_env(&mut env, "GTK_THEME", "Adwaita");
     push_env(&mut env, "LIBGL_ALWAYS_SOFTWARE", "1");
+    // FerrumOS stage_mesa.py ships Mesa's pure-C softpipe driver; llvmpipe
+    // must not be selected.  The paths are the guest /disk package layout.
+    push_env(&mut env, "GALLIUM_DRIVER", "softpipe");
+    push_env(&mut env, "MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+    push_env(&mut env, "LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+    push_env(&mut env, "GBM_BACKENDS_PATH", "/disk/lib/gbm");
+    push_env(&mut env, "__EGL_VENDOR_LIBRARY_DIRS", "/disk/share/glvnd/egl_vendor.d");
+    // glvnd 1.7.0 searches the explicit vendor file first; the EGL gate uses
+    // the same variable and the guest prefix is /disk, not /.
+    push_env(&mut env, "__EGL_VENDOR_LIBRARY_FILENAMES",
+             "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
+    // The guest's /dev/dri/renderD128 is FerrumOS's bounded DRM render node,
+    // not a Mesa GBM device; pointing Hyprland at a nonexistent node makes it
+    // select the surfaceless EGL platform deterministically.  The nested
+    // wl_shm output does not use DRM scanout or dmabuf.
+    push_env(&mut env, "HYPRLAND_DRM_RENDER_NODE", "/dev/dri/renderD999");
+    // The nested Hyprland output always uses Aquamarine's Wayland/wl_shm
+    // backend; the guest's DRM node is not a scanout path for this session.
+    push_env(&mut env, "HYPRLAND_FORCE_WAYLAND_BACKEND", "1");
     push_env(&mut env, "GDK_BACKEND", "wayland");
     push_env(&mut env, "GDK_GL", "disable");
     push_env(&mut env, "GSK_RENDERER", "cairo");
@@ -901,6 +920,11 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     if !session.runtime_dir.is_empty() {
         let _ = mkdir(session.runtime_dir.as_bytes());
         let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+        // A display-manager login supplies a per-login runtime directory
+        // through --runtime-dir.  The session client must see that directory,
+        // not the launcher's generic /tmp/xdg fallback: PAM/logind consumers
+        // (Wayland clients, PipeWire, portals) address it as XDG_RUNTIME_DIR.
+        set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
     }
     let has_compositor = !no_compositor && !session.compositor.is_empty();
     let display = if has_compositor {

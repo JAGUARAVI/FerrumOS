@@ -1,0 +1,3 @@
+# pambad: an unknown module must be reported as PAM_MODULE_UNKNOWN, not
+# silently skipped or treated as permit.
+auth     required   pam_this_module_does_not_exist.so

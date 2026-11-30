@@ -1,0 +1,22 @@
+# su: authenticate the target account, then establish a fresh login session.
+# Root's securetty restriction does not apply to su, as on Linux.
+auth     required   pam_faillock.so preauth deny=3 unlock_time=60
+auth     [success=1 default=ignore] pam_unix.so
+auth     [default=die] pam_faillock.so authfail deny=3 unlock_time=60
+auth     sufficient pam_faillock.so authsucc deny=3
+auth     required   pam_deny.so
+
+account  required   pam_unix.so
+account  required   pam_faillock.so
+
+password requisite  pam_pwquality.so minlen=8 difok=1
+password required   pam_unix.so
+
+session  required   pam_unix.so
+session  required   pam_loginuid.so
+session  required   pam_systemd.so type=tty
+session  optional   pam_motd.so
+session  optional   pam_mail.so
+session  required   pam_umask.so
+session  required   pam_limits.so
+session  required   pam_env.so

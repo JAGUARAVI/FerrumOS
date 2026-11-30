@@ -864,3 +864,31 @@ them changes a syscall number or a struct layout.
 its own buffers without guessing. `spawn_ex` also stopped silently truncating
 argv/envp at 32 entries; it now accepts the kernel's `EXEC_MAX_STRINGS` (64).
 
+## Linux ABI boundary (syscall-next)
+
+The 2026-11-29 syscall-next milestone is **Linux-only**: no native syscall
+number, argument register or wire structure changed. The native table above is
+still the only surface a native task can reach, and a native task that enters
+the Linux `syscall` entry gets `ENOSYS`. The new Linux semantics are documented
+in [LINUX_ABI.md](LINUX_ABI.md) §12.1:
+
+- `openat2` now enforces `RESOLVE_NO_XDEV`/`NO_MAGICLINKS`/`NO_SYMLINKS`/
+  `BENEATH`/`IN_ROOT`, and `mseal` has a real per-VMA seal bit enforced by
+  `mprotect`/`munmap`/`mremap`/`MAP_FIXED`/destructive `madvise`.
+- `membarrier` tracks per-address-space registration with real `EPERM`
+  semantics; `fsopen`/`fsconfig`/`fsmount`/`move_mount` implement a bounded
+  block-filesystem context and detached-mount path; `listns`, `fchroot`,
+  `file_getattr`/`file_setattr`, `open_tree_attr` and `rseq_slice_yield` are
+  live.
+- The remaining 18 Linux `ENOSYS` numbers are the removed/config-out set
+  (`uselib`, `_sysctl`, `nfsservctl`, `getpmsg`/`putpmsg`, `afs_syscall`,
+  `tuxcall`, `security`, `vserver`, `epoll_ctl_old`/`epoll_wait_old`,
+  `uretprobe`, `set_thread_area`/`get_thread_area`, the removed module numbers
+  (`create_module`/`get_kernel_syms`/`query_module`) and `uprobe`).  swapon/swapoff
+  are live (FFS2-file swap); fanotify (300/301) is live for the notification
+  class.  `sysfs(2)`, `lookup_dcookie(2)` and the kexec calls
+  are live; see [LINUX_ABI.md](LINUX_ABI.md) §12.2.  The ENOSYS set is proven
+  by `tests/linux/enosys_probe.c`; none of them is a native call.
+
+The native mount command syntax above is unchanged; `fsopen`/`fsmount` are a
+Linux descriptor API, not new native calls.

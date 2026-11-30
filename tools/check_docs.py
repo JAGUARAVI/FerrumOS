@@ -8,7 +8,7 @@ keep = {
     "README", "ARCHITECTURE", "BUILDING", "SYSCALL_ABI", "LINUX_ABI",
     "FILESYSTEM", "MEMORY", "SMP", "IRQ", "NETWORKING", "DRIVERS",
     "PACKAGING", "GRAPHICS", "DESKTOP", "BROWSER", "COMPAT", "SHELL", "USERLAND",
-    "SECURITY", "PERFORMANCE", "ROADMAP", "TOOLCHAIN",
+    "SECURITY", "PERFORMANCE", "ROADMAP", "TOOLCHAIN", "MEDIA",
     # Preserved from main: the historical agent ledger and the ABI
     # measurement log are deliberately not folded into the scope documents.
     "AGENT_LEDGER", "ABI_PERFORMANCE",
@@ -30,6 +30,12 @@ for base, dirs, files in os.walk(ROOT):
         except (UnicodeDecodeError, OSError):
             continue
         for m in re.finditer(r"(?<!compat/)docs/([A-Za-z0-9_]+)\.md", text):
+            # External URLs often contain a path segment such as
+            # an external LLVM `.../bolt/` path; that is not a local documentation
+            # reference and must not be checked as one.
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if "http://" in text[line_start:m.start()] or "https://" in text[line_start:m.start()]:
+                continue
             stem = m.group(1)
             if stem not in keep:
                 bad.append((path, "removed-doc", stem))

@@ -262,7 +262,7 @@ fn close_client(ci: usize) {
 fn send_server_info(fd: usize, tag: u32) {
     let mut w = W::reply(tag);
     w.string(b"FerrumOS PulseAudio");
-    w.string(b"0.1.2");
+    w.string(b"0.1.3");
     w.string(b"root");
     w.string(b"ferrum");
     w.sample_spec(FMT_S16LE, 2, 48000);

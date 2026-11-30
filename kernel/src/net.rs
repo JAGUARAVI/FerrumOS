@@ -10440,8 +10440,12 @@ pub fn tcp_selftest() -> u32 {
     );
 
     // --- data through the scaled path --------------------------------------
-    let mut src = [0u8; 8192];
-    let mut dst = [0u8; 8192];
+    // Two 8 KiB payload buffers are test data, not live kernel state.  They
+    // used to be stack arrays, which made `tcpselftest` a 16.5 KiB frame on
+    // the shell's 60 KiB task stack; the heap keeps the self-test from
+    // consuming a quarter of the stack before it even touches the network.
+    let mut src = alloc::vec![0u8; 8192];
+    let mut dst = alloc::vec![0u8; 8192];
     for (i, b) in src.iter_mut().enumerate() {
         *b = (i * 7 + 3) as u8;
     }
@@ -10723,16 +10727,16 @@ pub fn ipv4_frag_selftest() -> u32 {
     }
 
     // ---- Out-of-order UDP reassembly ------------------------------------
-    let mut payload = [0u8; 3000];
+    let mut payload = alloc::vec![0u8; 3000];
     for (i, b) in payload.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(7).wrapping_add(11);
     }
-    let mut datagram = [0u8; 4000];
+    let mut datagram = alloc::vec![0u8; 4000];
     let dlen = frag_st_udp(&mut datagram, my_ip, my_ip, 9, UDP_PORT, &payload);
     let before = frag_stats();
     let order = [1480usize, 2960, 0];
     let sent = frag_st_send_split(my_ip, my_ip, IP_UDP, 0x2201, &datagram[..dlen], &order);
-    let mut rbuf = [0u8; 4096];
+    let mut rbuf = alloc::vec![0u8; 4096];
     let got = socket_recv(us, &mut rbuf, 0);
     let after = frag_stats();
     if got != 3000 || rbuf[..3000] != payload[..] {
@@ -10759,7 +10763,7 @@ pub fn ipv4_frag_selftest() -> u32 {
     );
 
     // ---- Fragmented ICMP echo request/reply (full payload) --------------
-    let mut icmp = [0u8; 3000];
+    let mut icmp = alloc::vec![0u8; 3000];
     let ilen = frag_st_icmp(&mut icmp, 0x0099, 2492);
     let before = with_net(|n| (n.icmp_replies, n.icmp_reply_len, n.icmp_reply_tag));
     let tag = payload_tag(&icmp[8..ilen]);
@@ -10829,7 +10833,7 @@ pub fn ipv4_frag_selftest() -> u32 {
     );
 
     // ---- Overlap policy: any overlap drops the datagram ------------------
-    let mut ov = [0u8; 4000];
+    let mut ov = alloc::vec![0u8; 4000];
     for (i, b) in ov.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(3).wrapping_add(1);
     }
@@ -10914,7 +10918,7 @@ pub fn ipv4_frag_selftest() -> u32 {
 
     // ---- Reassembly still enforces the UDP checksum ----------------------
     frag_st_clear();
-    let mut bad = [0u8; 4000];
+    let mut bad = alloc::vec![0u8; 4000];
     let blen = frag_st_udp(&mut bad, my_ip, my_ip, 9, UDP_PORT, &payload);
     bad[6] ^= 0xff; // UDP checksum
     let before = frag_stats();

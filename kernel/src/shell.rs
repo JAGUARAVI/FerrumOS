@@ -248,6 +248,7 @@ fn execute(text: &str) {
             crate::kprintln!("  sockstat             TCP socket states, window scaling, TIME_WAIT age");
             crate::kprintln!("  tcpselftest          window-scale + TIME_WAIT kernel self-test");
             crate::kprintln!("  ipv4fragselftest     IPv4 fragment reassembly/drop-path self-test");
+            crate::kprintln!("  stack [reset|mark <label>|trace on|off]  kernel-stack high-water meter");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
             crate::kprintln!("  usb                  xHCI controller, HID, hubs and mass-storage devices");
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
@@ -256,6 +257,7 @@ fn execute(text: &str) {
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
             crate::kprintln!("  irq [info|vectors|reset|legacy|poll|test]  IOAPIC/MSI state and counters");
             crate::kprintln!("  ping <ip> [bytes]    send 3 ICMP echo requests (fragments > 1472)");
+            crate::kprintln!("  dcookie add|list|clear  dentry-cookie registry (lookup_dcookie producer)");
             crate::kprintln!("  resolve <host>       DNS A record lookup");
             crate::kprintln!("  http <url>           HTTP GET and print the body");
             crate::kprintln!("  dmesg | date         boot log / RTC time");
@@ -279,8 +281,8 @@ fn execute(text: &str) {
             crate::kprintln!("  reboot | shutdown    power management");
         }
         "uname" | "about" => {
-            crate::kprintln!("FerrumOS 0.1 x86_64  (monolithic Rust kernel)");
-            crate::kprintln!("kernel: ferrum 0.1.2  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
+            crate::kprintln!("FerrumOS 0.1.3 x86_64  (monolithic Rust kernel)");
+            crate::kprintln!("kernel: ferrum 0.1.3  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
         }
         "cpuinfo" => cpuinfo(),
         "mem" => meminfo(),
@@ -361,6 +363,7 @@ fn execute(text: &str) {
         }
         "ps" => ps(),
         "top" => top(),
+        "stack" => stack_cmd(n, &args),
         "ls" => {
             let (show_long, path) = if n > 1 && args[1] == "-l" {
                 (true, if n > 2 { args[2] } else { "/" })
@@ -639,6 +642,31 @@ fn execute(text: &str) {
                 w
             );
         }
+        "waitmode" => {
+            if n > 2 {
+                match (args[1], args[2]) {
+                    ("pty", "legacy") => crate::pty::set_waitq(false),
+                    ("pty", "waitq") => crate::pty::set_waitq(true),
+                    ("unix", "legacy") => crate::unix_socket::set_waitq(false),
+                    ("unix", "waitq") => crate::unix_socket::set_waitq(true),
+                    _ => crate::kprintln!("usage: waitmode pty|unix legacy|waitq"),
+                }
+            }
+            if n == 1 || args[1] == "stats" || n > 2 {
+                let (pm, ps, pw) = crate::pty::waiter_stats();
+                let (ur, uw, ua) = crate::unix_socket::waiter_stats();
+                crate::kprintln!(
+                    "waitmode: pty={} unix={} blocked pty={}m/{}s/{}w unix={}r/{}w/{}a",
+                    if crate::pty::waitq_enabled() { "waitq" } else { "legacy" },
+                    if crate::unix_socket::waitq_enabled() { "waitq" } else { "legacy" },
+                    pm, ps, pw, ur, uw, ua
+                );
+            }
+        }
+        "waitqtest" => {
+            let failures = crate::waitq::selftest();
+            crate::kprintln!("WAITQ-RESULT failures={}", failures);
+        }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
         "vlan" => vlan_cmd(n, &args),
@@ -680,6 +708,7 @@ fn execute(text: &str) {
                 crate::kprintln!("usage: ping <ipv4-address> [payload-bytes]");
             }
         }
+        "dcookie" => dcookie_cmd(n, &args),
         "ping6" => {
             if n > 1 {
                 ping6_cmd(args[1]);
@@ -1386,8 +1415,99 @@ fn memtest(mib: u64) {
 }
 
 
+/// `stack`: report the painted kernel-stack high-water marks.
+///
+/// The current task is rescanned first, so `stack reset` followed by a command
+/// and `stack` shows exactly how much stack that command used.  Dead-task
+/// samples are kept in a small ring; a child such as `/bin/ps` is therefore
+/// still visible after it has exited and its slot was released.
+fn stack_cmd(n: usize, args: &[&str]) {
+    if n >= 2 && args[1] == "reset" {
+        unsafe {
+            crate::kstack::reset_current();
+            crate::kstack::record_current();
+        }
+        crate::kprintln!(
+            "STACK-RESET pid={} used={} (usable={} B)",
+            crate::sched::current_pid(),
+            crate::kstack::slot_high_water(
+                unsafe { (*crate::sched::current()).kstack_slot as usize }
+            ),
+            crate::kstack::describe().1
+        );
+        return;
+    }
+    if n >= 3 && args[1] == "trace" {
+        let on = args[2] == "on";
+        if on || args[2] == "off" {
+            crate::kstack::set_sampling(on);
+            crate::kprintln!("STACK-TRACE {}", if on { "on" } else { "off" });
+            return;
+        }
+    }
+    if n >= 3 && args[1] == "mark" {
+        unsafe {
+            crate::kstack::record_current();
+            let slot = (*crate::sched::current()).kstack_slot as usize;
+            crate::kprintln!(
+                "STACK-MARK label={} used={} pid={}",
+                args[2],
+                crate::kstack::slot_high_water(slot),
+                crate::sched::current_pid()
+            );
+        }
+        return;
+    }
+    if n >= 2 && args[1] == "help" {
+        crate::kprintln!("usage: stack [reset|mark <label>|trace on|off]");
+        crate::kprintln!("  reset         repaint the unused stack below the current frame");
+        crate::kprintln!("  trace on|off  scan after every syscall (focused measurement)");
+        return;
+    }
+    unsafe {
+        crate::kstack::record_current();
+    }
+    let (slot_bytes, usable) = crate::kstack::describe();
+    crate::kprintln!(
+        "STACK-METER slot={} usable={} guard=4096 trace={} peak={}",
+        slot_bytes,
+        usable,
+        if crate::kstack::sampling() { "on" } else { "off" },
+        crate::kstack::GLOBAL_PEAK.load(core::sync::atomic::Ordering::Acquire)
+    );
+    // A 128-entry KstackInfo array is ~6 KiB.  Keeping it on the shell's own
+    // stack would dominate the number this command is trying to measure, so
+    // the live-task table is heap-backed like the ps scratch arrays.
+    let mut rows = alloc::vec![crate::sched::KstackInfo::empty(); 128];
+    let n = crate::sched::kstack_rows(&mut rows[..]);
+    for r in &rows[..n] {
+        if r.slot as usize >= crate::sched::MAX_TASKS {
+            continue;
+        }
+        let name = core::str::from_utf8(&r.name).unwrap_or("?").trim_end_matches('\0');
+        crate::kprintln!(
+            "STACK-ROW pid={} slot={} state={} used={} name={}",
+            r.pid,
+            r.slot,
+            crate::sched::state_name(r.state),
+            r.used,
+            name
+        );
+    }
+    let mut last = [(0u32, 0u32, [0u8; 32]); 8];
+    let ln = crate::kstack::last_samples(&mut last);
+    for (used, pid, name) in &last[..ln] {
+        let name = core::str::from_utf8(name).unwrap_or("?").trim_end_matches('\0');
+        crate::kprintln!("STACK-LAST pid={} used={} name={}", pid, used, name);
+    }
+    crate::kprintln!(
+        "STACK-PEAK used={}",
+        crate::kstack::GLOBAL_PEAK.load(core::sync::atomic::Ordering::Acquire)
+    );
+}
+
 fn ps() {
-    let mut tasks = [TaskInfo::empty(); 128];
+    let mut tasks = alloc::vec![TaskInfo::empty(); 128];
     let n = sched::get_tasks(&mut tasks);
     crate::kprintln!("  PID  PPID  STATE     PRI  CPU%   NAME");
     let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
@@ -1414,7 +1534,7 @@ fn ps() {
 }
 
 fn top() {
-    let mut tasks = [TaskInfo::empty(); 128];
+    let mut tasks = alloc::vec![TaskInfo::empty(); 128];
     let n = sched::get_tasks(&mut tasks);
     let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
     crate::kprintln!("FerrumOS top - uptime {} ms", crate::pit::uptime_ms());
@@ -2898,6 +3018,37 @@ pub fn set_settings_tiling(on: bool) -> bool {
 }
 
 /// Does `path` exist in the VFS, or is it a bound+listening AF_UNIX socket?
+/// Kernel-side dentry-cookie producer for `lookup_dcookie(2)`.  This is the
+/// FerrumOS equivalent of OProfile's `get_dcookie`: the shell resolves a live
+/// VFS path, stores its node generation and prints an opaque cookie id.  The
+/// Linux probe then looks the cookie up by number; no pointer is exposed.
+fn dcookie_cmd(n: usize, args: &[&str; 16]) {
+    if n < 2 {
+        crate::kprintln!("usage: dcookie add <path> | list | clear");
+        return;
+    }
+    match args[1] {
+        "add" => {
+            if n < 3 {
+                crate::kprintln!("usage: dcookie add <path>");
+                return;
+            }
+            match crate::dcookie::register_path(args[2]) {
+                Ok(cookie) => {
+                    crate::kprintln!("dcookie: cookie {} path {}", cookie, args[2])
+                }
+                Err(e) => crate::kprintln!("dcookie: add failed errno={}", -e),
+            }
+        }
+        "list" => crate::dcookie::dump(),
+        "clear" => {
+            crate::dcookie::clear();
+            crate::kprintln!("dcookie: cleared");
+        }
+        _ => crate::kprintln!("usage: dcookie add <path> | list | clear"),
+    }
+}
+
 fn path_exists(path: &str) -> bool {
     if unsafe { crate::vfs::lookup(path).is_some() } {
         return true;
@@ -3128,6 +3279,16 @@ fn self_test() {
 
     let ok = unsafe { vfs::self_test() };
     report("vfs write/read/unlink", ok, &mut pass, &mut fail);
+
+    // Owned, generation-checked descriptor handles: stale `(fd, gen)` must be
+    // a defined EBADF and a held description must survive `close`.
+    let fd_fails = unsafe { crate::sched::fdtable::selftest() };
+    report("fdhandle generation/dup/close", fd_fails == 0, &mut pass, &mut fail);
+
+    // Task slots are recycled; a handle captured before reaping must not
+    // resolve to the slot's next occupant.
+    let task_fails = unsafe { sched::handle_selftest() };
+    report("task handle generation", task_fails == 0, &mut pass, &mut fail);
 
     let t0 = crate::pit::ticks();
     sched::sleep_ms(50);

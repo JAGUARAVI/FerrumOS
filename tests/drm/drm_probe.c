@@ -314,7 +314,7 @@ int main(int argc, char **argv) {
     printf("DRM-VERSION %d.%d.%d name=%s date=%s\n",
            ver.version_major, ver.version_minor, ver.version_patchlevel,
            name, date);
-    if (strcmp(name, "ferrum") != 0)
+    if (strcmp(name, "virtio_gpu") != 0)
         fail("driver name", 0, 0);
 
     struct drm_get_cap cap;

@@ -426,6 +426,35 @@ every other online CPU, waits up to 200 ms for acknowledgements, and only then
 returns the physical pages to the PMM. The SMP details are in
 [SMP.md](SMP.md).
 
+#### Task-stack budget
+
+Every task stack is a 64 KiB slot: page 0 is an unmapped guard and pages 1..15
+(60 KiB) are usable.  `kernel/src/kstack.rs` paints the usable region with an
+address-dependent 64-bit pattern when a slot is allocated or reused, scans for
+the lowest word that differs on task reap and on demand, and keeps per-slot and
+global high-water marks (8-byte resolution).  The shell command
+`stack [reset|mark LABEL|trace on|off]` prints the meter, live tasks and the
+most recent exit samples; `reset` repaints only below the current `%rsp`, so a
+report is an absolute depth from the stack top and includes the shell command's
+own frames.  Per-syscall scanning is opt-in (`trace on`) because a 60 KiB scan
+on every syscall would dominate a benchmark; ordinary paths are measured from
+the paint that survives until the slot is reused.
+
+`make check-stack` (a prerequisite of `make test`) runs
+`prototypes/analyze_kernel.py gate`: it sums every `sub rsp` on the deepest
+direct-call chain from task entry points (shell, netd, benchmark/audio/SMP
+workers, native/Linux syscall dispatch, IRQ dispatch) and fails above
+`STACK_BUDGET` (48 KiB).  The estimator counts mutually exclusive branches and
+does not model indirect calls, tail calls or IRQ nesting, so the gate limit is
+not the full usable stack; the guard page remains the hard barrier.
+`make test-stack` is the runtime counterpart and boots the BIOS image to drive
+the snapshot-mount, `mount(2)`, `ps` and IPv4-fragment paths.  `check-stack`
+and `test-stack` are documented in [MEMORY.md](MEMORY.md).
+
+Evidence: `kernel/src/kstack.rs`, `kernel/src/sched.rs` (`alloc_kstack`,
+`finalize_reap`, `kstack_rows`), `tests/stack/`,
+`prototypes/analyze_kernel.py`; `make check-stack`, `make test-stack`.
+
 Evidence: `kernel/src/sched.rs` (`Task`, `TASK_*`, `PRIO_LEVELS`,
 `SchedLock`, `schedule`, `sched_publish_pending`, `on_tick`,
 `release_kstack_cached`, `finalize_reap`), `kernel/src/sched_asm.s`;
@@ -593,6 +622,31 @@ Evidence: `kernel/src/vfs.rs` (`MAX_NODES`, `NAME_MAX`, `PATH_MAX`, `init`,
 `tests/initrd/verify.py`; `make test`, `make test-fs`, `make test-ffs2`,
 `make test-ffs2-rw`, `make test-largefile`.
 
+## Loadable kernel modules
+
+`kernel/src/module.rs` implements a bounded ELF64 `ET_REL` loader for
+root-loaded modules.  Images are limited to 1 MiB and come from a boot-allocated
+16 MiB physically contiguous arena below 1 GiB.  The arena's 2 MiB identity
+leaves are split once at boot and shared with every Linux PML4, so section
+permissions are real in the active address space: executable sections are
+supervisor RX, read-only allocated sections are R+NX, and `.data`/`.bss` are
+RW+NX.  Undefined symbols resolve only through a deliberate export table
+(serial log, kernel heap, uptime, parameter lookup, character-device
+registration, freestanding `mem*`).  Relocations are limited to
+`NONE/64/PC32/PLT32/32/32S/PC64`.
+
+A module must define `fmod_init`/`fmod_exit` and carry `.modinfo` with a unique
+`name=` and the live `vermagic=` release (`6.1.0-ferrum`).  Up to eight modules
+are tracked; each registered `/dev` device pins the module refcount while open.
+`init_module`/`finit_module` load, `delete_module` unloads (refusing busy
+modules), and `/proc/modules` plus `/sys/module/<name>/{refcnt,size,initstate,
+parameters/*}` report live state.  `create_module`, `get_kernel_syms` and
+`query_module` remain `ENOSYS`, matching x86_64 Linux's `sys_ni_syscall`.
+There is no signature check, GPL-only export split, symbol versioning, forced
+`O_TRUNC` unload or compressed-module support.  `make test-modules` loads a real
+`/dev/fmodtest` fixture, exercises it, unloads it, and rejects a module with an
+unknown export.  See `docs/LINUX_ABI.md` §12.2.
+
 ## Drivers
 
 Drivers are kernel modules under `kernel/src/`; they register with the block
@@ -683,6 +737,33 @@ Evidence: `kernel/src/acpi.rs` (`valid_rsdp`, `find_table`, `parse_madt`,
 `parse_s5`, `init`, `poweroff`, `reboot`); `make test` (every suite ends with
 `shutdown`), `make test-irq`, `make test-smp`.
 
+## Kernel state ownership
+
+Two ownership rules divide the kernel's mutable state.  They are enforced by
+types, not by convention:
+
+1. **A lock either owns its data or it does not.**  `sync::IrqLock<T>` owns
+   `T` in an `UnsafeCell`; the only way to reach `T` is the guard returned by
+   `lock()`/`try_lock()`, whose lifetime borrows the lock.  A module that uses
+   it needs no `static mut` and can be marked `#![deny(unsafe_code)]`
+   (`locks.rs`, `clipboard.rs`, `fscontext.rs`, `mountapi.rs` are).
+   `sync::IrqSpinLock` remains the data-less form for the large hot tables
+   whose conversion is still outstanding; every remaining use is listed in
+   §"Hard invariants" of `REPORT.md` §10.
+2. **A reference to a heap description is an owned value.**  `fdtable::
+   OpenFileRef` is a non-`Copy` handle that releases exactly one reference in
+   `Drop`; `fdtable::FdHandle` adds the descriptor generation so a handle
+   captured before `close`/`dup2` resolves to `EBADF` instead of the slot's
+   next occupant.  `OpenFileRef::as_ptr()` is the raw boundary for code that
+   has not been converted; it carries no release obligation.
+
+Descriptors and tasks are the two objects whose *slot numbers* are reused, so
+both have a generation check: a descriptor slot stores the description's
+generation (`FdEntry::gen`), and a task slot stores the thread group's
+generation (`Task::group_gen`).  `sched::TaskHandle` is the task-side value;
+`sched::resolve` returns `None` after reap or slot reuse even though
+`sched::task_mut(slot)` still returns the new occupant.
+
 ## Safety and security posture
 
 The kernel enforces the following boundaries:
@@ -692,7 +773,7 @@ The kernel enforces the following boundaries:
 | Privilege separation | Implemented | ring 3, private PML4 per process, kernel pages `U/S = 0`; no KPTI |
 | SMEP/SMAP/NX/WP | Implemented when CPU supports | CR4 bits set by `vmm::init`; kernel direct map is RWX, Linux PML4 has finer supervisor permissions |
 | User copies / loaders | Implemented | page-table walks, range and permission checks, size caps; ELF/initrd bounds and CRC32C |
-| Interrupt-safe locking | Implemented | `IrqSpinLock` disables interrupts while held; scheduler lock follows the same rule |
+| Interrupt-safe locking | Implemented | `IrqSpinLock` (data-less) and `IrqLock<T>` (owns its data) both disable interrupts while held and restore `RFLAGS.IF` in the guard's `Drop`; the scheduler lock follows the same rule |
 | DAC and capabilities | Bounded | uid/gid families, 16 supplementary groups, umask, mode bits, sticky directories, FFS2 POSIX ACLs; Linux ABI models five capability sets (`capget`/`capset`, ambient) but there are no file capabilities or user namespaces and classic DAC checks still use `euid == 0`; no LSM labels, filesystem quotas or login/PAM |
 | Seccomp | Bounded | strict and classic-BPF filter modes, TSYNC install path; `SECCOMP_RET_USER_NOTIF` returns `ENOSYS` |
 | W^X for native user images | Implemented | `user.ld` R+X/R+W segments, `validate.sh` rejects W+X |

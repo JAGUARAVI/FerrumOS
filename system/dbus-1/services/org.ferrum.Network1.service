@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.ferrum.Network1
+Exec=/bin/netstatus

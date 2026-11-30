@@ -3,7 +3,7 @@
 use crate::bootinfo::BootInfo;
 use crate::cpu;
 use crate::pmm;
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqLock;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -52,6 +52,13 @@ pub const ZERO: u64 = 1 << 54;
 /// has no frame; any access faults and is delivered as a real protection
 /// violation (thread-stack overflow guard).
 pub const GUARD: u64 = 1 << 55;
+/// Software bit: Linux anonymous page parked in a swap slot.  The leaf is
+/// deliberately **not present**; bits 12..43 hold the slot index and bits
+/// 44..47 the swap-area index.  A demand-zero, guard or absent leaf never has
+/// this bit, so the page-fault and teardown paths can tell a swap entry from
+/// every other non-present marker.  Linux-only; native PTE markers are
+/// `ZERO`/`GUARD`.
+pub const SWAP: u64 = 1 << 56;
 pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -127,10 +134,14 @@ struct PcidSlot {
 
 /// One slot per task reference, plus headroom for execve (the old and new
 /// image of the same task coexist for one syscall).
-static mut PCID_SLOTS: [PcidSlot; MAX_TASKS + 4] =
-    [PcidSlot { pml4: 0, pcid: 0, refs: 0 }; MAX_TASKS + 4];
-/// Assignment/release run from spawn, exec and reap on different CPUs.
-static PCID_LOCK: IrqSpinLock = IrqSpinLock::new();
+///
+/// The slots live inside the lock that serialises them; assignment/release run
+/// from spawn, exec and reap on different CPUs, so the association must be a
+/// type rather than a comment.  `IrqLock` also keeps the lock's IRQ-off
+/// discipline, which matters because `pcid_for` is reached from the TLB
+/// shootdown path.
+static PCID_SLOTS: IrqLock<[PcidSlot; MAX_TASKS + 4]> =
+    IrqLock::new([PcidSlot { pml4: 0, pcid: 0, refs: 0 }; MAX_TASKS + 4]);
 
 pub const KSTACK_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const KSTACK_SLOT: u64 = 64 * 1024;
@@ -381,6 +392,102 @@ pub fn identity_huge_2m_range(pa: u64, len: u64) -> bool {
     true
 }
 
+/// Split the kernel identity map for every 2 MiB block covering
+/// `[pa, pa+len)` into 4 KiB supervisor pages.  The fresh page tables are
+/// filled with identity `PRESENT|WRITE|GLOBAL|NX` leaves, so the range becomes
+/// writable but non-executable; callers that need executable text change the
+/// individual leaf flags afterwards.
+///
+/// Only the low 8 GiB region (the `PDS` array) is supported: loadable modules
+/// are allocated below 1 GiB where the Linux PML4 also uses 2 MiB leaves.
+/// Idempotent.  Returns false for unaligned/out-of-range requests or when a
+/// page-table allocation fails.
+pub unsafe fn split_identity_2m_range(pa: u64, len: u64) -> bool {
+    if len == 0 || pa & (HUGE_2M - 1) != 0 || len & (HUGE_2M - 1) != 0 {
+        return false;
+    }
+    let end = match pa.checked_add(len) {
+        Some(e) if e <= LOW_MAP_END => e,
+        _ => return false,
+    };
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return false;
+    }
+    let mut addr = pa;
+    while addr < end {
+        let gib = (addr >> 30) as usize;
+        if gib >= 8 {
+            return false;
+        }
+        let pd = &mut *core::ptr::addr_of_mut!(PDS[gib]);
+        let pde = &mut pd.entries[pd_index(addr)];
+        if *pde & PRESENT == 0 {
+            return false;
+        }
+        if *pde & HUGE != 0 {
+            let Some(pt_pa) = pmm::alloc_zeroed_page() else {
+                return false;
+            };
+            let pt = &mut *(phys_to_virt(pt_pa) as *mut PageTable);
+            let base = addr & !(HUGE_2M - 1);
+            for (j, entry) in pt.entries.iter_mut().enumerate() {
+                *entry = (base + (j as u64) * PAGE_SIZE)
+                    | PRESENT
+                    | WRITE
+                    | GLOBAL
+                    | NX;
+            }
+            *pde = pt_pa | PRESENT | WRITE;
+            flush_tlb();
+        }
+        addr = (addr & !(HUGE_2M - 1)) + HUGE_2M;
+    }
+    true
+}
+
+/// Physical address of the split 4 KiB page table that covers `pa` in the
+/// kernel identity map, or `None` when the block is still a 2 MiB leaf.
+/// Linux PML4 construction uses this to share the module arena's leaf table
+/// with the kernel instead of duplicating it, so load/unload permission
+/// changes are visible in every address space.
+pub unsafe fn identity_pt_if_split(pa: u64) -> Option<u64> {
+    if pa >= LOW_MAP_END {
+        return None;
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return None;
+    }
+    let pd = &mut *core::ptr::addr_of_mut!(PDS[(pa >> 30) as usize]);
+    let e = pd.entries[pd_index(pa)];
+    if e & PRESENT == 0 || e & HUGE != 0 {
+        return None;
+    }
+    Some(e & 0x000F_FFFF_FFFF_F000)
+}
+
+/// Rewrite one 4 KiB leaf of the kernel identity map.  The block must already
+/// have been split by [`split_identity_2m_range`].  The physical address is
+/// preserved and `flags` replaces the old permission bits.
+pub unsafe fn set_identity_4k(pa: u64, flags: u64) -> bool {
+    if pa >= LOW_MAP_END {
+        return false;
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return false;
+    }
+    let pd = &mut *core::ptr::addr_of_mut!(PDS[(pa >> 30) as usize]);
+    let pde = pd.entries[pd_index(pa)];
+    if pde & PRESENT == 0 || pde & HUGE != 0 {
+        return false;
+    }
+    let pt = &mut *(phys_to_virt(pde & 0x000F_FFFF_FFFF_F000) as *mut PageTable);
+    pt.entries[pt_index(pa)] = (pa & 0x000F_FFFF_FFFF_F000) | flags | PRESENT;
+    true
+}
+
 /// Map `[va, va+len)` as 4 KiB supervisor pages onto `[pa, pa+len)`.  This is
 /// benchmark scaffolding for an apples-to-apples huge-vs-4K comparison; the
 /// window is reserved by `ALIAS_BASE`/`ALIAS_LIMIT` and PML4[288] is not used
@@ -491,9 +598,9 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
     if !pcid_hw() || pml4 == 0 {
         return Some(0);
     }
-    let _g = PCID_LOCK.lock();
+    let mut slots = PCID_SLOTS.lock();
     let mut result = None;
-    for s in PCID_SLOTS.iter_mut() {
+    for s in slots.iter_mut() {
         if s.refs != 0 && s.pml4 == pml4 {
             s.refs += 1;
             result = Some(s.pcid);
@@ -501,13 +608,13 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
         }
     }
     if result.is_none() {
-        let free = PCID_SLOTS.iter().position(|s| s.refs == 0);
+        let free = slots.iter().position(|s| s.refs == 0);
         if let Some(i) = free {
             let mut chosen = 0u16;
             for _ in 0..4095 {
                 let n = NEXT_PCID.fetch_add(1, Ordering::Relaxed);
                 let cand = ((n % 4095) + 1) as u16;
-                let used = PCID_SLOTS.iter().any(|s| s.refs != 0 && s.pcid == cand);
+                let used = slots.iter().any(|s| s.refs != 0 && s.pcid == cand);
                 if !used {
                     chosen = cand;
                     break;
@@ -517,7 +624,7 @@ pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
                 // A recycled PCID may still hold translations for its previous
                 // address space.  They must not survive into the new PML4.
                 cpu::invpcid_single(chosen);
-                PCID_SLOTS[i] = PcidSlot {
+                slots[i] = PcidSlot {
                     pml4,
                     pcid: chosen,
                     refs: 1,
@@ -539,8 +646,8 @@ pub unsafe fn pcid_for(pml4: u64) -> u16 {
     if !pcid_hw() || pml4 == 0 {
         return 0;
     }
-    let _g = PCID_LOCK.lock();
-    for s in PCID_SLOTS.iter() {
+    let slots = PCID_SLOTS.lock();
+    for s in slots.iter() {
         if s.refs != 0 && s.pml4 == pml4 {
             return s.pcid;
         }
@@ -556,9 +663,9 @@ pub unsafe fn pcid_release(pml4: u64) {
     if !pcid_hw() || pml4 == 0 {
         return;
     }
-    let _g = PCID_LOCK.lock();
+    let mut slots = PCID_SLOTS.lock();
     let mut freed = 0u16;
-    for s in PCID_SLOTS.iter_mut() {
+    for s in slots.iter_mut() {
         if s.refs != 0 && s.pml4 == pml4 {
             s.refs -= 1;
             if s.refs == 0 {

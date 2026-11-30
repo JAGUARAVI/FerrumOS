@@ -124,6 +124,9 @@ def make_image(work: str) -> str:
             files.append((src, "/share/" + rel))
     files.append((os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb"),
                   "/share/xkb/us.xkb"))
+    files.append((os.path.join(ROOT, "system", "sessions", "xsessions",
+                               "ferrum-x11.desktop"),
+                  "/usr/share/xsessions/ferrum-x11.desktop"))
     flag = os.path.join(work, "dm.enabled")
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
@@ -134,6 +137,15 @@ def make_image(work: str) -> str:
 
 def login(s, username: str, password: str, session_id: str) -> int:
     start = len(s.serial.all)
+    # The X11 image can finish the greeter's first frame before its internal
+    # username focus settles; click the field the greeter reported so the
+    # typed account does not race the session-selector focus.
+    time.sleep(1.0)
+    user = sm.rect(s, rb"GREETER-USERNAME x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+                   "username")
+    s.qmp.abs((user[0] + user[2] // 2) * 32767 // 1279,
+              (user[1] + user[3] // 2) * 32767 // 799)
+    time.sleep(0.5)
     sm.type_text(s, username)
     sm.key(s, "tab")
     sm.expect(s, b"GREETER-USERNAME value=" + username.encode(), start, 120)

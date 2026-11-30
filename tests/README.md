@@ -12,6 +12,15 @@ python3 tools/test_qemu.py --image build/ferrum-bios.img --mode uefi \
         --screenshot build/screenshot.ppm --log build/test.log
 ```
 
+## Hardware acceleration
+
+The default remains QEMU TCG so a local run never changes emulation silently.
+On a host with `/dev/kvm`, pass `--accel kvm` or set
+`FERRUM_QEMU_ACCEL=kvm`; the harness then adds `-accel kvm -cpu host` instead
+of the TCG CPU model, and the shared `tools/qemu-slots` wrapper honours the
+same environment variable.  The BIOS and UEFI serial cases are identical in
+both modes.
+
 ## What a run does
 
 1. Starts `qemu-system-x86_64` (`-M q35 -cpu max -m 1024 -smp 1 -display none
@@ -51,6 +60,17 @@ a prompt; `sleep:` shows as `SKIP`.
 `expect:` values are Python regular expressions (MULTILINE), not literals:
 escape `.` `(` `)` `+`.
 
+## Pinned wait-queue gate
+
+`tests/waitq/waitq_test.py` builds `tests/perf/ipc_waitq.c`, injects it into a
+scratch FFS2 image and boots BIOS and UEFI.  It runs the kernel `waitqtest`
+queue selftest (FIFO, head/middle/tail removal, duplicate task slots, batch
+drain and waiter accounting) and then the probe's `gate` mode: reader wake,
+multi-waiter wake, signal cancellation and reuse, write-before-read
+lost-wakeup boundary, EOF, blocked socket/PTY writers, PTY multi-waiter and a
+blocked `accept`.  Run it with `make test-waitq`.  The matched before/after
+timing is separate (`make bench-ipc-waitq`).
+
 ## Prerequisites
 
 * `qemu-system-x86_64` (Arch: `qemu-system-x86`; Debian: `qemu-system-x86`)
@@ -64,6 +84,19 @@ escape `.` `(` `)` `+`.
 
 BIOS mode uses QEMU's built-in SeaBIOS: the image's MBR must be bootable
 (see `docs/ARCHITECTURE.md`). UEFI mode needs `EFI/BOOT/BOOTX64.EFI` on a FAT ESP.
+
+## Kernel-stack runtime meter
+
+`tests/stack/stack_meter_test.py` (`make test-stack`) boots the BIOS image,
+repaints the shell task's 60 KiB kernel stack with `stack reset`, drives the
+mount, `mount(2)`, `ps` and IPv4-fragment paths, and reads the
+`STACK-MARK`/`STACK-ROW`/`STACK-LAST` lines from the shell's `stack` command.
+The numbers are absolute bytes from `kstack_top` (they include the shell
+command frames), not estimates.  The test runs on a disposable copy of the
+image because `ffs2snap create` mutates `/disk`.
+
+The static counterpart is `make check-stack` (part of `make test`); see
+`docs/MEMORY.md` for the estimator's limits.
 
 ## Options
 

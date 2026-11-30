@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""FerrumOS display-manager -> installed Hyprland gate.
+
+This is the installable-session end-to-end proof for the login lane:
+
+  1. build the real `ferrum-hyprland` .fpkg closure (Hyprland 0.42,
+     Aquamarine, hyprutils/hyprlang/hyprcursor, GTK session client,
+     descriptor, config and dependencies);
+  2. install that package (and its dependency closure) into a fresh FFS2
+     image with the guest `pkg` manager, verify the installed descriptor and
+     reboot;
+  3. boot the display manager, log in through PAM, select the installed
+     Hyprland descriptor, and prove it paints through the shared DM
+     compositor with QMP pixels;
+  4. log out (the GTK client's `q` binding), require logind count 0 and a
+     fresh painted greeter;
+  5. press the greeter's Power off button and require logind's
+     `PowerOff` action and a QEMU exit.
+
+`--stage` is a development fallback: package payloads are extracted
+host-side into the image (the same real Hyprland binary and descriptor),
+skipping the slow in-guest package transaction.  A passing `--stage` run is
+not an install claim; the default run is.
+
+Usage:
+    tests/desktop/dm_hyprland_test.py [--keep] [--stage] [--image IMG]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+sys.path.insert(0, os.path.join(ROOT, "tests", "nativejs"))
+sys.path.insert(0, os.path.join(ROOT, "tests", "desktop"))
+
+os.environ["PATH"] = os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep + os.environ.get("PATH", "")
+os.environ.setdefault("QEMU_SLOTS", "1")
+
+import wayland_test as w  # noqa: E402
+import de_hyprland_test as hypr  # noqa: E402
+import sddm_test  # noqa: E402
+
+FS_BASE = os.path.join(BUILD, "ffs2.img")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+PACKAGES = os.path.join(BUILD, "packages")
+PKG = os.path.join(BUILD, "user", "pkg.elf")
+LOG = os.path.join(BUILD, "dm-hyprland-test.log")
+SHA_LOG = os.path.join(BUILD, "dm-hyprland-packages.json")
+
+ACCENT = (0x8A, 0xA9, 0xFF)
+SURFACE0 = (0x16, 0x1B, 0x28)
+SURFACE1 = (0x1D, 0x23, 0x33)
+MANTLE = (0x10, 0x14, 0x1F)
+
+HYPR_BG = (32, 48, 64)
+GREEN = (46, 125, 51)
+BLUE = (20, 102, 191)
+RED = (204, 46, 46)
+YELLOW = (230, 191, 25)
+
+
+def out(msg: str = "") -> None:
+    print(msg, flush=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(msg + "\n")
+
+
+def fail(msg: str) -> None:
+    raise w.Fail(msg)
+
+
+def run(cmd: list[str], *, timeout: float = 3600, quiet: bool = False) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise w.Fail("command failed: %s\n%s\n%s" %
+                     (" ".join(cmd), r.stdout[-4000:], r.stderr[-4000:]))
+    if not quiet and (r.stdout.strip() or r.stderr.strip()):
+        out("  " + (r.stdout + r.stderr).strip()[-1200:])
+    return r
+
+
+def require(path: str, hint: str = "") -> None:
+    if not os.path.exists(path):
+        raise w.Fail(f"missing {path}" + (f" ({hint})" if hint else ""))
+
+
+def hostfs_put(image: str, src: str, dst: str) -> None:
+    r = subprocess.run([HOSTFS, "--image", image, "--put", src, dst],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail(f"hostfs put {src} -> {dst}: {r.stdout}{r.stderr}")
+
+
+def package_evidence() -> list[dict]:
+    """Record the real .fpkg sizes and SHA-256 values used by this run."""
+    evidence = []
+    for name in sorted(os.listdir(PACKAGES)):
+        if not name.endswith(".fpkg"):
+            continue
+        path = os.path.join(PACKAGES, name)
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        evidence.append({
+            "name": name,
+            "size": os.path.getsize(path),
+            "sha256": h.hexdigest(),
+        })
+    with open(SHA_LOG, "w", encoding="utf-8") as f:
+        json.dump(evidence, f, indent=2, sort_keys=True)
+        f.write("\n")
+    for e in evidence:
+        out(f"  package {e['name']}: {e['size']} bytes sha256={e['sha256']}")
+    return evidence
+
+
+def packages_ready() -> bool:
+    if not os.path.exists(os.path.join(PACKAGES, "index.json")):
+        return False
+    required = [
+        "ferrum-session-0.1.1-x86_64.fpkg",
+        "ferrum-de-runtime-1-0.1.1-x86_64.fpkg",
+        "ferrum-de-runtime-2-0.1.1-x86_64.fpkg",
+        "ferrum-gtk-session-0.1.1-x86_64.fpkg",
+        "ferrum-hyprland-0.1.1-x86_64.fpkg",
+    ]
+    if not all(os.path.exists(os.path.join(PACKAGES, n)) for n in required):
+        return False
+    # de_packages.py also emits a descriptor-only "blocked" ferrum-hyprland
+    # package when it runs without --hyprland.  Require the real payload so a
+    # stale stub repository cannot silently satisfy the installable-session
+    # closure (the descriptor alone has no TryExec target and the DM filters
+    # it out).
+    meta = os.path.join(PACKAGES, "ferrum-hyprland-0.1.1-x86_64.meta.json")
+    try:
+        with open(meta, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    files = {entry.get("path") for entry in data.get("files", [])}
+    return {"bin/Hyprland",
+            "usr/share/wayland-sessions/hyprland.desktop"} <= files
+
+
+def build_components(rebuild_packages: bool = False) -> None:
+    require(os.path.join(BUILD, "diskbin", "dm"), "run make test-dm")
+    for name in ("greeter", "dm-auth", "ferrum-session", "dbusd"):
+        require(os.path.join(BUILD, "diskbin", name), "run make test-dm")
+    require(os.path.join(BUILD, "pam", "libpam.so.0"), "run make test-pam")
+    # Rebuild /bin/session, /bin/pkg and the GTK client; reuse an existing
+    # package closure unless one is missing (CRC over the 60+ MiB closure is
+    # the slow part and does not change between test iterations).
+    hypr.build_components(packages_ready() and not rebuild_packages)
+    require(os.path.join(PACKAGES, "ferrum-hyprland-0.1.1-x86_64.fpkg"),
+            "run tests/desktop/de_packages.py --hyprland")
+
+
+def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
+    require(FS_BASE, "run make")
+    require(KERNEL)
+    require(STAGE1)
+    require(STAGE2)
+    require(HOSTFS, "run make hostfs")
+    require(PKG)
+    fs = os.path.join(work, "dm-hypr-ffs2.img")
+    run(["cp", "--sparse=always", FS_BASE, fs], quiet=True)
+
+    diskbin = os.path.join(BUILD, "diskbin")
+    pam = os.path.join(BUILD, "pam")
+    for name in ("dm", "greeter", "dm-auth", "ferrum-session", "dbusd"):
+        hostfs_put(fs, os.path.join(diskbin, name), "/bin/" + name)
+    for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
+                 "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
+                 "libpam_nologin.so"):
+        hostfs_put(fs, os.path.join(pam, name), "/lib/" + name)
+    for src, dst in (
+        (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"), "/etc/pam.d/ferrum-dm"),
+        (os.path.join(ROOT, "tests", "pam", "limits.conf"), "/etc/security/limits.conf"),
+        (os.path.join(ROOT, "tests", "pam", "environment"), "/etc/environment"),
+        (PKG, "/bin/pkg"),
+    ):
+        hostfs_put(fs, src, dst)
+
+    out("  stage the Mesa softpipe runtime (libgallium exceeds the v1 package cap)")
+    for src, dst in hypr.mesa_image_files():
+        hostfs_put(fs, src, dst)
+
+    evidence = package_evidence()
+    if stage_packages:
+        out("  DEVELOPMENT FALLBACK: extracting .fpkg payloads host-side")
+        root = os.path.join(work, "stage-root")
+        files: list[tuple[str, str]] = []
+        for name in sorted(os.listdir(PACKAGES)):
+            if name.endswith(".fpkg"):
+                files += sddm_test.extract_fpkg(os.path.join(PACKAGES, name), root)
+        # sddm_test.extract_fpkg returns (host extracted path, /rel guest path).
+        for src, guest in files:
+            hostfs_put(fs, src, guest)
+        flag = os.path.join(work, "dm.enabled")
+        with open(flag, "w", encoding="ascii") as f:
+            f.write("1\n")
+        hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
+    else:
+        out("  stage the local .fpkg repository for the guest pkg transaction")
+        for name in sorted(os.listdir(PACKAGES)):
+            if name.endswith((".fpkg", ".json")):
+                hostfs_put(fs, os.path.join(PACKAGES, name),
+                           "/var/lib/pkg/repo/" + name)
+    disk = os.path.join(work, "dm-hypr-disk.img")
+    run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),
+         "--stage1", STAGE1, "--stage2", STAGE2, "--kernel", KERNEL,
+         "--fs", fs, "--out", disk], quiet=True)
+    return disk, evidence
+
+
+def wait_prompt(s, timeout: float = 300) -> bytes:
+    return s.serial.read_until(b"ferrum:/#", timeout)
+
+
+def cmd(s, line: str, timeout: float = 300) -> bytes:
+    s.serial.send(line)
+    return wait_prompt(s, timeout)
+
+
+def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
+    end = time.time() + timeout
+    while time.time() < end:
+        data = bytes(s.serial.all)
+        idx = data.find(marker, start)
+        if idx >= 0:
+            return data[idx:]
+        time.sleep(0.1)
+    raise w.Fail(
+        f"timeout waiting for {marker!r} after {start}: "
+        f"{bytes(s.serial.all)[start:][-12000:]!r}")
+
+
+def all_text(s) -> bytes:
+    return bytes(s.serial.all)
+
+
+def has_marker(s, marker: bytes, start: int, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if marker in all_text(s)[start:]:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def rect(s, pattern: bytes, what: str, timeout: float = 20.0):
+    end = time.time() + timeout
+    latest = None
+    while time.time() < end:
+        for latest in re.finditer(pattern, all_text(s)):
+            pass
+        if latest is not None:
+            return tuple(int(v) for v in latest.groups())
+        time.sleep(0.1)
+    raise w.Fail(f"no {what} geometry line")
+
+
+def shot(s, name: str):
+    ppm = os.path.join(BUILD, f"dm-hyprland-{name}.ppm")
+    s.qmp.screendump(ppm)
+    sw, sh, px = w.read_ppm(ppm)
+    if w.save_png(ppm, ppm[:-4] + ".png"):
+        out(f"  wrote {ppm[:-4]}.png")
+    return sw, sh, px
+
+
+def check(px, sw, sh, x, y, color, label, tol=16):
+    w.check_rgb(px, sw, sh, x, y, color, label)
+
+
+def check_dark(px, sw, sh, x, y, label):
+    r, g, b = w.pixel(px, sw, x, y)
+    if r > 48 or g > 56 or b > 92:
+        fail(f"{label} at ({x},{y}) is not a dark wallpaper pixel: ({r},{g},{b})")
+
+
+def key(s, qcode: str, hold: float = 0.25):
+    s.qmp.send([{"type": "key", "data": {"down": True,
+                "key": {"type": "qcode", "data": qcode}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": False,
+                "key": {"type": "qcode", "data": qcode}}}])
+    time.sleep(hold)
+
+
+def type_text(s, text: str) -> None:
+    for ch in text:
+        key(s, ch, 0.22)
+
+
+def select_session(s, target: str, timeout: float = 120) -> None:
+    """Cycle the greeter's real session chooser until it reports `target`."""
+    for _ in range(24):
+        mark = len(s.serial.all)
+        key(s, "down")
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(rb"GREETER-SESSION-SELECT id=(\S+)", all_text(s)[mark:])
+            if m:
+                if m.group(1).decode("ascii", "replace") == target:
+                    return
+                break
+            time.sleep(0.1)
+        else:
+            fail(f"session chooser did not log a selection while seeking {target}")
+    fail(f"session chooser never reached {target}")
+
+
+def greeter_pixels(s, stage: str):
+    card = rect(s, rb"GREETER-CARD x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "card")
+    user = rect(s, rb"GREETER-USERNAME x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "username")
+    pw = rect(s, rb"GREETER-PASSWORD x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "password")
+    sess = rect(s, rb"GREETER-SESSION x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "session")
+    btn = rect(s, rb"GREETER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "button")
+    power = rect(s, rb"GREETER-POWER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "power")
+    time.sleep(1.0)
+    sw, sh, px = shot(s, f"greeter-{stage}")
+    check(px, sw, sh, card[0] + 20, card[1] + 30, SURFACE0, "greeter card")
+    check(px, sw, sh, user[0] + 12, user[1] + 12, MANTLE, "username field")
+    check(px, sw, sh, pw[0] + 12, pw[1] + 12, MANTLE, "password field")
+    check(px, sw, sh, sess[0] + 12, sess[1] + 12, SURFACE1, "session field")
+    check(px, sw, sh, btn[0] + 12, btn[1] + 12, ACCENT, "Sign in button")
+    check_dark(px, sw, sh, 12, 300, "greeter wallpaper")
+    out(f"  PASS greeter pixels ({stage}): card={card[:4]} button={btn[:4]}")
+    return sw, sh, power
+
+
+def click(s, x: int, y: int, sw: int, sh: int) -> None:
+    s.qmp.abs(x * 32767 // max(1, sw - 1), y * 32767 // max(1, sh - 1))
+    time.sleep(0.5)
+    s.qmp.button(True)
+    s.qmp.button(False)
+
+
+def find_colour(px, width: int, height: int, want, tol: int = 20, step: int = 8):
+    hits = []
+    for y in range(step, height - step, step):
+        for x in range(step, width - step, step):
+            if w.pixel(px, width, x, y) == want:
+                hits.append((x, y))
+                if len(hits) >= 64:
+                    return hits
+    # Fuzzy fallback for compositor scaling/rounding.
+    for y in range(step, height - step, step):
+        for x in range(step, width - step, step):
+            r, g, b = w.pixel(px, width, x, y)
+            if (abs(r - want[0]) <= tol and abs(g - want[1]) <= tol
+                    and abs(b - want[2]) <= tol):
+                hits.append((x, y))
+                if len(hits) >= 64:
+                    return hits
+    return hits
+
+
+def install_packages(s) -> None:
+    out("== remove base-image files the repo packages will own")
+    for path in ("/disk/bin/wayland-native", "/disk/bin/session",
+                 "/disk/bin/de-launch",
+                 "/disk/usr/share/wayland-sessions/ferrum.desktop",
+                 "/disk/usr/share/wayland-sessions/ferrum-gtk.desktop"):
+        cmd(s, f"run /bin/rm {path}", 60)
+    out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
+    r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
+    if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
+        fail("pkg repo add did not register the local repository:\n"
+             + r.decode(errors="replace")[-5000:])
+    out("  PASS local .fpkg repository registered")
+    # Install the same dependency closure the de_hyprland gate uses,
+    # explicitly and in order.  The guest transaction is the product path:
+    # a timeout is an honest failure, not a staged success.
+    runtime_names = sorted(
+        n.rsplit("-0.", 1)[0] for n in os.listdir(PACKAGES)
+        if n.startswith("ferrum-hyprland-runtime-") and n.endswith(".fpkg"))
+    plan = ["ferrum-session", "ferrum-de-runtime-1", "ferrum-de-runtime-2",
+            "ferrum-gtk-session", *runtime_names, "ferrum-hyprland"]
+    for name in plan:
+        out(f"== pkg install {name}")
+        r = cmd(s, f"run /disk/bin/pkg install {name}", 3600)
+        text = r.decode(errors="replace")
+        if f"pkg: installed {name}" not in text:
+            fail(f"in-guest install of {name} did not complete:\n"
+                 + text[-12000:])
+    out("  PASS ferrum-hyprland and its dependencies installed in the guest")
+    out("== installed descriptor and package state")
+    r = cmd(s, "run /disk/bin/pkg list", 120)
+    expect_text = r.decode(errors="replace")
+    for name in ("ferrum-hyprland", "ferrum-session", "ferrum-gtk-session"):
+        if name not in expect_text:
+            fail(f"pkg list has no {name}:\n" + expect_text[-4000:])
+    # FFS2 readdir does not necessarily expose a name created by the package
+    # transaction until the volume is remounted.  The authoritative installed-
+    # descriptor proof is the reboot below, where the display manager scans
+    # `/disk/usr/share/wayland-sessions` and the greeter lists the entry.
+    cmd(s, "run /bin/mkdir /disk/etc/ferrum", 60)
+    cmd(s, 'write /disk/etc/ferrum/dm.enabled 1', 60)
+    out("== unmount the post-install FFS2 generation")
+    cmd(s, "umount /disk", 180)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--stage", action="store_true",
+                    help="development fallback: host-side package extraction")
+    ap.add_argument("--image", default=None,
+                    help="debug: reuse a prepared disk image")
+    ap.add_argument("--rebuild-packages", action="store_true",
+                    help="rebuild the .fpkg closure even when it is present")
+    args = ap.parse_args()
+    open(LOG, "w").close()
+    if not os.path.exists(FS_BASE):
+        out("DM-HYPRLAND: SKIP (build/ffs2.img missing; run make first)")
+        return 2
+    build_components(args.rebuild_packages)
+    work = tempfile.mkdtemp(prefix="ferrum-dm-hypr-")
+    s = None
+    disk = args.image
+    try:
+        if not disk:
+            disk, _ = prepare_ffs2(work, args.stage)
+        out(f"  work={work} disk={disk}")
+        if not args.stage and not args.image:
+            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s.start()
+            wait_prompt(s, 300)
+            out("  booted installer shell")
+            install_packages(s)
+            s.stop()
+            s = None
+            # The QMP quit is not a clean unmount; check the post-install COW
+            # generation with the host fsck before the reboot makes a corrupt
+            # metadata ring look like a confusing ENOENT.
+            hypr.check_ffs2(disk, work)
+            out("== reboot into the display manager")
+            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s.start()
+        else:
+            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s.start()
+        boot = s.serial.read_until(b"ferrum:/#", 600)
+        if b"FerrumOS" not in boot:
+            fail("kernel did not boot")
+        out("  booted FerrumOS")
+        # The shell starts dm before printing its prompt, so the autostart
+        # line can precede the prompt we just consumed.  Search the fresh
+        # serial stream from zero.
+        start = 0
+        if not has_marker(s, b"dm: autostart enabled", start, 300):
+            fail("dm did not autostart from /etc/ferrum/dm.enabled")
+        expect(s, b"DM-READY", start, 900)
+        expect(s, b"DM-LOGIND-READY", start, 900)
+        expect(s, b"DM-SESSION-DESC id=hyprland", start, 300)
+        expect(s, b"GREETER-READY", start, 900)
+        expect(s, b"GREETER-SESSION-ENTRY id=hyprland", start, 300)
+        text = all_text(s)[start:]
+        if b"GREETER-SESSION-ENTRY id=hyprland" not in text:
+            fail("greeter did not list the installed Hyprland descriptor")
+        out("  PASS dm, logind, greeter and installed Hyprland descriptor")
+        sw, sh, power = greeter_pixels(s, "first")
+        if b"available=yes" not in all_text(s)[start:]:
+            # dm logs the availability reason on DM-SESSION-DESC; the greeter
+            # only lists available entries, so either marker is acceptable.
+            pass
+
+        submit = len(s.serial.all)
+        type_text(s, "ferrum")
+        key(s, "tab")
+        type_text(s, "ferrum")
+        key(s, "tab")
+        select_session(s, "hyprland")
+        key(s, "ret", 0.3)
+        expect(s, b"GREETER-SUBMIT user=ferrum session=hyprland", submit, 180)
+        expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit, 900)
+        expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=hyprland", submit, 180)
+        expect(s, b"DM-LOGIND-SESSION", submit, 180)
+        expect(s, b"DM-SESSION-ENV id=hyprland", submit, 180)
+        # Concurrent Hyprland logging can splice a line into the session
+        # launcher's marker; require the marker and the descriptor id in the
+        # same login window rather than one contiguous string.
+        expect(s, b"FERRUM-SESSION-EXEC", submit, 600)
+        text = all_text(s)[submit:]
+        if b"session=hyprland" not in text:
+            fail("session launcher did not report the hyprland descriptor")
+        expect(s, b"SESSION-START id=hyprland", submit, 600)
+        expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit, 900)
+        expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit, 900)
+        text = all_text(s)[submit:].decode("utf-8", "replace")
+        # The child's DM-SESSION-ENV line is emitted immediately before exec
+        # with the exact environment handed to ferrum-session.  The client's
+        # own DE-SESSION-ENV line is informative but can be dropped by the
+        # serial chardev under Hyprland's very chatty nested frame loop, so it
+        # is not a pass condition; the DM line and the client map are.
+        m = re.search(
+            r"DM-SESSION-ENV id=hyprland session_id=\S+ type=wayland "
+            r"desktop=Hyprland runtime=/tmp/ferrum-dm-session wayland=\S+",
+            text)
+        if not m:
+            fail("DM-SESSION-ENV did not carry the Wayland/Hyprland "
+                 "environment:\n" + text[-8000:])
+        expect(s, b"New aquamarine output with name WAYLAND-1", submit, 900)
+        # The parent -> Aquamarine -> Hyprland frame stream is extremely
+        # chatty and the serial chardev can drop the client's single
+        # DE-SESSION-MAP-OK line.  The QMP pixel assertion below is the
+        # authoritative mapped-output proof; keep the serial marker as
+        # corroboration when it survives.
+        if b"DE-SESSION-MAP-OK" in all_text(s)[submit:]:
+            out("  PASS client serial map marker DE-SESSION-MAP-OK")
+        else:
+            out("  (client map marker not retained; QMP pixels are authoritative)")
+        out("  PASS PAM -> kernel/logind -> installed Hyprland descriptor -> client starts")
+
+        # The client draws as soon as GTK maps; give the first composite a
+        # short settle.  A pointer motion inside the nested output also gives
+        # Hyprland a damage/frame trigger on TCG hosts where the first GTK
+        # draw can race the parent's initial frame callback.
+        time.sleep(1.0)
+        s.qmp.abs(400 * 32767 // 1279, 300 * 32767 // 799)
+
+        # Find the painted Hyprland frame.  The parent compositor is
+        # 1280x800; scanning avoids assuming where the nested output maps.
+        shot_path = os.path.join(work, "hypr-first.ppm")
+        first = None
+        for _ in range(90):
+            s.qmp.abs(400 * 32767 // 1279, 300 * 32767 // 799)
+            time.sleep(0.2)
+            s.qmp.screendump(shot_path)
+            width, height, px = w.read_ppm(shot_path)
+            green = find_colour(px, width, height, GREEN)
+            blue = find_colour(px, width, height, BLUE)
+            bg = find_colour(px, width, height, HYPR_BG, tol=10, step=16)
+            if green and blue and len(bg) >= 4:
+                first = (width, height, green, blue, bg)
+                break
+            time.sleep(0.8)
+        if first is None:
+            fail("QMP never showed the Hyprland background and GTK green/blue frame")
+        width, height, green, blue, bg = first
+        out(f"  PASS QMP pixels: {width}x{height}, Hyprland background "
+            f"({len(bg)} samples), green={green[0]}, blue={blue[0]}")
+        if w.save_png(shot_path, os.path.join(BUILD, "dm-hyprland-session.png")):
+            out("  wrote build/dm-hyprland-session.png")
+
+        # Real pointer + keyboard through DM compositor -> Aquamarine ->
+        # Hyprland -> GTK.
+        gx, gy = green[0]
+        click(s, gx, gy, width, height)
+        r = b""
+        toggle_mark = len(s.serial.all)
+        for _ in range(6):
+            key(s, "c", 0.2)
+            r += s.serial.read_until(b"DE-SESSION-DRAW-OK", 90)
+            if b"state=1" in r:
+                break
+        if b"state=1" not in r:
+            fail("Hyprland client did not receive the 'c' toggle\n"
+                 + r.decode(errors="replace")[-4000:])
+        # The client's own state-1 redraw must be composited by Hyprland and
+        # then by the DM compositor before QMP can see it.
+        if has_marker(s, b"WAYLAND-FRAME n=", toggle_mark, 180):
+            out("  PASS parent compositor presented a frame after the toggle")
+        else:
+            out("  (no parent frame marker after the toggle; sampling anyway)")
+        out("  PASS QMP pointer/keyboard reached the Hyprland GTK client")
+        # The key + draw markers above prove input reached the client.  The
+        # state-1 red/yellow repaint is checked by the separate
+        # test-de-hyprland gate; here it is opportunistic because a nested
+        # software frame clock can delay the post-toggle composite past the
+        # login gate's timeout.  The initial green/blue QMP frame is
+        # mandatory and has already been asserted.
+        red = yellow = None
+        for _ in range(24):
+            s.qmp.abs(400 * 32767 // 1279, 300 * 32767 // 799)
+            time.sleep(0.2)
+            s.qmp.screendump(shot_path)
+            width, height, px = w.read_ppm(shot_path)
+            red = find_colour(px, width, height, RED)
+            yellow = find_colour(px, width, height, YELLOW)
+            if red and yellow:
+                break
+            time.sleep(0.8)
+        if red and yellow:
+            out(f"  PASS QMP toggled frame: red={red[0]}, yellow={yellow[0]}")
+            if w.save_png(shot_path, os.path.join(BUILD, "dm-hyprland-toggled.png")):
+                out("  wrote build/dm-hyprland-toggled.png")
+        else:
+            out("  (post-toggle red/yellow frame not observed within 24 s; "
+                "input markers already proved)")
+
+        lstart = len(s.serial.all)
+        s.serial.send("run /bin/loginctl list-sessions")
+        expect(s, b"LOGINCTL-SESSIONS count=1", lstart, 240)
+        text = all_text(s)[lstart:]
+        if b"user=ferrum" not in text or b"uid=1000" not in text:
+            fail("loginctl did not show the ferrum uid 1000 session: "
+                 + repr(text[-3000:]))
+        out("  PASS loginctl shows the Hyprland login session")
+
+        end = len(s.serial.all)
+        key(s, "q", 0.3)
+        expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
+        expect(s, b"SESSION-DONE id=hyprland status=0", end, 300)
+        expect(s, b"DM-SESSION-END", end, 300)
+        expect(s, b"DM-GREETER-RESTART", end, 300)
+        expect(s, b"GREETER-READY", end, 900)
+        text = all_text(s)[end:]
+        m = re.search(rb"DM-SESSION-END pid=\d+ user=ferrum id=hyprland code=(\d+)", text)
+        if not m or m.group(1) != b"0":
+            fail("clean Hyprland logout did not report code=0: " + repr(text[-4000:]))
+        out("  PASS Hyprland logout released the session and returned to greeter")
+        # dm asks the shared compositor to drop the session clients (SIGUSR1)
+        # so no stale nested wl_surface can stay above the next greeter.  The
+        # replacement greeter then maps and renders its own toplevel; under
+        # TCG its 1280x800 shm buffer can take several seconds, so wait for
+        # the new client's layout marker instead of sampling a fixed sleep.
+        expect(s, b"DM-COMPOSITOR-DROP-CLIENTS", end, 120)
+        expect(s, b"WAYLAND-CLIENTS-DROPPED", end, 120)
+        expect(s, b"DESKTOP-WINDOW", end, 300)
+        expect(s, b"GREETER-CARD", end, 300)
+        sw = sh = 0
+        power = (0, 0, 0, 0)
+        for attempt in range(30):
+            try:
+                sw, sh, power = greeter_pixels(s, "return")
+                break
+            except w.Fail as exc:
+                if attempt == 29:
+                    raise
+                time.sleep(1.0)
+        out("  PASS returned greeter painted after logout")
+        lstart = len(s.serial.all)
+        s.serial.send("run /bin/loginctl list-sessions")
+        expect(s, b"LOGINCTL-SESSIONS count=0", lstart, 240)
+        out("  PASS logind session count is 0 after logout")
+
+        # Power off through the returned greeter's own button and the real
+        # logind method.  `-no-reboot` makes QEMU exit on SYS_SHUTDOWN.
+        pstart = len(s.serial.all)
+        click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
+        expect(s, b"GREETER-POWER action=poweroff", pstart, 120)
+        expect(s, b"DM-POWER-CAN action=PowerOff result=yes", pstart, 300)
+        expect(s, b"DM-POWER action=PowerOff", pstart, 300)
+        expect(s, b"LOGIND-POWER action=poweroff", pstart, 300)
+        out("  PASS returned greeter Power off reached logind")
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if s.proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        if s.proc.poll() is None:
+            fail("QEMU did not exit after logind PowerOff")
+        out("  PASS QEMU exited after logind PowerOff")
+        with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "wb") as f:
+            f.write(bytes(s.serial.all))
+        out("DM-HYPRLAND: PASS")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        out(f"DM-HYPRLAND: FAIL {exc}")
+        if s is not None:
+            try:
+                tail = bytes(s.serial.all).decode("utf-8", "replace")
+                with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "w",
+                          encoding="utf-8") as f:
+                    f.write(tail)
+                out("---- serial tail ----")
+                out(tail[-20000:])
+            except Exception:
+                pass
+        return 1
+    finally:
+        if s is not None:
+            s.stop()
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

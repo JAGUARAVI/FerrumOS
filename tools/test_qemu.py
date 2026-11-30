@@ -508,7 +508,17 @@ class QemuSession:
         cmd = [
             a.qemu,
             "-M", "q35",
-            "-cpu", "max",
+        ]
+        accel = getattr(a, "accel", "")
+        if accel == "kvm":
+            # Hardware acceleration on a host with /dev/kvm: `max` is a TCG
+            # CPU model, so KVM needs the host model and an explicit accelerator.
+            cmd += ["-accel", "kvm", "-cpu", "host"]
+        else:
+            cmd += ["-cpu", "max"]
+            if accel == "tcg":
+                cmd += ["-accel", "tcg,tb-size=256"]
+        cmd += [
             "-m", str(a.memory),
             "-smp", "1",
             "-display", "none",
@@ -878,14 +888,14 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 MOCK_RESPONSES = {
     "help": "commands: help uname cpuinfo mem ls cat run ps selftest shutdown",
-    "uname": "FerrumOS 0.1.2 x86_64",
+    "uname": "FerrumOS 0.1.3 x86_64",
     "cpuinfo": "vendor: GenuineIntel\nmodel: QEMU Virtual CPU\ncores: 1",
     "mem": "total: 1024 MiB\nused : 12 MiB\nfree : 1012 MiB",
     "run /bin/hello": "Hello from FerrumOS userland!",
     "run /bin/id": "uid=0(root) gid=0(root) groups=0(root)",
     "run /bin/whoami": "root",
     "run /bin/date": "2026-01-01 00:00:00",
-    "run /bin/uname": "FerrumOS 0.1 x86_64",
+    "run /bin/uname": "FerrumOS 0.1.3 x86_64",
     "run /bin/sh -c '/bin/env'": "PATH=/bin:/disk/bin",
     "run /bin/sleep 1": "run: pid 2 exited (0)",
     "run /bin/df": "Filesystem      Type       Size  Avail  Mounted on",
@@ -896,10 +906,10 @@ MOCK_RESPONSES = {
     "run /bin/uptime": "up 0:00:03, 3 tasks, 1 CPU",
     "run /bin/mount": "on /disk type ffs2 (rw)",
     "run /bin/wc /etc/version": "1 3 27 /etc/version",
-    "run /bin/head -n 1 /etc/version": "FerrumOS 0.1",
+    "run /bin/head -n 1 /etc/version": "FerrumOS 0.1.3",
     "run /bin/grep FerrumOS /etc/os-release": "NAME=\"FerrumOS\"",
-    "run /bin/cat /etc/version": "FerrumOS 0.1",
-    "run /bin/tail -n 1 /etc/version": "FerrumOS 0.1",
+    "run /bin/cat /etc/version": "FerrumOS 0.1.3",
+    "run /bin/tail -n 1 /etc/version": "FerrumOS 0.1.3",
     "run /bin/umount /nonexistent": "umount: failed",
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
@@ -1303,6 +1313,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help=f"case list (default: {DEFAULT_CASES})")
     p.add_argument("--qemu", metavar="PATH", default="qemu-system-x86_64",
                    help="QEMU binary (default: qemu-system-x86_64)")
+    p.add_argument("--accel", choices=("", "tcg", "kvm"),
+                   default=os.environ.get("FERRUM_QEMU_ACCEL", ""),
+                   help="accelerator: kvm uses -accel kvm -cpu host; tcg uses "
+                        "the bounded TB cache; empty keeps the QEMU/wrapper "
+                        "default (default: $FERRUM_QEMU_ACCEL)")
     p.add_argument("--memory", type=int, default=1024, metavar="MIB",
                    help="guest RAM in MiB (default: 1024)")
     p.add_argument("--keep", action="store_true",
