@@ -552,6 +552,12 @@ tools; `Fs2` caches parsed extents/checksums for one published generation;
 `pkg check`'s duplicate-owner scan is a fixed-size, collision-verified hash
 table instead of an O(n²) manifest re-read.
 
+The table path itself is proven on the same installed tree:
+`run /bin/pkg verify ferrum-toolchain-llvm` reports
+`pkg: verify OK name=ferrum-toolchain-llvm files=205 bytes=11860944`,
+exits 0 and takes 165.9 s.  That is a package-level CRC/manifest proof, not
+the blocked whole-tree `pkg check`.
+
 ### The block-AIO poll window
 
 `mount::read_at` holds an `IrqSpinLock` across the filesystem read, so a
