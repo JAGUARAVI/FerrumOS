@@ -104,9 +104,14 @@ serial logs for `check.sh`, C, C++17, LLVM IR, Python, Node, Rust and the
 native ABI, all from the installed tree.  `run /bin/pkg check` did **not**
 finish within the gate's 3600 s ceiling (last marker `run: pid 2 started`;
 gate `TOOLCHAIN-PKG: FAIL: pkg-check-disk: non-zero or missing exit`), so a
-package PASS is not claimed.  The measured cost is the guest CRC-32C pass;
-this branch's table CRC/256 KiB buffer is the candidate fix but is not yet
-run against this tree.
+package PASS is not claimed.  The measured cost is the guest CRC-32C pass
+over the installed tree plus FFS2 read-path work.  This branch's table
+CRC-32C, pruned `btree::iterate_range` extent/checksum scans and batched
+page-cache fill were then built into `build/toolchain-boot.img`
+(`69141c1d…`, commit `78c471c4`) and run against a pristine copy of the
+same tree: 3600 s and 5400 s both ended with no exit marker and no `pkg:`
+error (9.57 GB and 15.46 GB read).  See `check-optimized/README.md`; the
+full check is still blocked, so the package PASS remains unclaimed.
 
 **Compiler proof:** the full BIOS+UEFI compiler matrix (including GCC) is
 the separate `../evidence-2026-11-29-kvm/gate2.log` PASS on the staged

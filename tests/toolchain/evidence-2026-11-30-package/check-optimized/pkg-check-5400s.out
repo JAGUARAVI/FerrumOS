@@ -1,0 +1,15 @@
+boot: True
+mount
+MOUNT            SOURCE               TYPE       MODE REFS   FREE/TOTAL
+/                -                    memfs      rw   0      -
+/dev             devtmpfs             devtmpfs   rw   0      -
+/disk            vd0:1                ferrumfs2  rw   0      1576M/2560M
+/esp             ahci0:1              fat32      ro   0      50M/62M
+4 mount(s), 2 block device(s), 2 volume(s)
+ferrum:/# 
+run /bin/pkg check
+run: pid 2 started
+
+check elapsed 5400.1s
+FAIL
+total 5499.2s log /tmp/opencode/tc-pkg/check-only/serial.log
