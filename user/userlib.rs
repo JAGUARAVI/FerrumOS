@@ -958,25 +958,64 @@ pub extern "C" fn _Unwind_Resume() -> ! {
 // output: print!/println! over fd 1, no allocation
 // ---------------------------------------------------------------------------
 
+/// Buffered console writer.  `fmt::write_fmt` calls `write_str` once per
+/// literal fragment and formatted argument; writing each fragment straight to
+/// fd 1 lets another native task interleave its output inside a `println!`
+/// line (observed as truncated `AUDIOTONE-WRITE-OK` records under load).
+/// Coalescing a whole line into one write keeps normal log lines atomic and
+/// cuts the syscall count.
+const PRINT_BUF: usize = 512;
+
 pub struct FdWriter {
     pub fd: usize,
+    buf: [u8; PRINT_BUF],
+    len: usize,
+}
+
+impl FdWriter {
+    fn new(fd: usize) -> Self {
+        Self {
+            fd,
+            buf: [0; PRINT_BUF],
+            len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.len != 0 {
+            write_all(self.fd, &self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
 }
 
 impl fmt::Write for FdWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_all(self.fd, s.as_bytes());
+        let bytes = s.as_bytes();
+        if bytes.len() >= PRINT_BUF {
+            self.flush();
+            write_all(self.fd, bytes);
+            return Ok(());
+        }
+        if self.len + bytes.len() > PRINT_BUF {
+            self.flush();
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
         Ok(())
     }
 }
 
 pub fn _print(args: fmt::Arguments<'_>) {
-    let mut w = FdWriter { fd: 1 };
+    let mut w = FdWriter::new(1);
     let _ = fmt::Write::write_fmt(&mut w, args);
+    w.flush();
 }
 
 pub fn _eprint(args: fmt::Arguments<'_>) {
-    let mut w = FdWriter { fd: 2 };
+    let mut w = FdWriter::new(2);
     let _ = fmt::Write::write_fmt(&mut w, args);
+    w.flush();
 }
 
 #[macro_export]
