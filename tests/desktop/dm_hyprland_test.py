@@ -140,7 +140,22 @@ def packages_ready() -> bool:
         "ferrum-gtk-session-0.1.1-x86_64.fpkg",
         "ferrum-hyprland-0.1.1-x86_64.fpkg",
     ]
-    return all(os.path.exists(os.path.join(PACKAGES, n)) for n in required)
+    if not all(os.path.exists(os.path.join(PACKAGES, n)) for n in required):
+        return False
+    # de_packages.py also emits a descriptor-only "blocked" ferrum-hyprland
+    # package when it runs without --hyprland.  Require the real payload so a
+    # stale stub repository cannot silently satisfy the installable-session
+    # closure (the descriptor alone has no TryExec target and the DM filters
+    # it out).
+    meta = os.path.join(PACKAGES, "ferrum-hyprland-0.1.1-x86_64.meta.json")
+    try:
+        with open(meta, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    files = {entry.get("path") for entry in data.get("files", [])}
+    return {"bin/Hyprland",
+            "usr/share/wayland-sessions/hyprland.desktop"} <= files
 
 
 def build_components(rebuild_packages: bool = False) -> None:
