@@ -148,7 +148,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-window-audio test-firefox-audio-headless test-firefox-window-nss test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-linux-xproc-scm
 
 # ---- primary targets -----------------------------------------------------
 
@@ -674,6 +674,15 @@ test-linux-sigmask: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN)
 test-linux-xproc: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools hostfs
 	@echo "== cross-process memfd/SCM_RIGHTS (BIOS + UEFI)"
 	@set -eu; python3 tests/linux/xproc_memfd_test.py
+
+# A socketpair end passed parent->forked child with SCM_RIGHTS, then the
+# sender closes its copy and the child writes through the received descriptor.
+# That is the AudioIPC client/server handoff shape.  The memfd xproc test
+# keeps the sender's object alive, so only this probe exercises the socket
+# endpoint refcount across the close.
+test-linux-xproc-scm: $(BIOS_IMG) ffs2-tools hostfs
+	@echo "== cross-process SCM_RIGHTS socket fd (BIOS)"
+	@set -eu; python3 tests/linux/xproc_scm_test.py
 
 # Cross-process MAP_SHARED page coherence, in the order a compositor actually
 # uses it: the reader maps *before* the writer stores, and the object can grow
@@ -1856,6 +1865,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-linux-xproc-scm  parent->child SCM_RIGHTS socket fd (BIOS)"
 	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"

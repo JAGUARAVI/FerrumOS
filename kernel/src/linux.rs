@@ -26744,14 +26744,43 @@ fn futex_wait(
     unsafe {
         if addr & 3 != 0 { return EINVAL as i64; }
         loop {
-            let val = match read_user_u32(pml4, addr) { Ok(v)=>v, Err(e)=>return e as i64 };
-            if val != expected { return EAGAIN as i64; }
-            if let Some(d) = deadline { if d <= crate::pit::ticks() { return ETIMEDOUT as i64; } }
+            // A waker is another task on this CPU.  The value check, waiter
+            // publication and TASK_SLEEPING transition must be one atomic
+            // step: a FUTEX_WAKE that lands after the waiter is visible but
+            // before FUTEX_WOKEN is cleared (or before the task sleeps) is
+            // otherwise lost, and the waiter sleeps until its timeout.  The
+            // AudioIPC client's Rust mpsc ack is one waiter with this same
+            // park/wake sequence.  Linux ring-3 tasks are BSP-pinned, so
+            // masking interrupts is the cross-task exclusion the waiter
+            // table needs.
+            let flags = cpu::save_and_disable();
+            let val = match read_user_u32(pml4, addr) {
+                Ok(v) => v,
+                Err(e) => {
+                    cpu::restore_flags(flags);
+                    return e as i64;
+                }
+            };
+            if val != expected {
+                cpu::restore_flags(flags);
+                return EAGAIN as i64;
+            }
+            if let Some(d) = deadline {
+                if d <= crate::pit::ticks() {
+                    cpu::restore_flags(flags);
+                    return ETIMEDOUT as i64;
+                }
+            }
             let slot = sched::current_pid() as usize;
             let (sh, key) = futex_key(pml4, addr, shared);
             let mut idx = None;
             for i in 0..FUTEX_MAX_WAITERS { if !FUTEX_WAITERS[i].used { idx=Some(i); break; } }
-            let Some(i) = idx else { return EAGAIN as i64; };
+            let Some(i) = idx else {
+                cpu::restore_flags(flags);
+                return EAGAIN as i64;
+            };
+            FUTEX_WOKEN[slot] = false;
+            FUTEX_WOKEN_INDEX[slot] = 0;
             FUTEX_WAITERS[i] = FutexWaiter {
                 used: true,
                 addr,
@@ -26762,12 +26791,11 @@ fn futex_wait(
                 shared: sh,
                 key,
             };
-            FUTEX_WOKEN[slot] = false;
-            FUTEX_WOKEN_INDEX[slot] = 0;
             let t = sched::current();
             (*t).wake_tick = deadline.unwrap_or(u64::MAX);
             (*t).state = sched::TASK_SLEEPING;
             sched::schedule();
+            cpu::restore_flags(flags);
             if FUTEX_WOKEN[slot] { FUTEX_WOKEN[slot] = false; return 0; }
             for w in FUTEX_WAITERS.iter_mut() {
                 if w.used && w.slot == slot as u32 && w.addr == addr && w.pml4 == pml4 {
