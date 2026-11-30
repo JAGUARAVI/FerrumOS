@@ -20,7 +20,7 @@ runs, in order:
 3. `python3 tests/linux/ipc_test.py` — AF_UNIX, `SCM_RIGHTS`, memfd,
    `MAP_SHARED`, PTY/termios, `pipe2` and `poll`.
 
-The current matrix reports **386 table entries, 363 live, 23 dispatch
+The current matrix reports **386 table entries, 366 live, 20 dispatch
 `ENOSYS`, 286 with a direct probe reference, 100 required-headless calls**.
 The matrix is a contract check, not a claim of Linux completeness.
 
@@ -77,7 +77,7 @@ checks; `syscall-matrix.tsv` records which probe references which syscall.
 
 ## What is not proven
 
-- The ABI is a bounded subset. The 23 dispatch-`ENOSYS` entries are the
+- The ABI is a bounded subset. The 20 dispatch-`ENOSYS` entries are the
   removed/config-out set; BPF, perf, userfaultfd, pkeys, Landlock and fanotify
   have live arms that classify the absent facility. See
   `docs/LINUX_ABI.md` §12.
