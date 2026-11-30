@@ -932,6 +932,9 @@ with q35 + virtio-gpu + virtio-tablet and proves the quadrants, key delivery
 through QMP -> evdev -> `wl_seat` -> Xwayland -> X11, the xeyes pixels, and
 click-to-raise from QMP scanout.  `make x11-artifacts` is the explicit,
 SHA-256-pinned network acquisition step; the staged closure is gitignored.
+The AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is load-bearing for
+Xwayland's second client (xeyes after the probe) and is regressed by
+`make test-waitq` on BIOS+UEFI and `make test-linux-ipc-et`.
 
 This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not GLX/EGL/GBM/DRI3,
 XTEST, XKB extension parity, multi-screen, selection transfer between X and
@@ -1188,11 +1191,14 @@ uid=0`, `DM-POWER action=PowerOff` and a QEMU exit.  The serial log is
 `build/dm-hyprland-serial.log`; captures are
 `build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png` and
 `build/dm-hyprland-greeter-return.png`.  Central package SHA-256 values:
-`ferrum-hyprland` 7,442,431 bytes / `30ba5593dad6cea2cb464b77c0ac303ed31211fd905f5a0a5b626797f4b05ba2`;
-`ferrum-hyprland-runtime-1` 13,316,292 bytes /
-`1287919f84b046e6e06c758a02c49e96790dacfe18c93b8feebbe035b6d789b7`;
+`ferrum-hyprland` 7,442,486 bytes / `2b129740ea6956caf63cd06551b3f4aa29085848492d8c4031978fdf7a889ffe`;
+`ferrum-hyprland-runtime-1` 11,314,454 bytes /
+`36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573`;
 `ferrum-session` 1,296,861 bytes /
-`c2f4416b82f17b23e96290b6f6ce777fa74c336995285d6669c8fadffa0503b9`.
+`35327ae95a90809c809b43b283151c4daa2c93973371029100bec01002963937`.
+The gate also fails on a `Config error in file` line: Hyprland 0.42 has no
+`decoration:shadow:enabled` key, so the shipped config uses
+`decoration:drop_shadow = false`.
 The guest installer transaction is the product path, not host-side payload
 extraction; the `--stage` mode remains a development fallback and is not an
 install claim.  The SDDM-class gate was run on

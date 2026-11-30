@@ -468,6 +468,9 @@ back by `msync`/`munmap`.
 `signalfd`/`signalfd4` are live. `epoll` is a bounded polling loop with per-entry state: `EPOLLET`
 reports one event per readiness transition, `EPOLLONESHOT` disarms until `EPOLL_CTL_MOD`, and
 `EPOLLEXCLUSIVE` is refused with `EOPNOTSUPP` because there is no cross-waiter wakeup distribution.
+Homogeneous AF_UNIX and PTY sets sleep on the kernel wait queues; a listening AF_UNIX
+socket arms its accept queue, and a drained/refilled listener is delivered again under
+`EPOLLET` even when the user-visible readiness bit is unchanged.
 `epoll_pwait2` takes a real `timespec` deadline (NULL = 10 minutes), validates `tv_sec`/`tv_nsec`,
 and accepts but ignores the signal mask. `eventfd` supports the semaphore mode. `timerfd` supports
 one-shot and interval timers with absolute/relative time; expiration counts are readable. `signalfd`
@@ -1476,9 +1479,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
    implemented; the serial console still starts as an unauthenticated root shell. Keyrings
    are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 24 no-arm `ENOSYS` numbers above exclude the three explicit `ENOSYS`
-    arms and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
-    semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
+10. **ABI surface.** The 18 `ENOSYS` numbers above comprise 15 no-arm entries and the three
+    explicit `ENOSYS` arms for the removed module numbers; they exclude subcommand-level
+    `ENOSYS`/`EOPNOTSUPP` gaps.  The matrix is a dispatch contract, not semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
     `ioctl` is a driver-specific subset (console, PTY, evdev, DRM/KMS, audio), not a generic
     Linux ioctl range.
 

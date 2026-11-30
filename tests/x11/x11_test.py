@@ -55,6 +55,7 @@ SHOT_RAISE = os.path.join(BUILD, "x11-raise.ppm")
 
 FIXTURES = [
     ("x11-launch", "x11_launch.c", ["-static", "-O2", "-no-pie"]),
+    ("x11-procdump", "x11_procdump.c", ["-static", "-O2", "-no-pie"]),
     ("x11-wm", "x11_wm.c", ["-O2", "-lX11", "-lXcomposite"]),
     ("x11-probe", "x11_probe.c", ["-O2", "-lX11"]),
 ]
@@ -108,7 +109,8 @@ def make_disk(work: str) -> str:
 
     bindir = os.path.join(STAGE, "bin")
     for name in ("Xwayland", "xkbcomp", "dash", "xeyes",
-                 "wayland", "x11-wm", "x11-probe", "x11-launch"):
+                 "wayland", "x11-wm", "x11-probe", "x11-launch",
+                 "x11-procdump"):
         put(hostfs, fs, os.path.join(bindir, name), "/bin/" + name)
     libdir = os.path.join(STAGE, "lib")
     for name in sorted(os.listdir(libdir)):
@@ -214,6 +216,14 @@ def run(keep: bool = False, build_only: bool = False) -> None:
         if b"FerrumOS" not in boot:
             raise Fail("kernel did not boot")
 
+        # Opt-in A/B for the AF_UNIX wait-queue implementation.  The gate
+        # uses the kernel default; a loaded-host failure can be compared
+        # against the legacy polling path without rebuilding.
+        waitmode = os.environ.get("FERRUM_X11_WAITMODE")
+        if waitmode:
+            s.serial.send("waitmode unix " + waitmode)
+            read_until(s, b"waitmode: pty=", 10, transcript)
+
         s.serial.send("linux-spawn /disk/bin/wayland --socket /run/wayland-0")
         ready = read_until(s, b"WAYLAND-READY", 180, transcript)
         if b"WAYLAND-DRM card0" not in ready:
@@ -251,9 +261,24 @@ def run(keep: bool = False, build_only: bool = False) -> None:
               f"root={wmline.group(2).decode()}")
 
         s.serial.send("linux-spawn /disk/bin/x11-launch probe")
-        probe = read_until(s, b"X11-PROBE-READY", 900, transcript)
-        if b"X11-PROBE-READY" not in probe:
-            raise Fail("X11 probe did not connect: " + repr(probe[-2000:]))
+        start = time.time()
+        last_report = 0.0
+        samples = 0
+        while time.time() - start < 900:
+            if b"X11-PROBE-READY" in bytes(s.serial.all):
+                break
+            elapsed = time.time() - start
+            if elapsed >= last_report + 30:
+                last_report = elapsed
+                print(f"  probe wait {int(elapsed)}s", flush=True)
+            if samples == 0 and elapsed >= 60:
+                samples = 1
+                s.serial.send("linux-spawn /disk/bin/x11-procdump 2 3 4 5 6")
+                s.serial.send("waitmode")
+            time.sleep(0.1)
+        else:
+            tail = bytes(s.serial.all)[-4000:].decode("latin-1", "replace")
+            raise Fail("X11 probe did not connect after 900s\n" + tail)
         read_until(s, b"X11-PROBE-REPAINT-DONE", 900, transcript)
         wait_all(s, b"WAYLAND-XWAYLAND-SERIAL", 30, transcript)
         wait_all(s, b"WAYLAND-XWAYLAND-SURFACE", 30, transcript)
@@ -300,20 +325,51 @@ def run(keep: bool = False, build_only: bool = False) -> None:
         w.check_rgb(pix, sw, sh, px + 10, py + 10, (255, 255, 0), "probe TL after key")
         print("  PASS QMP key -> wl_seat -> Xwayland -> X11 KeyPress -> pixel")
 
+        # Opt-in baseline for the AF_UNIX table and wait-queue counters before
+        # xeyes starts, so a later stall can be compared with a known state.
+        if os.environ.get("FERRUM_X11_DUMP_EARLY"):
+            s.serial.send("linux-spawn /disk/bin/x11-procdump 2 3 4 5")
+            wait_all(s, b"PROCDUMP done", 60, transcript)
+            s.serial.send("waitmode")
+            time.sleep(0.5)
+
         # A real third-party X client.  xeyes is 150x100; its cascade slot is
         # the second xwayland surface.
         s.serial.send("linux-spawn /disk/bin/x11-launch xeyes")
         read_until(s, b"X11-LAUNCH mode=xeyes", 20, transcript)
-        deadline = time.time() + 900
+        start = time.time()
+        deadline = start + 900
+        last_report = 0.0
+        samples = 0
         while time.time() < deadline:
             text = all_text(s)
-            if text.count("WAYLAND-XWAYLAND-SURFACE") >= 2 and \
+            surfaces = text.count("WAYLAND-XWAYLAND-SURFACE")
+            if surfaces >= 2 and \
                re.search(r"WAYLAND-MAP client=\d+ surface=\d+ x=-?\d+ y=-?\d+ "
                          r"w=150 h=100", text):
                 break
+            elapsed = time.time() - start
+            if elapsed >= last_report + 30:
+                last_report = elapsed
+                print(f"  xeyes wait {int(elapsed)}s surfaces={surfaces}",
+                      flush=True)
+            # Bounded guest diagnostics: two samples while the map is
+            # outstanding.  The output lands in the serial log; a loaded TCG
+            # host that is merely slow is distinguishable from a client that
+            # is runnable but not sending MapWindow.
+            if samples == 0 and elapsed >= 60:
+                samples = 1
+                s.serial.send("linux-spawn /disk/bin/x11-procdump 2 3 4 5 6")
+                s.serial.send("waitmode")
+            elif samples == 1 and elapsed >= 300:
+                samples = 2
+                s.serial.send("linux-spawn /disk/bin/x11-procdump 2 3 4 5 6")
+                s.serial.send("waitmode")
             time.sleep(0.1)
         else:
-            raise Fail("xeyes surface did not map")
+            tail = bytes(s.serial.all)[-4000:].decode("latin-1", "replace")
+            raise Fail("xeyes surface did not map after 900s "
+                       f"(surfaces={surfaces})\n{tail}")
         _ec, _es, ex, ey, ew, eh = last_map(s, 150, 100)
         print(f"  xeyes surface: {ex},{ey} {ew}x{eh}")
         time.sleep(0.5)

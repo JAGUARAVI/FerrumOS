@@ -11,24 +11,26 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
-  `0x20ac000` and `__stack_top` `0x212c000` (13,927,176-byte kernel binary;
-  re-measure after each merge).
+  `0x21af000` and `__stack_top` `0x222f000` (10,462,344-byte raw kernel
+  image, 19.1 MiB linked start..stack span; re-measure after each merge).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..105 (66 retired, 93/95-96 reserved), with vDSO v3,
+- Native ABI numbers 0..109 (66 retired, 93/95-96 reserved), with vDSO v3,
   batched I/O, registered poll sets, COW fork, native threads/join/detach,
   native futex, `mprotect` guard pages, the auth block 98-101 (`cred`,
   `session`, `audit`, `peercred`), network control 102 (`netctl`
-  GET/DHCP/SET) / 103 (`hostname` GET/SET), 104 reserved for networking and
-  versioned VFS `stat_meta` 105.  Native `Principal`/`ProcessCred`/
+  GET/DHCP/SET) / 103 (`hostname` GET/SET), 104 reserved for networking,
+  versioned VFS `stat_meta` 105, native `chdir`/`getcwd` 106/107, 108
+  reserved and the kernel-mediated ICMP echo 109 (`/bin/ping`); 110-127
+  remain reserved.  Native `Principal`/`ProcessCred`/
   `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  A
-  native libpam-compatible `libpam.so.0` with six module DSOs and a graphical
-  display manager (typed greeter, PAM session worker, logind registration,
-  installed `.desktop` session chooser, `ferrum-session`,
+  native libpam-compatible `libpam.so.0` with fourteen module DSOs and a
+  graphical display manager (typed greeter, PAM session worker, logind
+  registration, installed `.desktop` session chooser, `ferrum-session`,
   logout-to-greeter) are live (`make test-pam`, `make test-dm`,
-  `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
+  `make test-dm-sddm`, `make test-dm-hyprland`).  This is not Linux-PAM binary/module compatibility,
   LSM, userns or multi-tenant security parity.
 - Linux ABI matrix: 386 table entries, 368 live, 18 `ENOSYS`, 286 with a
   direct probe reference, 100 required-headless calls
@@ -70,14 +72,14 @@ The status is the measured state, not a completion claim.
 
 | Blocker | Lane | Current work / evidence |
 |---|---|---|
-| X11 | `x11-full` | **PASS** (`make test-x11`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout |
+| X11 | `x11-full` | **PASS** (`make test-x11` on `49925655`, and `make test-dm-x11` on `717b3d89`): Xwayland through the Linux ABI on the native compositor, XKB helper, WM and xeyes, plus the typed-greeter/PAM/logind rootless Xwayland session with QMP pixels/key/logout; the AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is covered by `make test-waitq` (BIOS+UEFI) and `make test-linux-ipc-et` |
 | ALSA/PulseAudio | `audio-full` | ALSA `/dev/snd` + real `libasound.so.2` playback is **PASS** (`make test-audio-alsa`); native PulseAudio v20 server + real/in-tree libpulse is **PASS** (`make test-pulse`, BIOS+UEFI) |
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path; **virtio-gpu virgl 3D UAPI is merged** (`make test-virgl`: `VIRGL-PROBE-PASS`, Mesa `virgl` renderer, five exact host readbacks, advancing submit counter; `test-egl` green on the same kernel, host virglrenderer + llvmpipe) |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind. **PASS** (`make test-dbus-services`): system+session buses, `.busconfig` user/group policy, GDBus auto-start/fd pass, network/settings services |
 | libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm` on `2b8ff86c`/`make test-dm-x11` on `717b3d89`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK and rootless Xwayland X11 sessions/logout |
 | /proc, /sys, 47 ENOSYS | `abi47` | **merged `dfc189f3`**: 386-entry Linux table, 357 live dispatch arms, 29 ENOSYS (the removed/config-out set only), real `openat2` (`RESOLVE_*`), `mseal`, `membarrier`, `fsopen`/`fsconfig`/`fsmount`/`move_mount`, `open_tree_attr`, `file_getattr`/`file_setattr`, `listns`, `fchroot` and `rseq_slice_yield`; `SYSCALL-NEXT-GATE-PASS` BIOS+UEFI; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI |
 | GCC/LLVM, Python, Node | `toolchain-full` | **merged `fd794ffe`**: in-guest GCC 13.3.0 with PIE `cc1`/`cc1plus`; exact guest C and C++17-thread compile/run PASS (`3bfe9372`/`cd129b91`); Clang/LLVM 18.1.3, GNU binutils, CPython 3.12.3, Node 18.19.1 and Rust `std` remain in `make test-toolchain`; a single full-suite run after the GCC merge is pending a reachable KVM host (`ahci1:0` whole-disk write + `TOOLCHAIN: PASS` was measured before that merge) |
-| Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+pixels on QEMU/KVM (release evidence); the merged-main native desktop gate is **PASS** (`make test-desktop` on `8943a25f`); the TCG full-package path passes install/reboot/session/input but its fixed-coordinate pixel calibration needs a follow-up; the SDDM/X11 login-manager lanes are **PASS** (`make test-dm-sddm`/`make test-dm-x11`); real Hyprland/GNOME installability remains active |
+| Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+pixels on QEMU/KVM (release evidence); the merged-main native desktop gate is **PASS** (`make test-desktop` on `8943a25f`); the TCG full-package path passes install/reboot/session/input but its fixed-coordinate pixel calibration needs a follow-up; the SDDM/X11 login-manager lanes are **PASS** (`make test-dm-sddm`/`make test-dm-x11`); the installable nested Hyprland `.fpkg` gate is **PASS** (`make test-dm-hyprland` on `490f1d6b`); GNOME package installability remains active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
 | exFAT | `exfat-m1` | read/write M1 is **PASS**; `make test-exfat` is in the release gate |
 | NTFS | `ntfs-m1` | **PASS** on merged main (`RESULT: PASS`, all four volumes, dirty-volume warning, unchanged fixture hashes); `make test-ntfs` |
@@ -265,12 +267,14 @@ prototypes and recommended this order:
 - A GPU compositor, display hotplug, DRM master/auth and physical GPU drivers.
 - logind/session management and a usable multi-user desktop.
 
-- Hyprland audit: full Hyprland/Aquamarine is blocked on GBM/EGL/GLES,
-  DRM atomic/planes/vblank, libinput/udev/seatd/logind and Xwayland.  The
-  bounded Hyprland-class tiling M1 is landed (master/stack, four workspaces,
-  gaps/borders, keybinds, QMP pixels); it is not Hyprland parity.  The native
-  Settings GUI M1 (System/Network/Appearance/About) is landed.  See ledger
-  T34/T47.
+- Hyprland audit: the installable nested session (`ferrum-hyprland` `.fpkg`,
+  Aquamarine 0.2 on the native `wl_shm` compositor, DM/PAM/logind) is live
+  (`make test-dm-hyprland`).  A full DRM/GBM Hyprland desktop remains
+  blocked on GBM/EGL/GLES, DRM atomic/planes/vblank, libinput/udev/seatd
+  and Xwayland.  The bounded Hyprland-class tiling M1 is landed
+  (master/stack, four workspaces, gaps/borders, keybinds, QMP pixels); it is
+  not Hyprland parity.  The native Settings GUI M1
+  (System/Network/Appearance/About) is landed.  See ledger T34/T47.
 
 ## P5 — networking
 
