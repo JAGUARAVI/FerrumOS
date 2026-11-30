@@ -11,6 +11,8 @@
  *   play <hz> <ms> <volume>      set Master Playback Volume, play a tone,
  *                                write period-sized chunks, drain
  *   probe                        open the PCM only (exclusive-open test)
+ *   capture <hz> <ms> <file>     monitor-capture through the real libasound
+ *                                hw plugin (snd_pcm_readi), raw S16LE stereo
  *   timer                        direct SNDRV_TIMER_* client on /dev/snd/timer
  *
  * The program deliberately avoids mmap: the kernel advertises no
@@ -52,9 +54,12 @@ extern void snd_pcm_sw_params_free(snd_pcm_sw_params_t *);
 extern int snd_pcm_sw_params_current(snd_pcm_t *, snd_pcm_sw_params_t *);
 extern int snd_pcm_sw_params_set_start_threshold(snd_pcm_t *, snd_pcm_sw_params_t *,
                                                  snd_pcm_uframes_t);
+extern int snd_pcm_sw_params_set_avail_min(snd_pcm_t *, snd_pcm_sw_params_t *,
+                                           snd_pcm_uframes_t);
 extern int snd_pcm_sw_params(snd_pcm_t *, snd_pcm_sw_params_t *);
 extern int snd_pcm_prepare(snd_pcm_t *);
 extern snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *, const void *, snd_pcm_uframes_t);
+extern snd_pcm_sframes_t snd_pcm_readi(snd_pcm_t *, void *, snd_pcm_uframes_t);
 extern snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *);
 extern int snd_pcm_wait(snd_pcm_t *, int);
 extern int snd_pcm_drain(snd_pcm_t *);
@@ -64,6 +69,7 @@ extern int snd_pcm_info_malloc(snd_pcm_info_t **);
 extern void snd_pcm_info_free(snd_pcm_info_t *);
 extern int snd_pcm_info(snd_pcm_t *, snd_pcm_info_t *);
 extern const char *snd_pcm_info_get_name(const snd_pcm_info_t *);
+extern int snd_pcm_info_get_stream(const snd_pcm_info_t *);
 extern const char *snd_pcm_info_get_id(const snd_pcm_info_t *);
 
 typedef struct _snd_ctl snd_ctl_t;
@@ -109,6 +115,7 @@ extern void snd_ctl_elem_value_set_integer(snd_ctl_elem_value_t *, unsigned int,
 extern long snd_ctl_elem_value_get_integer(const snd_ctl_elem_value_t *, unsigned int);
 
 #define PCM_PLAYBACK 0
+#define PCM_CAPTURE 1
 #define ACCESS_RW_INTERLEAVED 3
 #define FORMAT_S16_LE 2
 
@@ -318,6 +325,114 @@ static int mode_play(int freq, int ms, int volume)
     return 0;
 }
 
+static int mode_capture(int freq, int ms, const char *path)
+{
+    snd_pcm_t *pcm = NULL;
+    snd_pcm_hw_params_t *hp = NULL;
+    snd_pcm_sw_params_t *sw = NULL;
+    int err, dir;
+    snd_pcm_uframes_t period = 2048, buffer = 131072;
+    err = snd_pcm_open(&pcm, "default", PCM_CAPTURE, 0);
+    if (err < 0) {
+        printf("ALSA-CAPTURE-OPEN-FAIL err=%d (%s)\n", err, snd_strerror(err));
+        return 1;
+    }
+    snd_pcm_info_t *inf = NULL;
+    snd_pcm_info_malloc(&inf);
+    if (snd_pcm_info(pcm, inf) == 0)
+        printf("ALSA-CAPTURE-INFO id=%s name=%s stream=%d\n",
+               snd_pcm_info_get_id(inf), snd_pcm_info_get_name(inf),
+               snd_pcm_info_get_stream(inf));
+    snd_pcm_info_free(inf);
+    snd_pcm_hw_params_malloc(&hp);
+    if ((err = snd_pcm_hw_params_any(pcm, hp)) < 0)
+        return fail("cap-hw-any", err);
+    if ((err = snd_pcm_hw_params_set_access(pcm, hp, ACCESS_RW_INTERLEAVED)) < 0)
+        return fail("cap-hw-access", err);
+    if ((err = snd_pcm_hw_params_set_format(pcm, hp, FORMAT_S16_LE)) < 0)
+        return fail("cap-hw-format", err);
+    if ((err = snd_pcm_hw_params_set_channels(pcm, hp, 2)) < 0)
+        return fail("cap-hw-channels", err);
+    dir = 0;
+    if ((err = snd_pcm_hw_params_set_rate(pcm, hp, 48000, dir)) < 0)
+        return fail("cap-hw-rate", err);
+    dir = 0;
+    if ((err = snd_pcm_hw_params_set_period_size_near(pcm, hp, &period, &dir)) < 0)
+        return fail("cap-hw-period", err);
+    if ((err = snd_pcm_hw_params_set_buffer_size_near(pcm, hp, &buffer)) < 0)
+        return fail("cap-hw-buffer", err);
+    if ((err = snd_pcm_hw_params(pcm, hp)) < 0)
+        return fail("cap-hw-params", err);
+    snd_pcm_sw_params_malloc(&sw);
+    if ((err = snd_pcm_sw_params_current(pcm, sw)) < 0)
+        return fail("cap-sw-current", err);
+    if ((err = snd_pcm_sw_params_set_avail_min(pcm, sw, 1024)) < 0)
+        return fail("cap-sw-avail", err);
+    if ((err = snd_pcm_sw_params_set_start_threshold(pcm, sw, 1)) < 0)
+        return fail("cap-sw-start", err);
+    if ((err = snd_pcm_sw_params(pcm, sw)) < 0)
+        return fail("cap-sw-params", err);
+    if ((err = snd_pcm_prepare(pcm)) < 0)
+        return fail("cap-prepare", err);
+    printf("ALSA-CAPTURE-HW rate=48000 channels=2 format=S16_LE access=RW_INTERLEAVED period=%lu buffer=%lu hz=%d\n",
+           (unsigned long)period, (unsigned long)buffer, freq);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        printf("ALSA-CAPTURE-FILE-FAIL path=%s\n", path);
+        return 1;
+    }
+    int total = 48000 * ms / 1000;
+    int16_t *chunk = malloc(period * 4);
+    int done = 0, polls = 0, xruns = 0;
+    int peak = 0;
+    double sum = 0.0;
+    while (done < total) {
+        int n = total - done;
+        if ((snd_pcm_uframes_t)n > period)
+            n = (int)period;
+        snd_pcm_sframes_t r = snd_pcm_readi(pcm, chunk, (snd_pcm_uframes_t)n);
+        if (r == -EPIPE) {
+            xruns++;
+            printf("ALSA-CAPTURE-XRUN recover\n");
+            if ((err = snd_pcm_prepare(pcm)) < 0)
+                return fail("cap-xrun-prepare", err);
+            continue;
+        }
+        if (r == -EAGAIN) {
+            if ((err = snd_pcm_wait(pcm, 1000)) < 0)
+                return fail("cap-wait", err);
+            polls++;
+            continue;
+        }
+        if (r < 0)
+            return fail("cap-readi", (int)r);
+        for (int i = 0; i < (int)r; i++) {
+            int v = chunk[i * 2];
+            if (v < 0)
+                v = -v;
+            if (v > peak)
+                peak = v;
+            sum += v;
+        }
+        fwrite(chunk, 4, (size_t)r, f);
+        done += (int)r;
+    }
+    fclose(f);
+    printf("ALSA-CAPTURE-WRITE-OK frames=%d path=%s\n", done, path);
+    printf("ALSA-CAPTURE-STATS frames=%d peak=%d mean=%.1f polls=%d xruns=%d\n",
+           done, peak, done ? sum / done : 0.0, polls, xruns);
+    if ((err = snd_pcm_drop(pcm)) < 0)
+        return fail("cap-drop", err);
+    snd_pcm_close(pcm);
+    free(chunk);
+    snd_pcm_hw_params_free(hp);
+    snd_pcm_sw_params_free(sw);
+    int ok = done == total && peak > 500;
+    printf("ALSA-CAPTURE-%s frames=%d\n", ok ? "OK" : "FAIL", done);
+    return ok ? 0 : 1;
+}
+
 static int mode_probe(void)
 {
     snd_pcm_t *pcm = NULL;
@@ -398,8 +513,10 @@ int main(int argc, char **argv)
         return mode_play(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     if (argc >= 2 && strcmp(argv[1], "probe") == 0)
         return mode_probe();
+    if (argc >= 5 && strcmp(argv[1], "capture") == 0)
+        return mode_capture(atoi(argv[2]), atoi(argv[3]), argv[4]);
     if (argc >= 2 && strcmp(argv[1], "timer") == 0)
         return mode_timer();
-    fprintf(stderr, "usage: %s ctl|probe|timer|play <hz> <ms> <volume>\n", argv[0]);
+    fprintf(stderr, "usage: %s ctl|probe|timer|capture <hz> <ms> <file>|play <hz> <ms> <volume>\n", argv[0]);
     return 2;
 }

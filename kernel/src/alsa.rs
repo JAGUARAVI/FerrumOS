@@ -1,4 +1,5 @@
-//! ALSA character-device surface for the Intel HDA playback stream.
+//! ALSA character-device surface for the Intel HDA playback and monitor
+//! capture streams.
 //!
 //! This module implements the Linux ALSA UAPI that a real `libasound.so.2`
 //! client uses in RW (non-mmap) mode:
@@ -11,24 +12,33 @@
 //!     entries); `INFO`, `HW_REFINE`, `HW_PARAMS`, `SW_PARAMS`, `PREPARE`,
 //!     `WRITEI_FRAMES`, `SYNC_PTR`, `STATUS`, `DELAY`, `HWSYNC`, `START`,
 //!     `DROP`, `DRAIN`, `RESET`, `PAUSE`/`RESUME`, `HW_FREE`;
+//!   * `/dev/snd/pcmC0D0c` — one monitor-capture substream with the same
+//!     48 kHz S16LE stereo format and 2048-frame periods.  It captures the
+//!     actual post-gain frames handed to the HDA DMA engine (playback through
+//!     either `/dev/audio`, ALSA or PulseAudio), paced by the consumed-byte
+//!     count.  `READI_FRAMES`/`read(2)`, `HW_*`, `SW_PARAMS`,
+//!     `PREPARE`/`START`/`DROP`, `PAUSE`/`RESUME`, `STATUS`, `SYNC_PTR`,
+//!     `DELAY` and `HWSYNC` are implemented.  The HDA codec has no ADC path
+//!     in this driver, so this is a sink monitor loopback, not a microphone;
+//!     it never fabricates zero buffers while idle (reads block until played
+//!     samples exist);
 //!   * `/dev/snd/timer` — a 1 ms system timer with `SELECT`, `INFO`,
 //!     `PARAMS`, `STATUS`, `START`, `STOP`, `TREAD` and read(2).
 //!
-//! There is no capture substream: `/dev/snd/pcmC0D0c` does not exist, so a
-//! capture open fails with `ENOENT` from the device lookup.  `read(2)` and
-//! `SNDRV_PCM_IOCTL_READI_FRAMES` on the playback node fail with `EBADFD`
-//! because the HDA ADC path is not implemented.  The mmap PCM mode is not
-//! advertised (`SNDRV_PCM_INFO_MMAP*` is clear); libasound therefore selects
-//! RW interleaved transfers, which is the path this module implements.
-//!
-//! The substream is exclusive: the software mixer in `audio.rs` is quiesced
-//! while an ALSA client owns the HDA stream, and a second PCM open (or an
-//! active `/dev/audio` client) gets `EBUSY`.  Every wait is bounded and every
-//! user copy happens outside the HDA IRQ-safe lock.
+//! There is no capture from a codec ADC, no line-in/microphone route, and no
+//! mmap PCM mode (`SNDRV_PCM_INFO_MMAP*` is clear on both substreams);
+//! libasound therefore selects RW interleaved transfers, which is the path
+//! this module implements.  The playback substream is exclusive, while the
+//! capture substream may be open at the same time (an ALSA client can record
+//! its own playback, and the PulseAudio server records the monitor while a
+//! different client plays).  Every wait is bounded and every user copy
+//! happens outside the HDA IRQ-safe lock.
 
+use crate::heap;
 use crate::hda;
 use crate::sync::IrqSpinLock;
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // Linux errno values used at this boundary.
 const EPERM: i64 = -1;
@@ -65,6 +75,21 @@ const PERIOD_FRAMES: u64 = 2048;
 const MIN_BUFFER_FRAMES: u64 = 8192;
 const MAX_BUFFER_FRAMES: u64 = 32768;
 const DEFAULT_BOUNDARY: u64 = 1u64 << 62;
+
+/// Kernel monitor FIFO.  It holds the played samples until the client's
+/// application pointer drains them.  It is larger than the largest playback
+/// ring (128 KiB) plus the largest capture UAPI buffer (512 KiB) so a normal
+/// burst of playback queuing cannot overrun an actively reading client.
+const CAP_RING_BYTES: usize = 1024 * 1024;
+/// Capture UAPI period; the buffer itself is allowed up to
+/// `CAP_MAX_BUFFER_FRAMES` because TCG scheduling jitter is much larger than
+/// the playback 0.68 s bound.
+const CAP_PERIOD_FRAMES: u64 = PERIOD_FRAMES;
+/// The monitor FIFO and its client-visible buffer are larger than playback:
+/// a TCG guest can briefly starve a capture reader while the DMA engine keeps
+/// consuming, and a 0.68 s buffer would turn that scheduling jitter into a
+/// spurious overrun.  131072 frames is 2.7 s at 48 kHz stereo.
+const CAP_MAX_BUFFER_FRAMES: u64 = 131072;
 
 // PCM ioctls (full 32-bit Linux numbers).
 const PCM_IOCTL_PVERSION: u32 = 0x8004_4100;
@@ -192,6 +217,87 @@ static mut PCM: Pcm = Pcm::empty();
 #[inline]
 unsafe fn pcm() -> &'static mut Pcm {
     &mut *addr_of_mut!(PCM)
+}
+
+/// Monitor-capture substream state.  The byte FIFO is allocated lazily on the
+/// first capture open; the pacing fields make captured frames visible only
+/// after the DMA engine has actually consumed the matching playback bytes, so
+/// `readi`/`poll` see real-time audio instead of a producer burst.
+#[derive(Clone, Copy)]
+struct Cap {
+    ready: bool,
+    open: bool,
+    pid: u32,
+    state: u32,
+    buffer_frames: u64,
+    period_frames: u64,
+    rate: u32,
+    channels: u32,
+    format: u32,
+    boundary: u64,
+    avail_min: u64,
+    start_threshold: u64,
+    stop_threshold: u64,
+    silence_threshold: u64,
+    silence_size: u64,
+    avail_max: u64,
+    xruns: u64,
+    /// FIFO byte ring and number of valid bytes.  `r`/`w` are byte indexes.
+    ring: *mut u8,
+    r: usize,
+    w: usize,
+    fill: usize,
+    /// Monotonic application-read pointer, in bytes.
+    read_total: u64,
+    /// Bytes released by the playback position and still unread.
+    allowed: u64,
+    /// Playback consumed-byte snapshot used to compute the next release.
+    last_played: u64,
+    /// Producer overflow (why the stream went to XRUN) and the total count.
+    overruns: u64,
+}
+
+impl Cap {
+    const fn empty() -> Self {
+        Cap {
+            ready: false,
+            open: false,
+            pid: 0,
+            state: ST_OPEN,
+            buffer_frames: CAP_MAX_BUFFER_FRAMES,
+            period_frames: CAP_PERIOD_FRAMES,
+            rate: RATE,
+            channels: CHANNELS,
+            format: FORMAT_S16_LE,
+            boundary: DEFAULT_BOUNDARY,
+            avail_min: CAP_PERIOD_FRAMES,
+            start_threshold: 1,
+            stop_threshold: CAP_MAX_BUFFER_FRAMES,
+            silence_threshold: 0,
+            silence_size: 0,
+            avail_max: 0,
+            xruns: 0,
+            ring: core::ptr::null_mut(),
+            r: 0,
+            w: 0,
+            fill: 0,
+            read_total: 0,
+            allowed: 0,
+            last_played: 0,
+            overruns: 0,
+        }
+    }
+}
+
+static CAP_LOCK: IrqSpinLock = IrqSpinLock::new();
+static mut CAP: Cap = Cap::empty();
+/// Fast path for the DMA push hooks: avoid taking `CAP_LOCK` while no capture
+/// substream is open.
+static CAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+unsafe fn cap() -> &'static mut Cap {
+    &mut *addr_of_mut!(CAP)
 }
 
 #[derive(Clone, Copy)]
@@ -433,7 +539,7 @@ fn state_name(state: u32) -> &'static str {
     }
 }
 
-fn pcm_info_bytes(device: u32, stream: i32) -> [u8; 288] {
+fn pcm_info_bytes(device: u32, stream: i32, capture: bool) -> [u8; 288] {
     let mut b = [0u8; 288];
     put_u32(&mut b, 0, device);
     put_u32(&mut b, 4, 0);
@@ -441,7 +547,12 @@ fn pcm_info_bytes(device: u32, stream: i32) -> [u8; 288] {
     put_i32(&mut b, 12, 0);
     put_str(&mut b, 16, 64, "FerrumHDA");
     put_str(&mut b, 80, 80, "Ferrum HDA PCM");
-    put_str(&mut b, 160, 32, "playback 0");
+    put_str(
+        &mut b,
+        160,
+        32,
+        if capture { "capture 0" } else { "playback 0" },
+    );
     put_u32(&mut b, 200, 1);
     put_u32(&mut b, 204, 1);
     b
@@ -454,7 +565,7 @@ fn pcm_hw_interval(b: &mut [u8], idx: usize, min: u32, max: u32) {
     put_u32(b, off + 8, 1 << 2); // integer, closed
 }
 
-fn pcm_refine(b: &mut [u8]) -> i64 {
+fn pcm_refine(b: &mut [u8], capture: bool) -> i64 {
     let rmask = u32_at(b, 512);
     // Access / format / subformat masks.
     let supported = [
@@ -487,9 +598,22 @@ fn pcm_refine(b: &mut [u8]) -> i64 {
         (PERIOD_FRAMES as u32, PERIOD_FRAMES as u32),
         (8192, 8192),
         (4, 16),
-        (170_666, 682_666),
-        (MIN_BUFFER_FRAMES as u32, MAX_BUFFER_FRAMES as u32),
-        (32768, 131_072),
+        (
+            170_666,
+            if capture { 2_730_666 } else { 682_666 },
+        ),
+        (
+            MIN_BUFFER_FRAMES as u32,
+            if capture {
+                CAP_MAX_BUFFER_FRAMES as u32
+            } else {
+                MAX_BUFFER_FRAMES as u32
+            },
+        ),
+        (
+            if capture { 32768 } else { 32768 },
+            if capture { 524_288 } else { 131_072 },
+        ),
         (0, 0),
     ];
     for (k, (smin, smax)) in vals.iter().enumerate() {
@@ -525,14 +649,17 @@ fn pcm_refine(b: &mut [u8]) -> i64 {
     0
 }
 
-fn pcm_hw_params(b: &mut [u8]) -> i64 {
+/// Validate and echo one refined `snd_pcm_hw_params` request, returning the
+/// chosen buffer size in frames.  Shared by playback and capture so their UAPI
+/// interval semantics cannot drift apart.
+fn pcm_choose_buffer(b: &mut [u8], capture: bool) -> Result<u32, i64> {
     // The refined request must still contain the single supported access,
     // format, subformat, channel count, rate and period size.
     if u32_at(b, 4) & (1 << ACCESS_RW_INTERLEAVED) == 0
         || u32_at(b, 4 + 32) & (1 << FORMAT_S16_LE) == 0
         || u32_at(b, 4 + 64) & (1 << SUBFORMAT_STD) == 0
     {
-        return EINVAL;
+        return Err(EINVAL);
     }
     let ch_min = u32_at(b, 260 + 2 * 12);
     let ch_max = u32_at(b, 260 + 2 * 12 + 4);
@@ -546,9 +673,14 @@ fn pcm_hw_params(b: &mut [u8]) -> i64 {
         || !(rate_min..=rate_max).contains(&RATE)
         || !(per_min..=per_max).contains(&(PERIOD_FRAMES as u32))
     {
-        return EINVAL;
+        return Err(EINVAL);
     }
-    let mut buffer = MAX_BUFFER_FRAMES as u32;
+    let max_frames = if capture {
+        CAP_MAX_BUFFER_FRAMES as u32
+    } else {
+        MAX_BUFFER_FRAMES as u32
+    };
+    let mut buffer = max_frames;
     if buffer < buf_min {
         buffer = buf_min;
     }
@@ -558,13 +690,10 @@ fn pcm_hw_params(b: &mut [u8]) -> i64 {
     // The BDL period is 2048 frames; round down to a whole number of periods.
     buffer -= buffer % PERIOD_FRAMES as u32;
     if buffer < MIN_BUFFER_FRAMES as u32
-        || buffer > MAX_BUFFER_FRAMES as u32
+        || buffer > max_frames
         || buffer % PERIOD_FRAMES as u32 != 0
     {
-        return EINVAL;
-    }
-    if !hda::alsa_program(buffer as usize * 4) {
-        return EIO;
+        return Err(EINVAL);
     }
     // Echo the exact chosen configuration.
     for k in 0..3 {
@@ -602,6 +731,17 @@ fn pcm_hw_params(b: &mut [u8]) -> i64 {
     put_u32(b, 528, RATE);
     put_u32(b, 532, 1);
     put_u64(b, 536, 0);
+    Ok(buffer)
+}
+
+fn pcm_hw_params(b: &mut [u8]) -> i64 {
+    let buffer = match pcm_choose_buffer(b, false) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !hda::alsa_program(buffer as usize * 4) {
+        return EIO;
+    }
     let _g = PCM_LOCK.lock();
     unsafe {
         let p = pcm();
@@ -841,7 +981,7 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
             unsafe { write_user(pml4, arg, &PROTOCOL_VERSION.to_le_bytes()) }
         }
         PCM_IOCTL_INFO => {
-            let b = pcm_info_bytes(0, 0);
+            let b = pcm_info_bytes(0, 0, false);
             unsafe { write_user(pml4, arg, &b) }
         }
         PCM_IOCTL_TSTAMP | PCM_IOCTL_TTSTAMP => {
@@ -856,7 +996,7 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
             let Ok(mut b) = (unsafe { read_user::<608>(pml4, arg) }) else {
                 return EFAULT;
             };
-            let e = pcm_refine(&mut b);
+            let e = pcm_refine(&mut b, false);
             if e != 0 {
                 return e;
             }
@@ -1106,6 +1246,650 @@ pub fn pcm_write() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Monitor-capture substream
+// ---------------------------------------------------------------------------
+
+/// Allocate the monitor FIFO once, at boot after the heap is available.  A
+/// failed allocation leaves capture unavailable (`ENOMEM` on open) but keeps
+/// playback working.
+pub fn capture_init() {
+    if !hda::present() {
+        return;
+    }
+    let _g = CAP_LOCK.lock();
+    unsafe {
+        let c = cap();
+        if c.ring.is_null() {
+            let p = heap::kzalloc(CAP_RING_BYTES);
+            if !p.is_null() {
+                c.ring = p;
+                c.ready = true;
+            }
+        }
+    }
+}
+
+/// DMA-path hook: append the exact post-gain frames handed to the HDA engine
+/// to the monitor FIFO.  Called with `AUDIO_LOCK` held, so it must never call
+/// back into the HDA driver; it only takes `CAP_LOCK`.
+pub fn capture_tap(data: &[u8]) {
+    if data.is_empty() || !CAP_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let _g = CAP_LOCK.lock();
+    unsafe {
+        let c = cap();
+        if !c.open || c.ring.is_null() || c.state == ST_XRUN {
+            return;
+        }
+        // A single HDA push is at most the 128 KiB playback ring; if a future
+        // caller hands us more, keep the newest bytes instead of splitting the
+        // discontinuity at the wrong end.
+        let src = if data.len() > CAP_RING_BYTES {
+            &data[data.len() - CAP_RING_BYTES..]
+        } else {
+            data
+        };
+        if c.fill + src.len() > CAP_RING_BYTES {
+            // The application did not drain the monitor FIFO.  Drop the oldest
+            // bytes, count the overrun and report XRUN; a prepare/recover is
+            // the only truthful recovery.  No zero samples are invented.
+            let need = c.fill + src.len() - CAP_RING_BYTES;
+            let drop = need.min(c.fill);
+            c.r = (c.r + drop) % CAP_RING_BYTES;
+            c.fill -= drop;
+            c.allowed = c.allowed.saturating_sub(drop as u64);
+            c.overruns = c.overruns.saturating_add(1);
+            c.xruns = c.xruns.saturating_add(1);
+            c.state = ST_XRUN;
+            return;
+        }
+        let first = src.len().min(CAP_RING_BYTES - c.w);
+        core::ptr::copy_nonoverlapping(src.as_ptr(), c.ring.add(c.w), first);
+        if first < src.len() {
+            core::ptr::copy_nonoverlapping(src[first..].as_ptr(), c.ring, src.len() - first);
+        }
+        c.w = (c.w + src.len()) % CAP_RING_BYTES;
+        c.fill += src.len();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapView {
+    open: bool,
+    state: u32,
+    avail: u64,
+    read_total: u64,
+    avail_min: u64,
+    avail_max: u64,
+    boundary: u64,
+    buffer_frames: u64,
+    xruns: u64,
+    overruns: u64,
+}
+
+/// Fold the playback DMA position into the capture pacing fields.  Captured
+/// bytes become readable only after the playback engine consumed the matching
+/// bytes, which is what makes this a real-time sink monitor instead of a
+/// producer burst.  `played` is sampled before taking `CAP_LOCK` to preserve
+/// the HDA -> capture lock order.
+fn cap_snapshot() -> Option<CapView> {
+    if !hda::present() || !CAP_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let (_, played) = hda::alsa_position();
+    let _g = CAP_LOCK.lock();
+    unsafe {
+        let c = cap();
+        if !c.open {
+            return None;
+        }
+        if played >= c.last_played {
+            let delta = played - c.last_played;
+            c.last_played = played;
+            if delta != 0 && c.state != ST_XRUN {
+                c.allowed = c.allowed.saturating_add(delta).min(c.fill as u64);
+            }
+        } else {
+            // The playback stream was prepared/reset (absolute counters went
+            // backwards): rebase without inventing captures.
+            c.last_played = played;
+        }
+        let max_bytes = c.buffer_frames.saturating_mul(4);
+        if c.allowed > max_bytes {
+            let excess = (c.allowed - max_bytes).min(c.fill as u64);
+            let drop = excess as usize;
+            c.r = (c.r + drop) % CAP_RING_BYTES;
+            c.fill -= drop;
+            c.allowed -= excess;
+            c.overruns = c.overruns.saturating_add(1);
+            c.xruns = c.xruns.saturating_add(1);
+            c.state = ST_XRUN;
+        }
+        if c.allowed > c.fill as u64 {
+            c.allowed = c.fill as u64;
+        }
+        let avail = c.allowed / 4;
+        if avail > c.avail_max {
+            c.avail_max = avail;
+        }
+        Some(CapView {
+            open: true,
+            state: c.state,
+            avail,
+            read_total: c.read_total / 4,
+            avail_min: c.avail_min,
+            avail_max: c.avail_max,
+            boundary: c.boundary,
+            buffer_frames: c.buffer_frames,
+            xruns: c.xruns,
+            overruns: c.overruns,
+        })
+    }
+}
+
+/// Allocate the capture substream for a new `open(2)`.  Unlike playback this
+/// does not take HDA ownership: the monitor can be open while another client
+/// or the software mixer plays.
+pub fn capture_open() -> Result<(), i64> {
+    if !hda::present() {
+        return Err(ENODEV);
+    }
+    let (_, played) = hda::alsa_position();
+    let r = {
+        let _g = CAP_LOCK.lock();
+        unsafe {
+            let c = cap();
+            if c.open {
+                Err(EBUSY)
+            } else if !c.ready || c.ring.is_null() {
+                Err(-12) // ENOMEM: capture_init could not allocate the FIFO
+            } else {
+                let ring = c.ring;
+                *c = Cap::empty();
+                c.ring = ring;
+                c.ready = true;
+                c.open = true;
+                c.pid = crate::sched::current_pid();
+                c.state = ST_OPEN;
+                c.last_played = played;
+                Ok(())
+            }
+        }
+    };
+    if r.is_ok() {
+        CAP_ACTIVE.store(true, Ordering::Release);
+        crate::kprintln!(
+            "alsa: pcmC0D0c open pid {} (monitor capture, 48 kHz S16LE stereo)",
+            unsafe { cap().pid }
+        );
+    }
+    r
+}
+
+pub fn capture_release() {
+    let released = {
+        let _g = CAP_LOCK.lock();
+        unsafe {
+            let c = cap();
+            if !c.open {
+                false
+            } else {
+                c.open = false;
+                c.state = ST_OPEN;
+                c.fill = 0;
+                c.allowed = 0;
+                true
+            }
+        }
+    };
+    if released {
+        CAP_ACTIVE.store(false, Ordering::Release);
+        crate::kprintln!("alsa: pcmC0D0c release");
+    }
+}
+
+fn capture_prepare() -> i64 {
+    if !hda::present() {
+        return ENODEV;
+    }
+    let (_, played) = hda::alsa_position();
+    let _g = CAP_LOCK.lock();
+    unsafe {
+        let c = cap();
+        if !c.open {
+            return EBADFD;
+        }
+        c.r = 0;
+        c.w = 0;
+        c.fill = 0;
+        c.allowed = 0;
+        c.read_total = 0;
+        c.last_played = played;
+        c.avail_max = 0;
+        c.state = ST_PREPARED;
+        0
+    }
+}
+
+fn capture_hw_params(b: &mut [u8]) -> i64 {
+    let buffer = match pcm_choose_buffer(b, true) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (_, played) = hda::alsa_position();
+    let _g = CAP_LOCK.lock();
+    unsafe {
+        let c = cap();
+        if !c.open {
+            return EBADFD;
+        }
+        c.buffer_frames = buffer as u64;
+        c.period_frames = CAP_PERIOD_FRAMES;
+        c.rate = RATE;
+        c.channels = CHANNELS;
+        c.format = FORMAT_S16_LE;
+        c.boundary = DEFAULT_BOUNDARY;
+        c.avail_min = CAP_PERIOD_FRAMES;
+        c.start_threshold = 1;
+        c.stop_threshold = c.buffer_frames;
+        c.avail_max = 0;
+        c.r = 0;
+        c.w = 0;
+        c.fill = 0;
+        c.allowed = 0;
+        c.read_total = 0;
+        c.last_played = played;
+        c.state = ST_SETUP;
+    }
+    0
+}
+
+pub fn capture_readable() -> bool {
+    let Some(v) = cap_snapshot() else {
+        return false;
+    };
+    if !v.open || v.state == ST_PAUSED {
+        return false;
+    }
+    if v.state == ST_XRUN {
+        // Let a waiter observe the error instead of sleeping forever.
+        return true;
+    }
+    v.avail >= v.avail_min.max(1)
+}
+
+/// Copy captured frames to user memory.  Returns the number of frames copied
+/// (possibly short on a non-blocking fd) or a negative Linux errno.  All user
+/// copies happen outside `CAP_LOCK`.
+unsafe fn capture_transfer(
+    pml4: u64,
+    user_buf: u64,
+    frames: u64,
+    nonblock: bool,
+) -> i64 {
+    let mut copied: u64 = 0;
+    let mut tmp = [0u8; 4096]; // 1024 stereo frames per iteration
+    let deadline = crate::pit::ticks().saturating_add(10_000);
+    while copied < frames {
+        let v = match cap_snapshot() {
+            Some(v) => v,
+            None => return if copied == 0 { EBADFD } else { copied as i64 },
+        };
+        if v.state == ST_XRUN {
+            return if copied == 0 { EPIPE } else { copied as i64 };
+        }
+        if v.state == ST_PAUSED {
+            if nonblock {
+                return if copied == 0 { EAGAIN } else { copied as i64 };
+            }
+            if crate::linux::signal_pending() {
+                return if copied == 0 { EINTR } else { copied as i64 };
+            }
+            if crate::pit::ticks() >= deadline {
+                return if copied == 0 { ETIMEDOUT } else { copied as i64 };
+            }
+            crate::linux::block_ticks(1);
+            continue;
+        }
+        if v.state != ST_PREPARED && v.state != ST_RUNNING {
+            return if copied == 0 { EBADFD } else { copied as i64 };
+        }
+        if v.avail == 0 {
+            if nonblock {
+                return if copied == 0 { EAGAIN } else { copied as i64 };
+            }
+            if crate::linux::signal_pending() {
+                return if copied == 0 { EINTR } else { copied as i64 };
+            }
+            if crate::pit::ticks() >= deadline {
+                return if copied == 0 { ETIMEDOUT } else { copied as i64 };
+            }
+            crate::linux::block_ticks(1);
+            continue;
+        }
+        let want = (frames - copied).min(v.avail).min(1024);
+        let mut n: u64 = 0;
+        {
+            let _g = CAP_LOCK.lock();
+            let c = cap();
+            if !c.open || c.state == ST_XRUN {
+                return if copied == 0 { EBADFD } else { copied as i64 };
+            }
+            n = want.min(c.allowed / 4).min(c.fill as u64 / 4);
+            if n == 0 {
+                continue;
+            }
+            let bytes = (n * 4) as usize;
+            let first = bytes.min(CAP_RING_BYTES - c.r);
+            core::ptr::copy_nonoverlapping(c.ring.add(c.r), tmp.as_mut_ptr(), first);
+            if first < bytes {
+                core::ptr::copy_nonoverlapping(
+                    c.ring,
+                    tmp.as_mut_ptr().add(first),
+                    bytes - first,
+                );
+            }
+            c.r = (c.r + bytes) % CAP_RING_BYTES;
+            c.fill -= bytes;
+            c.allowed -= bytes as u64;
+            c.read_total = c.read_total.saturating_add(bytes as u64);
+            if c.state == ST_PREPARED {
+                c.state = ST_RUNNING;
+            }
+        }
+        let bytes = (n * 4) as usize;
+        if crate::linux::write_user(pml4, user_buf + copied * 4, &tmp[..bytes]).is_err() {
+            return if copied == 0 { EFAULT } else { copied as i64 };
+        }
+        copied += n;
+    }
+    copied as i64
+}
+
+fn capture_readi(pml4: u64, arg: u64, nonblock: bool) -> i64 {
+    let Ok(b) = (unsafe { read_user::<24>(pml4, arg) }) else {
+        return EFAULT;
+    };
+    let user_buf = u64_at(&b, 8);
+    let frames = u64_at(&b, 16);
+    if frames == 0 {
+        return unsafe { write_user(pml4, arg, &b) };
+    }
+    if frames > (1u64 << 24) {
+        return EINVAL;
+    }
+    let n = unsafe { capture_transfer(pml4, user_buf, frames, nonblock) };
+    if n < 0 {
+        return n;
+    }
+    let rb = (n as u64).to_le_bytes();
+    unsafe { write_user(pml4, arg, &rb) }
+}
+
+/// `read(2)` on `/dev/snd/pcmC0D0c`: copy whole S16LE stereo frames and return
+/// bytes.  A zero-length read is a no-op; a sub-frame length is `EINVAL`.
+pub fn capture_read(pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if len < 4 {
+        return EINVAL;
+    }
+    let frames = (len / 4) as u64;
+    let n = unsafe { capture_transfer(pml4, ptr, frames, nonblock) };
+    if n < 0 {
+        n
+    } else {
+        n * 4
+    }
+}
+
+/// `write(2)` on the capture node is not an ALSA transfer.
+pub fn capture_write() -> i64 {
+    EBADFD
+}
+
+fn capture_sync_ptr(pml4: u64, arg: u64) -> i64 {
+    let Ok(mut b) = (unsafe { read_user::<136>(pml4, arg) }) else {
+        return EFAULT;
+    };
+    let flags = u32_at(&b, 0);
+    let v = match cap_snapshot() {
+        Some(v) => v,
+        None => return EBADFD,
+    };
+    let boundary = if v.boundary == 0 { DEFAULT_BOUNDARY } else { v.boundary };
+    let hw = v.read_total.saturating_add(v.avail);
+    let ms = crate::pit::uptime_ms();
+    for i in 8..72 {
+        b[i] = 0;
+    }
+    put_u32(&mut b, 8, v.state);
+    put_u32(&mut b, 12, 0);
+    put_u64(&mut b, 16, hw % boundary);
+    put_timespec_ms(&mut b, 24, ms);
+    put_u32(&mut b, 40, v.state);
+    put_timespec_ms(&mut b, 48, ms);
+    if flags & 2 != 0 {
+        put_u64(&mut b, 72, v.read_total % boundary);
+    }
+    if flags & 4 != 0 {
+        put_u64(&mut b, 80, v.avail_min);
+    }
+    unsafe { write_user(pml4, arg, &b) }
+}
+
+fn capture_status_bytes() -> Option<[u8; 152]> {
+    let v = cap_snapshot()?;
+    let boundary = if v.boundary == 0 { DEFAULT_BOUNDARY } else { v.boundary };
+    let avail = v.avail;
+    let appl = v.read_total % boundary;
+    let hw = v.read_total.saturating_add(avail) % boundary;
+    Some(pcm_status_bytes(v.state, appl, hw, 0, avail, v.avail_max))
+}
+
+fn capture_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
+    match cmd {
+        PCM_IOCTL_PVERSION => {
+            if arg == 0 {
+                return EFAULT;
+            }
+            unsafe { write_user(pml4, arg, &PROTOCOL_VERSION.to_le_bytes()) }
+        }
+        PCM_IOCTL_INFO => {
+            let b = pcm_info_bytes(0, 1, true);
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_TSTAMP | PCM_IOCTL_TTSTAMP | PCM_IOCTL_USER_PVERSION => {
+            let _ = unsafe { read_user::<4>(pml4, arg) };
+            0
+        }
+        PCM_IOCTL_HW_REFINE => {
+            let Ok(mut b) = (unsafe { read_user::<608>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            let e = pcm_refine(&mut b, true);
+            if e != 0 {
+                return e;
+            }
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_HW_PARAMS => {
+            let Ok(mut b) = (unsafe { read_user::<608>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            let e = capture_hw_params(&mut b);
+            if e != 0 {
+                return e;
+            }
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_HW_FREE => {
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = ST_OPEN;
+                c.fill = 0;
+                c.allowed = 0;
+                c.buffer_frames = CAP_MAX_BUFFER_FRAMES;
+                c.avail_max = 0;
+            }
+            0
+        }
+        PCM_IOCTL_SW_PARAMS => {
+            let Ok(mut b) = (unsafe { read_user::<136>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            let boundary = u64_at(&b, 64);
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                if boundary != 0 {
+                    if boundary < c.buffer_frames {
+                        return EINVAL;
+                    }
+                    c.boundary = boundary;
+                }
+                c.avail_min = u64_at(&b, 16);
+                c.start_threshold = u64_at(&b, 32);
+                c.stop_threshold = u64_at(&b, 40);
+                c.silence_threshold = u64_at(&b, 48);
+                c.silence_size = u64_at(&b, 56);
+            }
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_STATUS | PCM_IOCTL_STATUS_EXT => {
+            let Some(b) = capture_status_bytes() else {
+                return EBADFD;
+            };
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_DELAY => {
+            // A capture stream has no playback delay; the frames available for
+            // reading are reported by STATUS/SYNC_PTR instead.
+            let Some(_v) = cap_snapshot() else {
+                return EBADFD;
+            };
+            let b = 0i64.to_le_bytes();
+            unsafe { write_user(pml4, arg, &b) }
+        }
+        PCM_IOCTL_HWSYNC => {
+            if cap_snapshot().is_none() {
+                return EBADFD;
+            }
+            0
+        }
+        PCM_IOCTL_SYNC_PTR => capture_sync_ptr(pml4, arg),
+        PCM_IOCTL_CHANNEL_INFO => ENOTTY,
+        PCM_IOCTL_PREPARE => capture_prepare(),
+        PCM_IOCTL_RESET | PCM_IOCTL_DROP => {
+            let e = capture_prepare();
+            if e != 0 {
+                return e;
+            }
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                cap().state = ST_SETUP;
+            }
+            0
+        }
+        PCM_IOCTL_START => {
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = ST_RUNNING;
+            }
+            0
+        }
+        PCM_IOCTL_DRAIN => {
+            // Nothing to drain for a capture stream; stop producing.
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = ST_SETUP;
+            }
+            0
+        }
+        PCM_IOCTL_PAUSE => {
+            let Ok(b) = (unsafe { read_user::<4>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            let pause = i32_at(&b, 0) != 0;
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = if pause { ST_PAUSED } else { ST_RUNNING };
+            }
+            0
+        }
+        PCM_IOCTL_RESUME => {
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = ST_RUNNING;
+            }
+            0
+        }
+        PCM_IOCTL_XRUN => {
+            let _g = CAP_LOCK.lock();
+            unsafe {
+                let c = cap();
+                if !c.open {
+                    return EBADFD;
+                }
+                c.state = ST_XRUN;
+                c.xruns = c.xruns.saturating_add(1);
+            }
+            0
+        }
+        PCM_IOCTL_READI_FRAMES => capture_readi(pml4, arg, nonblock),
+        PCM_IOCTL_WRITEI_FRAMES | PCM_IOCTL_READN_FRAMES | PCM_IOCTL_WRITEN_FRAMES => EBADFD,
+        PCM_IOCTL_REWIND | PCM_IOCTL_FORWARD | PCM_IOCTL_LINK | PCM_IOCTL_UNLINK => ENOTTY,
+        _ => ENOTTY,
+    }
+}
+
+/// Entry from devfs for `/dev/snd/pcmC0D0c`.
+pub unsafe fn capture_ioctl(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
+    let ret = capture_ioctl_inner(cmd, arg, pml4, nonblock);
+    if ret < 0
+        && cmd != PCM_IOCTL_DELAY
+        && cmd != PCM_IOCTL_STATUS
+        && cmd != PCM_IOCTL_SYNC_PTR
+    {
+        crate::kprintln!(
+            "alsa: capture ioctl {:#x} -> {} (state {})",
+            cmd,
+            ret,
+            {
+                let _g = CAP_LOCK.lock();
+                unsafe { state_name(cap().state) }
+            }
+        );
+    }
+    ret
+}
+
+// ---------------------------------------------------------------------------
 // Control device
 // ---------------------------------------------------------------------------
 
@@ -1250,10 +2034,14 @@ fn ctl_ioctl_inner(cmd: u32, arg: u64, pml4: u64) -> i64 {
             };
             let device = u32_at(&b, 0);
             let stream = i32_at(&b, 8);
-            if device != 0 || stream != 0 {
+            if device != 0 {
                 return ENOENT;
             }
-            b = pcm_info_bytes(0, 0);
+            match stream {
+                0 => b = pcm_info_bytes(0, 0, false),
+                1 => b = pcm_info_bytes(0, 1, true),
+                _ => return ENOENT,
+            }
             unsafe { write_user(pml4, arg, &b) }
         }
         CTL_IOCTL_PCM_PREFER_SUBDEVICE => {
@@ -1434,11 +2222,23 @@ pub fn announce() {
     if !hda::present() {
         return;
     }
+    capture_init();
     let (l, r) = hda::master_volume();
+    let capture_ready = {
+        let _g = CAP_LOCK.lock();
+        unsafe { cap().ready }
+    };
     crate::kprintln!(
-        "  alsa: /dev/snd/controlC0 + pcmC0D0p + timer ready: 48 kHz S16LE stereo, 2048-frame periods, 8192..32768-frame ring, Master Playback Volume {}%/{}% (hw amp {})",
+        "  alsa: /dev/snd/controlC0 + pcmC0D0p{} + timer ready: 48 kHz S16LE stereo, 2048-frame periods, 8192..32768-frame ring, Master Playback Volume {}%/{}% (hw amp {})",
+        if capture_ready { " + pcmC0D0c" } else { "" },
         l,
         r,
         if hda::amp_present() { "yes" } else { "no, software gain" }
     );
+    if capture_ready {
+        crate::kprintln!(
+            "  alsa: pcmC0D0c is a sink-monitor loopback (post-gain played frames), {} KiB FIFO, no ADC/mmap; reads block while the sink is idle",
+            CAP_RING_BYTES / 1024
+        );
+    }
 }

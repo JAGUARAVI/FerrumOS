@@ -30,6 +30,7 @@ pub const ROLE_DRM_RENDER: u8 = 13;
 pub const ROLE_SND_CONTROL: u8 = 14;
 pub const ROLE_SND_PCM: u8 = 15;
 pub const ROLE_SND_TIMER: u8 = 16;
+pub const ROLE_SND_PCM_CAPTURE: u8 = 17;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
@@ -55,7 +56,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 22] = [
+const DEVICES: [DevInfo; 23] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -85,11 +86,12 @@ const DEVICES: [DevInfo; 22] = [
     // minors follow sound/core/sound.c (control 0, playback 16, timer 33).
     DevInfo { name: "controlC0", parent: PARENT_SND, major: 116, minor: 0, mode: 0o20666, role: ROLE_SND_CONTROL, evdev: NO_EV },
     DevInfo { name: "pcmC0D0p", parent: PARENT_SND, major: 116, minor: 16, mode: 0o20666, role: ROLE_SND_PCM, evdev: NO_EV },
+    DevInfo { name: "pcmC0D0c", parent: PARENT_SND, major: 116, minor: 32, mode: 0o20666, role: ROLE_SND_PCM_CAPTURE, evdev: NO_EV },
     DevInfo { name: "timer", parent: PARENT_SND, major: 116, minor: 33, mode: 0o20666, role: ROLE_SND_TIMER, evdev: NO_EV },
 ];
 
 const _: () = assert!(
-    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 + 1 + 3 == DEVICES.len()
+    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 8 == DEVICES.len()
 );
 
 pub fn info(id: u16) -> Option<&'static DevInfo> {
@@ -119,6 +121,10 @@ pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
             crate::alsa::pcm_open()?;
             Ok(0)
         }
+        Some(ROLE_SND_PCM_CAPTURE) => {
+            crate::alsa::capture_open()?;
+            Ok(0)
+        }
         _ => Ok(0),
     }
 }
@@ -133,6 +139,7 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
         Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
         Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
+        Some(ROLE_SND_PCM_CAPTURE) => crate::alsa::capture_release(),
         _ => {}
     }
 }
@@ -227,7 +234,10 @@ pub fn visible(id: u16) -> bool {
         // The ALSA nodes are static devfs rows; without the HDA controller
         // they must not be visible to `/dev` population, `/sys/dev/char` or
         // `/sys/class/sound` resolution.
-        ROLE_SND_CONTROL | ROLE_SND_PCM | ROLE_SND_TIMER => crate::hda::present(),
+        ROLE_SND_CONTROL | ROLE_SND_PCM | ROLE_SND_PCM_CAPTURE => crate::hda::present(),
+        // The system timer is independent of the codec: it remains available
+        // on machines without an Intel HDA controller.
+        ROLE_SND_TIMER => true,
         _ => true,
     }
 }
@@ -252,6 +262,7 @@ pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
             crate::alsa::pcm_writable(),
             false,
         ),
+        ROLE_SND_PCM_CAPTURE => (crate::alsa::capture_readable(), false, false),
         ROLE_SND_CONTROL => (crate::alsa::ctl_pending(), true, false),
         ROLE_SND_TIMER => (crate::alsa::timer_pending(), false, false),
         _ => (false, false, false),
@@ -423,6 +434,7 @@ pub unsafe fn read(
         ROLE_SND_CONTROL => crate::alsa::ctl_read(),
         ROLE_SND_TIMER => crate::alsa::timer_read(pml4, ptr, len),
         ROLE_SND_PCM => crate::alsa::pcm_read(),
+        ROLE_SND_PCM_CAPTURE => crate::alsa::capture_read(pml4, ptr, len, nonblock),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -453,6 +465,7 @@ pub unsafe fn write(id: u16, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
         ROLE_AUDIOCTL => EINVAL,
         ROLE_SND_CONTROL | ROLE_SND_TIMER => EINVAL,
         ROLE_SND_PCM => crate::alsa::pcm_write(),
+        ROLE_SND_PCM_CAPTURE => crate::alsa::capture_write(),
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -491,6 +504,7 @@ pub unsafe fn ioctl(
         ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
         ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
         ROLE_SND_PCM => crate::alsa::pcm_ioctl(cmd, arg, pml4, nonblock),
+        ROLE_SND_PCM_CAPTURE => crate::alsa::capture_ioctl(cmd, arg, pml4, nonblock),
         ROLE_SND_CONTROL => crate::alsa::ctl_ioctl(cmd, arg, pml4),
         ROLE_SND_TIMER => crate::alsa::timer_ioctl(cmd, arg, pml4),
         ROLE_CONSOLE => {

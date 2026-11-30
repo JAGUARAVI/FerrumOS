@@ -52,6 +52,9 @@ struct pa_stream {
     void *state_ud;
     pa_stream_request_cb_t write_cb;
     void *write_ud;
+    int record;
+    uint8_t *peek_buf;
+    size_t peek_len;
 };
 
 struct pa_operation {
@@ -394,18 +397,138 @@ pa_operation *pa_context_get_sink_info_list(pa_context *c, pa_sink_info_cb_t cb,
     return op_done();
 }
 
+struct source_parse_ctx {
+    pa_context *c;
+    pa_source_info_cb_t cb;
+    void *userdata;
+    int count;
+};
+
+static int parse_source_items(const uint8_t *p, size_t n, void *u)
+{
+    struct source_parse_ctx *ctx = u;
+    struct fp_rd r;
+    fp_rd_init(&r, p, n);
+    while (!fp_rd_eof(&r)) {
+        pa_source_info si;
+        memset(&si, 0, sizeof(si));
+        uint32_t module = 0, monitor = 0, flags = 0, state = 0, steps = 0,
+                 card = 0, nports = 0;
+        uint8_t ch = 0, fmt = 0;
+        uint8_t map[PA_CHANNELS_MAX];
+        uint8_t vch = 0;
+        uint32_t vol[PA_CHANNELS_MAX];
+        int mute = 0;
+        const char *name = NULL, *desc = NULL, *monname = NULL, *driver = NULL;
+        uint64_t latency = 0, configured = 0;
+        if (fp_rd_u32(&r, &si.index) < 0 || fp_rd_str(&r, &name) < 0 ||
+            fp_rd_str(&r, &desc) < 0 ||
+            fp_rd_ss(&r, &fmt, &si.sample_spec.channels,
+                     &si.sample_spec.rate) < 0 ||
+            fp_rd_cmap(&r, &ch, map, PA_CHANNELS_MAX) < 0 ||
+            fp_rd_u32(&r, &module) < 0 ||
+            fp_rd_cvol(&r, &vch, vol, PA_CHANNELS_MAX) < 0 ||
+            fp_rd_bool(&r, &mute) < 0 || fp_rd_u32(&r, &monitor) < 0 ||
+            fp_rd_str(&r, &monname) < 0 || fp_rd_usec(&r, &latency) < 0 ||
+            fp_rd_str(&r, &driver) < 0 || fp_rd_u32(&r, &flags) < 0 ||
+            fp_rd_skip_proplist(&r) < 0 || fp_rd_usec(&r, &configured) < 0)
+            return -1;
+        if (r.pos >= r.len || r.p[r.pos] != 'V')
+            return -1;
+        r.pos += 5;
+        if (fp_rd_u32(&r, &state) < 0 || fp_rd_u32(&r, &steps) < 0 ||
+            fp_rd_u32(&r, &card) < 0 || fp_rd_u32(&r, &nports) < 0)
+            return -1;
+        for (uint32_t i = 0; i < nports; i++) {
+            const char *pn = NULL, *pd = NULL;
+            uint32_t prio = 0;
+            if (fp_rd_str(&r, &pn) < 0 || fp_rd_str(&r, &pd) < 0 ||
+                fp_rd_u32(&r, &prio) < 0)
+                return -1;
+        }
+        const char *active = NULL;
+        if (fp_rd_str(&r, &active) < 0)
+            return -1;
+        si.sample_spec.format = (pa_sample_format_t)fmt;
+        si.name = name;
+        si.description = desc;
+        si.owner_module = module;
+        si.mute = mute;
+        si.monitor_of_sink = monitor;
+        si.monitor_of_sink_name = monname;
+        si.latency = latency;
+        si.driver = driver;
+        si.flags = (pa_source_flags_t)flags;
+        si.proplist = NULL;
+        si.configured_latency = configured;
+        si.base_volume = PA_VOLUME_NORM;
+        si.state = (pa_source_state_t)state;
+        si.n_volume_steps = steps;
+        si.card = card;
+        si.n_ports = nports;
+        si.ports = NULL;
+        si.active_port = NULL;
+        si.n_formats = 0;
+        si.formats = NULL;
+        si.channel_map.channels = ch;
+        for (uint8_t i = 0; i < ch && i < PA_CHANNELS_MAX; i++)
+            si.channel_map.map[i] = (pa_channel_position_t)map[i];
+        si.volume.channels = vch;
+        for (uint8_t i = 0; i < vch && i < PA_CHANNELS_MAX; i++)
+            si.volume.values[i] = vol[i];
+        if (ctx->cb)
+            ctx->cb(ctx->c, &si, 0, ctx->userdata);
+        ctx->count++;
+    }
+    return 0;
+}
+
 pa_operation *pa_context_get_source_info_list(pa_context *c,
                                               pa_source_info_cb_t cb,
                                               void *userdata)
 {
     if (!c || c->state != PA_CONTEXT_READY)
         return NULL;
-    if (fp_get_source_list(&c->conn, NULL, NULL) < 0) {
+    struct source_parse_ctx ctx = {c, cb, userdata, 0};
+    if (fp_get_source_list(&c->conn, parse_source_items, &ctx) < 0) {
         c->error = c->conn.error;
         return NULL;
     }
     if (cb)
         cb(c, NULL, 1, userdata);
+    return op_done();
+}
+
+pa_operation *pa_context_set_source_volume_by_name(pa_context *c,
+                                                    const char *name,
+                                                    const pa_cvolume *volume,
+                                                    pa_context_success_cb_t cb,
+                                                    void *userdata)
+{
+    if (!c || c->state != PA_CONTEXT_READY || !volume)
+        return NULL;
+    uint32_t l = volume->channels > 0 ? volume->values[0] : PA_VOLUME_NORM;
+    uint32_t r = volume->channels > 1 ? volume->values[1] : l;
+    int ok = fp_set_source_volume(&c->conn, name, l, r) == 0;
+    if (!ok)
+        c->error = c->conn.error;
+    if (cb)
+        cb(c, ok, userdata);
+    return op_done();
+}
+
+pa_operation *pa_context_set_source_mute_by_name(pa_context *c,
+                                                  const char *name, int mute,
+                                                  pa_context_success_cb_t cb,
+                                                  void *userdata)
+{
+    if (!c || c->state != PA_CONTEXT_READY)
+        return NULL;
+    int ok = fp_set_source_mute(&c->conn, name, mute) == 0;
+    if (!ok)
+        c->error = c->conn.error;
+    if (cb)
+        cb(c, ok, userdata);
     return op_done();
 }
 
@@ -495,8 +618,10 @@ pa_stream *pa_stream_ref(pa_stream *s)
 
 void pa_stream_unref(pa_stream *s)
 {
-    if (s && --s->ref <= 0)
+    if (s && --s->ref <= 0) {
+        free(s->peek_buf);
         free(s);
+    }
 }
 
 void pa_stream_set_state_callback(pa_stream *s, pa_stream_notify_cb_t cb,
@@ -559,6 +684,83 @@ int pa_stream_connect_playback(pa_stream *s, const char *dev,
     return 0;
 }
 
+int pa_stream_connect_record(pa_stream *s, const char *dev,
+                             const pa_buffer_attr *attr,
+                             pa_stream_flags_t flags)
+{
+    (void)flags;
+    if (!s || !s->c || s->c->state != PA_CONTEXT_READY)
+        return -1;
+    uint8_t map[PA_CHANNELS_MAX];
+    for (uint8_t i = 0; i < s->map.channels && i < PA_CHANNELS_MAX; i++)
+        map[i] = (uint8_t)s->map.map[i];
+    uint32_t want_frag = attr && attr->fragsize != (uint32_t)-1
+                             ? attr->fragsize
+                             : (uint32_t)-1;
+    uint32_t maxlen = 0, frag = 0;
+    if (fp_create_record(&s->c->conn, (uint8_t)s->ss.format, s->ss.channels,
+                         s->ss.rate, map, dev, (uint32_t)-1, want_frag,
+                         &s->index, &maxlen, &frag) < 0) {
+        s->c->error = s->c->conn.error;
+        stream_state(s, PA_STREAM_FAILED);
+        return -1;
+    }
+    s->record = 1;
+    s->attr.maxlength = maxlen;
+    s->attr.fragsize = frag;
+    s->attr.tlength = (uint32_t)-1;
+    s->attr.prebuf = (uint32_t)-1;
+    s->attr.minreq = (uint32_t)-1;
+    stream_state(s, PA_STREAM_READY);
+    return 0;
+}
+
+int pa_stream_peek(pa_stream *s, const void **data, size_t *nbytes)
+{
+    if (!s || !data || !nbytes)
+        return -1;
+    *data = NULL;
+    *nbytes = 0;
+    if (s->peek_buf) {
+        *data = s->peek_buf;
+        *nbytes = s->peek_len;
+        return 0;
+    }
+    if (!s->record || s->state != PA_STREAM_READY)
+        return -1;
+    uint8_t *p = NULL;
+    size_t n = 0;
+    int r = fp_recv_record(&s->c->conn, s->index, &p, &n, 1000);
+    if (r < 0) {
+        s->c->error = s->c->conn.error;
+        return -1;
+    }
+    if (r == 0)
+        return 0;
+    s->peek_buf = p;
+    s->peek_len = n;
+    *data = p;
+    *nbytes = n;
+    return 0;
+}
+
+int pa_stream_drop(pa_stream *s)
+{
+    if (!s)
+        return -1;
+    free(s->peek_buf);
+    s->peek_buf = NULL;
+    s->peek_len = 0;
+    return 0;
+}
+
+size_t pa_stream_readable_size(const pa_stream *s)
+{
+    if (!s || !s->record)
+        return (size_t)-1;
+    return 0; /* caller peeks; the synchronous subset does not prebuffer */
+}
+
 int pa_stream_write(pa_stream *s, const void *data, size_t nbytes,
                     pa_free_cb_t free_cb, int64_t offset,
                     pa_seek_mode_t seek)
@@ -619,7 +821,8 @@ int pa_stream_disconnect(pa_stream *s)
 {
     if (!s || s->state != PA_STREAM_READY)
         return -1;
-    int ok = fp_delete_playback(&s->c->conn, s->index) == 0;
+    int ok = (s->record ? fp_delete_record(&s->c->conn, s->index)
+                        : fp_delete_playback(&s->c->conn, s->index)) == 0;
     if (!ok)
         s->c->error = s->c->conn.error;
     stream_state(s, PA_STREAM_TERMINATED);
@@ -675,6 +878,14 @@ int pa_stream_get_latency(pa_stream *s, pa_usec_t *usec, int *negative)
 {
     if (!s || !usec)
         return -1;
+    if (s->record) {
+        /* The bounded in-tree client does not issue GET_RECORD_LATENCY; the
+         * server-side monitor latency is reported as the configured 20 ms. */
+        *usec = 20000;
+        if (negative)
+            *negative = 0;
+        return 0;
+    }
     uint64_t u = 0;
     int neg = 0;
     if (fp_get_latency(&s->c->conn, s->index, &u, &neg) < 0) {

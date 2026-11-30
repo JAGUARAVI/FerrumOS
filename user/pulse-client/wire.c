@@ -42,6 +42,13 @@
 #define FP_CMD_GET_SOURCE_INFO_LIST 24
 #define FP_CMD_GET_SINK_INPUT_INFO_LIST 30
 #define FP_CMD_CREATE_PLAYBACK 3
+#define FP_CMD_CREATE_RECORD 5
+#define FP_CMD_DELETE_RECORD 6
+#define FP_CMD_GET_SOURCE_INFO_LIST 24
+#define FP_CMD_SET_SOURCE_VOLUME 38
+#define FP_CMD_SET_SOURCE_MUTE 40
+#define FP_CMD_CORK_RECORD 58
+#define FP_CMD_FLUSH_RECORD 59
 #define FP_CMD_SET_SINK_VOLUME 36
 #define FP_CMD_SET_SINK_MUTE 39
 #define FP_CMD_CORK_PLAYBACK 41
@@ -1165,4 +1172,204 @@ int fp_get_sink_input_list(struct fp_conn *c,
                            void *u)
 {
     return list_command(c, FP_CMD_GET_SINK_INPUT_INFO_LIST, cb, u);
+}
+
+/* --------------------------------------------------------------- record */
+
+int fp_create_record(struct fp_conn *c, uint8_t format, uint8_t channels,
+                     uint32_t rate, const uint8_t *map, const char *source,
+                     uint32_t maxlength, uint32_t fragsize, uint32_t *stream,
+                     uint32_t *chosen_maxlength, uint32_t *chosen_fragsize)
+{
+    uint32_t tag = fp_new_tag(c);
+    struct fp_buf b;
+    fp_buf_begin(&b, FP_CMD_CREATE_RECORD, tag);
+    fp_buf_ss(&b, format, channels, rate);
+    fp_buf_cmap(&b, channels, map);
+    fp_buf_u32(&b, FP_INVALID_INDEX); /* source index */
+    if (source)
+        fp_buf_str(&b, source);
+    else
+        fp_buf_null(&b);
+    fp_buf_u32(&b, maxlength);
+    fp_buf_bool(&b, 0); /* corked */
+    fp_buf_u32(&b, fragsize);
+    for (int i = 0; i < 7; i++) /* v12 flags */
+        fp_buf_bool(&b, 0);
+    fp_buf_bool(&b, 0); /* peak_detect */
+    fp_buf_bool(&b, 0); /* adjust_latency */
+    fp_buf_proplist_start(&b);
+    fp_buf_proplist_kv(&b, "media.name", "Ferrum Pulse record");
+    fp_buf_proplist_end(&b);
+    fp_buf_u32(&b, FP_INVALID_INDEX); /* direct_on_input */
+    fp_buf_bool(&b, 0);               /* early_requests */
+    fp_buf_bool(&b, 0);               /* dont_inhibit_auto_suspend */
+    fp_buf_bool(&b, 0);               /* fail_on_suspend */
+    int r = fp_send(c, &b);
+    fp_buf_free(&b);
+    if (r < 0) {
+        seterr(c, FP_ERR_IO, "create-record send");
+        return -1;
+    }
+    uint8_t *p = NULL;
+    size_t n = 0;
+    if (fp_wait_reply(c, tag, &p, &n) < 0)
+        return -1;
+    struct fp_rd rd;
+    fp_rd_init(&rd, p, n);
+    uint32_t idx = 0, source_output = 0, maxlen = 0, frag = 0, srcidx = 0;
+    uint8_t fmt = 0, ch = 0;
+    uint32_t sr = 0;
+    uint8_t cmap[16];
+    uint8_t cmch = 0;
+    const char *srcname = NULL;
+    int suspended = 0;
+    uint64_t latency = 0;
+    if (fp_rd_u32(&rd, &idx) < 0 || fp_rd_u32(&rd, &source_output) < 0 ||
+        fp_rd_u32(&rd, &maxlen) < 0 || fp_rd_u32(&rd, &frag) < 0 ||
+        fp_rd_ss(&rd, &fmt, &ch, &sr) < 0 ||
+        fp_rd_cmap(&rd, &cmch, cmap, sizeof(cmap)) < 0 ||
+        fp_rd_u32(&rd, &srcidx) < 0 || fp_rd_str(&rd, &srcname) < 0 ||
+        fp_rd_bool(&rd, &suspended) < 0 || fp_rd_usec(&rd, &latency) < 0) {
+        fp_packet_free(p);
+        seterr(c, FP_ERR_PROTOCOL, "create-record reply");
+        return -1;
+    }
+    fp_packet_free(p);
+    *stream = idx;
+    if (chosen_maxlength)
+        *chosen_maxlength = maxlen;
+    if (chosen_fragsize)
+        *chosen_fragsize = frag;
+    return 0;
+}
+
+int fp_delete_record(struct fp_conn *c, uint32_t stream)
+{
+    return simple_cmd(c, FP_CMD_DELETE_RECORD, stream, 0, 0);
+}
+
+int fp_cork_record(struct fp_conn *c, uint32_t stream, int cork)
+{
+    return simple_cmd(c, FP_CMD_CORK_RECORD, stream, 1, cork);
+}
+
+int fp_flush_record(struct fp_conn *c, uint32_t stream)
+{
+    return simple_cmd(c, FP_CMD_FLUSH_RECORD, stream, 0, 0);
+}
+
+/* Receive one server memblock on a record stream.  Control packets (REQUEST /
+ * UNDERFLOW / SUBSCRIBE_EVENT / STARTED) are ignored, an error packet sets the
+ * connection error, and a timeout returns 0. */
+int fp_recv_record(struct fp_conn *c, uint32_t stream, uint8_t **data,
+                   size_t *len, int timeout_ms)
+{
+    struct pollfd pf = {.fd = c->fd, .events = POLLIN};
+    int pr = poll(&pf, 1, timeout_ms);
+    if (pr <= 0)
+        return 0;
+    uint8_t h[20];
+    int r = read_full(c->fd, h, sizeof(h));
+    if (r == 0)
+        return 0;
+    if (r < 0) {
+        seterr(c, FP_ERR_CONNECTIONTERMINATED, "record header");
+        return -1;
+    }
+    uint32_t plen = ((uint32_t)h[0] << 24) | ((uint32_t)h[1] << 16) |
+                    ((uint32_t)h[2] << 8) | h[3];
+    uint32_t channel = ((uint32_t)h[4] << 24) | ((uint32_t)h[5] << 16) |
+                       ((uint32_t)h[6] << 8) | h[7];
+    if (plen > FP_MAX_PACKET) {
+        seterr(c, FP_ERR_INVALID, "oversized record packet");
+        return -1;
+    }
+    uint8_t *p = malloc(plen ? plen : 1);
+    if (!p) {
+        seterr(c, FP_ERR_INVALID, "out of memory");
+        return -1;
+    }
+    if (plen) {
+        r = read_full(c->fd, p, plen);
+        if (r <= 0) {
+            free(p);
+            seterr(c, FP_ERR_CONNECTIONTERMINATED, "record payload");
+            return -1;
+        }
+    }
+    if (channel != FP_INVALID_INDEX) {
+        if (channel != stream) {
+            free(p);
+            return 0;
+        }
+        *data = p;
+        *len = plen;
+        return 1;
+    }
+    struct fp_rd rd;
+    fp_rd_init(&rd, p, plen);
+    uint32_t cmd = 0, tag = 0;
+    if (fp_rd_u32(&rd, &cmd) < 0 || fp_rd_u32(&rd, &tag) < 0) {
+        free(p);
+        seterr(c, FP_ERR_PROTOCOL, "short record control packet");
+        return -1;
+    }
+    if (cmd == FP_CMD_ERROR) {
+        uint32_t e = FP_ERR_COMMAND;
+        fp_rd_u32(&rd, &e);
+        free(p);
+        seterr(c, (int)e, "server error");
+        return -1;
+    }
+    free(p);
+    return 0;
+}
+
+int fp_set_source_volume(struct fp_conn *c, const char *source, uint32_t left,
+                         uint32_t right)
+{
+    uint32_t tag = fp_new_tag(c);
+    struct fp_buf b;
+    fp_buf_begin(&b, FP_CMD_SET_SOURCE_VOLUME, tag);
+    fp_buf_u32(&b, 0);
+    if (source)
+        fp_buf_str(&b, source);
+    else
+        fp_buf_null(&b);
+    uint32_t v[2] = {left, right};
+    fp_buf_cvol(&b, 2, v);
+    int r = fp_send(c, &b);
+    fp_buf_free(&b);
+    if (r < 0)
+        return -1;
+    uint8_t *p = NULL;
+    size_t n = 0;
+    if (fp_wait_reply(c, tag, &p, &n) < 0)
+        return -1;
+    fp_packet_free(p);
+    return 0;
+}
+
+int fp_set_source_mute(struct fp_conn *c, const char *source, int mute)
+{
+    uint32_t tag = fp_new_tag(c);
+    struct fp_buf b;
+    fp_buf_begin(&b, FP_CMD_SET_SOURCE_MUTE, tag);
+    fp_buf_u32(&b, 0);
+    if (source)
+        fp_buf_str(&b, source);
+    else
+        fp_buf_null(&b);
+    fp_buf_bool(&b, mute);
+    int r = fp_send(c, &b);
+    fp_buf_free(&b);
+    if (r < 0)
+        return -1;
+    uint8_t *p = NULL;
+    size_t n = 0;
+    if (fp_wait_reply(c, tag, &p, &n) < 0)
+        return -1;
+    fp_packet_free(p);
+    return 0;
 }

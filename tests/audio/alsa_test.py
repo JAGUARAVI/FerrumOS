@@ -16,7 +16,10 @@ The QEMU WAV capture is the independent oracle:
   * a 660 Hz tone at volume 0 is silent;
   * after the ALSA client closes, the native `/dev/audio` mixer still plays
     a 523 Hz tone (and an ALSA open while that mixer client is active fails
-    with EBUSY).
+    with EBUSY);
+  * while a native 1 kHz mixer client plays, `snd_pcm_readi` on
+    `/dev/snd/pcmC0D0c` records real samples; the raw file extracted from the
+    guest FFS2 image contains 1 kHz (not a zero buffer, not 919 Hz).
 
 A second boot without `intel-hda` proves `/dev/snd/controlC0` and
 `/dev/snd/pcmC0D0p` are absent (the timer node remains) and the probe fails
@@ -301,7 +304,8 @@ def run_audio_boot(disk: str, transcript: list[bytes]) -> list[str]:
         if b"FerrumOS" not in boot:
             failures.append("alsa: kernel did not boot")
         for marker in (b"hda: Intel HDA", b"hda: /dev/audio ready",
-                       b"alsa: /dev/snd/controlC0 + pcmC0D0p + timer ready"):
+                       b"alsa: /dev/snd/controlC0 + pcmC0D0p + pcmC0D0c + timer ready",
+                       b"pcmC0D0c is a sink-monitor loopback"):
             if marker not in boot:
                 failures.append(f"alsa: boot log missing {marker.decode()}")
         if b"unusable" in boot:
@@ -361,6 +365,32 @@ def run_audio_boot(disk: str, transcript: list[bytes]) -> list[str]:
         if b"ALSA-CTL-WRITE volume=100" not in out:
             failures.append("alsa: volume restore failed")
 
+        # Monitor capture: a native software-mixer client plays 1 kHz while the
+        # real libasound capture path reads pcmC0D0c.  Capture must not steal
+        # playback ownership from the mixer.
+        s.serial.send("spawn /bin/audiotone 1000 8000 2 48000 12000 100 100 0 0")
+        cap_start = s.serial.read_until(b"AUDIOTONE-CLIENT", 60)
+        cap_start += s.serial.read_until(b"\n", 5)
+        transcript.append(cap_start)
+        if b"AUDIOTONE-CLIENT" not in cap_start:
+            failures.append("alsa: capture tone client did not start")
+        out = run("linux-dyn /disk/bin/alsa-probe capture 1000 1500 /disk/alsa-cap.raw",
+                  b"ALSA-CAPTURE-OK", 240)
+        for marker in (b"ALSA-CAPTURE-INFO id=FerrumHDA name=Ferrum HDA PCM stream=1",
+                       b"ALSA-CAPTURE-HW rate=48000 channels=2 format=S16_LE",
+                       b"ALSA-CAPTURE-WRITE-OK frames=72000 path=/disk/alsa-cap.raw",
+                       b"ALSA-CAPTURE-STATS frames=72000", b"ALSA-CAPTURE-OK frames=72000"):
+            if marker not in out:
+                failures.append(f"alsa: capture missing {marker.decode()}")
+        if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
+            failures.append("alsa: capture probe did not exit 0")
+        cap_done = b""
+        if b"AUDIOTONE-OK" not in out:
+            cap_done = s.serial.read_until(b"AUDIOTONE-OK", 360)
+            transcript.append(cap_done)
+        if b"AUDIOTONE-OK" not in out + cap_done:
+            failures.append("alsa: capture tone client did not finish")
+
         s.serial.send("spawn /bin/audiotone 523 60000 2 48000 12000 100 100 0 0")
         out = s.serial.read_until(b"AUDIOTONE-CLIENT", 60)
         tail = s.serial.read_until(b"\n", 5)
@@ -418,7 +448,7 @@ def run_fallback(disk: str, transcript: list[bytes]) -> list[str]:
         transcript.append(out)
         if b"timer" not in out:
             failures.append("fallback: /dev/snd/timer is absent")
-        if b"controlC0" in out or b"pcmC0D0p" in out:
+        if b"controlC0" in out or b"pcmC0D0p" in out or b"pcmC0D0c" in out:
             failures.append("fallback: ALSA control/PCM node exists without HDA")
         s.serial.send("linux-dyn /disk/bin/alsa-probe ctl")
         out = s.serial.read_until(PROMPT, 180)
@@ -427,6 +457,11 @@ def run_fallback(disk: str, transcript: list[bytes]) -> list[str]:
             failures.append("fallback: ctl probe did not fail at open")
         if b"ALSA-CTL-OK" in out:
             failures.append("fallback: ctl probe unexpectedly succeeded")
+        s.serial.send("linux-dyn /disk/bin/alsa-probe capture 1000 100 /dev/null")
+        out = s.serial.read_until(PROMPT, 180)
+        transcript.append(out)
+        if b"ALSA-CAPTURE-OPEN-FAIL" not in out:
+            failures.append("fallback: capture probe did not fail at open")
         s.serial.send("shutdown")
         try:
             s.proc.wait(30)
@@ -440,6 +475,80 @@ def run_fallback(disk: str, transcript: list[bytes]) -> list[str]:
             s.shutdown()
         s.cleanup()
     return failures
+
+
+def extract_ffs2(disk: str, dest: str) -> str:
+    """Extract the second MBR partition (FFS2) from a hybrid FerrumOS image."""
+    with open(disk, "rb") as f:
+        mbr = f.read(512)
+    if len(mbr) != 512 or mbr[510:512] != b"\x55\xaa":
+        raise Fail(f"{disk}: no MBR signature")
+    ent = mbr[446 + 16:446 + 32]
+    lba = int.from_bytes(ent[8:12], "little")
+    count = int.from_bytes(ent[12:16], "little")
+    if lba <= 0 or count <= 0:
+        raise Fail(f"{disk}: no FFS2 partition entry")
+    if lba % 2048 or count % 2048:
+        raise Fail(f"{disk}: FFS2 extents are not MiB aligned (lba={lba} count={count})")
+    subprocess.run(
+        ["dd", f"if={disk}", f"of={dest}", "bs=1M", f"skip={lba // 2048}",
+         f"count={count // 2048}", "conv=sparse", "status=none"],
+        check=True,
+    )
+    return dest
+
+
+def analyse_raw_capture(path: str, expected: float) -> tuple[list[str], dict]:
+    failures: list[str] = []
+    metrics: dict = {}
+    try:
+        if not os.path.exists(path):
+            raise Fail(f"missing extracted capture {path}")
+        data = open(path, "rb").read()
+        if len(data) < 4 * 48000 // 2:
+            raise Fail(f"{path}: only {len(data)} bytes")
+        if len(data) % 4:
+            failures.append(f"capture: raw size {len(data)} is not stereo S16 frames")
+        samples = array.array("h")
+        samples.frombytes(data[: len(data) & ~3])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        freqs = [expected, 919.0, 523.0, 440.0]
+        windows = window_bands(samples, 48000, freqs)
+        peaks = band_peaks(windows, freqs)
+        peak = max(abs(v) for v in samples[::97])
+        mean = sum(abs(v) for v in samples[::97]) / max(len(samples[::97]), 1)
+        wrong = same_window_ratio(windows, expected, 919.0) if expected != 919.0 else 0.0
+        metrics = {
+            "path": path,
+            "bytes": len(data),
+            "frames": len(samples) // 2,
+            "peak": peak,
+            "mean": mean,
+            "p_expected": peaks[expected],
+            "p_919": peaks[919.0],
+            "p_523": peaks[523.0],
+            "wrong_ratio": wrong,
+        }
+        print(
+            f"  capture {path}: {len(data)} bytes, {len(samples)//2} frames, "
+            f"peak={peak} mean={mean:.1f} p{int(expected)}={peaks[expected]:.0f} "
+            f"p919={peaks[919.0]:.0f} ratio={wrong:.1f}"
+        )
+        if peak < 500:
+            failures.append(f"capture: peak {peak} is too small (fake/zero input?)")
+        if mean < 100:
+            failures.append(f"capture: mean |sample| {mean:.1f} is too small")
+        if peaks[expected] <= 0:
+            failures.append(f"capture: {expected:.0f} Hz tone is missing")
+        if wrong < 8.0:
+            failures.append(
+                f"capture: {expected:.0f} Hz tone looks rate-confused ({wrong:.1f})")
+        if peaks[523.0] > peaks[expected] * 0.25:
+            failures.append("capture: unexpected 523 Hz component dominates")
+    except Fail as exc:
+        failures.append(f"capture: {exc}")
+    return failures, metrics
 
 
 def parse_wav(path: str) -> dict:
@@ -612,6 +721,14 @@ def main() -> int:
         failures += run_audio_boot(disk, transcript)
         wav_fail, metrics = analyse_wav()
         failures += wav_fail
+        fs_img = extract_ffs2(disk, os.path.join(work, "guest-fs.img"))
+        raw = os.path.join(work, "alsa-cap.raw")
+        subprocess.run([build_hostfs(), "--image", fs_img, "--get",
+                        "/alsa-cap.raw", raw], check=True,
+                       stdout=subprocess.DEVNULL)
+        cap_fail, cap_metrics = analyse_raw_capture(raw, 1000.0)
+        failures += cap_fail
+        metrics["capture"] = cap_metrics
         failures += run_fallback(disk, transcript)
     except Exception as exc:
         failures.append(f"test: {exc}")
@@ -641,6 +758,8 @@ def main() -> int:
     print("  PASS PCM WRITEI_FRAMES reaches the HDA DMA engine (QEMU WAV capture)")
     print("  PASS Master Playback Volume: 100 -> 25 is audibly quieter, 0 is silent")
     print("  PASS 1 kHz/440 Hz are not rate-confused (919/404 Hz absent)")
+    print("  PASS /dev/snd/pcmC0D0c monitor capture: real 1 kHz samples via snd_pcm_readi")
+    print("  PASS captured raw file extracted from FFS2, nonzero and not rate-confused")
     print("  PASS ALSA release restores the native /dev/audio mixer (523 Hz)")
     print("  PASS second PCM open while the mixer is active fails EBUSY")
     print("  PASS no HDA: control/PCM nodes absent, timer present, probe fails open")

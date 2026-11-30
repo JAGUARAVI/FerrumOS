@@ -1,10 +1,9 @@
 /*
  * FerrumOS bounded libpulse-simple.so.0.
  *
- * pa_simple_* over the same native-protocol wire client.  Playback only:
- * pa_simple_read() reports PA_ERR_NOTSUPPORTED because the HDA path has no
- * capture node.  The library really sends PCM to the server and really waits
- * for PA_COMMAND_DRAIN; it does not silently drop audio.
+ * pa_simple_* over the same native-protocol wire client.  Playback sends PCM
+ * and waits for PA_COMMAND_DRAIN; recording receives server memblocks from the
+ * monitor source.  Neither direction silently drops audio.
  */
 #include <pulse/simple.h>
 
@@ -19,6 +18,10 @@ struct pa_simple {
     uint32_t credits;
     uint64_t offset;
     pa_sample_spec ss;
+    int record;
+    uint8_t *rec_buf;
+    size_t rec_len;
+    size_t rec_off;
 };
 
 static void seterr(int *error, int code)
@@ -33,11 +36,10 @@ pa_simple *pa_simple_new(const char *server, const char *name,
                          const pa_channel_map *map, const pa_buffer_attr *attr,
                          int *error)
 {
-    (void)dev;
     (void)stream_name;
     if (error)
         *error = PA_OK;
-    if (dir != PA_STREAM_PLAYBACK) {
+    if (dir != PA_STREAM_PLAYBACK && dir != PA_STREAM_RECORD) {
         seterr(error, PA_ERR_NOTSUPPORTED);
         return NULL;
     }
@@ -77,8 +79,23 @@ pa_simple *pa_simple_new(const char *server, const char *name,
         fa.minreq = attr->minreq;
     }
     uint32_t missing = 0;
-    if (fp_create_playback(&s->conn, (uint8_t)ss->format, channels, ss->rate,
-                           cmap, &fa, &s->stream, &missing, NULL) < 0) {
+    if (dir == PA_STREAM_RECORD) {
+        uint32_t maxlen = 0, frag = 0;
+        uint32_t want_frag = attr && attr->fragsize != (uint32_t)-1
+                                 ? attr->fragsize
+                                 : (uint32_t)-1;
+        if (fp_create_record(&s->conn, (uint8_t)ss->format, channels, ss->rate,
+                             cmap, dev, (uint32_t)-1, want_frag, &s->stream,
+                             &maxlen, &frag) < 0) {
+            seterr(error, s->conn.error ? s->conn.error : PA_ERR_INVALID);
+            fp_conn_close(&s->conn);
+            free(s);
+            return NULL;
+        }
+        s->record = 1;
+    } else if (fp_create_playback(&s->conn, (uint8_t)ss->format, channels,
+                                  ss->rate, cmap, &fa, &s->stream, &missing,
+                                  NULL) < 0) {
         seterr(error, s->conn.error ? s->conn.error : PA_ERR_INVALID);
         fp_conn_close(&s->conn);
         free(s);
@@ -140,9 +157,19 @@ int pa_simple_flush(pa_simple *s, int *error)
         seterr(error, PA_ERR_INVALID);
         return -1;
     }
-    if (fp_flush(&s->conn, s->stream) < 0) {
-        seterr(error, s->conn.error ? s->conn.error : PA_ERR_IO);
-        return -1;
+    int r = s->record ? fp_flush_record(&s->conn, s->stream)
+                      : fp_flush(&s->conn, s->stream);
+    if (r < 0 || s->record) {
+        if (s->record) {
+            free(s->rec_buf);
+            s->rec_buf = NULL;
+            s->rec_len = 0;
+            s->rec_off = 0;
+        }
+        if (r < 0) {
+            seterr(error, s->conn.error ? s->conn.error : PA_ERR_IO);
+            return -1;
+        }
     }
     return 0;
 }
@@ -166,18 +193,60 @@ pa_usec_t pa_simple_get_latency(pa_simple *s, int *error)
 
 int pa_simple_read(pa_simple *s, void *data, size_t bytes, int *error)
 {
-    (void)s;
-    (void)data;
-    (void)bytes;
-    seterr(error, PA_ERR_NOTSUPPORTED);
-    return -1;
+    if (error)
+        *error = PA_OK;
+    if (!s || !data || bytes == 0 || !s->record) {
+        seterr(error, PA_ERR_INVALID);
+        return -1;
+    }
+    uint8_t *out = data;
+    size_t done = 0;
+    int waited_ms = 0;
+    while (done < bytes) {
+        if (s->rec_off < s->rec_len) {
+            size_t n = s->rec_len - s->rec_off;
+            if (n > bytes - done)
+                n = bytes - done;
+            memcpy(out + done, s->rec_buf + s->rec_off, n);
+            s->rec_off += n;
+            done += n;
+            continue;
+        }
+        free(s->rec_buf);
+        s->rec_buf = NULL;
+        s->rec_len = 0;
+        s->rec_off = 0;
+        uint8_t *p = NULL;
+        size_t n = 0;
+        int r = fp_recv_record(&s->conn, s->stream, &p, &n, 1000);
+        if (r > 0) {
+            s->rec_buf = p;
+            s->rec_len = n;
+            waited_ms = 0;
+            continue;
+        }
+        if (r < 0) {
+            seterr(error, s->conn.error ? s->conn.error : PA_ERR_IO);
+            return -1;
+        }
+        waited_ms += 1000;
+        if (waited_ms >= 5000) {
+            seterr(error, PA_ERR_TIMEOUT);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 void pa_simple_free(pa_simple *s)
 {
     if (!s)
         return;
-    (void)fp_delete_playback(&s->conn, s->stream);
+    if (s->record)
+        (void)fp_delete_record(&s->conn, s->stream);
+    else
+        (void)fp_delete_playback(&s->conn, s->stream);
     fp_conn_close(&s->conn);
+    free(s->rec_buf);
     free(s);
 }

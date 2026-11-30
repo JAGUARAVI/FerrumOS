@@ -816,6 +816,12 @@ impl Hda {
         }
         fence(Ordering::SeqCst);
         self.write_total = self.write_total.saturating_add(n as u64);
+        // Sink-monitor loopback: every frame handed to the DMA engine is also
+        // offered to the ALSA capture substream.  The capture FIFO is paced by
+        // the played-byte count, so this is the real output stream, not a
+        // synthetic silence generator.  `capture_tap` only takes the capture
+        // lock (never `AUDIO_LOCK`), preserving the HDA -> capture order.
+        crate::alsa::capture_tap(&data[..n]);
         if !self.running {
             if self.start_stream().is_err() {
                 return 0;
@@ -1194,6 +1200,10 @@ pub unsafe fn alsa_write_user(pml4: u64, ptr: u64, frames: u64, vol_l: u32, vol_
             }
             fence(Ordering::SeqCst);
             h.write_total = h.write_total.saturating_add((n * 4) as u64);
+            // The PulseAudio server and libasound clients reach capture through
+            // this exclusive playback substream; tap the post-gain bytes before
+            // the DMA engine consumes them.
+            crate::alsa::capture_tap(&buf[..n * 4]);
             if !h.running {
                 if h.start_stream().is_err() {
                     return if done == 0 { -5 } else { done as i64 };
