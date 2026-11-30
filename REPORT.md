@@ -941,10 +941,16 @@ chain plus the shell's command frames.
   `build/ferrum-bios.img`; no kernel source changed between them.
 * Host `cargo test --manifest-path ffs2/core/Cargo.toml`: 23 tests passed,
   including the new zeroed-range CRC equivalence test.
-* `make test-procsys` / `make test-syscall-next` / `make test-linux` were run
-  by the accompanying lane verification on earlier assemblies; they are not
-  part of this stack-gate claim and are not reported as final-build passes
-  here.
+* Supplemental gates on the same final kernel: `make test-procsys`
+  **PROCSYS-GATE-PASS** (BIOS+UEFI) and `make test-syscall-next`
+  **SYSCALL-NEXT-GATE-PASS** (BIOS+UEFI).  Full `make test-linux` exited 2
+  with the documented pre-existing failures: `PROC-FAIL access-write`
+  (root bypasses DAC, errno 0 is correct), io_uring timing
+  (`ext-nsec-carry-early` 597 ms in the full run and 866 ms standalone,
+  requires >=900 ms) and one 30 s fixture `read_until` miss; a focused
+  `tools/test_qemu.py` run of the same embedded `linux` command passed the
+  banner/second-write/exit checks (`build/fixture.log`).  These are
+  supplemental ABI gates, not stack-gate passes.
 
 ### 11.5 Logs and remaining catches
 
@@ -954,7 +960,12 @@ Logs: `build/test-stack.log`, `build/test-bios.log`,
 `/tmp/opencode/opt-p0/results/stack-final.txt`,
 `/tmp/opencode/opt-p0/results/test-stack-final3.out`,
 `/tmp/opencode/opt-p0/results/test-bios-final2.out`,
-`/tmp/opencode/opt-p0/results/test-uefi-final.out`.
+`/tmp/opencode/opt-p0/results/test-uefi-final.out`,
+`/tmp/opencode/opt-p0/test-procsys.log`,
+`/tmp/opencode/opt-p0/test-syscall-next.log`,
+`/tmp/opencode/opt-p0/test-linux.log`,
+`/tmp/opencode/opt-p0/io-uring-standalone.log`,
+`/tmp/opencode/opt-p0/fixture-run.log`.
 
 Remaining catches, in order:
 
