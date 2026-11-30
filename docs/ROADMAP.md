@@ -30,7 +30,7 @@ At the tree used for this consolidation:
   logout-to-greeter) are live (`make test-pam`, `make test-dm`,
   `make test-dm-sddm`).  This is not Linux-PAM binary/module compatibility,
   LSM, userns or multi-tenant security parity.
-- Linux ABI matrix: 386 table entries, 366 live, 20 `ENOSYS`, 286 with a
+- Linux ABI matrix: 386 table entries, 368 live, 18 `ENOSYS`, 286 with a
   direct probe reference, 100 required-headless calls
   (`tests/linux/syscall-matrix.tsv`).
 - FFS2 is the `/disk` filesystem: 384 MiB partition in a 512 MiB image,

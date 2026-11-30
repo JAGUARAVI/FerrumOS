@@ -832,6 +832,108 @@ impl Writer {
         Ok(())
     }
 
+    /// Reserve the data blocks of a swap file as one contiguous-by-extent
+    /// allocation transaction.
+    ///
+    /// The file's extents are marked [`EXTENT_UNWRITTEN`]: generic reads see
+    /// zeroes and never verify a per-block checksum, so the swap subsystem can
+    /// overwrite the physical blocks in place without a filesystem COW
+    /// transaction per page.  `blocks` includes logical block 0 (the swap
+    /// header); the caller writes that header through the block layer after
+    /// this commit.
+    ///
+    /// Idempotent: an existing file whose extents already cover exactly
+    /// `0..blocks` and are all unwritten is accepted unchanged, which is what
+    /// lets a swap file survive `swapoff`/`swapon`.  A file with any written
+    /// extent is refused rather than silently converted, because converting it
+    /// would discard real data.
+    pub fn swap_prepare<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        blocks: u64,
+    ) -> WResult<()> {
+        let _ = dev;
+        if blocks < 2 {
+            return Err(WError::Invalid);
+        }
+        let size = blocks
+            .checked_mul(BLOCK_SIZE as u64)
+            .ok_or(WError::Invalid)?;
+        let inode = self.inode(ino)?;
+        if !inode.is_file() {
+            return Err(WError::Invalid);
+        }
+        if inode.size != 0 && inode.size != size {
+            return Err(WError::Invalid);
+        }
+        let existing = self.extents_for(ino);
+        if !existing.is_empty() {
+            if inode.size != size {
+                return Err(WError::Invalid);
+            }
+            let mut logical = 0u64;
+            for (start, ext) in existing.iter() {
+                if *start != logical || ext.flags & EXTENT_UNWRITTEN == 0 {
+                    return Err(WError::Invalid);
+                }
+                logical = logical
+                    .checked_add(ext.length as u64)
+                    .ok_or(WError::Invalid)?;
+            }
+            if logical != blocks {
+                return Err(WError::Invalid);
+            }
+            return Ok(());
+        }
+        self.require_data_space(blocks)?;
+        self.require_meta_space(128 + blocks / 64)?;
+        if self.extents.len().saturating_add(blocks as usize) > super::MAX_EXTENTS {
+            return Err(WError::NoSpace);
+        }
+        let mut logical = 0u64;
+        while logical < blocks {
+            let remaining = blocks - logical;
+            let mut got = false;
+            // Prefer one large run, then shrink the request so a fragmented
+            // volume still produces long extents instead of one block each.
+            for want in [remaining, 1024, 256, 64, 16, 4, 1] {
+                let want = want.min(remaining);
+                if want == 0 {
+                    continue;
+                }
+                match self.alloc_data_run(want) {
+                    Ok(physical) => {
+                        self.insert_new_extent(
+                            ino,
+                            logical,
+                            physical,
+                            want as u32,
+                            EXTENT_UNWRITTEN,
+                            0,
+                        )?;
+                        logical += want;
+                        got = true;
+                        break;
+                    }
+                    Err(WError::NoSpace) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !got {
+                return Err(WError::NoSpace);
+            }
+        }
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+        inline_clear(inode);
+        inode.size = size;
+        inode.blocks = blocks;
+        stamp(inode, now);
+        self.touch_inode(ino);
+        Ok(())
+    }
+
     /// Write `data` at `offset`, preserving bytes outside the written range.
     pub fn write<D: BlockDevice>(
         &mut self,

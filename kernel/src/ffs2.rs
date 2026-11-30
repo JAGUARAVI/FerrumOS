@@ -543,6 +543,7 @@ fn ffs2_op_name(op: u8) -> &'static str {
         13 => "rename",
         14 => "snapshot_create",
         15 => "snapshot_delete",
+        16 => "swap_prepare",
         _ => "sync",
     }
 }
@@ -628,6 +629,46 @@ fn ffs2_op_name(op: u8) -> &'static str {
 
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), Error> {
         self.with_writer(3, |w, dev| w.truncate(dev, ino, size))
+    }
+
+    /// Reserve `blocks` 4 KiB data blocks (including the swap header) for a
+    /// swap file.  The extents are unwritten so the swap path can write their
+    /// physical blocks directly; see `Writer::swap_prepare`.
+    pub fn swap_prepare(&mut self, ino: u64, blocks: u64) -> Result<(), Error> {
+        self.with_writer(16, |w, dev| w.swap_prepare(dev, ino, blocks))
+    }
+
+    /// Return the `(logical, physical, length)` runs of a prepared swap file.
+    /// Every block in `0..blocks` must be covered by an unwritten extent; a
+    /// hole or a written block makes the file unsuitable for raw swap I/O.
+    pub fn swap_runs(
+        &mut self,
+        ino: u64,
+        blocks: u64,
+    ) -> Result<alloc::vec::Vec<(u64, u64, u32)>, Error> {
+        let w = self.writer.as_ref().ok_or(Error::ReadOnly)?;
+        let inode = w.inode(ino).map_err(map_werror)?;
+        let size = blocks
+            .checked_mul(BLOCK_SIZE as u64)
+            .ok_or(Error::Invalid)?;
+        if !inode.is_file() || inode.size != size {
+            return Err(Error::Invalid);
+        }
+        let mut logical = 0u64;
+        let mut out = alloc::vec::Vec::new();
+        for (start, ext) in w.extents_for(ino) {
+            if start != logical || ext.flags & EXTENT_UNWRITTEN == 0 || ext.length == 0 {
+                return Err(Error::Invalid);
+            }
+            logical = logical
+                .checked_add(ext.length as u64)
+                .ok_or(Error::Invalid)?;
+            out.push((start, ext.physical, ext.length));
+        }
+        if logical != blocks {
+            return Err(Error::Invalid);
+        }
+        Ok(out)
     }
 
     pub fn create_entry(

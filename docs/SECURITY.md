@@ -284,7 +284,7 @@ Evidence: `tests/security/build_checks.py` (host-only), `make verify`.
 | Area | Gap |
 |---|---|
 | Isolation | No KPTI, no native ASLR/KASLR, no stack canaries, kernel identity map RWX in the kernel's own PML4; Linux ASLR M1 is bounded |
-| Memory | No swap/reclaim-to-disk; no per-process memory quotas or OOM-kill policy; some bounded IPC/driver allocations are infallible |
+| Memory | No swap partition; bounded FFS2-file swap/reclaim; no per-process memory quotas or OOM-kill policy; some bounded IPC/driver allocations are infallible |
 | Privilege | No file capabilities, user namespaces, securebits, LSM/audit, immutable flags or login/PAM |
 | Filesystems | No quotas, fsck repair, encrypted volumes, verified snapshots or full ACL matrix |
 | Devices | No IOMMU; USB/AHCI/NVMe hardening beyond descriptor/BAR bounds is incomplete |

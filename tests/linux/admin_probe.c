@@ -1070,8 +1070,12 @@ static void test_unsupported(void) {
     CHECK(syscall(SYS_kexec_file_load, -1, -1, 0, 0, 0) == -1 &&
               errno == EBADF,
           "kexec_file_load bad fd EBADF");
-    expect_enosys("swapon", SYS_swapon, 0, 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, 0, 0, 0, 0, 0, 0);
+    errno = 0;
+    CHECK(syscall(SYS_swapon, (long)"/nonexistent", 0) == -1 && errno == ENOENT,
+          "swapon missing path ENOENT");
+    errno = 0;
+    CHECK(syscall(SYS_swapoff, (long)"/nonexistent") == -1 && errno == ENOENT,
+          "swapoff missing path ENOENT");
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
     expect_enosys("query_module", SYS_query_module, 0, 0, 0, 0, 0, 0);

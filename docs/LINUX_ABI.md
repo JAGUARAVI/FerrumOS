@@ -134,20 +134,25 @@ Memory-related syscalls are live: `mmap`, `munmap`, `mprotect`, `brk`, `mremap` 
 no `DONTUNMAP`), `mincore`, `mlock`, `mlock2`, `mlockall`, `munlock`, `munlockall`, `madvise`,
 `msync`, `remap_file_pages`, `process_madvise`, `process_mrelease`, `readahead` and `cachestat`.
 `mlock`/`mlock2`/`mlockall` are modeled (accounting/no-op); there is no pinning guarantee. `madvise`
-covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE and related hints, with no
-`MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_REMOVE` accepts only a `MAP_SHARED` page-cache file
-mapping, zeroes the range through the VFS write path (FFS2 cannot punch a sparse hole) and drops
-its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES` as on Linux 7.0, while
-`MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager (Linux succeeds
-there). `mremap` grows in place when the following range is free and
-otherwise moves present PTEs; shared mappings and overlapping fixed moves are rejected. Anonymous
-private mappings are demand-paged with zero-fill faults; file-backed mappings are cache-backed
-through the bounded page cache; `MAP_POPULATE` fills without creating private copies. `fork` is
-copy-on-write for private pages; SHARED memfd/file/DRM pages keep one physical page and are never
-COW'd. The per-address-space VMA table holds up to 65,530 entries. There is no swap, no anonymous
-reclaim, no reverse map and no writeback daemon; an already-present PTE in another address space
-keeps its old bytes after a file change until it is unmapped. Those limits are expanded in
-`MEMORY.md`.
+covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE, COLD/PAGEOUT and related hints, with
+no `MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_PAGEOUT` writes private anonymous pages to an active
+swap area; without one it is a successful no-op for anonymous memory. `MADV_REMOVE` accepts only a
+`MAP_SHARED` page-cache file mapping, zeroes the range through the VFS write path (FFS2 cannot
+punch a sparse hole) and drops its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES`
+as on Linux 7.0, while `MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager
+(Linux succeeds there). `mremap` swaps a source range back in, grows in place when the following
+range is free and otherwise moves present PTEs; shared mappings and overlapping fixed moves are
+rejected. Anonymous private mappings are demand-paged with zero-fill faults; file-backed mappings
+are cache-backed through the bounded page cache; `MAP_POPULATE` fills without creating private
+copies. `fork` is copy-on-write for private pages; a parent with swapped entries is first swapped
+back in, then the existing COW/share path runs. SHARED memfd/file/DRM pages keep one physical page
+and are never COW'd. The per-address-space VMA table holds up to 65,530 entries. `swapon(2)` and
+`swapoff(2)` are live on FFS2-file areas (header + 4 KiB slots, truthful `/proc/swaps`,
+`SwapTotal`/`SwapFree`, `VmSwap` and `smaps` `Swap`); the pressure path reclaims anonymous pages
+below the PMM watermark. There is still no swap partition/readahead/cache, no OOM killer, no
+general file-truncate reverse map and no dirty writeback daemon; an already-present file PTE in
+another address space keeps its old bytes after a file change until it is unmapped. Those limits
+are expanded in `MEMORY.md`; `make test-swap` is the gate.
 
 ### ASLR (M1)
 
@@ -697,8 +702,7 @@ id from the longest mount-point prefix, and the root/source/options; it is not y
 
 `/proc/devices` and `/proc/misc` are built from devtmpfs and the block layer; `/proc/modules`
 reports the live loadable-module table (`kernel/src/module.rs`, Linux's
-`name size refcount deps state address` layout). `/proc/swaps` is the Linux header with no rows (no swap
-subsystem). `/proc/vmstat` emits only counters the kernel actually maintains: free/cached pages,
+`name size refcount deps state address` layout). `/proc/swaps` lists live FFS2-file swap areas with real 1 KiB `Size`/`Used`/priority values; `/proc/vmstat` adds `pswpin`/`pswpout` from the swap subsystem. `/proc/vmstat` emits only counters the kernel actually maintains: free/cached pages,
 page-cache pages, dirty pages, `pgpgin`/`pgpgout` from block sectors, and `pgfault`/`pgmajfault`
 summed from live task counters.
 
@@ -1123,8 +1127,8 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 366 |
-| Numbers whose dispatch is `ENOSYS` | 20 |
+| Numbers with a live dispatch arm | 368 |
+| Numbers whose dispatch is `ENOSYS` | 18 |
 | Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
@@ -1137,20 +1141,19 @@ validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`fr
 return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
-The 20 numbers whose dispatch is `ENOSYS`, grouped:
+The 18 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
 | Removed / `sys_ni_syscall` | `uselib`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
 | Removed module numbers | `create_module`, `get_kernel_syms`, `query_module` |
-| Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
 | uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
 `EINVAL`/success. Five of them (`create_module`/`get_kernel_syms`/`query_module` and
-`epoll_ctl_old`/`epoll_wait_old`) have explicit dispatch arms that return `ENOSYS`; the other 15
+`epoll_ctl_old`/`epoll_wait_old`) have explicit dispatch arms that return `ENOSYS`; the other 13
 fall through the default. `init_module`/`finit_module`/`delete_module` are a real bounded module
-loader (below), and `sysfs(2)`, `lookup_dcookie(2)`, both kexec calls and fanotify are live. The six NUMA calls, the four mount-handle calls and the former
+loader (below), and `sysfs(2)`, `lookup_dcookie(2)`, both kexec calls, fanotify and swapon/swapoff are live. The six NUMA calls, the four mount-handle calls and the former
 filesystem-context/new-syscall block are now live: the NUMA family is a single-node
 implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node
 masks naming anything but node 0 are `EINVAL`, `move_pages` fills per-page
@@ -1338,84 +1341,33 @@ Evidence: `tests/linux/fanotify_probe.c` (real file and mount marks, child/ignor
 merge-defeating overflow (distinct objects), event descriptors and every refusal above) is injected and run by
 `tests/linux/syscall_next_test.py` on BIOS and UEFI through `make test-syscall-next`.
 
-### 12.3 Why the remaining config-out calls stay `ENOSYS`
+### 12.4 Why the remaining config-out calls stay `ENOSYS`
 
-The 27 numbers above are not stubs waiting for an ABI handler; each group is missing a kernel
-facility, and returning success would claim a capability the kernel cannot honour.
+The 18 numbers above are not stubs waiting for an ABI handler; each group is missing a
+kernel facility, and returning success would claim a capability the kernel cannot honour.
 
-* **Swap (`swapon`, `swapoff`, `CONFIG_SWAP=n`).**  A sound swap needs a PTE encoding for a
-  non-present swap slot, a reverse map from a physical frame to every mapping, and a swap-area
-  allocator plus paging I/O in the fault path. `map_user_page_ex` writes only
-  `PRESENT|USER|WRITE|NX|SHARED`; the fault path has no swap tag, `frame.rs` tracks refs/owner
-  but cannot enumerate PTEs, and no swap header/slot/extent code exists. `swapon` that only
-  parsed a header would activate nothing, so both calls keep the Linux `CONFIG_SWAP=n` answer.
-  `docs/MEMORY.md` ("Why swap stays ENOSYS") is the authoritative expansion.
-* **Module loader (`create_module`, `init_module`, `finit_module`, `delete_module`,
-  `query_module`, `get_kernel_syms`, `CONFIG_MODULES=n`).**  The kernel is one statically
-  linked ET_EXEC (`kernel/linker.ld`, thin LTO, no build id) with no `EXPORT_SYMBOL`/kallsyms
-  table, no relocatable-ELF loader or symbol resolver, no module address-space region and no
-  module reference/unload state. A syscall that accepted an image without a loader would claim
-  code was loaded and running. `docs/ROADMAP.md` keeps modules as a toolchain project.
-* **kexec (`kexec_load`, `kexec_file_load`, `CONFIG_KEXEC=n`).**  There is no purgatory,
-  relocation loader, image-authentication parser, AP/device quiesce or firmware handover entry;
-  the kernel owns the identity map and the fixed 16 MiB load address. `reboot(2)` already
-  returns `ENOSYS` for `LINUX_REBOOT_CMD_KEXEC`/`SW_SUSPEND` for the same reason.
-* **Uprobes (`uprobe`, `uretprobe`, `CONFIG_UPROBES=n`).**  A ring-3 `#BP` in
-  `kernel/src/idt.rs` has no uprobe dispatch and falls through to `kill_current(0x80|3)`; it is
-  not delivered as `SIGTRAP`. There is no per-address-space uprobe registry, no int3 patching
-  of user text, no single-step/`TF` handling, no return trampoline and no out-of-line
-  instruction emulator. There is no tracing consumer in the image that could exercise it.
-* **Removed and `sys_ni_syscall` numbers (`uselib`, `nfsservctl`, `getpmsg`/`putpmsg`,
-  `afs_syscall`, `tuxcall`, `security`, `vserver`, `set_thread_area`/`get_thread_area`,
-  `epoll_ctl_old`/`epoll_wait_old`, and `_sysctl`/`sysfs` on a modern config).**  x86_64 Linux
-  itself answers `ENOSYS` here (`sys_ni_syscall`, the removed sysctl, or
-  `CONFIG_SYSFS_SYSCALL=n`); `lookup_dcookie` models `CONFIG_PROFILING=n`. Returning `EINVAL`
-  or success would diverge from the kernel this ABI targets.
+* **Uprobes (`uprobe`, `uretprobe`, `CONFIG_UPROBES=n`).**  A ring-3 `#BP` has no
+  uprobe dispatch, per-address-space probe registry, int3 patching, single-step
+  handling, return trampoline or out-of-line instruction emulator.  The 6.1-era
+  table this kernel reports has no 335/336 numbers; Linux accepts those numbers
+  only from a kernel-installed trampoline.  `tests/linux/enosys_probe.c` proves
+  the `ENOSYS` answer.
+* **Removed and `sys_ni_syscall` numbers (`uselib`, `_sysctl`, `nfsservctl`,
+  `getpmsg`/`putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`,
+  `set_thread_area`/`get_thread_area`, `epoll_ctl_old`/`epoll_wait_old`,
+  `create_module`/`get_kernel_syms`/`query_module`).**  x86_64 Linux itself
+  answers `ENOSYS` here (`sys_ni_syscall`, the removed sysctl, or the removed
+  module numbers); returning `EINVAL` or success would diverge from the kernel
+  this ABI targets.  The live module loader (`init_module`/`finit_module`/
+  `delete_module`), swap, kexec, `sysfs(2)`, `lookup_dcookie(2)` and fanotify are
+  documented in §12.2, §12.3, §12.5 and the swap contract above.
 
-Evidence: `make test-syscall-next` on 2026-11-30 ran
-`tests/linux/syscall_next_test.py --mode both` with `QEMU_SLOTS=1`,
-`TEST_TMPDIR=/dev/shm/ferrum-scnext` and `TMPDIR=/tmp/opencode/syscall-config`.
-Both BIOS and UEFI printed `SYSCALL-NEXT-OK`, `FANOTIFY-OK events=15`,
-`ENOSYS-OK` and `SYSCALL-NEXT-GATE-PASS`. The 2026-11-29 procsys gate also
-passed both firmware modes with the updated ENOSYS probe. The focused gate
-injects the three probes and a 64 MiB scratch FFS2 volume and discovers its
-device name (`ata0s`/`ata1s` on the PIIX path, `ahci1` on q35) instead of
-hardcoding one. On the same 2026-11-30 images, `make test-bios` and
-`make test-uefi` each passed 36/36 and `make verify` passed 21/21. A broader
-`make test-linux` run passed the matrix check, `ENOSYS-OK` and `FILEABI-OK`,
-then stopped at a pre-existing proc-probe assertion unrelated to fanotify:
-`tests/linux/proc_probe.c` expects `access("/proc/self/status", W_OK)` to be
-`EACCES`, while `kernel/src/procfs.rs` deliberately bypasses the DAC check for
-root and the probe runs as root.
+Evidence: `make test-syscall-next` on 2026-11-30 passed BIOS and UEFI with
+`SYSCALL-NEXT-OK`, `FANOTIFY-OK events=15`, `ENOSYS-OK` and
+`SYSCALL-NEXT-GATE-PASS`; the swap gate and `make test-modules` cover the newly
+live calls.  The matrix is regenerated by `tests/linux/syscall_matrix.py`.
 
-Runtime evidence for that classification (2026-11-28): `strace -f` over the pinned Firefox 160.0.1
-bundle (headless `about:blank`), Node 22.14 (`worker_threads`, `os.cpus()`, file I/O), CPython 3.12
-(`ssl`, `hashlib`, sockets), Xwayland 24.1.6, Sway and a GTK3 client issued **no** syscall number
-from the missing/classed list above. The observed sets are the 100-call Firefox checklist plus
-`io_uring_setup`/`io_uring_enter` from Node; libuv's own feature probe requires
-`IORING_FEAT_RSRC_TAGS` and disables its ring when the kernel does not advertise it, so the bounded
-FerrumOS ring is a fallback, not an `ENOSYS` path. No staged runtime issued `fanotify_*`,
-`perf_event_open`, `bpf`, `userfaultfd`, `pkey_*`, `landlock_*`, `memfd_secret`, the
-module/swap calls or the newly live `fsopen`/`fsconfig`/`fsmount`/`mseal`/`listns` calls;
-the latter are covered by `tests/linux/syscall_next_probe.c`, not by Firefox. Firefox does
-`access("/proc/self/ns/{net,user}")`; those files are absent
-exactly as on a Linux built with `CONFIG_NET_NS=n`/`CONFIG_USER_NS=n`, because FerrumOS has no such
-namespaces, so `ENOENT` is the correct result here too.
-
-Notable live calls with bounded contracts (all detailed in §3–§11): `clone` and `clone3` subsets,
-`waitid` subset, `ioctl` (driver-specific, no generic TTY range), `futex`/futex2, `madvise`,
-`mremap`, `mmap` (no `MAP_HUGETLB`/`MAP_SYNC`), `mlock` (modeled), `sched_*` (`SCHED_OTHER` only),
-`eventfd`/`timerfd`/`epoll` (fixed slots), `openat2` (all five component-tracking resolve flags;
-`RESOLVE_CACHED` is an accepted hint), `memfd_create` (16 MiB), `fallocate` (no preallocation),
-`sendfile`/`splice`/`tee`/`copy_file_range` (copy, not zero-copy), `process_vm_*` (1024 iovecs, 64
-MiB), `pidfd_*` (leader-only), `mount`/`umount2` (block sources, `MS_RDONLY`/`MS_NOSUID`/`MS_NOEXEC`),
-`unshare`/`setns` (mount/UTS/PID/IPC only), and the keyring/mqueue/SysV tables above.
-
-Evidence: `tests/linux/syscall-matrix.tsv` header and summary line,
-`tests/linux/syscall_matrix.py`, `Makefile:385-391`, `kernel/src/linux_abi/numbers.rs` (386 `sc!`
-entries).
-
-### 12.2 Loadable kernel modules (2026-11-29)
+### 12.5 Loadable kernel modules (2026-11-29)
 
 `init_module`, `finit_module` and `delete_module` run a real bounded loader
 (`kernel/src/module.rs`), not a `CONFIG_MODULES=n` stub. `create_module`,
@@ -1464,8 +1416,9 @@ entries disappear after unload.
 
 Ordered by what blocks real applications first. None of these is a Linux parity claim.
 
-1. **VM/reclaim maturity.** No swap, no anonymous reclaim, no reverse map, no dirty-page
-   eviction and no writeback daemon. The ELF loader reads the whole image eagerly and rejects
+1. **VM/reclaim maturity.** Bounded FFS2-file swap and anonymous reclaim exist, but there
+   is no swap partition/readahead, no general reverse map, no dirty-page eviction and no
+   writeback daemon. The ELF loader reads the whole image eagerly and rejects
    anything over 8 MiB, so a large `libxul` cannot load yet. No `MAP_HUGEPAGE`/`MAP_SYNC`,
    `MADV_HUGEPAGE`/`COLLAPSE`, `userfaultfd`, protection keys (`pkey_*`), `memfd_secret`,
    `landlock` or CET shadow stacks (`map_shadow_stack`). `mseal` now has real VMA seal state.

@@ -2733,6 +2733,9 @@ unsafe fn write_node_result_common(
     if check_access {
         check_node_access(idx, MAY_WRITE)?;
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     {
         let n = &nodes_at![idx as usize];
         if n.is_dir {
@@ -2814,6 +2817,9 @@ unsafe fn write_node_at_common(
     }
     if check_access {
         check_node_access(idx, MAY_WRITE)?;
+    }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
     }
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
@@ -2934,6 +2940,9 @@ pub unsafe fn truncate_node_open_result(idx: u32, size: u64) -> Result<(), Error
     if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     mount_writable(idx)?;
     let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
         let n = &nodes_at![idx as usize];
@@ -3037,6 +3046,9 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if nodes_at![idx as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     let m = nodes_at![idx as usize].mount_id;
     if m != 0 {
         if mount::root_node(m) == Some(idx) {
@@ -3117,6 +3129,9 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
     if nodes_at![idx as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
+    if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
+        return Err(Error::Busy);
+    }
     if dname.len() >= NAME_MAX {
         return Err(Error::NameTooLong);
     }
@@ -3135,6 +3150,9 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
         return Err(Error::Perm);
     }
     if let Ok(dst) = step_component(dp, dname) {
+        if dst != idx && crate::swap::is_busy_node(dst, nodes_at![dst as usize].generation) {
+            return Err(Error::Busy);
+        }
         if dst != idx && !sticky_allows(dp, dst, &auth) {
             return Err(Error::Perm);
         }

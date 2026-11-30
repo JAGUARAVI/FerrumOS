@@ -81,6 +81,7 @@ mod waitq;
 mod pidfd;
 mod pmm;
 mod procfs;
+mod swap;
 mod sysfs;
 mod pty;
 mod frame;

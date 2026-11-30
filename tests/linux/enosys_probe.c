@@ -9,8 +9,8 @@
  *   nfsservctl/getpmsg/putpmsg/afs_syscall/tuxcall/security/
  *   set_thread_area/get_thread_area/epoll_ctl_old/epoll_wait_old/vserver
  *       - upstream x86_64 has no implementation for these numbers.
- *   swapon/swapoff
- *       - CONFIG_SWAP=n model: no swap subsystem.
+ *   swapon/swapoff are live now; their error paths are covered by the swap
+ *   gate.
  *   (init_module/finit_module/delete_module are live; `make test-modules`
  *    loads and unloads a real ET_REL object.  create_module/get_kernel_syms/
  *    query_module remain sys_ni_syscall on Linux and stay ENOSYS here.)
@@ -132,8 +132,10 @@ int main(void) {
     expect_enosys("vserver", SYS_vserver, 0, 0, 0, 0, 0, 0);
 
     /* Compiled-out subsystems, matching the documented Linux config model. */
-    expect_enosys("swapon", SYS_swapon, (long)"/nonexistent", 0, 0, 0, 0, 0);
-    expect_enosys("swapoff", SYS_swapoff, (long)"/nonexistent", 0, 0, 0, 0, 0);
+    expect_errno("swapon", SYS_swapon, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
+    expect_errno("swapoff", SYS_swapoff, ENOENT, (long)"/nonexistent", 0, 0, 0,
+                 0, 0);
     expect_enosys("uretprobe", SYS_uretprobe, 0, 0, 0, 0, 0, 0);
 
     /* Calls with a live arm that classifies an absent facility.  These are
