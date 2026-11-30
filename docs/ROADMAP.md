@@ -11,8 +11,9 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
-  `0x21af000` and `__stack_top` `0x222f000` (10,462,344-byte raw kernel
-  image, 19.1 MiB linked start..stack span; re-measure after each merge).
+  `0x21bb000` and `__stack_top` `0x223b000` (10,511,688-byte raw kernel
+  image, 19.1 MB / 18.2 MiB linked start..stack span; re-measure after each
+  merge).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
 - Native ABI numbers 0..109 (66 retired, 93/95-96 reserved), with vDSO v3,
