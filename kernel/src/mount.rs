@@ -1657,6 +1657,54 @@ pub fn summary(mount: u8) -> Option<Summary> {
     }
 }
 
+/// Aggregate live FerrumFS2 counters for `/sys/fs/ferrumfs2`.  A filesystem
+/// can be registered in `/sys/fs` without being mounted; the caller sees
+/// `mounts == 0` and the other fields as zero.  The label is the first live
+/// FFS2 mount's on-disk label, not a string fabricated from the mount point.
+#[derive(Clone, Copy)]
+pub struct Ffs2Info {
+    pub block_size: u64,
+    pub free_blocks: u64,
+    pub total_blocks: u64,
+    pub mounts: u32,
+    pub label: [u8; 64],
+    pub label_len: usize,
+}
+
+pub fn ffs2_info() -> Ffs2Info {
+    let _g = MOUNT_LOCK.lock();
+    let mut info = Ffs2Info {
+        block_size: ffs2_core::BLOCK_SIZE as u64,
+        free_blocks: 0,
+        total_blocks: 0,
+        mounts: 0,
+        label: [0; 64],
+        label_len: 0,
+    };
+    unsafe {
+        for i in 0..MAX_MOUNTS {
+            let Some(m) = mnt_get(i) else { continue };
+            if !m.used {
+                continue;
+            }
+            if let FsImpl::Ffs2(fs) = &m.fs {
+                info.mounts += 1;
+                info.block_size = fs.block_size();
+                info.free_blocks = info.free_blocks.saturating_add(fs.free_blocks());
+                info.total_blocks = info.total_blocks.saturating_add(fs.total_blocks());
+                if info.label_len == 0 {
+                    let label = fs.label();
+                    let n = label.iter().position(|&b| b == 0).unwrap_or(label.len());
+                    let n = n.min(info.label.len());
+                    info.label[..n].copy_from_slice(&label[..n]);
+                    info.label_len = n;
+                }
+            }
+        }
+    }
+    info
+}
+
 /// Filesystem-wide space/inode numbers for statfs/fstatfs.  `None` means the
 /// mount index is not live.
 pub fn statfs(mount: u8) -> Option<StatFs> {

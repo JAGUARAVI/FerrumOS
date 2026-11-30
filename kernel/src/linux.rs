@@ -4345,7 +4345,7 @@ unsafe fn read_proc_open(
     // making every `/proc` read a 8 KiB kernel-stack frame.
     let mut raw = alloc::vec![core::mem::MaybeUninit::<u8>::uninit(); want];
     let off = explicit_offset.unwrap_or((*open).offset);
-    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node, (*open).arg);
     let buf = stack_buf(&mut raw, want);
     let n = match crate::procfs::read(entry, off, buf) {
         Ok(n) => n,
@@ -4384,12 +4384,19 @@ unsafe fn write_proc_open(
     {
         return ESRCH as i64;
     }
-    let mut buf = [0u8; 64];
+    // A writable proc attribute is a control file, not a data file.  256 bytes
+    // is above `UTS_LEN` (64) so an over-long hostname write reaches the
+    // handler and is rejected with EINVAL instead of being silently truncated
+    // into a different name.  comm/oom_score_adj still apply their own bounds.
+    let mut buf = [0u8; 256];
     let want = len.min(buf.len());
     if copy_from_user(pml4, ptr, &mut buf[..want]).is_err() {
         return EFAULT as i64;
     }
-    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node, (*open).arg);
+    if crate::procfs::oversize_write(entry, len) {
+        return EINVAL as i64;
+    }
     match crate::procfs::write(entry, (*open).offset, &buf[..want]) {
         Ok(n) => n as i64,
         Err(e) => e,
@@ -9395,6 +9402,10 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {   
     if let Some(gen) = crate::procfs::task_generation(entry.pid) {
         (*open).node_gen = gen;
     }
+    // Preserve the synthetic argument (`fdinfo/N`'s descriptor).  Without
+    // this an open `/proc/<pid>/fdinfo/7` reconstructed as argument 0 and
+    // reported descriptor 0's position and flags.
+    (*open).arg = entry.arg;
     let cloexec = if flags & O_CLOEXEC != 0 {
         fdtable::FD_CLOEXEC
     } else {
@@ -9983,7 +9994,7 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
         unsafe {
             match kind {
                 crate::procfs::FD_PROCFS => {
-                    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+                    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node, (*open).arg);
                     let s = crate::procfs::stat(entry, false);
                     fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
                 }
@@ -22460,7 +22471,7 @@ unsafe fn getdents_common(r: &LinuxRegs, legacy: bool) -> i64 {
     }
     let _guard = OpenRef(open);
     if (*open).kind == crate::procfs::FD_PROCFS {
-        let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+        let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node, (*open).arg);
         let mut raw = [0u8; 4096];
         let limit = cap.min(raw.len());
         let (used, next) = match crate::procfs::getdents(entry, (*open).offset, &mut raw[..limit]) {
@@ -22625,7 +22636,7 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
     let _guard = OpenRef(open);
     unsafe {
         if (*open).kind == crate::procfs::FD_PROCFS {
-            let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+            let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node, (*open).arg);
             let mut out = [0u8; 4096];
             let limit = cap.min(out.len());
             let (used, next) = match crate::procfs::getdents(entry, (*open).offset, &mut out[..limit]) {
@@ -29822,6 +29833,19 @@ pub fn set_initial_hostname(value: &[u8]) -> bool {
         field[..value.len()].copy_from_slice(value);
     }
     true
+}
+
+/// Write the calling task's UTS nodename/domainname for a writable proc
+/// sysctl.  This is the same helper `sethostname(2)`/`setdomainname(2)` call,
+/// so the permission check (euid 0 in the initial user namespace), the
+/// namespace selection and the `UTS_LEN` bound cannot diverge between the
+/// syscall and the file.  The caller has already stripped the trailing line
+/// ending and rejected embedded NULs.
+pub(crate) fn proc_write_uts_name(value: &[u8], domain: bool) -> i64 {
+    unsafe {
+        ns_init();
+        ns_sethostname(value, domain)
+    }
 }
 
 /// Read the initial UTS namespace domainname as a NUL-padded 64-byte field,
