@@ -217,7 +217,10 @@ class Session:
             "-smp", "1", "-display", "none", "-no-reboot", "-vga", "std",
             "-serial", (f"unix:{self.serial_path},server=on,wait=on,"
                         f"logfile={self.serial_log}"),
-            "-nic", "none",
+            # A NIC is required so the guest net stack creates loopback;
+            # the Node gate starts a real HTTP server on 127.0.0.1.
+            # QEMU user-net is local to the test, not a host service.
+            "-nic", "user,model=e1000",
             # The boot image is the small no-data-partition BIOS/ESP image.
             # Both the fresh data FFS2 and the repository are virtio-blk
             # volumes: the AHCI emulation's per-request cost under TCG made a
