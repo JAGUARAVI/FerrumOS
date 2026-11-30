@@ -670,11 +670,18 @@ def run_audio_boot(image: str, transcript: list[bytes]) -> list[str]:
             if overruns == 0:
                 failures.append("audio: mixer never observed a full-client overrun")
 
-        s.serial.send_slow("run /bin/audiocontrol silence")
-        out = s.serial.read_until(b"AUDIOCONTROL-SILENCE-OK", 30)
+        # FLUSH_SILENCE waits (in guest PIT time) for the queued DMA audio to
+        # drain, up to 3 s.  Under a heavily loaded TCG host that guest wait
+        # can span far more than 30 s of wall time, so do not turn scheduling
+        # dilation into a false audio failure.
+        s.serial.send_slow("run /bin/audiocontrol silence", delay=0.2)
+        out = s.serial.read_until(b"AUDIOCONTROL-SILENCE-OK", 120)
         transcript.append(out)
         if b"AUDIOCONTROL-SILENCE-OK" not in out:
-            failures.append("audio: silence flush failed")
+            if b"AUDIOCONTROL-SILENCE-FAIL" in out:
+                failures.append(f"audio: silence flush failed: {out[-160:]!r}")
+            else:
+                failures.append("audio: silence flush did not complete in 120 s")
 
         try:
             s.qmp.screendump(SHOT)

@@ -122,6 +122,13 @@ class Serial:
     def send(self, text: str):
         self.sock.sendall(text.encode() + b"\n")
 
+    def send_slow(self, text: str, delay: float = 0.05):
+        """Feed a command without overrunning the guest UART RX queue."""
+        for ch in text:
+            self.sock.sendall(ch.encode())
+            time.sleep(delay)
+        self.sock.sendall(b"\n")
+
 
 class QMP:
     def __init__(self, sock):
@@ -693,8 +700,12 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
             transcript.append(out)
             return out
 
-        def run(cmd: str, marker: bytes, timeout: float = 180.0) -> bytes:
-            s.serial.send(cmd)
+        def run(cmd: str, marker: bytes, timeout: float = 180.0,
+                slow: bool = False) -> bytes:
+            if slow:
+                s.serial.send_slow(cmd)
+            else:
+                s.serial.send(cmd)
             out = s.serial.read_until(marker, timeout)
             out += s.serial.read_until(b"exited (", 30)
             out += s.serial.read_until(b")\n", 5)
@@ -840,14 +851,33 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
             m = re.search(rb"spawn: pid (\d+)", out)
             return m.group(1).decode() if m else None
 
+        def mixer_clients() -> int | None:
+            out = run("run /bin/audiocontrol info", b"AUDIOCONTROL-INFO", 60,
+                      slow=True)
+            m = re.search(rb"clients=(\d+)", out)
+            return int(m.group(1)) if m else None
+
         def stop_tone(pid: str | None):
             if not pid:
                 return
-            s.serial.send(f"kill {pid}")
+            s.serial.send_slow(f"kill {pid}")
             out = s.serial.read_until(PROMPT, 30)
             transcript.append(out)
+            # kill(2) only queues the signal: the native client keeps its
+            # exclusive mixer slot until it is scheduled and tears down.  The
+            # Pulse server must open pcmC0D0p for the next paplay, so wait for
+            # the slot to disappear instead of racing it (a busy device used
+            # to surface as a generic ENOMEM through the native open path).
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                n = mixer_clients()
+                if n == 0:
+                    return
+                time.sleep(0.25)
+            failures.append(
+                "pulse: killed native tone client did not release the mixer")
 
-        pid = spawn_tone(20000)
+        pid = spawn_tone(60000)
         out = run("linux-dyn /disk/bin/pulse-probe record 700 1200",
                   b"PULSE-RECORD-OK", 180)
         for marker in (b"PULSE-RECORD-STATS", b"PULSE-RECORD-OK frames=57600 hz=700"):
@@ -858,7 +888,7 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         stop_tone(pid)
 
         # A fresh tone covers the second (in-tree libpulse) Linux-ABI startup.
-        pid = spawn_tone(20000)
+        pid = spawn_tone(60000)
         out = run("linux-dyn /disk/bin/ferrum-pulse-probe record 700 1200",
                   b"FERRUM-PULSE-RECORD-OK", 180)
         for marker in (b"FERRUM-PULSE-RECORD-STATS",
@@ -873,7 +903,8 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
         out = run_prompt("linux /disk/bin/pulse-monitor "
                          "/disk/pulse-monitor.raw /disk/audio/mon-700.wav "
                          "/disk/audio/mon-500.wav /disk/audio/mon-400.wav", 300)
-        for marker in (b"MONITOR-START", b"MONITOR-PHASE-1", b"MONITOR-CHILD-OK paplay-1",
+        for marker in (b"MONITOR-START", b"MONITOR-RECORD-READY",
+                       b"MONITOR-PHASE-1", b"MONITOR-CHILD-OK paplay-1",
                        b"MONITOR-PHASE-SOURCE-OUTPUTS", b"MONITOR-CHILD-OK pactl-source-outputs",
                        b"MONITOR-PHASE-2", b"MONITOR-CHILD-OK pactl-volume-25",
                        b"MONITOR-PHASE-3", b"MONITOR-CHILD-OK pactl-mute", b"MONITOR-OK"):
@@ -885,6 +916,17 @@ def run_boot(disk: str, transcript: list[bytes], mode: str = "bios",
             failures.append("pulse: pactl list source-outputs did not name the monitor")
         if b"pulse-monitor-rec" not in out:
             failures.append("pulse: pactl list source-outputs did not name parecord client")
+
+        # Native playback exclusivity: while a /dev/audio mixer client owns
+        # the sink, the server's pcmC0D0p open must fail EBUSY.  The native
+        # open path must surface that errno (-16), not the old generic ENOMEM
+        # (-2) that hid the real cause of a failed paplay stream.
+        pid = spawn_tone(60000)
+        out = run("linux /disk/bin/pulse-cli /disk/bin/paplay "
+                  "/disk/audio/mon-700.wav", b"Stream error", 180)
+        if b"PULSE-ALSA-OPEN-FAIL ret=-16" not in out:
+            failures.append("pulse: busy playback did not report EBUSY (-16)")
+        stop_tone(pid)
 
         out = run("linux-dyn /disk/bin/pulse-probe abrupt", b"PULSE-ABRUPT-OK")
         if b"PULSE-ABRUPT-OK" not in out:
@@ -1011,6 +1053,7 @@ def main() -> int:
     print("  PASS source volume 25% and mute affect recorded samples")
     print("  PASS real libpulse and in-tree libpulse monitor recording (700 Hz)")
     print("  PASS multiple simultaneous clients (parecord, paplay, pactl)")
+    print("  PASS busy playback -> EBUSY (-16), next stream still works")
     print("  PASS abrupt client EOF reaped, server remains healthy")
     if os.path.exists(WAV_UEFI):
         print("  PASS UEFI boot: server + real libpulse 1 kHz playback (WAV)")

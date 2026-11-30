@@ -14,6 +14,7 @@
  * Prints MONITOR-* markers; returns 0 only when every child exited 0.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,85 @@ static int wait_ok(pid_t p, const char *what)
     }
     printf("MONITOR-CHILD-OK %s\n", what);
     return 1;
+}
+
+/* Poll the server's source-output list until parecord's stream is visible.
+ * A fixed sleep is not enough when the host is loaded: the Linux-ABI client
+ * can take tens of seconds to reach CREATE_RECORD, and playing before that
+ * loses the first tone phase (the recorder then produces no samples at all).
+ * This also exercises GET_SOURCE_OUTPUT_INFO_LIST with a live record stream. */
+static int wait_record_ready(pid_t rec)
+{
+    char buf[8192];
+    for (int attempt = 0; attempt < 240; attempt++) {
+        int pipefd[2];
+        if (pipe(pipefd) < 0)
+            return 0;
+        pid_t p = fork();
+        if (p == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], 1);
+            close(pipefd[1]);
+            int nullfd = open("/dev/null", O_RDONLY);
+            if (nullfd >= 0) {
+                dup2(nullfd, 0);
+                close(nullfd);
+            }
+            char *argv[] = {"/bin/pactl", "list", "source-outputs", "short",
+                            NULL};
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        if (p < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return 0;
+        }
+        close(pipefd[1]);
+        ssize_t got = 0;
+        char discard[256];
+        for (;;) {
+            char *dst;
+            size_t room;
+            if (got < (ssize_t)sizeof(buf) - 1) {
+                dst = buf + got;
+                room = sizeof(buf) - 1 - (size_t)got;
+            } else {
+                dst = discard;
+                room = sizeof(discard);
+            }
+            ssize_t n = read(pipefd[0], dst, room);
+            if (n <= 0)
+                break;
+            if (dst == buf)
+                got += n;
+        }
+        close(pipefd[0]);
+        buf[got] = 0;
+        int st = 0;
+        waitpid(p, &st, 0);
+        /* `pactl list source-outputs short` prints one line per record stream
+         * as "<index> <module> <client> <resample method> <sample spec>"; the
+         * stream's media/client name is not in the short form.  A non-empty
+         * list therefore means parecord's record stream exists. */
+        if (strstr(buf, "protocol-native.c")) {
+            printf("MONITOR-RECORD-READY attempt=%d\n", attempt);
+            return 1;
+        }
+        if (rec > 0) {
+            int r = waitpid(rec, &st, WNOHANG);
+            if (r == rec) {
+                printf("MONITOR-FAIL parecord exited before record-ready status=%d\n",
+                       st);
+                return 0;
+            }
+        }
+        if (attempt % 10 == 0)
+            printf("MONITOR-WAIT-RECORD attempt=%d\n", attempt);
+        usleep(500 * 1000);
+    }
+    printf("MONITOR-FAIL record-ready timeout\n");
+    return 0;
 }
 
 static int wait_stop(pid_t p, int ms)
@@ -93,7 +173,12 @@ int main(int argc, char **argv)
         printf("MONITOR-FAIL parecord fork\n");
         return 1;
     }
-    usleep(12000 * 1000);
+    if (!wait_record_ready(rec)) {
+        kill(rec, SIGTERM);
+        int st = 0;
+        waitpid(rec, &st, 0);
+        return 1;
+    }
 
     char *p1[] = {"/bin/paplay", argv[2], NULL};
     printf("MONITOR-PHASE-1 freq=700 volume=100\n");

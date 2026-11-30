@@ -368,7 +368,7 @@ def run_audio_boot(disk: str, transcript: list[bytes]) -> list[str]:
         # Monitor capture: a native software-mixer client plays 1 kHz while the
         # real libasound capture path reads pcmC0D0c.  Capture must not steal
         # playback ownership from the mixer.
-        s.serial.send("spawn /bin/audiotone 1000 8000 2 48000 12000 100 100 0 0")
+        s.serial.send("spawn /bin/audiotone 1000 20000 2 48000 12000 100 100 0 0")
         cap_start = s.serial.read_until(b"AUDIOTONE-CLIENT", 60)
         cap_start += s.serial.read_until(b"\n", 5)
         transcript.append(cap_start)
