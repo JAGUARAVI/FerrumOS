@@ -655,7 +655,8 @@ test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 
 # Focused syscall-next gate: openat2 restrictions, mseal, membarrier,
 # fsopen/fsconfig/fsmount/move_mount, file_*attr, listns, fchroot,
-# open_tree_attr and the ENOSYS classification on BIOS and UEFI.
+# open_tree_attr, the fanotify notification-class probe and the ENOSYS
+# classification on BIOS and UEFI.
 test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== syscall-next semantics gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/syscall_matrix.py --check

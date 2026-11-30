@@ -1088,8 +1088,8 @@ Current summary (386 table entries):
 | Metric | Count |
 | --- | --- |
 | Named x86_64 numbers in the table | 386 |
-| Numbers with a live dispatch arm | 357 |
-| Numbers whose dispatch is `ENOSYS` | 29 |
+| Numbers with a live dispatch arm | 359 |
+| Numbers whose dispatch is `ENOSYS` | 27 |
 | Numbers referenced directly by a probe | 286 |
 | Calls in the 100-call required-headless checklist | 100 |
 
@@ -1101,21 +1101,19 @@ validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`fr
 return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
-The 29 numbers whose dispatch is `ENOSYS`, grouped:
+The 27 numbers whose dispatch is `ENOSYS`, grouped:
 
 | Group | Numbers |
 | --- | --- |
-| Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `uretprobe`, `set_thread_area`, `get_thread_area` |
+| Removed / `sys_ni_syscall` | `uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`, `putpmsg`, `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old`, `set_thread_area`, `get_thread_area` |
 | Module loader (`CONFIG_MODULES=n`) | `create_module`, `init_module`, `delete_module`, `get_kernel_syms`, `query_module`, `finit_module` |
 | Swap (`CONFIG_SWAP=n`) | `swapon`, `swapoff` |
 | kexec (`CONFIG_KEXEC=n`) | `kexec_load`, `kexec_file_load` |
-| fanotify (`CONFIG_FANOTIFY=n`) | `fanotify_init`, `fanotify_mark` |
-| uprobes (`CONFIG_UPROBES=n`) | `uprobe` |
+| uprobes (`CONFIG_UPROBES=n`) | `uprobe`, `uretprobe` |
 
 Every one of these is exercised by `tests/linux/enosys_probe.c`, which asserts `ENOSYS` and not
-`EINVAL`/success. Five of them (`lookup_dcookie`, `epoll_ctl_old`/`epoll_wait_old`,
-`fanotify_init`/`fanotify_mark`) have an explicit dispatch arm that returns `ENOSYS`; the other 24
-fall through the default. The six NUMA calls, the four mount-handle calls and the former
+`EINVAL`/success. Three of them (`lookup_dcookie`, `epoll_ctl_old`/`epoll_wait_old`) have an
+explicit dispatch arm that returns `ENOSYS`; the other 24 fall through the default. The six NUMA calls, the four mount-handle calls and the former
 filesystem-context/new-syscall block are now live: the NUMA family is a single-node
 implementation (`set_mempolicy` stores a per-address-space mode, `get_mempolicy` returns it, node
 masks naming anything but node 0 are `EINVAL`, `move_pages` fills per-page
@@ -1176,16 +1174,119 @@ The Linux 6.x/7.x syscalls added in this milestone are not stubs. Their exact bo
   `CAP_SYS_CHROOT`, and sets the same lexical per-process root as `chroot` without re-resolving
   the pathname. It still shares `chroot`'s absolute-symlink escape and rename limitations.
 * **`membarrier`/`mseal` are not classified gaps any more.** The remaining no-op block is the
-  29 entries above (removed/config-out only).
+  27 entries above (removed/config-out only).
 
-Evidence: `make test-syscall-next` on 2026-11-29 ran
+### 12.2 fanotify notification-class contract (2026-11-29)
+
+`fanotify_init`/`fanotify_mark` (300/301) are live for Linux's **notification class**, not as a
+stub that returns success:
+
+* `fanotify_init` accepts `FAN_CLASS_NOTIF` with `FAN_CLOEXEC`/`FAN_NONBLOCK`/`FAN_REPORT_TID`.
+  `event_f_flags` accepts any access mode plus
+  `O_APPEND`/`O_CLOEXEC`/`O_LARGEFILE`/`O_NOATIME`/`O_NONBLOCK`/`O_SYNC`/`O_DSYNC`; the
+  open-only `O_DIRECT`/`O_DIRECTORY`/`O_NOFOLLOW`/`O_CREAT` are `EINVAL` (verified against
+  Linux 7.0). Groups are a fixed table of 32; a 33rd returns `ENOSPC`.
+* `fanotify_mark` supports inode marks (default) and `FAN_MARK_MOUNT` scope, `ADD`/`REMOVE`/
+  `FLUSH`, `DONT_FOLLOW`/`ONLYDIR`, and `FAN_MARK_IGNORED_MASK`/`IGNORED_SURV_MODIFY`. Mount
+  marks require `CAP_SYS_ADMIN`. Marks are a fixed table of 256. Normal and ignored mask
+  bits are independent on one mark (an ignore mask can be added to an existing mark, and either
+  set removed separately); removing a missing mark is `ENOENT`. `FAN_MARK_FLUSH` accepts the
+  same mask/pathname arguments as Linux, where both are documented as ignored. Inode marks
+  store the VFS node generation, so a recycled node slot cannot retarget a stale mark; the
+  mark table slot itself is reclaimed by `REMOVE`, `FLUSH` or group close; a mark whose inode
+  was unlinked can no longer match a recycled slot and is reclaimed by `FLUSH`/group close.
+  Mount marks are keyed by the live mount id (no mount generation exists), so an unmount
+  followed by id reuse is not revoked automatically.
+* Delivered events are `FAN_ACCESS`, `FAN_MODIFY`, `FAN_OPEN`, `FAN_CLOSE_WRITE` and
+  `FAN_CLOSE_NOWRITE`. A directory event additionally needs `FAN_ONDIR`; an inode mark on a
+  directory sees events for its immediate children only with `FAN_EVENT_ON_CHILD`. While queued,
+  events for the same object and pid merge into one record whose mask is the union, as Linux's
+  `fanotify_merge` does. A non-`SURV_MODIFY` ignore mask is cleared by the next `FAN_MODIFY`
+  event on the object; `FAN_MARK_IGNORED_SURV_MODIFY` keeps it. The per-group ring holds 128
+  events; when it fills, the next read yields one `FAN_Q_OVERFLOW` record with `fd = FAN_NOFD`.
+* `read(2)` returns `struct fanotify_event_metadata` records (`event_len` 24, `vers` 3,
+  `metadata_len` 24, `mask`, `fd`, `pid`). The event descriptor is installed in the reading
+  task and names the watched object; the reported pid is the triggering tgid (`tid` with
+  `FAN_REPORT_TID`). A blocking read sleeps and returns `EINTR` on a signal; `FAN_NONBLOCK`
+  returns `EAGAIN`. `poll(2)` reports `POLLIN` while events or an overflow are pending. Event
+  descriptors never generate further fanotify events for their own open/read/write/close, so a
+  listener cannot loop on itself.
+* **Permission boundary.** `FAN_CLASS_CONTENT`/`FAN_CLASS_PRE_CONTENT` return `EOPNOTSUPP`
+  (after the Linux `CAP_SYS_ADMIN` `EPERM` check) and `*_PERM` mask bits return `EINVAL`.
+  FerrumOS does not deliver permission events and has no allow/deny response path; accepting a
+  content group would let a listener believe it gates file access while every access proceeded.
+  That fake gate is deliberately absent.
+* **Report-mode boundary.** `FAN_REPORT_FID`/`DIR_FID`/`NAME`/`TARGET_FID`/`PIDFD`/`MNT` and
+  `FAN_REPORT_FD_ERROR` return `EOPNOTSUPP`: no FerrumOS filesystem implements exportfs file
+  handles, and there is no pidfd-per-event or mount-id record. `FAN_UNLIMITED_QUEUE`/
+  `FAN_UNLIMITED_MARKS`/`FAN_ENABLE_AUDIT` are also `EOPNOTSUPP` (fixed tables, no audit
+  backend). `FAN_MARK_FILESYSTEM` is `EOPNOTSUPP`; mount marks are the whole-subtree scope.
+  `FAN_MARK_EVICTABLE`/`FAN_MARK_IGNORE`/`FAN_MARK_IGNORE_SURV` are also `EOPNOTSUPP`
+  (the old per-bit ignore mask above is the supported form).
+  Other valid event bits (`FAN_CREATE`, `FAN_DELETE`, `FAN_MOVED_*`, `FAN_ATTRIB`,
+  `FAN_OPEN_EXEC`, `FAN_RENAME`, `FAN_FS_ERROR`) are `EOPNOTSUPP` at mark time rather than
+  accepted and silently dropped.
+* **Observation boundary.** Events are generated by user file operations (`open`, `read`,
+  `write`, the last close of a description) from both the Linux and native ABIs on regular
+  files and directories, so a Linux monitoring daemon also sees native shell file traffic.
+  Kernel-internal VFS reads (ELF loading, page-cache fill, `/proc` generation), synthetic
+  `/proc`, `/sys` and `/dev` opens, and `O_PATH` opens are not reported;
+  truncate/ftruncate/fallocate/chmod changes are not reported because only the read/write class
+  is observed. This is a bounded M1 limitation, not Linux parity.
+
+Evidence: `tests/linux/fanotify_probe.c` (real file and mount marks, child/ignore marks, poll,
+merge-defeating overflow (distinct objects), event descriptors and every refusal above) is injected and run by
+`tests/linux/syscall_next_test.py` on BIOS and UEFI through `make test-syscall-next`.
+
+### 12.3 Why the remaining config-out calls stay `ENOSYS`
+
+The 27 numbers above are not stubs waiting for an ABI handler; each group is missing a kernel
+facility, and returning success would claim a capability the kernel cannot honour.
+
+* **Swap (`swapon`, `swapoff`, `CONFIG_SWAP=n`).**  A sound swap needs a PTE encoding for a
+  non-present swap slot, a reverse map from a physical frame to every mapping, and a swap-area
+  allocator plus paging I/O in the fault path. `map_user_page_ex` writes only
+  `PRESENT|USER|WRITE|NX|SHARED`; the fault path has no swap tag, `frame.rs` tracks refs/owner
+  but cannot enumerate PTEs, and no swap header/slot/extent code exists. `swapon` that only
+  parsed a header would activate nothing, so both calls keep the Linux `CONFIG_SWAP=n` answer.
+  `docs/MEMORY.md` ("Why swap stays ENOSYS") is the authoritative expansion.
+* **Module loader (`create_module`, `init_module`, `finit_module`, `delete_module`,
+  `query_module`, `get_kernel_syms`, `CONFIG_MODULES=n`).**  The kernel is one statically
+  linked ET_EXEC (`kernel/linker.ld`, thin LTO, no build id) with no `EXPORT_SYMBOL`/kallsyms
+  table, no relocatable-ELF loader or symbol resolver, no module address-space region and no
+  module reference/unload state. A syscall that accepted an image without a loader would claim
+  code was loaded and running. `docs/ROADMAP.md` keeps modules as a toolchain project.
+* **kexec (`kexec_load`, `kexec_file_load`, `CONFIG_KEXEC=n`).**  There is no purgatory,
+  relocation loader, image-authentication parser, AP/device quiesce or firmware handover entry;
+  the kernel owns the identity map and the fixed 16 MiB load address. `reboot(2)` already
+  returns `ENOSYS` for `LINUX_REBOOT_CMD_KEXEC`/`SW_SUSPEND` for the same reason.
+* **Uprobes (`uprobe`, `uretprobe`, `CONFIG_UPROBES=n`).**  A ring-3 `#BP` in
+  `kernel/src/idt.rs` has no uprobe dispatch and falls through to `kill_current(0x80|3)`; it is
+  not delivered as `SIGTRAP`. There is no per-address-space uprobe registry, no int3 patching
+  of user text, no single-step/`TF` handling, no return trampoline and no out-of-line
+  instruction emulator. There is no tracing consumer in the image that could exercise it.
+* **Removed and `sys_ni_syscall` numbers (`uselib`, `nfsservctl`, `getpmsg`/`putpmsg`,
+  `afs_syscall`, `tuxcall`, `security`, `vserver`, `set_thread_area`/`get_thread_area`,
+  `epoll_ctl_old`/`epoll_wait_old`, and `_sysctl`/`sysfs` on a modern config).**  x86_64 Linux
+  itself answers `ENOSYS` here (`sys_ni_syscall`, the removed sysctl, or
+  `CONFIG_SYSFS_SYSCALL=n`); `lookup_dcookie` models `CONFIG_PROFILING=n`. Returning `EINVAL`
+  or success would diverge from the kernel this ABI targets.
+
+Evidence: `make test-syscall-next` on 2026-11-30 ran
 `tests/linux/syscall_next_test.py --mode both` with `QEMU_SLOTS=1`,
-`TEST_TMPDIR=/tmp/opencode/syscall-next` and `TMPDIR=/tmp/opencode/syscall-next`.
-Both BIOS and UEFI printed `SYSCALL-NEXT-OK`, `ENOSYS-OK` and
-`SYSCALL-NEXT-GATE-PASS`; `tests/linux/procsys_gate.py` also passed both
-firmware modes with the updated ENOSYS probe. The focused gate injects a
-64 MiB scratch FFS2 volume and discovers its device name (`ata0s`/`ata1s` on
-the PIIX path, `ahci1` on q35) instead of hardcoding one.
+`TEST_TMPDIR=/dev/shm/ferrum-scnext` and `TMPDIR=/tmp/opencode/syscall-config`.
+Both BIOS and UEFI printed `SYSCALL-NEXT-OK`, `FANOTIFY-OK events=15`,
+`ENOSYS-OK` and `SYSCALL-NEXT-GATE-PASS`. The 2026-11-29 procsys gate also
+passed both firmware modes with the updated ENOSYS probe. The focused gate
+injects the three probes and a 64 MiB scratch FFS2 volume and discovers its
+device name (`ata0s`/`ata1s` on the PIIX path, `ahci1` on q35) instead of
+hardcoding one. On the same 2026-11-30 images, `make test-bios` and
+`make test-uefi` each passed 36/36 and `make verify` passed 21/21. A broader
+`make test-linux` run passed the matrix check, `ENOSYS-OK` and `FILEABI-OK`,
+then stopped at a pre-existing proc-probe assertion unrelated to fanotify:
+`tests/linux/proc_probe.c` expects `access("/proc/self/status", W_OK)` to be
+`EACCES`, while `kernel/src/procfs.rs` deliberately bypasses the DAC check for
+root and the probe runs as root.
 
 Runtime evidence for that classification (2026-11-28): `strace -f` over the pinned Firefox 160.0.1
 bundle (headless `about:blank`), Node 22.14 (`worker_threads`, `os.cpus()`, file I/O), CPython 3.12
@@ -1261,7 +1362,7 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    worker offload. AF_UNIX has no `SCM_PIDFD` or credential namespace mapping.
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
    255 B and values at 2048 B; FAT32/memfs have no xattr backend. No quotas, file
-   handles/exportfs, fanotify or dnotify; `O_PATH` is bounded as described in §4, and
+   handles/exportfs or dnotify; fanotify is notification-class only (§12.2), and
    `O_TMPFILE`/`O_DIRECT` are not supported. `statx` has no btime/mount-id/DIO-alignment
    attributes. `truncate`/`creat` and `mknod` exist, but `mknod`
    only creates regular files (no device/FIFO/socket inodes).
@@ -1277,7 +1378,7 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    securebits, ambient capabilities and login/su/passwd with shadow/Argon2id are
    implemented; the serial console still starts as an unauthenticated root shell. Keyrings
    are a subset. See `SECURITY.md`.
-10. **ABI surface.** The 24 no-arm `ENOSYS` numbers above exclude the five explicit `ENOSYS`
+10. **ABI surface.** The 24 no-arm `ENOSYS` numbers above exclude the three explicit `ENOSYS`
     arms and subcommand-level `ENOSYS`/`EOPNOTSUPP` gaps; the matrix is a dispatch contract, not
     semantic completeness. The 14 classified error arms and the narrow contracts are in §12;
     `ioctl` is a driver-specific subset (console, PTY, evdev, DRM/KMS, audio), not a generic

@@ -1130,6 +1130,9 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
                 return EFAULT;
             }
             (*open).offset = off + n as u64;
+            if n > 0 && !(*open).fanotify_event {
+                crate::fanotify::notify_access(node);
+            }
             n as i64
         }
         Err(_) => EINVAL,
@@ -1172,6 +1175,9 @@ unsafe fn file_write(
         done += chunk;
     }
     (*open).offset = off;
+    if done > 0 && !(*open).fanotify_event {
+        crate::fanotify::notify_modify(node);
+    }
     done as i64
 }
 
@@ -1775,7 +1781,10 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         0
     };
     match sched::fdtable::alloc(table, open, cloexec, sched::fdtable::FD_MIN_ALLOC) {
-        Ok(fd) => fd as i64,
+        Ok(fd) => {
+            crate::fanotify::notify_open(idx);
+            fd as i64
+        }
         Err(e) => {
             sched::fdtable::open_put(open);
             fd_err(e)

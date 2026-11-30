@@ -130,7 +130,11 @@ pub struct OpenFile {
     pub gen: u32,
     pub refs: AtomicU32,
     pub kind: u8,
-    pub _pad0: u8,
+    /// True for the per-event descriptors a fanotify group hands out.  Such a
+    /// descriptor names the watched object, but its own read/write/close must
+    /// not generate further fanotify events or a listener would loop on
+    /// itself (the same exclusion Linux's internal event-file open has).
+    pub fanotify_event: bool,
     /// Kernel object id (pipe/eventfd/timerfd/epoll/socket/...) as `u16`.
     /// It was `u8`, which made 256 a hard ceiling shared by every object
     /// table at once; see docs/LINUX_ABI.md "Object ids are u16".
@@ -270,7 +274,7 @@ pub unsafe fn open_new_result(
             gen: next_generation(),
             refs: AtomicU32::new(1),
             kind,
-            _pad0: 0,
+            fanotify_event: false,
             pipe: pipe_id,
             node,
             node_gen: if kind == pipe::FD_FILE {
@@ -320,6 +324,7 @@ pub unsafe fn release_kind(kind: u8, id: u16) {
         pipe::FD_PTY_SLAVE => crate::pty::release(id, false),
         net::FD_SOCKET => net::socket_close(id),
         pipe::FD_INOTIFY => crate::inotify::release(id),
+        crate::fanotify::FD_FANOTIFY => crate::fanotify::release(id),
         // The pidfd table still indexes with a u8 at exactly 256 slots.
         pipe::FD_PIDFD => crate::pidfd::release(id as u8),
         pipe::FD_SIGNALFD => crate::linux::signalfd_release(id),
@@ -356,6 +361,12 @@ pub unsafe fn open_put(open: *mut OpenFile) {
         (*open).magic = 0;
         crate::locks::release_open(open as usize as u64);
         if kind == pipe::FD_FILE {
+            // fanotify close events are tied to the last close of the open
+            // file description, before `release_ref` can recycle the node.
+            // An event descriptor's own close is not re-observed.
+            if !(*open).fanotify_event {
+                crate::fanotify::notify_close(node, (*open).node_gen, (*open).flags);
+            }
             crate::vfs::release_ref(node);
         }
         crate::devfs::release_desc(kind, id, desc_offset);

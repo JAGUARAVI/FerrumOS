@@ -38,6 +38,7 @@ mod evdev;
 mod exfat;
 mod ext4;
 mod fat32;
+mod fanotify;
 mod ffs2;
 mod ffs2_rw;
 mod font;

@@ -24,7 +24,8 @@
  *         fsmount of a real block filesystem are covered by
  *         tests/linux/syscall_next_probe.c.
  *   fanotify_init/fanotify_mark
- *       - CONFIG_FANOTIFY=n model: no fanotify group or mark table.
+ *       - now live: notification-class groups, inode/mount marks and the
+ *         event queue are covered by tests/linux/fanotify_probe.c.
  *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
  *       - calls with a live arm that classifies the absent facility
  *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
@@ -76,8 +77,6 @@
 #define SYS_epoll_wait_old 215
 #define SYS_vserver 236
 #define SYS_kexec_load 246
-#define SYS_fanotify_init 300
-#define SYS_fanotify_mark 301
 #define SYS_finit_module 313
 #define SYS_kexec_file_load 320
 #define SYS_uretprobe 335
@@ -147,8 +146,6 @@ int main(void) {
     expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
     expect_enosys("lookup_dcookie", SYS_lookup_dcookie, 0, 0, 0, 0, 0, 0);
     expect_enosys("uretprobe", SYS_uretprobe, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fanotify_init", SYS_fanotify_init, 0, 0, 0, 0, 0, 0);
-    expect_enosys("fanotify_mark", SYS_fanotify_mark, -1, 0, 0, 0, 0, 0);
 
     /* Calls with a live arm that classifies an absent facility.  These are
        not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would

@@ -2242,6 +2242,7 @@ pub unsafe fn ipc_diag_dump_fds(t: *mut sched::Task) {
             crate::pipe::FD_PTY_SLAVE => "pty-s",
             crate::pipe::FD_DEV => "dev",
             crate::pipe::FD_INOTIFY => "inotify",
+            crate::fanotify::FD_FANOTIFY => "fanotify",
             crate::pipe::FD_PIDFD => "pidfd",
             crate::pipe::FD_SIGNALFD => "signalfd",
             crate::pipe::FD_DMABUF => "dmabuf",
@@ -3867,6 +3868,9 @@ unsafe fn file_write_at(open: *mut fdtable::OpenFile, data: &[u8]) -> i64 {
         Ok(()) => {
             let end = off.saturating_add(data.len() as u64);
             (*open).offset = end;
+            if !data.is_empty() && !(*open).fanotify_event {
+                crate::fanotify::notify_modify(node);
+            }
             data.len() as i64
         }
         Err(e) => crate::mount::errno(e),
@@ -4464,6 +4468,10 @@ unsafe fn read_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_INOTIFY => {
                 let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
                 read_inotify((*open).pipe, pml4, ptr, len, nb)
+            }
+            crate::fanotify::FD_FANOTIFY => {
+                let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
+                read_fanotify((*open).pipe, pml4, ptr, len, nb)
             }
             FD_EVENTFD => {
                 if len < 8 {
@@ -7774,7 +7782,12 @@ unsafe fn do_open_node(pml4: u64, idx: u32, flags: u64, mode: u64) -> i64 {
         0
     };
     match fdtable::alloc(table, open, fd_flags, fdtable::FD_MIN_ALLOC) {
-        Ok(fd) => fd as i64,
+        Ok(fd) => {
+            if flags & O_PATH == 0 {
+                crate::fanotify::notify_open(idx);
+            }
+            fd as i64
+        }
         Err(e) => {
             fdtable::open_put(open);
             fd_err(e)
@@ -8423,6 +8436,154 @@ fn read_inotify(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64
     }
 }
 
+fn read_fanotify(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+    if len < 24 {
+        return EINVAL as i64;
+    }
+    let cap = len.min(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = crate::fanotify::read(id, &mut buf[..cap]);
+        if n > 0 {
+            if unsafe { write_user(pml4, ptr, &buf[..n as usize]) }.is_err() {
+                return EFAULT as i64;
+            }
+            return n;
+        }
+        if n < 0 {
+            return n;
+        }
+        if nonblock {
+            return EAGAIN as i64;
+        }
+        if signal_pending() {
+            return EINTR as i64;
+        }
+        sched::sleep_ms(2);
+    }
+}
+
+/// `fanotify_init(2)`: validate the init and event-descriptor flags, then
+/// create a notification group.  Permission classes and the FID/name report
+/// modes are refused by `crate::fanotify::init`; the wrapper only validates
+/// the `open(2)`-style `event_f_flags` here.
+fn sys_fanotify_init(r: &LinuxRegs) -> i64 {
+    const O_APPEND_F: u32 = 0o2000;
+    const O_DSYNC_F: u32 = 0o10000;
+    const O_LARGEFILE_F: u32 = 0o100000;
+    const O_NOATIME_F: u32 = 0o1000000;
+    const O_CLOEXEC_F: u32 = 0o2000000;
+    const O_NONBLOCK_F: u32 = 0o4000;
+    const O_SYNC_F: u32 = 0o4010000;
+    // Linux's fanotify_init accepts the access mode (all three values), the
+    // status bits below and O_CLOEXEC; O_DIRECT/O_DIRECTORY/O_NOFOLLOW are
+    // open-only flags and are EINVAL here too (checked against Linux 7.0).
+    const ALLOWED: u32 = 0o3
+        | O_APPEND_F
+        | O_DSYNC_F
+        | O_LARGEFILE_F
+        | O_NOATIME_F
+        | O_CLOEXEC_F
+        | O_NONBLOCK_F
+        | O_SYNC_F;
+    let flags = r.rdi as u32;
+    let event_flags = r.rsi as u32;
+    if event_flags & !ALLOWED != 0 {
+        return EINVAL as i64;
+    }
+    if event_flags & 0o3 == 3 {
+        return EINVAL as i64;
+    }
+    let can_admin = unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) };
+    let id = match crate::fanotify::init(
+        flags,
+        can_admin,
+        event_flags & (0o3 | O_APPEND_F | O_NONBLOCK_F),
+        event_flags & O_CLOEXEC_F != 0,
+    ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let status = if flags & crate::fanotify::FAN_NONBLOCK != 0 {
+        fdtable::O_NONBLOCK
+    } else {
+        0
+    };
+    unsafe {
+        install_kind(
+            crate::fanotify::FD_FANOTIFY,
+            id,
+            0,
+            status,
+            flags & crate::fanotify::FAN_CLOEXEC != 0,
+        )
+    }
+}
+
+/// `fanotify_mark(2)`.  FLUSH forms carry no pathname; every other form
+/// resolves the path relative to `dirfd` (with DONT_FOLLOW honored) and hands
+/// the live VFS node to the bounded mark table.
+fn sys_fanotify_mark(r: &LinuxRegs) -> i64 {
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    if kind != crate::fanotify::FD_FANOTIFY {
+        unsafe { fdtable::open_put(open) };
+        return EINVAL as i64;
+    }
+    let flags = r.rsi as u32;
+    let mask = r.rdx as u32;
+    let dirfd = r.r10 as i32;
+    let path_ptr = r.r8;
+    let can_admin = unsafe { cap_effective(sched::current(), caps::CAP_SYS_ADMIN) };
+    if flags & crate::fanotify::FAN_MARK_FLUSH != 0 {
+        let ret = crate::fanotify::mark(id, flags, mask, 0, false, 0, can_admin);
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    if path_ptr == 0 {
+        unsafe { fdtable::open_put(open) };
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let ret = unsafe {
+        match read_at_path(pml4, dirfd, path_ptr, &mut raw) {
+            Ok(n) => match str_of(&raw, n) {
+                Ok(path) => {
+                    let found = if flags & crate::fanotify::FAN_MARK_DONT_FOLLOW != 0 {
+                        crate::vfs::lookup_nofollow_result(path)
+                    } else {
+                        crate::vfs::lookup_result(path)
+                    };
+                    match found {
+                        Ok(node) => match crate::vfs::node(node) {
+                            Some(info) => crate::fanotify::mark(
+                                id,
+                                flags,
+                                mask,
+                                node,
+                                info.is_dir,
+                                info.mount_id,
+                                can_admin,
+                            ),
+                            None => ENOENT as i64,
+                        },
+                        Err(e) => crate::mount::errno(e),
+                    }
+                }
+                Err(e) => e,
+            },
+            Err(e) => e,
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
 fn inotify_init_common(flags: u32) -> i64 {
     const IN_NONBLOCK: u32 = 0x800;
     const IN_CLOEXEC: u32 = 0x80000;
@@ -8717,6 +8878,9 @@ unsafe fn read_file_open(
     }
     if explicit_offset.is_none() {
         (*open).offset = off + total as u64;
+    }
+    if total > 0 && !(*open).fanotify_event {
+        crate::fanotify::notify_access(node);
     }
     total as i64
 }
@@ -11463,6 +11627,9 @@ unsafe fn open_readiness(open: *mut fdtable::OpenFile) -> Option<(bool, bool, bo
         }
         FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
         crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
+        crate::fanotify::FD_FANOTIFY => {
+            Some((crate::fanotify::pending(id), false, false))
+        }
         crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(pidfd_slot(id)), false, false)),
         crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
         crate::procfs::FD_PROCFS => Some((true, false, false)),
@@ -21381,6 +21548,7 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
             crate::pipe::FD_UNIX => info.mode = 0o140777,
             crate::pipe::FD_PIPE_READ | crate::pipe::FD_PIPE_WRITE => info.mode = 0o010600,
             crate::pipe::FD_INOTIFY => info.mode = 0o010600,
+            crate::fanotify::FD_FANOTIFY => info.mode = 0o010600,
             crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => info.mode = 0o020620,
             crate::pipe::FD_DEV => {
                 let Some(d) = crate::devfs::info(id) else {
@@ -33394,6 +33562,9 @@ unsafe fn write_at_user(
             if off.is_none() {
                 (*open).offset = cur;
             }
+            if total > 0 && !(*open).fanotify_event {
+                crate::fanotify::notify_modify(node);
+            }
             total as i64
         }
         crate::pipe::FD_MEMFD => {
@@ -34657,8 +34828,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         284 => sys_eventfd(regs),
         295 => sys_preadv(regs),
         296 => sys_pwritev(regs),
-        300 => ENOSYS as i64, // built without fanotify
-        301 => ENOSYS as i64, // built without fanotify
+        300 => sys_fanotify_init(regs),
+        301 => sys_fanotify_mark(regs),
         303 => sys_name_to_handle_at(regs),
         304 => sys_open_by_handle_at(regs),
         327 => sys_preadv2(regs),

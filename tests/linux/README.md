@@ -20,7 +20,7 @@ runs, in order:
 3. `python3 tests/linux/ipc_test.py` — AF_UNIX, `SCM_RIGHTS`, memfd,
    `MAP_SHARED`, PTY/termios, `pipe2` and `poll`.
 
-The current matrix reports **379 table entries, 338 live, 41 `ENOSYS`, 277 with
+The current matrix reports **386 table entries, 359 live, 27 `ENOSYS`, 286 with
 a direct probe reference, 100 required-headless calls**. The matrix is a
 contract check, not a claim of Linux completeness.
 
@@ -35,14 +35,17 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `seccomp_probe`, `sec_probe`, `timer_probe`, `admin_probe`, `proc_probe`,
 `sysfs_probe`, `abi_gap_probe`, `ns_probe`, `data_movement_probe`,
 `fileabi_probe`, `io_uring_probe`, `procabi_probe`, `procsys_gate`,
-`numa_probe`, `mountapi_probe`, `enosys_probe`, `syscall_next_probe`,
+`numa_probe`, `mountapi_probe`, `fanotify_probe`, `enosys_probe`,
+`syscall_next_probe`,
 `avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
 the focused `make test-procsys` gate, which now runs the NUMA, mount-API and
 ENOSYS probes alongside it.  `syscall_next_probe` is the focused
 `make test-syscall-next` gate (BIOS + UEFI, with a scratch FFS2 volume): it
 covers openat2 resolve restrictions, mseal, membarrier registration,
 fsopen/fsconfig/fsmount/move_mount, file_getattr/file_setattr, listns,
-rseq_slice_yield, fchroot and open_tree_attr.
+rseq_slice_yield, fchroot and open_tree_attr, and it runs `fanotify_probe`
+(notification-class groups, inode/mount/child/ignore marks, the event queue,
+poll and overflow) plus `enosys_probe` in both firmware modes.
 
 Related gates that are not part of `make test-linux`:
 
@@ -72,9 +75,10 @@ checks; `syscall-matrix.tsv` records which probe references which syscall.
 
 ## What is not proven
 
-- The ABI is a bounded subset. The 41 `ENOSYS` entries include BPF, perf,
-  userfaultfd, pkeys, Landlock, fanotify, ptrace and the new mount API; see
-  `docs/ROADMAP.md`.
+- The ABI is a bounded subset. The 27 `ENOSYS` entries include BPF, perf,
+  userfaultfd, pkeys, Landlock, ptrace, the module/swap/kexec groups and
+  uprobes; fanotify is live for the notification class only (no permission
+  events). See `docs/ROADMAP.md` and `docs/LINUX_ABI.md` §12.
 - No X11 or Firefox window is proven. Firefox `firefox-bin --version` runs;
   page/window/NSS-open remain open (see `docs/COMPAT.md`).
 - Tests run under QEMU TCG. They do not validate physical hardware or a
