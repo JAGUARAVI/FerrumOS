@@ -5,7 +5,7 @@
  * because the number is `sys_ni_syscall` in the upstream table or because the
  * feature is compiled out in the configuration this kernel mirrors:
  *
- *   uselib/sysfs/_sysctl/create_module/get_kernel_syms/query_module/
+ *   uselib/_sysctl/create_module/get_kernel_syms/query_module/
  *   nfsservctl/getpmsg/putpmsg/afs_syscall/tuxcall/security/
  *   set_thread_area/get_thread_area/epoll_ctl_old/epoll_wait_old/vserver
  *       - upstream x86_64 has no implementation for these numbers.
@@ -13,33 +13,24 @@
  *       - CONFIG_SWAP=n model: no swap subsystem.
  *   init_module/finit_module/delete_module
  *       - CONFIG_MODULES=n model: no module loader.
- *   kexec_load/kexec_file_load
- *       - CONFIG_KEXEC=n model: no kexec image loader.
- *   lookup_dcookie
- *       - CONFIG_OPROFILE=n model: no dcookie registry.
- *   uretprobe
- *       - CONFIG_UPROBES=n model: no user return probes.
- *   fsopen/fsconfig/fsmount
- *       - now live: bounded fs_context handles, CREATE validation and
- *         fsmount of a real block filesystem are covered by
- *         tests/linux/syscall_next_probe.c.
  *   fanotify_init/fanotify_mark
  *       - CONFIG_FANOTIFY=n model: no fanotify group or mark table.
+ *   uretprobe/uprobe
+ *       - CONFIG_UPROBES=n model: numbers 335/336 are unassigned in the
+ *         6.1-era table this kernel reports; with uprobes enabled Linux only
+ *         accepts them from a kernel-installed trampoline.
  *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
  *       - calls with a live arm that classifies the absent facility
  *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
  *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
- *   mseal
- *       - now live: a real per-VMA seal bit enforced by mprotect/munmap/
- *         mremap/MAP_FIXED/madvise, covered by syscall_next_probe.c.
- *   map_shadow_stack
- *       - EOPNOTSUPP, the same answer Linux gives on a CPU without CET user
- *         shadow stacks.
- *   uprobe
- *       - no uprobes/user return-probe infrastructure (CONFIG_UPROBES=n
- *         model); open_tree_attr, file_getattr/file_setattr, listns,
- *         rseq_slice_yield and fchroot are live and covered by
- *         syscall_next_probe.c.
+ *
+ * Live calls that used to be in this probe are covered elsewhere:
+ *   sysfs(2)             - tests/linux/kexec_probe.c (real fs-type list)
+ *   lookup_dcookie(2)    - tests/linux/kexec_probe.c (bounded registry)
+ *   kexec_load/file_load - tests/linux/kexec_probe.c (real handover)
+ *   mseal                - syscall_next_probe.c (real per-VMA seal)
+ *   map_shadow_stack     - EOPNOTSUPP on a CPU without CET user shadow stacks.
+ *   fsopen/fsconfig/fsmount - syscall_next_probe.c (bounded fs_context).
  *
  * The point is that the kernel must not return EINVAL or silently succeed for
  * these; glibc and runtimes distinguish "this kernel never implements it"
@@ -54,7 +45,6 @@
 #include <unistd.h>
 
 #define SYS_uselib 134
-#define SYS_sysfs 139
 #define SYS__sysctl 156
 #define SYS_swapon 167
 #define SYS_swapoff 168
@@ -71,15 +61,12 @@
 #define SYS_security 185
 #define SYS_set_thread_area 205
 #define SYS_get_thread_area 211
-#define SYS_lookup_dcookie 212
 #define SYS_epoll_ctl_old 214
 #define SYS_epoll_wait_old 215
 #define SYS_vserver 236
-#define SYS_kexec_load 246
 #define SYS_fanotify_init 300
 #define SYS_fanotify_mark 301
 #define SYS_finit_module 313
-#define SYS_kexec_file_load 320
 #define SYS_uretprobe 335
 #define SYS_perf_event_open 298
 #define SYS_bpf 321
@@ -120,7 +107,6 @@ int main(void) {
 
     /* Upstream x86_64 sys_ni_syscall numbers. */
     expect_enosys("uselib", SYS_uselib, 0, 0, 0, 0, 0, 0);
-    expect_enosys("sysfs", SYS_sysfs, 1, 0, 0, 0, 0, 0);
     expect_enosys("_sysctl", SYS__sysctl, 0, 0, 0, 0, 0, 0);
     expect_enosys("create_module", SYS_create_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("get_kernel_syms", SYS_get_kernel_syms, 0, 0, 0, 0, 0, 0);
@@ -143,9 +129,6 @@ int main(void) {
     expect_enosys("init_module", SYS_init_module, 0, 0, 0, 0, 0, 0);
     expect_enosys("finit_module", SYS_finit_module, -1, 0, 0, 0, 0, 0);
     expect_enosys("delete_module", SYS_delete_module, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_load", SYS_kexec_load, 0, 0, 0, 0, 0, 0);
-    expect_enosys("kexec_file_load", SYS_kexec_file_load, -1, -1, 0, 0, 0, 0);
-    expect_enosys("lookup_dcookie", SYS_lookup_dcookie, 0, 0, 0, 0, 0, 0);
     expect_enosys("uretprobe", SYS_uretprobe, 0, 0, 0, 0, 0, 0);
     expect_enosys("fanotify_init", SYS_fanotify_init, 0, 0, 0, 0, 0, 0);
     expect_enosys("fanotify_mark", SYS_fanotify_mark, -1, 0, 0, 0, 0, 0);

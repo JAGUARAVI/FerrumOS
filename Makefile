@@ -648,6 +648,16 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
 
+# Real kexec handover + lookup_dcookie/sysfs gate.  Boots the shipped kernel,
+# loads a stripped copy of the same ELF through kexec_load and
+# kexec_file_load, executes reboot(LINUX_REBOOT_CMD_KEXEC), then requires a
+# second boot banner, second `boot complete`, four re-brought-up CPUs, a
+# working shell and a clean ACPI shutdown.  Also proves dcookie rename
+# resolution (the shell renames the registered path before the lookup).
+test-kexec: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) ffs2-tools hostfs
+	@echo "== kexec handover + lookup_dcookie gate (BIOS, 4 vCPUs)"
+	@set -eu; python3 tests/linux/kexec_test.py
+
 # Focused /proc and /sys live-invariant gate.  The same probe runs inside
 # `make test-linux`; this target skips the other ABI probes while iterating.
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
@@ -1871,6 +1881,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
 	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"

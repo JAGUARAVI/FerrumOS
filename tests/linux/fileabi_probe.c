@@ -9,7 +9,8 @@
  *   io_pgetevents, sync_file_range(277), vmsplice(278),
  *   preadv/pwritev/preadv2/pwritev2, fanotify_init/mark (ENOSYS),
  *   name_to_handle_at/open_by_handle_at (EOPNOTSUPP), cachestat(451),
- *   lookup_dcookie(212) and legacy eventfd(284).
+ *   lookup_dcookie(212, live registry: unknown cookie EINVAL) and legacy
+ *   eventfd(284).
  *
  * Positive and negative cases are both asserted: glibc feature-probes some of
  * these calls and treats ENOSYS differently from EINVAL/EOPNOTSUPP.  The
@@ -629,8 +630,8 @@ static void test_eventfd_epoll(void) {
               "epoll_ctl_old ENOSYS");
     CHECK_ERR(syscall(SYS_epoll_wait_old, 0, 0, 0, 0), ENOSYS,
               "epoll_wait_old ENOSYS");
-    CHECK_ERR(syscall(SYS_lookup_dcookie, 0, 0, 0), ENOSYS,
-              "lookup_dcookie ENOSYS");
+    CHECK_ERR(syscall(SYS_lookup_dcookie, 0, 0, 0), EINVAL,
+              "lookup_dcookie unknown cookie EINVAL");
     CHECK_ERR(syscall(SYS_fanotify_init, 0, 0), ENOSYS,
               "fanotify_init ENOSYS");
     CHECK_ERR(syscall(SYS_fanotify_mark, 1, 0, 0, 0, 0), ENOSYS,

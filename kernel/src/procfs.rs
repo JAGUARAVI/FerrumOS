@@ -2303,6 +2303,7 @@ fn emit_filesystems(out: &mut Sink) {
     out.line(format_args!("\tferrumfs2\n"));
     out.line(format_args!("\tfat32\n"));
     out.line(format_args!("\text4\n"));
+    out.line(format_args!("\texfat\n"));
     out.line(format_args!("\tntfs\n"));
 }
 

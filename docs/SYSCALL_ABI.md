@@ -880,13 +880,13 @@ in [LINUX_ABI.md](LINUX_ABI.md) §12.1:
   block-filesystem context and detached-mount path; `listns`, `fchroot`,
   `file_getattr`/`file_setattr`, `open_tree_attr` and `rseq_slice_yield` are
   live.
-- The remaining 29 Linux `ENOSYS` numbers are the removed/config-out set
-  (`uselib`, `sysfs`, `_sysctl`, `nfsservctl`, `getpmsg`/`putpmsg`,
-  `afs_syscall`, `tuxcall`, `security`, `vserver`, `lookup_dcookie`,
-  `epoll_ctl_old`/`epoll_wait_old`, `uretprobe`, `set_thread_area`/
-  `get_thread_area`, the module/swap/kexec/fanotify groups and `uprobe`).
-  They are proven by `tests/linux/enosys_probe.c`; none of them is a native
-  call.
+- The remaining 25 Linux `ENOSYS` numbers are the removed/config-out set
+  (`uselib`, `_sysctl`, `nfsservctl`, `getpmsg`/`putpmsg`, `afs_syscall`,
+  `tuxcall`, `security`, `vserver`, `epoll_ctl_old`/`epoll_wait_old`,
+  `uretprobe`, `set_thread_area`/`get_thread_area`, the module/swap/fanotify
+  groups and `uprobe`).  `sysfs(2)`, `lookup_dcookie(2)` and the kexec calls
+  are live; see [LINUX_ABI.md](LINUX_ABI.md) §12.2.  The ENOSYS set is proven
+  by `tests/linux/enosys_probe.c`; none of them is a native call.
 
 The native mount command syntax above is unchanged; `fsopen`/`fsmount` are a
 Linux descriptor API, not new native calls.
