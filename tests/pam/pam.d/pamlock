@@ -1,0 +1,10 @@
+# pamlock: bounded lockout policy used by the pam gate.  Two bad passwords
+# lock the account for two seconds; a successful password resets the tally.
+auth     required   pam_faillock.so preauth deny=2 unlock_time=20
+auth     [success=1 default=ignore] pam_unix.so
+auth     [default=die] pam_faillock.so authfail deny=2 unlock_time=20
+auth     sufficient pam_faillock.so authsucc deny=2
+auth     required   pam_deny.so
+
+account  required   pam_unix.so
+account  required   pam_faillock.so

@@ -1,0 +1,3 @@
+# FerrumOS login defaults read by pam_umask (and the native tools).
+UMASK           022
+USERGROUPS_ENAB yes

@@ -96,7 +96,11 @@ PAM_STAMP     := $(BUILD)/.pam-stamp
 PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
                  $(BUILD)/pam/libpam_permit.so $(BUILD)/pam/libpam_deny.so \
                  $(BUILD)/pam/libpam_limits.so $(BUILD)/pam/libpam_env.so \
-                 $(BUILD)/pam/libpam_nologin.so $(BUILD)/pam/pamtest
+                 $(BUILD)/pam/libpam_nologin.so $(BUILD)/pam/libpam_systemd.so \
+                 $(BUILD)/pam/libpam_loginuid.so $(BUILD)/pam/libpam_securetty.so \
+                 $(BUILD)/pam/libpam_motd.so $(BUILD)/pam/libpam_mail.so \
+                 $(BUILD)/pam/libpam_umask.so $(BUILD)/pam/libpam_faillock.so \
+                 $(BUILD)/pam/libpam_pwquality.so $(BUILD)/pam/pamtest
 DM_STAMP      := $(BUILD)/.dm-stamp
 DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
                  $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
@@ -107,7 +111,15 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/pam.d/passwd $(AUTH_ETC)/etc/pam.d/ferrum-dm \
                   $(AUTH_ETC)/etc/pam.d/pamtest $(AUTH_ETC)/etc/pam.d/pamdeny \
                   $(AUTH_ETC)/etc/pam.d/pampermit $(AUTH_ETC)/etc/pam.d/pamnologin \
-                  $(AUTH_ETC)/etc/security/limits.conf $(AUTH_ETC)/etc/environment
+                  $(AUTH_ETC)/etc/pam.d/pamlock $(AUTH_ETC)/etc/pam.d/pamtty \
+                  $(AUTH_ETC)/etc/pam.d/pambad $(AUTH_ETC)/etc/pam.d/sshd \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-auth \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-account \
+                  $(AUTH_ETC)/etc/pam.d/ferrum-password \
+                  $(AUTH_ETC)/etc/security/limits.conf \
+                  $(AUTH_ETC)/etc/security/securetty $(AUTH_ETC)/etc/login.defs \
+                  $(AUTH_ETC)/etc/environment $(AUTH_ETC)/etc/motd \
+                  $(AUTH_ETC)/var/mail/ferrum $(AUTH_ETC)/var/log/lastlog
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
@@ -310,10 +322,15 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@touch $@
 
 $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
-                  tests/auth/pam.d/login tests/auth/pam.d/su tests/auth/pam.d/passwd \
-                  tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
+                  tests/pam/pam.d/login tests/pam/pam.d/su tests/pam/pam.d/passwd \
+                  tests/pam/pam.d/sshd tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
+                  tests/pam/pam.d/ferrum-auth tests/pam/pam.d/ferrum-account \
+                  tests/pam/pam.d/ferrum-password tests/pam/pam.d/pamlock \
+                  tests/pam/pam.d/pamtty tests/pam/pam.d/pambad \
                   tests/pam/pam.d/pamdeny tests/pam/pam.d/pampermit \
-                  tests/pam/pam.d/pamnologin tests/pam/limits.conf tests/pam/environment
+                  tests/pam/pam.d/pamnologin tests/pam/limits.conf \
+                  tests/pam/environment tests/pam/securetty tests/pam/login.defs \
+                  tests/pam/motd tests/pam/mail-ferrum tests/pam/lastlog
 	@mkdir -p $(BUILD)
 	@echo "[5a/7] auth seed generator"
 	@rustc --edition 2021 -O tests/auth/seed.rs -o $@
@@ -351,8 +368,20 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdeny /etc/pam.d/pamdeny 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pampermit /etc/pam.d/pampermit 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamnologin /etc/pam.d/pamnologin 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamlock /etc/pam.d/pamlock 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtty /etc/pam.d/pamtty 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pambad /etc/pam.d/pambad 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/sshd /etc/pam.d/sshd 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-auth /etc/pam.d/ferrum-auth 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-account /etc/pam.d/ferrum-account 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-password /etc/pam.d/ferrum-password 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/limits.conf /etc/security/limits.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/securetty /etc/securetty 0644 \
+	    --put-mode $(AUTH_ETC)/etc/login.defs /etc/login.defs 0644 \
 	    --put-mode $(AUTH_ETC)/etc/environment /etc/environment 0644 \
+	    --put-mode $(AUTH_ETC)/etc/motd /etc/motd 0644 \
+	    --put-mode $(AUTH_ETC)/var/mail/ferrum /var/mail/ferrum 0664 \
+	    --put-mode $(AUTH_ETC)/var/log/lastlog /var/log/lastlog 0644 \
 	    --put $(BUILD)/diskbin/wayland-native /bin/wayland-native \
 	    --put $(BUILD)/diskbin/ferrum-desktop /bin/ferrum-desktop \
 	    --put $(BUILD)/diskbin/greeter /bin/greeter \
@@ -373,6 +402,14 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_limits.so /lib/libpam_limits.so \
 	    --put $(BUILD)/pam/libpam_env.so /lib/libpam_env.so \
 	    --put $(BUILD)/pam/libpam_nologin.so /lib/libpam_nologin.so \
+	    --put $(BUILD)/pam/libpam_systemd.so /lib/libpam_systemd.so \
+	    --put $(BUILD)/pam/libpam_loginuid.so /lib/libpam_loginuid.so \
+	    --put $(BUILD)/pam/libpam_securetty.so /lib/libpam_securetty.so \
+	    --put $(BUILD)/pam/libpam_motd.so /lib/libpam_motd.so \
+	    --put $(BUILD)/pam/libpam_mail.so /lib/libpam_mail.so \
+	    --put $(BUILD)/pam/libpam_umask.so /lib/libpam_umask.so \
+	    --put $(BUILD)/pam/libpam_faillock.so /lib/libpam_faillock.so \
+	    --put $(BUILD)/pam/libpam_pwquality.so /lib/libpam_pwquality.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
@@ -1058,7 +1095,7 @@ $(PAM_STAMP): user/pam/build.sh $(wildcard user/pam/*.rs) \
               $(wildcard user/pam/modules/*.rs) user/pam/types.rs \
               user/pam/include/security/pam_appl.h tests/pam/pam_client.c \
               user/userlib.rs user/native_ld/lib.ld user/validate.sh
-	@echo "[pam] libpam.so.0 + 6 modules + C client"
+	@echo "[pam] libpam.so.0 + 14 modules + C client"
 	@set -eu; user/pam/build.sh
 	@touch $@
 
@@ -1075,7 +1112,7 @@ $(DM_STAMP): user/dm/build.sh $(wildcard user/dm/*.rs) $(PAM_STAMP) \
 	@touch $@
 
 test-pam: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP)
-	@echo "== libpam.so.0 + modules + real C client (BIOS, shadow change)"
+	@echo "== libpam.so.0 + 14 modules + real C client (BIOS, stack/session/lockout)"
 	@set -eu; python3 tests/auth/pam_test.py
 
 test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)

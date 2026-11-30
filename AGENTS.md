@@ -86,7 +86,7 @@ The user's explicit steering for this repository:
   `make test-browser-native-abi`, `make test-net-e1000e`,
   `make test-browser-img`, `make test-auth` (host auth primitives +
   credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI),
-  `make test-pam` (native libpam.so.0 + six module DSOs + a real dynamically
+  `make test-pam` (native libpam.so.0 + fourteen module DSOs + a real dynamically
   linked C client, including a shadow password change) and `make test-dm`
   (boot-time greeter -> PAM -> kernel/logind session -> desktop ->
   `loginctl` -> logout, QMP pixels/keys).
@@ -333,7 +333,7 @@ The user's explicit steering for this repository:
   `no_new_privs`/`nosuid`, publishes real `AT_UID/EUID/GID/EGID/AT_SECURE`,
   and `prctl` supports KEEPCAPS/securebits/ambient.  `login`, `su` and
   `passwd` use the shadow/Argon2id userland; `/disk/bin/{su,passwd}` are
-  04755 and native setuid exec is tested.  There is no libpam ABI/dlopen, LSM,
+  04755 and native setuid exec is tested.  There is no Linux libpam ABI/dlopen, LSM,
   user namespace, TPM/keychain, tamper-proof audit or claimed security
   parity; the serial console still starts as an unauthenticated root shell.
   See `docs/SECURITY.md`; test with `tests/linux/perm_probe.c`,

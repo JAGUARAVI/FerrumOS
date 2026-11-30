@@ -4,16 +4,19 @@
 //! `pam_end`, `pam_authenticate`, `pam_setcred`, `pam_open_session`,
 //! `pam_close_session`, `pam_chauthtok`, items, conversation, `pam_strerror`,
 //! `pam_get_user`).  The module side is native: FerrumOS has no `dlopen`, so
-//! the six module DSOs are DT_NEEDED dependencies of this library and each
-//! exports one `FERRUM_PAM_MODULE_*` descriptor.  `/etc/pam.d/<service>` (or
-//! the writable `/disk/etc/pam.d/<service>` seed) selects which descriptor
-//! runs and in which control order.
+//! the fourteen module DSOs are DT_NEEDED dependencies of this library and
+//! each exports one `FERRUM_PAM_MODULE_*` descriptor.
+//! `/etc/pam.d/<service>` (or the writable `/disk/etc/pam.d/<service>` seed)
+//! selects which descriptor runs and in which control order.  The parser
+//! implements include, substack, the four simple controls and Linux-PAM's
+//! bracketed controls (`success=done`, `default=ignore`, numeric jumps, ...).
 //!
 //! Deliberate limits, stated rather than hidden:
 //!   * no `.so` discovery by name at runtime (the module set is fixed and
 //!     loaded with this library);
-//!   * no `pam_exec`, `pam_selinux`, `pam_systemd`, LSM, keyring or
-//!     `pam_mkhomedir`; unknown module names fail closed;
+//!   * no Linux PAM module ABI (`pam_sm_*`/`dlopen`), `pam_exec`,
+//!     `pam_selinux`, LSM, keyring or `pam_mkhomedir`; unknown module names
+//!     fail closed with PAM_MODULE_UNKNOWN;
 //!   * conversation responses are copied but not `free(3)`d: the native ABI
 //!     has no libc allocator contract, so a conversation function must keep
 //!     its response storage alive at least until `pam_end`;
@@ -38,9 +41,9 @@ pub use types::*;
 // ---------------------------------------------------------------------------
 
 const MAX_HANDLES: usize = 4;
-const MAX_RULES: usize = 64;
-const MAX_RULE_ARGS: usize = 4;
-const MAX_ARG_LEN: usize = 64;
+const MAX_RULES: usize = 96;
+const MAX_RULE_ARGS: usize = 6;
+const MAX_ARG_LEN: usize = 96;
 const MAX_SERVICE: usize = 64;
 const MAX_USER: usize = 64;
 const MAX_TTY: usize = 64;
@@ -48,20 +51,30 @@ const MAX_RHOST: usize = 128;
 const MAX_RUSER: usize = 64;
 const MAX_PROMPT: usize = 64;
 const MAX_TOKEN: usize = 256;
-const MAX_ENV: usize = 16;
-const MAX_ENV_LEN: usize = 160;
-const MAX_CONFIG: usize = 8192;
-const MAX_INCLUDE_DEPTH: usize = 4;
+const MAX_ENV: usize = 24;
+const MAX_ENV_LEN: usize = 192;
+const MAX_CONFIG: usize = 16384;
+const MAX_INCLUDE_DEPTH: usize = 6;
 
 const KIND_AUTH: u8 = 0;
 const KIND_ACCOUNT: u8 = 1;
 const KIND_PASSWORD: u8 = 2;
 const KIND_SESSION: u8 = 3;
 
-const CTRL_REQUIRED: u8 = 0;
-const CTRL_REQUISITE: u8 = 1;
-const CTRL_SUFFICIENT: u8 = 2;
-const CTRL_OPTIONAL: u8 = 3;
+// Control actions, matching Linux-PAM's pam_dispatch action model.  The
+// numeric values are private to this library; `ACT_JUMP + n` means "skip the
+// next n entries of this management group".  `ACT_UNDEF` marks an unset
+// bracketed status until the default action is filled in.
+const ACT_IGNORE: u8 = 0;
+const ACT_OK: u8 = 1;
+const ACT_DONE: u8 = 2;
+const ACT_BAD: u8 = 3;
+const ACT_DIE: u8 = 4;
+const ACT_RESET: u8 = 5;
+const ACT_JUMP: u8 = 8;
+const ACT_UNDEF: u8 = 0xff;
+const MAX_JUMP: u8 = 48;
+const PAM_RETURN_VALUES: usize = 32;
 
 const MOD_UNIX: u8 = 0;
 const MOD_PERMIT: u8 = 1;
@@ -69,18 +82,90 @@ const MOD_DENY: u8 = 2;
 const MOD_LIMITS: u8 = 3;
 const MOD_ENV: u8 = 4;
 const MOD_NOLOGIN: u8 = 5;
-const MOD_COUNT: usize = 6;
+const MOD_SYSTEMD: u8 = 6;
+const MOD_LOGINUID: u8 = 7;
+const MOD_SECURETTY: u8 = 8;
+const MOD_MOTD: u8 = 9;
+const MOD_MAIL: u8 = 10;
+const MOD_UMASK: u8 = 11;
+const MOD_FAILLOCK: u8 = 12;
+const MOD_PWQUALITY: u8 = 13;
+const MOD_SUBSTACK: u8 = 0xfe;
+const MOD_COUNT: usize = 14;
 
 // ---------------------------------------------------------------------------
 // fixed-size handle
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
+struct Control {
+    /// Action for each PAM return code (0..31).  `ACT_UNDEF` marks a status
+    /// that was not named by a bracketed control; those use `default_action`.
+    actions: [u8; PAM_RETURN_VALUES],
+    default_action: u8,
+}
+
+impl Control {
+    const fn simple(actions: [u8; PAM_RETURN_VALUES], default_action: u8) -> Self {
+        Control { actions, default_action }
+    }
+
+    fn action(&self, rc: c_int) -> u8 {
+        if rc >= 0 && (rc as usize) < PAM_RETURN_VALUES {
+            let a = self.actions[rc as usize];
+            if a != ACT_UNDEF {
+                return a;
+            }
+        }
+        self.default_action
+    }
+}
+
+const fn simple_control(required: bool, requisite: bool, sufficient: bool, optional: bool) -> Control {
+    let mut a = [ACT_BAD; PAM_RETURN_VALUES];
+    let mut default = ACT_BAD;
+    if required {
+        a[PAM_SUCCESS as usize] = ACT_OK;
+        a[PAM_NEW_AUTHTOK_REQD as usize] = ACT_OK;
+        a[PAM_IGNORE as usize] = ACT_IGNORE;
+    } else if requisite {
+        a[PAM_SUCCESS as usize] = ACT_OK;
+        a[PAM_NEW_AUTHTOK_REQD as usize] = ACT_OK;
+        a[PAM_IGNORE as usize] = ACT_IGNORE;
+        default = ACT_DIE;
+    } else if sufficient {
+        let mut i = 0usize;
+        while i < PAM_RETURN_VALUES {
+            a[i] = ACT_IGNORE;
+            i += 1;
+        }
+        a[PAM_SUCCESS as usize] = ACT_DONE;
+        a[PAM_NEW_AUTHTOK_REQD as usize] = ACT_DONE;
+        default = ACT_IGNORE;
+    } else {
+        let mut i = 0usize;
+        while i < PAM_RETURN_VALUES {
+            a[i] = ACT_IGNORE;
+            i += 1;
+        }
+        a[PAM_SUCCESS as usize] = ACT_OK;
+        a[PAM_NEW_AUTHTOK_REQD as usize] = ACT_OK;
+        default = ACT_IGNORE;
+    }
+    let _ = optional;
+    Control::simple(a, default)
+}
+
+#[derive(Clone, Copy)]
 struct Rule {
     kind: u8,
-    control: u8,
+    control: Control,
     module: u8,
     silent: bool,
+    /// Substack nesting level: 0 is the service stack, 1 is the body of the
+    /// first enclosing `substack` line, and so on.  Include lines are copied
+    /// at the caller's level.
+    depth: u8,
     nargs: u8,
     args: [[u8; MAX_ARG_LEN]; MAX_RULE_ARGS],
 }
@@ -89,9 +174,10 @@ impl Rule {
     const fn empty() -> Self {
         Rule {
             kind: 0,
-            control: CTRL_REQUIRED,
+            control: simple_control(true, false, false, false),
             module: MOD_DENY,
             silent: false,
+            depth: 0,
             nargs: 0,
             args: [[0; MAX_ARG_LEN]; MAX_RULE_ARGS],
         }
@@ -306,18 +392,135 @@ fn parse_kind(tok: &[u8]) -> Option<(u8, bool)> {
     Some((k, silent))
 }
 
-fn parse_control(tok: &[u8]) -> Option<u8> {
+fn status_code(name: &[u8]) -> Option<usize> {
+    Some(match name {
+        b"success" => PAM_SUCCESS as usize,
+        b"open_err" => PAM_OPEN_ERR as usize,
+        b"symbol_err" => PAM_SYMBOL_ERR as usize,
+        b"service_err" => PAM_SERVICE_ERR as usize,
+        b"system_err" => PAM_SYSTEM_ERR as usize,
+        b"buf_err" => PAM_BUF_ERR as usize,
+        b"perm_denied" => PAM_PERM_DENIED as usize,
+        b"auth_err" => PAM_AUTH_ERR as usize,
+        b"cred_insufficient" => PAM_CRED_INSUFFICIENT as usize,
+        b"authinfo_unavail" => PAM_AUTHINFO_UNAVAIL as usize,
+        b"user_unknown" => PAM_USER_UNKNOWN as usize,
+        b"maxtries" => PAM_MAXTRIES as usize,
+        b"new_authtok_reqd" => PAM_NEW_AUTHTOK_REQD as usize,
+        b"acct_expired" => PAM_ACCT_EXPIRED as usize,
+        b"session_err" => PAM_SESSION_ERR as usize,
+        b"cred_unavail" => PAM_CRED_UNAVAIL as usize,
+        b"cred_expired" => PAM_CRED_EXPIRED as usize,
+        b"cred_err" => PAM_CRED_ERR as usize,
+        b"no_module_data" => PAM_NO_MODULE_DATA as usize,
+        b"conv_err" => PAM_CONV_ERR as usize,
+        b"authtok_err" => PAM_AUTHTOK_ERR as usize,
+        b"authtok_recover_err" => PAM_AUTHTOK_RECOVERY_ERR as usize,
+        b"authtok_lock_busy" => PAM_AUTHTOK_LOCK_BUSY as usize,
+        b"authtok_disable_aging" => PAM_AUTHTOK_DISABLE_AGING as usize,
+        b"try_again" => PAM_TRY_AGAIN as usize,
+        b"ignore" => PAM_IGNORE as usize,
+        b"abort" => PAM_ABORT as usize,
+        b"authtok_expired" => PAM_AUTHTOK_EXPIRED as usize,
+        b"module_unknown" => PAM_MODULE_UNKNOWN as usize,
+        b"bad_item" => PAM_BAD_ITEM as usize,
+        b"conv_again" => PAM_CONV_AGAIN as usize,
+        b"incomplete" => PAM_INCOMPLETE as usize,
+        _ => return None,
+    })
+}
+
+fn parse_action(tok: &[u8]) -> Option<u8> {
     match tok {
-        b"required" => Some(CTRL_REQUIRED),
-        b"requisite" => Some(CTRL_REQUISITE),
-        b"sufficient" => Some(CTRL_SUFFICIENT),
-        b"optional" => Some(CTRL_OPTIONAL),
-        _ => None,
+        b"ignore" => Some(ACT_IGNORE),
+        b"ok" => Some(ACT_OK),
+        b"done" => Some(ACT_DONE),
+        b"bad" => Some(ACT_BAD),
+        b"die" => Some(ACT_DIE),
+        b"reset" => Some(ACT_RESET),
+        _ => {
+            let n = parse_u32_bytes(tok)?;
+            if n == 0 || n > MAX_JUMP as u32 {
+                return None;
+            }
+            Some(ACT_JUMP + n as u8)
+        }
     }
 }
 
+fn parse_u32_bytes(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+/// Parse `required`, `requisite`, `sufficient`, `optional` or the Linux-PAM
+/// bracketed form `[success=done new_authtok_reqd=done default=ignore]`.
+fn parse_control(tok: &[u8]) -> Option<Control> {
+    match tok {
+        b"required" => return Some(simple_control(true, false, false, false)),
+        b"requisite" => return Some(simple_control(false, true, false, false)),
+        b"sufficient" => return Some(simple_control(false, false, true, false)),
+        b"optional" => return Some(simple_control(false, false, false, true)),
+        _ => {}
+    }
+    if tok.len() < 3 || tok[0] != b'[' || tok[tok.len() - 1] != b']' {
+        return None;
+    }
+    let body = trim(&tok[1..tok.len() - 1]);
+    if body.is_empty() {
+        return None;
+    }
+    let mut actions = [ACT_UNDEF; PAM_RETURN_VALUES];
+    let mut default = ACT_UNDEF;
+    for field in body.split(|&c| c == b' ' || c == b'\t') {
+        let field = trim(field);
+        if field.is_empty() {
+            continue;
+        }
+        let Some(eq) = field.iter().position(|&c| c == b'=') else {
+            return None;
+        };
+        let key = trim(&field[..eq]);
+        let value = trim(&field[eq + 1..]);
+        let action = parse_action(value)?;
+        if key == b"default" {
+            default = action;
+        } else {
+            let status = status_code(key)?;
+            actions[status] = action;
+        }
+    }
+    if default == ACT_UNDEF {
+        // Linux-PAM fills every unnamed status with `bad` unless `default=`
+        // says otherwise.
+        default = ACT_BAD;
+    }
+    for slot in actions.iter_mut() {
+        if *slot == ACT_UNDEF {
+            *slot = default;
+        }
+    }
+    Some(Control::simple(actions, default))
+}
+
+/// Strip a module path down to its FerrumOS registry name.  Both
+/// `/lib/security/pam_unix.so` and `pam_unix.so` are accepted; the module
+/// bytes themselves come from the DT_NEEDED set (there is no dlopen).
 fn parse_module(tok: &[u8]) -> Option<u8> {
-    let mut t = tok;
+    let base = match tok.iter().rposition(|&c| c == b'/') {
+        Some(i) => &tok[i + 1..],
+        None => tok,
+    };
+    let mut t = base;
     if t.len() > 3 && &t[t.len() - 3..] == b".so" {
         t = &t[..t.len() - 3];
     }
@@ -331,6 +534,14 @@ fn parse_module(tok: &[u8]) -> Option<u8> {
         b"limits" => Some(MOD_LIMITS),
         b"env" => Some(MOD_ENV),
         b"nologin" => Some(MOD_NOLOGIN),
+        b"systemd" => Some(MOD_SYSTEMD),
+        b"loginuid" => Some(MOD_LOGINUID),
+        b"securetty" => Some(MOD_SECURETTY),
+        b"motd" => Some(MOD_MOTD),
+        b"mail" => Some(MOD_MAIL),
+        b"umask" => Some(MOD_UMASK),
+        b"faillock" | b"tally2" | b"tally" => Some(MOD_FAILLOCK),
+        b"pwquality" | b"cracklib" => Some(MOD_PWQUALITY),
         _ => None,
     }
 }
@@ -352,7 +563,22 @@ fn read_file(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if n == 0 { None } else { Some(n) }
 }
 
-fn service_path(service: &[u8], out: &mut [u8; 128]) -> Option<usize> {
+fn service_path(service: &[u8], out: &mut [u8; 192]) -> Option<usize> {
+    if service.is_empty() {
+        return None;
+    }
+    if service[0] == b'/' {
+        if service.len() >= out.len() {
+            return None;
+        }
+        out[..service.len()].copy_from_slice(service);
+        let fd = open(&out[..service.len()], O_RDONLY);
+        if fd >= 0 {
+            close(fd as usize);
+            return Some(service.len());
+        }
+        return None;
+    }
     for prefix in [&b"/disk/etc/pam.d/"[..], &b"/etc/pam.d/"[..]] {
         if prefix.len() + service.len() > out.len() {
             continue;
@@ -369,13 +595,54 @@ fn service_path(service: &[u8], out: &mut [u8; 128]) -> Option<usize> {
     None
 }
 
+/// Split a pam.d line into tokens while keeping a bracketed control together
+/// even though it contains spaces.
+fn tokenize<'a>(line: &'a [u8], toks: &mut [&'a [u8]; 24]) -> Option<usize> {
+    let mut nt = 0usize;
+    let mut i = 0usize;
+    while i < line.len() {
+        while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+            i += 1;
+        }
+        if i >= line.len() {
+            break;
+        }
+        let start = i;
+        if line[i] == b'[' {
+            let mut j = i + 1;
+            while j < line.len() && line[j] != b']' {
+                j += 1;
+            }
+            if j >= line.len() {
+                return None;
+            }
+            i = j + 1;
+        } else {
+            while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
+                i += 1;
+            }
+        }
+        if nt >= toks.len() {
+            return None;
+        }
+        toks[nt] = &line[start..i];
+        nt += 1;
+    }
+    Some(nt)
+}
+
+/// Parse a pam.d file (or include target) into the flat, depth-tagged rule
+/// array.  `depth` is the substack level; `only_kind` filters type-prefixed
+/// includes and substacks the way Linux-PAM's loader does.
 fn parse_into(
     data: &[u8],
     rules: &mut [Rule; MAX_RULES],
     count: &mut usize,
     depth: usize,
+    include_level: usize,
+    only_kind: Option<u8>,
 ) -> Result<(), c_int> {
-    if depth > MAX_INCLUDE_DEPTH {
+    if include_level > MAX_INCLUDE_DEPTH || depth >= MAX_INCLUDE_DEPTH {
         return Err(PAM_SERVICE_ERR);
     }
     let mut pos = 0usize;
@@ -394,31 +661,33 @@ fn parse_into(
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        let mut toks = [&[][..]; 16];
-        let mut nt = 0usize;
-        for t in line.split(|&c| c == b' ' || c == b'\t') {
-            let t = trim(t);
-            if !t.is_empty() {
-                if nt == toks.len() {
-                    return Err(PAM_SERVICE_ERR);
-                }
-                toks[nt] = t;
-                nt += 1;
-            }
-        }
+        let mut toks = [&[][..]; 24];
+        let Some(nt) = tokenize(line, &mut toks) else {
+            return Err(PAM_SERVICE_ERR);
+        };
         if nt == 0 {
             continue;
         }
-        // `@include service` and Linux-PAM's `type include service`.
-        let include_name: Option<&[u8]> = if toks[0] == b"@include" && nt == 2 {
-            Some(toks[1])
-        } else if nt >= 3 && toks[1] == b"include" {
-            Some(toks[2])
-        } else {
-            None
-        };
+        // `@include service` and Linux-PAM's `type include service` /
+        // `type substack service`.
+        let mut include_name: Option<&[u8]> = None;
+        let mut include_kind: Option<u8> = None;
+        let mut is_substack = false;
+        if toks[0] == b"@include" {
+            if nt != 2 {
+                return Err(PAM_SERVICE_ERR);
+            }
+            include_name = Some(toks[1]);
+        } else if nt >= 3 && (toks[1] == b"include" || toks[1] == b"substack") {
+            let Some((kind, _silent)) = parse_kind(toks[0]) else {
+                return Err(PAM_SERVICE_ERR);
+            };
+            include_kind = Some(kind);
+            include_name = Some(toks[2]);
+            is_substack = toks[1] == b"substack";
+        }
         if let Some(name) = include_name {
-            let mut path = [0u8; 128];
+            let mut path = [0u8; 192];
             let Some(plen) = service_path(name, &mut path) else {
                 return Err(PAM_SERVICE_ERR);
             };
@@ -426,7 +695,37 @@ fn parse_into(
             let Some(n) = read_file(&path[..plen], &mut buf) else {
                 return Err(PAM_SERVICE_ERR);
             };
-            parse_into(&buf[..n], rules, count, depth + 1)?;
+            if is_substack {
+                if *count >= MAX_RULES {
+                    return Err(PAM_SERVICE_ERR);
+                }
+                let mut marker = Rule::empty();
+                marker.kind = include_kind.unwrap_or(KIND_AUTH);
+                // Included modules carry their own controls; the marker
+                // bounds the nested scope and counts as one entry.
+                marker.control = simple_control(true, false, false, false);
+                marker.module = MOD_SUBSTACK;
+                marker.depth = depth as u8;
+                rules[*count] = marker;
+                *count += 1;
+                parse_into(
+                    &buf[..n],
+                    rules,
+                    count,
+                    depth + 1,
+                    include_level + 1,
+                    include_kind,
+                )?;
+            } else {
+                parse_into(
+                    &buf[..n],
+                    rules,
+                    count,
+                    depth,
+                    include_level + 1,
+                    include_kind,
+                )?;
+            }
             continue;
         }
         if nt < 3 {
@@ -435,6 +734,11 @@ fn parse_into(
         let Some((kind, silent)) = parse_kind(toks[0]) else {
             return Err(PAM_SERVICE_ERR);
         };
+        if let Some(want) = only_kind {
+            if kind != want {
+                continue;
+            }
+        }
         let Some(control) = parse_control(toks[1]) else {
             return Err(PAM_SERVICE_ERR);
         };
@@ -452,6 +756,7 @@ fn parse_into(
         rule.control = control;
         rule.module = module;
         rule.silent = silent;
+        rule.depth = depth as u8;
         for i in 0..(nt - 3) {
             let a = toks[3 + i];
             if a.len() >= MAX_ARG_LEN {
@@ -467,7 +772,7 @@ fn parse_into(
 }
 
 fn load_config(h: &mut Handle, service: &[u8]) -> Result<(), c_int> {
-    let mut path = [0u8; 128];
+    let mut path = [0u8; 192];
     let Some(plen) = service_path(service, &mut path) else {
         return Err(PAM_SERVICE_ERR);
     };
@@ -476,7 +781,7 @@ fn load_config(h: &mut Handle, service: &[u8]) -> Result<(), c_int> {
         return Err(PAM_SERVICE_ERR);
     };
     h.nrules = 0;
-    parse_into(&buf[..n], &mut h.rules, &mut h.nrules, 0)
+    parse_into(&buf[..n], &mut h.rules, &mut h.nrules, 0, 0, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +795,14 @@ extern "C" {
     static FERRUM_PAM_MODULE_LIMITS: PamModule;
     static FERRUM_PAM_MODULE_ENV: PamModule;
     static FERRUM_PAM_MODULE_NOLOGIN: PamModule;
+    static FERRUM_PAM_MODULE_SYSTEMD: PamModule;
+    static FERRUM_PAM_MODULE_LOGINUID: PamModule;
+    static FERRUM_PAM_MODULE_SECURETTY: PamModule;
+    static FERRUM_PAM_MODULE_MOTD: PamModule;
+    static FERRUM_PAM_MODULE_MAIL: PamModule;
+    static FERRUM_PAM_MODULE_UMASK: PamModule;
+    static FERRUM_PAM_MODULE_FAILLOCK: PamModule;
+    static FERRUM_PAM_MODULE_PWQUALITY: PamModule;
 }
 
 fn module_ptr(id: u8) -> Option<*const PamModule> {
@@ -501,6 +814,14 @@ fn module_ptr(id: u8) -> Option<*const PamModule> {
             MOD_LIMITS => core::ptr::addr_of!(FERRUM_PAM_MODULE_LIMITS),
             MOD_ENV => core::ptr::addr_of!(FERRUM_PAM_MODULE_ENV),
             MOD_NOLOGIN => core::ptr::addr_of!(FERRUM_PAM_MODULE_NOLOGIN),
+            MOD_SYSTEMD => core::ptr::addr_of!(FERRUM_PAM_MODULE_SYSTEMD),
+            MOD_LOGINUID => core::ptr::addr_of!(FERRUM_PAM_MODULE_LOGINUID),
+            MOD_SECURETTY => core::ptr::addr_of!(FERRUM_PAM_MODULE_SECURETTY),
+            MOD_MOTD => core::ptr::addr_of!(FERRUM_PAM_MODULE_MOTD),
+            MOD_MAIL => core::ptr::addr_of!(FERRUM_PAM_MODULE_MAIL),
+            MOD_UMASK => core::ptr::addr_of!(FERRUM_PAM_MODULE_UMASK),
+            MOD_FAILLOCK => core::ptr::addr_of!(FERRUM_PAM_MODULE_FAILLOCK),
+            MOD_PWQUALITY => core::ptr::addr_of!(FERRUM_PAM_MODULE_PWQUALITY),
             _ => return None,
         }
     };
@@ -529,79 +850,170 @@ fn module_fn(m: *const PamModule, op: Op) -> Option<unsafe extern "C" fn(*mut c_
     }
 }
 
+/// Result accumulator with Linux-PAM's impression/status semantics.
+#[derive(Clone, Copy)]
+struct StackState {
+    impression: i8,
+    status: c_int,
+}
+
+impl StackState {
+    const fn new() -> Self {
+        StackState { impression: 0, status: PAM_PERM_DENIED }
+    }
+}
+
+fn invoke(
+    h: &mut Handle,
+    rule: &Rule,
+    op: Op,
+    flags: c_int,
+) -> c_int {
+    let Some(mp) = module_ptr(rule.module) else {
+        return PAM_MODULE_UNKNOWN;
+    };
+    let Some(func) = module_fn(mp, op) else {
+        // A module that does not implement this management group is a
+        // successful no-op in this native module ABI; every in-tree module
+        // defines all six entry points anyway.
+        return PAM_SUCCESS;
+    };
+    let mut argv: [*const c_char; MAX_RULE_ARGS + 1] =
+        [core::ptr::null(); MAX_RULE_ARGS + 1];
+    for a in 0..rule.nargs as usize {
+        argv[a] = rule.args[a].as_ptr() as *const c_char;
+    }
+    let mut call_flags = flags;
+    if rule.silent {
+        call_flags |= PAM_SILENT;
+    }
+    let hp = h as *mut Handle as *mut c_void;
+    unsafe { func(hp, call_flags, argv.as_mut_ptr()) }
+}
+
+/// First index after the substack/module entry at `i` at `depth`.  A substack
+/// marker owns every following rule with a greater depth.
+fn next_entry(rules: &[Rule], i: usize, end: usize, depth: u8) -> usize {
+    if rules[i].module != MOD_SUBSTACK || rules[i].depth != depth {
+        return i + 1;
+    }
+    let mut j = i + 1;
+    while j < end && rules[j].depth > depth {
+        j += 1;
+    }
+    j
+}
+
+/// Evaluate one scope (`depth`) of a management group.  Substack markers
+/// recurse into their nested rules and fold the child result through the
+/// marker's control, which is the documented Linux-PAM substack contract.
+/// Returns the accumulated status and whether a `done`/jump decision was made.
+fn eval_scope(
+    h: &mut Handle,
+    kind: u8,
+    op: Op,
+    flags: c_int,
+    start: usize,
+    end: usize,
+    depth: u8,
+) -> c_int {
+    let mut state = StackState::new();
+    let mut any = false;
+    let mut skip = 0u8;
+    let mut i = start;
+    while i < end {
+        if h.rules[i].depth < depth {
+            break;
+        }
+        if h.rules[i].depth != depth {
+            i += 1;
+            continue;
+        }
+        let is_marker = h.rules[i].module == MOD_SUBSTACK;
+        let next = next_entry(&h.rules, i, end, depth);
+        let rule = h.rules[i];
+        if rule.kind != kind {
+            i = next;
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            i = next;
+            continue;
+        }
+        any = true;
+        let rc = if is_marker {
+            eval_scope(h, kind, op, flags, i + 1, next, depth + 1)
+        } else {
+            invoke(h, &rule, op, flags)
+        };
+        if op == Op::Change && flags & PAM_UPDATE_AUTHTOK != 0
+            && rc != PAM_SUCCESS && rc != PAM_IGNORE
+        {
+            // The update pass mutates the credential database.  Stop before a
+            // later module can write a token that an earlier quality/policy
+            // module rejected.
+            return rc;
+        }
+        let action = rule.control.action(rc);
+        match action {
+            ACT_IGNORE => {}
+            ACT_OK | ACT_DONE => {
+                if state.impression == 0
+                    || (state.impression > 0 && state.status == PAM_SUCCESS)
+                {
+                    state.impression = 1;
+                    state.status = rc;
+                }
+                if action == ACT_DONE && state.impression > 0 {
+                    return state.status;
+                }
+            }
+            ACT_BAD | ACT_DIE => {
+                if state.impression >= 0 {
+                    state.impression = -1;
+                    state.status = if rc == PAM_IGNORE { PAM_PERM_DENIED } else { rc };
+                }
+                if action == ACT_DIE {
+                    return state.status;
+                }
+            }
+            ACT_RESET => {
+                state = StackState::new();
+            }
+            _ => {
+                // Jump action: count only entries of this management group.
+                let n = action.saturating_sub(ACT_JUMP);
+                skip = n.min(MAX_JUMP);
+            }
+        }
+        i = next;
+    }
+    if skip != 0 {
+        // A jump past the end of the stack is a configuration error, matching
+        // Linux-PAM's "bad jump in stack" failure.
+        state.impression = -1;
+        state.status = PAM_PERM_DENIED;
+    }
+    if !any {
+        return PAM_PERM_DENIED;
+    }
+    if state.status == PAM_SUCCESS && state.impression <= 0 {
+        state.status = PAM_PERM_DENIED;
+    }
+    state.status
+}
+
 fn run_stack(h: &mut Handle, kind: u8, op: Op, flags: c_int) -> c_int {
     if h.config_err != 0 {
         return h.config_err;
     }
-    let hp = h as *mut Handle as *mut c_void;
-    let mut any = false;
-    let mut success = false;
-    let mut overall = PAM_SUCCESS;
-    let mut last_fail = PAM_SUCCESS;
-    let mut i = 0usize;
-    while i < h.nrules {
-        let rule = h.rules[i];
-        i += 1;
-        if rule.kind != kind {
-            continue;
-        }
-        any = true;
-        let Some(mp) = module_ptr(rule.module) else {
-            return PAM_MODULE_UNKNOWN;
-        };
-        let Some(func) = module_fn(mp, op) else {
-            // A module that does not implement this management group is a
-            // successful no-op, matching Linux-PAM's module dispatch.
-            success = true;
-            continue;
-        };
-        let mut argv: [*const c_char; MAX_RULE_ARGS + 1] =
-            [core::ptr::null(); MAX_RULE_ARGS + 1];
-        for a in 0..rule.nargs as usize {
-            argv[a] = rule.args[a].as_ptr() as *const c_char;
-        }
-        let mut call_flags = flags;
-        if rule.silent {
-            call_flags |= PAM_SILENT;
-        }
-        let rc = unsafe { func(hp, call_flags, argv.as_mut_ptr()) };
-        match rc {
-            PAM_SUCCESS => success = true,
-            PAM_IGNORE => {}
-            _ => {
-                last_fail = rc;
-                match rule.control {
-                    CTRL_REQUISITE => return rc,
-                    CTRL_REQUIRED => {
-                        if overall == PAM_SUCCESS {
-                            overall = rc;
-                        }
-                    }
-                    CTRL_SUFFICIENT => {
-                        // A sufficient module cannot rescue an earlier
-                        // required failure; otherwise it ends the stack.
-                        if overall == PAM_SUCCESS {
-                            return PAM_SUCCESS;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    if !any {
+    // A service with no rules for this group is a configuration error, not an
+    // implicit allow.
+    if !h.rules[..h.nrules].iter().any(|r| r.kind == kind) {
         return PAM_SERVICE_ERR;
     }
-    if overall != PAM_SUCCESS {
-        return overall;
-    }
-    if success {
-        PAM_SUCCESS
-    } else if last_fail != PAM_SUCCESS {
-        last_fail
-    } else {
-        PAM_PERM_DENIED
-    }
+    eval_scope(h, kind, op, flags, 0, h.nrules, 0)
 }
 
 // ---------------------------------------------------------------------------

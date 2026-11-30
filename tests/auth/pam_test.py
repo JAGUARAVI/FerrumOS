@@ -1,25 +1,34 @@
 #!/usr/bin/env python3
-"""FerrumOS libpam gate: real PAM client, real modules, real shadow change.
+"""FerrumOS full libpam gate: real PAM client, modules, sessions and policy.
 
 The guest image is a disposable copy of build/ferrum-bios.img with:
 
-  * /disk/lib/libpam.so.0 and the six native module DSOs;
+  * /disk/lib/libpam.so.0 and the fourteen native module DSOs;
   * /disk/bin/pamtest, a dynamically linked C client that calls pam_start,
     pam_authenticate, pam_acct_mgmt, pam_setcred, pam_open_session,
     pam_close_session, pam_chauthtok, items and the conversation function;
-  * /disk/etc/pam.d/{pamtest,pamdeny,pampermit,pamnologin,ferrum-dm};
-  * /disk/etc/security/limits.conf and /disk/etc/environment.
+  * realistic /disk/etc/pam.d stacks (login, su, passwd, sshd, ferrum-dm,
+    pamtest, pamlock, pamtty, pambad and include/substack helpers);
+  * /disk/etc/security/limits.conf, /disk/etc/securetty,
+    /disk/etc/login.defs, /disk/etc/environment, /disk/etc/motd,
+    /var/mail/ferrum and /var/log/lastlog.
 
 The test proves:
 
-  1. a good password authenticates through pam_unix (shadow/Argon2id);
-  2. a bad password is rejected with PAM_AUTH_ERR and pam_strerror text;
-  3. pam_deny denies and pam_permit allows;
-  4. pam_chauthtok verifies the old token, hashes a new Argon2id token,
-     writes /disk/etc/shadow, and the new password works while the old one
-     no longer does; the test changes it back;
-  5. pam_open_session runs pam_limits and pam_env and exposes their values;
-  6. pam_nologin denies a non-root target account while /disk/etc/nologin
+  1. good/bad shadow authentication and pam_strerror through a bracketed
+     [success=done new_authtok_reqd=done default=ignore] stack;
+  2. include, substack, unknown-module reporting, pam_deny and pam_permit;
+  3. pam_open_session creates a logind session (visible via loginctl while
+     held open) plus a kernel session, publishes XDG/PAM_LOGINUID/MAIL,
+     enforces pam_umask in the process, and runs motd/mail/limits/env;
+  4. failed auth lockout through pam_faillock with deny/unlock_time, and
+     successful auth clears the tally;
+  5. account and password expiry through pam_unix;
+  6. root is denied on an unlisted TTY by pam_securetty and allowed on
+     console;
+  7. pam_pwquality rejects a weak password before pam_unix writes, then a
+     strong Argon2id change and the change back both work;
+  8. pam_nologin denies a non-root target account while /disk/etc/nologin
      exists and allows root.
 
 Usage: tests/auth/pam_test.py [--keep]
@@ -114,10 +123,14 @@ def connect_unix(path: str, timeout: float) -> socket.socket:
 
 
 def make_image(work: str) -> str:
-    need = [os.path.join(PAM, n) for n in (
+    modules = (
         "libpam.so.0", "libpam_unix.so", "libpam_permit.so", "libpam_deny.so",
-        "libpam_limits.so", "libpam_env.so", "libpam_nologin.so", "pamtest",
-    )]
+        "libpam_limits.so", "libpam_env.so", "libpam_nologin.so",
+        "libpam_systemd.so", "libpam_loginuid.so", "libpam_securetty.so",
+        "libpam_motd.so", "libpam_mail.so", "libpam_umask.so",
+        "libpam_faillock.so", "libpam_pwquality.so", "pamtest",
+    )
+    need = [os.path.join(PAM, n) for n in modules]
     for p in need:
         if not os.path.exists(p):
             raise Fail(f"missing {p}; run make test-pam")
@@ -127,13 +140,27 @@ def make_image(work: str) -> str:
     for p in need:
         name = os.path.basename(p)
         files.append((p, "/lib/" + name if name != "pamtest" else "/bin/pamtest"))
-    for name in ("pamtest", "pamdeny", "pampermit", "pamnologin", "ferrum-dm"):
+    services = (
+        "login", "su", "passwd", "sshd", "ferrum-dm", "pamtest",
+        "ferrum-auth", "ferrum-account", "ferrum-password", "pamlock",
+        "pamtty", "pambad", "pamdeny", "pampermit", "pamnologin",
+    )
+    for name in services:
         files.append((os.path.join(ROOT, "tests", "pam", "pam.d", name),
                       "/etc/pam.d/" + name))
     files.append((os.path.join(ROOT, "tests", "pam", "limits.conf"),
                   "/etc/security/limits.conf"))
+    files.append((os.path.join(ROOT, "tests", "pam", "securetty"),
+                  "/etc/securetty"))
     files.append((os.path.join(ROOT, "tests", "pam", "environment"),
                   "/etc/environment"))
+    files.append((os.path.join(ROOT, "tests", "pam", "login.defs"),
+                  "/etc/login.defs"))
+    files.append((os.path.join(ROOT, "tests", "pam", "motd"), "/etc/motd"))
+    files.append((os.path.join(ROOT, "tests", "pam", "mail-ferrum"),
+                  "/var/mail/ferrum"))
+    files.append((os.path.join(ROOT, "tests", "pam", "lastlog"),
+                  "/var/log/lastlog"))
     put_files(image, files)
     return image
 
@@ -181,6 +208,19 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
                 raise Fail(f"missing {marker!r} ({what}): "
                            + text[-4000:].decode("utf-8", "replace"))
 
+        # logind is a separate native service on a test bus; pam_systemd
+        # registers through the real org.freedesktop.login1 interface.
+        out = cmd(
+            "spawn /disk/bin/dbusd --address /test/system_bus_socket --max-clients 16",
+            b"DBUSD-READY", 120)
+        expect(out, b"DBUSD-READY", "dbusd")
+        out = cmd(
+            "spawn /bin/logind --address /test/system_bus_socket",
+            b"LOGIND-READY name=org.freedesktop.login1", 120)
+        expect(out, b"LOGIND-READY name=org.freedesktop.login1", "logind")
+        out = cmd("run /bin/loginctl --address /test/system_bus_socket list-sessions",
+                  b"LOGINCTL-SESSIONS count=0", 60)
+
         out = cmd("run /disk/bin/pamtest auth pamtest ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK user=ferrum service=pamtest", "good auth")
@@ -202,36 +242,131 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-AUTH-OK", "pam_permit")
         expect(out, b"PAMTEST-RESULT PASS", "pam_permit result")
 
+        # Unknown modules are reported, not skipped: pam_start succeeds (the
+        # handle is usable) and the management call returns PAM_MODULE_UNKNOWN.
+        out = cmd("run /disk/bin/pamtest auth pambad ferrum ferrum",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-AUTH rc=28", "unknown module code")
+        expect(out, b"str=Unknown module", "unknown module strerror")
+        expect(out, b"PAMTEST-RESULT FAIL", "unknown module result")
+
+        # Session stack: include + substack + bracketed control + securetty,
+        # pwquality, loginuid, systemd, motd, mail, umask, limits and env.
         out = cmd("run /disk/bin/pamtest session pamtest ferrum ferrum",
-                  b"PAMTEST-RESULT", 900)
+                  b"PAMTEST-RESULT", 1200)
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", "session open")
+        expect(out, b"PAMTEST-ENV XDG_SESSION_TYPE=wayland", "pam_systemd type")
+        if b"XDG_SESSION_ID=\n" in out or b"PAMTEST-ENV XDG_SESSION_ID=" not in out:
+            raise Fail("pam_systemd did not publish a session id: "
+                       + out[-4000:].decode("utf-8", "replace"))
+        expect(out, b"PAMTEST-ENV XDG_RUNTIME_DIR=/tmp/run-user-1000",
+               "pam_systemd runtime dir")
+        if b"PAMTEST-ENV PAM_LOGINUID=0\n" in out:
+            raise Fail("pam_loginuid reported the null id")
+        expect(out, b"PAMTEST-ENV PAM_LOGINUID=", "pam_loginuid")
+        expect(out, b"PAMTEST-ENV PAM_LASTLOG_TIME=19900", "pam_unix lastlog")
+        expect(out, b"PAMTEST-ENV PAM_UMASK=0022", "pam_umask env")
+        expect(out, b"PAMTEST-UMASK mode=644", "pam_umask enforced")
+        expect(out, b"PAMTEST-ENV MAIL=", "pam_mail env")
+        expect(out, b"PAM-MSG-INFO Welcome to FerrumOS", "pam_motd")
+        expect(out, b"PAM-MSG-INFO You have", "pam_mail message")
         expect(out, b"PAMTEST-ENV LANG=C.UTF-8", "pam_env LANG")
         expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE=1024", "pam_limits soft")
         expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=4096", "pam_limits hard")
         expect(out, b"PAMTEST-ENV PAM_LIMITS_ENFORCE=0", "limits honesty")
         expect(out, b"PAMTEST-SESSION-CLOSE rc=0", "session close")
         expect(out, b"PAMTEST-RESULT PASS", "session result")
+        out = cmd("run /bin/loginctl --address /test/system_bus_socket list-sessions",
+                  b"LOGINCTL-SESSIONS count=0", 60)
 
-        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum ferrum newpass",
+        # A live session is visible through logind while it is open.
+        out = cmd("rm /tmp/pam-release", b"ferrum:/# ", 60)
+        out = cmd("spawn /disk/bin/pamtest session-hold pamtest ferrum ferrum",
+                  b"PAMTEST-HOLD-READY", 1200)
+        expect(out, b"PAMTEST-SESSION-OPEN rc=0", "held session open")
+        out = cmd("run /bin/loginctl --address /test/system_bus_socket list-sessions",
+                  b"LOGINCTL-SESSIONS count=1", 60)
+        expect(out, b"uid=1000", "logind session uid")
+        m = re.search(rb"SESSION id=(\S+) uid=1000", out)
+        if not m:
+            raise Fail("logind session row shape: "
+                       + out[-3000:].decode("utf-8", "replace"))
+        sid = m.group(1).decode()
+        out = cmd(f"run /bin/loginctl --address /test/system_bus_socket session-status {sid}",
+                  b"LOGINCTL-SESSION", 60)
+        expect(out, b"service=pamtest", "logind session service")
+        expect(out, b"state=active", "logind session active")
+        hold_start = len(ser.text())
+        out = cmd("touch /tmp/pam-release", b"ferrum:/# ", 60)
+        if not ser.wait(b"PAMTEST-HOLD-RELEASED", 300, hold_start):
+            raise Fail("held session did not close: "
+                       + ser.text()[-4000:].decode("utf-8", "replace"))
+        if not ser.wait(b"PAMTEST-RESULT PASS", 300, hold_start):
+            raise Fail("held session result failed: "
+                       + ser.text()[-4000:].decode("utf-8", "replace"))
+        time.sleep(1)
+        out = cmd("run /bin/loginctl --address /test/system_bus_socket list-sessions",
+                  b"LOGINCTL-SESSIONS count=0", 60)
+
+        # Bounded failure lockout: deny=2, unlock_time=20.
+        out = cmd("run /disk/bin/pamtest bad pamlock ferrum wrong",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-DENIED code=7", "lockout first failure")
+        out = cmd("run /disk/bin/pamtest bad pamlock ferrum wrong2",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-DENIED code=11", "lockout second failure")
+        out = cmd("run /disk/bin/pamtest bad pamlock ferrum ferrum",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-DENIED code=11", "locked account rejects correct")
+        out = cmd("sleep 21", b"ferrum:/# ", 60)
+        out = cmd("run /disk/bin/pamtest auth pamlock ferrum ferrum",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-OK", "lockout expires")
+        expect(out, b"PAMTEST-RESULT PASS", "lockout expiry result")
+
+        # Shadow expiry / password aging through pam_unix account management.
+        out = cmd("run /disk/bin/pamtest acct pamtest expired",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-ACCT rc=13", "expired account")
+        expect(out, b"PAMTEST-RESULT FAIL", "expired account result")
+        out = cmd("run /disk/bin/pamtest acct pamtest pwexpired",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-ACCT rc=12", "password expired")
+        expect(out, b"PAMTEST-RESULT FAIL", "password expired result")
+
+        # Root only on a listed secure tty.
+        out = cmd("run /disk/bin/pamtest auth pamtty root ferrum tty99",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-AUTH rc=7", "root insecure tty denied")
+        expect(out, b"PAMTEST-RESULT FAIL", "root insecure tty result")
+        out = cmd("run /disk/bin/pamtest auth pamtty root ferrum console",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-AUTH-OK user=root service=pamtty", "root secure tty")
+        expect(out, b"PAMTEST-RESULT PASS", "root secure tty result")
+
+        # Password quality rejects before pam_unix can write a token.
+        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum ferrum abc",
+                  b"PAMTEST-RESULT", 1200)
+        expect(out, b"PAMTEST-CHAUTHTOK rc=20", "pwquality rejection")
+        expect(out, b"PAM-MSG-ERROR Password quality check failed", "pwquality message")
+        expect(out, b"PAMTEST-RESULT FAIL", "pwquality rejection result")
+        out = cmd("run /disk/bin/pamtest auth pamtest ferrum ferrum",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-OK", "rejected change kept old token")
+
+        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum ferrum Ferrum-Str0ng-9",
                   b"PAMTEST-RESULT", 1200)
         expect(out, b"PAMTEST-CHAUTHTOK-OK user=ferrum", "chauthtok")
         expect(out, b"PAMTEST-RESULT PASS", "chauthtok result")
-
-        out = cmd("run /disk/bin/pamtest auth pamtest ferrum newpass",
+        out = cmd("run /disk/bin/pamtest auth pamtest ferrum Ferrum-Str0ng-9",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK", "new password auth")
-        expect(out, b"PAMTEST-RESULT PASS", "new password result")
-
         out = cmd("run /disk/bin/pamtest bad pamtest ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-DENIED code=7", "old password rejected")
-        expect(out, b"PAMTEST-RESULT PASS", "old password result")
-
-        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum newpass ferrum",
+        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum Ferrum-Str0ng-9 ferrum",
                   b"PAMTEST-RESULT", 1200)
         expect(out, b"PAMTEST-CHAUTHTOK-OK", "change back")
-        expect(out, b"PAMTEST-RESULT PASS", "change back result")
-
         out = cmd("run /disk/bin/pamtest auth pamtest ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK", "restored password")
@@ -290,7 +425,7 @@ def main() -> int:
             print(f"PAM: FAIL {why}")
             print(transcript[-8000:].decode("utf-8", "replace"))
             return 1
-        print(f"PAM: PASS (libpam.so.0 + 6 modules + real C client; {LOG})")
+        print(f"PAM: PASS (libpam.so.0 + 14 modules + real C client; {LOG})")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

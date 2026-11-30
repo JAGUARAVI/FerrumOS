@@ -1,3 +1,5 @@
+# Legacy parser fixture for tests/auth/host_test.rs; installed stacks live
+# in tests/pam/pam.d.
 # su: a successful shadow check grants immediately; a failed check is denied.
 auth     sufficient unix
 auth     required   deny

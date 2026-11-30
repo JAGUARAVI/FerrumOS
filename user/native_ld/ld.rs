@@ -74,8 +74,8 @@ const USER_MMAP_BASE: u64 = 0x0000_0100_01FF_F000; // 32 MiB
 const USER_MMAP_LIMIT: u64 = 0x0000_0100_03FF_E000; // startup page
 const PAGE: u64 = 4096;
 
-const MAX_OBJS: usize = 8;
-const MAX_NEEDED: usize = 6;
+const MAX_OBJS: usize = 32;
+const MAX_NEEDED: usize = 24;
 const MAX_LOAD: usize = 8;
 const MAX_RELOCS: usize = 65_536;
 
