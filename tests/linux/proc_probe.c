@@ -824,8 +824,17 @@ static int check_lseek_and_short_reads(void) {
     if (access("/proc/self/status", R_OK) != 0)
         fail("access-read: errno=%d", errno);
     errno = 0;
-    if (access("/proc/self/status", W_OK) != -1 || errno != EACCES)
+    int wok = access("/proc/self/status", W_OK);
+    if (wok == 0) {
+        /* Root's CAP_DAC_OVERRIDE makes access(W_OK) true even on a 0444
+         * inode (Linux behaves the same); the open/write path still refuses
+         * the synthetic file.  A non-root caller must see EACCES. */
+        if (geteuid() != 0)
+            fail("access-write: root-only W_OK accepted for uid %d",
+                 (int)geteuid());
+    } else if (errno != EACCES) {
         fail("access-write: errno=%d want EACCES", errno);
+    }
     if (access("/proc/self/fd", X_OK) != 0)
         fail("access-dir-exec: errno=%d", errno);
 
@@ -1289,10 +1298,11 @@ static int check_sys(void) {
     }
     printf("PROC-SYS-BOOTID-OK %s", buf);
 
-    /* Writing a sysctl must be refused, not silently accepted: the value would
-     * not change, and a tool that believed it had applied a setting would be
-     * lied to. */
-    int wfd = open("/proc/sys/kernel/hostname", O_WRONLY);
+    /* A limit with no live backing must refuse the write, not silently accept
+     * it: the value would not change, and a tool that believed it had applied
+     * a setting would be lied to.  (hostname/domainname are writable and are
+     * covered by the dedicated procsys gate.) */
+    int wfd = open("/proc/sys/kernel/ostype", O_WRONLY);
     if (wfd >= 0) {
         ssize_t wr = write(wfd, "x", 1);
         int werr = errno;

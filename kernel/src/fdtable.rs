@@ -146,6 +146,10 @@ pub struct OpenFile {
     /// VFS node index (or pipe/proc/sysfs object id, which also fits `u32`).
     /// `u32` because the node table grows past 65536 entries.
     pub node: u32,
+    /// Secondary synthetic-object argument.  `/proc/<pid>/fdinfo/N` needs
+    /// both the target pid (`node`) and the descriptor (`arg`); the old
+    /// encoding stored only the pid, so every fdinfo read reported fd 0.
+    pub arg: u32,
     /// Generation of the VFS node at open time; stale fds fail after reuse.
     pub node_gen: u32,
     /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
@@ -297,6 +301,7 @@ pub unsafe fn open_new_result(
             _pad0: 0,
             pipe: pipe_id,
             node,
+            arg: 0,
             node_gen: if kind == pipe::FD_FILE {
                 let gen = crate::vfs::node_generation(node).unwrap_or(0);
                 if gen != 0 {

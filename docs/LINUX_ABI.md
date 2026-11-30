@@ -622,7 +622,10 @@ leaders plus `self`/`thread-self`. Resolved paths include:
   diskstats,partitions,devices,misc,modules,swaps,vmstat,interrupts,softirqs}`;
 * `/proc/<pid>/{status,stat,statm,cmdline,environ,comm,io,wchan,maps,smaps,smaps_rollup,limits,
   cgroup,children,sched,stack,mounts,mountinfo,auxv,personality,oom_score_adj}` and the `fd`,
-  `fdinfo`, `task` and `ns` directories;
+  `fdinfo`, `net`, `task` and `ns` directories;
+* `/proc/<pid>/net/{dev,if_inet6,tcp,tcp6,udp,udp6,unix,route,arp,protocols,sockstat,sockstat6,...}`:
+  the same single network namespace as `/proc/net`, with the target task as owner.  The kernel has
+  no network namespace isolation, so these rows are identical by construction, not copies;
 * `/proc/<pid>/task/<tid>/...` for every thread in the group, with the tid in `Pid` and the
   group leader in `Tgid`;
 * `/proc/<pid>/fd/<n>` and `/proc/<pid>/fdinfo/<n>` for any task the caller may inspect, not
@@ -672,15 +675,25 @@ no file path for the main image; dynamic libraries and the vDSO remain file-back
 masks; `SigQ` is the pending-bit count over the `RLIMIT_SIGPENDING` soft limit. `Cpus_allowed` is the task's real pin mask. `smaps` emits per-VMA
 `Size`/`Rss`/`Anonymous` and permission-derived `Private_*`; `Pss` equals `Rss` for private
 mappings and is 0 for shared mappings because there is no reverse map to divide a shared frame.
+`/proc/<pid>/stat` emits all 52 proc(5) fields: real pid/ppid/pgrp/session, fault and CPU counters,
+nice/priority, thread count, starttime, vsize/rss/rsslim, code/data/stack/brk ranges, pending/
+blocked/ignored/caught masks, exit signal, processor and scheduler policy, and the live exit code.
+`rt_priority`, delay-accounting, guest time and `arg_start`/`env_start` are 0 because this kernel
+has no RT class, delay accounting, guest execution or saved argv/env addresses; they are not
+shifted onto other fields. `/proc/<pid>/statm` follows Linux `task_statm()`: size, resident,
+shared (file+shmem pages), text, 0, data, 0, rather than five fabricated zeros.
 Synthetic files report `st_size = 0` like Linux procfs, so `SEEK_END` is zero while `SEEK_SET` and
 short reads work. `/proc/pagecache` is a FerrumOS-specific summary of the bounded page cache.
 
 `/proc/diskstats` and `/proc/partitions` are generated from the live block layer, which keeps real
-per-device I/O counters (`block::io_stats`): completed requests and logical sectors, incremented only
-after a successful extent transfer. Minor numbering is `240:<device index>` for whole disks and
-`240:<MAX_DEVICES + volume index>` for partitions, the same scheme `/sys/dev/block` publishes.
-`/proc/<pid>/mountinfo` reports the encoded `st_dev` (`major:minor`), mount id, parent id from the
-longest mount-point prefix, and the root/source/options; it is not yet namespace-scoped.
+per-device I/O counters (`block::io_stats`): completed requests, logical sectors, PIT service
+milliseconds and in-flight read/write counts, incremented around a successful extent transfer.  The
+merge columns are genuinely zero because there is no request queue; with one request per extent the
+`ms_io` and weighted columns equal the measured service time.  Minor numbering is
+`240:<device index>` for whole disks and `240:<MAX_DEVICES + volume index>` for partitions, the same
+scheme `/sys/dev/block` publishes. Partition rows carry zero counters because per-partition I/O is
+not tracked. `/proc/<pid>/mountinfo` reports the encoded `st_dev` (`major:minor`), mount id, parent
+id from the longest mount-point prefix, and the root/source/options; it is not yet namespace-scoped.
 
 `/proc/devices` and `/proc/misc` are built from devtmpfs and the block layer; `/proc/modules` is
 empty because no module loader exists. `/proc/swaps` is the Linux header with no rows (no swap
@@ -702,11 +715,16 @@ the live user stack. A longer vector is truncated at a whole-entry boundary and 
 true prefix. `fork`/`vfork`/`CLONE_THREAD` copy the parent's record because the child is the same
 image; `execve` replaces it and sets `comm` to the executable basename.
 
-Limits: no writable sysctls, cgroups, kcore/pagemap, per-PID-namespace `/proc`, or writable
-attributes other than `comm`/`oom_score_adj`; `mounts`/`mountinfo` are not namespace-scoped (see
-§3.6). The namespace links cover the four implemented namespace kinds only; user/net/cgroup/time
-namespaces are absent (`CONFIG_USER_NS`/`CONFIG_NET_NS`/`CONFIG_CGROUPS`/`CONFIG_TIME_NS=n`
-semantics, so Linux also omits `/proc/self/ns/user` and `/proc/self/ns/net` in that build).
+Limits: the only writable sysctls are `/proc/sys/kernel/{hostname,domainname}`, backed by the
+calling task's UTS namespace through the same helper `sethostname(2)` uses; every other sysctl leaf
+is read-only and refuses an open for write with `EACCES`.  There are no cgroups, kcore/pagemap,
+per-PID-namespace `/proc`, or writable attributes other than those two and
+`comm`/`oom_score_adj`; `mounts`/`mountinfo` are not namespace-scoped (see §3.6). The namespace
+links cover the four implemented namespace kinds only; user/net/cgroup/time namespaces are absent
+(`CONFIG_USER_NS`/`CONFIG_NET_NS`/`CONFIG_CGROUPS`/`CONFIG_TIME_NS=n` semantics, so Linux also omits
+`/proc/self/ns/user` and `/proc/self/ns/net` in that build).  There is no `/proc/cmdline` because
+the loaders pass no command line; an empty file would be indistinguishable from a boot with no
+parameters and is not advertised as parsed state.
 
 #### 7.1.1 `/proc/net`
 
@@ -714,27 +732,32 @@ These exist because Linux tools and Gecko read them rather than issuing netlink 
 
 | path | content |
 |---|---|
-| `/proc/net/dev` | The two Linux header lines and one row per present interface in the Linux column order. A VLAN is a row like any other. Per-queue `drop`/`fifo`/`frame`/`compressed`/`multicast` are zero because the stack keeps no such counters; `errs` reports the tagged-drop/error counters it does keep. |
-| `/proc/net/if_inet6` | One row per configured IPv6 address: 32 lowercase hex digits, interface index, prefix length, `IPV6_ADDR_*` scope, flags, device. Empty when no IPv6 address is configured, which is legal. |
+| `/proc/net/dev` | The two Linux header lines, a `lo` row from the stack's separate loopback counters, then one row per present NIC/VLAN in the Linux column order. Per-queue `drop`/`fifo`/`frame`/`compressed`/`multicast` are zero because the stack keeps no such counters; `errs` reports the tagged-drop/error counters it does keep. |
+| `/proc/net/if_inet6` | One row per configured IPv6 address plus the always-present `::1` on `lo`: 32 lowercase hex digits, the sysfs/netlink interface index (`eth0=1`, `lo=2`), prefix length, `IPV6_ADDR_*` scope, flags and device. |
 | `/proc/net/tcp`, `/proc/net/tcp6` | Linux column layout with the in-memory little-endian address and port printed as hex, and the numeric `TCP_*` state code that tools parse. Paged by socket slot. |
-| `/proc/net/udp`, `/proc/net/udp6` | The same column layout for datagram sockets, with state `07` (`TCP_CLOSE`) for an unconnected socket and `rx_queue` reporting the real receive-ring occupancy. |
+| `/proc/net/udp`, `/proc/net/udp6` | The same column layout for datagram sockets, with state `07` (`TCP_CLOSE`) for an unconnected socket and the real receive-ring occupancy in the `rx_queue` column (`tx_queue:rx_queue`, not the reverse). |
 | `/proc/net/unix` | Linux's `Num RefCount Protocol Flags Type St Inode Path` layout. The inode column is `0` because this stack has no inode for a socket; an abstract name is printed with Linux's `@` prefix. |
-| `/proc/net/route` | On-link and default rows in Linux's little-endian hex columns. There is no policy routing to report. |
+| `/proc/net/route` | The `127.0.0.0/8` loopback route, then on-link and default rows in Linux's little-endian hex columns. There is no policy routing to report. |
 | `/proc/net/arp` | Live ARP entries from every present interface. |
 | `/proc/net/protocols` | Per-protocol TCP/UDP/UNIX socket counts; size/memory/press columns are zero because those are not tracked. |
+| `/proc/net/sockstat`, `sockstat6` | Live socket-population counts from the same snapshots as the tcp/udp/unix tables, including IPv4 TIME_WAIT/orphan counts. `mem` and fragment rows are zero because socket memory and IP fragments are not accounted. |
 | `/proc/net/{netlink,packet,raw,raw6,igmp}` | The Linux header with no rows: user netlink, packet, raw and IGMP-group sockets are not exposed by this stack, so the tables are truthfully empty. |
 
 Not implemented: `/proc/net/{udplite,snmp,ip_tables,...}`, writable `/proc/sys/net/*`, and the
-namespace-scoped variants.
+namespace-scoped variants.  The per-task `/proc/<pid>/net/*` paths share the one network
+namespace; they are not a second table.
 
 #### 7.1.2 `/proc/sys`
 
-A **read-only** sysctl tree, because Linux exposes these values here and tools (`sysctl`,
-`hostnamectl`, monitoring agents) read them rather than calling a syscall:
+A bounded sysctl tree.  Linux exposes these values here and tools (`sysctl`, `hostnamectl`,
+monitoring agents) read them rather than calling a syscall.  Two leaves are writable because the
+kernel has real state behind them; the rest are read-only limits whose values the corresponding
+syscall enforces:
 
 | path | value |
 |---|---|
-| `/proc/sys/kernel/hostname` | The initial UTS namespace nodename, so it always equals `uname(2)`'s `nodename`. |
+| `/proc/sys/kernel/hostname` | The calling task's UTS namespace nodename; equals `uname(2)`'s `nodename`. Writable: a trailing newline is stripped, the value is bounded by `UTS_LEN` and the same root check as `sethostname(2)` applies. |
+| `/proc/sys/kernel/domainname` | The same UTS namespace's domainname, writable with the same rules. |
 | `/proc/sys/kernel/ostype`, `osrelease`, `version` | `Linux`, the `KERNEL_RELEASE` constant and the build string. |
 | `/proc/sys/kernel/pid_max`, `threads-max` | The task table size (`sched::MAX_TASKS`). |
 | `/proc/sys/kernel/cap_last_cap` | The highest capability number the live `capget`/`capset` table accepts (`linux_abi::caps::CAP_LAST_CAP`). |
@@ -754,8 +777,10 @@ A **read-only** sysctl tree, because Linux exposes these values here and tools (
 | `/proc/sys/fs/file-max` | `fdtable::FD_HARD_MAX`. |
 | `/proc/sys/net` | The `core`, `ipv4` and `ipv6/conf/all` read-only leaves above; no writable per-protocol sysctls. |
 
-A write is refused with `EACCES` by the procfs open path. Accepting a sysctl write and not applying
-it would be worse than refusing.
+A write to any other leaf is refused with `EACCES` by the procfs open path. Accepting a sysctl write
+and not applying it would be worse than refusing.  The two UTS leaves reject an over-`UTS_LEN`
+write with `EINVAL` rather than truncating it into a different name, and apply the change to the
+calling task's UTS namespace (initial or `unshare(CLONE_NEWUTS)`), not to a global copy.
 
 ### 7.2 `/sys`
 
@@ -790,7 +815,13 @@ owns the value:
   `device/{name,phys,uniq,properties,id/{bustype,vendor,product,version},capabilities/{ev,key,rel,abs}}`
   from the evdev driver's real id and capability bitmaps, which is how libinput/udev discover a
   device before opening `eventN`;
-* `/sys/block/<dev>/{size,dev,ro,uevent}` and `/sys/devices/virtual/{net,block,drm,char}/...`;
+* `/sys/block/<dev>/{size,dev,ro,uevent,stat,inflight,removable}` and
+  `/sys/block/<dev>/queue/{logical_block_size,hw_sector_size}`, plus
+  `/sys/devices/virtual/{net,block,drm,char}/...`.  `stat` is the same 11-column live counter set
+  as `/proc/diskstats` (real requests, 512-byte sectors, PIT service milliseconds, in-flight
+  reads/writes; merges are zero because there is no request queue).  `removable` is 1 only for USB
+  mass storage.  Attributes with no truthful backing (`rotational`, `scheduler`, `nr_requests`,
+  `physical_block_size`) return `ENOENT` rather than a fabricated zero;
 * `/sys/devices/system/cpu/{possible,present,online,offline,kernel_max,isolated,nohz_full}`,
   `/sys/devices/system/cpu/cpuN/{online,uevent,topology/{core_id,physical_package_id,
   core_siblings,thread_siblings,core_cpus,core_cpus_list,core_siblings_list,
@@ -800,8 +831,11 @@ owns the value:
 * `/sys/bus/pci/devices/<domain:bus:dev.fn>/{vendor,device,class,revision,subsystem_vendor,subsystem_device,irq,uevent,subsystem,drm/...}`,
   enumerated from PCI config space, plus `/sys/bus/pci/drivers` and the
   `/sys/devices/pci0000:00/<addr>` alias the DRM `device` links point at;
-* `/sys/fs/{ferrumfs2,fat32,ext4,devtmpfs,tmpfs}` directories, `/sys/module` (empty: no modules),
-  and `/sys/power/{state,disk}` (empty: no suspend/hibernate implementation);
+* `/sys/fs/{ferrumfs2,ffs2,fat32,ext4,devtmpfs,tmpfs}` directories.  `ferrumfs2` (and its short
+  `ffs2` alias) exposes live `block_size`, `free_blocks`, `total_blocks` and `label` from the
+  mounted FerrumFS2 instances; the other filesystem directories are empty because those drivers
+  have no per-filesystem sysfs knobs.  `/sys/module` is empty (no modules) and
+  `/sys/power/{state,disk}` is empty (no suspend/hibernate implementation);
 * `/sys/dev/{char,block}/MAJ:MIN` links.
 
 Attributes are generated on every read from the live network stack, block layer, CPU topology,

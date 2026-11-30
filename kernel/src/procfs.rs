@@ -13,11 +13,13 @@
 //! reads are generated into a bounded caller-provided stack buffer.
 //!
 //! This is deliberately not a general procfs.  Unknown `/proc` paths return
-//! `ENOENT`; writable sysctls, namespaces, cgroups, `/proc/kcore`,
-//! `/proc/self/pagemap` and thread-specific task directories are not
-//! implemented.  `cmdline` and `environ` are served from a bounded per-task
-//! copy of the exec vectors (see `sched::ExecArgs`), not from the live user
-//! stack.  See `docs/LINUX_ABI.md`.
+//! `ENOENT`; namespaces, cgroups, `/proc/kcore`, `/proc/self/pagemap` and
+//! thread-specific task directories are not implemented.  `cmdline` and
+//! `environ` are served from a bounded per-task copy of the exec vectors (see
+//! `sched::ExecArgs`), not from the live user stack.  The only writable files
+//! are `comm`, `oom_score_adj` and the UTS
+//! `/proc/sys/kernel/{hostname,domainname}` leaves; every other sysctl is a
+//! read-only limit.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
 
@@ -183,6 +185,11 @@ const K_AUXV: u8 = 130;
 const K_PERSONALITY: u8 = 131;
 const K_OOM_SCORE_ADJ: u8 = 132;
 const K_SYS_KERNEL_CAP_LAST_CAP: u8 = 133;
+// Socket-family accounting used by `/proc/net/sockstat{,6}`.  The two files
+// are separate from `/proc/net/protocols`: tools such as `ss`, node_exporter
+// and `netstat -s` read the sockstat names and column order directly.
+const K_SOCKSTAT: u8 = 134;
+const K_SOCKSTAT6: u8 = 135;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -207,16 +214,17 @@ impl Entry {
     }
 }
 
-/// Reconstruct the entry behind an already-open proc file.  Only pid-bearing
-/// files are ever opened, so `node` (the `OpenFile::node` word, now `u32`) is
-/// the pid.  `kind` is the `OpenFile::pipe` object id, `u16` since the
-/// widening, narrowed to the compact file class here: no /proc class is
-/// ever above K_PAGECACHE, so the narrowing is lossless.
-pub fn entry_of_open(kind: u16, node: u32) -> Entry {
+/// Reconstruct the entry behind an already-open proc file.  `node` is the
+/// target pid and `arg` is the descriptor for the `fd`/`fdinfo` classes, so
+/// an open description names the same object after the table slot moves.
+/// `kind` is the `OpenFile::pipe` object id, `u16` since the widening,
+/// narrowed to the compact file class here: no /proc class is ever above
+/// K_SOCKSTAT6, so the narrowing is lossless.
+pub fn entry_of_open(kind: u16, node: u32, arg: u32) -> Entry {
     Entry {
         kind: kind as u8,
         pid: node,
-        arg: 0,
+        arg,
     }
 }
 
@@ -301,10 +309,18 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
             if tail == "mounts" { K_MOUNTS } else { K_MOUNTINFO },
             pid,
         )),
+        "net" => net_entry("", pid),
         "exe" if is_self => Some(Entry::new(K_EXE_LINK, pid)),
         "cwd" => Some(Entry::new(K_CWD_LINK, pid)),
         "root" => Some(Entry::new(K_ROOT_LINK, pid)),
         _ => {
+            // `/proc/<pid>/net/...` is a per-network-namespace view.  This
+            // kernel has one network namespace, so the rows are the same as
+            // `/proc/net/...`; the target's pid only changes the owner and the
+            // open-description generation pin.
+            if let Some(sub) = tail.strip_prefix("net/") {
+                return net_entry(sub, pid);
+            }
             if let Some(tid_s) = tail.strip_prefix("task/") {
                 let (tid_s, sub) = match tid_s.split_once('/') {
                     Some((t, s)) => (t, s),
@@ -365,6 +381,12 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
 
 /// Resolve one of the regular files below `/proc/<tid>/`.
 fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
+    if tail == "net" {
+        return net_entry("", pid);
+    }
+    if let Some(sub) = tail.strip_prefix("net/") {
+        return net_entry(sub, pid);
+    }
     let kind = match tail {
         "status" => K_STATUS,
         "stat" => K_STAT,
@@ -394,11 +416,49 @@ fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
     Some(Entry { kind, pid, arg: 0 })
 }
 
+/// Resolve one entry below `/proc/net` (or `/proc/<pid>/net`, which reads the
+/// same single network namespace with the target task as the owner).  Keeping
+/// the name table in one place is what makes the system-wide and per-task
+/// views agree; duplicating it was how `/proc/self/net` went missing.
+fn net_entry(tail: &str, pid: u32) -> Option<Entry> {
+    let kind = match tail {
+        "" => K_NET_DIR,
+        "dev" => K_NET_DEV,
+        "if_inet6" => K_NET_IF_INET6,
+        "tcp" => K_NET_TCP,
+        "tcp6" => K_NET_TCP6,
+        "udp" => K_NET_UDP,
+        "udp6" => K_NET_UDP6,
+        "unix" => K_NET_UNIX,
+        "route" => K_NET_ROUTE,
+        "arp" => K_NET_ARP,
+        "protocols" => K_NET_PROTOCOLS,
+        "sockstat" => K_SOCKSTAT,
+        "sockstat6" => K_SOCKSTAT6,
+        "netlink" => K_NET_NETLINK,
+        "packet" => K_NET_PACKET,
+        "raw" => K_NET_RAW,
+        "raw6" => K_NET_RAW,
+        "igmp" => K_NET_IGMP,
+        _ => return None,
+    };
+    let arg = if tail == "raw6" { 1 } else { 0 };
+    Some(Entry { kind, pid, arg })
+}
+
 /// Resolve a supported read-only `/proc` path.  `None` means the path is not
 /// part of the implemented surface (the caller maps it to `ENOENT`).
 pub fn resolve(path: &str) -> Option<Entry> {
     if path.len() > PROC_PATH_MAX {
         return None;
+    }
+    // `/proc/net` and every table below it.  A per-task view resolves through
+    // `resolve_pid_path` and only differs in the owner/generation pin.
+    if path == "/proc/net" {
+        return net_entry("", 0);
+    }
+    if let Some(tail) = path.strip_prefix("/proc/net/") {
+        return net_entry(tail, 0);
     }
     match path {
         "/proc" => return Some(Entry::new(K_ROOT_DIR, 0)),
@@ -556,22 +616,6 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/sys/net/ipv6/conf/all/forwarding" => {
             return Some(Entry::new(K_SYS_NET_IPV6_FORWARDING, 0))
         }
-        "/proc/net" => return Some(Entry::new(K_NET_DIR, 0)),
-        "/proc/net/dev" => return Some(Entry::new(K_NET_DEV, 0)),
-        "/proc/net/if_inet6" => return Some(Entry::new(K_NET_IF_INET6, 0)),
-        "/proc/net/tcp" => return Some(Entry::new(K_NET_TCP, 0)),
-        "/proc/net/tcp6" => return Some(Entry::new(K_NET_TCP6, 0)),
-        "/proc/net/udp" => return Some(Entry::new(K_NET_UDP, 0)),
-        "/proc/net/udp6" => return Some(Entry::new(K_NET_UDP6, 0)),
-        "/proc/net/unix" => return Some(Entry::new(K_NET_UNIX, 0)),
-        "/proc/net/route" => return Some(Entry::new(K_NET_ROUTE, 0)),
-        "/proc/net/arp" => return Some(Entry::new(K_NET_ARP, 0)),
-        "/proc/net/protocols" => return Some(Entry::new(K_NET_PROTOCOLS, 0)),
-        "/proc/net/netlink" => return Some(Entry::new(K_NET_NETLINK, 0)),
-        "/proc/net/packet" => return Some(Entry::new(K_NET_PACKET, 0)),
-        "/proc/net/raw" => return Some(Entry::new(K_NET_RAW, 0)),
-        "/proc/net/raw6" => return Some(Entry::new(K_NET_RAW, 1)),
-        "/proc/net/igmp" => return Some(Entry::new(K_NET_IGMP, 0)),
         _ => {}
     }
     resolve_pid_path(path)
@@ -618,11 +662,19 @@ fn is_regular(e: Entry) -> bool {
     !is_dir(e) && !is_link(e)
 }
 
-/// True for the two proc attributes `procfs::write` implements.  `open(2)`
-/// uses this to reject a write intent for every other synthesized file with
-/// `EACCES` before a descriptor exists.
+/// True for the proc attributes `procfs::write` implements.  `/proc/sys`
+/// leaves are writable exactly when their value is backed by live kernel
+/// state: the UTS hostname/domainname here, `comm`/`oom_score_adj` per task.
+/// A read-only limit remains read-only rather than accepting a write that the
+/// kernel cannot enforce.
 pub fn writable(e: Entry) -> bool {
-    matches!(e.kind, K_COMM | K_OOM_SCORE_ADJ)
+    matches!(
+        e.kind,
+        K_COMM
+            | K_OOM_SCORE_ADJ
+            | K_SYS_KERNEL_HOSTNAME
+            | K_SYS_KERNEL_DOMAINNAME
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1065,92 @@ unsafe fn task_fd_table(pid: u32) -> *mut fdtable::FdTable {
     }
 }
 
+/// Rebuild the canonical synthetic path behind an opened proc entry.  Linux's
+/// `readlink(/proc/self/fd/N)` names the opened object, not the procfs root;
+/// the old FD_PROCFS branch returned the constant `/proc` for every proc file.
+/// Only implemented classes are named; an unknown class falls back to the
+/// directory that really contains it rather than inventing a leaf.
+fn proc_entry_path(e: Entry, out: &mut [u8]) -> usize {
+    let mut tail = [0u8; 96];
+    let n = match e.kind {
+        K_PID_DIR => 0,
+        K_STATUS => copy_path(&mut tail, b"status"),
+        K_STAT => copy_path(&mut tail, b"stat"),
+        K_STATM => copy_path(&mut tail, b"statm"),
+        K_CMDLINE => copy_path(&mut tail, b"cmdline"),
+        K_ENVIRON => copy_path(&mut tail, b"environ"),
+        K_COMM => copy_path(&mut tail, b"comm"),
+        K_IO => copy_path(&mut tail, b"io"),
+        K_WCHAN => copy_path(&mut tail, b"wchan"),
+        K_MAPS => copy_path(&mut tail, b"maps"),
+        K_SMAPS => copy_path(&mut tail, b"smaps"),
+        K_SMAPS_ROLLUP => copy_path(&mut tail, b"smaps_rollup"),
+        K_LIMITS => copy_path(&mut tail, b"limits"),
+        K_CGROUP => copy_path(&mut tail, b"cgroup"),
+        K_CHILDREN => copy_path(&mut tail, b"children"),
+        K_SCHED => copy_path(&mut tail, b"sched"),
+        K_STACK => copy_path(&mut tail, b"stack"),
+        K_AUXV => copy_path(&mut tail, b"auxv"),
+        K_PERSONALITY => copy_path(&mut tail, b"personality"),
+        K_OOM_SCORE_ADJ => copy_path(&mut tail, b"oom_score_adj"),
+        K_MOUNTS => copy_path(&mut tail, b"mounts"),
+        K_MOUNTINFO => copy_path(&mut tail, b"mountinfo"),
+        K_FD_DIR => copy_path(&mut tail, b"fd"),
+        K_FDINFO_DIR => copy_path(&mut tail, b"fdinfo"),
+        K_NS_DIR => copy_path(&mut tail, b"ns"),
+        K_TASK_DIR => copy_path(&mut tail, b"task"),
+        K_FD_LINK | K_FDINFO => {
+            let name = if e.kind == K_FD_LINK { "fd/" } else { "fdinfo/" };
+            format_into(&mut tail, format_args!("{}{}", name, e.arg))
+        }
+        K_NET_DIR => copy_path(&mut tail, b"net"),
+        K_NET_DEV => copy_path(&mut tail, b"net/dev"),
+        K_NET_IF_INET6 => copy_path(&mut tail, b"net/if_inet6"),
+        K_NET_TCP => copy_path(&mut tail, b"net/tcp"),
+        K_NET_TCP6 => copy_path(&mut tail, b"net/tcp6"),
+        K_NET_UDP => copy_path(&mut tail, b"net/udp"),
+        K_NET_UDP6 => copy_path(&mut tail, b"net/udp6"),
+        K_NET_UNIX => copy_path(&mut tail, b"net/unix"),
+        K_NET_ROUTE => copy_path(&mut tail, b"net/route"),
+        K_NET_ARP => copy_path(&mut tail, b"net/arp"),
+        K_NET_PROTOCOLS => copy_path(&mut tail, b"net/protocols"),
+        K_SOCKSTAT => copy_path(&mut tail, b"net/sockstat"),
+        K_SOCKSTAT6 => copy_path(&mut tail, b"net/sockstat6"),
+        K_MEMINFO => copy_path(&mut tail, b"meminfo"),
+        K_CPUINFO => copy_path(&mut tail, b"cpuinfo"),
+        K_VERSION => copy_path(&mut tail, b"version"),
+        K_UPTIME => copy_path(&mut tail, b"uptime"),
+        K_LOADAVG => copy_path(&mut tail, b"loadavg"),
+        K_PROC_STAT => copy_path(&mut tail, b"stat"),
+        K_FILESYSTEMS => copy_path(&mut tail, b"filesystems"),
+        K_PAGECACHE => copy_path(&mut tail, b"pagecache"),
+        K_DISKSTATS => copy_path(&mut tail, b"diskstats"),
+        K_PARTITIONS => copy_path(&mut tail, b"partitions"),
+        K_DEVICES => copy_path(&mut tail, b"devices"),
+        K_MISC => copy_path(&mut tail, b"misc"),
+        K_MODULES => copy_path(&mut tail, b"modules"),
+        K_SWAPS => copy_path(&mut tail, b"swaps"),
+        K_VMSTAT => copy_path(&mut tail, b"vmstat"),
+        K_INTERRUPTS => copy_path(&mut tail, b"interrupts"),
+        K_SOFTIRQS => copy_path(&mut tail, b"softirqs"),
+        _ => copy_path(&mut tail, b""),
+    };
+    let tail = core::str::from_utf8(&tail[..n]).unwrap_or("");
+    if e.pid != 0 {
+        format_into(out, format_args!("/proc/{}/{}", e.pid, tail))
+    } else if tail.is_empty() {
+        copy_path(out, b"/proc")
+    } else {
+        format_into(out, format_args!("/proc/{}", tail))
+    }
+}
+
+fn copy_path(out: &mut [u8], s: &[u8]) -> usize {
+    let n = s.len().min(out.len());
+    out[..n].copy_from_slice(&s[..n]);
+    n
+}
+
 /// Target string for `/proc/<pid>/fd/N`.  The descriptor table belongs to
 /// `pid`'s task (or its group leader), not necessarily the caller.
 pub fn fd_link_target_for(pid: u32, fd: u32, out: &mut [u8]) -> Option<usize> {
@@ -1101,10 +1239,16 @@ pub fn fd_link_target_for(pid: u32, fd: u32, out: &mut [u8]) -> Option<usize> {
                 n
             }
             FD_PROCFS => {
-                let s = b"/proc";
-                let n = s.len().min(out.len());
-                out[..n].copy_from_slice(&s[..n]);
-                n
+                let e = Entry {
+                    // `kind` is FD_PROCFS itself; the proc class is in
+                    // `pipe`.  Using the fd kind here mapped 0x20 onto
+                    // K_DISKSTATS and made every proc fd link name
+                    // `/proc/<pid>/diskstats`.
+                    kind: id as u8,
+                    pid: node,
+                    arg: (*open).arg,
+                };
+                proc_entry_path(e, out)
             }
             _ => {
                 let s = b"anon_inode:[unknown]";
@@ -1210,6 +1354,30 @@ unsafe fn stat_fd(pid: u32, fd: u32) -> Option<Stat> {
             mode: 0o020666,
             size: 0,
             ino: 0x434f_4e53_0000_0000u64,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+        }),
+        // A proc/sysfs file is a regular synthetic file, not the character
+        // node the generic fallback describes.  `stat(/proc/self/fd/N)` must
+        // report the target's type, and `fdinfo` reads this inode.
+        crate::procfs::FD_PROCFS => {
+            let e = Entry { kind: id as u8, pid: node, arg: (*open).arg };
+            let (uid, gid) = owner(e);
+            let dir = is_dir(e);
+            Some(Stat {
+                mode: if dir { 0o040555 } else { file_mode(e) },
+                size: 0,
+                ino: stable_ino(e),
+                uid,
+                gid,
+                nlink: if dir { 2 } else { 1 },
+            })
+        }
+        crate::sysfs::FD_SYSFS => Some(Stat {
+            mode: 0o100444,
+            size: 0,
+            ino: 0x5359_5346_0000_0000u64 | id as u64,
             uid: 0,
             gid: 0,
             nlink: 1,
@@ -1634,8 +1802,32 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
     } else {
         0
     };
+    let rsslim = crate::linux::get_limit(crate::linux::RLIMIT_RSS, sched::peek_fdtable(t))
+        .map(|(soft, _)| soft)
+        .unwrap_or(u64::MAX);
+    let policy = crate::linux::proc_sched_policy((*t).tid);
+    // Linux prints exactly 52 space-separated fields.  The old formatter
+    // stopped at field 38 and shifted `rt_priority`/`policy` onto
+    // `start_data`/`start_brk`, so a positional parser read the wrong values
+    // for every field from 40 onwards.  Field numbers follow proc(5):
+    //
+    //   1 pid  2 comm  3 state  4 ppid  5 pgrp  6 session  7 tty_nr
+    //   8 tpgid  9 flags  10 minflt  11 cminflt  12 majflt  13 cmajflt
+    //   14 utime  15 stime  16 cutime  17 cstime  18 priority  19 nice
+    //   20 num_threads  21 itrealvalue  22 starttime  23 vsize  24 rss
+    //   25 rsslim  26 startcode  27 endcode  28 startstack  29 kstkesp
+    //   30 kstkeip  31 signal  32 blocked  33 sigignore  34 sigcatch
+    //   35 wchan  36 nswap  37 cnswap  38 exit_signal  39 processor
+    //   40 rt_priority  41 policy  42 delayacct_blkio_ticks  43 guest_time
+    //   44 cguest_time  45 start_data  46 end_data  47 start_brk
+    //   48 arg_start  49 arg_end  50 env_start  51 env_end  52 exit_code
+    //
+    // There is no RT scheduling class (rt_priority is 0), no delay
+    // accounting (42 is 0), no guest time and no saved `arg_start`/`env_start`
+    // addresses in the task record; those fields are 0 rather than a pointer
+    // that could name the wrong range.  `signal` is the real pending mask.
     out.line(format_args!(
-        "{} ({}) {} {} {} {} 0 -1 0 {} 0 {} 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 0 {} {} {} 0 0 0 {} {} 0 0 0 0 0 {} {} {} 0 0 0 0 {}\n",
+        "{} ({}) {} {} {} {} 0 -1 0 {} 0 {} 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 {} {} 0 {} 0 0 0 {} {} {} 0 0 0 0 {}\n",
         (*t).tid,
         name,
         state_char((*t).state),
@@ -1654,18 +1846,20 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
         starttime,
         vma,
         rss_pages,
-        u64::MAX,
+        rsslim,
         text_start,
         text_end,
         stack_start,
+        pending,
         blocked,
         ignored,
         caught,
         SIGCHLD,
         processor,
-        (*t).brk_start,
+        policy,
         data_start,
         data_end,
+        (*t).brk_start,
         exit_code,
     ));
     Ok(())
@@ -1677,13 +1871,29 @@ unsafe fn emit_statm(e: Entry, out: &mut Sink) -> Result<(), i64> {
         return Err(ENOENT);
     }
     let vma = vma_bytes((*t).pml4);
+    let linux_mm = (*t).abi == 1 && (*t).mm_held != 0;
     let rss = if (*t).state == sched::TASK_ZOMBIE {
         0
     } else {
         count_user_pages((*t).pml4)
     };
+    let (text_start, text_end, data_start, data_end, _stack_start, _) =
+        crate::linux::proc_vma_ranges((*t).pml4);
+    // Linux `task_statm()`: shared = file + shmem resident pages; text is the
+    // executable span; data is the data segment; lib and dt are always 0 in
+    // Linux.  The old five zeros contradicted `/proc/<pid>/status` whenever
+    // RssFile was nonzero.  `data` is the data VMA span, not the distance to
+    // the initial stack: the latter produced a ~34-billion-page value for a
+    // normal 64-bit process and did not agree with `VmData`.
+    let (_anon, file, shmem) = crate::linux::proc_rss_breakdown((*t).pml4, linux_mm);
+    let shared = if linux_mm { file.saturating_add(shmem) } else { 0 };
+    let text = text_end.saturating_sub(text_start).div_ceil(PAGE);
+    let data = data_end.saturating_sub(data_start).div_ceil(PAGE);
     let size_pages = vma.div_ceil(PAGE);
-    out.line(format_args!("{} {} 0 0 0 0 0\n", size_pages, rss));
+    out.line(format_args!(
+        "{} {} {} {} 0 {} 0\n",
+        size_pages, rss, shared, text, data
+    ));
     Ok(())
 }
 
@@ -2458,6 +2668,17 @@ fn ipv6_scope(a: &[u8; 16]) -> u32 {
 fn emit_net_dev(out: &mut Sink) {
     out.put(b"Inter-|   Receive                                                |  Transmit\n");
     out.put(b" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+    // Linux always lists loopback first.  `iface_snapshot` deliberately holds
+    // only NIC-backed interfaces (lo owns no hardware), so without this row
+    // `ip -s link`, `netstat -i` and ifconfig would not see loopback traffic
+    // at all even though the stack counts it in `net::lo_counters`.
+    {
+        let (rxp, rxb, txp, txb) = crate::net::lo_counters();
+        out.line(format_args!(
+            "{:>6}: {:>8} {:>8} 0 0 0 0 0 0 {:>8} {:>8} 0 0 0 0 0 0\n",
+            "lo", rxb, rxp, txb, txp
+        ));
+    }
     let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
     let n = crate::net::iface_snapshot(&mut rows);
     for f in rows[..n].iter() {
@@ -2482,16 +2703,23 @@ fn emit_net_dev(out: &mut Sink) {
 /// `/proc/net/if_inet6`: `<addr> <ifindex> <prefix len> <scope> <flags> <dev>`.
 /// Only addresses that are actually configured appear.
 fn emit_net_if_inet6(out: &mut Sink) {
+    // The kernel's global interface indices are the ones sysfs/netlink expose:
+    // eth0 = 1 and lo = 2.  A VLAN row has IPv6 state but no separately
+    // assigned global ifindex in this stack, so it is not invented here; the
+    // physical row still appears.
+    out.put(b"00000000000000000000000000000001 02 80 10 80       lo\n");
     let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
     let n = crate::net::iface_snapshot(&mut rows);
-    for (i, f) in rows[..n].iter().enumerate() {
+    for f in rows[..n].iter() {
+        if f.name_str() != "eth0" {
+            continue;
+        }
         if f.ipv6_ll_valid != 0 {
             let (hex, len) = ipv6_hex(&f.ipv6_ll);
             let text = core::str::from_utf8(&hex[..len]).unwrap_or("");
             out.line(format_args!(
-                "{} {:02x} 40 {:02x} 80 {:>8}\n",
+                "{} 01 40 {:02x} 80 {:>8}\n",
                 text,
-                i,
                 ipv6_scope(&f.ipv6_ll),
                 f.name_str()
             ));
@@ -2501,9 +2729,8 @@ fn emit_net_if_inet6(out: &mut Sink) {
             let text = core::str::from_utf8(&hex[..len]).unwrap_or("");
             let plen = if f.ipv6_prefix_len == 0 { 64 } else { f.ipv6_prefix_len };
             out.line(format_args!(
-                "{} {:02x} {:02x} 00 80 {:>8}\n",
+                "{} 01 {:02x} 00 80 {:>8}\n",
                 text,
-                i,
                 plen,
                 f.name_str()
             ));
@@ -2587,7 +2814,7 @@ fn emit_net_udp(out: &mut Sink, want_v6: bool) {
                 let (lh, ll) = ipv6_hex(&r.local_ip6);
                 let (rh, rl) = ipv6_hex(&r.remote_ip6);
                 out.line(format_args!(
-                    "{:>4}: {}{:04X} {}{:04X} 07 {:08X}:00000000 00:00000000 00000000 0 0 0 2 0 0\n",
+                    "{:>4}: {}{:04X} {}{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 0 2 0 0\n",
                     sl,
                     core::str::from_utf8(&lh[..ll]).unwrap_or(""),
                     r.local_port,
@@ -2597,7 +2824,7 @@ fn emit_net_udp(out: &mut Sink, want_v6: bool) {
                 ));
             } else {
                 out.line(format_args!(
-                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} 07 {:08X}:00000000 00:00000000 00000000 0 0 0 2 0 0\n",
+                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 0 2 0 0\n",
                     sl,
                     r.local_ip.swap_bytes(),
                     r.local_port,
@@ -2739,10 +2966,11 @@ fn emit_partitions(out: &mut Sink) {
 ///
 /// The columns are `major minor name reads reads_merged sectors_read
 /// ms_reading writes writes_merged sectors_written ms_writing ios_in_progress
-/// ms_io weighted_ms_io`.  This layer performs one synchronous extent per
-/// call with no request queue, so the merge, in-progress and timing columns
-/// are honestly zero rather than invented; the read/write counts and sector
-/// totals come from `block::io_stats`, which counts completed requests only.
+/// ms_io weighted_ms_io`.  There is no request queue, so merges are genuinely
+/// zero; read/write counts, sector totals, service milliseconds and in-flight
+/// requests come from `block::io_stats`.  With no merging each completed
+/// request has weight one, so `ms_io` and `weighted_ms_io` are the real
+/// service time.
 fn emit_diskstats(out: &mut Sink) {
     const BLOCK_MAJOR: u16 = 240;
     let ndev = crate::block::device_count();
@@ -2752,15 +2980,21 @@ fn emit_diskstats(out: &mut Sink) {
         // Linux reports sectors in 512-byte units regardless of the device's
         // logical sector size; `io_stats` counts logical sectors.
         let scale = (d.sector_size as u64) / 512;
+        let ms = s.ms_reading.saturating_add(s.ms_writing);
         out.line(format_args!(
-            "{:>4} {:>5} {} {} 0 {} 0 {} 0 {} 0 0 0 0\n",
+            "{:>4} {:>5} {} {} 0 {} {} {} 0 {} {} {} {} {}\n",
             BLOCK_MAJOR,
             di,
             d.name_str(),
             s.reads,
             s.sectors_read.saturating_mul(scale),
+            s.ms_reading,
             s.writes,
             s.sectors_written.saturating_mul(scale),
+            s.ms_writing,
+            s.inflight_read.saturating_add(s.inflight_write),
+            ms,
+            ms,
         ));
         for vi in 0..crate::block::volume_count() {
             let Some(v) = crate::block::volume(vi) else { continue };
@@ -2783,6 +3017,10 @@ fn emit_diskstats(out: &mut Sink) {
 
 fn emit_net_route(out: &mut Sink) {
     out.put(b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+    // 127.0.0.0/8 is delivered internally by `is_loopback`, so the local route
+    // is a real route even though no NIC owns it.  Without it `ip route` and
+    // route lookups saw a table with no loopback path.
+    out.put(b"lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n");
     let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
     let n = crate::net::iface_snapshot(&mut rows);
     for f in rows[..n].iter() {
@@ -3002,36 +3240,70 @@ fn emit_vmstat(out: &mut Sink) {
     out.line(format_args!("pswpout 0\n"));
 }
 
-fn tcp_socket_count() -> u64 {
+/// TCP sockets split by address family, plus the TIME_WAIT and orphan rows
+/// `/proc/net/sockstat` reports for IPv4.
+fn tcp_socket_counts() -> (u64, u64, u64, u64, u64) {
+    // Linux's TCP_TIME_WAIT is 7 and `/proc/net/tcp` prints the same code;
+    // `net.rs` keeps its own copy private, so name the wire value here.
+    const TCP_TIME_WAIT: u8 = 7;
     const BATCH: usize = 16;
     let mut rows = [crate::net::TcpSockInfo::zeroed(); BATCH];
     let mut start = 0usize;
-    let mut n_total = 0u64;
+    let (mut v4, mut v6, mut tw, mut orphan, mut total) = (0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         let (n, next) = crate::net::tcp_sock_snapshot_from(start, &mut rows);
-        n_total += n as u64;
+        for r in rows[..n].iter() {
+            total += 1;
+            if r.family == crate::net::AF_INET6 {
+                v6 += 1;
+            } else {
+                v4 += 1;
+                if r.state == TCP_TIME_WAIT {
+                    tw += 1;
+                }
+                if r.orphan {
+                    orphan += 1;
+                }
+            }
+        }
         if next >= 1024 || n == 0 {
             break;
         }
         start = next;
     }
-    n_total
+    (v4, v6, tw, orphan, total)
 }
 
-fn udp_socket_count() -> u64 {
+/// UDP sockets split by address family.
+fn udp_socket_counts() -> (u64, u64) {
     const BATCH: usize = 16;
     let mut rows = [crate::net::UdpSockInfo::zeroed(); BATCH];
     let mut start = 0usize;
-    let mut n_total = 0u64;
+    let (mut v4, mut v6) = (0u64, 0u64);
     loop {
         let (n, next) = crate::net::udp_sock_snapshot_from(start, &mut rows);
-        n_total += n as u64;
+        for r in rows[..n].iter() {
+            if r.family == crate::net::AF_INET6 {
+                v6 += 1;
+            } else {
+                v4 += 1;
+            }
+        }
         if n == 0 {
             break;
         }
         start = next;
     }
-    n_total
+    (v4, v6)
+}
+
+fn tcp_socket_count() -> u64 {
+    tcp_socket_counts().4
+}
+
+fn udp_socket_count() -> u64 {
+    let (v4, v6) = udp_socket_counts();
+    v4 + v6
 }
 
 fn unix_socket_count() -> u64 {
@@ -3057,6 +3329,36 @@ fn emit_net_protocols(out: &mut Sink) {
     out.line(format_args!("TCP 0 {} 0 0 0 0 0\n", tcp_socket_count()));
     out.line(format_args!("UDP 0 {} 0 0 0 0 0\n", udp_socket_count()));
     out.line(format_args!("UNIX 0 {} 0 0 0 0 0\n", unix_socket_count()));
+}
+
+/// `/proc/net/sockstat` and `sockstat6`: the live socket-population summary
+/// read by `ss -s`, `netstat -s` and monitoring agents.  Counts come from the
+/// same socket snapshots that back `/proc/net/{tcp,udp,unix}`, so the files
+/// cannot disagree.  `mem` and the fragment rows are zero because this stack
+/// keeps no socket-memory or IP-fragment accounting; `orphan`/`tw` are the
+/// real IPv4 socket states, not constants.
+fn emit_sockstat(out: &mut Sink, v6: bool) {
+    let (tcp4, tcp6, tw, orphan, _tcp_total) = tcp_socket_counts();
+    let (udp4, udp6) = udp_socket_counts();
+    let unix = unix_socket_count();
+    if v6 {
+        out.line(format_args!("TCP6: inuse {}\n", tcp6));
+        out.line(format_args!("UDP6: inuse {}\n", udp6));
+        out.put(b"UDPLIT6: inuse 0\n");
+        out.put(b"RAW6: inuse 0\n");
+        out.put(b"FRAG6: inuse 0 memory 0\n");
+    } else {
+        out.line(format_args!("sockets: used {}\n", tcp4 + tcp6 + udp4 + udp6 + unix));
+        out.line(format_args!(
+            "TCP: inuse {} orphan {} tw {} alloc {} mem 0\n",
+            tcp4, orphan, tw, tcp4
+        ));
+        out.line(format_args!("UDP: inuse {} mem 0\n", udp4));
+        out.put(b"UDPLITE: inuse 0\n");
+        out.put(b"RAW: inuse 0\n");
+        out.put(b"FRAG: inuse 0 memory 0\n");
+        out.line(format_args!("UNIX: inuse {}\n", unix));
+    }
 }
 
 fn emit_net_empty(out: &mut Sink, header: &[u8]) {
@@ -3146,6 +3448,14 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_NET_PROTOCOLS => {
             emit_net_protocols(out);
+            Ok(())
+        }
+        K_SOCKSTAT => {
+            emit_sockstat(out, false);
+            Ok(())
+        }
+        K_SOCKSTAT6 => {
+            emit_sockstat(out, true);
             Ok(())
         }
         K_NET_NETLINK => {
@@ -3568,18 +3878,28 @@ pub fn read(e: Entry, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
     if out.is_empty() {
         return Ok(0);
     }
-    let entry = Entry::new(e.kind, e.pid);
+    // Preserve the entry argument: `/proc/<pid>/fdinfo/N` needs N, and
+    // `Entry::new` only carries kind/pid.  Dropping it here made every
+    // fdinfo read fall back to descriptor 0.
+    let entry = Entry {
+        kind: e.kind,
+        pid: e.pid,
+        arg: e.arg,
+    };
     let mut sink = Sink::new(out, offset);
     unsafe { generate(entry, &mut sink)? };
     Ok(sink.written())
 }
 
-/// Write one of the two writable proc files this layer publishes.
+/// Write one of the writable proc files this layer publishes.
 ///
-/// `/proc/<pid>/comm` and `/proc/<pid>/oom_score_adj` are the only Linux proc
-/// attributes a normal runtime writes; everything else in this read-only
-/// procfs refuses the open itself.  Both handlers ignore the file offset,
-/// like Linux's `comm_write`/`oom_score_adj_write`.
+/// `/proc/<pid>/comm`, `/proc/<pid>/oom_score_adj` and the UTS
+/// `/proc/sys/kernel/{hostname,domainname}` leaves are the writable surface.
+/// The sysctl handlers strip the trailing newline `echo`/`sysctl` add, reject
+/// an embedded NUL and more than `UTS_LEN` bytes, then update the calling
+/// task's UTS namespace through the same function `sethostname(2)` uses, so
+/// `uname(2)` and the next read observe the change.  Every other proc file is
+/// refused at `open(2)` (EACCES), not silently accepted.
 pub fn write(e: Entry, _offset: u64, data: &[u8]) -> Result<usize, i64> {
     match e.kind {
         K_COMM => {
@@ -3600,8 +3920,41 @@ pub fn write(e: Entry, _offset: u64, data: &[u8]) -> Result<usize, i64> {
                 Ok(data.len())
             }
         }
+        K_SYS_KERNEL_HOSTNAME | K_SYS_KERNEL_DOMAINNAME => {
+            // Linux's `proc_doutsstring` trims the trailing line ending a
+            // shell write adds; other whitespace is part of the name.
+            let mut end = data.len();
+            while end > 0 && (data[end - 1] == b'\n' || data[end - 1] == b'\r') {
+                end -= 1;
+            }
+            let value = &data[..end];
+            if value.len() > 64 || value.contains(&0) {
+                return Err(EINVAL);
+            }
+            let domain = e.kind == K_SYS_KERNEL_DOMAINNAME;
+            let r = crate::linux::proc_write_uts_name(value, domain);
+            if r < 0 {
+                Err(r)
+            } else {
+                Ok(data.len())
+            }
+        }
         _ => Err(EACCES),
     }
+}
+
+/// True when a write of `len` bytes to `e` is larger than the syscall's
+/// bounded staging buffer and must be rejected before it is truncated.  The
+/// UTS handlers then apply their own `UTS_LEN` limit after stripping the
+/// trailing newline, so a legal 64-byte name plus `\n` is accepted while a
+/// 65-byte name is EINVAL.  The two per-task text files retain their existing
+/// truncation/parse behaviour.
+pub fn oversize_write(e: Entry, len: usize) -> bool {
+    len > 256
+        && matches!(
+            e.kind,
+            K_SYS_KERNEL_HOSTNAME | K_SYS_KERNEL_DOMAINNAME
+        )
 }
 
 /// `kstrtoint(..., 0, ...)`-style decimal/hex parse for a trimmed token.
@@ -3724,6 +4077,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
     }
     if e.kind == K_PID_DIR {
         for (name, kind) in [
+            (&b"auxv"[..], K_AUXV),
             (&b"cgroup"[..], K_CGROUP),
             (&b"children"[..], K_CHILDREN),
             (&b"cmdline"[..], K_CMDLINE),
@@ -3734,6 +4088,8 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"maps"[..], K_MAPS),
             (&b"mountinfo"[..], K_MOUNTINFO),
             (&b"mounts"[..], K_MOUNTS),
+            (&b"oom_score_adj"[..], K_OOM_SCORE_ADJ),
+            (&b"personality"[..], K_PERSONALITY),
             (&b"sched"[..], K_SCHED),
             (&b"smaps"[..], K_SMAPS),
             (&b"smaps_rollup"[..], K_SMAPS_ROLLUP),
@@ -3747,6 +4103,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         }
         emit!(b"fd", stable_ino(Entry::new(K_FD_DIR, e.pid)), 4u8);
         emit!(b"fdinfo", stable_ino(Entry::new(K_FDINFO_DIR, e.pid)), 4u8);
+        emit!(b"net", stable_ino(Entry::new(K_NET_DIR, e.pid)), 4u8);
         emit!(b"ns", stable_ino(Entry::new(K_NS_DIR, e.pid)), 4u8);
         emit!(b"task", stable_ino(Entry::new(K_TASK_DIR, e.pid)), 4u8);
         return Ok((used, idx));
@@ -3815,13 +4172,18 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 (&b"route"[..], K_NET_ROUTE),
                 (&b"arp"[..], K_NET_ARP),
                 (&b"protocols"[..], K_NET_PROTOCOLS),
+                (&b"sockstat"[..], K_SOCKSTAT),
+                (&b"sockstat6"[..], K_SOCKSTAT6),
                 (&b"netlink"[..], K_NET_NETLINK),
                 (&b"packet"[..], K_NET_PACKET),
                 (&b"raw"[..], K_NET_RAW),
                 (&b"raw6"[..], K_NET_RAW),
                 (&b"igmp"[..], K_NET_IGMP),
             ] {
-                emit!(name, stable_ino(Entry::new(kind, 0)), 8u8);
+                // The per-task view (`/proc/<pid>/net`) carries the target's
+                // pid in the inode, so `stat` reports that task as the owner
+                // while the rows remain the single network namespace's.
+                emit!(name, stable_ino(Entry::new(kind, e.pid)), 8u8);
                 if used >= out.len() {
                     break;
                 }
