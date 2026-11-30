@@ -10,8 +10,9 @@ Checks:
     duplicate task slots across queues, batch drain and waiter accounting.
   * `waitqprobe gate` - real blocking behaviour: reader wake, multi-waiter
     wake, signal cancellation + reuse, write-before-read lost-wakeup boundary,
-    EOF wake, blocked-writer wake (socket + PTY), PTY multi-waiter wake and a
-    blocked `accept`.
+    EOF wake, blocked-writer wake (socket + PTY), PTY multi-waiter wake, a
+    blocked `accept`, an epoll wait on a listener woken by a later connection,
+    and an edge-triggered listener refilled before the next poll.
 
 No timing claim is made here; `tests/perf/ipc_waitq_bench.py` does the
 same-boot before/after measurement.
@@ -53,6 +54,8 @@ REQUIRED = (
     b"IPCWAIT-OK GATE PTY-MULTI-WAKE",
     b"IPCWAIT-OK GATE PTY-WRITER-WAKE",
     b"IPCWAIT-OK GATE ACCEPT-WAKE",
+    b"IPCWAIT-OK GATE ACCEPT-EPOLL-WAKE",
+    b"IPCWAIT-OK GATE ACCEPT-EPOLL-ET-REFILL",
     b"IPCWAIT-OK GATE PTY-CANCEL-WAKE",
     b"IPCWAIT-RESULT PASS failures=0",
 )

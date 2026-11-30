@@ -153,9 +153,24 @@ def packages_ready() -> bool:
             data = json.load(f)
     except (OSError, ValueError):
         return False
-    files = {entry.get("path") for entry in data.get("files", [])}
-    return {"bin/Hyprland",
-            "usr/share/wayland-sessions/hyprland.desktop"} <= files
+    files = {entry.get("path"): entry for entry in data.get("files", [])}
+    required_files = {
+        "bin/Hyprland",
+        "usr/share/wayland-sessions/hyprland.desktop",
+        "etc/hypr/hyprland.conf",
+    }
+    if not required_files <= files.keys():
+        return False
+    # A package built before a config fix would install the old file and the
+    # session would again paint Hyprland's config-error banner.  Compare the
+    # packaged file hash with the source config before reusing the closure.
+    try:
+        with open(os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
+                  "rb") as f:
+            config_sha = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return False
+    return files["etc/hypr/hyprland.conf"].get("sha256") == config_sha
 
 
 def build_components(rebuild_packages: bool = False) -> None:
@@ -529,6 +544,14 @@ def main() -> int:
         else:
             out("  (client map marker not retained; QMP pixels are authoritative)")
         out("  PASS PAM -> kernel/logind -> installed Hyprland descriptor -> client starts")
+
+        # A visible Hyprland config-error banner is a shipped-session defect,
+        # not a harmless warning.  The 0.42 parser reports unknown keys this
+        # way (for example the old `decoration:shadow:enabled`).
+        config_text = all_text(s)[submit:]
+        if b"Config error in file" in config_text:
+            fail("Hyprland reported a config error:\n"
+                 + config_text.decode("utf-8", "replace")[-8000:])
 
         # The client draws as soon as GTK maps; give the first composite a
         # short settle.  A pointer motion inside the nested output also gives

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1074,6 +1075,206 @@ static void gate_accept_wake(void)
     check(ok && WIFEXITED(st) && WEXITSTATUS(st) == 0, "GATE ACCEPT-WAKE");
 }
 
+/* A server that blocks in epoll_wait on a listening AF_UNIX socket must be
+ * woken by the next connection.  Direct accept() uses the listener's accept
+ * queue; if the epoll watch path arms the data-read queue instead, the first
+ * client can work only because its connection was already pending, while
+ * every later client waits in connect() until the epoll timeout.  Xwayland
+ * hit exactly this between the X11 probe and xeyes. */
+static void gate_accept_epoll_wake(void)
+{
+    const char *path = "/tmp/ipcwait-epoll.sock";
+    unlink(path);
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
+    if (l < 0 || bind(l, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(l, 4) != 0) {
+        check(0, "GATE ACCEPT-EPOLL-SOCKET");
+        if (l >= 0)
+            close(l);
+        return;
+    }
+
+    /* Serve one client first so this reproduces the long-lived server state
+     * rather than a listener that has never accepted. */
+    pid_t first = fork();
+    if (first == 0) {
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        int ok = c >= 0 && connect(c, (struct sockaddr *)&addr, sizeof addr) == 0;
+        if (c >= 0)
+            close(c);
+        _exit(ok ? 0 : 41);
+    }
+    if (first < 0) {
+        check(0, "GATE ACCEPT-EPOLL-FIRST-FORK");
+        close(l);
+        return;
+    }
+    usleep(50000);
+    int c1 = accept(l, NULL, NULL);
+    int st = 0;
+    waitpid(first, &st, 0);
+    if (c1 >= 0)
+        close(c1);
+    check(c1 >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "GATE ACCEPT-EPOLL-FIRST");
+
+    int ep = epoll_create1(0);
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.fd = l;
+    if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, l, &ev) != 0) {
+        check(0, "GATE ACCEPT-EPOLL-ADD");
+        close(l);
+        if (ep >= 0)
+            close(ep);
+        return;
+    }
+
+    /* A runnable background task makes the epoll sleep actually switch away
+     * instead of falling through the empty-run-queue fast path, which would
+     * busy-retry and mask a missing wakeup.  This mirrors Xwayland sleeping
+     * while xeyes is runnable in XOpenDisplay. */
+    pid_t hog = fork();
+    if (hog == 0) {
+        close(ep);
+        close(l);
+        for (;;)
+            sched_yield();
+    }
+
+    /* The child connects only after the parent has had time to sleep in
+     * epoll_wait, then waits for an acknowledgement byte. */
+    pid_t second = fork();
+    if (second == 0) {
+        usleep(300000);
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        int ok = c >= 0 && connect(c, (struct sockaddr *)&addr, sizeof addr) == 0;
+        if (ok) {
+            char b = 0;
+            ok = read(c, &b, 1) == 1;
+        }
+        if (c >= 0)
+            close(c);
+        _exit(ok ? 0 : 42);
+    }
+    if (second < 0) {
+        check(0, "GATE ACCEPT-EPOLL-SECOND-FORK");
+        stop_hog(hog);
+        close(ep);
+        close(l);
+        return;
+    }
+    struct epoll_event out;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int n = epoll_wait(ep, &out, 1, 3000);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double wake_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
+                   + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    int c2 = (n == 1 && (out.events & EPOLLIN)) ? accept(l, NULL, NULL) : -1;
+    /* The client connects at 300 ms.  A missing accept-queue wake still
+     * returns a ready event when the 3 s timeout expires and the loop
+     * re-polls, so require the prompt wake, not just eventual readiness. */
+    check(n == 1 && (out.events & EPOLLIN) && c2 >= 0 && wake_ms < 1500.0,
+          "GATE ACCEPT-EPOLL-WAKE");
+    printf("IPCWAIT accept-epoll wake_ms=%.1f\n", wake_ms);
+    if (c2 >= 0) {
+        char b = 0x45;
+        if (!write_exact(c2, &b, 1))
+            check(0, "GATE ACCEPT-EPOLL-ACK");
+        close(c2);
+    } else {
+        /* Keep a regression from hanging the whole gate: the client is
+         * blocked waiting for an acknowledgement that can never be sent
+         * until the listener is accepted. */
+        kill(second, SIGKILL);
+    }
+    st = 0;
+    waitpid(second, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "GATE ACCEPT-EPOLL-CLIENT");
+
+    stop_hog(hog);
+    close(ep);
+    close(l);
+    unlink(path);
+}
+
+/* Edge-triggered listener refill: accept the first client, then let a second
+ * client connect before the next epoll_wait.  Linux's edge callback fires on
+ * the new connection; comparing only the user-visible readiness bit would see
+ * the listener still "ready" and suppress the second edge forever.  This is
+ * the second Xwayland connection (xeyes after the probe). */
+static void gate_accept_epoll_et_refill(void)
+{
+    const char *path = "/tmp/ipcwait-epollet.sock";
+    unlink(path);
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
+    if (l < 0 || bind(l, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(l, 4) != 0) {
+        check(0, "GATE ACCEPT-EPOLL-ET-SOCKET");
+        if (l >= 0)
+            close(l);
+        return;
+    }
+    int ep = epoll_create1(0);
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = l;
+    if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, l, &ev) != 0) {
+        check(0, "GATE ACCEPT-EPOLL-ET-ADD");
+        close(l);
+        if (ep >= 0)
+            close(ep);
+        return;
+    }
+
+    int c1 = socket(AF_UNIX, SOCK_STREAM, 0);
+    int ok1 = c1 >= 0 && connect(c1, (struct sockaddr *)&addr, sizeof addr) == 0;
+    struct epoll_event out;
+    int n1;
+    do {
+        n1 = epoll_wait(ep, &out, 1, 1000);
+    } while (n1 < 0 && errno == EINTR);
+    int s1 = (n1 == 1 && (out.events & EPOLLIN)) ? accept(l, NULL, NULL) : -1;
+    printf("IPCWAIT accept-epoll-et first connect=%d n=%d rev=0x%x errno=%d\n",
+           ok1, n1, n1 == 1 ? out.events : 0, errno);
+    check(ok1 && n1 == 1 && s1 >= 0, "GATE ACCEPT-EPOLL-ET-FIRST");
+    if (s1 >= 0)
+        close(s1);
+    if (c1 >= 0)
+        close(c1);
+
+    /* Refill the accept queue before the next poll. */
+    int c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+    int ok2 = c2 >= 0 && connect(c2, (struct sockaddr *)&addr, sizeof addr) == 0;
+    struct epoll_event out2;
+    int n2;
+    do {
+        n2 = epoll_wait(ep, &out2, 1, 1000);
+    } while (n2 < 0 && errno == EINTR);
+    int s2 = (n2 == 1 && (out2.events & EPOLLIN)) ? accept(l, NULL, NULL) : -1;
+    printf("IPCWAIT accept-epoll-et refill connect=%d n=%d rev=0x%x errno=%d\n",
+           ok2, n2, n2 == 1 ? out2.events : 0, errno);
+    check(ok2 && n2 == 1 && s2 >= 0, "GATE ACCEPT-EPOLL-ET-REFILL");
+    if (s2 >= 0)
+        close(s2);
+    if (c2 >= 0)
+        close(c2);
+    close(ep);
+    close(l);
+    unlink(path);
+}
+
 static void gate_pty_signal_cancel(void)
 {
     int m, s;
@@ -1119,6 +1320,8 @@ static int gate(void)
     gate_pty_multi_waiter();
     gate_pty_blocked_writer();
     gate_accept_wake();
+    gate_accept_epoll_wake();
+    gate_accept_epoll_et_refill();
     gate_pty_signal_cancel();
     printf("IPCWAIT-RESULT %s failures=%d\n",
            failures == 0 ? "PASS" : "FAIL", failures);
