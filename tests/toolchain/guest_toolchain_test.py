@@ -427,6 +427,26 @@ def repo_package_info(repo: str) -> tuple[str, int, str]:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def copy_pristine_target(pristine: str, work: str, mode: str) -> str:
+    """Copy the empty target FFS2 image for one firmware run.
+
+    The copy is sparse (the pristine image is almost entirely holes), so it
+    costs little disk while giving QEMU a raw target.  A qcow2
+    `snapshot=on` overlay instead did a COW read-modify-write for every one
+    of the 5,624 small package files, which dominated the install time.
+    """
+    dst = os.path.join(work, f"gate-target-{mode}.img")
+    if os.path.exists(dst):
+        os.unlink(dst)
+    proc = subprocess.run(["cp", "--sparse=always", "--reflink=auto",
+                           pristine, dst], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        shutil.copyfile(pristine, dst)
+    os.chmod(dst, 0o644)
+    return dst
+
+
 def fresh_export_volume(work: str, mode: str) -> str:
     """A fresh 128 MiB FFS2 export volume for guest artifacts.
 
@@ -519,8 +539,10 @@ class Session:
             ]
         cmd += ["-drive", f"file={self.image},format=raw,if=ide,snapshot=on"]
         if self.target_fs:
+            # The gate passes a sparse copy of the pristine image; the raw
+            # target is disposable, so cache=unsafe avoids host flush stalls.
             cmd += ["-drive",
-                    f"file={self.target_fs},format=raw,if=ide,snapshot=on"]
+                    f"file={self.target_fs},format=raw,if=ide,cache=unsafe"]
         if self.repo_fs:
             # Mounted read-only in the guest; QEMU 8.2's IDE path rejects
             # read-only=on for an if=ide drive.
@@ -727,7 +749,8 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
              only: set[str] | None = None,
              install_timeout: float = 7200.0,
              package_file: str | None = None,
-             export_fs: str | None = None) -> bool:
+             export_fs: str | None = None,
+             repo_fs_kind: str = "ffs2") -> bool:
     if package:
         s = Session(image, work, None, False, mem, mode,
                     target_fs=target_fs, repo_fs=repo_fs,
@@ -778,6 +801,9 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                     for chunk in iter(lambda: fh.read(1 << 20), b""):
                         h.update(chunk)
                 pkg_sha = h.hexdigest()
+            elif repo_fs_kind == "fat32":
+                raise Fail("a FAT32 repository needs an explicit "
+                           "--package-file for the host SHA-256/size")
             else:
                 pkg_name, pkg_size, pkg_sha = repo_package_info(repo_fs)
             print(f">>> package install: {pkg_name} "
@@ -792,10 +818,16 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                            + mounts[-2000:])
             print(">>> target: FFS2 mounted at /disk (fresh image)", flush=True)
             send_run("run /bin/mkdir -p /mnt/repo", 300)
-            text = send_line("mount ffs2 ahci2:0 /mnt/repo ro", 600)
-            if "on /mnt/repo (ferrumfs2, ro)" not in text:
-                raise Fail("package repository volume did not mount\n"
-                           + text[-2000:])
+            if repo_fs_kind == "fat32":
+                text = send_line("mount fat32 ahci2:0 /mnt/repo ro", 600)
+                if "on /mnt/repo (fat32, ro)" not in text:
+                    raise Fail("FAT32 package repository did not mount\n"
+                               + text[-2000:])
+            else:
+                text = send_line("mount ffs2 ahci2:0 /mnt/repo ro", 600)
+                if "on /mnt/repo (ferrumfs2, ro)" not in text:
+                    raise Fail("package repository volume did not mount\n"
+                               + text[-2000:])
             listing = send_line("ls /mnt/repo", 300)
             if pkg_name not in listing:
                 raise Fail("package file is not on the repository volume\n"
@@ -1060,6 +1092,11 @@ def main(argv: list[str]) -> int:
                     help="explicit repository FFS2 volume")
     ap.add_argument("--package-target", default=None,
                     help="explicit pristine target FFS2 volume")
+    ap.add_argument("--package-repo-fs", choices=("ffs2", "fat32"),
+                    default="ffs2",
+                    help="read-only repository volume filesystem (default "
+                         "ffs2; FAT32 avoids FFS2 metadata amplification for "
+                         "a 1 GiB package file)")
     ap.add_argument("--install-only", action="store_true",
                     help="install/verify the package and stop before compiling")
     ap.add_argument("--only", default=None,
@@ -1095,13 +1132,15 @@ def main(argv: list[str]) -> int:
                 print(f"== toolchain package gate: {mode.upper()} ==",
                       flush=True)
                 export = fresh_export_volume(work, mode)
+                target_copy = copy_pristine_target(target, work, mode)
                 if not run_gate(image, work, a.timeout, a.keep,
                                 None, False, a.mem, export, mode,
-                                package=True, target_fs=target,
+                                package=True, target_fs=target_copy,
                                 repo_fs=repo, install_only=a.install_only,
                                 only=only,
                                 install_timeout=a.install_timeout,
-                                package_file=pkg, export_fs=export):
+                                package_file=pkg, export_fs=export,
+                                repo_fs_kind=a.package_repo_fs):
                     passed = False
                     break
         else:

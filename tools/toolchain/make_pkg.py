@@ -280,6 +280,84 @@ def build_package(force: bool = False) -> str:
     return PKG
 
 
+GCC_NAME = "ferrum-toolchain-gcc"
+GCC_PKG = os.path.join(OUT, f"{GCC_NAME}-{VERSION}-{ARCH}.fpkg")
+GCC_SIDECAR = os.path.join(OUT, f"{GCC_NAME}-{VERSION}-{ARCH}.meta.json")
+
+
+def build_gcc_package(force: bool = False) -> str:
+    """Build the standalone GCC 13.3.0 package.
+
+    This is the integration unit for a split-package toolchain: it adds
+    ``tc/gcc`` and the ``gcc``/``g++`` wrappers to an installed base that
+    already provides ``tc/sysroot``, ``tc/binutils`` and the runtime libs
+    (the runtimes lane's ``ferrum-toolchain-c`` group).  The one-package
+    ``ferrum-toolchain`` below remains the self-contained fallback.
+    """
+    need(os.path.join(STAGE, "tc", "gcc"), "staged host-PIE GCC")
+    if (not force and os.path.exists(GCC_PKG)
+            and os.path.getmtime(GCC_PKG)
+            >= os.path.getmtime(os.path.join(STAGE, "tc", "gcc"))
+            and os.path.getmtime(GCC_PKG) >= os.path.getmtime(__file__)):
+        print(f"toolchain-pkg: reusing {GCC_PKG}", flush=True)
+        return GCC_PKG
+    root = os.path.join(OUT, "root-gcc")
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    os.makedirs(root)
+    link_tree(os.path.join(STAGE, "tc", "gcc"),
+              os.path.join(root, "tc", "gcc"))
+    os.makedirs(os.path.join(root, "tc", "wrap"), exist_ok=True)
+    for name in ("gcc", "g++"):
+        src = os.path.join(STAGE, "tc", "wrap", name)
+        need(src, f"GCC wrapper {name}")
+        shutil.copyfile(src, os.path.join(root, "tc", "wrap", name))
+        os.chmod(os.path.join(root, "tc", "wrap", name), 0o755)
+    write(os.path.join(root, "tc", "pkg", "gcc", "README.txt"),
+          "FerrumOS GCC 13.3.0 package\n"
+          "===========================\n\n"
+          "Adds tc/gcc and the gcc/g++ wrappers to an installed toolchain\n"
+          "base.  The wrappers use /disk/tc/sysroot and /disk/tc/binutils,\n"
+          "provided by the base/runtime packages.\n")
+    src_dir = os.path.join(root, "tc", "src", "gcc")
+    os.makedirs(src_dir, exist_ok=True)
+    for name, dst in (("hello.c", "hello.c"),
+                      ("cxx_threads.cpp", "cxx_threads.cpp")):
+        shutil.copyfile(os.path.join(ROOT, "tests", "toolchain", name),
+                        os.path.join(src_dir, dst))
+        os.chmod(os.path.join(src_dir, dst), 0o644)
+    for dp, dirs, files in os.walk(root):
+        if not dirs and not files:
+            with open(os.path.join(dp, ".keep"), "w") as fh:
+                fh.write("ferrum-toolchain-gcc: keep empty directory\n")
+    meta = {
+        "name": GCC_NAME,
+        "version": VERSION,
+        "description": ("GCC 13.3.0 with PIE cc1/cc1plus and guest gcc/g++ "
+                        "wrappers"),
+        "license": "GPL-3.0-or-later WITH GCC-exception-3.1 AND MIT",
+        "maintainer": "FerrumOS toolchain <toolchain@ferrum.local>",
+        "arch": ARCH,
+        "depends": [],
+        "provides": ["cc", "c++"],
+        "scripts": None,
+        "signature": None,
+    }
+    manifest = os.path.join(OUT, "gcc-package.json")
+    with open(manifest, "w") as fh:
+        json.dump(meta, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    run([sys.executable, MKPKG, "--format", "2", "--root", root,
+         "--manifest", manifest, "--out", GCC_PKG,
+         "--sidecar", GCC_SIDECAR])
+    run([sys.executable, MKPKG, "--verify", GCC_PKG,
+         "--sidecar", GCC_SIDECAR])
+    print(f"toolchain-pkg: {GCC_PKG} ({os.path.getsize(GCC_PKG)} bytes, "
+          f"{os.path.getsize(GCC_PKG)/1048576:.1f} MiB, "
+          f"sha256 {sha256_file(GCC_PKG)})", flush=True)
+    return GCC_PKG
+
+
 def build_repo_volume(force: bool = False) -> str:
     need(HOSTFS, "hostfs (run `make hostfs`)")
     stamp = max(os.path.getmtime(PKG), os.path.getmtime(SIDECAR))
@@ -376,6 +454,9 @@ def main(argv):
                     help="also build the repository and fresh target FFS2 "
                          "volumes used by the package gate")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--gcc-only", action="store_true",
+                    help="build only the standalone GCC package (coexists "
+                         "with a split runtime toolchain)")
     ap.add_argument("--verify", action="store_true",
                     help="only re-verify the existing package")
     a = ap.parse_args(argv[1:])
@@ -384,6 +465,9 @@ def main(argv):
         need(PKG, "toolchain package")
         run([sys.executable, MKPKG, "--verify", PKG, "--sidecar", SIDECAR])
         print(f"toolchain-pkg: {PKG} verifies", flush=True)
+        return 0
+    if a.gcc_only:
+        build_gcc_package(a.force)
         return 0
     need(os.path.join(STAGE, "tc", "manifest.json"),
          "staged toolchain (run `make toolchain-image` first)")

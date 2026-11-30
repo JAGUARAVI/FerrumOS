@@ -574,8 +574,28 @@ filesystem.  `pkg verify` reads every installed file and its CRC inside the
 guest; a 128 MiB FFS2 export volume carries the compiled ELFs, the installed
 `ferrum-toolchain.manifest` and `installed.db` back to the host checks.
 
-Measured install/verify times and the BIOS/UEFI results are recorded in
-`tests/toolchain/evidence-2026-11-30-package/`.
+The v2 wire was proven in the guest with a 9 MiB entry (install + verify
+transcript in `tests/toolchain/evidence-2026-11-30-package/`).  The full
+5,624-file / 1.18 GiB install has **not** completed on the local 4-core TCG
+host: FFS2 commits measured 300-2500 ms each and a sequential read of the
+package amplified to ~15x, so the attempts were stopped after 20-70 minutes
+without target writes.  This is a measured FFS2 performance blocker, not a
+wire-format rejection.  The full compiler matrix PASS is the separate KVM
+evidence in `tests/toolchain/evidence-2026-11-29-kvm/`; a package-installed
+PASS must be run on a KVM/faster host and is not claimed here.  The parallel
+runtimes lane's split packages + FFS2 grouped-commit work is the intended
+path for that run; this branch does not duplicate or merge that live tree.
+
+The standalone GCC package for a split toolchain is:
+
+```sh
+python3 tools/toolchain/make_pkg.py --gcc-only
+# build/toolchain-package/ferrum-toolchain-gcc-1.0.0-x86_64.fpkg
+# 205 files, 135,387,272 payload bytes, sha256 4478238d...
+```
+
+It adds `tc/gcc` and the `gcc`/`g++` wrappers to a base that already provides
+`tc/sysroot`, `tc/binutils` and the runtime libraries.
 
 Limits: FERRPKG2 is still uncompressed, unsigned, local-only and root-run;
 the target needs a 2 GiB FFS2 image (1.18 GiB payload); Node's externalized

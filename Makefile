@@ -144,7 +144,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
-        toolchain-image test-toolchain toolchain-pkg toolchain-pkg-volumes test-toolchain-package \
+        toolchain-image test-toolchain toolchain-pkg toolchain-gcc-pkg toolchain-pkg-volumes test-toolchain-package \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl \
@@ -587,6 +587,10 @@ test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-p
 toolchain-pkg: $(HOSTFS_BIN)
 	@echo "== installable FERRPKG2 ferrum-toolchain package"
 	@set -eu; python3 tools/toolchain/make_pkg.py
+
+toolchain-gcc-pkg: $(HOSTFS_BIN)
+	@echo "== standalone GCC 13.3.0 FERRPKG2 package"
+	@set -eu; python3 tools/toolchain/make_pkg.py --gcc-only
 
 toolchain-pkg-volumes: $(HOSTFS_BIN)
 	@echo "== toolchain .fpkg + repository and fresh target FFS2 volumes"
@@ -1870,6 +1874,7 @@ help:
 	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
 	@echo "  make toolchain-pkg   build the installable FERRPKG2 toolchain package"
+	@echo "  make toolchain-gcc-pkg build the standalone GCC 13.3.0 package"
 	@echo "  make test-toolchain-package install it into fresh FFS2 and compile/run (BIOS+UEFI)"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"

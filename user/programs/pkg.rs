@@ -49,6 +49,10 @@ const V1_MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
 const V1_MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
 const V1_MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
 const MANIFEST_MAX: usize = 2 * 1024 * 1024;
+/// Package payload/backup I/O chunk.  4 KiB made FFS2 commit a COW
+/// transaction per chunk; a 256 KiB request keeps the same copy in a few
+/// hundred metadata updates instead of six hundred thousand.
+const PAYLOAD_CHUNK: usize = 256 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
@@ -923,7 +927,7 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; PAYLOAD_CHUNK];
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {
@@ -1940,7 +1944,7 @@ fn copy_file(src: &[u8], dst: &[u8]) -> Result<(), &'static str> {
         return Err("cannot create backup");
     }
     let d = d as usize;
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; PAYLOAD_CHUNK];
     loop {
         let r = read(s, &mut buf);
         if r == EINTR {
@@ -3348,7 +3352,7 @@ fn check_package(root: &Path) -> i32 {
             let fd = fd as usize;
             let mut crc_state = Crc32c::new();
             let mut actual = 0u64;
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; PAYLOAD_CHUNK];
             let mut bad = false;
             loop {
                 let r = read(fd, &mut buf);
@@ -3497,7 +3501,7 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
         let fd = fd as usize;
         let mut crc_state = Crc32c::new();
         let mut actual = 0u64;
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; PAYLOAD_CHUNK];
         let mut bad = false;
         loop {
             let r = read(fd, &mut buf);

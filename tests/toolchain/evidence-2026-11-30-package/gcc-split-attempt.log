@@ -1,0 +1,55 @@
+boot: True
+>>> mount 
+mount
+MOUNT            SOURCE               TYPE       MODE REFS   FREE/TOTAL
+/                -                    memfs      rw   0      -
+/dev             devtmpfs             devtmpfs   rw   0      -
+/disk            ahci1:1              ferrumfs2  rw   0      397M/1536M
+/esp             ahci0:1              fat32      ro   0      50M/62M
+4 mount(s), 3 block device(s), 3 volume(s)
+ferrum:/# 
+>>> run /bin/rm -rf /disk/tc/rust /disk/tc/gcc 
+run /bin/rm -rf /disk/tc/rust /disk/tc/gcc
+run: pid 2 started
+ffs2: slow commit gen=20 seq=19 +meta=420 -freed=580 free=101866 ms=2978 n=1
+ffs2: slow commit gen=23 seq=22 +meta=396 -freed=17178 free=118650 ms=278 n=2
+ffs2: slow commit gen=25 seq=24 +meta=396 -freed=404 free=118659 ms=2400 n=3
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/include: directory not empty
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0: directory not empty
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu: directory not empty
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc/lib/gcc: directory not empty
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc/lib: directory not empty
+ffs2: write operation failed: NotEmpty
+rm: /disk/tc/gcc: directory not empty
+run: pid 2 exited (1)
+ferrum:/# 
+>>> run /bin/rm /disk/lib/librustc_driver-62d0ff9ea62999cc.so /disk/lib/libLLVM.so.23.1-rust-1.100.0-stable /disk/tc/wrap/gcc /disk/tc/wrap/g++ 
+run /bin/rm /disk/lib/librustc_driver-62d0ff9ea62999cc.so /disk/lib/libLLVM.so.23.1-rust-1.100.0-stable /disk/tc/wrap/gcc /disk/tc/wrap/g++
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# 
+>>> run /bin/mkdir -p /mnt/repo 
+run /bin/mkdir -p /mnt/repo
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# 
+>>> mount fat32 ahci2:0 /mnt/repo ro 
+mount fat32 ahci2:0 /mnt/repo ro
+mount: ahci2:0 on /mnt/repo (fat32, ro)
+ferrum:/# 
+>>> run /bin/pkg install /mnt/repo/ferrum-toolchain-gcc-c-1.0.0-x86_64.fpkg --force 
+run /bin/pkg install /mnt/repo/ferrum-toolchain-gcc-c-1.0.0-x86_64.fpkg --force
+run: pid 2 started
+
+log: /tmp/opencode/tc-pkg/gcc-v2/transcript.log ok: False
+Traceback (most recent call last):
+  File "/tmp/opencode/tc-pkg/gcc_v2_probe.py", line 68, in <module>
+    cmdline("run /bin/pkg install /mnt/repo/"
+  File "/tmp/opencode/tc-pkg/gcc_v2_probe.py", line 53, in cmdline
+    raise RuntimeError(f"non-zero/missing exit: {line}")
+RuntimeError: non-zero/missing exit: run /bin/pkg install /mnt/repo/ferrum-toolchain-gcc-c-1.0.0-x86_64.fpkg --force
