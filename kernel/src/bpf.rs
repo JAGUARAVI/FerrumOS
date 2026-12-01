@@ -1233,6 +1233,10 @@ fn verify_structure(insns: &[BpfInsn], vlog: &mut VLog) -> i64 {
         return E2BIG;
     }
     for pc in 0..insns.len() {
+        // The second word of a 64-bit immediate is data, not an opcode.
+        if pc > 0 && insns[pc - 1].code == (BPF_LD | BPF_DW | BPF_IMM) {
+            continue;
+        }
         let ins = insns[pc];
         let class = ins.code & 0x07;
         match class {
@@ -1275,7 +1279,7 @@ fn verify_structure(insns: &[BpfInsn], vlog: &mut VLog) -> i64 {
                 }
             }
             BPF_LDX => {
-                if !matches!(ins.code, 0x01 | 0x09 | 0x11 | 0x19) {
+                if !matches!(ins.code, 0x61 | 0x69 | 0x71 | 0x79) {
                     verifier_log(vlog, "malformed LDX");
                     return EINVAL;
                 }
@@ -1294,11 +1298,11 @@ fn verify_structure(insns: &[BpfInsn], vlog: &mut VLog) -> i64 {
             }
             BPF_ST | BPF_STX => {
                 if class == BPF_ST {
-                    if !matches!(ins.code, 0x02 | 0x0a | 0x12 | 0x1a) {
+                    if !matches!(ins.code, 0x62 | 0x6a | 0x72 | 0x7a) {
                         verifier_log(vlog, "malformed ST");
                         return EINVAL;
                     }
-                } else if !matches!(ins.code, 0x03 | 0x0b | 0x13 | 0x1b) {
+                } else if !matches!(ins.code, 0x63 | 0x6b | 0x73 | 0x7b) {
                     verifier_log(vlog, "malformed STX");
                     return EINVAL;
                 }

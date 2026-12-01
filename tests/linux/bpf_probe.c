@@ -463,8 +463,10 @@ int main(void)
         FAIL("array update errno=%d", errno);
     if (map_lookup(array, &key0, got) < 0 || got[0] != magic || got[1] != counter)
         FAIL("array lookup mismatch errno=%d value=%08x/%08x", errno, got[0], got[1]);
-    if (expect_errno("array lookup missing", map_lookup(array, &key1, got), ENOENT))
-        return 1;
+    /* Array maps are preallocated: an untouched key is a real zero value. */
+    memset(got, 0xff, sizeof(got));
+    if (map_lookup(array, &key1, got) < 0 || got[0] != 0 || got[1] != 0)
+        FAIL("array zero entry errno=%d value=%08x/%08x", errno, got[0], got[1]);
     if (expect_errno("array update out of range", map_update(array, &key4, value, BPF_ANY), E2BIG))
         return 1;
     if (expect_errno("array update noexist", map_update(array, &key0, value, BPF_NOEXIST), EEXIST))
