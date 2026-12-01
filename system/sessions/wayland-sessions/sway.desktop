@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Sway
 Comment=Sway 1.9 + wlroots 0.17 on the Linux ABI (nested, pixman software renderer)
-Exec=/disk/bin/de-session-client
+Exec=/disk/bin/sway-session
 Type=Application
 DesktopNames=Sway
 X-Ferrum-Abi=linux

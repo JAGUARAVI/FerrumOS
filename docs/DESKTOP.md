@@ -19,6 +19,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
 | GNOME Shell 46 (nested) | **Bounded M1** | Real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 through the Linux ABI as a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM. QMP pixels prove the top bar/overview/desktop; no gnome-session, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, GPU or physical-hardware claim. |
 | Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; Mesa softpipe EGL/GLES2 renders into an output FBO that is read back into a `wl_shm` swapchain; GTK3 session client. `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, GBM EGL platform, GPU, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
+| Sway 1.9 (nested) | **Bounded M1** | Real Ubuntu Sway 1.9 / wlroots 0.17 through the Linux ABI on the nested pixman software renderer, hosting a GTK3 session shell. `ferrum-sway` is fully package-installed (Sway, swaybg wallpaper and the static `sway-session` helper) and `make test-dm-sway` proves typed greeter -> PAM -> logind -> installed Sway -> QMP wallpaper/client pixels/input -> logout -> painted greeter -> logind poweroff. No DRM/GBM/EGL, swaybar/lock/idle, portal, Xwayland, multi-output or physical-hardware claim. |
 | KDE/Xfce | **Not implemented** | No GBM/EGL, layer-shell, session manager or toolkit desktop. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
 | GPU-composited desktop, compositor EGL/dmabuf buffers | **Not implemented** | The compositor is CPU-only and uses no GEM/EGL/dmabuf. A separate Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`); the compositor does not use them. |
@@ -1049,6 +1050,48 @@ into the test image (as in the EGL gate) rather than installed from a `.fpkg`;
 the Hyprland packages themselves are real repository packages.  This is not
 Hyprland/Sway/GNOME/KDE parity.
 
+## Sway 1.9 nested (bounded M1)
+
+`make test-de` installs the real `ferrum-sway` package from the local
+`.fpkg` repository with the guest `pkg` manager and starts it through the
+freedesktop session parser.  The package carries the Ubuntu Sway 1.9 /
+wlroots 0.17 Linux-ABI binary, `swaybg` 1.2.0, the `Sway_Wallpaper_Blue`
+background with both copyright files, a static Linux-ABI `sway-session`
+helper, `etc/sway/config` and `usr/share/wayland-sessions/sway.desktop`.
+Sway uses wlroots' nested backend with the pixman software renderer, so —
+unlike the Hyprland lane — the whole runtime closure is installed from
+`.fpkg` packages; no host-staged Mesa or compositor payload is needed.
+
+`make test-dm-sway` is the installable-session login gate.  It installs
+`ferrum-session`, `ferrum-de-runtime-1`, `ferrum-de-runtime-2`,
+`ferrum-gtk-session` and `ferrum-sway` into a fresh FFS2 image with the
+guest `pkg` manager, checks the post-install FFS2 generation with the host
+fsck, reboots, and lets the graphical display manager scan and list the
+installed `sway.desktop`.  The gate types the account/password into the
+greeter, selects `sway` with the real chooser, and requires PAM ->
+kernel/logind session -> `/bin/ferrum-session` -> `/bin/session` ->
+`SESSION-COMPOSITOR-READY` -> Sway -> GTK3.  `sway-session` starts
+`swaybg` before exec'ing the GTK session client; Sway's own `exec` would
+go through FerrumOS's native `/bin/sh`, which cannot exec a Linux-ABI
+binary, so the helper is the real spawn path.  The shipped config enables
+an 8 px outer gap, which keeps the layer-shell wallpaper visible around a
+single tiled window.
+
+The QMP assertions cover the swaybg wallpaper in the gap, the GTK client's
+green/blue quadrants and white band, pointer/keyboard delivery, and the
+`c`-toggle red/yellow frame.  The gate then checks `loginctl` count 1,
+logs out with the client's `q` binding, requires `SESSION-DONE id=sway
+status=0` and `DM-SESSION-END ... code=0`, a freshly mapped/painted
+greeter and `loginctl` count 0, and finally clicks that greeter's Power
+off control through logind `PowerOff` to a QEMU exit.
+
+Non-claims: this is a nested wl_shm conversation, not a DRM/GBM/EGL or
+physical-hardware Sway session.  The package has no swaybar, swaylock,
+swayidle, notification daemon, portal, D-Bus session services, IME,
+accessibility, multi-output or Xwayland (`xwayland disable` is set); the
+GTK session client is a test shell, not a full desktop environment.  It is
+not Sway/i3/GNOME/KDE parity.
+
 ## Coverage and limits
 
 * The desktop and compositor gates use QEMU TCG with one vCPU. No
@@ -1148,10 +1191,11 @@ image leaves the flag absent, so the serial root shell remains the default
 recovery console.
 
 Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
-`tests/desktop/dm_hyprland_test.py`, `tests/desktop/sddm_test.py`,
-`tests/desktop/dm_x11_test.py`, `tests/desktop/dm_image.py`,
-`tests/auth/pam_test.py`, `make test-dm`, `make test-dm-hyprland`,
-`make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.  `make test-dm`
+`tests/desktop/dm_hyprland_test.py`, `tests/desktop/dm_sway_test.py`,
+`tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
+`tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
+`make test-dm-hyprland`, `make test-dm-sddm`, `make test-dm-sway`,
+`make test-dm-x11`, `make test-pam`.  `make test-dm`
 drives the native desktop path plus the missing-TryExec/Hidden filters,
 unknown account, crashing session, poweroff and reboot controls.
 `make test-dm-hyprland` drives the installed `.fpkg` Hyprland descriptor
