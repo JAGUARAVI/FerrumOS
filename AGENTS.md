@@ -45,9 +45,11 @@ The user's explicit steering for this repository:
 - The process/file API should improve on Linux, not merely copy it: dynamic
   fd tables, refcounted open-file descriptions, process handles, batched
   io_uring-like completion rings, page cache and zero-copy where honest.
-- Work in **parallel subagents with isolated copies** (`/tmp/ferrum-aN`),
-  give each an exclusive file scope, and merge only tested, owned files.
-  Never let two agents edit the same live tree concurrently.
+- Work in **parallel subagents with isolated durable worktrees**
+  (`$HOME/ferrum-worktrees/<lane>`; never `/tmp` for source), give each an
+  exclusive file scope, and merge only tested, owned files. Each lane commits
+  before long tests so an interrupted agent cannot lose its work. Never let
+  two agents edit the same live tree concurrently.
 - **No unverified claims and no cut corners.** If a milestone fails, report
   the exact blocker, command/log and smallest next step. A test that was not
   run is not evidence.
@@ -97,7 +99,8 @@ The user's explicit steering for this repository:
   a descriptor whose `TryExec` is absent is correctly filtered out.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
-- In a fresh worktree, run `tools/worktree-seed.sh /tmp/ferrum-<stream>` to
+- In a fresh worktree under `$HOME/ferrum-worktrees`, run
+  `tools/worktree-seed.sh $HOME/ferrum-worktrees/<stream>` to
   reuse `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and
   `hostfs/target` instead of rebuilding them.  Test workdirs default to
   `/dev/shm` via `TEST_TMPDIR`; `tools/qemu-slots/qemu-system-x86_64` admits at

@@ -7,8 +7,8 @@
 # binaries are not, so they are rebuilt from the worktree's own sources.
 #
 # Usage:
-#   tools/worktree-seed.sh /tmp/ferrum-newbranch
-#   tools/worktree-seed.sh /tmp/ferrum-newbranch --images
+#   tools/worktree-seed.sh $HOME/ferrum-worktrees/newbranch
+#   tools/worktree-seed.sh $HOME/ferrum-worktrees/newbranch --images
 #
 # --images also copies the current base images.  Only use it when the branch
 # does not change the kernel, loaders or userland: make sees a copied image as

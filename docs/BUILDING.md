@@ -278,9 +278,11 @@ assertions.
   `TMPDIR`, and harnesses use `tempfile.mkdtemp`, so 384–512 MiB disposable
   images do not fill the root filesystem. Override on a small-memory host with
   `make TEST_TMPDIR=/tmp test-linux`.
-* **Seeded worktrees.** `tools/worktree-seed.sh /tmp/ferrum-<stream>` copies
-  `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and `hostfs/target`
-  into a fresh worktree, avoiding a multi-minute vendored-engine rebuild.
+* **Seeded worktrees.** `tools/worktree-seed.sh $HOME/ferrum-worktrees/<stream>`
+  copies `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and
+  `hostfs/target` into a fresh worktree, avoiding a multi-minute
+  vendored-engine rebuild. Live work belongs under `$HOME/ferrum-worktrees`,
+  not `/tmp`; `/tmp` is only for disposable test images and logs.
   `--images` also copies base images and is safe only when the tree does not
   change the kernel, loaders or userland.
 
