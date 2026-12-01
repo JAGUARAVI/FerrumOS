@@ -394,10 +394,11 @@ used to prove rollback.
 bounded name/version/description, dependency names, entries
 `(path, mode, size, CRC-32C, payload)`, and the exact trailer `ENDP` followed
 by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
-16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
+16 dependencies, 512 entries, 384 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
-or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
-per entry, 32 MiB total payload, 40 MiB package file.  The index (v3) and
+or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 256 MiB
+per entry, 512 MiB total payload, 640 MiB package file (the alpha.2 bounds;
+the v1 wire grammar is unchanged).  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a
@@ -409,11 +410,15 @@ of replaced and obsolete files, and an old-manifest copy. Payloads are staged
 and CRC-checked twice before the tree is touched; a later failure restores
 replaced files, removes committed new files, restores removed obsolete files,
 removes created directories deepest-first, and restores the old manifest and
-installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB and
+installed database.  The ASCII manifest (`FPMANIFEST 1`) is at most 192 KiB and
 remains per package for compatibility.  The authoritative database is the
 single `var/lib/pkg/installed.db` (`FPDB 1`, a three-digit `packages NNN`
 count, then name/version/relations/files records, bounded at 128 packages and
-2 MiB), written to a temporary name and renamed.  Mutating
+2 MiB), written to a temporary name and renamed.  `pkg check` parses each
+manifest once into a flat mmap-backed index and streams every payload with
+`O_DIRECT` + `O_NO_SYMLINKS` in 1 MiB chunks, so a whole-tree CRC audit is
+linear in installed bytes and performs one atomic path walk per file.
+Mutating
 commands take `var/lib/pkg/.lock` with `O_CREAT|O_EXCL`; an owner whose PID is
 gone, whose recorded uptime is older than ten minutes, or whose lock is
 malformed is stale and is replaced.  A free-space precheck compares the mount
@@ -430,8 +435,10 @@ non-numeric run at the same position, and a shorter version sorts first
 Honest limits: the repository is a local directory, not HTTPS; the index and
 package are unsigned; the resolver has no backtracking; installed.db is
 bounded at 128 packages / 2 MiB and the manifest fallback uses the 256-entry
-readdir window; the free-space check is an estimate; symlink checks are
-userland TOCTOU-hardened (no `openat`/`O_NOFOLLOW` directory-fd API); modes
+readdir window; the free-space check is an estimate; `pkg check`/`verify` use
+the native atomic `O_NO_SYMLINKS` path walk, while install/remove still use
+the userland parent-prefix readlink check because they also create and unlink
+paths; modes
 persist on FFS2 but not FAT32; no package signature, multi-user isolation or
 apt/rpm/dpkg parity.
 

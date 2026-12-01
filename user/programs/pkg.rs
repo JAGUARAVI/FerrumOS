@@ -3,8 +3,9 @@
 // The on-disk format, CLI, database layout and the explicit non-claims are
 // documented in docs/USERLAND.md.  This program uses only the native syscall ABI
 // (open/read/write/mkdir/unlink/rename/stat/readlink/chmod) and never loads
-// an entire package into memory: payload bytes are checked and copied in
-// 64 KiB chunks.
+// an entire package into memory: install payload bytes are checked and copied
+// in 64 KiB chunks; `check`/`verify` stream installed files in 1 MiB
+// `O_DIRECT` reads and use a flat mmap-backed manifest index.
 #![no_std]
 #![no_main]
 
@@ -23,17 +24,21 @@ const MAX_VERSION: usize = 32;
 const MAX_DESC: usize = 256;
 const MAX_DEPS: usize = 16;
 const MAX_RELS: usize = 32;
-const MAX_ENTRIES: usize = 128;
-const MAX_DIRS: usize = 128;
+// v1 alpha.2 resource bounds.  The wire grammar is unchanged; the original
+// demo caps (128 entries / 8 MiB entry / 32 MiB payload / 40 MiB package)
+// cannot carry a compiler toolchain.  tools/mkpkg.py and tests/pkg/fpkg.py
+// use the same numbers.
+const MAX_ENTRIES: usize = 512;
+const MAX_DIRS: usize = 384;
 const MAX_PATH: usize = 200;
 /// One path component.  This is the **package-format** rule (`tools/mkpkg.py`
 /// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
 /// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
-const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
-const MANIFEST_MAX: usize = 64 * 1024;
+const MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = 640 * 1024 * 1024;
+const MANIFEST_MAX: usize = 192 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
@@ -43,7 +48,7 @@ const MAX_PACKAGES: usize = 256;
 /// 2 MiB user stack.  The old 32 was a real truncation (it silently hid
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
-const MAX_FILES_IN_MANIFEST: usize = 128;
+const MAX_FILES_IN_MANIFEST: usize = 512;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
@@ -628,8 +633,44 @@ impl Pkg {
 }
 
 // ---------------------------------------------------------------------------
-// CRC-32C (Castagnoli), bitwise and streaming
+// CRC-32C (Castagnoli), slicing-by-8 and streaming
 // ---------------------------------------------------------------------------
+
+/// Eight 256-entry reflected tables for slicing-by-8.  The kernel and host
+/// tools use the same polynomial; the tables are generated at compile time so
+/// the userland stays dependency-free.  A whole-tree audit hashes ~1 GiB and
+/// the old bit-at-a-time loop dominated that path under TCG.
+const fn crc32c_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ CRC32C_POLY
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut s = 1usize;
+    while s < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+static CRC32C_TABLES: [[u32; 256]; 8] = crc32c_tables();
 
 struct Crc32c {
     state: u32,
@@ -641,18 +682,23 @@ impl Crc32c {
     }
 
     fn update(&mut self, data: &[u8]) {
+        let t = &CRC32C_TABLES;
         let mut c = self.state;
-        for &b in data {
-            c ^= b as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ CRC32C_POLY
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
+        let mut chunks = data.chunks_exact(8);
+        for b in &mut chunks {
+            let one = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ c;
+            let two = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            c = t[7][(one & 0xff) as usize]
+                ^ t[6][((one >> 8) & 0xff) as usize]
+                ^ t[5][((one >> 16) & 0xff) as usize]
+                ^ t[4][((one >> 24) & 0xff) as usize]
+                ^ t[3][(two & 0xff) as usize]
+                ^ t[2][((two >> 8) & 0xff) as usize]
+                ^ t[1][((two >> 16) & 0xff) as usize]
+                ^ t[0][((two >> 24) & 0xff) as usize];
+        }
+        for &b in chunks.remainder() {
+            c = t[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
         }
         self.state = c;
     }
@@ -746,6 +792,7 @@ fn err_text(e: isize) -> &'static str {
         EROFS => "read-only filesystem",
         ENAMETOOLONG_LOCAL => "name too long",
         EACCES_LOCAL => "permission denied",
+        ELOOP => "symbolic link in path",
         EBUSY => "busy",
         _ => "I/O error",
     }
@@ -3115,11 +3162,252 @@ fn remove_package(
     EXIT_OK
 }
 
+/// Bulk verification read size.  `O_DIRECT` bypasses the page cache, so one
+/// 1 MiB request reaches FFS2 as contiguous blocked runs instead of 256
+/// separate 4 KiB page fills.
+const CHECK_CHUNK: usize = 1024 * 1024;
+/// Initial capacity of the flat file index.  It grows by doubling, so a
+/// typical 26-package tree allocates ~2 MiB instead of reserving the
+/// theoretical 512-entry-per-package maximum.
+const CHECK_INDEX_INIT: usize = 1024;
+
+/// One installed file in the flat check index.  Paths are inline (the format
+/// limit is 200 bytes) and the package id is retained only for the duplicate
+/// ownership diagnostic.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CheckRec {
+    path: [u8; MAX_PATH],
+    path_len: u16,
+    pkg: u16,
+    size: u64,
+    crc: u32,
+    _pad: u32,
+}
+
+const CHECK_REC_EMPTY: CheckRec = CheckRec {
+    path: [0; MAX_PATH],
+    path_len: 0,
+    pkg: 0,
+    size: 0,
+    crc: 0,
+    _pad: 0,
+};
+
+impl CheckRec {
+    fn path_bytes(&self) -> &[u8] {
+        &self.path[..self.path_len as usize]
+    }
+}
+
+/// Flat manifest index allocated in the native mmap arena.  Keeping it off
+/// the 2 MiB user stack lets `pkg check` hold every installed file record at
+/// once, so duplicate ownership is one hash pass and payloads are verified in
+/// a second sequential pass instead of re-reading manifests O(n²).
+struct CheckIndex {
+    ptr: *mut CheckRec,
+    cap: usize,
+    count: usize,
+}
+
+impl CheckIndex {
+    fn new() -> Option<Self> {
+        let bytes = CHECK_INDEX_INIT * core::mem::size_of::<CheckRec>();
+        let p = mmap(bytes, PROT_READ | PROT_WRITE);
+        if p < 0 {
+            return None;
+        }
+        Some(CheckIndex {
+            ptr: p as *mut CheckRec,
+            cap: CHECK_INDEX_INIT,
+            count: 0,
+        })
+    }
+
+    fn rec(&self, i: usize) -> &CheckRec {
+        unsafe { &*self.ptr.add(i) }
+    }
+
+    fn grow(&mut self) -> bool {
+        let new_cap = self.cap.saturating_mul(2);
+        if new_cap <= self.cap {
+            return false;
+        }
+        let bytes = new_cap
+            .checked_mul(core::mem::size_of::<CheckRec>())
+            .unwrap_or(0);
+        if bytes == 0 {
+            return false;
+        }
+        let p = mmap(bytes, PROT_READ | PROT_WRITE);
+        if p < 0 {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.ptr as *const u8,
+                p as *mut u8,
+                self.count * core::mem::size_of::<CheckRec>(),
+            );
+            munmap(self.ptr as usize, self.cap * core::mem::size_of::<CheckRec>());
+        }
+        self.ptr = p as *mut CheckRec;
+        self.cap = new_cap;
+        true
+    }
+
+    fn push(&mut self, path: &[u8], size: u64, crc: u32, pkg: usize) -> bool {
+        if self.count == self.cap && !self.grow() {
+            return false;
+        }
+        let r = unsafe { &mut *self.ptr.add(self.count) };
+        *r = CHECK_REC_EMPTY;
+        r.path[..path.len()].copy_from_slice(path);
+        r.path_len = path.len() as u16;
+        r.pkg = pkg as u16;
+        r.size = size;
+        r.crc = crc;
+        self.count += 1;
+        true
+    }
+
+    /// Find the first duplicate path with a collision-verified open-addressed
+    /// table.  `None` means every path is owned at most once.
+    fn duplicate(&self) -> Result<Option<(usize, usize)>, ()> {
+        let slots = match self
+            .count
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+        {
+            Some(n) => n.max(256),
+            None => return Err(()),
+        };
+        let bytes = match slots.checked_mul(core::mem::size_of::<u32>()) {
+            Some(n) if n != 0 => n,
+            _ => return Err(()),
+        };
+        let p = mmap(bytes, PROT_READ | PROT_WRITE);
+        if p < 0 {
+            return Err(());
+        }
+        let table = unsafe { core::slice::from_raw_parts_mut(p as *mut u32, slots) };
+        let mask = slots - 1;
+        let mut found = None;
+        for i in 0..self.count {
+            let path = self.rec(i).path_bytes();
+            let mut slot = (path_hash(path) as usize) & mask;
+            loop {
+                let v = table[slot];
+                if v == 0 {
+                    table[slot] = (i + 1) as u32;
+                    break;
+                }
+                let j = (v - 1) as usize;
+                if self.rec(j).path_bytes() == path {
+                    found = Some((j, i));
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        unsafe {
+            munmap(p as usize, bytes);
+        }
+        Ok(found)
+    }
+}
+
+fn path_hash(path: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in path {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyFailure {
+    Read,
+    Size,
+    Crc,
+}
+
+/// Stream one file through CRC-32C.  The descriptor is expected to carry
+/// `O_DIRECT` and `O_NO_SYMLINKS`; `fstat` bounds the read and a one-byte EOF
+/// probe rejects a file that grew after the manifest was written.
+fn verify_file(
+    fd: usize,
+    expected_size: u64,
+    expected_crc: u32,
+    buf: &mut [u8],
+) -> Result<(u64, usize), VerifyFailure> {
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    if fstat(fd, &mut st) < 0 || st.kind != 0 {
+        return Err(VerifyFailure::Read);
+    }
+    if st.size != expected_size {
+        return Err(VerifyFailure::Size);
+    }
+    let mut crc_state = Crc32c::new();
+    let mut actual = 0u64;
+    let mut reads = 0usize;
+    while actual < expected_size {
+        let want = core::cmp::min(buf.len() as u64, expected_size - actual) as usize;
+        reads += 1;
+        let r = read(fd, &mut buf[..want]);
+        if r == EINTR {
+            continue;
+        }
+        if r < 0 {
+            return Err(VerifyFailure::Read);
+        }
+        if r == 0 {
+            return Err(VerifyFailure::Size);
+        }
+        let n = r as usize;
+        crc_state.update(&buf[..n]);
+        actual += n as u64;
+        if actual > expected_size {
+            return Err(VerifyFailure::Size);
+        }
+    }
+    // A concurrent append or a replaced file must not slip past an exact-size
+    // manifest.  The probe is one syscall per file and reads at most 1 byte.
+    let mut probe = [0u8; 1];
+    reads += 1;
+    let r = read(fd, &mut probe);
+    if r > 0 {
+        return Err(VerifyFailure::Size);
+    }
+    if r < 0 && r != EINTR {
+        return Err(VerifyFailure::Read);
+    }
+    if crc_state.finish() != expected_crc {
+        return Err(VerifyFailure::Crc);
+    }
+    Ok((actual, reads))
+}
+
 /// Audit the whole package database against the filesystem.  This is the
 /// consistency command: it is read-only, verifies every manifest and every
 /// installed payload (size + CRC-32C), rejects duplicate ownership and
 /// reports leftover transaction/staging names.
+///
+/// Unlike the per-package walk, this builds a flat manifest index first (one
+/// parse per manifest, no O(n²) re-reads) and then streams every payload with
+/// `O_DIRECT` + `O_NO_SYMLINKS` in 1 MiB chunks.  A 955 MiB installed tree
+/// therefore reaches FFS2 as ~1,000 large reads and one atomic path walk per
+/// file, not ~250,000 page-cache fills plus readlink walks over every parent.
 fn check_package(root: &Path) -> i32 {
+    let started = clock_monotonic_ns();
     let names = match list_manifests(root) {
         Ok(n) => n,
         Err(e) => {
@@ -3131,11 +3419,17 @@ fn check_package(root: &Path) -> i32 {
         eprintln!("pkg: check FAIL: package database is truncated at 32 entries");
         return EXIT_DB;
     }
+
+    let mut index = match CheckIndex::new() {
+        Some(i) => i,
+        None => {
+            eprintln!("pkg: check FAIL: index out of memory");
+            return EXIT_DB;
+        }
+    };
+    let mut pkg = Pkg::empty();
     let mut checked = 0usize;
-    let mut files = 0usize;
-    let mut bytes = 0u64;
     for i in 0..names.count {
-        let mut pkg = Pkg::empty();
         match read_manifest_by_name(root, names.name(i), &mut pkg) {
             Ok(()) if pkg.name_bytes() == names.name(i) => {}
             Ok(()) => {
@@ -3150,104 +3444,17 @@ fn check_package(root: &Path) -> i32 {
                 return EXIT_DB;
             }
         }
-        // Exact duplicate ownership is a database inconsistency.  Compare
-        // against earlier manifests by re-reading them: the 32-entry readdir
-        // window keeps this bounded, and one Pkg fits on the stack.
-        for j in 0..i {
-            let mut prior = Pkg::empty();
-            if read_manifest_by_name(root, names.name(j), &mut prior).is_err() {
-                eprintln!(
-                    "pkg: check FAIL: cannot re-read manifest {}",
-                    as_str(names.name(j))
-                );
-                return EXIT_DB;
-            }
-            for e in 0..pkg.entry_count {
-                if entry_in_pkg(&prior, pkg.entry_path(e)) {
-                    eprintln!(
-                        "pkg: check FAIL: {} is owned by both {} and {}",
-                        as_str(pkg.entry_path(e)),
-                        as_str(names.name(j)),
-                        as_str(names.name(i))
-                    );
-                    return EXIT_DB;
-                }
-            }
-        }
         for e in 0..pkg.entry_count {
-            let mut full = Path::new();
-            if !join_path(root, pkg.entry_path(e), &mut full) {
-                eprintln!("pkg: check FAIL: manifest path too long");
+            if !index.push(pkg.entry_path(e), pkg.entries[e].size, pkg.entries[e].crc, i) {
+                eprintln!("pkg: check FAIL: file index out of memory");
                 return EXIT_DB;
             }
-            let mut parent = Path::new();
-            if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
-                eprintln!(
-                    "pkg: check FAIL {}: symbolic-link parent",
-                    as_str(pkg.entry_path(e))
-                );
-                return EXIT_DB;
-            }
-            if is_symlink(full.as_bytes()) {
-                eprintln!(
-                    "pkg: check FAIL {}: file was replaced by a symbolic link",
-                    as_str(pkg.entry_path(e))
-                );
-                return EXIT_DB;
-            }
-            let fd = open(full.as_bytes(), O_RDONLY);
-            if fd < 0 {
-                eprintln!(
-                    "pkg: check FAIL {}: {}",
-                    as_str(pkg.entry_path(e)),
-                    err_text(fd)
-                );
-                return EXIT_DB;
-            }
-            let fd = fd as usize;
-            let mut crc_state = Crc32c::new();
-            let mut actual = 0u64;
-            let mut buf = [0u8; 4096];
-            let mut bad = false;
-            loop {
-                let r = read(fd, &mut buf);
-                if r == EINTR {
-                    continue;
-                }
-                if r < 0 {
-                    bad = true;
-                    break;
-                }
-                if r == 0 {
-                    break;
-                }
-                let n = r as usize;
-                actual += n as u64;
-                if actual > pkg.entries[e].size {
-                    bad = true;
-                    break;
-                }
-                crc_state.update(&buf[..n]);
-            }
-            close(fd);
-            if bad || actual != pkg.entries[e].size || crc_state.finish() != pkg.entries[e].crc {
-                eprintln!(
-                    "pkg: check FAIL {}: size={} expected={} crc32c={} expected={}",
-                    as_str(pkg.entry_path(e)),
-                    Dec(actual as i64),
-                    Dec(pkg.entries[e].size as i64),
-                    Hex(crc_state.finish() as u64),
-                    Hex(pkg.entries[e].crc as u64)
-                );
-                return EXIT_DB;
-            }
-            files += 1;
-            bytes += actual;
         }
         for d in 0..pkg.dir_count {
             let mut full = Path::new();
             if !join_path(root, pkg.dir_path(d), &mut full) {
-                continue;
+                eprintln!("pkg: check FAIL: manifest path too long");
+                return EXIT_DB;
             }
             if !path_is_dir(full.as_bytes()) {
                 eprintln!(
@@ -3258,6 +3465,96 @@ fn check_package(root: &Path) -> i32 {
             }
         }
         checked += 1;
+    }
+
+    match index.duplicate() {
+        Ok(Some((a, b))) => {
+            let ra = index.rec(a);
+            let rb = index.rec(b);
+            eprintln!(
+                "pkg: check FAIL: {} is owned by both {} and {}",
+                as_str(ra.path_bytes()),
+                as_str(names.name(ra.pkg as usize)),
+                as_str(names.name(rb.pkg as usize))
+            );
+            return EXIT_DB;
+        }
+        Ok(None) => {}
+        Err(()) => {
+            eprintln!("pkg: check FAIL: duplicate-owner table out of memory");
+            return EXIT_DB;
+        }
+    }
+
+    let buf_ptr = mmap(CHECK_CHUNK, PROT_READ | PROT_WRITE);
+    if buf_ptr < 0 {
+        eprintln!("pkg: check FAIL: check buffer out of memory");
+        return EXIT_DB;
+    }
+    let buf: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, CHECK_CHUNK) };
+
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut file_reads = 0usize;
+    for i in 0..index.count {
+        let rec = index.rec(i);
+        let mut full = Path::new();
+        if !join_path(root, rec.path_bytes(), &mut full) {
+            eprintln!("pkg: check FAIL: manifest path too long");
+            return EXIT_DB;
+        }
+        let fd = open(full.as_bytes(), O_RDONLY | O_DIRECT | O_NO_SYMLINKS);
+        if fd < 0 {
+            if fd == ELOOP {
+                eprintln!(
+                    "pkg: check FAIL {}: symbolic link in path",
+                    as_str(rec.path_bytes())
+                );
+            } else {
+                eprintln!(
+                    "pkg: check FAIL {}: {}",
+                    as_str(rec.path_bytes()),
+                    err_text(fd)
+                );
+            }
+            return EXIT_DB;
+        }
+        let result = verify_file(fd as usize, rec.size, rec.crc, buf);
+        close(fd as usize);
+        match result {
+            Ok((n, reads)) => {
+                files += 1;
+                bytes += n;
+                file_reads += reads;
+            }
+            Err(VerifyFailure::Size) => {
+                eprintln!(
+                    "pkg: check FAIL {}: size mismatch (expected {})",
+                    as_str(rec.path_bytes()),
+                    Dec(rec.size as i64)
+                );
+                return EXIT_DB;
+            }
+            Err(VerifyFailure::Crc) => {
+                eprintln!(
+                    "pkg: check FAIL {}: crc32c mismatch (expected {})",
+                    as_str(rec.path_bytes()),
+                    Hex(rec.crc as u64)
+                );
+                return EXIT_DB;
+            }
+            Err(VerifyFailure::Read) => {
+                eprintln!(
+                    "pkg: check FAIL {}: read failed",
+                    as_str(rec.path_bytes())
+                );
+                return EXIT_DB;
+            }
+        }
+    }
+    unsafe {
+        munmap(buf_ptr as usize, CHECK_CHUNK);
     }
 
     let mut db = Path::new();
@@ -3291,11 +3588,14 @@ fn check_package(root: &Path) -> i32 {
         eprintln!("pkg: check FAIL: {}", e);
         return EXIT_DB;
     }
+    let elapsed_ms = clock_monotonic_ns().saturating_sub(started) / 1_000_000;
     println!(
-        "pkg: check OK packages={} files={} bytes={}",
+        "pkg: check OK packages={} files={} bytes={} ms={} reads={}",
         Dec(checked as i64),
         Dec(files as i64),
-        Dec(bytes as i64)
+        Dec(bytes as i64),
+        Dec(elapsed_ms as i64),
+        Dec(file_reads as i64)
     );
     EXIT_OK
 }
@@ -3313,6 +3613,13 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
         eprintln!("pkg: manifest name does not match {}", as_str(name));
         return EXIT_DB;
     }
+    let buf_ptr = mmap(CHECK_CHUNK, PROT_READ | PROT_WRITE);
+    if buf_ptr < 0 {
+        eprintln!("pkg: verify FAIL: check buffer out of memory");
+        return EXIT_DB;
+    }
+    let buf: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, CHECK_CHUNK) };
     let mut checked = 0usize;
     let mut bytes = 0u64;
     for i in 0..pkg.entry_count {
@@ -3322,69 +3629,56 @@ fn verify_package(root: &Path, name: &[u8]) -> i32 {
             eprintln!("pkg: manifest path too long");
             return EXIT_DB;
         }
-        let mut parent = Path::new();
-        if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
-            eprintln!(
-                "pkg: verify FAIL {}: symbolic-link parent",
-                as_str(pkg.entry_path(i))
-            );
-            return EXIT_DB;
-        }
-        if is_symlink(full.as_bytes()) {
-            eprintln!(
-                "pkg: verify FAIL {}: file was replaced by a symbolic link",
-                as_str(pkg.entry_path(i))
-            );
-            return EXIT_DB;
-        }
-        let fd = open(full.as_bytes(), O_RDONLY);
+        let fd = open(full.as_bytes(), O_RDONLY | O_DIRECT | O_NO_SYMLINKS);
         if fd < 0 {
-            eprintln!(
-                "pkg: verify FAIL {}: {}",
-                as_str(pkg.entry_path(i)),
-                err_text(fd)
-            );
+            if fd == ELOOP {
+                eprintln!(
+                    "pkg: verify FAIL {}: symbolic link in path",
+                    as_str(pkg.entry_path(i))
+                );
+            } else {
+                eprintln!(
+                    "pkg: verify FAIL {}: {}",
+                    as_str(pkg.entry_path(i)),
+                    err_text(fd)
+                );
+            }
             return EXIT_DB;
         }
-        let fd = fd as usize;
-        let mut crc_state = Crc32c::new();
-        let mut actual = 0u64;
-        let mut buf = [0u8; 4096];
-        let mut bad = false;
-        loop {
-            let r = read(fd, &mut buf);
-            if r == EINTR {
-                continue;
+        let result = verify_file(fd as usize, e.size, e.crc, buf);
+        close(fd as usize);
+        match result {
+            Ok((n, _)) => {
+                checked += 1;
+                bytes += n;
             }
-            if r < 0 {
-                bad = true;
-                break;
+            Err(VerifyFailure::Size) => {
+                eprintln!(
+                    "pkg: verify FAIL {}: size mismatch (expected {})",
+                    as_str(pkg.entry_path(i)),
+                    Dec(e.size as i64)
+                );
+                return EXIT_DB;
             }
-            if r == 0 {
-                break;
+            Err(VerifyFailure::Crc) => {
+                eprintln!(
+                    "pkg: verify FAIL {}: crc32c mismatch (expected {})",
+                    as_str(pkg.entry_path(i)),
+                    Hex(e.crc as u64)
+                );
+                return EXIT_DB;
             }
-            let n = r as usize;
-            actual += n as u64;
-            if actual > e.size {
-                bad = true;
-                break;
+            Err(VerifyFailure::Read) => {
+                eprintln!(
+                    "pkg: verify FAIL {}: read failed",
+                    as_str(pkg.entry_path(i))
+                );
+                return EXIT_DB;
             }
-            crc_state.update(&buf[..n]);
         }
-        close(fd);
-        if bad || actual != e.size || crc_state.finish() != e.crc {
-            eprintln!(
-                "pkg: verify FAIL {}: size={} expected={} crc32c={} expected={}",
-                as_str(pkg.entry_path(i)),
-                Dec(actual as i64),
-                Dec(e.size as i64),
-                Hex(crc_state.finish() as u64),
-                Hex(e.crc as u64)
-            );
-            return EXIT_DB;
-        }
-        checked += 1;
-        bytes += actual;
+    }
+    unsafe {
+        munmap(buf_ptr as usize, CHECK_CHUNK);
     }
     println!(
         "pkg: verify OK name={} files={} bytes={}",

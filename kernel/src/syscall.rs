@@ -336,8 +336,14 @@ const O_NOCTTY: usize = 0x100;
 const O_TRUNC: usize = 0x200;
 const O_APPEND: usize = 0x400;
 const O_NONBLOCK: usize = 0x800;
+/// Native `O_DIRECT`: bypass the page cache for a bounded streaming read.
+const O_DIRECT: usize = 0x4000;
 const O_DIRECTORY: usize = 0x10000;
 const O_NOFOLLOW: usize = 0x20000;
+/// Native `O_NO_SYMLINKS`: reject every symbolic-link path component,
+/// including the final one, in one atomic resolution.  Stronger than the
+/// `O_NOFOLLOW` final-component check and used by package verification.
+const O_NO_SYMLINKS: usize = 0x200000;
 const O_CLOEXEC: usize = 0x80000;
 const O_VALID: usize = O_ACCMODE
     | O_CREAT
@@ -346,8 +352,10 @@ const O_VALID: usize = O_ACCMODE
     | O_TRUNC
     | O_APPEND
     | O_NONBLOCK
+    | O_DIRECT
     | O_DIRECTORY
     | O_NOFOLLOW
+    | O_NO_SYMLINKS
     | O_CLOEXEC;
 
 const SEEK_SET: usize = 0;
@@ -1123,6 +1131,11 @@ unsafe fn socket_read(id: u16, pml4: u64, ptr: u64, len: usize) -> i64 {
 /// uses the same bound); the VFS page-cache path copies in 4 KiB chunks, so a
 /// large read costs one syscall and no large heap buffer.
 const FILE_READ_CHUNK: usize = 64 * 1024;
+/// Native `O_DIRECT` read window.  Whole-tree audits use a 1 MiB caller
+/// buffer; this lets one syscall reach FFS2 as a contiguous run instead of
+/// 256 page-cache fills.  The allocation is bounded and the call is only
+/// reachable through the explicit flag.
+const FILE_DIRECT_CHUNK: usize = 1024 * 1024;
 /// Native file writes materialise up to 64 KiB before one VFS/mount write, so
 /// a 64 KiB write is one FFS2 COW transaction instead of 32.  A 1 MiB kernel
 /// heap buffer was measured slower than 64 KiB under TCG because it forces a
@@ -1138,6 +1151,37 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     }
     if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
         return EBADF;
+    }
+    if (*open).flags & sched::fdtable::O_DIRECT != 0 {
+        // Streaming audit read: skip the page cache and its readahead.  Cap
+        // by the file size so a small payload does not allocate a 1 MiB heap
+        // buffer for a 20-byte file.
+        let node = (*open).node;
+        let off = (*open).offset;
+        let size = vfs::size(node);
+        if off >= size || len == 0 {
+            return 0;
+        }
+        let want = len
+            .min(FILE_DIRECT_CHUNK)
+            .min((size - off).min(usize::MAX as u64) as usize);
+        if want == 0 {
+            return 0;
+        }
+        let mut buf = alloc::vec![0u8; want];
+        return match vfs::read_at_uncached(node, off, &mut buf) {
+            Ok(n) => {
+                if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                (*open).offset = off + n as u64;
+                if n > 0 && !(*open).fanotify_event {
+                    crate::fanotify::notify_access(node);
+                }
+                n as i64
+            }
+            Err(e) => crate::mount::errno(e),
+        };
     }
     // Native file reads return up to 64 KiB per call: the VFS page-cache
     // path copies in 4 KiB chunks, so materialising one buffer per syscall
@@ -1659,6 +1703,11 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
     if acc == O_ACCMODE {
         return EINVAL;
     }
+    if flags & O_NO_SYMLINKS != 0 && flags & O_CREAT != 0 {
+        // Creation resolves through the parent helper, which follows
+        // symlinks; refuse the combination rather than weaken the guarantee.
+        return EINVAL;
+    }
     let pml4 = (*sched::current()).pml4;
     let pathbuf = match user::read_user_path(pml4, ptr, len) {
         Ok(p) => p,
@@ -1689,7 +1738,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
             Err(e) => return crate::mount::errno(e),
         }
     } else {
-        let r = if flags & O_NOFOLLOW != 0 {
+        let r = if flags & O_NO_SYMLINKS != 0 {
+            vfs::lookup_nosymlink_result(path)
+        } else if flags & O_NOFOLLOW != 0 {
             vfs::lookup_nofollow_result(path)
         } else {
             vfs::lookup_result(path)
@@ -1810,6 +1861,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
     let mut oflags = acc as u32;
     if flags & O_APPEND != 0 {
         oflags |= sched::fdtable::O_APPEND;
+    }
+    if flags & O_DIRECT != 0 {
+        oflags |= sched::fdtable::O_DIRECT;
     }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {

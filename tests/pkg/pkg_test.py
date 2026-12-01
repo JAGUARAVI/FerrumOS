@@ -746,6 +746,25 @@ def drive_boot1(report: Report, q: Qemu):
     shell(report, q, f"stat {TARGET_ROOT}/share/demo/extra.txt", ["mode=0o100640"])
     shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
 
+    # The whole-tree auditor must fail on a payload whose size and FFS2
+    # metadata are valid but whose bytes no longer match the manifest CRC.
+    # `ffs2write` is an in-place VFS write, so FFS2 recomputes the block
+    # checksum; only the package-level CRC-32C can catch this.
+    run_pkg(report, q, f"verify libdemo {root}", 0,
+            ["pkg: verify OK name=libdemo files=1 bytes=14"])
+    shell(report, q, f"ffs2write {TARGET_ROOT}/lib/libdemo.txt 0 libdemo-9.9.9",
+          ["ffs2write: 13 bytes"])
+    run_pkg(report, q, f"check {root}", 5,
+            ["pkg: check FAIL", "crc32c mismatch"])
+    run_pkg(report, q, f"verify libdemo {root}", 5,
+            ["pkg: verify FAIL", "crc32c mismatch"])
+    run_pkg(report, q, f"reinstall /disk/pkg/libdemo2.fpkg {root}", 0,
+            ["pkg: reinstalled libdemo 2.0.0 (1 files, 14 bytes)"])
+    run_pkg(report, q, f"verify libdemo {root}", 0,
+            ["pkg: verify OK name=libdemo files=1 bytes=14"])
+    run_pkg(report, q, f"check {root}", 0,
+            ["pkg: check OK packages=2 files=5 bytes=93"])
+
     for flag in ("--fault unlink:1", "--fault remove-manifest"):
         run_pkg(report, q, f"remove demo {root} {flag}", 2,
                 ["injected test fault"])

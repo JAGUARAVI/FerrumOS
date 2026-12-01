@@ -35,8 +35,8 @@ use ffs2_core::free_space::FreeExtent;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
-    decode_refcount_key, decode_root_key, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE,
-    TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    decode_refcount_key, decode_root_key, make_checksum_key, make_extent_key, TREE_CHECKSUM,
+    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::snapshot::{
@@ -1386,36 +1386,54 @@ fn ffs2_op_name(op: u8) -> &'static str {
         let mut extents: Vec<(u64, Extent)> = Vec::new();
         {
             let root = self.roots.extent;
-            btree::iterate(&mut self.dev, TREE_EXTENT, &root, seed, &mut |key, value| {
-                let (key_ino, logical) = decode_extent_key(key)?;
-                if key_ino != ino {
-                    return Ok(());
-                }
-                if value.len() != EXTENT_SIZE {
-                    return Err(FfsError::Corrupt("extent value size"));
-                }
-                let mut arr = [0u8; EXTENT_SIZE];
-                arr.copy_from_slice(value);
-                let ext = Extent::decode(&arr)?;
-                if ext.physical < LOW_RESERVED_BLOCKS || ext.end()? > limit {
-                    return Err(FfsError::OutOfRange {
-                        what: "extent physical range",
-                        value: ext.physical,
-                        limit,
-                    });
-                }
-                if logical >= nblocks || Extent::logical_end(logical, ext.length)? > nblocks {
-                    return Err(FfsError::Corrupt("extent beyond file size"));
-                }
-                if let Some((prev_start, prev)) = extents.last() {
-                    let prev_end = prev_start.saturating_add(prev.length as u64);
-                    if logical < prev_end {
-                        return Err(FfsError::DuplicateKey);
+            // Only this inode's slice of the extent tree.  A full tree walk
+            // per file made a 955 MiB audit read gigabytes of unrelated
+            // metadata; `iterate_range` prunes subtrees outside the range.
+            let mut start_key = [0u8; 32];
+            let mut end_key = [0u8; 32];
+            let start_len = make_extent_key(ino, 0, &mut start_key).map_err(map_error)?;
+            let end_len = match ino.checked_add(1) {
+                Some(next) => Some(make_extent_key(next, 0, &mut end_key).map_err(map_error)?),
+                None => None,
+            };
+            btree::iterate_range(
+                &mut self.dev,
+                TREE_EXTENT,
+                &root,
+                Some(&start_key[..start_len]),
+                end_len.map(|n| &end_key[..n]),
+                seed,
+                &mut |key, value| {
+                    let (key_ino, logical) = decode_extent_key(key)?;
+                    if key_ino != ino {
+                        return Ok(());
                     }
-                }
-                extents.push((logical, ext));
-                Ok(())
-            })
+                    if value.len() != EXTENT_SIZE {
+                        return Err(FfsError::Corrupt("extent value size"));
+                    }
+                    let mut arr = [0u8; EXTENT_SIZE];
+                    arr.copy_from_slice(value);
+                    let ext = Extent::decode(&arr)?;
+                    if ext.physical < LOW_RESERVED_BLOCKS || ext.end()? > limit {
+                        return Err(FfsError::OutOfRange {
+                            what: "extent physical range",
+                            value: ext.physical,
+                            limit,
+                        });
+                    }
+                    if logical >= nblocks || Extent::logical_end(logical, ext.length)? > nblocks {
+                        return Err(FfsError::Corrupt("extent beyond file size"));
+                    }
+                    if let Some((prev_start, prev)) = extents.last() {
+                        let prev_end = prev_start.saturating_add(prev.length as u64);
+                        if logical < prev_end {
+                            return Err(FfsError::DuplicateKey);
+                        }
+                    }
+                    extents.push((logical, ext));
+                    Ok(())
+                },
+            )
             .map_err(map_error)?;
         }
 
@@ -1426,31 +1444,61 @@ fn ffs2_op_name(op: u8) -> &'static str {
                 .map(|(_, ext)| (ext.physical, ext.physical + ext.length as u64))
                 .collect();
             ranges.sort_unstable_by_key(|r| r.0);
-            let covers = |physical: u64| -> bool {
-                let i = ranges.partition_point(|r| r.0 <= physical);
-                i > 0 && physical < ranges[i - 1].1
-            };
+            // Coalesce touching physical ranges so a fragmented file does not
+            // issue the same checksum leaf read repeatedly.
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in ranges {
+                if let Some(last) = merged.last_mut() {
+                    if start <= last.1 {
+                        if end > last.1 {
+                            last.1 = end;
+                        }
+                        continue;
+                    }
+                }
+                merged.push((start, end));
+            }
             let root = self.roots.checksum;
-            btree::iterate(
-                &mut self.dev,
-                TREE_CHECKSUM,
-                &root,
-                seed,
-                &mut |key, value| {
-                    let item = ChecksumItem::decode(key, value)?;
-                    for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
-                        if item.bitmap & (1 << i) != 0 {
-                            let physical = item.physical + i as u64;
-                            if covers(physical) {
-                                checksums.push((physical, item.crcs[i]));
+            for &(start, end) in &merged {
+                // A checksum item covers up to CHECKSUM_BLOCKS blocks, so an
+                // item beginning up to 15 blocks before the range can still
+                // contain a checksum for its first block.
+                let first = start
+                    .saturating_sub((ffs2_core::checksum::CHECKSUM_BLOCKS - 1) as u64);
+                let mut start_key = [0u8; 32];
+                let mut end_key = [0u8; 32];
+                let start_len =
+                    make_checksum_key(first, 0, 0, &mut start_key).map_err(map_error)?;
+                let end_len = make_checksum_key(end, 0, 0, &mut end_key).map_err(map_error)?;
+                btree::iterate_range(
+                    &mut self.dev,
+                    TREE_CHECKSUM,
+                    &root,
+                    Some(&start_key[..start_len]),
+                    Some(&end_key[..end_len]),
+                    seed,
+                    &mut |key, value| {
+                        let item = ChecksumItem::decode(key, value)?;
+                        for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
+                            if item.bitmap & (1 << i) != 0 {
+                                let physical = item.physical + i as u64;
+                                if physical >= start && physical < end {
+                                    checksums.push((physical, item.crcs[i]));
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(map_error)?;
+                        Ok(())
+                    },
+                )
+                .map_err(map_error)?;
+            }
             checksums.sort_unstable_by_key(|x| x.0);
+            for pair in checksums.windows(2) {
+                if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+                    return Err(map_error(FfsError::Corrupt("conflicting block checksums")));
+                }
+            }
+            checksums.dedup_by_key(|x| x.0);
         }
         Ok(Cache {
             ino,
@@ -1522,8 +1570,13 @@ fn ffs2_op_name(op: u8) -> &'static str {
                     }
                 }
             }
-            out[done..done + take].copy_from_slice(&self.read_buf[within..within + take]);
-            done += take;
+            // Consume the whole coalesced run, not just its first block.
+            // Advancing by one block here re-read the same 16-block window for
+            // each 4 KiB page of a large read, multiplying device traffic by
+            // the batch size (the `pkg check` read amplification).
+            let copy = core::cmp::min(run * BLOCK_SIZE - within, n - done);
+            out[done..done + copy].copy_from_slice(&self.read_buf[within..within + copy]);
+            done += copy;
         }
         Ok(())
     }

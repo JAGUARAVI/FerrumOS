@@ -2117,6 +2117,19 @@ pub fn lookup_nofollow_result(path: &str) -> Result<u32, Error> {
     unsafe { resolve_walk(path, false, false, &mut name).map(|(idx, _)| idx) }
 }
 
+/// Resolve an absolute path while rejecting every symbolic-link component,
+/// including the final one.  This is the atomic `O_NO_SYMLINKS` walk used by
+/// whole-tree verification: it replaces a userland readlink() pass over every
+/// parent prefix, so a path can never change between the check and the open.
+pub fn lookup_nosymlink_result(path: &str) -> Result<u32, Error> {
+    unsafe {
+        match resolve_at2(0, path.as_bytes(), true, false, true, false, false)? {
+            ResolveAt2::Node(idx) => Ok(idx),
+            ResolveAt2::Missing { .. } => Err(Error::NotFound),
+        }
+    }
+}
+
 /// Resolve the parent directory of `path`, following symlinks in every
 /// intermediate component but never the final name.  The final component is
 /// copied into `name`.
@@ -5405,6 +5418,34 @@ pub unsafe fn read_at_result(idx: u32, offset: u64, out: &mut [u8]) -> Result<us
         // page-aligned sequential reads.  memfs/initrd stay on their direct
         // pointer copy below.
         return read_at_cached(idx, offset, out);
+    }
+    let off = offset as usize;
+    if offset >= n.size {
+        return Ok(0);
+    }
+    let nread = out.len().min((n.size - offset) as usize);
+    ptr::copy_nonoverlapping(n.data.add(off), out.as_mut_ptr(), nread);
+    Ok(nread)
+}
+
+/// Direct read for an `O_DIRECT` descriptor: mounted files go straight to the
+/// filesystem with the caller's large buffer and bypass the 4 KiB page cache,
+/// its copy and its speculative readahead.  Whole-tree audits use this so one
+/// 1 MiB read reaches FFS2 as contiguous runs instead of 256 page fills.
+pub unsafe fn read_at_uncached(
+    idx: u32,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if n.is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if n.dev != 0 {
+        return Err(Error::NoDevice);
+    }
+    if n.mount_id != 0 {
+        return mount::read_at(n.mount_id, n.file_id, offset, out);
     }
     let off = offset as usize;
     if offset >= n.size {

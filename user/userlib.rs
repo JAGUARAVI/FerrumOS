@@ -61,6 +61,7 @@ pub const EINTR: isize = -7;
 pub const ENOSYS: isize = -8;
 pub const EEXIST: isize = -9;
 pub const EACCES: isize = -13;
+pub const ELOOP: isize = -40;
 
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 
@@ -199,6 +200,12 @@ pub const O_TRUNC: usize = 0x200;
 pub const O_APPEND: usize = 0x400;
 pub const O_DIRECTORY: usize = 0x10000;
 pub const O_NOFOLLOW: usize = 0x20000;
+/// Native streaming read: bypass the VFS page cache and read through the
+/// kernel's bounded direct buffer.  Used by whole-tree package audits.
+pub const O_DIRECT: usize = 0x4000;
+/// Native `O_NO_SYMLINKS`: reject every symbolic-link path component,
+/// including the final one, in one atomic resolution.
+pub const O_NO_SYMLINKS: usize = 0x200000;
 pub const O_CLOEXEC: usize = 0x80000;
 
 pub const SEEK_SET: usize = 0;

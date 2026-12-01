@@ -69,13 +69,17 @@ MAX_NAME = 48
 MAX_VERSION = 32
 MAX_DESC = 256
 MAX_DEPS = 16
-MAX_ENTRIES = 128
-MAX_DIRS = 128
+# v1 alpha.2 resource bounds.  The original demo caps (128 entries, 8 MiB
+# entry, 32 MiB payload, 40 MiB file) cannot carry a compiler toolchain; the
+# wire grammar is unchanged.  The guest parser in user/programs/pkg.rs and
+# tests/pkg/fpkg.py use the same numbers.
+MAX_ENTRIES = 512
+MAX_DIRS = 384
 MAX_PATH = 200
 MAX_COMPONENT = 63
-MAX_ENTRY_SIZE = 8 * 1024 * 1024
-MAX_TOTAL_SIZE = 32 * 1024 * 1024
-MAX_PACKAGE_FILE = 40 * 1024 * 1024
+MAX_ENTRY_SIZE = 256 * 1024 * 1024
+MAX_TOTAL_SIZE = 512 * 1024 * 1024
+MAX_PACKAGE_FILE = 640 * 1024 * 1024
 MAX_RELATIONS = 32
 MAX_META_FIELD = 256
 METADATA_VERSION = 2
