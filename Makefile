@@ -162,7 +162,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -1292,6 +1292,15 @@ test-tui: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== htop + flex TUI (PTY, BIOS + UEFI)"
 	@set -eu; python3 tests/tui/tui_test.py
 
+# Optional separate OpenTUI (Rust binding) flex implementation.  This is not
+# part of the default image and never replaces /bin/flex: it is a Linux-ABI
+# static binary linked against OpenTUI's upstream Zig-built native archive.
+# Requires OPENTUI_LIB_DIR (extracted release) or OPENTUI_FLEX_BIN
+# (prebuilt); see tests/tui/opentui_test.py.
+test-flex-opentui: $(BIOS_IMG) $(FFS2_IMG) hostfs
+	@echo "== OpenTUI flex (Linux ABI, PTY, BIOS)"
+	@set -eu; python3 tests/tui/opentui_test.py
+
 # Native per-task working directory: chdir/getcwd (106/107), relative-path
 # resolution in the VFS, cwd inheritance across fork/spawn, and the native
 # tools that were broken on relative operands.  Real PTYs, BIOS and UEFI.
@@ -2054,6 +2063,7 @@ help:
 	@echo "  make test-larp     live system report behind the README LARP section (BIOS+UEFI)"
 	@echo "  make test-status   live system status: usage, network, sessions, audit (BIOS+UEFI)"
 	@echo "  make test-tui      animated flex + interactive htop through PTYs (BIOS+UEFI)"
+	@echo "  make test-flex-opentui  optional OpenTUI Rust flex via Linux ABI (needs OPENTUI_LIB_DIR)"
 	@echo "  make test-cwd      native cwd/relative-path ABI (PTY, BIOS+UEFI)"
 	@echo "  make test-name-max 255-byte VFS names: exact list/read, 256 refused (BIOS+UEFI)"
 	@echo "  make sdk           build the native C/C++/Rust SDK sysroot + samples"

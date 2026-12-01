@@ -617,6 +617,20 @@ dedup, body cap); the tree contains no guest OpenMail client.
 | Firefox/Zen (partial), GTK3/GTK4, Blitz | Linux ABI | native browser/desktop are separate |
 | dynamic glibc programs, `ld.so` | Linux ABI | native programs are static |
 | Linux `fork`/`clone`/threads, epoll, io_uring, namespaces, seccomp | Linux ABI | native has no fork or threads |
+| optional OpenTUI flex (`tests/tui/opentui-flex`) | Linux ABI, static musl Rust + upstream Zig native archive | `/bin/flex` (native, default) |
+
+The OpenTUI experiment is deliberately separate and is not in the image.
+Upstream OpenTUI's TypeScript/React/Solid path needs Bun 1.3.14+ or Node.js
+26.4+ with FFI; FerrumOS has neither runtime.  The Rust binding needs no
+JavaScript runtime, but it links OpenTUI's Zig-built Linux archive and uses
+Linux termios/poll, so it runs only as a Linux task.  `make test-flex-opentui`
+builds the crate in `tests/tui/opentui-flex` when `OPENTUI_LIB_DIR` names an
+extracted `opentui-native-v0.9.12-linux-x64-musl` archive (or
+`OPENTUI_FLEX_BIN` names a prebuilt static binary) and drives it through the
+native `otuiprobe` PTY parent on BIOS.  `OPENTUI_TEST_MODES=bios,uefi` adds the
+UEFI boot.  The shipping `/bin/flex` remains the native-ABI implementation:
+OpenTUI is larger, adds a Linux ABI dependency and has no native renderer, so
+it is not the default.
 
 These are compatibility surfaces, not the native userland. Native programs
 never link `ld.so`, libc or a Linux `.so`, and `make test-nativeabi` drives
