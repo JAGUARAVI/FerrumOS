@@ -78,7 +78,7 @@ The status is the measured state, not a completion claim.
 | GPU/EGL | `gpu-full` | render node + GBM/KMS + Mesa softpipe EGL/GLES2 is **PASS** (`make test-egl`); `make test-drm` verifies the master/auth/plane path; **virtio-gpu virgl 3D UAPI is merged** (`make test-virgl`: `VIRGL-PROBE-PASS`, Mesa `virgl` renderer, five exact host readbacks, advancing submit counter; `test-egl` green on the same kernel, host virglrenderer + llvmpipe) |
 | D-Bus services | `dbus-full` | **PASS** (`make test-dbus-full`): broker, libdbus client, activation, Properties, notifications, logind. **PASS** (`make test-dbus-services`): system+session buses, `.busconfig` user/group policy, GDBus auto-start/fd pass, network/settings services |
 | libpam + login manager | `pam-dm` | **PASS** (`make test-pam`/`make test-dm`/`make test-dm-sddm` on `2b8ff86c`/`make test-dm-x11` on `717b3d89`): native libpam ABI + six modules + typed greeter/installed session chooser/PAM/logind/Sway+GTK and rootless Xwayland X11 sessions/logout |
-| /proc, /sys, 47 ENOSYS | `abi47` | **merged `dfc189f3`**: 386-entry Linux table, 357 live dispatch arms, 29 ENOSYS (the removed/config-out set only), real `openat2` (`RESOLVE_*`), `mseal`, `membarrier`, `fsopen`/`fsconfig`/`fsmount`/`move_mount`, `open_tree_attr`, `file_getattr`/`file_setattr`, `listns`, `fchroot` and `rseq_slice_yield`; `SYSCALL-NEXT-GATE-PASS` BIOS+UEFI; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI |
+| /proc, /sys, 47 ENOSYS | `abi47` | **merged `dfc189f3`**: 386-entry Linux table, 368 live dispatch arms, 18 ENOSYS (the removed/config-out set only), real `openat2` (`RESOLVE_*`), `mseal`, `membarrier`, `fsopen`/`fsconfig`/`fsmount`/`move_mount`, `open_tree_attr`, `file_getattr`/`file_setattr`, `listns`, `fchroot` and `rseq_slice_yield`; `SYSCALL-NEXT-GATE-PASS` BIOS+UEFI; `/proc/<pid>/auxv`, personality, oom_score_adj, comm and the DRM/input/net/cache `/sys` topology are live; `make test-procsys` PASS BIOS+UEFI |
 | GCC/LLVM, Python, Node | `toolchain-full` | **merged `fd794ffe`**: in-guest GCC 13.3.0 with PIE `cc1`/`cc1plus`; exact guest C and C++17-thread compile/run PASS (`3bfe9372`/`cd129b91`); Clang/LLVM 18.1.3, GNU binutils, CPython 3.12.3, Node 18.19.1 and Rust `std` remain in `make test-toolchain`; a single full-suite run after the GCC merge is pending a reachable KVM host (`ahci1:0` whole-disk write + `TOOLCHAIN: PASS` was measured before that merge) |
 | Hyprland/GNOME and DEs | `de-full` | **PASS** for the full `.fpkg` install/reboot/Sway+GTK session/QMP pointer+keyboard+pixels on QEMU/KVM (release evidence); the merged-main native desktop gate is **PASS** (`make test-desktop` on `8943a25f`); the TCG full-package path passes install/reboot/session/input but its fixed-coordinate pixel calibration needs a follow-up; the SDDM/X11 login-manager lanes are **PASS** (`make test-dm-sddm`/`make test-dm-x11`); the installable nested Hyprland `.fpkg` gate is **PASS** (`make test-dm-hyprland` on `9e714dbc`/`61767eb4`; `misc:vfr=false` is required for the nested software-output damage path); GNOME package installability remains active |
 | per-thread SIGSYS mask | `sigmask-fix` | **PASS**: blocked-signal mask, `sigmask_test.py`, seccomp SIGSYS |
@@ -153,31 +153,29 @@ probes.
 
 ## P2 — Linux ABI completion
 
-The 38 no-dispatch `ENOSYS` rows exclude the 14 named handler-level ENOSYS
-arms and subcommand-level gaps; the matrix is a dispatch contract, not
-semantic completeness.  The audit found the 38 are Linux
-`sys_ni_syscall`/config-out cases or Linux 6.11-7.3 additions; the staged
-Firefox/Node/Python/Xwayland/Sway/GTK builds issued none of them.  The next
+The 18 no-dispatch `ENOSYS` rows are the removed/config-out set: x86_64 Linux
+itself answers `sys_ni_syscall` for them.  They exclude the facility-level
+handlers that are live dispatch arms but return `ENOSYS` because the kernel
+lacks the underlying object (perf events, BPF, userfaultfd, protection keys,
+Landlock, `memfd_secret`, LSM attributes), plus subcommand-level gaps.  The
+matrix is a dispatch contract, not semantic completeness.  The next
 correctness batch is `readv`/`writev` IOV_MAX (currently 16 in M1), real
 `getrusage`/`wait4` rusage and `statx` `AT_EMPTY_PATH`/`STATX_MNT_ID`, then
 mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
-The 38 remaining no-dispatch `ENOSYS` entries are the short list. Highest-value families:
+The facility-level short list, in active isolated lanes:
 
-- BPF, perf events, userfaultfd, protection keys, Landlock, ptrace;
+- perf events, BPF maps/programs, userfaultfd;
+- protection keys, Landlock domains, `memfd_secret`, LSM attributes;
 - permission-class fanotify (`FAN_CLASS_CONTENT`/`*_PERM`) and FID reporting,
   which need the permission-event response path and exportfs handles;
-- the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`,
-  `fspick`, `mount_setattr`) and mount-construction file descriptors;
-- `memfd_secret`, `mseal`, `openat2` and the remaining memory-policy calls;
-- full `%fs`/`arch_prctl` coverage and the older unimplemented system calls
-  where a Linux program still needs them;
-- richer `waitid`/`rusage`, `ptrace`, `process_vm_*` and scheduler policy
+- `ptrace` and `process_vm_*`, richer `waitid`/`rusage`, scheduler policy
   control;
 - complete device and filesystem `ioctl` coverage for third-party toolkits.
 
 Do not add a syscall number just to remove an `ENOSYS` row; the matrix is a
-contract, not a score.
+contract, not a score.  A facility that cannot be honoured returns the Linux
+config-out error until its real implementation lands.
 
 ## P2.5 — native ABI completion (planned)
 
