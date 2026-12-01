@@ -1132,16 +1132,17 @@ Current summary (386 table entries):
 | Named x86_64 numbers in the table | 386 |
 | Numbers with a live dispatch arm | 368 |
 | Numbers whose dispatch is `ENOSYS` | 18 |
-| Numbers referenced directly by a probe | 286 |
+| Numbers referenced directly by a probe | 287 |
 | Calls in the 100-call required-headless checklist | 100 |
 
-Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 17
+Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 16
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
-validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`free`,
+validation (`bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`free`,
 `landlock_create_ruleset`/`add_rule`/`restrict_self`, `memfd_secret`, `map_shadow_stack`,
 `lsm_get_self_attr`/`set_self_attr`/`list_modules`, plus the removed module numbers
 `create_module`/`get_kernel_syms`/`query_module`), and `quotactl`/`quotactl_fd` validate then
-return the Linux no-quota-superblock `ENOSYS`. The TSV `notes` column records the narrow contract
+return the Linux no-quota-superblock `ENOSYS`. `perf_event_open` is no longer in this class: it
+has a bounded counting implementation, documented in §12.6. The TSV `notes` column records the narrow contract
 for every bounded call and is the authoritative per-call summary.
 
 The 18 numbers whose dispatch is `ENOSYS`, grouped:
@@ -1415,6 +1416,43 @@ verifies the busy/unload refcount boundary, the unknown-symbol rejection and
 the failed-init cleanup, and proves `/dev/fmodtest` and both `/proc`/`/sys`
 entries disappear after unload.
 
+### 12.6 perf_event_open contract (2026-12-01)
+
+`perf_event_open` is a **counting-only** implementation, not a promise of perf ring-buffer
+parity. `kernel/src/perf.rs` keeps a bounded 256-event table plus 256 inherited-child shadows.
+
+* **Software events.** `PERF_TYPE_SOFTWARE` accepts task-clock, cpu-clock, page-faults,
+  minor/major page faults, context switches and CPU migrations. Per-task values come from
+  `Task.user_ticks`/`sys_ticks`, `min_flt`/`maj_flt`, `nvcsw`/`nivcsw` and the scheduler's
+  migration counter; per-CPU values come from the live `PerCpu` tick/switch/fault counters.
+  Clock resolution is the real 1 kHz PIT tick split (1 ms), not a synthetic high-resolution
+  clock. Alignment/emulation faults and DUMMY are accepted and read zero, as on x86 Linux;
+  BPF-output and cgroup-switch software events return `EOPNOTSUPP` because no producer exists.
+* **Formats and ioctls.** `PERF_FORMAT_TOTAL_TIME_ENABLED`, `TOTAL_TIME_RUNNING`, `ID`,
+  `GROUP` and `LOST` are implemented; short reads return `ENOSPC`. `ENABLE`, `DISABLE`,
+  `RESET`, `PERIOD` and `ID` work, with `PERF_IOC_FLAG_GROUP` applying to every group member.
+  Groups are bounded at 16 members and must share one task/CPU target. Poll is valid but a
+  counting event has no samples, so it never reports readable.
+* **Lifetime.** `PERF_FLAG_FD_CLOEXEC`, dup/fork descriptor sharing, exec close and event
+  release are wired through the shared fd table. `inherit=1` creates bounded child shadows for
+  software events, including grandchildren; a reaped task's shadow is frozen before slot reuse.
+  Hardware inheritance and CPU-wide inheritance are `EOPNOTSUPP`.
+* **Hardware events.** CPUID leaf 0xA is consulted and fixed counter 0 is exercised during
+  boot. With no PMU (QEMU TCG reports version 0) `PERF_TYPE_HARDWARE`, `PERF_TYPE_RAW`,
+  `HW_CACHE` and `BREAKPOINT` requests return `ENOENT`, the Linux no-PMU answer; no counts are
+  invented. On a CPU that passes the self test, architectural cycles/instructions/ref-cycles
+  use fixed counters and the bounded GP whitelist (cache references/misses, branches, bus
+  cycles) uses `IA32_PERFEVTSEL`/`IA32_PMC`; per-task counters accumulate and reprogram on the
+  BSP context switch, CPU-wide counters stay armed. This path has **no hardware validation** in
+  this workspace (the host and QEMU TCG both expose no PMU), so it is not claimed as tested.
+* **No sampling.** `mmap` of a perf descriptor returns `EOPNOTSUPP`; no `PERF_RECORD_SAMPLE`,
+  `PERF_RECORD_LOST`, overflow interrupt, watermark, frequency mode, tracepoint, breakpoint,
+  BPF-output or cgroup-filter ring exists. `perf` should treat this as a counting-only kernel.
+
+Evidence: `tests/linux/perf_probe.c` via `make test-perf` on BIOS and UEFI. It proves counters
+advance/freeze/reset, formats/groups/inheritance, CLOEXEC/exec lifetime, exact `EINVAL`/`ESRCH`/
+`EBADF`/`ENOENT` validation, mmap `EOPNOTSUPP`, and the TCG no-PMU `ENOENT` answer.
+
 ## 13. Explicit gaps
 
 Ordered by what blocks real applications first. None of these is a Linux parity claim.
@@ -1439,8 +1477,8 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 3. **Process model.** No full PID namespace (no init reaping/kill-on-init, no per-namespace
    `/proc`), no `PIDFD_THREAD`, no pidfd ioctls, no `clone3` `set_tid`/`cgroup`/non-`SIGCHLD`
    exit signals, no namespace flags through `clone`/`clone3`. `ptrace` is a bounded subset (no
-   seize, single-step, regsets, hardware breakpoints or fork/clone events), and there is no
-   `perf_event_open`. `rseq_slice_yield` is live but always 0 because no time-slice extension is
+   seize, single-step, regsets, hardware breakpoints or fork/clone events); `perf_event_open`
+   now has a bounded counting implementation (§12.6). `rseq_slice_yield` is live but always 0 because no time-slice extension is
    granted. `file_getattr` reports no inode attributes (all zero) and `file_setattr` refuses any
    non-zero attribute with `EOPNOTSUPP`.
 4. **Signals.** No `SA_RESTART`/restart blocks, partial `SA_ONSTACK`, no `SI_TIMER` or

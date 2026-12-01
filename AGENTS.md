@@ -73,7 +73,7 @@ The user's explicit steering for this repository:
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-net-msix`, `make test-net-vlan`, `make test-linux`,
   `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-wifi`,
-  `make test-net-sockets`,
+  `make test-net-sockets`, `make test-perf`,
   `make test-settings`, `make test-settings-gui`, `make test-vfs-tools`, `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,

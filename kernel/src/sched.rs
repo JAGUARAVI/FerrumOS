@@ -619,6 +619,10 @@ pub struct Task {
     pub pinned_cpu: i8,
     /// CPU currently executing this task, -1 if none.  Guarded by SCHED_LOCK.
     pub on_cpu: i8,
+    /// CPU this task last ran on, -1 before its first schedule.  A change is
+    /// a real migration and feeds `PERF_COUNT_SW_CPU_MIGRATIONS`.
+    pub last_cpu: i8,
+    pub migrations: u64,
     /// Linked into one of the global run queues.
     pub on_rq: u8,
     pub _pad6: u8,
@@ -730,6 +734,8 @@ impl Task {
             fpu: FpuState::new(),
             pinned_cpu: -1,
             on_cpu: -1,
+            last_cpu: -1,
+            migrations: 0,
             on_rq: 0,
             _pad6: 0,
         }
@@ -1679,6 +1685,11 @@ pub unsafe fn schedule() {
             }
             (*next).state = TASK_RUNNING;
             (*next).on_cpu = cpu as i8;
+            if (*next).last_cpu >= 0 && (*next).last_cpu != cpu as i8 {
+                (*next).migrations = (*next).migrations.saturating_add(1);
+                pc.migrations.fetch_add(1, Ordering::Relaxed);
+            }
+            (*next).last_cpu = cpu as i8;
             pc.current.store(next, Ordering::Release);
             pc.switches.fetch_add(1, Ordering::Relaxed);
             pc.last_pid.store((*next).id, Ordering::Relaxed);
@@ -1736,6 +1747,11 @@ pub unsafe fn schedule() {
     cpu::wrmsr(MSR_FS_BASE, (*next).fs_base);
     cpu::wrmsr(MSR_KERNEL_GS_BASE, (*next).gs_base);
     fpu_switch(prev, next);
+    // Hardware perf counters are per logical CPU: accumulate the outgoing
+    // task's counters and program the incoming task's before the register
+    // switch.  This is a no-op unless a real PMU accepted a hardware event.
+    crate::perf::switch_out(prev, cpu);
+    crate::perf::switch_in(next, cpu);
     if kick {
         smp::kick_idle_cpus();
     }
@@ -2157,6 +2173,8 @@ unsafe fn init_task(
     (*t).fpu = FpuState::new();
     (*t).pinned_cpu = -1;
     (*t).on_cpu = -1;
+    (*t).last_cpu = -1;
+    (*t).migrations = 0;
     (*t).on_rq = 0;
     (*t).name = [0; 32];
     for (i, b) in name.as_bytes().iter().take(31).enumerate() {
@@ -3553,6 +3571,9 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         }
         remove_from_queues_locked(t);
         JOIN_WAITERS[pid as usize].store(0, Ordering::Release);
+        // Freeze inherited perf counters while this task's accounting is
+        // still valid; slot reuse must not re-point a shadow at a stranger.
+        crate::perf::task_reaped((*t).id, (*t).group_gen);
         crate::linux::futex_forget_task((*t).id);
         crate::pipe::forget_task((*t).id);
         crate::syscall::native_futex_forget_task((*t).id);
