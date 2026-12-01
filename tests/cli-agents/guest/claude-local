@@ -1,0 +1,18 @@
+#!/bin/dash
+# Claude Code against the gate's local HTTPS endpoint.  The endpoint returns
+# HTTP 400 with a marker body: this proves DNS/TLS/HTTP request construction
+# without fabricating a model response.
+export HOME=/disk/home/cli
+export PATH=/disk/cli/bin:/disk/bin
+export TERM=${TERM:-xterm-256color}
+export LD_LIBRARY_PATH=/disk/cli/node18/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
+export ANTHROPIC_BASE_URL=https://10.0.2.2:18443
+export ANTHROPIC_API_KEY=cli-agents-invalid-test-key
+export NODE_EXTRA_CA_CERTS=/disk/cli/test/ca-bundle.pem
+export SSL_CERT_FILE=/disk/cli/test/ca-bundle.pem
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_TELEMETRY=1
+export CLAUDE_CODE_DISABLE_AUTOUPDATER=1
+export API_TIMEOUT_MS=30000
+export UV_THREADPOOL_SIZE=1
+exec /disk/cli/node18/bin/node -r /disk/cli/shim.js /disk/cli/claude/cli.js "$@"

@@ -654,6 +654,14 @@ test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-p
 	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG/KVM)"
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
+# ---- terminal coding agents (Linux ABI) ---------------------------------
+# Pinned OpenCode/Claude artifacts, Node 22/18, git/ripgrep, a real PTY and a
+# local HTTP/HTTPS endpoint.  The upstream native Bun binaries are attempted
+# and their exact kernel rejection is recorded; see tests/cli-agents/README.md.
+test-cli-agents: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools
+	@echo "== terminal coding agents (Node 22/18, Claude Code, git, ripgrep, TLS)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/cli-agents/cli_agents_test.py
+
 toolchain-pkg: $(HOSTFS_BIN)
 	@echo "== .fpkg wrapper/manifest package for the toolchain"
 	@set -eu; python3 tools/toolchain/make_pkg.py
@@ -2088,6 +2096,7 @@ help:
 	@echo "  make gcc-pie         build host-PIE GCC 13.3.0 (ET_DYN cc1/cc1plus)"
 	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
+	@echo "  make test-cli-agents pinned OpenCode/Claude/Node 22/18, PTY and TLS gate"
 	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"

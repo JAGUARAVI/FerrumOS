@@ -1,0 +1,9 @@
+#!/bin/dash
+# Git 2.43.0 with its helper directory on the FerrumOS FFS2 image.
+export HOME=${HOME:-/disk/home/cli}
+export PATH=/disk/cli/bin:/disk/bin
+export GIT_EXEC_PATH=/disk/cli/git/libexec/git-core
+export GIT_TEMPLATE_DIR=/disk/cli/git/share/git-core/templates
+export GIT_CONFIG_NOSYSTEM=1
+export LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
+exec /disk/cli/git/bin/git "$@"
