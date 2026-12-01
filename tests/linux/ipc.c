@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <termios.h>
@@ -873,6 +874,54 @@ static void test_eventfd_epoll_thread(void) {
     close(efd);
 }
 
+
+// timerfd_settime must discard the accumulated expiration count when a timer
+// is re-armed or disarmed.  Clutter's frame clock clears POLLIN by re-arming
+// an absolute timer without reading the counter; keeping the old count makes
+// the GSource dispatch while its frame-clock state is IDLE.
+static int timerfd_ready(int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    p.revents = 0;
+    return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+}
+
+static void test_timerfd_rearm(void) {
+    int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    check(t >= 0, "TIMERFD-CREATE");
+    if (t < 0)
+        return;
+    struct itimerspec its;
+    struct timespec nap = {0, 60 * 1000 * 1000};
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 20 * 1000 * 1000;
+    check(timerfd_settime(t, 0, &its, NULL) == 0, "TIMERFD-ARM");
+    nanosleep(&nap, NULL);
+    check(timerfd_ready(t), "TIMERFD-EXPIRED-READY");
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_sec = now.tv_sec + 1;
+    its.it_value.tv_nsec = now.tv_nsec;
+    check(timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL) == 0,
+          "TIMERFD-REARM");
+    check(!timerfd_ready(t), "TIMERFD-REARM-CLEARS-READY");
+    uint64_t v = 0;
+    errno = 0;
+    ssize_t r = read(t, &v, sizeof v);
+    check(r < 0 && errno == EAGAIN, "TIMERFD-REARM-READ-EAGAIN");
+
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 20 * 1000 * 1000;
+    check(timerfd_settime(t, 0, &its, NULL) == 0, "TIMERFD-REARM-REL");
+    nanosleep(&nap, NULL);
+    check(timerfd_ready(t), "TIMERFD-DISARM-EXPIRED");
+    memset(&its, 0, sizeof its);
+    check(timerfd_settime(t, 0, &its, NULL) == 0, "TIMERFD-DISARM");
+    check(!timerfd_ready(t), "TIMERFD-DISARM-CLEARS-READY");
+    close(t);
+}
+
 // poll(2) over more descriptors than one 64-entry copy batch.
 static void test_poll_batch(void) {
     enum { PAIRS = 40, FDS = PAIRS * 2 };
@@ -964,6 +1013,7 @@ int main(void) {
     test_epoll();
     test_eventfd_epoll_thread();
     test_poll_batch();
+    test_timerfd_rearm();
     printf("IPC-RESULT failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

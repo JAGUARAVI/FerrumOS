@@ -15808,6 +15808,10 @@ const TIMERFD_MAX: usize = 256;
 #[derive(Clone, Copy)]
 struct TimerFd {
     used: bool,
+    /// Linux clock id this timer was created with.  Only the five timerfd
+    /// clock ids are accepted; alarm clocks are rejected because this kernel
+    /// has no suspend/wake-alarm path.
+    clockid: u32,
     next: u64,
     interval: u64,
     expirations: u64,
@@ -15815,15 +15819,22 @@ struct TimerFd {
 
 static mut TIMERFDS: [TimerFd; TIMERFD_MAX] = [TimerFd {
     used: false,
+    clockid: 1,
     next: 0,
     interval: 0,
     expirations: 0,
 }; TIMERFD_MAX];
 
-unsafe fn timerfd_create() -> Option<u16> {
+unsafe fn timerfd_create(clockid: u32) -> Option<u16> {
     for i in 0..TIMERFD_MAX {
         if !TIMERFDS[i].used {
-            TIMERFDS[i] = TimerFd { used: true, next: 0, interval: 0, expirations: 0 };
+            TIMERFDS[i] = TimerFd {
+                used: true,
+                clockid,
+                next: 0,
+                interval: 0,
+                expirations: 0,
+            };
             return Some(i as u16);
         }
     }
@@ -15833,7 +15844,13 @@ unsafe fn timerfd_create() -> Option<u16> {
 pub(crate) unsafe fn timerfd_release(id: u16) {
     let i = id as usize;
     if i < TIMERFD_MAX {
-        TIMERFDS[i] = TimerFd { used: false, next: 0, interval: 0, expirations: 0 };
+        TIMERFDS[i] = TimerFd {
+            used: false,
+            clockid: 1,
+            next: 0,
+            interval: 0,
+            expirations: 0,
+        };
     }
 }
 
@@ -16010,10 +16027,31 @@ fn sys_eventfd(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_timerfd_create(r: &LinuxRegs) -> i64 {
+    let clockid = r.rdi as u32;
     let flags = r.rsi as u32;
+    // Linux accepts only the five timerfd clock ids.  REALTIME_ALARM and
+    // BOOTTIME_ALARM need a wake-alarm/suspend path this kernel does not have,
+    // so they are EINVAL rather than a silent CLOCK_MONOTONIC alias.
+    if !matches!(clockid, 0 | 1 | 7) {
+        return EINVAL as i64;
+    }
+    if flags & !(fdtable::O_CLOEXEC | fdtable::O_NONBLOCK) != 0 {
+        return EINVAL as i64;
+    }
     unsafe {
-        let Some(id) = timerfd_create() else { return EMFILE as i64 };
-        let fd = install_kind(FD_TIMERFD, id, 0, 0, flags & fdtable::O_CLOEXEC != 0);
+        let Some(id) = timerfd_create(clockid) else { return EMFILE as i64 };
+        let status = if flags & fdtable::O_NONBLOCK != 0 {
+            fdtable::O_NONBLOCK
+        } else {
+            0
+        };
+        let fd = install_kind(
+            FD_TIMERFD,
+            id,
+            0,
+            status,
+            flags & fdtable::O_CLOEXEC != 0,
+        );
         if fd < 0 {
             TIMERFDS[id as usize].used = false;
         }
@@ -16026,6 +16064,14 @@ fn sys_timerfd_settime(r: &LinuxRegs) -> i64 {
     let flags = r.rsi as u32;
     let newp = r.rdx;
     let oldp = r.r10;
+    const TFD_TIMER_ABSTIME: u32 = 1;
+    const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+        return EINVAL as i64;
+    }
+    if newp == 0 {
+        return EFAULT as i64;
+    }
     unsafe {
         let open = fd_open(fd);
         if open.is_null() {
@@ -16036,33 +16082,50 @@ fn sys_timerfd_settime(r: &LinuxRegs) -> i64 {
             return EBADF as i64;
         }
         let id = (*open).pipe as usize;
-        let pml4 = (*sched::current()).pml4;
-        let mut interval = 0u64;
-        let mut next = 0u64;
-        if newp != 0 {
-            // struct itimerspec { it_interval; it_value; }
-            interval = match read_timespec_ms(pml4, newp) {
-                Ok(v) => v,
-                Err(e) => {
-                    fdtable::open_put(open);
-                    return e as i64;
-                }
-            };
-            let vs = match read_timespec_ms(pml4, newp + 16) {
-                Ok(v) => v,
-                Err(e) => {
-                    fdtable::open_put(open);
-                    return e as i64;
-                }
-            };
-            if vs != 0 {
-                next = if flags & 1 != 0 {
-                    vs.max(crate::pit::ticks())
-                } else {
-                    crate::pit::ticks().saturating_add(vs)
-                };
-            }
+        if id >= TIMERFD_MAX {
+            fdtable::open_put(open);
+            return EBADF as i64;
         }
+        let clockid = TIMERFDS[id].clockid;
+        if flags & TFD_TIMER_CANCEL_ON_SET != 0
+            && (clockid != 0 || flags & TFD_TIMER_ABSTIME == 0)
+        {
+            fdtable::open_put(open);
+            return EINVAL as i64;
+        }
+        let pml4 = (*sched::current()).pml4;
+        // struct itimerspec { it_interval; it_value; }
+        let interval = match read_timespec_ms(pml4, newp) {
+            Ok(v) => v,
+            Err(e) => {
+                fdtable::open_put(open);
+                return e as i64;
+            }
+        };
+        let vs = match read_timespec_ms(pml4, newp + 16) {
+            Ok(v) => v,
+            Err(e) => {
+                fdtable::open_put(open);
+                return e as i64;
+            }
+        };
+        let mono_now = crate::pit::ticks();
+        let next = if vs == 0 {
+            0
+        } else if flags & TFD_TIMER_ABSTIME != 0 {
+            let clock_now = if clockid == 0 {
+                linux_realtime_ms()
+            } else {
+                mono_now
+            };
+            if vs <= clock_now {
+                mono_now
+            } else {
+                mono_now.saturating_add(vs - clock_now)
+            }
+        } else {
+            mono_now.saturating_add(vs)
+        };
         if oldp != 0 && id < TIMERFD_MAX {
             let old_next = TIMERFDS[id].next;
             let rem = if old_next == 0 { 0 } else { old_next.saturating_sub(crate::pit::ticks()) };
@@ -16077,11 +16140,13 @@ fn sys_timerfd_settime(r: &LinuxRegs) -> i64 {
             }
         }
         if id < TIMERFD_MAX {
+            // Linux restarts the timer object on every settime: both a
+            // re-arm and a disarm discard the accumulated expiration count.
+            // Clutter's frame clock relies on this when it clears POLLIN by
+            // re-arming an absolute timer without reading the counter.
             TIMERFDS[id].interval = interval;
             TIMERFDS[id].next = next;
-            if flags & 2 != 0 {
-                TIMERFDS[id].expirations = 0;
-            }
+            TIMERFDS[id].expirations = 0;
         }
         fdtable::open_put(open);
         0
