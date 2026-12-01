@@ -135,8 +135,25 @@ class Serial:
             self.buf = b""
         return out
 
-    def send(self, text: str):
-        self.sock.sendall(text.encode() + b"\n")
+    def send(self, text: str, pace: float = 0.0):
+        """Send one shell line.
+
+        The COM1 RX path is polled/IRQ-fed and a burst longer than the UART
+        FIFO can lose characters while the guest is busy.  Tests that drive
+        the shell during a long client stall pass a small per-byte pace; a
+        closed peer is reported as a test failure with the QEMU status, not
+        as a raw BrokenPipe traceback.
+        """
+        data = text.encode() + b"\n"
+        try:
+            if pace <= 0:
+                self.sock.sendall(data)
+            else:
+                for b in data:
+                    self.sock.sendall(bytes([b]))
+                    time.sleep(pace)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise Fail(f"serial console closed while sending {text!r}: {exc}") from exc
 
 
 class Monitor:
@@ -258,6 +275,8 @@ class Session:
         self.monitor = None
         self.qmp = None
         self.tablet_index = None
+        self.stderr_path = os.path.join(self.dir, "qemu.stderr.log")
+        self.stderr_file = None
 
     def start(self):
         serial_chardev = f"unix:{self.serial_path},server=on,wait=on"
@@ -284,8 +303,11 @@ class Session:
             cmd += ["-vga", "none", "-device", "virtio-gpu-pci"]
         else:
             cmd += ["-vga", "std"]
+        # Keep QEMU's stderr in the session dir: a guest reset/triple fault or
+        # a host-side QEMU error otherwise looks like a bare serial EOF.
+        self.stderr_file = open(self.stderr_path, "wb")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=self.stderr_file)
         self.serial = Serial(connect_unix(self.serial_path, 300))
         self.monitor = Monitor(connect_unix(self.monitor_path, 300))
         self.qmp = QMP(connect_unix(self.qmp_path, 300))
@@ -307,6 +329,33 @@ class Session:
         ay = int(y_px * 32767 / max(1, h - 1))
         self.qmp.abs(ax, ay)
 
+    def qemu_exit(self):
+        """Return QEMU's exit status, or None while it is still running."""
+        return self.proc.poll() if self.proc else None
+
+    def qemu_tail(self, limit: int = 2400) -> str:
+        try:
+            with open(self.stderr_path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return ""
+        return data[-limit:].decode("latin-1", "replace")
+
+    def send(self, text: str, pace: float = 0.002):
+        """Send a shell line, failing clearly if QEMU has already exited."""
+        rc = self.qemu_exit()
+        if rc is not None:
+            raise Fail(f"QEMU exited (status {rc}) before {text!r}: "
+                       f"{self.qemu_tail()}")
+        try:
+            self.serial.send(text, pace=pace)
+        except Fail:
+            rc = self.qemu_exit()
+            if rc is not None:
+                raise Fail(f"QEMU exited (status {rc}) while sending "
+                           f"{text!r}: {self.qemu_tail()}")
+            raise
+
     def stop(self):
         try:
             if self.qmp:
@@ -319,6 +368,10 @@ class Session:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        if self.stderr_file:
+            self.stderr_file.flush()
+            self.stderr_file.close()
+            self.stderr_file = None
         if self.keep:
             print(f"  kept session dir {self.dir}")
         else:
