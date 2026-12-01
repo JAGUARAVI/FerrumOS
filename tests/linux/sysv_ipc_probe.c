@@ -338,8 +338,10 @@ static void test_sem(void) {
         fail("SEM-TIMEDOP", "r=%ld errno=%d", r, errno);
     else if (elapsed < 80)
         fail("SEM-TIMEOUT-EARLY", "elapsed=%ld ms", elapsed);
-    else
+    else {
+        printf("SYSV-TIMEDOP elapsed=%ld ms (requested 120 ms)\n", elapsed);
         ok("SEM-TIMEDOP-EAGAIN");
+    }
 
     struct timespec bad = {0, 1000000000L};
     check_errno("SEM-BAD-TIMESPEC-EINVAL", EINVAL,

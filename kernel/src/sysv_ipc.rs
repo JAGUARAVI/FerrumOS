@@ -1238,7 +1238,9 @@ fn sem_wake(index: usize) {
 }
 
 /// Common `semop`/`semtimedop` body.  `ptrs` is a copied array of the raw 6
-/// byte `struct sembuf` entries; `deadline` is an absolute PIT-tick deadline
+/// byte `struct sembuf` entries; `deadline` is an absolute monotonic-
+/// millisecond deadline (`pit::ticks()`/`pit::uptime_ms()`, the same base as
+/// Linux `CLOCK_MONOTONIC`).
 /// (`None` = wait forever).
 pub fn semop(
     pml4: u64,

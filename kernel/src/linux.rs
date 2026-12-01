@@ -433,9 +433,9 @@ impl Drop for OpenRef {
     }
 }
 
-/// Sleep for a few scheduler ticks.  Callers re-check their condition after
+/// Sleep for a few milliseconds.  Callers re-check their condition after
 /// the call; the tick wake with a bounded deadline prevents a lost wakeup from
-/// hanging a task forever.
+/// hanging a task forever.  Deadlines use the monotonic-millisecond base.
 pub(crate) fn block_ticks(ticks: u64) {
     unsafe {
         let t = sched::current();
@@ -28480,8 +28480,9 @@ unsafe fn read_user_u32(pml4: u64, va: u64) -> Result<u32, i32> {
 
 /// Parse a `struct timespec` timeout.  Relative for FUTEX_WAIT; absolute for
 /// FUTEX_WAIT_BITSET.  Absolute CLOCK_REALTIME deadlines are converted from
-/// epoch milliseconds to uptime ticks; otherwise glibc condvar timeouts would
-/// sleep until 2081 because the scheduler's wake_tick is PIT uptime.
+/// epoch milliseconds to uptime milliseconds; otherwise glibc condvar
+/// timeouts would sleep until 2081 because the scheduler's wake_tick is
+/// monotonic uptime (`pit::uptime_ms()`, the CLOCK_MONOTONIC base).
 unsafe fn read_futex_timeout(
     pml4: u64,
     ptr: u64,
@@ -28512,7 +28513,8 @@ unsafe fn read_futex_timeout(
             let delta = ms.saturating_sub(now_ms);
             Ok(Some(crate::pit::ticks().saturating_add(delta)))
         } else {
-            // Absolute CLOCK_MONOTONIC milliseconds; PIT ticks are 1 ms.
+            // Absolute CLOCK_MONOTONIC milliseconds; `pit::ticks()` is the
+            // same monotonic-millisecond base.
             Ok(Some(ms))
         }
     } else {
