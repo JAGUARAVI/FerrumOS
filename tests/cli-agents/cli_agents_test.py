@@ -43,9 +43,13 @@ BUILD = os.path.join(ROOT, "build")
 CACHE = os.path.join(BUILD, "cli-agents", "cache")
 TEST_TMP = os.environ.get("TEST_TMPDIR") or tempfile.gettempdir()
 PROMPT = b"ferrum:/# "
+# Hosts running several TCG guests in parallel are much slower than an idle
+# workstation; every guest-side timeout is multiplied by this scale.
+SCALE = float(os.environ.get("CLI_AGENTS_TIMEOUT_SCALE") or 1)
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
-IMAGE_MB = 1536
+IMAGE_MB = 768
+NATIVE_MB = 1024
 BOOT_MB = 256
 STAGE_VERSION = "cli-agents-2"
 
@@ -156,9 +160,47 @@ def support_image(a: artifacts.Artifacts) -> str:
     return out
 
 
+def native_image(a: artifacts.Artifacts, rebuild=False) -> str:
+    """Separate read-only FFS2 volume for the >128 MiB upstream binaries.
+
+    Keeping them off the 768 MiB runtime volume makes the writable FFS2 state
+    load small enough for the gate, and mirrors how a real image would ship
+    them as an optional package volume.
+    """
+    os.makedirs(CACHE, exist_ok=True)
+    manifest = [(a.paths["opencode"], "/opencode", 0o755),
+                (a.paths["claude_native"], "/claude", 0o755)]
+    key = hashlib.sha256((STAGE_VERSION + "native").encode())
+    for host, guest, mode in manifest:
+        key.update(f"{host}\t{guest}\t{mode}\n".encode())
+        key.update(sha256_file(host).encode())
+    key = key.hexdigest()[:16]
+    out = os.path.join(CACHE, f"native-{key}.img")
+    stamp = out + ".key"
+    if not rebuild and os.path.exists(out) and os.path.exists(stamp):
+        return out
+    log(f"cli-agents: building {NATIVE_MB} MiB native-agent FFS2 image")
+    tmp = out + ".tmp"
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    run_cmd([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
+             "--out", tmp, "--size-mb", str(NATIVE_MB), "--label", "CLINATIVE"])
+    plist = tmp + ".tsv"
+    with open(plist, "w") as fh:
+        for host, guest, _mode in manifest:
+            fh.write(f"{host}\t{guest}\n")
+    run_cmd([os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
+             "--image", tmp, "--put-list", plist])
+    os.unlink(plist)
+    os.replace(tmp, out)
+    with open(stamp, "w") as fh:
+        fh.write(key + "\n")
+    return out
+
+
 def data_image(a: artifacts.Artifacts, extras, rebuild=False) -> str:
     os.makedirs(CACHE, exist_ok=True)
-    manifest = a.stage_manifest(extras)
+    manifest = a.stage_manifest(extras, include_native=False)
     key = hashlib.sha256(STAGE_VERSION.encode())
     key.update(open(os.path.join(HERE, "pins.json"), "rb").read())
     for host, guest, mode in manifest:
@@ -300,10 +342,10 @@ def start_servers(cert_pem, cert_key):
 
 
 class Qemu:
-    def __init__(self, boot, fs, support, mem=3072):
+    def __init__(self, boot, fs, support, native, mem=3072):
         self.dir = tempfile.mkdtemp(prefix="cli-agents-qemu-", dir=TEST_TMP)
         self.sock = os.path.join(self.dir, "serial.sock")
-        self.boot, self.fs, self.support, self.mem = boot, fs, support, mem
+        self.boot, self.fs, self.support, self.native, self.mem = boot, fs, support, native, mem
         self.buf = b""
         self.proc = None
         self.err = None
@@ -318,9 +360,10 @@ class Qemu:
         self.proc = subprocess.Popen([
             "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", str(self.mem),
             "-smp", "1", "-display", "none", "-no-reboot",
-            "-drive", f"file={self.boot},format=raw,if=ide,index=0",
-            "-drive", f"file={self.fs},format=raw,if=ide,index=1",
-            "-drive", f"file={self.support},format=raw,if=ide,index=3",
+            "-drive", f"file={self.boot},format=raw,if=ide,index=0,snapshot=on",
+            "-drive", f"file={self.fs},format=raw,if=ide,index=1,snapshot=on",
+            "-drive", f"file={self.support},format=raw,if=ide,index=2,snapshot=on",
+            "-drive", f"file={self.native},format=raw,if=ide,index=3,snapshot=on",
             "-nic", "user,model=e1000",
             "-serial", f"unix:{self.sock},server=on,wait=on",
         ], env=env, stdout=subprocess.DEVNULL, stderr=self.err)
@@ -477,13 +520,15 @@ def main(argv=None):
         boot = boot_image()
         fs = data_image(a, extras, rebuild=args.rebuild_image)
         support = support_image(a)
-        result["images"] = {"boot": boot, "ffs2": fs, "support": support}
+        native = native_image(a, rebuild=args.rebuild_image)
+        result["images"] = {"boot": boot, "ffs2": fs, "support": support,
+                            "native": native}
         ca_pem, cert_pem, cert_key = make_test_pki()
         inject_ca(fs, ca_pem, a.paths["ca"])
         httpd, httpsd = start_servers(cert_pem, cert_key)
-        q = Qemu(boot, fs, support)
+        q = Qemu(boot, fs, support, native)
         q.start()
-        if not q.read_until(PROMPT, args.timeout):
+        if not q.read_until(PROMPT, max(args.timeout, 900) * SCALE):
             checks.check("guest boot", False, "no shell prompt")
             raise Fail("guest did not reach the shell")
         boot_text = q.buf.decode("utf-8", "replace")
@@ -491,6 +536,7 @@ def main(argv=None):
         q.buf = b""
 
         def cmd(name, text, timeout, markers, exit_codes=None, required=True):
+            timeout = float(timeout) * SCALE
             try:
                 ok, out = q.run(text, timeout)
             except Fail as exc:
@@ -509,11 +555,14 @@ def main(argv=None):
                                        "exit": code, "markers": markers,
                                        "marker_hits": [m for m in markers if m in out],
                                        "tail": out[-2000:]})
+            if required and not ok:
+                raise Fail(f"{name}: no shell prompt within {timeout:.0f}s")
             return out
 
         for name, text in (
             ("mkdir /disk", "run /bin/mkdir -p /disk"),
-            ("mount data", "mount ffs2 ahci1:0 /disk"),
+            ("mkdir /tmp/cli-home", "run /bin/mkdir -p /tmp/cli-home"),
+            ("mount data", "mount ffs2 ahci1:0 /disk ro"),
             ("mkdir nodejs", "run /bin/mkdir -p /usr/share/nodejs"),
             ("mount builtins", "mount ffs2 ahci2:0 /usr/share/nodejs ro"),
         ):
@@ -548,35 +597,56 @@ def main(argv=None):
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/git_probe.mjs", 420,
             ["CLI-GIT-OK", "CLI-RG-OK", "CLI-GIT-RESULT PASS"], [0], required=False)
 
-        # Upstream native binaries: exact kernel rejection.
-        for label, path, pin in (
-            ("OpenCode native 2.4.3", "/disk/cli/native/opencode", a.pins["opencode"]),
-            ("Claude Code native 2.1.332", "/disk/cli/native/claude", a.pins["claude_native"]),
-        ):
-            ok, out = q.run(f"linux {path} --version", 120)
-            hit = "exceeds MAX_EXEC_IMAGE" in out
-            checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
-                         out.strip().splitlines()[-1] if out.strip() else "no output")
-            result["commands"].append({"name": label + " native", "cmd": f"linux {path} --version",
-                                       "returned": ok, "exit": parse_exit(out),
-                                       "markers": ["exceeds MAX_EXEC_IMAGE"],
-                                       "marker_hits": ["exceeds MAX_EXEC_IMAGE"] if hit else [],
-                                       "tail": out[-1200:]})
-            if not hit:
-                result["blocked"].append({"kind": "native", "name": label,
-                                          "reasons": ["unexpected loader output"]})
+        # Upstream native binaries live on their own read-only FFS2 volume.
+        # Mounting it validates a large image; keep a long bound and record a
+        # mount failure as a blocker rather than losing the earlier results.
+        native_mounted = False
+        guest_hung = False
+        cmd("mkdir /native", "run /bin/mkdir -p /native", 120, [], required=False)
+        try:
+            ok, out = q.run("mount ffs2 ahci3:0 /native ro", 600 * SCALE)
+            if not ok:
+                guest_hung = True
+            native_mounted = ok and "ferrumfs2" in out
+            checks.check("mount native-agent FFS2", native_mounted,
+                         out.strip().splitlines()[-1] if out.strip() else "timeout")
+        except Fail as exc:
+            guest_hung = True
+            result["blocked"].append({"kind": "native", "name": "native FFS2 mount",
+                                      "reasons": [str(exc)]})
+            log(f"  BLOCK  native FFS2 mount: {exc}")
+        if native_mounted:
+            for label, path in (
+                ("OpenCode native 2.4.3", "/native/opencode"),
+                ("Claude Code native 2.1.332", "/native/claude"),
+            ):
+                ok, out = q.run(f"linux {path} --version", 180 * SCALE)
+                hit = "exceeds MAX_EXEC_IMAGE" in out
+                checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
+                             out.strip().splitlines()[-1] if out.strip() else "no output")
+                result["commands"].append({"name": label + " native", "cmd": f"linux {path} --version",
+                                           "returned": ok, "exit": parse_exit(out),
+                                           "markers": ["exceeds MAX_EXEC_IMAGE"],
+                                           "marker_hits": ["exceeds MAX_EXEC_IMAGE"] if hit else [],
+                                           "tail": out[-1200:]})
+                if not hit:
+                    result["blocked"].append({"kind": "native", "name": label,
+                                              "reasons": ["unexpected loader output"]})
+        else:
+            result["blocked"].append({"kind": "native", "name": "native agent attempts",
+                                      "reasons": ["native FFS2 did not mount; preflight records the ELF blocker"]})
 
         # Agent attempts.  These are recorded as blocked if they do not
         # return; the previous checks are already in the manifest.
-        claude_hung = False
-        for name, wrapper, marker in (
+        claude_hung = guest_hung
+        for name, wrapper, marker in ([] if claude_hung else [
             ("Claude Code 2.1.112 --version",
              "linux /disk/bin/dash /disk/cli/bin/claude --version", "Claude Code"),
             ("Claude Code 2.1.112 --help",
              "linux /disk/bin/dash /disk/cli/bin/claude --help", "Usage: claude"),
-        ):
+        ]):
             try:
-                ok, out = q.run(wrapper, 240)
+                ok, out = q.run(wrapper, 240 * SCALE)
             except Fail as exc:
                 result["blocked"].append({"kind": "agent", "name": name,
                                           "reasons": [str(exc)]})
@@ -598,7 +668,7 @@ def main(argv=None):
         if not claude_hung:
             # TUI under a real PTY (ptycli writes markers to /tmp/ptycli.out).
             try:
-                ok, _ = q.run("linux /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui", 300)
+                ok, _ = q.run("linux /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui", 300 * SCALE)
                 if ok:
                     out2 = cmd("cat ptycli result", "cat /tmp/ptycli.out", 60,
                                ["CLI-PTY-"], required=False)
@@ -666,6 +736,8 @@ def main(argv=None):
 
 def finish(result, checks, args):
     result["checks"] = checks.items
+    if checks.failures():
+        result["result"] = "FAIL"
     out = os.path.join(BUILD, "cli-agents-result.json")
     os.makedirs(BUILD, exist_ok=True)
     with open(out, "w") as fh:

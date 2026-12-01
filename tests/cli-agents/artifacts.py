@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -156,10 +157,11 @@ def _ld_so() -> str:
 def glibc_version() -> str:
     out = subprocess.run(["ldd", "--version"], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True).stdout
-    for line in out.splitlines():
-        line = line.strip()
-        if line and line[0].isdigit() and "." in line:
-            return line.split()[0]
+    m = re.search(r"GLIBC[^0-9]*(\d+\.\d+)", out)
+    if not m:
+        m = re.search(r"\b(\d+\.\d+)\b", out)
+    if m:
+        return m.group(1)
     raise Fail("could not parse ldd --version")
 
 
@@ -307,7 +309,8 @@ class Artifacts:
         self.libs["libcares.so.2"] = self.paths["node18_cares"]
 
     # -- staging manifest ---------------------------------------------
-    def stage_manifest(self, extras: list[tuple[str, str, int]] | None = None) -> list[tuple[str, str, int]]:
+    def stage_manifest(self, extras: list[tuple[str, str, int]] | None = None,
+                       include_native: bool = True) -> list[tuple[str, str, int]]:
         """Return (host path, guest path, mode) entries for a fresh FFS2."""
         extras = list(extras or [])
         if not self.paths:
@@ -338,8 +341,9 @@ class Artifacts:
 
         # Claude Code JS and native builds (native is attempted, not hidden).
         put(self.paths["claude_js"], "/cli/claude/cli.js", 0o644)
-        put(self.paths["claude_native"], "/cli/native/claude", 0o755)
-        put(self.paths["opencode"], "/cli/native/opencode", 0o755)
+        if include_native:
+            put(self.paths["claude_native"], "/cli/native/claude", 0o755)
+            put(self.paths["opencode"], "/cli/native/opencode", 0o755)
 
         # git + ripgrep.
         put(self.paths["git"], "/cli/git/bin/git", 0o755)
