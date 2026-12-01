@@ -97,8 +97,10 @@ def fail(msg: str) -> None:
     raise w.Fail(msg)
 
 
-def run(cmd: list[str], *, timeout: float = 3600, quiet: bool = False) -> subprocess.CompletedProcess:
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def run(cmd: list[str], *, timeout: float = 3600, quiet: bool = False,
+        env: dict | None = None) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                       env=env)
     if r.returncode != 0:
         raise w.Fail("command failed: %s\n%s\n%s" %
                      (" ".join(cmd), r.stdout[-4000:], r.stderr[-4000:]))
