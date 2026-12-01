@@ -99,6 +99,11 @@ static void publish_usr(void) {
     {"/usr/share/X11", "/disk/usr/share/X11"},
     {"/usr/share/mime", "/disk/usr/share/mime"},
     {"/usr/share/fonts", "/disk/usr/share/fonts"},
+    /* GSettings stores the default background as the absolute
+     * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  Without
+     * this link the shell cannot open the packaged wallpaper even though the
+     * files are installed under /disk/usr/share/backgrounds. */
+    {"/usr/share/backgrounds", "/disk/usr/share/backgrounds"},
     {"/usr/share/xml", "/disk/usr/share/xml"},
     {"/usr/share/fontconfig", "/disk/usr/share/fontconfig"},
     {"/usr/share/locale", "/disk/usr/share/locale"},
