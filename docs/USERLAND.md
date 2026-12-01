@@ -76,6 +76,7 @@ Core utilities:
 | `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch` | native file management; see [Basic file tools](#basic-file-tools-and-the-native-editor) |
 | `which`, `find` | bounded PATH lookup and directory walk (glob/type/depth) |
 | `less` | forward-only terminal pager for files or piped stdin |
+| `clipread` | print the bounded native kernel text clipboard (`CLIPREAD-BEGIN`, exact bytes, `CLIPREAD-END`) for diagnostics and the webview round-trip gate |
 | `edit` | nano-compatible native TUI editor; see the editor section below |
 | `login` | shadow + Argon2id console login; creates a session, a fresh login Principal and an interactive shell with a constructed environment |
 | `su [user]` | setuid `/disk/bin/su`; authenticates the target unless a real-root caller, keeps the login Principal, resets the environment |

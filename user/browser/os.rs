@@ -44,6 +44,8 @@ pub const SYS_RECVMSG: usize = 73;
 pub const SYS_MEMFD_CREATE: usize = 74;
 pub const SYS_MMAP_FD: usize = 75;
 pub const SYS_POLL: usize = 76;
+pub const SYS_CLIPBOARD_SET: usize = 43;
+pub const SYS_CLIPBOARD_GET: usize = 44;
 
 pub const EINVAL: isize = -1;
 pub const EFAULT: isize = -5;
@@ -223,6 +225,16 @@ pub fn gui(enable: bool) -> isize {
 
 pub fn ioctl(fd: usize, cmd: usize, arg: usize) -> isize {
     unsafe { syscall3(SYS_IOCTL, fd, cmd, arg) }
+}
+
+/// Bounded native system text clipboard (kernel SYS_CLIPBOARD_SET 43).
+pub fn clipboard_set(data: &[u8]) -> isize {
+    unsafe { syscall2(SYS_CLIPBOARD_SET, data.as_ptr() as usize, data.len()) }
+}
+
+/// Read up to `out.len()` bytes from the native system clipboard.
+pub fn clipboard_get(out: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_CLIPBOARD_GET, out.as_mut_ptr() as usize, out.len()) }
 }
 
 pub fn mmap(len: usize, prot: u32) -> isize {

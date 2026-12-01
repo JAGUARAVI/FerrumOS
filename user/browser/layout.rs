@@ -455,7 +455,7 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
             inline_image(ctx, idx, &node);
             return;
         }
-        html::T_INPUT | html::T_SELECT | html::T_TEXTAREA => {
+        html::T_INPUT | html::T_SELECT | html::T_TEXTAREA | html::T_BUTTON => {
             inline_control(ctx, idx, &node);
             return;
         }
@@ -620,7 +620,26 @@ fn inline_control(ctx: &mut InlineCtx<'_, '_>, _idx: u16, node: &Node) {
         ctx.b
             .fill(x + 4, y + h / 2 - 3, 6, 6, crate::css::AMBER, 1, 0, node.dom_id);
     }
-    let (off, len) = if node.value_len > 0 {
+    let (off, len) = if node.tag == html::T_BUTTON {
+        // A button paints as one box; its visible label lives in the first
+        // text child and must not be laid out as a separate inline run.
+        let mut c = node.first;
+        let mut found = (0u32, 0u32);
+        let mut guard = 0usize;
+        while c != html::NONE && guard < 64 {
+            let cn = match ctx.b.nodes.get(c as usize) {
+                Some(n) => *n,
+                None => break,
+            };
+            if cn.kind == html::KIND_TEXT && cn.text_len > 0 {
+                found = (cn.text_off, cn.text_len as u32);
+                break;
+            }
+            c = cn.next;
+            guard += 1;
+        }
+        found
+    } else if node.value_len > 0 {
         (node.value_off, node.value_len as u32)
     } else if node.placeholder_len > 0 {
         (node.placeholder_off, node.placeholder_len as u32)
@@ -629,7 +648,7 @@ fn inline_control(ctx: &mut InlineCtx<'_, '_>, _idx: u16, node: &Node) {
     };
     if len > 0 {
         let mut tst = st;
-        if node.value_len == 0 {
+        if node.value_len == 0 && node.tag != html::T_BUTTON {
             tst.color = crate::css::MUTED;
             tst.color_set = true;
         }

@@ -120,6 +120,7 @@ struct Client {
     first_commit: bool,
     commits: u32,
     title: String,
+    app_id: String,
 
     pointer_x: i32,
     pointer_y: i32,
@@ -134,15 +135,22 @@ struct Client {
 }
 
 static mut CLIENT: Option<Client> = None;
+static mut LOG_TAG: &[u8] = b"browserwl";
+static mut READY_MARKER: &[u8] = b"BROWSER-WAYLAND-READY";
 
 fn client() -> &'static mut Client {
     unsafe { (*core::ptr::addr_of_mut!(CLIENT)).as_mut().unwrap() }
 }
 
 fn log(s: &[u8]) {
-    crate::write_all(1, b"[browserwl] ");
-    crate::write_all(1, s);
-    crate::write_all(1, b"\n");
+    let tag = unsafe { *core::ptr::addr_of!(LOG_TAG) };
+    let mut out = String::new();
+    out.push('[');
+    out.push_str(core::str::from_utf8(tag).unwrap_or("browserwl"));
+    out.push_str("] ");
+    out.push_str(core::str::from_utf8(s).unwrap_or(""));
+    out.push('\n');
+    crate::write_all(1, out.as_bytes());
 }
 
 fn log_kv(k: &str, a: i32, b: i32) {
@@ -829,6 +837,30 @@ pub fn active() -> bool {
 }
 
 pub fn init(socket_path: &[u8]) -> bool {
+    init_app(
+        socket_path,
+        b"ferrum.browser",
+        b"Ferrum Browser",
+        b"browserwl",
+        b"BROWSER-WAYLAND-READY",
+    )
+}
+
+/// Initialise the same bounded xdg_toplevel backend for an embedding app.
+/// `log_tag` is the diagnostic prefix and `ready_marker` is the single line the
+/// harness waits for; both are fixed literals so no allocation is needed on
+/// the pre-Client path.
+pub fn init_app(
+    socket_path: &[u8],
+    app_id: &[u8],
+    title: &[u8],
+    log_tag: &'static [u8],
+    ready_marker: &'static [u8],
+) -> bool {
+    unsafe {
+        LOG_TAG = log_tag;
+        READY_MARKER = ready_marker;
+    }
     if socket_path.is_empty() || socket_path.len() > 107 {
         return false;
     }
@@ -890,7 +922,8 @@ pub fn init(socket_path: &[u8]) -> bool {
         ready_logged: false,
         first_commit: false,
         commits: 0,
-        title: String::from("Ferrum Browser"),
+        title: String::from(core::str::from_utf8(title).unwrap_or("Ferrum Browser")),
+        app_id: String::from(core::str::from_utf8(app_id).unwrap_or("ferrum.browser")),
         pointer_x: 0,
         pointer_y: 0,
         pointer_buttons: 0,
@@ -987,8 +1020,10 @@ pub fn init(socket_path: &[u8]) -> bool {
         log(b"get-toplevel-failed");
         return false;
     }
-    let _ = c.send_str(toplevel, 3, "ferrum.browser");
-    let _ = c.send_str(toplevel, 2, "Ferrum Browser");
+    let app_id = c.app_id.clone();
+    let title = c.title.clone();
+    let _ = c.send_str(toplevel, 3, &app_id);
+    let _ = c.send_str(toplevel, 2, &title);
     let _ = c.send(surface, 6, &[]);
     // Wait for the initial configure.
     waited = 0;
@@ -1023,7 +1058,9 @@ pub fn init(socket_path: &[u8]) -> bool {
         push_i32(&mut s, c.max_w);
         s.push('x');
         push_i32(&mut s, c.max_h);
-        s.push_str(" app_id=ferrum.browser abi=native shm=xrgb8888");
+        s.push_str(" app_id=");
+        s.push_str(&c.app_id);
+        s.push_str(" abi=native shm=xrgb8888");
         s
     }.into_bytes());
     true
@@ -1058,6 +1095,18 @@ pub fn take_resized() -> Option<(i32, i32)> {
         return None;
     }
     client().resized.take()
+}
+
+/// Apply a configured size when both shm buffers are free and return the new
+/// logical size.  Embedding apps that idle without a clock/caret use this to
+/// drain a pending configure; the browser's frame loop can use `take_resized`.
+pub fn pump_resize() -> Option<(i32, i32)> {
+    if !active() {
+        return None;
+    }
+    let c = client();
+    let _ = c.maybe_apply_pending();
+    c.resized.take()
 }
 
 pub fn frame_needs_full() -> bool {
@@ -1139,10 +1188,14 @@ pub fn present(dmg: crate::gfx::Damage) {
             push_i32(&mut s, c.height);
             s.push_str(" surface=");
             push_u32(&mut s, c.surface);
-            s.push_str(" app_id=ferrum.browser shm=xrgb8888 abi=native");
+            s.push_str(" app_id=");
+            s.push_str(&c.app_id);
+            s.push_str(" shm=xrgb8888 abi=native");
             s
         }.into_bytes());
-        crate::write_all(1, b"BROWSER-WAYLAND-READY\n");
+        let marker = unsafe { *core::ptr::addr_of!(READY_MARKER) };
+        crate::write_all(1, marker);
+        crate::write_all(1, b"\n");
     }
 }
 

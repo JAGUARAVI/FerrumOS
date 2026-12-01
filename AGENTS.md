@@ -83,7 +83,7 @@ The user's explicit steering for this repository:
   `make test-audio`, `make test-audio-alsa`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
-  `make test-browser-native-abi`, `make test-net-e1000e`,
+  `make test-browser-native-abi`, `make test-webview`, `make test-net-e1000e`,
   `make test-browser-img`, `make test-auth` (host auth primitives +
   credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI),
   `make test-pam` (native libpam.so.0 + fourteen module DSOs + a real dynamically
@@ -400,7 +400,9 @@ The user's explicit steering for this repository:
   CSS/JS (DOM arena, forgiving HTML, flex/box CSS, closures/prototypes/
   timers/events; `make test-browser-native`). `make test-browser-native-abi` enforces a static native ELF with no
   interpreter/dynamic libraries/undefined symbols and no Blitz/GTK/WebKit/
-  ld.so/Linux-spawn hooks. Blitz (A71) is a headless Linux-ABI reference
+  ld.so/Linux-spawn hooks. `/disk/bin/webview` is an embeddable chrome-less
+  view over the same DOM/CSS/JS engine (`make test-webview`), not a second
+  browser. Blitz (A71) is a headless Linux-ABI reference
   renderer only and is never linked or invoked by `/bin/browser`. HTTPS uses
   a vendored `no_std` rustls 0.23 / pure-Rust RustCrypto provider
   (`third_party/tls`), webpki-roots and a kernel-CSPRNG/CMOS-clock bridge:
