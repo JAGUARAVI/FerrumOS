@@ -22,6 +22,7 @@
 use crate::block::VolumeDevice;
 use crate::ffs2_rw::{self, WError, Writer as Ffs2Writer};
 use crate::mount::Error;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use ffs2_core::block::{Block, BlockDevice, BLOCK_SIZE};
 use ffs2_core::btree;
@@ -299,6 +300,17 @@ impl Entry {
     }
 }
 
+/// Parsed live extent/checksum metadata for one published generation.  Both
+/// trees are volume-wide: rebuilding a file's `Cache` by walking them once
+/// per file is O(files * tree nodes) block reads.  Build this index once,
+/// then each file is two map lookups.  A mutation clears it; the next read
+/// rebuilds it from current roots.
+struct MetaIndex {
+    extents: BTreeMap<u64, Vec<(u64, Extent)>>,
+    /// `(physical block, CRC32C)`, sorted by physical block.
+    checksums: Vec<(u64, u32)>,
+}
+
 struct Cache {
     ino: u64,
     /// The inode record this cache was built from.  `read_at` is called once
@@ -346,6 +358,8 @@ pub struct Fs2 {
     root: ffs2_core::btree::TreeRoot,
     free_blocks: u64,
     cache: Option<Cache>,
+    /// Parsed extent/checksum index for the current published roots.
+    meta: Option<MetaIndex>,
     /// Reusable 64 KiB read window.  One contiguous extent run is fetched with
     /// one `read_block_range` call, then each 4 KiB block is CRC-checked.
     read_buf: alloc::vec::Vec<u8>,
@@ -401,6 +415,7 @@ impl Fs2 {
             root,
             free_blocks: 0,
             cache: None,
+            meta: None,
             read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
@@ -482,6 +497,7 @@ impl Fs2 {
             root,
             free_blocks: 0,
             cache: None,
+            meta: None,
             read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
@@ -563,6 +579,7 @@ fn ffs2_op_name(op: u8) -> &'static str {
         // A mutation attempt invalidates the read-side inode/extent cache even
         // if the commit later fails; a failed transaction publishes nothing.
         self.cache = None;
+        self.meta = None;
         match f(&mut w, &mut self.dev) {
             Ok(value) => match ffs2_rw::commit::commit(&mut self.dev, &mut w) {
                 Ok(_stats) => {
@@ -572,6 +589,7 @@ fn ffs2_op_name(op: u8) -> &'static str {
                     self.free_blocks = w.live_free();
                     self.scan.superblock = w.sb;
                     self.cache = None;
+                    self.meta = None;
                     self.writer = Some(w);
                     Ok(value)
                 }
@@ -1379,18 +1397,20 @@ fn ffs2_op_name(op: u8) -> &'static str {
         Ok(n)
     }
 
-    fn build_cache(&mut self, ino: u64, inode: &Inode) -> Result<Cache, Error> {
+    /// Build the volume-wide parsed extent/checksum index once for the
+    /// current published roots.  Mutations clear it in `with_writer`; a
+    /// read-only mount builds it on the first file read.
+    fn ensure_meta_index(&mut self) -> Result<(), Error> {
+        if self.meta.is_some() {
+            return Ok(());
+        }
         let seed = self.sb.checksum_seed;
         let limit = self.data_limit()?;
-        let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
-        let mut extents: Vec<(u64, Extent)> = Vec::new();
+        let mut extents: BTreeMap<u64, Vec<(u64, Extent)>> = BTreeMap::new();
         {
             let root = self.roots.extent;
             btree::iterate(&mut self.dev, TREE_EXTENT, &root, seed, &mut |key, value| {
-                let (key_ino, logical) = decode_extent_key(key)?;
-                if key_ino != ino {
-                    return Ok(());
-                }
+                let (ino, logical) = decode_extent_key(key)?;
                 if value.len() != EXTENT_SIZE {
                     return Err(FfsError::Corrupt("extent value size"));
                 }
@@ -1404,54 +1424,64 @@ fn ffs2_op_name(op: u8) -> &'static str {
                         limit,
                     });
                 }
-                if logical >= nblocks || Extent::logical_end(logical, ext.length)? > nblocks {
-                    return Err(FfsError::Corrupt("extent beyond file size"));
-                }
-                if let Some((prev_start, prev)) = extents.last() {
-                    let prev_end = prev_start.saturating_add(prev.length as u64);
-                    if logical < prev_end {
-                        return Err(FfsError::DuplicateKey);
-                    }
-                }
-                extents.push((logical, ext));
+                let _ = Extent::logical_end(logical, ext.length)?;
+                extents.entry(ino).or_insert_with(Vec::new).push((logical, ext));
                 Ok(())
             })
             .map_err(map_error)?;
         }
-
         let mut checksums: Vec<(u64, u32)> = Vec::new();
-        if !extents.is_empty() {
-            let mut ranges: Vec<(u64, u64)> = extents
-                .iter()
-                .map(|(_, ext)| (ext.physical, ext.physical + ext.length as u64))
-                .collect();
-            ranges.sort_unstable_by_key(|r| r.0);
-            let covers = |physical: u64| -> bool {
-                let i = ranges.partition_point(|r| r.0 <= physical);
-                i > 0 && physical < ranges[i - 1].1
-            };
+        {
             let root = self.roots.checksum;
-            btree::iterate(
-                &mut self.dev,
-                TREE_CHECKSUM,
-                &root,
-                seed,
-                &mut |key, value| {
-                    let item = ChecksumItem::decode(key, value)?;
-                    for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
-                        if item.bitmap & (1 << i) != 0 {
-                            let physical = item.physical + i as u64;
-                            if covers(physical) {
-                                checksums.push((physical, item.crcs[i]));
-                            }
-                        }
+            btree::iterate(&mut self.dev, TREE_CHECKSUM, &root, seed, &mut |key, value| {
+                let item = ChecksumItem::decode(key, value)?;
+                for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
+                    if item.bitmap & (1 << i) != 0 {
+                        checksums.push((item.physical + i as u64, item.crcs[i]));
                     }
-                    Ok(())
-                },
-            )
+                }
+                Ok(())
+            })
             .map_err(map_error)?;
-            checksums.sort_unstable_by_key(|x| x.0);
         }
+        checksums.sort_unstable_by_key(|x| x.0);
+        self.meta = Some(MetaIndex { extents, checksums });
+        Ok(())
+    }
+
+    fn build_cache(&mut self, ino: u64, inode: &Inode) -> Result<Cache, Error> {
+        let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        self.ensure_meta_index()?;
+        let index = self.meta.as_ref().ok_or(Error::Io)?;
+        let extents = index.extents.get(&ino).cloned().unwrap_or_default();
+        for pair in extents.windows(2) {
+            let (prev_start, prev) = pair[0];
+            let (logical, _) = pair[1];
+            if logical < prev_start.saturating_add(prev.length as u64) {
+                return Err(map_error(FfsError::DuplicateKey));
+            }
+        }
+        for &(logical, ext) in &extents {
+            let end = Extent::logical_end(logical, ext.length).map_err(map_error)?;
+            if logical >= nblocks || end > nblocks {
+                return Err(map_error(FfsError::Corrupt("extent beyond file size")));
+            }
+        }
+        let mut checksums: Vec<(u64, u32)> = Vec::new();
+        for &(_, ext) in &extents {
+            let physical = ext.physical;
+            let end = physical + ext.length as u64;
+            let first = index
+                .checksums
+                .partition_point(|&(block, _)| block < physical);
+            for &(block, crc) in &index.checksums[first..] {
+                if block >= end {
+                    break;
+                }
+                checksums.push((block, crc));
+            }
+        }
+        checksums.sort_unstable_by_key(|x| x.0);
         Ok(Cache {
             ino,
             inode: *inode,
@@ -1522,8 +1552,13 @@ fn ffs2_op_name(op: u8) -> &'static str {
                     }
                 }
             }
-            out[done..done + take].copy_from_slice(&self.read_buf[within..within + take]);
-            done += take;
+            // Consume the whole coalesced run, not just its first block.
+            // Advancing by one block re-read the same 16-block window for each
+            // 4 KiB page and multiplied device traffic by the batch size.
+            let copy = core::cmp::min(run * BLOCK_SIZE - within, n - done);
+            out[done..done + copy]
+                .copy_from_slice(&self.read_buf[within..within + copy]);
+            done += copy;
         }
         Ok(())
     }

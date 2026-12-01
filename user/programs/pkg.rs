@@ -14,6 +14,10 @@ include!("../userlib.rs");
 mod repo;
 use repo::*;
 
+#[path = "pkg_impl/bulk.rs"]
+mod bulk;
+use bulk::{verify_stream, ChunkReader, Crc32c, FileRec, Index, InsertError, VerifyError};
+
 // ---------------------------------------------------------------------------
 // bounds (mirrored by docs/USERLAND.md and tests/pkg/fpkg.py)
 // ---------------------------------------------------------------------------
@@ -23,17 +27,19 @@ const MAX_VERSION: usize = 32;
 const MAX_DESC: usize = 256;
 const MAX_DEPS: usize = 16;
 const MAX_RELS: usize = 32;
-const MAX_ENTRIES: usize = 128;
-const MAX_DIRS: usize = 128;
+// Split toolchain v1 bounds (runtimes-pkg layout): the wire grammar is
+// unchanged; demo caps could not carry a compiler toolchain.
+const MAX_ENTRIES: usize = 512;
+const MAX_DIRS: usize = 384;
 const MAX_PATH: usize = 200;
 /// One path component.  This is the **package-format** rule (`tools/mkpkg.py`
 /// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
 /// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
-const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
-const MANIFEST_MAX: usize = 64 * 1024;
+const MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = 640 * 1024 * 1024;
+const MANIFEST_MAX: usize = 192 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
 /// Directory entries fetched per `readdir` when scanning the package
@@ -43,7 +49,14 @@ const MAX_PACKAGES: usize = 256;
 /// 2 MiB user stack.  The old 32 was a real truncation (it silently hid
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
-const MAX_FILES_IN_MANIFEST: usize = 128;
+/// Flat bulk-audit arena: entries + hash + one 1 MiB stream buffer.
+const CHECK_CAP: usize = 16 * 1024;
+const CHECK_HASH: usize = 32 * 1024;
+const CHECK_CHUNK: usize = 1024 * 1024;
+const CHECK_ARENA_BYTES: usize = CHECK_CAP * core::mem::size_of::<FileRec>()
+    + CHECK_HASH * core::mem::size_of::<u32>()
+    + CHECK_CHUNK;
+const MAX_FILES_IN_MANIFEST: usize = MAX_ENTRIES;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
@@ -57,7 +70,6 @@ const REL_LE: u8 = 4;
 const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
 const PKG_TRAILER: &[u8; 4] = b"ENDP";
 const MANIFEST_MAGIC: &[u8] = b"FPMANIFEST 1";
-const CRC32C_POLY: u32 = 0x82F6_3B78;
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 1;
@@ -624,41 +636,6 @@ impl Pkg {
 
     fn dir_path(&self, i: usize) -> &[u8] {
         &self.dirs[i].path[..self.dirs[i].path_len]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CRC-32C (Castagnoli), bitwise and streaming
-// ---------------------------------------------------------------------------
-
-struct Crc32c {
-    state: u32,
-}
-
-impl Crc32c {
-    fn new() -> Self {
-        Crc32c { state: 0xffff_ffff }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let mut c = self.state;
-        for &b in data {
-            c ^= b as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ CRC32C_POLY
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-        }
-        self.state = c;
-    }
-
-    fn finish(&self) -> u32 {
-        !self.state
     }
 }
 
@@ -3115,11 +3092,26 @@ fn remove_package(
     EXIT_OK
 }
 
-/// Audit the whole package database against the filesystem.  This is the
-/// consistency command: it is read-only, verifies every manifest and every
-/// installed payload (size + CRC-32C), rejects duplicate ownership and
-/// reports leftover transaction/staging names.
+struct FdReader {
+    fd: usize,
+}
+
+impl ChunkReader for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        let r = read(self.fd, buf);
+        if r < 0 { Err(()) } else { Ok(r as usize) }
+    }
+}
+
+/// Audit the whole package database against the filesystem.  Read-only:
+/// verifies every manifest and installed payload (exact size + CRC-32C),
+/// rejects duplicate ownership and stale transaction names.
+///
+/// Builds one flat manifest index, then streams payloads with O_DIRECT in
+/// 1 MiB chunks.  FFS2 parses its extent/checksum metadata once per published
+/// generation (kernel MetaIndex), so the tree walk is not repeated per file.
 fn check_package(root: &Path) -> i32 {
+    let started = clock_monotonic_ns();
     let names = match list_manifests(root) {
         Ok(n) => n,
         Err(e) => {
@@ -3128,14 +3120,35 @@ fn check_package(root: &Path) -> i32 {
         }
     };
     if names.truncated {
-        eprintln!("pkg: check FAIL: package database is truncated at 32 entries");
+        eprintln!("pkg: check FAIL: package database is truncated");
         return EXIT_DB;
     }
+
+    let base = mmap(CHECK_ARENA_BYTES, PROT_READ | PROT_WRITE);
+    if base < 0 {
+        eprintln!("pkg: check FAIL: cannot map audit index");
+        return EXIT_DB;
+    }
+    let mut off = base as usize;
+    off = (off + 7) & !7;
+    let entries_ptr = off as *mut FileRec;
+    off += CHECK_CAP * core::mem::size_of::<FileRec>();
+    off = (off + 3) & !3;
+    let hash_ptr = off as *mut u32;
+    off += CHECK_HASH * core::mem::size_of::<u32>();
+    off = (off + 4095) & !4095;
+    let buf_ptr = off as *mut u8;
+    let entries: &mut [FileRec] =
+        unsafe { core::slice::from_raw_parts_mut(entries_ptr, CHECK_CAP) };
+    let hash: &mut [u32] =
+        unsafe { core::slice::from_raw_parts_mut(hash_ptr, CHECK_HASH) };
+    let buf: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(buf_ptr, CHECK_CHUNK) };
+    let mut index = Index::new(entries, hash);
+
+    let mut pkg = Pkg::empty();
     let mut checked = 0usize;
-    let mut files = 0usize;
-    let mut bytes = 0u64;
     for i in 0..names.count {
-        let mut pkg = Pkg::empty();
         match read_manifest_by_name(root, names.name(i), &mut pkg) {
             Ok(()) if pkg.name_bytes() == names.name(i) => {}
             Ok(()) => {
@@ -3150,104 +3163,39 @@ fn check_package(root: &Path) -> i32 {
                 return EXIT_DB;
             }
         }
-        // Exact duplicate ownership is a database inconsistency.  Compare
-        // against earlier manifests by re-reading them: the 32-entry readdir
-        // window keeps this bounded, and one Pkg fits on the stack.
-        for j in 0..i {
-            let mut prior = Pkg::empty();
-            if read_manifest_by_name(root, names.name(j), &mut prior).is_err() {
-                eprintln!(
-                    "pkg: check FAIL: cannot re-read manifest {}",
-                    as_str(names.name(j))
-                );
-                return EXIT_DB;
-            }
-            for e in 0..pkg.entry_count {
-                if entry_in_pkg(&prior, pkg.entry_path(e)) {
+        for e in 0..pkg.entry_count {
+            let path = pkg.entry_path(e);
+            match index.insert(path, pkg.entries[e].size, pkg.entries[e].crc) {
+                Ok(_) => {}
+                Err(InsertError::Duplicate(_)) => {
                     eprintln!(
-                        "pkg: check FAIL: {} is owned by both {} and {}",
-                        as_str(pkg.entry_path(e)),
-                        as_str(names.name(j)),
+                        "pkg: check FAIL: {} is owned by more than one manifest ({})",
+                        as_str(path),
                         as_str(names.name(i))
+                    );
+                    return EXIT_DB;
+                }
+                Err(InsertError::Full) => {
+                    eprintln!(
+                        "pkg: check FAIL: more than {} file entries",
+                        Dec(CHECK_CAP as i64)
+                    );
+                    return EXIT_DB;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "pkg: check FAIL: {}: bad manifest path ({:?})",
+                        as_str(path), e
                     );
                     return EXIT_DB;
                 }
             }
         }
-        for e in 0..pkg.entry_count {
-            let mut full = Path::new();
-            if !join_path(root, pkg.entry_path(e), &mut full) {
-                eprintln!("pkg: check FAIL: manifest path too long");
-                return EXIT_DB;
-            }
-            let mut parent = Path::new();
-            if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
-                eprintln!(
-                    "pkg: check FAIL {}: symbolic-link parent",
-                    as_str(pkg.entry_path(e))
-                );
-                return EXIT_DB;
-            }
-            if is_symlink(full.as_bytes()) {
-                eprintln!(
-                    "pkg: check FAIL {}: file was replaced by a symbolic link",
-                    as_str(pkg.entry_path(e))
-                );
-                return EXIT_DB;
-            }
-            let fd = open(full.as_bytes(), O_RDONLY);
-            if fd < 0 {
-                eprintln!(
-                    "pkg: check FAIL {}: {}",
-                    as_str(pkg.entry_path(e)),
-                    err_text(fd)
-                );
-                return EXIT_DB;
-            }
-            let fd = fd as usize;
-            let mut crc_state = Crc32c::new();
-            let mut actual = 0u64;
-            let mut buf = [0u8; 4096];
-            let mut bad = false;
-            loop {
-                let r = read(fd, &mut buf);
-                if r == EINTR {
-                    continue;
-                }
-                if r < 0 {
-                    bad = true;
-                    break;
-                }
-                if r == 0 {
-                    break;
-                }
-                let n = r as usize;
-                actual += n as u64;
-                if actual > pkg.entries[e].size {
-                    bad = true;
-                    break;
-                }
-                crc_state.update(&buf[..n]);
-            }
-            close(fd);
-            if bad || actual != pkg.entries[e].size || crc_state.finish() != pkg.entries[e].crc {
-                eprintln!(
-                    "pkg: check FAIL {}: size={} expected={} crc32c={} expected={}",
-                    as_str(pkg.entry_path(e)),
-                    Dec(actual as i64),
-                    Dec(pkg.entries[e].size as i64),
-                    Hex(crc_state.finish() as u64),
-                    Hex(pkg.entries[e].crc as u64)
-                );
-                return EXIT_DB;
-            }
-            files += 1;
-            bytes += actual;
-        }
         for d in 0..pkg.dir_count {
             let mut full = Path::new();
             if !join_path(root, pkg.dir_path(d), &mut full) {
-                continue;
+                eprintln!("pkg: check FAIL {}: path too long", as_str(pkg.dir_path(d)));
+                return EXIT_DB;
             }
             if !path_is_dir(full.as_bytes()) {
                 eprintln!(
@@ -3260,42 +3208,81 @@ fn check_package(root: &Path) -> i32 {
         checked += 1;
     }
 
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for i in 0..index.count() {
+        let rec = match index.get(i) {
+            Some(r) => r,
+            None => break,
+        };
+        let mut full = Path::new();
+        if !join_path(root, rec.path(), &mut full) {
+            eprintln!("pkg: check FAIL {}: path too long", as_str(rec.path()));
+            return EXIT_DB;
+        }
+        // One atomic VFS walk rejects any symlink component; no per-file
+        // readlink() pass over parent prefixes.
+        let fd = open(full.as_bytes(), O_RDONLY | O_DIRECT | O_NO_SYMLINKS);
+        if fd < 0 {
+            eprintln!("pkg: check FAIL {}: {}", as_str(rec.path()), err_text(fd));
+            return EXIT_DB;
+        }
+        let mut reader = FdReader { fd: fd as usize };
+        let result = verify_stream(&mut reader, rec.size, rec.crc, buf);
+        close(fd as usize);
+        match result {
+            Ok(n) => {
+                files += 1;
+                bytes += n;
+            }
+            Err(VerifyError::Size) => {
+                eprintln!(
+                    "pkg: check FAIL {}: size mismatch (expected {})",
+                    as_str(rec.path()), Dec(rec.size as i64)
+                );
+                return EXIT_DB;
+            }
+            Err(VerifyError::Crc) => {
+                eprintln!(
+                    "pkg: check FAIL {}: crc32c mismatch (expected {})",
+                    as_str(rec.path()), Hex(rec.crc as u64)
+                );
+                return EXIT_DB;
+            }
+            Err(VerifyError::Read) => {
+                eprintln!("pkg: check FAIL {}: read failed", as_str(rec.path()));
+                return EXIT_DB;
+            }
+        }
+    }
+
     let mut db = Path::new();
     if db_dir(root, &mut db) {
         let mut entries = [Dirent::zeroed(); MANIFEST_ENTRIES];
         let r = readdir(db.as_bytes(), &mut entries);
         if r as usize >= MANIFEST_ENTRIES {
-            eprintln!(
-                "pkg: check FAIL: package database larger than the readdir window"
-            );
+            eprintln!("pkg: check FAIL: package database larger than the readdir window");
             return EXIT_DB;
         }
         if r > 0 {
             for i in 0..r as usize {
                 let n = entries[i].name_bytes();
-                if n.starts_with(b".txn-")
-                    || n.starts_with(b".stage-")
-                    || n.starts_with(b".tmp-")
-                {
-                    eprintln!(
-                        "pkg: check FAIL: stale transaction entry {}",
-                        as_str(n)
-                    );
+                if n.starts_with(b".txn-") || n.starts_with(b".stage-") || n.starts_with(b".tmp-") {
+                    eprintln!("pkg: check FAIL: stale transaction entry {}", as_str(n));
                     return EXIT_DB;
                 }
             }
         }
     }
-
     if let Err(e) = db_check_manifests(root) {
         eprintln!("pkg: check FAIL: {}", e);
         return EXIT_DB;
     }
+    let elapsed_ms = clock_monotonic_ns().saturating_sub(started) / 1_000_000;
     println!(
-        "pkg: check OK packages={} files={} bytes={}",
-        Dec(checked as i64),
-        Dec(files as i64),
-        Dec(bytes as i64)
+        "pkg: check OK packages={} files={} bytes={} ms={}",
+        Dec(checked as i64), Dec(files as i64), Dec(bytes as i64),
+        Dec(elapsed_ms as i64)
     );
     EXIT_OK
 }

@@ -63,6 +63,8 @@ pub const O_ACCMODE: u32 = 0o3;
 pub const O_WRONLY: u32 = 0o1;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
+/// Native O_DIRECT: bypass the VFS page cache through a bounded heap buffer.
+pub const O_DIRECT: u32 = 0o40000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 /// Linux `O_PATH`: the descriptor names a path for `*at`/`fstat`/`fchdir`;
 /// read, write, pread, pwrite and mmap reject it with `EBADF`.

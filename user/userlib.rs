@@ -197,8 +197,11 @@ pub const O_CREAT: usize = 0x40;
 pub const O_EXCL: usize = 0x80;
 pub const O_TRUNC: usize = 0x200;
 pub const O_APPEND: usize = 0x400;
+pub const O_DIRECT: usize = 0x4000;
 pub const O_DIRECTORY: usize = 0x10000;
 pub const O_NOFOLLOW: usize = 0x20000;
+/// Reject any symbolic-link component; one atomic VFS walk for auditors.
+pub const O_NO_SYMLINKS: usize = 0x200000;
 pub const O_CLOEXEC: usize = 0x80000;
 
 pub const SEEK_SET: usize = 0;

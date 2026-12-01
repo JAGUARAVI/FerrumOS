@@ -711,6 +711,31 @@ def test_relations(report: Report):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_bulk_index(report: Report):
+    """Compile and run the shared bulk-index/streaming-verifier host test."""
+    src = os.path.join(ROOT, "tests", "pkg", "bulk_index_host.rs")
+    rustc = os.environ.get("RUSTC", "rustc")
+    work = mkdtemp("ferrum-bulk-host-")
+    try:
+        out = os.path.join(work, "bulk_index_host")
+        build = subprocess.run(
+            [rustc, "--edition", "2021", "-O", "-o", out, src],
+            capture_output=True, text=True)
+        report.expect(build.returncode == 0,
+                      "bulk verifier host helper compiles",
+                      (build.stdout + build.stderr)[-1000:])
+        if build.returncode != 0:
+            return
+        run = subprocess.run([out], capture_output=True, text=True)
+        report.expect(run.returncode == 0,
+                      "bulk verifier host helper exits 0",
+                      (run.stdout + run.stderr)[-1000:])
+        report.contains(run.stdout, "BULK-INDEX HOST OK",
+                        "bulk verifier manifest index + streaming CRC checks pass")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     report = Report()
     try:
@@ -723,6 +748,7 @@ def main() -> int:
         test_index(report)
         test_index_relations(report)
         test_relations(report)
+        test_bulk_index(report)
     except Exception as exc:  # noqa: BLE001 - report the exact harness failure
         report.fail(f"host test exception: {exc}")
     print(f"pkg host test: {report.checks} checks, {len(report.failures)} failure(s)")

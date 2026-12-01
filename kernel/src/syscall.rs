@@ -336,8 +336,10 @@ const O_NOCTTY: usize = 0x100;
 const O_TRUNC: usize = 0x200;
 const O_APPEND: usize = 0x400;
 const O_NONBLOCK: usize = 0x800;
+const O_DIRECT: usize = 0x4000;
 const O_DIRECTORY: usize = 0x10000;
 const O_NOFOLLOW: usize = 0x20000;
+const O_NO_SYMLINKS: usize = 0x200000;
 const O_CLOEXEC: usize = 0x80000;
 const O_VALID: usize = O_ACCMODE
     | O_CREAT
@@ -346,8 +348,10 @@ const O_VALID: usize = O_ACCMODE
     | O_TRUNC
     | O_APPEND
     | O_NONBLOCK
+    | O_DIRECT
     | O_DIRECTORY
     | O_NOFOLLOW
+    | O_NO_SYMLINKS
     | O_CLOEXEC;
 
 const SEEK_SET: usize = 0;
@@ -1139,6 +1143,23 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
         return EBADF;
     }
+    if (*open).flags & sched::fdtable::O_DIRECT != 0 {
+        let want = len.min(1024 * 1024);
+        if want == 0 { return 0; }
+        let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if buf.try_reserve_exact(want).is_err() { return ENOMEM; }
+        buf.resize(want, 0);
+        let node = (*open).node;
+        let off = (*open).offset;
+        return match vfs::read_at_direct(node, off, &mut buf) {
+            Ok(n) => {
+                if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() { return EFAULT; }
+                (*open).offset = off + n as u64;
+                n as i64
+            }
+            Err(_) => EINVAL,
+        };
+    }
     // Native file reads return up to 64 KiB per call: the VFS page-cache
     // path copies in 4 KiB chunks, so materialising one buffer per syscall
     // removes the old 512-byte cap (a package checksum otherwise costs
@@ -1689,7 +1710,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
             Err(e) => return crate::mount::errno(e),
         }
     } else {
-        let r = if flags & O_NOFOLLOW != 0 {
+        let r = if flags & O_NO_SYMLINKS != 0 {
+            vfs::lookup_nosymlink_result(path)
+        } else if flags & O_NOFOLLOW != 0 {
             vfs::lookup_nofollow_result(path)
         } else {
             vfs::lookup_result(path)
@@ -1810,6 +1833,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
     let mut oflags = acc as u32;
     if flags & O_APPEND != 0 {
         oflags |= sched::fdtable::O_APPEND;
+    }
+    if flags & O_DIRECT != 0 {
+        oflags |= sched::fdtable::O_DIRECT;
     }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {

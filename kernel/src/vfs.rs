@@ -1804,6 +1804,7 @@ unsafe fn resolve_walk(
     path: &str,
     follow_final: bool,
     want_parent: bool,
+    reject_symlinks: bool,
     name_out: &mut [u8; NAME_MAX],
 ) -> Result<(u32, usize), Error> {
     let bytes = path.as_bytes();
@@ -1883,7 +1884,11 @@ unsafe fn resolve_walk(
             }
             Err(e) => return Err(e),
         };
-        if is_symlink(idx) && (follow_final || !final_comp) {
+        if is_symlink(idx) {
+            if reject_symlinks { return Err(Error::Access); }
+            if !(follow_final || !final_comp) && final_comp {
+                return Ok((idx, 0));
+            }
             depth += 1;
             if depth > MAX_SYMLINK_DEPTH {
                 return Err(Error::Loop);
@@ -2107,14 +2112,20 @@ pub unsafe fn resolve_at2(
 /// Resolve a path, following the final symlink (open/stat/execve/chdir).
 pub fn lookup_result(path: &str) -> Result<u32, Error> {
     let mut name = [0u8; NAME_MAX];
-    unsafe { resolve_walk(path, true, false, &mut name).map(|(idx, _)| idx) }
+    unsafe { resolve_walk(path, true, false, false, &mut name).map(|(idx, _)| idx) }
 }
 
 /// Resolve a path but return the final symlink itself when present
 /// (`lstat`, `readlink`, `unlink`, `rename` source).
 pub fn lookup_nofollow_result(path: &str) -> Result<u32, Error> {
     let mut name = [0u8; NAME_MAX];
-    unsafe { resolve_walk(path, false, false, &mut name).map(|(idx, _)| idx) }
+    unsafe { resolve_walk(path, false, false, false, &mut name).map(|(idx, _)| idx) }
+}
+
+/// Resolve while rejecting every symlink component (including final).
+pub fn lookup_nosymlink_result(path: &str) -> Result<u32, Error> {
+    let mut name = [0u8; NAME_MAX];
+    unsafe { resolve_walk(path, false, false, true, &mut name).map(|(idx, _)| idx) }
 }
 
 /// Resolve the parent directory of `path`, following symlinks in every
@@ -2124,7 +2135,7 @@ pub unsafe fn resolve_parent(
     path: &str,
     name: &mut [u8; NAME_MAX],
 ) -> Result<(u32, usize), Error> {
-    let (parent, n) = resolve_walk(path, true, true, name)?;
+    let (parent, n) = resolve_walk(path, true, true, false, name)?;
     if n == 0 {
         return Err(Error::Invalid);
     }
@@ -5410,6 +5421,23 @@ pub unsafe fn read_at_result(idx: u32, offset: u64, out: &mut [u8]) -> Result<us
     if offset >= n.size {
         return Ok(0);
     }
+    let nread = out.len().min((n.size - offset) as usize);
+    ptr::copy_nonoverlapping(n.data.add(off), out.as_mut_ptr(), nread);
+    Ok(nread)
+}
+
+/// Direct read for an O_DIRECT descriptor: mounted files go straight to the
+/// filesystem read path with the caller's large buffer, bypassing 4 KiB
+/// page-cache fills.  memfs/initrd use the direct pointer copy.
+pub unsafe fn read_at_direct(idx: u32, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if n.is_dir { return Err(Error::IsDirectory); }
+    if n.dev != 0 { return Err(Error::NoDevice); }
+    if n.mount_id != 0 {
+        return mount::read_at(n.mount_id, n.file_id, offset, out);
+    }
+    let off = offset as usize;
+    if offset >= n.size { return Ok(0); }
     let nread = out.len().min((n.size - offset) as usize);
     ptr::copy_nonoverlapping(n.data.add(off), out.as_mut_ptr(), nread);
     Ok(nread)
