@@ -137,6 +137,13 @@ static GLuint compile(GLenum type, const char *src) {
     return s;
 }
 
+/* Unbuffered stage marker: on a stalled guest the last marker is the exact
+ * EGL call that blocked, which the serial gate reports. */
+static void stage(const char *what) {
+    printf("EGL-WL-STAGE %s\n", what);
+    fflush(stdout);
+}
+
 static void render_egl(unsigned char *rgba) {
     PFNEGLGETPLATFORMDISPLAYEXTPROC getpd =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
@@ -144,8 +151,12 @@ static void render_egl(unsigned char *rgba) {
         die("eglGetPlatformDisplayEXT");
     EGLDisplay dpy = getpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLint maj = 0, min = 0;
+    stage("display");
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min))
         die("eglInitialize");
+    printf("EGL-WL-EGL version=%d.%d vendor=%s apis=%s\n", maj, min,
+           eglQueryString(dpy, EGL_VENDOR), eglQueryString(dpy, EGL_CLIENT_APIS));
+    stage("initialize");
     const EGLint cfga[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                            EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                            EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
@@ -153,17 +164,21 @@ static void render_egl(unsigned char *rgba) {
     EGLint n = 0;
     if (!eglChooseConfig(dpy, cfga, &cfg, 1, &n) || n < 1)
         die("eglChooseConfig");
+    stage("choose-config");
     const EGLint pb[] = {EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE};
     EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, pb);
     if (surf == EGL_NO_SURFACE)
         die("eglCreatePbufferSurface");
+    stage("pbuffer");
     eglBindAPI(EGL_OPENGL_ES_API);
     const EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
     if (ctx == EGL_NO_CONTEXT)
         die("eglCreateContext");
+    stage("context");
     if (!eglMakeCurrent(dpy, surf, surf, ctx))
         die("eglMakeCurrent");
+    stage("make-current");
     const char *vs =
         "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}";
     const char *fs =
@@ -186,6 +201,7 @@ static void render_egl(unsigned char *rgba) {
     glGetProgramiv(p, GL_LINK_STATUS, &good);
     if (!good)
         die("glLinkProgram");
+    stage("link");
     glUseProgram(p);
     glUniform2f(glGetUniformLocation(p, "res"), W, H);
     static const GLfloat verts[] = {-1, -1, 1, -1, -1, 1, 1, 1};
@@ -196,7 +212,9 @@ static void render_egl(unsigned char *rgba) {
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glFinish();
+    stage("draw");
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    stage("read-pixels");
     printf("EGL-WL-GL vendor=%s renderer=%s version=%s\n", glGetString(GL_VENDOR),
            glGetString(GL_RENDERER), glGetString(GL_VERSION));
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
