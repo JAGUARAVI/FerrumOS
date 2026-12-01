@@ -1346,8 +1346,13 @@ merge-defeating overflow (distinct objects), event descriptors and every refusal
 
 ### 12.4 Why the remaining config-out calls stay `ENOSYS`
 
-The 18 numbers above are not stubs waiting for an ABI handler; each group is missing a
-kernel facility, and returning success would claim a capability the kernel cannot honour.
+The numbers below are not stubs waiting for an ABI handler; each group is
+missing a kernel facility, and returning success would claim a capability the
+kernel cannot honour.  Protection keys, Landlock, `memfd_secret` and the LSM
+attribute calls used to be in this group; they are live facilities now and are
+documented in §12.6, with the CPUID-gated `ENOSYS` answer retained only for a
+CPU without PKU and for a boot where the secret-memory pool could not be
+created.
 
 * **Uprobes (`uprobe`, `uretprobe`, `CONFIG_UPROBES=n`).**  A ring-3 `#BP` has no
   uprobe dispatch, per-address-space probe registry, int3 patching, single-step

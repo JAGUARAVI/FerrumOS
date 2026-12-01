@@ -56,6 +56,8 @@ mod irq;
 mod kexec;
 mod keyboard;
 mod fscontext;
+mod landlock;
+mod lsm;
 mod mount;
 mod mountapi;
 mod msi;
@@ -77,10 +79,12 @@ mod memfd;
 mod module;
 mod native_sig;
 mod pipe;
+mod pkey;
 mod waitq;
 mod pidfd;
 mod pmm;
 mod procfs;
+mod secretmem;
 mod swap;
 mod sysfs;
 mod pty;
@@ -180,7 +184,7 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         brand
     );
     sprintln!(
-        "  features: nx={} smep={} smap={} apic={} invtsc={} pcid={} invpcid={} xsave={} avx={}",
+        "  features: nx={} smep={} smap={} apic={} invtsc={} pcid={} invpcid={} xsave={} avx={} pku={}",
         f.nx,
         f.smep,
         f.smap,
@@ -189,9 +193,11 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         f.pcid,
         f.invpcid,
         f.xsave,
-        f.avx
+        f.avx,
+        f.pku
     );
     vmm::init(bi);
+    pkey::init_cpu();
     sprintln!(
         "  paging: low identity map 0..8 GiB, pml4={:#x}",
         vmm::kernel_pml4_phys()
@@ -211,6 +217,9 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     // This also splits the arena's identity-map 2 MiB leaves so the loader can
     // enforce RX text / RW+NX data per page.  Failure only disables loading.
     module::init();
+    // Reserve the memfd_secret pool and remove it from the direct map before
+    // any SMP AP or user task exists.  Failure disables the facility.
+    secretmem::init();
     frame::init();
     let ps = pmm::stats();
     sprintln!(

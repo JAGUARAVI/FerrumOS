@@ -919,7 +919,13 @@ fn swap_out_candidate(c: &crate::linux::SwapCandidate) -> bool {
     if flags & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
         return false;
     }
-    if flags & (vmm::CACHE | vmm::SHARED | vmm::REF) != 0 {
+    if flags & (vmm::CACHE | vmm::SHARED | vmm::REF | vmm::SECRET) != 0 {
+        return false;
+    }
+    // Swap entries do not carry PTE key bits yet; keeping key-tagged pages
+    // resident preserves their enforcement instead of silently retagging a
+    // page with the default key on swap-in.
+    if flags & vmm::PKEY_MASK != 0 {
         return false;
     }
     if flags & vmm::COW != 0 && crate::pageref::refs(c.pa) > 1 {

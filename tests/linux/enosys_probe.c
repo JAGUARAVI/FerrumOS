@@ -27,10 +27,11 @@
  *       - CONFIG_UPROBES=n model: numbers 335/336 are unassigned in the
  *         6.1-era table this kernel reports; with uprobes enabled Linux only
  *         accepts them from a kernel-installed trampoline.
- *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
+ *   perf_event_open/bpf/userfaultfd
  *       - calls with a live arm that classifies the absent facility
- *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
- *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
+ *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n).
+ *   pkey_*/landlock_*/memfd_secret/lsm_*
+ *       - live facilities now; tests/linux/facility_probe.c covers them.
  *
  * Live calls that used to be in this probe are covered elsewhere:
  *   sysfs(2)             - tests/linux/kexec_probe.c (real fs-type list)
@@ -79,17 +80,7 @@
 #define SYS_perf_event_open 298
 #define SYS_bpf 321
 #define SYS_userfaultfd 323
-#define SYS_pkey_mprotect 329
-#define SYS_pkey_alloc 330
-#define SYS_pkey_free 331
-#define SYS_landlock_create_ruleset 444
-#define SYS_landlock_add_rule 445
-#define SYS_landlock_restrict_self 446
-#define SYS_memfd_secret 447
 #define SYS_map_shadow_stack 453
-#define SYS_lsm_get_self_attr 459
-#define SYS_lsm_set_self_attr 460
-#define SYS_lsm_list_modules 461
 #define SYS_uprobe 336
 
 static int failures;
@@ -144,19 +135,9 @@ int main(void) {
     expect_enosys("perf_event_open", SYS_perf_event_open, 0, 0, 0, 0, 0, 0);
     expect_enosys("bpf", SYS_bpf, 0, 0, 0, 0, 0, 0);
     expect_enosys("userfaultfd", SYS_userfaultfd, 0, 0, 0, 0, 0, 0);
-    expect_enosys("pkey_mprotect", SYS_pkey_mprotect, 0, 0, 0, 0, 0, 0);
-    expect_enosys("pkey_alloc", SYS_pkey_alloc, 0, 0, 0, 0, 0, 0);
-    expect_enosys("pkey_free", SYS_pkey_free, 0, 0, 0, 0, 0, 0);
-    expect_enosys("landlock_create_ruleset",
-                  SYS_landlock_create_ruleset, 0, 0, 0, 0, 0, 0);
-    expect_enosys("landlock_add_rule", SYS_landlock_add_rule, -1, 0, 0, 0, 0,
-                  0);
-    expect_enosys("landlock_restrict_self", SYS_landlock_restrict_self, 0, 0, 0,
-                  0, 0, 0);
-    expect_enosys("memfd_secret", SYS_memfd_secret, 0, 0, 0, 0, 0, 0);
-    expect_enosys("lsm_get_self_attr", SYS_lsm_get_self_attr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("lsm_set_self_attr", SYS_lsm_set_self_attr, 0, 0, 0, 0, 0, 0);
-    expect_enosys("lsm_list_modules", SYS_lsm_list_modules, 0, 0, 0, 0, 0, 0);
+    /* Protection keys, Landlock, memfd_secret and the LSM attribute calls
+       are live now; tests/linux/facility_probe.c covers them, including the
+       CPUID-gated ENOSYS answer for a CPU without PKU. */
     /* CET user shadow stacks are absent; Linux returns EOPNOTSUPP when the
        CPU has no USER_SHSTK, which is also this kernel's answer. */
     expect_errno("map_shadow_stack", SYS_map_shadow_stack, EOPNOTSUPP, 0, 4096,

@@ -574,6 +574,17 @@ pub struct Task {
     /// 1 once PR_SET_NO_NEW_PRIVS has been applied; inherited by fork/clone
     /// and preserved across exec.
     pub nnp: u8,
+    /// 1 when a Landlock-style filesystem domain is installed.  The actual
+    /// layer chain is the heap pointer in `landlock_domain`; zero means no
+    /// restriction.
+    pub landlock: u8,
+    pub _pad_ll: [u8; 3],
+    /// Per-thread PKRU shadow (see `pkey.rs`).  Saved on context switch with
+    /// RDPKRU and restored with WRPKRU; Linux's exec-time value is 0x55555554.
+    pub pkru: u32,
+    /// Heap pointer to the immutable Landlock domain chain (linux.rs), 0 when
+    /// unrestricted.  Refcounted and shared by fork/clone.
+    pub landlock_domain: u64,
     /// Linux dumpable flag (PR_SET_DUMPABLE); inherited by fork/clone.
     pub dumpable: u8,
     /// 0 = disabled, 1 = seccomp strict mode, 2 = seccomp filter mode.
@@ -715,6 +726,10 @@ impl Task {
             exit_sig: 0,
             vfork_done: 0,
             nnp: 0,
+            landlock: 0,
+            _pad_ll: [0; 3],
+            pkru: crate::pkey::INIT_PKRU,
+            landlock_domain: 0,
             dumpable: 1,
             seccomp: 0,
             pdeathsig: 0,
@@ -1736,6 +1751,7 @@ pub unsafe fn schedule() {
     cpu::wrmsr(MSR_FS_BASE, (*next).fs_base);
     cpu::wrmsr(MSR_KERNEL_GS_BASE, (*next).gs_base);
     fpu_switch(prev, next);
+    crate::pkey::switch_to(prev, next);
     if kick {
         smp::kick_idle_cpus();
     }
@@ -2078,6 +2094,9 @@ unsafe fn init_task(
     (*t).exit_sig = 0;
     (*t).vfork_done = 0;
     (*t).nnp = 0;
+    (*t).landlock = 0;
+    (*t).pkru = crate::pkey::INIT_PKRU;
+    (*t).landlock_domain = 0;
     (*t).dumpable = 1;
     (*t).seccomp = 0;
     (*t).seccomp_filter = 0;
@@ -3590,6 +3609,7 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         }
         crate::linux::release_task_seccomp(t);
         crate::linux::release_task_timers(t);
+        crate::landlock::release_task(t);
         ldt_free = (*t).ldt as *mut u8;
         io_free = (*t).io_bitmap;
         (*t).ldt = core::ptr::null_mut();

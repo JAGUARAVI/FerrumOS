@@ -213,8 +213,12 @@ pub unsafe fn init_ap_features() {
     if f.smap {
         cr4 |= 1 << 21;
     }
+    if f.pku {
+        cr4 |= 1 << 22; // PKE
+    }
     write_cr4(cr4);
     enable_xsave();
+    crate::pkey::init_cpu();
 
     asm!("fninit", options(nostack));
     let mxcsr: u32 = 0x1f80;
@@ -357,6 +361,10 @@ pub struct Features {
     pub nx: bool,
     pub smep: bool,
     pub smap: bool,
+    /// CPUID.7.0:ECX.PKU: memory protection keys for user pages.
+    pub pku: bool,
+    /// CPUID.7.0:ECX.OSPKE: CR4.PKE is enabled and PKRU is live.
+    pub ospke: bool,
     pub pcid: bool,
     pub invpcid: bool,
     pub x2apic: bool,
@@ -397,6 +405,8 @@ pub fn features() -> Features {
     f.avx = r1.ecx & (1 << 28) != 0;
     f.rdrand = r1.ecx & (1 << 30) != 0;
     let r7 = unsafe { __cpuid(7) };
+    f.pku = r7.ecx & (1 << 3) != 0;
+    f.ospke = r7.ecx & (1 << 4) != 0;
     f.smep = r7.ebx & (1 << 7) != 0;
     f.invpcid = r7.ebx & (1 << 10) != 0;
     f.smap = r7.ebx & (1 << 20) != 0;

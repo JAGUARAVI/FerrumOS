@@ -1480,6 +1480,10 @@ unsafe fn ipc_ring_peek_path(pml4: u64, va: u64, out: &mut [u8; IPC_RING_PATH]) 
             Some(p) => p,
             None => break,
         };
+        if vmm::walk(pml4, cur).map(|e| e & vmm::SECRET != 0).unwrap_or(false) {
+            // Diagnostics must not fault on a direct-map-free secret page.
+            break;
+        }
         let b = core::ptr::read_volatile(pa as *const u8);
         if b == 0 {
             break;
@@ -2521,6 +2525,18 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
             if i >= kfirst && i < klast {
                 continue;
             }
+            // A secret-memory pool block shares the kernel's split leaf table
+            // (whose pool leaves were cleared at boot), so no Linux address
+            // space ever recreates a direct-map alias for a secret page.
+            let block = (i as u64) << 21;
+            let (pool_start, pool_end) = crate::secretmem::pool_range();
+            if pool_start != 0 && block >= pool_start && block < pool_end {
+                let Some(shared) = vmm::identity_pt_if_split(block) else {
+                    return None;
+                };
+                pdl.entries[i] = shared | vmm::PRESENT | vmm::WRITE;
+                continue;
+            }
             // The loadable-module arena shares the kernel's split 4 KiB page
             // table, so per-section RX/RW+NX permissions apply in every Linux
             // address space and load/unload is visible without rebuilding
@@ -2588,6 +2604,9 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
         for i in 384..=394usize {
             p4.entries[i] = kp4.entries[i];
         }
+        // The per-CPU secret-memory scratch window is shared by every address
+        // space; only the supervisor-only leaf differs per CPU.
+        p4.entries[vmm::SECRET_SCRATCH_PML4] = kp4.entries[vmm::SECRET_SCRATCH_PML4];
     }
     Some(pml4)
 }
@@ -2679,7 +2698,7 @@ unsafe fn load_segment_at(
     // mprotect on text/data split the region instead of leaving stale state.
     if !vma_add(Vma {
         used: true, readable: true, writable, exec, shared: false, kind: VMA_ANON,
-        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
+        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -2715,7 +2734,7 @@ unsafe fn map_stack(pml4: u64, base: u64) -> Result<(), i32> {
         used: true, readable: true, writable: true, exec: false, shared: false,
         kind: VMA_STACK,
         pml4, start: base, end: base + STACK_SIZE,
-        file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
+        file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16],
     }) {
         return Err(ENOMEM);
     }
@@ -2795,11 +2814,19 @@ unsafe fn copy_from_user_raw(
         };
         let off = (cur & 0xfff) as usize;
         let n = (4096 - off).min(len - done);
-        core::ptr::copy_nonoverlapping(
-            (vmm::phys_to_virt(pa) as *const u8).add(off),
-            dst.add(done),
-            n,
-        );
+        if vmm::walk(pml4, cur).map(|e| e & vmm::SECRET != 0).unwrap_or(false) {
+            // A secret page has no direct-map alias; copy through the
+            // per-CPU scratch mapping instead of phys_to_virt.
+            if !crate::secretmem::read_page(pa, off, core::slice::from_raw_parts_mut(dst.add(done), n)) {
+                return Err(EFAULT);
+            }
+        } else {
+            core::ptr::copy_nonoverlapping(
+                (vmm::phys_to_virt(pa) as *const u8).add(off),
+                dst.add(done),
+                n,
+            );
+        }
         done += n;
     }
     Ok(())
@@ -2822,11 +2849,17 @@ pub(crate) unsafe fn write_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i
         };
         let off = (cur & 0xfff) as usize;
         let n = (4096 - off).min(data.len() - done);
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr().add(done),
-            (vmm::phys_to_virt(pa) as *mut u8).add(off),
-            n,
-        );
+        if vmm::walk(pml4, cur).map(|e| e & vmm::SECRET != 0).unwrap_or(false) {
+            if !crate::secretmem::write_page(pa, off, &data[done..done + n]) {
+                return Err(EFAULT);
+            }
+        } else {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr().add(done),
+                (vmm::phys_to_virt(pa) as *mut u8).add(off),
+                n,
+            );
+        }
         done += n;
     }
     Ok(())
@@ -3959,6 +3992,20 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
                 Err(e) => e as i64,
             }
         }
+        crate::pipe::FD_SECRETMEM => {
+            let n = len.min(64 * 1024);
+            let mut data = alloc::vec![0u8; n];
+            if copy_from_user(pml4, ptr, &mut data).is_err() {
+                return EFAULT as i64;
+            }
+            match crate::secretmem::write(id, (*open).offset, &data) {
+                Ok(w) => {
+                    (*open).offset = (*open).offset.saturating_add(w as u64);
+                    w as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
         crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
             let master = kind == crate::pipe::FD_PTY_MASTER;
             if !master {
@@ -4275,6 +4322,22 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
             let n = len.min(64 * 1024);
             let mut data = alloc::vec![0u8; n];
             match crate::memfd::read(id, (*open).offset, &mut data) {
+                Ok(got) => {
+                    if got > 0 {
+                        if write_user(pml4, ptr, &data[..got]).is_err() {
+                            return EFAULT as i64;
+                        }
+                        (*open).offset = (*open).offset.saturating_add(got as u64);
+                    }
+                    got as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
+        crate::pipe::FD_SECRETMEM => {
+            let n = len.min(64 * 1024);
+            let mut data = alloc::vec![0u8; n];
+            match crate::secretmem::read(id, (*open).offset, &mut data) {
                 Ok(got) => {
                     if got > 0 {
                         if write_user(pml4, ptr, &data[..got]).is_err() {
@@ -4752,7 +4815,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
             let ok = vma_add(Vma {
                 used: true, readable: true, writable: true, exec: false,
                 shared: false, kind: VMA_ANON, pml4, start: brk_start, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16],
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16],
             });
             if !ok {
                 mm_unmap_pages(pml4, old_end, end);
@@ -4785,6 +4848,9 @@ const VMA_URING: u8 = 5;
 /// faults/COW; the distinct kind makes `/proc/self/maps` print `[stack]` at
 /// the real mapping instead of a synthesized fixed address.
 const VMA_STACK: u8 = 6;
+/// `memfd_secret(2)` mapping.  `node` is the secret-memory object id; pages
+/// come from the direct-map-free pool and are installed with `vmm::SECRET`.
+const VMA_SECRET: u8 = 7;
 
 /// `madvise(MADV_RANDOM)`: disable speculative reads for this mapping.
 const VMA_RA_RANDOM: u8 = 1 << 0;
@@ -4810,6 +4876,11 @@ struct Vma {
     /// operations.  Seals are inherited by `fork` and dropped by `exec`
     /// because the new image builds a fresh address space.
     sealed: bool,
+    /// x86 protection-key index (0..15).  `mprotect` preserves the key;
+    /// `pkey_mprotect` replaces it.  Fault-time page installation takes the
+    /// key from here so a page that was not resident at `pkey_mprotect` time
+    /// still gets the right PTE bits.
+    pkey: u8,
     /// `PR_SET_VMA_ANON_NAME` label, NUL-padded.  Firefox labels its
     /// anonymous mappings for `about:memory`; the label is surfaced in
     /// `/proc/<pid>/maps` and nowhere else, so a bounded field is enough.
@@ -4871,6 +4942,11 @@ struct VmaSpace {
     /// address space so a large process is scanned incrementally instead of
     /// re-walking from the first VMA on every pressure event.
     swap_cursor: u64,
+    /// Protection-key allocation bitmap: bit 0 is the reserved default key and
+    /// is never handed out; bits 1..15 are allocated on demand.  This is
+    /// per-`mm` state, so CLONE_VM threads share it, fork copies it and exec
+    /// starts from zero.
+    pkeys: u16,
 }
 
 static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
@@ -4959,6 +5035,7 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
         mempolicy_nodes: 0,
         membarrier: 0,
         swap_cursor: 0,
+        pkeys: 0,
     });
     Some(VMA_SPACES.len() - 1)
 }
@@ -4966,16 +5043,60 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
 unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
     let _g = VMA_LOCK.lock();
     let Some(si) = vma_space_pos(pml4) else { return true; };
+    // Secret mappings hold one object reference per mapped page.  Compute the
+    // removed overlaps before the table is mutated, so a split VMA releases
+    // exactly the pages that disappeared.  A fixed stack array keeps this
+    // path allocation-free; more than 64 overlapping secret VMAs in one
+    // unmap is refused rather than risking an over-release.
+    let mut rel = [(0u16, 0u32); 64];
+    let mut nrel = 0usize;
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.kind == VMA_SECRET && v.end > start && v.start < end {
+            if nrel == rel.len() {
+                return false;
+            }
+            let lo = v.start.max(start);
+            let hi = v.end.min(end);
+            rel[nrel] = (v.node as u16, ((hi - lo) / 4096) as u32);
+            nrel += 1;
+        }
+    }
     let ok = VMA_SPACES[si].remove_range(start, end);
-    if !ok { crate::kprintln!("linux: VMA split ENOMEM"); }
-    ok
+    if !ok {
+        crate::kprintln!("linux: VMA split ENOMEM");
+        return false;
+    }
+    for i in 0..nrel {
+        crate::secretmem::put_map(rel[i].0, rel[i].1);
+    }
+    true
 }
 
 unsafe fn vma_add(v: Vma) -> bool {
     let _g = VMA_LOCK.lock();
     let Some(si) = vma_space_ensure(v.pml4) else { return false; };
+    // `mmap(MAP_FIXED)`/`brk` may replace an existing range.  Release the
+    // secret object references of every VMA that is about to disappear, with
+    // the same bounded stack array as vma_remove_range.
+    let mut rel = [(0u16, 0u32); 64];
+    let mut nrel = 0usize;
+    for old in VMA_SPACES[si].vmas.iter() {
+        if old.kind == VMA_SECRET && old.end > v.start && old.start < v.end {
+            if nrel == rel.len() {
+                return false;
+            }
+            let lo = old.start.max(v.start);
+            let hi = old.end.min(v.end);
+            rel[nrel] = (old.node as u16, ((hi - lo) / 4096) as u32);
+            nrel += 1;
+        }
+    }
     if !VMA_SPACES[si].remove_range(v.start, v.end) { return false; }
-    VMA_SPACES[si].insert(v)
+    if !VMA_SPACES[si].insert(v) { return false; }
+    for i in 0..nrel {
+        crate::secretmem::put_map(rel[i].0, rel[i].1);
+    }
+    true
 }
 
 unsafe fn vma_clone(src: u64, dst: u64) -> bool {
@@ -4992,6 +5113,8 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
         return false;
     }
     nv.extend_from_slice(VMA_SPACES[source].vmas.as_slice());
+    // VM_DONTCOPY: secret-memory mappings never appear in a fork child.
+    nv.retain(|v| v.kind != VMA_SECRET);
     for v in nv.iter_mut() { v.pml4 = dst; }
     // Child page tables share the ring's SHARED leaves; account one mapping
     // reference per page so either process can unmap/exit independently.
@@ -5009,6 +5132,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
         mempolicy_nodes: VMA_SPACES[source].mempolicy_nodes,
         membarrier: VMA_SPACES[source].membarrier,
         swap_cursor: 0,
+        pkeys: VMA_SPACES[source].pkeys,
     });
     true
 }
@@ -5088,7 +5212,64 @@ unsafe fn vma_overlap(pml4: u64, start: u64, end: u64) -> Option<(u64, u64)> {
 
 unsafe fn vma_clear(pml4: u64) {
     let _g = VMA_LOCK.lock();
-    if let Some(si) = vma_space_pos(pml4) { VMA_SPACES.swap_remove(si); }
+    if let Some(si) = vma_space_pos(pml4) {
+        // Release each secret mapping's object references before dropping the
+        // table; no heap allocation while the VMA lock is held.
+        for v in VMA_SPACES[si].vmas.iter() {
+            if v.kind == VMA_SECRET {
+                crate::secretmem::put_map(
+                    v.node as u16,
+                    ((v.end - v.start) / 4096) as u32,
+                );
+            }
+        }
+        VMA_SPACES.swap_remove(si);
+    }
+}
+
+/// Allocate a protection key for `pml4`'s address space.  Keys are 1..15;
+/// key 0 is the reserved default key and is always valid.  Returns `None`
+/// when all 15 keys are in use.
+pub(crate) unsafe fn mm_pkey_alloc(pml4: u64) -> Option<u8> {
+    if pml4 == 0 {
+        return None;
+    }
+    let _g = VMA_LOCK.lock();
+    let si = vma_space_ensure(pml4)?;
+    let used = VMA_SPACES[si].pkeys | 1; // bit 0 is implicitly allocated
+    for key in 1..crate::pkey::NR_KEYS {
+        if used & (1u16 << key) == 0 {
+            VMA_SPACES[si].pkeys |= 1u16 << key;
+            return Some(key);
+        }
+    }
+    None
+}
+
+pub(crate) unsafe fn mm_pkey_free(pml4: u64, key: u8) -> bool {
+    if key == 0 || key >= crate::pkey::NR_KEYS {
+        return false;
+    }
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false };
+    let bit = 1u16 << key;
+    if VMA_SPACES[si].pkeys & bit == 0 {
+        return false;
+    }
+    VMA_SPACES[si].pkeys &= !bit;
+    true
+}
+
+pub(crate) unsafe fn mm_pkey_is_allocated(pml4: u64, key: u8) -> bool {
+    if key == 0 {
+        return true;
+    }
+    if key >= crate::pkey::NR_KEYS {
+        return false;
+    }
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false };
+    VMA_SPACES[si].pkeys & (1u16 << key) != 0
 }
 
 /// Extend the exact VMA `[start, old_end)` to `new_end`.  Used by an
@@ -5108,6 +5289,7 @@ unsafe fn vma_extend(pml4: u64, start: u64, old_end: u64, new_end: u64) -> bool 
 
 unsafe fn vma_set_prot(
     pml4: u64, start: u64, end: u64, readable: bool, writable: bool, exec: bool,
+    pkey: Option<u8>,
 ) -> bool {
     let _g = VMA_LOCK.lock();
     let Some(si) = vma_space_pos(pml4) else { return true; };
@@ -5134,6 +5316,7 @@ unsafe fn vma_set_prot(
         mid.readable = readable;
         mid.writable = writable;
         mid.exec = exec;
+        if let Some(p) = pkey { mid.pkey = p; }
         if v.start < ov_start {
             let mut left = v;
             left.end = ov_start;
@@ -5591,7 +5774,8 @@ unsafe fn release_user_page(pa: u64, flags: u64) {
 
 /// Install a freshly allocated zero/file-backed page for a VMA fault.
 unsafe fn install_fault_page(pml4: u64, v: &Vma, page: u64, pa: u64) -> bool {
-    if !map_user_page_ex(pml4, page, pa, v.writable, v.exec, false) {
+    let secret = v.kind == VMA_SECRET;
+    if !map_user_page_ex(pml4, page, pa, v.writable, v.exec, secret) {
         return false;
     }
     if v.kind == VMA_ANON_SHARED {
@@ -5599,6 +5783,19 @@ unsafe fn install_fault_page(pml4: u64, v: &Vma, page: u64, pa: u64) -> bool {
         // be COW'd; REF tells teardown/fork it is refcounted.
         if let Some(pte) = user_pte_ptr(pml4, page) {
             *pte |= vmm::REF;
+        }
+    }
+    if secret {
+        // The page belongs to a memfd_secret object and has no direct-map
+        // alias.  `SECRET` keeps fork from copying it and routes user copies
+        // through the scratch window.
+        if let Some(pte) = user_pte_ptr(pml4, page) {
+            *pte |= vmm::SECRET;
+        }
+    }
+    if v.pkey != 0 {
+        if let Some(pte) = user_pte_ptr(pml4, page) {
+            *pte = (*pte & !vmm::PKEY_MASK) | ((v.pkey as u64) << 59);
         }
     }
     vmm::flush_page(page);
@@ -5659,6 +5856,15 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
     let Some(v) = vma_find(pml4, page) else { return false; };
     if writable && !v.writable { return false; }
     if !writable && !v.readable && !v.writable && !v.exec { return false; }
+    if v.kind == VMA_SECRET {
+        // The object owns the page; it is never a direct-map page and never
+        // COW'd.  A write is just a normal store into the shared secret page.
+        let idx = ((v.file_off + (page - v.start)) / 4096) as usize;
+        let Some(pa) = crate::secretmem::page_for(v.node as u16, idx) else {
+            return false;
+        };
+        return install_fault_page(pml4, &v, page, pa);
+    }
     if let Some(e) = vmm::walk(pml4, page) {
         // The kernel copy path hit a read-only COW/page-cache page (for
         // example glibc writing a child_tid word after fork, or read(2) into
@@ -5975,7 +6181,7 @@ unsafe fn user_pte_ptr(pml4: u64, va: u64) -> Option<*mut u64> {
     Some(pte)
 }
 fn sys_mprotect(r: &LinuxRegs) -> i64 {
-    let out = sys_mprotect_inner(r);
+    let out = sys_mprotect_inner(r, None);
     if out < 0 {
         crate::kprintln!("linux: mprotect FAIL addr={:#x} len={:#x} prot={} -> {}",
             r.rdi, r.rsi, r.rdx, out);
@@ -5983,7 +6189,10 @@ fn sys_mprotect(r: &LinuxRegs) -> i64 {
     out
 }
 
-fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
+/// `pkey == None` is `mprotect(2)`: every touched VMA keeps its existing key.
+/// `pkey == Some(k)` is `pkey_mprotect(2)`: the range is retagged with `k`, and
+/// all present leaves get the key bits updated.
+fn sys_mprotect_inner(r: &LinuxRegs, pkey: Option<u8>) -> i64 {
     let addr = r.rdi;
     let len = r.rsi;
     let prot = r.rdx as u32;
@@ -6004,18 +6213,24 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
         // VMA permissions drive demand paging and fork clones.  A PROT_NONE
         // reservation later mprotect'ed to R/RX must not leave a stale
         // non-executable VMA behind, or a fork child faults on first fetch.
-        if !vma_set_prot(pml4, addr, end, readable, writable, exec) {
+        if !vma_set_prot(pml4, addr, end, readable, writable, exec, pkey) {
             return ENOMEM as i64;
         }
         let mut va = addr;
         while va < end {
+            let vma = vma_find(pml4, va);
+            let key = match (pkey, vma) {
+                (Some(k), _) => k,
+                (None, Some(v)) => v.pkey,
+                (None, None) => 0,
+            };
             if let Some(pte) = user_pte_ptr(pml4, va) {
                 let old = *pte;
-                let mut flags = old & !(vmm::WRITE | vmm::NX);
-                let vma = vma_find(pml4, va);
+                let mut flags = old & !(vmm::WRITE | vmm::NX | vmm::PKEY_MASK);
                 let shared = vma
                     .map(|v| (v.kind == VMA_FILE && v.shared)
-                        || v.kind == VMA_ANON_SHARED)
+                        || v.kind == VMA_ANON_SHARED
+                        || v.kind == VMA_SECRET)
                     .unwrap_or(false);
                 if writable {
                     if old & vmm::CACHE != 0 && !shared {
@@ -6033,11 +6248,12 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
                     }
                 }
                 if !exec { flags |= vmm::NX; }
+                flags |= (key as u64) << 59;
                 if flags != old {
                     *pte = flags;
                     vmm::flush_page(va);
                 }
-            } else if vma_find(pml4, va).is_none() {
+            } else if vma.is_none() {
                 // Demand paging means an absent page under a VMA is normal;
                 // an absent page with no VMA is an unmapped range.
                 return ENOMEM as i64;
@@ -6118,6 +6334,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         };
         let mut node = None;
         let mut memfd = None;
+        let mut secret = None;
         let mut dmabuf = None;
         let mut drm_dev = None;
         let mut ring_dev = None;
@@ -6145,6 +6362,16 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 crate::pipe::FD_MEMFD => {
                     memfd = Some((*open).pipe);
                     file_size = crate::memfd::size((*open).pipe);
+                }
+                crate::pipe::FD_SECRETMEM => {
+                    // Linux only maps secret memory MAP_SHARED; a private
+                    // mapping would imply COW pages that cannot have a
+                    // direct-map copy.
+                    if flags & MAP_SHARED == 0 {
+                        return EINVAL as i64;
+                    }
+                    secret = Some((*open).pipe);
+                    file_size = crate::secretmem::size((*open).pipe);
                 }
                 crate::pipe::FD_DMABUF => {
                     if flags & MAP_SHARED == 0 {
@@ -6193,6 +6420,14 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 return ENOMEM as i64;
             }
         }
+        if let Some(id) = secret {
+            // No fault may run past the object's EOF: secret pages are only
+            // allocated for a previously ftruncate'd size.
+            if off.checked_add(len).map_or(true, |e| e > file_size) {
+                return ENOMEM as i64;
+            }
+            let _ = id;
+        }
         if flags & 0x1 != 0 && !anon {
         }
         let readable = prot & 1 != 0;
@@ -6210,6 +6445,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             .unwrap_or(false);
         let track_file = node.is_some() && (flags & MAP_SHARED == 0 || cacheable_file);
         let track_memfd = memfd.is_some() && flags & MAP_SHARED == 0;
+        let track_secret = secret.is_some();
         let lazy_file = track_file && !no_access && flags & MAP_POPULATE == 0;
         // Anonymous private mappings are pure demand reservations.  A
         // MAP_SHARED anonymous mapping stays eager (there is no shared anon
@@ -6259,7 +6495,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 file_off: off,
                 size: len,
                 node: id as u32,
-                ra_flags: 0, sealed: false, anon_name: [0; 16],
+                ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16],
             });
             if !tracked {
                 mm_unmap_pages((*t).pml4, base, end);
@@ -6273,27 +6509,39 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             vma_add(Vma { used: true, readable, writable, exec,
                 shared: flags & MAP_SHARED != 0, kind: VMA_FILE,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: n, ra_flags: 0, sealed: false, anon_name: [0; 16] })
+                file_off: off, size: file_size, node: n, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16] })
         } else if track_memfd {
             let id = memfd.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: id as u32, ra_flags: 0, sealed: false, anon_name: [0; 16] })
+                file_off: off, size: file_size, node: id as u32, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16] })
+        } else if track_secret {
+            let id = secret.unwrap();
+            vma_add(Vma { used: true, readable, writable, exec, shared: true,
+                kind: VMA_SECRET,
+                pml4: (*t).pml4, start: base, end,
+                file_off: off, size: file_size, node: id as u32, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16] })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16] })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16] })
         } else if anon {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON,
                 pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, anon_name: [0; 16] })
+                file_off: 0, size: 0, node: 0, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16] })
         } else {
             true
         };
         if !tracked {
             return ENOMEM as i64;
+        }
+        if let Some(id) = secret {
+            // One object reference per mapped page keeps the pool pages alive
+            // while the descriptor (or every descriptor) is closed.  The
+            // corresponding put happens in vma_remove_range/vma_clear.
+            crate::secretmem::add_map(id, (len / 4096) as u32);
         }
         let mut va = base;
         let mut shared_pages = 0u32;
@@ -6302,7 +6550,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // MAP_FIXED, no old leaf to replace: the VMA registered above is the
         // whole operation.  Skip the per-4 KiB walk, which made a 64 GiB
         // PROT_NONE reservation 16.7M iterations with interrupts disabled.
-        let skip_leaf_walk = !fixed && (no_access || lazy_file || lazy_anon);
+        let skip_leaf_walk = track_secret || (!fixed && (no_access || lazy_file || lazy_anon));
         while !skip_leaf_walk && va < end {
             // MAP_FIXED may replace an existing leaf (glibc remaps the range
             // it just reserved), so drop the old page instead of leaking it.
@@ -6576,6 +6824,12 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         if vma_any_sealed(pml4, src_start, src_end) {
             return EPERM as i64;
         }
+        // A secret mapping is VM_DONTCOPY and its pages have no direct-map
+        // alias; there is no generic PTE-move path that keeps those
+        // invariants, so reject rather than silently break them.
+        if vma_find(pml4, src_start).map(|v| v.kind == VMA_SECRET).unwrap_or(false) {
+            return EINVAL as i64;
+        }
         // A swap PTE has no frame to move.  Bring the source back resident so
         // the existing PTE move keeps COW/refcount ownership unchanged.
         if !crate::swap::swap_in_range(pml4, src_start, src_end) {
@@ -6682,7 +6936,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             used: true, readable: new_read, writable: new_write, exec: new_exec,
             shared: vma_src.map(|v| v.shared).unwrap_or(false),
             kind: new_kind, pml4, start: dst, end: dst + new_len,
-            file_off, size, node, ra_flags: 0, sealed: false, anon_name: [0; 16],
+            file_off, size, node, ra_flags: 0, sealed: false, pkey: 0, anon_name: [0; 16],
         });
         if !vma_ok {
             return ENOMEM as i64;
@@ -8011,6 +8265,11 @@ unsafe fn do_open_node(pml4: u64, idx: u32, flags: u64, mode: u64) -> i64 {
         }
         if let Err(e) = crate::vfs::check_node_access(idx, want) {
             return crate::mount::errno(e);
+        }
+        // Landlock is checked on the open, not on later reads/writes of the
+        // resulting description, matching Linux's file_open hook.
+        if !crate::landlock::check_open(idx, flags as u32 & 0o3, flags & O_TRUNC != 0) {
+            return EACCES as i64;
         }
         if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
             if let Err(e) = unsafe { crate::vfs::write_node_result(idx, &[]) } {
@@ -9926,6 +10185,10 @@ unsafe fn falloc_truncate(open: *mut fdtable::OpenFile, len: u64) -> i64 {
             Ok(()) => 0,
             Err(e) => e as i64,
         },
+        crate::pipe::FD_SECRETMEM => match crate::secretmem::truncate((*open).pipe, len) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        },
         crate::pipe::FD_FILE => {
             if !fdtable::file_node_valid(open) {
                 return ESTALE as i64;
@@ -9961,6 +10224,10 @@ unsafe fn falloc_zero(open: *mut fdtable::OpenFile, start: u64, end: u64) -> i64
                 }
             }
             crate::pipe::FD_MEMFD => match crate::memfd::write((*open).pipe, pos, &zeros[..n]) {
+                Ok(w) => w as i64,
+                Err(e) => return e as i64,
+            },
+            crate::pipe::FD_SECRETMEM => match crate::secretmem::write((*open).pipe, pos, &zeros[..n]) {
                 Ok(w) => w as i64,
                 Err(e) => return e as i64,
             },
@@ -10266,6 +10533,12 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                 }
                 crate::pipe::FD_MEMFD => {
                     fill_stat(&mut st, 0o100755, crate::memfd::size(id), id as u64, 0, 0, 1);
+                }
+                crate::pipe::FD_SECRETMEM => {
+                    fill_stat(&mut st, 0o100600, crate::secretmem::size(id), id as u64, 0, 0, 1);
+                }
+                crate::pipe::FD_LANDLOCK => {
+                    fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_DMABUF => {
                     fill_stat(&mut st, 0o100600, crate::drm::dmabuf_size(id), id as u64, 0, 0, 1);
@@ -11726,7 +11999,10 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
         }
         return next;
     }
-    if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
+    if kind != crate::pipe::FD_FILE
+        && kind != crate::pipe::FD_MEMFD
+        && kind != crate::pipe::FD_SECRETMEM
+    {
         unsafe { fdtable::open_put(open) };
         return ESPIPE as i64;
     }
@@ -12309,6 +12585,20 @@ unsafe fn fd_read_kernel(
                 Err(e) => e as i64,
             }
         }
+        crate::pipe::FD_SECRETMEM => {
+            if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
+                return EBADF as i64;
+            }
+            match crate::secretmem::read(id, off, buf) {
+                Ok(n) => {
+                    if advance && n > 0 {
+                        (*open).offset = off.saturating_add(n as u64);
+                    }
+                    n as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
         crate::pipe::FD_PIPE_READ => {
             let deadline = crate::pit::ticks().saturating_add(60_000);
             let slot = sched::current_pid();
@@ -12411,6 +12701,20 @@ unsafe fn fd_write_kernel(
                 return EBADF as i64;
             }
             match crate::memfd::write(id, off, data) {
+                Ok(n) => {
+                    if advance {
+                        (*open).offset = off.saturating_add(n as u64);
+                    }
+                    n as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
+        crate::pipe::FD_SECRETMEM => {
+            if (*open).flags & fdtable::O_ACCMODE == 0 {
+                return EBADF as i64;
+            }
+            match crate::secretmem::write(id, off, data) {
                 Ok(n) => {
                     if advance {
                         (*open).offset = off.saturating_add(n as u64);
@@ -15595,6 +15899,7 @@ fn sys_fsync_common(r: &LinuxRegs) -> i64 {
                 },
             },
             crate::pipe::FD_MEMFD => 0,
+            crate::pipe::FD_SECRETMEM => 0,
             _ => EINVAL as i64,
         }
     };
@@ -15676,6 +15981,12 @@ fn sys_ftruncate_inner(r: &LinuxRegs) -> i64 {
         match kind {
             crate::pipe::FD_MEMFD => {
                 match crate::memfd::truncate(id, len) {
+                    Ok(()) => 0,
+                    Err(e) => e as i64,
+                }
+            },
+            crate::pipe::FD_SECRETMEM => {
+                match crate::secretmem::truncate(id, len) {
                     Ok(()) => 0,
                     Err(e) => e as i64,
                 }
@@ -20680,38 +20991,226 @@ fn sys_userfaultfd(_r: &LinuxRegs) -> i64 {
     ENOSYS as i64
 }
 
-/// Protection keys: the kernel never enables `CR4.PKE`, has no per-VMA key
-/// bits and does not save/restore PKRU, so allocating a key would hand out a
-/// number that cannot protect anything.  A Linux built without
-/// `CONFIG_ARCH_HAS_PKEYS` returns `ENOSYS` for all three calls.
-fn sys_pkey_mprotect(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// Protection keys: the kernel enables `CR4.PKE` only when CPUID advertises
+/// PKU, tracks a per-address-space key bitmap and a per-thread PKRU, and puts
+/// the key index in the leaf PTE.  On a CPU without PKU the three calls keep
+/// the `CONFIG_ARCH_HAS_PKEYS=n` answer, `ENOSYS`, instead of handing out a
+/// number the hardware cannot enforce.
+///
+/// The allocation bitmap lives in the address-space record (`VmaSpace::pkeys`)
+/// so `CLONE_VM` threads share it, `fork` copies it and `exec` starts empty.
+fn sys_pkey_mprotect(r: &LinuxRegs) -> i64 {
+    if !crate::pkey::enabled() {
+        return ENOSYS as i64;
+    }
+    let pkey = r.r10 as i32;
+    if pkey < 0 || pkey >= crate::pkey::NR_KEYS as i32 {
+        return EINVAL as i64;
+    }
+    let t = unsafe { group_task() };
+    let pml4 = unsafe { (*t).pml4 };
+    if !unsafe { mm_pkey_is_allocated(pml4, pkey as u8) } {
+        return EINVAL as i64;
+    }
+    sys_mprotect_inner(r, Some(pkey as u8))
 }
 
-fn sys_pkey_alloc(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_pkey_alloc(r: &LinuxRegs) -> i64 {
+    if !crate::pkey::enabled() {
+        return ENOSYS as i64;
+    }
+    if r.rdi != 0 {
+        return EINVAL as i64; // no flags defined yet
+    }
+    // `init_val` is the two PKEY_DISABLE_* bits for the new key only.
+    if r.rsi & !((crate::pkey::PKRU_AD | crate::pkey::PKRU_WD) as u64) != 0 {
+        return EINVAL as i64;
+    }
+    let t = unsafe { group_task() };
+    let pml4 = unsafe { (*t).pml4 };
+    let Some(key) = (unsafe { mm_pkey_alloc(pml4) }) else {
+        return ENOSPC as i64;
+    };
+    // Linux's arch_set_user_pkey_access updates the calling thread's PKRU:
+    // the new key starts with the rights the caller asked for.
+    unsafe {
+        crate::pkey::set_key_rights(
+            sched::current(),
+            key,
+            (r.rsi as u32) & (crate::pkey::PKRU_AD | crate::pkey::PKRU_WD),
+        );
+    }
+    key as i64
 }
 
-fn sys_pkey_free(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_pkey_free(r: &LinuxRegs) -> i64 {
+    if !crate::pkey::enabled() {
+        return ENOSYS as i64;
+    }
+    let key = r.rdi as i32;
+    if key <= 0 || key >= crate::pkey::NR_KEYS as i32 {
+        return EINVAL as i64;
+    }
+    let t = unsafe { group_task() };
+    let pml4 = unsafe { (*t).pml4 };
+    if !unsafe { mm_pkey_free(pml4, key as u8) } {
+        return EINVAL as i64;
+    }
+    0
 }
 
-/// Landlock: there is no LSM hook framework and no ruleset object.
-fn sys_landlock_create_ruleset(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// Landlock rulesets: a real object table, path-beneath rules and immutable
+/// per-thread domain layers.  `flags`/size validation follows the Linux
+/// `copy_struct_from_user` contract; the advertised ABI is version 2.
+fn sys_landlock_create_ruleset(r: &LinuxRegs) -> i64 {
+    const E2BIG: i32 = -7;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rdx & crate::landlock::CREATE_RULESET_VERSION as u64 != 0 {
+        if r.rdi != 0 || r.rsi != 0 {
+            return EINVAL as i64;
+        }
+        return crate::landlock::ABI_VERSION;
+    }
+    if r.rdx != 0 || r.rdi == 0 {
+        return EINVAL as i64;
+    }
+    let size = r.rsi as usize;
+    if size < crate::landlock::CREATE_RULESET_ATTR_SIZE {
+        return EINVAL as i64;
+    }
+    let mut raw = [0u8; 24];
+    let copy = size.min(raw.len());
+    if unsafe { copy_from_user(pml4, r.rdi, &mut raw[..copy]) }.is_err() {
+        return EFAULT as i64;
+    }
+    if size > raw.len() {
+        // Unknown trailing bytes must be zero, otherwise the caller asked for
+        // a ruleset field this kernel does not know.
+        let mut extra = [0u8; 32];
+        let mut left = size - raw.len();
+        let mut at = r.rdi + raw.len() as u64;
+        while left != 0 {
+            let n = left.min(extra.len());
+            if unsafe { copy_from_user(pml4, at, &mut extra[..n]) }.is_err() {
+                return EFAULT as i64;
+            }
+            if extra[..n].iter().any(|&b| b != 0) {
+                return E2BIG as i64;
+            }
+            left -= n;
+            at += n as u64;
+        }
+    }
+    let handled_fs = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let handled_net = if size >= 16 {
+        u64::from_le_bytes(raw[8..16].try_into().unwrap())
+    } else {
+        0
+    };
+    let scoped = if size >= 24 {
+        u64::from_le_bytes(raw[16..24].try_into().unwrap())
+    } else {
+        0
+    };
+    if handled_fs & !crate::landlock::ACCESS_FS_ALL != 0
+        || handled_net != 0
+        || scoped != 0
+    {
+        return EINVAL as i64;
+    }
+    let Some(id) = crate::landlock::create(handled_fs) else {
+        return ENOMEM as i64;
+    };
+    // Linux's ruleset descriptor is an anonymous inode opened O_CLOEXEC.
+    unsafe { install_kind(crate::pipe::FD_LANDLOCK, id, 0, 2, true) }
 }
 
-fn sys_landlock_add_rule(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_landlock_add_rule(r: &LinuxRegs) -> i64 {
+    if r.r10 != 0 {
+        return EINVAL as i64;
+    }
+    if r.rsi != crate::landlock::RULE_PATH_BENEATH as u64 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let (kind, id) = unsafe { ((*open).kind, (*open).pipe) };
+    if kind != crate::pipe::FD_LANDLOCK {
+        unsafe { fdtable::open_put(open) };
+        return EBADF as i64;
+    }
+    if crate::landlock::handled(id).is_none() {
+        unsafe { fdtable::open_put(open) };
+        return EBADF as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [0u8; crate::landlock::ADD_RULE_ATTR_SIZE];
+    if unsafe { copy_from_user(pml4, r.rdx, &mut raw) }.is_err() {
+        unsafe { fdtable::open_put(open) };
+        return EFAULT as i64;
+    }
+    unsafe { fdtable::open_put(open) };
+    let allowed = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let parent_fd = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+    if parent_fd < 0 {
+        return EBADF as i64;
+    }
+    let parent = unsafe { fd_open(parent_fd) };
+    if parent.is_null() {
+        return EBADF as i64;
+    }
+    let pkind = unsafe { (*parent).kind };
+    let pflags = unsafe { (*parent).flags };
+    let node = unsafe { (*parent).node };
+    unsafe { fdtable::open_put(parent) };
+    // Linux accepts only an O_PATH descriptor whose dentry is a directory.
+    if pkind != crate::pipe::FD_FILE || pflags & fdtable::O_PATH == 0 {
+        return EBADF as i64;
+    }
+    if !crate::vfs::is_dir(node) {
+        return ENOTDIR as i64;
+    }
+    match crate::landlock::add_rule(id, node, allowed) {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
 }
 
-fn sys_landlock_restrict_self(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_landlock_restrict_self(r: &LinuxRegs) -> i64 {
+    if r.rsi != 0 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let (kind, id) = unsafe { ((*open).kind, (*open).pipe) };
+    unsafe { fdtable::open_put(open) };
+    if kind != crate::pipe::FD_LANDLOCK {
+        return EBADF as i64;
+    }
+    unsafe { crate::landlock::restrict_self(id) }
 }
 
-/// `memfd_secret(2)`: there is no secret-memory pool or direct-map removal.
-fn sys_memfd_secret(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `memfd_secret(2)`: a real secret-memory pool whose pages are removed from
+/// the direct map at boot.  When the boot reservation or page-table work
+/// failed, the facility reports `ENOSYS` rather than pretending the pages are
+/// protected.
+fn sys_memfd_secret(r: &LinuxRegs) -> i64 {
+    if !crate::secretmem::available() {
+        return ENOSYS as i64;
+    }
+    let flags = r.rdi as u32;
+    if flags & !(fdtable::O_CLOEXEC) != 0 {
+        return EINVAL as i64;
+    }
+    let Some(id) = crate::secretmem::create() else {
+        return ENOMEM as i64;
+    };
+    let ce = flags & fdtable::O_CLOEXEC != 0;
+    unsafe { install_kind(crate::pipe::FD_SECRETMEM, id, 0, 2, ce) }
 }
 
 /// `map_shadow_stack(2)`: the CPU/ABI has no CET user shadow stack support,
@@ -20720,17 +21219,18 @@ fn sys_map_shadow_stack(_r: &LinuxRegs) -> i64 {
     EOPNOTSUPP as i64
 }
 
-/// `lsm_*_self_attr`/`lsm_list_modules`: no LSM infrastructure exists.
-fn sys_lsm_get_self_attr(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `lsm_*` syscalls: a real, empty attribute registry.  See `kernel/src/lsm.rs`
+/// for the exact no-module return semantics.
+fn sys_lsm_get_self_attr(r: &LinuxRegs) -> i64 {
+    crate::lsm::get_self_attr(r.rdi as u32, r.rsi, r.rdx, r.r10 as u32)
 }
 
-fn sys_lsm_set_self_attr(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_lsm_set_self_attr(r: &LinuxRegs) -> i64 {
+    crate::lsm::set_self_attr(r.rdi as u32, r.rsi, r.rdx as u32, r.r10 as u32)
 }
 
-fn sys_lsm_list_modules(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+fn sys_lsm_list_modules(r: &LinuxRegs) -> i64 {
+    crate::lsm::list_modules(r.rdi, r.rsi, r.rdx as u32)
 }
 
 /// `mseal(2)`: seal a fully mapped range against `mprotect`, `munmap`,
@@ -26764,6 +27264,11 @@ unsafe fn clone_user_pages(src: u64, dst: u64) -> bool {
                     if e1 & vmm::PRESENT == 0 || e1 & vmm::USER == 0 {
                         continue;
                     }
+                    if e1 & vmm::SECRET != 0 {
+                        // VM_DONTCOPY: secret mappings are not inherited by
+                        // fork, and there is no direct-map alias to copy.
+                        continue;
+                    }
                     if !share_leaf(src, dst, va | ((i1 as u64) << 12), e1) {
                         return false;
                     }
@@ -26953,6 +27458,8 @@ unsafe fn do_fork(
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
+        crate::pkey::inherit(c, cur);
+        crate::landlock::inherit(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
@@ -27061,6 +27568,8 @@ unsafe fn do_vfork(
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
+        crate::pkey::inherit(c, cur);
+        crate::landlock::inherit(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
@@ -27709,6 +28218,10 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     crate::vmm::pcid_release(old);
     address_space_release(old);
     flush_pending_mm();
+    // Linux resets PKRU to the exec-time value and drops every pkey
+    // allocation because the new mm owns the key bitmap.  Landlock domains
+    // are inherited across exec and deliberately survive.
+    crate::pkey::reset_exec(cur);
     rseq_clear((*cur).id);
     r.rdi = 0;
     r.rsi = 0;
@@ -28212,6 +28725,8 @@ fn sys_clone_common(
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);
+            crate::pkey::inherit(child, cur);
+            crate::landlock::inherit(child, cur);
         }
         if !address_space_acquire(pml4) {
             sched::kill(pid, ENOMEM);
