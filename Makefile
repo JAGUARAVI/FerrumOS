@@ -997,13 +997,12 @@ test-x11: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@set -eu; QEMU_SLOTS=1 python3 tests/x11/x11_test.py
 
 # Fetch (pinned SHA-256) and stage the Xwayland/X11 runtime closure, then
-# build the three small X11 fixtures.  `make test-x11` does the fixture/stage
-# step itself when the cache already exists; this target is the explicit
-# network acquisition step.
-x11-artifacts:
-	@set -eu; python3 tests/x11/x11_test.py --build-only
+# build the small X11 fixtures.  The fetch must precede --build-only: a cold
+# cache has no compat/x11/cache/root, and the build-only path refuses to stage
+# without it.  stage.py also needs the native compositor, so build it first.
+x11-artifacts: $(WAYLAND_ELF)
 	@set -eu; bash compat/x11/fetch.sh
-	@set -eu; python3 compat/x11/stage.py
+	@set -eu; python3 tests/x11/x11_test.py --build-only
 
 # Session launcher + .fpkg DE packages: installs the real Sway/GTK session
 # from the local repository, starts it through the session launcher, and

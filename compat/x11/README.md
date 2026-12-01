@@ -13,9 +13,14 @@ contains the pinned acquisition/staging scripts and the package licenses.
 | `x11-apps_7.7+11build3_amd64.deb` | 7.7+11build3 (noble) | `e81cbe75a3e46797bba360205d0ecb45809959c0137b52fda47d321fc556149b` |
 | `libxcvt0_0.1.2-1build1_amd64.deb` | 0.1.2-1build1 (noble) | `73215b31e1585e042aa2b9dc97cf4dfcfc6287fb0f6eca8bcab0b1f30a51c8e7` |
 | `libxcb-damage0_1.15-1ubuntu2_amd64.deb` | 1.15-1ubuntu2 (noble) | `d028756c2a2059c7f034c5e39a4a121c3664ddd39ff69feca04d99329bcbdf7f` |
+| `x11-xkb-utils_7.7+8build2_amd64.deb` | 7.7+8build2 (noble) | `69df4191e165f8b89d067f6234fcce89a4923d27d1e66dd92e6d63d6da93cdb0` |
+| `xkb-data_2.41-2ubuntu1.1_all.deb` | 2.41-2ubuntu1.1 (noble) | `e99f2a0b4c56cdf35dec489e56b6a8418826cab8ce6306ec6d0bd98e2cd0014a` |
+| `dash_0.5.12-6ubuntu5_amd64.deb` | 0.5.12-6ubuntu5 (noble) | `e97728d8deaa51300255f0572bbd68b9549e0894a184c056dc420fc4e0ba0781` |
 
 Source: `http://archive.ubuntu.com/ubuntu/pool/main/...` (noble-updates as of
-the gate).  `fetch.sh` verifies every SHA-256 before extraction.
+the gate).  `fetch.sh` verifies every SHA-256 before extraction.  The pool
+directory is the source package name, which is not always the binary package
+name: `xkb-data` is published under `x/xkeyboard-config/`, not `x/xkb-data/`.
 
 ## Why 24.1.6
 
@@ -34,6 +39,10 @@ both `xeyes` and the in-tree Xlib probe.  This was measured, not assumed; the
   `licenses/x11-apps.copyright`.
 - libxcvt: MIT.  See `licenses/libxcvt.copyright`.
 - libxcb-damage: MIT.  See `licenses/libxcb-damage.copyright`.
+- x11-xkb-utils (`xkbcomp`): MIT/X11 and per-app licenses.  See
+  `licenses/x11-xkb-utils.copyright`.
+- xkb-data: MIT and per-layout licenses.  See `licenses/xkb-data.copyright`.
+- dash: BSD-style.  See `licenses/dash.copyright`.
 - The host shared-library closure (`libX11`, `libxcb`, `libwayland-client`,
   `libXt`, `libXmu`, `libXi`, `libXext`, `libXrender`, `libXcomposite`,
   `libXau`, `libXdmcp`, `libSM`, `libICE`, `libxcb-*`, `libXfont2`,
@@ -49,11 +58,19 @@ both `xeyes` and the in-tree Xlib probe.  This was measured, not assumed; the
 ## Build/run
 
 ```
-bash compat/x11/fetch.sh          # one-time, network, verifies SHA-256
-python3 tests/x11/x11_test.py --build-only
-python3 compat/x11/stage.py       # copies the closure into compat/x11/stage
+make x11-artifacts                # one-time: fetch, build fixtures, stage
 make test-x11                     # BIOS QEMU gate
 ```
+
+`make x11-artifacts` is self-contained on a cold checkout.  It builds
+`build/diskbin/wayland`, then runs `fetch.sh` (download, SHA-256 verify,
+extract) before `tests/x11/x11_test.py --build-only`.  The order matters:
+`--build-only` refuses to stage when `compat/x11/cache/root` is absent, so the
+fetch cannot follow it.  The target needs `curl`, `dpkg-deb`, host `xkbcomp`,
+`gcc` and the libX11/libXcomposite development headers.
+
+`make test-x11` reuses the acquired closure and performs no network I/O.
+Remove `compat/x11/cache` and `compat/x11/stage` to force a fresh acquisition.
 
 `compat/x11/cache` and `compat/x11/stage` are gitignored; only the scripts,
 pinned hashes and license texts are tracked.

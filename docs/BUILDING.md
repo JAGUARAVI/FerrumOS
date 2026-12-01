@@ -37,6 +37,7 @@ make verify          # static image-layout checks, no boot
 | OVMF 4 MiB (`OVMF_CODE.4m.fd`, `OVMF_VARS.4m.fd`) | `run-uefi`, `test-uefi` | Expected under `/usr/share/edk2/x64/`; override `OVMF_CODE`/`OVMF_VARS`. |
 | Host `gcc` with static libc (and dynamic libc for `make test-linux`) | Linux-ABI probes | Probes are compiled on the host and injected into a temporary FFS2 image. |
 | `curl` | TCP server test (optional) | The test falls back to a raw socket GET when `curl` is absent. |
+| `curl`, `dpkg-deb`, host `xkbcomp`; libX11/libXcomposite headers | `make x11-artifacts`, `make test-x11` | Downloads and stages the pinned Ubuntu 24.04 Xwayland closure once; the test itself performs no network I/O. |
 
 The vendored Boa engine and rustls transport are built from
 `third_party/boa/vendor` and `third_party/tls/vendor` with `cargo --offline`;
@@ -259,6 +260,24 @@ temporary image. `make test-browser` needs Pillow (`PIL`) and `nc`; GTK and
 Firefox targets need their own host inputs.
 
 Evidence: `Makefile` target recipes; per-suite scripts under `tests/`.
+
+### X11/Xwayland acquisition
+
+`make test-x11` runs a real Ubuntu 24.04 Xwayland and real Xlib clients, but
+the guest runtime closure is not tracked. Acquire it once per checkout:
+
+```sh
+make x11-artifacts
+```
+
+The target builds `build/diskbin/wayland`, downloads the seven pinned `.deb`
+files into `compat/x11/cache/`, verifies every SHA-256 before extraction,
+builds the X11 fixtures and stages `compat/x11/stage/`. It needs `curl`,
+`dpkg-deb`, host `xkbcomp`, `gcc` and the libX11/libXcomposite development
+headers. `make test-x11` reuses that stage and does not download anything;
+remove `compat/x11/cache` and `compat/x11/stage` to force a fresh acquisition.
+The pins, licenses and the `xkeyboard-config`/`xkb-data` pool-name mapping are
+recorded in `compat/x11/README.md`.
 
 ## Test performance and parallel work
 
