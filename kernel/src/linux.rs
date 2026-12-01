@@ -4672,6 +4672,21 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
                 Err(e) => e as i64,
             }
         }
+    } else if kind == crate::pipe::FD_SECRETMEM {
+        let len = (r.rdx as usize).min(64 * 1024);
+        let mut data = alloc::vec![0u8; len];
+        unsafe {
+            match crate::secretmem::read((*open).pipe, r.r10, &mut data) {
+                Ok(n) => {
+                    if n > 0 && write_user(pml4, r.rsi, &data[..n]).is_err() {
+                        EFAULT as i64
+                    } else {
+                        n as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
     } else if kind == crate::pipe::FD_FILE {
         unsafe { read_file_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
     } else if kind == crate::pipe::FD_DMABUF {
@@ -4743,6 +4758,24 @@ fn sys_pwrite64(r: &LinuxRegs) -> i64 {
                     Some(r.r10),
                     (*open).flags & fdtable::O_APPEND != 0,
                 )
+            }
+        } else if (*open).kind == crate::pipe::FD_SECRETMEM {
+            if (*open).flags & fdtable::O_ACCMODE == 0 {
+                EBADF as i64
+            } else if r.rdx > LINUX_MAX_RW_COUNT {
+                EINVAL as i64
+            } else {
+                let len = (r.rdx as usize).min(64 * 1024);
+                let pml4 = (*sched::current()).pml4;
+                let mut data = alloc::vec![0u8; len];
+                if copy_from_user(pml4, r.rsi, &mut data).is_err() {
+                    EFAULT as i64
+                } else {
+                    match crate::secretmem::write((*open).pipe, r.r10, &data) {
+                        Ok(n) => n as i64,
+                        Err(e) => e as i64,
+                    }
+                }
             }
         } else if (*open).kind != crate::pipe::FD_MEMFD {
             ESPIPE as i64

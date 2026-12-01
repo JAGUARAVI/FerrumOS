@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -106,12 +107,12 @@ static char outside_file[128];
     if (!(cond)) { FAIL(fmt, ##__VA_ARGS__); } \
 } while (0)
 
-static int32_t pkey_alloc(unsigned int flags, unsigned int rights) {
+static int32_t fac_pkey_alloc(unsigned int flags, unsigned int rights) {
     return (int32_t)syscall(SYS_pkey_alloc, (unsigned long)flags,
                             (unsigned long)rights);
 }
-static int pkey_free(int key) { return (int)syscall(SYS_pkey_free, key); }
-static int pkey_mprotect(void *addr, size_t len, int prot, int key) {
+static int fac_pkey_free(int key) { return (int)syscall(SYS_pkey_free, key); }
+static int fac_pkey_mprotect(void *addr, size_t len, int prot, int key) {
     return (int)syscall(SYS_pkey_mprotect, addr, len, (unsigned long)prot, key);
 }
 
@@ -153,7 +154,7 @@ static int pkey_exec_stage(int key) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int fails = 0;
     /* exec drops every pkey allocation: the new mm has a fresh bitmap. */
-    if (pkey_free(key) != -1 || errno != EINVAL) {
+    if (fac_pkey_free(key) != -1 || errno != EINVAL) {
         printf("PKEY-EXEC-FAIL free did not fail errno=%d\n", errno);
         fails++;
     }
@@ -162,12 +163,12 @@ static int pkey_exec_stage(int key) {
         printf("PKEY-EXEC-FAIL pkru=%08x want=55555554\n", pkru);
         fails++;
     }
-    int nk = pkey_alloc(0, 0);
+    int nk = fac_pkey_alloc(0, 0);
     if (nk < 1) {
         printf("PKEY-EXEC-FAIL realloc=%d errno=%d\n", nk, errno);
         fails++;
     } else {
-        pkey_free(nk);
+        fac_pkey_free(nk);
     }
     printf("%s\n", fails ? "PKEY-EXEC-BAD" : "PKEY-EXEC-OK");
     return fails ? 1 : 0;
@@ -175,7 +176,7 @@ static int pkey_exec_stage(int key) {
 
 static int pkey_test(const char *self) {
     int fails = 0;
-    int key = pkey_alloc(0, 0);
+    int key = fac_pkey_alloc(0, 0);
     if (key < 0) {
         if (errno == ENOSYS) {
             printf("PKEY-SKIP enosys (CPU has no PKU)\n");
@@ -190,26 +191,26 @@ static int pkey_test(const char *self) {
     }
     /* flags/rights validation. */
     errno = 0;
-    CHECK(pkey_alloc(1, 0) == -1 && errno == EINVAL, "alloc flags errno=%d", errno);
+    CHECK(fac_pkey_alloc(1, 0) == -1 && errno == EINVAL, "alloc flags errno=%d", errno);
     errno = 0;
-    CHECK(pkey_alloc(0, 4) == -1 && errno == EINVAL, "alloc rights errno=%d", errno);
+    CHECK(fac_pkey_alloc(0, 4) == -1 && errno == EINVAL, "alloc rights errno=%d", errno);
     errno = 0;
-    CHECK(pkey_free(0) == -1 && errno == EINVAL, "free(0) errno=%d", errno);
+    CHECK(fac_pkey_free(0) == -1 && errno == EINVAL, "free(0) errno=%d", errno);
     errno = 0;
-    CHECK(pkey_free(99) == -1 && errno == EINVAL, "free(99) errno=%d", errno);
+    CHECK(fac_pkey_free(99) == -1 && errno == EINVAL, "free(99) errno=%d", errno);
 
     unsigned char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         FAIL("mmap: %d", errno);
-        pkey_free(key);
+        fac_pkey_free(key);
         return fails + 1;
     }
     p[0] = 0x5a;
     errno = 0;
-    CHECK(pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, 15) == -1 && errno == EINVAL,
+    CHECK(fac_pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, 15) == -1 && errno == EINVAL,
           "unallocated key mprotect errno=%d", errno);
-    if (pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, key) != 0) {
+    if (fac_pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, key) != 0) {
         FAIL("pkey_mprotect key=%d errno=%d", key, errno);
         fails++;
     }
@@ -252,7 +253,7 @@ static int pkey_test(const char *self) {
         if (p[0] != 0x5a) {
             _exit(11);
         }
-        if (pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, key) != 0) {
+        if (fac_pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, key) != 0) {
             _exit(12);
         }
         _exit(0);
@@ -275,15 +276,15 @@ static int pkey_test(const char *self) {
               && WEXITSTATUS(status) == 0,
           "exec reset status=%x", status);
 
-    (void)pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, 0);
+    (void)fac_pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, 0);
     munmap(p, 4096);
-    pkey_free(key);
+    fac_pkey_free(key);
 
     /* Exhaustion: 15 non-default keys, then ENOSPC. */
     int keys[15];
     int n = 0;
     for (; n < 15; n++) {
-        int k = pkey_alloc(0, 0);
+        int k = fac_pkey_alloc(0, 0);
         if (k < 0) break;
         if (k == 0 || k >= 16) {
             FAIL("alloc returned %d during exhaustion", k);
@@ -296,11 +297,11 @@ static int pkey_test(const char *self) {
         fails++;
     } else {
         errno = 0;
-        CHECK(pkey_alloc(0, 0) == -1 && errno == ENOSPC,
+        CHECK(fac_pkey_alloc(0, 0) == -1 && errno == ENOSPC,
               "16th alloc errno=%d", errno);
     }
     for (int i = 0; i < n; i++) {
-        if (pkey_free(keys[i]) != 0) {
+        if (fac_pkey_free(keys[i]) != 0) {
             FAIL("free(%d) errno=%d", keys[i], errno);
             fails++;
         }
@@ -308,7 +309,7 @@ static int pkey_test(const char *self) {
     /* Double free is EINVAL. */
     if (n > 0) {
         errno = 0;
-        CHECK(pkey_free(keys[0]) == -1 && errno == EINVAL,
+        CHECK(fac_pkey_free(keys[0]) == -1 && errno == EINVAL,
               "double free errno=%d", errno);
     }
 
@@ -400,6 +401,9 @@ static int secret_test(const char *self) {
     } else if (cloexec_fd != 200) {
         if (dup2(cloexec_fd, 200) != 200) {
             FAIL("dup2: %d", errno);
+            fails++;
+        } else if (fcntl(200, F_SETFD, FD_CLOEXEC) != 0) {
+            FAIL("F_SETFD: %d", errno);
             fails++;
         }
         close(cloexec_fd);
