@@ -277,8 +277,12 @@ class Session:
         serial_mirror = os.environ.get("FERRUM_SERIAL_LOG")
         if serial_mirror:
             serial_chardev += f",logfile={serial_mirror}"
+        # A shared build host can run several TCG guests.  Let a gate lower
+        # the guest size when memory is tight; 1536 MiB remains the tested
+        # default for the GNOME/desktop images.
+        memory = os.environ.get("FERRUM_QEMU_MEMORY", "1536")
         cmd = [
-            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1536",
+            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", memory,
             "-smp", "1", "-display", "none", "-no-reboot",
             "-serial", serial_chardev,
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",

@@ -83,6 +83,43 @@ static void set_generic_fallback(const char *key, const char *generic,
   set_env(key, value);
 }
 
+/* GSettings stores the default background as an absolute
+ * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  The initrd owns
+ * /usr/share but not /usr/share/backgrounds, so the common case is one
+ * directory symlink.  If a future initrd already creates the directory (or a
+ * previous launcher left one), symlink the individual files instead of
+ * skipping the whole directory; a skipped directory is indistinguishable
+ * from a successful publish until GNOME falls back to its gradient. */
+static void publish_backgrounds(void) {
+  const char *link = "/usr/share/backgrounds";
+  const char *target = "/disk/usr/share/backgrounds";
+  static const char *names[] = {"adwaita-l.jpg", "adwaita-d.jpg"};
+  struct stat st;
+  if (lstat(link, &st) != 0) {
+    if (symlink(target, link) == 0) {
+      printf("GNOME-LAUNCH-ROOT backgrounds=link\n");
+    } else {
+      fprintf(stderr, "gnome-launch: symlink %s failed: %s\n", link,
+              strerror(errno));
+    }
+    return;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    /* Already a symlink (idempotent launch) or an unexpected object. */
+    printf("GNOME-LAUNCH-ROOT backgrounds=present\n");
+    return;
+  }
+  mkdir_p("/usr/share/backgrounds/gnome", 0755);
+  int made = 0;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char dst[256], src[256];
+    snprintf(dst, sizeof(dst), "/usr/share/backgrounds/gnome/%s", names[i]);
+    snprintf(src, sizeof(src), "/disk/usr/share/backgrounds/gnome/%s", names[i]);
+    if (lstat(dst, &st) != 0 && symlink(src, dst) == 0) made++;
+  }
+  printf("GNOME-LAUNCH-ROOT backgrounds=files-%d\n", made);
+}
+
 static void publish_usr(void) {
   /* The initrd already owns /usr/share/dbus-1 (the native D-Bus service
    * files), so /usr cannot be replaced wholesale.  Publish each staged
@@ -99,11 +136,6 @@ static void publish_usr(void) {
     {"/usr/share/X11", "/disk/usr/share/X11"},
     {"/usr/share/mime", "/disk/usr/share/mime"},
     {"/usr/share/fonts", "/disk/usr/share/fonts"},
-    /* GSettings stores the default background as the absolute
-     * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  Without
-     * this link the shell cannot open the packaged wallpaper even though the
-     * files are installed under /disk/usr/share/backgrounds. */
-    {"/usr/share/backgrounds", "/disk/usr/share/backgrounds"},
     {"/usr/share/xml", "/disk/usr/share/xml"},
     {"/usr/share/fontconfig", "/disk/usr/share/fontconfig"},
     {"/usr/share/locale", "/disk/usr/share/locale"},
@@ -122,6 +154,7 @@ static void publish_usr(void) {
       made++;
     }
   }
+  publish_backgrounds();
   if (made) printf("GNOME-LAUNCH-ROOT usr-links=%d\n", made);
 }
 

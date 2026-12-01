@@ -281,6 +281,39 @@ def cmd(s, line: str, timeout: float = 600) -> bytes:
     return prompt(s, timeout)
 
 
+WALLPAPER_JS = (
+    "const Gio=imports.gi.Gio;const G=imports.gi.GdkPixbuf;"
+    "let s=Gio.Settings.new('org.gnome.desktop.background');"
+    "let uri=s.get_string('picture-uri');print('WALLPAPER-URI',uri);"
+    "let p=G.Pixbuf.new_from_file(Gio.File.new_for_uri(uri).get_path());"
+    "print('WALLPAPER-PROBE',p.get_width(),p.get_height());"
+)
+
+
+def probe_wallpaper(s) -> str:
+    """Prove the staged wallpaper resolves and decodes in the session env.
+
+    This runs through the packaged `gnome-launch` exec path, so it uses the
+    same /usr publication, GSettings schemas, GdkPixbuf loaders and locale as
+    GNOME Shell.  A gradient screenshot is not ambiguous any more: a missing
+    file, a bad /usr/share/backgrounds directory or an unloadable JPEG fails
+    here before the compositor starts.
+    """
+    log("== wallpaper staging probe")
+    cmd(s, "write /tmp/wallpaper-probe.js " + WALLPAPER_JS, 120)
+    r = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
+               "/disk/bin/gjs /tmp/wallpaper-probe.js", 300)
+    text = r.decode("utf-8", "replace")
+    if b"WALLPAPER-URI" not in r:
+        raise Fail("wallpaper probe did not query GSettings:\n" + text[-5000:])
+    if b"WALLPAPER-PROBE 1280 800" not in r:
+        raise Fail("wallpaper image did not load at 1280x800:\n"
+                   + text[-5000:])
+    log("  PASS " + " | ".join(
+        line for line in text.splitlines() if "WALLPAPER-" in line))
+    return text
+
+
 def send_checked(s, line: str, timeout: float = 60) -> bytes:
     """Send a raw command and require the guest's echo before continuing.
 
@@ -368,7 +401,15 @@ def crop(src: str, dst: str, x: int, y: int, w: int, h: int) -> bool:
 
 
 def analyse(px, sw: int, sh: int, wx: int, wy: int, ww: int, wh: int) -> dict:
-    """Count the gate's three pixel assertions in the mapped window."""
+    """Count the gate's pixel assertions in the mapped window.
+
+    The wallpaper asset (system/wallpapers/ferrum-gnome-wallpaper.jpg) is a
+    red-dominant purple/orange image: every source pixel has r > 60,
+    r > g + 20 and r > b + 5.  GNOME Shell's startup/no-wallpaper gradient is
+    blue-grey (r < g < b).  Counting red-dominant pixels below the top bar is
+    therefore a direct "the packaged wallpaper was painted" signature, not a
+    proxy for any bright window content.
+    """
     bar_dark = 0
     label = 0
     for y in range(wy, min(wy + 26, sh)):
@@ -378,12 +419,26 @@ def analyse(px, sw: int, sh: int, wx: int, wy: int, ww: int, wh: int) -> dict:
                 bar_dark += 1
             if r > 200 and g > 200 and b > 200:
                 label += 1
-    below = 0
+    # Half-resolution scan of the whole stage below the top bar.  This catches
+    # the wallpaper wherever it is painted, instead of a single 400x100 strip.
+    below_bright = 0
+    below_red = 0
+    below_sampled = 0
+    for y in range(wy + 30, min(wy + wh, sh), 2):
+        for x in range(wx, min(wx + ww, sw), 2):
+            r, g, b = w.pixel(px, sw, x, y)
+            below_sampled += 1
+            if r > 60 or g > 60 or b > 60:
+                below_bright += 1
+            if r > 40 and r > g + 15 and r > b + 5:
+                below_red += 1
+    # Preserve the old strip metric in the report for comparison.
+    band = 0
     for y in range(wy + 120, min(wy + 220, sh)):
         for x in range(wx, min(wx + 400, sw)):
             r, g, b = w.pixel(px, sw, x, y)
             if r > 60 or g > 60 or b > 60:
-                below += 1
+                band += 1
     palette = Counter()
     for y in range(0, sh, 8):
         for x in range(0, sw, 8):
@@ -393,9 +448,31 @@ def analyse(px, sw: int, sh: int, wx: int, wy: int, ww: int, wh: int) -> dict:
         "window": [wx, wy, ww, wh],
         "bar_dark": bar_dark,
         "label_bright": label,
-        "wallpaper": below,
+        "wallpaper": below_bright,
+        "wallpaper_red": below_red,
+        "wallpaper_band": band,
+        "below_sampled": below_sampled,
         "palette": [[list(c), n] for c, n in palette.most_common(8)],
     }
+
+
+def find_wayland_draws(blob: bytes) -> list[dict]:
+    """Last native-compositor draws, with the buffer's corner colours."""
+    out = []
+    for m in re.finditer(
+            rb"WAYLAND-DRAW[^\r\n]*?src0=0x([0-9a-fA-F]+) "
+            rb"srcmid=0x([0-9a-fA-F]+)", blob):
+        src0 = int(m.group(1), 16)
+        srcmid = int(m.group(2), 16)
+        out.append({
+            "src0": f"#{src0:06x}",
+            "srcmid": f"#{srcmid:06x}",
+            "red_mid": ((srcmid >> 16) & 0xff) > 40 and
+                       ((srcmid >> 16) & 0xff) >
+                       ((srcmid >> 8) & 0xff) + 15 and
+                       ((srcmid >> 16) & 0xff) > (srcmid & 0xff) + 5,
+        })
+    return out[-8:]
 
 
 FATAL = [
@@ -530,6 +607,8 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         log("  PASS session list: gnome available at "
             "/disk/usr/share/wayland-sessions/gnome.desktop")
 
+        report["wallpaper_probe"] = probe_wallpaper(s)
+
         log("== native host compositor")
         send_checked(s, "spawn /disk/bin/wayland-native --socket /run/wayland-0 "
                         "--width 1280 --height 800")
@@ -593,30 +672,73 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                        + all_text[max(0, pos - 1000):pos + 3000].decode(
                            "utf-8", "replace"))
 
-        time.sleep(4)
+        # The stage maps before its background actor has necessarily painted;
+        # the old single 4 s capture caught the startup gradient.  Poll the
+        # real scanout until the packaged wallpaper signature appears, and
+        # still fail if it never does.  Every attempt is recorded.
         ppm = os.path.join(BUILD, "gnome-pkg-session.ppm")
-        s.qmp.screendump(ppm)
-        sw, sh, px = w.read_ppm(ppm)
+        first_ppm = os.path.join(BUILD, "gnome-pkg-first.ppm")
+        first_saved = False
+        attempts = []
+        metrics = None
+        sw = sh = 0
+        px = b""
+        t0 = time.time()
+        for attempt in range(1, 61):
+            s.qmp.screendump(ppm)
+            sw, sh, px = w.read_ppm(ppm)
+            metrics = analyse(px, sw, sh, wx, wy, ww, wh)
+            attempts.append(metrics)
+            if not first_saved:
+                shutil.copyfile(ppm, first_ppm)
+                first_saved = True
+            log(f"  frame {attempt:02d} t={time.time() - t0:.1f}s: "
+                f"bar={metrics['bar_dark']} label={metrics['label_bright']} "
+                f"bright={metrics['wallpaper']} "
+                f"red={metrics['wallpaper_red']} "
+                f"band={metrics['wallpaper_band']}")
+            if (metrics["bar_dark"] >= 1000 and
+                    metrics["label_bright"] >= 40 and
+                    metrics["wallpaper_red"] >= 1000):
+                break
+            if time.time() - t0 >= 120:
+                break
+            time.sleep(2)
+        report["pixels"] = metrics
+        report["capture_attempts"] = attempts
+        report["capture_seconds"] = round(time.time() - t0, 1)
         png = os.path.join(BUILD, "gnome-pkg-session.png")
         w.save_png(ppm, png)
-        for p in (ppm, png):
+        first_png = os.path.join(BUILD, "gnome-pkg-first.png")
+        w.save_png(first_ppm, first_png)
+        for p in (ppm, png, first_ppm, first_png):
             report["screenshots"].append(p)
         win_png = os.path.join(BUILD, "gnome-pkg-window.png")
         if crop(png, win_png, wx, wy, ww, wh):
             report["screenshots"].append(win_png)
-        metrics = analyse(px, sw, sh, wx, wy, ww, wh)
-        report["pixels"] = metrics
+        draws = find_wayland_draws(bytes(s.serial.all))
+        report["wayland_draws"] = draws
+        if draws:
+            log("  last WAYLAND-DRAW: " + ", ".join(
+                f"{d['src0']}/{d['srcmid']}" for d in draws[-4:]))
         log("  frame colours: " + ", ".join(
             f"({c[0]},{c[1]},{c[2]}):{n}" for c, n in metrics["palette"][:8]))
         if metrics["bar_dark"] < 1000:
             raise Fail(f"no dark GNOME top bar ({metrics['bar_dark']} pixels)")
         if metrics["label_bright"] < 40:
             raise Fail(f"no bright Activities text ({metrics['label_bright']} pixels)")
-        if metrics["wallpaper"] < 1000:
-            raise Fail("no rendered GNOME content below the top bar")
+        if metrics["wallpaper_red"] < 1000:
+            raise Fail(
+                "the packaged wallpaper was not painted below the top bar "
+                f"(red={metrics['wallpaper_red']} bright={metrics['wallpaper']} "
+                f"after {len(attempts)} captures / "
+                f"{report['capture_seconds']} s; "
+                f"last draws={report['wayland_draws'][-4:]})")
         log(f"  PASS QMP GNOME pixels: top-bar-dark={metrics['bar_dark']} "
             f"label-bright={metrics['label_bright']} "
-            f"wallpaper={metrics['wallpaper']}")
+            f"wallpaper-red={metrics['wallpaper_red']} "
+            f"bright={metrics['wallpaper']} "
+            f"after {len(attempts)} capture(s)")
 
         if session_foreground:
             now = bytes(s.serial.all)
