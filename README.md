@@ -106,7 +106,7 @@ contract.
 | Shell / userland | Native `sh` with pipelines, redirection, functions, job control and a line editor; coreutils-style tools; `edit` TUI; dash/BusyBox/bash/zsh through the Linux ABI | **Implemented** | `make test-shell`, `make test-shelljobs`, `make test-userland`, [SHELL.md](docs/SHELL.md) |
 | Live facts / LARP | `/bin/larp`: deterministic live `SYS_UNAME`/`SYS_INFO`/`SYS_MOUNTS`/`SYS_SESSION` report with `--json` and `fabricated_metrics: 0` | **Implemented** | `make test-larp`, [USERLAND.md](docs/USERLAND.md) |
 | System status | `/bin/status`: live identity, uptime, memory/storage pressure, network/DHCP, sessions/privilege, runnable/zombie tasks, busiest tasks and credential/session audit events; ANSI plus `--fetch`/`--short`/`--json`/`--check` | **Implemented** | `make test-status`, [USERLAND.md](docs/USERLAND.md) |
-| Terminal TUIs | `/bin/htop` live process/resource view and `/bin/flex` animated neon dashboard; real PTY input, `q` exit and termios restore | **Implemented / Bounded** | `make test-tui`, [USERLAND.md](docs/USERLAND.md) |
+| Terminal TUIs | `/bin/htop` live process/resource view and `/bin/flex` animated neon dashboard; real PTY input, `q` exit and termios restore; an opt-in OpenTUI Rust-binding flex proof (Linux ABI, external Zig archive) evaluated without replacing native flex | **Implemented / Bounded** | `make test-tui`, `make test-flex-opentui` (external archive), [USERLAND.md](docs/USERLAND.md) |
 | Packages / services | `.fpkg` v1 local packages, repository index, transactions and rollback; `svcd`/`svc`; native D-Bus broker + logind; display manager | **Bounded** | `make test-pkg`, `make test-pkg-repo`, `make test-dbus-full`, [PACKAGING.md](docs/PACKAGING.md) |
 | Toolchain | Native C/C++/Rust SDK; in-guest TinyCC; Clang/LLVM 18, GNU binutils, GCC 13.3.0 PIE front ends, Python 3.12, Node 18, rustc 1.100; musl + libc++ runtime | **Implemented / Bounded** | `make test-sdk-full`, `make test-toolchain`, [TOOLCHAIN.md](docs/TOOLCHAIN.md) |
 | Security | DAC + ACLs, capabilities, Argon2id shadow, PAM ABI, seccomp, W^X, SMEP/SMAP, ABI gates, Linux ASLR M1 | **Bounded** | `make test-security`, `make test-auth`, [SECURITY.md](docs/SECURITY.md) |
@@ -564,6 +564,10 @@ if the kernel and userspace disagree about the release.
   portals or Xwayland inside the session.
 - Audio capture is the post-mixer HDA sink monitor, not a microphone/ADC;
   there is no hardware capture, HDMI/DP, USB or Bluetooth audio.
+- OpenTUI's TypeScript/React path needs Bun 1.3.14+ or Node.js 26.4+ with
+  FFI; neither runtime exists here. The opt-in Rust-binding `flex-opentui`
+  is Linux-ABI and needs an external Zig-built archive; native `/bin/flex`
+  remains the default.
 - Firefox has not rendered YouTube; the external HTTPS proof uses
   example.com and Wikipedia.
 - The GNOME Shell 46 session is nested and partial; it is not a GNOME OS
