@@ -6550,7 +6550,10 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // MAP_FIXED, no old leaf to replace: the VMA registered above is the
         // whole operation.  Skip the per-4 KiB walk, which made a 64 GiB
         // PROT_NONE reservation 16.7M iterations with interrupts disabled.
-        let skip_leaf_walk = track_secret || (!fixed && (no_access || lazy_file || lazy_anon));
+        // A secret mapping is always lazy, but a fixed replacement still
+        // needs the loop below to drop the previous leaves.
+        let skip_leaf_walk = !fixed
+            && (track_secret || no_access || lazy_file || lazy_anon);
         while !skip_leaf_walk && va < end {
             // MAP_FIXED may replace an existing leaf (glibc remaps the range
             // it just reserved), so drop the old page instead of leaking it.
@@ -6562,6 +6565,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     release_user_page(old, old_flags.unwrap_or(0));
                     replaced = true;
                 }
+            }
+            if track_secret {
+                if replaced { vmm::flush_page(va); }
+                va += 4096;
+                continue;
             }
             if no_access || lazy_file || lazy_anon {
                 if replaced { vmm::flush_page(va); }
@@ -9580,6 +9588,8 @@ pub(crate) fn proc_emit_maps(
             core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
         } else if v.kind == VMA_MEMFD {
             "[memfd]"
+        } else if v.kind == VMA_SECRET {
+            "[secret]"
         } else if v.kind == VMA_ANON_SHARED {
             "[anon-shared]"
         } else {
@@ -9632,6 +9642,8 @@ pub(crate) fn proc_emit_smaps(
             core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
         } else if v.kind == VMA_MEMFD {
             "[memfd]"
+        } else if v.kind == VMA_SECRET {
+            "[secret]"
         } else if v.kind == VMA_ANON_SHARED {
             "[anon-shared]"
         } else if v.kind == VMA_URING {

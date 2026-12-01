@@ -51,7 +51,7 @@ pub const CREATE_RULESET_VERSION: u32 = 1;
 pub const RULE_PATH_BENEATH: u32 = 1;
 
 pub const CREATE_RULESET_ATTR_SIZE: usize = 8;
-pub const ADD_RULE_ATTR_SIZE: usize = 16;
+pub const ADD_RULE_ATTR_SIZE: usize = 12;
 
 const MAX_RULESETS: usize = 32;
 const MAX_RULES: usize = 64;
@@ -346,7 +346,7 @@ pub fn check_node(node: u32, access: u64) -> bool {
         if dom.is_null() {
             return true;
         }
-        let mut layers = 0u32;
+        let mut layers = 0usize;
         while !dom.is_null() && layers < MAX_LAYERS {
             layers += 1;
             let d = &*dom;
@@ -374,7 +374,7 @@ pub fn check_truncate(node: u32) -> bool {
         if dom.is_null() {
             return true;
         }
-        let mut layers = 0u32;
+        let mut layers = 0usize;
         while !dom.is_null() && layers < MAX_LAYERS {
             layers += 1;
             let d = &*dom;

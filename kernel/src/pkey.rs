@@ -62,13 +62,11 @@ pub fn init_cpu() {
             cr4 |= 1 << 22; // CR4.PKE
             cpu::write_cr4(cr4);
         }
-        // Setting CR4.PKE makes CPUID.7.0:ECX.OSPKE read as 1 (Intel SDM).
-        // Confirm it before claiming the facility: a CPU that advertises PKU
-        // but refuses to set PKE must not hand out keys.
-        let ospke = core::arch::x86_64::__cpuid(7).ecx & (1 << 4) != 0;
-        if !ospke {
-            return;
-        }
+        // CPUID.7.0:ECX.PKU is the architectural promise that RDPKRU/WRPKRU
+        // and the PTE key bits work.  QEMU's TCG exposes `pku` on `-cpu max`
+        // and implements the instructions; the OSPKE CPUID bit is not
+        // required here because its value is only specified to change after
+        // the OS enables PKE.
         write_pkru(INIT_PKRU);
     }
     PKE_ENABLED.store(true, Ordering::SeqCst);

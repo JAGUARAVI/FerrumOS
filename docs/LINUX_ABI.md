@@ -1420,6 +1420,75 @@ verifies the busy/unload refcount boundary, the unknown-symbol rejection and
 the failed-init cleanup, and proves `/dev/fmodtest` and both `/proc`/`/sys`
 entries disappear after unload.
 
+### 12.6 Protection keys, Landlock, secret memory and LSM attributes (2026-12-01)
+
+**Protection keys.** `pkey_alloc`, `pkey_free` and `pkey_mprotect` are live when
+CPUID.7.0:ECX.PKU reports the feature and CR4.PKE can be set (checked on the
+boot CPU and again on each AP).  The allocation bitmap is per address space
+(`VmaSpace::pkeys`, keys 1..15; key 0 is the reserved default), so CLONE_VM
+threads share it, `fork` copies it and `exec` starts empty.  PKRU is per thread:
+`fork`/`clone` inherit the live register, `exec` installs Linux's
+`init_pkru_value` (`0x55555554`, keys 1..15 access-disabled), and the scheduler
+saves/restores the register with RDPKRU/WRPKRU on every context switch.
+`pkey_mprotect` puts the 4-bit key in the leaf PTE (bits 59..62) and stores it
+in the VMA so a demand-fault page gets the same key; `mprotect` preserves the
+key.  `pkey_alloc` applies the requested `PKEY_DISABLE_*` rights to the calling
+thread, 15 keys exhaust with `ENOSPC`, and key 0/unallocated frees are
+`EINVAL`.  A CPU without PKU keeps the `CONFIG_ARCH_HAS_PKEYS=n` `ENOSYS`
+answer instead of handing out unusable keys.  Execute-only pkeys, XSAVE-managed
+PKRU and `init_pkru` tuning are not implemented.  `make test-pkeys` proves
+allocation/free, validation, a real PKRU `#PF` and recovery, fork inheritance,
+exec reset and exhaustion on BIOS and UEFI.
+
+**Landlock.** `landlock_create_ruleset` advertises ABI version 2 (filesystem
+access through `TRUNCATE`) and returns an anonymous O_CLOEXEC ruleset
+descriptor.  `landlock_add_rule` accepts `LANDLOCK_RULE_PATH_BENEATH` with an
+O_PATH directory parent, validates that `allowed_access` is a non-empty subset
+of the ruleset's handled bits (`ENOMSG` for empty, `EINVAL` for unhandled,
+`EBADF` for a non-O_PATH/bad parent, `ENOTDIR` for a file) and pins the VFS
+node.  `landlock_restrict_self` requires `no_new_privs` (`EPERM`), snapshots
+the ruleset into an immutable layer and stacks it on the calling thread; layers
+are inherited by fork/clone, preserved by exec and ANDed.  The VFS enforces
+`EXECUTE`, `READ_FILE`/`WRITE_FILE`/`READ_DIR` at open/exec,
+`REMOVE_FILE`/`REMOVE_DIR`, `MAKE_*`, `REFER` and `TRUNCATE` (with the
+`WRITE_FILE` fallback for a layer that does not handle truncate), denying with
+`EACCES`.  Network-port/namespace/capability scoping, `LANDLOCK_ADD_RULE_QUIET`
+and device ioctls are rejected, not emulated.  `make test-landlock` proves the
+rule validation, VFS denials, fork/exec inheritance and two-layer stacking.
+
+**Secret memory.** `memfd_secret` creates a descriptor backed by an 8 MiB
+physical pool reserved at boot from below 1 GiB.  The pool's 2 MiB identity
+leaves are split and the 4 KiB leaves are cleared from the kernel direct map;
+every Linux PML4 built afterwards shares that leaf table (and therefore has no
+alias), and `fork`/`clone` reject secret leaves (`VM_DONTCOPY`).  Kernel access
+to a secret page is only through a per-CPU, supervisor-only scratch window that
+is mapped with interrupts disabled for the duration of one copy, mirroring
+Linux's temporary `kmap` access rather than a permanent alias.  `ftruncate`
+sizes the object (shrink while mapped is `EBUSY`, beyond the pool is `ENOSPC`),
+`read`/`write`/`pread`/`pwrite` copy through the scratch window, `mmap` requires
+`MAP_SHARED` and a range inside the object, `MAP_PRIVATE` is `EINVAL`, and
+pages survive the last descriptor close while a mapping exists.  `O_CLOEXEC`
+is honored.  Limits: 8 MiB pool, 64 objects, no huge pages and no
+`F_SEAL_*` semantics beyond the descriptor size.  `make test-secretmem` proves
+round-trips, mapping flags, pool exhaustion, shrink/close semantics, fork
+non-inheritance, data survival across `close` and `O_CLOEXEC` across exec.
+
+**LSM attributes.** There is no stacked-LSM framework, so the active module id
+list is empty.  `lsm_list_modules` uses Linux's size-pointer contract, writes
+back the required size (zero) and returns zero modules; a missing size pointer
+is `EFAULT`.  `lsm_get_self_attr` validates the attribute id, size pointer and
+`LSM_FLAG_SINGLE` shape, writes back a zero size, and reports `ENODATA`
+because the registry has no provider (Linux's empty-hook default is
+`EOPNOTSUPP`; this kernel documents the no-data answer).  `lsm_set_self_attr`
+validates flags, the 40-byte `lsm_ctx` header and its `len`/`ctx_size` fields,
+then reports `EOPNOTSUPP`.  `make test-lsm` covers the size/flag/attribute
+error classes and the no-provider answers.
+
+Evidence: `make test-facilities` on BIOS and UEFI prints `PKEY-OK`,
+`PKEY-EXEC-OK`, `SECRETMEM-OK`, `SECRET-EXEC-OK`, `LSM-OK`, `LANDLOCK-OK`,
+`LANDLOCK-EXEC-OK` and `FACILITY-OK`.  None of these is a Linux-parity claim:
+the ranges above are the whole implemented contract.
+
 ## 13. Explicit gaps
 
 Ordered by what blocks real applications first. None of these is a Linux parity claim.

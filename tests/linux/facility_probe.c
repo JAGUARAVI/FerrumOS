@@ -82,8 +82,7 @@ struct landlock_ruleset_attr {
 struct landlock_path_beneath_attr {
     uint64_t allowed_access;
     int32_t parent_fd;
-    uint32_t pad;
-};
+} __attribute__((packed));
 
 struct lsm_ctx {
     uint64_t id;
@@ -413,9 +412,8 @@ static int secret_test(const char *self) {
     /* fork must not inherit the mapping. */
     pid_t pid = fork();
     if (pid == 0) {
-        unsigned char vec = 0;
         errno = 0;
-        if (mincore(p, 4096, &vec) != -1) _exit(20);
+        if (mprotect(p, 4096, PROT_READ) != -1) _exit(20);
         if (errno != ENOMEM) _exit(21);
         _exit(0);
     }
@@ -563,7 +561,6 @@ static int ll_add(int ruleset, int parent, uint64_t allowed, int type) {
     struct landlock_path_beneath_attr attr;
     attr.allowed_access = allowed;
     attr.parent_fd = parent;
-    attr.pad = 0;
     return (int)syscall(SYS_landlock_add_rule, ruleset, type, &attr, 0);
 }
 

@@ -98,6 +98,18 @@ pub fn init() {
     let mut pa = aligned;
     while pa < aligned + pool_bytes {
         if !unsafe { vmm::clear_identity_4k(pa) } {
+            // Put every cleared leaf back before the pages return to the PMM;
+            // otherwise a recycled page would have no direct-map alias.
+            let mut back = aligned;
+            while back < pa {
+                unsafe {
+                    vmm::set_identity_4k(
+                        back,
+                        vmm::PRESENT | vmm::WRITE | vmm::GLOBAL | vmm::NX,
+                    );
+                }
+                back += PAGE;
+            }
             pmm::free_pages(aligned, POOL_MAX_PAGES);
             SCRATCH_READY.store(false, Ordering::SeqCst);
             crate::kprintln!("secretmem: direct-map removal failed at {:#x}; facility off", pa);
@@ -329,11 +341,29 @@ pub fn put_map(id: u16, pages: u32) {
     if pages == 0 {
         return;
     }
-    release(id, pages);
-    let _g = OBJECT_LOCK.lock();
-    if let Some(Some(o)) = unsafe { OBJECTS.get_mut(id as usize) } {
-        if o.used {
-            o.maps = o.maps.saturating_sub(pages);
+    let mut freed: Vec<u64> = Vec::new();
+    let mut clear = false;
+    {
+        let _g = OBJECT_LOCK.lock();
+        if let Some(slot) = unsafe { OBJECTS.get_mut(id as usize) } {
+            if let Some(o) = slot {
+                if o.used {
+                    o.maps = o.maps.saturating_sub(pages);
+                    o.refs = o.refs.saturating_sub(pages);
+                    if o.refs == 0 {
+                        freed = core::mem::take(&mut o.pages);
+                        clear = true;
+                    }
+                }
+            }
+            if clear {
+                *slot = None;
+            }
+        }
+    }
+    for pa in freed {
+        if pa != 0 {
+            pool_free(pa);
         }
     }
 }
