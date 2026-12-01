@@ -206,7 +206,7 @@ struct NativeVdso {
     u64 magic_version;        /* 0x0000_0003_4653_5246 ("FRSF", v3) */
     u32 pid, ppid, uid, gid;
     u64 uptime_ms;            /* monotonic ms (TSC after calibration) */
-    u64 ticks;                /* PIT ticks, HZ = 1000 */
+    u64 ticks;                /* monotonic ms alias, HZ = 1000 (TSC-calibrated) */
     u64 tsc_hz;
     u64 tsc_at_update;
     u64 mono_ns_at_update;

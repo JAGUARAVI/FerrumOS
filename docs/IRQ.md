@@ -69,8 +69,11 @@ pit::on_irq:
   smp::print_stats() every two seconds when more than one CPU is online
 ```
 
-There is no HPET driver. `CLOCK_MONOTONIC` is the PIT tick count; wall-clock
-time comes from the CMOS RTC and is adjusted by the PIT.
+There is no HPET driver. `CLOCK_MONOTONIC` is the TSC calibrated against the
+PIT, with the delivered IRQ0 count as the pre-calibration base; wall-clock
+time comes from the CMOS RTC and is adjusted by the PIT.  PIT deadlines and
+the Linux monotonic clock deliberately share this one time base, so a relative
+timeout cannot expire early when TCG drops 8254 edges.
 
 Evidence: `kernel/src/pic.rs`, `kernel/src/pit.rs`, `kernel/src/idt.rs`
 (`irq`, `run_legacy_handler`), `kernel/src/main.rs`.

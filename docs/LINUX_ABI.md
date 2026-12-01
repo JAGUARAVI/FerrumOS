@@ -68,8 +68,8 @@ Conventions:
 * There is no KPTI. SMEP and SMAP are enabled when the CPU supports them, and NX is applied by
   the page-table builder. Kernel text/rodata/data pages are never marked user-accessible.
 * Blocking waits are bounded: ordinary I/O blocks for up to 60 s, and `poll`/`epoll`/`wait` for
-  up to 600,000 PIT ticks (10 minutes). A wait that hits the bound returns `EINTR`/`EAGAIN`, not
-  an indefinite sleep.
+  up to 600,000 ms on the monotonic clock (10 minutes). A wait that hits the bound returns
+  `EINTR`/`EAGAIN`, not an indefinite sleep.
 
 Evidence: `kernel/src/linux.rs:268-430`, `kernel/src/entry.s`,
 `kernel/src/syscall.rs:377`, `tests/security/security_test.py`, `tests/linux/abi_test.py`
