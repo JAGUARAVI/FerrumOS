@@ -52,7 +52,7 @@ fetch "$BASE/libx/libxcb" \
 fetch "$BASE/x/x11-xkb-utils" \
     "x11-xkb-utils_7.7+8build2_amd64.deb" \
     "69df4191e165f8b89d067f6234fcce89a4923d27d1e66dd92e6d63d6da93cdb0"
-fetch "$BASE/x/xkb-data" \
+fetch "$BASE/x/xkeyboard-config" \
     "xkb-data_2.41-2ubuntu1.1_all.deb" \
     "e99f2a0b4c56cdf35dec489e56b6a8418826cab8ce6306ec6d0bd98e2cd0014a"
 fetch "$BASE/d/dash" \
