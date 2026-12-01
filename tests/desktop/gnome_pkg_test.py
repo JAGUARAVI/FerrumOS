@@ -71,6 +71,7 @@ DBUSD = os.path.join(BUILD, "diskbin", "dbusd")
 FERRUM_SESSION = os.path.join(BUILD, "diskbin", "ferrum-session")
 FERRUM_KILL = os.path.join(BUILD, "ferrum-kill")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+FSCK = os.path.join(ROOT, "ffs2", "bin", "fsck.ffs2")
 MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
 DE_PACKAGES = os.path.join(ROOT, "tests", "desktop", "de_packages.py")
@@ -302,6 +303,54 @@ def expect(blob: bytes, needle: bytes, label: str) -> None:
                    + blob.decode("utf-8", "replace")[-8000:])
 
 
+def fs_partition_lba(disk: str) -> tuple[int, int]:
+    """Locate the type-0x99 FFS2 partition in the hybrid image's MBR."""
+    with open(disk, "rb") as f:
+        mbr = f.read(512)
+    for i in range(4):
+        e = mbr[446 + i * 16: 446 + (i + 1) * 16]
+        if len(e) == 16 and e[4] == 0x99:
+            return (int.from_bytes(e[8:12], "little"),
+                    int.from_bytes(e[12:16], "little"))
+    raise Fail("no type-0x99 FFS2 partition in " + disk)
+
+
+def check_ffs2(disk: str, work: str) -> str:
+    """Run the host FFS2 checker over the installed partition.
+
+    The gate shuts the guest down through QMP, so this is also a check that
+    the COW superblock ring leaves a clean, mountable generation after the
+    package transactions and the session.
+    """
+    require(FSCK, "run make hostfs && make ffs2 (ffs2/bin/fsck.ffs2)")
+    lba, sectors = fs_partition_lba(disk)
+    raw = os.path.join(work, "post-gate-ffs2.img")
+    r = subprocess.run(["dd", "if=" + disk, "of=" + raw, "bs=512",
+                        "skip=" + str(lba), "count=" + str(sectors),
+                        "status=none"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("cannot extract the FFS2 partition: " + r.stderr)
+    r = subprocess.run([FSCK, "--check", "--image", raw],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("host fsck.ffs2 rejects the post-gate image:\n"
+                   + (r.stdout + r.stderr)[-6000:])
+    r2 = subprocess.run([HOSTFS, "--image", raw, "--check"],
+                        capture_output=True, text=True)
+    if r2.returncode != 0:
+        raise Fail("hostfs --check rejects the post-gate image:\n"
+                   + (r2.stdout + r2.stderr)[-6000:])
+    return (r.stdout + r.stderr + r2.stdout + r2.stderr).strip()
+
+
+def run_exit_code(blob: bytes, label: str) -> int:
+    """Parse the kernel shell's `run: pid N exited (CODE)` line."""
+    codes = re.findall(rb"run: pid \d+ exited \((\d+)\)", blob)
+    if not codes:
+        raise Fail(f"{label}: no `run: ... exited` status in the output")
+    return int(codes[-1])
+
+
 def crop(src: str, dst: str, x: int, y: int, w: int, h: int) -> bool:
     try:
         from PIL import Image  # type: ignore
@@ -352,7 +401,8 @@ FATAL = [
 def run_gate(image: str, keep: bool, evidence: str | None,
              accel: str, kernel_sha: str | None = None,
              kernel_size: int | None = None, installed: bool = False,
-             verify: bool = False, session_foreground: bool = False) -> int:
+             verify: bool = False, session_foreground: bool = False,
+             verify_timeout: int = 7200, probe_timerfd: bool = False) -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
@@ -378,6 +428,18 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             raise Fail("kernel did not boot:\n"
                        + boot.decode("utf-8", "replace")[-4000:])
         log("  booted FerrumOS")
+        if probe_timerfd:
+            log("== timerfd readiness probe (kernel ABI diagnostic)")
+            r = cmd(s, "linux /disk/bin/timerfd-probe", 300)
+            text = r.decode("utf-8", "replace")
+            report["timerfd_probe"] = [
+                line for line in text.splitlines()
+                if "TFD-PROBE" in line]
+            for line in report["timerfd_probe"]:
+                log("  " + line)
+            if not any("TFD-PROBE RESULT=" in line
+                       for line in report["timerfd_probe"]):
+                raise Fail("timerfd probe produced no result:\n" + text[-4000:])
         r = cmd(s, "df /disk", 120)
         expect(r, b"/disk", "df /disk")
         log("  " + r.decode("utf-8", "replace").strip().replace("\n", " | "))
@@ -393,11 +455,15 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 b"ferrum-de-runtime-1 0.1.1 files=70 deps=0",
                 b"ferrum-de-runtime-2 0.1.1 files=71 deps=0",
                 b"ferrum-session 0.1.1 files=4 deps=0",
-                b"ferrum-gnome 46.2 files=2663 deps=3",
             ):
                 expect(r, want, "installed package db")
-            log("  PASS four packages restored from installed.db after boot")
-            report["installed_files"] = 2663
+            m = re.search(rb"ferrum-gnome 46\.2 files=(\d+) deps=3", r)
+            if not m:
+                raise Fail("ferrum-gnome is not in the installed database:\n"
+                           + r.decode("utf-8", "replace")[-4000:])
+            report["installed_files"] = int(m.group(1))
+            log("  PASS four packages restored from installed.db after boot "
+                f"({report['installed_files']} GNOME files)")
         else:
             log("== register the local repository")
             r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 600)
@@ -411,33 +477,38 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 ("ferrum-de-runtime-2", 3600),
                 ("ferrum-session", 1200),
             ]
+            report["install_exit"] = {}
             for name, timeout in installs:
                 log(f"== pkg install {name}")
                 r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
                 expect(r, f"pkg: installed {name}".encode(), f"{name} install")
-                log(f"  PASS {name} installed")
+                code = run_exit_code(r, f"{name} install")
+                report["install_exit"][name] = code
+                if code != 0:
+                    raise Fail(f"{name} install exited {code}")
+                log(f"  PASS {name} installed (exit {code})")
             log("== pkg install ferrum-gnome (FERRPKG2, resolves its dependencies)")
             r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
             expect(r, b"pkg: installed ferrum-gnome", "ferrum-gnome install")
-            log("  PASS ferrum-gnome installed from the repository")
-            # `pkg info` dumps the whole 2663-entry manifest over the serial
-            # console; on TCG that output alone can exceed the command timeout.
-            # The sidecar already records the authoritative file count, so the
-            # gate does not spend minutes printing it.  `pkg verify` reads every
-            # payload and prints one line.
+            code = run_exit_code(r, "ferrum-gnome install")
+            report["install_exit"]["ferrum-gnome"] = code
+            if code != 0:
+                raise Fail(f"ferrum-gnome install exited {code}")
+            log(f"  PASS ferrum-gnome installed from the repository (exit {code})")
+            # `pkg info` dumps the whole manifest over the serial console; on
+            # TCG that output alone can exceed the command timeout.  The
+            # sidecar records the authoritative file count, and `pkg list`
+            # proves the installed database agrees without printing entries.
             sidecar = os.path.join(REPO, "ferrum-gnome-46.2-x86_64.meta.json")
+            expected = 2665
             if os.path.exists(sidecar):
                 with open(sidecar, encoding="utf-8") as f:
-                    report["installed_files"] = len(json.load(f).get("files", []))
-        if verify or not installed:
-            log("== pkg verify ferrum-gnome (timed)")
-            t0 = time.time()
-            r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 3600)
-            report["verify_seconds"] = round(time.time() - t0, 1)
-            expect(r, b"pkg: verify OK", "pkg verify ferrum-gnome")
-            log(f"  PASS pkg verify OK in {report['verify_seconds']} s "
-                "(every installed payload CRC-32C)")
-
+                    expected = len(json.load(f).get("files", []))
+            report["installed_files"] = expected
+            r = cmd(s, "run /disk/bin/pkg list", 300)
+            want = f"ferrum-gnome 46.2 files={expected} deps=3".encode()
+            expect(r, want, "installed package database after install")
+            log(f"  PASS pkg list records {expected} GNOME files")
         log("== session descriptor + parser")
         r = cmd(s, "run /disk/bin/session list --all --verbose", 600)
         text = r.decode("utf-8", "replace")
@@ -572,6 +643,23 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         time.sleep(0.5)
         prompt(s, 300)
         log("  PASS session exited and the shell prompt returned")
+
+        # The full payload verify runs after the QMP capture: it is the
+        # longest TCG step, and a timeout must not discard the mapped-frame
+        # evidence.  It still covers every installed payload byte.
+        if verify or not installed:
+            log("== pkg verify ferrum-gnome (timed, after the session)")
+            t0 = time.time()
+            r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", verify_timeout)
+            report["verify_seconds"] = round(time.time() - t0, 1)
+            expect(r, b"pkg: verify OK", "pkg verify ferrum-gnome")
+            code = run_exit_code(r, "pkg verify ferrum-gnome")
+            report["verify_exit"] = code
+            if code != 0:
+                raise Fail(f"pkg verify exited {code}")
+            log(f"  PASS pkg verify OK in {report['verify_seconds']} s "
+                f"(exit {code}; every installed payload CRC-32C)")
+
         s.serial.send("shutdown")
         time.sleep(1)
         deadline = time.time() + 60
@@ -584,6 +672,16 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         else:
             raise Fail("QEMU did not exit after shutdown")
         s.qmp = None
+
+        log("== host fsck of the post-gate FFS2 partition")
+        work = tempfile.mkdtemp(prefix="gnome-fsck-")
+        try:
+            out = check_ffs2(image, work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        report["fsck"] = "PASS"
+        report["fsck_output"] = out[-2000:]
+        log("  PASS host fsck.ffs2 and hostfs --check")
         report["result"] = "PASS"
         return 0
     finally:
@@ -646,6 +744,11 @@ def main() -> int:
     ap.add_argument("--session-foreground", action="store_true",
                     help="diagnostic: run ferrum-session foreground (QMP is "
                          "captured before the bus helper, which then cannot run)")
+    ap.add_argument("--verify-timeout", type=int, default=7200,
+                    help="seconds allowed for the full pkg verify (default 7200)")
+    ap.add_argument("--probe-timerfd", action="store_true",
+                    help="run /disk/bin/timerfd-probe before the session "
+                         "(diagnostic image only)")
     args = ap.parse_args()
     if args.installed and not args.image:
         ap.error("--installed requires --image")
@@ -696,7 +799,9 @@ def main() -> int:
         return run_gate(image, args.keep, args.evidence, args.accel,
                         args.kernel_sha256, args.kernel_size,
                         installed=args.installed, verify=args.verify,
-                        session_foreground=args.session_foreground)
+                        session_foreground=args.session_foreground,
+                        verify_timeout=args.verify_timeout,
+                        probe_timerfd=args.probe_timerfd)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1

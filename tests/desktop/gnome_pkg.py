@@ -246,13 +246,16 @@ def build_files(runtime_sha: dict[str, str]) -> dict[str, tuple[str, int]]:
     # file:///usr/share/backgrounds/gnome/adwaita-l.jpg.  The curated
     # GNOME/Mesa closure does not collect /usr/share/backgrounds, so the shell
     # otherwise paints its flat startup colour and the wallpaper cannot be
-    # part of the session.  Stage the Ubuntu fallback wallpaper under the
-    # schema's default names; this is image data, not a renderer claim.
-    wallpaper = "/usr/share/backgrounds/warty-final-ubuntu.png"
-    if os.path.exists(wallpaper):
-        for guest in ("/usr/share/backgrounds/gnome/adwaita-l.jpg",
-                      "/usr/share/backgrounds/gnome/adwaita-d.jpg"):
-            picked.setdefault(guest, (wallpaper, 0o644))
+    # part of the session.  Stage a 1280x800 JPEG (a centre crop of Ubuntu's
+    # fallback wallpaper) under the schema's default names; this is image
+    # data, not a renderer claim.  The 3840x2160 PNG source made GdkPixbuf
+    # decode 8.3 MP on the shell's main thread under TCG and stalled startup.
+    wallpaper = os.path.join(ROOT, "system/wallpapers/ferrum-gnome-wallpaper.jpg")
+    if not os.path.exists(wallpaper):
+        raise SystemExit(f"missing wallpaper asset: {wallpaper}")
+    for guest in ("/usr/share/backgrounds/gnome/adwaita-l.jpg",
+                  "/usr/share/backgrounds/gnome/adwaita-d.jpg"):
+        picked.setdefault(guest, (wallpaper, 0o644))
     print(f"gnome-pkg: {len(files)} staged -> {len(picked)} package files "
           f"({dropped_runtime} provided by ferrum-de-runtime-*)")
     return picked
