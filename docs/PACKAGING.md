@@ -38,7 +38,7 @@ uncompressed and installs only local files.
 | Entries | at most 128; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
 | Paths | relative, 1..200 bytes, components 1..63 bytes, `[A-Za-z0-9._+/-]`, no empty/`.`/`..` component; anything at or below `var/lib/pkg` is reserved |
 | Modes | `0..0777`; `0` means the installer does **not** call `chmod`; no uid/gid, setuid/setgid/sticky bit, xattr or ACL |
-| Sizes | 8 MiB per entry, 32 MiB total payload, 40 MiB package file; no compression |
+| Sizes | 192 MiB per entry, 2 GiB total payload, 2 GiB + 64 MiB package file; no compression |
 | Integrity | per-entry CRC-32C; no package-level digest and no SHA-256 on the wire |
 | Trailer | exact `ENDP`, then exact end-of-file; trailing bytes are rejected |
 | Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 64 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
@@ -61,7 +61,8 @@ These are the missing features this alpha does not pretend to have:
 5. version constraints exist only in the v3 index/sidecar relation objects; the v1 payload still carries names only;
 6. no install/remove scripts or hooks, and no service/user creation;
 7. no payload compression and no delta packages;
-8. no files larger than 8 MiB, no payloads over 32 MiB and no package over 40 MiB;
+8. no files larger than 192 MiB, no payloads over 2 GiB and no package over
+   2 GiB + 64 MiB;
 9. no uid/gid, setuid/setgid preservation, xattrs, ACLs, file capabilities, hard links, symlinks or device nodes;
 10. no multi-version installation: one installed.db record and one manifest exist per package name;
 11. the transaction lock is a single O_EXCL file with a ten-minute/PID-liveness stale check; there is no resume or lock queue;
@@ -94,9 +95,9 @@ per-package sidecar remains a host artifact.  This is deliberate:
 * the v1 parser already has a tested transaction and rollback path;
 * inventing a `FERRPKG2` binary without a guest parser and test gate would be
   an unverified claim;
-* the 40 MiB package cap and 8 MiB entry cap make a Firefox-sized binary
-  package impossible under v1 anyway, so v2 must eventually be a new format,
-  not a cosmetic header change.
+* the v1 entry and payload caps are sized for compiler/linker payloads, not
+  for an entire desktop image; compression and signatures still need a new
+  format, not a cosmetic header change.
 
 A future `FERRPKG2` may embed the same fields in the payload and support
 compression, large files and detached signatures.  That format is **Design
@@ -386,7 +387,8 @@ install lands in volatile memfs and is not a supported base-update path.  Base
 | Native Wayland compositor, `ferrum-desktop`, native client, D-Bus suite | `build/diskbin/`, injected by tests | **Optional**; proposed `ferrum-wayland`, `ferrum-desktop`, future `ferrum-dbus` |
 | Firefox 160.0.1 bundle, host-library closure, NSS profile, compositor/launcher, XKB/MIME/gconv data | 2 GiB disposable test image | **Test image only**; not a package. about:blank runs content sandbox level 3 (seccomp-bpf/broker; live `Seccomp: 2`/`NoNewPrivs: 1`); local-page stage is an explicit single-process render fallback |
 | Linux-ABI compositor sessions: Sway 1.9/wlroots, Hyprland 0.42/Aquamarine + Mesa softpipe, GTK3 session client, `.desktop` descriptors | `tests/desktop/de_packages.py --hyprland` local repo; guest installs for the DE gates | **Optional**; `ferrum-session`, `ferrum-de-runtime-*`, `ferrum-gtk-session`, `ferrum-sway`, `ferrum-hyprland`, `ferrum-hyprland-runtime-*` |
-| Mesa softpipe `libgallium`/drivers | `build/mesa-host`, staged into the DE test image | **Test image only**; v1 caps one entry at 8 MiB and a payload at 32 MiB, and libgallium is 42 MiB. No `.fpkg` install claim for Mesa |
+| Mesa softpipe `libgallium`/drivers | `build/mesa-host`, staged into the DE test image | **Test image only**; v1 caps one entry at 192 MiB; libgallium is 42 MiB but the DE test image
+  also carries the full Mesa tree, which is not packaged here. No `.fpkg` install claim for Mesa |
 | GTK3/GTK4 and Blitz reference renderers | test harness / injected image | **Test only**; not base, not shipped as alpha packages |
 | QuickJS/Boa Linux-ABI tests | test harness | **Test only**; native Boa `/bin/js` is base |
 | Editor / basic file tools | **Base** | `/bin/edit` (nano-compatible TUI) plus `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `find`, `which` and `less`; `make test-userland` drives them through real PTYs on BIOS+UEFI |
@@ -739,8 +741,8 @@ limit sees.
 * the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
-* known limits: installed.db is bounded at 128 packages / 2 MiB, 8 MiB /
-  32 MiB / 40 MiB package limits, local-directory repositories only (no
+* known limits: installed.db is bounded at 128 packages / 2 MiB, 192 MiB /
+  2 GiB / (2 GiB + 64 MiB) package limits, local-directory repositories only (no
   HTTPS/signatures), no settings daemon, no installer or recovery
   environment. The editor and Settings GUI are present; the final
   notes must state physical-hardware status (software 802.1Q is present;

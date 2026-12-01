@@ -426,7 +426,7 @@ class Fixtures:
         self.files["duplicate"] = dup.build()
         over = fpkg.Package(
             name="oversized", version="1.0.0",
-            files=[fpkg.File("big.bin", b"x", claimed_size=9 * 1024 * 1024)],
+            files=[fpkg.File("big.bin", b"x", claimed_size=193 * 1024 * 1024)],
         )
         self.files["oversized"] = over.build()
         dbpath = fpkg.Package(

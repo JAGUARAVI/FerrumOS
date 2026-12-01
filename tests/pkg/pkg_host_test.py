@@ -408,23 +408,23 @@ def test_builder_rejects(report: Report):
         root = os.path.join(work, "big-root")
         os.makedirs(os.path.join(root, "big"), exist_ok=True)
         with open(os.path.join(root, "big", "one.bin"), "wb") as f:
-            f.truncate(8 * 1024 * 1024 + 1)
+            f.truncate(192 * 1024 * 1024 + 1)
         manifest = os.path.join(work, "big.json")
         write_manifest(manifest, base_meta(name="big"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "big.fpkg")], expect=1)
-        report.contains(text, "per-entry limit", "reject 8 MiB + 1 entry")
+        report.contains(text, "per-entry limit", "reject 192 MiB + 1 entry")
 
         root = os.path.join(work, "total-root")
         os.makedirs(os.path.join(root, "big"), exist_ok=True)
-        for i in range(5):
+        for i in range(12):
             with open(os.path.join(root, "big", f"f{i}.bin"), "wb") as f:
-                f.truncate(7 * 1024 * 1024)
+                f.truncate(180 * 1024 * 1024)
         manifest = os.path.join(work, "total.json")
         write_manifest(manifest, base_meta(name="bigtotal"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "total.fpkg")], expect=1)
-        report.contains(text, "total limit", "reject 32 MiB total")
+        report.contains(text, "total limit", "reject 2 GiB total")
 
         root = os.path.join(work, "many-root")
         for i in range(129):

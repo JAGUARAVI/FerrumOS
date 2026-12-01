@@ -297,10 +297,10 @@ def parse_package(raw: bytes) -> dict:
         if mode > 0o777:
             raise ValueError("mode has non-permission bits")
         size = u64read()
-        if size > 8 * 1024 * 1024:
+        if size > 192 * 1024 * 1024:
             raise ValueError("entry size exceeds limit")
         total += size
-        if total > 32 * 1024 * 1024:
+        if total > 2 * 1024 * 1024 * 1024:
             raise ValueError("total package payload exceeds limit")
         crc = u32read()
         data = take(size)

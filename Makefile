@@ -165,8 +165,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
-        toolchain-image test-toolchain toolchain-pkg \
+        sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
+        toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
@@ -586,6 +586,14 @@ sdk: $(SDK_SRCS)
 	@echo "== build native SDK sysroot"
 	@set -eu; $(SDK_DIR)/install.sh
 
+# The Rust SDK needs core/alloc for the custom x86_64-ferrum target.  The
+# driver builds them once with cargo -Z build-std and caches the sysroot;
+# the toolchain image stages those rlibs so the guest rustc needs no cargo.
+sdk-rust: sdk
+	@echo "== native Rust SDK (x86_64-ferrum core/alloc + ferrum crate)"
+	@set -eu; tools/ferrum-sdk/ferrum-rustc tools/ferrum-sdk/samples/rust.rs \
+	    -o $(BUILD)/sdk-rust
+
 test-sdk: sdk
 	@echo "== native SDK host gate (ELF/ABI, syscall table, no Linux surface)"
 	@set -eu; python3 tests/sdk/sdk_test.py --no-install
@@ -645,7 +653,7 @@ gcc-pie:
 	@echo "== host-PIE GCC 13.3.0 (cc1/cc1plus ET_DYN)"
 	@set -eu; tools/toolchain/build_gcc.sh
 
-toolchain-image: $(HOSTFS_BIN) sdk-musl gcc-pie
+toolchain-image: $(HOSTFS_BIN) sdk-musl sdk-rust gcc-pie
 	@echo "== in-guest toolchain volumes (GCC, Clang/LLVM, Python, Node, Rust)"
 	@set -eu; python3 $(TOOLCHAIN_BUILDER) --out $(TOOLCHAIN_IMAGE) \
 	    --fs-out $(TOOLCHAIN_FS_IMAGE)
@@ -654,9 +662,17 @@ test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-p
 	@echo "== full in-guest toolchain gate (BIOS, QEMU TCG/KVM)"
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
-toolchain-pkg: $(HOSTFS_BIN)
-	@echo "== .fpkg wrapper/manifest package for the toolchain"
+toolchain-pkg: $(HOSTFS_BIN) toolchain-image
+	@echo "== self-contained .fpkg layers for the in-guest toolchain"
 	@set -eu; python3 tools/toolchain/make_pkg.py
+
+# Boot an empty FFS2 volume, install the package set through the guest
+# `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the
+# installed paths.  No host compiler, libc or toolchain path is used at run
+# time.  The main gate also covers UEFI; this one proves the packaged path.
+test-toolchain-pkg: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) toolchain-pkg
+	@echo "== install the toolchain packages into an empty FFS2 (BIOS)"
+	@set -eu; python3 tests/toolchain/pkg_install_test.py
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -2080,6 +2096,7 @@ help:
 	@echo "  make test-sdk      host SDK gate: ELF/ABI, syscall table, no Linux surface"
 	@echo "  make test-sdk-guest run SDK samples on BIOS + UEFI (native syscalls)"
 	@echo "  make sdk-musl      full ISO C/POSIX + libc++ runtime (musl port)"
+	@echo "  make sdk-rust      native Rust target core/alloc + ferrum crate"
 	@echo "  make sdk-tcc       build the in-guest C compiler (TinyCC)"
 	@echo "  make test-sdk-cc   compile and run C programs inside FerrumOS (BIOS+UEFI)"
 	@echo "  make test-sdk-full-runtime musl ISO C/POSIX + libc++ + pthreads in the guest"
@@ -2088,7 +2105,8 @@ help:
 	@echo "  make gcc-pie         build host-PIE GCC 13.3.0 (ET_DYN cc1/cc1plus)"
 	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
-	@echo "  make toolchain-pkg   build the v1 .fpkg driver and metadata layers"
+	@echo "  make toolchain-pkg   build the self-contained .fpkg layers"
+	@echo "  make test-toolchain-pkg install them into an empty FFS2 and compile"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

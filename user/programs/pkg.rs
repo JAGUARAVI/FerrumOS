@@ -30,9 +30,9 @@ const MAX_PATH: usize = 200;
 /// and `docs/PACKAGING.md` say 63), deliberately narrower than the VFS/FFS2
 /// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
-const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
+const MAX_ENTRY_SIZE: u64 = 192 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = MAX_TOTAL_SIZE + 64 * 1024 * 1024;
 const MANIFEST_MAX: usize = 64 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
@@ -628,8 +628,34 @@ impl Pkg {
 }
 
 // ---------------------------------------------------------------------------
-// CRC-32C (Castagnoli), bitwise and streaming
+// CRC-32C (Castagnoli), table-driven and streaming
 // ---------------------------------------------------------------------------
+
+/// Reflected Castagnoli table (polynomial 0x82F63B78).  The bitwise form cost
+/// eight branch/select steps per payload byte; a 192 MiB compiler entry is
+/// read twice per install, so the lookup table is what keeps a large local
+/// package practical in the guest.
+const fn crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ CRC32C_POLY
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static CRC32C_TABLE: [u32; 256] = crc32c_table();
 
 struct Crc32c {
     state: u32,
@@ -643,16 +669,7 @@ impl Crc32c {
     fn update(&mut self, data: &[u8]) {
         let mut c = self.state;
         for &b in data {
-            c ^= b as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ CRC32C_POLY
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
+            c = CRC32C_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
         }
         self.state = c;
     }
@@ -838,10 +855,10 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        // FFS2 commits one COW metadata transaction per write.  64 KiB
-        // staging chunks keep a 21 MiB runtime package at ~330 commits
-        // instead of ~5,200, and stay inside the 2 MiB user stack.
-        let mut buf = [0u8; 64 * 1024];
+        // FFS2 commits one COW metadata transaction per write.  256 KiB
+        // staging chunks keep a 135 MiB compiler package at ~540 commits
+        // instead of ~2,200, and stay inside the 2 MiB user stack.
+        let mut buf = [0u8; 256 * 1024];
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {
