@@ -10,7 +10,8 @@
 // SO_PASSCRED, SOCK_STREAM/SOCK_DGRAM/SOCK_SEQPACKET socketpairs, SCM_RIGHTS
 // fd passing, shutdown/EOF, PTY master/slave with termios and winsize ioctls,
 // pipe2/fcntl(O_NONBLOCK), and poll readiness/timeout, plus epoll
-// level/edge/one-shot state and blocking pipe wakeups.
+// level/edge/one-shot state, blocking pipe wakeups and a cross-thread eventfd
+// waker (the shape Gecko's AudioIPC event loop uses).
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -820,6 +822,57 @@ static void test_epoll(void) {
     close(b[0]);
 }
 
+// mio's Waker on Linux is an eventfd registered in epoll and written from a
+// different thread (Gecko's AudioIPC client does exactly this).  The pipe
+// wakeup above covers a different readiness source, so test the eventfd pair
+// explicitly: a write from the helper thread must wake a blocking epoll_wait.
+static void *eventfd_waker(void *arg) {
+    int efd = *(int *)arg;
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    uint64_t one = 1;
+    ssize_t n = write(efd, &one, sizeof one);
+    *(int *)arg = (n == (ssize_t)sizeof one) ? 1 : 0;
+    return NULL;
+}
+
+static void test_eventfd_epoll_thread(void) {
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    check(efd >= 0, "EVENTFD-THREAD-CREATE");
+    if (efd < 0)
+        return;
+    int ep = epoll_create1(0);
+    check(ep >= 0, "EVENTFD-THREAD-EPOLL");
+    if (ep < 0) {
+        close(efd);
+        return;
+    }
+    struct epoll_event ev, got;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.u64 = 7;
+    check(epoll_ctl(ep, EPOLL_CTL_ADD, efd, &ev) == 0,
+          "EVENTFD-THREAD-ADD");
+    int slot = efd;
+    pthread_t th;
+    if (pthread_create(&th, NULL, eventfd_waker, &slot) != 0) {
+        check(0, "EVENTFD-THREAD-SPAWN");
+        close(ep);
+        close(efd);
+        return;
+    }
+    int n = epoll_wait(ep, &got, 1, 1000);
+    pthread_join(th, NULL);
+    check(n == 1 && got.data.u64 == 7 && (got.events & EPOLLIN) &&
+              slot == 1,
+          "EVENTFD-THREAD-WAKE");
+    uint64_t v = 0;
+    check(read(efd, &v, sizeof v) == (ssize_t)sizeof v && v == 1,
+          "EVENTFD-THREAD-VALUE");
+    close(ep);
+    close(efd);
+}
+
 // poll(2) over more descriptors than one 64-entry copy batch.
 static void test_poll_batch(void) {
     enum { PAIRS = 40, FDS = PAIRS * 2 };
@@ -909,6 +962,7 @@ int main(void) {
     test_pty();
     test_poll();
     test_epoll();
+    test_eventfd_epoll_thread();
     test_poll_batch();
     printf("IPC-RESULT failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
