@@ -842,52 +842,10 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
             files[guest] = (patched_mutter, 0o755)
     print("gnome-stage: patched libmutter nested X11 frame result -> IDLE")
 
-    # The Clutter frame clock lives in the private libmutter-clutter DSO, not
-    # in libmutter-14.so.0.  FerrumOS's timerfd ABI has a Linux deviation:
-    # sys_timerfd_settime() only clears the expiration counter for
-    # TFD_TIMER_CANCEL_ON_SET, while Linux resets it on every re-arm (verified
-    # with a host timerfd probe and tests/desktop/timerfd_probe.c in the
-    # guest).  Clutter's frame clock disarms/rearms a timerfd and never
-    # read()s it, relying on timerfd_settime() to drop readiness.  On FerrumOS
-    # the first expired deadline therefore leaves POLLIN permanently set, and
-    # the frame-clock GSource is dispatched while its state is IDLE:
-    #   clutter-frame-clock.c:1146: clutter_frame_clock_dispatch:
-    #   code should not be reached
-    # Skip timerfd creation for this frame clock; the source still uses
-    # g_source_set_ready_time() and GLib's timeout path.  This is a package
-    # workaround for the kernel ABI gap, not a Mutter/Clutter fix.  The byte
-    # site is clutter_frame_clock_new() immediately before
-    # g_source_add_unix_fd():
-    #   call timerfd_create@plt -> mov $-1,%eax
-    CLUTTER_TIMERFD_OFF = 0x61020
-    CLUTTER_TIMERFD_OLD = b"\xe8\xab\x9f\xfc\xff"
-    CLUTTER_TIMERFD_NEW = b"\xb8\xff\xff\xff\xff"
-    clutter_guests = [g for g in files
-                      if g.rsplit("/", 1)[-1] in
-                      ("libmutter-clutter-14.so.0",
-                       "libmutter-clutter-14.so.0.0.0")]
-    if not clutter_guests:
-        raise Fail("staged closure has no libmutter-clutter-14.so.0 to patch")
-    clutter_src = files[clutter_guests[0]][0]
-    clutter_data = bytearray(open(clutter_src, "rb").read())
-    if (clutter_data[CLUTTER_TIMERFD_OFF:CLUTTER_TIMERFD_OFF + 5]
-            != CLUTTER_TIMERFD_OLD):
-        raise Fail("libmutter-clutter frame-clock timerfd patch site changed; "
-                   f"update the offset for {clutter_src}")
-    clutter_data[CLUTTER_TIMERFD_OFF:CLUTTER_TIMERFD_OFF + 5] = \
-        CLUTTER_TIMERFD_NEW
-    patched_clutter = os.path.join(
-        BUILD, "gnome-libmutter-clutter-14.so.0")
-    if (not os.path.exists(patched_clutter)
-            or open(patched_clutter, "rb").read() != clutter_data):
-        with open(patched_clutter, "wb") as f:
-            f.write(clutter_data)
-        os.chmod(patched_clutter, 0o755)
-    for guest in clutter_guests:
-        files[guest] = (patched_clutter, 0o755)
-    print("gnome-stage: disabled the Clutter frame-clock timerfd for the "
-          "FerrumOS timerfd_settime readiness")
-
+    # The kernel timerfd ABI now matches Linux on re-arm and disarm, so the
+    # Clutter frame clock keeps its own timerfd.  No Mutter/Clutter binary
+    # patch is applied; tests/desktop/timerfd_probe.c and the GNOME gate
+    # assert the real kernel semantics before the session starts.
     prov["host"] = {
         "gnome_shell": run(["gnome-shell", "--version"]).stdout.strip(),
         "mutter": run(["mutter", "--version"]).stdout.strip(),

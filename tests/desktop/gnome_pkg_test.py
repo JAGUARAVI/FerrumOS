@@ -70,6 +70,7 @@ SESSION_ELF = os.path.join(BUILD, "user", "session.elf")
 DBUSD = os.path.join(BUILD, "diskbin", "dbusd")
 FERRUM_SESSION = os.path.join(BUILD, "diskbin", "ferrum-session")
 FERRUM_KILL = os.path.join(BUILD, "ferrum-kill")
+TIMERFD_PROBE = os.path.join(BUILD, "timerfd-probe")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FSCK = os.path.join(ROOT, "ffs2", "bin", "fsck.ffs2")
 MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
@@ -163,6 +164,10 @@ def build_tools() -> None:
     if not os.path.exists(FERRUM_KILL):
         run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
              os.path.join(ROOT, "tests/desktop/ferrum_kill.c"), "-o", FERRUM_KILL])
+    if not os.path.exists(TIMERFD_PROBE):
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             os.path.join(ROOT, "tests/desktop/timerfd_probe.c"),
+             "-o", TIMERFD_PROBE])
     launcher = os.path.join(BUILD, "de-launch")
     if not os.path.exists(launcher):
         run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
@@ -211,7 +216,7 @@ def base_manifest(packages: str) -> str:
     h = hashlib.sha256()
     h.update(f"fs={FS_MB}\n".encode())
     for path in (KERNEL, STAGE1, STAGE2, PKG_ELF, DBUSD, FERRUM_SESSION,
-                 FERRUM_KILL):
+                 FERRUM_KILL, TIMERFD_PROBE):
         st = os.stat(path)
         h.update(f"{path}\t{st.st_size}\t{st.st_mtime_ns}\n".encode())
     fonts = os.path.join(ROOT, "system/fonts/fonts.conf")
@@ -239,6 +244,7 @@ def build_base_image(work: str, packages: str, force: bool) -> str:
          "--put", DBUSD, "/bin/dbusd",
          "--put", FERRUM_SESSION, "/bin/ferrum-session",
          "--put", FERRUM_KILL, "/bin/ferrum-kill",
+         "--put", TIMERFD_PROBE, "/bin/timerfd-probe",
          "--put", os.path.join(ROOT, "system/fonts/fonts.conf"),
          "/etc/fonts/fonts.conf"], quiet=True)
     pairs = []
