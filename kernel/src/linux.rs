@@ -6079,10 +6079,20 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         let prot = r.rdx as u32;
         const MAP_POPULATE: u64 = 0x8000;
+        /// Linux 4.17 `MAP_FIXED_NOREPLACE`: place the mapping at exactly
+        /// this address or fail with EEXIST.  Modern loaders and JIT engines
+        /// use it to probe a reservation without replacing a live mapping;
+        /// treating it as an address hint (the old behaviour) returned a
+        /// different address and made such callers lose track of their arena.
+        const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
         let flags = r.r10;
         let fd = r.r8 as i32;
         let off = r.r9;
-        let fixed = flags & 0x10 != 0;
+        if flags & 0x10 != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
+            return EINVAL as i64;
+        }
+        let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
+        let fixed = flags & 0x10 != 0 || no_replace;
         let anon = flags & 0x20 != 0 || fd < 0;
         let anon_shared = anon && flags & MAP_SHARED != 0;
         // A private anonymous reservation is metadata-only, so it may cover a
@@ -6226,6 +6236,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             return r;
         }
         let end = base + len;
+        if no_replace && vma_overlap((*t).pml4, base, end).is_some() {
+            // `MAP_FIXED_NOREPLACE` never replaces an existing VMA.  The
+            // caller expects EEXIST and will choose another address.
+            return EEXIST as i64;
+        }
         if fixed {
             if vma_any_sealed((*t).pml4, base, end) {
                 drop(keep_file);
