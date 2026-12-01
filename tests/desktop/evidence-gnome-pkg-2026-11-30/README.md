@@ -3,24 +3,31 @@
 Status: **partial**.  The package installs, the installed database survives
 reboot, the session descriptor is listed, and the real GNOME Shell starts.
 A foreground installed-image run maps an 800x600 GNOME window at (100,116)
-and captures a QMP frame with the top bar and clock.  The normal background
-session start still hits the Clutter frame-clock warning loop before
-`WAYLAND-XAYLAND-SURFACE`, and the full `pkg verify` did not finish under TCG.
+and captures a QMP frame with the top bar and clock.  The background
+frame-clock warning loop was traced to the kernel timerfd re-arm gap
+(`timerfd-probe.log`); the final package disables that one Clutter timerfd.
+A corrected-patch background QMP frame, the full `pkg verify`, and the final
+fresh-install transaction are still pending.
 
 ## Artifact
 
 Final package built from this branch (not reinstalled in a full transaction):
 
-- `ferrum-gnome-46.2-x86_64.fpkg`, 2665 files, 255,692,909 bytes,
-  installed_size 255,512,080
-- SHA-256 `04284337d95ad41d965c46ceb6f51a1a8081e60742e1a85e04d91c15d98f5693`
-- includes the staged Ubuntu fallback background as
+- `ferrum-gnome-46.2-x86_64.fpkg`, 2665 files, 243,998,995 bytes,
+  installed_size 243,818,166
+- SHA-256 `834510bee929d4ea67f70eb62ccb39332d98dbb4b9556ae50942f1239ed800d9`
+- includes a committed 1280x800 JPEG fallback as
   `usr/share/backgrounds/gnome/adwaita-l.jpg` and `adwaita-d.jpg`
+  (the earlier 3840x2160 PNG made GdkPixbuf decode 8.3 MP under TCG)
+- disables `timerfd_create()` in Clutter's frame clock
+  (`libmutter-clutter-14.so.0`, offset `0x61020`)
 - `package.sha256` records the file.
 
 The installed image used for the session run was the earlier 2663-file
-package (it carried the same patched libmutter/session files plus the fixed
-`/bin` binaries); its `pkg` database is in `installed-db.txt`.
+package (it carried the patched libmutter/session files plus the fixed `/bin`
+binaries); its `pkg` database is in `installed-db.txt`.  It does not contain
+the final 1280x800 wallpaper or the corrected Clutter timerfd patch, so its
+foreground frame has `wallpaper=0` and is not evidence for the final frame.
 
 ## Kernel
 
@@ -54,7 +61,15 @@ The AF_UNIX listener/EPOLLET fix from main `49925655` is merged through
   64 KiB read path; no `pkg verify OK` within 3600 s.
 - `x11-stage-patch-attempt.log`: an earlier scratch image with the correct
   nested-X11 `0x108699` setter patched to IDLE; it did not map in that run.
+- `timerfd-probe.log`: host-Linux versus FerrumOS timerfd readiness output
+  and the exact kernel/Clutter call-site analysis.
 - `installed-db.txt`, `package.sha256`, `kernel.sha256`.
+
+The corrected-patch diagnostic image (`diag-fix2.img`) was built from the
+final Clutter/launcher/wallpaper files and booted twice on the loaded shared
+host.  The 1536 MiB run was killed after GNOME Shell init and the 1024 MiB
+attempt was killed after AHCI enumeration; neither produced a saved serial
+or QMP frame.  No result from those runs is claimed.
 
 ## Commands
 
@@ -80,6 +95,7 @@ python3 tests/desktop/gnome_pkg_test.py \
 
 No GNOME OS/GDM login, system bus, gsd/logind, colord, polkit, ibus,
 NetworkManager, inner Xwayland, GPU or physical-hardware claim.  The
-top-bar frame is not a claim that the wallpaper-bearing desktop frame or the
-full package gate passed.  The 2026-11-28 KVM evidence in
+top-bar frame is from the old 2663-file package and has no wallpaper; it is
+not a claim that the final wallpaper-bearing frame or the full package gate
+passed.  The 2026-11-28 KVM evidence in
 `tests/desktop/evidence-gnome-2026-11-28/mapped/` is separate.

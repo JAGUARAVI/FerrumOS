@@ -259,8 +259,8 @@ currently image content, not packages (section 5).
 ### 2.6 Installable desktop package: `ferrum-gnome`
 
 The first real v2 package is `ferrum-gnome-46.2-x86_64.fpkg`
-(255,692,909 bytes, 2665 files, 255,512,080 bytes installed, SHA-256
-`04284337d95ad41d965c46ceb6f51a1a8081e60742e1a85e04d91c15d98f5693`).
+(243,998,995 bytes, 2665 files, 243,818,166 bytes installed, SHA-256
+`834510bee929d4ea67f70eb62ccb39332d98dbb4b9556ae50942f1239ed800d9`).
 `tests/desktop/gnome_pkg.py` builds it from the same Ubuntu 24.04 GNOME
 Shell 46.0 / mutter 46.2 / GJS 1.80.2 closure as `make test-gnome` and
 depends on `ferrum-session`, `ferrum-de-runtime-1` and
@@ -287,11 +287,12 @@ run restored the four-package database, listed the installed
 `WAYLAND-XAYLAND-SURFACE`/`WAYLAND-MAP` and captured an 800x600 QMP frame
 with the GNOME top bar (`bar_dark=8708`, `label_bright=356`).  The package
 did not yet stage the default background, so that frame's wallpaper count is
-zero; the final 2665-file artifact now stages the Ubuntu fallback under
-`adwaita-l.jpg`/`adwaita-d.jpg`.  The full `pkg verify` did not complete
-within 3600 s under TCG, and the normal background session start still hits
-the Clutter frame-clock warning loop; no full gate or deterministic
-package-session QMP pass is claimed.  See
+zero; the final 2665-file artifact stages a committed 1280x800 JPEG fallback
+under `adwaita-l.jpg`/`adwaita-d.jpg` and disables the Clutter frame-clock
+timerfd as a workaround for the kernel re-arm gap documented in
+`timerfd-probe.log`.  The full `pkg verify` did not complete within 3600 s
+under TCG, and a corrected-patch background QMP frame is not yet captured;
+no full gate or deterministic package-session QMP pass is claimed.  See
 `tests/desktop/evidence-gnome-pkg-2026-11-30/`.  The package's
 v2 parser/long-component path is also covered by the small `v2tiny` install
 probe (a 65-byte MIME component and a 1 MiB payload installed and verified
