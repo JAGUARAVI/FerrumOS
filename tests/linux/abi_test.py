@@ -1856,7 +1856,7 @@ def main() -> int:
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  PASS seccomp: no_new_privs/CAP_SYS_ADMIN gate, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC group install + diverged-TID")
     print("  PASS seccomp SIGSYS ABI: SYS_SECCOMP siginfo (si_code/si_errno/si_call_addr/si_syscall/si_arch), real ucontext_t with the trapped syscall in REG_RAX, REG_RAX emulation of the trapped call, blocked/ignored force-fatal, repeat delivery, raw RET_DATA pass-through")
-    print("  PASS security ABI: setfsuid/setfsgid VFS effect, capget/capset + bounding/ambient sets, keyring permissions/quota/cleanup, honest ENOSYS/EOPNOTSUPP for perf/bpf/userfaultfd/pkey/landlock/lsm/memfd_secret and live VMA sealing")
+    print("  PASS security ABI: setfsuid/setfsgid VFS effect, capget/capset + bounding/ambient sets, keyring permissions/quota/cleanup, live userfaultfd, honest ENOSYS/EOPNOTSUPP for perf/bpf/pkey/landlock/lsm/memfd_secret and live VMA sealing")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS administrative: getitimer/alarm/setitimer, times, clock discipline/adjtimex, syslog reads, quotactl/quotactl_fd ABI, reboot errno/permission, chroot, ioprio, statmount/listmount, documented ENOSYS facilities")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")

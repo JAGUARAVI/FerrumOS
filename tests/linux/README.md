@@ -21,7 +21,7 @@ runs, in order:
    `MAP_SHARED`, PTY/termios, `pipe2` and `poll`.
 
 The current matrix reports **386 table entries, 368 live, 18 dispatch
-`ENOSYS`, 286 with a direct probe reference, 100 required-headless calls**.
+`ENOSYS`, 288 with a direct probe reference, 100 required-headless calls**.
 The matrix is a contract check, not a claim of Linux completeness.
 
 ## Probe coverage
@@ -55,6 +55,7 @@ Related gates that are not part of `make test-linux`:
 | glibc pthreads, clone/futex/TLS | `make test-threads` |
 | fork/exec/wait4/signals/epoll/eventfd/timerfd | `python3 tests/linux/process_test.py` |
 | user fault → Linux signal (incl. `#PF` → SIGSEGV) | `python3 tests/linux/fault_signal_test.py` |
+| userfaultfd missing mode COPY/ZEROPAGE/signals (BIOS+UEFI) | `make test-uffd` |
 | PIE dash pipelines/redirection/external applets | `python3 tests/linux/dash_test.py` |
 | controlling PTY + job control | `make test-ptyjob`, `make test-dash-job` |
 | native parent -> Linux child bridge | `make test-native-linux` |
@@ -78,7 +79,7 @@ checks; `syscall-matrix.tsv` records which probe references which syscall.
 ## What is not proven
 
 - The ABI is a bounded subset. The 18 dispatch-`ENOSYS` entries are the
-  removed/config-out set; BPF, perf, userfaultfd, pkeys, Landlock and fanotify
+  removed/config-out set; BPF, perf, pkeys, Landlock and fanotify
   have live arms that classify the absent facility. See
   `docs/LINUX_ABI.md` §12.
 - No X11 or Firefox window is proven. Firefox `firefox-bin --version` runs;

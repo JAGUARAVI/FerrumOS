@@ -89,6 +89,7 @@ mod pageref;
 mod random;
 mod rtl8139;
 mod unix_socket;
+mod userfaultfd;
 mod rtc;
 mod clipboard;
 mod kstack;

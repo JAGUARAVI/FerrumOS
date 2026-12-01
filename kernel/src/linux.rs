@@ -3578,6 +3578,7 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
     // The address space is dead and not installed in CR3 (or destruction was
     // deferred until it was switched away), so a dead ring may release its
     // pages even though this PML4 still contains SHARED leaves.
+    crate::userfaultfd::on_mm_release(pml4);
     sysv_ipc::release_space(pml4);
     vma_uring_release_all(pml4);
     vma_clear(pml4);
@@ -4048,6 +4049,7 @@ unsafe fn write_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_TIMERFD | FD_EPOLL | crate::pipe::FD_PIDFD => EINVAL as i64,
+            crate::pipe::FD_USERFAULTFD => EINVAL as i64,
             crate::procfs::FD_PROCFS => write_proc_open(open, pml4, ptr, len),
             _ => EBADF as i64,
         };
@@ -4530,6 +4532,10 @@ unsafe fn read_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                     }
                 }
             }
+            crate::pipe::FD_USERFAULTFD => {
+                let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
+                crate::userfaultfd::read((*open).pipe, pml4, ptr, len, nonblock)
+            }
             FD_TIMERFD => {
                 if len < 8 {
                     EINVAL as i64
@@ -4720,6 +4726,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
         if end < old_end {
             // Shrinking releases the pages immediately, like Linux.  VMA
             // coverage is trimmed to the new (possibly empty) brk.
+            crate::userfaultfd::unmap_range(pml4, end, old_end);
             mm_unmap_pages(pml4, end, old_end);
             if end <= brk_start {
                 vma_remove_range(pml4, brk_start, old_end);
@@ -5246,6 +5253,93 @@ unsafe fn vma_seal_range(pml4: u64, start: u64, end: u64) -> bool {
     }
     VMA_SPACES[si].vmas = out;
     true
+}
+
+/// Per-VMA facts needed by `userfaultfd` without exposing the private `Vma`
+/// layout outside this module.
+#[derive(Clone, Copy)]
+pub(crate) struct UffdVmaInfo {
+    pub writable: bool,
+    pub exec: bool,
+    pub anon_private: bool,
+}
+
+pub(crate) unsafe fn uffd_vma_info(pml4: u64, va: u64) -> Option<UffdVmaInfo> {
+    let v = vma_find(pml4, va)?;
+    Some(UffdVmaInfo {
+        writable: v.writable,
+        exec: v.exec,
+        anon_private: (v.kind == VMA_ANON || v.kind == VMA_STACK) && !v.shared,
+    })
+}
+
+/// Validate a `UFFDIO_REGISTER`/`UFFDIO_UNREGISTER` range against the VMA
+/// table.  The whole range must be covered by anonymous private mappings:
+/// file, memfd, shared-anonymous and io_uring mappings are not
+/// userfaultfd-capable in this subset (Linux rejects file mappings with
+/// `EINVAL` as well).  `require_writable` models Linux's `VM_MAYWRITE` check
+/// for registration; unregistration only needs the mapping to exist.
+pub(crate) unsafe fn uffd_check_range(
+    pml4: u64,
+    start: u64,
+    end: u64,
+    require_writable: bool,
+) -> Result<(), i32> {
+    if end <= start {
+        return Err(EINVAL);
+    }
+    let snapshot = vma_snapshot(pml4);
+    let mut cur = start;
+    for v in snapshot.iter() {
+        if v.end <= cur {
+            continue;
+        }
+        if v.start > cur {
+            // A hole in the range.
+            return Err(EINVAL);
+        }
+        if !((v.kind == VMA_ANON || v.kind == VMA_STACK) && !v.shared) {
+            return Err(EINVAL);
+        }
+        if v.sealed {
+            // A sealed VMA must not acquire new uffd state: the seal promises
+            // the mapping cannot be made to fault through a handler.
+            return Err(EPERM);
+        }
+        if require_writable && !v.writable {
+            return Err(EPERM);
+        }
+        cur = v.end.min(end);
+        if cur >= end {
+            return Ok(());
+        }
+    }
+    Err(EINVAL)
+}
+
+/// `UFFDIO_UNREGISTER` follows Linux's looser rule: at least one VMA must
+/// overlap the range and every overlapping VMA must be userfaultfd-capable,
+/// but holes between mappings are allowed.
+pub(crate) unsafe fn uffd_check_unregister(
+    pml4: u64,
+    start: u64,
+    end: u64,
+) -> Result<(), i32> {
+    if end <= start {
+        return Err(EINVAL);
+    }
+    let snapshot = vma_snapshot(pml4);
+    let mut any = false;
+    for v in snapshot.iter() {
+        if v.end <= start || v.start >= end {
+            continue;
+        }
+        any = true;
+        if !((v.kind == VMA_ANON || v.kind == VMA_STACK) && !v.shared) {
+            return Err(EINVAL);
+        }
+    }
+    if any { Ok(()) } else { Err(EINVAL) }
 }
 
 /// Per-address-space `membarrier(2)` registration bits.  The kernel has one
@@ -5866,16 +5960,32 @@ unsafe fn file_page_resident(node: u32, off: u64) -> bool {
     crate::vfs::pagecache_present(node, off / 4096)
 }
 
-pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
+pub fn handle_user_page_fault(va: u64, error: u64, f: &mut crate::idt::TrapFrame) -> bool {
     if error & 4 == 0 { return false; }
     let page = va & !0xfff;
     unsafe {
         let t = sched::current();
         if t.is_null() || (*t).abi != ABI_LINUX || (*t).pml4 == 0 { return false; }
         let pml4 = (*t).pml4;
+        loop {
         // Swap reclaim runs before a demand fault allocates.  It only acts
         // when an active swap area exists and the PMM is below its watermark.
         crate::swap::pressure_gate();
+        // A page installed by another task (or by a uffd handler) while this
+        // missing-page fault was waiting: the instruction can be retried if
+        // the new translation is writable (or this was not a write fault).
+        // Only the original not-present case can be satisfied this way; a
+        // present COW/NX fault must go through the checks below.
+        if error & 1 == 0 && vmm::walk(pml4, page).is_some() {
+            if error & 2 == 0 {
+                return true;
+            }
+            if let Some(e) = vmm::walk(pml4, page) {
+                if e & vmm::WRITE != 0 {
+                    return true;
+                }
+            }
+        }
         // Present + write is the COW path.  A present page with any other
         // error (NX violation, leaked read-only user alias) is a real fault.
         if error & 1 != 0 {
@@ -5908,6 +6018,21 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
             && !v.readable && !v.writable && !v.exec
         {
             return false;
+        }
+        // userfaultfd missing mode: a registered anonymous-private hole is
+        // delivered to the handler and this task sleeps until UFFDIO_COPY,
+        // UFFDIO_ZEROPAGE or UFFDIO_WAKE resolves it, the registration
+        // disappears, or a signal frame is built.  No VMA lock is held across
+        // the wait.  A range removed while waiting falls through to the
+        // ordinary path, which is why this whole check runs in a loop.
+        match crate::userfaultfd::fault(pml4, page, error & 2 != 0, f) {
+            crate::userfaultfd::FaultOutcome::NotRegistered => {}
+            crate::userfaultfd::FaultOutcome::Resolved => {
+                note_user_fault(false);
+                return true;
+            }
+            crate::userfaultfd::FaultOutcome::FallThrough => continue,
+            crate::userfaultfd::FaultOutcome::Fatal => return false,
         }
         // A private executable mapping must not share the reclaimable
         // page-cache page.  The cache's reverse-map eviction clears user PTEs
@@ -5956,7 +6081,8 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
         // A demand-zero or COW fault never touches the backing store.
         note_user_fault(false);
-        true
+        return true;
+        }
     }
 }
 unsafe fn user_pte_ptr(pml4: u64, va: u64) -> Option<*mut u64> {
@@ -6174,6 +6300,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     }
                     ring_dev = Some((*open).pipe);
                 }
+                crate::pipe::FD_USERFAULTFD => return ENODEV as i64,
                 _ => return EBADF as i64,
             }
             if off & 0xfff != 0 {
@@ -6233,6 +6360,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             }
             // Replacing a dirty MAP_SHARED range must not lose its writes.
             let _ = crate::vfs::pagecache_sync_range((*t).pml4, base, len as usize);
+            crate::userfaultfd::unmap_range((*t).pml4, base, end);
             if vma_uring_present((*t).pml4, base, end) {
                 // Remove the old SHARED leaves before the ring may drop its
                 // page reference and return them to the PMM.
@@ -6541,6 +6669,9 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
         // increments the cache's write-error counter; msync is the call that
         // reports durability failures.
         let _ = crate::vfs::pagecache_sync_range(pml4, start, (end - start) as usize);
+        // Release uffd registrations before the PTEs/VMA disappear so a
+        // fault blocked in the range falls through to the ordinary path.
+        crate::userfaultfd::unmap_range(pml4, start, end);
         mm_unmap_pages(pml4, start, end);
         sysv_ipc::munmap_range(pml4, start, end);
         vma_uring_release_range(pml4, start, end);
@@ -6596,6 +6727,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         // even when the size is unchanged or smaller.
         if !fixed && new_len <= old_len {
             let keep_end = src_start + new_len;
+            crate::userfaultfd::unmap_range(pml4, keep_end, src_end);
             mm_unmap_pages(pml4, keep_end, src_end);
             vma_remove_range(pml4, keep_end, src_end);
             return src_start as i64;
@@ -6630,6 +6762,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
                 if !vma_extend(pml4, v.start, v.end, grow_end) {
                     return ENOMEM as i64;
                 }
+                // A per-VMA uffd registration grows with the VMA; mirror that
+                // for a registered interval ending at the old VMA tail.
+                crate::userfaultfd::extend_range(pml4, src_start, src_end, grow_end);
             } else {
                 // Legacy non-VMA memory (stack/brk): keep the old eager path.
                 let pte = vmm::walk(pml4, src_start);
@@ -6653,6 +6788,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             let src_lo = vma_src.map(|v| v.start).unwrap_or(src_start);
             let src_hi = vma_src.map(|v| v.end).unwrap_or(src_end);
             if d < src_hi && de > src_lo { return EINVAL as i64; }
+            crate::userfaultfd::unmap_range(pml4, d, de);
             mm_unmap_pages(pml4, d, de);
             vma_remove_range(pml4, d, de);
             d
@@ -6746,6 +6882,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
                 return e as i64;
             }
         }
+        // A registered range follows the mapping to its new address; the
+        // moved prefix keeps its registration, a discarded tail loses it.
+        crate::userfaultfd::move_range(pml4, src_start, src_end, dst, new_len);
         dst as i64
     }
 }
@@ -10296,7 +10435,7 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                     fill_stat(&mut st, d.mode, 0, 0x2000 + id as u64, 0, 0, 1);
                     set_rdev(&mut st, crate::devfs::encode_rdev(d.major, d.minor));
                 }
-                FD_EVENTFD | FD_TIMERFD | FD_EPOLL => {
+                FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_USERFAULTFD => {
                     fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_SIGNALFD => {
@@ -11906,6 +12045,9 @@ unsafe fn open_readiness(open: *mut fdtable::OpenFile) -> Option<(bool, bool, bo
         }
         crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(pidfd_slot(id)), false, false)),
         crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
+        crate::pipe::FD_USERFAULTFD => {
+            Some((crate::userfaultfd::events_pending(id), false, false))
+        }
         crate::procfs::FD_PROCFS => Some((true, false, false)),
         crate::sysfs::FD_SYSFS => Some((true, false, false)),
         FD_EPOLL => Some((false, false, false)),
@@ -20675,9 +20817,34 @@ fn sys_bpf(_r: &LinuxRegs) -> i64 {
     ENOSYS as i64
 }
 
-/// `userfaultfd(2)`: no userfaultfd object, fault queue or handler thread.
-fn sys_userfaultfd(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `userfaultfd(2)`: a bounded missing-mode implementation.  See
+/// `kernel/src/userfaultfd.rs` for the implemented subset, the fixed table
+/// sizes and the error contract.  `UFFD_USER_MODE_ONLY` is accepted because
+/// this kernel only ever intercepts user-mode faults; the capability gate of
+/// Linux's `vm.unprivileged_userfaultfd` sysctl is not modelled.
+fn sys_userfaultfd(r: &LinuxRegs) -> i64 {
+    const UFFD_USER_MODE_ONLY: u32 = 1;
+    let flags = r.rdi as u32;
+    if flags & !(fdtable::O_CLOEXEC | fdtable::O_NONBLOCK | UFFD_USER_MODE_ONLY) != 0 {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let Some(id) = crate::userfaultfd::create() else {
+            return EMFILE as i64;
+        };
+        let status = if flags & fdtable::O_NONBLOCK != 0 {
+            fdtable::O_NONBLOCK
+        } else {
+            0
+        };
+        install_kind(
+            crate::pipe::FD_USERFAULTFD,
+            id,
+            0,
+            status,
+            flags & fdtable::O_CLOEXEC != 0,
+        )
+    }
 }
 
 /// Protection keys: the kernel never enables `CR4.PKE`, has no per-VMA key
@@ -22074,7 +22241,8 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
                 info.mode = d.mode as u16;
                 info.id = 0x2000 + id as u64;
             }
-            FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_SIGNALFD => {
+            FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_SIGNALFD
+            | crate::pipe::FD_USERFAULTFD => {
                 info.mode = 0o020600
             }
             _ => info.mode = 0o020666,
@@ -23366,6 +23534,9 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
                         0
                     }
                 }
+                crate::pipe::FD_USERFAULTFD => {
+                    crate::userfaultfd::ioctl(id, cmd, r.rdx, pml4)
+                }
                 _ => ENOTTY as i64,
             }
         };
@@ -24639,7 +24810,15 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
 pub fn deliver_pending_trap(f: &mut crate::idt::TrapFrame) -> bool {
     unsafe {
         let t = sched::current();
-        if t.is_null() || (*t).abi != ABI_LINUX || (*t).sig_state == 0 {
+        if t.is_null() || (*t).abi != ABI_LINUX {
+            return false;
+        }
+        // A CLONE_THREAD sibling keeps `sig_state == 0` and resolves the
+        // group's state through its leader.  Checking the sibling's field
+        // directly made every trap/signal-frame path from a non-leader
+        // thread (including a fatal #PF) fall through to the synthetic
+        // thread death instead of delivering the signal.
+        if (*sig_owner()).sig_state == 0 {
             return false;
         }
         let mut regs = LinuxRegs {
@@ -30081,7 +30260,7 @@ unsafe fn ns_getpid() -> i64 {
     }
 }
 
-unsafe fn ns_gettid() -> i64 {
+pub(crate) unsafe fn ns_gettid() -> i64 {
     match ns_current_proc() {
         Some(e) => (*e).local_tid as i64,
         None => sched::current_tid() as i64,

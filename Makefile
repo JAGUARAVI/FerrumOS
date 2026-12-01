@@ -171,7 +171,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
-        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-linux-xproc-scm \
+        test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
         test-waitq test-procsys bench-ipc-waitq
 
 # ---- primary targets -----------------------------------------------------
@@ -828,6 +828,14 @@ test-linux-ipc-et: $(BIOS_IMG) ffs2-tools hostfs
 test-linux-fault-signal: $(BIOS_IMG) ffs2-tools hostfs
 	@echo "== user fault -> Linux signal (#PF/#UD/#DE), thread-group kill (BIOS)"
 	@set -eu; python3 tests/linux/fault_signal_test.py
+
+# Bounded userfaultfd missing mode: a handler thread resolves page faults with
+# UFFDIO_COPY/ZEROPAGE, a signal interrupts a blocked fault, fork does not
+# inherit the registration, mremap moves it and unregister restores demand
+# paging.  BIOS + UEFI.
+test-uffd: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== userfaultfd missing mode COPY/ZEROPAGE/signal (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/uffd_test.py
 
 # Focused repeated-read A/B for the RAM-derived page-cache bound.  The same
 # static probe runs on this kernel and (via --kernel/--fs) a baseline kernel
@@ -2015,6 +2023,7 @@ help:
 	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
 	@echo "  make test-modules  load/exercise/unload a real ET_REL /dev module (BIOS)"
 	@echo "  make test-linux-fault-signal  user #PF/#UD/#DE -> SIGSEGV/SIGILL/SIGFPE + group kill"
+	@echo "  make test-uffd     userfaultfd missing mode COPY/ZEROPAGE + signals (BIOS+UEFI)"
 	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-zsh-module real zsh 5.9 + zmodload ELF module (BIOS/UEFI)"

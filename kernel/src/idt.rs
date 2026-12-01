@@ -351,7 +351,7 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         if vector == 14 && crate::vmm::handle_native_cow_fault(cr2, f.error) {
             return;
         }
-        if vector == 14 && crate::linux::handle_user_page_fault(cr2, f.error) {
+        if vector == 14 && crate::linux::handle_user_page_fault(cr2, f.error, f) {
             return;
         }
         // Map every exception that has a Linux signal identity.  #PF was

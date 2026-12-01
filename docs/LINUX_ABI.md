@@ -1132,12 +1132,12 @@ Current summary (386 table entries):
 | Named x86_64 numbers in the table | 386 |
 | Numbers with a live dispatch arm | 368 |
 | Numbers whose dispatch is `ENOSYS` | 18 |
-| Numbers referenced directly by a probe | 286 |
+| Numbers referenced directly by a probe | 288 |
 | Calls in the 100-call required-headless checklist | 100 |
 
-Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 17
+Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 16
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
-validation (`perf_event_open`, `bpf`, `userfaultfd`, `pkey_mprotect`/`alloc`/`free`,
+validation (`perf_event_open`, `bpf`, `pkey_mprotect`/`alloc`/`free`,
 `landlock_create_ruleset`/`add_rule`/`restrict_self`, `memfd_secret`, `map_shadow_stack`,
 `lsm_get_self_attr`/`set_self_attr`/`list_modules`, plus the removed module numbers
 `create_module`/`get_kernel_syms`/`query_module`), and `quotactl`/`quotactl_fd` validate then
@@ -1423,8 +1423,13 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    is no swap partition/readahead, no general reverse map, no dirty-page eviction and no
    writeback daemon. The ELF loader reads the whole image eagerly and rejects
    anything over 8 MiB, so a large `libxul` cannot load yet. No `MAP_HUGEPAGE`/`MAP_SYNC`,
-   `MADV_HUGEPAGE`/`COLLAPSE`, `userfaultfd`, protection keys (`pkey_*`), `memfd_secret`,
+   `MADV_HUGEPAGE`/`COLLAPSE`, protection keys (`pkey_*`), `memfd_secret`,
    `landlock` or CET shadow stacks (`map_shadow_stack`). `mseal` now has real VMA seal state.
+   `userfaultfd` is a bounded missing-mode implementation for fully mapped
+   private anonymous ranges
+   (`UFFDIO_API`/`REGISTER`/`UNREGISTER`/`COPY`/`ZEROPAGE`/`WAKE`, pagefault queue and
+   `THREAD_ID`; no WP/minor/poison/move/continue, no fork/remap/remove/unmap events,
+   no shmem/hugetlb and no cross-mm copy).
    See `MEMORY.md`.
 2. **Sandbox and namespaces.** No user, network, cgroup or time namespace. No seccomp listener
    fd or user-notification delivery, no audit log, no LSM. Mount namespaces expose a private

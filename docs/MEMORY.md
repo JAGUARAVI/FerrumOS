@@ -873,9 +873,13 @@ survives.
   synchronous; no dirty throttling.
 * **No shared-anonymous pager.**  `MAP_SHARED|MAP_ANONYMOUS` is eager and
   refcounted; no shmem object, so it cannot grow lazily or outlive mappings.
-* **No THP or user huge leaves, and no `userfaultfd`, sparse hole punching,
-  `MREMAP_DONTUNMAP` or page-cache large folios.**  Pages are 4 KiB in PMM,
-  page cache and PTE paths; a 2 MiB user leaf would be deep-copied, not COW'd.
+* **No THP or user huge leaves, sparse hole punching, `MREMAP_DONTUNMAP` or
+  page-cache large folios.**  Pages are 4 KiB in PMM, page cache and PTE
+  paths; a 2 MiB user leaf would be deep-copied, not COW'd.  `userfaultfd` is
+  a bounded missing-mode subset (private anonymous ranges only, bounded
+  range/event/waiter tables, 60 s fault-wait bound); it has no write-protect,
+  minor-fault, poison, move or continue modes, no fork/remap/remove/unmap
+  events and no kernel-fault interception.
   `MADV_REMOVE` zeroes the range through the VFS write path rather than
   deallocating blocks, because FFS2 has no sparse extent removal; it also
   refuses `MAP_SHARED|MAP_ANONYMOUS`, which Linux accepts only because it has a
