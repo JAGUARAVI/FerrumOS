@@ -1109,6 +1109,13 @@ pub fn pump_resize() -> Option<(i32, i32)> {
     c.resized.take()
 }
 
+/// True while an xdg configure has selected a new size that cannot be applied
+/// until both shm buffers are free.  The host frame loop uses this to keep
+/// presenting frames until the resize can be committed.
+pub fn pending_configure() -> bool {
+    active() && client().pending_size.is_some()
+}
+
 pub fn frame_needs_full() -> bool {
     active() && client().frame_full
 }
@@ -1221,6 +1228,7 @@ pub fn poll(out: &mut [crate::InputEvent], timeout_ms: u64) -> isize {
     }
     let t = if c.pending_size.is_some() { 2 } else { timeout_ms.min(1000) as i32 };
     let _ = c.pump(t);
+    let _ = c.maybe_apply_pending();
     while n < out.len() && !c.events.is_empty() {
         out[n] = c.events.remove(0);
         n += 1;
