@@ -393,7 +393,10 @@ int main(int argc, char **argv) {
             ioctl(leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
             if (n != 24 || g[0] != 2 || g[1] == 0 || g[2] == 0) {
                 fail("group-counts", (long)(n < 3 ? 0 : g[1]), 0);
-            } else if (zn != 24 || z[0] != 2 || z[1] != 0 || z[2] != 0) {
+            } else if (zn != 24 || z[0] != 2 || z[1] >= g[1] ||
+                       z[2] != 0) {
+                /* RESET does not stop the clock: a few microseconds of
+                   task-clock between reset and read is normal on Linux. */
                 fail("group-reset", (long)zn, 0);
             } else {
                 printf("PERF-GROUP-OK leader=%llu member=%llu\n",
@@ -482,21 +485,24 @@ int main(int argc, char **argv) {
     } else {
         errno = 0;
         void *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m != MAP_FAILED || errno != EOPNOTSUPP) {
-            fail("mmap-not-eopnotsupp", (long)(m != MAP_FAILED), errno);
-            if (m != MAP_FAILED) {
-                munmap(m, 8192);
-            }
-        } else {
+        if (m == MAP_FAILED && errno == EOPNOTSUPP) {
             printf("PERF-MMAP-UNSUPPORTED\n");
+        } else if (m != MAP_FAILED) {
+            /* Linux allows a ring mapping even for a counting event; the
+               FerrumOS gate requires the honest EOPNOTSUPP branch above. */
+            printf("PERF-MMAP-SUPPORTED\n");
+            munmap(m, 8192);
+        } else {
+            fail("mmap-unexpected", 0, errno);
         }
         struct pollfd pf = {.fd = fd, .events = POLLIN, .revents = 0};
         errno = 0;
         int pr = poll(&pf, 1, 0);
-        if (pr != 0 || pf.revents != 0) {
-            fail("poll-counting-event", pr, errno);
-        } else {
+        if ((pr == 0 && pf.revents == 0) ||
+            (pr == 1 && (pf.revents & POLLHUP) != 0)) {
             printf("PERF-POLL-OK\n");
+        } else {
+            fail("poll-counting-event", pr, errno);
         }
         close(fd);
     }

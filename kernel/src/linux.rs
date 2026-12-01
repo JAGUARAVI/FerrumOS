@@ -3996,13 +3996,6 @@ unsafe fn write_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             fdtable::open_put(open);
             return EBADF as i64;
         }
-        // perf_read distinguishes a short buffer (ENOSPC) from a zero-length
-        // read, so it must run before the generic `len == 0` fast path.
-        if (*open).kind == crate::perf::FD_PERF {
-            let ret = crate::perf::event_read((*open).pipe, pml4, ptr, len);
-            fdtable::open_put(open);
-            return ret;
-        }
         if len == 0 {
             fdtable::open_put(open);
             return 0;
@@ -4469,6 +4462,13 @@ unsafe fn read_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
         if (*open).flags & fdtable::O_PATH != 0 {
             fdtable::open_put(open);
             return EBADF as i64;
+        }
+        // perf_read distinguishes a short buffer (ENOSPC) from a zero-length
+        // read, so it must run before the generic `len == 0` fast path.
+        if (*open).kind == crate::perf::FD_PERF {
+            let ret = crate::perf::event_read((*open).pipe, pml4, ptr, len);
+            fdtable::open_put(open);
+            return ret;
         }
         if len == 0 {
             fdtable::open_put(open);

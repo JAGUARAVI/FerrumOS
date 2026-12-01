@@ -717,8 +717,9 @@ static void test_key_quota(void) {
 
 static void test_absent(void) {
     errno = 0;
-    check(syscall(SYS_perf_event_open, 0, 0, -1, -1, 0) == -1 && errno == ENOSYS,
-          "perf_event_open is ENOSYS (no PMU)");
+    check(syscall(SYS_perf_event_open, 0, 0, -1, -1, 0) == -1 &&
+              errno == EFAULT,
+          "perf_event_open validates the attr pointer (no fake ENOSYS)");
     uint8_t attr[64];
     memset(attr, 0, sizeof(attr));
     errno = 0;

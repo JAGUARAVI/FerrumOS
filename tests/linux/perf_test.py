@@ -142,7 +142,7 @@ def run_mode(mode: str, exe: str, transcript: list[bytes],
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run([hostfs, "--image", fs, "--put", exe,
-                        "/disk/bin/perf-probe"], check=True,
+                        "/bin/perf-probe"], check=True,
                        stdout=subprocess.DEVNULL)
         disk = os.path.join(work, "disk.img")
         make_disk(fs, disk, mode == "uefi")
