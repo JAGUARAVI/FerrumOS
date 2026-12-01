@@ -51,7 +51,7 @@ All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; 
 | Stack | Linux initial stack with argc/argv/envp, two NULL terminators, auxv ending in `AT_NULL`, 16-byte alignment |
 | Writable state | FFS2 `/disk` is writable; `/tmp` is heap-backed; `/dev/shm`, memfd, `SCM_RIGHTS` and file-backed `mmap` exist |
 | Threads | glibc pthreads, clone/futex/TLS and timed waits are implemented |
-| Security | classic-BPF seccomp filters and no-new-privs exist; there is no `bpf(2)` verifier/map and no user or network namespace |
+| Security | classic-BPF seccomp filters, no-new-privs and a bounded `bpf(2)` eBPF subset (array/hash maps, verifier, socket filters, PROG_TEST_RUN) exist; there is no user or network namespace |
 | Display | The shipped Wayland `wl_shm`/xdg-shell compositor and DRM/KMS exist; X11 runs as real rootless Xwayland 24.1.6 (`make test-x11`); EGL/GBM/GLES and Vulkan WSI do not |
 | IPC | Native D-Bus broker/client and AF_UNIX/SCM_RIGHTS exist; there is no GLib/libdbus session bus, logind or portal service |
 | Fonts | `system/fonts/` is staged at `/disk/fonts` with `/disk/etc/fonts/fonts.conf` (DejaVu, Noto, Droid Sans Fallback); the native browser/console use the Spleen 8x16 bitmap instead of fontconfig |
@@ -1014,8 +1014,8 @@ WebKit's normal configuration needs substantially more:
 * a browser-scale multi-process spawn/IPC path and broader `clone3`
   field/namespace coverage (`set_tid`, `cgroup`, namespace flags);
 * user and network namespaces plus a working sandbox; this tree has mount/UTS/
-  PID/IPC namespaces and no user/net namespace, and `bpf(2)` returns `ENOSYS`
-  (only classic-BPF seccomp filters are implemented);
+  PID/IPC namespaces and no user/net namespace, and `bpf(2)` is a bounded
+  array/hash-map + socket-filter subset rather than full Linux BPF;
 * EGL/GBM or a proven software GL path; this tree has DRM/KMS and a bounded
   virgl 3D bring-up but no EGL/GBM/GLES, Vulkan WSI or GPU Vulkan ICD;
 * a session D-Bus, logind and portals (or a documented unsandboxed
@@ -1122,7 +1122,7 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | DRM/KMS + virtio-gpu | implemented | 1280x800 scanout and dumb buffers |
 | fontconfig/freetype/DejaVu | system fonts shipped in the default FFS2 image and Firefox/GTK builders | GTK/Pango/Firefox can resolve the advertised families; the native browser still uses the bitmap face, with no shaping/CJK/emoji claim |
 | user/network namespaces | not implemented | Firefox level 4/chroot helper and WebKit namespace sandboxes cannot be reproduced |
-| classic-BPF seccomp, no-new-privs | implemented | sandbox filters possible; no `bpf(2)` maps/verifier |
+| classic-BPF seccomp, no-new-privs, bounded eBPF | implemented subset | array/hash maps, verifier, SOCKET_FILTER + PROG_TEST_RUN + UDP `SO_ATTACH_BPF`; no JIT/BTF/map-in-map/per-CPU/tracing/cgroup attach |
 | `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |
 | Firefox content sandbox | Linux level 3 (seccomp-bpf + broker) in the about:blank Wayland window; content-process leader `Seccomp: 2`, `NoNewPrivs: 1` | not a page-render or production-parity claim; the e10s page gate is red (the green page render is the single-process diagnostic path) |
 | Firefox GPU sandbox/process | disabled (no GPU process/EGL) | separate concession, never content-sandbox parity |

@@ -165,7 +165,8 @@ mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
 The facility-level short list, in active isolated lanes:
 
-- perf events, BPF maps/programs, userfaultfd;
+- perf events, full BPF beyond the bounded map/socket-filter subset,
+  userfaultfd;
 - protection keys, Landlock domains, `memfd_secret`, LSM attributes;
 - permission-class fanotify (`FAN_CLASS_CONTENT`/`*_PERM`) and FID reporting,
   which need the permission-event response path and exportfs handles;

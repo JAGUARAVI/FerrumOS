@@ -767,6 +767,13 @@ test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hos
 	@set -eu; python3 tests/linux/syscall_matrix.py --check
 	@set -eu; python3 tests/linux/syscall_next_test.py
 
+# Bounded eBPF: array/hash maps, a verifier-checked SOCKET_FILTER program,
+# BPF_PROG_TEST_RUN, BPF_OBJ_GET_INFO_BY_FD and a real SO_ATTACH_BPF UDP
+# packet verdict (accept/truncate/drop), on BIOS and UEFI.
+test-bpf: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== eBPF verifier/maps/program/attach gate (BIOS + UEFI, Linux ABI)"
+	@set -eu; python3 tests/linux/bpf_test.py
+
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
 # `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it
 # belongs to the thread that executed the trapped syscall, never to the thread

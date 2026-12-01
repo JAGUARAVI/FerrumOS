@@ -88,7 +88,7 @@ NOTES = {
     "pidfd_getfd": "non-pidfd EBADF; same-euid/root only; no ptrace/LSM/yama checks",
     "openat2": "full open_how validation; tracked component resolver implements NO_XDEV, NO_MAGICLINKS, NO_SYMLINKS, BENEATH and IN_ROOT; RESOLVE_CACHED accepted as a hint",
     "close_range": "CLOSE_RANGE_CLOEXEC/unshare subset",
-    "bpf": "ENOSYS: no BPF verifier, interpreter or map implementation (classified)",
+    "bpf": "bounded eBPF subset: ARRAY/HASH maps with fd lifecycle, BPF_PROG_LOAD of SOCKET_FILTER, acyclic-CFG verifier (pointer/stack/map-value bounds, helper allowlist), interpreter, PROG_TEST_RUN, OBJ_GET_INFO_BY_FD, SO_ATTACH_BPF on UDP; no JIT/BTF/map-in-map/per-CPU/tracing/cgroup attach",
     "io_uring_setup": "bounded M1: 2..4096 SQ entries, SINGLE_MMAP SQ/CQ rings + SQE map, CQSIZE; no SQPOLL/IOPOLL/ATTACH_WQ/CLAMP",
     "io_uring_enter": "submit/getevents with back-pressure; EXT_ARG relative deadline (ETIME) + temporary 8-byte sigmask; no ABS_TIMER/EXT_ARG_REG, SQ_WAKEUP, taskrun or poll-update re-arming",
     "io_uring_register": "registered files/buffers and FILES_UPDATE/_UPDATE2 in-place slots; no eventfd/personality/restriction registration",

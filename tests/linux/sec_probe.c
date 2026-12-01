@@ -723,8 +723,8 @@ static void test_absent(void) {
     memset(attr, 0, sizeof(attr));
     errno = 0;
     check(syscall(SYS_bpf, 0 /* BPF_MAP_CREATE */, attr, sizeof(attr), 0, 0) == -1 &&
-              errno == ENOSYS,
-          "bpf is ENOSYS (no verifier)");
+              errno == EINVAL,
+          "bpf rejects an undersized map-create attribute");
     errno = 0;
     check(syscall(SYS_userfaultfd, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
           "userfaultfd is ENOSYS");
