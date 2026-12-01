@@ -413,7 +413,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
         os.environ.pop("FERRUM_QEMU_ACCEL", None)
-    s = w.Session(image, virtio=True, keep=keep)
+    s = w.Session(image, virtio=True, keep=keep, disk_if="virtio")
     report: dict = {
         "host": platform.node(),
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
