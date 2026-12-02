@@ -24,7 +24,6 @@ mod wayland {
     pub fn close_requested() -> bool { false }
     pub fn take_resized() -> Option<(i32, i32)> { None }
     pub fn pump_resize() -> Option<(i32, i32)> { None }
-    pub fn pending_configure() -> bool { false }
     pub fn begin_frame() -> bool { false }
     pub fn frame_needs_full() -> bool { false }
     pub fn present(_dmg: crate::gfx::Damage) {}
@@ -315,9 +314,6 @@ impl Browser {
             let console_damaged = unsafe { CONSOLE_DAMAGED };
             if console_damaged {
                 unsafe { CONSOLE_DAMAGED = false };
-            }
-            if wayland::active() && wayland::pending_configure() {
-                self.dirty = true;
             }
             let frame_due = self.dirty
                 || console_damaged

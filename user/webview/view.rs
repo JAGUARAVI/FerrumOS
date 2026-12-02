@@ -177,9 +177,6 @@ impl Webview {
             if let Some((w, h)) = wayland::pump_resize() {
                 self.on_resize(w, h);
             }
-            if wayland::pending_configure() {
-                self.dirty = true;
-            }
             let mut wait = if self.dirty { 0 } else { self.next_wait_ms() };
             if wayland::present_blocked() {
                 wait = wait.min(2);
