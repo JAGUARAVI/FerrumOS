@@ -34,7 +34,7 @@
 30	shmat	3	live	sys_shmat(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	real shared pages; SHM_RDONLY/RND/REMAP/EXEC; explicit address must be free; per-attach EINVAL
 31	shmctl	3	live	sys_shmctl(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	IPC_RMID/SET/STAT, SHM_STAT[_ANY], SHM_LOCK/UNLOCK no-op residency; IPC_INFO/SHM_INFO EINVAL
 32	dup	1	live	sys_dup(regs)	bpf_probe.c,facility_probe.c,fdtable.c,procabi_probe.c	direct:bpf_probe.c,facility_probe.c,fdtable.c,procabi_probe.c;required-headless
-33	dup2	2	live	sys_dup2(regs)	aslr_probe.c,facility_probe.c,fdtable.c,process.c	direct:aslr_probe.c,facility_probe.c,fdtable.c,process.c;required-headless	implemented; dup3 carries CLOEXEC
+33	dup2	2	live	sys_dup2(regs)	aslr_probe.c,facility_probe.c,fdtable.c,process.c,procsys_gate.c	direct:aslr_probe.c,facility_probe.c,fdtable.c,process.c,procsys_gate.c;required-headless	implemented; dup3 carries CLOEXEC
 34	pause	0	live	sys_pause(regs)	procabi_probe.c	direct:procabi_probe.c	blocks until a handled/stop/fatal signal; ignored signals do not wake; EINTR
 35	nanosleep	2	live	sys_nanosleep(regs)	-	-
 36	getitimer	2	live	sys_getitimer(regs)	admin_probe.c	direct:admin_probe.c	real remaining/interval for all three itimers; VIRTUAL/PROF use process CPU ticks
@@ -54,7 +54,7 @@
 50	listen	2	live	sys_listen(regs)	-	-
 51	getsockname	3	live	sys_getsockname(regs)	bpf_probe.c,ipc.c,procsys_gate.c,sysfs_probe.c	direct:bpf_probe.c,ipc.c,procsys_gate.c,sysfs_probe.c;required-headless
 52	getpeername	3	live	sys_getpeername(regs)	ipc.c	direct:ipc.c;required-headless
-53	socketpair	4	live	sys_socketpair(regs)	abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,xproc_memfd.c,xproc_scm.c	direct:abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,xproc_memfd.c,xproc_scm.c;required-headless
+53	socketpair	4	live	sys_socketpair(regs)	abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,procsys_gate.c,xproc_memfd.c,xproc_scm.c	direct:abi_gap_probe.c,data_movement_probe.c,ipc.c,ipc_et_probe.c,perm_probe.c,procsys_gate.c,xproc_memfd.c,xproc_scm.c;required-headless
 54	setsockopt	5	live	sys_setsockopt(regs)	bpf_probe.c,ipc.c	direct:bpf_probe.c,ipc.c;required-headless
 55	getsockopt	5	live	sys_getsockopt(regs)	ipc.c,perm_probe.c,socket_poll_probe.c	direct:ipc.c,perm_probe.c,socket_poll_probe.c;required-headless
 56	clone	5	live	sys_clone(regs)	process.c	direct:process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
@@ -204,8 +204,8 @@
 200	tkill	2	live	sys_tkill(regs)	procabi_probe.c	direct:procabi_probe.c	thread-directed send; SI_TKILL; shared process-wide siginfo queue
 201	time	1	live	sys_time(regs)	at_probe.c,time_probe.c	direct:at_probe.c,time_probe.c
 202	futex	6	live	sys_futex(regs)	-	required-headless	WAIT/WAKE/WAIT_BITSET/WAKE_BITSET/REQUEUE/CMP_REQUEUE; robust wakes; no PI/requeue-PI/NUMA
-203	sched_setaffinity	3	live	sys_sched_setaffinity(regs)	statx_probe.c	direct:statx_probe.c	accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)
-204	sched_getaffinity	3	live	sys_getaffinity(regs)	firefox_prereq.c	direct:firefox_prereq.c;required-headless	reports the single CPU 0 mask
+203	sched_setaffinity	3	live	sys_sched_setaffinity(regs)	procsys_gate.c,statx_probe.c	direct:procsys_gate.c,statx_probe.c	accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)
+204	sched_getaffinity	3	live	sys_getaffinity(regs)	firefox_prereq.c,procsys_gate.c	direct:firefox_prereq.c,procsys_gate.c;required-headless	reports the single CPU 0 mask
 205	set_thread_area	1	ENOSYS	-	enosys_probe.c,procabi_probe.c	direct:enosys_probe.c,procabi_probe.c	ENOSYS: syscall_64.tbl has no entry; the ABI is i386-only (sys_ni_syscall on x86_64)
 206	io_setup	2	live	sys_io_setup(regs)	fileabi_probe.c	direct:fileabi_probe.c	bounded 4 contexts x 256 events; larger EAGAIN; per-mm ownership
 207	io_destroy	1	live	sys_io_destroy(regs)	fileabi_probe.c	direct:fileabi_probe.c	context id/generation validation; EINVAL after destroy
@@ -229,7 +229,7 @@
 225	timer_getoverrun	1	live	sys_timer_getoverrun(regs)	timer_probe.c	direct:timer_probe.c	expirations skipped while the signal was pending
 226	timer_delete	1	live	sys_timer_delete(regs)	timer_probe.c	direct:timer_probe.c	process-owned; cleared on execve and leader reap
 227	clock_settime	2	live	sys_clock_settime(regs)	-	-	CLOCK_REALTIME only (root), 1 ms CMOS/PIT base plus a sub-second offset; other clocks EINVAL
-228	clock_gettime	2	live	sys_clock_gettime(regs)	admin_probe.c,at_probe.c,evdev_probe.c,fdtable.c,io_uring_probe.c,ipc.c,pagecache_probe.c,perf_probe.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c	direct:admin_probe.c,at_probe.c,evdev_probe.c,fdtable.c,io_uring_probe.c,ipc.c,pagecache_probe.c,perf_probe.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c;required-headless
+228	clock_gettime	2	live	sys_clock_gettime(regs)	admin_probe.c,at_probe.c,evdev_probe.c,fdtable.c,io_uring_probe.c,ipc.c,pagecache_probe.c,perf_probe.c,procsys_gate.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c	direct:admin_probe.c,at_probe.c,evdev_probe.c,fdtable.c,io_uring_probe.c,ipc.c,pagecache_probe.c,perf_probe.c,procsys_gate.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c;required-headless
 229	clock_getres	2	live	sys_clock_getres(regs)	-	-
 230	clock_nanosleep	4	live	sys_clock_nanosleep(regs)	-	required-headless
 231	exit_group	1	live	sys_exit_group(regs)	-	-
