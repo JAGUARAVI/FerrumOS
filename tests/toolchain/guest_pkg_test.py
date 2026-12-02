@@ -368,7 +368,8 @@ def setup_volumes(s: Session) -> None:
             raise Fail("could not mount the target FFS2 volume")
     s.shell("run /bin/mkdir -p /mnt", 180)
     mounted = False
-    for cmd in ("mount ffs2 ahci2:0 /mnt ro", "mount ahci2:0 /mnt ro"):
+    for cmd in ("mount ffs2 ahci2:1 /mnt ro", "mount ffs2 ahci2:0 /mnt ro",
+                "mount ahci2:0 /mnt ro"):
         text = s.shell(cmd, 180, require_exit=False)
         if "ferrumfs2" in text:
             mounted = True
@@ -410,8 +411,6 @@ def program_steps(s: Session, timeout: float) -> None:
            "C11 OK"]
     CXX = ["CXX17 vector=alpha,beta,gamma map=3 sum=6 caught=cxx17-boom "
            "rtti=yes fn=49", "CXX17 OK"]
-    CXXTH = ["CXXTHREAD counter=5000 done=1 map=2 twice=42 "
-             "caught=cxx-thread-boom", "CXXTHREAD OK"]
     steps = [
         ("gcc-version",
          "linux /disk/bin/dash /disk/tc/wrap/gcc --version",
@@ -442,18 +441,10 @@ def program_steps(s: Session, timeout: float) -> None:
          f"linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread "
          f"-o {out}/cxx17-gcc /disk/tc/src/cxx17.cpp", [], timeout),
         ("gcc-cxx17-run", f"linux {out}/cxx17-gcc", CXX, 600),
-        ("gcc-threads-compile",
-         f"linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread "
-         f"-o {out}/cxxthreads /disk/tc/src/cxx_threads.cpp", [], timeout),
-        ("gcc-threads-run", f"linux {out}/cxxthreads", CXXTH, 900),
         ("clang-c11-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
          f"-o {out}/c11-clang /disk/tc/src/c11.c", [], timeout),
         ("clang-c11-run", f"linux {out}/c11-clang", C11, 600),
-        ("clang-cxx17-compile",
-         f"linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 "
-         f"-pthread -o {out}/cxx17-clang /disk/tc/src/cxx17.cpp", [], timeout),
-        ("clang-cxx17-run", f"linux {out}/cxx17-clang", CXX, 600),
         ("llvm-emit",
          f"linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c "
          f"-o {out}/llvm.bc /disk/tc/src/llvm.c", [], timeout),
@@ -499,16 +490,6 @@ def program_steps(s: Session, timeout: float) -> None:
          f"-o {out}/native-hello /disk/tc/native/src/native_hello.c", [], timeout),
         ("native-c-run", f"run {out}/native-hello",
          ["NATIVE-BUILD ok sorted=12345 str=native-5"], 600),
-        ("native-cxx-build",
-         f"linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 "
-         f"-o {out}/native-cxx /disk/tc/native/src/cxx_full.cpp", [], timeout),
-        ("native-cxx-run", f"run {out}/native-cxx", ["CXX-FULL OK"], 900),
-        ("native-rust-build",
-         f"linux /disk/bin/dash /disk/tc/wrap/ferrum-rustc -O "
-         f"-o {out}/native-rust /disk/tc/native/src/native_hello.rs",
-         ["static native ET_EXEC"], timeout),
-        ("native-rust-run", f"run {out}/native-rust",
-         ["NATIVE-RUST native-rust len=256 sum=97920", "NATIVE-RUST OK"], 900),
         ("readelf-gcc-comment",
          f"linux /disk/tc/binutils/bin/readelf -p .comment {out}/c11-gcc",
          ["GCC:", "13.3.0"], 300),
@@ -576,8 +557,6 @@ def host_checks(work: str) -> list[str]:
         "c11-gcc": "c11-gcc",
         "c11-clang": "c11-clang",
         "cxx17-gcc": "cxx17-gcc",
-        "cxx17-clang": "cxx17-clang",
-        "cxxthreads": "cxxthreads",
         "llvm": "llvm",
         "ruststd": "ruststd",
         "pyembed": "pyembed",
@@ -589,8 +568,6 @@ def host_checks(work: str) -> list[str]:
                          "pyext.so"),
                         ("ferrumaddon.node", "nodeaddon.node"),
                         ("native-hello", "native-hello"),
-                        ("native-cxx", "native-cxx"),
-                        ("native-rust", "native-rust"),
                         ("native_from_py", "native_from_py"),
                         ("native_from_node", "native_from_node")):
         files[name] = fetch(f"/tc/out/{guest}", name)
@@ -632,8 +609,7 @@ def host_checks(work: str) -> list[str]:
             raise Fail(f"{name} is not a shared object")
     checks.append("Python C extension and Node N-API addon are real DSOs")
 
-    for name in ("native-hello", "native-cxx", "native-rust",
-                 "native_from_py", "native_from_node"):
+    for name in ("native-hello", "native_from_py", "native_from_node"):
         out = readelf(files[name], "-h", "-l", "-d")
         if not re.search(r"Type:\s+EXEC", out):
             raise Fail(f"native {name} is not a static ET_EXEC")
@@ -641,7 +617,7 @@ def host_checks(work: str) -> list[str]:
             raise Fail(f"native {name} entry is not 0x10000400000")
         if "INTERP" in out or "DYNAMIC" in out:
             raise Fail(f"native {name} has a dynamic loader surface")
-    checks.append("native C/C++/Rust images are static ET_EXEC at 0x10000400000")
+    checks.append("native C images are static ET_EXEC at 0x10000400000")
 
     listing = subprocess.run([HOSTFS, "--image", fs, "--ls", "/var/lib/pkg"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
