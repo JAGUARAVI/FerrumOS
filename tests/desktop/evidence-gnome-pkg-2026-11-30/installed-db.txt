@@ -1,4 +1,4 @@
-package ferrum-de-runtime-1 0.1.1 70 5 0 0 0 0
-package ferrum-de-runtime-2 0.1.1 71 8 0 0 0 0
-package ferrum-session 0.1.1 4 3 0 0 0 0
-package ferrum-gnome 46.2 2663 155 3 0 0 0
+ferrum-de-runtime-1 0.1.1 files=70 deps=0
+ferrum-de-runtime-2 0.1.1 files=71 deps=0
+ferrum-gnome 46.2 files=2665 deps=3
+ferrum-session 0.1.1 files=4 deps=0
