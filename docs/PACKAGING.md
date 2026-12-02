@@ -35,13 +35,13 @@ uncompressed and installs only local files.
 | Architecture / license / maintainer | **absent** from the wire format |
 | Dependencies | at most 16 names; names only, **no version constraints**; the installer checks that a manifest with that name exists |
 | Provides / conflicts / replaces | **absent** |
-| Entries | at most 128; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
+| Entries | at most 512; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
 | Paths | relative, 1..200 bytes, components 1..63 bytes, `[A-Za-z0-9._+/-]`, no empty/`.`/`..` component; anything at or below `var/lib/pkg` is reserved |
 | Modes | `0..0777`; `0` means the installer does **not** call `chmod`; no uid/gid, setuid/setgid/sticky bit, xattr or ACL |
-| Sizes | 8 MiB per entry, 32 MiB total payload, 40 MiB package file; no compression |
+| Sizes | 256 MiB per entry, 512 MiB total payload, 640 MiB package file; no compression.  Alpha.2 raised the original demo caps (8 MiB / 32 MiB / 40 MiB) because a compiler toolchain has single shared libraries up to 208 MiB and thousands of headers; the wire grammar is unchanged |
 | Integrity | per-entry CRC-32C; no package-level digest and no SHA-256 on the wire |
 | Trailer | exact `ENDP`, then exact end-of-file; trailing bytes are rejected |
-| Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 64 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
+| Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 192 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
 | Install root | default `/disk`; `--root` must be a clean absolute path; package paths are always relative to that root |
 | Reactions | install refuses an installed name; `--upgrade` requires a strictly greater run-based version; `--reinstall` requires equality; `--downgrade` requires a strictly lower version; `--force` only permits replacing an untracked regular file and never bypasses ownership or version checks |
 | Removal | refuses while an installed database relation needs the package (including a provided virtual name and its version constraint); removes files, then the manifest and installed.db record, then directories it created (deepest first, non-empty directories left alone) |
@@ -94,9 +94,10 @@ per-package sidecar remains a host artifact.  This is deliberate:
 * the v1 parser already has a tested transaction and rollback path;
 * inventing a `FERRPKG2` binary without a guest parser and test gate would be
   an unverified claim;
-* the 40 MiB package cap and 8 MiB entry cap make a Firefox-sized binary
-  package impossible under v1 anyway, so v2 must eventually be a new format,
-  not a cosmetic header change.
+* even the raised 640 MiB package / 256 MiB entry caps make a Firefox-sized
+  binary package impractical under v1 (and there is no compression or delta
+  support), so v2 must eventually be a new format, not a cosmetic header
+  change.
 
 A future `FERRPKG2` may embed the same fields in the payload and support
 compression, large files and detached signatures.  That format is **Design
@@ -739,8 +740,8 @@ limit sees.
 * the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
-* known limits: installed.db is bounded at 128 packages / 2 MiB, 8 MiB /
-  32 MiB / 40 MiB package limits, local-directory repositories only (no
+* known limits: installed.db is bounded at 128 packages / 2 MiB, 256 MiB /
+  512 MiB / 640 MiB package limits, local-directory repositories only (no
   HTTPS/signatures), no settings daemon, no installer or recovery
   environment. The editor and Settings GUI are present; the final
   notes must state physical-hardware status (software 802.1Q is present;
@@ -798,3 +799,58 @@ Source of truth: `tools/mkpkg.py`, `tools/mkpkgindex.py`,
 `user/programs/pkg.rs`, `docs/FILESYSTEM.md` and the `Makefile` targets named
 above.  Sizes in section 6 are measurements, not format guarantees; re-run the
 commands for a release.
+
+### 8.1 Whole-tree audit measurements (2026-12-02, QEMU TCG)
+
+The whole-tree verifier was measured on a real staged in-guest toolchain
+volume (Clang/LLVM, GCC, CPython, Node, rustc and their headers and shared
+libraries), not on synthetic payload bytes.  The raw FFS2 volume contains
+5,619 regular files totalling **1,176,000,164 bytes** (1.176 GB); 12
+`FPMANIFEST 1` files of at most 512 entries each and a matching `installed.db`
+were generated from the host CRC-32C of every file and written with
+`hostfs --put-list`.  This is a whole-tree audit fixture; it is not an
+install-transaction transcript for that volume.
+
+```sh
+# boot a no-data BIOS image with the toolchain FFS2 volume attached as vd0
+run /disk/pkgcheck check
+pkg: check OK packages=12 files=5619 bytes=1176000164 ms=927239 reads=12219
+```
+
+The guest process exited 0 in 1048 s wall clock.  The QEMU process read
+1,188,737,024 bytes at the block layer over the run (`/proc/<qemu>/io
+read_bytes` delta), or **1.01x the installed payload**; the verifier issued
+12,219 payload `read` syscalls (one `open`/`fstat`/`close` plus
+`ceil(size/1 MiB)` reads and one EOF probe per file).  A 128-file, 2,092,021-byte subset on the same 1.5 GB volume
+measured 171.4 s and 493 MB of host `rchar` before the change, and 22.3 s and
+55 MB after it (7.7x wall time, 9.0x host reads), so the improvement is not
+just the large-run timeout disappearing.
+
+Corruption: `ffs2write /disk/hello.txt 0 X` rewrites one byte in place (FFS2
+recomputes its block checksum), then `pkg check` exits 5 with
+`crc32c mismatch (expected 0xea933886)` and `pkg verify hello.txt` also exits
+5.  An unchanged file still passes.  This distinguishes the package CRC from
+the FFS2 block checksum.
+
+Gates run on the same kernel (the five `make test-ffs2` scripts):
+`tests/fs/ffs2_mount_test.py` PASS (ATA/AHCI/NVMe, 8 MiB read),
+`tests/fs/ffs2_rw_test.py` 18 PASS, `tests/fs/ffs2_xattr_test.py` 9 PASS,
+`tests/fs/ffs2_snapshot_test.py` 53 PASS and
+`tests/fs/ffs2_fragmented_test.py` PASS.  `PKG_MATRIX=ffs2:bios
+tests/pkg/pkg_test.py` PASS includes the check/verify corruption case;
+`tests/pkg/pkg_host_test.py` is 111 checks, 0 failures.  The full `make
+test-ffs2` target itself was not invoked because this recovery worktree has
+no full userland image; each of its five scripts was run directly against the
+same `build/ferrum-bios.img`.
+
+Remaining limits: the audit is linear in installed bytes but QEMU TCG still
+takes about 15.5 minutes for 1.18 GB (1.27 MB/s) because each 4 KiB data block
+is CRC-checked and copied twice (kernel FFS2 checksum, then package CRC) and
+every file performs a bounded extent/checksum B-tree descent.  There is no
+volume-wide parsed metadata cache, no batched FFS2 read request larger than
+the 64 KiB window, and no kernel-side SHA-256.  The fixture was built on the
+host; a fresh guest `pkg install` of the same 1 GB tree was not re-run for
+this measurement.  `O_DIRECT` audits the committed FFS2 bytes, not unflushed
+dirty page-cache/mmap data; `pkg` mutations are synchronous COW commits, so
+the installed tree has no such dirty data, but a third-party mmap writer
+must sync before the audit.

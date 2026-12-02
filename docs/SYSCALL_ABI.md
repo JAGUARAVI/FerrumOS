@@ -649,10 +649,19 @@ Linux threads.
 
 `open` flags: `O_RDONLY=0`, `O_WRONLY=1`, `O_RDWR=2`, `O_CREAT=0x40`,
 `O_NOCTTY=0x100`, `O_TRUNC=0x200`, `O_APPEND=0x400`, `O_NONBLOCK=0x800`,
-`O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`.
+`O_DIRECT=0x4000`, `O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`,
+`O_NO_SYMLINKS=0x200000`, `O_CLOEXEC=0x80000`.
 `O_CREAT` uses mode `0666` filtered by umask. `O_TRUNC` requires write access.
 `O_NOFOLLOW` returns `ELOOP` for a symlink. `O_DIRECTORY` returns `ENOTDIR`
 for a non-directory; opening a directory without it returns `EISDIR`.
+`O_NO_SYMLINKS` atomically rejects every symbolic-link path component,
+including the final one, with `ELOOP`; it is stronger than `O_NOFOLLOW` and
+is used by package verification so a path cannot change between a userland
+symlink check and the open.  Combining it with `O_CREAT` is `EINVAL`.
+`O_DIRECT` bypasses the VFS page cache for reads: one syscall is served by a
+bounded 1 MiB kernel buffer and the filesystem's own read path.  It is a
+native streaming/audit hint, not a DMA-alignment contract; writes still use
+the page-cache-backed path.
 
 `read`/`write` serve stdio, pipes, AF_INET/AF_UNIX sockets, regular files,
 memfds, devfs descriptors (evdev, DRM, console) and PTYs. `lseek` on a
