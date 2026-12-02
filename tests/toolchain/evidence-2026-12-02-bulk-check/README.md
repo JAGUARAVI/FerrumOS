@@ -56,6 +56,20 @@ is checked against the manifest's exact size and CRC-32C.  Nothing is skipped.
 The budget was 3600 s; the check completed in 850 s wall.  Host load during
 the run was ~13 on the 4-core workspace with four other TCG guests.
 
+A controlled rerun at host load ~5 produced the same output in 332,363 ms
+guest / 330.3 s wall, 2,368,480,213 host reads, 1,039,883 host read syscalls
+and 187,572 KiB peak QEMU RSS (`pkg-check-rerun.out`,
+`pkg-check-rerun-serial.log`).
+
+Main `f40e49b6`’s independent verifier was then cross-checked on the exact
+same corpus image: **PASS** in 354,568 ms guest / 358.5 s wall,
+2,682,365,924 host reads, 1,268,885 host read syscalls and 176,084 KiB peak
+RSS.  Under comparable load the `pkg-bulk` volume MetaIndex was ~7% faster
+and read ~12% fewer bytes; main used ~11 MiB less peak RSS.  The main evidence
+is in `../evidence-2026-12-02-maincheck/` on branch `pkg-bulk-maincheck`; the
+MetaIndex code was not merged into main.  Both are real guest exits 0; this is
+not a hardware benchmark.
+
 ## Regenerated package set (image-loss recovery)
 
 The original `/tmp` installed image did not survive the outage.  The split
