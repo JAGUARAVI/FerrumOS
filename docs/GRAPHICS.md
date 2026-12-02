@@ -627,7 +627,9 @@ backend refuses QMP screendump for any `virtio-gpu-gl` console (the kernel
 text console as well as the GL texture), so the gate records that exact
 `no surface` error and makes no QMP pixel claim for this QEMU configuration;
 `make test-wayland-native` and `make test-desktop` remain the QMP
-wl_shm/desktop pixel gates.
+wl_shm/desktop pixel gates.  Evidence:
+`tests/gpu/evidence-2026-12-02-dmabuf/` (serial transcript, 237-event QEMU
+trace, `SHA256SUMS`).
 
 ### Evidence and gate
 

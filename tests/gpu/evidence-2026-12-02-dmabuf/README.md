@@ -69,6 +69,27 @@ front buffer with `gbm_bo_get_fd` and commits it through
 `wl_buffer.release` for frame 1 arrives only when frame 2 replaces it on
 scanout 0 (hold-until-replaced), not immediately after the first frame.
 
+## Sibling regressions on the same branch
+
+All run with `QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/dmabuf-scanout`:
+
+* `make test-virgl` -- `RESULT: PASS`; `renderer=virgl`, shader draw, host
+  readback, submit counter `0 -> 3`.
+* `make test-egl-gbm` -- `RESULT: PASS`; `SET_SCANOUT res 0x4001`, QMP
+  `no surface` recorded as the same QEMU limitation.
+* `make test-wayland-native` -- `WAYLAND-NATIVE: PASS`; native wire client,
+  real `libwayland-client`, QMP pixels, no-DRM firmware scanout, clipboard,
+  subsurfaces, popups, viewporter and touch honesty.
+* `make test-desktop` -- `DESKTOP: PASS`; 1280x800 QMP desktop, input,
+  PTY shell, drag/snap/maximize and the no-DRM fallback.
+* `make verify` -- 21/21 checks on both `ferrum-bios.img` and
+  `ferrum-uefi.img`.
+
+The packaged Hyprland/GNOME gates were not rerun in this lane; the focused
+linux-dmabuf gate and the Wayland/desktop regressions above are the evidence
+for this change.  The default desktop still composes on the CPU; direct
+scanout is opt-in.
+
 ## Non-claims
 
 * No physical GPU, KVM, hardware compositor or Zen/Firefox GPU path.
