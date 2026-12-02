@@ -166,19 +166,37 @@ def build_components(skip_packages: bool) -> None:
              "--hyprland", "--out", PACKAGES])
 
 
-def package_owned_paths() -> set[str]:
-    """Every /disk path the local .fpkg set will install.
+DE_INSTALLED_PREFIXES = (
+    "ferrum-session-",
+    "ferrum-de-runtime-",
+    "ferrum-gtk-session-",
+    "ferrum-hyprland-",
+    "ferrum-hyprland-runtime-",
+)
 
-    The Mesa softpipe closure overlaps libc/libm/libdrm/xcb and the EGL/GLES
-    loaders.  Staging one of those first would make the real `pkg install`
-    refuse an untracked file, so only Mesa assets the repo does not own are
+
+def package_owned_paths() -> set[str]:
+    """Every /disk path the packages this gate installs will own.
+
+    The Mesa closure overlaps libc/libm/libdrm/xcb and the EGL/GLES loaders.
+    Staging one of those first would make the real `pkg install` refuse an
+    untracked file, so only Mesa assets the installed packages do not own are
     staged into the image.
+
+    The same repository can also contain `ferrum-gnome` and `ferrum-sway`.
+    The GNOME package owns Mesa paths (including
+    `/disk/lib/dri/virtio_gpu_dri.so`), but this gate never installs it.
+    Counting every package in the directory used to filter the virgl driver
+    out of the Hyprland image whenever a GNOME package happened to be built,
+    which made `ferrum-session` correctly report `no-virtio-driver`.
     """
     owned: set[str] = set()
     if not os.path.isdir(PACKAGES):
         return owned
     for name in os.listdir(PACKAGES):
         if not name.endswith(".meta.json"):
+            continue
+        if not name.startswith(DE_INSTALLED_PREFIXES):
             continue
         try:
             with open(os.path.join(PACKAGES, name), encoding="utf-8") as f:
