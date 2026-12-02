@@ -9,7 +9,8 @@ implementation and its test land; git history records when that happened.
 At the tree used for this consolidation:
 
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
-  36 cases per firmware (`make test`).
+  38 cases per firmware (`make test`), including the devtmpfs console/evdev
+  permission assertions.
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
   `0x2203000` and `__stack_top` `0x2283000` (10,728,776-byte raw kernel
   image, 19.4 MB / 18.5 MiB linked start..stack span; re-measure after each
