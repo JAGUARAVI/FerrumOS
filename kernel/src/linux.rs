@@ -12197,7 +12197,10 @@ fn sys_ppoll(r: &LinuxRegs) -> i64 {
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let deadline = if r.rdx == 0 {
-        crate::pit::ticks().saturating_add(600_000)
+        // A NULL ppoll timeout means wait indefinitely, like Linux.  The
+        // 2 ms recheck below still catches lost wakes; a ten-minute return
+        // would be a spurious wake to every caller.
+        u64::MAX
     } else {
         match unsafe { read_timespec_ms(pml4, r.rdx) } {
             Ok(ms) => crate::pit::ticks().saturating_add(ms),
@@ -16826,7 +16829,13 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
         return EINVAL as i64;
     }
     let deadline = if timeout_ms < 0 {
-        crate::pit::ticks().saturating_add(600_000)
+        // Linux epoll_wait/poll with a negative timeout blocks until an
+        // event or signal.  The old ten-minute safety bound returned a
+        // spurious 0, which makes libuv's uv__io_poll assert
+        // (`timeout != -1`) and abort Node/Claude after ten idle minutes.
+        // The loop still rechecks every 2 ms for mixed descriptor sets, so
+        // an infinite wait cannot wedge the sole BSP task.
+        u64::MAX
     } else {
         crate::pit::ticks().saturating_add(timeout_ms as u64)
     };
