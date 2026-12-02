@@ -352,8 +352,6 @@ unsafe fn pmu_selftest(nfixed: u8) -> bool {
     if nfixed == 0 {
         return false;
     }
-    let saved_global = cpu::rdmsr(MSR_PERF_GLOBAL_CTRL);
-    let saved_fixed = cpu::rdmsr(MSR_FIXED_CTR_CTRL);
     let saved_ctr = cpu::rdmsr(MSR_FIXED_CTR0);
     cpu::wrmsr(MSR_PERF_GLOBAL_CTRL, 0);
     cpu::wrmsr(MSR_FIXED_CTR_CTRL, 0);
@@ -368,11 +366,11 @@ unsafe fn pmu_selftest(nfixed: u8) -> bool {
     }
     core::hint::black_box(sink);
     let after = cpu::rdmsr(MSR_FIXED_CTR0);
+    // Leave the PMU disabled and owned by this kernel; event programming
+    // restores only the counter values it needs.
     cpu::wrmsr(MSR_PERF_GLOBAL_CTRL, 0);
     cpu::wrmsr(MSR_FIXED_CTR_CTRL, 0);
     cpu::wrmsr(MSR_FIXED_CTR0, saved_ctr);
-    cpu::wrmsr(MSR_FIXED_CTR_CTRL, saved_fixed);
-    cpu::wrmsr(MSR_PERF_GLOBAL_CTRL, saved_global);
     after.wrapping_sub(before) != 0
 }
 
@@ -780,7 +778,6 @@ fn hw_event_sel(config: u64) -> Option<(u8, u64)> {
         PERF_COUNT_HW_BRANCH_INSTRUCTIONS => Some((1, 0x00c4)),
         PERF_COUNT_HW_BRANCH_MISSES => Some((1, 0x00c5)),
         PERF_COUNT_HW_BUS_CYCLES => Some((1, 0x013c)),
-        PERF_COUNT_HW_REF_CPU_CYCLES => Some((1, 0x013c)),
         _ => None,
     }
 }
@@ -812,6 +809,11 @@ fn hw_assign(config: u64, _class_kind: u8, sel: u64) -> Option<(u8, u8, u64)> {
         if used & (1u64 << (32 + idx as u32)) == 0 {
             return Some((2, idx, 0));
         }
+    }
+    // Reference cycles have no general-purpose architectural event in this
+    // whitelist; do not substitute a different counter when fixed2 is busy.
+    if config == PERF_COUNT_HW_REF_CPU_CYCLES {
+        return None;
     }
     for idx in 0..ngp {
         if used & (1u64 << idx as u32) == 0 {
@@ -1452,6 +1454,9 @@ pub unsafe fn event_open(r: &crate::linux::LinuxRegs) -> i64 {
         return EOPNOTSUPP as i64;
     }
     if class == CLASS_HARDWARE {
+        if a.flags & A_EXCLUDE_IDLE != 0 {
+            return EOPNOTSUPP as i64;
+        }
         if target_cpu > 0 {
             return EOPNOTSUPP as i64;
         }

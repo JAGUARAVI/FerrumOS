@@ -34,6 +34,7 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 EFI = os.path.join(BUILD, "efi-fat.img")
 SOURCE = os.path.join(ROOT, "tests", "linux", "perf_probe.c")
+SOURCE_ENOSYS = os.path.join(ROOT, "tests", "linux", "enosys_probe.c")
 
 MARKERS = (
     b"PERF-OPEN-OK", b"PERF-COUNT-OK", b"PERF-ENABLE-OK",
@@ -133,7 +134,7 @@ def make_disk(fs: str, out: str, uefi: bool) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_mode(mode: str, exe: str, transcript: list[bytes],
+def run_mode(mode: str, exes: dict[str, str], transcript: list[bytes],
              failures: list[str]) -> None:
     work = tempfile.mkdtemp(prefix=f"ferrum-perf-{mode}-",
                             dir=os.environ.get("TEST_TMPDIR") or None)
@@ -141,9 +142,9 @@ def run_mode(mode: str, exe: str, transcript: list[bytes],
         fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
-        subprocess.run([hostfs, "--image", fs, "--put", exe,
-                        "/bin/perf-probe"], check=True,
-                       stdout=subprocess.DEVNULL)
+        for exe, guest in exes.items():
+            subprocess.run([hostfs, "--image", fs, "--put", exe, guest],
+                           check=True, stdout=subprocess.DEVNULL)
         disk = os.path.join(work, "disk.img")
         make_disk(fs, disk, mode == "uefi")
 
@@ -170,6 +171,22 @@ def run_mode(mode: str, exe: str, transcript: list[bytes],
                         + out.decode("utf-8", "replace")[-5000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out):
                 failures.append(f"{mode}: probe did not exit 0")
+
+            # The old ENOSYS classification probe must still pass after perf
+            # became a live facility (it no longer asserts ENOSYS for 298).
+            q.send("linux /disk/bin/enosys-probe")
+            en = q.read_until(rb"ferrum:/# ", 900)
+            transcript.append(f"### {mode} enosys-probe\n".encode() + en)
+            if b"ENOSYS-OK" not in en:
+                failures.append(
+                    f"{mode}: ENOSYS-OK missing; got:\n"
+                    + en.decode("utf-8", "replace")[-4000:])
+            if b"ENOSYS-FAIL" in en:
+                failures.append(
+                    f"{mode}: ENOSYS-FAIL present; got:\n"
+                    + en.decode("utf-8", "replace")[-4000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", en):
+                failures.append(f"{mode}: enosys-probe did not exit 0")
         finally:
             q.stop()
     finally:
@@ -194,9 +211,13 @@ def main() -> int:
         exe = os.path.join(work, "perf-probe")
         subprocess.run(["gcc", "-static", "-O2", SOURCE, "-o", exe],
                        check=True)
+        enosys = os.path.join(work, "enosys-probe")
+        subprocess.run(["gcc", "-static", "-O2", SOURCE_ENOSYS, "-o", enosys],
+                       check=True)
+        exes = {exe: "/bin/perf-probe", enosys: "/bin/enosys-probe"}
         modes = ("bios", "uefi") if args.mode == "both" else (args.mode,)
         for mode in modes:
-            run_mode(mode, exe, transcript, failures)
+            run_mode(mode, exes, transcript, failures)
     finally:
         shutil.rmtree(work, ignore_errors=True)
         log = os.path.join(BUILD, "linux-perf.log")
