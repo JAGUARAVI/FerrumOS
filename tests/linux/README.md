@@ -39,7 +39,13 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `perf_probe`, `syscall_next_probe`,
 `avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
 the focused `make test-procsys` gate, which now runs the NUMA, mount-API and
-ENOSYS probes alongside it.  `syscall_next_probe` is the focused
+ENOSYS probes alongside it.  `proc_consumer.js` is the optional real-runtime
+consumer check for the same surface: it runs under the pinned Node 22 artifact
+from `tests/cli-agents/artifacts.py` and cross-checks `os.cpus()`,
+`os.availableParallelism()`, `os.totalmem()/uptime()` against
+`/proc/{stat,cpuinfo,meminfo,uptime}` and the sysfs CPU class.  It is not part
+of `make test-linux` because the Node artifact is fetched, not in-tree.
+`syscall_next_probe` is the focused
 `make test-syscall-next` gate (BIOS + UEFI, with a scratch FFS2 volume): it
 covers openat2 resolve restrictions, mseal, membarrier registration,
 fsopen/fsconfig/fsmount/move_mount, file_getattr/file_setattr, listns,

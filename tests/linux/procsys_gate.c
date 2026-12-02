@@ -14,6 +14,7 @@
  * Run:   linux /disk/bin/procsysgate
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1616,6 +1617,460 @@ static int check_sysfs_misc(void) {
 /* Per-task children/sched/stack and task lifetime                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* scheduler accounting: schedstat, cpuset                           */
+/* ------------------------------------------------------------------ */
+
+static int split_tokens(char *line, char **tok, int max)
+{
+    int n = 0;
+    char *p = line;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p || *p == '\n')
+            break;
+        tok[n++] = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+            p++;
+        if (*p)
+            *p++ = 0;
+    }
+    return n;
+}
+
+/* Parse Linux's cpulist grammar into a 64-bit mask. */
+static int parse_cpulist(const char *s, unsigned long long *mask)
+{
+    *mask = 0;
+    const char *p = s;
+    while (*p) {
+        while (*p == ',' || *p == '\n' || *p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        char *e = NULL;
+        unsigned long lo = strtoul(p, &e, 10);
+        if (e == p)
+            return -1;
+        unsigned long hi = lo;
+        if (*e == '-') {
+            p = e + 1;
+            hi = strtoul(p, &e, 10);
+            if (e == p)
+                return -1;
+        }
+        if (lo > 63 || hi > 63 || hi < lo)
+            return -1;
+        for (unsigned long cpu = lo; cpu <= hi; cpu++)
+            *mask |= 1ull << cpu;
+        p = e;
+    }
+    return 0;
+}
+
+static int read_schedstat(const char *path, unsigned long long *runtime,
+                          unsigned long long *delay,
+                          unsigned long long *slices)
+{
+    char buf[256];
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return -1;
+    if (sscanf(buf, "%llu %llu %llu", runtime, delay, slices) != 3)
+        return -1;
+    return 0;
+}
+
+static int check_task_schedstat_cpuset(void)
+{
+    struct stat st;
+    unsigned long long rt = 0, delay = 0, slices = 0;
+    if (stat("/proc/self/schedstat", &st) != 0 ||
+        (st.st_mode & 0777) != 0400)
+        return fail("schedstat: mode errno=%d mode=%o", errno,
+                    st.st_mode & 0777);
+    if (stat("/proc/self/cpuset", &st) != 0 || (st.st_mode & 0777) != 0400)
+        return fail("cpuset: mode errno=%d mode=%o", errno,
+                    st.st_mode & 0777);
+    if (read_schedstat("/proc/self/schedstat", &rt, &delay, &slices) != 0)
+        return fail("schedstat: parse errno=%d", errno);
+    if (slices == 0)
+        return fail("schedstat: timeslices=0 for a running task");
+    if (rt == 0) {
+        /* The probe may have run for less than one scheduler tick.  Burn CPU
+           until the PIT-backed run-time accounting has observed us, then
+           require a positive figure: a constant zero would mean the file is
+           not backed by the scheduler at all. */
+        struct timespec start, now;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        volatile unsigned long acc = 0;
+        do {
+            for (unsigned long i = 0; i < 100000; i++)
+                acc += i;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+        } while ((now.tv_sec - start.tv_sec) * 1000000000L +
+                     (now.tv_nsec - start.tv_nsec) < 200000000L);
+        if (read_schedstat("/proc/self/schedstat", &rt, &delay, &slices) != 0)
+            return fail("schedstat: re-read errno=%d", errno);
+        if (rt == 0)
+            return fail("schedstat: runtime stayed 0 after a 200 ms busy loop");
+    }
+    if (delay > 1000000000000000000ull)
+        return fail("schedstat: implausible delay=%llu", delay);
+
+    /* The thread view must carry the same accounting schema and a nonzero
+       slice count; it is the same scheduled entity. */
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/self/task/%ld/schedstat",
+             (long)syscall(SYS_gettid));
+    unsigned long long trt = 0, tdelay = 0, tslices = 0;
+    if (read_schedstat(path, &trt, &tdelay, &tslices) != 0)
+        return fail("schedstat: task view errno=%d", errno);
+    if (tslices == 0 || trt < rt)
+        return fail("schedstat: task view slices=%llu rt=%llu self_rt=%llu",
+                    tslices, trt, rt);
+
+    /* /proc/self/cpuset is the root cpuset (every online CPU), while
+       Cpus_allowed is the affinity mask.  Compare cpuset with sysfs's online
+       list so the two kernel views cannot drift. */
+    char buf[512], online[128];
+    unsigned long long cpuset_mask = 0, online_mask = 0;
+    if (read_all("/proc/self/cpuset", buf, sizeof(buf)) <= 0)
+        return fail("cpuset: read errno=%d", errno);
+    if (parse_cpulist(buf, &cpuset_mask) != 0)
+        return fail("cpuset: malformed list '%s'", buf);
+    if (cpuset_mask == 0)
+        return fail("cpuset: empty CPU list");
+    if (read_all("/sys/devices/system/cpu/online", online, sizeof(online)) <= 0)
+        return fail("cpuset: online read errno=%d", errno);
+    if (parse_cpulist(online, &online_mask) != 0)
+        return fail("cpuset: malformed online list '%s'", online);
+    if (cpuset_mask != online_mask)
+        return fail("cpuset: mask %llx != online %llx", cpuset_mask,
+                    online_mask);
+
+    /* Pinning one CPU must change status's Cpus_allowed but not the root
+       cpuset, exactly as on Linux without a cpuset cgroup. */
+    cpu_set_t saved, one;
+    if (sched_getaffinity(0, sizeof(saved), &saved) != 0)
+        return fail("cpuset: getaffinity errno=%d", errno);
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    if (sched_setaffinity(0, sizeof(one), &one) == 0) {
+        char status[16384];
+        if (read_all("/proc/self/status", status, sizeof(status)) <= 0) {
+            sched_setaffinity(0, sizeof(saved), &saved);
+            return fail("cpuset: status read errno=%d", errno);
+        }
+        const char *line = line_start(status, "Cpus_allowed_list:");
+        if (!line) {
+            sched_setaffinity(0, sizeof(saved), &saved);
+            return fail("cpuset: status has no Cpus_allowed_list");
+        }
+        if (strstr(line, "0\n") != line + strlen("Cpus_allowed_list:\t")) {
+            sched_setaffinity(0, sizeof(saved), &saved);
+            return fail("cpuset: pinned Cpus_allowed_list '%s'", line);
+        }
+        unsigned long long pinned_cpuset = 0;
+        if (read_all("/proc/self/cpuset", buf, sizeof(buf)) <= 0 ||
+            parse_cpulist(buf, &pinned_cpuset) != 0 ||
+            pinned_cpuset != online_mask) {
+            sched_setaffinity(0, sizeof(saved), &saved);
+            return fail("cpuset: affinity changed the root cpuset");
+        }
+        sched_setaffinity(0, sizeof(saved), &saved);
+    }
+
+    printf("PROCSYS-SCHEDSTAT-OK runtime_ns=%llu delay_ns=%llu slices=%llu\n",
+           rt, delay, slices);
+    printf("PROCSYS-CPUSET-OK online=%llx\n", cpuset_mask);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* socket inode correlation between fd, fdinfo and /proc/net          */
+/* ------------------------------------------------------------------ */
+
+/* Find a /proc/net row whose token `match_idx` equals `match` and return
+ * token `value_idx` as an unsigned long long.  Returns -1 if no row matches. */
+static int proc_net_lookup(const char *path, int match_idx,
+                           const char *match, int value_idx,
+                           unsigned long long *out)
+{
+    char *buf = malloc(65536);
+    if (!buf)
+        return -1;
+    if (read_all(path, buf, 65536) <= 0) {
+        free(buf);
+        return -1;
+    }
+    int found = -1;
+    char *p = buf;
+    while (p && *p) {
+        char *nl = strchr(p, '\n');
+        if (!nl)
+            break;
+        *nl = 0;
+        char *tok[12];
+        int n = split_tokens(p, tok, 12);
+        if (n > match_idx && n > value_idx &&
+            strcmp(tok[match_idx], match) == 0) {
+            *out = strtoull(tok[value_idx], NULL, 10);
+            found = 0;
+            break;
+        }
+        p = nl + 1;
+    }
+    free(buf);
+    return found;
+}
+
+static int check_socket_inode(unsigned long long *tcp_ino_out)
+{
+    /* TCP listener: the port selects the row; fdinfo/readlink must name the
+       same inode the /proc/net table publishes. */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return fail("sockinode: tcp socket errno=%d", errno);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        listen(fd, 4) != 0) {
+        close(fd);
+        return fail("sockinode: tcp bind/listen errno=%d", errno);
+    }
+    socklen_t sl = sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+        close(fd);
+        return fail("sockinode: getsockname errno=%d", errno);
+    }
+    unsigned port = ntohs(sa.sin_port);
+    char local[32];
+    snprintf(local, sizeof(local), "0100007F:%04X", port);
+
+    char path[96], buf[256];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+    if (read_all(path, buf, sizeof(buf)) <= 0) {
+        close(fd);
+        return fail("sockinode: tcp fdinfo errno=%d", errno);
+    }
+    unsigned long long fd_ino = 0;
+    const char *ino_line = line_start(buf, "ino:");
+    if (!ino_line || sscanf(ino_line + 4, "%llu", &fd_ino) != 1 ||
+        fd_ino == 0) {
+        close(fd);
+        return fail("sockinode: tcp fdinfo has no inode");
+    }
+    char linkpath[64], target[128];
+    snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+    ssize_t ln = readlink(linkpath, target, sizeof(target) - 1);
+    if (ln <= 0) {
+        close(fd);
+        return fail("sockinode: tcp readlink errno=%d", errno);
+    }
+    target[ln] = 0;
+    unsigned long long link_ino = 0;
+    if (sscanf(target, "socket:[%llu]", &link_ino) != 1 ||
+        link_ino != fd_ino) {
+        close(fd);
+        return fail("sockinode: tcp link '%s' != fdinfo %llu", target, fd_ino);
+    }
+    unsigned long long net_ino = 0;
+    if (proc_net_lookup("/proc/net/tcp", 1, local, 9, &net_ino) != 0 ||
+        net_ino != fd_ino) {
+        close(fd);
+        return fail("sockinode: tcp /proc/net inode %llu != fdinfo %llu",
+                    net_ino, fd_ino);
+    }
+    *tcp_ino_out = fd_ino;
+    close(fd);
+
+    /* UDP uses a distinct table and column set; the inode is still token 9. */
+    int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ufd < 0)
+        return fail("sockinode: udp socket errno=%d", errno);
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ufd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(ufd);
+        return fail("sockinode: udp bind errno=%d", errno);
+    }
+    sl = sizeof(sa);
+    if (getsockname(ufd, (struct sockaddr *)&sa, &sl) != 0) {
+        close(ufd);
+        return fail("sockinode: udp getsockname errno=%d", errno);
+    }
+    snprintf(local, sizeof(local), "0100007F:%04X", ntohs(sa.sin_port));
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", ufd);
+    if (read_all(path, buf, sizeof(buf)) <= 0) {
+        close(ufd);
+        return fail("sockinode: udp fdinfo errno=%d", errno);
+    }
+    ino_line = line_start(buf, "ino:");
+    unsigned long long udp_ino = 0;
+    if (!ino_line || sscanf(ino_line + 4, "%llu", &udp_ino) != 1 ||
+        udp_ino == 0) {
+        close(ufd);
+        return fail("sockinode: udp fdinfo has no inode");
+    }
+    if (proc_net_lookup("/proc/net/udp", 1, local, 9, &net_ino) != 0 ||
+        net_ino != udp_ino) {
+        close(ufd);
+        return fail("sockinode: udp /proc/net inode %llu != fdinfo %llu",
+                    net_ino, udp_ino);
+    }
+    close(ufd);
+
+    /* AF_UNIX: the inode is the seventh field of /proc/net/unix. */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return fail("sockinode: unix socketpair errno=%d", errno);
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", sv[0]);
+    if (read_all(path, buf, sizeof(buf)) <= 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return fail("sockinode: unix fdinfo errno=%d", errno);
+    }
+    ino_line = line_start(buf, "ino:");
+    unsigned long long unix_ino = 0;
+    if (!ino_line || sscanf(ino_line + 4, "%llu", &unix_ino) != 1 ||
+        unix_ino == 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return fail("sockinode: unix fdinfo has no inode");
+    }
+    char inostr[24];
+    snprintf(inostr, sizeof(inostr), "%llu", unix_ino);
+    unsigned long long dummy = 0;
+    if (proc_net_lookup("/proc/net/unix", 6, inostr, 6, &dummy) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return fail("sockinode: unix inode %llu missing from /proc/net/unix",
+                    unix_ino);
+    }
+    close(sv[0]);
+    close(sv[1]);
+
+    printf("PROCSYS-SOCKINODE-OK tcp=%llu udp=%llu unix=%llu\n",
+           *tcp_ino_out, udp_ino, unix_ino);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* randomize_va_space: schema, honest rejection, and real effect      */
+/* ------------------------------------------------------------------ */
+
+static int stack_address_once(const char *self, char *out, size_t cap)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], 1);
+        close(fds[1]);
+        execl(self, "procsysgate", "--stack-address", NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    size_t used = 0;
+    for (;;) {
+        char tmp[128];
+        ssize_t n = read(fds[0], tmp, sizeof(tmp));
+        if (n <= 0)
+            break;
+        if (used + (size_t)n < cap) {
+            memcpy(out + used, tmp, (size_t)n);
+            used += (size_t)n;
+        }
+    }
+    close(fds[0]);
+    int status = -1;
+    if (waitpid(pid, &status, 0) != pid)
+        return -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return -1;
+    out[used < cap ? used : cap - 1] = 0;
+    return 0;
+}
+
+static int check_aslr_sysctl(const char *self)
+{
+    char buf[256];
+    struct stat st;
+    if (stat("/proc/sys/kernel/randomize_va_space", &st) != 0 ||
+        (st.st_mode & 0777) != 0644)
+        return fail("aslr: mode errno=%d mode=%o", errno,
+                    st.st_mode & 0777);
+    if (read_all("/proc/sys/kernel/randomize_va_space", buf, sizeof(buf)) <= 0)
+        return fail("aslr: read errno=%d", errno);
+    long initial = strtol(buf, NULL, 10);
+    if (initial != 0 && initial != 1)
+        return fail("aslr: value %ld is neither 0 nor 1", initial);
+    if (write_all_file("/proc/sys/kernel/randomize_va_space", "2\n") != -1 ||
+        errno != EINVAL)
+        return fail("aslr: unsupported level 2 errno=%d want EINVAL", errno);
+    if (write_all_file("/proc/sys/kernel/randomize_va_space", "0\n") < 0)
+        return fail("aslr: disable errno=%d", errno);
+    char first[256], second[256];
+    int helper_ok = stack_address_once(self, first, sizeof(first)) == 0 &&
+                    stack_address_once(self, second, sizeof(second)) == 0;
+    int same = helper_ok && strcmp(first, second) == 0;
+    /* Restore the previous value before reporting, even when a helper or the
+       comparison failed, so one failed assertion cannot leave ASLR disabled
+       for every later probe in this boot. */
+    const char *restore = initial == 0 ? "0\n" : "1\n";
+    int restore_errno = 0;
+    if (write_all_file("/proc/sys/kernel/randomize_va_space", restore) < 0)
+        restore_errno = errno;
+    if (!helper_ok)
+        return fail("aslr: exec helper failed errno=%d", errno);
+    if (!same)
+        return fail("aslr: stack base changed with randomization off: "
+                    "'%s' vs '%s'", first, second);
+    if (restore_errno != 0)
+        return fail("aslr: restore errno=%d", restore_errno);
+    printf("PROCSYS-ASLR-OK initial=%ld stack=%s", initial, first);
+    if (first[0] && first[strlen(first) - 1] != '\n')
+        printf("\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* empty sysfs device classes that Linux registers without devices    */
+/* ------------------------------------------------------------------ */
+
+static int check_sysfs_empty_classes(void)
+{
+    static const char *const names[] = {
+        "power_supply", "thermal", "leds", "hwmon",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/sys/class/%s", names[i]);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+            return fail("sysclass: %s missing errno=%d", path, errno);
+        if ((st.st_mode & 07777) != 0555)
+            return fail("sysclass: %s mode=%04o", path,
+                        (unsigned)(st.st_mode & 07777));
+        int count = dir_count(path);
+        if (count != 0)
+            return fail("sysclass: %s unexpectedly has %d entries", path,
+                        count);
+        if (!dir_has("/sys/class", names[i]))
+            return fail("sysclass: /sys/class does not list %s", names[i]);
+    }
+    printf("PROCSYS-SYSCLASSES-OK\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+
 static int check_task_extra(void) {
     char buf[65536], path[64];
     ssize_t n = read_all("/proc/self/children", buf, sizeof(buf));
@@ -2520,8 +2975,30 @@ static int check_negative_lifetime(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "--stack-address") == 0) {
+        /* Helper mode used by check_aslr_sysctl: print the [stack] mapping of
+           a fresh exec so the parent can prove the sysctl takes effect. */
+        char *maps = malloc(65536);
+        if (!maps || read_all("/proc/self/maps", maps, 65536) <= 0) {
+            free(maps);
+            return 1;
+        }
+        char *line = strstr(maps, "[stack]");
+        if (!line) {
+            free(maps);
+            return 1;
+        }
+        while (line > maps && line[-1] != '\n')
+            line--;
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl = 0;
+        printf("%s\n", line);
+        free(maps);
+        return 0;
+    }
     check_proc_dirs();
     check_status();
     check_stat();
@@ -2545,6 +3022,13 @@ int main(void) {
     check_sysfs_pci();
     check_sysfs_misc();
     check_task_extra();
+    check_task_schedstat_cpuset();
+    {
+        unsigned long long tcp_inode = 0;
+        check_socket_inode(&tcp_inode);
+    }
+    check_aslr_sysctl(argv[0]);
+    check_sysfs_empty_classes();
     check_interrupts();
     check_net_tables();
     check_sysctls();

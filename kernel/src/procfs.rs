@@ -13,12 +13,12 @@
 //! reads are generated into a bounded caller-provided stack buffer.
 //!
 //! This is deliberately not a general procfs.  Unknown `/proc` paths return
-//! `ENOENT`; namespaces, cgroups, `/proc/kcore`, `/proc/self/pagemap` and
-//! thread-specific task directories are not implemented.  `cmdline` and
+//! `ENOENT`; namespaces and cgroups are not implemented.  `cmdline` and
 //! `environ` are served from a bounded per-task copy of the exec vectors (see
-//! `sched::ExecArgs`), not from the live user stack.  The only writable files
-//! are `comm`, `oom_score_adj` and the UTS
-//! `/proc/sys/kernel/{hostname,domainname}` leaves; every other sysctl is a
+//! `sched::ExecArgs`), not from the live user stack.  The writable files are
+//! `comm`, `oom_score_adj`, the UTS
+//! `/proc/sys/kernel/{hostname,domainname}` leaves and the global
+//! `/proc/sys/kernel/randomize_va_space` ASLR switch; every other sysctl is a
 //! read-only limit.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
@@ -190,6 +190,15 @@ const K_SYS_KERNEL_CAP_LAST_CAP: u8 = 133;
 // and `netstat -s` read the sockstat names and column order directly.
 const K_SOCKSTAT: u8 = 134;
 const K_SOCKSTAT6: u8 = 135;
+// Per-task scheduler accounting and the root cpuset view.  `schedstat` is
+// backed by the dispatch/run-delay stamps the scheduler maintains; `cpuset`
+// reports the root cpuset's online CPU set (there is no cpuset cgroup
+// hierarchy, so the root set is the real answer, not the affinity mask).
+const K_SCHEDSTAT: u8 = 136;
+const K_CPUSET: u8 = 137;
+// `/proc/sys/kernel/randomize_va_space`: the global ASLR switch the exec path
+// consults.  Only the levels this kernel implements are accepted.
+const K_SYS_KERNEL_RANDOMIZE_VA_SPACE: u8 = 138;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -304,6 +313,8 @@ fn resolve_pid_path(path: &str) -> Option<Entry> {
         "cgroup" => Some(Entry::new(K_CGROUP, pid)),
         "children" => Some(Entry::new(K_CHILDREN, pid)),
         "sched" => Some(Entry::new(K_SCHED, pid)),
+        "schedstat" => Some(Entry::new(K_SCHEDSTAT, pid)),
+        "cpuset" => Some(Entry::new(K_CPUSET, pid)),
         "stack" => Some(Entry::new(K_STACK, pid)),
         "mounts" | "mountinfo" => Some(Entry::new(
             if tail == "mounts" { K_MOUNTS } else { K_MOUNTINFO },
@@ -406,6 +417,8 @@ fn resolve_pid_file(pid: u32, tail: &str) -> Option<Entry> {
         "cgroup" => K_CGROUP,
         "children" => K_CHILDREN,
         "sched" => K_SCHED,
+        "schedstat" => K_SCHEDSTAT,
+        "cpuset" => K_CPUSET,
         "stack" => K_STACK,
         "mounts" => K_MOUNTS,
         "mountinfo" => K_MOUNTINFO,
@@ -529,6 +542,9 @@ pub fn resolve(path: &str) -> Option<Entry> {
         }
         "/proc/sys/kernel/dmesg_restrict" => {
             return Some(Entry::new(K_SYS_KERNEL_DMESG_RESTRICT, 0))
+        }
+        "/proc/sys/kernel/randomize_va_space" => {
+            return Some(Entry::new(K_SYS_KERNEL_RANDOMIZE_VA_SPACE, 0))
         }
         "/proc/sys/kernel/random" => return Some(Entry::new(K_SYS_KERNEL_RANDOM_DIR, 0)),
         "/proc/sys/kernel/random/boot_id" => {
@@ -674,6 +690,7 @@ pub fn writable(e: Entry) -> bool {
             | K_OOM_SCORE_ADJ
             | K_SYS_KERNEL_HOSTNAME
             | K_SYS_KERNEL_DOMAINNAME
+            | K_SYS_KERNEL_RANDOMIZE_VA_SPACE
     )
 }
 
@@ -1089,6 +1106,8 @@ fn proc_entry_path(e: Entry, out: &mut [u8]) -> usize {
         K_CGROUP => copy_path(&mut tail, b"cgroup"),
         K_CHILDREN => copy_path(&mut tail, b"children"),
         K_SCHED => copy_path(&mut tail, b"sched"),
+        K_SCHEDSTAT => copy_path(&mut tail, b"schedstat"),
+        K_CPUSET => copy_path(&mut tail, b"cpuset"),
         K_STACK => copy_path(&mut tail, b"stack"),
         K_AUXV => copy_path(&mut tail, b"auxv"),
         K_PERSONALITY => copy_path(&mut tail, b"personality"),
@@ -1195,8 +1214,12 @@ pub fn fd_link_target_for(pid: u32, fd: u32, out: &mut [u8]) -> Option<usize> {
             crate::pipe::FD_PIPE_READ | crate::pipe::FD_PIPE_WRITE => {
                 format_into(out, format_args!("pipe:[{}]", id))
             }
-            crate::pipe::FD_UNIX => format_into(out, format_args!("socket:[{}]", id)),
-            crate::net::FD_SOCKET => format_into(out, format_args!("socket:[{}]", id)),
+            crate::pipe::FD_UNIX => {
+                format_into(out, format_args!("socket:[{}]", socket_inode(id as u64)))
+            }
+            crate::net::FD_SOCKET => {
+                format_into(out, format_args!("socket:[{}]", socket_inode(id as u64)))
+            }
             crate::pipe::FD_PTY_SLAVE => format_into(out, format_args!("/dev/pts/{}", id)),
             crate::pipe::FD_PTY_MASTER => {
                 let s = b"/dev/ptmx";
@@ -1289,6 +1312,16 @@ unsafe fn owner(e: Entry) -> (u32, u32) {
     }
 }
 
+/// Stable synthetic inode for an open socket endpoint.  Linux reports one
+/// inode in `/proc/<pid>/fdinfo/<n>`, in the `socket:[...]` readlink target
+/// and in the Inode column of `/proc/net/{tcp,udp,unix}`; `lsof`, `netstat`
+/// and `ss` join those three views on that number.  Using a different value in
+/// any one view (this layer used the raw slot in readlink) silently breaks the
+/// join, so every producer calls this one function.
+pub fn socket_inode(id: u64) -> u64 {
+    0x534f_434b_0000_0000u64 | (id & 0xffff)
+}
+
 unsafe fn stat_fd(pid: u32, fd: u32) -> Option<Stat> {
     let table = task_fd_table(pid);
     if table.is_null() {
@@ -1337,7 +1370,7 @@ unsafe fn stat_fd(pid: u32, fd: u32) -> Option<Stat> {
         crate::pipe::FD_UNIX | crate::net::FD_SOCKET => Some(Stat {
             mode: 0o140777,
             size: 0,
-            ino: 0x534f_434b_0000_0000u64 | id as u64,
+            ino: socket_inode(id as u64),
             uid: 0,
             gid: 0,
             nlink: 1,
@@ -1472,25 +1505,23 @@ pub fn stat(e: Entry, follow: bool) -> Stat {
 fn file_mode(e: Entry) -> u32 {
     match e.kind {
         // Owner-read-only per-task files (Linux uses 0400).
-        K_ENVIRON | K_IO | K_STACK | K_AUXV | K_PERSONALITY => 0o100400,
+        K_ENVIRON | K_IO | K_STACK | K_AUXV | K_PERSONALITY | K_SCHEDSTAT
+        | K_CPUSET => 0o100400,
         // Owner-writable text files.
         K_COMM | K_OOM_SCORE_ADJ | K_SCHED => 0o100644,
-        // Read-only sysctls.  Every sysctl leaf this kernel exposes is
-        // writable in Linux except these live counters; the kernel refuses
-        // the write at open time regardless, but the mode must not claim a
-        // capability that does not exist.
+        // Read-only sysctls.  The mode must describe what this kernel will
+        // actually accept: every sysctl leaf below is read-only here, so it
+        // is 0444 rather than Linux's nominal 0644.  A tool that pre-checks
+        // the mode is then told the truth instead of receiving EACCES from
+        // `open(O_WRONLY)` on a file that looked writable.
         K_SYS_KERNEL_OSTYPE | K_SYS_KERNEL_OSRELEASE | K_SYS_KERNEL_VERSION
         | K_SYS_KERNEL_RANDOM_BOOT_ID | K_SYS_KERNEL_RANDOM_UUID
         | K_SYS_KERNEL_RANDOM_ENTROPY | K_SYS_FS_FILE_NR | K_SYS_FS_INODE_NR
         | K_SYS_KERNEL_CAP_LAST_CAP => 0o100444,
-        // Writable sysctl leaves below the 81..=129 block.
-        K_SYS_KERNEL_HOSTNAME | K_SYS_KERNEL_DOMAINNAME | K_SYS_KERNEL_PID_MAX
-        | K_SYS_KERNEL_THREADS_MAX | K_SYS_VM_OVERCOMMIT | K_SYS_FS_FILE_MAX
-        | K_SYS_FS_INODE_MAX | K_SYS_FS_NR_OPEN | K_SYS_FS_OVERFLOWUID
-        | K_SYS_FS_OVERFLOWGID => 0o100644,
-        // The remaining sysctl leaves live in the 81..=129 block and are
-        // 0644 in Linux.  Directories are handled before this match.
-        k if (81..=129).contains(&k) => 0o100644,
+        // The two UTS names and the global ASLR switch are applied by the
+        // write path, so these (and only these) sysctls claim 0644.
+        K_SYS_KERNEL_HOSTNAME | K_SYS_KERNEL_DOMAINNAME
+        | K_SYS_KERNEL_RANDOMIZE_VA_SPACE => 0o100644,
         _ => 0o100444,
     }
 }
@@ -2050,6 +2081,87 @@ unsafe fn emit_sched(e: Entry, out: &mut Sink) -> Result<(), i64> {
     ));
     out.line(format_args!("  .clock-delta                 : 0\n"));
     Ok(())
+}
+
+/// `/proc/<pid>/schedstat`: Linux's three `unsigned long long` fields are
+/// time spent on a CPU (ns), time spent runnable but waiting (ns), and the
+/// number of timeslices.  The scheduler accounts all three at its dispatch
+/// points, so this is measured state; the picture is millisecond-granular
+/// because the kernel's run-time clock is the PIT/TSC millisecond base.
+unsafe fn emit_schedstat(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    let t = task_ptr(e.pid);
+    if t.is_null() {
+        return Err(ENOENT);
+    }
+    let runtime_ms = (*t).user_ticks.saturating_add((*t).sys_ticks);
+    out.line(format_args!(
+        "{} {} {}\n",
+        runtime_ms.saturating_mul(1_000_000),
+        (*t).run_delay_ms.saturating_mul(1_000_000),
+        (*t).timeslices
+    ));
+    Ok(())
+}
+
+/// Append a decimal number to a small byte buffer without allocating.
+fn append_decimal(buf: &mut [u8], used: &mut usize, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while value != 0 && n < digits.len() {
+            digits[n] = b'0' + (value % 10) as u8;
+            value /= 10;
+            n += 1;
+        }
+    }
+    while n > 0 && *used < buf.len() {
+        n -= 1;
+        buf[*used] = digits[n];
+        *used += 1;
+    }
+}
+
+/// Emit the online CPU set in Linux's cpulist grammar (`0-3,5`).
+///
+/// `/proc/<pid>/cpuset` reports the cpuset cgroup's CPU list.  This kernel has
+/// no cpuset controller, so the only truthful answer is the root cpuset: every
+/// online CPU.  `sched_setaffinity` restrictions remain visible in
+/// `status`'s `Cpus_allowed`, exactly as on Linux with a root cpuset.
+fn emit_online_cpus(out: &mut Sink) {
+    let mut buf = [0u8; 128];
+    let mut used = 0usize;
+    let mut cpu = 0usize;
+    let mut first = true;
+    while cpu < crate::smp::MAX_CPUS && used + 16 < buf.len() {
+        if !crate::smp::is_online(cpu) {
+            cpu += 1;
+            continue;
+        }
+        let start = cpu;
+        while cpu + 1 < crate::smp::MAX_CPUS
+            && crate::smp::is_online(cpu + 1)
+        {
+            cpu += 1;
+        }
+        if !first {
+            buf[used] = b',';
+            used += 1;
+        }
+        append_decimal(&mut buf, &mut used, start as u32);
+        if cpu != start {
+            buf[used] = b'-';
+            used += 1;
+            append_decimal(&mut buf, &mut used, cpu as u32);
+        }
+        first = false;
+        cpu += 1;
+    }
+    buf[used] = b'\n';
+    used += 1;
+    out.put(&buf[..used]);
 }
 
 /// `/proc/<pid>/stack`.
@@ -2777,23 +2889,25 @@ fn emit_net_tcp(out: &mut Sink, want_v6: bool) {
                 let (lh, ll) = ipv6_hex(&r.local_ip6);
                 let (rh, rl) = ipv6_hex(&r.remote_ip6);
                 out.line(format_args!(
-                    "{:>4}: {}{:04X} {}{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 0\n",
+                    "{:>4}: {}{:04X} {}{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 {}\n",
                     sl,
                     core::str::from_utf8(&lh[..ll]).unwrap_or(""),
                     r.local_port,
                     core::str::from_utf8(&rh[..rl]).unwrap_or(""),
                     r.remote_port,
                     crate::net::tcp_state_proc_code(r.state),
+                    socket_inode(r.slot as u64),
                 ));
             } else {
                 out.line(format_args!(
-                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 0\n",
+                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 {}\n",
                     sl,
                     r.local_ip.swap_bytes(),
                     r.local_port,
                     r.remote_ip.swap_bytes(),
                     r.remote_port,
                     crate::net::tcp_state_proc_code(r.state),
+                    socket_inode(r.slot as u64),
                 ));
             }
             let _ = family_bits;
@@ -2828,23 +2942,25 @@ fn emit_net_udp(out: &mut Sink, want_v6: bool) {
                 let (lh, ll) = ipv6_hex(&r.local_ip6);
                 let (rh, rl) = ipv6_hex(&r.remote_ip6);
                 out.line(format_args!(
-                    "{:>4}: {}{:04X} {}{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 0 2 0 0\n",
+                    "{:>4}: {}{:04X} {}{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 {} 2 0 0\n",
                     sl,
                     core::str::from_utf8(&lh[..ll]).unwrap_or(""),
                     r.local_port,
                     core::str::from_utf8(&rh[..rl]).unwrap_or(""),
                     r.remote_port,
                     r.rx_count,
+                    socket_inode(r.slot as u64),
                 ));
             } else {
                 out.line(format_args!(
-                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 0 2 0 0\n",
+                    "{:>4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:{:08X} 00:00000000 00000000 0 0 {} 2 0 0\n",
                     sl,
                     r.local_ip.swap_bytes(),
                     r.local_port,
                     r.remote_ip.swap_bytes(),
                     r.remote_port,
                     r.rx_count,
+                    socket_inode(r.slot as u64),
                 ));
             }
             sl += 1;
@@ -2881,13 +2997,14 @@ fn emit_net_unix(out: &mut Sink) {
             };
             if r.namelen == 0 {
                 out.line(format_args!(
-                    "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 @\n",
+                    "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} {} @\n",
                     r.slot,
                     2u32,
                     0u32,
                     flags,
                     r.sock_type as u32,
                     st,
+                    socket_inode(r.slot as u64),
                 ));
             } else {
                 let nl = (r.namelen as usize).min(r.name.len());
@@ -2897,24 +3014,26 @@ fn emit_net_unix(out: &mut Sink) {
                 // for a filesystem path, so the first byte is authoritative.
                 if r.name[0] == 0 {
                     out.line(format_args!(
-                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 @{}\n",
+                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} {} @{}\n",
                         r.slot,
                         2u32,
                         0u32,
                         flags,
                         r.sock_type as u32,
                         st,
+                        socket_inode(r.slot as u64),
                         &name[1..],
                     ));
                 } else {
                     out.line(format_args!(
-                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} 0 {}\n",
+                        "{:08X}: {:08X} {:08X} {:08X} {:04X} {:02X} {} {}\n",
                         r.slot,
                         2u32,
                         0u32,
                         flags,
                         r.sock_type as u32,
                         st,
+                        socket_inode(r.slot as u64),
                         name,
                     ));
                 }
@@ -3471,6 +3590,11 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         K_OOM_SCORE_ADJ => emit_oom_score_adj(e, out),
         K_CHILDREN => emit_children(e, out),
         K_SCHED => emit_sched(e, out),
+        K_SCHEDSTAT => emit_schedstat(e, out),
+        K_CPUSET => {
+            emit_online_cpus(out);
+            Ok(())
+        }
         K_STACK => emit_stack(e, out),
         K_FDINFO => emit_fdinfo(e, out),
         K_SMAPS => emit_smaps(e, out),
@@ -3793,6 +3917,13 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             out.put(b"0\n");
             Ok(())
         }
+        K_SYS_KERNEL_RANDOMIZE_VA_SPACE => {
+            out.line(format_args!(
+                "{}\n",
+                crate::linux::randomize_va_space()
+            ));
+            Ok(())
+        }
         K_SYS_FS_FILE_NR => {
             // `nr_files nr_free_files max_files`.  Only thread-group leaders
             // own a descriptor table (CLONE_FILES threads share it), so this
@@ -3988,6 +4119,23 @@ pub fn write(e: Entry, _offset: u64, data: &[u8]) -> Result<usize, i64> {
                 Ok(data.len())
             }
         }
+        K_SYS_KERNEL_RANDOMIZE_VA_SPACE => {
+            // Only the ASLR levels the exec path implements are accepted.  A
+            // write of 1 enables stack/mmap/PIE/loader randomization; 2 is
+            // refused because this kernel does not randomize brk and must not
+            // claim a mitigation it does not apply.
+            if data.len() > 32 || data.contains(&0) {
+                return Err(EINVAL);
+            }
+            let text = core::str::from_utf8(data).map_err(|_| EINVAL)?;
+            let value = parse_int(text.trim())?;
+            if !(0..=1).contains(&value) {
+                return Err(EINVAL);
+            }
+            crate::linux::set_randomize_va_space(value as u32)
+                .map_err(|e| e as i64)?;
+            Ok(data.len())
+        }
         _ => Err(EACCES),
     }
 }
@@ -4131,6 +4279,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"children"[..], K_CHILDREN),
             (&b"cmdline"[..], K_CMDLINE),
             (&b"comm"[..], K_COMM),
+            (&b"cpuset"[..], K_CPUSET),
             (&b"environ"[..], K_ENVIRON),
             (&b"io"[..], K_IO),
             (&b"limits"[..], K_LIMITS),
@@ -4140,6 +4289,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"oom_score_adj"[..], K_OOM_SCORE_ADJ),
             (&b"personality"[..], K_PERSONALITY),
             (&b"sched"[..], K_SCHED),
+            (&b"schedstat"[..], K_SCHEDSTAT),
             (&b"smaps"[..], K_SMAPS),
             (&b"smaps_rollup"[..], K_SMAPS_ROLLUP),
             (&b"stack"[..], K_STACK),
@@ -4326,6 +4476,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 (&b"pid_max"[..], K_SYS_KERNEL_PID_MAX),
                 (&b"print-fatal-signals"[..], K_SYS_KERNEL_PRINT_FATAL_SIGNALS),
                 (&b"random"[..], K_SYS_KERNEL_RANDOM_DIR),
+                (&b"randomize_va_space"[..], K_SYS_KERNEL_RANDOMIZE_VA_SPACE),
                 (&b"sched_autogroup_enabled"[..], K_SYS_KERNEL_SCHED_AUTOGROUP),
                 (&b"sched_child_runs_first"[..], K_SYS_KERNEL_SCHED_CHILD_RUNS_FIRST),
                 (&b"sem"[..], K_SYS_KERNEL_SEM),
