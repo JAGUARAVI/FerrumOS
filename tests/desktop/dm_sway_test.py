@@ -720,16 +720,33 @@ def main() -> int:
         if w.save_png(shot_path, os.path.join(BUILD, "dm-sway-session.png")):
             out("  wrote build/dm-sway-session.png")
 
+        # Wait for the GTK map's bounded repaint burst to go quiet before
+        # toggling: a state=0 draw emitted by the burst after the key would
+        # otherwise be mistaken for the key response (and a retry would
+        # toggle the client back to 0).
+        quiet_end = time.time() + 30
+        last_count = all_text(s).count(b"DE-SESSION-DRAW-OK")
+        stable_since = time.time()
+        while time.time() < quiet_end:
+            cur = all_text(s).count(b"DE-SESSION-DRAW-OK")
+            if cur != last_count:
+                last_count = cur
+                stable_since = time.time()
+            elif time.time() - stable_since > 2.5:
+                break
+            time.sleep(0.25)
+
         # Real pointer + keyboard through DM compositor -> Sway -> GTK.
         # The first key can race Sway's keyboard-focus handoff on a loaded
         # TCG host (the standalone Sway gate retries for the same reason).
-        # Press `c` and wait for a new draw line; a repeated press toggles
-        # 0->1->0, so keep going until the client reports state=1.
+        # Press `c` once per attempt and wait for a fresh state=1 draw; a
+        # repeated press toggles, so stop as soon as state=1 is reported.
         gx, gy = green[0]
         click(s, gx, gy, width, height)
         time.sleep(2.0)
         draw_re = re.compile(rb"DE-SESSION-DRAW-OK \d+ \d+x\d+ state=(\d+)")
         toggle_state = None
+        toggle_mark = len(s.serial.all)
         for _attempt in range(6):
             toggle_mark = len(s.serial.all)
             toggle_state = None
@@ -743,8 +760,11 @@ def main() -> int:
                 time.sleep(0.1)
             if toggle_state == b"1":
                 break
-            click(s, gx, gy, width, height)
-            time.sleep(1.0)
+            if toggle_state is None:
+                # No draw at all: the key likely raced focus.  Click to
+                # re-assert focus, then try again.
+                click(s, gx, gy, width, height)
+                time.sleep(1.0)
         if toggle_state != b"1":
             fail("Sway/GTK client did not receive the 'c' toggle "
                  f"(last_state={toggle_state!r}):\n"
