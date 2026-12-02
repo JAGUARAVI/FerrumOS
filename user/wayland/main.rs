@@ -75,6 +75,7 @@ fn usage() -> ! {
     eprintln!("  --fb                 present through the firmware framebuffer even when card0 exists");
     eprintln!("  --keyboard           advertise a keyboard even without evdev (host test)");
     eprintln!("  --dump PATH          with --headless, write the latest frame as PPM");
+    eprintln!("  --direct-scanout     zero-copy fullscreen dma-buf scanout, software cursor off");
     eprintln!("  --tiling             opt-in master/stack tiling (default off)");
     eprintln!("  --tiling-gap N       background gap (default 8)");
     eprintln!("  --tiling-border N    compositor border (default 2)");
@@ -120,6 +121,7 @@ fn main() {
     let mut force_fb = false;
     let mut force_keyboard = false;
     let mut dump_path: Option<String> = None;
+    let mut direct_scanout = false;
     let mut tiling = compositor::TilingConfig::default();
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -133,6 +135,9 @@ fn main() {
             }
             "--keyboard" => {
                 force_keyboard = true;
+            }
+            "--direct-scanout" => {
+                direct_scanout = true;
             }
             "--dump" => {
                 i += 1;
@@ -242,6 +247,7 @@ fn main() {
     let mut server =
         compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, has_touch);
     server.set_tiling(tiling);
+    server.set_direct_scanout(direct_scanout);
 
     let fd = unsafe {
         socket(

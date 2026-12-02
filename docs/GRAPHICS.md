@@ -463,7 +463,10 @@ subset. It is not libgbm and it is not a GPU memory manager.
   BO count, fences, stage and last error.
 * PRIME is same-device and fd-based. `DRM_IOCTL_PRIME_HANDLE_TO_FD` (`0x2d`)
   exports a GEM handle as a new `FD_DMABUF` descriptor; flags may be 0 or
-  `DRM_CLOEXEC`. `DRM_IOCTL_PRIME_FD_TO_HANDLE` (`0x2e`) imports a dma-buf fd
+  `DRM_CLOEXEC`.  Export itself does not read the host rendering back into
+  guest pages; `mmap`, `read`, or `FERRUM_DMABUF_SYNC` performs that transfer
+  on demand, so a GPU consumer can import and scan out without a CPU copy.
+  `DRM_IOCTL_PRIME_FD_TO_HANDLE` (`0x2e`) imports a dma-buf fd
   as a new handle that shares the exporter's physical allocation; a
   non-dma-buf fd returns `EINVAL`/`EBADF`. The descriptor supports
   `mmap`, `read`, `write`, `pread64`, `pwrite64`, `dup`, `fork` and
@@ -574,8 +577,53 @@ records both failures instead of hiding them.  The working EGL platform is
 It renders the same GLES2 pattern through EGL, reads it back, copies it into
 a `wl_shm` memfd buffer and commits an xdg_toplevel.  The in-tree native
 compositor presents it on card0.  This is the explicit **EGL readback +
-wl_shm** path; the compositor has no dmabuf import, so no dmabuf path is
-claimed.
+wl_shm** fallback path.
+
+### linux-dmabuf import and zero-copy fullscreen scanout
+
+The compositor also implements `zwp_linux_dmabuf_v1` v3:
+
+* the global advertises `DRM_FORMAT_XRGB8888` and `DRM_FORMAT_ARGB8888`, each
+  with explicit `DRM_FORMAT_MOD_LINEAR` (the only modifier the kernel's
+  GEM/PRIME/ADDFB2 path accepts);
+* `zwp_linux_buffer_params_v1.add/create/create_immed` validate one plane,
+  fd ownership, width/height, fourcc, stride and modifier; a rejected buffer
+  sends `failed`, and the fd is closed exactly once (params/listener or the
+  `wl_buffer`'s `ShmMap` owner);
+* dma-bufs are retained lazily.  The direct path never maps guest pages; the
+  CPU fallback maps on first use and calls `FERRUM_DMABUF_SYNC` through the
+  existing `mmap_dmabuf` transfer.
+
+With `--direct-scanout`, a scene consisting of exactly one mapped surface
+that covers the whole output with a linear XRGB8888 dma-buf is bound without
+a CPU copy: the compositor opens card0, imports the client fd with
+`PRIME_FD_TO_HANDLE`, registers the imported handle with `ADDFB2`, and calls
+`SETCRTC`.  QEMU's `virtio_gpu_cmd_set_scanout` therefore receives the same
+host resource id the client created; `RESOURCE_FLUSH` publishes it.  There
+is no `TRANSFER_FROM_HOST_3D` in this path: `PRIME_HANDLE_TO_FD` is a
+metadata/refcount operation, and the CPU sync remains demand-driven for
+`mmap`/`read`/`FERRUM_DMABUF_SYNC`.  Any second surface, popup, tiling
+border, scaled/cropped frame, ARGB buffer or visible cursor falls back to the
+existing CPU composite and dumb-buffer scanout; the software cursor is
+suspended only while the opt-in direct mode is active because this KMS
+driver has no cursor/overlay plane.
+
+Buffer lifetime is a bounded **hold-until-replaced** fence, not a vblank
+dma-fence: the compositor keeps the wl_buffer and its imported handle while
+it is on scanout 0, and sends `wl_buffer.release` only after a newer buffer
+has been bound, the surface is unmapped/destroyed, or the client disconnects
+(which first rebinds the CPU dumb buffer).  A client must double-buffer; this
+matches normal GBM/EGL producers but is weaker than an explicit fence and is
+documented as such.
+
+`make test-dmabuf` boots `virtio-gpu-gl-pci` + `egl-headless` under TCG,
+runs `tests/gpu/dmabuf_wl_client.c` (two virgl/GBM frames, no
+`glReadPixels`/`gbm_bo_map`) against the native compositor, and requires both
+imported resource ids in the QEMU `SET_SCANOUT`/`RESOURCE_FLUSH` trace with
+zero host->guest transfers.  It then runs a wl_shm client on the same
+compositor and checks QMP pixels, proving the fallback stays intact.  QEMU
+8.2 cannot QMP-capture a GL-texture scanout; the gate records that exact
+`no surface` error and makes no QMP pixel claim for the direct frame.
 
 ### Evidence and gate
 
@@ -748,11 +796,13 @@ The serial log is `build/virgl-test.log` and the trace is
 `build/egl-gbm-trace.log`.
 
 This is one full-display plane, one CRTC and one texture.  There is no atomic
-flip, scaling, overlay/cursor plane, explicit fencing, GBM PRIME export,
-dmabuf scanout or compositor integration; the in-tree Wayland compositor still
-uses CPU `wl_shm` composition and a dumb buffer.  The host-side direct
-scanout cannot be QMP-captured on QEMU 8.2; the gate records that blocker
-instead of substituting a copy.
+flip, scaling or overlay/cursor plane.  This direct-KMS probe is separate
+from the compositor's bounded linux-dmabuf import (`make test-dmabuf`, below):
+the compositor's default path remains CPU `wl_shm` composition into a dumb
+buffer, and the opt-in `--direct-scanout` path unredirects one fullscreen
+linear XRGB8888 dma-buf with a hold-until-replaced release.  The host-side
+direct scanout cannot be QMP-captured on QEMU 8.2; both gates record that
+blocker instead of substituting a copy.
 
 Evidence from a passing `make test-egl-gbm` on QEMU 8.2.2 TCG with
 `-display egl-headless -device virtio-gpu-gl-pci`:

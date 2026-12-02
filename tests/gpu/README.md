@@ -69,6 +69,8 @@ kernel now accepts up to 512 handles.
 | `stage_mesa.py` | stages the host Mesa runtime into `build/mesa-host`, generates the softpipe LLVM symbol stub, writes `provenance.json` |
 | `virgl_probe.c` | Linux-ABI virgl probe: GBM/EGL window or pbuffer, GLES2 draw, host readback |
 | `egl_gbm_kms.c` | Linux-ABI virgl EGL/GBM window -> PRIME fd/mmap check -> `drmModeAddFB2` -> `drmModeSetCrtc`/`PageFlip` direct scanout (QMP cannot capture a GL scanout) |
+| `dmabuf_wl_client.c` | Linux-ABI GBM/EGL producer -> `zwp_linux_dmabuf_v1` v3 -> native compositor `PRIME_FD_TO_HANDLE`/`ADDFB2`/`SETCRTC`; never maps or reads back the buffer |
+| `dmabuf_test.py` | compositor linux-dmabuf gate: two imported resources in QEMU `SET_SCANOUT`/`RES_FLUSH`, zero host->guest transfers, plus a `wl_shm` QMP companion |
 | `virgl_host.py` | shared host detector: QEMU device/backend, openable render node, live virglrenderer probe |
 | `../desktop/xpaint.c` | minimal X11 prime-buffer/DRI3 client used to reproduce and regression-check the nested X11 GPU path |
 | `egl_test.py` | gate: builds clients, stages FFS2 over virtio-blk, boots QEMU, checks serial markers and QMP pixels |
@@ -116,8 +118,9 @@ kernel now accepts up to 512 handles.
 * No llvmpipe/JIT, no GLES3+/desktop GL client proof.
 * GBM PRIME export of a dumb buffer fails `ENOENT`; the EGL GBM platform has
   no pbuffer config.  The working EGL platform is surfaceless.
-* No dmabuf Wayland path; the compositor has no dmabuf import.  The gate uses
-  EGL readback + `wl_shm`.
+* The softpipe `make test-egl` client uses EGL readback + `wl_shm`; the
+  compositor's separate `zwp_linux_dmabuf_v1` path is proven by
+  `make test-dmabuf` with a virgl producer.
 * QEMU TCG is the test machine; physical hardware is not validated.
 
 ## Run
@@ -184,5 +187,31 @@ QMP error.  It does not substitute a 2D copy or claim QMP direct pixels; the
 2D softpipe gate `make test-egl` is the QMP pixel gate.
 
 Non-claims: one full-display plane and texture only, no atomic KMS, scaling,
-overlay/cursor plane, flip event, fence-fd, GBM PRIME export or compositor
-integration.
+overlay/cursor plane or flip event.  This probe does not go through the
+compositor; the compositor path is the next gate.
+
+## Compositor linux-dmabuf scanout gate (`make test-dmabuf`)
+
+`make test-dmabuf` starts the native compositor with `--direct-scanout` and
+runs `dmabuf_wl_client.c`, a GBM/EGL virgl producer that exports two frames
+with `gbm_bo_get_fd()` and commits them through `zwp_linux_dmabuf_v1` v3.
+The compositor imports each fd into a card0 GEM handle with
+`PRIME_FD_TO_HANDLE`, registers it with `ADDFB2`, and calls `SETCRTC`.  The
+gate requires both host resource ids in QEMU's
+`virtio_gpu_cmd_set_scanout`/`res_flush` trace, no
+`TRANSFER_FROM_HOST_3D` for either resource, two
+`WAYLAND-DMABUF-DIRECT` binds and a buffer release after replacement.  It
+then runs a `wl_shm` client and checks QMP pixels, so the CPU fallback is
+still exercised on the same compositor.
+
+The release is a bounded **hold-until-replaced** rule, not a vblank fence:
+the wl_buffer stays held while it is on scanout 0 and is released only after
+a newer buffer (or surface teardown/client disconnect) replaces it.  Any
+second surface, popup, visible software cursor, tiling border, scale/crop or
+ARGB8888 buffer falls back to the CPU composite; `--direct-scanout` suspends
+the software arrow because there is no hardware cursor plane.
+
+Non-claims: no explicit dma-fence/atomic KMS, no hardware cursor/overlay
+plane, no multi-plane composition, no physical GPU, and QEMU 8.2 cannot
+QMP-capture the GL-texture scanout (the gate records the exact `no surface`
+error and makes no direct-frame pixel claim).
