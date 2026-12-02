@@ -46,7 +46,7 @@ volume and actually executed.  The kernel prints the exact rejection on the
 serial console:
 
 ```
-linux: /native/opencode: size 275695792 exceeds MAX_EXEC_IMAGE 134217728
+linux: read_vfs_file /native/opencode: size 275695792 exceeds MAX_EXEC_IMAGE 134217728
 ```
 
 The same happens for Claude Code native (402 MiB).  Both are Bun single-file
