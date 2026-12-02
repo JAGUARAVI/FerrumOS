@@ -328,7 +328,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found"); self._record("GET", 404)
 
+    def _drain_body(self):
+        """Consume a request body before answering on a keep-alive connection.
+
+        BaseHTTPRequestHandler only parses headers.  If a POST body is left in
+        the socket, the next request on the same HTTP/1.1 connection is parsed
+        as garbage and the client can see EPIPE after the first response.
+        """
+        try:
+            left = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            left = 0
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                break
+            left -= len(chunk)
+
     def do_POST(self):
+        self._drain_body()
         if self.path.startswith("/v1/messages"):
             body = b'{"type":"error","error":{"type":"invalid_request_error","message":"CLI-AGENTS-PROBE"}}'
             self._send(400, body, "application/json"); self._record("POST", 400)
@@ -617,6 +635,27 @@ def main(argv=None):
         cmd("git + ripgrep probe",
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/git_probe.mjs", 420,
             ["CLI-GIT-OK", "CLI-RG-OK", "CLI-GIT-RESULT PASS"], [0], required=False)
+
+        # Linux-task shell: Node's execSync uses /bin/sh -c, exactly like
+        # Claude's child_process tools.  The initrd's /bin/sh is native; the
+        # Linux exec resolver must select the staged /disk/bin/sh, including
+        # for a `#!/bin/sh` script interpreter.
+        cmd("Linux /bin/sh child_process",
+            "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/shell_probe.mjs",
+            180, ["CLI-SHELL-OK", "CLI-SHELL-ARGV-OK", "CLI-SHEBANG-OK",
+                  "CLI-SHELL-RESULT PASS"], [0])
+
+        # Real forkpty relay.  A Linux session leader opens /dev/ptmx, the
+        # forkpty child becomes the slave's controlling terminal and execs
+        # dash; both its stdout and the exit status must reach the driver.
+        # This is the exact path that used to fail with EPERM from TIOCSCTTY.
+        pty_relay = cmd("PTY relay dash",
+            "linux /disk/bin/ptyrun /disk/bin/dash -c \"echo pty-ok\"", 300,
+            ["PTYRUN-EXIT 0"], [0])
+        if pty_relay:
+            cmd("PTY relay transcript", "cat /tmp/ptyrun.out", 120,
+                ["pty-ok", "PTYRUN-EXIT 0"])
+
 
         # Agent attempts.  These are recorded as blocked if they do not
         # return; the previous checks are already in the manifest.

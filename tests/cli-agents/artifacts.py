@@ -386,6 +386,10 @@ class Artifacts:
         if not host_dash:
             raise Fail("host /usr/bin/dash is required for the guest wrappers")
         out.append((os.path.realpath(host_dash), "/bin/dash", 0o755))
+        # The initrd's /bin/sh is the native-ABI shell.  Linux exec resolves
+        # absolute paths through /disk first, so a staged /disk/bin/sh gives
+        # Linux tasks a real dash while native /bin/sh stays native.
+        out.append((os.path.realpath(host_dash), "/bin/sh", 0o755))
         for name in sorted(os.listdir(guest_dir)):
             host = os.path.join(guest_dir, name)
             if not os.path.isfile(host):

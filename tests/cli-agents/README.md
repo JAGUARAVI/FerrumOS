@@ -15,13 +15,14 @@ pinned artifact hashes and the image size.
 
 ## Verified result (2026-12-02, q35/AHCI, QEMU TCG)
 
-`build/cli-agents-result.json` records **PASS-WITH-BLOCKERS, 33 checks,
-0 failed, exit 0**.  The command was:
+`build/cli-agents-result.json` records **PASS-WITH-BLOCKERS, 37 checks,
+0 failed, exit 0** (committed copy:
+`tests/cli-agents/evidence-2026-12-02-ptyfix/result.json`).  The command was:
 
 ```
 QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/cli-agents \
 CLI_AGENTS_TIMEOUT_SCALE=6 \
-CLI_AGENTS_HTTP_PORT=28080 CLI_AGENTS_HTTPS_PORT=28443 \
+CLI_AGENTS_HTTP_PORT=38080 CLI_AGENTS_HTTPS_PORT=38443 \
 python3 tests/cli-agents/cli_agents_test.py
 ```
 
@@ -33,10 +34,12 @@ python3 tests/cli-agents/cli_agents_test.py
 | Async fs + event loop | Node 18 `fs.readFile` + `setTimeout` | **PASS** |
 | DNS + local HTTP + local HTTPS | Node 18 `dns.lookup(A)`, test CA, TLS/ALPN | **PASS** |
 | git 2.43.0, ripgrep 16.0.0 | init/add/commit/rev-parse plus `rg` | **PASS** |
+| Linux `/bin/sh` child_process | Node 18 `execSync`, `execFileSync('/bin/sh', …)` and a `#!/bin/sh` script | **PASS** |
+| PTY relay | `forkpty` child, `TIOCSCTTY`, slave output and exit status | **PASS** |
 | Claude Code 2.1.112 `--version` | npm package, Node 18 | **PASS** |
 | Claude Code 2.1.112 `--help` | npm package, Node 18 | **PASS** |
 | Claude local HTTPS API request | test endpoint returns HTTP 400 `CLI-AGENTS-PROBE` (exit 1 expected) | **PASS** |
-| Claude Code PTY TUI | `ptycli` sees no raw mode/output (child exits 1) | **BLOCKED** |
+| Claude Code PTY TUI | `ptycli` sees raw mode and the `Welcome to Claude Code` screen | **PASS** |
 | OpenCode 2.4.3 native | `@opencode/cli-linux-x64` | **BLOCKED** by the kernel |
 | Claude Code 2.1.332 native | `@anthropic-ai/claude-code-linux-x64` | **BLOCKED** |
 
@@ -151,7 +154,7 @@ Smallest honest fixes, in increasing cost:
 
 ## Linux ABI fixes this lane needed
 
-Running the npm-distributed Node/Claude matrix exposed four real kernel/ABI
+Running the npm-distributed Node/Claude matrix exposed six real kernel/ABI
 bugs; the gate now covers each one:
 
 * **`MAP_FIXED_NOREPLACE` was treated as a hint.**  Node 22's loader asks for
@@ -170,6 +173,19 @@ bugs; the gate now covers each one:
   A 275 MiB native agent spent minutes in the VFS read and never produced the
   documented `MAX_EXEC_IMAGE` error.  `kernel/src/shell.rs` now checks the
   bound before allocating.
+* **A PTY master acquired a controlling terminal.**  `forkpty` opens
+  `/dev/ptmx` without `O_NOCTTY`; the session-leader driver then owned the
+  slave, so the child's `login_tty` ran `setsid()` + `TIOCSCTTY()` and got
+  `EPERM`, exiting 1 before `exec`.  A PTY master is not a terminal: only a
+  slave open (or an explicit `TIOCSCTTY` from the session leader) may acquire
+  the controlling terminal.  Fixed in `kernel/src/linux.rs` and
+  `kernel/src/syscall.rs`.
+* **Linux `/bin/sh` resolved to the native initrd shell.**  Native tasks must
+  keep the native `/bin/sh`, but Linux `execve` and a `#!` interpreter must
+  prefer the staged Linux tree.  The gate stages dash at `/disk/bin/sh`; the
+  Linux exec path tries `/disk<absolute>` first and now uses the same rule for
+  shebang interpreters.  `execSync`, `execFileSync('/bin/sh', …)` and
+  `#!/bin/sh` scripts run as Linux tasks while native tasks keep `/bin/sh`.
 
 ## Node and Claude findings
 
@@ -183,20 +199,20 @@ Claude Code 2.1.112 is an **ES module**.  The guest must stage the whole npm
 package (including `package.json` with `"type": "module"`) next to `cli.js`, or
 Node treats it as CommonJS and reports `Cannot use import statement outside a
 module`.  With the package staged, `--version`, `--help` and a real HTTPS
-`/v1/messages` request to the gate's local 400 endpoint all pass.
+`/v1/messages` request to the gate's local 400 endpoint all pass.  The local
+server drains each POST body before answering; without that, a slow TCG run
+could hit `EPIPE` on a reused keep-alive connection instead of reading the 400
+marker.
 
-The PTY TUI remains blocked: `ptycli` creates the PTY and sees the initial
-canonical/echo state, but the child exits 1 with zero output and no raw-mode
-transition.  The simpler `ptyrun` helper reproduces the same result for
-`dash -c "echo pty-ok"`, so this is a guest PTY-slave write limitation, not a
-Claude-specific failure.  It is recorded as a blocker, not claimed as a pass.
+The PTY path is fixed: `ptycli` observes the slave switch to raw mode and reads
+the `Welcome to Claude Code v2.1.112` screen; `ptyrun /disk/bin/dash -c
+"echo pty-ok"` relays `pty-ok` and exits 0.  The old zero-output result was the
+`TIOCSCTTY` failure above, not a slave line-discipline bug.
 
-Claude's `child_process.exec` calls `/bin/sh`, which in this image is the
-native-ABI shell; the Linux loader rejects it with
-`load_segments OutsideUserRange` and Claude logs the failed command.  It does
-not stop `--version`, `--help` or the API request, but shell-driven Claude
-tools will need a Linux `/bin/sh` (for example the staged dash) before they can
-work.
+Claude's `child_process.exec` calls `/bin/sh`; on a Linux task that resolves to
+the staged `/disk/bin/sh` (dash), so `execSync('echo …')`,
+`execFileSync('/bin/sh', ['-c', …])` and a `#!/bin/sh` script pass.  Native
+tasks still run the initrd's native `/bin/sh`.
 
 No real Anthropic/OpenCode API key is used.  The local HTTPS endpoint returns
 HTTP 400 with the marker body `CLI-AGENTS-PROBE`; the gate records only

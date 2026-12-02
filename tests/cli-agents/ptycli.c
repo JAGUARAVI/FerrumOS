@@ -80,7 +80,11 @@ int main(int argc, char **argv) {
     struct termios initial, cur; int have_initial = 0, raw = 0, alive = 1;
     int st = 0, screen_seen = 0;
     long start = ms_now(), raw_at = 0;
-    while (ms_now() - start < 120000) {
+    /* Claude Code puts the slave in raw mode early, then spends a long time
+     * loading its JS bundle before painting the first frame.  Under TCG the
+     * gap can exceed two minutes, so the raw->screen grace must be generous;
+     * the screen marker itself is still required for PASS. */
+    while (ms_now() - start < 360000) {
         struct pollfd p = { master, POLLIN, 0 };
         int pr = poll(&p, 1, 200);
         if (pr > 0 && (p.revents & POLLIN)) {
@@ -103,7 +107,7 @@ int main(int argc, char **argv) {
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid) { alive = 0; break; }
         if (raw && screen_seen) break;
-        if (raw && ms_now() - raw_at > 30000) break;
+        if (raw && ms_now() - raw_at > 240000) break;
     }
 done_reading:
     buf[used] = 0;
