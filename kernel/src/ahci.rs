@@ -88,10 +88,11 @@ const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 
 /// Largest single AHCI transfer the driver issues.  One PRDT entry can
-/// describe 4 MiB, but a 64 KiB DMA keeps a single command's completion
-/// bounded on slow real hardware while still amortising the command setup
-/// over 128 sectors.  Bigger requests are split by the block-layer adapter.
-const AHCI_MAX_TRANSFER: usize = 64 * 1024;
+/// describe 4 MiB; 256 KiB keeps one command's completion bounded on real
+/// hardware while amortising the command setup over 512 sectors.  A shorter
+/// bound made a polled 4 KiB command cost one PIT tick under QEMU TCG (about
+/// 0.5 MiB/s); 256 KiB restores a usable batch without unbounded latency.
+const AHCI_MAX_TRANSFER: usize = 256 * 1024;
 
 /// Per-port DMA bounce window.  Every transfer is copied through this buffer:
 /// a caller's buffer is a *virtual* address, and per-task kernel stacks live in
@@ -99,8 +100,17 @@ const AHCI_MAX_TRANSFER: usize = 64 * 1024;
 /// though the kernel heap is identity-mapped.  virtio-blk has always bounced
 /// for the same reason; AHCI/NVMe used a 4 KiB bounce page before the
 /// multi-sector work.
-const BOUNCE_BYTES: usize = 64 * 1024;
-const BOUNCE_PAGES: usize = BOUNCE_BYTES / 4096;
+const BOUNCE_BYTES: usize = 256 * 1024;
+
+/// Shared DMA bounce window.  Every AHCI command is serialised by
+/// `AHCI_IO_LOCK`, so one buffer serves every port.  It lives in the kernel
+/// image (< 64 MiB), so it is identity-mapped, physically contiguous and below
+/// the 32-bit HBA limit even on an S64=0 controller; unlike an
+/// `alloc_contig(16)` attempt at probe time, it cannot fail and silently fall
+/// back to a single 4 KiB page.
+#[repr(C, align(4096))]
+struct Bounce([u8; BOUNCE_BYTES]);
+static mut AHCI_BOUNCE: Bounce = Bounce([0; BOUNCE_BYTES]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AhciError {
@@ -984,20 +994,12 @@ impl Port {
         p.clb_pa = clb_pa;
         p.ct_pa = ct_pa;
         p.dma_pa = dma_pa;
-        // Prefer a 64 KiB contiguous window; fall back to the single page.
-        let big = pmm::alloc_contig(BOUNCE_PAGES).unwrap_or(0);
-        let big_ok = big != 0 && (s64 || big < 0x1_0000_0000);
-        if big_ok {
-            p.bounce_pa = big;
-            p.bounce_len = BOUNCE_BYTES;
-        } else {
-            if big != 0 {
-                // Cannot be addressed by a 32-bit HBA; hand it back.
-                pmm::free_pages(big, BOUNCE_PAGES);
-            }
-            p.bounce_pa = dma_pa;
-            p.bounce_len = vmm::PAGE_SIZE as usize;
-        }
+        // The shared static bounce window is identity-mapped and physically
+        // contiguous.  It is below 4 GiB (the kernel image is at 16 MiB), so
+        // it is valid for both S64=1 and S64=0 controllers.
+        let _ = s64;
+        p.bounce_pa = core::ptr::addr_of!(AHCI_BOUNCE) as u64;
+        p.bounce_len = BOUNCE_BYTES;
 
         p.wr(PX_CLB, clb_pa as u32);
         p.wr(PX_CLBU, if s64 { (clb_pa >> 32) as u32 } else { 0 });

@@ -314,7 +314,7 @@ struct Cache {
 /// One batched FFS2 read window: 16 blocks = 64 KiB, 128 ATA sectors.  Larger
 /// windows buy little on the polled ATA path and make a single error discard
 /// more verified data.
-const READ_BATCH_BLOCKS: usize = 16;
+const READ_BATCH_BLOCKS: usize = 64;
 
 impl Cache {
     fn crc_for(&self, physical: u64) -> Option<u32> {
