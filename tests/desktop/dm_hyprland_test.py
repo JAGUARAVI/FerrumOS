@@ -51,6 +51,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 import wayland_test as w  # noqa: E402
 import de_hyprland_test as hypr  # noqa: E402
 import sddm_test  # noqa: E402
+import de_packages as de  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -234,9 +235,22 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
     else:
         out("  stage the local .fpkg repository for the guest pkg transaction")
-        for name in sorted(os.listdir(PACKAGES)):
+        # The shared build/packages directory also holds the ~244 MiB GNOME
+        # package.  Staging every file into this 384 MiB FFS2 left only ~7 MiB
+        # free, so the install of ferrum-de-runtime-2 failed with ENOSPC.
+        # Stage only the Hyprland dependency closure; the filtered index keeps
+        # the guest resolver from seeing packages that are not present.
+        repo = os.path.join(work, "pkgrepo")
+        de.stage_package_closure(repo, [
+            "ferrum-session",
+            "ferrum-de-runtime-1",
+            "ferrum-de-runtime-2",
+            "ferrum-gtk-session",
+            "ferrum-hyprland",
+        ])
+        for name in sorted(os.listdir(repo)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(repo, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "dm-hypr-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),

@@ -168,7 +168,10 @@ render node.  Devtmpfs applies each device row's declared permission bits
 (0666 for both), so an unprivileged graphical session can open the render
 node `O_RDWR`; the 2026-12-02 DM run caught the old generic 0644 default,
 where root rendered virgl but uid 1000 received `EACCES` and fell back to
-softpipe.
+softpipe.  Applying the table also required tightening two rows that had
+been declaring 0666 without ever being exercised: the system console is
+0600 (root-only, so a user cannot inject escape/log output into the kernel
+monitor) and evdev nodes are 0644 read-only for the compositor.
 
 | Request | nr | Notes |
 |---|---|---|

@@ -50,6 +50,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 
 import wayland_test as w  # noqa: E402
 import de_session_test as de  # noqa: E402
+import de_packages as de_pkg  # noqa: E402
 from dm_image import build_disk  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
@@ -148,11 +149,22 @@ def build_components() -> None:
 def package_files(work: str) -> list[tuple[str, str]]:
     root = os.path.join(work, "pkgroot")
     files: list[tuple[str, str]] = []
-    for name in sorted(os.listdir(PACKAGES)):
+    # Extract only the Sway closure.  build/packages also holds the ~244 MiB
+    # GNOME package; extracting every .fpkg into the 384 MiB DM image leaves
+    # no room for the Sway/GTK payload.
+    repo = os.path.join(work, "pkgrepo")
+    de_pkg.stage_package_closure(repo, [
+        "ferrum-session",
+        "ferrum-de-runtime-1",
+        "ferrum-de-runtime-2",
+        "ferrum-gtk-session",
+        "ferrum-sway",
+    ])
+    for name in sorted(os.listdir(repo)):
         if name.endswith(".fpkg"):
-            files += extract_fpkg(os.path.join(PACKAGES, name), root)
+            files += extract_fpkg(os.path.join(repo, name), root)
     if not files:
-        fail("no .fpkg files; run tests/desktop/de_packages.py")
+        fail("no closure .fpkg files; run tests/desktop/de_packages.py")
     return files
 
 

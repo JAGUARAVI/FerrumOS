@@ -56,6 +56,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 import wayland_test as w  # noqa: E402
 import de_hyprland_test as hypr  # noqa: E402
 import sddm_test  # noqa: E402
+import de_packages as de  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -293,9 +294,21 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
     else:
         out("  stage the local .fpkg repository for the guest pkg transaction")
-        for name in sorted(os.listdir(PACKAGES)):
+        # Stage only the Sway dependency closure; see the same ENOSPC fix in
+        # dm_hyprland_test.py.  build/packages also holds the 244 MiB GNOME
+        # package, which does not fit in the 384 MiB DM image alongside the
+        # Sway/GTK runtime.
+        repo = os.path.join(work, "pkgrepo")
+        de.stage_package_closure(repo, [
+            "ferrum-session",
+            "ferrum-de-runtime-1",
+            "ferrum-de-runtime-2",
+            "ferrum-gtk-session",
+            "ferrum-sway",
+        ])
+        for name in sorted(os.listdir(repo)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(repo, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "dm-sway-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),

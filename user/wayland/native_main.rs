@@ -249,7 +249,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
 
     let force_fb = force_fb || env_flag(b"WAYLAND_FORCE_FB");
     let scanout = if force_fb {
-        drm::Scanout::open_firmware()
+        drm::Scanout::open_fb_preferred()
     } else {
         drm::Scanout::open()
     };
@@ -258,6 +258,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             width = k.width() as i32;
             height = k.height() as i32;
             if kind == "drm" {
+                if force_fb {
+                    logline!("WAYLAND-FB-FALLBACK scanout=drm reason=no-linear-framebuffer");
+                }
                 logline!(
                     "WAYLAND-DRM card0 mode={}x{} pitch={}",
                     k.width(),
