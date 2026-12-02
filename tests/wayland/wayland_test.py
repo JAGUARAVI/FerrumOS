@@ -268,10 +268,20 @@ class QMP:
 
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
-                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d"):
+                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d",
+                 uefi: bool = False, extra_qemu=None):
         self.dir = tempfile.mkdtemp(
             prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
+        # Optional OVMF boot of a hybrid image.  The image must contain a
+        # FAT32 ESP; build/ferrum-uefi.img does.  BIOS remains the default so
+        # every existing gate keeps its exact firmware path.
+        self.uefi = uefi
+        self.ovmf_vars = os.path.join(self.dir, "OVMF_VARS.4m.fd")
+        # Extra QEMU arguments (for example an intel-hda device and a WAV
+        # audiodev) appended after the standard device set.  Gates that need
+        # a non-default host backend use this instead of copying the launcher.
+        self.extra_qemu = list(extra_qemu or [])
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
         # DMA path: the polled AHCI driver is far slower for package-install
         # writes under TCG.  The image still boots through BIOS INT13 and
@@ -321,11 +331,22 @@ class Session:
                 for g, h in self.guestfwd),
             "-device", "virtio-tablet-pci",
         ]
+        cmd += self.extra_qemu
         if self.disk_if == "virtio":
             cmd += ["-drive", f"file={self.image},format=raw,if=none,id=vd0",
                     "-device", "virtio-blk-pci,drive=vd0"]
         else:
             cmd += ["-drive", f"file={self.image},format=raw,if=ide"]
+        if self.uefi:
+            code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+            vars_src = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+            if not (os.path.exists(code) and os.path.exists(vars_src)):
+                raise Fail("OVMF firmware is missing")
+            shutil.copyfile(vars_src, self.ovmf_vars)
+            cmd += [
+                "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,format=raw,file={self.ovmf_vars}",
+            ]
         gpu = self.gpu
         if gpu in ("auto", "gl"):
             sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))

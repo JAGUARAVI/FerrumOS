@@ -400,6 +400,20 @@ pub struct Task {
     /// the scheduler tick) context switches, as `getrusage` reports them.
     pub nvcsw: u64,
     pub nivcsw: u64,
+    /// Monotonic milliseconds at which this task last became runnable.  Set by
+    /// `enqueue_locked`, so every wake path (timer, I/O, futex, fork publish)
+    /// shares one definition of "started waiting for a CPU".
+    pub enq_ms: u64,
+    /// Total milliseconds this task sat runnable but undispached, accumulated
+    /// at `pick_next_locked`.  This is `/proc/<pid>/schedstat`'s second field;
+    /// it is measured at the scheduler's own dispatch points rather than
+    /// inferred from wall time.
+    pub run_delay_ms: u64,
+    /// Number of times the scheduler dispatched this task.  Linux calls a
+    /// dispatch a time slice; the kernel's round-robin quantum does not have
+    /// to expire for a voluntary sleep to count as a scheduled slice, which is
+    /// also how Linux accounts `sched_info` pcount.
+    pub timeslices: u64,
     /// Highest resident-user-page count ever sampled for this task.  RSS is
     /// sampled where the page tables are already walked (rusage, `/proc`
     /// status/statm, exit), so this is a real observation rather than an
@@ -619,6 +633,14 @@ pub struct Task {
     /// its mask on return but still needs the signal that woke it delivered.
     /// Per thread for the same reason as `sig_blocked`.
     pub sig_force: u64,
+    /// Linux alternate signal stack (`sigaltstack(2)`), per thread.  Linux
+    /// stores only the base, size and flags; whether the thread is currently
+    /// executing on it is derived from the live user stack pointer
+    /// (`on_sig_stack`), so there is no separate active bit to go stale.
+    pub altstack_sp: u64,
+    pub altstack_size: u64,
+    pub altstack_flags: u32,
+    pub _pad_alt: u32,
     pub name: [u8; 32],
     pub next: *mut Task,
     /// Shared, refcounted descriptor table; null until the first fd operation.
@@ -660,6 +682,9 @@ impl Task {
             maj_flt: 0,
             nvcsw: 0,
             nivcsw: 0,
+            enq_ms: 0,
+            run_delay_ms: 0,
+            timeslices: 0,
             max_rss_pages: 0,
             child_utime: 0,
             child_stime: 0,
@@ -743,6 +768,10 @@ impl Task {
             sig_state: 0,
             sig_blocked: 0,
             sig_force: 0,
+            altstack_sp: 0,
+            altstack_size: 0,
+            altstack_flags: 0,
+            _pad_alt: 0,
             name: [0; 32],
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
@@ -1331,6 +1360,11 @@ unsafe fn enqueue_locked(t: *mut Task) {
     if t.is_null() || (*t).on_rq != 0 {
         return;
     }
+    // Stamp the runnable instant before publishing the task.  This is the
+    // single place every wake path funnels through, so `/proc/<pid>/schedstat`
+    // reports the same wait time the scheduler actually observed.  `1` is the
+    // sentinel-safe floor: zero means "not enqueued" at the pick site.
+    (*t).enq_ms = crate::pit::uptime_ms().max(1);
     let p = ((*t).priority as usize) & (PRIO_LEVELS - 1);
     (*t).next = ptr::null_mut();
     (*t).on_rq = 1;
@@ -1424,6 +1458,18 @@ unsafe fn pick_next_locked(cpu: usize) -> *mut Task {
                 continue;
             }
             if cpu_eligible(cur, cpu) {
+                // Close the runnable interval before handing the CPU over.
+                // `enq_ms` is nonzero for every task that has ever been
+                // enqueued; zero means a freshly constructed idle task, whose
+                // delay is not meaningful.
+                let now = crate::pit::uptime_ms();
+                if (*cur).enq_ms != 0 {
+                    (*cur).run_delay_ms = (*cur)
+                        .run_delay_ms
+                        .saturating_add(now.saturating_sub((*cur).enq_ms));
+                }
+                (*cur).enq_ms = 0;
+                (*cur).timeslices = (*cur).timeslices.saturating_add(1);
                 if prev.is_null() {
                     QUEUE_HEAD[p] = next;
                 } else {
@@ -2119,6 +2165,9 @@ unsafe fn init_task(
     (*t).sig_state = 0;
     (*t).sig_blocked = 0;
     (*t).sig_force = 0;
+    (*t).altstack_sp = 0;
+    (*t).altstack_size = 0;
+    (*t).altstack_flags = 0;
     // A recycled slot must not inherit the previous owner's command line.
     set_exec_args(slot as u32, &[], &[]);
     // Task slots are recycled, so every per-task field must be reset here: a
@@ -2152,6 +2201,9 @@ unsafe fn init_task(
     (*t).maj_flt = 0;
     (*t).nvcsw = 0;
     (*t).nivcsw = 0;
+    (*t).enq_ms = 0;
+    (*t).run_delay_ms = 0;
+    (*t).timeslices = 0;
     (*t).max_rss_pages = 0;
     // Slot recycling must reset every added per-task field.  `pdeathsig` in
     // particular is a *behaviour* leak: a recycled slot would inherit the
@@ -2859,6 +2911,12 @@ pub unsafe fn create_native_fork(
         (*t).sig_state = sig_state;
         (*t).sig_blocked = (*src).sig_blocked;
         (*t).sig_force = 0;
+        // Linux copies the alternate signal-stack settings on fork/clone; the
+        // child is never already executing on them (its SP is the caller's
+        // frame, not the handler frame).
+        (*t).altstack_sp = (*src).altstack_sp;
+        (*t).altstack_size = (*src).altstack_size;
+        (*t).altstack_flags = (*src).altstack_flags;
         // The caller's TLS/FPU/register image, not the leader's.
         (*t).fs_base = (*src).fs_base;
         (*t).gs_base = (*src).gs_base;
@@ -2994,6 +3052,11 @@ pub unsafe fn create_native_thread(
         // snapshot this ABI already keeps per native thread.
         (*t).sig_blocked = (*src).sig_blocked;
         (*t).sig_force = 0;
+        // A cloned thread starts with the creating thread's alternate stack
+        // configuration, per Linux's copy_process().
+        (*t).altstack_sp = (*src).altstack_sp;
+        (*t).altstack_size = (*src).altstack_size;
+        (*t).altstack_flags = (*src).altstack_flags;
         // A new thread starts with the caller-supplied TLS base and a fresh
         // x87/SSE context; it shares the process address space and fd table.
         (*t).fs_base = tls_base;

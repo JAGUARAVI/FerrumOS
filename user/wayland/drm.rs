@@ -11,17 +11,27 @@ use alloc::vec;
 use core::ffi::c_int;
 
 pub const FORMAT_XRGB8888: u32 = 1;
+/// DRM fourcc for the only format the kernel accepts in `ADDFB2`.
+pub const DRM_FOURCC_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FOURCC_ARGB8888: u32 = 0x3432_5241;
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 const DRM_IOCTL_BASE: u64 = 0x64;
 const DRM_IOCTL_VERSION_NR: u64 = 0x00;
+const DRM_IOCTL_GEM_CLOSE_NR: u64 = 0x09;
 const DRM_IOCTL_GET_CAP_NR: u64 = 0x0c;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE_NR: u64 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES_NR: u64 = 0xa0;
 const DRM_IOCTL_MODE_SETCRTC_NR: u64 = 0xa2;
 const DRM_IOCTL_MODE_GETCONNECTOR_NR: u64 = 0xa7;
+const DRM_IOCTL_MODE_RMFB_NR: u64 = 0xaf;
 const DRM_IOCTL_MODE_DIRTYFB_NR: u64 = 0xb1;
 const DRM_IOCTL_MODE_CREATE_DUMB_NR: u64 = 0xb2;
 const DRM_IOCTL_MODE_MAP_DUMB_NR: u64 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB_NR: u64 = 0xb4;
+const DRM_IOCTL_MODE_ADDFB2_NR: u64 = 0xb8;
+const DRM_IOCTL_VIRTGPU_RESOURCE_INFO_NR: u64 = 0x45;
 
 const DRM_CAP_DUMB_BUFFER: u64 = 1;
 const DRM_MODE_CONNECTED: u32 = 1;
@@ -161,6 +171,55 @@ struct DrmModeFbDirtyCmd {
     color: u32,
     num_clips: u32,
     clips_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmModeFbCmd2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    modifier: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmVirtgpuResourceInfo {
+    bo_handle: u32,
+    res_handle: u32,
+    size: u32,
+    blob_mem: u32,
+}
+
+/// A dma-buf imported through card0 and registered as a KMS framebuffer.
+#[derive(Clone, Copy)]
+pub struct ImportedFb {
+    pub handle: u32,
+    pub fb_id: u32,
+    pub res_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
 }
 
 fn e_str(e: c_int) -> String {
@@ -337,10 +396,10 @@ impl Kms {
         Ok(kms)
     }
 
-    unsafe fn set_crtc(&self) -> Result<(), String> {
+    unsafe fn set_crtc_fb(&self, fb_id: u32) -> Result<(), String> {
         let mut c = DrmModeCrtc {
             crtc_id: self.crtc_id,
-            fb_id: self.fb_id,
+            fb_id,
             mode: self.mode,
             mode_valid: 1,
             ..Default::default()
@@ -348,15 +407,111 @@ impl Kms {
         xioctl(self.fd, DRM_IOCTL_MODE_SETCRTC_NR, &mut c)
     }
 
-    pub fn dirty(&self) -> Result<(), String> {
+    fn set_crtc(&self) -> Result<(), String> {
+        unsafe { self.set_crtc_fb(self.fb_id) }
+    }
+
+    fn dirty_fb(&self, fb_id: u32) -> Result<(), String> {
         let mut d = DrmModeFbDirtyCmd {
-            fb_id: self.fb_id,
+            fb_id,
             flags: 0,
             color: 0,
             num_clips: 0,
             clips_ptr: 0,
         };
         xioctl(self.fd, DRM_IOCTL_MODE_DIRTYFB_NR, &mut d)
+    }
+
+    pub fn dirty(&self) -> Result<(), String> {
+        self.dirty_fb(self.fb_id)
+    }
+
+    /// Import a dma-buf fd as a compositor-owned GEM handle and register it
+    /// as a KMS framebuffer.  The handle and framebuffer hold their own
+    /// references, so the caller may close its fd after this returns.
+    pub fn import_dmabuf(
+        &self,
+        fd: c_int,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+    ) -> Result<ImportedFb, String> {
+        if fd < 0 || width == 0 || height == 0 || stride < width * 4 {
+            return Err("dmabuf geometry".into());
+        }
+        let mut p = DrmPrimeHandle { handle: 0, flags: 0, fd };
+        xioctl(self.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE_NR, &mut p)?;
+        if p.handle == 0 {
+            return Err("PRIME_FD_TO_HANDLE returned handle 0".into());
+        }
+        let handle = p.handle;
+        let mut info = DrmVirtgpuResourceInfo {
+            bo_handle: handle,
+            ..Default::default()
+        };
+        // Informational only: a software GEM has no host virgl resource.  The
+        // import/scanout path does not require the query to succeed.
+        let res_id = if xioctl(self.fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO_NR, &mut info).is_ok() {
+            info.res_handle
+        } else {
+            0
+        };
+        // A buffer without a live host virgl resource cannot be scanned out
+        // without first creating one from guest pages, which is the CPU copy
+        // this path exists to avoid.  Let the caller fall back instead.
+        if res_id == 0 {
+            self.release_handle(handle);
+            return Err("dmabuf has no host virgl resource".into());
+        }
+        let mut f = DrmModeFbCmd2 {
+            width,
+            height,
+            pixel_format: format,
+            flags: 0,
+            handles: [handle, 0, 0, 0],
+            pitches: [stride, 0, 0, 0],
+            offsets: [0; 4],
+            modifier: [DRM_FORMAT_MOD_LINEAR; 4],
+            ..Default::default()
+        };
+        if let Err(e) = xioctl(self.fd, DRM_IOCTL_MODE_ADDFB2_NR, &mut f) {
+            self.release_handle(handle);
+            return Err(format!("ADDFB2 imported dmabuf: {}", e));
+        }
+        Ok(ImportedFb {
+            handle,
+            fb_id: f.fb_id,
+            res_id,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    pub fn bind_imported(&self, fb: &ImportedFb) -> Result<(), String> {
+        // SETCRTC itself transfers/flushes the target and binds scanout 0.
+        unsafe { self.set_crtc_fb(fb.fb_id) }
+    }
+
+    pub fn refresh_imported(&self, fb: &ImportedFb) -> Result<(), String> {
+        self.dirty_fb(fb.fb_id)
+    }
+
+    pub fn restore_compositor(&self) -> Result<(), String> {
+        unsafe { self.set_crtc_fb(self.fb_id) }
+    }
+
+    /// Drop the KMS framebuffer and GEM handle created by `import_dmabuf`.
+    pub fn release_imported(&self, fb: &ImportedFb) {
+        let mut rm: u32 = fb.fb_id;
+        let _ = xioctl(self.fd, DRM_IOCTL_MODE_RMFB_NR, &mut rm);
+        self.release_handle(fb.handle);
+    }
+
+    fn release_handle(&self, handle: u32) {
+        let mut g = DrmGemClose { handle, pad: 0 };
+        let _ = xioctl(self.fd, DRM_IOCTL_GEM_CLOSE_NR, &mut g);
     }
 
     /// Raw scanout bytes; caller must respect `pitch`.
@@ -527,6 +682,18 @@ impl Scanout {
         match FbScanout::open()? {
             Some(f) => Ok((Some(Scanout::Fb(f)), "fb")),
             None => Ok((None, "none")),
+        }
+    }
+
+    /// `--fb` is a preference, not an instruction to go headless.  A
+    /// virtio-gpu-gl guest has both a render node and an emulated VGA
+    /// framebuffer, but a 2D `virtio-gpu-pci` guest has no linear
+    /// framebuffer.  Falling back to KMS keeps the latter's greeter and
+    /// sessions visible instead of silently selecting headless scanout.
+    pub fn open_fb_preferred() -> Result<(Option<Scanout>, &'static str), String> {
+        match FbScanout::open()? {
+            Some(f) => Ok((Some(Scanout::Fb(f)), "fb")),
+            None => Self::open(),
         }
     }
 

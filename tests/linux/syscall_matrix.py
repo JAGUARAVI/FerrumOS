@@ -74,7 +74,8 @@ NOTES = {
     "wait4": "WNOHANG/WUNTRACED/WCONTINUED subset",
     "waitid": "WEXITED/WNOHANG/WNOWAIT subset",
     "kill": "process/group/session signalling subset",
-    "sigaltstack": "alternate stack installed; SA_ONSTACK delivery is partial",
+    "sigaltstack": "real per-thread alternate stack: 24-byte stack_t, SS_DISABLE/SS_ONSTACK/SS_AUTODISARM, MINSIGSTKSZ=2048, EPERM while active; SA_ONSTACK delivery writes ucontext.uc_stack and rt_sigreturn restores it",
+    "execveat": "dirfd-relative paths, AT_EMPTY_PATH (named descriptor; unlinked descriptor ENOENT because there is no inode-level exec), AT_SYMLINK_NOFOLLOW -> ELOOP; absolute flags-0 form shares the execve pipeline",
     "poll": "poll/ppoll/pselect6/select over pipes/sockets/tty/evdev/timerfd/signalfd",
     "select": "fd_set subset over the same pollable objects",
     "getrandom": "kernel CSPRNG; GRND_NONBLOCK handled; GRND_RANDOM treated as urandom",
@@ -212,6 +213,7 @@ NOTES = {
     "mknod": "S_IFREG creates a file; device/FIFO/socket nodes EPERM (no special VFS inode types)",
     "mknodat": "same as mknod; AT_FDCWD/dirfd paths; no flags argument",
     "utimes": "timeval[2] (usec validated, truncated to seconds); NULL -> now; legacy write-permission rule",
+    "utime": "NULL times sets both timestamps to now (Linux's utime(2) rule); otherwise a 16-byte timeval[2] at second precision",
     "futimesat": "path or fd form; NULL path with AT_FDCWD EFAULT; non-file fd EINVAL",
     "epoll_ctl_old": "removed from Linux; syscall_64.tbl has no entry; ENOSYS",
     "epoll_wait_old": "removed from Linux; syscall_64.tbl has no entry; ENOSYS",
@@ -380,6 +382,25 @@ def required_set():
     return {line.strip() for line in open(path) if line.strip()}
 
 
+def missing_live_probes():
+    """Live dispatch rows without any direct probe reference.
+
+    A live arm with no caller is an untested contract.  `--check` treats one
+    as stale so a new handler cannot land without evidence.
+    """
+    table = parse_table()
+    arms = parse_dispatch()
+    probes = direct_probes()
+    out = []
+    for nr, name, _ in table:
+        expr = arms.get(nr)
+        if expr is None or normalise(expr) == "ENOSYS":
+            continue
+        if name not in probes:
+            out.append((nr, name))
+    return out
+
+
 def build():
     table = parse_table()
     arms = parse_dispatch()
@@ -442,8 +463,18 @@ def main() -> int:
         if current != data:
             print(f"stale {OUT}; regenerate it with syscall_matrix.py")
             return 1
+        missing = missing_live_probes()
+        if missing:
+            print("live dispatch rows without a direct probe: " +
+                  ", ".join(f"{nr} {name}" for nr, name in missing))
+            return 1
         print(f"syscall matrix is current ({OUT})")
         return 0
+    missing = missing_live_probes()
+    if missing:
+        print("warning: live dispatch rows without a direct probe: " +
+              ", ".join(f"{nr} {name}" for nr, name in missing),
+              file=sys.stderr)
     with open(OUT, "w") as f:
         f.write(data)
     print(f"wrote {OUT}")

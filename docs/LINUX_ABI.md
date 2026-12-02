@@ -166,13 +166,16 @@ cursor (up to 8 GiB below `HIGH_END`), the PIE/`ET_DYN` main-image bias (up to
 Static `ET_EXEC` images stay at `0x400000`; native FerrumOS images are not
 randomized. The bounds preserve the `4..16 MiB` low window, the high arena and
 PML4[255]. `personality(ADDR_NO_RANDOMIZE)` selects the deterministic pre-ASLR
-layout; `fork`/`vfork`/thread clone inherit the parent layout and `exec`
-re-randomizes. This is not KPTI, not kernel-stack/vDSO randomization, and not
+layout; `/proc/sys/kernel/randomize_va_space` is the global switch (`0` off,
+`1` on; `2` is refused because brk is not randomized). `fork`/`vfork`/thread
+clone inherit the parent layout and `exec` re-randomizes when either switch
+allows it. This is not KPTI, not kernel-stack/vDSO randomization, and not
 full Linux `mmap_rnd_bits` parity.
 
 Evidence: `kernel/src/linux.rs` (stack/mmap/PIE/`ld.so` pickers,
-`personality`, `sys_execve`), `tests/linux/aslr_probe.c`,
-`tests/linux/aslr_test.py`, `make test-aslr`.
+`personality`, `randomize_va_space`, `sys_execve`), `tests/linux/aslr_probe.c`,
+`tests/linux/procsys_gate.c` (`PROCSYS-ASLR-OK`), `tests/linux/aslr_test.py`,
+`make test-aslr`, `make test-procsys`.
 
 Evidence: `kernel/src/linux.rs:60-80`, `838-936`, `1281-1310`, `3191-3240`, `19798-20010`,
 `tests/linux/high_mmap.c`, `tests/linux/mm_probe.c`, `tests/linux/demand_mmap.c`,
@@ -249,10 +252,13 @@ threads can consume each other's thread-directed signals.
 (handler, flags, restorer, mask). A delivered handler gets a 296-byte signal frame with a 168-byte
 `siginfo` at `%rsi` when `SA_SIGINFO` is set; the `ucontext` pointer is a private frame, not a POSIX
 `ucontext_t`. `SA_RESTART` and restart blocks are not modelled, so `restart_syscall` returns
-`EINTR`; `sigaltstack` accepts and stores an alternate stack but `SA_ONSTACK` delivery is only
-partial. `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait` (relative timeout, `EAGAIN`/`EINTR`),
-`rt_sigsuspend`, `pause` and `tkill` are implemented. `sigreturn` restores the interrupted register
-frame.
+`EINTR`; `sigaltstack` is a real per-thread alternate stack: `SS_DISABLE`/`SS_ONSTACK`/
+`SS_AUTODISARM` and the 2048-byte `MINSIGSTKSZ` rule are enforced, `SA_ONSTACK` delivery switches
+the frame to the configured stack, `ucontext.uc_stack` carries the saved stack and `rt_sigreturn`
+restores it. A nested signal while already on the alternate stack continues on the current stack
+rather than re-entering the top. `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait` (relative
+timeout, `EAGAIN`/`EINTR`), `rt_sigsuspend`, `pause` and `tkill` are implemented. `sigreturn`
+restores the interrupted register frame.
 
 `signalfd`/`signalfd4` create a per-open-file signal queue reader in a 32-slot table. `sizemask`
 must be 8; `SFD_NONBLOCK`/`SFD_CLOEXEC` are the only flags; signal 0, `SIGKILL` and `SIGSTOP` bits
@@ -635,8 +641,8 @@ leaders plus `self`/`thread-self`. Resolved paths include:
 * `/proc/{meminfo,cpuinfo,version,uptime,loadavg,mounts,mountinfo,filesystems,stat,pagecache,
   diskstats,partitions,devices,misc,modules,swaps,vmstat,interrupts,softirqs}`;
 * `/proc/<pid>/{status,stat,statm,cmdline,environ,comm,io,wchan,maps,smaps,smaps_rollup,limits,
-  cgroup,children,sched,stack,mounts,mountinfo,auxv,personality,oom_score_adj}` and the `fd`,
-  `fdinfo`, `net`, `task` and `ns` directories;
+  cgroup,children,sched,schedstat,cpuset,stack,mounts,mountinfo,auxv,personality,oom_score_adj}`
+  and the `fd`, `fdinfo`, `net`, `task` and `ns` directories;
 * `/proc/<pid>/net/{dev,if_inet6,tcp,tcp6,udp,udp6,unix,route,arp,protocols,sockstat,sockstat6,...}`:
   the same single network namespace as `/proc/net`, with the target task as owner.  The kernel has
   no network namespace isolation, so these rows are identical by construction, not copies;
@@ -660,17 +666,28 @@ writable for the caller's own thread group (Linux's `comm_write` rule: any other
 `EINVAL`) and truncates to 15 bytes.  `/proc/<pid>/children` is the live
 scheduler child list (space separated, trailing space like Linux), `/proc/<pid>/sched` reports the
 switch counts, executed time, policy and priority this kernel really keeps, and
-`/proc/<pid>/stack` is empty for the caller and `EPERM` for another task: there is no unwinder,
-so a symbol trace would be invented.  `/proc/interrupts` is the real per-vector, per-CPU delivery
-table from the IDT entry path, and its numeric sum equals `/proc/stat`'s `intr`; `/proc/softirqs`
-has the standard rows with zero counters because this kernel has no softirq layer (network/USB/
-timer work runs in interrupt or PIT context).
+`/proc/<pid>/schedstat` reports the same dispatch accounting in Linux's three-field schema:
+CPU time in ns (`user_ticks + sys_ticks`, PIT/TSC millisecond granularity), runnable-queue delay
+in ns (stamped at `enqueue_locked` and closed at `pick_next_locked`, so a wake path cannot forget
+it) and the number of dispatches. A task that has never waited reports zero delay rather than a
+synthetic positive figure. `/proc/<pid>/cpuset` is the root cpuset's CPU list (every online CPU,
+formatted as a cpulist); there is no cpuset cgroup hierarchy, so a `sched_setaffinity` restriction
+appears in `status`'s `Cpus_allowed` but must not rewrite the cpuset view, matching Linux with a
+root cpuset. `/proc/<pid>/task/<tid>/schedstat` and `cpuset` expose the same live state per
+thread. `/proc/<pid>/stack` is empty for the caller and `EPERM` for another task: there is no
+unwinder, so a symbol trace would be invented. `/proc/interrupts` is the real per-vector, per-CPU
+delivery table from the IDT entry path, and its numeric sum equals `/proc/stat`'s `intr`;
+`/proc/softirqs` has the standard rows with zero counters because this kernel has no softirq layer
+(network/USB/timer work runs in interrupt or PIT context).
 
 Proc modes follow Linux rather than flattening every file to `0444`: `status`/`stat`/`statm`/
-`maps`/`smaps`/`mounts`/`limits`/`cgroup` are `0444`, `environ`/`io`/`stack`/`auxv`/`personality`
-are `0400`, `comm`/`sched`/`oom_score_adj` are `0644`, `fd` is `0500`, `ns` is `0511` and the
-pid/ns/fd links are `0777`. `access(2)` applies the target task's uid/gid and the caller's
-credentials, so a same-uid helper sees `EACCES` for a `0400` file it does not own. An open
+`maps`/`smaps`/`mounts`/`limits`/`cgroup` are `0444`, `environ`/`io`/`stack`/`auxv`/`personality`/
+`schedstat`/`cpuset` are `0400`, `comm`/`sched`/`oom_score_adj` are `0644`, `fd` is `0500`,
+`ns` is `0511` and the pid/ns/fd links are `0777`. Read-only sysctls are `0444`; only the leaves
+the write path actually applies (`kernel/{hostname,domainname,randomize_va_space}`) claim `0644`,
+so a mode-based pre-check is not told to attempt a write that will be refused. `access(2)` applies
+the target task's uid/gid and the caller's credentials, so a same-uid helper sees `EACCES` for a
+`0400` file it does not own. An open
 `/proc/<pid>` file records the task-slot generation: once the target exits or its slot is reused,
 reads return `ESRCH` (Linux's pinned-task result) and a fresh open returns `ENOENT`, never the
 replacement process's data.
@@ -729,11 +746,19 @@ the live user stack. A longer vector is truncated at a whole-entry boundary and 
 true prefix. `fork`/`vfork`/`CLONE_THREAD` copy the parent's record because the child is the same
 image; `execve` replaces it and sets `comm` to the executable basename.
 
-Limits: the only writable sysctls are `/proc/sys/kernel/{hostname,domainname}`, backed by the
-calling task's UTS namespace through the same helper `sethostname(2)` uses; every other sysctl leaf
-is read-only and refuses an open for write with `EACCES`.  There are no cgroups, kcore/pagemap,
-per-PID-namespace `/proc`, or writable attributes other than those two and
-`comm`/`oom_score_adj`; `mounts`/`mountinfo` are not namespace-scoped (see §3.6). The namespace
+Limits: the writable sysctls are `/proc/sys/kernel/{hostname,domainname}`, backed by the
+calling task's UTS namespace through the same helper `sethostname(2)` uses, and
+`/proc/sys/kernel/randomize_va_space`, the global ASLR switch consulted by the next `execve`.
+The ASLR sysctl accepts 0 (off) and 1 (stack/mmap/PIE/loader randomization); it refuses 2 because
+this kernel does not randomize the brk heap, so it will not advertise a mitigation it does not
+apply. Every other sysctl leaf is read-only, is reported as `0444`, and refuses an open for write
+with `EACCES`. There are no cgroups, kcore/pagemap, per-PID-namespace `/proc`, or writable
+attributes other than those three and `comm`/`oom_score_adj`; `mounts`/`mountinfo` are not
+namespace-scoped (see §3.6). There is no `/proc/kallsyms` or `/proc/sys/kernel/kptr_restrict`:
+the kernel keeps only the module-export table, and a partial symbol list would make a missing
+symbol look absent, so the path returns `ENOENT` instead. `/proc/<pid>/syscall` is likewise
+absent (the syscall entry frame is not retained per task), and `pagemap`/`numa_maps`/`timer_list`
+are not synthesized. The namespace
 links cover the four implemented namespace kinds only; user/net/cgroup/time namespaces are absent
 (`CONFIG_USER_NS`/`CONFIG_NET_NS`/`CONFIG_CGROUPS`/`CONFIG_TIME_NS=n` semantics, so Linux also omits
 `/proc/self/ns/user` and `/proc/self/ns/net` in that build).  There is no `/proc/cmdline` because
@@ -750,12 +775,20 @@ These exist because Linux tools and Gecko read them rather than issuing netlink 
 | `/proc/net/if_inet6` | One row per configured IPv6 address plus the always-present `::1` on `lo`: 32 lowercase hex digits, the sysfs/netlink interface index (`eth0=1`, `lo=2`), prefix length, `IPV6_ADDR_*` scope, flags and device. |
 | `/proc/net/tcp`, `/proc/net/tcp6` | Linux column layout with the in-memory little-endian address and port printed as hex, and the numeric `TCP_*` state code that tools parse. Paged by socket slot. |
 | `/proc/net/udp`, `/proc/net/udp6` | The same column layout for datagram sockets, with state `07` (`TCP_CLOSE`) for an unconnected socket and the real receive-ring occupancy in the `rx_queue` column (`tx_queue:rx_queue`, not the reverse). |
-| `/proc/net/unix` | Linux's `Num RefCount Protocol Flags Type St Inode Path` layout. The inode column is `0` because this stack has no inode for a socket; an abstract name is printed with Linux's `@` prefix. |
+| `/proc/net/unix` | Linux's `Num RefCount Protocol Flags Type St Inode Path` layout. An abstract name is printed with Linux's `@` prefix. |
 | `/proc/net/route` | The `127.0.0.0/8` loopback route, then on-link and default rows in Linux's little-endian hex columns. There is no policy routing to report. |
 | `/proc/net/arp` | Live ARP entries from every present interface. |
 | `/proc/net/protocols` | Per-protocol TCP/UDP/UNIX socket counts; size/memory/press columns are zero because those are not tracked. |
 | `/proc/net/sockstat`, `sockstat6` | Live socket-population counts from the same snapshots as the tcp/udp/unix tables, including IPv4 TIME_WAIT/orphan counts. `mem` and fragment rows are zero because socket memory and IP fragments are not accounted. |
 | `/proc/net/{netlink,packet,raw,raw6,igmp}` | The Linux header with no rows: user netlink, packet, raw and IGMP-group sockets are not exposed by this stack, so the tables are truthfully empty. |
+
+Every socket row's Inode column is the same synthetic per-endpoint inode published by
+`/proc/<pid>/fdinfo/<n>` and by the `socket:[...]` target of `/proc/<pid>/fd/<n>`, so `lsof`,
+`netstat` and `ss` can join a descriptor to its network row. The value is `0x534f434b00000000 |
+slot`; it is unique only among open endpoints and disappears when the slot is released. The
+`Num` column of `/proc/net/unix` is the kernel pointer Linux would print; this kernel prints 0
+because there is no address to publish. Socket owner uid and TCP retransmit/timer columns are 0
+because those values are not stored per socket; they are not copied from another row.
 
 Not implemented: `/proc/net/{udplite,snmp,ip_tables,...}`, writable `/proc/sys/net/*`, and the
 namespace-scoped variants.  The per-task `/proc/<pid>/net/*` paths share the one network
@@ -772,6 +805,7 @@ syscall enforces:
 |---|---|
 | `/proc/sys/kernel/hostname` | The calling task's UTS namespace nodename; equals `uname(2)`'s `nodename`. Writable: a trailing newline is stripped, the value is bounded by `UTS_LEN` and the same root check as `sethostname(2)` applies. |
 | `/proc/sys/kernel/domainname` | The same UTS namespace's domainname, writable with the same rules. |
+| `/proc/sys/kernel/randomize_va_space` | Global ASLR switch: `0` disables and `1` enables the stack/mmap/PIE/loader randomization the exec path implements (default `1`). Writable; `2` is `EINVAL` because brk is not randomized. |
 | `/proc/sys/kernel/ostype`, `osrelease`, `version` | `Linux`, the `KERNEL_RELEASE` constant and the build string. |
 | `/proc/sys/kernel/pid_max`, `threads-max` | The task table size (`sched::MAX_TASKS`). |
 | `/proc/sys/kernel/cap_last_cap` | The highest capability number the live `capget`/`capset` table accepts (`linux_abi::caps::CAP_LAST_CAP`). |
@@ -845,11 +879,16 @@ owns the value:
 * `/sys/bus/pci/devices/<domain:bus:dev.fn>/{vendor,device,class,revision,subsystem_vendor,subsystem_device,irq,uevent,subsystem,drm/...}`,
   enumerated from PCI config space, plus `/sys/bus/pci/drivers` and the
   `/sys/devices/pci0000:00/<addr>` alias the DRM `device` links point at;
+* `/sys/class/{power_supply,thermal,leds,hwmon}` exist as empty `0555` classes.  This machine has
+  no battery, thermal zone, LED or hardware-monitor device that this kernel drives, and Linux
+  registers those classes at boot so a driver can attach later; an empty class lets a consumer
+  distinguish "no device" from "no such subsystem" without inventing a device;
 * `/sys/fs/{ferrumfs2,ffs2,fat32,ext4,devtmpfs,tmpfs}` directories.  `ferrumfs2` (and its short
   `ffs2` alias) exposes live `block_size`, `free_blocks`, `total_blocks` and `label` from the
   mounted FerrumFS2 instances; the other filesystem directories are empty because those drivers
-  have no per-filesystem sysfs knobs.  `/sys/module` is empty (no modules) and
-  `/sys/power/{state,disk}` is empty (no suspend/hibernate implementation);
+  have no per-filesystem sysfs knobs.  `/sys/module/<name>` is generated from the live loadable
+  module table (`refcnt`, `size`, `initstate` and a `parameters` directory), and is empty when no
+  module is loaded.  `/sys/power/{state,disk}` is empty (no suspend/hibernate implementation);
 * `/sys/dev/{char,block}/MAJ:MIN` links.
 
 Attributes are generated on every read from the live network stack, block layer, CPU topology,
@@ -894,7 +933,13 @@ parity.
 
 Evidence: `kernel/src/procfs.rs:45-190`, `kernel/src/sysfs.rs:1-60`,
 `kernel/src/devfs.rs:54-90`, `kernel/src/evdev.rs:1-30`, `kernel/src/net.rs:6585-6640`,
-`tests/linux/proc_probe.c`, `tests/linux/sysfs_probe.c`, `make test-evdev`.
+`tests/linux/proc_probe.c`, `tests/linux/sysfs_probe.c`, `tests/linux/procsys_gate.c`
+(`PROCSYS-SCHEDSTAT-OK`, `PROCSYS-CPUSET-OK`, `PROCSYS-SOCKINODE-OK`,
+`PROCSYS-ASLR-OK`, `PROCSYS-SYSCLASSES-OK`), `make test-procsys`, `make test-evdev`.
+The optional `tests/linux/proc_consumer.js` probe exercises the same files from a real
+Node 22 runtime (`os.cpus`, `os.availableParallelism`, `os.totalmem` and `fs`), on the
+Node 22 artifact image built by `tests/cli-agents/artifacts.py`; it is not part of
+`make test-linux` because that artifact is a fetch, not an in-tree binary.
 
 ## 8. Credentials, permissions, capabilities and keyrings
 
@@ -1181,8 +1226,13 @@ Current summary (386 table entries):
 | Named x86_64 numbers in the table | 386 |
 | Numbers with a live dispatch arm | 368 |
 | Numbers whose dispatch is `ENOSYS` | 18 |
-| Numbers referenced directly by a probe | 289 |
+| Numbers referenced directly by a probe | 386 (every table row) |
 | Calls in the 100-call required-headless checklist | 100 |
+
+Every table row now has a direct probe reference; no live arm is untested. The
+`make test-abi-matrix` gate asserts this exact 386/368/18 summary, rejects a live row without a
+probe, and runs `tests/linux/abi_matrix_probe.c` plus `tests/linux/enosys_probe.c` on BIOS and
+UEFI.
 
 Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 6
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
@@ -1266,7 +1316,7 @@ The Linux 6.x/7.x syscalls added in this milestone are not stubs. Their exact bo
   `CAP_SYS_CHROOT`, and sets the same lexical per-process root as `chroot` without re-resolving
   the pathname. It still shares `chroot`'s absolute-symlink escape and rename limitations.
 * **`membarrier`/`mseal` are not classified gaps any more.** The remaining no-op block is the
-  20 entries above (removed/config-out only).
+  18 entries above (removed/config-out only).
 
 ### 12.2 kexec, dcookie and sysfs contracts (2026-11-30)
 
@@ -1423,6 +1473,77 @@ Evidence: `make test-syscall-next` on 2026-11-30 passed BIOS and UEFI with
 `SYSCALL-NEXT-OK`, `FANOTIFY-OK events=15`, `ENOSYS-OK` and
 `SYSCALL-NEXT-GATE-PASS`; the swap gate and `make test-modules` cover the newly
 live calls.  The matrix is regenerated by `tests/linux/syscall_matrix.py`.
+
+### 12.4.1 Reconciling the 47-ENOSYS objective (2026-12-02)
+
+The "47 ENOSYS" figure in the older objective is a historical measurement, not a
+current one.  `git show 8608c6d9:tests/linux/syscall-matrix.tsv` records
+**379 table entries, 332 live, 47 ENOSYS**.  The current tree records
+**386 entries, 368 live, 18 ENOSYS**, and the 29-row difference is accounted for:
+
+* **30 of the 47 now have real handlers**: `ustat`, `sysfs`, `modify_ldt`,
+  `pivot_root`, `acct`, `swapon`, `swapoff`, `iopl`, `ioperm`, `init_module`,
+  `delete_module`, `lookup_dcookie`, `mbind`, `set_mempolicy`,
+  `get_mempolicy`, `migrate_pages`, `move_pages`, `fanotify_init`,
+  `fanotify_mark`, `finit_module`, `kexec_load`, `kexec_file_load`,
+  `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`,
+  `mount_setattr` and `set_mempolicy_home_node`.
+* **17 of the 47 remain**, and Linux 6.18's `uprobe` (336) was added to the
+  table as a further ENOSYS row: `47 - 30 + 1 = 18`.
+* **Seven rows were added to the table**: six live calls (`open_tree_attr`,
+  `file_getattr`, `file_setattr`, `listns`, `rseq_slice_yield`, `fchroot`)
+  plus the ENOSYS `uprobe` number, so the table grew from 379 to 386.
+
+The 18 are exactly the upstream x86_64 `sys_ni_syscall`/config-out set, not
+unfinished work:
+
+* `arch/x86/entry/syscalls/syscall_64.tbl` (v6.18) gives `uselib` (134),
+  `create_module` (174), `get_kernel_syms` (177), `query_module` (178),
+  `nfsservctl` (180), `getpmsg` (181), `putpmsg` (182), `afs_syscall` (183),
+  `tuxcall` (184), `security` (185), `set_thread_area` (205),
+  `get_thread_area` (211), `epoll_ctl_old` (214), `epoll_wait_old` (215) and
+  `vserver` (236) with **no handler entry**, i.e. `sys_ni_syscall` on x86_64;
+  `_sysctl` (156) is the explicit `sys_ni_syscall` line.  `uselib` remains
+  `COND_SYSCALL(uselib)` in `kernel/sys_ni.c`, but x86_64 never wires it.
+* `uretprobe` (335) and `uprobe` (336) are `COND_SYSCALL(...)` entries under
+  `CONFIG_UPROBES`: with that config off they resolve to `sys_ni_syscall`; with
+  it on they are kernel-trampoline helpers, not a general userspace ABI.  This
+  kernel reports the 6.1-era table (where neither number exists) and has no
+  uprobe registry, int3 patching or return trampoline, so `ENOSYS` is the
+  comparable answer.  No removed or obsolete number was turned into a fake
+  success.
+
+Evidence: `tests/linux/enosys_probe.c` asserts `ENOSYS` for all 18 numbers on
+BIOS and UEFI; the objective's 47-row list and the current 18-row list are
+reproducible from the two TSV revisions above.
+
+### 12.4.2 Probe coverage and the two real gaps the audit found
+
+`tests/linux/abi_matrix_probe.c` gives the 97 live rows that previously had no
+direct probe a semantic exercise (file/memory primitives, credentials, process
+groups/sessions, `tgkill`/`rt_sigreturn`, `futex`, `ptrace`, clocks/timerfd,
+AF_UNIX `listen`/`accept`/`accept4`, `sendmmsg`/`recvmmsg`, `mq_getsetattr`,
+the `*at` family, the classic and 6.13 xattr blocks, the poll family, inotify
+and `execveat`).  It asserted, and the audit fixed, two calls that were live
+dispatch rows but not honest implementations:
+
+* **`sigaltstack`** returned 0 without storing a stack.  It now has a real
+  per-thread `stack_t` (base/size/flags), enforces `MINSIGSTKSZ`, reports
+  `SS_ONSTACK` from the live user SP, refuses a change while active with
+  `EPERM`, switches `SA_ONSTACK` frames, writes `ucontext.uc_stack` and
+  restores it on `rt_sigreturn`; `SS_AUTODISARM` disables the stack for the
+  handler and restores it on return.
+* **`execveat`** ignored its `dirfd` and `flags` registers and treated the
+  call as `execve(path)`.  It now resolves dirfd-relative paths,
+  implements `AT_EMPTY_PATH` for a named descriptor (`fexecve`), returns
+  `ELOOP` for `AT_SYMLINK_NOFOLLOW` on a symlink, and keeps the normal exec
+  pipeline.  An unlinked `AT_EMPTY_PATH` descriptor is `ENOENT` because there
+  is no inode-level exec yet; that is a named limitation, not a fake success.
+
+`make test-abi-matrix` builds both probes, injects them into a scratch FFS2
+image, boots BIOS and UEFI, and asserts `ABI-MATRIX-OK`, the eight
+`ABIMAT-GROUP-OK` markers, `ABI-MATRIX-EXEC-OK`, `ENOSYS-OK`, an exit status of
+0 and the exact matrix counts.
 
 ### 12.5 Loadable kernel modules (2026-11-29)
 
@@ -1616,14 +1737,17 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    now has a bounded counting implementation (§12.6). `rseq_slice_yield` is live but always 0 because no time-slice extension is
    granted. `file_getattr` reports no inode attributes (all zero) and `file_setattr` refuses any
    non-zero attribute with `EOPNOTSUPP`.
-4. **Signals.** No `SA_RESTART`/restart blocks, partial `SA_ONSTACK`, no `SI_TIMER` or
-   page-fault detail in `siginfo`, thread-directed sends share one process queue, and
-   `sigaltstack` is stored but only partially used. `SECCOMP_RET_TRAP` now delivers the full
+4. **Signals.** No `SA_RESTART`/restart blocks, no `SI_TIMER` or page-fault detail in
+   `siginfo`, and thread-directed sends share one process queue. `sigaltstack` and
+   `SA_ONSTACK` are real (base/size/flags, `SS_ONSTACK`, `SS_AUTODISARM`, frame switch and
+   `uc_stack` restore); a nested signal while already on the alternate stack continues on the
+   current stack. `SECCOMP_RET_TRAP` delivers the full
    Linux `SYS_SECCOMP` `siginfo` plus a real `ucontext_t`/FXSAVE frame (section 9).  The
-   scheduler now keeps a 4 KiB XSAVE image and enables AVX-512 XCR0 state when the CPU
+   scheduler keeps a 4 KiB XSAVE image and enables AVX-512 XCR0 state when the CPU
    advertises it, but the signal frame itself is still the 512-byte legacy FXSAVE area: no
    `UC_FP_XSTATE`/XSAVE extended area, so a handler written for AVX-512 `xstate` sees the
-   legacy subset. `PR_SET_PDEATHSIG` is a no-op.
+   legacy subset. `PR_SET_PDEATHSIG` is implemented (set/get plus delivery at parent exit,
+   cleared by exec and a reparenting fork).
 5. **Scheduling.** Ring-3 tasks are BSP-pinned to CPU 0; no RT/deadline scheduler, no full CFS
    weight, no cross-CPU balancing or Linux-task SMP. `nice` maps to a coarse bucket.
 6. **IPC bounds.** Every IPC object table is a fixed machine-wide array rather than a

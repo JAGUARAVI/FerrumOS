@@ -21,8 +21,10 @@ runs, in order:
    `MAP_SHARED`, PTY/termios, `pipe2` and `poll`.
 
 The current matrix reports **386 table entries, 368 live, 18 dispatch
-`ENOSYS`, 289 with a direct probe reference, 100 required-headless calls**.
-The matrix is a contract check, not a claim of Linux completeness.
+`ENOSYS`, 386 with a direct probe reference, 100 required-headless calls**.
+Every live dispatch arm now has a semantic probe; `syscall_matrix.py --check`
+fails if a live row loses one.  The matrix is a contract check, not a claim of
+Linux completeness.
 
 ## Probe coverage
 
@@ -36,10 +38,19 @@ hellos, `brk`, high `mmap`, `mm_probe`, `demand_mmap`, `cow_fork`,
 `sysfs_probe`, `abi_gap_probe`, `ns_probe`, `data_movement_probe`,
 `fileabi_probe`, `io_uring_probe`, `procabi_probe`, `procsys_gate`,
 `numa_probe`, `mountapi_probe`, `fanotify_probe`, `enosys_probe`,
-`perf_probe`, `syscall_next_probe`,
+`perf_probe`, `syscall_next_probe`, `abi_matrix_probe`,
 `avx512_probe` and `glibc_modern_probe`.  `procsys_gate` is also available as
 the focused `make test-procsys` gate, which now runs the NUMA, mount-API and
-ENOSYS probes alongside it.  `syscall_next_probe` is the focused
+ENOSYS probes alongside it.  `proc_consumer.js` is the optional real-runtime
+consumer check for the same surface: it runs under the pinned Node 22 artifact
+from `tests/cli-agents/artifacts.py` and cross-checks `os.cpus()`,
+`os.availableParallelism()`, `os.totalmem()/uptime()` against
+`/proc/{stat,cpuinfo,meminfo,uptime}` and the sysfs CPU class.  It is not part
+of `make test-linux` because the Node artifact is fetched, not in-tree.
+`abi_matrix_probe` is the focused `make test-abi-matrix` gate (BIOS + UEFI): it
+exercises every live row that had no direct probe, asserts the exact
+386/368/18 counts and runs the ENOSYS classification probe.
+`syscall_next_probe` is the focused
 `make test-syscall-next` gate (BIOS + UEFI, with a scratch FFS2 volume): it
 covers openat2 resolve restrictions, mseal, membarrier registration,
 fsopen/fsconfig/fsmount/move_mount, file_getattr/file_setattr, listns,

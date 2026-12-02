@@ -275,10 +275,39 @@ fn pick_ld_base(main_end: u64, ld_load_max: u64, randomize: bool) -> u64 {
     base
 }
 
+/// `/proc/sys/kernel/randomize_va_space`.  The value this kernel can honestly
+/// represent is 0 (off) or 1 (stack/mmap/PIE/loader randomization, which is
+/// what `pick_*_base` implements).  Linux's value 2 additionally randomizes
+/// the brk heap; this kernel loads the brk at a deterministic image address,
+/// so 2 is refused rather than accepted with only half the advertised effect.
+/// Default 1 matches the always-on behaviour this kernel shipped before the
+/// sysctl existed.
+static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(1);
+
+pub fn randomize_va_space() -> u32 {
+    RANDOMIZE_VA_SPACE.load(Ordering::Relaxed)
+}
+
+/// Apply a `randomize_va_space` write.  Only values this kernel implements are
+/// accepted, so a successful write always changes the behaviour of the next
+/// exec exactly as advertised.
+pub fn set_randomize_va_space(value: u32) -> Result<(), i32> {
+    match value {
+        0 | 1 => {
+            RANDOMIZE_VA_SPACE.store(value, Ordering::Relaxed);
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 /// True when a task's personality has ASLR enabled.  Native tasks have no
 /// personality entry (zero); `ADDR_NO_RANDOMIZE` is the Linux flag that
 /// `personality(2)` stores for a Linux task and that `execve` preserves.
 unsafe fn aslr_enabled(slot: u32) -> bool {
+    if RANDOMIZE_VA_SPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     let i = slot as usize;
     i >= sched::MAX_TASKS || PERSONALITY[i] & ADDR_NO_RANDOMIZE == 0
 }
@@ -11512,7 +11541,7 @@ fn opt_id(v: u64) -> Option<u32> {
     }
 }
 
-fn sys_chown(r: &LinuxRegs) -> i64 {
+fn sys_chown(r: &LinuxRegs, follow: bool) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut raw) } {
@@ -11525,7 +11554,15 @@ fn sys_chown(r: &LinuxRegs) -> i64 {
     if unsafe { path_is_pty(path) } {
         return 0;
     }
-    match unsafe { crate::vfs::chown_path(path, opt_id(r.rsi), opt_id(r.rdx)) } {
+    let ret = if follow {
+        unsafe { crate::vfs::chown_path(path, opt_id(r.rsi), opt_id(r.rdx)) }
+    } else {
+        // lchown(2) must operate on the symlink itself.  Reusing chown(2)
+        // silently changed the target instead, which a link and its target
+        // owned by different uids exposes immediately.
+        unsafe { crate::vfs::chown_path_nofollow(path, opt_id(r.rsi), opt_id(r.rdx)) }
+    };
+    match ret {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
@@ -11713,25 +11750,25 @@ fn sys_utime(r: &LinuxRegs) -> i64 {
     let Ok(path) = str_of(&raw, n) else {
         return EINVAL as i64;
     };
-    if r.rsi == 0 {
-        return EFAULT as i64;
-    }
-    let mut buf = [0u8; 16];
-    if unsafe { copy_from_user(pml4, r.rsi, &mut buf) }.is_err() {
-        return EFAULT as i64;
-    }
-    let at = i64::from_le_bytes(buf[0..8].try_into().unwrap()).max(0) as u64;
-    let mt = i64::from_le_bytes(buf[8..16].try_into().unwrap()).max(0) as u64;
+    let (atime, mtime) = if r.rsi == 0 {
+        // utime(2): a NULL times pointer means "both timestamps now".
+        (crate::mount::TimeSpec::Now, crate::mount::TimeSpec::Now)
+    } else {
+        let mut buf = [0u8; 16];
+        if unsafe { copy_from_user(pml4, r.rsi, &mut buf) }.is_err() {
+            return EFAULT as i64;
+        }
+        let at = i64::from_le_bytes(buf[0..8].try_into().unwrap()).max(0) as u64;
+        let mt = i64::from_le_bytes(buf[8..16].try_into().unwrap()).max(0) as u64;
+        (
+            crate::mount::TimeSpec::Set(at),
+            crate::mount::TimeSpec::Set(mt),
+        )
+    };
     // Legacy utime(2) allows explicit values with write permission, not only
     // ownership.
     match unsafe {
-        crate::vfs::utimens_path(
-            path,
-            crate::mount::TimeSpec::Set(at),
-            crate::mount::TimeSpec::Set(mt),
-            false,
-            true,
-        )
+        crate::vfs::utimens_path(path, atime, mtime, false, true)
     } {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
@@ -25261,8 +25298,118 @@ const SC_CR2: u64 = 176;
 const SC_FPSTATE: u64 = 184;
 
 const SA_SIGINFO_FLAG: u64 = 0x4;
+const SA_ONSTACK_FLAG: u64 = 0x0800_0000;
 const SA_NODEFER_FLAG: u64 = 0x4000_0000;
 const SA_RESETHAND_FLAG: u64 = 0x8000_0000;
+
+/// Linux `stack_t` (`sigaltstack(2)`).  `SS_ONSTACK` is a *reported* state,
+/// not a stored one: whether the thread is on the stack is derived from its
+/// live user stack pointer.  `SS_AUTODISARM` is the only stored flag bit.
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
+const SS_AUTODISARM: u32 = 0x8000_0000;
+const MINSIGSTKSZ: u64 = 2048;
+
+/// Linux `on_sig_stack(sp)`: unsigned subtraction, so an SP below the base
+/// wraps to a huge value and cannot accidentally land in the range.
+unsafe fn on_sig_stack(sp: u64) -> bool {
+    let t = sched::current();
+    (*t).altstack_size != 0
+        && sp.wrapping_sub((*t).altstack_sp) < (*t).altstack_size
+}
+
+/// Read a 24-byte `stack_t` from user memory as `(ss_sp, ss_flags, ss_size)`.
+unsafe fn read_stack_t(pml4: u64, ptr: u64) -> Result<(u64, u32, u64), i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut b = [0u8; 24];
+    if copy_from_user(pml4, ptr, &mut b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok((
+        u64::from_le_bytes(b[0..8].try_into().unwrap()),
+        u32::from_le_bytes(b[8..12].try_into().unwrap()),
+        u64::from_le_bytes(b[16..24].try_into().unwrap()),
+    ))
+}
+
+unsafe fn write_stack_t(pml4: u64, ptr: u64, sp: u64, flags: u32, size: u64) -> Result<(), i64> {
+    let mut b = [0u8; 24];
+    b[0..8].copy_from_slice(&sp.to_le_bytes());
+    b[8..12].copy_from_slice(&flags.to_le_bytes());
+    b[16..24].copy_from_slice(&size.to_le_bytes());
+    write_user(pml4, ptr, &b).map_err(|_| EFAULT as i64)
+}
+
+/// Shared body of `sigaltstack(2)` and `rt_sigreturn`'s altstack restore.
+/// `sp` is the caller's live user stack pointer, which is what Linux uses to
+/// classify `SS_ONSTACK` and to refuse a change while the stack is active.
+unsafe fn do_sigaltstack(
+    sp: u64,
+    request: Option<(u64, u32, u64)>,
+) -> Result<(u64, u32, u64), i64> {
+    let t = sched::current();
+    let old = (
+        (*t).altstack_sp,
+        if (*t).altstack_size == 0 {
+            SS_DISABLE
+        } else if on_sig_stack(sp) {
+            SS_ONSTACK
+        } else {
+            0
+        } | ((*t).altstack_flags & SS_AUTODISARM),
+        (*t).altstack_size,
+    );
+    let Some((new_sp, new_flags, new_size)) = request else {
+        return Ok(old);
+    };
+    // Linux checks the active-stack rule before validating the new flags.
+    if on_sig_stack(sp) {
+        return Err(EPERM as i64);
+    }
+    let mode = new_flags & !SS_AUTODISARM;
+    if mode != 0 && mode != SS_DISABLE && mode != SS_ONSTACK {
+        return Err(EINVAL as i64);
+    }
+    if mode == SS_DISABLE {
+        (*t).altstack_sp = 0;
+        (*t).altstack_size = 0;
+        (*t).altstack_flags = 0;
+    } else {
+        if new_size < MINSIGSTKSZ {
+            return Err(ENOMEM as i64);
+        }
+        (*t).altstack_sp = new_sp;
+        (*t).altstack_size = new_size;
+        (*t).altstack_flags = new_flags & SS_AUTODISARM;
+    }
+    Ok(old)
+}
+
+fn sys_sigaltstack(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let request = if r.rdi != 0 {
+        match unsafe { read_stack_t(pml4, r.rdi) } {
+            Ok(v) => Some(v),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    match unsafe { do_sigaltstack(r.user_rsp, request) } {
+        Ok((sp, flags, size)) => {
+            if r.rsi != 0 {
+                if let Err(e) = unsafe { write_stack_t(pml4, r.rsi, sp, flags, size) } {
+                    return e;
+                }
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
 
 /// Build a Linux `rt_sigframe` below the interrupted stack pointer and point
 /// the task at the handler.  Returns the value the handler must see in `%rax`
@@ -25284,7 +25431,21 @@ unsafe fn build_sig_frame(
     let old_mask = (*sched::current()).sig_blocked;
     // Red zone: nothing of the interrupted frame below `%rsp` may be touched,
     // so the whole sigframe lives at least 128 bytes lower.
-    let top = regs.user_rsp.saturating_sub(128);
+    //
+    // `SA_ONSTACK` switches to the configured alternate stack only when the
+    // interrupted SP is not already inside it, matching Linux's
+    // `sas_ss_flags(sp) == 0` test.  A nested signal while already on the
+    // alternate stack therefore continues on the current stack.
+    let cur = sched::current();
+    let use_altstack = act.flags & SA_ONSTACK_FLAG != 0
+        && (*cur).altstack_size != 0
+        && !on_sig_stack(regs.user_rsp);
+    let stack_top = if use_altstack {
+        (*cur).altstack_sp.saturating_add((*cur).altstack_size)
+    } else {
+        regs.user_rsp
+    };
+    let top = stack_top.saturating_sub(128);
     if top < SIGFRAME_BYTES + 8 {
         return Err(EFAULT);
     }
@@ -25382,6 +25543,21 @@ unsafe fn build_sig_frame(
     // `ucontext.uc_sigmask` is the mask to restore on `rt_sigreturn`.
     write_user(pml4, frame + SIGFRAME_UC + SIGFRAME_UC_SIZE - 8,
                &old_mask.to_le_bytes())?;
+
+    // `ucontext.uc_stack` is Linux's `__save_altstack`: the configured stack,
+    // with the stored flag bits (never SS_ONSTACK; that state is derived).
+    // `rt_sigreturn` restores it exactly like Linux's `restore_altstack`.
+    let uc_stack = frame + SIGFRAME_UC + 16;
+    write_user(pml4, uc_stack, &(*cur).altstack_sp.to_le_bytes())?;
+    write_user(pml4, uc_stack + 8, &(*cur).altstack_flags.to_le_bytes())?;
+    write_user(pml4, uc_stack + 16, &(*cur).altstack_size.to_le_bytes())?;
+    // SS_AUTODISARM disables the stack for the duration of the handler; the
+    // saved `uc_stack` above is what sigreturn uses to re-enable it.
+    if use_altstack && (*cur).altstack_flags & SS_AUTODISARM != 0 {
+        (*cur).altstack_sp = 0;
+        (*cur).altstack_size = 0;
+        (*cur).altstack_flags = 0;
+    }
 
     // The handler's mask is applied to the *current thread*, exactly as
     // Linux's `setup_rt_frame` updates `current->blocked`; the shared
@@ -26445,6 +26621,13 @@ fn sys_rt_sigreturn(r: &mut LinuxRegs) -> i64 {
         if copy_from_user(pml4, uc + 40, &mut sc).is_err() {
             terminate_current(SIGSEGV);
         }
+        // Linux `restore_altstack(&uc->uc_stack)`: the saved stack lives in
+        // `ucontext.uc_stack` at `uc + 16`.  Errors are deliberately
+        // squashed, exactly as `restore_altstack` does; the common EPERM case
+        // is a non-AUTODISARM handler still running on the alternate stack.
+        if let Ok((ss_sp, ss_flags, ss_size)) = read_stack_t(pml4, uc + 16) {
+            let _ = do_sigaltstack(uc, Some((ss_sp, ss_flags, ss_size)));
+        }
         let g = |o: u64| u64::from_le_bytes(sc[o as usize..o as usize + 8].try_into().unwrap());
         r.r8 = g(SC_R8);
         r.r9 = g(SC_R9);
@@ -26467,10 +26650,6 @@ fn sys_rt_sigreturn(r: &mut LinuxRegs) -> i64 {
         r.rflags = (g(SC_EFLAGS) | 0x200) & !0x400;
         g(SC_RAX) as i64
     }
-}
-
-fn sys_sigaltstack(_r: &LinuxRegs) -> i64 {
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -28388,6 +28567,90 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Err(e) => return e,
     };
     let path = core::slice::from_raw_parts(raw.as_ptr() as *const u8, n);
+    execve_common(r, path, argv_ptr, envp_ptr)
+}
+
+/// `execveat(2)`: resolve `dirfd/path` (or an ``AT_EMPTY_PATH`` descriptor),
+/// then share the exec pipeline with `execve(2)`.
+///
+/// FerrumOS has no inode-level exec for an unlinked file yet, so the
+/// `AT_EMPTY_PATH` form resolves the descriptor's live VFS path and reuses the
+/// normal loader.  That is a real implementation of glibc's `fexecve` for the
+/// named-file case; an unlinked descriptor is `ENOENT` rather than executing
+/// a different file.
+unsafe fn sys_execveat(r: &mut LinuxRegs) -> i64 {
+    let dirfd = r.rdi as i32;
+    let path_ptr = r.rsi;
+    let argv_ptr = r.rdx;
+    let envp_ptr = r.r10;
+    let flags = r.r8;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL as i64;
+    }
+    let cur = sched::current();
+    if (*cur).abi != ABI_LINUX || (*cur).thread != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = (*cur).pml4;
+    // Peek at the pathname: an empty string plus AT_EMPTY_PATH names the
+    // descriptor itself, while every other value goes through dirfd.
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match read_cstr(pml4, path_ptr, &mut raw) {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if n == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let open = fd_open(dirfd);
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let kind = (*open).kind;
+        let node = (*open).node;
+        fdtable::open_put(open);
+        if kind != crate::pipe::FD_FILE {
+            return EBADF as i64;
+        }
+        if crate::vfs::is_dir(node) {
+            return EISDIR as i64;
+        }
+        let mut pathbuf = [0u8; LINUX_PATH_MAX];
+        let plen = crate::vfs::path_string(node, &mut pathbuf);
+        if plen == 0 {
+            return ENOENT as i64;
+        }
+        return execve_common(r, &pathbuf[..plen], argv_ptr, envp_ptr);
+    }
+    let mut resolved = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let rn = match read_at_path(pml4, dirfd, path_ptr, &mut resolved) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = core::slice::from_raw_parts(resolved.as_ptr() as *const u8, rn);
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        if let Ok(idx) = crate::vfs::lookup_nofollow_result(
+            core::str::from_utf8(path).unwrap_or("")) {
+            if crate::vfs::is_symlink(idx) {
+                return ELOOP as i64;
+            }
+        }
+    }
+    execve_common(r, path, argv_ptr, envp_ptr)
+}
+
+unsafe fn execve_common(
+    r: &mut LinuxRegs,
+    path: &[u8],
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> i64 {
+    let cur = sched::current();
+    if (*cur).abi != ABI_LINUX || (*cur).thread != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = (*cur).pml4;
     let mut arg_bytes = 0usize;
     let mut argv = match read_str_array(pml4, argv_ptr, &mut arg_bytes) {
         Ok(v) => v,
@@ -36813,9 +37076,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         171 => sys_setdomainname(regs),
         90 => sys_chmod(regs),
         91 => sys_fchmod(regs),
-        92 => sys_chown(regs),
+        92 => sys_chown(regs, true),
         93 => sys_fchown(regs),
-        94 => sys_chown(regs),
+        94 => sys_chown(regs, false),
         95 => sys_umask(regs),
         132 => sys_utime(regs),
         280 => sys_utimensat(regs),
@@ -37027,12 +37290,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         302 => sys_prlimit64(regs),
         318 => sys_getrandom(regs),
         319 => sys_memfd_create(regs),
-        322 => {
-            let a = regs.rsi;
-            let b = regs.rdx;
-            let c = regs.r10;
-            unsafe { sys_execve(regs, a, b, c) }
-        }
+        322 => unsafe { sys_execveat(regs) },
         231 => sys_exit_group(regs),
         158 => sys_arch_prctl(regs),
         122 => sys_setfsuid(regs),

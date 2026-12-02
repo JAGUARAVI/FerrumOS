@@ -457,6 +457,12 @@ is independent and may be open at the same time.
   mmap would be false.  libasound therefore uses RW-interleaved transfers.
   A truthful implementation would need a pinned client buffer, status and
   control pages at the ALSA mmap offsets, and pointer coherence; none exists.
+* Devtmpfs policy: each device row's declared mode is applied (the generic
+  0644 default is not), so `/dev/audio`, `/dev/audioctl`,
+  `/dev/snd/controlC0`, `pcmC0D0p`, `pcmC0D0c` and `timer` are root:root
+  0666.  The VFS permission check therefore lets an unprivileged logged-in
+  uid open them; ownership stays static and there is no udev, `audio` group,
+  POSIX ACL, seat assignment or logind device revocation.
 * Control: `CARD_INFO`, `PCM_INFO`, `PCM_NEXT_DEVICE`, `PCM_PREFER_SUBDEVICE`,
   `ELEM_LIST/INFO/READ/WRITE`, `SUBSCRIBE_EVENTS` (no events), `POWER` and
   `PVERSION`.  One element: `Master Playback Volume` (numid 1, 2 x 0..100).
@@ -555,6 +561,51 @@ SHM/memfd transport), so it does not need a `/dev/shm` mount.
   use the same libpulse stream API.  It is not PulseAudio daemon or
   module-ecosystem parity.
 
+### Unprivileged desktop session access
+
+**Implemented, Bounded (BIOS DM gate).** The ALSA/PulseAudio gates above run
+from the serial root shell, so they do not by themselves prove that a logged-in
+user can use the audio nodes.  `make test-audio-session` closes that gap:
+
+1. It boots the display-manager image, logs in the fixture account `ferrum`
+   through the real libpam `pam_unix` stack, registers the session with
+   logind, and starts an installed `audio-session.desktop` descriptor through
+   `/bin/session` as uid 1000.
+2. `/bin/audiosession` runs as that uid/gid with no privilege transition.  It
+   stats `/dev/audio`, `/dev/audioctl`, `/dev/snd/controlC0`,
+   `/dev/snd/pcmC0D0p`, `/dev/snd/pcmC0D0c` and `/dev/snd/timer`, asserts
+   root-owned 0666, and opens each one.  It then holds playback/capture and
+   proves a real second-open `EBUSY` (-16); a second `/dev/audio` open succeeds
+   because the native mixer supports shared clients.
+3. It starts the native `/bin/pulseaudio` server as uid 1000 and plays
+   known tones through the host's real dynamically linked `libpulse.so.0`
+   /`libpulse-simple.so.0` client.  After cleanly stopping the server it plays
+   through the host's real `libasound.so.2` against
+   `/dev/snd/pcmC0D0p`, including the `Master Playback Volume` control and
+   timer.
+4. `loginctl list-sessions` must show the live uid-1000 session, and QEMU's
+   WAV audiodev capture is analysed on the host for frequency, relative
+   volume, mute silence and peak.
+
+Measured 2026-12-02 (BIOS q35, `intel-hda`, QEMU WAV, TCG; exit 0, 118 s):
+`DM-AUTH-OK user=ferrum uid=1000`, `DM-LOGIND-SESSION id=1 uid=1000`,
+`LOGINCTL-SESSIONS count=1`; all six nodes reported `mode=0666 uid=0 gid=0`
+and opened; `pcmC0D0p`/`pcmC0D0c` second opens were `EBUSY` -16;
+`PULSE-SERVER-READY ... uid=1000 gid=1000`; both Linux probes reported
+`uid=1000 gid=1000`.  The 1,751,980-byte WAV (44.1 kHz stereo S16, peak
+16382) contained libpulse 1 kHz / 440 Hz at 25% / 660 Hz muted / 523 Hz
+`pa_simple` and libasound 880 Hz / 392 Hz at 25% / 294 Hz muted.  Amplitude
+ratios: libpulse 0.100 at 25%, mute 0.016; libasound 0.061 at 25%, mute
+0.015.  The 25% control is applied in both the codec amp and the PCM copy
+gain, so the amplitude is ~6-10% rather than a linear 25%; the gate asserts
+"measurably quieter" like the existing audio gates.
+
+Non-claims: this is one BIOS DM gate, not a UEFI DM-audio run; the node
+policy is static root:root 0666, not udev/`audio`-group/ACL/seat policy or
+logind device revocation; capture remains the sink-monitor loopback, never
+an ADC/microphone; QEMU TCG is the only test bench, so there is no
+physical-hardware audio claim.
+
 Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
 `STREAM_FORMAT_48K_S16_2CH`, `alsa_*`, `capture_tap` call sites),
 `kernel/src/alsa.rs` (playback/capture ALSA UAPI, `CAP_RING_BYTES`, the
@@ -563,7 +614,9 @@ Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
 `kernel/src/devfs.rs`, `user/pulse/` (source/record protocol),
 `tests/audio/audio_test.py` (`make test-audio`), `tests/audio/alsa_test.py`
 (`make test-audio-alsa`), `tests/pulse/pulse_test.py` (`make test-pulse`),
-`tests/pulse/pulse_monitor.c`.
+`tests/pulse/pulse_monitor.c`, `user/programs/audiosession.rs` and
+`tests/audio/session_test.py` (`make test-audio-session`, unprivileged DM
+session; evidence `tests/audio/evidence-2026-12-02-session/`).
 
 ## Input devices
 
@@ -678,6 +731,7 @@ and tests, not for normal use.
 | `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
 | `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
 | `make test-audio-alsa` | `/dev/snd` ALSA UAPI, real libasound client, WAV frequency/volume/mute analysis |
+| `make test-audio-session` | DM -> PAM/logind uid 1000, root-owned 0666 nodes, EBUSY, real libpulse + libasound, WAV analysis |
 | `make test-pulse` | native PulseAudio server, real libpulse + in-tree client, WAV volume/mute/resample analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
 | `make test-virgl` | Mesa virgl EGL/GLES2 3D, host renderer string and pixel readback; SKIP without host virgl/EGL |

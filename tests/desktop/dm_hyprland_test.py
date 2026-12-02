@@ -51,6 +51,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 import wayland_test as w  # noqa: E402
 import de_hyprland_test as hypr  # noqa: E402
 import sddm_test  # noqa: E402
+import de_packages as de  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -202,7 +203,9 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, os.path.join(diskbin, name), "/bin/" + name)
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_umask.so", "libpam_keyinit.so",
+                 "libpam_gnome_keyring.so"):
         hostfs_put(fs, os.path.join(pam, name), "/lib/" + name)
     for src, dst in (
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"), "/etc/pam.d/ferrum-dm"),
@@ -234,9 +237,22 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
     else:
         out("  stage the local .fpkg repository for the guest pkg transaction")
-        for name in sorted(os.listdir(PACKAGES)):
+        # The shared build/packages directory also holds the ~244 MiB GNOME
+        # package.  Staging every file into this 384 MiB FFS2 left only ~7 MiB
+        # free, so the install of ferrum-de-runtime-2 failed with ENOSPC.
+        # Stage only the Hyprland dependency closure; the filtered index keeps
+        # the guest resolver from seeing packages that are not present.
+        repo = os.path.join(work, "pkgrepo")
+        de.stage_package_closure(repo, [
+            "ferrum-session",
+            "ferrum-de-runtime-1",
+            "ferrum-de-runtime-2",
+            "ferrum-gtk-session",
+            "ferrum-hyprland",
+        ])
+        for name in sorted(os.listdir(repo)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(repo, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "dm-hypr-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),

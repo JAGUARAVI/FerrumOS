@@ -83,6 +83,8 @@ def make_image(work: str) -> str:
     ] + [os.path.join(PAM, n) for n in (
         "libpam.so.0", "libpam_unix.so", "libpam_permit.so", "libpam_deny.so",
         "libpam_limits.so", "libpam_env.so", "libpam_nologin.so",
+        "libpam_systemd.so", "libpam_loginuid.so", "libpam_umask.so",
+        "libpam_keyinit.so", "libpam_gnome_keyring.so",
     )]
     for p in required:
         if not os.path.exists(p):
@@ -500,11 +502,15 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         why = str(exc)
         transcript += bytes(s.serial.all) if s.serial else b""
     finally:
+        # The power-off/reboot checks intentionally end the VM.  Do not send
+        # the cleanup `shutdown` into an already-closed serial console: the
+        # close is the expected success state there, and treating it as a
+        # harness failure hid a fully green DM run.
         try:
-            if s.serial:
+            if s.serial and s.proc.poll() is None:
                 s.serial.send("shutdown")
                 time.sleep(1)
-        except OSError:
+        except (OSError, w.Fail):
             pass
         s.stop()
         for extra in reboot_sessions:

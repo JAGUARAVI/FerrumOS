@@ -110,7 +110,8 @@ PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
                  $(BUILD)/pam/libpam_loginuid.so $(BUILD)/pam/libpam_securetty.so \
                  $(BUILD)/pam/libpam_motd.so $(BUILD)/pam/libpam_mail.so \
                  $(BUILD)/pam/libpam_umask.so $(BUILD)/pam/libpam_faillock.so \
-                 $(BUILD)/pam/libpam_pwquality.so $(BUILD)/pam/pamtest
+                 $(BUILD)/pam/libpam_pwquality.so $(BUILD)/pam/libpam_keyinit.so \
+                 $(BUILD)/pam/libpam_gnome_keyring.so $(BUILD)/pam/pamtest
 DM_STAMP      := $(BUILD)/.dm-stamp
 DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
                  $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
@@ -163,18 +164,18 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm test-gl-clients \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm test-dmabuf test-gl-clients \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
-        test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm
+        test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm test-abi-matrix
 
 # ---- primary targets -----------------------------------------------------
 
@@ -341,6 +342,10 @@ $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
                   tests/pam/pam.d/pamtty tests/pam/pam.d/pambad \
                   tests/pam/pam.d/pamdeny tests/pam/pam.d/pampermit \
                   tests/pam/pam.d/pamnologin tests/pam/limits.conf \
+                  tests/pam/pam.d/common-auth tests/pam/pam.d/common-account \
+                  tests/pam/pam.d/common-password tests/pam/pam.d/common-session \
+                  tests/pam/pam.d/gdm-password tests/pam/pam.d/sddm \
+                  tests/pam/pam.d/polkit-1 tests/pam/pam.d/ferrum-dm-x11 \
                   tests/pam/environment tests/pam/securetty tests/pam/login.defs \
                   tests/pam/motd tests/pam/mail-ferrum tests/pam/lastlog
 	@mkdir -p $(BUILD)
@@ -376,6 +381,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/su /etc/pam.d/su 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/passwd /etc/pam.d/passwd 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-dm /etc/pam.d/ferrum-dm 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-dm-x11 /etc/pam.d/ferrum-dm-x11 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtest /etc/pam.d/pamtest 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdeny /etc/pam.d/pamdeny 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pampermit /etc/pam.d/pampermit 0644 \
@@ -387,6 +393,13 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-auth /etc/pam.d/ferrum-auth 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-account /etc/pam.d/ferrum-account 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-password /etc/pam.d/ferrum-password 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/common-auth /etc/pam.d/common-auth 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/common-account /etc/pam.d/common-account 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/common-password /etc/pam.d/common-password 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/common-session /etc/pam.d/common-session 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/gdm-password /etc/pam.d/gdm-password 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/sddm /etc/pam.d/sddm 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/polkit-1 /etc/pam.d/polkit-1 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/limits.conf /etc/security/limits.conf 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/securetty /etc/securetty 0644 \
 	    --put-mode $(AUTH_ETC)/etc/login.defs /etc/login.defs 0644 \
@@ -423,6 +436,8 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_umask.so /lib/libpam_umask.so \
 	    --put $(BUILD)/pam/libpam_faillock.so /lib/libpam_faillock.so \
 	    --put $(BUILD)/pam/libpam_pwquality.so /lib/libpam_pwquality.so \
+	    --put $(BUILD)/pam/libpam_keyinit.so /lib/libpam_keyinit.so \
+	    --put $(BUILD)/pam/libpam_gnome_keyring.so /lib/libpam_gnome_keyring.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
@@ -774,6 +789,14 @@ test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
 
+# Linux ABI matrix: regenerate/check the dispatch table and run the probe that
+# gives every live row a semantic exercise.  Asserts the exact
+# 386/368/18 counts, zero unprobed live arms, and the 18 ENOSYS rows on both
+# firmware modes.
+test-abi-matrix: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== Linux ABI matrix: 386 table / 368 live / 18 ENOSYS (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/abi_matrix_test.py
+
 # Bounded perf_event_open: software counters, groups, inherit, formats,
 # enable/disable/reset, exact errors and the no-PMU ENOENT answer on TCG.
 test-perf: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
@@ -1028,6 +1051,16 @@ test-audio-alsa: $(BIOS_IMG) hostfs
 	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/alsa_test.py
 
+# Unprivileged desktop audio: boot the DM, authenticate `ferrum` through PAM
+# and logind, and run /bin/audiosession as uid 1000.  The gate proves
+# /dev/snd/* + /dev/audio are root-owned 0666, opens them unprivileged, checks
+# an honest second-PCM-open EBUSY, then plays through real libpulse and real
+# libasound against QEMU's WAV capture.  Capture is the sink-monitor loopback,
+# never an ADC/microphone; no physical-hardware claim.
+test-audio-session: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
+	@echo "== unprivileged DM session audio (uid 1000, libpulse + libasound, WAV)"
+	@set -eu; python3 tests/audio/session_test.py
+
 # PulseAudio native protocol: native /bin/pulseaudio over AF_UNIX, a real
 # dynamically linked Linux client against the host libpulse.so.0, the in-tree
 # bounded libpulse subset, and QEMU WAV frequency/volume/mute/resample checks.
@@ -1238,7 +1271,7 @@ $(PAM_STAMP): user/pam/build.sh $(wildcard user/pam/*.rs) \
               $(wildcard user/pam/modules/*.rs) user/pam/types.rs \
               user/pam/include/security/pam_appl.h tests/pam/pam_client.c \
               user/userlib.rs user/native_ld/lib.ld user/validate.sh
-	@echo "[pam] libpam.so.0 + 14 modules + C client"
+	@echo "[pam] libpam.so.0 + 16 modules + C client"
 	@set -eu; user/pam/build.sh
 	@touch $@
 
@@ -1255,8 +1288,15 @@ $(DM_STAMP): user/dm/build.sh $(wildcard user/dm/*.rs) $(PAM_STAMP) \
 	@touch $@
 
 test-pam: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP)
-	@echo "== libpam.so.0 + 14 modules + real C client (BIOS, stack/session/lockout)"
+	@echo "== libpam.so.0 + 16 modules + real C client (BIOS, stack/session/lockout)"
 	@set -eu; python3 tests/auth/pam_test.py
+
+# Focused full-session gate: host ABI audit, the real dynamically linked C
+# client against the GNOME-shaped gdm-password stack, and the real display
+# manager, on both firmware targets.
+test-pam-session: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
+	@echo "== PAM ABI + real C client + real DM + logind + password change (BIOS + UEFI)"
+	@set -eu; python3 tests/pam/pam_session_test.py
 
 test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
 	@echo "== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)"
@@ -1910,6 +1950,15 @@ test-gl-clients: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@set -eu; python3 tests/desktop/gnome_stage.py
 	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode glx --gpu require
 
+# Compositor-level zero-copy dma-buf scanout: a real GBM/EGL virgl client
+# commits two exported buffers through zwp_linux_dmabuf_v1 v3; the native
+# compositor imports them via PRIME_FD_TO_HANDLE, binds them with ADDFB2 and
+# proves SET_SCANOUT/RESOURCE_FLUSH in the QEMU trace with no host->guest
+# transfer.  A wl_shm companion keeps the ordinary CPU/QMP path covered.
+test-dmabuf: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_ELF) ffs2-tools
+	@echo "== linux-dmabuf -> compositor PRIME import -> zero-copy scanout (BIOS, TCG, virtio-gpu-gl)"
+	@set -eu; python3 tests/gpu/dmabuf_test.py
+
 test-vulkan: $(BIOS_IMG) ffs2-tools
 	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
 	@set -eu; python3 tests/vulkan/vk_test.py
@@ -2152,6 +2201,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-abi-matrix  exact 386/368/18 dispatch counts + full probe coverage"
 	@echo "  make test-linux-xproc-scm  parent->child SCM_RIGHTS socket fd (BIOS)"
 	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
 	@echo "  make test-modules  load/exercise/unload a real ET_REL /dev module (BIOS)"
@@ -2169,9 +2219,11 @@ help:
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
 	@echo "  make test-egl-gbm  Mesa virgl EGL/GBM -> ADDFB2 direct scanout + QEMU trace"
+	@echo "  make test-dmabuf   GBM/EGL -> linux-dmabuf -> compositor PRIME import -> scanout"
 	@echo "  make test-gl-clients  real Xwayland GLX glxinfo/glxgears + GTK3/4 GL (QMP)"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
+	@echo "  make test-audio-session  DM -> PAM/logind uid 1000, libpulse+libasound, WAV"
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
@@ -2192,6 +2244,7 @@ help:
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-auth     login/su/passwd + native/POSIX prompts (PTY, BIOS+UEFI)"
 	@echo "  make test-pam      libpam.so.0 modules + real PAM client + shadow change (BIOS)"
+	@echo "  make test-pam-session  PAM ABI + C client + real DM + logind (BIOS + UEFI)"
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-dm-hyprland  DM -> installed Hyprland .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"

@@ -564,6 +564,7 @@ static int mode_abrupt(pa_mainloop *m, pa_context *c)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    printf("PULSE-PROBE-UID uid=%d gid=%d\n", (int)getuid(), (int)getgid());
     if (argc < 2) {
         fprintf(stderr, "usage: %s info|play|simple|bad-auth|unknown-sink|record <hz> <ms>|abrupt ...\n",
                 argv[0]);

@@ -118,12 +118,13 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 14] = [
+    let pam: [(&str, &str); 22] = [
         ("login", include_str!("../pam/pam.d/login")),
         ("su", include_str!("../pam/pam.d/su")),
         ("passwd", include_str!("../pam/pam.d/passwd")),
         ("sshd", include_str!("../pam/pam.d/sshd")),
         ("ferrum-dm", include_str!("../pam/pam.d/ferrum-dm")),
+        ("ferrum-dm-x11", include_str!("../pam/pam.d/ferrum-dm-x11")),
         ("pamtest", include_str!("../pam/pam.d/pamtest")),
         ("ferrum-auth", include_str!("../pam/pam.d/ferrum-auth")),
         ("ferrum-account", include_str!("../pam/pam.d/ferrum-account")),
@@ -133,6 +134,13 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
         ("pambad", include_str!("../pam/pam.d/pambad")),
         ("pamdeny", include_str!("../pam/pam.d/pamdeny")),
         ("pampermit", include_str!("../pam/pam.d/pampermit")),
+        ("common-auth", include_str!("../pam/pam.d/common-auth")),
+        ("common-account", include_str!("../pam/pam.d/common-account")),
+        ("common-password", include_str!("../pam/pam.d/common-password")),
+        ("common-session", include_str!("../pam/pam.d/common-session")),
+        ("gdm-password", include_str!("../pam/pam.d/gdm-password")),
+        ("sddm", include_str!("../pam/pam.d/sddm")),
+        ("polkit-1", include_str!("../pam/pam.d/polkit-1")),
     ];
     // pamnologin is kept separate because the list above is at its bound.
     let pamnologin = include_str!("../pam/pam.d/pamnologin");

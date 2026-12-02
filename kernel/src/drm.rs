@@ -6114,7 +6114,12 @@ fn ioctl_prime_handle_to_fd(pml4: u64, arg: u64, token: u64) -> i64 {
     if p.flags & !DRM_CLOEXEC != 0 {
         return EINVAL as i64;
     }
-    let (index, resource, ctx) = {
+    // Exporting a dma-buf is a handle/metadata operation.  Do not transfer
+    // the host rendering into the guest pages here: a GPU compositor imports
+    // the fd precisely to scan the host texture out without a CPU round trip.
+    // CPU consumers still get fresh pixels because `mmap_dmabuf`, `read(2)`
+    // and the explicit `FERRUM_DMABUF_SYNC` path transfer on demand.
+    let index = {
         let _g = DRM_LOCK.lock();
         match unsafe { find_gem(p.handle) } {
             Some(i) => {
@@ -6124,32 +6129,17 @@ fn ioctl_prime_handle_to_fd(pml4: u64, arg: u64, token: u64) -> i64 {
                     return EINVAL as i64;
                 };
                 if alloc.res_created {
-                    let id = match unsafe { gem_attach_3d(i, token) } {
-                        Ok(id) => id,
-                        Err(e) => return e as i64,
-                    };
-                    let ctx = match client_ctx_id(token) {
-                        Ok(id) => id,
-                        Err(e) => return e as i64,
-                    };
-                    (i, Some(id), Some(ctx))
-                } else {
-                    (i, None, None)
+                    // Attach the shared host resource to the exporter's
+                    // context (idempotent); exporting itself copies no pixels.
+                    if let Err(e) = unsafe { gem_attach_3d(i, token) } {
+                        return e as i64;
+                    }
                 }
+                i
             }
             _ => return ENOENT as i64,
         }
     };
-    // A dma-buf of a host-rendered virgl resource must be transferred back to
-    // its guest backing pages before another process maps it; otherwise the
-    // exporter's CPU pages are stale and the importer samples zeroes.  The
-    // same sync runs again when a CPU importer mmaps the fd, because a
-    // window buffer is usually exported once and rendered many times.
-    if let (Some(resource), Some(ctx)) = (resource, ctx) {
-        let g = unsafe { (*ptr::addr_of!(GEMS))[index] };
-        let _g = DRM_LOCK.lock();
-        let _ = unsafe { transfer_from_host_3d(ctx, resource, &g) };
-    }
     let index = {
         let _g = DRM_LOCK.lock();
         match unsafe { find_gem(p.handle) } {

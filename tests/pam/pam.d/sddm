@@ -1,0 +1,10 @@
+# sddm: the SDDM-class display-manager login stack.
+#
+# SDDM itself is not shipped; the file exists so the same PAM policy can be
+# exercised by a future display manager and by /bin/pamtest.
+auth     include    common-auth
+account  include    common-account
+password include    common-password
+session  include    common-session
+session  optional   pam_keyinit.so force revoke
+session  optional   pam_gnome_keyring.so auto_start

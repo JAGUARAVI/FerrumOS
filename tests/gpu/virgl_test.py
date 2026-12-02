@@ -550,9 +550,11 @@ def save_png(ppm: str, png: str) -> bool:
 
 
 class Session:
-    def __init__(self, keep=False, trace=False, x11_display=None):
+    def __init__(self, keep=False, trace=False, trace_dest=None,
+                 x11_display=None):
         self.dir = tempfile.mkdtemp(prefix="ferrum-virgl-")
         self.keep = keep
+        self.trace_dest = trace_dest
         self.x11_display = x11_display
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
@@ -615,7 +617,7 @@ class Session:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
         if self.trace_path:
-            dest = os.path.join(BUILD, "egl-gbm-trace.log")
+            dest = self.trace_dest or os.path.join(BUILD, "egl-gbm-trace.log")
             for src in (self.trace_path, self.trace_file):
                 try:
                     if src and os.path.getsize(src) > 0:

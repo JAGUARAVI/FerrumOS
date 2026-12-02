@@ -66,15 +66,18 @@ const DEVICES: [DevInfo; 23] = [
     DevInfo { name: "random", parent: PARENT_DEV, major: 1, minor: 8, mode: 0o20666, role: ROLE_RANDOM, evdev: NO_EV },
     DevInfo { name: "urandom", parent: PARENT_DEV, major: 1, minor: 9, mode: 0o20666, role: ROLE_URANDOM, evdev: NO_EV },
     DevInfo { name: "tty", parent: PARENT_DEV, major: 5, minor: 0, mode: 0o20666, role: ROLE_TTY, evdev: NO_EV },
-    DevInfo { name: "console", parent: PARENT_DEV, major: 5, minor: 1, mode: 0o20666, role: ROLE_CONSOLE, evdev: NO_EV },
+    // The system console is not the controlling terminal: keep it root-only
+    // so an unprivileged process cannot inject terminal escape/log output
+    // into the kernel monitor.  `/dev/tty` is the 0666 per-process handle.
+    DevInfo { name: "console", parent: PARENT_DEV, major: 5, minor: 1, mode: 0o20600, role: ROLE_CONSOLE, evdev: NO_EV },
     DevInfo { name: "ptmx", parent: PARENT_DEV, major: 5, minor: 2, mode: 0o20666, role: ROLE_PTMX, evdev: NO_EV },
     DevInfo { name: "ptmx", parent: PARENT_PTS, major: 5, minor: 2, mode: 0o20666, role: ROLE_PTMX, evdev: NO_EV },
-    DevInfo { name: "event0", parent: PARENT_INPUT, major: 13, minor: 64, mode: 0o20666, role: ROLE_EVDEV, evdev: 0 },
-    DevInfo { name: "event1", parent: PARENT_INPUT, major: 13, minor: 65, mode: 0o20666, role: ROLE_EVDEV, evdev: 1 },
-    DevInfo { name: "event2", parent: PARENT_INPUT, major: 13, minor: 66, mode: 0o20666, role: ROLE_EVDEV, evdev: 2 },
-    DevInfo { name: "event3", parent: PARENT_INPUT, major: 13, minor: 67, mode: 0o20666, role: ROLE_EVDEV, evdev: 3 },
-    DevInfo { name: "event4", parent: PARENT_INPUT, major: 13, minor: 68, mode: 0o20666, role: ROLE_EVDEV, evdev: 4 },
-    DevInfo { name: "event5", parent: PARENT_INPUT, major: 13, minor: 69, mode: 0o20666, role: ROLE_EVDEV, evdev: 5 },
+    DevInfo { name: "event0", parent: PARENT_INPUT, major: 13, minor: 64, mode: 0o20644, role: ROLE_EVDEV, evdev: 0 },
+    DevInfo { name: "event1", parent: PARENT_INPUT, major: 13, minor: 65, mode: 0o20644, role: ROLE_EVDEV, evdev: 1 },
+    DevInfo { name: "event2", parent: PARENT_INPUT, major: 13, minor: 66, mode: 0o20644, role: ROLE_EVDEV, evdev: 2 },
+    DevInfo { name: "event3", parent: PARENT_INPUT, major: 13, minor: 67, mode: 0o20644, role: ROLE_EVDEV, evdev: 3 },
+    DevInfo { name: "event4", parent: PARENT_INPUT, major: 13, minor: 68, mode: 0o20644, role: ROLE_EVDEV, evdev: 4 },
+    DevInfo { name: "event5", parent: PARENT_INPUT, major: 13, minor: 69, mode: 0o20644, role: ROLE_EVDEV, evdev: 5 },
     DevInfo { name: "card0", parent: PARENT_DRI, major: 226, minor: 0, mode: 0o20666, role: ROLE_DRM, evdev: NO_EV },
     // Render-only node: no KMS/mode/dumb ioctls, but GEM/PRIME/syncobj work.
     DevInfo { name: "renderD128", parent: PARENT_DRI, major: 226, minor: 128, mode: 0o20666, role: ROLE_DRM_RENDER, evdev: NO_EV },

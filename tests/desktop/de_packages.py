@@ -68,6 +68,52 @@ XKB_FILES = [
 ]
 
 
+def stage_package_closure(out_dir: str, roots: list[str],
+                          packages_dir: str | None = None) -> list[str]:
+    """Stage only a package dependency closure into a local repo directory.
+
+    The shared ``build/packages`` repository also holds the ~244 MiB GNOME
+    package.  Staging every file into the 384 MiB FFS2 used by the DM gates
+    leaves no room for the actual install (observed as
+    ``pkg: insufficient free space``).  Filter the index and copy only the
+    requested roots plus their transitive dependencies, preserving each
+    package's sidecar and the original metadata.
+    """
+    packages_dir = packages_dir or os.path.join(BUILD, "packages")
+    with open(os.path.join(packages_dir, "index.json"), encoding="utf-8") as f:
+        index = json.load(f)
+    by_name = {p["name"]: p for p in index.get("packages", [])}
+    wanted: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in wanted:
+            return
+        if name not in by_name:
+            raise SystemExit(f"package closure root missing from index: {name}")
+        wanted.add(name)
+        for dep in by_name[name].get("depends", []):
+            visit(dep)
+
+    for root in roots:
+        visit(root)
+
+    os.makedirs(out_dir, exist_ok=True)
+    for name in sorted(wanted):
+        pkg = by_name[name]
+        fn = pkg["filename"]
+        for suffix in ("", ".meta.json"):
+            src = os.path.join(packages_dir, fn + suffix)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(out_dir, fn + suffix))
+    closure = [by_name[name] for name in sorted(wanted)]
+    filtered = dict(index)
+    filtered["packages"] = closure
+    with open(os.path.join(out_dir, "index.json"), "w", encoding="utf-8") as f:
+        json.dump(filtered, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return [p["filename"] for p in closure]
+
+
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode != 0:

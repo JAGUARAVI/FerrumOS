@@ -51,6 +51,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
 import wayland_test as w  # noqa: E402
 import virgl_host  # noqa: E402
+import de_packages as de  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -366,9 +367,20 @@ def stage_image(work: str, skip_packages: bool) -> str:
         raise Fail("Mesa stage missing /share/glvnd/egl_vendor.d/50_mesa.json")
     if not skip_packages:
         require(os.path.join(PACKAGES, "index.json"), "run de_packages.py --hyprland")
-        for name in sorted(os.listdir(PACKAGES)):
+        # Stage only the Hyprland closure: build/packages also contains the
+        # ~244 MiB GNOME package, which does not fit in this 384 MiB image
+        # together with the Hyprland/GTK runtime and the staged Mesa driver.
+        repo = os.path.join(work, "pkgrepo")
+        de.stage_package_closure(repo, [
+            "ferrum-session",
+            "ferrum-de-runtime-1",
+            "ferrum-de-runtime-2",
+            "ferrum-gtk-session",
+            "ferrum-hyprland",
+        ])
+        for name in sorted(os.listdir(repo)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(repo, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "hypr-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),

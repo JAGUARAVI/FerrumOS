@@ -1,0 +1,9 @@
+# polkit-1: the policy-kit authentication service shape.
+#
+# FerrumOS does not ship PolicyKit; this service records the PAM policy a
+# native authorization service would use and is covered by the PAM client
+# stack test.
+auth     include    common-auth
+account  include    common-account
+password include    common-password
+session  include    common-session

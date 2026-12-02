@@ -12,17 +12,17 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
 | D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
-| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
+| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output; CPU `wl_shm` composition into one DRM dumb buffer, plus `zwp_linux_dmabuf_v1` v3 import and an opt-in `--direct-scanout` path for one fullscreen linear XRGB8888 dma-buf (no hardware cursor/overlay plane). |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
 | GNOME Shell 46 (packaged) | **Bounded M1, gate PASS** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2666 files, 244,587,473 bytes installed, package SHA-256 `92d13f90…6226`), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  The 2026-12-02 fresh transaction installed all four packages, rebooted, listed the descriptor, mapped the 800x600 stage and painted the packaged wallpaper across the desktop (`wallpaper_red=99830`, `fraction=0.8757`); `pkg verify` returned OK and host fsck passed.  Mutter/Cogl selects the guest virgl renderer in `--headless --virtual-monitor` mode (`make test-gnome-gpu`) and in the nested X11 session; the native compositor imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC` before compositing.  `gnome_test.py --mode nested --gpu require` paints the non-black 800x600 GNOME stage (`wallpaper=25896`).  The package QMP gate keeps the softpipe fallback by default; presentation is GPU render + CPU composite, not dmabuf scanout.  No gnome-session, GDM, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, physical-GPU or physical-hardware claim. |
-| Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; when the host virgl probe succeeds, Mesa virgl renders on the virtio-gpu render node and the output FBO is read back into a `wl_shm` swapchain (`make test-de-hyprland`), otherwise Mesa softpipe. GTK3 session client.  `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, zero-copy, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
+| Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; when the host virgl probe succeeds, Mesa virgl renders on the virtio-gpu render node and the output FBO is read back into a `wl_shm` swapchain (`make test-de-hyprland`), otherwise Mesa softpipe. GTK3 session client.  `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. The same DM path with an unprivileged uid (`make test-dm-hyprland` on `34363307`) selects virgl after the devtmpfs mode fix and proves green/blue then red/yellow QMP pixels, input, logout to the greeter and logind poweroff. No dmabuf, DRM scanout, zero-copy, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
 | Sway 1.9 (nested) | **Bounded M1** | Real Ubuntu Sway 1.9 / wlroots 0.17 through the Linux ABI on the nested pixman software renderer, hosting a GTK3 session shell. `ferrum-sway` is fully package-installed (Sway, swaybg wallpaper and the static `sway-session` helper) and `make test-dm-sway` proves typed greeter -> PAM -> logind -> installed Sway -> QMP wallpaper/client pixels/input -> logout -> painted greeter -> logind poweroff. No DRM/GBM/EGL, swaybar/lock/idle, portal, Xwayland, multi-output or physical-hardware claim. |
 | KDE/Xfce/Weston | **Not implemented** | No session manager or toolkit-desktop integration; the bounded guest Mesa virgl EGL/GBM path exists, but none of these desktops is integrated. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; the standalone X11 lane has no XWM/GLX/Xorg server, while the GNOME nested session uses Xwayland glamor/DRI3 on the virgl render node. |
-| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: GPU render + CPU composite** | GNOME's native parent imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC`; Hyprland renders on the virgl node and reads its FBO back into `wl_shm`. The native compositor still CPU-composites and presents through `wl_shm`/the firmware framebuffer; there is no zero-copy dmabuf scanout. A Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`). |
+| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: CPU composite default, zero-copy fullscreen opt-in** | GNOME's native parent imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC`; Hyprland renders on the virgl node and reads its FBO back into `wl_shm` in the packaged session. The native compositor's default remains CPU composition into a dumb buffer. `zwp_linux_dmabuf_v1` v3 import plus `--direct-scanout` binds one fullscreen linear XRGB8888 dma-buf through `PRIME_FD_TO_HANDLE`/`ADDFB2`/`SETCRTC` with no CPU readback (`make test-dmabuf`, `tests/gpu/dmabuf_wl_client.c`); any second surface, cursor, scale/crop or ARGB buffer falls back to CPU. A Linux-ABI Mesa virgl EGL/GBM client and direct-KMS ADDFB2 probe also exist (`make test-egl-gbm`). |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
@@ -417,10 +417,14 @@ cannot silently fall back to Linux syscalls.
 | `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` 120; the output scale remains 1 |
 
 `wl_surface` supports attach offsets, `damage_buffer`, `frame`, opaque and
-input regions, buffer scale and the normal commit lifecycle. There is no
-`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane; the
-compositor draws a software arrow (or a client `set_cursor` surface) into the
-CPU scanout.
+input regions, buffer scale and the normal commit lifecycle.
+`zwp_linux_dmabuf_v1` v3 advertises XRGB8888/ARGB8888 with explicit linear
+modifiers; the default path maps a dma-buf into the CPU compositor on first
+use, while `--direct-scanout` unredirects one fullscreen linear XRGB8888
+buffer through card0. There is no explicit sync/dma-fence, hardware cursor
+plane or overlay plane; the compositor draws a software arrow (or a client
+`set_cursor` surface) into the CPU scanout, and direct mode suspends that
+arrow rather than pretending to overlay it.
 
 `xdg_popup` placement uses copied positioner rules: anchor rect, anchor,
 gravity, offset, flip and slide constraints, explicit grab, inside-press
@@ -1401,28 +1405,31 @@ partial runs remain in the parent directory for provenance.  The
    `FAIL 4 session unavailable`.  The greeter never reads
    `/disk/etc/shadow` and has no account list to enumerate users.
 2. A submit is hex-encoded on the inherited socketpair.  dm spawns
-   `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
+   `/bin/dm-auth`, a dynamically linked libpam session worker, so the
    31 MiB Argon2id work area lives in a fresh address space rather than in
-   the long-lived manager.  The `ferrum-dm` stack is
-   `pam_unix` + `pam_nologin` + `pam_limits` + `pam_env`.
-3. On success dm creates a kernel session, registers it with
-   `org.freedesktop.login1` using the descriptor's `DesktopNames` as the
-   logind desktop (`loginctl list-sessions` shows the uid/seat), forks a
-   blocked leader, writes the real `XDG_SESSION_ID`, and the child applies
-   the account uid/gid/groups/Principal before exec'ing
-   `/bin/ferrum-session`.  The launcher supplies `XDG_SESSION_TYPE`,
-   `XDG_SESSION_DESKTOP`, `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`,
-   `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM environment, then execs
-   `/bin/session` with the selected descriptor name.  `/bin/session`
-   re-parses the installed descriptor and starts its real nested compositor
-   and client (the gates use Sway 1.9 and Hyprland 0.42 with GTK3 clients;
-   the native desktop and browser kiosk remain the first-party paths).
+   the long-lived manager.  The `ferrum-dm`/`ferrum-dm-x11` stack is
+   `pam_unix` + `pam_nologin` + `pam_systemd` (`kernel=0`) + `pam_umask` +
+   `pam_limits` + `pam_env` + honest `pam_keyinit`/`pam_gnome_keyring`
+   no-ops.  `pam_systemd` creates the real logind session in the worker and
+   the worker stays alive until logout; dm uses that session id instead of
+   creating a second one.  dm also forwards the complete PAM environment
+   (through the native `pam_ferrum_getenvlist`) and the `pam_umask` value.
+3. On success dm forks a blocked leader, writes the real
+   `XDG_SESSION_ID`, and the child applies the account
+   uid/gid/groups/Principal/umask before exec'ing `/bin/ferrum-session`.
+   The launcher supplies `XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`,
+   `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`/
+   `WAYLAND_SOCKET` and the PAM environment, then execs `/bin/session` with
+   the selected descriptor name.  `/bin/session` re-parses the installed
+   descriptor and starts its real nested compositor and client (the gates
+   use Sway 1.9 and Hyprland 0.42 with GTK3 clients; the native desktop and
+   browser kiosk remain the first-party paths).
 4. When the installed session exits — normally or by faulting — the session
    leader exits, dm reaps it, records `DM-SESSION-END` (and
-   `DM-SESSION-CRASH` for a nonzero status), releases the logind session and
-   starts a fresh greeter.  The Sway/Hyprland gates log out with the
-   session's own `q` binding; `make test-dm` also logs in the faulting
-   `zz-crash` descriptor.
+   `DM-SESSION-CRASH` for a nonzero status), sends `RELEASE` to the PAM
+   worker (which closes the logind session), and starts a fresh greeter.
+   The Sway/Hyprland gates log out with the session's own `q` binding;
+   `make test-dm` also logs in the faulting `zz-crash` descriptor.
 5. The greeter's Power off/Reboot buttons (and F10/F11) are forwarded by dm
    to logind's `CanPowerOff`/`PowerOff` or `CanReboot`/`Reboot`; logind is
    started with `--allow-power` by the display manager.  This is an M1
@@ -1445,7 +1452,7 @@ Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
 `tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
 `tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
 `make test-dm-hyprland`, `make test-dm-sddm`, `make test-dm-sway`,
-`make test-dm-x11`, `make test-pam`.  `make test-dm`
+`make test-dm-x11`, `make test-pam`, `make test-pam-session`.  `make test-dm`
 drives the native desktop path plus the missing-TryExec/Hidden filters,
 unknown account, crashing session, poweroff and reboot controls.
 `make test-dm-hyprland` drives the installed `.fpkg` Hyprland descriptor
@@ -1465,7 +1472,19 @@ returned to the greeter, clicked Power off (`DM-POWER-CAN action=PowerOff
 result=yes`, `LOGIND-POWER action=poweroff uid=0`) and a second boot's
 Reboot button (`DM-POWER-CAN action=Reboot result=yes`, `LOGIND-POWER
 action=reboot uid=0`) with QEMU exiting both times.  This is not a
-GDM/SDDM source port or a VT/lock-screen implementation.  The installable
+GDM/SDDM source port or a VT/lock-screen implementation.
+`make test-audio-session` uses the same greeter -> PAM -> logind path to prove
+unprivileged audio: it starts the installed `audio-session.desktop` descriptor
+as uid 1000, where `/bin/audiosession` stats root-owned 0666 `/dev/snd/*` and
+`/dev/audio*` nodes, opens them, gets a real second-PCM-open `EBUSY`, runs the
+native PulseAudio server and real libpulse + libasound clients as that uid,
+shows `loginctl` `count=1`/`uid=1000`, and passes the host WAV frequency/mute
+analysis.  The run measured `DM-AUTH-OK user=ferrum uid=1000`,
+`PULSE-SERVER-READY ... uid=1000 gid=1000`, libpulse 25% amplitude 0.100 and
+mute 0.016, libasound 25% amplitude 0.061 and mute 0.015 (the 25% control is
+applied as codec amp plus PCM copy gain).  Capture remains the sink monitor,
+not an ADC/microphone; this is BIOS QEMU only and makes no physical-hardware
+or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.  The installable
 Hyprland gate was run on 2026-11-30 as
 `python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
 installed six packages in the guest (repo closure: 8 packages, 58,046,789

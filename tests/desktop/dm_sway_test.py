@@ -56,6 +56,7 @@ os.environ.setdefault("QEMU_SLOTS", "1")
 import wayland_test as w  # noqa: E402
 import de_hyprland_test as hypr  # noqa: E402
 import sddm_test  # noqa: E402
+import de_packages as de  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -266,7 +267,9 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, os.path.join(diskbin, name), "/bin/" + name)
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_umask.so", "libpam_keyinit.so",
+                 "libpam_gnome_keyring.so"):
         hostfs_put(fs, os.path.join(pam, name), "/lib/" + name)
     for src, dst in (
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"), "/etc/pam.d/ferrum-dm"),
@@ -293,9 +296,21 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
     else:
         out("  stage the local .fpkg repository for the guest pkg transaction")
-        for name in sorted(os.listdir(PACKAGES)):
+        # Stage only the Sway dependency closure; see the same ENOSPC fix in
+        # dm_hyprland_test.py.  build/packages also holds the 244 MiB GNOME
+        # package, which does not fit in the 384 MiB DM image alongside the
+        # Sway/GTK runtime.
+        repo = os.path.join(work, "pkgrepo")
+        de.stage_package_closure(repo, [
+            "ferrum-session",
+            "ferrum-de-runtime-1",
+            "ferrum-de-runtime-2",
+            "ferrum-gtk-session",
+            "ferrum-sway",
+        ])
+        for name in sorted(os.listdir(repo)):
             if name.endswith((".fpkg", ".json")):
-                hostfs_put(fs, os.path.join(PACKAGES, name),
+                hostfs_put(fs, os.path.join(repo, name),
                            "/var/lib/pkg/repo/" + name)
     disk = os.path.join(work, "dm-sway-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools/mkdisk.py"),
@@ -520,12 +535,32 @@ def install_packages(s) -> None:
             fail(f"in-guest install of {name} did not complete:\n"
                  + text[-12000:])
     out("  PASS ferrum-sway and its dependencies installed in the guest")
+    out("== installed Sway/swaybg versions")
+    # Both are dynamic Linux-ABI binaries, so use the kernel monitor's
+    # `linux-dyn` path (which loads /disk/lib64/ld-linux-x86-64.so.2 and the
+    # installed runtime); plain `run` is the native spawn and returns ENOEXEC.
+    r = cmd(s, "linux-dyn /disk/bin/sway --version", 180)
+    if b"sway version 1.9" not in r:
+        fail("the installed sway binary is not version 1.9:\n"
+             + r.decode(errors="replace")[-4000:])
+    r = cmd(s, "linux-dyn /disk/bin/swaybg --version", 180)
+    if b"swaybg version 1.2.0" not in r:
+        fail("the installed swaybg binary is not version 1.2.0:\n"
+             + r.decode(errors="replace")[-4000:])
+    out("  PASS installed sway 1.9 and swaybg 1.2.0")
     out("== installed package database and descriptor")
     r = cmd(s, "run /disk/bin/pkg list", 120)
     text = r.decode(errors="replace")
-    for name in ("ferrum-sway", "ferrum-session", "ferrum-gtk-session"):
-        if name not in text:
-            fail(f"pkg list has no {name}:\n" + text[-4000:])
+    installed = []
+    for line in text.splitlines():
+        m = re.match(r"^(\S+) \S+ files=\d+ deps=\d+$", line.strip())
+        if m:
+            installed.append(m.group(1))
+    if sorted(installed) != sorted(plan):
+        fail("the image does not contain exactly the Sway package closure; "
+             f"installed={sorted(installed)} want={sorted(plan)}:\n"
+             + text[-4000:])
+    out("  PASS pkg database is exactly the five-package Sway closure")
     # FFS2 readdir may not expose a name created by the package transaction
     # until the volume is remounted.  Check the inode by path here and leave
     # the directory-listing proof for the reboot, where the DM rescans
@@ -666,6 +701,11 @@ def main() -> int:
         expect(s, b"SESSION-START id=sway", submit, 600)
         expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit, 900)
         expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit, 900)
+        env_text = all_text(s)[submit:].decode("utf-8", "replace")
+        if not re.search(r"DE-SESSION-ENV [^\n]*uid=1000 gid=1000", env_text):
+            fail("the GTK session client is not running as uid 1000/gid 1000:\n"
+                 + env_text[-6000:])
+        out("  PASS GTK session client runs as uid 1000 gid 1000")
         expect(s, b"DE-SESSION-MAP-OK", submit, 900)
         out("  PASS PAM -> kernel/logind -> installed Sway descriptor -> GTK client")
         text = all_text(s)[submit:]
