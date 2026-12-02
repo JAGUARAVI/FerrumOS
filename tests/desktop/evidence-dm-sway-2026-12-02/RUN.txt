@@ -1,0 +1,83 @@
+command: make test-dm-sway
+command line: QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/dm-sway make test-dm-sway
+date: 2026-12-02
+result: PASS (exit 0, DM-SWAY: PASS)
+branch: dm-sway
+merge commit: 99b4ece6332bd1f934961281f5fee44d0448213f
+  parents: 0be3f6059f7705cda0172cacafced50126c4d93e (lane proofs) +
+           f6cda25e1cee0b629a21b6917c011b2770068c3d (main)
+host: ip-172-26-9-139, Linux 7.0.0-1018-aws x86_64, gcc 13.3.0
+accel: TCG (no /dev/kvm), q35, one vCPU, QEMU_SLOTS=1
+kernel sha256: ec7061d4b953d9b9c0188732e748dcbf7f1f20bd1b8f0536995798ac1811fbf5
+BIOS image sha256: f715a7d27bae21f5b177b56db90ff92e7083ae9564f2856b7c8307c87ec55bc5
+post-run disk sha256: 03f7bffb377ddf8929a9d1c7165188caaf150cfef72be59ba60234709619ab06
+
+package transaction (guest pkg, fresh 384 MiB FFS2 copy; repository built
+from this tree; only the five-package closure is staged or installed):
+  ferrum-session 0.1.1        1,313,485 bytes  sha256 786044bb4234ec3cbc08068a18c73662b97b4b6a120c450fc3f81113132c8269
+  ferrum-de-runtime-1 0.1.1  20,973,934 bytes  sha256 e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7
+  ferrum-de-runtime-2 0.1.1  16,482,185 bytes  sha256 2b88337dd4ed886a47f28c594ddc95d548e68117277293952c997638f28473bd
+  ferrum-gtk-session 0.1.1       27,819 bytes  sha256 643755100c30edf2db129f27d0c109f702a097cb8d8f9314fa98b2d2717cc527
+  ferrum-sway 0.1.1           1,971,581 bytes  sha256 a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca
+proofs:
+  pkg repo add: "pkg: repo added ferrum-de /disk/var/lib/pkg/repo (index v3, 5 packages)"
+  pkg list is exactly those five names (not merely a superset)
+  linux-dyn /disk/bin/sway --version -> "sway version 1.9"
+  linux-dyn /disk/bin/swaybg --version -> "swaybg version 1.2.0"
+  host fsck + hostfs --check PASS on the post-install FFS2 generation
+  reboot: DM scan lists installed sway.desktop -> DM-SESSION-DESC id=sway
+
+PAM/logind/session markers (merged pam_systemd worker path):
+  DM-LOGIND-SESSION id=1 uid=1000 pid=7
+  DM-AUTH-OK user=ferrum uid=1000 gid=1000 env=27
+  DM-AUTH-PAM: umask 0022
+  DM-SESSION-START user=ferrum uid=1000 session=sway
+  DM-SESSION-ENV id=sway session_id=1 type=wayland desktop=Sway runtime=/tmp/ferrum-dm-session wayland=/tmp/ferrum-dm-greeter/greeter.sock
+  DM-SESSION-PAM-ENV FERRUM_PAM_ENV=1
+  DM-SESSION-PAM-ENV PAM_KEYINIT=unavailable
+  DM-SESSION-PAM-ENV PAM_GNOME_KEYRING=unavailable
+  SESSION-START id=sway name="Sway" type=wayland display=/tmp/ferrum-dm-session/run-6/wayland-1 abi=linux
+  SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-6/wayland-1
+  WAYLAND-TITLE client=0 id=15 title="wlroots - WL-1"
+  DE-SESSION-INIT-OK backend=wayland
+  DE-SESSION-ENV ... uid=1000 gid=1000
+  DE-SESSION-MAP-OK 800x500
+  DE-SESSION-KEY keyval=99 name=c
+  LOGINCTL-SESSIONS count=1 (user=ferrum uid=1000)
+  DE-SESSION-KEY keyval=113 name=q
+  SESSION-CLIENT-EXIT pid=9 status=0
+  SESSION-DONE id=sway status=0
+  DM-SESSION-END pid=6 user=ferrum id=sway code=0
+  DM-AUTH-RELEASE pid=7 code=0
+  DM-GREETER-RESTART -> GREETER-READY -> painted greeter pixels
+  LOGINCTL-SESSIONS count=0
+  GREETER-POWER action=poweroff
+  DM-POWER-CAN action=PowerOff result=yes
+  LOGIND-POWER action=poweroff uid=0
+  DM-POWER action=PowerOff
+  GREETER-POWER-OK; QEMU exited
+
+QMP scanout: 1280x800
+  swaybg wallpaper gap (52,84) rgb(119,213,234)
+  GTK state 0: green (72,168), blue (688,168), 64 white-band samples
+  GTK state 1 after input: red (80,168), yellow (688,168), wallpaper (52,84)
+
+captures (sha256):
+  dm-sway-greeter-first.png  9,432 bytes  8d7eac13de595fbee7737d651a54bda539e76fb4268fda84e6c67e229c7a46f5
+  dm-sway-session.png       74,881 bytes  7f9552ada53ea66f0479b0f5c02b198bca374fcd951903fe001d6a665edc4f13
+  dm-sway-toggled.png       75,243 bytes  f6077a64b641ff0ea5b9e65799f604f5985c8b1238726c324848bc6c9ddf869a
+  dm-sway-greeter-return.png 9,443 bytes  666c4afabe1ff8e6c873b27f266dc5ff8742218e0906a90ded5f3d0facb7555e
+
+regressions:
+  make verify: 21/21 on ferrum-bios.img and 21/21 on ferrum-uefi.img
+  focused closure staging from a mixed repository containing the 235 MiB
+  ferrum-gnome package: exactly five Sway .fpkg files, 40,764,748 bytes,
+  index without ferrum-gnome; the real six-package Hyprland closure is
+  57,550,407 bytes.  FFS2 free space is 381,181,952 bytes.
+  make test-dm: PASS after fixing its cleanup path (the first run passed
+  every functional assertion up to reboot, then the finally block sent
+  "shutdown" to the QEMU that the power-off check had already exited and
+  the newer Serial helper raised wayland_test.Fail, not OSError).  The
+  guard now skips an exited guest; the rerun passed bad-password and
+  unknown-account rejection, PAM login as uid 1000, desktop QMP pixels,
+  loginctl, logout, the crash reaper, power off and reboot.

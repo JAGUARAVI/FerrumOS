@@ -1,0 +1,108 @@
+{
+  "captures": {
+    "dm-sway-greeter-first.png": {
+      "sha256": "8d7eac13de595fbee7737d651a54bda539e76fb4268fda84e6c67e229c7a46f5",
+      "size": 9432
+    },
+    "dm-sway-greeter-return.png": {
+      "sha256": "666c4afabe1ff8e6c873b27f266dc5ff8742218e0906a90ded5f3d0facb7555e",
+      "size": 9443
+    },
+    "dm-sway-session.png": {
+      "sha256": "7f9552ada53ea66f0479b0f5c02b198bca374fcd951903fe001d6a665edc4f13",
+      "size": 74881
+    },
+    "dm-sway-toggled.png": {
+      "sha256": "f6077a64b641ff0ea5b9e65799f604f5985c8b1238726c324848bc6c9ddf869a",
+      "size": 75243
+    }
+  },
+  "disk": {
+    "name": "dm-sway-disk.img",
+    "note": "post-run image (after install, reboot, login and poweroff)",
+    "sha256": "03f7bffb377ddf8929a9d1c7165188caaf150cfef72be59ba60234709619ab06",
+    "size": 536870912
+  },
+  "gate": "make test-dm-sway",
+  "packages": [
+    {
+      "name": "ferrum-de-runtime-1-0.1.1-x86_64.fpkg",
+      "sha256": "e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7",
+      "size": 20973934
+    },
+    {
+      "name": "ferrum-de-runtime-2-0.1.1-x86_64.fpkg",
+      "sha256": "2b88337dd4ed886a47f28c594ddc95d548e68117277293952c997638f28473bd",
+      "size": 16482185
+    },
+    {
+      "name": "ferrum-gnome-session-0.1.1-x86_64.fpkg",
+      "sha256": "a622a19c5eb30c1b66f65ead82bb7b70a058adcf4b3ce03b40388d22bed271aa",
+      "size": 894
+    },
+    {
+      "name": "ferrum-gtk-session-0.1.1-x86_64.fpkg",
+      "sha256": "643755100c30edf2db129f27d0c109f702a097cb8d8f9314fa98b2d2717cc527",
+      "size": 27819
+    },
+    {
+      "name": "ferrum-hyprland-0.1.1-x86_64.fpkg",
+      "sha256": "4df35899de9ab5714c94a1cea6cfbeee636596116e9ffacb79270d357047284c",
+      "size": 868
+    },
+    {
+      "name": "ferrum-session-0.1.1-x86_64.fpkg",
+      "sha256": "786044bb4234ec3cbc08068a18c73662b97b4b6a120c450fc3f81113132c8269",
+      "size": 1313485
+    },
+    {
+      "name": "ferrum-sway-0.1.1-x86_64.fpkg",
+      "sha256": "a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca",
+      "size": 1971581
+    }
+  ],
+  "qmp": {
+    "gtk_initial": {
+      "blue": [
+        688,
+        168
+      ],
+      "green": [
+        72,
+        168
+      ]
+    },
+    "gtk_toggled": {
+      "red": [
+        80,
+        168
+      ],
+      "wallpaper": {
+        "rgb": [
+          119,
+          213,
+          234
+        ],
+        "x": 52,
+        "y": 84
+      },
+      "yellow": [
+        688,
+        168
+      ]
+    },
+    "screen": [
+      1280,
+      800
+    ],
+    "wallpaper": {
+      "rgb": [
+        119,
+        213,
+        234
+      ],
+      "x": 52,
+      "y": 84
+    }
+  }
+}
