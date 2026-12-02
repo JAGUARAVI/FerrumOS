@@ -1,0 +1,26 @@
+== boot /tmp/opencode/gnome-pkg/diag-fixed.img (accel tcg, installed)
+  booted FerrumOS
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     612K    3484K  15%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | ahci0:2           ferrumfs2  1310720K  567900K  742820K  44%  /disk | ferrum:/#
+== installed package database (no install in this boot)
+  PASS four packages restored from installed.db after boot
+== session descriptor + parser
+  PASS session list: gnome available at /disk/usr/share/wayland-sessions/gnome.desktop
+== native host compositor
+== ferrum-session --session gnome
+  PASS session start
+  PASS native session bus
+  PASS gnome-launch
+  PASS session bus connect
+  PASS outer Xwayland
+  PASS X11 redirect WM
+  PASS EGL probe
+  PASS shell spawn
+  PASS GNOME Shell init
+  PASS Xwayland surface
+  PASS mapped toplevel
+  PASS GNOME Shell started
+  GNOME stage window 800x600+100+116
+  frame colours: (40,40,40):7449, (24,32,40):4011, (32,40,48):4009, (56,80,104):480, (97,97,97):25, (0,0,0):5, (245,245,245):3, (243,243,243):3
+  evidence /tmp/opencode/gnome-pkg/evidence-fg
+GNOME-PKG: FAIL: no rendered GNOME content below the top bar
+EXIT=1

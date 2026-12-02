@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=GNOME
+Comment=GNOME Shell 46 (Ubuntu 24.04 runtime) on the FerrumOS Linux ABI
+Exec=/disk/bin/gnome-launch --gnome-session
+TryExec=/disk/bin/gnome-shell
+Type=Application
+DesktopNames=GNOME
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/gnome
+X-Ferrum-Session-Bus=/disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
+X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket

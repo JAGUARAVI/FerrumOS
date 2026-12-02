@@ -22,6 +22,8 @@
 //   X-Ferrum-Compositor-Abi=native|linux
 //   X-Ferrum-Compositor-Socket=/run/weston-0
 //   X-Ferrum-Wayland-Display=/run/weston-0
+//   X-Ferrum-Session-Bus=/disk/bin/dbusd --address /run/dbus/session_bus_socket
+//   X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
 //
 // They are ordinary desktop-entry keys, so a stock session file still parses
 // and starts on the host compositor.
@@ -109,6 +111,8 @@ struct Desktop {
     compositor: String,
     compositor_abi: String,
     compositor_socket: String,
+    bus: String,
+    bus_socket: String,
     runtime_dir: String,
     display: String,
     x11: bool,
@@ -267,6 +271,8 @@ fn parse_desktop(path: &str, data: &[u8]) -> Desktop {
             "X-Ferrum-Compositor" => d.compositor = value,
             "X-Ferrum-Compositor-Abi" => d.compositor_abi = value,
             "X-Ferrum-Compositor-Socket" => d.compositor_socket = value,
+            "X-Ferrum-Session-Bus" => d.bus = value,
+            "X-Ferrum-Session-Bus-Socket" => d.bus_socket = value,
             "X-Ferrum-Runtime-Dir" => d.runtime_dir = value,
             "X-Ferrum-Wayland-Display" => d.display = value,
             "X-Ferrum-X11" => d.x11 = value.eq_ignore_ascii_case("true") || value == "1",
@@ -408,6 +414,9 @@ fn print_session(d: &Desktop, verbose: bool) {
         }
         if !d.compositor.is_empty() {
             println!("  COMPOSITOR {} ({})", d.compositor, d.compositor_abi);
+        }
+        if !d.bus.is_empty() {
+            println!("  SESSION-BUS {}", d.bus);
         }
         if !d.display.is_empty() {
             println!("  WAYLAND-DISPLAY {}", d.display);
@@ -966,8 +975,48 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         }
         return 0;
     }
+    // Optional native session bus broker.  Started before any session
+    // component so org.freedesktop.DBus is reachable when the client starts.
+    let mut bus_pid = 0u32;
+    if !session.bus.is_empty() {
+        let sock = if session.bus_socket.is_empty() {
+            "/run/dbus/session_bus_socket".to_string()
+        } else {
+            session.bus_socket.clone()
+        };
+        let mut addr = String::new();
+        addr.push_str("unix:path=");
+        addr.push_str(&sock);
+        set_env(&mut env, "DBUS_SESSION_BUS_ADDRESS", &addr);
+        let _ = mkdir(b"/run/dbus");
+        // Reuse a broker that already owns the socket (a DM session bus).
+        if !wait_socket(&sock, 0) {
+            let Some(pid) = spawn_component(
+                "BUS",
+                &session.bus,
+                "native",
+                &env,
+                -1,
+                1,
+                2,
+            ) else {
+                return 5;
+            };
+            bus_pid = pid;
+            if !wait_socket(&sock, WAIT_MS) {
+                println!("SESSION-ERROR session bus socket {} did not appear", sock);
+                kill_and_wait(bus_pid);
+                return 5;
+            }
+        }
+        println!("SESSION-BUS-READY socket={}", sock);
+    }
     if session.x11 {
-        return start_x11_session(session, &env, &display, -1, 1, 2);
+        let rc = start_x11_session(session, &env, &display, -1, 1, 2);
+        if bus_pid != 0 {
+            kill_and_wait(bus_pid);
+        }
+        return rc;
     }
 
     // Child output goes to a file so a dynamic-loader error is recoverable
@@ -1002,6 +1051,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             out_fd,
             err_fd,
         ) else {
+            if bus_pid != 0 { kill_and_wait(bus_pid); }
             close_stdin(stdin_fd);
             return 5;
         };
@@ -1014,6 +1064,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         if !wait_socket(sock, WAIT_MS) {
             println!("SESSION-ERROR parent socket {} did not appear", sock);
             kill_and_wait(parent_pid);
+            if bus_pid != 0 { kill_and_wait(bus_pid); }
             close_stdin(stdin_fd);
             return 5;
         }
@@ -1072,6 +1123,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             if parent_pid != 0 {
                 kill_and_wait(parent_pid);
             }
+            if bus_pid != 0 { kill_and_wait(bus_pid); }
             close_stdin(stdin_fd);
             return 5;
         };
@@ -1087,6 +1139,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             if parent_pid != 0 {
                 kill_and_wait(parent_pid);
             }
+            if bus_pid != 0 { kill_and_wait(bus_pid); }
             close_stdin(stdin_fd);
             return 5;
         }
@@ -1121,6 +1174,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         if parent_pid != 0 {
             kill_and_wait(parent_pid);
         }
+        if bus_pid != 0 { kill_and_wait(bus_pid); }
         close_stdin(stdin_fd);
         return 5;
     };
@@ -1135,6 +1189,9 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     }
     if parent_pid != 0 {
         kill_and_wait(parent_pid);
+    }
+    if bus_pid != 0 {
+        kill_and_wait(bus_pid);
     }
     println!("SESSION-DONE id={} status={}", session.id, code);
     if code == 0 { 0 } else { 5 }

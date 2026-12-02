@@ -11,20 +11,33 @@
  * paths compiled into GLib/GNOME working without patching every library.
  *
  * This is a normal Linux-ABI program: the kernel runs it with the staged
- * loader, and it execve()s the session binary after setting the environment.
- * It prints GNOME-LAUNCH-* markers to the serial console for the gate.
+ * loader, and it execve()s the requested program after setting the
+ * environment.  It prints GNOME-LAUNCH-* markers to the serial console.
  *
- * Build (the gate does this):
+ * `--gnome-session` is the packaged-session entry point.  It supervises the
+ * pieces a nested GNOME Shell needs on FerrumOS: the session D-Bus broker is
+ * started by the session manager (user/programs/session.rs) and this process
+ * starts the outer Xwayland, the minimal X11 redirect WM, the EGL probe and
+ * then GNOME Shell itself.  It waits for the shell, kills the two helpers and
+ * returns the shell status, so `ferrum-session` sees a normal client exit.
+ *
+ * Build (the gates do this):
  *   gcc -O2 -static -no-pie tests/desktop/gnome_launch.c -o build/diskbin/gnome-launch
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void mkdir_p(const char *path, mode_t mode) {
@@ -55,6 +68,87 @@ static void set_default_env(const char *key, const char *value) {
   const char *cur = getenv(key);
   if (cur && *cur) return;
   set_env(key, value);
+}
+
+/* The packaged session is also started through ferrum-session, whose generic
+ * pre-session environment uses /tmp/xdg, /tmp/home and the C locale.  Those
+ * are valid for the native shell but not for GNOME: mutter needs a real
+ * XDG_RUNTIME_DIR for its inner Wayland socket, and GNOME Shell expects a
+ * writable home and UTF-8.  Keep a DM-supplied per-user value, but replace
+ * only the generic fallback. */
+static void set_generic_fallback(const char *key, const char *generic,
+                                 const char *value) {
+  const char *cur = getenv(key);
+  if (cur && *cur && strcmp(cur, generic) != 0) return;
+  set_env(key, value);
+}
+
+/* GNOME's default idle delay is 300 s.  A TCG shell can take that long to
+ * reach its first frame, at which point the screensaver/lock shield paints the
+ * solid screensaver primary colour (#023c88) over the desktop.  The package
+ * gate is proving the desktop background, not the lock shield; keep the
+ * session unlocked and non-idling through a keyfile GSettings backend. */
+static void write_session_settings(void) {
+  mkdir_p("/tmp/config/glib-2.0/settings", 0755);
+  const char *path = "/tmp/config/glib-2.0/settings/keyfile";
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    fprintf(stderr, "gnome-launch: settings keyfile %s: %s\n", path,
+            strerror(errno));
+    return;
+  }
+  static const char text[] =
+      "[org/gnome/desktop/screensaver]\n"
+      "lock-enabled=false\n"
+      "idle-activation-enabled=false\n"
+      "\n"
+      "[org/gnome/desktop/session]\n"
+      "idle-delay=uint32 0\n";
+  size_t off = 0;
+  while (off < sizeof(text) - 1) {
+    ssize_t n = write(fd, text + off, sizeof(text) - 1 - off);
+    if (n <= 0) break;
+    off += (size_t)n;
+  }
+  close(fd);
+  printf("GNOME-LAUNCH-SETTINGS keyfile=%s bytes=%zu\n", path, off);
+}
+
+/* GSettings stores the default background as an absolute
+ * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  The initrd owns
+ * /usr/share but not /usr/share/backgrounds, so the common case is one
+ * directory symlink.  If a future initrd already creates the directory (or a
+ * previous launcher left one), symlink the individual files instead of
+ * skipping the whole directory; a skipped directory is indistinguishable
+ * from a successful publish until GNOME falls back to its gradient. */
+static void publish_backgrounds(void) {
+  const char *link = "/usr/share/backgrounds";
+  const char *target = "/disk/usr/share/backgrounds";
+  static const char *names[] = {"adwaita-l.jpg", "adwaita-d.jpg"};
+  struct stat st;
+  if (lstat(link, &st) != 0) {
+    if (symlink(target, link) == 0) {
+      printf("GNOME-LAUNCH-ROOT backgrounds=link\n");
+    } else {
+      fprintf(stderr, "gnome-launch: symlink %s failed: %s\n", link,
+              strerror(errno));
+    }
+    return;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    /* Already a symlink (idempotent launch) or an unexpected object. */
+    printf("GNOME-LAUNCH-ROOT backgrounds=present\n");
+    return;
+  }
+  mkdir_p("/usr/share/backgrounds/gnome", 0755);
+  int made = 0;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char dst[256], src[256];
+    snprintf(dst, sizeof(dst), "/usr/share/backgrounds/gnome/%s", names[i]);
+    snprintf(src, sizeof(src), "/disk/usr/share/backgrounds/gnome/%s", names[i]);
+    if (lstat(dst, &st) != 0 && symlink(src, dst) == 0) made++;
+  }
+  printf("GNOME-LAUNCH-ROOT backgrounds=files-%d\n", made);
 }
 
 static void publish_usr(void) {
@@ -91,6 +185,7 @@ static void publish_usr(void) {
       made++;
     }
   }
+  publish_backgrounds();
   if (made) printf("GNOME-LAUNCH-ROOT usr-links=%d\n", made);
 }
 
@@ -142,6 +237,256 @@ static void stage_tmp_sh(void) {
   }
 }
 
+
+/* -------------------------------------------------------------------------
+ * Nested GNOME session supervisor (--gnome-session)
+ *
+ * This mirrors the exact sequence the live 2026-11-28 evidence used:
+ * session bus -> outer Xwayland -> X11 redirect WM -> EGL probe -> shell.
+ * The WM's stdout goes to a file (it logs every map/focus and would block on
+ * a full pipe); the supervisor polls that file for X11-WM-READY, so nothing
+ * is inferred from a fixed sleep.
+ * ---------------------------------------------------------------------- */
+
+static int read_text_file(const char *path, char *buf, size_t size) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  ssize_t n = read(fd, buf, size - 1);
+  close(fd);
+  if (n < 0) return -1;
+  buf[n] = 0;
+  return (int)n;
+}
+
+/* A shell that starts but never creates its X11 stage window is hard to
+ * attribute from the console.  This helper samples the live Linux-ABI shell
+ * process through /proc and the X11 WM log while the supervisor waits. */
+static void dump_shell_state(pid_t pid, const char *label) {
+  char path[64], buf[4096], wchan[128] = "?", state[32] = "?";
+  char syscall[512] = "?";
+  snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+  if (read_text_file(path, wchan, sizeof(wchan)) < 0) strcpy(wchan, "-");
+  snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+  if (read_text_file(path, buf, sizeof(buf)) > 0) {
+    char *p = strstr(buf, "State:");
+    if (p) {
+      char *nl = strchr(p, '\n');
+      size_t n = nl ? (size_t)(nl - p) : strlen(p);
+      if (n >= sizeof(state)) n = sizeof(state) - 1;
+      memcpy(state, p, n);
+      state[n] = 0;
+    }
+  }
+  snprintf(path, sizeof(path), "/proc/%d/syscall", (int)pid);
+  if (read_text_file(path, syscall, sizeof(syscall)) < 0) strcpy(syscall, "-");
+  char *nl = strchr(syscall, '\n');
+  if (nl) *nl = 0;
+  printf("GNOME-SHELL-STATE %s pid=%d %s wchan=%s syscall=%s\n",
+         label, (int)pid, state, wchan, syscall);
+  fflush(stdout);
+  if (read_text_file("/tmp/gnome-x11wm.log", buf, sizeof(buf)) > 0) {
+    size_t n = strlen(buf);
+    const char *tail = buf + (n > 2000 ? n - 2000 : 0);
+    printf("GNOME-SHELL-WMLOG %s\n%s\n", label, tail);
+    fflush(stdout);
+  }
+}
+
+static void shell_diag_loop(pid_t pid) {
+  static const int delays[] = {60, 300, 900};
+  int last = 0;
+  for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+    sleep((unsigned)(delays[i] - last));
+    last = delays[i];
+    char label[16];
+    snprintf(label, sizeof(label), "t%ds", delays[i]);
+    dump_shell_state(pid, label);
+  }
+  _exit(0);
+}
+
+static pid_t spawn_child(char *const argv[], const char *stdout_path) {
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "gnome-launch: fork %s: %s\n", argv[0], strerror(errno));
+    return -1;
+  }
+  if (pid == 0) {
+    if (stdout_path) {
+      int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        close(fd);
+      }
+    }
+    execv(argv[0], argv);
+    fprintf(stderr, "gnome-launch: exec %s failed: %s\n", argv[0],
+            strerror(errno));
+    _exit(127);
+  }
+  return pid;
+}
+
+static int wait_marker_in_file(const char *path, const char *marker,
+                               int timeout_s) {
+  time_t end = time(NULL) + timeout_s;
+  size_t off = 0;
+  char buf[4096];
+  while (time(NULL) < end) {
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+      if (lseek(fd, (off_t)off, SEEK_SET) == (off_t)off) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+          off += (size_t)n;
+          if (memmem(buf, (size_t)n, marker, strlen(marker)) != NULL) {
+            close(fd);
+            return 0;
+          }
+        }
+      }
+      close(fd);
+    }
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+  }
+  return -1;
+}
+
+static int connect_path(const char *path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_un sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof(sa.sun_path)) {
+    close(fd);
+    return -1;
+  }
+  strcpy(sa.sun_path, path);
+  int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+  close(fd);
+  return rc;
+}
+
+static int wait_bus(const char *address, int timeout_s) {
+  const char *p = strstr(address, "unix:path=");
+  if (!p) return -1;
+  p += strlen("unix:path=");
+  char path[256];
+  size_t n = strcspn(p, ",;");
+  if (n == 0 || n >= sizeof(path)) return -1;
+  memcpy(path, p, n);
+  path[n] = 0;
+  time_t end = time(NULL) + timeout_s;
+  while (time(NULL) < end) {
+    if (connect_path(path) == 0) {
+      printf("GNOME-SESSION-BUS path=%s\n", path);
+      return 0;
+    }
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+  }
+  fprintf(stderr, "gnome-launch: session bus %s did not appear\n", path);
+  return -1;
+}
+
+static void stop_child(pid_t pid) {
+  if (pid <= 0) return;
+  kill(pid, SIGTERM);
+  for (int i = 0; i < 40; i++) {
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) return;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, NULL, 0);
+}
+
+static int run_nested_session(const char *display) {
+  const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+  if (!addr || !*addr) {
+    fprintf(stderr, "gnome-launch: no DBUS_SESSION_BUS_ADDRESS; the session "
+                    "manager must start the native broker\n");
+    return 1;
+  }
+  if (wait_bus(addr, 120) != 0) return 1;
+
+  const char *wm_log = "/tmp/gnome-x11wm.log";
+  unlink(wm_log);
+
+  char *xwayland_argv[] = {
+    "/disk/bin/Xwayland", (char *)display, (char *)"-shm", (char *)"-rootless",
+    (char *)"-xkbdir", "/disk/share/xkb", (char *)"-nolock",
+    (char *)"-fp", (char *)"built-ins", (char *)"-noreset",
+    (char *)"-nolisten", (char *)"tcp", NULL
+  };
+  pid_t xw = spawn_child(xwayland_argv, NULL);
+  if (xw < 0) return 1;
+  printf("GNOME-SESSION-XWAYLAND pid=%d display=%s\n", (int)xw, display);
+  fflush(stdout);
+
+  char *wm_argv[] = { "/disk/bin/gnome-x11wm", (char *)display, NULL };
+  pid_t wm = spawn_child(wm_argv, wm_log);
+  if (wm < 0) { stop_child(xw); return 1; }
+  printf("GNOME-SESSION-WM pid=%d log=%s\n", (int)wm, wm_log);
+  fflush(stdout);
+  /* Xwayland's XKB/GLX bring-up is CPU-bound; the WM retries XOpenDisplay
+   * for an hour.  Ten minutes is the observed TCG envelope; KVM is seconds. */
+  if (wait_marker_in_file(wm_log, "X11-WM-READY", 900) != 0) {
+    fprintf(stderr, "gnome-launch: X11 WM never reached X11-WM-READY\n");
+    stop_child(wm);
+    stop_child(xw);
+    return 1;
+  }
+  printf("GNOME-SESSION-WM-READY display=%s\n", display);
+  fflush(stdout);
+
+  char *egl_argv[] = { "/disk/bin/gnome-eglprobe", NULL };
+  pid_t egl = spawn_child(egl_argv, NULL);
+  if (egl < 0) { stop_child(wm); stop_child(xw); return 1; }
+  int est = 0;
+  pid_t er;
+  do {
+    er = waitpid(egl, &est, 0);
+  } while (er < 0 && errno == EINTR);
+  if (er != egl || !WIFEXITED(est) || WEXITSTATUS(est) != 0) {
+    fprintf(stderr, "gnome-launch: EGL probe failed status=%d errno=%d\n", est,
+            er < 0 ? errno : 0);
+    stop_child(wm);
+    stop_child(xw);
+    return 1;
+  }
+  printf("GNOME-SESSION-EGLPROBE-OK\n");
+  fflush(stdout);
+
+  char *shell_argv[] = {
+    "/disk/bin/gnome-shell", (char *)"--nested", (char *)"--wayland",
+    (char *)"--no-x11", (char *)"--wayland-display=wayland-gnome", NULL
+  };
+  pid_t shell = spawn_child(shell_argv, NULL);
+  if (shell < 0) { stop_child(wm); stop_child(xw); return 1; }
+  printf("GNOME-SESSION-SHELL pid=%d\n", (int)shell);
+  fflush(stdout);
+  pid_t diag = fork();
+  if (diag == 0) {
+    shell_diag_loop(shell);
+  }
+  int st = 0;
+  while (waitpid(shell, &st, 0) < 0) {
+    if (errno != EINTR) break;
+  }
+  int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+  if (diag > 0) kill(diag, SIGKILL);
+  stop_child(wm);
+  stop_child(xw);
+  printf("GNOME-SESSION-DONE status=%d\n", code);
+  fflush(stdout);
+  return code;
+}
+
 int main(int argc, char **argv) {
   const char *display = NULL;
   const char *wayland_display = "/run/wayland-0";
@@ -167,16 +512,31 @@ int main(int argc, char **argv) {
       break;
     }
   }
-  if (argi >= argc) {
+  int gnome_session = 0;
+  if (argi < argc && strcmp(argv[argi], "--gnome-session") == 0) {
+    gnome_session = 1;
+    argi++;
+  }
+  if (!gnome_session && argi >= argc) {
     fprintf(stderr, "usage: gnome-launch [--display D] [--wayland-display P] "
-                    "PROGRAM [ARG...]\n");
+                    "PROGRAM [ARG...]\n"
+                    "       gnome-launch --gnome-session [--display D]\n");
     return 2;
+  }
+  if (gnome_session) {
+    if (!display) display = ":9";
   }
 
   publish_usr();
   mkdir_p("/run/gnome", 0700);
   mkdir_p("/disk/home/ferrum", 0755);
+  mkdir_p("/tmp/home", 0755);
+  mkdir_p("/tmp/xdg", 0700);
+  mkdir_p("/tmp/cache", 0755);
+  mkdir_p("/tmp/config", 0755);
+  mkdir_p("/tmp/share", 0755);
   mkdir_p("/tmp/xkbc", 0777);
+  write_session_settings();
   stage_tmp_sh();
 
   /* The staged runtime is flat under /disk/lib; Mesa's softpipe DRI driver,
@@ -199,24 +559,26 @@ int main(int argc, char **argv) {
   /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
    * does not exist in the guest; the staged drivers live in /disk/lib/dri. */
   set_default_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
-  set_default_env("XDG_RUNTIME_DIR", "/run/gnome");
+  set_generic_fallback("XDG_RUNTIME_DIR", "/tmp/xdg", "/run/gnome");
   set_default_env("WAYLAND_DISPLAY", wayland_display);
   if (display) set_env("DISPLAY", display);
   set_default_env("XDG_SESSION_TYPE", "wayland");
   set_default_env("XDG_CURRENT_DESKTOP", "GNOME");
   set_default_env("XDG_SESSION_DESKTOP", "gnome");
   set_default_env("DESKTOP_SESSION", "gnome");
-  set_default_env("HOME", "/disk/home/ferrum");
+  set_generic_fallback("HOME", "/tmp/home", "/disk/home/ferrum");
   set_default_env("USER", "ferrum");
   set_default_env("LOGNAME", "ferrum");
   set_default_env("SHELL", "/bin/sh");
   set_env("XDG_DATA_DIRS", "/disk/usr/share:/disk/share:/disk/fonts");
   set_env("XDG_CONFIG_DIRS", "/disk/etc/xdg");
   set_env("GSETTINGS_SCHEMA_DIR", "/disk/usr/share/glib-2.0/schemas");
-  /* The gate proves the GNOME Shell process and its rendering; dconf's
-   * on-disk store needs a service-activating session bus, so the first
-   * milestone uses GLib's documented memory backend and reports that. */
-  set_env("GSETTINGS_BACKEND", "memory");
+  /* Use a keyfile backend, not dconf: the session bus is present but dconf
+   * service activation is not part of this milestone.  The keyfile carries
+   * the no-idle/no-lock overrides above and leaves every other key at its
+   * compiled schema default. */
+  set_env("XDG_CONFIG_HOME", "/tmp/config");
+  set_env("GSETTINGS_BACKEND", "keyfile");
   set_env("GI_TYPELIB_PATH",
           "/disk/usr/lib/x86_64-linux-gnu/gjs/girepository-1.0:"
           "/disk/usr/lib/x86_64-linux-gnu/girepository-1.0:"
@@ -231,8 +593,8 @@ int main(int argc, char **argv) {
   set_env("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
   set_env("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
   set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
-  set_default_env("LANG", "C.UTF-8");
-  set_default_env("LC_ALL", "C.UTF-8");
+  set_generic_fallback("LANG", "C", "C.UTF-8");
+  set_generic_fallback("LC_ALL", "C", "C.UTF-8");
   set_env("LIBGL_ALWAYS_SOFTWARE", "1");
   set_env("GALLIUM_DRIVER", "softpipe");
   set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
@@ -255,6 +617,13 @@ int main(int argc, char **argv) {
   set_env("GJS_DISABLE_JIT", "1");
   if (wayland_debug) set_env("WAYLAND_DEBUG", "1");
 
+  if (gnome_session) {
+    printf("GNOME-LAUNCH session=gnome display=%s uid=%d\n", display,
+           (int)getuid());
+    fflush(stdout);
+    fflush(stderr);
+    return run_nested_session(display);
+  }
   printf("GNOME-LAUNCH exec=%s pid=%d uid=%d\n", argv[argi], (int)getpid(),
          (int)getuid());
   fflush(stdout);

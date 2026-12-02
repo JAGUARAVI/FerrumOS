@@ -23,6 +23,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 VERSION = "0.1.1"
+GNOME_VERSION = "46.2"
 ARCH = "x86_64"
 LICENSE = "MIT"
 MAINTAINER = "FerrumOS desktop <desktop@ferrum.invalid>"
@@ -124,7 +125,9 @@ def collect_xkb() -> None:
         if not os.path.exists(src):
             raise SystemExit("host xkb-data is missing " + src)
         RUNTIME["share/X11/xkb/" + rel] = src
-    keymap = os.path.join(ROOT, "tests/gtk/fixtures/us.xkb")
+    # Xwayland's -xkbdir keymap.  This is the same min.xkb the X11 and GNOME
+    # lanes prove; ferrum-gnome excludes its own copy and relies on this file.
+    keymap = os.path.join(ROOT, "tests/x11/min.xkb")
     RUNTIME["share/xkb/us.xkb"] = keymap
 
 
@@ -347,6 +350,16 @@ def package_gtk_session(out: str, stage_root: str) -> str:
     return emit(out, stage, "ferrum-gtk-session")
 
 
+def package_gnome(out: str, stage_root: str, force: bool) -> str:
+    """Build the real GNOME package from the working staging path."""
+    gnome = os.path.join(ROOT, "tests/desktop/gnome_pkg.py")
+    cmd = [sys.executable, gnome, "--out", out, "--stage", stage_root]
+    if force:
+        cmd.append("--force")
+    run(cmd)
+    return os.path.join(out, f"ferrum-gnome-{GNOME_VERSION}-{ARCH}.fpkg")
+
+
 def package_runtime(out: str, stage_root: str) -> list[str]:
     items = sorted(RUNTIME.items())
     if not items:
@@ -395,12 +408,27 @@ def main() -> int:
     ap.add_argument("--stage", default=os.path.join(BUILD, "de-pkg"))
     ap.add_argument("--hyprland", action="store_true",
                     help="stage the real Hyprland/Aquamarine packages")
+    ap.add_argument("--gnome", action="store_true",
+                    help="also build the real ferrum-gnome package (v2, ~250 MiB)")
+    ap.add_argument("--gnome-force", action="store_true",
+                    help="rebuild ferrum-gnome even when its manifest matches")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.stage, exist_ok=True)
+    # The real ferrum-gnome package and the blocked descriptor are mutually
+    # exclusive: both own usr/share/wayland-sessions/gnome.desktop.  Remove
+    # the stale alternative so one repository never offers both.
+    stale = ("ferrum-gnome-session" if args.gnome else "ferrum-gnome")
+    import glob
+    for path in glob.glob(os.path.join(args.out, stale + "-*.fpkg")):
+        os.unlink(path)
+    for path in glob.glob(os.path.join(args.out, stale + "-*.meta.json")):
+        os.unlink(path)
     RUNTIME.clear()
     collect_xkb()
     collect_gtk_support()
+    sys.path.insert(0, os.path.join(ROOT, "tests", "desktop"))
+    from gnome_pkg import patched_libc
     pkgs = []
     pkgs.append(package_session(args.out, args.stage))
     pkgs.append(package_gtk_session(args.out, args.stage))
@@ -408,22 +436,14 @@ def main() -> int:
     weston = package_weston(args.out, args.stage)
     if weston:
         pkgs.append(weston)
+    # The runtime's glibc carries the same one-site popen()/system() patch as
+    # the GNOME image: Xwayland needs /tmp/sh, and ferrum-gnome must not own a
+    # second libc.so.6 just to carry that patch.  This must happen after the
+    # Sway/GTK add_binary() calls, which collect (and would overwrite) libc.
+    RUNTIME["lib/libc.so.6"] = patched_libc()
     if args.hyprland:
         pkgs.append(package_hyprland(args.out, args.stage))
-    pkgs.extend(package_runtime(args.out, args.stage))
-    pkgs.append(package_blocker(
-        args.out, args.stage, "ferrum-gnome-session", "gnome.desktop",
-        "GNOME session descriptor (blocked: GNOME Shell is not ported)",
-        "GNOME Shell is not available on FerrumOS.  The missing layers are "
-        "Mutter/Clutter with EGL/GBM and DRM atomic modesetting, the GNOME "
-        "session manager and D-Bus session services (gnome-session, "
-        "gnome-settings-daemon, xdg-desktop-portal-gnome), GSettings schemas, "
-        "and PAM/logind handoff.  The closest real GTK session in this tree is "
-        "ferrum-gtk-session: a GTK3 panel, settings dialog and client running "
-        "under Sway/Weston.  This package installs only the honest session "
-        "descriptor; `session list` reports it unavailable.",
-        depends=["ferrum-sway"]))
-    if not args.hyprland:
+    else:
         pkgs.append(package_blocker(
             args.out, args.stage, "ferrum-hyprland", "hyprland.desktop",
             "Hyprland session descriptor (blocked: Hyprland/Aquamarine are not ported)",
@@ -434,6 +454,21 @@ def main() -> int:
             "GPU/EGL/GBM stack; the native compositor is wl_shm/CPU only.  This "
             "package installs only the honest session descriptor; `session list` "
             "reports it unavailable."))
+    pkgs.extend(package_runtime(args.out, args.stage))
+    if args.gnome:
+        pkgs.append(package_gnome(args.out, args.stage, args.gnome_force))
+    else:
+        pkgs.append(package_blocker(
+            args.out, args.stage, "ferrum-gnome-session", "gnome.desktop",
+            "GNOME session descriptor (blocked: GNOME Shell is not ported)",
+            "This repository was built without --gnome: the real GNOME Shell "
+            "46 runtime is available as the optional ferrum-gnome package "
+            "(tests/desktop/gnome_pkg.py).  Without it, Mutter/Clutter with "
+            "EGL/GBM and DRM atomic modesetting, gnome-session and D-Bus "
+            "session services (gnome-settings-daemon, xdg-desktop-portal-"
+            "gnome), GSettings schemas, and PAM/logind handoff are absent.  "
+            "`session list` reports this descriptor unavailable.",
+            depends=["ferrum-sway"]))
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),

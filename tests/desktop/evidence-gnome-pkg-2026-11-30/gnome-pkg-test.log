@@ -1,0 +1,14 @@
+== boot /home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-base.img (accel tcg, installed)
+  booted FerrumOS
+== timerfd readiness probe (kernel ABI diagnostic)
+  TFD-PROBE expired ready=1
+  TFD-PROBE rearm-future ready=0 read=-1 count=0
+  TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0
+  TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0
+  TFD-PROBE RESULT=PASS failures=0
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     600K    3496K  15%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | vd0:2             ferrumfs2  1310720K  570960K  739760K  44%  /disk | ferrum:/#
+== installed package database (no install in this boot)
+  PASS four packages restored from installed.db after boot (2665 GNOME files)
+== session descriptor + parser
+  PASS session list: gnome available at /disk/usr/share/wayland-sessions/gnome.desktop
+== wallpaper staging probe

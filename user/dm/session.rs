@@ -232,7 +232,10 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         copy_env(&mut env, &mut en, b"DESKTOP_SESSION", session);
         copy_env(&mut env, &mut en, b"XDG_RUNTIME_DIR", b"/tmp/ferrum-dm-session");
         copy_env(&mut env, &mut en, b"WAYLAND_DISPLAY", &socket[..socket_len]);
-        copy_env(&mut env, &mut en, b"HOME", b"/");
+        // A freedesktop session needs a writable home.  The initrd root is
+        // read-only for normal file creation; /tmp is the memfs and the
+        // session launcher creates/owns /tmp/home for the account.
+        copy_env(&mut env, &mut en, b"HOME", b"/tmp/home");
         copy_env(&mut env, &mut en, b"USER", b"user");
         copy_env(&mut env, &mut en, b"LOGNAME", b"user");
         copy_env(&mut env, &mut en, b"SHELL", b"/bin/sh");

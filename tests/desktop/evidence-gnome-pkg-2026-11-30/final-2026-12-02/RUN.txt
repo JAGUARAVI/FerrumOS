@@ -1,0 +1,22 @@
+command: python3 tests/desktop/gnome_pkg_test.py --accel tcg --evidence /tmp/opencode/gnome-final2/evidence
+date: 2026-12-02T07:47:38Z
+host: ip-172-26-9-139
+accel: tcg (no /dev/kvm)
+mode: fresh-install
+image: /home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-base.img
+image sha256: 78f23d71c260b969f623c4c072d96ec261f0835ede5de35ed13e2264815bddd2
+kernel sha256: 2e2fac5b6e14a80b3bab1e5ed12b83e881de61e09140f1a0d6c7cc0d98129928
+kernel size: 10474824 bytes
+package: ferrum-gnome-46.2-x86_64.fpkg
+package sha256: 54a67592533ba70823ac6dacab6110920a1d0f17c5029140204ba1f345b4b389
+package size: 243998995 bytes
+installed size: 243818166 bytes
+result: PASS
+
+install exits: ferrum-de-runtime-1=0 ferrum-de-runtime-2=0 ferrum-session=0 ferrum-gnome=0
+pkg list after install and reboot: ferrum-gnome 46.2 files=2665 deps=3
+session: SESSION id=gnome ... available=yes
+QMP: bar_dark=9976 label_bright=319 wallpaper_red=99830 wallpaper=103420 fraction=0.8757 band=33186 after 19 captures / 41.8 s
+last WAYLAND-DRAW: #000000/#5b2242
+verify: pkg: verify OK name=ferrum-gnome files=2665 bytes=243818166 (exit 0, 649.4 s)
+shutdown: clean, host fsck.ffs2 + hostfs --check PASS
