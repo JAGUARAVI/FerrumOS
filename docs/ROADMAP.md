@@ -156,7 +156,7 @@ probes.
 The 18 no-dispatch `ENOSYS` rows are the removed/config-out set: x86_64 Linux
 itself answers `sys_ni_syscall` for them.  They exclude the facility-level
 handlers that are live dispatch arms but return `ENOSYS` because the kernel
-lacks the underlying object (perf events, BPF, userfaultfd, protection keys,
+lacks the underlying object (perf events, BPF, protection keys,
 Landlock, `memfd_secret`, LSM attributes), plus subcommand-level gaps.  The
 matrix is a dispatch contract, not semantic completeness.  The next
 correctness batch is `readv`/`writev` IOV_MAX (currently 16 in M1), real
@@ -165,8 +165,6 @@ mount fundamentals (`tmpfs`, `MS_BIND`, `MS_REMOUNT`) before the new mount API.
 
 The facility-level short list, in active isolated lanes:
 
-- perf events, full BPF beyond the bounded map/socket-filter subset,
-  userfaultfd;
 - protection keys, Landlock domains, `memfd_secret`, LSM attributes;
 - permission-class fanotify (`FAN_CLASS_CONTENT`/`*_PERM`) and FID reporting,
   which need the permission-event response path and exportfs handles;

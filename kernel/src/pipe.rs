@@ -35,6 +35,8 @@ pub const FD_PIDFD: u8 = 14;
 pub const FD_SIGNALFD: u8 = 15;
 /// PRIME/dma-buf descriptor exported from a GEM object; `pipe` is the GEM slot.
 pub const FD_DMABUF: u8 = 0x12;
+/// Linux userfaultfd; `pipe` is the bounded userfaultfd object slot.
+pub const FD_USERFAULTFD: u8 = 0x13;
 pub const FD_INOTIFY: u8 = 12;
 
 /// Per-fd flags stored in `sched::Fd::flags`.

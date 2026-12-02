@@ -3677,6 +3677,14 @@ unsafe fn finalize_reap(pid: u32) -> bool {
 }
 
 
+/// True when the current CPU holds `SCHED_LOCK`.  A waker must not call
+/// `wake_sleeper`/`wake_task` from that context (the lock is not reentrant),
+/// and several fd/mm teardown paths run there.  Waiters also have a 2 ms tick
+/// guard, so skipping the explicit kick only costs latency.
+pub fn scheduler_lock_held() -> bool {
+    SCHED_LOCK.locked.load(Ordering::Relaxed)
+}
+
 /// Wake a task sleeping in wait4/futex and clear its timeout.
 pub unsafe fn wake_sleeper(pid: u32) -> bool {
     let Some(t) = task_mut(pid) else { return false };

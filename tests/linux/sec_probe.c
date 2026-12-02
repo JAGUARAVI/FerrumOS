@@ -727,8 +727,11 @@ static void test_absent(void) {
               errno == EINVAL,
           "bpf rejects an undersized map-create attribute");
     errno = 0;
-    check(syscall(SYS_userfaultfd, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "userfaultfd is ENOSYS");
+    int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK, 0, 0, 0);
+    check(uffd >= 0, "userfaultfd returns a live descriptor");
+    if (uffd >= 0) {
+        close(uffd);
+    }
     void *pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(pg != MAP_FAILED, "anonymous page for the pkey call");

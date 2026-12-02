@@ -92,7 +92,7 @@ NOTES = {
     "io_uring_setup": "bounded M1: 2..4096 SQ entries, SINGLE_MMAP SQ/CQ rings + SQE map, CQSIZE; no SQPOLL/IOPOLL/ATTACH_WQ/CLAMP",
     "io_uring_enter": "submit/getevents with back-pressure; EXT_ARG relative deadline (ETIME) + temporary 8-byte sigmask; no ABS_TIMER/EXT_ARG_REG, SQ_WAKEUP, taskrun or poll-update re-arming",
     "io_uring_register": "registered files/buffers and FILES_UPDATE/_UPDATE2 in-place slots; no eventfd/personality/restriction registration",
-    "userfaultfd": "ENOSYS: no userfault object or fault queue (classified)",
+    "userfaultfd": "bounded missing mode: O_CLOEXEC/O_NONBLOCK, UFFDIO_API + THREAD_ID feature, anonymous-private register/unregister (register requires the whole range mapped; holes EINVAL, unregister tolerates holes), COPY/ZEROPAGE/WAKE, poll/read pagefault queue, munmap/mremap/brk/fork/exec cleanup; 16 objects x 64 ranges/events x 32 waiters; no WP/minor/poison/move/continue, fork/remap/remove/unmap events, shmem/hugetlb, kernel-fault interception or cross-mm copy",
     "mseal": "real per-VMA seal; EINVAL flags/alignment/len, ENOMEM hole, EPERM already-sealed; sealed ranges reject mprotect/munmap/mremap/MAP_FIXED and MADV_DONTNEED/FREE/REMOVE; fork inherits, exec drops",
     "map_shadow_stack": "EOPNOTSUPP: no CET user shadow stack (classified)",
     "futex_waitv": "1..128 U32 waiters, absolute timeout, PRIVATE ignored, returns woken index; 256-entry table",
