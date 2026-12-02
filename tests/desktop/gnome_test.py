@@ -193,6 +193,8 @@ def run_nested(s) -> None:
     # The session bus must really own org.gnome.Shell.  A single TCG burst
     # can lose the helper's output; retry the read-only ListNames call.
     for attempt in range(3):
+        s.serial.drain()
+        time.sleep(0.5)
         gstart = len(s.serial.all)
         s.serial.send("linux /disk/bin/gnome-launch /disk/bin/gdbus call --session "
                       "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
