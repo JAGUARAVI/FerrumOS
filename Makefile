@@ -172,7 +172,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
-        test-waitq test-procsys test-perf bench-ipc-waitq
+        test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm
 
 # ---- primary targets -----------------------------------------------------
 
@@ -779,6 +779,29 @@ test-syscall-next: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hos
 test-bpf: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== eBPF verifier/maps/program/attach gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/bpf_test.py
+
+# Protection keys, Landlock, memfd_secret and the LSM attribute syscalls.
+# One probe exercises all four in one boot; each facility has its own target so
+# a focused iteration does not wait for the others.  BIOS + UEFI.
+test-facilities: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== pkey/Landlock/memfd_secret/LSM facilities (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/facility_test.py --mode both --only all
+
+test-pkeys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== protection keys: alloc/free, PKRU, fork/exec (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/facility_test.py --mode both --only pkey
+
+test-landlock: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== Landlock rulesets, domains and VFS denial (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/facility_test.py --mode both --only landlock
+
+test-secretmem: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== memfd_secret pool, mappings, fork/exec (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/facility_test.py --mode both --only secretmem
+
+test-lsm: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== lsm_* attribute registry semantics (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/facility_test.py --mode both --only lsm
 
 # Thread-directed `SECCOMP_RET_TRAP` delivery.  Linux sends the trap with
 # `force_sig_info_to_task(..., current, HANDLER_CURRENT)` (`PIDTYPE_PID`), so it

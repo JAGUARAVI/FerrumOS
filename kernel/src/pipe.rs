@@ -38,6 +38,10 @@ pub const FD_DMABUF: u8 = 0x12;
 /// Linux userfaultfd; `pipe` is the bounded userfaultfd object slot.
 pub const FD_USERFAULTFD: u8 = 0x13;
 pub const FD_INOTIFY: u8 = 12;
+/// `memfd_secret(2)` object descriptor.
+pub const FD_SECRETMEM: u8 = 0x30;
+/// `landlock_create_ruleset(2)` anonymous ruleset descriptor.
+pub const FD_LANDLOCK: u8 = 0x31;
 
 /// Per-fd flags stored in `sched::Fd::flags`.
 pub const FF_NONBLOCK: u8 = 1;
