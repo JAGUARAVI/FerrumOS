@@ -285,12 +285,15 @@ WALLPAPER_JS = (
     "const Gio=imports.gi.Gio;const G=imports.gi.GdkPixbuf;"
     "let s=Gio.Settings.new('org.gnome.desktop.background');"
     "let uri=s.get_string('picture-uri');print('WALLPAPER-URI',uri);"
+    "print('WALLPAPER-OPTIONS',s.get_string('picture-options'));"
+    "print('WALLPAPER-PRIMARY',s.get_string('primary-color'));"
     "let p=G.Pixbuf.new_from_file(Gio.File.new_for_uri(uri).get_path());"
     "print('WALLPAPER-PROBE',p.get_width(),p.get_height());"
+    "print('WALLPAPER-PIXEL',p.get_pixel(640,400));"
 )
 
 
-def probe_wallpaper(s) -> str:
+def run_wallpaper_probe(s) -> str:
     """Prove the staged wallpaper resolves and decodes in the session env.
 
     This runs through the packaged `gnome-launch` exec path, so it uses the
@@ -614,7 +617,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             "/disk/usr/share/wayland-sessions/gnome.desktop")
 
         if probe_wallpaper:
-            report["wallpaper_probe"] = probe_wallpaper(s)
+            report["wallpaper_probe"] = run_wallpaper_probe(s)
         else:
             log("  wallpaper GJS probe skipped (optional; QMP checks the "
                 "actual painted pixels)")
@@ -682,12 +685,6 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                        + all_text[max(0, pos - 1000):pos + 3000].decode(
                            "utf-8", "replace"))
 
-        # The shell can start in the overview (blue workspace/background)
-        # rather than the desktop.  Dismiss it with Escape so the captured
-        # desktop is the actual background actor, not an overview thumbnail.
-        for _ in range(2):
-            s.qmp.key("esc")
-            time.sleep(1)
         # The stage maps before its background actor has necessarily painted;
         # the old single 4 s capture caught the startup gradient.  Poll the
         # real scanout until the packaged wallpaper signature appears, and
@@ -719,8 +716,6 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 break
             if time.time() - t0 >= 120:
                 break
-            if attempt % 10 == 0:
-                s.qmp.key("esc")
             time.sleep(2)
         report["pixels"] = metrics
         report["capture_attempts"] = attempts

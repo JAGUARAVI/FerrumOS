@@ -83,6 +83,42 @@ static void set_generic_fallback(const char *key, const char *generic,
   set_env(key, value);
 }
 
+/* GNOME's default idle delay is 300 s.  A TCG shell can take that long to
+ * reach its first frame, at which point the screensaver/lock shield paints the
+ * solid screensaver primary colour (#023c88) over the desktop.  The package
+ * gate is proving the desktop background, not the lock shield; keep the
+ * session unlocked and non-idling through a keyfile GSettings backend. */
+static void write_session_settings(void) {
+  mkdir_p("/tmp/config/glib-2.0/settings", 0755);
+  const char *path = "/tmp/config/glib-2.0/settings/keyfile";
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    fprintf(stderr, "gnome-launch: settings keyfile %s: %s\n", path,
+            strerror(errno));
+    return;
+  }
+  static const char text[] =
+      "[org/gnome/desktop/screensaver]\n"
+      "lock-enabled=false\n"
+      "idle-activation-enabled=false\n"
+      "\n"
+      "[org/gnome/desktop/session]\n"
+      "idle-delay=uint32 0\n"
+      "\n"
+      "[org/gnome/desktop/background]\n"
+      "picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'\n"
+      "picture-uri-dark='file:///usr/share/backgrounds/gnome/adwaita-d.jpg'\n"
+      "picture-options='zoom'\n";
+  size_t off = 0;
+  while (off < sizeof(text) - 1) {
+    ssize_t n = write(fd, text + off, sizeof(text) - 1 - off);
+    if (n <= 0) break;
+    off += (size_t)n;
+  }
+  close(fd);
+  printf("GNOME-LAUNCH-SETTINGS keyfile=%s bytes=%zu\n", path, off);
+}
+
 /* GSettings stores the default background as an absolute
  * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  The initrd owns
  * /usr/share but not /usr/share/backgrounds, so the common case is one
@@ -500,6 +536,7 @@ int main(int argc, char **argv) {
   mkdir_p("/tmp/config", 0755);
   mkdir_p("/tmp/share", 0755);
   mkdir_p("/tmp/xkbc", 0777);
+  write_session_settings();
   stage_tmp_sh();
 
   /* The staged runtime is flat under /disk/lib; Mesa's softpipe DRI driver,
@@ -536,10 +573,17 @@ int main(int argc, char **argv) {
   set_env("XDG_DATA_DIRS", "/disk/usr/share:/disk/share:/disk/fonts");
   set_env("XDG_CONFIG_DIRS", "/disk/etc/xdg");
   set_env("GSETTINGS_SCHEMA_DIR", "/disk/usr/share/glib-2.0/schemas");
-  /* The gate proves the GNOME Shell process and its rendering; dconf's
-   * on-disk store needs a service-activating session bus, so the first
-   * milestone uses GLib's documented memory backend and reports that. */
-  set_env("GSETTINGS_BACKEND", "memory");
+  /* Use a keyfile backend, not dconf: the session bus is present but dconf
+   * service activation is not part of this milestone.  The keyfile carries
+   * the no-idle/no-lock overrides above and leaves every other key at its
+   * compiled schema default. */
+  set_env("XDG_CONFIG_HOME", "/tmp/config");
+  set_env("GSETTINGS_BACKEND", "keyfile");
+  /* BackgroundSource also supports this documented performance/testing
+   * override.  Keep the absolute /disk path: it bypasses GSettings URI
+   * resolution while still using the packaged JPEG and GNOME's zoom style. */
+  set_env("SHELL_BACKGROUND_IMAGE",
+          "/disk/usr/share/backgrounds/gnome/adwaita-l.jpg");
   set_env("GI_TYPELIB_PATH",
           "/disk/usr/lib/x86_64-linux-gnu/gjs/girepository-1.0:"
           "/disk/usr/lib/x86_64-linux-gnu/girepository-1.0:"
