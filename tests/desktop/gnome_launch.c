@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,9 +564,13 @@ static int render_node_has_3d(const char *node) {
   int fd = open(node, O_RDWR | O_CLOEXEC);
   if (fd < 0) return 0;
   struct virtgpu_getparam p;
+  uint64_t value = 0;
   memset(&p, 0, sizeof(p));
   p.param = VIRTGPU_PARAM_3D_FEATURES;
-  int ok = ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &p) == 0 && p.value != 0;
+  /* Linux UAPI: `value` is a user pointer to the output value, not the
+   * output itself.  The kernel copies the result there. */
+  p.value = (uint64_t)(uintptr_t)&value;
+  int ok = ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &p) == 0 && value != 0;
   close(fd);
   return ok;
 }

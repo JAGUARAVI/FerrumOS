@@ -55,6 +55,31 @@ Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless
   `Added virtual monitor Meta-0`, `GNOME Shell started`.
 * Artifacts: `gnome-headless-serial.log`, `gnome-headless-test.log`.
 
+### Merged-tree GETPARAM fix and rerun (main, 2026-12-02)
+
+The first merged-tree rerun fell back to softpipe even though QEMU was on
+`virtio-gpu-gl-pci`: both desktop launchers passed `value=0` in
+`struct drm_virtgpu_getparam`.  Linux defines `value` as a user pointer to
+the u64 output, so the kernel correctly returned `EFAULT`.  The fix passes
+`&value` in `tests/desktop/gnome_launch.c` and
+`user/programs/session.rs`.
+
+Re-run on main `76e3b29e` + the fix:
+
+* `make test-gnome-gpu` PASS: `GNOME-LAUNCH-GPU mode=virtio-gpu
+  renderer=virgl`, `GL_VENDOR: Mesa`, `GL_RENDERER: virgl (LLVMPIPE ...)`,
+  `Added virtual monitor Meta-0`, `GNOME Shell started`.
+* `make test-de-hyprland` PASS: the gate requires
+  `SESSION-GPU mode=virtio-gpu renderer=virgl` and Hyprland's
+  `Renderer: virgl`; QMP 1024x768 red `(96,176)` / yellow `(416,176)`.
+* `make verify` 21/21.
+* Artifacts: `RUN-getparam-fix.txt`,
+  `gnome-headless-serial-getparam-fix.log`,
+  `de-hyprland-test-getparam-fix.log`,
+  `de-hyprland-qmp-getparam-fix.png`, `verify-getparam-fix.log`.
+
+The nested-X11 blocker below is unchanged.
+
 ### GNOME nested-X11 blocker (not claimed)
 
 The same launcher selects virgl for the nested session and Mutter logs

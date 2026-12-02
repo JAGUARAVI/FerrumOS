@@ -1,0 +1,78 @@
+== build session/compositor/package components
+  build session launcher
+              found    `unsafe extern "C" fn(*const u8) -> usize`
+    = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+    = help: allow this lint if the signature is compatible
+
+warning: direct cast of function item into an integer
+    --> /home/ubuntu/my_own_os/user/programs/../userlib.rs:3467:39
+     |
+3467 |     act.restorer = __ferrum_sigreturn as usize as u64;
+     |                                       ^^^^^^^^
+     |
+     = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+     |
+3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+     |                                       ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> /home/ubuntu/my_own_os/user/programs/../userlib.rs:3779:31
+     |
+3779 |             thread_trampoline as usize,
+     |                               ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+3779 |             thread_trampoline as *const () as usize,
+     |                               ++++++++++++
+
+warning: 9 warnings emitted
+  build .fpkg packages (including Hyprland)
+  ferrum-session-0.1.1-x86_64.fpkg 1309309
+ferrum-gtk-session-0.1.1-x86_64.fpkg 27739
+ferrum-sway-0.1.1-x86_64.fpkg 1971581
+ferrum-hyprland-0.1.1-x86_64.fpkg 7442786
+ferrum-de-runtime-1-0.1.1-x86_64.fpkg 20973934
+ferrum-de-runtime-2-0.1.1-x86_64.fpkg 16482185
+ferrum-gnome-session-0.1.1-x86_64.fpkg 894
+index /home/ubuntu/my_own_os/build/packages/index.json
+  GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+  stage the Mesa runtime (virgl + softpipe fallback) into the image
+  work=/tmp/opencode/gpu-fix/ferrum-hypr-eko5ggjb
+  booted FerrumOS
+== remove base-image files the repo packages will own
+== pkg repo add ferrum-de /disk/var/lib/pkg/repo
+  PASS local .fpkg repository registered
+== pkg install ferrum-session
+  PASS ferrum-session installed from the repo
+== pkg install ferrum-de-runtime-1
+== pkg install ferrum-de-runtime-2
+== pkg install ferrum-gtk-session
+  PASS GTK/session dependency chain installed
+== pkg install ferrum-hyprland-runtime-1
+  PASS Hyprland runtime closure installed from the repo
+== pkg install ferrum-hyprland
+  PASS ferrum-hyprland installed from the repo
+== validate the on-disk FFS2 state before rebooting
+  PASS post-install FFS2 check
+== reboot: packages must persist across a real boot
+  booted after reboot
+== session list
+  PASS session list: SESSION id=hyprland name="Hyprland" type=wayland available=yes reason=ok exec="/disk/bin/de-session-client" file=/disk/usr/share/wayland-sessions/hyprland.desktop desktop="Hyprland"
+  PASS session list --json lists an available hyprland session
+  PASS installed hyprland session survived the reboot
+== start the DM display compositor
+  PASS native wl_shm display ready
+== ferrum-session --session hyprland (DM chooser path)
+  PASS parent WAYLAND-MAP: WAYLAND-MAP client=0 surface=3 x=16 y=48 w=800 h=600 scale=1
+  PASS Hyprland compositor and GTK client mapped
+  PASS Hyprland reported Aquamarine WAYLAND-1 output
+  PASS Hyprland GL renderer: virgl (EGL/GBM on the virtio-gpu render node, FBO readback to wl_shm)
+  PASS QMP pixels before toggle: 1024x768, background+green/blue client content (32 background samples)
+== input through Hyprland to the GTK client
+  PASS pointer button and keyboard reach the GTK client
+  PASS 'c' toggled the GTK session state
+  PASS QMP pixels: 1024x768, Hyprland background (32 samples), red at (96,176), yellow at (416,176)
+  PASS Hyprland session exited cleanly after 'q'
+DE-HYPRLAND: PASS

@@ -493,7 +493,7 @@ The render node accepts the Linux virtgpu command range
 |---|---|---|
 | `VIRTGPU_MAP` | `0x41` | maps a GEM handle to the synthetic `mmap` token; `mmap(MAP_SHARED)` uses the existing refcounted GEM object |
 | `VIRTGPU_EXECBUFFER` | `0x42` | bounded (4 KiB) opaque virgl command stream; every `bo_handles` entry is made a host 3D resource, attached to the one context, submitted with a fence, and waited synchronously |
-| `VIRTGPU_GETPARAM` | `0x43` | honest values: 3D features/context-init follow `VIRTIO_GPU_F_VIRGL` negotiation; blob/host-visible/cross-device are 0; supported-capset IDs is the downloaded set |
+| `VIRTGPU_GETPARAM` | `0x43` | honest values: 3D features/context-init follow `VIRTIO_GPU_F_VIRGL` negotiation; blob/host-visible/cross-device are 0; supported-capset IDs is the downloaded set.  Linux ABI: the request's `value` field is a **user pointer** to the u64 output, not the output value; a zero pointer returns `EFAULT` |
 | `VIRTGPU_RESOURCE_CREATE` | `0x44` | 2D texture target, linear `B8G8R8X8`/`B8G8R8A8`, one level/layer/sample; allocates a Ferrum GEM object when `bo_handle == 0` and creates/attaches the host 3D resource |
 | `VIRTGPU_RESOURCE_INFO` | `0x45` | `bo_handle`, host `res_handle`, size, `blob_mem = 0` |
 | `VIRTGPU_TRANSFER_FROM_HOST` / `TO_HOST` | `0x46`/`0x47` | bounded box/level/stride transfer through `TRANSFER_FROM/TO_HOST_3D` |
@@ -507,10 +507,16 @@ copy rule instead of requiring spare capacity; libdrm's two-call
 the render node (matching Linux, and required by GBM's `kms_swrast`
 backend); primary/master/plane/atomic requests remain `EACCES` there.
 
-The execbuffer/resource/transfer path is real but **not verified on this
-host's 2D QEMU model**: `virtio-gpu-pci` offers no `VIRTIO_GPU_F_VIRGL`, so
+The execbuffer/resource/transfer path has two truthful host outcomes.  On
+the 2D `virtio-gpu-pci` model, `VIRTIO_GPU_F_VIRGL` is absent, so
 `VIRTGPU_GETPARAM(3D_FEATURES)` is 0 and `make test-egl` records that value.
-The existing `make test-gpu` virgl leg remains the only executed 3D clear.
+With `virtio-gpu-gl-pci` + `egl-headless` and an openable host render node,
+`make test-virgl` proves `3D_FEATURES=1`, context init, a shader draw and
+`TRANSFER_FROM_HOST_3D` readback; `make test-egl-gbm` proves the same driver
+through an EGL GBM window and the ADDFB2/scanout binding.  The desktop
+launchers (`tests/desktop/gnome_launch.c`, `user/programs/session.rs`) must
+pass a user pointer in `value`; passing 0 makes the kernel return `EFAULT`
+and falsely reports a 2D fallback even on a virgl device.
 
 ### Mesa softpipe EGL/GLES2
 

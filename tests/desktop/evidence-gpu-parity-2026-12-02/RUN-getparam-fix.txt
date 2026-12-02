@@ -1,0 +1,27 @@
+Merged-tree GPU GETPARAM fix evidence (2026-12-02)
+
+Host: QEMU 8.2.2 TCG, no /dev/kvm, vgem render node /dev/dri/renderD128
+Base: main 76e3b29e + VIRTGPU_GETPARAM user-pointer fix
+
+Commands and exits:
+  make test-gnome-gpu  -> 0
+  make test-de-hyprland -> 0
+  make verify -> 0 (21/21)
+
+GNOME headless markers:
+  GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+    GL_VENDOR: Mesa
+    GL_RENDERER: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+  libmutter-Message: 17:56:49.199: Added virtual monitor Meta-0
+  GNOME Shell-Message: 17:57:49.925: GNOME Shell started at Wed Dec 02 2026 17:57:32 GMT+0000 (Coordinated Universal Time)
+
+Hyprland gate results (the gate also requires SESSION-GPU mode=virtio-gpu and Hyprland's Renderer: virgl in the guest transcript):
+    GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+    PASS Hyprland GL renderer: virgl (EGL/GBM on the virtio-gpu render node, FBO readback to wl_shm)
+    PASS QMP pixels before toggle: 1024x768, background+green/blue client content (32 background samples)
+    PASS QMP pixels: 1024x768, Hyprland background (32 samples), red at (96,176), yellow at (416,176)
+    PASS Hyprland session exited cleanly after 'q'
+  DE-HYPRLAND: PASS
+
+verify:
+  verify: 21 passed, 0 failed
