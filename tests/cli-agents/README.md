@@ -8,6 +8,22 @@ local HTTP/HTTPS endpoints.  `build/cli-agents-result.json` is the
 authoritative record: every command, exit code, marker, blocker and
 screenshot path is written there.  A blocker is never reported as a pass.
 
+## Latest measured run
+
+Both firmware lanes were run on 2026-12-02 against the same 256 MiB boot
+image, 768 MiB runtime FFS2, 1024 MiB native FFS2 and 64 MiB writable FFS2:
+
+| Lane | Result | Checks | Wall time |
+|---|---|---|---|
+| BIOS | PASS-WITH-KNOWN-BLOCKERS | 39/39 | 605.4 s (621.6 s including image setup) |
+| UEFI | PASS-WITH-KNOWN-BLOCKERS | 39/39 | 518.7 s (528.6 s including image setup) |
+
+The UEFI QMP screendump painted 1280x800 with 5 colours and 2.53% non-background
+pixels; the BIOS run painted 1024x768 with 5 colours and 3.29%.  The four
+recorded blockers are the two native Bun binaries (host preflight and guest
+`MAX_EXEC_IMAGE`), not failed gate checks.  `cli-agents-result-{bios,uefi}.json`
+are saved copies; the live run rewrites `cli-agents-result.json`.
+
 ## What the gate proves
 
 | Check | Artifact | Status |
@@ -90,6 +106,12 @@ python3 tests/cli-agents/cli_agents_test.py --no-boot        # fetch + host ELF 
 python3 tests/cli-agents/cli_agents_test.py --firmware bios  # focused run
 ```
 
+The Make targets depend on `$(ESP_IMG)`.  Running the Python file directly
+after a kernel change can boot a stale `build/efi-fat.img` (the UEFI loader's
+kernel), which is how a pre-fix UEFI run panicked in the unbounded shell
+allocation.  Rebuild with `make kernel` and `make esp` (or use the Make
+target) before a UEFI lane.
+
 `--no-boot` runs the host ELF preflight only and records the two native ELF
 blockers.  `--strict` fails on any blocker that is not the documented native
 Bun limit.
@@ -99,11 +121,15 @@ Bun limit.
 Claude Code is run through its **real npm entry point** (the complete
 `@anthropic-ai/claude-code@2.1.112` package, including `package.json` and
 `vendor/`) under the staged Node 22 runtime.  `--version`, `--help`,
-`auth status`, `agents` (seeded user config on a PTY) and the PTY TUI are local
-and need no credentials.  The TUI is started with a deliberately invalid
-`ANTHROPIC_API_KEY` whose last 20 characters are pre-approved in the seeded
-config, so it reaches the real main screen instead of the one-time API-key
-confirmation; it makes no model call.
+`auth status`, and `agents` (seeded user config on a PTY) are local and need no
+credentials.
+
+The PTY proof uses a fresh HOME with no credentials.  It paints the genuine
+`Welcome to Claude Code v2.1.112` first-run screen, which is the UI an
+unauthenticated user actually sees.  Without a real credential the CLI does
+not open an authenticated chat session, so this gate makes **no claim** about
+the main conversation screen; the screenshot is the welcome/login TUI.  The
+seeded `claude-tui` config is used for `agents` discovery, not to fake login.
 
 The gate also builds a real HTTPS request to its own endpoint at
 `https://10.0.2.2:18443` with a test CA.  The endpoint answers HTTP 400 with
@@ -195,7 +221,13 @@ commands report command/readahead counters for the same measurements.
 * Claude Code's native 2.1.332 Bun binary does not run; the npm `cli.js`
   entry point runs under Node 22.
 * The local HTTPS 400 is request-construction evidence, not a model response.
-* The TUI screenshot is the kernel framebuffer rendering the PTY relay;
-  QMP pixel checks prove it painted, not that every truecolour escape maps
-  exactly.
+* The TUI screenshot is the kernel framebuffer rendering the PTY relay and
+  shows the unauthenticated welcome/login screen; QMP pixel checks prove it
+  painted, not that every truecolour escape maps exactly.  No authenticated
+  chat session is claimed.
+* `claude agents` scans the user directory with the packaged ripgrep inside
+  `AbortSignal.timeout(3000)`.  Under TCG the first cold exec + FFS2 walk can
+  miss that 3 s window, so the gate runs the exact `rg --files` scan once as a
+  warm-up and records a retry if the CLI still misses.  This is a test-harness
+  accommodation for emulation latency, not a model/agent behavior change.
 * QEMU TCG timings are not a performance claim for real hardware.

@@ -724,10 +724,46 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
         # The claude-tui wrapper seeds /work/home/.claude.json and a user agent;
         # `agents` proves the CLI read that config.  Run it on a real PTY: the
         # CLI's Ink output is only reliable when stdin/stdout are a terminal.
-        cmd("Claude Code config discovery",
-            "linux /disk/bin/runlimit2 300 /disk/bin/ptyrun "
-            "/disk/bin/dash /disk/cli/bin/claude-tui agents", 900,
-            ["ferrum-probe"], [0])
+        cmd("agent config file", "run /bin/ls /work/home/.claude/agents", 120,
+            ["ferrum-probe.md"], [0])
+        # The npm package's own ripgrep is what `claude agents` uses to scan
+        # the user agent directory, and the CLI aborts that scan after 3 s.
+        # Under TCG the first cold exec + FFS2 walk can miss that window, so
+        # run the exact scan once as a page-cache/process warm-up.
+        cmd("Claude bundled ripgrep",
+            "linux /disk/cli/claude/vendor/ripgrep/x64-linux/rg --version",
+            300, ["ripgrep"], [0])
+        cmd("Claude agent scan warm-up",
+            "linux /disk/cli/claude/vendor/ripgrep/x64-linux/rg --files "
+            "--hidden --follow --no-ignore --glob '*.md' "
+            "/work/home/.claude/agents", 300, ["ferrum-probe.md"], [0])
+        agent_cmd = ("linux /disk/bin/runlimit2 300 /disk/bin/ptyrun "
+                     "/disk/bin/dash /disk/cli/bin/claude-tui agents")
+        ok, out = q.run(agent_cmd, 900)
+        plain = strip_ansi(out)
+        code = parse_exit(out)
+        hit = "ferrum-probe" in out or "ferrum-probe" in plain
+        if not hit:
+            # The first cold `agents` scan can miss the user directory under
+            # TCG while the bundled ripgrep is still warming; record it and
+            # retry once, but only the retry can make the check pass.
+            result["commands"].append({"firmware": firmware, "name":
+                                       "Claude Code config discovery attempt 1",
+                                       "cmd": agent_cmd, "returned": ok,
+                                       "exit": code, "markers": ["ferrum-probe"],
+                                       "marker_hits": [], "tail": out[-3000:]})
+            ok, out = q.run(agent_cmd, 900)
+            plain = strip_ansi(out)
+            code = parse_exit(out)
+            hit = "ferrum-probe" in out or "ferrum-probe" in plain
+        checks.check("Claude Code config discovery", hit and code == 0,
+                     f"exit={code}" + ("" if hit else " no ferrum-probe"))
+        result["commands"].append({"firmware": firmware, "name":
+                                   "Claude Code config discovery",
+                                   "cmd": agent_cmd, "returned": ok,
+                                   "exit": code, "markers": ["ferrum-probe"],
+                                   "marker_hits": ["ferrum-probe"] if hit else [],
+                                   "tail": out[-3000:]})
         cmd("Claude config file probe",
             "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/check_config.mjs",
             300, ["CLI-CONFIG-OK"], [0])
@@ -776,6 +812,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
         # The helpers live on the runtime FFS2 volume (/disk/bin), not in the
         # initrd.  `send` waits for each echoed byte, unlike the paced burst
         # path that silently truncated this long line under TCG.
+        q.run("clear", 60)
         q.buf = b""
         q.send("linux /disk/bin/runlimit2 480 /disk/bin/ptycli "
                "/disk/bin/dash /disk/cli/bin/claude-fresh")
@@ -826,6 +863,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
 
 
 def main(argv=None):
+    started = time.time()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--no-boot", action="store_true")
     ap.add_argument("--strict", action="store_true")
@@ -884,8 +922,11 @@ def main(argv=None):
             modes = ["bios", "uefi"] if args.firmware == "both" else [args.firmware]
             for mode in modes:
                 log(f"== cli-agents: {mode.upper()} ==")
+                mode_started = time.time()
                 run_firmware(mode, a, boot, fs, native, scratch, args, result,
                              all_checks)
+                result.setdefault("timings", {})[mode] = round(
+                    time.time() - mode_started, 1)
         finally:
             for s in (httpd, httpsd):
                 try:
@@ -901,6 +942,7 @@ def main(argv=None):
         result["result"] = ("PASS-WITH-KNOWN-BLOCKERS" if result["blocked"] else "PASS")
         if all_checks.failures():
             result["result"] = "FAIL"
+        result.setdefault("timings", {})["total"] = round(time.time() - started, 1)
         return finish(result, all_checks, args, unknown)
     except Fail as exc:
         all_checks.check("gate setup/run", False, str(exc))
