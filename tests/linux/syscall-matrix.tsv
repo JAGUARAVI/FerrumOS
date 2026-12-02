@@ -204,8 +204,8 @@
 200	tkill	2	live	sys_tkill(regs)	procabi_probe.c	direct:procabi_probe.c	thread-directed send; SI_TKILL; shared process-wide siginfo queue
 201	time	1	live	sys_time(regs)	at_probe.c,time_probe.c	direct:at_probe.c,time_probe.c
 202	futex	6	live	sys_futex(regs)	abi_matrix_probe.c	direct:abi_matrix_probe.c;required-headless	WAIT/WAKE/WAIT_BITSET/WAKE_BITSET/REQUEUE/CMP_REQUEUE; robust wakes; no PI/requeue-PI/NUMA
-203	sched_setaffinity	3	live	sys_sched_setaffinity(regs)	abi_matrix_probe.c,procsys_gate.c,statx_probe.c	direct:abi_matrix_probe.c,procsys_gate.c,statx_probe.c	accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)
-204	sched_getaffinity	3	live	sys_getaffinity(regs)	abi_matrix_probe.c,firefox_prereq.c,procsys_gate.c	direct:abi_matrix_probe.c,firefox_prereq.c,procsys_gate.c;required-headless	reports the single CPU 0 mask
+203	sched_setaffinity	3	live	sys_sched_setaffinity(regs)	procsys_gate.c,statx_probe.c	direct:procsys_gate.c,statx_probe.c	accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)
+204	sched_getaffinity	3	live	sys_getaffinity(regs)	firefox_prereq.c,procsys_gate.c	direct:firefox_prereq.c,procsys_gate.c;required-headless	reports the single CPU 0 mask
 205	set_thread_area	1	ENOSYS	-	enosys_probe.c,procabi_probe.c	direct:enosys_probe.c,procabi_probe.c	ENOSYS: syscall_64.tbl has no entry; the ABI is i386-only (sys_ni_syscall on x86_64)
 206	io_setup	2	live	sys_io_setup(regs)	fileabi_probe.c	direct:fileabi_probe.c	bounded 4 contexts x 256 events; larger EAGAIN; per-mm ownership
 207	io_destroy	1	live	sys_io_destroy(regs)	fileabi_probe.c	direct:fileabi_probe.c	context id/generation validation; EINVAL after destroy
