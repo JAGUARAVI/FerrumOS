@@ -8344,9 +8344,11 @@ unsafe fn do_open_path(pml4: u64, path: &str, flags: u64, mode: u64) -> i64 {
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
         let fd = install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
-        if fd >= 0 {
-            maybe_acquire_ctty(id, flags);
-        }
+        // A master is not a controlling terminal.  Only a slave open may
+        // auto-acquire one.  forkpty/posix_openpt opens the master without
+        // O_NOCTTY, so acquiring here made the session leader that opened the
+        // master own the PTY; the later login_tty child then got EPERM from
+        // TIOCSCTTY and exited before running the command.
         return fd;
     }
     if let Some(rest) = path.strip_prefix("/dev/pts/") {
