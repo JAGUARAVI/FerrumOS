@@ -190,21 +190,36 @@ def native_image(a: artifacts.Artifacts, rebuild=False) -> str:
 
 
 def scratch_image() -> str:
+    """Writable FFS2 workspace with the seeded Claude HOME.
+
+    The guest root is the initrd: /bin/mkdir and /bin/cp are native-ABI
+    programs and a Linux-ABI dash cannot exec them.  Stage the user config as
+    real files on the writable volume instead of creating it from coreutils.
+    """
     os.makedirs(CACHE, exist_ok=True)
     out = os.path.join(CACHE, "scratch.img")
     stamp = out + ".key"
-    key = f"{STAGE_VERSION}-{SCRATCH_MB}"
+    guest = os.path.join(HERE, "guest")
+    manifest = [
+        (os.path.join(guest, "claude.json"), "/home/.claude.json", 0o644),
+        (os.path.join(guest, "ferrum-probe.md"),
+         "/home/.claude/agents/ferrum-probe.md", 0o644),
+    ]
+    keep = os.path.join(CACHE, "home-fresh.keep")
+    with open(keep, "w") as fh:
+        fh.write("fresh HOME\n")
+    manifest.append((keep, "/home-fresh/.keep", 0o644))
+    key = hashlib.sha256(f"{STAGE_VERSION}-{SCRATCH_MB}".encode())
+    for host, guest_path, mode in manifest:
+        key.update(f"{host}\t{guest_path}\t{mode}\n".encode())
+        key.update(sha256_file(host).encode())
+    key = key.hexdigest()[:16]
     if os.path.exists(out) and os.path.exists(stamp) and open(stamp).read().strip() == key:
         return out
-    tmp = out + ".tmp"
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    run_cmd([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
-             "--out", tmp, "--size-mb", str(SCRATCH_MB), "--label", "CLIWORK"])
-    os.replace(tmp, out)
+    log(f"cli-agents: {SCRATCH_MB} MiB writable scratch FFS2 image {out}")
+    _ffs2_image(out, SCRATCH_MB, "CLIWORK", manifest)
     with open(stamp, "w") as fh:
         fh.write(key + "\n")
-    log(f"cli-agents: {SCRATCH_MB} MiB writable scratch FFS2 image {out}")
     return out
 
 
@@ -599,8 +614,7 @@ def save_png(ppm, png):
         return False
 
 
-def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
-    checks = Checks()
+def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
     q = None
     try:
         q = Qemu(boot, fs, native, scratch, firmware=firmware, mem=2048)
@@ -644,6 +658,14 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
             ("mount native", "mount ffs2 ahci2 /native ro"),
             ("mount work", "mount ffs2 ahci3 /work rw"),
             ("mkdir home", "run /bin/mkdir -p /work/home /work/home-fresh"),
+            # Ubuntu's staged OpenSSL still probes its compiled default
+            # certificate directory even when SSL_CERT_FILE/DIR are set.  Put
+            # the public bundle where that default looks on the writable
+            # initrd root as well as in the runtime volume layout.
+            ("root cert dir", "run /bin/mkdir -p /usr/lib/ssl/certs"),
+            ("root cert bundle",
+             "run /bin/cp /disk/etc/ssl/certs/ca-certificates.crt "
+             "/usr/lib/ssl/certs/ca-certificates.crt"),
         ):
             cmd(name, text, 180, [] if name.startswith("mkdir") else ["ferrumfs2"],
                 required=True)
@@ -731,7 +753,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
         # Real PTY session + QMP pixels.  ptycli relays the TUI to the console
         # and prints CLI-PTY-READY when the screen is painted.
         shot = os.path.join(BUILD, f"cli-agents-{firmware}-tui.ppm")
-        q.start_cmd("linux /bin/runlimit2 420 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui")
+        q.start_cmd("linux /bin/runlimit2 480 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui")
         ready = q.read_until(rb"CLI-PTY-READY", 600)
         checks.check(f"{firmware} Claude TUI ready", ready,
                      "" if ready else "no CLI-PTY-READY before timeout")
@@ -756,7 +778,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
                      "CLI-PTY-OK RAW" in out and "CLI-PTY-OK RESTORED" in out, "")
 
         # Fresh config: the onboarding/trust screen a first-time user sees.
-        q.start_cmd("linux /bin/runlimit2 420 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-fresh")
+        q.start_cmd("linux /bin/runlimit2 480 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-fresh")
         ready = q.read_until(rb"CLI-PTY-READY", 600)
         checks.check(f"{firmware} Claude onboarding PTY", ready,
                      "" if ready else "no onboarding screen")
@@ -846,8 +868,8 @@ def main(argv=None):
             modes = ["bios", "uefi"] if args.firmware == "both" else [args.firmware]
             for mode in modes:
                 log(f"== cli-agents: {mode.upper()} ==")
-                c = run_firmware(mode, a, boot, fs, native, scratch, args, result)
-                all_checks.items.extend(c.items)
+                run_firmware(mode, a, boot, fs, native, scratch, args, result,
+                             all_checks)
         finally:
             for s in (httpd, httpsd):
                 try:
@@ -873,6 +895,7 @@ def main(argv=None):
 
 def finish(result, checks, args, unknown=None):
     result["checks"] = checks.items
+    result["server"] = list(Handler.records)
     out = os.path.join(BUILD, "cli-agents-result.json")
     os.makedirs(BUILD, exist_ok=True)
     with open(out, "w") as fh:
