@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/select.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -76,6 +77,65 @@ static void update_client_list(void)
     fflush(stdout);
 }
 
+static void handle_override_redirect(Window w)
+{
+    XWindowAttributes a;
+    Window rr, parent, *kids = NULL;
+    unsigned int nk = 0;
+    int ax = 0, ay = 0;
+    Window child;
+
+    if (!XGetWindowAttributes(dpy, w, &a) || !a.override_redirect)
+        return;
+    if (!XQueryTree(dpy, w, &rr, &parent, &kids, &nk))
+        return;
+    if (kids)
+        XFree(kids);
+    if (parent == root)
+        return;                       /* already a root-level O-R surface */
+
+    /* Rootless Xwayland only creates a surface for a manually redirected
+     * window that is a child of the root (its "toplevel" model).  Toolkits
+     * create menus/tooltips as override-redirect children of the client
+     * toplevel, which Composite redirects only automatically and Xwayland
+     * therefore ignores.  Re-parent the O-R window to the root at its
+     * current absolute position; the root's manual RedirectSubwindows
+     * policy then gives it a surface.  It is compositor-placed rather than
+     * parent-anchored, which is the documented M1 popup boundary. */
+    XTranslateCoordinates(dpy, w, root, 0, 0, &ax, &ay, &child);
+    XSelectInput(dpy, w, SubstructureNotifyMask);
+    XReparentWindow(dpy, w, root, ax, ay);
+    XSync(dpy, False);
+    XMapWindow(dpy, w);
+    XSync(dpy, False);
+    printf("X11-WM-OR-REPARENT window=0x%lx x=%d y=%d w=%d h=%d\n",
+           (unsigned long)w, ax, ay, a.width, a.height);
+    fflush(stdout);
+}
+
+static void scan_override_redirect(void)
+{
+    /* The X server does not deliver SubstructureNotify for an override-
+     * redirect child of another client's window to this WM connection in
+     * the Xwayland rootless path (the child's owner does receive it).  Poll
+     * the managed clients' child trees and re-parent O-R children to the
+     * root, where the root's manual Composite redirect policy applies. */
+    for (int i = 0; i < nclients; i++) {
+        Window rr, parent, *kids = NULL;
+        unsigned int nk = 0;
+        if (!XQueryTree(dpy, clients[i], &rr, &parent, &kids, &nk))
+            continue;
+        for (unsigned int j = 0; j < nk; j++) {
+            XWindowAttributes a;
+            if (XGetWindowAttributes(dpy, kids[j], &a) &&
+                a.override_redirect && a.map_state == IsViewable)
+                handle_override_redirect(kids[j]);
+        }
+        if (kids)
+            XFree(kids);
+    }
+}
+
 static void add_client(Window w)
 {
     if (client_index(w) >= 0 || nclients >= MAX_CLIENTS)
@@ -84,6 +144,12 @@ static void add_client(Window w)
     /* A normal client should never keep a stale border under the
      * compositor's undecorated Wayland surface. */
     XSetWindowBorderWidth(dpy, w, 0);
+    /* Observe the client's own children so an override-redirect menu or
+     * tooltip can be re-parented to the root before it needs a surface. */
+    XSelectInput(dpy, w, SubstructureNotifyMask | StructureNotifyMask);
+    printf("X11-WM-SELECT window=0x%lx mask=SubstructureNotify\n",
+           (unsigned long)w);
+    fflush(stdout);
     update_client_list();
 }
 
@@ -330,6 +396,15 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     for (;;) {
+        while (!XPending(dpy)) {
+            fd_set rf;
+            struct timeval tv = { 0, 100000 };
+            int fd = ConnectionNumber(dpy);
+            FD_ZERO(&rf);
+            FD_SET(fd, &rf);
+            if (select(fd + 1, &rf, NULL, NULL, &tv) == 0)
+                scan_override_redirect();
+        }
         XEvent e;
         XNextEvent(dpy, &e);
         switch (e.type) {
@@ -356,14 +431,26 @@ int main(int argc, char **argv)
             break;
         }
         case MapNotify:
+            printf("X11-WM-MAPNOTIFY window=0x%lx override=%d\n",
+                   (unsigned long)e.xmap.window,
+                   e.xmap.override_redirect ? 1 : 0);
+            fflush(stdout);
             /* A real WM owns the X input focus.  Xwayland's wl_keyboard
              * enter only tracks the surface; it does not call
              * SetInputFocus, so without this the key events go to the
              * root window and no X client sees them. */
-            if (!e.xmap.override_redirect) {
+            if (e.xmap.override_redirect) {
+                handle_override_redirect(e.xmap.window);
+            } else {
                 add_client(e.xmap.window);
                 focus_client(e.xmap.window);
             }
+            break;
+        case CreateNotify:
+            printf("X11-WM-CREATENOTIFY window=0x%lx override=%d\n",
+                   (unsigned long)e.xcreatewindow.window,
+                   e.xcreatewindow.override_redirect ? 1 : 0);
+            fflush(stdout);
             break;
         case UnmapNotify:
             break;

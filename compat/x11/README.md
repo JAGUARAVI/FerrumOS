@@ -16,6 +16,11 @@ contains the pinned acquisition/staging scripts and the package licenses.
 | `x11-xkb-utils_7.7+8build2_amd64.deb` | 7.7+8build2 (noble) | `69df4191e165f8b89d067f6234fcce89a4923d27d1e66dd92e6d63d6da93cdb0` |
 | `xkb-data_2.41-2ubuntu1.1_all.deb` | 2.41-2ubuntu1.1 (noble) | `e99f2a0b4c56cdf35dec489e56b6a8418826cab8ce6306ec6d0bd98e2cd0014a` |
 | `dash_0.5.12-6ubuntu5_amd64.deb` | 0.5.12-6ubuntu5 (noble) | `e97728d8deaa51300255f0572bbd68b9549e0894a184c056dc420fc4e0ba0781` |
+| `x11-utils_7.7+6build2_amd64.deb` | 7.7+6build2 (noble) | `ffcc681f98ad4bd1857456f09c5464b5bdcb95a1162582899b2d93abaf361c74` |
+| `x11-xserver-utils_7.7+10build2_amd64.deb` | 7.7+10build2 (noble) | `ed933dc434b230239073640278f6eada663e6321e831f1f487743f8bf0558356` |
+| `xinput_1.6.4-1build1_amd64.deb` | 1.6.4-1build1 (noble) | `9bdea92f6f257982a7c0c06fa0b2b40e15ab53350445bb830e7991f65a2a2512` |
+| `xterm_390-1ubuntu3_amd64.deb` | 390-1ubuntu3 (noble universe) | `3541b6956d6c4be71db7b66ec91985bd5eb128fb130e806f1c879f9d94a97c72` |
+| `mesa-utils-bin_9.0.0-2_amd64.deb` | 9.0.0-2 (noble universe) | `d64539eb18416708948d7857506946a024637e4c6147d91a28a42868e038cb00` |
 
 Source: `http://archive.ubuntu.com/ubuntu/pool/main/...` (noble-updates as of
 the gate).  `fetch.sh` verifies every SHA-256 before extraction.  The pool

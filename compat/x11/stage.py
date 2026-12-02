@@ -84,6 +84,7 @@ APP_BINARIES = [
     ("xrdb", os.path.join(PKGROOT, "usr", "bin", "xrdb")),
     # xinput / xterm / mesa-utils
     ("xinput", os.path.join(PKGROOT, "usr", "bin", "xinput")),
+    ("setxkbmap", os.path.join(PKGROOT, "usr", "bin", "setxkbmap")),
     ("xterm", os.path.join(PKGROOT, "usr", "bin", "xterm")),
     ("glxinfo", os.path.join(PKGROOT, "usr", "bin", "glxinfo.x86_64-linux-gnu")),
     ("glxgears", os.path.join(PKGROOT, "usr", "bin", "glxgears.x86_64-linux-gnu")),
@@ -103,7 +104,7 @@ APP_FIXTURES = [
     ("x11-resize", os.path.join(BUILD, "x11-resize")),
     ("x11-act", os.path.join(BUILD, "x11-act")),
     ("x11-quit", os.path.join(BUILD, "x11-quit")),
-    ("shmprobe", os.path.join(BUILD, "shmprobe")),
+    ("x11-shm", os.path.join(BUILD, "x11-shm")),
 ]
 
 # glvnd/Mesa pieces that ldd cannot discover: they are dlopen()ed by libGLX,

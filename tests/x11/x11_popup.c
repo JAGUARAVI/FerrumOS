@@ -26,7 +26,8 @@ int main(void)
     parent = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 80, 80, 240, 160,
                                  0, 0, 0x000080);
     XStoreName(dpy, parent, "ferrum-x11-popup-parent");
-    XSelectInput(dpy, parent, ExposureMask | StructureNotifyMask);
+    XSelectInput(dpy, parent, ExposureMask | StructureNotifyMask |
+                              SubstructureNotifyMask);
     WM_PROTOCOLS = XInternAtom(dpy, "WM_PROTOCOLS", False);
     WM_DELETE = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, parent, &WM_DELETE, 1);
@@ -56,6 +57,13 @@ int main(void)
     for (;;) {
         XEvent ev;
         XNextEvent(dpy, &ev);
+        if (ev.type == MapNotify && ev.xmap.window == popup) {
+            XWindowAttributes pa;
+            XGetWindowAttributes(dpy, popup, &pa);
+            printf("X11-POPUP-MAPNOTIFY viewable=%d override=%d\n",
+                   pa.map_state == IsViewable, pa.override_redirect);
+            fflush(stdout);
+        }
         if (ev.type == Expose) {
             if (ev.xexpose.window == parent) {
                 XSetForeground(dpy, gc, 0x000080);

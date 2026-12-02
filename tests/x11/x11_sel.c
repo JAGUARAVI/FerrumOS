@@ -17,6 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static Atom PRIMARY_ATOM, CLIPBOARD_ATOM;
+
 static const char *PRIMARY_TEXT = "ferrum-primary-v1";
 static const char *CLIPBOARD_TEXT = "ferrum-clipboard-v1";
 
@@ -48,6 +50,8 @@ static int owner(void)
                                    0, 0, 0);
     Atom PRIMARY = XInternAtom(d, "PRIMARY", False);
     Atom CLIPBOARD = XInternAtom(d, "CLIPBOARD", False);
+    PRIMARY_ATOM = PRIMARY;
+    CLIPBOARD_ATOM = CLIPBOARD;
     Atom TARGETS = XInternAtom(d, "TARGETS", False);
     Atom UTF8 = XInternAtom(d, "UTF8_STRING", False);
     Atom TEXT = XInternAtom(d, "TEXT", False);
@@ -66,8 +70,32 @@ static int owner(void)
     int handled = 0;
     time_t end = time(NULL) + 120;
     while (handled < 2 && time(NULL) < end) {
+        /* Drain events but also report ownership while idle, so a stolen
+         * CLIPBOARD selection is visible instead of looking like a lost
+         * request. */
+        while (!XPending(d)) {
+            fd_set rf;
+            struct timeval tv = { 1, 0 };
+            int fd = ConnectionNumber(d);
+            FD_ZERO(&rf);
+            FD_SET(fd, &rf);
+            if (select(fd + 1, &rf, NULL, NULL, &tv) == 0) {
+                printf("X11-SEL-OWNER-WAIT primary=0x%lx clipboard=0x%lx "
+                       "handled=%d\n",
+                       (unsigned long)XGetSelectionOwner(d, PRIMARY_ATOM),
+                       (unsigned long)XGetSelectionOwner(d, CLIPBOARD_ATOM),
+                       handled);
+                fflush(stdout);
+            }
+            if (time(NULL) >= end)
+                break;
+        }
+        if (time(NULL) >= end)
+            break;
         XEvent ev;
         XNextEvent(d, &ev);
+        printf("X11-SEL-EVENT type=%d handled=%d\n", ev.type, handled);
+        fflush(stdout);
         if (ev.type == SelectionRequest) {
             XSelectionRequestEvent *r = &ev.xselectionrequest;
             XSelectionEvent reply;
@@ -120,6 +148,9 @@ static int request_one(Display *d, Window w, const char *sel_name,
     Atom sel = XInternAtom(d, sel_name, False);
     Atom target = XInternAtom(d, want, False);
     Atom prop = XInternAtom(d, "FERRUM_SEL_DATA", False);
+    printf("X11-SEL-CONVERT selection=%s owner=0x%lx\n", sel_name,
+           (unsigned long)XGetSelectionOwner(d, sel));
+    fflush(stdout);
     XConvertSelection(d, sel, target, prop, w, CurrentTime);
     XFlush(d);
     if (!wait_selection_notify(d, 20)) {
@@ -152,11 +183,11 @@ static int requestor(void)
     int rc = 0;
     rc |= request_one(d, w, "PRIMARY", "UTF8_STRING");
     rc |= request_one(d, w, "CLIPBOARD", "UTF8_STRING");
-    XDestroyWindow(d, w);
-    XCloseDisplay(d);
     printf("X11-SEL-REQUEST-DONE rc=%d\n", rc);
     fflush(stdout);
-    return rc;
+    /* A timed-out convert can leave Xlib/Xwayland in a request/reply spin;
+     * a diagnostic probe must still return its result. */
+    _exit(rc);
 }
 
 int main(int argc, char **argv)

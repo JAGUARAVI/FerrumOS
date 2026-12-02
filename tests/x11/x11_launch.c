@@ -95,6 +95,26 @@ static void setup_dirs(void)
         copy_file("/disk/bin/dash", "/tmp/sh") != 0)
         fprintf(stderr, "X11-LAUNCH-COPY failed\n");
 
+    /* Real X clients (setxkbmap, xterm/XIM) look for the compile-time
+     * /usr/share/X11 tree.  The guest root is writable but the FFS2 data
+     * tree lives at /disk/share; publish the standard absolute paths. */
+    mkdir("/usr", 0755);
+    mkdir("/usr/share", 0755);
+    mkdir("/usr/share/X11", 0755);
+    unlink("/usr/share/X11/xkb");
+    unlink("/usr/share/X11/locale");
+    mkdir("/usr/share/glvnd", 0755);
+    unlink("/usr/share/glvnd/egl_vendor.d");
+    if (symlink("/disk/share/xkb", "/usr/share/X11/xkb") != 0 &&
+        errno != EEXIST)
+        fprintf(stderr, "X11-LAUNCH-SYMLINK xkb: %s\n", strerror(errno));
+    if (symlink("/disk/share/X11/locale", "/usr/share/X11/locale") != 0 &&
+        errno != EEXIST)
+        fprintf(stderr, "X11-LAUNCH-SYMLINK locale: %s\n", strerror(errno));
+    if (symlink("/disk/share/glvnd/egl_vendor.d",
+                "/usr/share/glvnd/egl_vendor.d") != 0 && errno != EEXIST)
+        fprintf(stderr, "X11-LAUNCH-SYMLINK glvnd: %s\n", strerror(errno));
+
     /* Dynamic Linux children (dash, xkbcomp) carry the usual
      * PT_INTERP=/lib64/ld-linux-x86-64.so.2.  The kernel rewrites that to
      * /disk/lib64; keep a root symlink as a belt-and-braces path for any

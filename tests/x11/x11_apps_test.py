@@ -13,7 +13,7 @@ Ubuntu X11 applications simultaneously:
     xinput, setxkbmap;
   * glxinfo/glxgears/es2_info when the host virgl probe passes, with the
     renderer identity asserted from the client output (no llvmpipe fallback
-    is accepted in FERRUM_X11_GPU=require mode).
+    is accepted in FERRUM_GPU=require mode).
 
 Focused capability proofs: XInput2 raw events, MIT-SHM attach/put, XTEST
 injection, PRIMARY/CLIPBOARD selection transfer, override-redirect popup,
@@ -23,7 +23,7 @@ WM_DELETE shutdown.
 Usage:
     python3 tests/x11/x11_apps_test.py
     python3 tests/x11/x11_apps_test.py --bios
-    FERRUM_X11_GPU=require python3 tests/x11/x11_apps_test.py
+    FERRUM_GPU=require python3 tests/x11/x11_apps_test.py
     python3 tests/x11/x11_apps_test.py --keep
 """
 
@@ -68,7 +68,7 @@ FIXTURES = [
     ("x11-resize", "x11_resize.c", ["-O2", "-lX11"]),
     ("x11-act", "x11_act.c", ["-O2", "-lX11"]),
     ("x11-quit", "x11_quit.c", ["-O2", "-lX11"]),
-    ("shmprobe", "../desktop/shmprobe.c", ["-O2", "-lX11", "-lXext"]),
+    ("x11-shm", "x11_shm.c", ["-O2", "-lX11", "-lXext"]),
 ]
 
 
@@ -289,12 +289,18 @@ def shell_cmd(s, line: str, marker: bytes, timeout: float = 120) -> str:
 
 
 def client_exit(s, name: str, timeout: float = 300) -> int:
-    needle = f"X11-CLIENT-EXIT name={name} ".encode()
-    wait_all(s, needle, timeout, f"client exit {name}")
-    text = all_text(s)
-    matches = re.findall(
-        rf"X11-CLIENT-EXIT name={re.escape(name)} pid=\d+ status=(-?\d+) "
-        rf"signaled=(\d+) sig=(\d+)", text)
+    # The serial console can split the supervisor's exit line across reads;
+    # wait for the complete status tuple instead of regexing the first
+    # partial prefix.
+    end = time.time() + timeout
+    matches = []
+    while time.time() < end:
+        matches = re.findall(
+            rf"X11-CLIENT-EXIT name={re.escape(name)} pid=\d+ "
+            rf"status=(-?\d+) signaled=(\d+) sig=(\d+)", all_text(s))
+        if matches:
+            break
+        time.sleep(0.05)
     if not matches:
         raise Fail(f"malformed client exit for {name}")
     code, signaled, sig = (int(v) for v in matches[-1])
@@ -424,25 +430,38 @@ def qmp_type(s, text: str) -> None:
 
 def start_compositor(s, gpu: bool) -> tuple[int, int]:
     if gpu:
-        line = "linux-spawn /disk/bin/wayland-native --socket /run/wayland-0 --fb"
+        # wayland-native is a native-ABI ET_EXEC: `spawn` (not linux-spawn)
+        # is the kernel shell entry for it.  --fb keeps presentation on the
+        # firmware framebuffer so QMP can capture the composed Xwayland
+        # prime buffers; the virtio-gpu-gl node is the virgl renderer only.
+        line = "spawn /disk/bin/wayland-native --socket /run/wayland-0 --fb"
     else:
         line = "linux-spawn /disk/bin/wayland --socket /run/wayland-0"
     s.send(line)
     wait_all(s, b"WAYLAND-READY", 600, "compositor ready")
-    text = all_text(s)
+    # The serial console may split one logline across reads; poll for the
+    # complete mode field instead of regexing the instant READY appears.
+    end = time.time() + 30
     m = None
-    for m in re.finditer(r"WAYLAND-READY socket=\S+ mode=(\d+)x(\d+)", text):
-        pass
+    while time.time() < end:
+        text = all_text(s)
+        m = re.search(r"WAYLAND-READY socket=\S+ mode=(\d+)x(\d+)", text)
+        if m:
+            break
+        time.sleep(0.05)
     if not m:
         raise Fail("compositor did not report a mode")
     out_w, out_h = int(m.group(1)), int(m.group(2))
     if gpu:
-        if "scanout=firmware" not in text:
+        end = time.time() + 30
+        while time.time() < end and "scanout=firmware" not in all_text(s):
+            time.sleep(0.05)
+        if "scanout=firmware" not in all_text(s):
             raise Fail("GPU compositor is not presenting through the "
                        "firmware framebuffer")
         print(f"  compositor: native --fb {out_w}x{out_h}, firmware scanout")
     else:
-        if "WAYLAND-DRM card0" not in text:
+        if "WAYLAND-DRM card0" not in all_text(s):
             raise Fail("compositor did not initialise virtio-gpu DRM")
         print(f"  compositor: Linux-ABI wl_shm {out_w}x{out_h}, DRM card0")
     return out_w, out_h
@@ -477,20 +496,22 @@ def check_xkb(s) -> None:
 
 
 def check_xi2_start(s) -> None:
-    s.send("linux-spawn /disk/bin/x11-xi2")
+    spawn_client(s, "xi2", "/disk/bin/x11-xi2", ["900", "/tmp/xi2-stop"])
     wait_all(s, b"X11-XI2-READY", 120, "XI2 ready")
     print("  XI2 raw-event client ready")
 
 
 def check_shm(s) -> None:
-    text, code = run_client(s, "shmprobe", "/disk/bin/shmprobe", [])
+    text, code = run_client(s, "x11-shm", "/disk/bin/x11-shm", [])
     if code != 0:
-        raise Fail(f"shmprobe exited {code}")
-    for marker in ("SHMPROBE-EXT 1", "SHMPROBE-ATTACH n=0 ok=1 xerror=0",
-                   "SHMPROBE-PUT n=0 xerror=0", "SHMPROBE-DONE"):
+        raise Fail(f"x11-shm exited {code}")
+    for marker in ("X11-SHM-ATTACH ok=1 xerror=0",
+                   "X11-SHM-PUT xerror=0", "X11-SHM-DETACH xerror=0",
+                   "X11-SHM-IMAGE-FREED", "X11-SHM-SHMDT",
+                   "X11-SHM-RMID", "X11-SHM-DONE"):
         if marker not in text:
             raise Fail(f"MIT-SHM probe missing {marker!r}:\n" + text[-2000:])
-    print("  PASS MIT-SHM: XShmAttach + XShmPutImage")
+    print("  PASS MIT-SHM: XShmAttach + XShmPutImage + detach/remove")
 
 
 def check_selection(s) -> None:
@@ -514,14 +535,19 @@ def check_popup(s) -> None:
     # The parent is a normal 240x160 toplevel; the override-redirect child is
     # 140x90 at +40+40.  It must not need a WM MapRequest and must paint.
     pm = wait_map(s, 240, 160, 120)
-    wait_new_map(s, before + 1, 120)
+    # The WM re-parents the O-R child to the root; Xwayland then gives it a
+    # manually redirected toplevel surface.  It is compositor-placed rather
+    # than parent-anchored, so locate its own 140x90 WAYLAND-MAP.
+    om = wait_map(s, 140, 90, 120)
+    wait_all(s, b"X11-WM-OR-REPARENT", 30, "O-R reparent")
     expect_color(s, os.path.join(s.dir, "popup.ppm"),
                  pm[2] + 5, pm[3] + 5, 20, 20, (0, 0, 128), 120,
                  "override-redirect parent background")
     expect_color(s, os.path.join(s.dir, "popup2.ppm"),
-                 pm[2] + 50, pm[3] + 50, 20, 20, (255, 255, 0), 120,
+                 om[2] + 5, om[3] + 5, 20, 20, (255, 255, 0), 120,
                  "override-redirect popup background")
-    print("  PASS override-redirect popup mapped and painted")
+    print("  PASS override-redirect popup mapped and painted "
+          f"(compositor-placed at {om[2]},{om[3]})")
 
 
 def check_real_clients(s, out_w: int, out_h: int):
@@ -704,7 +730,7 @@ def check_glx(s, out_w: int, out_h: int, require_virgl: bool) -> None:
     print(f"  glxinfo renderer: {renderer}")
     if require_virgl:
         if not renderer.lower().startswith("virgl"):
-            raise Fail("FERRUM_X11_GPU=require but GLX renderer is not virgl: "
+            raise Fail("FERRUM_GPU=require but GLX renderer is not virgl: "
                        + renderer)
         if "softpipe" in renderer.lower():
             raise Fail("unexpected softpipe GLX fallback: " + renderer)
@@ -804,6 +830,11 @@ def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
     close_all(s, ["xclock", "xcalc", "xlogo", "xeyes", "xev", "probe",
                   "popup", "glxgears"] if gpu else
               ["xclock", "xcalc", "xlogo", "xeyes", "xev", "probe", "popup"])
+    # The XI2 raw-event client owns no window; a stop file ends it cleanly.
+    s.send("run /bin/touch /tmp/xi2-stop")
+    time.sleep(1.0)
+    if client_exit(s, "xi2", 60) != 0:
+        raise Fail("XI2 raw-event client did not exit 0")
     # xev has no WM_DELETE by design; the close above is the measured path
     # for the visible apps.  Its process is killed through the X server.
     del geo
@@ -817,10 +848,15 @@ def main() -> int:
     ap.add_argument("--bios", action="store_true")
     ap.add_argument("--uefi", action="store_true")
     ap.add_argument("--no-uefi", action="store_true")
+    ap.add_argument("--image", default=None,
+                    help="debug: boot a prepared disk image (BIOS)")
     args = ap.parse_args()
     print("== FerrumOS X11 applications: packaged clients on Xwayland ==")
     try:
-        build_fixtures()
+        if args.image:
+            print(f"  using prepared image {args.image}")
+        else:
+            build_fixtures()
         from virgl_host import pick, mode_from_env
         mode = mode_from_env()
         try:
@@ -829,7 +865,8 @@ def main() -> int:
             raise Fail(str(e))
         gpu = gpu_mode == "gl"
         print(f"  host GPU: {'virgl' if gpu else '2d'} ({caps.summary()})")
-        stage_runtime(gpu)
+        if not args.image:
+            stage_runtime(gpu)
         if args.build_only:
             print("  build-only: fixtures and stage are ready")
             return 0
@@ -844,7 +881,12 @@ def main() -> int:
             work = tempfile.mkdtemp(prefix="ferrum-x11-apps-")
             s = None
             try:
-                disk = make_disk(work, uefi)
+                if args.image:
+                    if uefi:
+                        raise Fail("--image is a BIOS image")
+                    disk = args.image
+                else:
+                    disk = make_disk(work, uefi)
                 if uefi:
                     s = UefiSession(disk, gpu="gl" if gpu else "2d")
                 else:
@@ -854,6 +896,11 @@ def main() -> int:
                 run_gate(s, gpu, gpu, uefi)
             finally:
                 if s is not None:
+                    try:
+                        with open(LOG, "wb") as f:
+                            f.write(bytes(s.serial.all))
+                    except (OSError, AttributeError):
+                        pass
                     s.stop()
                 if not args.keep:
                     shutil.rmtree(work, ignore_errors=True)

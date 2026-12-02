@@ -11,10 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int limit_s = argc > 1 ? atoi(argv[1]) : 900;
+    const char *stop = argc > 2 ? argv[2] : "/tmp/xi2-stop";
     Display *d = XOpenDisplay(NULL);
     if (!d) {
         fprintf(stderr, "X11-XI2-FAIL XOpenDisplay\n");
@@ -52,10 +56,37 @@ int main(void)
         return 4;
     }
     XSync(d, False);
-    printf("X11-XI2-READY opcode=%d version=%d.%d devices=%d\n",
-           opcode, maj, min, ndev);
+    printf("X11-XI2-READY opcode=%d version=%d.%d devices=%d stop=%s\n",
+           opcode, maj, min, ndev, stop);
     fflush(stdout);
+    time_t end = time(NULL) + limit_s;
     for (;;) {
+        if (access(stop, F_OK) == 0) {
+            printf("X11-XI2-STOP pid=%d\n", (int)getpid());
+            fflush(stdout);
+            XCloseDisplay(d);
+            return 0;
+        }
+        if (time(NULL) >= end) {
+            printf("X11-XI2-TIMEOUT\n");
+            fflush(stdout);
+            return 6;
+        }
+        while (!XPending(d)) {
+            int fd = ConnectionNumber(d);
+            fd_set rf;
+            struct timeval tv = { 0, 250000 };
+            FD_ZERO(&rf);
+            FD_SET(fd, &rf);
+            select(fd + 1, &rf, NULL, NULL, &tv);
+            if (access(stop, F_OK) == 0)
+                break;
+            if (time(NULL) >= end) {
+                printf("X11-XI2-TIMEOUT\n");
+                fflush(stdout);
+                return 6;
+            }
+        }
         XEvent ev;
         XNextEvent(d, &ev);
         if (ev.type != GenericEvent || ev.xcookie.extension != opcode)
