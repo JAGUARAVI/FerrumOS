@@ -16,9 +16,8 @@ This gate proves the packaged path instead:
      ELFs.  No host compiler, host libc or host toolchain path is used at
      guest run time.
 
-The target is FFS2.  The repository is FAT32: package bytes are a flat
-read-only payload, and FFS2 metadata turns a 500 MiB sequential read into
-many random metadata reads under TCG.
+The target is FFS2 and the read-only repository is a raw FFS2 image;
+the package manager stages payloads in 4 MiB write transactions.
 
 Usage:
     python3 tests/toolchain/pkg_install_test.py [--keep] [--mem 4096]
@@ -46,6 +45,7 @@ TARGET = os.path.join(BUILD, "toolchain-pkg-target.img")
 REPO_IMG = os.path.join(BUILD, "toolchain-pkg-repo.img")
 MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+PKG_ELF = os.path.join(BUILD, "user", "pkg.elf")
 QEMU = os.path.join(ROOT, "tools", "qemu-slots", "qemu-system-x86_64")
 PROMPT = b"ferrum:/# "
 PART_START_LBA = 135168
@@ -164,24 +164,43 @@ def build_images() -> list[str]:
     # Empty target volume (2 GiB; compiler payload plus COW headroom).
     raw = TARGET + ".raw"
     mkraw(raw, 2048)
+    if not os.path.exists(PKG_ELF):
+        raise Fail(f"missing {PKG_ELF}; run make kernel")
+    # The empty image gets the freshly built native `pkg` so the gate does
+    # not depend on the version frozen into the boot initrd.
+    subprocess.run([HOSTFS, "--image", raw, "--put", PKG_ELF, "/bin/pkg"],
+                   check=True, stdout=subprocess.DEVNULL)
     partition_fs(raw, TARGET)
     os.unlink(raw)
-    # FAT32 transport for the repository.  FFS2 metadata would turn the
-    # sequential package reads into many random metadata reads under TCG.
-    if os.path.exists(REPO_IMG):
-        os.unlink(REPO_IMG)
-    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "FERRUMTC",
-                    "-C", REPO_IMG, str(1280 * 1024)], check=True,
+    # FFS2 repository.  The 4 MiB package-install staging buffer keeps a
+    # sequential package read from becoming one metadata transaction per
+    # 64 KiB; a raw FFS2 volume is then the fastest carrier the kernel has.
+    mkraw(REPO_IMG, 1024)
+    batch = []
+    batch_bytes = 0
+    batches = []
+    for name in pkgs:
+        p = os.path.join(REPO, name)
+        sz = os.path.getsize(p)
+        if batch and (batch_bytes + sz > 160 * 1024 * 1024 or
+                      len(batch) >= 64):
+            batches.append(batch)
+            batch = []
+            batch_bytes = 0
+        batch.append((p, f"/{name}"))
+        batch_bytes += sz
+    if batch:
+        batches.append(batch)
+    for i, files in enumerate(batches, 1):
+        plist = os.path.join(BUILD, f"toolchain-pkg-repo-{i}.tsv")
+        with open(plist, "w") as fh:
+            for host, guest in files:
+                fh.write(f"{host}\t{guest}\n")
+        subprocess.run([HOSTFS, "--image", REPO_IMG, "--put-list", plist],
+                       check=True)
+        os.unlink(plist)
+    subprocess.run([HOSTFS, "--image", REPO_IMG, "--check"], check=True,
                    stdout=subprocess.DEVNULL)
-    for name in pkgs:
-        subprocess.run(["mcopy", "-i", REPO_IMG, "-o",
-                        os.path.join(REPO, name), f"::/{name}"], check=True,
-                       stdout=subprocess.DEVNULL)
-    listing = subprocess.run(["mdir", "-i", REPO_IMG, "::/"],
-                             stdout=subprocess.PIPE, text=True, check=True).stdout
-    for name in pkgs:
-        if name not in listing:
-            raise Fail(f"repository image is missing {name}")
     print(f"pkg: empty target {TARGET} + repo {REPO_IMG} "
           f"({len(pkgs)} packages)", flush=True)
     return pkgs
@@ -305,11 +324,9 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
 
         shell("run /bin/mkdir -p /mnt", 120)
         mounted = False
-        for cmd in ("mount fat32 ahci2:0 /mnt ro", "mount ahci2:0 /mnt ro",
-                    "mount fat ahci2:0 /mnt ro"):
+        for cmd in ("mount ffs2 ahci2:0 /mnt ro", "mount ahci2:0 /mnt ro"):
             text = shell(cmd, 120, require_exit=False)
-            if ("fat" in text.lower() or "vfat" in text.lower()) and \
-                    "error" not in text.lower():
+            if "ferrumfs2" in text:
                 mounted = True
                 break
         if not mounted:
@@ -318,9 +335,9 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
         for i, name in enumerate(pkgs, 1):
             print(f">>> install {i}/{len(pkgs)}: {name}", flush=True)
             t0 = time.monotonic()
-            shell(f"run /bin/pkg install /mnt/{name}", max(timeout, 1800))
+            shell(f"run /disk/bin/pkg install /mnt/{name}", max(timeout, 1800))
             print(f"    {time.monotonic() - t0:.1f}s", flush=True)
-        shell("run /bin/pkg list", 120, ["ferrum-toolchain-base-01"])
+        shell("run /disk/bin/pkg list", 120, ["ferrum-toolchain-base-01"])
 
         shell("run /bin/mkdir -p /disk/tc/out", 120)
         compile_run = [

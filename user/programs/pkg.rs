@@ -855,10 +855,13 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        // FFS2 commits one COW metadata transaction per write.  256 KiB
-        // staging chunks keep a 135 MiB compiler package at ~540 commits
-        // instead of ~2,200, and stay inside the 2 MiB user stack.
-        let mut buf = [0u8; 256 * 1024];
+        // FFS2 commits one COW metadata transaction per write.  A 4 MiB
+        // staging chunk keeps the 124 MiB base package at ~31 commits
+        // instead of ~2,000; the buffer lives in .bss because the user stack
+        // is 2 MiB.
+        static mut PAYLOAD_BUF: [u8; 4 * 1024 * 1024] =
+            [0u8; 4 * 1024 * 1024];
+        let buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(PAYLOAD_BUF) };
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {
