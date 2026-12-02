@@ -12,3 +12,4 @@ X-Ferrum-Parent-Socket=/run/wayland-0
 X-Ferrum-Runtime-Dir=/run/gnome
 X-Ferrum-Session-Bus=/disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
 X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
+X-Ferrum-Usr-Links=/usr/lib:/disk/usr/lib;/usr/bin:/disk/usr/bin;/usr/libexec:/disk/usr/libexec;/usr/share/gnome-shell:/disk/usr/share/gnome-shell;/usr/share/glib-2.0:/disk/usr/share/glib-2.0;/usr/share/icons:/disk/usr/share/icons;/usr/share/X11:/disk/usr/share/X11;/usr/share/mime:/disk/usr/share/mime;/usr/share/fonts:/disk/usr/share/fonts;/usr/share/xml:/disk/usr/share/xml;/usr/share/fontconfig:/disk/usr/share/fontconfig;/usr/share/locale:/disk/usr/share/locale;/usr/share/dbus-1/interfaces:/disk/usr/share/dbus-1/interfaces;/usr/share/wayland-sessions:/disk/usr/share/wayland-sessions;/usr/share/xsessions:/disk/usr/share/xsessions;/usr/share/backgrounds:/disk/usr/share/backgrounds
