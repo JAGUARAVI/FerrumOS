@@ -832,11 +832,16 @@ recomputes its block checksum), then `pkg check` exits 5 with
 5.  An unchanged file still passes.  This distinguishes the package CRC from
 the FFS2 block checksum.
 
-Gates run on the same kernel: `tests/fs/ffs2_rw_test.py` 18 PASS,
-`tests/fs/ffs2_mount_test.py` PASS (ATA/AHCI/NVMe, 8 MiB read), and
-`tests/fs/ffs2_snapshot_test.py` 53 PASS.  `PKG_MATRIX=ffs2:bios
+Gates run on the same kernel (the five `make test-ffs2` scripts):
+`tests/fs/ffs2_mount_test.py` PASS (ATA/AHCI/NVMe, 8 MiB read),
+`tests/fs/ffs2_rw_test.py` 18 PASS, `tests/fs/ffs2_xattr_test.py` 9 PASS,
+`tests/fs/ffs2_snapshot_test.py` 53 PASS and
+`tests/fs/ffs2_fragmented_test.py` PASS.  `PKG_MATRIX=ffs2:bios
 tests/pkg/pkg_test.py` PASS includes the check/verify corruption case;
-`tests/pkg/pkg_host_test.py` is 111 checks, 0 failures.
+`tests/pkg/pkg_host_test.py` is 111 checks, 0 failures.  The full `make
+test-ffs2` target itself was not invoked because this recovery worktree has
+no full userland image; each of its five scripts was run directly against the
+same `build/ferrum-bios.img`.
 
 Remaining limits: the audit is linear in installed bytes but QEMU TCG still
 takes about 15.5 minutes for 1.18 GB (1.27 MB/s) because each 4 KiB data block
