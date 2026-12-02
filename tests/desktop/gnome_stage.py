@@ -201,79 +201,44 @@ def patch_shell_literal(src: str, dst: str, label: str,
     return n
 
 
-SHELL_GRESOURCE_SECTION = ".gresource.shell_js_resources"
-SHELL_BACKGROUND_JS = "/org/gnome/shell/ui/background.js"
 SHELL_BACKGROUND_OLD = b"""        } catch (e) {
             this._setLoaded();
             return;
         }"""
+# Same byte length as SHELL_BACKGROUND_OLD: the JS resource is stored
+# uncompressed inside .gresource.shell_js_resources, and an in-place patch
+# preserves every other entry (recompiling the gresource moved a resource
+# boundary and made ibusCandidatePopup.js disappear at runtime).
 SHELL_BACKGROUND_NEW = b"""        } catch (e) {
-            // FerrumOS: the GIO content-type query can fail; load the image.
-            this._loadImage(file);
-            return;
+            this._loadImage(file);         return;
         }"""
 
 
 def patch_shell_background_resource(src: str, dst: str) -> None:
-    """Rewrite the JS gresource so a failed content-type query still paints.
+    """Make Background._loadFile() paint when the content-type query fails.
 
-    Extracts every /org/gnome/shell/*.js entry from libshell-14.so, changes
-    Background._loadFile()'s error path from `_setLoaded()` to
-    `_loadImage(file)`, recompiles the resource and replaces the ELF section.
-    The shell then uses GdkPixbuf/MetaBackground directly even when
-    Gio.File.query_info() is unsupported, instead of leaving primary-color.
+    GNOME Shell awaits Gio.File.query_info() and treats any error as "no
+    picture", leaving the desktop on primary-color.  On FerrumOS that query
+    currently returns G_IO_ERROR_INVALID_ARGUMENT even though open/read and
+    GdkPixbuf decode succeed, so the error path loads the file as an image.
+    The replacement is byte-length identical; no gresource is recompiled and
+    no other shell resource moves.
     """
-    work = tempfile.mkdtemp(prefix="gnome-shell-js-", dir=BUILD)
-    try:
-        listing = run(["gresource", "list", src])
-        if listing.returncode != 0:
-            raise Fail("gresource list failed: " + listing.stderr[-2000:])
-        resources = [p for p in listing.stdout.splitlines() if p]
-        if SHELL_BACKGROUND_JS not in resources:
-            raise Fail(f"{src} has no {SHELL_BACKGROUND_JS}")
-        for res in resources:
-            out = os.path.join(work, "tree" + res)
-            os.makedirs(os.path.dirname(out), exist_ok=True)
-            r = subprocess.run(["gresource", "extract", src, res],
-                               capture_output=True)
-            if r.returncode != 0:
-                raise Fail(f"gresource extract {res}: "
-                           + r.stderr.decode("utf-8", "replace")[-1000:])
-            with open(out, "wb") as f:
-                f.write(r.stdout)
-        bg = os.path.join(work, "tree" + SHELL_BACKGROUND_JS)
-        data = open(bg, "rb").read()
-        if data.count(SHELL_BACKGROUND_OLD) != 1:
-            raise Fail("libshell background.js error path changed; update "
-                       f"the patch (found {data.count(SHELL_BACKGROUND_OLD)})")
-        with open(bg, "wb") as f:
-            f.write(data.replace(SHELL_BACKGROUND_OLD, SHELL_BACKGROUND_NEW))
-        xml = os.path.join(work, "shell.xml")
-        with open(xml, "w", encoding="utf-8") as f:
-            f.write("<gresources><gresource>\n")
-            for res in resources:
-                alias = res.lstrip("/")
-                f.write(f'<file alias="{alias}">tree{res}</file>\n')
-            f.write("</gresource></gresources>\n")
-        gres = os.path.join(work, "shell.gresource")
-        r = run(["glib-compile-resources", "--target", gres, xml], cwd=work)
-        if r.returncode != 0:
-            raise Fail("glib-compile-resources failed: " + r.stderr[-2000:])
-        r = run(["objcopy",
-                 f"--update-section={SHELL_GRESOURCE_SECTION}={gres}",
-                 src, dst])
-        if r.returncode != 0:
-            raise Fail("objcopy gresource update failed: " + r.stderr[-2000:])
-        os.chmod(dst, 0o755)
-        check = subprocess.run(
-            ["gresource", "extract", dst, SHELL_BACKGROUND_JS],
-            capture_output=True)
-        if check.returncode != 0 or SHELL_BACKGROUND_NEW not in check.stdout:
-            raise Fail("patched libshell does not expose the background "
-                       "fallback")
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
+    data = bytearray(open(src, "rb").read())
+    n = data.count(SHELL_BACKGROUND_OLD)
+    if n != 1:
+        raise Fail("libshell background.js error path changed; update the "
+                   f"byte patch (found {n} matches)")
+    off = data.find(SHELL_BACKGROUND_OLD)
+    data[off:off + len(SHELL_BACKGROUND_OLD)] = SHELL_BACKGROUND_NEW
+    if len(SHELL_BACKGROUND_NEW) != len(SHELL_BACKGROUND_OLD):
+        raise Fail("libshell background byte patch changed length")
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o755)
+    check = open(dst, "rb").read()
+    if SHELL_BACKGROUND_OLD in check or SHELL_BACKGROUND_NEW not in check:
+        raise Fail("patched libshell does not carry the background fallback")
 
 # ---------------------------------------------------------------------------
 # DT_NEEDED closure verification
@@ -933,11 +898,12 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     need_patch = (not os.path.exists(patched_shell)
                   or os.path.getmtime(patched_shell) < os.path.getmtime(shell_src))
     if not need_patch:
-        check = subprocess.run(
-            ["gresource", "extract", patched_shell, SHELL_BACKGROUND_JS],
-            capture_output=True)
-        need_patch = (check.returncode != 0
-                      or SHELL_BACKGROUND_NEW not in check.stdout)
+        try:
+            cached = open(patched_shell, "rb").read()
+        except OSError:
+            cached = b""
+        need_patch = (SHELL_BACKGROUND_OLD in cached
+                      or SHELL_BACKGROUND_NEW not in cached)
     if need_patch:
         patch_shell_background_resource(shell_src, patched_shell)
     files[shell_guest] = (patched_shell, 0o755)
