@@ -776,6 +776,7 @@ The kernel enforces the following boundaries:
 | Interrupt-safe locking | Implemented | `IrqSpinLock` (data-less) and `IrqLock<T>` (owns its data) both disable interrupts while held and restore `RFLAGS.IF` in the guard's `Drop`; the scheduler lock follows the same rule |
 | DAC and capabilities | Bounded | uid/gid families, 16 supplementary groups, umask, mode bits, sticky directories, FFS2 POSIX ACLs; Linux ABI models five capability sets (`capget`/`capset`, ambient) but there are no file capabilities or user namespaces and classic DAC checks still use `euid == 0`; no LSM labels, filesystem quotas or login/PAM |
 | Seccomp | Bounded | strict and classic-BPF filter modes, TSYNC install path; `SECCOMP_RET_USER_NOTIF` returns `ENOSYS` |
+| BPF | Bounded | array/hash maps, acyclic-CFG verifier, `SOCKET_FILTER` interpreter, `PROG_TEST_RUN`, UDP `SO_ATTACH_BPF`; no JIT/BTF/map-in-map/per-CPU/tracing/cgroup attach |
 | W^X for native user images | Implemented | `user.ld` R+X/R+W segments, `validate.sh` rejects W+X |
 | SMP isolation | Bounded | ring-3 and the shell are BSP-pinned; kernel threads may run on APs |
 | ASLR / stack canaries | Bounded (Linux) / none (native) | Linux ASLR M1 randomizes stack/mmap/PIE/ld.so; static ET_EXEC and native images fixed; no canaries/KASLR |
@@ -810,6 +811,12 @@ Important honest limits:
   chains and `TSYNC` exist; user notification (`SECCOMP_RET_USER_NOTIF` is
   `ENOSYS`), an audit log, ptrace tracing and speculative-store filtering are
   absent.
+* **eBPF is a bounded subset**: `bpf(2)` has array/hash maps and one
+  interpreted program type (`SOCKET_FILTER`) with verifier-checked pointer,
+  stack, map-value and helper use, plus a UDP attach path.  There is no JIT,
+  BTF, map-in-map, per-CPU map, tracing/cgroup/XDP program or tail-call
+  support, and the verifier rejects loops instead of doing bounded-loop
+  analysis.
 * **No rate limiting** on syscalls or console output.
 * **Driver/VFS state is not audited for concurrent ring-3 execution on APs**:
   ring-3, the shell and Linux tasks run on the BSP; only kernel threads use

@@ -323,7 +323,8 @@ passing with refcounts, and `poll`/`epoll` integration.
 | 161/165/166/155 | chroot/mount/umount2/pivot_root | no | ENOSYS/EPERM; no mount namespace |
 | 272/308 | unshare/setns | no | ENOSYS/EPERM initially; Firefox sandbox probes |
 | 317 | seccomp | no | ENOSYS initially; Firefox sandbox needs it for full operation |
-| 321/298/101 | bpf/perf_event_open/ptrace | no | ENOSYS |
+| 321 | bpf | bounded | ARRAY/HASH maps, SOCKET_FILTER verifier+interpreter, PROG_TEST_RUN, UDP SO_ATTACH_BPF |
+| 298/101 | perf_event_open/ptrace | no | ENOSYS |
 | 425–427 | io_uring_* | no | ENOSYS; Firefox does not require it |
 | 434/438/424 | pidfd_open/pidfd_getfd/pidfd_send_signal | no | optional; ENOSYS fallback |
 

@@ -1021,6 +1021,49 @@ Evidence: `kernel/src/linux.rs` (`seccomp_deliver_trap`, `build_sig_frame`, `sys
 `tests/linux/seccomp_sigsys_probe.c` (`SECCOMP-SIGSYS-*`), `tests/linux/sigmask_probe.c`
 (`SIGMASK-*`), `tests/linux/abi_test.py`.
 
+### 9.1 eBPF maps and socket-filter programs
+
+`bpf(2)` is a bounded eBPF subsystem (`kernel/src/bpf.rs`), not a claim of Linux BPF parity.
+`BPF_MAP_CREATE` supports `BPF_MAP_TYPE_ARRAY` and `BPF_MAP_TYPE_HASH`; every other map type,
+map-in-map and BTF metadata is `EINVAL`. Map fds are ordinary refcounted file descriptions:
+`dup`, `fork`/`CLONE_FILES`, `CLOEXEC` and close follow the generic fd table. An fd, a loaded
+program and a socket attachment each hold one map reference, so closing the fd cannot pull a map
+out from under a running program. `BPF_MAP_UPDATE_ELEM` implements `BPF_ANY`/`NOEXIST`/`EXIST`
+(`EEXIST`/`ENOENT`/`E2BIG` as on Linux), array delete is `EINVAL`, `BPF_MAP_GET_NEXT_KEY` accepts a
+NULL start key, and `BPF_MAP_FREEZE` makes later syscall updates `EPERM` and makes the verifier reject
+a new program that writes the map; a program loaded before the freeze can still write a map value it
+already holds (there is no BPF spin-lock/RW synchronization). Limits: 64 live maps, 256 KiB storage
+per map, 4 MiB total, key <=64 bytes, value <=4096 bytes, 65536 entries.
+
+`BPF_PROG_LOAD` accepts `BPF_PROG_TYPE_SOCKET_FILTER` only (other types are `EINVAL`). Programs are
+limited to 4096 instructions and 8 distinct maps. The verifier is an acyclic-CFG dataflow pass:
+register types are scalar/constant/context/map pointer/stack pointer/map-value pointer, forward
+jumps only (backward jumps are rejected rather than analyzed as bounded loops), stack accesses are
+bounded to the 512-byte frame, stack bytes must be written before they are read, map-value accesses
+are bounded by the map's `value_size`, pointer arithmetic is restricted to constant add/sub, R10 is
+read-only, and `BPF_EXIT` requires a scalar R0. Helper calls are checked against an allowlist
+(`map_lookup_elem`, `map_update_elem`, `map_delete_elem`, `ktime_get_ns`, `get_prandom_u32`,
+`get_smp_processor_id`, `get_current_pid_tgid`, `get_current_uid_gid`, `skb_load_bytes`); unknown
+helpers are `EINVAL`, verifier type/bounds failures are `EACCES`, malformed instructions are
+`EINVAL`, and `log_buf` receives a truncated best-effort log.
+
+There is an interpreter and no JIT. `BPF_PROG_TEST_RUN`/`BPF_PROG_RUN` runs a socket filter over
+`data_in` (the packet view starts at the UDP header), honors `repeat` (1..1000), returns `retval`,
+`duration`, `data_out` and `ctx_out`, and updates `run_cnt`/`run_time_ns` in `bpf_prog_info`.
+`BPF_OBJ_GET_INFO_BY_FD` reports real map/program type, id, sizes, name, tag (a checksum, not the
+SHA-1 Linux uses), translated instruction length, map ids and translated instructions.
+
+The real attach path is `SO_ATTACH_BPF` on an AF_INET/AF_INET6 UDP socket. The filter runs when a
+matching datagram is enqueued; a return of 0 drops it, a return smaller than the UDP header-plus-
+payload length truncates it to that many bytes, and a larger value accepts it unchanged. This is
+the same verdict shape as a Linux socket filter at the transport layer. TCP attach, cgroup/trace/
+XDP attachment, `SO_ATTACH_FILTER` (classic-BPF attach on sockets), map-in-map, per-CPU maps, BTF,
+tail calls, spin locks, user-ring buffers and `BPF_LINK_CREATE` are not implemented and return the
+Linux unsupported/`EINVAL` error instead of faking success.  There is no
+`CAP_BPF`/`CAP_SYS_ADMIN` gate on `bpf(2)`: any task that can issue the syscall can create maps and
+load this program type.  Evidence: `tests/linux/bpf_probe.c` (`BPF-*` markers), `make test-bpf`
+(BIOS + UEFI).
+
 ## 10. Time, timers and administrative calls
 
 Wall time comes from the CMOS RTC, cached at first use and advanced by the 1 ms PIT;

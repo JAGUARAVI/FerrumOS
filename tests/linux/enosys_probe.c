@@ -27,9 +27,9 @@
  *       - CONFIG_UPROBES=n model: numbers 335/336 are unassigned in the
  *         6.1-era table this kernel reports; with uprobes enabled Linux only
  *         accepts them from a kernel-installed trampoline.
- *   perf_event_open/bpf/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
+ *   perf_event_open/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
  *       - calls with a live arm that classifies the absent facility
- *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n, no PKU,
+ *         (CONFIG_PERF_EVENTS=n, CONFIG_USERFAULTFD=n, no PKU,
  *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
  *
  * Live calls that used to be in this probe are covered elsewhere:
@@ -38,6 +38,9 @@
  *   kexec_load/file_load - tests/linux/kexec_probe.c (real handover)
  *   mseal                - syscall_next_probe.c (real per-VMA seal)
  *   map_shadow_stack     - EOPNOTSUPP on a CPU without CET user shadow stacks.
+ *   bpf                  - now live: bounded array/hash maps, socket-filter
+ *                          programs, verifier, test-run and SO_ATTACH_BPF are
+ *                          covered by tests/linux/bpf_probe.c (make test-bpf).
  *   fsopen/fsconfig/fsmount - syscall_next_probe.c (bounded fs_context).
  *
  * The point is that the kernel must not return EINVAL or silently succeed for
@@ -77,7 +80,6 @@
 #define SYS_finit_module 313
 #define SYS_uretprobe 335
 #define SYS_perf_event_open 298
-#define SYS_bpf 321
 #define SYS_userfaultfd 323
 #define SYS_pkey_mprotect 329
 #define SYS_pkey_alloc 330
@@ -142,7 +144,6 @@ int main(void) {
        not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would
        miss them; assert the same answer directly. */
     expect_enosys("perf_event_open", SYS_perf_event_open, 0, 0, 0, 0, 0, 0);
-    expect_enosys("bpf", SYS_bpf, 0, 0, 0, 0, 0, 0);
     expect_enosys("userfaultfd", SYS_userfaultfd, 0, 0, 0, 0, 0, 0);
     expect_enosys("pkey_mprotect", SYS_pkey_mprotect, 0, 0, 0, 0, 0, 0);
     expect_enosys("pkey_alloc", SYS_pkey_alloc, 0, 0, 0, 0, 0, 0);

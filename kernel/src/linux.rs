@@ -381,7 +381,7 @@ unsafe fn fd_table_peek() -> *mut fdtable::FdTable {
 /// Install a freshly created IPC object as a new descriptor.  The caller
 /// transfers ownership of one object reference; it is consumed on both
 /// success and failure (a failed allocation releases the object).
-unsafe fn install_kind(
+pub(crate) unsafe fn install_kind(
     kind: u8,
     id: u16,
     node: u32,
@@ -13409,6 +13409,8 @@ const SO_RCVLOWAT: u64 = 18;
 const SO_SNDLOWAT: u64 = 19;
 const SO_RCVTIMEO: u64 = 20;
 const SO_SNDTIMEO: u64 = 21;
+const SO_ATTACH_BPF: u64 = 50;
+const SO_DETACH_BPF: u64 = 27;
 const SO_ACCEPTCONN: u64 = 30;
 const SO_DOMAIN: u64 = 39;
 const IPPROTO_IP: u64 = 0;
@@ -15191,6 +15193,38 @@ fn sys_setsockopt(r: &LinuxRegs) -> i64 {
             let optname = r.rdx;
             let optlen = r.r8 as usize;
             let pml4 = (*sched::current()).pml4;
+            if level == SOL_SOCKET && (optname == SO_ATTACH_BPF || optname == SO_DETACH_BPF) {
+                let ret = if optname == SO_DETACH_BPF {
+                    crate::bpf::socket_detach(id);
+                    0
+                } else if optlen < 4 || r.r10 == 0 {
+                    EINVAL as i64
+                } else {
+                    let mut b = [0u8; 4];
+                    if copy_from_user(pml4, r.r10, &mut b).is_err() {
+                        EFAULT as i64
+                    } else {
+                        let prog_fd = i32::from_le_bytes(b);
+                        let popen = fd_open(prog_fd);
+                        if popen.is_null() {
+                            EBADF as i64
+                        } else {
+                            let is_prog = (*popen).kind == crate::bpf::FD_BPF_PROG;
+                            let pslot = (*popen).pipe;
+                            fdtable::open_put(popen);
+                            if !is_prog {
+                                EINVAL as i64
+                            } else if crate::net::socket_proto(id) != Some(crate::net::SOCK_UDP) {
+                                EOPNOTSUPP as i64
+                            } else {
+                                crate::bpf::socket_attach_prog(pslot, id)
+                            }
+                        }
+                    }
+                };
+                fdtable::open_put(open);
+                return ret;
+            }
             let ret = if level == SOL_SOCKET {
                 match optname {
                     SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE => {
@@ -20668,11 +20702,12 @@ fn sys_perf_event_open(_r: &LinuxRegs) -> i64 {
     ENOSYS as i64
 }
 
-/// `bpf(2)`: no BPF verifier, interpreter or map implementation exists, so
-/// every command reports the syscall as unavailable instead of pretending a
-/// map was created.
-fn sys_bpf(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `bpf(2)`: bounded eBPF maps and socket-filter programs.  The implementation
+/// lives in `kernel/src/bpf.rs`; unsupported commands, map types, program
+/// types, helpers and attach targets return the corresponding Linux errno.
+fn sys_bpf(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe { crate::bpf::sys_bpf(pml4, r.rdi as u32, r.rsi, r.rdx as u32) }
 }
 
 /// `userfaultfd(2)`: no userfaultfd object, fault queue or handler thread.

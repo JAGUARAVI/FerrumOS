@@ -109,7 +109,7 @@ pub const FD_SOCKET: u8 = 4;
 // keeps the static Socket table (64 x (96 KiB RX + 24 KiB TX) ~= 7.5 MiB)
 // inside the 64 MiB kernel image bound and leaves room for a server plus
 // client sockets.
-const MAX_SOCKETS: usize = 1024;
+pub(crate) const MAX_SOCKETS: usize = 1024;
 /// Bound for fixed-size *snapshot* arrays (`sockstat` in the shell, self-tests).
 ///
 /// This is deliberately NOT `MAX_SOCKETS`: the shell builds this array on a
@@ -5954,10 +5954,18 @@ fn handle_udp_csum(n: &mut NetState, src: u32, dst: u32, data: &[u8], csum: RxCs
             (s.remote_port, s.remote_ip)
         };
         if remote_port == 0 || (remote_port == sport && remote_ip == src) {
+            let keep = match crate::bpf::socket_filter_run(i as u16, &data[..len]) {
+                None => len,
+                Some(0) => return,
+                Some(v) => (v as usize).min(len),
+            };
+            if keep < 8 {
+                return;
+            }
             let s = &mut n.sockets[i];
             s.last_src_ip = src;
             s.last_src_port = sport;
-            push_rx(s, payload);
+            push_rx(s, &data[8..keep]);
         }
     }
 }
@@ -5979,17 +5987,24 @@ fn handle_udp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
         n.ipv6_drops += 1;
         return;
     }
-    let payload = &data[8..len];
     if let Some(i) = find_udp6(n, dport, dst) {
         let (remote_port, remote_ip6) = {
             let s = &n.sockets[i];
             (s.remote_port, s.remote_ip6)
         };
         if remote_port == 0 || (remote_port == sport && remote_ip6 == *src) {
+            let keep = match crate::bpf::socket_filter_run(i as u16, &data[..len]) {
+                None => len,
+                Some(0) => return,
+                Some(v) => (v as usize).min(len),
+            };
+            if keep < 8 {
+                return;
+            }
             let s = &mut n.sockets[i];
             s.last_src_ip6 = *src;
             s.last_src_port = sport;
-            push_rx(s, payload);
+            push_rx(s, &data[8..keep]);
         }
     }
 }
@@ -7882,6 +7897,10 @@ pub fn socket_close(id: u16) {
     if (id as usize) >= MAX_SOCKETS {
         return;
     }
+    // Detach any socket filter before the slot can be recycled.  The BPF
+    // program may outlive its descriptor (the attachment holds its own
+    // reference), but it must not keep filtering a new occupant of this slot.
+    crate::bpf::socket_detach(id);
     with_net(|n| {
         let idx = id as usize;
         let (used, proto, state) = {

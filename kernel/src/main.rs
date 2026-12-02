@@ -26,6 +26,7 @@ mod audit;
 mod authority;
 mod bench;
 mod block;
+mod bpf;
 mod bootinfo;
 mod console;
 mod cpu;

@@ -360,6 +360,8 @@ pub unsafe fn release_kind(kind: u8, id: u16) {
         crate::linux::FD_EVENTFD => crate::linux::eventfd_release(id),
         crate::linux::FD_TIMERFD => crate::linux::timerfd_release(id),
         crate::linux::FD_EPOLL => crate::linux::epoll_release(id),
+        crate::bpf::FD_BPF_MAP => crate::bpf::release_map_slot(id),
+        crate::bpf::FD_BPF_PROG => crate::bpf::release_prog_slot(id),
         crate::mountapi::FD_MOUNT => crate::mountapi::release(id),
         crate::fscontext::FD_FSCONTEXT => crate::fscontext::release(id),
         pipe::FD_DMABUF => {

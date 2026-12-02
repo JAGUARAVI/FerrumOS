@@ -279,6 +279,25 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
 - Filters are inherited across `fork`/`clone` and preserved across `exec`; the
   verifier and action dispatch are in `kernel/src/linux.rs`.
 
+## eBPF (bounded)
+
+- `bpf(2)` implements array/hash maps and the `SOCKET_FILTER` program type
+  with an interpreter, not a JIT.  The verifier rejects backward jumps, checks
+  register types, 512-byte stack initialization/bounds, map-value bounds,
+  pointer arithmetic and a fixed helper allowlist before a program can run.
+- A program is limited to 4096 instructions and 8 maps; maps are limited to
+  256 KiB each and 4 MiB total.  Programs run with interrupts disabled on the
+  network receive path, so the acyclic-CFG rule is also what keeps that path
+  bounded.
+- The only attach path is `SO_ATTACH_BPF` on an AF_INET/AF_INET6 UDP socket.
+  There is no cgroup, tracing, XDP or seccomp eBPF attachment, no BTF, no
+  map-in-map/per-CPU map and no tail call.  Map freeze covers syscall
+  updates and new program loads, not a program that already holds a value
+  pointer; there is no BPF spin lock.  There is also no `CAP_BPF`/`CAP_SYS_ADMIN`
+  check on `bpf(2)`: any task that can call it can create maps and load this
+  program type.  The subsystem is not a sandbox boundary against root: it is a
+  bounded packet-filter and map facility.
+
 Evidence: `tests/linux/seccomp_probe.c`, `make test-linux`;
 `kernel/src/linux.rs` (`seccomp_verify`, `seccomp_run`, `seccomp_install`).
 
