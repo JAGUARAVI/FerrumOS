@@ -30,7 +30,7 @@
  *   perf_event_open/bpf/userfaultfd
  *       - calls with a live arm that classifies the absent facility
  *         (CONFIG_PERF_EVENTS=n, no BPF, CONFIG_USERFAULTFD=n).
- *   pkey_*/landlock_*/memfd_secret/lsm_*
+ *   pkey, landlock, memfd_secret and lsm syscalls
  *       - live facilities now; tests/linux/facility_probe.c covers them.
  *
  * Live calls that used to be in this probe are covered elsewhere:
