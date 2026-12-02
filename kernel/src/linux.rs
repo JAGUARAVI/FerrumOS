@@ -21191,9 +21191,6 @@ fn sys_landlock_add_rule(r: &LinuxRegs) -> i64 {
     if r.r10 != 0 {
         return EINVAL as i64;
     }
-    if r.rsi != crate::landlock::RULE_PATH_BENEATH as u64 {
-        return EINVAL as i64;
-    }
     let open = unsafe { fd_open(r.rdi as i32) };
     if open.is_null() {
         return EBADF as i64;
@@ -21206,6 +21203,11 @@ fn sys_landlock_add_rule(r: &LinuxRegs) -> i64 {
     if crate::landlock::handled(id).is_none() {
         unsafe { fdtable::open_put(open) };
         return EBADF as i64;
+    }
+    // Linux validates the ruleset descriptor before the rule type.
+    if r.rsi != crate::landlock::RULE_PATH_BENEATH as u64 {
+        unsafe { fdtable::open_put(open) };
+        return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [0u8; crate::landlock::ADD_RULE_ATTR_SIZE];

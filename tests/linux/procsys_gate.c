@@ -1451,9 +1451,12 @@ static int check_block_queue(void) {
     free(ds);
     if (!found)
         return fail("blockqueue: %s missing from diskstats", name);
-    if (s[0] != dr || s[2] != dsec || s[5] != dw || s[6] != dwsec)
+    /* Same 11-field order on both sides: writes are index 4, write merges
+     * index 5 and sectors written index 6. */
+    if (s[0] != dr || s[2] != dsec || s[4] != dw || s[5] != dwmerge
+        || s[6] != dwsec)
         return fail("blockqueue: sysfs stat != diskstats (%llu/%llu %llu/%llu %llu/%llu %llu/%llu)",
-                    s[0], dr, s[2], dsec, s[5], dw, s[6], dwsec);
+                    s[0], dr, s[2], dsec, s[4], dw, s[6], dwsec);
 
     /* Attributes with no truthful backing must be absent, not zero. */
     snprintf(path, sizeof(path), "/sys/block/%s/queue/rotational", name);
