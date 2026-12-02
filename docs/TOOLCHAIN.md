@@ -18,6 +18,15 @@ host's libc, crt, dynamic loader or `std` is linked into the output.
 
 ## Status
 
+> **Branch status (`toolchain-guest`).** The `.fpkg` closure for Rust,
+> CPython, Node and the native SDK plus the `make test-toolchain-guest` gate
+> are implemented and package construction was exercised on this branch, but
+> the full BIOS + UEFI package-install run did not complete in the authoring
+> worktree.  No PASS is claimed for `make test-toolchain-guest` yet; the
+> measured guest results in this document remain the main-branch staged-volume
+> results.  The package table and command descriptions below are code facts,
+> not evidence that the new gate is green.
+
 | Capability | State | Evidence |
 |---|---|---|
 | ISO C11 + POSIX.1-2008 (musl 1.2.5) | **full library, ported** | `MUSL-FULL OK`, POSIX I/O probe, guest transcript in `make test-sdk-cc` logs |
