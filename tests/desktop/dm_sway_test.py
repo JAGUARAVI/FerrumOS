@@ -474,10 +474,10 @@ def wallpaper_at(s, px, sw: int, sh: int):
     """
     rect = sway_output_rect(s)
     if rect is not None:
-        x, y, w, h = rect
-        for gx, gy in ((x + 4, y + 4), (x + w - 5, y + 4),
-                       (x + 4, y + h - 5), (x + w // 2, y + 4),
-                       (x + 4, y + h // 2)):
+        rx, ry, rw, rh = rect
+        for gx, gy in ((rx + 4, ry + 4), (rx + rw - 5, ry + 4),
+                       (rx + 4, ry + rh - 5), (rx + rw // 2, ry + 4),
+                       (rx + 4, ry + rh // 2)):
             if 0 <= gx < sw and 0 <= gy < sh:
                 r, g, b = w.pixel(px, sw, gx, gy)
                 if is_wallpaper(r, g, b):
