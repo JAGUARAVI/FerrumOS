@@ -483,6 +483,7 @@ def analyse(px, sw: int, sh: int, wx: int, wy: int, ww: int, wh: int) -> dict:
         "label_bright": label,
         "wallpaper": below_bright,
         "wallpaper_red": below_red,
+        "wallpaper_fraction": round(below_red / max(1, below_sampled), 4),
         "wallpaper_band": band,
         "below_sampled": below_sampled,
         "palette": [[list(c), n] for c, n in palette.most_common(8)],
@@ -626,6 +627,42 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             want = f"ferrum-gnome 46.2 files={expected} deps=3".encode()
             expect(r, want, "installed package database after install")
             log(f"  PASS pkg list records {expected} GNOME files")
+
+            # The four installs push thousands of dentries through the small
+            # VFS node cache; an immediate `session list` in the same boot can
+            # scan the descriptor directory before the new subtree is
+            # visible (observed count=0 with dirs=4).  Reboot the guest and
+            # verify the installed tree again from a fresh mount, exactly as
+            # the DM will see it.
+            log("== reboot the installed guest before the session checks")
+            cmd(s, "sync", 300)
+            s.serial.send("shutdown")
+            time.sleep(1)
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if s.proc and s.proc.poll() is not None:
+                    break
+                time.sleep(0.25)
+            if not s.proc or s.proc.poll() is None:
+                raise Fail("QEMU did not exit for the post-install reboot")
+            keep_was = s.keep
+            s.keep = True
+            s.stop()
+            s.keep = keep_was
+            for sock in (s.serial_path, s.monitor_path, s.qmp_path):
+                try:
+                    os.unlink(sock)
+                except FileNotFoundError:
+                    pass
+            s.start()
+            boot = prompt(s, 900)
+            if b"FerrumOS" not in boot:
+                raise Fail("kernel did not boot after the post-install "
+                           "reboot:\n" + boot.decode("utf-8", "replace")[-4000:])
+            r = cmd(s, "run /disk/bin/pkg list", 300)
+            expect(r, f"ferrum-gnome 46.2 files={expected} deps=3".encode(),
+                   "installed package database after reboot")
+            log("  PASS post-install reboot restores the package database")
         log("== session descriptor + parser")
         r = cmd(s, "run /disk/bin/session list --all --verbose", 600)
         text = r.decode("utf-8", "replace")
@@ -740,9 +777,14 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 f"bright={metrics['wallpaper']} "
                 f"red={metrics['wallpaper_red']} "
                 f"band={metrics['wallpaper_band']}")
+            # The overview's workspace preview also contains the wallpaper,
+            # but only in a small rounded rectangle.  A real desktop frame is
+            # red-dominant across the stage; require most of the sampled area
+            # so the overview cannot satisfy the assertion.
             if (metrics["bar_dark"] >= 1000 and
                     metrics["label_bright"] >= 40 and
-                    metrics["wallpaper_red"] >= 1000):
+                    metrics["wallpaper_red"] >= 1000 and
+                    metrics["wallpaper_fraction"] >= 0.60):
                 break
             if attempt == 6:
                 # GNOME starts in the overview when there is no window to
@@ -756,7 +798,10 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 s.qmp.button(True)
                 s.qmp.button(False)
                 time.sleep(1)
-                s.qmp.key("esc")
+                # The overview search entry can consume the first Escape.
+                for _ in range(2):
+                    s.qmp.key("esc")
+                    time.sleep(0.6)
             if time.time() - t0 >= 120:
                 break
             time.sleep(2)
@@ -783,10 +828,13 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             raise Fail(f"no dark GNOME top bar ({metrics['bar_dark']} pixels)")
         if metrics["label_bright"] < 40:
             raise Fail(f"no bright Activities text ({metrics['label_bright']} pixels)")
-        if metrics["wallpaper_red"] < 1000:
+        if (metrics["wallpaper_red"] < 1000 or
+                metrics["wallpaper_fraction"] < 0.60):
             raise Fail(
-                "the packaged wallpaper was not painted below the top bar "
-                f"(red={metrics['wallpaper_red']} bright={metrics['wallpaper']} "
+                "the packaged wallpaper was not painted across the desktop "
+                f"(red={metrics['wallpaper_red']} "
+                f"fraction={metrics['wallpaper_fraction']} "
+                f"bright={metrics['wallpaper']} "
                 f"after {len(attempts)} captures / "
                 f"{report['capture_seconds']} s; "
                 f"last draws={report['wayland_draws'][-4:]})")
