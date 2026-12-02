@@ -13,7 +13,7 @@ try {
   const addr = await dns.lookup('example.com', { family: 4 });
   console.log(`CLI-DNS-OK example.com=${addr.address} family=${addr.family}`);
 } catch (e) {
-  console.log(`CLI-DNS-FAIL ${e.code || e.message}`);
+  console.log(`CLI-DNS-FAIL code=${e.code} errno=${e.errno} message=${e.message}`);
 }
 
 try {
@@ -21,7 +21,8 @@ try {
     { signal: AbortSignal.timeout(30000) });
   console.log(`CLI-HTTP-OK ${http.status} ${(await http.text()).trim()}`);
 } catch (e) {
-  console.log(`CLI-HTTP-FAIL ${e.code || e.message}`);
+  console.log(`CLI-HTTP-FAIL code=${e.code} errno=${e.errno} message=${e.message} ` +
+    `cause=${e.cause && (e.cause.code || e.cause.message)}`);
   rc = 1;
 }
 
@@ -30,7 +31,8 @@ try {
     { signal: AbortSignal.timeout(30000) });
   console.log(`CLI-HTTPS-OK ${https.status} ${(await https.text()).trim()}`);
 } catch (e) {
-  console.log(`CLI-HTTPS-FAIL ${e.code || e.message}`);
+  console.log(`CLI-HTTPS-FAIL code=${e.code} errno=${e.errno} message=${e.message} ` +
+    `cause=${e.cause && (e.cause.code || e.cause.message)}`);
   rc = 1;
 }
 

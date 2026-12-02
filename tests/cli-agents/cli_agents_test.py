@@ -609,7 +609,7 @@ def main(argv=None):
 
         # Agent attempts.  These are recorded as blocked if they do not
         # return; the previous checks are already in the manifest.
-        claude_hung = guest_hung
+        claude_hung = False
         for name, wrapper, marker in ([] if claude_hung else [
             ("Claude Code 2.1.112 --version",
              "linux /disk/bin/dash /disk/cli/bin/claude --version", "Claude Code"),
