@@ -1487,7 +1487,13 @@ error classes and the no-provider answers.
 Evidence: `make test-facilities` on BIOS and UEFI prints `PKEY-OK`,
 `PKEY-EXEC-OK`, `SECRETMEM-OK`, `SECRET-EXEC-OK`, `LSM-OK`, `LANDLOCK-OK`,
 `LANDLOCK-EXEC-OK` and `FACILITY-OK`.  None of these is a Linux-parity claim:
-the ranges above are the whole implemented contract.
+the ranges above are the whole implemented contract.  The explicit non-claims
+are: synthetic procfs/sysfs/devtmpfs descriptors are not path-rule checked (they
+are not VFS nodes); the PKRU is left as the task programmed it while in the
+kernel, exactly like Linux, so a task that disables the default key 0 breaks
+its own syscalls; secret pages are a fixed 8 MiB reserve, are never swapped and
+are not covered by `F_SEAL_*`; and there is no LSM stacking, no
+`/proc/self/attr` bridge and no network/capability Landlock scopes.
 
 ## 13. Explicit gaps
 
