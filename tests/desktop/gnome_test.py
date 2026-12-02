@@ -2,7 +2,8 @@
 """FerrumOS real-GNOME session gate.
 
 Boots the staged GNOME 46 image (tests/desktop/gnome_stage.py), starts the
-native wl_shm compositor, Xwayland (software GLX), and the real
+native wl_shm compositor, Xwayland (Mesa virgl when the host passes the GPU probe,
+otherwise the documented softpipe fallback), and the real
 ``gnome-shell --nested --wayland`` from the host Ubuntu closure through the
 FerrumOS Linux ABI.  The shell is a genuine GNOME Shell process: gjs/mozjs,
 GLib, GSettings, GI typelibs, cairo/pango and Mesa EGL/GLX are the host
@@ -135,9 +136,10 @@ def run_nested(s) -> None:
     expect(s, b"WAYLAND-READY", start, 300)
     print("  PASS native wl_shm compositor", flush=True)
 
-    # Parent X server for mutter's X11 nested backend.  Xwayland renders
-    # through Mesa's software GLX into wl_shm buffers, which is the same
-    # path the host proves with a pixman parent.
+    # Parent X server for mutter's X11 nested backend.  On a GPU boot
+    # Xwayland's glamor/DRI3 path uses its own virgl context and the native
+    # compositor imports the resulting prime buffers; the 2D fallback keeps
+    # Xwayland's -shm path.
     start = len(s.serial.all)
     shm = "" if getattr(s, "gpu_mode", "2d") == "gl" else " -shm"
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
@@ -190,8 +192,11 @@ def run_nested(s) -> None:
     expect(s, b"GNOME Shell started", start, 3600)
     print("  PASS GNOME Shell started", flush=True)
 
-    # The session bus must really own org.gnome.Shell.  A single TCG burst
-    # can lose the helper's output; retry the read-only ListNames call.
+    # The session bus must really own org.gnome.Shell.  The kernel monitor
+    # prints its prompt as soon as it dispatches `linux`, before the Linux
+    # child has written gdbus's result, so waiting for the prompt would look
+    # at an empty slice.  Wait for the service name itself; retry the
+    # read-only ListNames call because a single TCG burst can lose output.
     for attempt in range(3):
         s.serial.drain()
         time.sleep(0.5)
@@ -199,12 +204,14 @@ def run_nested(s) -> None:
         s.serial.send("linux /disk/bin/gnome-launch /disk/bin/gdbus call --session "
                       "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
                       "--method org.freedesktop.DBus.ListNames")
-        names = expect(s, b"ferrum:/# ", gstart, 300)
-        if b"org.gnome.Shell" in names:
+        try:
+            names = expect(s, b"org.gnome.Shell", gstart, 300)
             break
-        print(f"  bus ListNames attempt {attempt + 1} did not list "
-              f"org.gnome.Shell; retrying", flush=True)
-        time.sleep(2)
+        except w.Fail:
+            names = bytes(s.serial.all)[gstart:]
+            print(f"  bus ListNames attempt {attempt + 1} did not list "
+                  f"org.gnome.Shell; retrying", flush=True)
+            time.sleep(2)
     else:
         fail("org.gnome.Shell is not on the session bus: "
              + names.decode("utf-8", "replace")[-3000:])
@@ -360,8 +367,9 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--gpu", choices=("auto", "require", "off"), default="off",
-                    help="GPU renderer probe: off (default 2D/softpipe QMP "
-                         "gate), require (virtual-monitor Cogl virgl), or auto")
+                    help="GPU mode: off (default 2D/softpipe QMP gate), "
+                         "require (virgl renderer plus nested non-black QMP "
+                         "pixels / headless Cogl), or auto")
     args = ap.parse_args()
     ensure_image(args.rebuild)
     work = tempfile.mkdtemp(prefix="ferrum-gnome-")

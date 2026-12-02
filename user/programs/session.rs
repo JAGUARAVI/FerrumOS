@@ -620,10 +620,14 @@ fn render_node_has_3d(node: &str) -> bool {
     if fd < 0 {
         return false;
     }
-    let mut p = VirtgpuGetparam { param: VIRTGPU_PARAM_3D_FEATURES, value: 0 };
+    let mut value: u64 = 0;
+    let mut p = VirtgpuGetparam {
+        param: VIRTGPU_PARAM_3D_FEATURES,
+        value: &mut value as *mut u64 as u64,
+    };
     let r = ioctl_ptr(fd as usize, DRM_IOCTL_VIRTGPU_GETPARAM, &mut p);
     let _ = close(fd as usize);
-    r == 0 && p.value != 0
+    r == 0 && value != 0
 }
 
 fn base_env(session: &Desktop) -> Vec<String> {

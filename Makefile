@@ -1299,9 +1299,9 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 
 # GPU renderer proof for the GNOME closure: Mutter/Cogl runs on the guest
 # virtio-gpu render node in headless virtual-monitor mode and must log
-# GL_RENDERER: virgl.  This is renderer evidence, not nested-X11 pixels: the
-# nested DRI3 window buffer stays black on this kernel, so the QMP gates keep
-# the 2D/softpipe path.
+# GL_RENDERER: virgl.  The nested GPU pixel gate is
+# tests/desktop/gnome_test.py --mode nested --gpu require, which requires the
+# EGL Xlib red pixel and non-black QMP desktop pixels.
 test-gnome-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@echo "== GNOME 46 headless Cogl/EGL virgl renderer (BIOS, virtio-gpu-gl)"
 	@set -eu; python3 tests/desktop/gnome_stage.py

@@ -55,21 +55,35 @@ Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless
   `Added virtual monitor Meta-0`, `GNOME Shell started`.
 * Artifacts: `gnome-headless-serial.log`, `gnome-headless-test.log`.
 
-### GNOME nested-X11 blocker (not claimed)
+## GNOME 46 nested X11: PASS, renderer=virgl, non-black QMP pixels
 
-The same launcher selects virgl for the nested session and Mutter logs
-`GL_RENDERER: virgl`, but the EGL Xlib/DRI3 window buffer stays black:
+Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode nested --gpu require`
 
-* `EGLPROBE-PIXEL rgba=0,0,0,0 glerr=0x0 BAD` and
-  `EGLPROBE-FRONT rgba=0,0,0,0 glerr=0x0` after `glClear` + `glFinish`.
-* Xwayland's window GEM is exported with `res=0` (never wrapped as a virgl
-  resource), so the native compositor imports and composites zero pages.
-* Consequence: `make test-gnome` / `make test-gnome-pkg` default to the
-  truthful 2D + softpipe path for their QMP wallpaper evidence.  Passing
-  `--gpu require` to the nested gate fails instead of claiming black pixels.
+* `GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128`
+* `EGLPROBE-GL vendor=Mesa renderer=virgl (LLVMPIPE ...)`
+* `EGLPROBE-PIXEL rgba=255,0,0,255 glerr=0x0 OK` (the old black DRI3
+  window result is gone).
+* Mutter/Cogl: `GL_RENDERER: virgl (LLVMPIPE ...)`, `GNOME Shell started`,
+  `org.gnome.Shell` owns its session-bus name.
+* Xwayland runs its own virgl context (not `GALLIUM_DRIVER=softpipe`); the
+  native compositor maps its `wl_drm` prime buffers and calls
+  `FERRUM_DMABUF_SYNC` before each commit.
+* QMP 1024x768: GNOME stage 800x600 at `(100,116)`,
+  `top-bar-dark=8783`, `Activities-bright=319`, `wallpaper=25896`.
+  The frame palette is dominated by wallpaper `(2,60,136)` and shell gray,
+  not black.
+* Reproducibility fixes: the Linux `VIRTGPU_GETPARAM.value` field is a user
+  pointer; the old zero pointer made the launcher report
+  `reason=no-3d-features`.  Mutter's effect batch also submitted 104 BO
+  handles in one `EXECBUFFER`; the old 64-handle bound returned `EINVAL` and
+  made Xwayland composite black.  The kernel now accepts 512 and creates one
+  virgl context per DRM open description.
+* Artifacts: `nested-gnome/gnome-nested-serial.log`,
+  `nested-gnome/gnome-nested-test.log`,
+  `nested-gnome/gnome-nested-qmp.png`.
 
-The blocker is the guest Mesa virgl DRI3/X11 window-buffer path, not QEMU's
-host virglrenderer and not renderer selection.
+Presentation remains GPU render + CPU readback/composite through the native
+`wl_shm`-style blitter; it is not dmabuf scanout or zero-copy.
 
 ## Raw GPU gates
 
@@ -86,4 +100,6 @@ host virglrenderer and not renderer selection.
 No physical GPU, KVM, Venus/Vulkan, dmabuf presentation/scanout, zero-copy,
 hardware cursor/overlay, multi-GPU, multi-output, or native Firefox/Zen GPU
 compositing.  Hyprland presentation is GPU render + CPU FBO readback into
-`wl_shm`.  GNOME nested GPU pixels are not claimed (see blocker above).
+`wl_shm`.  GNOME nested presentation is GPU render + `FERRUM_DMABUF_SYNC`
+readback into the imported guest pages, composited by the native CPU blitter.
+The host renderer inside virglrenderer is llvmpipe on this TCG host.

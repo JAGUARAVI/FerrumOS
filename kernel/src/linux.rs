@@ -7065,6 +7065,7 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
         // fault blocked in the range falls through to the ordinary path.
         crate::userfaultfd::unmap_range(pml4, start, end);
         mm_unmap_pages(pml4, start, end);
+        crate::drm::munmap(pml4, start, end - start);
         sysv_ipc::munmap_range(pml4, start, end);
         vma_uring_release_range(pml4, start, end);
         // Release the memfd mapping references covering this range.  Without

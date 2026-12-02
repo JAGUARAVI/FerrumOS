@@ -1,0 +1,16 @@
+  GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+  booted
+  PASS native session D-Bus broker
+  PASS native wl_shm compositor
+  PASS Xwayland connected to the native compositor
+  PASS X11 WM connected to :9 (real X9 client)
+  PASS GNOME launcher selected render_node + renderer=virgl
+  PASS Xwayland EGL Xlib probe
+  PASS GNOME nested toplevel mapped in the native compositor
+  PASS GNOME Shell started
+  PASS org.gnome.Shell owns its session-bus name
+  wrote /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-nested.png
+  frame colors (r,g,b):count sample=(2, 60, 136):12684, (40, 40, 40):10705, (24, 32, 40):8936, (32, 40, 48):8936, (71, 71, 71):2760, (56, 80, 104):1280, (38, 38, 38):570, (39, 39, 39):514
+  GNOME stage window 800x600+100+116
+  PASS QMP GNOME pixels: top-bar-dark=8783 label-bright=319 wallpaper=25896
+GNOME: PASS (nested; /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-test.log)
