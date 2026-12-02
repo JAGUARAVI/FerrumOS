@@ -9,6 +9,7 @@
  *
  * Markers:
  *   DE-SESSION-INIT-OK backend=wayland
+ *   DE-SESSION-ENV XDG_... uid=N gid=N
  *   DE-SESSION-MAP-OK WxH
  *   DE-SESSION-DRAW-OK n WxH state=N
  *   DE-SESSION-KEY keyval=N name=...
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <unistd.h>
 
 static GtkWidget *drawing;
 static GtkWidget *window;
@@ -195,13 +197,14 @@ int main(int argc, char **argv) {
     logline("DE-SESSION-INIT-OK backend=wayland");
     logline("DE-SESSION-ENV XDG_SESSION_TYPE=%s XDG_SESSION_ID=%s "
             "XDG_SESSION_DESKTOP=%s XDG_CURRENT_DESKTOP=%s "
-            "XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s",
+            "XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s uid=%u gid=%u",
             getenv("XDG_SESSION_TYPE") ? getenv("XDG_SESSION_TYPE") : "",
             getenv("XDG_SESSION_ID") ? getenv("XDG_SESSION_ID") : "",
             getenv("XDG_SESSION_DESKTOP") ? getenv("XDG_SESSION_DESKTOP") : "",
             getenv("XDG_CURRENT_DESKTOP") ? getenv("XDG_CURRENT_DESKTOP") : "",
             getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "",
-            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "");
+            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "",
+            (unsigned)getuid(), (unsigned)getgid());
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "Ferrum GTK Session");
