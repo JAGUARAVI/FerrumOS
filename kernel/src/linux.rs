@@ -4906,7 +4906,7 @@ const VMA_RA_RANDOM: u8 = 1 << 0;
 /// `madvise(MADV_SEQUENTIAL)`: grow the readahead window eagerly.
 const VMA_RA_SEQ: u8 = 1 << 1;
 /// Linux's default fault-around cluster: 16 pages = 64 KiB.
-const FAULT_AROUND_PAGES: u64 = 16;
+const FAULT_AROUND_PAGES: u64 = 64;
 /// Stop speculative mmap clusters after this many consecutive empty ones.
 const MMAP_LOTSAMISS: u32 = 100;
 
@@ -5781,6 +5781,62 @@ unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
     }
 }
 
+/// Readahead window for a private executable file mapping.  Matches the VFS
+/// page-cache batch cap: one backing read fills up to 256 KiB.
+const EXEC_RA_PAGES: u64 = 64;
+
+/// Fill one page of a private executable mapping from the page cache,
+/// prefetching a bounded cluster on a cache miss.
+///
+/// Private executable mappings deliberately keep a private copy instead of a
+/// shared cache PTE (reclaim must never clear a hot text PTE; see
+/// `fault_around_file`).  That does not require one 4 KiB backing read per
+/// page: the copy can come from the page cache, whose readahead batches a
+/// 64-page run into one VFS read.  Before this, Node 22's 80 MiB libnode took
+/// about three minutes to start under TCG because the ELF text fault path
+/// issued a separate 4 KiB FFS2/AHCI read for every page.
+unsafe fn vma_read_exec_page(v: &Vma, page: u64, pa: u64) -> bool {
+    let Some(off) = v.file_off.checked_add(page - v.start) else { return false; };
+    if off >= v.size { return true; }
+    let fp = off / 4096;
+    let mut cached = crate::vfs::pagecache_get_page(v.node, fp);
+    if cached.is_none() {
+        let file_pages = (v.size + 4095) / 4096;
+        let first = fp & !(EXEC_RA_PAGES - 1);
+        let pages = (file_pages - first).min(EXEC_RA_PAGES);
+        let _ = crate::vfs::pagecache_readahead(v.node, first, pages, v.size);
+        cached = crate::vfs::pagecache_get_page(v.node, fp);
+    }
+    let Some(src_pa) = cached else {
+        // The bounded cache is full or the prefetch failed: keep the direct
+        // 4 KiB path rather than dropping the fault.
+        return vma_read_page(v, page, pa);
+    };
+    let n = ((v.size - off) as usize).min(4096);
+    core::ptr::copy_nonoverlapping(
+        vmm::phys_to_virt(src_pa) as *const u8,
+        vmm::phys_to_virt(pa) as *mut u8,
+        n,
+    );
+    crate::vfs::pagecache_put(src_pa);
+    true
+}
+
+/// Page-fault fill for a private page of a file mapping.  Executable private
+/// mappings use the batched page-cache path; everything else keeps the direct
+/// read (memfd, non-exec private files, non-cacheable mounts).
+unsafe fn vma_read_fault_page(v: &Vma, page: u64, pa: u64) -> bool {
+    if v.kind == VMA_FILE
+        && v.exec
+        && !v.shared
+        && crate::vfs::node_cacheable(v.node)
+    {
+        vma_read_exec_page(v, page, pa)
+    } else {
+        vma_read_page(v, page, pa)
+    }
+}
+
 /// Install one 4 KiB file page directly from the VFS page cache.
 ///
 /// Private mappings share the cache page read-only; a writable private VMA
@@ -6043,7 +6099,7 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
             }
         }
     };
-    if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
+    if !vma_read_fault_page(&v, page, pa) { pmm::free_page(pa); return false; }
     if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
     true
 }
@@ -6344,7 +6400,7 @@ pub fn handle_user_page_fault(va: u64, error: u64, f: &mut crate::idt::TrapFrame
                 p
             }
         };
-        if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
+        if !vma_read_fault_page(&v, page, pa) { pmm::free_page(pa); return false; }
         if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
         // A demand-zero or COW fault never touches the backing store.
         note_user_fault(false);
