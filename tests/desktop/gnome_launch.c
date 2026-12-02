@@ -448,8 +448,13 @@ static int run_nested_session(const char *display) {
   pid_t egl = spawn_child(egl_argv, NULL);
   if (egl < 0) { stop_child(wm); stop_child(xw); return 1; }
   int est = 0;
-  if (waitpid(egl, &est, 0) != egl || !WIFEXITED(est) || WEXITSTATUS(est) != 0) {
-    fprintf(stderr, "gnome-launch: EGL probe failed status=%d\n", est);
+  pid_t er;
+  do {
+    er = waitpid(egl, &est, 0);
+  } while (er < 0 && errno == EINTR);
+  if (er != egl || !WIFEXITED(est) || WEXITSTATUS(est) != 0) {
+    fprintf(stderr, "gnome-launch: EGL probe failed status=%d errno=%d\n", est,
+            er < 0 ? errno : 0);
     stop_child(wm);
     stop_child(xw);
     return 1;
