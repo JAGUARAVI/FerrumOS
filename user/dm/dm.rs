@@ -649,9 +649,12 @@ fn spawn_compositor(socket: &[u8], uid: u32, gid: u32, tiling: bool) -> Option<u
         argv.push(b"--tiling".as_ref());
     }
     // A virtio-gpu-gl guest also has the emulated VGA; QEMU 8.2 egl-headless
-    // cannot screendump a GL-texture scanout, so present the DM stage through
-    // the firmware framebuffer.  The renderer stays on the virtio-gpu render
-    // node (3D is independent of this presentation choice).
+    // cannot screendump a GL-texture scanout, so prefer the firmware
+    // framebuffer for the DM stage.  The renderer stays on the virtio-gpu
+    // render node (3D is independent of this presentation choice).  This is
+    // a preference: a 2D virtio-gpu guest has a render node but no linear
+    // framebuffer, and the compositor falls back to KMS card0 instead of
+    // going headless.
     if path_exists(b"/dev/dri/renderD128") {
         argv.push(b"--fb".as_ref());
     }

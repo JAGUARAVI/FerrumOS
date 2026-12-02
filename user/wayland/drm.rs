@@ -530,6 +530,18 @@ impl Scanout {
         }
     }
 
+    /// `--fb` is a preference, not an instruction to go headless.  A
+    /// virtio-gpu-gl guest has both a render node and an emulated VGA
+    /// framebuffer, but a 2D `virtio-gpu-pci` guest has no linear
+    /// framebuffer.  Falling back to KMS keeps the latter's greeter and
+    /// sessions visible instead of silently selecting headless scanout.
+    pub fn open_fb_preferred() -> Result<(Option<Scanout>, &'static str), String> {
+        match FbScanout::open()? {
+            Some(f) => Ok((Some(Scanout::Fb(f)), "fb")),
+            None => Self::open(),
+        }
+    }
+
     pub fn width(&self) -> u32 {
         match self {
             Scanout::Kms(k) => k.width,
