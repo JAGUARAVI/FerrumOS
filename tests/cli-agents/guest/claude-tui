@@ -15,6 +15,7 @@ export DISABLE_TELEMETRY=1
 export CLAUDE_CODE_DISABLE_AUTOUPDATER=1
 export UV_THREADPOOL_SIZE=1
 mkdir -p "$HOME/.claude/agents"
+cd "$HOME" || exit 1
 cp /disk/cli/guest/ferrum-probe.md "$HOME/.claude/agents/ferrum-probe.md" || exit 1
 cp /disk/cli/guest/claude.json "$HOME/.claude.json" || exit 1
 # QEMU user-net does not answer AAAA reliably and this guest has no global
