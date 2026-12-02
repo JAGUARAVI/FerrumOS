@@ -245,7 +245,7 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
         "-nic", "none",
         "-drive", f"file={BOOT},format=raw,if=ide,snapshot=on",
         "-drive", f"file={TARGET},format=raw,if=ide",
-        "-drive", f"file={REPO_IMG},format=raw,if=ide,readonly=on",
+        "-drive", f"file={REPO_IMG},format=raw,if=ide,snapshot=on",
     ]
     env = dict(os.environ)
     env.setdefault("QEMU_SLOTS", "1")
