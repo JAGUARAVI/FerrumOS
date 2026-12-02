@@ -1378,7 +1378,19 @@ pub fn db_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<us
     if n == 0 {
         return Ok(None);
     }
-    let data = &map.slice()[..n];
+    db_owner_data(&map.slice()[..n], rel, out)
+}
+
+/// Scan one already-loaded installed-database image for the owner of `rel`.
+///
+/// `pkg install` used to call `db_owner` for every entry before and after the
+/// lock, so installing a 400-file package opened and re-read the whole
+/// growing database 800 times.  The install path now loads the database once
+/// per preflight pass and calls this in-memory form.
+pub fn db_owner_data(data: &[u8], rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
+    if data.is_empty() {
+        return Ok(None);
+    }
     let mut found: Option<usize> = None;
     db_scan(data, &mut |p| {
         if found.is_some() {
@@ -1401,6 +1413,24 @@ pub fn db_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<us
         Ok(())
     })?;
     Ok(found)
+}
+
+/// One reusable installed-database image for a single install transaction.
+pub struct DbCache {
+    map: Map,
+    len: usize,
+}
+
+impl DbCache {
+    pub fn load(root: &Path) -> Result<Self, &'static str> {
+        let mut map = Map::new(MAX_DB_BYTES)?;
+        let len = db_read(root, &mut map)?;
+        Ok(DbCache { map, len })
+    }
+
+    pub fn owner(&self, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
+        db_owner_data(&self.map.slice()[..self.len], rel, out)
+    }
 }
 
 pub fn db_dependents(root: &Path, target: &Pkg, out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
