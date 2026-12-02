@@ -17,4 +17,4 @@ through slirp `guestfwd`, and drives one chrome-less xdg_toplevel through:
 The view is the in-tree browser engine behind a host adapter
 (`user/webview/`), not a second engine.  It is not WebKit/Chromium/Electron
 parity; see the webview section in `docs/BROWSER.md`.  Frames from the
-recorded run are committed under `evidence-2026-12-01/` when present.
+recorded run are committed under `evidence-2026-12-02/`.

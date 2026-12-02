@@ -203,7 +203,8 @@ JS->native click message, native->JS delivery, a local HTTP fixture
 Escape close.  It then exits the view and runs `/bin/clipread` to prove the
 copied text survived in the kernel clipboard.  The gate is BIOS-only, matching
 the existing native desktop/browser-desktop gates; there is no UEFI or
-physical-hardware claim.
+physical-hardware claim.  Recorded QMP frames and hashes are in
+`tests/webview/evidence-2026-12-02/`.
 
 ## Navigation, schemes and limits
 
