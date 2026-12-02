@@ -1,0 +1,10 @@
+# common-auth: Debian/Ubuntu-shaped authentication policy with faillock.
+#
+# A successful pam_unix skips the authfail line and reaches the sufficient
+# authsucc line, which clears the failure tally.  A failed pam_unix continues
+# into authfail, then pam_deny terminates the stack.
+auth     required   pam_faillock.so preauth deny=3 unlock_time=60
+auth     [success=1 default=ignore] pam_unix.so
+auth     [default=die] pam_faillock.so authfail deny=3 unlock_time=60
+auth     sufficient pam_faillock.so authsucc deny=3
+auth     required   pam_deny.so

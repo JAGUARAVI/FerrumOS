@@ -16,6 +16,8 @@
 #   build/pam/libpam_umask.so      real kernel umask
 #   build/pam/libpam_faillock.so   bounded failure lockout
 #   build/pam/libpam_pwquality.so  password quality checks
+#   build/pam/libpam_keyinit.so    honest no-keyring session marker
+#   build/pam/libpam_gnome_keyring.so  honest no-secret-service marker
 #   build/pam/pamtest              real dynamically linked C PAM client
 #
 # No dlopen: modules are separate ET_DYN objects linked as DT_NEEDED
@@ -79,6 +81,8 @@ build_dso libpam_mail.so "$ROOT/user/pam/modules/mail.rs"
 build_dso libpam_umask.so "$ROOT/user/pam/modules/umask.rs"
 build_dso libpam_faillock.so "$ROOT/user/pam/modules/faillock.rs"
 build_dso libpam_pwquality.so "$ROOT/user/pam/modules/pwquality.rs"
+build_dso libpam_keyinit.so "$ROOT/user/pam/modules/keyinit.rs"
+build_dso libpam_gnome_keyring.so "$ROOT/user/pam/modules/gnome_keyring.rs"
 
 # libpam itself: references every descriptor, so the linker records the six
 # module DSOs as DT_NEEDED.  The native loader recursively loads them.
@@ -98,6 +102,8 @@ MODULE_DEPS=(
     -C link-arg=-l:libpam_umask.so
     -C link-arg=-l:libpam_faillock.so
     -C link-arg=-l:libpam_pwquality.so
+    -C link-arg=-l:libpam_keyinit.so
+    -C link-arg=-l:libpam_gnome_keyring.so
 )
 echo "  pam: libpam.so.0"
 "$RUSTC" "${COMMON[@]}" "${MODULE_DEPS[@]}" --crate-type cdylib \
@@ -132,4 +138,6 @@ fi
 readelf -dW "$OUT/pamtest" | grep -q 'NEEDED.*libpam.so.0'
 readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_unix.so'
 readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_nologin.so'
-echo "pam: libpam.so.0 + 14 modules + pamtest OK -> $OUT"
+readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_keyinit.so'
+readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_gnome_keyring.so'
+echo "pam: libpam.so.0 + 16 modules + pamtest OK -> $OUT"

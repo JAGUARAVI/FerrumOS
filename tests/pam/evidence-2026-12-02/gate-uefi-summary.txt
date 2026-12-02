@@ -1,0 +1,14 @@
+PAM-ABI-PASS checks=41 symbols=19 modules=16 needed=16
+  UEFI: booted
+  UEFI: PASS PAM item/token/putenv ABI
+  UEFI: PASS wrong password rejected; uid-1000 auth accepted
+  UEFI: PASS held logind session, PAM env, clean close
+  UEFI: PASS password change/reject/change-back
+  UEFI: greeter ready
+  UEFI: PASS DM wrong password rejected
+  UEFI: PASS DM login, PAM env reached session
+  UEFI: PASS logind sees the DM session
+  UEFI: PASS DM logout released PAM/logind session
+PASS uefi: real C client + real DM + logind + password change (/home/ubuntu/ferrum-worktrees/pam-full/build/pam-session-uefi.log)
+PAM-SESSION: PASS (1 firmware target(s): ABI, C client, DM, logind, password change)
+GATE_EXIT=0

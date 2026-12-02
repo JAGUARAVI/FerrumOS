@@ -128,7 +128,8 @@ def make_image(work: str) -> str:
         "libpam_limits.so", "libpam_env.so", "libpam_nologin.so",
         "libpam_systemd.so", "libpam_loginuid.so", "libpam_securetty.so",
         "libpam_motd.so", "libpam_mail.so", "libpam_umask.so",
-        "libpam_faillock.so", "libpam_pwquality.so", "pamtest",
+        "libpam_faillock.so", "libpam_pwquality.so", "libpam_keyinit.so",
+        "libpam_gnome_keyring.so", "pamtest",
     )
     need = [os.path.join(PAM, n) for n in modules]
     for p in need:
@@ -141,9 +142,11 @@ def make_image(work: str) -> str:
         name = os.path.basename(p)
         files.append((p, "/lib/" + name if name != "pamtest" else "/bin/pamtest"))
     services = (
-        "login", "su", "passwd", "sshd", "ferrum-dm", "pamtest",
-        "ferrum-auth", "ferrum-account", "ferrum-password", "pamlock",
-        "pamtty", "pambad", "pamdeny", "pampermit", "pamnologin",
+        "login", "su", "passwd", "sshd", "ferrum-dm", "ferrum-dm-x11",
+        "pamtest", "ferrum-auth", "ferrum-account", "ferrum-password",
+        "pamlock", "pamtty", "pambad", "pamdeny", "pampermit", "pamnologin",
+        "common-auth", "common-account", "common-password", "common-session",
+        "gdm-password", "sddm", "polkit-1",
     )
     for name in services:
         files.append((os.path.join(ROOT, "tests", "pam", "pam.d", name),
@@ -226,6 +229,22 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-AUTH-OK user=ferrum service=pamtest", "good auth")
         expect(out, b"PAMTEST-RESULT PASS", "good auth result")
 
+        # Real Linux-PAM item/token ownership: PAM_AUTHTOK and
+        # PAM_OLDAUTHTOK are module-private, PAM_CONV cannot be cleared,
+        # pam_putenv("NAME") unsets, and the allocating pam_getenvlist is
+        # explicitly unavailable while the native enumeration works.
+        out = cmd("run /disk/bin/pamtest abi pamtest ferrum",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-ABI get-authtok rc=29", "authtok is module-private")
+        expect(out, b"PAMTEST-ABI set-oldauthtok rc=29", "old token is module-private")
+        expect(out, b"PAMTEST-ABI set-conv-null rc=6", "conv null denied")
+        expect(out, b"PAMTEST-ABI putenv-unset rc=0 value=(null)", "putenv unset")
+        expect(out, b"PAMTEST-ABI getenvlist-alloc=null", "allocating getenvlist honest")
+        expect(out, b"PAMTEST-ABI native-env-count=", "native env enumeration")
+        expect(out, b"PAMTEST-ABI set-service rc=0 value=pamtest", "service normalize")
+        expect(out, b"PAMTEST-ABI-END", "abi end")
+        expect(out, b"PAMTEST-RESULT PASS", "abi result")
+
         out = cmd("run /disk/bin/pamtest bad pamtest ferrum wrong",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-DENIED code=7", "bad auth code")
@@ -268,6 +287,12 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-ENV PAM_UMASK=0022", "pam_umask env")
         expect(out, b"PAMTEST-UMASK mode=644", "pam_umask enforced")
         expect(out, b"PAMTEST-ENV MAIL=", "pam_mail env")
+        expect(out, b"PAMTEST-ENV FERRUM_PAM_ENV=1", "pam_env marker")
+        expect(out, b"PAMTEST-ENV PAM_KEYINIT=unavailable", "pam_keyinit honest")
+        expect(out, b"PAMTEST-ENV PAM_GNOME_KEYRING=unavailable",
+               "pam_gnome_keyring honest")
+        expect(out, b"PAMTEST-ENV XDG_SESSION_PATH=/org/freedesktop/login1/session/",
+               "pam_systemd session path")
         expect(out, b"PAM-MSG-INFO Welcome to FerrumOS", "pam_motd")
         expect(out, b"PAM-MSG-INFO You have", "pam_mail message")
         expect(out, b"PAMTEST-ENV LANG=C.UTF-8", "pam_env LANG")
@@ -425,7 +450,7 @@ def main() -> int:
             print(f"PAM: FAIL {why}")
             print(transcript[-8000:].decode("utf-8", "replace"))
             return 1
-        print(f"PAM: PASS (libpam.so.0 + 14 modules + real C client; {LOG})")
+        print(f"PAM: PASS (libpam.so.0 + 16 modules + real C client; {LOG})")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

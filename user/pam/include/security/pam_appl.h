@@ -113,6 +113,10 @@ const char *pam_strerror(pam_handle_t *pamh, int errnum);
 int pam_putenv(pam_handle_t *pamh, const char *name_value);
 const char *pam_getenv(pam_handle_t *pamh, const char *name);
 char **pam_getenvlist(pam_handle_t *pamh);
+/* FerrumOS native extension: handle-owned, non-freeing enumeration.  The
+ * returned strings must not be freed; Linux-PAM's allocating pam_getenvlist
+ * remains unimplemented because the native ABI has no shared free(3). */
+char **pam_ferrum_getenvlist(pam_handle_t *pamh);
 int pam_error(pam_handle_t *pamh, const char *msg);
 int pam_info(pam_handle_t *pamh, const char *msg);
 

@@ -97,11 +97,15 @@ def make_image(work: str) -> str:
     files.append((os.path.join(BUILD, "de-launch"), "/bin/de-launch"))
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_umask.so", "libpam_keyinit.so",
+                 "libpam_gnome_keyring.so"):
         files.append((os.path.join(pam, name), "/lib/" + name))
     files += [
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"),
          "/etc/pam.d/ferrum-dm"),
+        (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm-x11"),
+         "/etc/pam.d/ferrum-dm-x11"),
         (os.path.join(ROOT, "tests", "pam", "limits.conf"),
          "/etc/security/limits.conf"),
         (os.path.join(ROOT, "tests", "pam", "environment"), "/etc/environment"),
