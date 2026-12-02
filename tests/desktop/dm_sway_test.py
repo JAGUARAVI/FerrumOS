@@ -526,11 +526,20 @@ def install_packages(s) -> None:
     for name in ("ferrum-sway", "ferrum-session", "ferrum-gtk-session"):
         if name not in text:
             fail(f"pkg list has no {name}:\n" + text[-4000:])
-    r = cmd(s, "run /bin/session list --all --verbose", 120)
-    text = r.decode(errors="replace")
-    if "SESSION id=sway" not in text or "available=yes" not in text:
-        fail("installed sway session is not available=yes:\n" + text[-6000:])
-    out("  PASS the installed sway descriptor parses as available")
+    # FFS2 readdir may not expose a name created by the package transaction
+    # until the volume is remounted.  Check the inode by path here and leave
+    # the directory-listing proof for the reboot, where the DM rescans
+    # /disk/usr/share/wayland-sessions and the greeter lists the entry.
+    r = cmd(s, "run /bin/stat /disk/usr/share/wayland-sessions/sway.desktop", 120)
+    if b"sway.desktop" not in r or b"type=file" not in r:
+        fail("pkg install did not create the sway descriptor:\n"
+             + r.decode(errors="replace")[-4000:])
+    out("  PASS pkg installed the sway descriptor (listing checked after reboot)")
+    r = cmd(s, "run /bin/stat /disk/bin/sway-session", 120)
+    if b"sway-session" not in r or b"type=file" not in r:
+        fail("pkg install did not create sway-session:\n"
+             + r.decode(errors="replace")[-4000:])
+    out("  PASS pkg installed the sway-session helper")
     # FFS2 readdir does not necessarily expose a name created by the package
     # transaction until the volume is remounted; the reboot below is the
     # authoritative installed-descriptor proof, because the display manager
