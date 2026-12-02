@@ -190,6 +190,118 @@ static int requestor(void)
     _exit(rc);
 }
 
+static void serve_request(Display *d, XSelectionRequestEvent *r)
+{
+    Atom TARGETS = XInternAtom(d, "TARGETS", False);
+    Atom UTF8 = XInternAtom(d, "UTF8_STRING", False);
+    Atom TEXT = XInternAtom(d, "TEXT", False);
+    Atom PLAIN = XInternAtom(d, "text/plain;charset=utf-8", False);
+    XSelectionEvent reply;
+    memset(&reply, 0, sizeof reply);
+    reply.type = SelectionNotify;
+    reply.display = d;
+    reply.requestor = r->requestor;
+    reply.selection = r->selection;
+    reply.target = r->target;
+    reply.property = r->property;
+    reply.time = r->time;
+    const char *text = r->selection == CLIPBOARD_ATOM ?
+                       CLIPBOARD_TEXT : PRIMARY_TEXT;
+    int ok = 1;
+    if (r->target == TARGETS) {
+        Atom targets[] = { TARGETS, UTF8, XA_STRING, TEXT, PLAIN };
+        XChangeProperty(d, r->requestor, r->property, XA_ATOM, 32,
+                        PropModeReplace, (unsigned char *)targets,
+                        (int)(sizeof targets / sizeof targets[0]));
+    } else if (r->target == UTF8 || r->target == XA_STRING ||
+               r->target == TEXT || r->target == PLAIN) {
+        XChangeProperty(d, r->requestor, r->property, r->target, 8,
+                        PropModeReplace, (const unsigned char *)text,
+                        (int)strlen(text));
+    } else {
+        ok = 0;
+        reply.property = None;
+    }
+    XSendEvent(d, r->requestor, False, 0, (XEvent *)&reply);
+    XFlush(d);
+    printf("X11-SEL-SERVED target=0x%lx property=0x%lx ok=%d\n",
+           (unsigned long)r->target, (unsigned long)r->property, ok);
+    fflush(stdout);
+}
+
+/* Single-process owner+requestor: avoids depending on two Linux-ABI tasks
+ * being scheduled in a specific order while the X server processes a
+ * selection conversion.  The X server still carries the actual ownership,
+ * SelectionRequest and property transfer. */
+static int self_test(void)
+{
+    Display *d = XOpenDisplay(NULL);
+    if (!d) { fprintf(stderr, "X11-SEL-FAIL XOpenDisplay self\n"); return 1; }
+    PRIMARY_ATOM = XInternAtom(d, "PRIMARY", False);
+    CLIPBOARD_ATOM = XInternAtom(d, "CLIPBOARD", False);
+    Atom UTF8 = XInternAtom(d, "UTF8_STRING", False);
+    Atom prop = XInternAtom(d, "FERRUM_SEL_DATA", False);
+    Window owner = XCreateSimpleWindow(d, DefaultRootWindow(d), -10, -10,
+                                       1, 1, 0, 0, 0);
+    Window req = XCreateSimpleWindow(d, DefaultRootWindow(d), -10, -10,
+                                     1, 1, 0, 0, 0);
+    XSetSelectionOwner(d, PRIMARY_ATOM, owner, CurrentTime);
+    XSetSelectionOwner(d, CLIPBOARD_ATOM, owner, CurrentTime);
+    XSync(d, False);
+    printf("X11-SEL-SELF-OWNER primary=0x%lx clipboard=0x%lx\n",
+           (unsigned long)XGetSelectionOwner(d, PRIMARY_ATOM),
+           (unsigned long)XGetSelectionOwner(d, CLIPBOARD_ATOM));
+    fflush(stdout);
+    const Atom sels[2] = { PRIMARY_ATOM, CLIPBOARD_ATOM };
+    int got = 0;
+    for (int i = 0; i < 2; i++) {
+        XConvertSelection(d, sels[i], UTF8, prop, req, CurrentTime);
+        XFlush(d);
+        time_t end = time(NULL) + 30;
+        while (time(NULL) < end) {
+            while (XPending(d)) {
+                XEvent ev;
+                XNextEvent(d, &ev);
+                if (ev.type == SelectionRequest) {
+                    serve_request(d, &ev.xselectionrequest);
+                } else if (ev.type == SelectionNotify &&
+                           ev.xselection.selection == sels[i]) {
+                    Atom type = None;
+                    int fmt = 0;
+                    unsigned long n = 0, after = 0;
+                    unsigned char *data = NULL;
+                    if (XGetWindowProperty(d, req, prop, 0, 1024, True,
+                                           AnyPropertyType, &type, &fmt,
+                                           &n, &after, &data) == Success &&
+                        data) {
+                        printf("X11-SEL-DATA selection=%s target=UTF8_STRING "
+                               "bytes=%lu value=%.*s\n",
+                               sels[i] == PRIMARY_ATOM ? "PRIMARY" : "CLIPBOARD",
+                               n, (int)n, (char *)data);
+                        fflush(stdout);
+                        XFree(data);
+                        got++;
+                    }
+                    goto next_selection;
+                }
+            }
+            usleep(50000);
+        }
+        printf("X11-SEL-FAIL timeout %s\n",
+               sels[i] == PRIMARY_ATOM ? "PRIMARY" : "CLIPBOARD");
+        fflush(stdout);
+        return 2;
+next_selection:
+        ;
+    }
+    XDestroyWindow(d, req);
+    XDestroyWindow(d, owner);
+    XCloseDisplay(d);
+    printf("X11-SEL-SELF-DONE got=%d\n", got);
+    fflush(stdout);
+    return got == 2 ? 0 : 3;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -197,6 +309,8 @@ int main(int argc, char **argv)
         return owner();
     if (!strcmp(mode, "request"))
         return requestor();
-    fprintf(stderr, "usage: %s owner|request\n", argv[0]);
+    if (!strcmp(mode, "self"))
+        return self_test();
+    fprintf(stderr, "usage: %s owner|request|self\n", argv[0]);
     return 2;
 }

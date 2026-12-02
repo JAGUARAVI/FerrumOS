@@ -102,15 +102,11 @@ static void setup_dirs(void)
     mkdir("/usr/share", 0755);
     mkdir("/usr/share/X11", 0755);
     unlink("/usr/share/X11/xkb");
-    unlink("/usr/share/X11/locale");
     mkdir("/usr/share/glvnd", 0755);
     unlink("/usr/share/glvnd/egl_vendor.d");
     if (symlink("/disk/share/xkb", "/usr/share/X11/xkb") != 0 &&
         errno != EEXIST)
         fprintf(stderr, "X11-LAUNCH-SYMLINK xkb: %s\n", strerror(errno));
-    if (symlink("/disk/share/X11/locale", "/usr/share/X11/locale") != 0 &&
-        errno != EEXIST)
-        fprintf(stderr, "X11-LAUNCH-SYMLINK locale: %s\n", strerror(errno));
     if (symlink("/disk/share/glvnd/egl_vendor.d",
                 "/usr/share/glvnd/egl_vendor.d") != 0 && errno != EEXIST)
         fprintf(stderr, "X11-LAUNCH-SYMLINK glvnd: %s\n", strerror(errno));
@@ -119,6 +115,19 @@ static void setup_dirs(void)
      * PT_INTERP=/lib64/ld-linux-x86-64.so.2.  The kernel rewrites that to
      * /disk/lib64; keep a root symlink as a belt-and-braces path for any
      * helper that opens it directly. */
+    /* X resources for the C-locale M1 session.  Xterm otherwise opens an
+     * input method it cannot find on this rootless server and exits before
+     * its first MapWindow.  openIm:false is xterm's documented switch; the
+     * gate loads this file with xrdb. */
+    int xr = open("/tmp/Xresources", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (xr >= 0) {
+        static const char res[] =
+            "XTerm.openIm: false\n"
+            "XTerm*openIm: false\n";
+        ssize_t wr = write(xr, res, sizeof(res) - 1);
+        (void)wr;
+        close(xr);
+    }
     mkdir("/lib64", 0755);
     unlink("/lib64/ld-linux-x86-64.so.2");
     if (symlink("/disk/lib64/ld-linux-x86-64.so.2",
@@ -149,7 +158,10 @@ int main(int argc, char **argv)
     put_if_unset("PATH", "/disk/bin:/bin");
     put("XKB_CONFIG_ROOT", "/disk/share/xkb");
     put("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
-    put("XLOCALEDIR", "/disk/share/X11/locale");
+    /* Deliberately do not publish /usr/share/X11/locale or set XLOCALEDIR.
+     * The staged locale tree makes Xlib's XOpenIM path block in this
+     * rootless session before an Xt client's first MapWindow; the M1
+     * boundary is C-locale real clients, not XIM/IME/compose. */
     put("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
     put("SHELL", "/disk/bin/dash");
     put("TERM", "xterm");

@@ -54,6 +54,8 @@ main x/x11-xserver-utils x11-xserver-utils_7.7+10build2_amd64.deb ed933dc434b230
 main x/xinput xinput_1.6.4-1build1_amd64.deb 9bdea92f6f257982a7c0c06fa0b2b40e15ab53350445bb830e7991f65a2a2512
 universe x/xterm xterm_390-1ubuntu3_amd64.deb 3541b6956d6c4be71db7b66ec91985bd5eb128fb130e806f1c879f9d94a97c72
 universe m/mesa-demos mesa-utils-bin_9.0.0-2_amd64.deb d64539eb18416708948d7857506946a024637e4c6147d91a28a42868e038cb00
+main x/xbitmaps xbitmaps_1.1.1-2.2_all.deb be00b7ea28e33a6e8342ddc0608dd32d9c255a329b57fb7589c650fecd5fe58c
+main x/xfonts-base xfonts-base_1.0.5+nmu1_all.deb 5fbb9f9e954cdde7a5c1b1c3b6c1fe3b4bf4a3aedc952b7b9745afe5dd9dc1eb
 EOF
 )
 
@@ -68,5 +70,5 @@ while read -r component dir name sha; do
     [ -n "$component" ] || continue
     dpkg-deb -x "$CACHE/$name" "$CACHE/root"
 done <<< "$PACKAGES"
-echo "fetch: verified and extracted 12 pinned packages into $CACHE/root"
+echo "fetch: verified and extracted 14 pinned packages into $CACHE/root"
 echo "fetch: next: python3 compat/x11/stage.py"

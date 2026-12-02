@@ -21,6 +21,8 @@ contains the pinned acquisition/staging scripts and the package licenses.
 | `xinput_1.6.4-1build1_amd64.deb` | 1.6.4-1build1 (noble) | `9bdea92f6f257982a7c0c06fa0b2b40e15ab53350445bb830e7991f65a2a2512` |
 | `xterm_390-1ubuntu3_amd64.deb` | 390-1ubuntu3 (noble universe) | `3541b6956d6c4be71db7b66ec91985bd5eb128fb130e806f1c879f9d94a97c72` |
 | `mesa-utils-bin_9.0.0-2_amd64.deb` | 9.0.0-2 (noble universe) | `d64539eb18416708948d7857506946a024637e4c6147d91a28a42868e038cb00` |
+| `xbitmaps_1.1.1-2.2_all.deb` | 1.1.1-2.2 (noble) | `be00b7ea28e33a6e8342ddc0608dd32d9c255a329b57fb7589c650fecd5fe58c` |
+| `xfonts-base_1.0.5+nmu1_all.deb` | 1.0.5+nmu1 (noble) | `5fbb9f9e954cdde7a5c1b1c3b6c1fe3b4bf4a3aedc952b7b9745afe5dd9dc1eb` |
 
 Source: `http://archive.ubuntu.com/ubuntu/pool/main/...` (noble-updates as of
 the gate).  `fetch.sh` verifies every SHA-256 before extraction.  The pool

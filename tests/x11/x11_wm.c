@@ -396,6 +396,10 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     for (;;) {
+        /* Scan every iteration, not only on an idle select timeout: a
+         * client that keeps the X connection readable would otherwise starve
+         * the override-redirect child-tree check. */
+        scan_override_redirect();
         while (!XPending(dpy)) {
             fd_set rf;
             struct timeval tv = { 0, 100000 };
@@ -421,6 +425,11 @@ int main(int argc, char **argv)
                 XMapWindow(dpy, e.xmaprequest.window);
                 break;
             }
+            /* Strip the border before the map that makes Xwayland create the
+             * wl_surface; setting it afterwards leaves the surface one or
+             * two pixels larger than the -geometry the client asked for. */
+            XSetWindowBorderWidth(dpy, e.xmaprequest.window, 0);
+            XSync(dpy, False);
             XMapWindow(dpy, e.xmaprequest.window);
             /* MapWindow is a request; wait for the server to make the
              * window viewable before SetInputFocus, otherwise the focus

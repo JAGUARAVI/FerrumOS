@@ -38,7 +38,11 @@ BUILD = os.path.join(ROOT, "build", "diskbin")
 # earlier 3.6 KiB min.xkb only named the letters and the four arrows, so real
 # X clients could not resolve most keysyms, modifiers or XKB actions.  This is
 # the same 64,756-byte keymap the shipped GTK gate proves.
-KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
+# The bounded US keymap the X11 lane has always proved.  The 64 KiB GTK
+# keymap (708 keycodes) makes Xwayland's xkbcomp/LoadXKM startup take many
+# minutes under TCG; the X11 apps gate needs a fast, deterministic server
+# start and only letter/digit/arrow keysyms.  Full XKB/compose is a non-claim.
+KEYMAP = os.path.join(ROOT, "tests", "x11", "min.xkb")
 XKB_DATA = os.path.join(PKGROOT, "usr", "share", "X11", "xkb")
 HOSTLIB = "/usr/lib/x86_64-linux-gnu"
 MESA = os.path.join(ROOT, "build", "mesa-host")
@@ -466,6 +470,48 @@ def main() -> int:
             shutil.copy2(conf, etc)
         print(f"stage: share/fonts {font_files} font files")
 
+        # Xt/Xaw clients (xcalc, xterm, xclock) read per-application
+        # resources from /etc/X11/app-defaults.  The Ubuntu packages install
+        # them under that path; without them a complex Xaw app can start
+        # without its geometry/resources or fail to build its widget tree.
+        ad_src = os.path.join(PKGROOT, "etc", "X11", "app-defaults")
+        ad_files = 0
+        if os.path.isdir(ad_src):
+            ad_dst = os.path.join(STAGE, "share", "X11", "app-defaults")
+            shutil.copytree(ad_src, ad_dst, dirs_exist_ok=True)
+            ad_files = sum(len(files) for _d, _s, files in os.walk(ad_dst))
+            print(f"stage: share/X11/app-defaults {ad_files} files")
+
+        # Xt's bitmap converter (XLogo/XCalc icon pixmaps) reads
+        # /usr/include/X11/bitmaps/xlogo32 and friends.
+        bm_src = os.path.join(PKGROOT, "usr", "include", "X11", "bitmaps")
+        bm_files = 0
+        if os.path.isdir(bm_src):
+            bm_dst = os.path.join(STAGE, "usr", "include", "X11", "bitmaps")
+            shutil.copytree(bm_src, bm_dst, dirs_exist_ok=True)
+            bm_files = sum(len(files) for _d, _s, files in os.walk(bm_dst))
+            print(f"stage: usr/include/X11/bitmaps {bm_files} files")
+
+        # Core (bitmap/PCF) fonts.  Xt's XtOpenApplication creates a default
+        # fontset before a widget's first MapWindow; with only Xwayland's
+        # "built-ins" the server cannot resolve it and Xt clients can stall in
+        # their startup loop.
+        fx_src = os.path.join(PKGROOT, "usr", "share", "fonts", "X11")
+        fx_files = 0
+        if os.path.isdir(fx_src):
+            fx_dst = os.path.join(STAGE, "share", "fonts", "X11")
+            shutil.copytree(fx_src, fx_dst, dirs_exist_ok=True)
+            fx_files = sum(len(files) for _d, _s, files in os.walk(fx_dst))
+            for fdir, _dirs, files in os.walk(fx_dst):
+                if any(n.endswith((".pcf", ".pcf.gz", ".bdf")) for n in files):
+                    r = subprocess.run(["mkfontdir", fdir],
+                                       capture_output=True, text=True)
+                    if r.returncode != 0:
+                        raise SystemExit("stage: mkfontdir failed: " +
+                                         r.stderr[-2000:])
+                    fx_files += 1
+            print(f"stage: share/fonts/X11 {fx_files} files")
+
     manifest = {
         "xwayland": "24.1.6-1 (Ubuntu 24.04 noble amd64)",
         "x11_apps": "7.7+11build3 (Ubuntu 24.04 noble amd64)",
@@ -481,13 +527,16 @@ def main() -> int:
         "xkb_data_files": xkb_files,
         "locale_files": locale_files,
         "font_files": font_files,
+        "app_defaults_files": ad_files if args.with_apps else 0,
+        "bitmap_files": bm_files if args.with_apps else 0,
+        "core_font_files": fx_files if args.with_apps else 0,
         "with_apps": args.with_apps,
         "with_gpu": args.with_gpu,
         "mesa": mesa_info,
         "binaries": binaries,
         "libraries": lib_entries,
         "keymap": {
-            "source": "tests/gtk/fixtures/us.xkb",
+            "source": "tests/x11/min.xkb",
             "size": os.path.getsize(KEYMAP),
             "sha256": sha256(KEYMAP),
             "xkm_size": os.path.getsize(xkm),

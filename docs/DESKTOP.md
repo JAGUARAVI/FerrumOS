@@ -937,11 +937,26 @@ The AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is load-bearing for
 Xwayland's second client (xeyes after the probe) and is regressed by
 `make test-waitq` on BIOS+UEFI and `make test-linux-ipc-et`.
 
-This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not GLX/EGL/GBM/DRI3,
-XTEST, XKB extension parity, multi-screen, selection transfer between X and
-Wayland clients, or physical-hardware validation.  The X11 socket is a local
-AF_UNIX socket with no additional peer-credential policy beyond the kernel's
-existing AF_UNIX/`SO_PEERCRED` support.
+The `test-x11-apps` lane (BIOS, packaged Ubuntu clients) extends the M1
+evidence: EWMH root properties and `_NET_ACTIVE_WINDOW`, a
+`ConfigureRequest` resize observed by `xwininfo`, XI2 raw key/motion events,
+MIT-SHM attach/put/detach/remove, PRIMARY+CLIPBOARD selection transfer,
+XTEST injection, an override-redirect popup and packaged `xclock`/`xev`
+QMP pixels.  Rootless Xwayland gives a Wayland surface only to a manually
+redirected root child, so the XWM now polls managed client child trees and
+re-parents override-redirect children to the root; the popup then maps as a
+compositor-placed 140x90 surface (not parent-anchored).  The XWM never
+receives `SubstructureNotify` for those children, which is why the tree poll
+is required.  Real-client coverage is bounded: `xclock`, `xev` and the
+Xlib/XI2/SHM paths are green, while Xt/openIm clients (`xterm`, `xeyes`,
+`xlogo`, `xcalc`) are intermittent in this TCG rootless session; xterm's
+`openIm` resource is loaded with `xrdb`, but the full packaged-client gate is
+not green yet.  This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not
+GLX/EGL/GBM/DRI3, XTEST, XKB extension parity, multi-screen, XIM/compose,
+selection transfer between X and Wayland clients, UEFI X11, or
+physical-hardware validation.  The X11 socket is a local AF_UNIX socket with
+no additional peer-credential policy beyond the kernel's existing
+AF_UNIX/`SO_PEERCRED` support.
 
 ## GNOME Shell 46 nested (bounded M1)
 
