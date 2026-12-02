@@ -535,12 +535,32 @@ def install_packages(s) -> None:
             fail(f"in-guest install of {name} did not complete:\n"
                  + text[-12000:])
     out("  PASS ferrum-sway and its dependencies installed in the guest")
+    out("== installed Sway/swaybg versions")
+    # Both are dynamic Linux-ABI binaries, so use the kernel monitor's
+    # `linux-dyn` path (which loads /disk/lib64/ld-linux-x86-64.so.2 and the
+    # installed runtime); plain `run` is the native spawn and returns ENOEXEC.
+    r = cmd(s, "linux-dyn /disk/bin/sway --version", 180)
+    if b"sway version 1.9" not in r:
+        fail("the installed sway binary is not version 1.9:\n"
+             + r.decode(errors="replace")[-4000:])
+    r = cmd(s, "linux-dyn /disk/bin/swaybg --version", 180)
+    if b"swaybg version 1.2.0" not in r:
+        fail("the installed swaybg binary is not version 1.2.0:\n"
+             + r.decode(errors="replace")[-4000:])
+    out("  PASS installed sway 1.9 and swaybg 1.2.0")
     out("== installed package database and descriptor")
     r = cmd(s, "run /disk/bin/pkg list", 120)
     text = r.decode(errors="replace")
-    for name in ("ferrum-sway", "ferrum-session", "ferrum-gtk-session"):
-        if name not in text:
-            fail(f"pkg list has no {name}:\n" + text[-4000:])
+    installed = []
+    for line in text.splitlines():
+        m = re.match(r"^(\S+) \S+ files=\d+ deps=\d+$", line.strip())
+        if m:
+            installed.append(m.group(1))
+    if sorted(installed) != sorted(plan):
+        fail("the image does not contain exactly the Sway package closure; "
+             f"installed={sorted(installed)} want={sorted(plan)}:\n"
+             + text[-4000:])
+    out("  PASS pkg database is exactly the five-package Sway closure")
     # FFS2 readdir may not expose a name created by the package transaction
     # until the volume is remounted.  Check the inode by path here and leave
     # the directory-listing proof for the reboot, where the DM rescans
@@ -681,6 +701,11 @@ def main() -> int:
         expect(s, b"SESSION-START id=sway", submit, 600)
         expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit, 900)
         expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit, 900)
+        env_text = all_text(s)[submit:].decode("utf-8", "replace")
+        if not re.search(r"DE-SESSION-ENV [^\n]*uid=1000 gid=1000", env_text):
+            fail("the GTK session client is not running as uid 1000/gid 1000:\n"
+                 + env_text[-6000:])
+        out("  PASS GTK session client runs as uid 1000 gid 1000")
         expect(s, b"DE-SESSION-MAP-OK", submit, 900)
         out("  PASS PAM -> kernel/logind -> installed Sway descriptor -> GTK client")
         text = all_text(s)[submit:]
