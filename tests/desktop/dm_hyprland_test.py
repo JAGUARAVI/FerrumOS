@@ -212,7 +212,8 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
     ):
         hostfs_put(fs, src, dst)
 
-    out("  stage the Mesa softpipe runtime (libgallium exceeds the v1 package cap)")
+    out("  stage the Mesa runtime (virgl + softpipe fallback; libgallium "
+        "exceeds the v1 package cap)")
     for src, dst in hypr.mesa_image_files():
         hostfs_put(fs, src, dst)
 

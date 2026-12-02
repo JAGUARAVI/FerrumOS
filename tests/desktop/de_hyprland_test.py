@@ -18,8 +18,14 @@ launcher to start the Hyprland descriptor, and proves:
   * the client exits and the session compositor/parent are reaped cleanly;
   * the installed package set survives a real reboot.
 
-The renderer is Mesa softpipe EGL/GLES2 on the FerrumOS Linux ABI.  This is
-a software-rendered nested session, not a GPU, dmabuf, DRM-scanout or
+The renderer is selected from facts: a virtio-gpu-gl guest with an openable
+`/dev/dri/renderD128` and the staged `virtio_gpu_dri.so` runs Hyprland's
+EGL/GLES renderer as `virgl` on that render node and reads the output FBO
+back into Aquamarine's `wl_shm` swapchain (the parent has no dmabuf import).
+Without a render node the session keeps the documented Mesa softpipe
+fallback.  `make test-de-hyprland` requires `renderer=virgl` in a GPU boot and
+`SESSION-GPU mode=softpipe` in a forced 2D boot.  This is GPU rendering with
+CPU readback presentation, not DRM scanout, dmabuf presentation or a
 physical-hardware claim.  The session is not Xwayland-enabled (Hyprland is
 built with -Dxwayland=disabled in this lane).
 
@@ -187,7 +193,8 @@ def package_owned_paths() -> set[str]:
 
 
 def mesa_image_files() -> list[tuple[str, str]]:
-    """Mesa softpipe runtime staged as a base-image asset.
+    """Mesa runtime (virgl renderer plus the softpipe fallback) staged as a
+    base-image asset.
 
     The v1 package format caps one entry at 8 MiB and a payload at 32 MiB;
     Mesa's libgallium is 42 MiB.  The Hyprland package and its own closure are
@@ -321,7 +328,7 @@ def stage_image(work: str, skip_packages: bool) -> str:
     # few MiB allocated, and the 512 MiB hybrid test image is built next to it.
     run(["cp", "--sparse=always", FS_BASE, fs], quiet=True)
     hostfs_put(fs, PKG, "/bin/pkg")
-    out("  stage the Mesa softpipe runtime into the image")
+    out("  stage the Mesa runtime (virgl + softpipe fallback) into the image")
     mesa = mesa_image_files()
     for src, dst in mesa:
         hostfs_put(fs, src, dst)

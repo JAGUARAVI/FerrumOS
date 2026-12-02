@@ -59,6 +59,8 @@ EGLPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "eglprobe.c")
 EGLPROBE = os.path.join(DISKBIN, "eglprobe")
 XSHOT_SRC = os.path.join(ROOT, "tests", "desktop", "xshot.c")
 XSHOT = os.path.join(DISKBIN, "xshot")
+XPAINT_SRC = os.path.join(ROOT, "tests", "desktop", "xpaint.c")
+XPAINT = os.path.join(DISKBIN, "xpaint")
 SHMPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "shmprobe.c")
 SHMPROBE = os.path.join(DISKBIN, "shmprobe")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
@@ -579,6 +581,13 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
         raise Fail("xshot build failed:\n" + r.stderr[-3000:])
     add("/bin/xshot", XSHOT, 0o755)
     add_closure(files, [XSHOT])
+    # Prime-buffer window client: paints four quadrants and holds, so the
+    # compositor's wl_drm import can be checked without starting GNOME.
+    r = run(["gcc", "-O2", "-Wall", XPAINT_SRC, "-o", XPAINT, "-lX11"])
+    if r.returncode != 0:
+        raise Fail("xpaint build failed:\n" + r.stderr[-3000:])
+    add("/bin/xpaint", XPAINT, 0o755)
+    add_closure(files, [XPAINT])
     # MIT-SHM attach/put against Xwayland: Mesa's swrast EGL path depends on
     # a segment staying attachable after IPC_RMID and has no PutImage
     # fallback when the attach fails.

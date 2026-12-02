@@ -94,6 +94,12 @@ def require_gpu_evidence(s) -> str:
             fail("GPU boot has no EGLPROBE-GL renderer line:\n" + text[-6000:])
         if m.group(1) != "virgl":
             fail(f"GPU boot selected renderer={m.group(1)}, want virgl")
+        pm = re.search(r"EGLPROBE-PIXEL rgba=.*? (OK|BAD)", text)
+        if not pm or pm.group(1) != "OK":
+            fail("GPU boot's EGL Xlib window did not render pixels "
+                 "(glerr=0, window buffer stays black); the nested X11 "
+                 "presentation path cannot claim GPU pixels:\n" +
+                 text[-6000:])
         print(f"  PASS GNOME launcher selected render_node + renderer={m.group(1)}",
               flush=True)
         return m.group(1)
@@ -276,8 +282,19 @@ def run_headless(s) -> None:
     print("  PASS headless GNOME Shell started", flush=True)
 
 
-def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
-    s = w.Session(IMAGE, virtio=True, keep=keep, gpu="auto")
+def run(work: str, mode: str, keep: bool, gpu_mode: str) -> tuple[bool, str, bytes]:
+    sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
+    import virgl_host
+    try:
+        gpu, caps = virgl_host.pick(gpu_mode)
+    except RuntimeError as exc:
+        print(f"GNOME: FAIL ({exc})", flush=True)
+        return False, str(exc), b""
+    print(f"  GPU mode: {gpu} ({caps.summary()})", flush=True)
+    if gpu == "2d":
+        print(f"  GPU fallback: {caps.reason or 'disabled'}", flush=True)
+    s = w.Session(IMAGE, virtio=True, keep=keep,
+                  gpu="gl" if gpu == "gl" else "2d")
     transcript = bytearray()
     ok = False
     why = ""
@@ -288,6 +305,12 @@ def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
             run_nested(s)
         else:
             run_headless(s)
+            if gpu == "gl":
+                text = bytes(s.serial.all).decode("utf-8", "replace")
+                if "GL_RENDERER: virgl" not in text:
+                    raise w.Fail("headless GPU session did not log Cogl "
+                                 "GL_RENDERER: virgl\n" + text[-6000:])
+                print("  PASS headless Cogl renderer=virgl", flush=True)
         transcript += all_text(s)
         ok = True
     except Exception as exc:  # noqa: BLE001 - report the exact failure
@@ -327,11 +350,14 @@ def main() -> int:
     ap.add_argument("--mode", choices=("nested", "headless"), default="nested")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="off",
+                    help="GPU renderer probe: off (default 2D/softpipe QMP "
+                         "gate), require (virtual-monitor Cogl virgl), or auto")
     args = ap.parse_args()
     ensure_image(args.rebuild)
     work = tempfile.mkdtemp(prefix="ferrum-gnome-")
     try:
-        ok, why, transcript = run(work, args.mode, args.keep)
+        ok, why, transcript = run(work, args.mode, args.keep, args.gpu)
         with open(LOG, "wb") as f:
             f.write(transcript)
         if not ok:

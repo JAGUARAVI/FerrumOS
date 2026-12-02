@@ -1,0 +1,11 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.01s
+== Mesa virgl EGL/GLES2 3D + host readback (BIOS, TCG, virtio-gpu-gl)
+== FerrumOS virgl 3D gate (Mesa virgl EGL/GLES2, virtio-gpu-gl)
+  host: QEMU egl-headless on /dev/dri/renderD128
+  staged 42 files into /home/ubuntu/ferrum-worktrees/gpu-parity/build/virgl-ffs2.img; backend=egl-headless node=/dev/dri/renderD128
+  booted; /disk mounted over virtio-blk
+  PASS Mesa virgl renderer, shader draw and host readback
+  submit counter 0 -> 3
+  RESULT: PASS
+  log: /home/ubuntu/ferrum-worktrees/gpu-parity/build/virgl-test.log

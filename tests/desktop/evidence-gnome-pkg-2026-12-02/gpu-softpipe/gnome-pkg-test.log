@@ -1,0 +1,62 @@
+== build guest tools
+== build .fpkg repository
+  packages: ferrum-de-runtime-1-0.1.1-x86_64.fpkg, ferrum-de-runtime-2-0.1.1-x86_64.fpkg, ferrum-gnome-46.2-x86_64.fpkg, ferrum-gtk-session-0.1.1-x86_64.fpkg, ferrum-hyprland-0.1.1-x86_64.fpkg, ferrum-hyprland-runtime-1-0.1.1-x86_64.fpkg, ferrum-session-0.1.1-x86_64.fpkg, ferrum-sway-0.1.1-x86_64.fpkg
+  ferrum-de-runtime-1-0.1.1-x86_64.fpkg: 20973934 bytes sha256 e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7
+  ferrum-de-runtime-2-0.1.1-x86_64.fpkg: 16482185 bytes sha256 2b88337dd4ed886a47f28c594ddc95d548e68117277293952c997638f28473bd
+  ferrum-gnome-46.2-x86_64.fpkg: 244120659 bytes sha256 f1263f0c8f2362f75aa62a6ff1c260456f48e3c8a87dc01dbe33924804bf7e97
+  ferrum-gtk-session-0.1.1-x86_64.fpkg: 27739 bytes sha256 828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1
+  ferrum-hyprland-0.1.1-x86_64.fpkg: 868 bytes sha256 4df35899de9ab5714c94a1cea6cfbeee636596116e9ffacb79270d357047284c
+  ferrum-hyprland-runtime-1-0.1.1-x86_64.fpkg: 11314454 bytes sha256 36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573
+  ferrum-session-0.1.1-x86_64.fpkg: 1309309 bytes sha256 8c10ae8a1e95d95d81574546f3229ed1edd815da0d2fba62d518b01986c946ee
+  ferrum-sway-0.1.1-x86_64.fpkg: 1971581 bytes sha256 a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca
+== prepare the pre-install BIOS image
+  mkffs2 1280 MiB base filesystem
+  inject 17 repository files (284 MiB)
+  -de-runtime-2-0.1.1-x86_64.meta.json (18675 bytes, inode 21)
+put: /var/lib/pkg/repo/ferrum-gnome-46.2-x86_64.fpkg (244120659 bytes, inode 22)
+put: /var/lib/pkg/repo/ferrum-gnome-46.2-x86_64.meta.json (709982 bytes, inode 23)
+put: /var/lib/pkg/repo/ferrum-gtk-session-0.1.1-x86_64.fpkg (27739 bytes, inode 24)
+put: /var/lib/pkg/repo/ferrum-gtk-session-0.1.1-x86_64.meta.json (1400 bytes, inode 25)
+put: /var/lib/pkg/repo/ferrum-hyprland-0.1.1-x86_64.fpkg (868 bytes, inode 26)
+put: /var/lib/pkg/repo/ferrum-hyprland-0.1.1-x86_64.meta.json (1368 bytes, inode 27)
+put: /var/lib/pkg/repo/ferrum-hyprland-runtime-1-0.1.1-x86_64.fpkg (11314454 bytes, inode 28)
+put: /var/lib/pkg/repo/ferrum-hyprland-runtime-1-0.1.1-x86_64.meta.json (3626 bytes, inode 29)
+put: /var/lib/pkg/repo/ferrum-session-0.1.1-x86_64.fpkg (1309309 bytes, inode 30)
+put: /var/lib/pkg/repo/ferrum-session-0.1.1-x86_64.meta.json (1764 bytes, inode 31)
+put: /var/lib/pkg/repo/ferrum-sway-0.1.1-x86_64.fpkg (1971581 bytes, inode 32)
+put: /var/lib/pkg/repo/ferrum-sway-0.1.1-x86_64.meta.json (3104 bytes, inode 33)
+put: /var/lib/pkg/repo/index.json (861600 bytes, inode 34)
+commit: generation 20 (112 metadata blocks, 7 freed, 254048 free)
+  /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-base.img (1536 MiB apparent)
+== boot /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-base.img (accel tcg)
+  GPU mode: 2d (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+  GPU fallback: disabled
+  booted FerrumOS
+== timerfd readiness probe (kernel ABI diagnostic)
+  TFD-PROBE expired ready=1
+  TFD-PROBE rearm-future ready=0 read=-1 count=0
+  TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0
+  TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0
+  TFD-PROBE RESULT=PASS failures=0
+  df /disk | Filesystem        Type       Size     Used    Avail  Use%  Mounted on | memfs             memfs         4096K     636K    3460K  16%  / | devtmpfs          devtmpfs         0K       0K       0K   0%  /dev | vd0:2             ferrumfs2  1310720K  294528K 1016192K  23%  /disk | ferrum:/#
+== register the local repository
+  PASS local .fpkg repository registered
+== pkg install ferrum-de-runtime-1
+  PASS ferrum-de-runtime-1 installed (exit 0)
+== pkg install ferrum-de-runtime-2
+  PASS ferrum-de-runtime-2 installed (exit 0)
+== pkg install ferrum-session
+  PASS ferrum-session installed (exit 0)
+== pkg install ferrum-gnome (FERRPKG2, resolves its dependencies)
+  PASS ferrum-gnome installed from the repository (exit 0)
+  PASS pkg list records 2666 GNOME files
+== reboot the installed guest before the session checks
+  PASS post-install reboot restores the package database
+== session descriptor + parser
+  PASS session list: gnome available at /disk/usr/share/wayland-sessions/gnome.desktop
+  wallpaper GJS probe skipped (optional; QMP checks the actual painted pixels)
+== native host compositor
+== ferrum-session --session gnome
+  PASS session start
+  PASS native session bus
+  PASS gnome-launch

@@ -1,0 +1,4 @@
+  booted
+  PASS native session D-Bus broker
+  PASS headless GNOME Shell started
+GNOME: PASS (headless; /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-test.log)

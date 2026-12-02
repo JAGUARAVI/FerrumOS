@@ -726,8 +726,8 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             (b"SESSION-START id=gnome", "session start", 300),
             (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
              "native session bus", 300),
-            (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
             (b"GNOME-LAUNCH-GPU mode=", "GPU renderer selection", 300),
+            (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
             (b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket",
              "session bus connect", 300),
             (b"GNOME-SESSION-XWAYLAND", "outer Xwayland", 300),
@@ -1029,9 +1029,11 @@ def main() -> int:
                          "(slow under TCG; the QMP frame is the gate)")
     ap.add_argument("--probe-only", action="store_true",
                     help="stop after the staging probes; no session/QMP")
-    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="auto",
+    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="off",
                     help="select virtio-gpu-gl + virgl when the host supports "
-                         "it (auto), require it, or force the 2D fallback")
+                         "it (auto), require it, or force the 2D fallback "
+                         "(default; the nested X11 GPU pixmap path is not "
+                         "verified, see tests/gpu/README.md)")
     args = ap.parse_args()
     if args.probe_only:
         args.probe_wallpaper = True

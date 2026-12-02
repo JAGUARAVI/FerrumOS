@@ -317,13 +317,13 @@ impl ShmMap {
     /// Map a received dma-buf descriptor (wl_drm prime buffer).  The kernel's
     /// `mmap_fd` on `FD_DMABUF` installs the GEM pages and the mapping keeps
     /// its own reference, so the descriptor can be closed with the mapping.
-    fn from_dmabuf(fd: c_int, len: usize) -> Option<Arc<ShmMap>> {
+    fn from_dmabuf(fd: c_int, len: usize) -> Result<Arc<ShmMap>, c_int> {
         let len = (len + 0xfff) & !0xfff;
         if len == 0 {
-            return None;
+            return Err(22); // EINVAL
         }
-        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0).ok()?;
-        Some(Arc::new(ShmMap {
+        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0)?;
+        Ok(Arc::new(ShmMap {
             ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
             len: core::sync::atomic::AtomicUsize::new(len),
             fd,
@@ -3784,12 +3784,17 @@ impl Server {
                 let format = r.u32()?;
                 let offset = r.i32()?;
                 let stride = r.i32()?;
+                let offset1 = r.i32()?;
+                let stride1 = r.i32()?;
+                let offset2 = r.i32()?;
+                let stride2 = r.i32()?;
                 if !r.done() {
                     crate::sys::close(fd);
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm create_prime_buffer trailing data"));
                 }
                 if width <= 0 || height <= 0 || stride < width * 4 ||
-                    width > 8192 || height > 8192 || offset < 0 {
+                    width > 8192 || height > 8192 || offset < 0 ||
+                    offset1 != 0 || stride1 != 0 || offset2 != 0 || stride2 != 0 {
                     crate::sys::close(fd);
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer geometry"));
                 }
@@ -3804,9 +3809,19 @@ impl Server {
                     }
                 };
                 let len = (stride as usize).saturating_mul(height as usize);
-                let Some(map) = ShmMap::from_dmabuf(fd, len) else {
-                    crate::sys::close(fd);
-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer mmap failed"));
+                let map = match ShmMap::from_dmabuf(fd, len) {
+                    Ok(map) => map,
+                    Err(e) => {
+                        crate::sys::close(fd);
+                        logline!(
+                            "WAYLAND-WL-DRM-MMAP-FAIL client={} id={} len={} errno={}",
+                            ci,
+                            new_id,
+                            len,
+                            e
+                        );
+                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer mmap failed"));
+                    }
                 };
                 self.add_object(
                     ci,
@@ -4123,7 +4138,7 @@ impl Server {
                 // glamor backend.  renderD128 is the virtio-gpu render node;
                 // no primary/master auth is needed for rendering.
                 let mut w = Writer::new(new_id, 0); // wl_drm.device
-                w.string("renderD128");
+                w.string("/dev/dri/renderD128");
                 self.emit(ci, &mut w);
                 for fmt in [0x3432_5241u32, 0x3432_5258u32] { // AR24, XR24
                     let mut f = Writer::new(new_id, 1); // wl_drm.format

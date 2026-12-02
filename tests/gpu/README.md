@@ -31,6 +31,30 @@ fallback into a hard failure.  A `SKIP` or a 2D boot is never recorded as a
 GPU pass.
 
 
+## Desktop GPU path and the GNOME nested-X11 blocker
+
+`make test-de-hyprland` runs Hyprland's EGL/GLES renderer as `virgl` on the
+GPU render node and reads its output FBO back into Aquamarine's `wl_shm`
+buffer (`renderer=virgl` in Hyprland's log plus QMP pixels).  That is GPU
+render with CPU presentation, not dmabuf scanout.
+
+The native compositor also advertises legacy `wl_drm` and imports Xwayland's
+prime buffers by mapping the `FD_DMABUF` descriptor (native `SYS_MMAP_FD`
+supports `FD_DMABUF`; export issues `TRANSFER_FROM_HOST_3D`).  This is enough
+for Xwayland to initialise glamor/DRI3 without `-shm`, and Mutter/Cogl
+reports `GL_RENDERER: virgl (LLVMPIPE ...)`.
+
+It is **not** enough to claim nested GNOME GPU pixels.  The guest Mesa
+virgl DRI3/X11 window path reports `renderer=virgl` but renders black:
+`EGLPROBE-PIXEL rgba=0,0,0,0 glerr=0x0 BAD`, and Xwayland's window GEM is
+`res=0` (never wrapped as a virgl resource).  `gnome_test.py --mode headless
+--gpu require` proves the Cogl renderer on a virtual monitor; the nested
+GNOME gates default to 2D + softpipe for QMP pixel evidence and
+`--gpu require` fails on the black window instead of faking a pass.  The
+exact blocker is the guest Mesa DRI3/X11 window-buffer path, not renderer
+selection or the QEMU host renderer.
+
+
 ## Files
 
 | File | Purpose |
@@ -39,7 +63,9 @@ GPU pass.
 | `egl_wl_client.c` | real `libwayland-client` + xdg-shell client: EGL render -> `glReadPixels` -> `wl_shm` -> compositor scanout |
 | `stage_mesa.py` | stages the host Mesa runtime into `build/mesa-host`, generates the softpipe LLVM symbol stub, writes `provenance.json` |
 | `virgl_probe.c` | Linux-ABI virgl probe: GBM/EGL window or pbuffer, GLES2 draw, host readback |
-| `egl_gbm_kms.c` | Linux-ABI virgl EGL/GBM window -> `drmModeAddFB2` -> `drmModeSetCrtc`/`PageFlip` direct scanout (QMP cannot capture a GL scanout) |
+| `egl_gbm_kms.c` | Linux-ABI virgl EGL/GBM window -> PRIME fd/mmap check -> `drmModeAddFB2` -> `drmModeSetCrtc`/`PageFlip` direct scanout (QMP cannot capture a GL scanout) |
+| `virgl_host.py` | shared host detector: QEMU device/backend, openable render node, live virglrenderer probe |
+| `../desktop/xpaint.c` | minimal X11 prime-buffer client used to reproduce the DRI3 window-buffer blocker |
 | `egl_test.py` | gate: builds clients, stages FFS2 over virtio-blk, boots QEMU, checks serial markers and QMP pixels |
 | `virgl_test.py` | gate: virgl EGL/GLES2 host readback (`--egl-gbm` selects the ADDFB2/KMS gate) |
 

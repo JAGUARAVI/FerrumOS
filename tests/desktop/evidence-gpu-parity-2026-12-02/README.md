@@ -1,0 +1,72 @@
+# GPU-parity evidence (2026-12-02, branch `gpu-parity`)
+
+Host: Ubuntu 24.04, QEMU 8.2.2, no `/dev/kvm` (TCG), no physical GPU.
+`vgem` provides `/dev/dri/renderD128`; QEMU uses `-display egl-headless` +
+`virtio-gpu-gl-pci`, so the host renderer inside virglrenderer is llvmpipe.
+This is guest virgl over QEMU TCG, not hardware-GPU parity.
+
+Host setup used:
+
+```sh
+tools/gpu-virgl-host.sh status
+tools/gpu-virgl-host.sh enable     # modprobe vgem + chmod 666 renderD128
+```
+
+## Hyprland installable session: PASS, renderer=virgl, QMP pixels
+
+Command: `FERRUM_GPU=require python3 tests/desktop/de_hyprland_test.py --gpu require`
+
+* `SESSION-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128`
+* Hyprland log: `Renderer: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))`
+* Hyprland's Aquamarine output is `WAYLAND-1`; the parent has no dmabuf, so
+  Mesa renders on the virtio render node and the output FBO is read back into
+  the `wl_shm` swapchain.
+* QMP frame 1024x768: Hyprland `0xff203040` background (32 sampled points),
+  GTK client green/blue before toggle; after `c`, red at `(96,176)` and
+  yellow at `(416,176)`.
+* Pointer button/keyboard reached the GTK client; `q` exited, package state
+  survived a real reboot with post-install FFS2 fsck.
+* Artifacts: `de-hyprland-serial.log`, `de-hyprland-test.log`,
+  `de-hyprland-qmp.png`.
+
+## GNOME 46 headless: PASS, Cogl/EGL renderer=virgl
+
+Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless --gpu require`
+
+* `GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128`
+* Mutter/Cogl: `GL_VENDOR: Mesa`, `GL_RENDERER: virgl (LLVMPIPE ...)`,
+  `Added virtual monitor Meta-0`, `GNOME Shell started`.
+* Artifacts: `gnome-headless-serial.log`, `gnome-headless-test.log`.
+
+### GNOME nested-X11 blocker (not claimed)
+
+The same launcher selects virgl for the nested session and Mutter logs
+`GL_RENDERER: virgl`, but the EGL Xlib/DRI3 window buffer stays black:
+
+* `EGLPROBE-PIXEL rgba=0,0,0,0 glerr=0x0 BAD` and
+  `EGLPROBE-FRONT rgba=0,0,0,0 glerr=0x0` after `glClear` + `glFinish`.
+* Xwayland's window GEM is exported with `res=0` (never wrapped as a virgl
+  resource), so the native compositor imports and composites zero pages.
+* Consequence: `make test-gnome` / `make test-gnome-pkg` default to the
+  truthful 2D + softpipe path for their QMP wallpaper evidence.  Passing
+  `--gpu require` to the nested gate fails instead of claiming black pixels.
+
+The blocker is the guest Mesa virgl DRI3/X11 window-buffer path, not QEMU's
+host virglrenderer and not renderer selection.
+
+## Raw GPU gates
+
+* `make test-virgl`: PASS; `renderer=virgl`, shader draw, host readback,
+  submit counter `0 -> 3` (`test-virgl.log`).
+* `make test-egl-gbm`: PASS; `renderer=virgl`, EGL/GBM window, PRIME fd mmap
+  pixels (`tl=0xff0000ff`, `tr=0xffffffff`, `bl=0xffff0000`), ADDFB2 direct
+  scanout resource `0x4001`, QEMU trace `SET_SCANOUT`/`RESOURCE_FLUSH`.
+  QMP has no 2D surface for this GL scanout on QEMU 8.2 (`test-egl-gbm.log`).
+* `make verify`: 21/21 (`verify.log`).
+
+## Non-claims
+
+No physical GPU, KVM, Venus/Vulkan, dmabuf presentation/scanout, zero-copy,
+hardware cursor/overlay, multi-GPU, multi-output, or native Firefox/Zen GPU
+compositing.  Hyprland presentation is GPU render + CPU FBO readback into
+`wl_shm`.  GNOME nested GPU pixels are not claimed (see blocker above).

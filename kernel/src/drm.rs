@@ -168,9 +168,9 @@ const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
-const MAX_GEMS: usize = 128;
+const MAX_GEMS: usize = 1024;
 const MAX_GEM_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_GEM_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GEM_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const GEM_STRIDE_ALIGN: u32 = 64;
 const GEM_HANDLE_BASE: u32 = 0x1000_0000;
 /// KMS framebuffer objects created by ADDFB/ADDFB2.  The id band is disjoint
@@ -5784,6 +5784,26 @@ fn ioctl_prime_handle_to_fd(pml4: u64, arg: u64) -> i64 {
     // kernel overwrites it, so only the flags are validated.
     if p.flags & !DRM_CLOEXEC != 0 {
         return EINVAL as i64;
+    }
+    let (index, sync) = {
+        let _g = DRM_LOCK.lock();
+        match unsafe { find_gem(p.handle) } {
+            Some(i) => {
+                let gems = unsafe { &*ptr::addr_of!(GEMS) };
+                let g = gems[i];
+                let sync = g.res_created && g.ctx_attached;
+                (i, sync)
+            }
+            _ => return ENOENT as i64,
+        }
+    };
+    // A dma-buf of a host-rendered virgl resource must be transferred back to
+    // its guest backing pages before another process maps it; otherwise the
+    // exporter's CPU pages are stale and the importer samples zeroes.
+    if sync {
+        let g = unsafe { (*ptr::addr_of!(GEMS))[index] };
+        let _g = DRM_LOCK.lock();
+        let _ = unsafe { transfer_from_host_3d(g.res_id, &g) };
     }
     let index = {
         let _g = DRM_LOCK.lock();

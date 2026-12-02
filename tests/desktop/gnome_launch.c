@@ -44,6 +44,24 @@
  * render node (Xwayland must then bring up glamor/DRI3 instead of -shm). */
 static int g_render_node;
 
+/* Xwayland's own glamor context and Mutter's client-side Cogl context cannot
+ * both own the kernel's single virgl context.  When Mutter is the GPU client,
+ * run Xwayland's server-side GL on the staged softpipe driver; Mutter still
+ * renders with virgl into the DRI3 window buffer.  This is a presentation
+ * fallback, not a GPU claim for Xwayland itself. */
+static int is_xwayland_program(const char *p) {
+  return p && strstr(p, "Xwayland") != NULL;
+}
+
+static void set_xwayland_software_env(void) {
+  /* Keep the virtio GBM device (and its DRI loader) but select the pure-C
+   * softpipe gallium driver inside it.  LIBGL_ALWAYS_SOFTWARE is rejected by
+   * Mesa's EGL device/GBM path ("API explicitly selects a hardware device"),
+   * and forcing the swrast loader makes libgallium crash; GALLIUM_DRIVER is
+   * the supported software selection here. */
+  setenv("GALLIUM_DRIVER", "softpipe", 1);
+}
+
 static void mkdir_p(const char *path, mode_t mode) {
   char buf[512];
   size_t n = strlen(path);
@@ -316,6 +334,7 @@ static pid_t spawn_child(char *const argv[], const char *stdout_path) {
     return -1;
   }
   if (pid == 0) {
+    if (is_xwayland_program(argv[0])) set_xwayland_software_env();
     if (stdout_path) {
       int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (fd >= 0) {
@@ -464,6 +483,7 @@ static int run_nested_session(const char *display) {
   fflush(stdout);
 
   char *egl_argv[] = { "/disk/bin/gnome-eglprobe", NULL };
+  if (g_render_node) setenv("FERRUM_EGLPROBE_RENDER", "1", 1);
   pid_t egl = spawn_child(egl_argv, NULL);
   if (egl < 0) { stop_child(wm); stop_child(xw); return 1; }
   int est = 0;
@@ -526,8 +546,6 @@ static int open_render_node(char *out, size_t size) {
   }
   return 0;
 }
-
-static int g_render_node = 0;
 
 static void configure_renderer(void) {
   const char *forced = getenv("FERRUM_GNOME_GPU");
@@ -689,6 +707,10 @@ int main(int argc, char **argv) {
          (int)getuid());
   fflush(stdout);
   fflush(stderr);
+  if (g_render_node && is_xwayland_program(argv[argi]))
+    set_xwayland_software_env();
+  if (g_render_node && strstr(argv[argi], "eglprobe") != NULL)
+    setenv("FERRUM_EGLPROBE_RENDER", "1", 1);
   execv(argv[argi], &argv[argi]);
   fprintf(stderr, "gnome-launch: exec %s failed: %s\n", argv[argi],
           strerror(errno));

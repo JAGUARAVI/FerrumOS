@@ -1,0 +1,210 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x005fedc000 type=1
+  e820 base=0x005ffdc000 len=0x0000024000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1535 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1d83000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 393180 frames x 16 B = 6144 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 48 KiB @ 0x5000000
+  pmm: 1535 MiB usable, 1428 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 1535 MiB usable, 1428 MiB free (0 MiB >8 GiB), 78992 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:1:0)
+  timer: 1000 Hz PIT, TSC 2.493 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 49135 pages = 196540 KiB (RAM 1535 MiB / 8, slots 65536)
+  vfs: initrd mounted, 155 nodes, /tmp writable
+  initrd: 11273152 bytes from 3755427 embedded (LZ4, crc32c 0x0f01ffc3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: controller ready, no ATA disk on implemented ports
+  virtio-blk: vd0 at PCI 00:02.0 3145728 sectors x 512 B, flush=1 ro=0 probe=ok
+  disk: FerrumFS2 mounted at /disk (1280 MiB, 182065 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 5738 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# run /disk/bin/pkg list
+run: pid 2 started
+ferrum-de-runtime-1 0.1.1 files=70 deps=0
+ferrum-de-runtime-2 0.1.1 files=73 deps=0
+ferrum-session 0.1.1 files=4 deps=0
+ferrum-gnome 46.2 files=2666 deps=3
+run: pid 2 exited (0)
+ferrum:/# run /disk/bin/session list --all --verbose
+run: pid 2 started
+SESSION id=ferrum name="Ferrum Desktop" type=wayland available=yes reason=ok exec="/bin/ferrum-desktop" file=/disk/usr/share/wayland-sessions/ferrum.desktop desktop="Ferrum"
+  COMMENT Native FerrumOS Wayland desktop shell (Nocturne)
+  PARENT-COMPOSITOR /disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800 (native)
+  WAYLAND-DISPLAY /run/wayland-0
+SESSION id=gnome name="GNOME" type=wayland available=yes reason=ok exec="/disk/bin/gnome-launch --gnome-session" file=/disk/usr/share/wayland-sessions/gnome.desktop desktop="GNOME"
+  COMMENT GNOME Shell 46 (Ubuntu 24.04 runtime) on the FerrumOS Linux ABI
+  PARENT-COMPOSITOR /disk/bin/wayland-native --socket /run/wayland-0 (native)
+  SESSION-BUS /disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
+SESSION id=gnome name="GNOME" type=x11 available=no reason=tryexec exec="/usr/bin/gnome-session --session=gnome" file=/disk/usr/share/xsessions/gnome.desktop desktop="GNOME"
+  COMMENT This session logs you into GNOME
+SESSION-LIST count=3 dirs=4
+run: pid 2 exited (0)
+ferrum:/# spawn /disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+spawn: pid 2
+ferrum:/# WAYLAND-DRM card0 mode=1280x800 pitch=5120
+WAYLAND-DRM ids connector=48 encoder=32 crtc=16
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=abs-pointer path=/dev/input/event2
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=3687
+WAYLAND-READY socket=/run/wayland-0 mode=1280x800 abi=native drm=1 scanout=drm keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+spawn /disk/bin/ferrum-session --session gnome --socket /run/wayland-0
+spawn: pid 3
+ferrum:/# WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+FERRUM-SESSION-EXEC session=gnome descriptor=/disk/usr/share/wayland-sessions/gnome.desktop socket=/run/wayland-0 env=17
+SESSION-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128
+SESSION-START id=gnome name="GNOME" type=wayland display=/run/wayland-0 abi=linux
+SESSION-BUS pid=4 path=/disk/bin/dbusd
+DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-READY address=/run/dbus/session_bus_socket max_clients=64 machine_id=0123456789abcdef0123456789abcdef pid=4 bus=system
+SESSION-BUS-READY socket=/run/dbus/session_bus_socket
+linux: build_stack enter argc=3 envc=51 argv0_len=19
+linux: build_stack exit sp=0x7ffff61e25d0
+DBUSD-ACCEPT client=1 slot=0
+linux: build_stack enter argc=2 envc=51 argv0_len=22
+linux: build_stack exit sp=0x7fffe7e5a5f0
+SESSION-CLIENT pid=5 path=/disk/bin/de-launch
+GNOME-LAUNCH-ROOT backgrounds=link
+GNOME-LAUNCH-ROOT usr-links=15
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh xkbcomp=/tmp/bin/xkbcomp
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH session=gnome display=:9 uid=0
+GNOME-SESSION-BUS path=/run/dbus/session_bus_socket
+GNOME-SESSION-XWAYLAND pid=6 display=:9
+DBUSD-ACCEPT client=2 slot=0
+linux: build_stack enter argc=11 envc=59 argv0_len=18
+linux: build_stack exit sp=0x7fffcd2a12d0
+GNOME-SESSION-WM pid=7 log=/tmp/gnome-x11wm.log
+linux: build_stack enter argc=2 envc=58 argv0_len=21
+linux: build_stack exit sp=0x7ffff7fdc380
+libEGL warning: egl: failed to create dri2 screen
+libEGL warning: NEEDS EXTENSION: falling back to kms_swrast
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=6
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=7
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=8
+WAYLAND-BIND client=0 name=10 interface=xwayland_shell_v1 version=1 id=9
+WAYLAND-BIND client=0 name=11 interface=wl_drm version=2 id=10
+Refusing to try glamor on softpipe
+XWAYLAND: Disabling GLAMOR support
+EGL setup failed, disabling glamor
+Failed to initialize glamor, falling back to sw
+linux: build_stack enter argc=3 envc=59 argv0_len=2
+linux: build_stack exit sp=0x7fffd61a32b0
+linux: build_stack enter argc=13 envc=60 argv0_len=16
+linux: build_stack exit sp=0x7fffe4606260
+The XKEYBOARD keymap compiler (xkbcomp) reports:
+> Warning:          Could not resolve keysym XF86CameraAccessEnable
+> Warning:          Could not resolve keysym XF86CameraAccessDisable
+> Warning:          Could not resolve keysym XF86CameraAccessToggle
+> Warning:          Could not resolve keysym XF86NextElement
+> Warning:          Could not resolve keysym XF86PreviousElement
+> Warning:          Could not resolve keysym XF86AutopilotEngageToggle
+> Warning:          Could not resolve keysym XF86MarkWaypoint
+> Warning:          Could not resolve keysym XF86Sos
+> Warning:          Could not resolve keysym XF86NavChart
+> Warning:          Could not resolve keysym XF86FishingChart
+> Warning:          Could not resolve keysym XF86SingleRangeRadar
+> Warning:          Could not resolve keysym XF86DualRangeRadar
+> Warning:          Could not resolve keysym XF86RadarOverlay
+> Warning:          Could not resolve keysym XF86TraditionalSonar
+> Warning:          Could not resolve keysym XF86ClearvuSonar
+> Warning:          Could not resolve keysym XF86SidevuSonar
+> Warning:          Could not resolve keysym XF86NavInfo
+Errors from xkbcomp are not fatal to the X server
+WAYLAND-POOL client=0 id=11 size=1024 mmap=4096
+WAYLAND-BUFFER client=0 id=12 pool=11 offset=0 16x16 stride=64 format=0
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=3
+WAYLAND-KEYMAP client=0 format=1 size=3687 fd=8
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-PRESENT mode=drm 1280x800
+WAYLAND-FRAME n=1
+linux: build_stack enter argc=3 envc=59 argv0_len=2
+linux: build_stack exit sp=0x7fffd415d2b0
+linux: build_stack enter argc=13 envc=60 argv0_len=16
+linux: build_stack exit sp=0x7fffd61c4260
+GNOME-SESSION-WM-READY display=:9
+linux: build_stack enter argc=1 envc=59 argv0_len=24
+linux: build_stack exit sp=0x7ffff849c360
+EGLPROBE-DISPLAY :9
+EGLPROBE-WINDOW 0x400001
+WAYLAND-POOL client=0 id=16 size=307200 mmap=307200
+WAYLAND-BUFFER client=0 id=18 pool=16 offset=0 320x240 stride=1280 format=1
+WAYLAND-XWAYLAND-SURFACE client=0 id=20 surface=19 x=64 y=80
+WAYLAND-XWAYLAND-SERIAL client=0 id=20 surface=19 serial=000000000000000000000001
+WAYLAND-UNMAP client=0 surface=19 was_mapped=false
+EGLPROBE-EGLDISPLAY 0x77aa10
+EGLPROBE-INIT
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+EGLPROBE-VERSION 1.5 vendor=Mesa Project
+EGLPROBE-CONFIG ok
+EGLPROBE-SURFACE ok
+gnome-launch: EGL probe failed status=11 errno=0
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+SESSION-CLIENT-EXIT pid=5 status=1
+SESSION-TEARDOWN pid=4 signal=15
+SESSION-TEARDOWN pid=4 signal=9
+SESSION-DONE id=gnome status=1
+sched: zombie sweep reclaimed 1 slot(s) (used=4 max=320 swept=1 alloc-fail=0)

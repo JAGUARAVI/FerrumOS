@@ -169,7 +169,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
-        test-gnome-pkg test-webview \
+        test-gnome-pkg test-webview test-gnome-gpu \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
@@ -1296,6 +1296,16 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@echo "== real GNOME Shell 46 nested via the Linux ABI (BIOS, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/gnome_stage.py
 	@set -eu; python3 tests/desktop/gnome_test.py
+
+# GPU renderer proof for the GNOME closure: Mutter/Cogl runs on the guest
+# virtio-gpu render node in headless virtual-monitor mode and must log
+# GL_RENDERER: virgl.  This is renderer evidence, not nested-X11 pixels: the
+# nested DRI3 window buffer stays black on this kernel, so the QMP gates keep
+# the 2D/softpipe path.
+test-gnome-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
+	@echo "== GNOME 46 headless Cogl/EGL virgl renderer (BIOS, virtio-gpu-gl)"
+	@set -eu; python3 tests/desktop/gnome_stage.py
+	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless --gpu require
 
 # Installable GNOME: the same real shell closure as a `.fpkg` v2 repository
 # package, installed with the guest `pkg` manager into a fresh FFS2 image,

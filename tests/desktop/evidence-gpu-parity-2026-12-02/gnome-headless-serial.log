@@ -1,0 +1,278 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x005fedf000 type=1
+  e820 base=0x005ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1535 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1d83000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 393183 frames x 16 B = 6144 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 48 KiB @ 0x5000000
+  pmm: 1535 MiB usable, 1428 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1535 MiB usable, 1428 MiB free (0 MiB >8 GiB), 78992 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:2:0)
+  timer: 1000 Hz PIT, TSC 2.465 GHz
+  usb: no xHCI controller
+  virtio-gpu: capset[0] virgl (1) v1 308 bytes fnv=0xc128506d
+  virtio-gpu: capset[1] virgl2 (2) v2 1384 bytes fnv=0xe51a1d15
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000003 virgl=on capset=2
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+pagecache: capacity 49135 pages = 196540 KiB (RAM 1535 MiB / 8, slots 65536)
+  vfs: initrd mounted, 155 nodes, /tmp writable
+  initrd: 11273152 bytes from 3755427 embedded (LZ4, crc32c 0x0f01ffc3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebf3000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 2621440 sectors x 512 B (1280 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (1024 MiB, 190040 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 2492 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# mkdir /run/dbus
+mkdir: created /run/dbus
+ferrum:/# spawn /disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64 --verbose
+spawn: pid 2
+ferrum:/# DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-READY address=/run/dbus/session_bus_socket max_clients=64 machine_id=0123456789abcdef0123456789abcdef pid=2 bus=system
+linux-spawn /disk/bin/gnome-launch /disk/bin/gnome-shell --headless --virtual-monitor 1280x800 --wayland-display=wayland-gnome
+linux: build_stack enter argc=6 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffc5705ca0
+linux-spawn: pid 3 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=link
+GNOME-LAUNCH-ROOT usr-links=15
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh xkbcomp=/tmp/bin/xkbcomp
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/disk/bin/gnome-shell pid=3 uid=0
+linux: build_stack enter argc=5 envc=36 argv0_len=21
+linux: build_stack exit sp=0x7ffff4d8b5e0
+DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-SEND-RETURN serial=1 reply=1 dest=:1.0 len=89 hex=6c02000109000000010000003f000000050175000100000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670001730000040000003a312e3000
+DBUSD-ACCEPT client=2 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.1
+DBUSD-SEND-RETURN serial=3 reply=1 dest=:1.1 len=89 hex=6c02000109000000030000003f000000050175000100000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670001730000040000003a312e3100
+libmutter-Message: 13:35:53.199: Running GNOME Shell (using mutter 46.2) as a Wayland display server
+
+(gnome-shell:3): libmutter-WARNING **: 13:35:53.267: Could not create database of Wacom devices, expect tablets to misbehave
+DBUSD-SEND-RETURN serial=5 reply=2 dest=:1.1 len=72 hex=6c020001000000000500000035000000050175000200000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.RealtimeKit1'
+DBUSD-SEND-RETURN serial=7 reply=4 dest=:1.1 len=72 hex=6c020001000000000700000035000000050175000400000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.RealtimeKit1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/RealtimeKit1',arg0='org.freedesktop.RealtimeKit1'
+
+(gnome-shell:3): libmutter-WARNING **: 13:35:54.570: Failed to make thread 'KMS thread' realtime scheduled: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+libmutter-Message: 13:35:55.837: Created surfaceless renderer without GPU
+** Message: 13:35:56.157: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id 
+** Message: 13:35:56.342: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id 
+** Message: 13:35:56.453: [WINSYS] ../cogl/cogl/driver/gl/gl/cogl-driver-gl.c:453: Checking features
+  GL_VENDOR: Mesa
+  GL_RENDERER: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+  GL_VERSION: 4.3 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+  GL_EXTENSIONS: GL_AMD_conservative_depth GL_AMD_draw_buffers_blend GL_AMD_multi_draw_indirect GL_AMD_query_buffer_object GL_AMD_seamless_cubemap_per_texture GL_AMD_shader_stencil_export GL_AMD_shader_trinary_minmax GL_AMD_texture_texture4 GL_AMD_vertex_shader_layer GL_AMD_vertex_shader_viewport_index GL_ANGLE_texture_compression_dxt3 GL_ANGLE_texture_compression_dxt5 GL_ARB_ES2_compatibility GL_ARB_ES3_1_compatibility GL_ARB_ES3_2_compatibility GL_ARB_ES3_compatibility GL_ARB_arrays_of_arrays GL_ARB_base_instance GL_ARB_blend_func_extended GL_ARB_clear_buffer_object GL_ARB_clear_texture GL_ARB_clip_control GL_ARB_compressed_texture_pixel_storage GL_ARB_compute_shader GL_ARB_conditional_render_inverted GL_ARB_conservative_depth GL_ARB_copy_buffer GL_ARB_copy_image GL_ARB_cull_distance GL_ARB_debug_output GL_ARB_depth_buffer_float GL_ARB_depth_clamp GL_ARB_derivative_control GL_ARB_direct_state_access GL_ARB_draw_buffers GL_ARB_draw_buffers_blend GL_ARB_draw_elements_base_vertex GL_ARB_draw_indirect GL_ARB_draw_instanced GL_ARB_enhanced_layouts GL_ARB_explicit_attrib_location GL_ARB_explicit_uniform_location GL_ARB_fragment_coord_conventions GL_ARB_fragment_layer_viewport GL_ARB_fragment_shader GL_ARB_framebuffer_no_attachments GL_ARB_framebuffer_object GL_ARB_framebuffer_sRGB GL_ARB_get_program_binary GL_ARB_get_texture_sub_image GL_ARB_gl_spirv GL_ARB_gpu_shader5 GL_ARB_gpu_shader_fp64 GL_ARB_half_float_pixel GL_ARB_half_float_vertex GL_ARB_indirect_parameters GL_ARB_instanced_arrays GL_ARB_internalformat_query GL_ARB_internalformat_query2 GL_ARB_invalidate_subdata GL_ARB_map_buffer_alignment GL_ARB_map_buffer_range GL_ARB_multi_bind GL_ARB_multi_draw_indirect GL_ARB_occlusion_query2 GL_ARB_parallel_shader_compile GL_ARB_pipeline_statistics_query GL_ARB_pixel_buffer_object GL_ARB_point_sprite GL_ARB_polygon_offset_clamp GL_ARB_program_interface_query GL_ARB_provoking_vertex GL_ARB_query_buffer_object GL_ARB_robust_buffer_access_behavior GL_ARB_robustness GL_ARB_sample_shading GL_ARB_sampler_objects GL_ARB_seamless_cube_map GL_ARB_seamless_cubemap_per_texture GL_ARB_separate_shader_objects GL_ARB_shader_atomic_counter_ops GL_ARB_shader_atomic_counters GL_ARB_shader_bit_encoding GL_ARB_shader_clock GL_ARB_shader_draw_parameters GL_ARB_shader_group_vote GL_ARB_shader_image_load_store GL_ARB_shader_image_size GL_ARB_shader_objects GL_ARB_shader_precision GL_ARB_shader_stencil_export GL_ARB_shader_storage_buffer_object GL_ARB_shader_subroutine GL_ARB_shader_texture_image_samples GL_ARB_shader_texture_lod GL_ARB_shading_language_420pack GL_ARB_shading_language_include GL_ARB_shading_language_packing GL_ARB_spirv_extensions GL_ARB_stencil_texturing GL_ARB_sync GL_ARB_tessellation_shader GL_ARB_texture_barrier GL_ARB_texture_border_clamp GL_ARB_texture_buffer_object GL_ARB_texture_buffer_object_rgb32 GL_ARB_texture_buffer_range GL_ARB_texture_compression_bptc GL_ARB_texture_compression_rgtc GL_ARB_texture_cube_map_array GL_ARB_texture_filter_anisotropic GL_ARB_texture_float GL_ARB_texture_gather GL_ARB_texture_mirror_clamp_to_edge GL_ARB_texture_multisample GL_ARB_texture_non_power_of_two GL_ARB_texture_query_levels GL_ARB_texture_query_lod GL_ARB_texture_rectangle GL_ARB_texture_rg GL_ARB_texture_rgb10_a2ui GL_ARB_texture_stencil8 GL_ARB_texture_storage GL_ARB_texture_storage_multisample GL_ARB_texture_swizzle GL_ARB_texture_view GL_ARB_timer_query GL_ARB_transform_feedback2 GL_ARB_transform_feedback3 GL_ARB_transform_feedback_instanced GL_ARB_transform_feedback_overflow_query GL_ARB_uniform_buffer_object GL_ARB_vertex_array_bgra GL_ARB_vertex_array_object GL_ARB_vertex_attrib_64bit GL_ARB_vertex_attrib_binding GL_ARB_vertex_buffer_object GL_ARB_vertex_shader GL_ARB_vertex_type_10f_11f_11f_rev GL_ARB_vertex_type_2_10_10_10_rev GL_ARB_viewport_array GL_ATI_blend_equation_separate GL_ATI_meminfo GL_ATI_texture_float GL_ATI_texture_mirror_once GL_EXT_EGL_image_storage GL_EXT_EGL_image_storage_compression GL_EXT_EGL_sync GL_EXT_abgr GL_EXT_blend_equation_separate GL_EXT_debug_label GL_EXT_draw_buffers2 GL_EXT_draw_instanced GL_EXT_framebuffer_blit GL_EXT_framebuffer_multisample GL_EXT_framebuffer_multisample_blit_scaled GL_EXT_framebuffer_object GL_EXT_framebuffer_sRGB GL_EXT_packed_depth_stencil GL_EXT_packed_float GL_EXT_pixel_buffer_object GL_EXT_polygon_offset_clamp GL_EXT_provoking_vertex GL_EXT_shader_clock GL_EXT_shader_integer_mix GL_EXT_texture_array GL_EXT_texture_compression_dxt1 GL_EXT_texture_compression_rgtc GL_EXT_texture_compression_s3tc GL_EXT_texture_filter_anisotropic GL_EXT_texture_integer GL_EXT_texture_mirror_clamp GL_EXT_texture_sRGB GL_EXT_texture_sRGB_R8 GL_EXT_texture_sRGB_RG8 GL_EXT_texture_sRGB_decode GL_EXT_texture_shadow_lod GL_EXT_texture_shared_exponent GL_EXT_texture_snorm GL_EXT_texture_storage GL_EXT_texture_swizzle GL_EXT_timer_query GL_EXT_transform_feedback GL_EXT_vertex_array_bgra GL_EXT_vertex_attrib_64bit GL_IBM_multimode_draw_arrays GL_KHR_blend_equation_advanced GL_KHR_context_flush_control GL_KHR_debug GL_KHR_no_error GL_KHR_parallel_shader_compile GL_KHR_robust_buffer_access_behavior GL_KHR_robustness GL_KHR_texture_compression_astc_ldr GL_KHR_texture_compression_astc_sliced_3d GL_MESA_framebuffer_flip_y GL_MESA_pack_invert GL_MESA_shader_integer_functions GL_MESA_texture_signed_rgba GL_NVX_gpu_memory_info GL_NV_conditional_render GL_NV_copy_image GL_NV_depth_clamp GL_NV_packed_depth_stencil GL_NV_texture_barrier GL_OES_EGL_image GL_S3_s3tc
+DBUSD-SEND-RETURN serial=11 reply=2 dest=:1.0 len=72 hex=6c020001000000000b00000035000000050175000200000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SessionManager'
+DBUSD-SEND-RETURN serial=13 reply=4 dest=:1.0 len=72 hex=6c020001000000000d00000035000000050175000400000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager',arg0='org.gnome.SessionManager'
+libmutter-Message: 13:35:59.088: Added virtual monitor Meta-0
+DBUSD-SEND-RETURN serial=16 reply=7 dest=:1.0 len=72 hex=6c020001000000001000000035000000050175000700000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-SEND-RETURN serial=17 reply=8 dest=:1.0 len=72 hex=6c020001000000001100000035000000050175000800000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',path='/org/freedesktop/DBus'
+DBUSD-SEND-RETURN serial=18 reply=9 dest=:1.0 len=72 hex=6c020001000000001200000035000000050175000900000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-SEND-RETURN serial=20 reply=11 dest=:1.0 len=105 hex=6c02000119000000140000003f000000050175000b00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670001730000140000006f72672e667265656465736b
+DBUSD-SEND-RETURN serial=21 reply=12 dest=:1.0 len=176 hex=6c020001580000001500000043000000050175000c00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670005617b73767d0000000000005000000000000000
+DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=24 reply=13 dest=:1.0 len=84 hex=6c02000104000000180000003f000000050175000d00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=25 reply=14 dest=:1.0 len=72 hex=6c020001000000001900000035000000050175000e00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=26 reply=15 dest=:1.0 len=72 hex=6c020001000000001a00000035000000050175000f00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=27 reply=16 dest=:1.0 len=72 hex=6c020001000000001b00000035000000050175001000000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+libmutter-Message: 13:35:59.671: Using public X11 display :0, (using :1 for managed services)
+libmutter-Message: 13:35:59.685: Using Wayland display name 'wayland-gnome'
+Window manager warning: Failed to set environment variable GNOME_SETUP_DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+Window manager warning: Failed to set environment variable DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+Window manager warning: Failed to set environment variable XAUTHORITY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+Window manager warning: Failed to set environment variable WAYLAND_DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+linux: build_stack enter argc=17 envc=43 argv0_len=17
+linux: build_stack exit sp=0x7fffc9880440
+DBUSD-NAME request=org.gnome.Mutter.DisplayConfig owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=33 reply=21 dest=:1.0 len=84 hex=6c02000104000000210000003f000000050175001500000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=34 reply=22 dest=:1.0 len=72 hex=6c020001000000002200000035000000050175001600000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Color'
+DBUSD-SEND-RETURN serial=36 reply=24 dest=:1.0 len=72 hex=6c020001000000002400000035000000050175001800000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Color',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Color',arg0='org.gnome.SettingsDaemon.Color'
+DBUSD-SEND-RETURN serial=37 reply=25 dest=:1.0 len=72 hex=6c020001000000002500000035000000050175001900000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Color',interface='org.gnome.SettingsDaemon.Color',path='/org/gnome/SettingsDaemon/Color'
+DBUSD-SEND-RETURN serial=39 reply=27 dest=:1.0 len=72 hex=6c020001000000002700000035000000050175001b00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Power.Screen'
+DBUSD-SEND-RETURN serial=41 reply=29 dest=:1.0 len=72 hex=6c020001000000002900000035000000050175001d00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Power.Screen',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Power',arg0='org.gnome.SettingsDaemon.Power.Screen'
+DBUSD-SEND-RETURN serial=42 reply=30 dest=:1.0 len=72 hex=6c020001000000002a00000035000000050175001e00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Power.Screen',interface='org.gnome.SettingsDaemon.Power.Screen',path='/org/gnome/SettingsDaemon/Power'
+DBUSD-NAME request=org.gnome.Mutter.IdleMonitor owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=45 reply=32 dest=:1.0 len=84 hex=6c020001040000002d0000003f000000050175002000000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Mutter.InputMapping owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=47 reply=33 dest=:1.0 len=84 hex=6c020001040000002f0000003f000000050175002100000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=48 reply=8 dest=:1.1 len=72 hex=6c020001000000003000000035000000050175000800000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.LowMemoryMonitor'
+DBUSD-SEND-RETURN serial=50 reply=10 dest=:1.1 len=72 hex=6c020001000000003200000035000000050175000a00000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='net.hadess.SwitcherooControl'
+DBUSD-SEND-RETURN serial=52 reply=12 dest=:1.1 len=72 hex=6c020001000000003400000035000000050175000c00000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.UPower'
+DBUSD-SEND-RETURN serial=54 reply=14 dest=:1.1 len=72 hex=6c020001000000003600000035000000050175000e00000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='net.hadess.SensorProxy'
+DBUSD-SEND-RETURN serial=56 reply=16 dest=:1.1 len=72 hex=6c020001000000003800000035000000050175001000000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.ColorManager'
+DBUSD-SEND-RETURN serial=58 reply=18 dest=:1.1 len=72 hex=6c020001000000003a00000035000000050175001200000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.ColorManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/ColorManager',arg0='org.freedesktop.ColorManager'
+DBUSD-SEND-RETURN serial=59 reply=19 dest=:1.1 len=72 hex=6c020001000000003b00000035000000050175001300000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.ColorManager',interface='org.freedesktop.ColorManager',path='/org/freedesktop/ColorManager'
+DBUSD-SEND-RETURN serial=61 reply=21 dest=:1.1 len=72 hex=6c020001000000003d00000035000000050175001500000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.login1'
+DBUSD-SEND-RETURN serial=63 reply=23 dest=:1.1 len=72 hex=6c020001000000003f00000035000000050175001700000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep',path='/org/freedesktop/login1'
+DBUSD-NAME request=org.gnome.Mutter.ScreenCast owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=65 reply=34 dest=:1.0 len=84 hex=6c02000104000000410000003f000000050175002200000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Mutter.RemoteDesktop owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=67 reply=35 dest=:1.0 len=84 hex=6c02000104000000430000003f000000050175002300000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Mutter.InputCapture owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=69 reply=36 dest=:1.0 len=84 hex=6c02000104000000450000003f000000050175002400000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Mutter.ServiceChannel owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=71 reply=37 dest=:1.0 len=84 hex=6c02000104000000470000003f000000050175002500000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+
+(gnome-shell:3): libmutter-WARNING **: 13:36:25.910: There is no colord server available
+DBUSD-SEND-RETURN serial=76 reply=38 dest=:1.0 len=72 hex=6c020001000000004c00000035000000050175002600000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager/Presence',arg0='org.gnome.SessionManager'
+DBUSD-SEND-RETURN serial=77 reply=39 dest=:1.0 len=72 hex=6c020001000000004d00000035000000050175002700000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.gnome.SessionManager',path='/org/gnome/SessionManager/Presence'
+DBUSD-NAME request=org.gnome.Shell.Wacom.PadOsd owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=81 reply=42 dest=:1.0 len=84 hex=6c02000104000000510000003f000000050175002a00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=82 reply=43 dest=:1.0 len=72 hex=6c020001000000005200000035000000050175002b00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Wacom'
+DBUSD-SEND-RETURN serial=84 reply=45 dest=:1.0 len=72 hex=6c020001000000005400000035000000050175002d00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Wacom',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Wacom',arg0='org.gnome.SettingsDaemon.Wacom'
+DBUSD-SEND-RETURN serial=85 reply=46 dest=:1.0 len=72 hex=6c020001000000005500000035000000050175002e00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Wacom',interface='org.gnome.SettingsDaemon.Wacom',path='/org/gnome/SettingsDaemon/Wacom'
+
+(gnome-shell:3): IBUS-WARNING **: 13:36:36.438: Unable to load /var/lib/dbus/machine-id: Failed to open file “/var/lib/dbus/machine-id”: No such file or directory
+DBUSD-SEND-RETURN serial=88 reply=48 dest=:1.0 len=72 hex=6c020001000000005800000035000000050175003000000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.Shell.Screencast'
+DBUSD-SEND-RETURN serial=90 reply=50 dest=:1.0 len=72 hex=6c020001000000005a00000035000000050175003200000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.Shell.Screencast',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/Shell/Screencast',arg0='org.gnome.Shell.Screencast'
+DBUSD-SEND-RETURN serial=91 reply=51 dest=:1.0 len=72 hex=6c020001000000005b00000035000000050175003300000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.Shell.Screencast',interface='org.gnome.Shell.Screencast',path='/org/gnome/Shell/Screencast'
+DBUSD-NAME request=org.gtk.Notifications owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=121 reply=80 dest=:1.0 len=84 hex=6c02000104000000790000003f000000050175005000000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Shell.Introspect owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=123 reply=81 dest=:1.0 len=84 hex=6c020001040000007b0000003f000000050175005100000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-ROUTE signal :1.0 member=RunningApplicationsChanged recipients=0
+DBUSD-SEND-RETURN serial=127 reply=29 dest=:1.1 len=72 hex=6c020001000000007f00000035000000050175001d00000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.Accounts'
+DBUSD-SEND-RETURN serial=129 reply=31 dest=:1.1 len=72 hex=6c020001000000008100000035000000050175001f00000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.Accounts',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/Accounts',arg0='org.freedesktop.Accounts'
+DBUSD-SEND-RETURN serial=130 reply=32 dest=:1.1 len=72 hex=6c020001000000008200000035000000050175002000000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.Accounts',interface='org.freedesktop.Accounts',path='/org/freedesktop/Accounts'
+DBUSD-SEND-RETURN serial=134 reply=35 dest=:1.1 len=72 hex=6c020001000000008600000035000000050175002300000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.PackageKit'
+DBUSD-SEND-RETURN serial=136 reply=37 dest=:1.1 len=72 hex=6c020001000000008800000035000000050175002500000006017300040000003a312e310000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.PackageKit',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/PackageKit',arg0='org.freedesktop.PackageKit.Offline'
+DBUSD-NAME request=org.gnome.Shell.Portal owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=144 reply=87 dest=:1.0 len=84 hex=6c02000104000000900000003f000000050175005700000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Shell.AudioDeviceSelection owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=146 reply=88 dest=:1.0 len=84 hex=6c02000104000000920000003f000000050175005800000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gnome.Shell.Screenshot owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=148 reply=89 dest=:1.0 len=84 hex=6c02000104000000940000003f000000050175005900000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-NAME request=org.gtk.MountOperationHandler owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=150 reply=90 dest=:1.0 len=84 hex=6c02000104000000960000003f000000050175005a00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=156 reply=96 dest=:1.0 len=105 hex=6c020001190000009c0000003f000000050175006000000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670001730000140000006f72672e667265656465736b
+GNOME Shell-Message: 13:36:42.613: Failed to launch ibus-daemon: Failed to execute child process “ibus-daemon” (No such file or directory)
+
+(gnome-shell:3): libmutter-WARNING **: 13:36:42.645: Failed to load background 'file:///usr/share/backgrounds/gnome/adwaita-l.jpg': Error opening file /usr/share/backgrounds/gnome/adwaita-l.jpg: No such file or directory
+DBUSD-SEND-RETURN serial=175 reply=113 dest=:1.0 len=176 hex=6c02000158000000af00000043000000050175007100000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670005617b73767d0000000000005000000000000000
+DBUSD-SEND-RETURN serial=179 reply=117 dest=:1.0 len=638 hex=6c0200012e020000b300000040000000050175007500000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e444275730000000008016700026173002a020000040000003a312e3000000000
+
+(gnome-shell:3): GNOME Shell-CRITICAL **: 13:36:43.058: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+Stack trace:
+  asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
+  @resource:///org/gnome/shell/ui/init.js:21:20
+  
+
+(gnome-shell:3): GNOME Shell-CRITICAL **: 13:36:43.098: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+Stack trace:
+  asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
+  @resource:///org/gnome/shell/ui/init.js:21:20
+  
+DBUSD-ROUTE signal :1.0 member=PropertiesChanged recipients=0
+
+(gnome-shell:3): GLib-GIO-WARNING **: 13:36:43.594: Error creating IO channel for /proc/self/mountinfo: Invalid argument (g-io-error-quark, 13)
+DBUSD-NAME request=org.gnome.keyring.SystemPrompter owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=184 reply=121 dest=:1.0 len=84 hex=6c02000104000000b80000003f000000050175007900000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+GNOME Shell-Message: 13:36:43.687: Failed to register AuthenticationAgent
+
+(gnome-shell:3): accountsservice-WARNING **: 13:36:43.724: ActUserManager: user (null) has no username (uid: -1)
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x5f000000000 -> -12
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x5f000000000 -> -12
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x60000000000 -> -12
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x60000000000 -> -12
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x61000000000 -> -12
+linux: mmap FAIL len=0x80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x61000000000 -> -12
+linux: mmap FAIL len=0x880 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x62000000000 -> -12
+linux: mmap FAIL len=0x880 prot=3 flags=0x1 fd=12 fsize=0x0 off=0x62000000000 -> -12
+linux: mmap FAIL len=0x700 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa4000000000 -> -12
+linux: mmap FAIL len=0x700 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa4000000000 -> -12
+linux: mmap FAIL len=0x880 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa5000000000 -> -12
+linux: mmap FAIL len=0x880 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa5000000000 -> -12
+linux: mmap FAIL len=0xc80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa6000000000 -> -12
+linux: mmap FAIL len=0xc80 prot=3 flags=0x1 fd=12 fsize=0x0 off=0xa6000000000 -> -12
+GNOME Shell-Message: 13:36:59.143: No permission to control network connections: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+GNOME Shell-Message: 13:36:59.487: GNOME Shell started at Wed Dec 02 2026 13:36:42 GMT+0000 (Coordinated Universal Time)
+shutdown
+powering off...

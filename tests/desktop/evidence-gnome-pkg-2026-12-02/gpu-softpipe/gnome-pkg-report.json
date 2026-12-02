@@ -1,0 +1,89 @@
+{
+  "accel": "tcg",
+  "date": "2026-12-02T14:31:14Z",
+  "gpu_caps": "qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True",
+  "gpu_mode": "2d",
+  "gpu_reason": "",
+  "host": "ip-172-26-9-139",
+  "image": "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-base.img",
+  "image_sha256": "3648f159a900b81e3360e1b3f61ac0e91527a2c45c90f468f5d052036d669a3e",
+  "install_exit": {
+    "ferrum-de-runtime-1": 0,
+    "ferrum-de-runtime-2": 0,
+    "ferrum-gnome": 0,
+    "ferrum-session": 0
+  },
+  "installed_files": 2666,
+  "kernel_sha256": "55cdbff042d11c9bda22d12ad64475b730dd8e6596a5a0ef856f7adc986ab993",
+  "kernel_size": 10825032,
+  "log": "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-test.log",
+  "mode": "fresh-install",
+  "packages": {
+    "ferrum-de-runtime-1-0.1.1-x86_64.fpkg": {
+      "files": 70,
+      "installed_size": 20971037,
+      "package_format": "fpkg-v1",
+      "sha256": "e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7",
+      "size": 20973934
+    },
+    "ferrum-de-runtime-2-0.1.1-x86_64.fpkg": {
+      "files": 73,
+      "installed_size": 16478864,
+      "package_format": "fpkg-v1",
+      "sha256": "2b88337dd4ed886a47f28c594ddc95d548e68117277293952c997638f28473bd",
+      "size": 16482185
+    },
+    "ferrum-gnome-46.2-x86_64.fpkg": {
+      "files": 2666,
+      "installed_size": 243939785,
+      "package_format": "fpkg-v2",
+      "sha256": "f1263f0c8f2362f75aa62a6ff1c260456f48e3c8a87dc01dbe33924804bf7e97",
+      "size": 244120659
+    },
+    "ferrum-gtk-session-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 27436,
+      "package_format": "fpkg-v1",
+      "sha256": "828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1",
+      "size": 27739
+    },
+    "ferrum-hyprland-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 612,
+      "package_format": "fpkg-v1",
+      "sha256": "4df35899de9ab5714c94a1cea6cfbeee636596116e9ffacb79270d357047284c",
+      "size": 868
+    },
+    "ferrum-hyprland-runtime-1-0.1.1-x86_64.fpkg": {
+      "files": 12,
+      "installed_size": 11313848,
+      "package_format": "fpkg-v1",
+      "sha256": "36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573",
+      "size": 11314454
+    },
+    "ferrum-session-0.1.1-x86_64.fpkg": {
+      "files": 4,
+      "installed_size": 1309025,
+      "package_format": "fpkg-v1",
+      "sha256": "8c10ae8a1e95d95d81574546f3229ed1edd815da0d2fba62d518b01986c946ee",
+      "size": 1309309
+    },
+    "ferrum-sway-0.1.1-x86_64.fpkg": {
+      "files": 8,
+      "installed_size": 1970941,
+      "package_format": "fpkg-v1",
+      "sha256": "a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca",
+      "size": 1971581
+    }
+  },
+  "result": "FAIL",
+  "screenshots": [],
+  "serial_log": "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-serial.log",
+  "timerfd_probe": [
+    "TFD-PROBE expired ready=1",
+    "TFD-PROBE rearm-future ready=0 read=-1 count=0",
+    "TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0",
+    "TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0",
+    "TFD-PROBE RESULT=PASS failures=0"
+  ]
+}
