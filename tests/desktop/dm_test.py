@@ -502,11 +502,15 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         why = str(exc)
         transcript += bytes(s.serial.all) if s.serial else b""
     finally:
+        # The power-off/reboot checks intentionally end the VM.  Do not send
+        # the cleanup `shutdown` into an already-closed serial console: the
+        # close is the expected success state there, and treating it as a
+        # harness failure hid a fully green DM run.
         try:
-            if s.serial:
+            if s.serial and s.proc.poll() is None:
                 s.serial.send("shutdown")
                 time.sleep(1)
-        except OSError:
+        except (OSError, w.Fail):
             pass
         s.stop()
         for extra in reboot_sessions:
