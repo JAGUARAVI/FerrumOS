@@ -1,15 +1,21 @@
 #!/bin/dash
-# Claude Code TUI with a deliberately invalid test credential.  This renders
-# the real startup screen; it is not used for model calls.
-export HOME=/tmp/cli-home
+# Claude Code TUI with a seeded user config and a deliberately invalid test
+# credential.  The config is staged on the writable /work FFS2 by the gate.
+export HOME=/work/home
 export PATH=/disk/cli/bin:/disk/bin
+export SHELL=/disk/bin/dash
 export TERM=xterm-256color
-export LD_LIBRARY_PATH=/disk/cli/node18/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
+export LD_LIBRARY_PATH=/disk/cli/node/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
 export SSL_CERT_FILE=/disk/etc/ssl/certs/ca-certificates.crt
-export NODE_EXTRA_CA_CERTS=/disk/etc/ssl/certs/ca-certificates.crt
+export SSL_CERT_DIR=/disk/usr/lib/ssl/certs
+export OPENSSL_CONF=/dev/null
+export NODE_EXTRA_CA_CERTS=/disk/cli/test/ca-bundle.pem
+export NODE_ICU_DATA=/disk/usr/share/node-22/icudata
 export ANTHROPIC_API_KEY=cli-agents-invalid-test-key
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export DISABLE_TELEMETRY=1
 export CLAUDE_CODE_DISABLE_AUTOUPDATER=1
 export UV_THREADPOOL_SIZE=1
-exec /disk/cli/node18/bin/node /disk/cli/claude/cli.js "$@"
+echo 'options no-aaaa' >> /etc/resolv.conf
+cd "$HOME" || exit 1
+exec /disk/cli/node/bin/node /disk/cli/claude/cli.js "$@"

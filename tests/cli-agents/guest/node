@@ -1,10 +1,20 @@
 #!/bin/dash
-# Node 22.21.1 (Fedora PIE build) on the FerrumOS Linux ABI.
-export HOME=${HOME:-/tmp/cli-home}
+# Node 22.21.1 (Fedora 41 PIE build) on the FerrumOS Linux ABI.
+export HOME=${HOME:-/work/home}
 export PATH=/disk/cli/bin:/disk/bin
+export SHELL=/disk/bin/dash
 export TERM=${TERM:-xterm-256color}
 export LD_LIBRARY_PATH=/disk/cli/node/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
 export SSL_CERT_FILE=/disk/etc/ssl/certs/ca-certificates.crt
+export SSL_CERT_DIR=/disk/usr/lib/ssl/certs
+export OPENSSL_CONF=/dev/null
 export NODE_EXTRA_CA_CERTS=/disk/cli/test/ca-bundle.pem
+export NODE_ICU_DATA=/disk/usr/share/node-22/icudata
 export UV_THREADPOOL_SIZE=1
-exec /disk/cli/node/bin/node -r /disk/cli/shim.js "$@"
+# QEMU user-net does not answer AAAA reliably and this guest has no global
+# IPv6 route; glibc AF_UNSPEC getaddrinfo then returns EAI_AGAIN even when the
+# A query succeeded.  Suppress AAAA for this test runtime (initrd resolv.conf
+# is writable at run time); the OS default is unchanged.
+echo 'options no-aaaa' >> /etc/resolv.conf
+
+exec /disk/cli/node/bin/node "$@"

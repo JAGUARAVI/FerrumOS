@@ -1,6 +1,0 @@
-#!/bin/dash
-# Node 22 version probe without the stdout preload.
-export HOME=${HOME:-/tmp/cli-home}
-export PATH=/disk/cli/bin:/disk/bin
-export LD_LIBRARY_PATH=/disk/cli/node/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
-exec /disk/cli/node/bin/node "$@"

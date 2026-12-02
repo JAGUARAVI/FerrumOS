@@ -755,12 +755,22 @@ test-toolchain: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) gcc-p
 	@set -eu; python3 tests/toolchain/guest_toolchain_test.py
 
 # ---- terminal coding agents (Linux ABI) ---------------------------------
-# Pinned OpenCode/Claude artifacts, Node 22/18, git/ripgrep, a real PTY and a
-# local HTTP/HTTPS endpoint.  The upstream native Bun binaries are attempted
-# and their exact kernel rejection is recorded; see tests/cli-agents/README.md.
-test-cli-agents: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools
-	@echo "== terminal coding agents (Node 22/18, Claude Code, git, ripgrep, TLS)"
-	@set -eu; QEMU_SLOTS=1 python3 tests/cli-agents/cli_agents_test.py
+# Pinned Node 22, Claude Code (npm cli.js), git/ripgrep, a real PTY and a local
+# HTTP/HTTPS endpoint on BIOS and UEFI.  The upstream standalone Bun binaries
+# are staged and their exact kernel rejection is recorded; the authenticated
+# provider call is skipped without a user API key.  See
+# tests/cli-agents/README.md.
+test-cli-agents: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) $(HOSTFS_BIN) ffs2-tools
+	@echo "== terminal coding agents (Node 22, Claude Code, git, ripgrep, PTY, TLS; BIOS+UEFI)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/cli-agents/cli_agents_test.py --firmware both
+
+test-cli-agents-bios: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) $(HOSTFS_BIN) ffs2-tools
+	@echo "== terminal coding agents (BIOS)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/cli-agents/cli_agents_test.py --firmware bios
+
+test-cli-agents-uefi: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) $(HOSTFS_BIN) ffs2-tools
+	@echo "== terminal coding agents (UEFI)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/cli-agents/cli_agents_test.py --firmware uefi
 
 toolchain-pkg: $(HOSTFS_BIN) toolchain-image
 	@echo "== self-contained .fpkg layers for the in-guest toolchain"
@@ -2565,7 +2575,9 @@ help:
 	@echo "  make gcc-pie         build host-PIE GCC 13.3.0 (ET_DYN cc1/cc1plus)"
 	@echo "  make toolchain-image stage GCC, Clang/LLVM, Python, Node and rustc volumes"
 	@echo "  make test-toolchain  in-guest GCC/Clang/LLVM/Python/Node/Rust/native (BIOS+UEFI)"
-	@echo "  make test-cli-agents pinned OpenCode/Claude/Node 22/18, PTY and TLS gate"
+	@echo "  make test-cli-agents pinned Node 22 + Claude Code, PTY, TLS (BIOS+UEFI)"
+	@echo "  make test-cli-agents-bios  the same gate on BIOS only"
+	@echo "  make test-cli-agents-uefi  the same gate on UEFI only"
 	@echo "  make toolchain-pkg   build the self-contained .fpkg layers"
 	@echo "  make test-toolchain-pkg install them into an empty FFS2 and compile"
 	@echo "  make test-toolchain-guest full .fpkg closure on BIOS + UEFI (C11/C++17/Rust/Python/Node)"
