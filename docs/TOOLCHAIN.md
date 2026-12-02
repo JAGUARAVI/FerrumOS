@@ -544,16 +544,57 @@ Every compiler group declares `ferrum-toolchain-base-01` as a dependency.
 enough to compile and run GCC C/C++17 and Clang C/C++17 on an empty FFS2.
 
 `make test-toolchain-pkg` builds a fresh 2 GiB FFS2 volume and a read-only
-FAT32 package repository volume, boots the FerrumOS boot image (its initrd
-carries `/bin/pkg`), installs every package through the guest manager, and
+FFS2 package repository volume, injects the freshly built native `pkg` into
+the empty image, installs every package through the guest manager, and
 compiles and runs the four programs from `/disk/tc` installed by the
-packages.  The main `make test-toolchain` gate continues to use the
+packages.  Package payload staging uses a 4 MiB `.bss` buffer because each
+FFS2 write is a COW metadata transaction; the first 256 KiB version spent
+45 minutes on the 124 MiB base package, the 4 MiB version takes 89 seconds.  The main `make test-toolchain` gate continues to use the
 host-staged volume and covers UEFI.
 
 The Rust driver/LLVM, the Rust std sysroot, Python and Node are **not** in
 the v1 package set.  They remain base-image content (`/disk/tc/rust`,
 `/disk/tc/python`, `/disk/tc/node`); packaging them would exceed the entry
 count or add layers that the compiler test does not install.
+
+### TCG validation (2026-12-02)
+
+A full run on the shared 4-core x86_64 workspace (no `/dev/kvm`) produced:
+
+| Run | Command | Result |
+|---|---|---|
+| UEFI gate | `python3 tests/toolchain/guest_toolchain_test.py --image build/toolchain-boot.img --toolchain-fs build/toolchain-ffs2.img --node-fs build/toolchain-node.img --mode uefi --mem 4096` | PASS, exit 0 |
+| BIOS gate | same with `--mode bios` | PASS, exit 0 |
+| Package gate | `python3 tests/toolchain/pkg_install_test.py --mem 4096` | PASS, exit 0 |
+
+The gate ran the full command list on both firmware paths: Clang/GCC C,
+C++17 and pthreads, LLVM IR (`opt`/`llc`), GNU binutils, CPython and Node
+probes, rustc `hello` and Rust `std`, and native-ABI C/C++/Rust/pthread/TLS.
+The package run installed 32 `.fpkg` files (549,723,993 package bytes) into
+an empty FFS2 image, then compiled and ran GCC C/C++17 and Clang C/C++17
+from `/disk/tc`; the host read back all four ELFs and the guest-written
+`installed.db`.
+
+Measured wall-clock under QEMU TCG (serial time included, not a hardware
+claim): first Clang start 399.7 s (UEFI) / 229.0 s (BIOS); Clang C compile
+503.0 s / 263.5 s; GCC C compile 57.1 s / 100.4 s; Rust `hello` 430.4 s /
+347.2 s; package install 65 min 41 s total, of which the 124 MiB base
+package was 89.4 s and the four largest compiler packages 203-291 s each.
+
+Artifacts: `build/toolchain-boot.img` SHA-256
+`a7b1a9e96a508f7a589600fa152ce50f0c3beb8fa578396ba4c06aa0d54bc116`,
+`build/toolchain-ffs2.img` (post-run) `f8e679fcee97c23bb5253416e9ca94ce1f9d4f8a2ad248b39bb9a7d13f39ba75`,
+`build/toolchain-node.img` `5599325edbe306c4de170a44e0f10538b7d0b9ad685e3d6e59fa31ff7609c961`,
+`build/kernel.bin` `fdf77df3d02f8fd8e9dec9a8b88f0315d143fc6517b0d225cbc5aaf5e78b9f79`;
+package target/repository images
+`72564135cf8d584e3fd470ff25c375e5e3b56bce5d1888ca8de85e6cfec1e2bc` /
+`e4b93986a5d39329c948f2a280d14ad8fefa0ac4b5c868646de30127c859df4e`.
+
+This is QEMU TCG x86_64 evidence, not physical-hardware validation.  The
+concurrent host lanes make the timings wall-clock observations only.  The
+package set covers the C/C++ compiler path; Rust, Python and Node remain
+base-image content and are exercised by the staged-volume gate, not by
+`test-toolchain-pkg`.
 
 ### The block-AIO poll window
 
