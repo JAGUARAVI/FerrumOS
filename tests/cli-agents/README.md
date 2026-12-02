@@ -187,7 +187,9 @@ module`.  With the package staged, `--version`, `--help` and a real HTTPS
 
 The PTY TUI remains blocked: `ptycli` creates the PTY and sees the initial
 canonical/echo state, but the child exits 1 with zero output and no raw-mode
-transition.  This is recorded as a blocker, not claimed as a pass.
+transition.  The simpler `ptyrun` helper reproduces the same result for
+`dash -c "echo pty-ok"`, so this is a guest PTY-slave write limitation, not a
+Claude-specific failure.  It is recorded as a blocker, not claimed as a pass.
 
 Claude's `child_process.exec` calls `/bin/sh`, which in this image is the
 native-ABI shell; the Linux loader rejects it with
