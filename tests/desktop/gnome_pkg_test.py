@@ -190,6 +190,24 @@ def package_names(packages: str) -> list[str]:
     return sorted(n for n in os.listdir(packages) if n.endswith(".fpkg"))
 
 
+def is_gnome_runtime_package(name: str) -> bool:
+    """True for `ferrum-gnome-46.2-...`, not `ferrum-gnome-session-...`.
+
+    The session package shares the `ferrum-gnome-` prefix.  A bare prefix
+    test therefore skipped building the real 250 MiB shell package whenever
+    only the session package was present, and the guest then correctly
+    rejected `pkg install ferrum-gnome`.
+    """
+    return (name.startswith("ferrum-gnome-")
+            and not name.startswith("ferrum-gnome-session-"))
+
+
+def has_package(names: list[str], want: str) -> bool:
+    if want == "ferrum-gnome":
+        return any(is_gnome_runtime_package(n) for n in names)
+    return any(n.startswith(want + "-") for n in names)
+
+
 def build_packages(packages: str, rebuild: bool) -> None:
     # de_packages.py (below) owns the repository contents; deleting it here
     # after a --rebuild would destroy the freshly built index.  --rebuild
@@ -199,14 +217,14 @@ def build_packages(packages: str, rebuild: bool) -> None:
     names = package_names(packages)
     for want in ("ferrum-de-runtime-1", "ferrum-de-runtime-2",
                  "ferrum-session", "ferrum-gnome"):
-        if not any(n.startswith(want + "-") for n in names):
+        if not has_package(names, want):
             raise Fail(f"{packages} has no {want} package")
     log("  packages: " + ", ".join(names))
 
 
 def build_gnome_package(rebuild: bool) -> None:
     names = package_names(REPO) if os.path.isdir(REPO) else []
-    if rebuild or not any(n.startswith("ferrum-gnome-") for n in names):
+    if rebuild or not any(is_gnome_runtime_package(n) for n in names):
         log("  build the .fpkg repository (including ferrum-gnome)")
         cmd = [sys.executable, DE_PACKAGES, "--out", REPO, "--gnome"]
         if rebuild:
