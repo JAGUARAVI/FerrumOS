@@ -682,6 +682,12 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                        + all_text[max(0, pos - 1000):pos + 3000].decode(
                            "utf-8", "replace"))
 
+        # The shell can start in the overview (blue workspace/background)
+        # rather than the desktop.  Dismiss it with Escape so the captured
+        # desktop is the actual background actor, not an overview thumbnail.
+        for _ in range(2):
+            s.qmp.key("esc")
+            time.sleep(1)
         # The stage maps before its background actor has necessarily painted;
         # the old single 4 s capture caught the startup gradient.  Poll the
         # real scanout until the packaged wallpaper signature appears, and
@@ -713,6 +719,8 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 break
             if time.time() - t0 >= 120:
                 break
+            if attempt % 10 == 0:
+                s.qmp.key("esc")
             time.sleep(2)
         report["pixels"] = metrics
         report["capture_attempts"] = attempts
