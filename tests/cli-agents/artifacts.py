@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -24,16 +25,18 @@ STAGE = os.path.join(BUILD, "cli-agents", "stage")
 PINS_PATH = os.path.join(HERE, "pins.json")
 TOOLS_STAMP = "cli-agents-artifacts-1"
 
-# Runtime libraries that must come from the host.  The bimodal Node choice
-# needs glibc 2.38 (the Ubuntu 18.19.1 libnode is built against it) and a
-# glibc 2.39 userland is what the existing FerrumOS Linux tests use.
+# Runtime libraries that must come from the host.  The runtime is Node 22
+# (Fedora 41, glibc 2.38+) and Claude Code's last Node entry point; both use
+# the host's glibc 2.39 userland, the same shape the existing FerrumOS Linux
+# tests stage.  Node's own libnode/libuv/c-ares/sqlite come from the Fedora
+# RPMs under /cli/node/lib; the ICU/nghttp2 libraries the old Ubuntu Node 18
+# package needed are not part of this runtime.
 HOST_LIBS = [
     "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
     "libresolv.so.2", "libnss_files.so.2", "libnss_dns.so.2",
     "libgcc_s.so.1", "libstdc++.so.6", "libz.so.1",
     "libbrotlidec.so.1", "libbrotlienc.so.1", "libbrotlicommon.so.1",
-    "libssl.so.3", "libcrypto.so.3", "libnghttp2.so.14",
-    "libicuuc.so.74", "libicui18n.so.74", "libicudata.so.74",
+    "libssl.so.3", "libcrypto.so.3",
     "libuv.so.1", "libpcre2-8.so.0",
 ]
 HOST_LIB_DIRS = [
@@ -156,10 +159,13 @@ def _ld_so() -> str:
 def glibc_version() -> str:
     out = subprocess.run(["ldd", "--version"], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True).stdout
-    for line in out.splitlines():
-        line = line.strip()
-        if line and line[0].isdigit() and "." in line:
-            return line.split()[0]
+    # Ubuntu prints "ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39"; other
+    # distributions print a bare version on the first line.
+    m = re.search(r"GLIBC[^0-9]*(\d+\.\d+)", out)
+    if not m:
+        m = re.search(r"\b(\d+\.\d+)\b", out)
+    if m:
+        return m.group(1)
     raise Fail("could not parse ldd --version")
 
 
@@ -180,7 +186,6 @@ class Artifacts:
         self._fetch_claude_native()
         self._fetch_claude_js()
         self._fetch_node22()
-        self._fetch_node18()
         self._fetch_git()
         self._fetch_ripgrep()
         self._fetch_ca()
@@ -244,25 +249,6 @@ class Artifacts:
             if not os.path.exists(self.paths[key]):
                 raise Fail(f"Node 22 package file missing: {self.paths[key]}")
 
-    def _fetch_node18(self) -> None:
-        p = self.pins["node18"]
-        root = os.path.join(self.stage, "node18")
-        for pkg in p["packages"]:
-            deb = self._cached(pkg["url"], pkg["sha256"], pkg["name"])
-            _extract_deb(deb, root)
-        self.paths["node18"] = os.path.join(root, p["binary"])
-        self.paths["node18_libnode"] = os.path.join(root, p["libnode"])
-        self.paths["node18_cares"] = os.path.join(root, p["libcares"])
-        for key in ("node18", "node18_libnode", "node18_cares"):
-            if not os.path.exists(self.paths[key]):
-                raise Fail(f"Node 18 package file missing: {self.paths[key]}")
-        self.paths["node18_builtins"] = [
-            os.path.join(root, rel) for rel in p["builtins"]
-        ]
-        for path in self.paths["node18_builtins"]:
-            if not os.path.exists(path):
-                raise Fail(f"Node 18 externalized builtin missing: {path}")
-
     def _fetch_git(self) -> None:
         p = self.pins["git"]
         root = os.path.join(self.stage, "git")
@@ -304,11 +290,16 @@ class Artifacts:
         self.paths["glibc_version"] = ver
         for name in HOST_LIBS:
             self.libs[name] = _host_lib(name)
-        self.libs["libcares.so.2"] = self.paths["node18_cares"]
 
     # -- staging manifest ---------------------------------------------
     def stage_manifest(self, extras: list[tuple[str, str, int]] | None = None) -> list[tuple[str, str, int]]:
-        """Return (host path, guest path, mode) entries for a fresh FFS2."""
+        """Return (host path, guest path, mode) entries for the runtime FFS2.
+
+        The native OpenCode/Claude Bun binaries live on their own read-only
+        volume (`native_manifest`); `read_vfs_file` rejects them by size before
+        reading, so keeping them out of this image makes the runtime image
+        small and fast to mount.
+        """
         extras = list(extras or [])
         if not self.paths:
             raise Fail("fetch() was not called")
@@ -323,23 +314,15 @@ class Artifacts:
             put(host, f"/lib/{name}", 0o755 if name.endswith(".so.2") else 0o644)
         put(self.paths["git_pcre"], "/lib/libpcre2-8.so.0", 0o644)
 
-        # Node 22: modern glibc PIE runtime.  Its libnode/libuv/c-ares/sqlite
-        # stay under /cli/node/lib so they never shadow the Node 18 set.
+        # Node 22: the runtime for the Claude Code npm entry point.
         put(self.paths["node22"], "/cli/node/bin/node", 0o755)
         put(self.paths["node22_libnode"], "/cli/node/lib/libnode.so.127", 0o644)
         put(self.paths["node22_libuv"], "/cli/node/lib/libuv.so.1", 0o644)
         put(self.paths["node22_cares"], "/cli/node/lib/libcares.so.2", 0o644)
         put(self.paths["node22_sqlite"], "/cli/node/lib/libsqlite3.so.0", 0o644)
 
-        # Node 18: the last JS Claude Code's declared engine.
-        put(self.paths["node18"], "/cli/node18/bin/node", 0o755)
-        put(self.paths["node18_libnode"], "/cli/node18/lib/libnode.so.109", 0o644)
-        put(self.paths["node18_cares"], "/cli/node18/lib/libcares.so.2", 0o644)
-
-        # Claude Code JS and native builds (native is attempted, not hidden).
+        # Claude Code's last Node/npm entry point (cli.js).
         put(self.paths["claude_js"], "/cli/claude/cli.js", 0o644)
-        put(self.paths["claude_native"], "/cli/native/claude", 0o755)
-        put(self.paths["opencode"], "/cli/native/opencode", 0o755)
 
         # git + ripgrep.
         put(self.paths["git"], "/cli/git/bin/git", 0o755)
@@ -364,11 +347,25 @@ class Artifacts:
         out.extend(extras)
         return out
 
+    def native_manifest(self) -> list[tuple[str, str, int]]:
+        """The upstream standalone agent binaries, on their own read-only FFS2.
+
+        Both are Bun single-file ET_EXEC images at 0x200000, 275 MiB and
+        384 MiB.  They are staged and executed so the gate records the exact
+        kernel rejection instead of hiding them; they are not part of the
+        runnable runtime volume.
+        """
+        return [
+            (self.paths["opencode"], "/opencode", 0o755),
+            (self.paths["claude_native"], "/claude", 0o755),
+        ]
+
     def _guest_files(self) -> list[tuple[str, str, int]]:
         """Committed wrappers/probes, staged with the same modes as the repo."""
         guest_dir = os.path.join(HERE, "guest")
         # dash comes from the host; the guest/ tree holds wrappers and probes.
-        wrappers = {"node", "node18", "node22-raw", "claude", "claude-tui", "claude-local", "git"}
+        wrappers = {"node", "claude", "claude-tui", "claude-fresh",
+                    "claude-local", "git"}
         out: list[tuple[str, str, int]] = []
         host_dash = shutil.which("dash")
         if not host_dash:
@@ -381,8 +378,6 @@ class Artifacts:
             mode = 0o755 if name.endswith((".sh", ".mjs", ".js")) else 0o644
             if name in wrappers:
                 out.append((host, f"/cli/bin/{name}", 0o755))
-            elif name == "shim.js":
-                out.append((host, "/cli/shim.js", 0o644))
             else:
                 out.append((host, f"/cli/guest/{name}", mode))
         return out
@@ -391,6 +386,6 @@ class Artifacts:
 if __name__ == "__main__":
     a = Artifacts().fetch()
     print("glibc", a.paths["glibc_version"])
-    for key in ("opencode", "claude_native", "claude_js", "node22", "node18",
+    for key in ("opencode", "claude_native", "claude_js", "node22",
                 "git", "ripgrep", "ca"):
         print(f"{key}: {a.paths[key]}")

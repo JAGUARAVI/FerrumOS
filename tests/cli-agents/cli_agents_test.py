@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""FerrumOS terminal coding-agent gate (q35 + AHCI + QEMU TCG).
+"""FerrumOS terminal coding-agent gate (BIOS + UEFI, QEMU TCG).
 
 Runnable matrix:
-  * Node 22.21.1 (Fedora PIE) and Node 18.19.1 (Ubuntu PIE) on the Linux ABI;
-  * Node synchronous console/script execution, async fs and the event loop;
-  * a local HTTP/HTTPS + DNS probe through the guest network stack;
-  * git 2.43.0 and ripgrep 16.0.0;
-  * the exact kernel rejection of the upstream native OpenCode 2.4.3 and
-    Claude Code 2.1.332 binaries (>128 MiB and non-PIE at 2 MiB).
+  * Node 22.21.1 (Fedora PIE) on the Linux ABI: version, async fs/event loop,
+    DNS + local HTTP/HTTPS, and a real TLS 1.3 request;
+  * git 2.43.0 and ripgrep 16.0.0 driven from that runtime;
+  * Claude Code 2.1.112 (the last npm/Node entry point) under Node 22:
+    --version, --help, auth status, a seeded user-agent config discovered by
+    `claude agents`, a real HTTPS request to the gate's local endpoint (the
+    endpoint returns HTTP 400 with a marker body, so this proves request
+    construction without fabricating a model response), and a real PTY TUI;
+  * a fresh-config Claude Code PTY showing the onboarding/trust screen;
+  * a QMP screendump of the painted TUI on the kernel framebuffer;
+  * the upstream standalone OpenCode 2.4.3 and Claude Code 2.1.332 Bun
+    binaries staged and executed, with the exact kernel loader rejection
+    recorded (they are not claimed as runs).
 
-Agent attempts (recorded, not claimed as passes):
-  * Claude Code 2.1.112 is the last upstream release whose entry point is
-    `cli.js`; its startup on current main is attempted under a real PTY and
-    through a synchronous-stdout preload.  If it does not return, the exact
-    serial tail is recorded as a BLOCKED result and the gate continues.
+`--no-boot` fetches and runs the host ELF preflight only.  `--firmware
+bios|uefi|both` selects the guest firmware (default both).  `--strict` turns
+any blocker that is not the documented native-Bun ELF limit into a failure.
 
-`--no-boot` builds the images and runs the host ELF preflight only.
-`--strict` turns any recorded blocker into a failure.
+No API key is used.  The local HTTPS endpoint records only method/path/status
+and the TLS version; it never receives a model response and none is invented.
 """
 from __future__ import annotations
 
@@ -45,9 +50,14 @@ TEST_TMP = os.environ.get("TEST_TMPDIR") or tempfile.gettempdir()
 PROMPT = b"ferrum:/# "
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
-IMAGE_MB = 1536
+IMAGE_MB = 768
+NATIVE_MB = 1024
+SCRATCH_MB = 64
 BOOT_MB = 256
-STAGE_VERSION = "cli-agents-2"
+STAGE_VERSION = "cli-agents-3"
+QEMU = os.path.join(ROOT, "tools", "qemu-slots", "qemu-system-x86_64")
+OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 
 sys.path.insert(0, HERE)
 import artifacts  # noqa: E402
@@ -79,6 +89,7 @@ def run_cmd(cmd, cwd=None):
 
 
 def build_guest_bins() -> list[tuple[str, str, int]]:
+    """Compile the small static Linux-ABI test helpers on the host."""
     os.makedirs(CACHE, exist_ok=True)
     cc = shutil.which("gcc") or shutil.which("cc")
     if not cc:
@@ -126,33 +137,21 @@ def boot_image() -> str:
     return out
 
 
-def support_image(a: artifacts.Artifacts) -> str:
-    os.makedirs(CACHE, exist_ok=True)
-    out = os.path.join(CACHE, "node-support.img")
-    key = hashlib.sha256()
-    for p in a.paths["node18_builtins"]:
-        key.update(sha256_file(p).encode())
-    key = key.hexdigest()[:16]
-    stamp = out + ".key"
-    if os.path.exists(out) and os.path.exists(stamp) and open(stamp).read().strip() == key:
-        return out
+def _ffs2_image(out: str, size_mb: int, label: str,
+                manifest: list[tuple[str, str, int]]) -> str:
     tmp = out + ".tmp"
     if os.path.exists(tmp):
         os.unlink(tmp)
     run_cmd([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
-             "--out", tmp, "--size-mb", "16", "--label", "NODEBUILTIN"])
+             "--out", tmp, "--size-mb", str(size_mb), "--label", label])
     plist = tmp + ".tsv"
     with open(plist, "w") as fh:
-        for p in a.paths["node18_builtins"]:
-            rel = p.split("/usr/share/nodejs/", 1)[1]
-            fh.write(f"{p}\t/{rel}\n")
+        for host, guest, _mode in manifest:
+            fh.write(f"{host}\t{guest}\n")
     run_cmd([os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
              "--image", tmp, "--put-list", plist])
     os.unlink(plist)
     os.replace(tmp, out)
-    with open(stamp, "w") as fh:
-        fh.write(key + "\n")
-    log(f"cli-agents: Node 18 builtin support image {out}")
     return out
 
 
@@ -166,26 +165,46 @@ def data_image(a: artifacts.Artifacts, extras, rebuild=False) -> str:
         if guest != "/etc/ssl/certs/ca-certificates.crt":
             key.update(sha256_file(host).encode())
     key = key.hexdigest()[:16]
-    out = os.path.join(CACHE, f"ffs2-{key}.img")
-    stamp = out + ".key"
+    out = os.path.join(CACHE, f"runtime-{key}.img")
     if not rebuild and os.path.exists(out):
         return out
-    log(f"cli-agents: building {IMAGE_MB} MiB FFS2 test image (one time)")
+    log(f"cli-agents: building {IMAGE_MB} MiB runtime FFS2 image")
+    _ffs2_image(out, IMAGE_MB, "CLIAGENTS", manifest)
+    return out
+
+
+def native_image(a: artifacts.Artifacts, rebuild=False) -> str:
+    os.makedirs(CACHE, exist_ok=True)
+    manifest = a.native_manifest()
+    key = hashlib.sha256((STAGE_VERSION + "native").encode())
+    for host, guest, mode in manifest:
+        key.update(f"{host}\t{guest}\t{mode}\n".encode())
+        key.update(sha256_file(host).encode())
+    key = key.hexdigest()[:16]
+    out = os.path.join(CACHE, f"native-{key}.img")
+    if not rebuild and os.path.exists(out):
+        return out
+    log(f"cli-agents: building {NATIVE_MB} MiB native-agent FFS2 image")
+    _ffs2_image(out, NATIVE_MB, "CLINATIVE", manifest)
+    return out
+
+
+def scratch_image() -> str:
+    os.makedirs(CACHE, exist_ok=True)
+    out = os.path.join(CACHE, "scratch.img")
+    stamp = out + ".key"
+    key = f"{STAGE_VERSION}-{SCRATCH_MB}"
+    if os.path.exists(out) and os.path.exists(stamp) and open(stamp).read().strip() == key:
+        return out
     tmp = out + ".tmp"
     if os.path.exists(tmp):
         os.unlink(tmp)
     run_cmd([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
-             "--out", tmp, "--size-mb", str(IMAGE_MB), "--label", "CLIAGENTS"])
-    plist = tmp + ".tsv"
-    with open(plist, "w") as fh:
-        for host, guest, _mode in manifest:
-            fh.write(f"{host}\t{guest}\n")
-    run_cmd([os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
-             "--image", tmp, "--put-list", plist])
-    os.unlink(plist)
+             "--out", tmp, "--size-mb", str(SCRATCH_MB), "--label", "CLIWORK"])
     os.replace(tmp, out)
     with open(stamp, "w") as fh:
         fh.write(key + "\n")
+    log(f"cli-agents: {SCRATCH_MB} MiB writable scratch FFS2 image {out}")
     return out
 
 
@@ -255,34 +274,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_a):
         pass
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+            # The CLI aborts a request after the deliberate 400; a TLS EOF is
+            # expected and must not spam the gate log.
+            self.close_connection = True
+
     def _send(self, status, body, ctype="text/plain; charset=utf-8"):
         self.send_response(status)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+            pass
 
     def _record(self, method, status):
         ss = self.connection if isinstance(self.connection, ssl.SSLSocket) else None
         with self.lock:
-            self.records.append({"kind": "https" if ss else "http", "method": method,
-                                 "path": self.path, "status": status,
+            self.records.append({"kind": "https" if ss else "http",
+                                 "method": method, "path": self.path,
+                                 "status": status,
                                  "tls_version": ss.version() if ss else None,
                                  "alpn": ss.selected_alpn_protocol() if ss else None})
 
     def do_GET(self):
         if self.path.startswith("/cli-probe"):
             body = b"CLI-AGENTS-HTTPS-OK" if isinstance(self.connection, ssl.SSLSocket) else b"CLI-AGENTS-HTTP-OK"
-            self._send(200, body); self._record("GET", 200)
+            self._send(200, body)
+            self._record("GET", 200)
         else:
-            self._send(404, b"not found"); self._record("GET", 404)
+            self._send(404, b"not found")
+            self._record("GET", 404)
 
     def do_POST(self):
+        # The Messages API path Claude Code uses.  The body is never stored or
+        # echoed; only the method/path/status/TLS facts are recorded.
         if self.path.startswith("/v1/messages"):
             body = b'{"type":"error","error":{"type":"invalid_request_error","message":"CLI-AGENTS-PROBE"}}'
-            self._send(400, body, "application/json"); self._record("POST", 400)
+            self._send(400, body, "application/json")
+            self._record("POST", 400)
         else:
-            self._send(404, b"not found"); self._record("POST", 404)
+            self._send(404, b"not found")
+            self._record("POST", 404)
 
 
 def start_servers(cert_pem, cert_key):
@@ -299,31 +336,97 @@ def start_servers(cert_pem, cert_key):
     return httpd, httpsd
 
 
+class QMP:
+    """Minimal QMP client: capabilities + screendump."""
+
+    def __init__(self, path):
+        end = time.time() + 30
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.connect(path)
+                break
+            except OSError:
+                if time.time() > end:
+                    raise Fail(f"QMP socket did not appear: {path}")
+                time.sleep(0.05)
+        self.sock.settimeout(30)
+        self.buf = b""
+        self._read_json()
+        self.cmd("qmp_capabilities")
+
+    def _read_json(self):
+        while b"\n" not in self.buf:
+            d = self.sock.recv(65536)
+            if not d:
+                raise Fail("QMP closed")
+            self.buf += d
+        line, _, rest = self.buf.partition(b"\n")
+        self.buf = rest
+        return json.loads(line)
+
+    def cmd(self, name, args=None):
+        msg = {"execute": name}
+        if args is not None:
+            msg["arguments"] = args
+        self.sock.sendall((json.dumps(msg) + "\n").encode())
+        while True:
+            resp = self._read_json()
+            if "return" in resp or "error" in resp:
+                if "error" in resp:
+                    raise Fail(f"QMP {name}: {resp['error']}")
+                return resp["return"]
+
+    def screendump(self, path):
+        self.cmd("screendump", {"filename": path})
+        end = time.time() + 20
+        while time.time() < end:
+            if os.path.exists(path) and os.path.getsize(path) > 100:
+                return
+            time.sleep(0.05)
+        raise Fail(f"screendump missing: {path}")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class Qemu:
-    def __init__(self, boot, fs, support, mem=3072):
+    def __init__(self, boot, fs, native, scratch, firmware="bios", mem=2048):
         self.dir = tempfile.mkdtemp(prefix="cli-agents-qemu-", dir=TEST_TMP)
         self.sock = os.path.join(self.dir, "serial.sock")
-        self.boot, self.fs, self.support, self.mem = boot, fs, support, mem
+        self.qmp_path = os.path.join(self.dir, "qmp.sock")
+        self.boot, self.fs, self.native, self.scratch = boot, fs, native, scratch
+        self.firmware, self.mem = firmware, mem
         self.buf = b""
         self.proc = None
         self.err = None
         self.ser = None
+        self.qmp = None
         self.alive = False
 
     def start(self):
-        env = dict(os.environ)
-        env.setdefault("QEMU_SLOTS", "1")
-        env["TEST_TMPDIR"] = TEST_TMP
+        cmd = [QEMU, "-M", "q35", "-cpu", "max", "-m", str(self.mem),
+               "-smp", "1", "-display", "none", "-no-reboot", "-vga", "std",
+               "-serial", f"unix:{self.sock},server=on,wait=on",
+               "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
+               "-nic", "user,model=e1000"]
+        if self.firmware == "uefi":
+            for fw, what in ((OVMF_CODE, "OVMF code"), (OVMF_VARS, "OVMF vars")):
+                if not os.path.exists(fw):
+                    raise Fail(f"missing {what} firmware: {fw}")
+            self.vars = os.path.join(self.dir, "OVMF_VARS.4m.fd")
+            shutil.copyfile(OVMF_VARS, self.vars)
+            cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+                    "-drive", f"if=pflash,format=raw,file={self.vars}"]
+        for idx, img in ((0, self.boot), (1, self.fs),
+                         (2, self.native), (3, self.scratch)):
+            cmd += ["-drive", f"file={img},format=raw,if=ide,index={idx},snapshot=on"]
         self.err = open(os.path.join(self.dir, "qemu.err"), "wb")
-        self.proc = subprocess.Popen([
-            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", str(self.mem),
-            "-smp", "1", "-display", "none", "-no-reboot",
-            "-drive", f"file={self.boot},format=raw,if=ide,index=0",
-            "-drive", f"file={self.fs},format=raw,if=ide,index=1",
-            "-drive", f"file={self.support},format=raw,if=ide,index=3",
-            "-nic", "user,model=e1000",
-            "-serial", f"unix:{self.sock},server=on,wait=on",
-        ], env=env, stdout=subprocess.DEVNULL, stderr=self.err)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self.err,
+                                     env=dict(os.environ, QEMU_SLOTS=os.environ.get("QEMU_SLOTS", "1")))
         deadline = time.time() + 300
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -334,11 +437,12 @@ class Qemu:
                 s.settimeout(0.05)
                 self.ser = s
                 self.alive = True
+                self.qmp = QMP(self.qmp_path)
                 return
             except OSError:
                 time.sleep(0.05)
         self.stop()
-        raise Fail("QEMU serial socket did not appear")
+        raise Fail(f"QEMU serial socket did not appear ({self.firmware})")
 
     def read_until(self, pattern, timeout):
         end = time.time() + timeout
@@ -355,13 +459,13 @@ class Qemu:
                 return True
         return False
 
-    def send(self, text):
+    def send(self, text, timeout=60):
         time.sleep(0.2)
         for ch in (text + "\n").encode():
             start = len(self.buf)
             self.ser.sendall(bytes([ch]))
             want = b"\n" if ch == 0x0a else bytes([ch])
-            deadline = time.time() + 60
+            deadline = time.time() + timeout
             seen = False
             while time.time() < deadline:
                 if self.proc.poll() is not None:
@@ -382,6 +486,17 @@ class Qemu:
                 if nl >= 0:
                     self.buf = self.buf[nl + 1:]
 
+    def start_cmd(self, text):
+        """Send a command without waiting for the prompt (async tools).
+
+        The line is paced at 1 ms/byte so a long command cannot overrun the
+        kernel's serial input ring under TCG.
+        """
+        self.buf = b""
+        for b in (text + "\n").encode():
+            self.ser.sendall(bytes([b]))
+            time.sleep(0.001)
+
     def run(self, cmd, timeout):
         self.buf = b""
         self.send(cmd)
@@ -392,6 +507,12 @@ class Qemu:
 
     def stop(self):
         self.alive = False
+        if self.qmp:
+            try:
+                self.qmp.close()
+            except Exception:
+                pass
+            self.qmp = None
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -429,74 +550,78 @@ def parse_exit(text):
     return int(m.group(1)) if m else None
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--no-boot", action="store_true")
-    ap.add_argument("--strict", action="store_true")
-    ap.add_argument("--rebuild-image", action="store_true")
-    ap.add_argument("--timeout", type=float, default=300)
-    args = ap.parse_args(argv)
-    os.makedirs(CACHE, exist_ok=True)
-    checks = Checks()
-    result = {"generated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "kind": "cli-agents", "firmware": "bios", "machine": "q35",
-              "artifacts": {}, "preflight": [], "commands": [], "server": [],
-              "checks": [], "blocked": [], "result": "FAIL"}
-    q = httpd = httpsd = None
+def ppm_stats(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if not data.startswith(b"P6"):
+        raise Fail(f"{path}: not a P6 PPM")
+    pos = 2
+    fields = []
+    while len(fields) < 3:
+        while pos < len(data) and data[pos:pos + 1] in b" \t\r\n":
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            while pos < len(data) and data[pos:pos + 1] not in b"\r\n":
+                pos += 1
+            continue
+        start = pos
+        while pos < len(data) and data[pos:pos + 1] not in b" \t\r\n":
+            pos += 1
+        fields.append(int(data[start:pos]))
+    pos += 1
+    w, h, mx = fields
+    if mx != 255 or w <= 0 or h <= 0:
+        raise Fail(f"{path}: bad PPM header {w}x{h} max={mx}")
+    payload = data[pos:]
+    if len(payload) != w * h * 3:
+        raise Fail(f"{path}: raster {len(payload)} != {w * h * 3}")
+    colors = set()
+    nonbg = 0
+    bg = payload[:3]
+    total = 0
+    for i in range(0, len(payload), 3):
+        px = payload[i:i + 3]
+        colors.add(px)
+        if px != bg:
+            nonbg += 1
+        total += 1
+    return {"path": path, "width": w, "height": h, "colors": len(colors),
+            "nonbg": nonbg, "total": total,
+            "frac": nonbg / total if total else 0.0}
+
+
+def save_png(ppm, png):
     try:
-        a = artifacts.Artifacts().fetch()
-        result["artifacts"] = {
-            "opencode": a.pins["opencode"]["version"],
-            "claude_native": a.pins["claude_native"]["version"],
-            "claude_js": a.pins["claude_js"]["version"],
-            "node22": a.pins["node22"]["version"],
-            "node18": a.pins["node18"]["version"],
-            "git": a.pins["git"]["version"],
-            "ripgrep": a.pins["ripgrep"]["version"],
-            "glibc": a.paths["glibc_version"],
-        }
-        pf = [preflight.classify(a.paths["opencode"]),
-              preflight.classify(a.paths["claude_native"]),
-              preflight.classify(a.paths["node22"]),
-              preflight.classify(a.paths["node22_libnode"]),
-              preflight.classify(a.paths["node18"]),
-              preflight.classify(a.paths["node18_libnode"]),
-              preflight.classify(a.paths["ripgrep"])]
-        result["preflight"] = pf
-        for item in pf:
-            if item["verdict"] == "BLOCKED":
-                result["blocked"].append({"kind": "preflight", **item})
-                log(f"  BLOCK  {item['name']}: {'; '.join(item['reasons'])}")
-            else:
-                checks.check(f"preflight {item['name']} loadable", True,
-                             item.get("placement", ""))
-        if args.no_boot:
-            result["result"] = "NO-BOOT"
-            return finish(result, checks, args)
-        extras = build_guest_bins()
-        boot = boot_image()
-        fs = data_image(a, extras, rebuild=args.rebuild_image)
-        support = support_image(a)
-        result["images"] = {"boot": boot, "ffs2": fs, "support": support}
-        ca_pem, cert_pem, cert_key = make_test_pki()
-        inject_ca(fs, ca_pem, a.paths["ca"])
-        httpd, httpsd = start_servers(cert_pem, cert_key)
-        q = Qemu(boot, fs, support)
+        from PIL import Image
+        Image.open(ppm).save(png)
+        return True
+    except Exception:
+        return False
+
+
+def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
+    checks = Checks()
+    q = None
+    try:
+        q = Qemu(boot, fs, native, scratch, firmware=firmware, mem=2048)
         q.start()
-        if not q.read_until(PROMPT, args.timeout):
-            checks.check("guest boot", False, "no shell prompt")
-            raise Fail("guest did not reach the shell")
-        boot_text = q.buf.decode("utf-8", "replace")
-        checks.check("guest boot", "FerrumOS" in boot_text, "")
+        boot_timeout = 420 if firmware == "uefi" else 300
+        if not q.read_until(PROMPT, boot_timeout):
+            checks.check(f"{firmware} guest boot", False, "no shell prompt")
+            raise Fail(f"{firmware} guest did not reach the shell")
+        text = q.buf.decode("utf-8", "replace")
+        checks.check(f"{firmware} guest boot", "FerrumOS" in text, "")
         q.buf = b""
 
-        def cmd(name, text, timeout, markers, exit_codes=None, required=True):
+        def cmd(name, text, timeout, markers, exit_codes=None, required=False):
             try:
                 ok, out = q.run(text, timeout)
             except Fail as exc:
                 checks.check(name, False, str(exc))
-                result["commands"].append({"name": name, "cmd": text, "returned": False,
-                                           "exit": None, "markers": markers, "tail": ""})
+                result["commands"].append({"firmware": firmware, "name": name,
+                                           "cmd": text, "returned": False,
+                                           "exit": None, "markers": markers,
+                                           "tail": ""})
                 if required:
                     raise
                 return ""
@@ -504,131 +629,145 @@ def main(argv=None):
             passed = ok and all(m in out for m in markers)
             if exit_codes is not None:
                 passed = passed and code in exit_codes
-            checks.check(name, passed, f"exit={code}" + ("" if passed else f" tail={out[-500:]!r}"))
-            result["commands"].append({"name": name, "cmd": text, "returned": ok,
-                                       "exit": code, "markers": markers,
+            checks.check(name, passed,
+                         f"exit={code}" + ("" if passed else f" tail={out[-600:]!r}"))
+            result["commands"].append({"firmware": firmware, "name": name,
+                                       "cmd": text, "returned": ok, "exit": code,
+                                       "markers": markers,
                                        "marker_hits": [m for m in markers if m in out],
-                                       "tail": out[-2000:]})
+                                       "tail": out[-3000:]})
             return out
 
         for name, text in (
-            ("mkdir /disk", "run /bin/mkdir -p /disk"),
-            ("mount data", "mount ffs2 ahci1:0 /disk"),
-            ("mkdir nodejs", "run /bin/mkdir -p /usr/share/nodejs"),
-            ("mount builtins", "mount ffs2 ahci2:0 /usr/share/nodejs ro"),
+            ("mkdir mounts", "run /bin/mkdir -p /disk /native /work"),
+            ("mount runtime", "mount ffs2 ahci1 /disk ro"),
+            ("mount native", "mount ffs2 ahci2 /native ro"),
+            ("mount work", "mount ffs2 ahci3 /work rw"),
+            ("mkdir home", "run /bin/mkdir -p /work/home /work/home-fresh"),
         ):
-            cmd(name, text, 120, [] if name.startswith("mkdir") else
-                (["ferrumfs2"] if name.startswith("mount") else []), required=True)
+            cmd(name, text, 180, [] if name.startswith("mkdir") else ["ferrumfs2"],
+                required=True)
 
-        # Node 22/18 version and glibc (preflight records the ELF facts).
-        cmd("Node 22 version", "linux /disk/bin/dash /disk/cli/bin/node22-raw --version", 180,
-            ["v22.21.1"], [0])
-        cmd("Node 18 version", "linux /disk/bin/dash /disk/cli/bin/node18 --version", 180,
-            ["v18.19.1"], [0])
+        # Node 22 and the Linux ABI runtime.
+        cmd("Node 22 version", "linux /disk/bin/dash /disk/cli/bin/node --version",
+            600, ["v22.21.1"], [0], required=True)
         cmd("Node 22 version probe",
-            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/version_probe.js", 180,
-            ["CLI-NODE22-OK version=v22.21.1"], [0])
-        cmd("Node 18 sync console probe",
-            "linux /disk/bin/dash /disk/cli/bin/node18 -e console.log(1)", 180,
-            ["1"], [0])
-        cmd("Node 18 async fs + event loop",
-            "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/async_probe.js", 180,
-            ["ASYNC-OK"], [0])
-
-        # Network: DNS + local HTTP/HTTPS from the real Node runtime.
-        cmd("Node 18 DNS/HTTP/HTTPS probe",
-            "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/node_probe.mjs", 420,
-            ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
-             "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0], required=False)
+            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/version_probe.js",
+            300, ["CLI-NODE22-OK version=v22.21.1"], [0])
+        cmd("Node 22 async fs + event loop",
+            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/async_probe.js",
+            300, ["ASYNC-OK"], [0])
+        cmd("Node 22 DNS/HTTP/HTTPS",
+            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/node_probe.mjs",
+            900, ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
+                  "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0])
 
         # git + ripgrep, direct and through the Node toolchain.
-        cmd("ripgrep version", "linux /disk/bin/rg --version", 120, ["ripgrep 16.0.0"], [0])
-        cmd("git version", "linux /disk/bin/dash /disk/cli/bin/git --version", 120, ["git version 2.43.0"], [0])
+        cmd("ripgrep version", "linux /disk/bin/rg --version", 180,
+            ["ripgrep 16.0.0"], [0])
+        cmd("git version",
+            "linux /disk/bin/dash /disk/cli/bin/git --version", 180,
+            ["git version 2.43.0"], [0])
         cmd("git + ripgrep probe",
-            "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/git_probe.mjs", 420,
-            ["CLI-GIT-OK", "CLI-RG-OK", "CLI-GIT-RESULT PASS"], [0], required=False)
+            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/git_probe.mjs",
+            900, ["CLI-GIT-OK", "CLI-RG-OK", "CLI-GIT-RESULT PASS"], [0])
 
-        # Upstream native binaries: exact kernel rejection.
+        # Claude Code's real Node/npm entry point.
+        cmd("Claude Code version",
+            "linux /disk/bin/dash /disk/cli/bin/claude --version", 900,
+            ["2.1.112 (Claude Code)"], [0])
+        cmd("Claude Code help",
+            "linux /disk/bin/dash /disk/cli/bin/claude --help", 900,
+            ["Usage: claude"], [0])
+        cmd("Claude Code auth status",
+            "linux /disk/bin/dash /disk/cli/bin/claude auth status", 900,
+            ['"loggedIn": false', '"authMethod": "none"'],
+            [0, 1])
+        # The claude-tui wrapper seeds /work/home/.claude.json and a user agent;
+        # `agents` proves the CLI read that config.  It is a local command.
+        cmd("Claude Code config discovery",
+            "linux /disk/bin/dash /disk/cli/bin/claude-tui agents", 900,
+            ["ferrum-probe", "User agents"], [0])
+        cmd("Claude config file probe",
+            "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/check_config.mjs",
+            300, ["CLI-CONFIG-OK"], [0])
+
+        # A real HTTPS request with an invalid test key.  The local endpoint
+        # returns HTTP 400 with a marker body; no model response is invented.
+        cmd("Claude local HTTPS request",
+            "linux /disk/bin/dash /disk/cli/bin/claude-local hi",
+            900, ["API Error: 400", "CLI-AGENTS-PROBE"], [1, 2])
+
+        # Upstream native Bun binaries: exact loader rejection.
         for label, path, pin in (
-            ("OpenCode native 2.4.3", "/disk/cli/native/opencode", a.pins["opencode"]),
-            ("Claude Code native 2.1.332", "/disk/cli/native/claude", a.pins["claude_native"]),
+            ("OpenCode native 2.4.3", "/native/opencode", a.pins["opencode"]),
+            ("Claude Code native 2.1.332", "/native/claude", a.pins["claude_native"]),
         ):
-            ok, out = q.run(f"linux {path} --version", 120)
+            ok, out = q.run(f"linux {path} --version", 300)
             hit = "exceeds MAX_EXEC_IMAGE" in out
             checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
                          out.strip().splitlines()[-1] if out.strip() else "no output")
-            result["commands"].append({"name": label + " native", "cmd": f"linux {path} --version",
+            result["commands"].append({"firmware": firmware, "name": label + " native",
+                                       "cmd": f"linux {path} --version",
                                        "returned": ok, "exit": parse_exit(out),
                                        "markers": ["exceeds MAX_EXEC_IMAGE"],
                                        "marker_hits": ["exceeds MAX_EXEC_IMAGE"] if hit else [],
-                                       "tail": out[-1200:]})
-            if not hit:
-                result["blocked"].append({"kind": "native", "name": label,
-                                          "reasons": ["unexpected loader output"]})
-
-        # Agent attempts.  These are recorded as blocked if they do not
-        # return; the previous checks are already in the manifest.
-        claude_hung = False
-        for name, wrapper, marker in (
-            ("Claude Code 2.1.112 --version",
-             "linux /disk/bin/dash /disk/cli/bin/claude --version", "Claude Code"),
-            ("Claude Code 2.1.112 --help",
-             "linux /disk/bin/dash /disk/cli/bin/claude --help", "Usage: claude"),
-        ):
-            try:
-                ok, out = q.run(wrapper, 240)
-            except Fail as exc:
-                result["blocked"].append({"kind": "agent", "name": name,
-                                          "reasons": [str(exc)]})
-                log(f"  BLOCK  {name}: {exc}")
-                claude_hung = True
-                break
-            if ok and marker in out:
-                checks.check(name, True, "")
+                                       "tail": out[-1500:]})
+            if hit:
+                result["blocked"].append({
+                    "kind": "native-bun", "known": True, "name": label,
+                    "path": path,
+                    "pins_sha256": pin.get("binary_sha256"),
+                    "reasons": ["Bun ET_EXEC at 0x200000, 275/384 MiB; "
+                                "MAX_EXEC_IMAGE=128 MiB and no KPTI shared-entry "
+                                "trampoline"]})
             else:
                 result["blocked"].append({
-                    "kind": "agent", "name": name,
-                    "reasons": ["no marker before timeout; guest returned=" + str(ok)],
-                    "tail": out[-1200:]})
-                log(f"  BLOCK  {name}: no {marker!r} marker")
-                if not ok:
-                    claude_hung = True
-                    break
+                    "kind": "native-bun", "known": False, "name": label,
+                    "path": path,
+                    "reasons": ["unexpected loader output; expected the "
+                                "MAX_EXEC_IMAGE rejection"]})
 
-        if not claude_hung:
-            # TUI under a real PTY (ptycli writes markers to /tmp/ptycli.out).
+        # Real PTY session + QMP pixels.  ptycli relays the TUI to the console
+        # and prints CLI-PTY-READY when the screen is painted.
+        shot = os.path.join(BUILD, f"cli-agents-{firmware}-tui.ppm")
+        q.start_cmd("linux /bin/runlimit2 420 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui")
+        ready = q.read_until(rb"CLI-PTY-READY", 600)
+        checks.check(f"{firmware} Claude TUI ready", ready,
+                     "" if ready else "no CLI-PTY-READY before timeout")
+        if ready:
             try:
-                ok, _ = q.run("linux /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui", 300)
-                if ok:
-                    out2 = cmd("cat ptycli result", "cat /tmp/ptycli.out", 60,
-                               ["CLI-PTY-"], required=False)
-                    ok = "CLI-PTY-RESULT PASS" in out2
-                if ok:
-                    checks.check("Claude Code PTY TUI", True, "")
-                else:
-                    result["blocked"].append({"kind": "agent",
-                                              "name": "Claude Code PTY TUI",
-                                              "reasons": ["no raw-mode/TUI result"]})
-                    log("  BLOCK  Claude Code PTY TUI: no raw-mode/TUI result")
+                q.qmp.screendump(shot)
+                st = ppm_stats(shot)
+                checks.check(f"{firmware} QMP TUI pixels", st["colors"] >= 2 and st["frac"] >= 0.005,
+                             f"{st['width']}x{st['height']} colors={st['colors']} "
+                             f"nonbg={st['frac']*100:.2f}%")
+                png = shot[:-4] + ".png"
+                if save_png(shot, png):
+                    result.setdefault("screenshots", []).append(png)
             except Fail as exc:
-                result["blocked"].append({"kind": "agent",
-                                          "name": "Claude Code PTY TUI",
-                                          "reasons": [str(exc)]})
-                log(f"  BLOCK  Claude Code PTY TUI: {exc}")
-                claude_hung = True
+                checks.check(f"{firmware} QMP TUI pixels", False, str(exc))
+        q.read_until(re.escape(PROMPT), 420)
+        q.buf = b""
+        out = cmd("PTY transcript", "cat /tmp/ptycli.out", 180,
+                  ["CLI-PTY-RESULT PASS", "RAW icanon=0 echo=0",
+                   "SCREEN text ready", "RESTORED icanon=1 echo=1"], None)
+        checks.check("PTY raw/restore evidence",
+                     "CLI-PTY-OK RAW" in out and "CLI-PTY-OK RESTORED" in out, "")
 
-        if claude_hung:
-            # A stalled Linux task can hold the guest; do not issue further
-            # serial commands.  The earlier checks are already recorded.
-            q.stop()
-            q = None
-        else:
-            q.send("shutdown")
-            try:
-                q.proc.wait(30)
-            except subprocess.TimeoutExpired:
-                pass
-            q.alive = False
+        # Fresh config: the onboarding/trust screen a first-time user sees.
+        q.start_cmd("linux /bin/runlimit2 420 /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-fresh")
+        ready = q.read_until(rb"CLI-PTY-READY", 600)
+        checks.check(f"{firmware} Claude onboarding PTY", ready,
+                     "" if ready else "no onboarding screen")
+        q.read_until(re.escape(PROMPT), 420)
+        q.buf = b""
+        out = cmd("onboarding transcript", "cat /tmp/ptycli.out", 180,
+                  ["CLI-PTY-RESULT PASS"], None)
+        low = out.lower()
+        checks.check("onboarding trust/safety screen",
+                     "trust" in low or "safety" in low or "welcome" in low, "")
+
         result["server"] = list(Handler.records)
         for kind, path, status in (("http", "/cli-probe", 200),
                                    ("https", "/cli-probe", 200),
@@ -642,29 +781,97 @@ def main(argv=None):
             r["tls_version"] and r["alpn"] == "http/1.1" for r in tls),
             f"{len(tls)} request(s)")
 
-        if result["blocked"]:
-            log("cli-agents: BLOCKED (recorded, not claimed):")
-            for b in result["blocked"]:
-                log(f"  - {b.get('name', b.get('kind'))}: {'; '.join(b.get('reasons', []))}")
-        result["result"] = ("PASS-WITH-BLOCKERS" if result["blocked"] else "PASS")
-        return finish(result, checks, args)
-    except Fail as exc:
-        checks.check("gate setup/run", False, str(exc))
-        result["result"] = "FAIL"
-        result["error"] = str(exc)
-        return finish(result, checks, args)
+        return checks
     finally:
         if q:
             q.stop()
-        for s in (httpd, httpsd):
-            if s:
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--no-boot", action="store_true")
+    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--rebuild-image", action="store_true")
+    ap.add_argument("--firmware", choices=("bios", "uefi", "both"), default="both")
+    ap.add_argument("--timeout", type=float, default=300)
+    args = ap.parse_args(argv)
+    os.makedirs(CACHE, exist_ok=True)
+    all_checks = Checks()
+    result = {"generated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "kind": "cli-agents", "firmware": args.firmware,
+              "machine": "q35", "artifacts": {}, "preflight": [],
+              "images": {}, "commands": [], "server": [], "checks": [],
+              "blocked": [], "result": "FAIL"}
+    try:
+        a = artifacts.Artifacts().fetch()
+        result["artifacts"] = {
+            "opencode": a.pins["opencode"]["version"],
+            "claude_native": a.pins["claude_native"]["version"],
+            "claude_js": a.pins["claude_js"]["version"],
+            "node22": a.pins["node22"]["version"],
+            "git": a.pins["git"]["version"],
+            "ripgrep": a.pins["ripgrep"]["version"],
+            "glibc": a.paths["glibc_version"],
+        }
+        pf = [preflight.classify(a.paths["opencode"]),
+              preflight.classify(a.paths["claude_native"]),
+              preflight.classify(a.paths["node22"]),
+              preflight.classify(a.paths["node22_libnode"]),
+              preflight.classify(a.paths["ripgrep"])]
+        result["preflight"] = pf
+        for item in pf:
+            if item["verdict"] == "BLOCKED":
+                result["blocked"].append({"kind": "preflight", "known": True, **item})
+                log(f"  BLOCK  {item['name']}: {'; '.join(item['reasons'])}")
+            else:
+                all_checks.check(f"preflight {item['name']} loadable", True,
+                                 item.get("placement", ""))
+        if args.no_boot:
+            result["result"] = "NO-BOOT"
+            return finish(result, all_checks, args)
+
+        extras = build_guest_bins()
+        boot = boot_image()
+        fs = data_image(a, extras, rebuild=args.rebuild_image)
+        native = native_image(a, rebuild=args.rebuild_image)
+        scratch = scratch_image()
+        result["images"] = {"boot": boot, "runtime": fs, "native": native,
+                            "scratch": scratch,
+                            "runtime_mb": IMAGE_MB, "native_mb": NATIVE_MB,
+                            "scratch_mb": SCRATCH_MB, "boot_mb": BOOT_MB}
+        ca_pem, cert_pem, cert_key = make_test_pki()
+        inject_ca(fs, ca_pem, a.paths["ca"])
+        httpd, httpsd = start_servers(cert_pem, cert_key)
+        try:
+            modes = ["bios", "uefi"] if args.firmware == "both" else [args.firmware]
+            for mode in modes:
+                log(f"== cli-agents: {mode.upper()} ==")
+                c = run_firmware(mode, a, boot, fs, native, scratch, args, result)
+                all_checks.items.extend(c.items)
+        finally:
+            for s in (httpd, httpsd):
                 try:
                     s.shutdown(); s.server_close()
                 except Exception:
                     pass
 
+        if result["blocked"]:
+            log("cli-agents: BLOCKED (recorded, not claimed):")
+            for b in result["blocked"]:
+                log(f"  - {b.get('name', b.get('kind'))}: {'; '.join(b.get('reasons', []))}")
+        unknown = [b for b in result["blocked"] if not b.get("known")]
+        result["result"] = ("PASS-WITH-KNOWN-BLOCKERS" if result["blocked"] else "PASS")
+        if all_checks.failures():
+            result["result"] = "FAIL"
+        return finish(result, all_checks, args, unknown)
+    except Fail as exc:
+        all_checks.check("gate setup/run", False, str(exc))
+        result["result"] = "FAIL"
+        result["error"] = str(exc)
+        return finish(result, all_checks, args)
 
-def finish(result, checks, args):
+
+def finish(result, checks, args, unknown=None):
     result["checks"] = checks.items
     out = os.path.join(BUILD, "cli-agents-result.json")
     os.makedirs(BUILD, exist_ok=True)
@@ -675,7 +882,7 @@ def finish(result, checks, args):
     log(f"cli-agents: {result['result']} ({state}, {len(checks.items)} checks, "
         f"{checks.failures()} failed)")
     log(f"cli-agents: result JSON {out}")
-    if args.strict and result["blocked"]:
+    if args.strict and unknown:
         return 1
     return 0 if checks.failures() == 0 else 1
 

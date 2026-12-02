@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "note": "Every URL is pinned; the gate refuses a download whose SHA-256 differs. Artifacts are cached under build/cli-agents/cache and are never committed.",
+  "note": "Every URL is pinned; the gate refuses a download whose SHA-256 differs. Artifacts are cached under build/cli-agents/cache and are never committed. The runtime and native FFS2 volumes are mounted read-only; /work is a separate writable FFS2 scratch volume.",
   "opencode": {
     "version": "2.4.3",
     "package": "@opencode/cli-linux-x64",
@@ -65,52 +65,6 @@
     "libnode": "usr/lib64/libnode.so.127",
     "libnode_sha256": "ae4e24e8fc0febf68247fa3f6af4668845895bc428d797f63c34c17169834e53"
   },
-  "node18": {
-    "version": "18.19.1",
-    "source": "Ubuntu 24.04 nodejs/libnode split, PIE build",
-    "packages": [
-      {
-        "name": "nodejs_18.19.1+dfsg-6ubuntu5",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/nodejs/nodejs_18.19.1+dfsg-6ubuntu5_amd64.deb",
-        "sha256": "d0ff36683ed65c6fed648e6783a52680e953ca4cb4d88ae1c7fb081f9d4905f1"
-      },
-      {
-        "name": "libnode109_18.19.1+dfsg-6ubuntu5",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/nodejs/libnode109_18.19.1+dfsg-6ubuntu5_amd64.deb",
-        "sha256": "77173f4376864d32f7e6484a13033573f71158b91706a1190dfe816a94238b1a"
-      },
-      {
-        "name": "libcares2_1.27.0-1.0ubuntu1.1",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/main/c/c-ares/libcares2_1.27.0-1.0ubuntu1.1_amd64.deb",
-        "sha256": "42d4ba6e4809d424832cc47ab953589d1d43d614fd5f9c803f879b207dbb0848"
-      },
-      {
-        "name": "node-cjs-module-lexer_1.2.3+dfsg-1",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/node-cjs-module-lexer/node-cjs-module-lexer_1.2.3+dfsg-1_all.deb",
-        "sha256": "ff42550bae93d173607991655268561cf4586e212a70c4f33513e7f9d4da3625"
-      },
-      {
-        "name": "node-undici_5.26.3+dfsg1+~cs23.10.12-2",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/node-undici/node-undici_5.26.3+dfsg1+~cs23.10.12-2_all.deb",
-        "sha256": "f96d86bb1513e2ebdc7dcd4ccf7e8494ddd837bd52677a2daa55a71144bd0e1e"
-      },
-      {
-        "name": "node-acorn_8.8.1+ds+~cs25.17.7-2",
-        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/a/acorn/node-acorn_8.8.1+ds+~cs25.17.7-2_all.deb",
-        "sha256": "ffb73a7c78ba03220cd5e6ccdbc764321947a19cad403d0083a913ed54db2d85"
-      }
-    ],
-    "binary": "usr/bin/node",
-    "libnode": "usr/lib/x86_64-linux-gnu/libnode.so.109",
-    "libcares": "usr/lib/x86_64-linux-gnu/libcares.so.2.12.0",
-    "builtins": [
-      "usr/share/nodejs/cjs-module-lexer/lexer.js",
-      "usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
-      "usr/share/nodejs/undici/undici-fetch.js",
-      "usr/share/nodejs/acorn/dist/acorn.js",
-      "usr/share/nodejs/acorn-walk/dist/walk.js"
-    ]
-  },
   "git": {
     "version": "2.43.0-1ubuntu7.4",
     "packages": [
@@ -142,5 +96,19 @@
     "url": "https://curl.se/ca/cacert-2026-11-05.pem",
     "sha256": "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285",
     "license": "MPL-2.0"
+  },
+  "images": {
+    "boot_mb": 256,
+    "runtime_mb": 768,
+    "native_mb": 1024,
+    "scratch_mb": 64,
+    "runtime_contents": "Node 22.21.1 + libnode.so.127, Claude Code 2.1.112 cli.js, git 2.43.0, ripgrep 16.0.0, glibc/OpenSSL userland",
+    "native_contents": "upstream standalone OpenCode 2.4.3 and Claude Code 2.1.332 Bun binaries (staged for the recorded loader rejection, not runnable on this kernel)"
+  },
+  "runtime": {
+    "node": "22.21.1",
+    "claude_entry": "2.1.112 cli.js under Node 22",
+    "config_home": "/work/home on a writable 64 MiB FFS2 scratch volume",
+    "credentials": "none; gate skips authenticated model calls and records only local request construction"
   }
 }
