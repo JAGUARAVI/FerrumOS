@@ -1,0 +1,4 @@
+64f6a729fafdd3fed35fb7095d55a4aef1bd7b3fa472898a4ccb823d10d89bce  build/maincheck-boot.img
+f9f6e43db02e5cdf44c39078aba8246a99703f4e2b1e3a3e03439a80d4942328  build/kernel.bin
+10057aad81d4940dfd12f65c2f4ffdab9b3e5e49755a91d138c14aea93e34b97  /home/ubuntu/toolchain-recover/installed-data.img
+a61c3901248177180ee6123104d14d955e2d3a4eab5e3e924d3786d3562a053c  /home/ubuntu/toolchain-recover/data-fs.img
