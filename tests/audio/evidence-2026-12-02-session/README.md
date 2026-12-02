@@ -7,7 +7,7 @@ export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/audio-session make test-audio-session
 ```
 
-Result: exit 0, 92 s, BIOS q35, Intel HDA, QEMU WAV audiodev, TCG.
+Result: exit 0, 118 s, BIOS q35, Intel HDA, QEMU WAV audiodev, TCG.
 
 Proven path:
 
@@ -23,9 +23,9 @@ Proven path:
 - native `/bin/pulseaudio` reports
   `PULSE-SERVER-READY ... uid=1000 gid=1000`, and the real host libpulse and
   libasound probes report `uid=1000 gid=1000`;
-- WAV analysis: 1,611,340 bytes, 44.1 kHz stereo S16, peak 16382; libpulse
-  25% amplitude 0.096 / mute 0.019 / `pa_simple` 0.747; libasound 25%
-  amplitude 0.061 / mute 0.008.
+- WAV analysis: 1,751,980 bytes, 44.1 kHz stereo S16, peak 16382; libpulse
+  25% amplitude 0.100 / mute 0.016 / `pa_simple` 0.733; libasound 25%
+  amplitude 0.061 / mute 0.015.
 
 Files:
 
