@@ -275,10 +275,39 @@ fn pick_ld_base(main_end: u64, ld_load_max: u64, randomize: bool) -> u64 {
     base
 }
 
+/// `/proc/sys/kernel/randomize_va_space`.  The value this kernel can honestly
+/// represent is 0 (off) or 1 (stack/mmap/PIE/loader randomization, which is
+/// what `pick_*_base` implements).  Linux's value 2 additionally randomizes
+/// the brk heap; this kernel loads the brk at a deterministic image address,
+/// so 2 is refused rather than accepted with only half the advertised effect.
+/// Default 1 matches the always-on behaviour this kernel shipped before the
+/// sysctl existed.
+static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(1);
+
+pub fn randomize_va_space() -> u32 {
+    RANDOMIZE_VA_SPACE.load(Ordering::Relaxed)
+}
+
+/// Apply a `randomize_va_space` write.  Only values this kernel implements are
+/// accepted, so a successful write always changes the behaviour of the next
+/// exec exactly as advertised.
+pub fn set_randomize_va_space(value: u32) -> Result<(), i32> {
+    match value {
+        0 | 1 => {
+            RANDOMIZE_VA_SPACE.store(value, Ordering::Relaxed);
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 /// True when a task's personality has ASLR enabled.  Native tasks have no
 /// personality entry (zero); `ADDR_NO_RANDOMIZE` is the Linux flag that
 /// `personality(2)` stores for a Linux task and that `execve` preserves.
 unsafe fn aslr_enabled(slot: u32) -> bool {
+    if RANDOMIZE_VA_SPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     let i = slot as usize;
     i >= sched::MAX_TASKS || PERSONALITY[i] & ADDR_NO_RANDOMIZE == 0
 }
