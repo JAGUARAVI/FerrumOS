@@ -1299,13 +1299,22 @@ test-gnome: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 
 # GPU renderer proof for the GNOME closure: Mutter/Cogl runs on the guest
 # virtio-gpu render node in headless virtual-monitor mode and must log
-# GL_RENDERER: virgl.  This is renderer evidence, not nested-X11 pixels: the
-# nested DRI3 window buffer stays black on this kernel, so the QMP gates keep
-# the 2D/softpipe path.
+# GL_RENDERER: virgl.  The nested GPU pixel gate is
+# tests/desktop/gnome_test.py --mode nested --gpu require, which requires the
+# EGL Xlib red pixel and non-black QMP desktop pixels.
 test-gnome-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 	@echo "== GNOME 46 headless Cogl/EGL virgl renderer (BIOS, virtio-gpu-gl)"
 	@set -eu; python3 tests/desktop/gnome_stage.py
 	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless --gpu require
+
+# Nested GNOME X11 GPU gate: Xwayland's glamor/DRI3 window must render a red
+# EGL pixel, the parent must import the wl_drm prime buffer, and QMP must show
+# the non-black GNOME top bar/wallpaper/stage.  This is GPU render plus CPU
+# composite, not dmabuf scanout.
+test-gnome-nested-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
+	@echo "== GNOME 46 nested X11 virgl + QMP pixels (BIOS, virtio-gpu-gl)"
+	@set -eu; python3 tests/desktop/gnome_stage.py
+	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode nested --gpu require
 
 # Installable GNOME: the same real shell closure as a `.fpkg` v2 repository
 # package, installed with the guest `pkg` manager into a fresh FFS2 image,
@@ -1319,6 +1328,14 @@ test-gnome-pkg: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(USER_STAMP) $(DM_STAMP) $
 	# Publish under build/: the evidence copier runs even on a failed gate and
 	# must never overwrite a previously committed PASS directory.
 	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/gnome_pkg_test.py --probe-timerfd --evidence build/gnome-pkg-evidence
+
+# Installable GNOME with the virtio-gpu-gl renderer: the packaged launcher
+# must select virgl, Xwayland's DRI3/prime path must paint, and QMP must show
+# the non-black desktop.  The default package target above keeps the truthful
+# 2D/softpipe fallback.
+test-gnome-pkg-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(USER_STAMP) $(DM_STAMP) $(WAYLAND_NATIVE_ELF)
+	@echo "== installable ferrum-gnome .fpkg + virgl session (BIOS, virtio-gpu-gl, QMP)"
+	@set -eu; QEMU_SLOTS=1 FERRUM_GPU=require python3 tests/desktop/gnome_pkg_test.py --gpu require --probe-timerfd --evidence build/gnome-pkg-evidence-gpu
 
 test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
               $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \

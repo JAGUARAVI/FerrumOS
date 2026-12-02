@@ -28,8 +28,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
@@ -57,23 +57,11 @@ struct virtgpu_getparam {
  * render node (Xwayland must then bring up glamor/DRI3 instead of -shm). */
 static int g_render_node;
 
-/* Xwayland's own glamor context and Mutter's client-side Cogl context cannot
- * both own the kernel's single virgl context.  When Mutter is the GPU client,
- * run Xwayland's server-side GL on the staged softpipe driver; Mutter still
- * renders with virgl into the DRI3 window buffer.  This is a presentation
- * fallback, not a GPU claim for Xwayland itself. */
-static int is_xwayland_program(const char *p) {
-  return p && strstr(p, "Xwayland") != NULL;
-}
-
-static void set_xwayland_software_env(void) {
-  /* Keep the virtio GBM device (and its DRI loader) but select the pure-C
-   * softpipe gallium driver inside it.  LIBGL_ALWAYS_SOFTWARE is rejected by
-   * Mesa's EGL device/GBM path ("API explicitly selects a hardware device"),
-   * and forcing the swrast loader makes libgallium crash; GALLIUM_DRIVER is
-   * the supported software selection here. */
-  setenv("GALLIUM_DRIVER", "softpipe", 1);
-}
+/* Xwayland and Mutter each own a DRM open description, so the kernel creates
+ * one virgl context per client (client slot + 1).  Do not force Xwayland onto
+ * softpipe: its glamor/DRI3 buffers must be real virgl resources shared with
+ * the client, and the native compositor reads them back through
+ * FERRUM_DMABUF_SYNC. */
 
 static void mkdir_p(const char *path, mode_t mode) {
   char buf[512];
@@ -347,7 +335,6 @@ static pid_t spawn_child(char *const argv[], const char *stdout_path) {
     return -1;
   }
   if (pid == 0) {
-    if (is_xwayland_program(argv[0])) set_xwayland_software_env();
     if (stdout_path) {
       int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (fd >= 0) {
@@ -564,12 +551,13 @@ static int render_node_has_3d(const char *node) {
   int fd = open(node, O_RDWR | O_CLOEXEC);
   if (fd < 0) return 0;
   struct virtgpu_getparam p;
-  uint64_t value = 0;
+  unsigned long long value = 0;
   memset(&p, 0, sizeof(p));
   p.param = VIRTGPU_PARAM_3D_FEATURES;
-  /* Linux UAPI: `value` is a user pointer to the output value, not the
-   * output itself.  The kernel copies the result there. */
-  p.value = (uint64_t)(uintptr_t)&value;
+  /* Linux's UAPI: `value` is a user pointer to the output, not the output
+   * itself.  Passing 0 makes the kernel return EFAULT and every real GL
+   * device would look like a 2D fallback. */
+  p.value = (unsigned long long)(uintptr_t)&value;
   int ok = ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &p) == 0 && value != 0;
   close(fd);
   return ok;
@@ -738,8 +726,6 @@ int main(int argc, char **argv) {
          (int)getuid());
   fflush(stdout);
   fflush(stderr);
-  if (g_render_node && is_xwayland_program(argv[argi]))
-    set_xwayland_software_env();
   if (g_render_node && strstr(argv[argi], "eglprobe") != NULL)
     setenv("FERRUM_EGLPROBE_RENDER", "1", 1);
   execv(argv[argi], &argv[argi]);

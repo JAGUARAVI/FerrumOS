@@ -3943,6 +3943,11 @@ unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
         crate::vmm::release_user_page((*t).pml4, p);
         p += 4096;
     }
+    // Drop the DRM mapping records for this range.  A record owns a GEM
+    // reference for the lifetime of the mapping; without this every imported
+    // wl_drm buffer leaked a slot until process exit and a real Xwayland
+    // desktop exhausted the bounded table.
+    crate::drm::munmap((*t).pml4, addr, end - addr);
     // Return the range to the native arena.  Without this the arena is a
     // one-way bump pointer and a long-running native process (the desktop
     // launcher's 4 MiB overlay layer, window resize buffers, every shm pool
@@ -4344,6 +4349,10 @@ unsafe fn sys_readlink(path_ptr: u64, path_len: usize, buf: u64, size: usize) ->
 /// `TIOCGPTN`/`TIOCSPTLCK`, `TCFLSH`, `FIONREAD`).
 unsafe fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
     const FIONREAD: u32 = 0x541B;
+    // Native-only command on a PRIME/dma-buf descriptor: transfer the host
+    // virgl rendering into the shared guest pages before a CPU compositor
+    // reads them.  `arg` is reserved and must be zero.
+    const FERRUM_DMABUF_SYNC: u32 = 0xFEFE_D001;
     let pml4 = (*sched::current()).pml4;
     let table = sched::peek_fdtable(sched::current());
     if table.is_null() {
@@ -4381,6 +4390,13 @@ unsafe fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         // Linux ABI.  Its Linux-numbered failures cross `native_err`.
         crate::pipe::FD_DEV => {
             native_err(crate::devfs::ioctl(id, offset, cmd, arg, pml4, false))
+        }
+        crate::pipe::FD_DMABUF if cmd == FERRUM_DMABUF_SYNC => {
+            if arg != 0 {
+                EINVAL
+            } else {
+                native_err(crate::drm::dmabuf_sync(id as u16))
+            }
         }
         _ if cmd == FIONREAD => {
             let n = match kind {

@@ -38,8 +38,8 @@ ferrum-de-runtime-2-0.1.1-x86_64.fpkg 16482185
 ferrum-gnome-session-0.1.1-x86_64.fpkg 894
 index /home/ubuntu/ferrum-worktrees/gpu-parity/build/packages/index.json
   GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
-  stage the Mesa softpipe runtime into the image
-  work=/tmp/ferrum-hypr-yr1flo28
+  stage the Mesa runtime (virgl + softpipe fallback) into the image
+  work=/dev/shm/ferrum-hypr-sid8j4fx
   booted FerrumOS
 == remove base-image files the repo packages will own
 == pkg repo add ferrum-de /disk/var/lib/pkg/repo

@@ -492,14 +492,14 @@ The render node accepts the Linux virtgpu command range
 | Request | nr | Contract |
 |---|---|---|
 | `VIRTGPU_MAP` | `0x41` | maps a GEM handle to the synthetic `mmap` token; `mmap(MAP_SHARED)` uses the existing refcounted GEM object |
-| `VIRTGPU_EXECBUFFER` | `0x42` | bounded (4 KiB) opaque virgl command stream; every `bo_handles` entry is made a host 3D resource, attached to the one context, submitted with a fence, and waited synchronously |
+| `VIRTGPU_EXECBUFFER` | `0x42` | bounded opaque virgl command stream (512 `bo_handles` max); every handle's host 3D resource is attached to the caller's per-open context, submitted with a fence, and waited synchronously |
 | `VIRTGPU_GETPARAM` | `0x43` | honest values: 3D features/context-init follow `VIRTIO_GPU_F_VIRGL` negotiation; blob/host-visible/cross-device are 0; supported-capset IDs is the downloaded set.  Linux ABI: the request's `value` field is a **user pointer** to the u64 output, not the output value; a zero pointer returns `EFAULT` |
 | `VIRTGPU_RESOURCE_CREATE` | `0x44` | 2D texture target, linear `B8G8R8X8`/`B8G8R8A8`, one level/layer/sample; allocates a Ferrum GEM object when `bo_handle == 0` and creates/attaches the host 3D resource |
 | `VIRTGPU_RESOURCE_INFO` | `0x45` | `bo_handle`, host `res_handle`, size, `blob_mem = 0` |
 | `VIRTGPU_TRANSFER_FROM_HOST` / `TO_HOST` | `0x46`/`0x47` | bounded box/level/stride transfer through `TRANSFER_FROM/TO_HOST_3D` |
 | `VIRTGPU_WAIT` | `0x48` | validates the GEM handle; submissions are synchronous, so there is no outstanding fence to wait for |
 | `VIRTGPU_GET_CAPS` | `0x49` | copies one capset payload downloaded at probe time |
-| `VIRTGPU_CONTEXT_INIT` | `0x4b` | one context, capset id 1/2; duplicate init returns `EEXIST`; rings/poll-rings are rejected or no-op as appropriate |
+| `VIRTGPU_CONTEXT_INIT` | `0x4b` | one context per DRM open description (client slot + 1), capset id 1/2; duplicate init on the same description returns `EEXIST`; rings/poll-rings are rejected or no-op as appropriate |
 
 `DRM_IOCTL_VERSION` now follows Linux's `min(caller capacity, strlen + 1)`
 copy rule instead of requiring spare capacity; libdrm's two-call
@@ -517,6 +517,15 @@ through an EGL GBM window and the ADDFB2/scanout binding.  The desktop
 launchers (`tests/desktop/gnome_launch.c`, `user/programs/session.rs`) must
 pass a user pointer in `value`; passing 0 makes the kernel return `EFAULT`
 and falsely reports a 2D fallback even on a virgl device.
+
+The nested GNOME X11 path exercises the multi-client case: Xwayland and
+Mutter each own a virgl context, the host resource lives on the shared GEM
+allocation with an attached-context mask, and the native parent maps the
+`wl_drm` prime buffer and calls `FERRUM_DMABUF_SYNC` before compositing.
+`gnome_test.py --mode nested --gpu require` paints a non-black 1024x768 QMP
+frame (stage 800x600 at `(100,116)`, `wallpaper=25896`) after the EGL Xlib
+probe returns a red pixel.  Presentation is GPU render + CPU composite into
+the parent `wl_shm`/firmware scanout, not dmabuf scanout or zero-copy.
 
 ### Mesa softpipe EGL/GLES2
 

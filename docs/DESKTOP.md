@@ -17,12 +17,12 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME Shell 46 (packaged) | **Bounded M1, gate PASS** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2665 files, 243,818,166 bytes installed, SHA-256 `54a67592…b4b389`), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  The 2026-12-02 fresh transaction installed all four packages, rebooted, listed the descriptor, mapped the 800x600 stage and painted the packaged wallpaper across the desktop (`wallpaper_red=99830`, `fraction=0.8757`); `pkg verify` returned OK and host fsck passed.  Mutter/Cogl selects the guest virgl renderer in `--headless --virtual-monitor` mode (`make test-gnome-gpu`); nested X11 DRI3 GPU pixels remain black (`res=0`) and the package QMP gate stays on softpipe.  No gnome-session, GDM, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, physical-GPU or physical-hardware claim. |
+| GNOME Shell 46 (packaged) | **Bounded M1, gate PASS** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2666 files, 244,587,473 bytes installed, package SHA-256 `92d13f90…6226`), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  The 2026-12-02 fresh transaction installed all four packages, rebooted, listed the descriptor, mapped the 800x600 stage and painted the packaged wallpaper across the desktop (`wallpaper_red=99830`, `fraction=0.8757`); `pkg verify` returned OK and host fsck passed.  Mutter/Cogl selects the guest virgl renderer in `--headless --virtual-monitor` mode (`make test-gnome-gpu`) and in the nested X11 session; the native compositor imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC` before compositing.  `gnome_test.py --mode nested --gpu require` paints the non-black 800x600 GNOME stage (`wallpaper=25896`).  The package QMP gate keeps the softpipe fallback by default; presentation is GPU render + CPU composite, not dmabuf scanout.  No gnome-session, GDM, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, physical-GPU or physical-hardware claim. |
 | Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; when the host virgl probe succeeds, Mesa virgl renders on the virtio-gpu render node and the output FBO is read back into a `wl_shm` swapchain (`make test-de-hyprland`), otherwise Mesa softpipe. GTK3 session client.  `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. No dmabuf, DRM scanout, zero-copy, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
 | Sway 1.9 (nested) | **Bounded M1** | Real Ubuntu Sway 1.9 / wlroots 0.17 through the Linux ABI on the nested pixman software renderer, hosting a GTK3 session shell. `ferrum-sway` is fully package-installed (Sway, swaybg wallpaper and the static `sway-session` helper) and `make test-dm-sway` proves typed greeter -> PAM -> logind -> installed Sway -> QMP wallpaper/client pixels/input -> logout -> painted greeter -> logind poweroff. No DRM/GBM/EGL, swaybar/lock/idle, portal, Xwayland, multi-output or physical-hardware claim. |
 | KDE/Xfce/Weston | **Not implemented** | No session manager or toolkit-desktop integration; the bounded guest Mesa virgl EGL/GBM path exists, but none of these desktops is integrated. |
-| X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; no XWM, GLX/EGL/GBM/DRI3 or Xorg server. |
-| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: session render only** | Desktop sessions can render with guest Mesa virgl and present by CPU FBO readback; the native compositor itself remains `wl_shm`/CPU and does not import dmabuf or scan out a GL texture. A Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`); the compositor does not use them. |
+| X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; the standalone X11 lane has no XWM/GLX/Xorg server, while the GNOME nested session uses Xwayland glamor/DRI3 on the virgl render node. |
+| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: GPU render + CPU composite** | GNOME's native parent imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC`; Hyprland renders on the virgl node and reads its FBO back into `wl_shm`. The native compositor still CPU-composites and presents through `wl_shm`/the firmware framebuffer; there is no zero-copy dmabuf scanout. A Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`). |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
@@ -958,19 +958,31 @@ surface and `WAYLAND-MAP`, the `org.gnome.Shell` bus name, the structured
 `GNOME Shell started` log, and QMP pixels for the top bar, Activities text and
 wallpaper/overview inside the mapped window.
 
-GPU status: the launcher selects Mesa's virgl driver when
-`/dev/dri/renderD128` and `/disk/lib/dri/virtio_gpu_dri.so` exist, and
-`gnome-shell --headless --virtual-monitor` starts with Mutter/Cogl logging
-`GL_RENDERER: virgl (LLVMPIPE ...)` (the host renderer is llvmpipe inside
-virglrenderer).  `python3 tests/desktop/gnome_test.py --mode headless --gpu
-require` is the reproducible GPU gate.  The **nested X11** GPU path is not
-claimed: Mutter's EGL Xlib context reports virgl, but rendering into the
-DRI3 window buffer stays black (`EGLPROBE-PIXEL ... BAD`, `glerr=0`; the
-Xwayland window GEM is `res=0`), so `make test-gnome` and `make
-test-gnome-pkg` default to the truthful 2D + softpipe path for their QMP
-pixel evidence.  `--gpu require` on the nested gate fails rather than
-faking those pixels.  The exact blocker is the guest Mesa virgl DRI3/X11
-window presentation path, not the renderer selection.
+GPU status: the launcher selects Mesa's virgl driver only when
+`/dev/dri/renderD128`, `/disk/lib/dri/virtio_gpu_dri.so` and a real
+`VIRTGPU_GETPARAM(3D_FEATURES)` answer exist.  The UAPI's `value` field is a
+user pointer, not the result word; passing it as zero made every GPU boot
+report `no-3d-features`.  `gnome-shell --headless --virtual-monitor` starts
+with Mutter/Cogl logging `GL_RENDERER: virgl (LLVMPIPE ...)`, and
+`python3 tests/desktop/gnome_test.py --mode headless --gpu require` is the
+reproducible renderer gate.
+
+The **nested X11** path is now GPU-backed too:
+`python3 tests/desktop/gnome_test.py --mode nested --gpu require` passes
+with `EGLPROBE-PIXEL rgba=255,0,0,255 glerr=0x0 OK`, Mutter/Cogl
+`GL_RENDERER: virgl`, and QMP pixels for the 800x600 GNOME stage at
+(100,116) (`bar=8783`, `label=319`, `wallpaper=25896`).  Getting there needed
+three kernel fixes: one virgl context per DRM open description instead of a
+global id 1, allocation-level host-resource ownership so a PRIME import
+survives the exporter closing, and a larger `EXECBUFFER` BO-handle bound
+(Mutter's effect batch referenced 104 handles; the old 64 cap returned
+`EINVAL` and left Xwayland compositing black).  Xwayland is no longer forced
+onto softpipe: its glamor/DRI3 buffers are real virgl resources shared with
+Mutter, and the native CPU compositor calls `FERRUM_DMABUF_SYNC` before each
+frame so `TRANSFER_FROM_HOST_3D` publishes the host render into the imported
+guest pages.  This is **GPU render plus CPU readback/composite**, not dmabuf
+scanout, explicit fencing or a hardware-GPU claim.  With no render node the
+same gates keep the documented 2D + softpipe fallback.
 
 Evidence: `tests/desktop/evidence-gnome-2026-11-28/mapped/` records a KVM run
 whose 1280x800 QMP scanout maps the 800x600 GNOME stage at (100,116)
@@ -1018,9 +1030,10 @@ at runtime, aborting the shell).  The packaged session now starts with no
 Non-claims: no `gnome-session`/GDM login, system bus, gsd/logind settings
 daemons, colord, polkit, ibus, NetworkManager, inner Xwayland, portal,
 accessibility bus, physical GPU, DRM scanout, Firefox/Zen or
-physical-hardware validation.  The headless virtual-monitor path selects
-guest Mesa virgl; the nested X11 DRI3 window path stays black and is not
-claimed.  KDE, Xfce and other GTK/Qt session desktops remain absent.  Sway
+physical-hardware validation.  The headless virtual-monitor and nested X11
+paths both select guest Mesa virgl and the nested gate proves non-black QMP
+pixels; presentation remains a CPU readback/composite, not dmabuf scanout.
+KDE, Xfce and other GTK/Qt session desktops remain absent.  Sway
 and Hyprland exist only as the bounded nested Linux-ABI sessions documented
 below and in their gates.
 
@@ -1343,8 +1356,9 @@ partial runs remain in the parent directory for provenance.  The
   OS login and lacks gnome-session, the system bus, gsd/logind, colord,
   polkit, ibus, NetworkManager, an inner Xwayland, portals and accessibility.
   Its headless virtual-monitor mode selects `renderer=virgl`; the nested X11
-  GPU window path is blocked on the guest Mesa DRI3/X11 presentation buffer
-  and is not claimed.  The display-manager gate installs third-party
+  path also renders through virgl and its gate requires non-black QMP pixels,
+  with CPU readback/composite presentation rather than dmabuf scanout.  The
+  display-manager gate installs third-party
   Sway/Weston/GTK session payloads as `.fpkg` files to prove the installed
   session path; that is integration evidence, not parity with those desktops.
   KDE, Xfce, wlroots/smithay and other GTK/Qt desktop sessions remain absent

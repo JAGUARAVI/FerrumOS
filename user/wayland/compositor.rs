@@ -307,10 +307,16 @@ impl Region {
     }
 }
 
+/// Native-only ioctl on a PRIME/dma-buf fd.  The CPU compositor calls this
+/// before each composite that reads a GPU-rendered buffer so the kernel can
+/// transfer the host virgl rendering into the mapped guest pages.
+const FERRUM_DMABUF_SYNC: u64 = 0xFEFE_D001;
+
 struct ShmMap {
     ptr: core::sync::atomic::AtomicUsize,
     len: core::sync::atomic::AtomicUsize,
     fd: c_int,
+    dmabuf: bool,
 }
 
 impl ShmMap {
@@ -327,7 +333,18 @@ impl ShmMap {
             ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
             len: core::sync::atomic::AtomicUsize::new(len),
             fd,
+            dmabuf: true,
         }))
+    }
+
+    /// Pull the exporter's latest host rendering into the shared pages.
+    /// `wl_shm` pools are CPU-written and must not issue this.
+    fn sync_dmabuf(&self) {
+        if self.dmabuf {
+            if let Err(e) = crate::sys::ioctl(self.fd, FERRUM_DMABUF_SYNC, 0) {
+                logline!("WAYLAND-DMABUF-SYNC-FAIL fd={} errno={}", self.fd, e);
+            }
+        }
     }
 
     fn ptr(&self) -> *mut u8 {
@@ -4819,6 +4836,7 @@ impl Server {
             ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
             len: core::sync::atomic::AtomicUsize::new(len),
             fd,
+            dmabuf: false,
         });
         self.add_object(ci, new_id, Obj::ShmPool(ShmPool { map, size }))?;
         logline!("WAYLAND-POOL client={} id={} size={} mmap={}", ci, new_id, size, len);
@@ -7020,6 +7038,11 @@ impl Server {
         let Some(buf) = self.buffer_meta(ci, buffer_id) else {
             return;
         };
+        // Xwayland commits a newly rendered GPU buffer here.  Pull the host
+        // virgl result into the imported pages before the next composite;
+        // waiting until export (or until the buffer is first mapped) would
+        // present the first frame forever.
+        buf.map.sync_dmabuf();
         let abs = match surface.subsurface.as_ref() {
             Some(sub) => self
                 .surface_abs_origin(ci, sub.parent)

@@ -38,21 +38,26 @@ GPU render node and reads its output FBO back into Aquamarine's `wl_shm`
 buffer (`renderer=virgl` in Hyprland's log plus QMP pixels).  That is GPU
 render with CPU presentation, not dmabuf scanout.
 
-The native compositor also advertises legacy `wl_drm` and imports Xwayland's
+The native compositor advertises legacy `wl_drm` and imports Xwayland's
 prime buffers by mapping the `FD_DMABUF` descriptor (native `SYS_MMAP_FD`
-supports `FD_DMABUF`; export issues `TRANSFER_FROM_HOST_3D`).  This is enough
-for Xwayland to initialise glamor/DRI3 without `-shm`, and Mutter/Cogl
-reports `GL_RENDERER: virgl (LLVMPIPE ...)`.
+supports `FD_DMABUF`).  Xwayland is not forced onto softpipe: the kernel
+creates one virgl context per DRM open description, so Xwayland's glamor and
+Mutter's Cogl own separate contexts and can share real virgl resources.  The
+compositor calls `FERRUM_DMABUF_SYNC` before each commit that reads an
+imported buffer, which issues `TRANSFER_FROM_HOST_3D` into the mapped pages.
 
-It is **not** enough to claim nested GNOME GPU pixels.  The guest Mesa
-virgl DRI3/X11 window path reports `renderer=virgl` but renders black:
-`EGLPROBE-PIXEL rgba=0,0,0,0 glerr=0x0 BAD`, and Xwayland's window GEM is
-`res=0` (never wrapped as a virgl resource).  `gnome_test.py --mode headless
---gpu require` proves the Cogl renderer on a virtual monitor; the nested
-GNOME gates default to 2D + softpipe for QMP pixel evidence and
-`--gpu require` fails on the black window instead of faking a pass.  The
-exact blocker is the guest Mesa DRI3/X11 window-buffer path, not renderer
-selection or the QEMU host renderer.
+`python3 tests/desktop/gnome_test.py --mode nested --gpu require` now passes:
+`EGLPROBE-PIXEL rgba=255,0,0,255 glerr=0x0 OK`, Mutter/Cogl
+`GL_RENDERER: virgl`, and QMP pixels for the GNOME stage (800x600 at
+(100,116); `bar=8783`, `label=319`, `wallpaper=25896`).  This is GPU render
+plus CPU readback/composite.  It is **not** dmabuf scanout, explicit-fence,
+zero-copy or physical-GPU evidence.
+
+Two UAPI/limit bugs surfaced on this path: `VIRTGPU_GETPARAM.value` is a
+user pointer (a zero pointer made every real GPU look 2D), and Mutter's
+effect batch referenced 104 BO handles in one `EXECBUFFER`; the old
+64-handle bound returned `EINVAL` and left Xwayland compositing black.  The
+kernel now accepts up to 512 handles.
 
 
 ## Files
@@ -65,7 +70,7 @@ selection or the QEMU host renderer.
 | `virgl_probe.c` | Linux-ABI virgl probe: GBM/EGL window or pbuffer, GLES2 draw, host readback |
 | `egl_gbm_kms.c` | Linux-ABI virgl EGL/GBM window -> PRIME fd/mmap check -> `drmModeAddFB2` -> `drmModeSetCrtc`/`PageFlip` direct scanout (QMP cannot capture a GL scanout) |
 | `virgl_host.py` | shared host detector: QEMU device/backend, openable render node, live virglrenderer probe |
-| `../desktop/xpaint.c` | minimal X11 prime-buffer client used to reproduce the DRI3 window-buffer blocker |
+| `../desktop/xpaint.c` | minimal X11 prime-buffer/DRI3 client used to reproduce and regression-check the nested X11 GPU path |
 | `egl_test.py` | gate: builds clients, stages FFS2 over virtio-blk, boots QEMU, checks serial markers and QMP pixels |
 | `virgl_test.py` | gate: virgl EGL/GLES2 host readback (`--egl-gbm` selects the ADDFB2/KMS gate) |
 
