@@ -1,0 +1,84 @@
+/*
+ * x11-xi2: subscribe to XInput2 raw events on the root window.
+ *
+ * The server-side interpreter is Xwayland's real XInput2 implementation.
+ * This client proves that pointer motion, button presses and key presses
+ * arriving through wl_seat produce XI_RawMotion/XI_RawButtonPress/
+ * XI_RawKeyPress events, including the deviceid/detail fields.
+ */
+#include <X11/Xlib.h>
+#include <X11/extensions/XInput2.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void)
+{
+    Display *d = XOpenDisplay(NULL);
+    if (!d) {
+        fprintf(stderr, "X11-XI2-FAIL XOpenDisplay\n");
+        return 1;
+    }
+    int opcode, event, error;
+    if (!XQueryExtension(d, "XInputExtension", &opcode, &event, &error)) {
+        fprintf(stderr, "X11-XI2-FAIL no XInputExtension\n");
+        return 2;
+    }
+    int maj = 2, min = 2;
+    int rc = XIQueryVersion(d, &maj, &min);
+    if (rc != Success) {
+        fprintf(stderr, "X11-XI2-FAIL XIQueryVersion rc=%d\n", rc);
+        return 3;
+    }
+    int ndev = 0;
+    XIDeviceInfo *info = XIQueryDevice(d, XIAllDevices, &ndev);
+    if (info)
+        XIFreeDeviceInfo(info);
+
+    unsigned char bits[XIMaskLen(XI_LASTEVENT)];
+    memset(bits, 0, sizeof bits);
+    XISetMask(bits, XI_RawKeyPress);
+    XISetMask(bits, XI_RawKeyRelease);
+    XISetMask(bits, XI_RawButtonPress);
+    XISetMask(bits, XI_RawButtonRelease);
+    XISetMask(bits, XI_RawMotion);
+    XIEventMask mask;
+    mask.deviceid = XIAllMasterDevices;
+    mask.mask_len = (int)sizeof bits;
+    mask.mask = bits;
+    if (XISelectEvents(d, DefaultRootWindow(d), &mask, 1) != Success) {
+        fprintf(stderr, "X11-XI2-FAIL XISelectEvents\n");
+        return 4;
+    }
+    XSync(d, False);
+    printf("X11-XI2-READY opcode=%d version=%d.%d devices=%d\n",
+           opcode, maj, min, ndev);
+    fflush(stdout);
+    for (;;) {
+        XEvent ev;
+        XNextEvent(d, &ev);
+        if (ev.type != GenericEvent || ev.xcookie.extension != opcode)
+            continue;
+        if (!XGetEventData(d, &ev.xcookie)) {
+            printf("X11-XI2-BAD-EVENT\n");
+            fflush(stdout);
+            continue;
+        }
+        int type = ev.xcookie.evtype;
+        const char *kind = type == XI_RawMotion ? "motion" :
+                           type == XI_RawButtonPress ? "button-press" :
+                           type == XI_RawButtonRelease ? "button-release" :
+                           type == XI_RawKeyPress ? "key-press" :
+                           type == XI_RawKeyRelease ? "key-release" : "other";
+        int detail = 0;
+        if (type == XI_RawButtonPress || type == XI_RawButtonRelease ||
+            type == XI_RawKeyPress || type == XI_RawKeyRelease)
+            detail = ((XIRawEvent *)ev.xcookie.data)->detail;
+        printf("X11-XI2-RAW kind=%s type=%d detail=%d source=%d\n",
+               kind, type, detail,
+               ((XIRawEvent *)ev.xcookie.data)->sourceid);
+        fflush(stdout);
+        XFreeEventData(d, &ev.xcookie);
+    }
+}

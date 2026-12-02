@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""FerrumOS X11 applications gate: real packaged X11 clients on Xwayland.
+
+This gate starts the shipped FerrumOS compositor, the real Ubuntu 24.04
+Xwayland 24.1.6 and the EWMH redirect window manager, then runs packaged
+Ubuntu X11 applications simultaneously:
+
+  * xclock, xcalc and xlogo (three real clients, distinct backgrounds,
+    QMP scanout pixels while all three are alive);
+  * xeyes (pointer motion changes its pupils);
+  * xterm (keyboard input runs a command through its own PTY; clean exit 0);
+  * xev (XKB keysym from a QMP key), xdpyinfo, xprop, xwininfo, xlsclients,
+    xinput, setxkbmap;
+  * glxinfo/glxgears/es2_info when the host virgl probe passes, with the
+    renderer identity asserted from the client output (no llvmpipe fallback
+    is accepted in FERRUM_X11_GPU=require mode).
+
+Focused capability proofs: XInput2 raw events, MIT-SHM attach/put, XTEST
+injection, PRIMARY/CLIPBOARD selection transfer, override-redirect popup,
+ConfigureRequest resize, EWMH _NET_CLIENT_LIST/_NET_ACTIVE_WINDOW and clean
+WM_DELETE shutdown.
+
+Usage:
+    python3 tests/x11/x11_apps_test.py
+    python3 tests/x11/x11_apps_test.py --bios
+    FERRUM_X11_GPU=require python3 tests/x11/x11_apps_test.py
+    python3 tests/x11/x11_apps_test.py --keep
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
+import wayland_test as w  # noqa: E402
+
+FS_BASE = os.path.join(BUILD, "ffs2.img")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+ESP = os.path.join(BUILD, "efi-fat.img")
+DISKBIN = os.path.join(BUILD, "diskbin")
+X11 = os.path.join(ROOT, "tests", "x11")
+STAGE = os.path.join(ROOT, "compat", "x11", "stage")
+LOG = os.path.join(BUILD, "x11-apps-test.log")
+OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+
+FIXTURES = [
+    ("x11-launch", "x11_launch.c", ["-static", "-O2", "-no-pie"]),
+    ("x11-procdump", "x11_procdump.c", ["-static", "-O2", "-no-pie"]),
+    ("x11-wm", "x11_wm.c", ["-O2", "-lX11", "-lXcomposite"]),
+    ("x11-probe", "x11_probe.c", ["-O2", "-lX11"]),
+    ("x11-xtest", "x11_xtest.c", ["-O2", "-lX11", "-lXtst"]),
+    ("x11-xi2", "x11_xi2.c", ["-O2", "-lX11", "-lXi"]),
+    ("x11-sel", "x11_sel.c", ["-O2", "-lX11"]),
+    ("x11-popup", "x11_popup.c", ["-O2", "-lX11"]),
+    ("x11-resize", "x11_resize.c", ["-O2", "-lX11"]),
+    ("x11-act", "x11_act.c", ["-O2", "-lX11"]),
+    ("x11-quit", "x11_quit.c", ["-O2", "-lX11"]),
+    ("shmprobe", "../desktop/shmprobe.c", ["-O2", "-lX11", "-lXext"]),
+]
+
+
+class Fail(Exception):
+    pass
+
+
+def run(cmd: list[str], *, timeout: float = 600, quiet: bool = False):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise Fail("command failed: %s\n%s\n%s" %
+                   (" ".join(cmd), r.stdout[-4000:], r.stderr[-4000:]))
+    if not quiet and (r.stdout.strip() or r.stderr.strip()):
+        print("  " + (r.stdout + r.stderr).strip()[-1500:])
+    return r
+
+
+def build_fixtures(force: bool = False) -> None:
+    os.makedirs(DISKBIN, exist_ok=True)
+    for name, src, flags in FIXTURES:
+        out = os.path.join(DISKBIN, name)
+        srcpath = os.path.join(X11, src)
+        if not force and os.path.exists(out) and \
+                os.path.getmtime(out) >= os.path.getmtime(srcpath):
+            continue
+        cmd = ["gcc", "-Wall", "-Wextra", "-o", out, srcpath] + flags
+        print("  build", name)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail(f"build {name} failed:\n{r.stdout}{r.stderr}")
+        if r.stderr.strip():
+            print("  " + r.stderr.strip().replace("\n", "\n  "))
+
+
+def stage_runtime(gpu: bool) -> None:
+    if not os.path.isdir(os.path.join(ROOT, "compat", "x11", "cache", "root")):
+        raise Fail("compat/x11 cache missing; run `make x11-artifacts`")
+    args = [sys.executable, os.path.join(ROOT, "compat", "x11", "stage.py"),
+            "--with-apps"]
+    if gpu:
+        args.append("--with-gpu")
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("stage failed:\n" + r.stdout + r.stderr)
+    for line in r.stdout.splitlines()[-6:]:
+        print("  " + line)
+
+
+def put_list(fs: str, work: str) -> None:
+    hostfs = w.build_hostfs()
+    entries: list[tuple[str, str]] = []
+    for dirpath, _dirs, names in os.walk(STAGE):
+        for name in sorted(names):
+            src = os.path.join(dirpath, name)
+            rel = os.path.relpath(src, STAGE)
+            if rel == "manifest.json":
+                continue
+            if rel.startswith("bin" + os.sep):
+                dst = "/bin/" + os.path.basename(rel)
+            elif rel.startswith("lib64" + os.sep):
+                dst = "/lib64/" + os.path.basename(rel)
+            elif rel.startswith("lib" + os.sep):
+                dst = "/lib/" + os.path.relpath(rel, "lib")
+            elif rel.startswith("share" + os.sep + "fonts" + os.sep):
+                base = os.path.basename(rel)
+                if base.endswith(".conf"):
+                    dst = "/etc/fonts/fonts.conf"
+                else:
+                    dst = "/fonts/" + base
+            elif rel.startswith("share" + os.sep):
+                dst = "/share/" + os.path.relpath(rel, "share")
+            else:
+                continue
+            entries.append((src, dst))
+    listfile = os.path.join(work, "stage.putlist")
+    with open(listfile, "w") as f:
+        for src, dst in entries:
+            f.write(f"{src}\t{dst}\n")
+    r = subprocess.run([hostfs, "--image", fs, "--put-list", listfile],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("hostfs put-list stage:\n" + r.stdout + r.stderr)
+    print(f"  injected {len(entries)} staged files")
+
+
+def make_disk(work: str, uefi: bool) -> str:
+    for path in (FS_BASE, KERNEL, STAGE1, STAGE2):
+        if not os.path.exists(path):
+            raise Fail(f"missing build artifact {path}; run make")
+    fs = os.path.join(work, "ffs2.img")
+    subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
+    put_list(fs, work)
+    disk = os.path.join(work, "disk-uefi.img" if uefi else "disk-bios.img")
+    cmd = [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+           "--stage1", STAGE1, "--stage2", STAGE2,
+           "--kernel", KERNEL, "--fs", fs, "--out", disk]
+    if uefi:
+        if not os.path.exists(ESP):
+            raise Fail(f"missing {ESP}; run make")
+        cmd += ["--efi", ESP]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("mkdisk failed:\n" + r.stdout + r.stderr)
+    return disk
+
+
+class UefiSession:
+    """Minimal OVMF/QMP session with the same surface as wayland_test.Session."""
+
+    def __init__(self, image: str, gpu: str = "2d"):
+        self.dir = tempfile.mkdtemp(prefix="ferrum-x11-apps-uefi-")
+        self.image = image
+        self.gpu_mode = gpu
+        self.serial_path = os.path.join(self.dir, "serial.sock")
+        self.monitor_path = os.path.join(self.dir, "monitor.sock")
+        self.qmp_path = os.path.join(self.dir, "qmp.sock")
+        self.proc = None
+        self.serial = None
+        self.monitor = None
+        self.qmp = None
+        self.tablet_index = None
+
+    def start(self) -> None:
+        if not os.path.exists(OVMF_CODE) or not os.path.exists(OVMF_VARS):
+            raise Fail("OVMF firmware is not installed")
+        vars_path = os.path.join(self.dir, "OVMF_VARS.fd")
+        shutil.copyfile(OVMF_VARS, vars_path)
+        cmd = ["qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1536",
+               "-smp", "1", "-no-reboot",
+               "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+               "-drive", f"if=pflash,format=raw,file={vars_path}",
+               "-serial", f"unix:{self.serial_path},server=on,wait=on",
+               "-monitor", f"unix:{self.monitor_path},server=on,wait=off",
+               "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
+               "-nic", "none", "-device", "virtio-tablet-pci",
+               "-drive", f"file={self.image},format=raw,if=none,id=vd0",
+               "-device", "virtio-blk-pci,drive=vd0"]
+        if self.gpu_mode == "gl":
+            sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
+            import virgl_host
+            caps = virgl_host.probe()
+            if not caps.ok:
+                raise Fail("GPU=gl requested but " + caps.reason)
+            cmd += caps.qemu_display_args(firmware_scanout=True)
+        else:
+            cmd += ["-display", "none", "-vga", "none",
+                    "-device", "virtio-gpu-pci"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self.serial = w.Serial(w.connect_unix(self.serial_path, 300))
+        self.monitor = w.Monitor(w.connect_unix(self.monitor_path, 300))
+        self.qmp = w.QMP(w.connect_unix(self.qmp_path, 300))
+        self._pick_tablet()
+
+    def _pick_tablet(self) -> None:
+        text = self.monitor.command("info mice").decode("latin-1", "replace")
+        for m in re.finditer(r"Mouse #(\d+):\s*([^\r\n]*)", text):
+            if "Tablet" in m.group(2):
+                self.tablet_index = int(m.group(1))
+        self.activate_tablet()
+
+    def activate_tablet(self) -> None:
+        if self.tablet_index is not None:
+            self.monitor.command(f"mouse_set {self.tablet_index}")
+
+    def tablet(self, x_px: int, y_px: int, w: int, h: int) -> None:
+        ax = int(x_px * 32767 / max(1, w - 1))
+        ay = int(y_px * 32767 / max(1, h - 1))
+        self.qmp.abs(ax, ay)
+
+    def stop(self) -> None:
+        try:
+            if self.qmp:
+                self.qmp.cmd("quit")
+        except Exception:
+            pass
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# serial / QMP helpers
+# ---------------------------------------------------------------------------
+
+def all_text(s) -> str:
+    return bytes(s.serial.all).decode("latin-1", "replace")
+
+
+def wait_all(s, needle: bytes, timeout: float, label: str = "") -> None:
+    end = time.time() + timeout
+    while time.time() < end:
+        if needle in bytes(s.serial.all):
+            return
+        time.sleep(0.05)
+    tail = all_text(s)[-4000:]
+    raise Fail(f"marker not seen ({label or needle.decode(errors='replace')}):\n"
+               + tail)
+
+
+def wait_shell_prompt(s, timeout: float = 60) -> None:
+    if b"ferrum:/# " not in bytes(s.serial.buf)[-64:] and \
+       not bytes(s.serial.buf).endswith(b"ferrum:/# "):
+        s.serial.read_until(b"ferrum:/# ", timeout)
+
+
+def shell_cmd(s, line: str, marker: bytes, timeout: float = 120) -> str:
+    start = len(s.serial.all)
+    s.serial.read_until(b"ferrum:/# ", 3)
+    s.send(line)
+    wait_all(s, marker, timeout, line)
+    text = all_text(s)[start:]
+    s.serial.read_until(b"ferrum:/# ", 10)
+    return text
+
+
+def client_exit(s, name: str, timeout: float = 300) -> int:
+    needle = f"X11-CLIENT-EXIT name={name} ".encode()
+    wait_all(s, needle, timeout, f"client exit {name}")
+    text = all_text(s)
+    matches = re.findall(
+        rf"X11-CLIENT-EXIT name={re.escape(name)} pid=\d+ status=(-?\d+) "
+        rf"signaled=(\d+) sig=(\d+)", text)
+    if not matches:
+        raise Fail(f"malformed client exit for {name}")
+    code, signaled, sig = (int(v) for v in matches[-1])
+    if signaled:
+        raise Fail(f"{name} exited by signal {sig}")
+    return code
+
+
+def spawn_client(s, name: str, program: str, args: list[str]) -> None:
+    argv = [program] + args
+    line = ("linux-spawn /disk/bin/x11-launch client " + name + " " +
+            " ".join(argv))
+    start = len(s.serial.all)
+    s.send(line)
+    wait_all(s, b"X11-LAUNCH mode=client", 60, f"launch {name}")
+    end = time.time() + 60
+    while time.time() < end:
+        if b"linux-spawn: pid " in bytes(s.serial.all)[start:]:
+            break
+        time.sleep(0.05)
+    else:
+        raise Fail(f"linux-spawn did not start {name}")
+    # The supervisor prints the client exit only later; a short prompt wait
+    # keeps the next shell command from racing this one's echo.
+    s.serial.read_until(b"ferrum:/# ", 3)
+
+
+def run_client(s, name: str, program: str, args: list[str],
+               timeout: float = 600) -> tuple[str, int]:
+    start = len(s.serial.all)
+    spawn_client(s, name, program, args)
+    code = client_exit(s, name, timeout)
+    return all_text(s)[start:], code
+
+
+def maps(s) -> list[tuple[int, int, int, int, int, int, int]]:
+    text = all_text(s)
+    out = []
+    for m in re.finditer(
+            r"WAYLAND-MAP client=(\d+) surface=(\d+) x=(-?\d+) y=(-?\d+) "
+            r"w=(\d+) h=(\d+)", text):
+        out.append(tuple(int(v) for v in m.groups()))
+    return out
+
+
+def last_map(s, width: int, height: int):
+    for m in reversed(maps(s)):
+        if m[4] == width and m[5] == height:
+            return m
+    raise Fail(f"no WAYLAND-MAP {width}x{height} in transcript")
+
+
+def wait_map(s, width: int, height: int, timeout: float = 600):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            return last_map(s, width, height)
+        except Fail:
+            pass
+        time.sleep(0.1)
+    raise Fail(f"map {width}x{height} not seen in {timeout:.0f}s")
+
+
+def wait_new_map(s, before: int, timeout: float = 600):
+    end = time.time() + timeout
+    while time.time() < end:
+        m = maps(s)
+        if len(m) > before:
+            return m[before]
+        time.sleep(0.1)
+    raise Fail(f"no new map after index {before}")
+
+
+def pixel(pix, sw: int, x: int, y: int) -> tuple[int, int, int]:
+    return w.pixel(pix, sw, x, y)
+
+
+def count_color(pix, sw: int, x: int, y: int, cw: int, ch: int,
+                rgb: tuple[int, int, int]) -> int:
+    n = 0
+    for yy in range(max(0, y), y + ch):
+        for xx in range(max(0, x), x + cw):
+            if pixel(pix, sw, xx, yy) == rgb:
+                n += 1
+    return n
+
+
+def screendump(s, path: str):
+    s.qmp.screendump(path)
+    return w.read_ppm(path)
+
+
+def expect_color(s, path: str, x: int, y: int, ww: int, hh: int,
+                 rgb: tuple[int, int, int], minimum: int, label: str,
+                 timeout: float = 20) -> None:
+    end = time.time() + timeout
+    n = 0
+    pix = None
+    sw = sh = 0
+    while time.time() < end:
+        sw, sh, pix = screendump(s, path)
+        n = count_color(pix, sw, x, y, ww, hh, rgb)
+        if n >= minimum:
+            print(f"  PASS {label}: {n}/{ww * hh} pixels {rgb}")
+            return
+        time.sleep(0.25)
+    raise Fail(f"{label}: only {n}/{ww * hh} pixels {rgb} at {x},{y} "
+               f"({ww}x{hh})")
+
+
+def qmp_type(s, text: str) -> None:
+    names = {" ": "spc", "/": "slash", "-": "minus", ".": "dot",
+             ",": "comma", "_": "minus", ":": "shift-semicolon"}
+    for ch in text:
+        q = names.get(ch, ch)
+        if q.startswith("shift-"):
+            s.qmp.key("shift")
+            s.qmp.key(q.split("-", 1)[1])
+            s.qmp.key("shift")
+        else:
+            s.qmp.key(q)
+
+
+# ---------------------------------------------------------------------------
+# gate
+# ---------------------------------------------------------------------------
+
+def start_compositor(s, gpu: bool) -> tuple[int, int]:
+    if gpu:
+        line = "linux-spawn /disk/bin/wayland-native --socket /run/wayland-0 --fb"
+    else:
+        line = "linux-spawn /disk/bin/wayland --socket /run/wayland-0"
+    s.send(line)
+    wait_all(s, b"WAYLAND-READY", 600, "compositor ready")
+    text = all_text(s)
+    m = None
+    for m in re.finditer(r"WAYLAND-READY socket=\S+ mode=(\d+)x(\d+)", text):
+        pass
+    if not m:
+        raise Fail("compositor did not report a mode")
+    out_w, out_h = int(m.group(1)), int(m.group(2))
+    if gpu:
+        if "scanout=firmware" not in text:
+            raise Fail("GPU compositor is not presenting through the "
+                       "firmware framebuffer")
+        print(f"  compositor: native --fb {out_w}x{out_h}, firmware scanout")
+    else:
+        if "WAYLAND-DRM card0" not in text:
+            raise Fail("compositor did not initialise virtio-gpu DRM")
+        print(f"  compositor: Linux-ABI wl_shm {out_w}x{out_h}, DRM card0")
+    return out_w, out_h
+
+
+def check_xdpyinfo(s) -> str:
+    text, code = run_client(s, "xdpyinfo", "/disk/bin/xdpyinfo", [])
+    if code != 0:
+        raise Fail(f"xdpyinfo exited {code}")
+    required = ["vendor string:", "number of extensions:",
+                "XInputExtension", "MIT-SHM", "XTEST", "SYNC",
+                "XKEYBOARD", "Composite", "RANDR", "SHAPE"]
+    for marker in required:
+        if marker not in text:
+            raise Fail(f"xdpyinfo missing {marker!r}:\n" + text[-3000:])
+    m = re.search(r"dimensions:\s+(\d+)x(\d+)", text)
+    if not m:
+        raise Fail("xdpyinfo missing dimensions")
+    print(f"  PASS xdpyinfo: extensions include XInput/XI, MIT-SHM, XTEST, "
+          f"SYNC, XKEYBOARD, Composite; dimensions {m.group(1)}x{m.group(2)}")
+    return text
+
+
+def check_xkb(s) -> None:
+    text, code = run_client(s, "setxkbmap", "/disk/bin/setxkbmap",
+                            ["-query"])
+    if code != 0:
+        raise Fail(f"setxkbmap -query exited {code}")
+    if "layout:" not in text or "us" not in text:
+        raise Fail("setxkbmap -query did not report layout us:\n" + text[-2000:])
+    print("  PASS XKB keymap: setxkbmap -query layout us")
+
+
+def check_xi2_start(s) -> None:
+    s.send("linux-spawn /disk/bin/x11-xi2")
+    wait_all(s, b"X11-XI2-READY", 120, "XI2 ready")
+    print("  XI2 raw-event client ready")
+
+
+def check_shm(s) -> None:
+    text, code = run_client(s, "shmprobe", "/disk/bin/shmprobe", [])
+    if code != 0:
+        raise Fail(f"shmprobe exited {code}")
+    for marker in ("SHMPROBE-EXT 1", "SHMPROBE-ATTACH n=0 ok=1 xerror=0",
+                   "SHMPROBE-PUT n=0 xerror=0", "SHMPROBE-DONE"):
+        if marker not in text:
+            raise Fail(f"MIT-SHM probe missing {marker!r}:\n" + text[-2000:])
+    print("  PASS MIT-SHM: XShmAttach + XShmPutImage")
+
+
+def check_selection(s) -> None:
+    spawn_client(s, "selowner", "/disk/bin/x11-sel", ["owner"])
+    wait_all(s, b"X11-SEL-OWNER ready", 60, "selection owner")
+    text, code = run_client(s, "selreq", "/disk/bin/x11-sel", ["request"])
+    if code != 0:
+        raise Fail(f"selection requestor exited {code}")
+    if "value=ferrum-primary-v1" not in text or \
+       "value=ferrum-clipboard-v1" not in text:
+        raise Fail("selection transfer values missing:\n" + text[-3000:])
+    if client_exit(s, "selowner", 60) != 0:
+        raise Fail("selection owner did not exit 0")
+    print("  PASS PRIMARY + CLIPBOARD selection owner/request transfer")
+
+
+def check_popup(s) -> None:
+    before = len(maps(s))
+    spawn_client(s, "popup", "/disk/bin/x11-popup", [])
+    wait_all(s, b"X11-POPUP-READY", 120, "popup ready")
+    # The parent is a normal 240x160 toplevel; the override-redirect child is
+    # 140x90 at +40+40.  It must not need a WM MapRequest and must paint.
+    pm = wait_map(s, 240, 160, 120)
+    wait_new_map(s, before + 1, 120)
+    expect_color(s, os.path.join(s.dir, "popup.ppm"),
+                 pm[2] + 5, pm[3] + 5, 20, 20, (0, 0, 128), 120,
+                 "override-redirect parent background")
+    expect_color(s, os.path.join(s.dir, "popup2.ppm"),
+                 pm[2] + 50, pm[3] + 50, 20, 20, (255, 255, 0), 120,
+                 "override-redirect popup background")
+    print("  PASS override-redirect popup mapped and painted")
+
+
+def check_real_clients(s, out_w: int, out_h: int):
+    windows = []
+    specs = [
+        ("xclock", "/disk/bin/xclock",
+         ["-geometry", "220x220+0+0", "-bg", "magenta", "-fg", "black"],
+         220, 220, (255, 0, 255)),
+        ("xcalc", "/disk/bin/xcalc",
+         ["-geometry", "260x380+0+0", "-bg", "green", "-fg", "black"],
+         260, 380, (0, 255, 0)),
+        ("xlogo", "/disk/bin/xlogo",
+         ["-geometry", "180x180+0+0", "-bg", "blue", "-fg", "white"],
+         180, 180, (0, 0, 255)),
+    ]
+    for name, prog, args, mw, mh, color in specs:
+        spawn_client(s, name, prog, args)
+        m = wait_map(s, mw, mh, 900)
+        windows.append((name, m, color))
+        print(f"  {name} mapped at {m[2]},{m[3]} {mw}x{mh}")
+    # All three real clients are alive and mapped at the same time.
+    for name, m, color in windows:
+        expect_color(s, os.path.join(s.dir, f"{name}.ppm"),
+                     m[2] + 4, m[3] + 4, 20, 20, color, 40,
+                     f"{name} QMP pixels (three simultaneous clients)")
+    shot = os.path.join(s.dir, "three-clients.ppm")
+    sw, sh, pix = screendump(s, shot)
+    w.save_png(shot, os.path.join(BUILD, "x11-apps-three-clients.png"))
+    print(f"  PASS three simultaneous real clients, scanout {sw}x{sh}")
+
+    # xeyes: click its exposed corner to raise it, then pointer motion must
+    # move the pupils (pixel diff between two frames).
+    spawn_client(s, "xeyes", "/disk/bin/xeyes",
+                 ["-geometry", "160x120+0+0", "-bg", "yellow",
+                  "-fg", "black"])
+    em = wait_map(s, 160, 120, 900)
+    expect_color(s, os.path.join(s.dir, "xeyes-bg.ppm"),
+                 em[2] + 4, em[3] + 4, 20, 20, (255, 255, 0), 40,
+                 "xeyes background")
+    s.activate_tablet()
+    s.tablet(em[2] + 10, em[3] + 10, out_w, out_h)
+    wait_all(s, b"WAYLAND-POINTER", 10, "pointer to xeyes")
+    time.sleep(0.5)
+    s.qmp.button(True)
+    time.sleep(0.2)
+    s.qmp.button(False)
+    wait_all(s, b"WAYLAND-RAISE", 30, "raise xeyes")
+    time.sleep(0.5)
+    shot_a = os.path.join(s.dir, "eyes-a.ppm")
+    sw, sh, pix_a = screendump(s, shot_a)
+    s.tablet(em[2] + 40, em[3] + 60, out_w, out_h)
+    time.sleep(1.0)
+    sw, sh, pix_b = screendump(s, os.path.join(s.dir, "eyes-b.ppm"))
+    s.tablet(em[2] + 120, em[3] + 60, out_w, out_h)
+    time.sleep(1.0)
+    sw, sh, pix_c = screendump(s, os.path.join(s.dir, "eyes-c.ppm"))
+    diff = 0
+    for yy in range(em[3], em[3] + em[5]):
+        for xx in range(em[2], em[2] + em[4]):
+            if pixel(pix_b, sw, xx, yy) != pixel(pix_c, sw, xx, yy):
+                diff += 1
+    if diff < 30:
+        raise Fail(f"xeyes pupils did not move with the QMP pointer "
+                   f"(diff={diff})")
+    wait_all(s, b"X11-XI2-RAW kind=motion", 30, "XI2 raw motion")
+    print(f"  PASS pointer motion reaches xeyes and XI2 raw events "
+          f"(diff={diff})")
+
+    # xterm: real terminal, real PTY, typed command writes a guest file and
+    # the typed exit produces a clean status 0.
+    spawn_client(s, "xterm", "/disk/bin/xterm",
+                 ["-title", "ferrum-xterm", "-geometry", "64x20",
+                  "-bg", "white", "-fg", "black",
+                  "-e", "/disk/bin/dash", "-i"])
+    xm = wait_new_map(s, len(maps(s)), 900)
+    print(f"  xterm mapped at {xm[2]},{xm[3]} {xm[4]}x{xm[5]}")
+    time.sleep(2.0)
+    if run_client(s, "act-xterm", "/disk/bin/x11-act",
+                  ["ferrum-xterm"])[1] != 0:
+        raise Fail("EWMH activation of xterm failed")
+    wait_all(s, b"X11-WM-FOCUS", 30, "WM focus xterm")
+    time.sleep(1.0)
+    qmp_type(s, "touch /tmp/xterm-ok")
+    s.qmp.key("ret")
+    time.sleep(3.0)
+    out = shell_cmd(s, "run /bin/ls /tmp/xterm-ok", b"/tmp/xterm-ok", 120)
+    if "/tmp/xterm-ok" not in out:
+        raise Fail("xterm keyboard command did not create /tmp/xterm-ok:\n"
+                   + out[-2000:])
+    print("  PASS QMP key -> Xwayland -> xterm -> dash -> guest file")
+    qmp_type(s, "exit")
+    s.qmp.key("ret")
+    code = client_exit(s, "xterm", 300)
+    if code != 0:
+        raise Fail(f"xterm did not exit cleanly (status {code})")
+    print("  PASS xterm clean exit 0")
+
+    # xev: XKB keysym for a QMP key, through the full 64 KiB keymap.
+    before = len(maps(s))
+    spawn_client(s, "xev", "/disk/bin/xev", ["-geometry", "200x150+0+0"])
+    wait_new_map(s, before, 300)
+    time.sleep(1.5)
+    if run_client(s, "act-xev", "/disk/bin/x11-act", ["xev"])[1] != 0:
+        raise Fail("EWMH activation of xev failed")
+    time.sleep(0.5)
+    s.qmp.key("a")
+    wait_all(s, b"keysym 0x61, a", 60, "xev keysym a")
+    wait_all(s, b"X11-XI2-RAW kind=key-press", 30, "XI2 raw key")
+    print("  PASS XKB keymap: QMP a -> xev keysym 0x61 (a)")
+    run_client(s, "close-xev", "/disk/bin/x11-act", ["xev"])
+
+    # XTEST injection into the in-tree probe, which repaints on 'b'.
+    before = len(maps(s))
+    spawn_client(s, "probe", "/disk/bin/x11-probe", [])
+    pm = wait_map(s, 320, 240, 300)
+    time.sleep(1.0)
+    text, code = run_client(s, "xtest", "/disk/bin/x11-xtest",
+                            ["ferrum-x11-probe", "b"])
+    if code != 0 or "X11-XTEST-SENT press=1 release=1" not in text:
+        raise Fail("XTEST injection failed:\n" + text[-2000:])
+    wait_all(s, b"X11-PROBE-XTEST-PAINT", 60, "XTEST repaint")
+    expect_color(s, os.path.join(s.dir, "xtest.ppm"),
+                 pm[2] + 10, pm[3] + pm[5] - 10, 20, 20,
+                 (255, 0, 255), 100, "XTEST-driven probe repaint")
+    print("  PASS XTEST: XTestFakeKeyEvent -> X11 KeyPress -> repaint")
+
+    # ConfigureRequest resize of a real client, then EWMH/property queries.
+    if run_client(s, "act-xclock", "/disk/bin/x11-act", ["xclock"])[1] != 0:
+        raise Fail("EWMH activation of xclock failed")
+    time.sleep(0.5)
+    text, code = run_client(s, "resize", "/disk/bin/x11-resize",
+                            ["xclock", "260", "300"])
+    if code != 0:
+        raise Fail(f"x11-resize exited {code}")
+    wait_all(s, b"X11-WM-CONFIGURE window=", 30, "WM configure")
+    wait_all(s, b"WAYLAND-COMMIT", 30, "Xwayland commit after resize")
+    info, code = run_client(s, "xwininfo", "/disk/bin/xwininfo",
+                            ["-name", "xclock"])
+    if code != 0 or "Width: 260" not in info or "Height: 300" not in info:
+        raise Fail("xwininfo did not observe the 260x300 resize:\n"
+                   + info[-3000:])
+    print("  PASS ConfigureRequest resize: xclock 260x300")
+
+    props, code = run_client(s, "xprop", "/disk/bin/xprop",
+                             ["-root", "_NET_SUPPORTING_WM_CHECK",
+                              "_NET_CLIENT_LIST", "_NET_ACTIVE_WINDOW",
+                              "_NET_SUPPORTED"])
+    if code != 0:
+        raise Fail("xprop -root exited nonzero")
+    for atom in ("_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
+                 "_NET_ACTIVE_WINDOW", "_NET_SUPPORTED"):
+        if atom not in props:
+            raise Fail(f"EWMH root property {atom} missing:\n" + props[-3000:])
+    clients, code = run_client(s, "xlsclients", "/disk/bin/xlsclients", [])
+    if code != 0 or "xclock" not in clients:
+        raise Fail("xlsclients did not list xclock:\n" + clients[-2000:])
+    print("  PASS EWMH root properties + xlsclients")
+
+    xi, code = run_client(s, "xinput", "/disk/bin/xinput", ["list"])
+    if code != 0 or "Virtual core pointer" not in xi or \
+       "Virtual core keyboard" not in xi:
+        raise Fail("xinput list did not enumerate the XI2 devices:\n"
+                   + xi[-2000:])
+    print("  PASS XI2 devices: xinput list")
+
+    return {"xclock": windows[0][1], "xcalc": windows[1][1],
+            "xlogo": windows[2][1], "xeyes": em, "xterm": xm,
+            "probe": pm}
+
+
+def check_glx(s, out_w: int, out_h: int, require_virgl: bool) -> None:
+    text, code = run_client(s, "glxinfo", "/disk/bin/glxinfo", ["-B"])
+    if code != 0:
+        raise Fail(f"glxinfo -B exited {code}:\n" + text[-4000:])
+    m = re.search(r"OpenGL renderer string:\s*(.+)", text)
+    if not m:
+        raise Fail("glxinfo did not report an OpenGL renderer:\n"
+                   + text[-4000:])
+    renderer = m.group(1).strip()
+    print(f"  glxinfo renderer: {renderer}")
+    if require_virgl:
+        if not renderer.lower().startswith("virgl"):
+            raise Fail("FERRUM_X11_GPU=require but GLX renderer is not virgl: "
+                       + renderer)
+        if "softpipe" in renderer.lower():
+            raise Fail("unexpected softpipe GLX fallback: " + renderer)
+    if "direct rendering: Yes" not in text:
+        raise Fail("glxinfo says direct rendering is not enabled")
+    print("  PASS GLX renderer identity + direct rendering")
+
+    # glxgears must map and paint non-background gear pixels from QMP.
+    before = len(maps(s))
+    spawn_client(s, "glxgears", "/disk/bin/glxgears",
+                 ["-geometry", "240x200+0+0"])
+    gm = wait_new_map(s, before, 300)
+    time.sleep(4.0)
+    shot = os.path.join(s.dir, "glxgears.ppm")
+    sw, sh, pix = screendump(s, shot)
+    bg = pixel(pix, sw, gm[2] + 4, gm[3] + 4)
+    colored = 0
+    for yy in range(gm[3], min(sh, gm[3] + gm[5]), 2):
+        for xx in range(gm[2], min(sw, gm[2] + gm[4]), 2):
+            p = pixel(pix, sw, xx, yy)
+            if p != bg and (max(p) - min(p) > 40):
+                colored += 1
+    if colored < 50:
+        raise Fail(f"glxgears painted no coloured gear pixels: {colored}")
+    w.save_png(shot, os.path.join(BUILD, "x11-apps-glxgears.png"))
+    print(f"  PASS glxgears QMP pixels: coloured={colored}")
+
+    # EGL/GLES2 client through the same Xwayland GLX/EGL stack.
+    es, code = run_client(s, "es2_info", "/disk/bin/es2_info", [])
+    if code != 0:
+        raise Fail(f"es2_info exited {code}:\n" + es[-4000:])
+    em = re.search(r"GL_RENDERER:\s*(.+)", es)
+    if not em:
+        raise Fail("es2_info did not report GL_RENDERER:\n" + es[-4000:])
+    print(f"  es2_info renderer: {em.group(1).strip()}")
+    if require_virgl and not em.group(1).strip().lower().startswith("virgl"):
+        raise Fail("es2_info renderer is not virgl: " + em.group(1).strip())
+    print("  PASS EGL/GLES2 renderer identity")
+
+
+def close_all(s, expected: list[str]) -> None:
+    text, code = run_client(s, "quit", "/disk/bin/x11-quit", [])
+    if code != 0:
+        raise Fail(f"x11-quit exited {code}")
+    wait_all(s, b"X11-QUIT-DONE", 30, "x11-quit done")
+    clean = []
+    end = time.time() + 120
+    remaining = set(expected)
+    while time.time() < end and remaining:
+        for name in list(remaining):
+            needle = f"X11-CLIENT-EXIT name={name} ".encode()
+            if needle in bytes(s.serial.all):
+                remaining.discard(name)
+        if remaining:
+            time.sleep(0.2)
+    for name in sorted(remaining):
+        raise Fail(f"client {name} did not exit after WM_DELETE/XKillClient")
+    for name in expected:
+        code = client_exit(s, name, 5)
+        clean.append((name, code))
+    print("  PASS WM_DELETE/XKillClient shutdown: " +
+          ", ".join(f"{n}={c}" for n, c in clean))
+    if not any(n == "xclock" for n, _ in clean):
+        raise Fail("xclock was not part of the shutdown set")
+
+
+def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
+    tag = "UEFI" if uefi else "BIOS"
+    boot = s.serial.read_until(b"ferrum:/# ", 600)
+    if b"FerrumOS" not in boot:
+        raise Fail("kernel did not boot")
+    print(f"  booted [{tag}]")
+    out_w, out_h = start_compositor(s, gpu)
+    mode = "xwayland-gpu" if gpu else "xwayland"
+    s.send(f"linux-spawn /disk/bin/x11-launch {mode}")
+    wait_all(s, b"X11-LAUNCH mode=" + mode.encode(), 60, "Xwayland launch")
+    wait_all(s, b"WAYLAND-CLIENT", 1200, "Xwayland Wayland connection")
+    print(f"  Xwayland launched ({mode})")
+    s.send("linux-spawn /disk/bin/x11-launch wm")
+    wait_all(s, b"X11-WM-READY", 1200, "X11 WM ready")
+    text = all_text(s)
+    if "ewmh=1" not in text:
+        raise Fail("X11 WM did not report EWMH support")
+    print("  X11 EWMH redirect WM ready")
+
+    check_xdpyinfo(s)
+    check_xkb(s)
+    check_xi2_start(s)
+    check_shm(s)
+    check_selection(s)
+    check_popup(s)
+    geo = check_real_clients(s, out_w, out_h)
+    if gpu:
+        check_glx(s, out_w, out_h, require_virgl)
+    else:
+        print("  GLX/EGL skipped: no virgl renderer requested")
+    close_all(s, ["xclock", "xcalc", "xlogo", "xeyes", "xev", "probe",
+                  "popup", "glxgears"] if gpu else
+              ["xclock", "xcalc", "xlogo", "xeyes", "xev", "probe", "popup"])
+    # xev has no WM_DELETE by design; the close above is the measured path
+    # for the visible apps.  Its process is killed through the X server.
+    del geo
+    print("  X11-APPS: PASS")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--build-only", action="store_true")
+    ap.add_argument("--bios", action="store_true")
+    ap.add_argument("--uefi", action="store_true")
+    ap.add_argument("--no-uefi", action="store_true")
+    args = ap.parse_args()
+    print("== FerrumOS X11 applications: packaged clients on Xwayland ==")
+    try:
+        build_fixtures()
+        from virgl_host import pick, mode_from_env
+        mode = mode_from_env()
+        try:
+            gpu_mode, caps = pick(mode)
+        except RuntimeError as e:
+            raise Fail(str(e))
+        gpu = gpu_mode == "gl"
+        print(f"  host GPU: {'virgl' if gpu else '2d'} ({caps.summary()})")
+        stage_runtime(gpu)
+        if args.build_only:
+            print("  build-only: fixtures and stage are ready")
+            return 0
+        which = []
+        if not args.uefi:
+            which.append(False)
+        if args.uefi or (not args.no_uefi and not args.bios):
+            which.append(True)
+        if args.bios:
+            which = [False]
+        for uefi in which:
+            work = tempfile.mkdtemp(prefix="ferrum-x11-apps-")
+            s = None
+            try:
+                disk = make_disk(work, uefi)
+                if uefi:
+                    s = UefiSession(disk, gpu="gl" if gpu else "2d")
+                else:
+                    s = w.Session(disk, virtio=True, keep=args.keep,
+                                  gpu="gl" if gpu else "2d")
+                s.start()
+                run_gate(s, gpu, gpu, uefi)
+            finally:
+                if s is not None:
+                    s.stop()
+                if not args.keep:
+                    shutil.rmtree(work, ignore_errors=True)
+        print("  RESULT: PASS")
+        return 0
+    except (Fail, w.Fail) as e:
+        print(f"  FAIL {e}")
+        try:
+            with open(LOG, "w") as f:
+                pass
+        except OSError:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

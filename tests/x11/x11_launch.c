@@ -19,6 +19,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 static void put(const char *k, const char *v)
 {
@@ -113,7 +114,7 @@ int main(int argc, char **argv)
     const char *mode;
 
     if (argc < 2) {
-        fprintf(stderr, "usage: %s setup|xwayland|wm|probe|xeyes\n", argv[0]);
+        fprintf(stderr, "usage: %s setup|run|client|xwayland|xwayland-gpu|wm|probe|xeyes\n", argv[0]);
         return 2;
     }
     mode = argv[1];
@@ -128,12 +129,35 @@ int main(int argc, char **argv)
     put_if_unset("PATH", "/disk/bin:/bin");
     put("XKB_CONFIG_ROOT", "/disk/share/xkb");
     put("XKB_CONFIG_EXTRA_PATH", "/disk/share/xkb");
+    put("XLOCALEDIR", "/disk/share/X11/locale");
+    put("FONTCONFIG_FILE", "/disk/etc/fonts/fonts.conf");
+    put("SHELL", "/disk/bin/dash");
+    put("TERM", "xterm");
     put("LANG", "C");
     put("LC_ALL", "C");
-    /* Xwayland's software shm path must not try EGL/GBM; -shm already
-     * disables glamor, and this belt-and-braces variable is the documented
-     * Xwayland switch for the same decision. */
-    put("XWAYLAND_NO_GLAMOR", "1");
+
+    /* GPU clients select the staged virtio_gpu Mesa driver explicitly; the
+     * Xwayland glamor server path uses the same driver and glvnd vendor
+     * file.  The softpipe lanes never read these because x11-launch clears
+     * them below. */
+    put("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+    put("GBM_BACKENDS_PATH", "/disk/lib/gbm");
+    put("__EGL_VENDOR_LIBRARY_FILENAMES",
+        "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
+    put("__EGL_VENDOR_LIBRARY_DIRS", "/disk/share/glvnd/egl_vendor.d");
+
+    int gpu = strcmp(mode, "xwayland-gpu") == 0;
+    if (gpu) {
+        unsetenv("XWAYLAND_NO_GLAMOR");
+        unsetenv("LIBGL_ALWAYS_SOFTWARE");
+        unsetenv("GALLIUM_DRIVER");
+        put("MESA_LOADER_DRIVER_OVERRIDE", "virtio_gpu");
+    } else {
+        put("XWAYLAND_NO_GLAMOR", "1");
+        put("LIBGL_ALWAYS_SOFTWARE", "1");
+        put("GALLIUM_DRIVER", "softpipe");
+        put("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+    }
 
     printf("X11-LAUNCH mode=%s\n", mode);
     fflush(stdout);
@@ -141,9 +165,48 @@ int main(int argc, char **argv)
     if (strcmp(mode, "setup") == 0) {
         printf("X11-LAUNCH-SETUP ok\n");
         return 0;
+    } else if (strcmp(mode, "run") == 0 && argc >= 3) {
+        execv(argv[2], &argv[2]);
+    } else if (strcmp(mode, "client") == 0 && argc >= 4) {
+        /* Supervisor for a real client: exec it, wait, and print a stable
+         * exit marker.  linux-spawn itself does not report a background
+         * child's status. */
+        const char *name = argv[2];
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "X11-LAUNCH-FORK %s: %s\n", name, strerror(errno));
+            return 126;
+        }
+        if (pid == 0) {
+            execv(argv[3], &argv[3]);
+            fprintf(stderr, "X11-LAUNCH-EXEC %s: %s\n", argv[3],
+                    strerror(errno));
+            _exit(127);
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        int sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        printf("X11-CLIENT-EXIT name=%s pid=%d status=%d signaled=%d sig=%d\n",
+               name, (int)pid, code, sig ? 1 : 0, sig);
+        fflush(stdout);
+        return sig ? 128 + sig : code;
     } else if (strcmp(mode, "xwayland") == 0) {
         char *args[] = {
             "/disk/bin/Xwayland", ":0", "-rootless", "-shm",
+            "-xkbdir", "/disk/share/xkb",
+            "-nolisten", "tcp", "-nolock", "-noreset",
+            "-verbose", "3", "-fp", "built-ins", NULL
+        };
+        execv(args[0], args);
+    } else if (strcmp(mode, "xwayland-gpu") == 0) {
+        /* No -shm: Xwayland brings up glamor on the virtio render node and
+         * exports GLX/DRI3 to X clients.  The native compositor imports its
+         * wl_drm prime buffers. */
+        char *args[] = {
+            "/disk/bin/Xwayland", ":0", "-rootless",
+            "-xkbdir", "/disk/share/xkb",
             "-nolisten", "tcp", "-nolock", "-noreset",
             "-verbose", "3", "-fp", "built-ins", NULL
         };

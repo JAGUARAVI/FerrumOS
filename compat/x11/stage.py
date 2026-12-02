@@ -19,6 +19,8 @@ Every library is copied under the SONAME the binaries actually request.
 """
 from __future__ import annotations
 
+import argparse
+import glob
 import hashlib
 import json
 import os
@@ -32,8 +34,16 @@ CACHE = os.path.join(ROOT, "compat", "x11", "cache")
 PKGROOT = os.path.join(CACHE, "root")
 STAGE = os.path.join(ROOT, "compat", "x11", "stage")
 BUILD = os.path.join(ROOT, "build", "diskbin")
-KEYMAP = os.path.join(ROOT, "tests", "x11", "min.xkb")
+# The full `xkbcli compile-keymap --layout us` keymap from tests/gtk.  The
+# earlier 3.6 KiB min.xkb only named the letters and the four arrows, so real
+# X clients could not resolve most keysyms, modifiers or XKB actions.  This is
+# the same 64,756-byte keymap the shipped GTK gate proves.
+KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
 XKB_DATA = os.path.join(PKGROOT, "usr", "share", "X11", "xkb")
+HOSTLIB = "/usr/lib/x86_64-linux-gnu"
+MESA = os.path.join(ROOT, "build", "mesa-host")
+STAGE_MESA = os.path.join(ROOT, "tests", "gpu", "stage_mesa.py")
+SYSTEM_FONTS = os.path.join(ROOT, "system", "fonts")
 
 BINARIES = [
     ("Xwayland", os.path.join(PKGROOT, "usr", "bin", "Xwayland")),
@@ -45,6 +55,81 @@ BINARIES = [
     ("x11-probe", os.path.join(BUILD, "x11-probe")),
     ("x11-launch", os.path.join(BUILD, "x11-launch")),
     ("x11-procdump", os.path.join(BUILD, "x11-procdump")),
+]
+
+# Real, packaged X11 clients and utilities used by `make test-x11-apps`.
+# They are the Ubuntu 24.04 binaries, not in-tree probes.  x11-apps supplies
+# xclock/xlogo/xcalc/oclock/xload, x11-utils xdpyinfo/xev/xwininfo/xprop/
+# xlsclients, xterm the terminal, mesa-utils glxinfo/glxgears and xinput the
+# XI2 query tool.
+APP_BINARIES = [
+    # x11-apps
+    ("xclock", os.path.join(PKGROOT, "usr", "bin", "xclock")),
+    ("xlogo", os.path.join(PKGROOT, "usr", "bin", "xlogo")),
+    ("xcalc", os.path.join(PKGROOT, "usr", "bin", "xcalc")),
+    ("oclock", os.path.join(PKGROOT, "usr", "bin", "oclock")),
+    ("xload", os.path.join(PKGROOT, "usr", "bin", "xload")),
+    ("xwd", os.path.join(PKGROOT, "usr", "bin", "xwd")),
+    ("xgc", os.path.join(PKGROOT, "usr", "bin", "xgc")),
+    ("xbiff", os.path.join(PKGROOT, "usr", "bin", "xbiff")),
+    # x11-utils
+    ("xdpyinfo", os.path.join(PKGROOT, "usr", "bin", "xdpyinfo")),
+    ("xev", os.path.join(PKGROOT, "usr", "bin", "xev")),
+    ("xwininfo", os.path.join(PKGROOT, "usr", "bin", "xwininfo")),
+    ("xprop", os.path.join(PKGROOT, "usr", "bin", "xprop")),
+    ("xlsclients", os.path.join(PKGROOT, "usr", "bin", "xlsclients")),
+    # x11-xserver-utils
+    ("xset", os.path.join(PKGROOT, "usr", "bin", "xset")),
+    ("xmodmap", os.path.join(PKGROOT, "usr", "bin", "xmodmap")),
+    ("xrdb", os.path.join(PKGROOT, "usr", "bin", "xrdb")),
+    # xinput / xterm / mesa-utils
+    ("xinput", os.path.join(PKGROOT, "usr", "bin", "xinput")),
+    ("xterm", os.path.join(PKGROOT, "usr", "bin", "xterm")),
+    ("glxinfo", os.path.join(PKGROOT, "usr", "bin", "glxinfo.x86_64-linux-gnu")),
+    ("glxgears", os.path.join(PKGROOT, "usr", "bin", "glxgears.x86_64-linux-gnu")),
+    ("glxheads", os.path.join(PKGROOT, "usr", "bin", "glxheads.x86_64-linux-gnu")),
+    ("glxdemo", os.path.join(PKGROOT, "usr", "bin", "glxdemo.x86_64-linux-gnu")),
+    ("es2_info", os.path.join(PKGROOT, "usr", "bin", "es2_info.x86_64-linux-gnu")),
+    ("es2gears_x11", os.path.join(PKGROOT, "usr", "bin", "es2gears_x11.x86_64-linux-gnu")),
+]
+
+# In-tree fixtures built by tests/x11/x11_apps_test.py.
+APP_FIXTURES = [
+    ("wayland-native", os.path.join(BUILD, "wayland-native")),
+    ("x11-xtest", os.path.join(BUILD, "x11-xtest")),
+    ("x11-xi2", os.path.join(BUILD, "x11-xi2")),
+    ("x11-sel", os.path.join(BUILD, "x11-sel")),
+    ("x11-popup", os.path.join(BUILD, "x11-popup")),
+    ("x11-resize", os.path.join(BUILD, "x11-resize")),
+    ("x11-act", os.path.join(BUILD, "x11-act")),
+    ("x11-quit", os.path.join(BUILD, "x11-quit")),
+    ("shmprobe", os.path.join(BUILD, "shmprobe")),
+]
+
+# glvnd/Mesa pieces that ldd cannot discover: they are dlopen()ed by libGLX,
+# libEGL or the DRI loader.  They come from the host Ubuntu 24.04 Mesa
+# packages; the DRI megadriver and virtio_gpu target come from
+# tests/gpu/stage_mesa.py (the same staged Mesa the GNOME/Hyprland gates use).
+MESA_LIBS = [
+    "libGL.so.1",
+    "libGLX.so.0",
+    "libGLdispatch.so.0",
+    "libOpenGL.so.0",
+    "libGLX_mesa.so.0",
+    "libEGL.so.1",
+    "libEGL_mesa.so.0",
+    "libgbm.so.1",
+    "libGLESv2.so.2",
+    "libdrm.so.2",
+    "libxshmfence.so.1",
+    "libepoxy.so.0",
+    "libxcb-dri3.so.0",
+    "libxcb-present.so.0",
+    "libxcb-sync.so.1",
+    "libxcb-xfixes.so.0",
+    "libxcb-glx.so.0",
+    "libxcb-shm.so.0",
+    "libX11-xcb.so.1",
 ]
 
 
@@ -140,12 +225,117 @@ def runtime_deps(path: str) -> list[tuple[str, str]]:
     return deps
 
 
+def host_lib(soname: str) -> str | None:
+    exact = os.path.join(HOSTLIB, soname)
+    if os.path.isfile(exact):
+        return os.path.realpath(exact)
+    hits = sorted(glob.glob(os.path.join(HOSTLIB, soname + ".*")))
+    return os.path.realpath(hits[0]) if hits else None
+
+
+def add_lib(libs: dict[str, str], soname: str, src: str) -> None:
+    if not os.path.isfile(src):
+        raise SystemExit(f"stage: {soname} source missing: {src}")
+    libs.setdefault(soname, os.path.realpath(src))
+
+
+def stage_mesa_runtime(libs: dict[str, str]) -> dict:
+    """Add the host Mesa GL/EGL/GBM/DRI closure for virgl and GLX.
+
+    `tests/gpu/stage_mesa.py` stages the Ubuntu Mesa runtime in the layout the
+    GNOME/Hyprland gates use.  This adds the pieces glvnd/GLX load with
+    dlopen(): libGLX_mesa, the DRI megadriver and the virtio_gpu target, plus
+    the XCB/DRI3 libraries a GLX client needs.  The staged 42 MiB libgallium
+    has a DT_NEEDED on libLLVM; the symbol-only LLVM stub is copied last on
+    purpose, because softpipe never calls LLVM and the real 143 MiB library is
+    not used by any gate.
+    """
+    if not os.path.isdir(os.path.join(MESA, "src", "gallium")):
+        r = subprocess.run([sys.executable, STAGE_MESA],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit("stage: Mesa staging failed:\n" + r.stdout + r.stderr)
+
+    mesa_map = {
+        "src/egl/libEGL.so.1": "libEGL.so.1",
+        "src/egl/libEGL_mesa.so.0": "libEGL_mesa.so.0",
+        "src/gbm/libgbm.so.1": "libgbm.so.1",
+        "src/gles/libGLESv2.so.2": "libGLESv2.so.2",
+    }
+    for rel, soname in mesa_map.items():
+        add_lib(libs, soname, os.path.join(MESA, rel))
+    for soname in MESA_LIBS:
+        src = host_lib(soname)
+        if src is None:
+            raise SystemExit(f"stage: host {soname} not found for GPU staging")
+        add_lib(libs, soname, src)
+    # glvnd's libGLX/EGL load these with dlopen().  libgallium's DT_NEEDED
+    # libLLVM is deliberately not staged for real: softpipe never executes
+    # it, and tests/gpu/stage_mesa.py installs a symbol-complete stub under
+    # /disk/lib/dri instead.
+    for lib in (os.path.join(MESA, "src/gbm/backends/dri/dri_gbm.so"),
+                os.path.join(MESA, "src/gallium/targets/dri/virtio_gpu_dri.so")):
+        for soname, src in runtime_deps(lib):
+            if "LLVM" in soname:
+                continue
+            add_lib(libs, soname, src)
+    dri_dir = os.path.join(STAGE, "lib", "dri")
+    gbm_dir = os.path.join(STAGE, "lib", "gbm")
+    os.makedirs(dri_dir, exist_ok=True)
+    os.makedirs(gbm_dir, exist_ok=True)
+    dri_files = []
+    for rel in ("src/gallium/targets/dri/swrast_dri.so",
+                "src/gallium/targets/dri/kms_swrast_dri.so",
+                "src/gallium/targets/dri/virtio_gpu_dri.so",
+                "src/gallium/targets/dri/libLLVM.so.20.1"):
+        src = os.path.join(MESA, rel)
+        if not os.path.isfile(src):
+            raise SystemExit(f"stage: missing staged Mesa {rel}")
+        dst = os.path.join(dri_dir, os.path.basename(rel))
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+        dri_files.append(dst)
+    gallium = sorted(glob.glob(os.path.join(
+        MESA, "src/gallium/targets/dri/libgallium-*.so")))
+    if not gallium:
+        raise SystemExit("stage: staged Mesa has no libgallium")
+    dst = os.path.join(STAGE, "lib", os.path.basename(gallium[0]))
+    shutil.copy2(gallium[0], dst)
+    os.chmod(dst, 0o755)
+    # DT_NEEDED lookup for libgallium's LLVM dependency searches
+    # LD_LIBRARY_PATH (/disk/lib), not the DRI directory.
+    shutil.copy2(os.path.join(MESA, "src/gallium/targets/dri/libLLVM.so.20.1"),
+                 os.path.join(STAGE, "lib", "libLLVM.so.20.1"))
+    shutil.copy2(os.path.join(MESA, "src/gbm/backends/dri/dri_gbm.so"),
+                 os.path.join(gbm_dir, "dri_gbm.so"))
+    vendor = os.path.join(STAGE, "share", "glvnd", "egl_vendor.d")
+    os.makedirs(vendor, exist_ok=True)
+    shutil.copy2(os.path.join(MESA, "share/glvnd/egl_vendor.d/50_mesa.json"),
+                 os.path.join(vendor, "50_mesa.json"))
+    print("stage: Mesa GL/EGL/GBM/DRI runtime staged (virgl + swrast + LLVM stub)")
+    return {
+        "dri": [os.path.relpath(p, STAGE) for p in dri_files],
+        "libgallium": os.path.basename(gallium[0]),
+        "vendor": "share/glvnd/egl_vendor.d/50_mesa.json",
+    }
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--with-apps", action="store_true",
+                    help="stage the packaged real clients (xterm/xclock/xdpyinfo/glxinfo)")
+    ap.add_argument("--with-gpu", action="store_true",
+                    help="stage Mesa GL/EGL/GBM/DRI so Xwayland can do GLX/DRI3")
+    args = ap.parse_args()
+
     if not os.path.isdir(PKGROOT):
         print("stage: missing compat/x11/cache/root; run compat/x11/fetch.sh",
               file=sys.stderr)
         return 2
-    missing = [name for name, src in BINARIES if not os.path.isfile(src)]
+    wanted = list(BINARIES)
+    if args.with_apps:
+        wanted += APP_BINARIES + APP_FIXTURES
+    missing = [name for name, src in wanted if not os.path.isfile(src)]
     if missing:
         print("stage: missing built binaries: " + ", ".join(missing),
               file=sys.stderr)
@@ -169,7 +359,7 @@ def main() -> int:
         os.makedirs(d, exist_ok=True)
 
     binaries = []
-    for name, src in BINARIES:
+    for name, src in wanted:
         dst = os.path.join(bindir, name)
         shutil.copy2(src, dst)
         os.chmod(dst, 0o755)
@@ -189,7 +379,7 @@ def main() -> int:
     print(f"stage: patched Xwayland xkbcomp paths ({len(xwayland_patch)} strings)")
 
     libs: dict[str, str] = {}
-    for name, src in BINARIES:
+    for name, _src in wanted:
         path = os.path.join(bindir, name)
         # The launcher is static; ldd still prints the vdso line only.
         for soname, libsrc in runtime_deps(path):
@@ -198,6 +388,9 @@ def main() -> int:
             if not os.path.isfile(libsrc):
                 raise SystemExit(f"stage: {soname} source missing: {libsrc}")
             libs[soname] = os.path.realpath(libsrc)
+    mesa_info = None
+    if args.with_gpu:
+        mesa_info = stage_mesa_runtime(libs)
     lib_entries = []
     total = 0
     for soname, src in sorted(libs.items()):
@@ -245,18 +438,55 @@ def main() -> int:
     xkb_files = sum(len(files) for _d, _s, files in os.walk(xkb_tree))
     print(f"stage: share/xkb {xkb_files} files")
 
+    # libX11's compose tables and locale data.  Xwayland and real clients
+    # (xterm, XIM) open $XLOCALEDIR; the launcher points at /disk/share/X11.
+    locale_src = "/usr/share/X11/locale"
+    locale_files = 0
+    if os.path.isdir(locale_src):
+        locale_dst = os.path.join(STAGE, "share", "X11", "locale")
+        shutil.copytree(locale_src, locale_dst, dirs_exist_ok=True)
+        locale_files = sum(len(files) for _d, _s, files in os.walk(locale_dst))
+        print(f"stage: share/X11/locale {locale_files} files")
+
+    font_files = 0
+    if args.with_apps:
+        # Xft/fontconfig fallback for xterm and the Xlib clients.  The
+        # project font tree is the same asset the GTK/Firefox images use.
+        fonts_dst = os.path.join(STAGE, "share", "fonts")
+        os.makedirs(fonts_dst, exist_ok=True)
+        for name in sorted(os.listdir(SYSTEM_FONTS)):
+            src = os.path.join(SYSTEM_FONTS, name)
+            if os.path.isfile(src) and name.lower().endswith((".ttf", ".otf")):
+                shutil.copy2(src, os.path.join(fonts_dst, name))
+                font_files += 1
+        conf = os.path.join(SYSTEM_FONTS, "fonts.conf")
+        if os.path.isfile(conf):
+            etc = os.path.join(STAGE, "share", "fonts", "fonts.conf")
+            shutil.copy2(conf, etc)
+        print(f"stage: share/fonts {font_files} font files")
+
     manifest = {
         "xwayland": "24.1.6-1 (Ubuntu 24.04 noble amd64)",
         "x11_apps": "7.7+11build3 (Ubuntu 24.04 noble amd64)",
+        "x11_utils": "7.7+6build2 (Ubuntu 24.04 noble amd64)",
+        "x11_xserver_utils": "7.7+10build2 (Ubuntu 24.04 noble amd64)",
+        "xinput": "1.6.4-1build1 (Ubuntu 24.04 noble amd64)",
+        "xterm": "390-1ubuntu3 (Ubuntu 24.04 noble amd64)",
+        "mesa_utils": "mesa-utils-bin 9.0.0-2 (Ubuntu 24.04 noble amd64)",
         "libxcvt": "0.1.2-1build1 (Ubuntu 24.04 noble amd64)",
         "libxcb_damage": "1.15-1ubuntu2 (Ubuntu 24.04 noble amd64)",
         "xwayland_patch": xwayland_patch,
         "libc_popen_shell": libc_patch,
         "xkb_data_files": xkb_files,
+        "locale_files": locale_files,
+        "font_files": font_files,
+        "with_apps": args.with_apps,
+        "with_gpu": args.with_gpu,
+        "mesa": mesa_info,
         "binaries": binaries,
         "libraries": lib_entries,
         "keymap": {
-            "source": "tests/x11/min.xkb",
+            "source": "tests/gtk/fixtures/us.xkb",
             "size": os.path.getsize(KEYMAP),
             "sha256": sha256(KEYMAP),
             "xkm_size": os.path.getsize(xkm),

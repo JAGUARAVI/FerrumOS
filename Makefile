@@ -170,6 +170,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
+        test-gnome-nested-gpu test-x11-apps \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
@@ -1066,6 +1067,19 @@ test-wayland-native: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_C
 test-x11: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@echo "== X11/Xwayland rootless on the native compositor (q35, virtio-gpu, QMP)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/x11/x11_test.py
+
+# X11 applications gate: packaged real clients (xclock/xcalc/xlogo/xeyes/
+# xterm/xev/xdpyinfo/glxinfo/glxgears) simultaneously on rootless Xwayland,
+# with QMP pixels/input, XI2 raw events, MIT-SHM, XTEST, selections, an
+# override-redirect popup, a ConfigureRequest resize, EWMH and clean exit.
+# GPU=auto selects the virgl GLX/DRI3 path when the host probe passes;
+# FERRUM_X11_GPU=require turns a non-virgl renderer into a failure.
+test-x11-apps: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) \
+               $(WAYLAND_ELF) $(WAYLAND_NATIVE_ELF) $(HOSTFS_BIN)
+	@echo "== X11 applications: real packaged clients on Xwayland (BIOS+UEFI, QMP)"
+	@set -eu; \
+	  if [ ! -d compat/x11/cache/root ]; then bash compat/x11/fetch.sh; fi; \
+	  QEMU_SLOTS=1 python3 tests/x11/x11_apps_test.py
 
 # Fetch (pinned SHA-256) and stage the Xwayland/X11 runtime closure, then
 # build the small X11 fixtures.  The fetch must precede --build-only: a cold
@@ -2234,6 +2248,7 @@ help:
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
 	@echo "  make test-x11     Xwayland rootless + real Xlib probe/xeyes pixels (BIOS)"
+	@echo "  make test-x11-apps  packaged X11 apps: xterm/xclock/xcalc/xlogo/GLX (BIOS+UEFI)"
 	@echo "  make x11-artifacts fetch/stage pinned Xwayland + X11 runtime"
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
