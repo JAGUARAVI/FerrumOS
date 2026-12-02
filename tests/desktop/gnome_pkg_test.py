@@ -289,8 +289,25 @@ WALLPAPER_JS = (
     "print('WALLPAPER-PRIMARY',s.get_string('primary-color'));"
     "let p=G.Pixbuf.new_from_file(Gio.File.new_for_uri(uri).get_path());"
     "print('WALLPAPER-PROBE',p.get_width(),p.get_height());"
-    "print('WALLPAPER-PIXEL',p.get_pixel(640,400));"
+    "print('WALLPAPER-CHANNELS',p.get_n_channels(),p.get_rowstride());"
 )
+
+# The kernel monitor's `write` line is bounded to 512 bytes, so each probe
+# script must stay below that.  This one isolates GIO's async content-type
+# query: GNOME Shell's Background._loadFile() awaits it before it ever calls
+# set_file(), and a query that never finishes leaves the primary colour.
+QUERY_JS = (
+    "const Gio=imports.gi.Gio,GLib=imports.gi.GLib;"
+    "let f=Gio.File.new_for_path('/usr/share/backgrounds/gnome/adwaita-l.jpg');"
+    "print('Q-SYNC',f.query_info('standard::content-type',0,null)"
+    ".get_content_type());let l=GLib.MainLoop.new(null,false);"
+    "f.query_info_async('standard::content-type',0,0,null,(o,r)=>{"
+    "print('Q-ASYNC',f.query_info_finish(r).get_content_type());l.quit();});"
+    "GLib.timeout_add_seconds(45,()=>{print('Q-TIMEOUT');l.quit();return false;});"
+    "l.run();print('Q-DONE');"
+)
+print('WALLPAPER_JS', len(WALLPAPER_JS)+len('write /tmp/wallpaper-probe.js '))
+print('QUERY_JS', len(QUERY_JS)+len('write /tmp/q.js '))
 
 
 def run_wallpaper_probe(s) -> str:
@@ -319,7 +336,15 @@ def run_wallpaper_probe(s) -> str:
                    + text[-5000:])
     log("  PASS " + " | ".join(
         line for line in text.splitlines() if "WALLPAPER-" in line))
-    return text
+    cmd(s, "write /tmp/q.js " + QUERY_JS, 120)
+    r = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
+               "/disk/bin/gjs /tmp/q.js", 300)
+    qtext = r.decode("utf-8", "replace")
+    qlines = [line for line in qtext.splitlines() if line.startswith("Q-")]
+    log("  GIO query: " + (" | ".join(qlines) if qlines else "(no result)"))
+    if "Q-ASYNC" not in qtext:
+        log("  WARNING: GIO async content-type query did not complete")
+    return text + qtext
 
 
 def send_checked(s, line: str, timeout: float = 60) -> bytes:
@@ -494,7 +519,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
              kernel_size: int | None = None, installed: bool = False,
              verify: bool = False, session_foreground: bool = False,
              verify_timeout: int = 7200, probe_timerfd: bool = False,
-             probe_wallpaper: bool = False) -> int:
+             probe_wallpaper: bool = False, probe_only: bool = False) -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
@@ -621,6 +646,11 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         else:
             log("  wallpaper GJS probe skipped (optional; QMP checks the "
                 "actual painted pixels)")
+        if probe_only:
+            log("== probe-only: stop before the compositor/session")
+            s.serial.send("shutdown")
+            time.sleep(1)
+            return 0
 
         log("== native host compositor")
         send_checked(s, "spawn /disk/bin/wayland-native --socket /run/wayland-0 "
@@ -892,7 +922,11 @@ def main() -> int:
     ap.add_argument("--probe-wallpaper", action="store_true",
                     help="run the GJS/GdkPixbuf wallpaper staging probe "
                          "(slow under TCG; the QMP frame is the gate)")
+    ap.add_argument("--probe-only", action="store_true",
+                    help="stop after the staging probes; no session/QMP")
     args = ap.parse_args()
+    if args.probe_only:
+        args.probe_wallpaper = True
     if args.installed and not args.image:
         ap.error("--installed requires --image")
 
@@ -945,7 +979,8 @@ def main() -> int:
                         session_foreground=args.session_foreground,
                         verify_timeout=args.verify_timeout,
                         probe_timerfd=args.probe_timerfd,
-                        probe_wallpaper=args.probe_wallpaper)
+                        probe_wallpaper=args.probe_wallpaper,
+                        probe_only=args.probe_only)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1
