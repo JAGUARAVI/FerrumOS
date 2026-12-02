@@ -21,10 +21,10 @@ What this proves:
     perform;
   * org.freedesktop.PolicyKit1 enumerates the desktop action catalog, treats
     the native root as authorized and reports auth_self as a challenge when no
-    agent is registered.  The interactive password/agent round-trip is not
-    part of this gate (see `polkitprobe`; it is a known non-claim because the
-    31 MiB Argon2 work mapping does not fit the 32 MiB native mmap arena in a
-    process that also owns a D-Bus heap);
+    agent is registered.  The native `polkitprobe` then registers a real
+    authentication agent, handles `BeginAuthentication`, verifies the fixture
+    password through the separate `/bin/polkit-verify` Argon2 helper and
+    receives an authorized `CheckAuthorization` reply;
   * org.freedesktop.ColorManager reports zero colour devices and an honest
     NotFound/NotSupported surface;
   * on the session bus, org.freedesktop.portal.Desktop activates and serves
@@ -78,6 +78,8 @@ BINS = {
     "upowerd": os.path.join(BUILD, "user", "upowerd.elf"),
     "accountsd": os.path.join(BUILD, "user", "accountsd.elf"),
     "polkitd": os.path.join(BUILD, "user", "polkitd.elf"),
+    "polkitprobe": os.path.join(BUILD, "user", "polkitprobe.elf"),
+    "polkit-verify": os.path.join(BUILD, "user", "polkit-verify.elf"),
     "portald": os.path.join(BUILD, "user", "portald.elf"),
     "colord": os.path.join(BUILD, "user", "colord.elf"),
 }
@@ -118,6 +120,9 @@ SCRIPTS = {
         f"DBUS_SESSION_BUS_ADDRESS=unix:path={SESSION} "
         "/disk/bin/libdbus-probe-static props org.freedesktop.portal.Desktop "
         "/org/freedesktop/portal/desktop org.freedesktop.portal.Settings version\n"
+    ),
+    "polkit-agent.sh": (
+        f"/disk/bin/polkitprobe --address {SYSTEM} --password ferrum\n"
     ),
     "shutdown-system.sh": f"/disk/bin/dbus --address {SYSTEM} shutdown\n",
     "shutdown-session.sh": f"/disk/bin/dbus --address {SESSION} shutdown\n",
@@ -484,12 +489,17 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool):
 
         print(f"  {mode}: PASS real libdbus-1 client calls")
 
+        out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 240)
+        need(out, b"POLKITPROBE-PASSWORD result=ok", f"{mode} PolicyKit password")
+        need(out, b"POLKITPROBE-RESPONSE result=ok", f"{mode} PolicyKit agent response")
+        need(out, b"POLKITPROBE-AUTH authorized=1 challenge=0",
+             f"{mode} PolicyKit authorized")
+        need(out, b"POLKITPROBE-DONE begin=1 authorized=1",
+             f"{mode} PolicyKit completion")
+        print(f"  {mode}: PASS native PolicyKit agent authentication")
+
         out = run_script(s, "shutdown-system.sh", b"DBUSD-EXIT", 120)
         need(out, b"DBUSD-EXIT", f"{mode} system broker shutdown")
-        # Bus-close exit is observed here but is not a hard gate assertion:
-        # the shared AF_UNIX close wakeup has left NetworkManager/UPower
-        # processes alive in some TCG runs.  Record the observation rather than
-        # turning a missing exit line into a service-API failure.
         for line in (
             b"NETWORKMANAGER-EXIT code=0",
             b"UPOWER-EXIT code=0",
@@ -497,13 +507,13 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool):
             b"POLKITD-EXIT code=0",
             b"COLORD-EXIT code=0",
         ):
-            if not s.serial.wait_contains(line, 10):
-                print(f"  {mode}: KNOWN NON-CLAIM service exit missing: {line!r}")
+            if not s.serial.wait_contains(line, 60):
+                fail(f"{mode}: service did not exit cleanly: {line!r}")
         out = run_script(s, "shutdown-session.sh", b"DBUSD-EXIT", 120)
         need(out, b"DBUSD-EXIT", f"{mode} session broker shutdown")
         if not s.serial.wait_contains(b"PORTAL-EXIT code=0", 60):
             fail(f"{mode}: portal did not exit on session-bus close")
-        print(f"  {mode}: service-shutdown observations recorded (non-claim if missing)")
+        print(f"  {mode}: PASS service processes exited 0 on bus close")
 
         allbytes = bytes(s.serial.all)
         for needle in (

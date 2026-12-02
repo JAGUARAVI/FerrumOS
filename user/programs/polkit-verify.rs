@@ -68,7 +68,10 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             return 1;
         }
     };
-    let addr = mmap(words * 8, PROT_READ | PROT_WRITE);
+    // Demand-zero mapping: Argon2 touches every page anyway, and a 31 MiB
+    // eager allocation can fail as a contiguous buddy request on a busy
+    // guest.  The native arena sizes the VA; frames arrive on first touch.
+    let addr = mmap_lazy(words * 8, PROT_READ | PROT_WRITE);
     if addr <= 0 {
         ct::wipe_bytes(&mut password);
         println!("POLKIT-VERIFY result=nomem");

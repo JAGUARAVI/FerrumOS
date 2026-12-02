@@ -366,15 +366,32 @@ early child exit, pending-call delivery and restart after exit.
 The real libdbus-1.so.3 and GLib/GDBus clients interoperate through the Linux
 ABI. Desktop-facing services are `org.freedesktop.login1` (real session
 records; ListSessions/GetSession/Lock/Unlock/PowerOff/Reboot, with power
-requiring `logind --allow-power`), `org.ferrum.Network1` (read-only bridge to
-the kernel `SYS_NETCTL` snapshot and UTS hostname) and
-`org.ferrum.Settings1` (bridge to `/disk/etc/ferrum/settings.conf`), alongside
-the existing notification service. They are **not** integrated with the
-compositor or desktop shell yet: no xdg-desktop-portal, logind handoff into
-the desktop, polkit mediation, per-user session store or notification toast
-UI. `org.ferrum.Notifications1.InvokeAction` is the explicit action trigger;
-there is no clickable panel integration. `svcd`/`svc` provide an independent
-service supervisor. See [USERLAND.md](USERLAND.md).
+requiring `logind --allow-power`), `org.freedesktop.NetworkManager`
+(`netmanagerd`: live `eth0` Device/Settings/IP4/DHCP state, real
+ActivateConnection DHCP/static activation), `org.freedesktop.UPower`
+(`upowerd`: honest empty power-device list and DisplayDevice absence),
+`org.freedesktop.Accounts` (`accountsd`: `/disk/etc/passwd` users plus
+writable FFS2 preference/passwd/shadow-lock state), `org.freedesktop.PolicyKit1`
+(`polkitd`: action catalog, native root/challenge decisions and a uid-0
+authentication-agent protocol), `org.freedesktop.ColorManager` (`colord`:
+empty device/profile inventory), the session
+`org.freedesktop.portal.Desktop` Settings/NetworkMonitor interfaces
+(`portald`), `org.ferrum.Network1` (read-only kernel `SYS_NETCTL` bridge),
+`org.ferrum.Settings1` (bridge to `/disk/etc/ferrum/settings.conf`) and the
+notification service.  The portal deliberately does not advertise Screenshot,
+FileChooser, ScreenCast, Notification or OpenURI (no compositor screencopy,
+portal file dialog or cross-process image pipeline); those calls are absent
+rather than fake successes.  The PolicyKit interactive password round-trip is
+an **explicit non-claim**: `polkit-agent`/`polkit-verify` are the intended
+out-of-process path, but the helper round-trip does not complete in the
+current TCG run, and the 31 MiB Argon2 work mapping competes with the 32 MiB
+native mmap arena in a process that also owns a D-Bus heap.  It is not part
+of the focused gate.  No GUI polkit dialog,
+per-user session store, notification toast UI or Hyprland/GNOME-specific
+portal backend is claimed. `org.ferrum.Notifications1.InvokeAction` is the
+explicit action trigger; there is no clickable panel integration.
+`svcd`/`svc` provide an independent service supervisor.
+See [USERLAND.md](USERLAND.md).
 
 Clipboard gaps: no primary selection, images or rich MIME conversion, manager
 or history, DnD source/target UI, external-toolkit clipboards, input method or
