@@ -65,6 +65,7 @@ extern "C" fn on_drop_clients(_sig: i32) {
 fn usage() -> ! {
     println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
     println!("  --fb                 present through the firmware framebuffer even when card0 exists");
+    println!("  --direct-scanout     zero-copy fullscreen dma-buf scanout, software cursor off");
     println!("  --tiling             opt-in master/stack tiling (default off)");
     println!("  --tiling-gap N       background gap (default 8)");
     println!("  --tiling-border N    compositor border (default 2)");
@@ -134,6 +135,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut width = 1024i32;
     let mut height = 768i32;
     let mut force_fb = false;
+    let mut direct_scanout = false;
     let mut tiling = compositor::TilingConfig::default();
     // Optional privilege drop for a compositor that only needs the evdev
     // nodes.  The display manager currently starts the DRM compositor as root
@@ -170,6 +172,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             }
             b"--fb" => {
                 force_fb = true;
+            }
+            b"--direct-scanout" => {
+                direct_scanout = true;
             }
             b"--height" => {
                 i += 1;
@@ -302,6 +307,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         has_touch,
     );
     server.set_tiling(tiling);
+    server.set_direct_scanout(direct_scanout);
     let _ = crate::signal(crate::SIGUSR1, on_drop_clients as *const () as usize);
 
     // Claim the display for the whole compositor lifetime.  `SYS_GUI` stops

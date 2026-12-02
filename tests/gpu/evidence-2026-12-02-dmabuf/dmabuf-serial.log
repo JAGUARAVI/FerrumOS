@@ -1,0 +1,218 @@
+FerrumOS BIOS loader
+  e820: 0008
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fedc000 type=1
+  e820 base=0x003ffdc000 len=0x0000024000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  physical memory: 1023 MiB usable in 8 entries
+  cpu: GenuineIntel Intel Core Processor (Haswell)
+  features: nx=true smep=true smap=false apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=false
+  paging: low identity map 0..8 GiB, pml4=0x1d89000
+  modules: 16 MiB arena at 0x003e000000 (text RX, data RW+NX)
+secretmem: no contiguous 1 GiB pool; facility off
+frame: dense DB 262108 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (2 MiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 926 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: Intel Core Processor (Haswell)
+  memory: 1023 MiB usable, 926 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (2 MiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.594 GHz
+  usb: no xHCI controller
+  virtio-gpu: capset[0] virgl (1) v1 308 bytes fnv=0xc128506d
+  virtio-gpu: capset[1] virgl2 (2) v2 1384 bytes fnv=0x842db862
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:1:0) features=0x0000010130000003 virgl=on capset=2
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 153 nodes, /tmp writable
+  initrd: 11269648 bytes from 3759330 embedded (LZ4, crc32c 0x0d868ca2)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 131072 sectors x 512 B (64 MiB), LBA48
+  virtio-blk: vd0 at PCI 00:02.0 786432 sectors x 512 B, flush=1 ro=0 probe=ok
+  disk: FerrumFS2 mounted at /disk (256 MiB, 51795 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 3906 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# spawn /disk/bin/wayland-native --socket /run/wayland-0 --direct-scanout
+spawn: pid 2
+ferrum:/# WAYLAND-DRM card0 mode=1280x800 pitch=5120
+WAYLAND-DRM ids connector=48 encoder=32 crtc=16
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+WAYLAND-DMABUF-MODE direct=1 software_cursor=off
+WAYLAND-READY socket=/run/wayland-0 mode=1280x800 abi=native drm=1 scanout=drm keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+linux /disk/bin/wl_shm_client --socket /run/wayland-0 --name proof --exit-after-ms 9000
+linux: build_stack enter argc=7 envc=0 argv0_len=23
+linux: build_stack exit sp=0x7fffd5296cc0
+linux: pid 3 started (/disk/bin/wl_shm_client)
+WL-CLIENT-CONNECTED name=proof socket=/run/wayland-0
+WAYLAND-CLIENT id=0 fd=8
+WL-GLOBAL name=1 interface=wl_compositor version=4
+WL-GLOBAL name=2 interface=wl_shm version=1
+WL-GLOBAL name=3 interface=wl_seat version=5
+WL-GLOBAL name=4 interface=wl_output version=3
+WL-GLOBAL name=5 interface=xdg_wm_base version=5
+WL-GLOBAL name=6 interface=wl_data_device_manager version=3
+WL-GLOBAL name=7 interface=wl_subcompositor version=1
+WL-GLOBAL name=8 interface=wp_viewporter version=1
+WL-GLOBAL name=10 interface=xwayland_shell_v1 version=1
+WL-GLOBAL name=11 interface=wl_drm version=2
+WL-GLOBAL name=12 interface=zwp_linux_dmabuf_v1 version=3
+WL-GLOBAL name=9 interface=wp_fractional_scale_manager_v1 version=1
+WL-CALLBACK id=3 serial=1
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=5 id=8
+WAYLAND-KEYMAP client=0 format=0 size=0 fd=6
+WL-SHM-FORMAT format=0
+WL-SHM-FORMAT format=1
+WL-SEAT-CAPS caps=3
+WL-SEAT-NAME name=seat0
+WL-OUTPUT-GEOMETRY Ferrum Virtual
+WL-OUTPUT-MODE 1280x800 refresh=60000 flags=3
+WL-OUTPUT-SCALE 1
+WL-OUTPUT-DONE
+WL-KEYMAP format=0 size=0 fd=4
+WL-REPEAT rate=25 delay=250
+WL-MODIFIERS serial=2 depressed=0 latched=0 locked=0 group=0
+WL-CALLBACK id=11 serial=3
+WAYLAND-TOPLEVEL client=0 id=14 surface=12 x=16 y=48
+WAYLAND-TITLE client=0 id=14 title="wl-shm-client"
+WAYLAND-APPID client=0 id=14 app_id="ferrum.test.wlshm"
+WAYLAND-UNMAP client=0 surface=12 was_mapped=false
+WAYLAND-CAPABILITIES client=0 toplevel=14 bits=[1, 2, 3]
+WAYLAND-CONFIGURE-BOUNDS client=0 toplevel=14 1280x752
+WAYLAND-CONFIGURE client=0 toplevel=14 xdg=13 serial=4 0x0 states=[4]
+WL-TOPLEVEL-CAPS n=3 bits=3
+WL-TOPLEVEL-BOUNDS 1280x752
+WL-TOPLEVEL-CONFIGURE 0x0 states=1 bits=4
+WL-XDG-CONFIGURE serial=4
+WL-CLIENT-CONFIGURED name=proof serial=4
+WAYLAND-ACK client=0 xdg=13 serial=4
+WAYLAND-POOL client=0 id=15 size=1228800 mmap=1228800
+WAYLAND-BUFFER client=0 id=16 pool=15 offset=0 640x480 stride=2560 format=0
+WAYLAND-ATTACH client=0 surface=12 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=12 callback=17
+WAYLAND-DRAW items=1 first=640x480 fmt=0 at=16,48 src0=0xffff0000 srcmid=0xffff00ff
+WAYLAND-BUF client=0 id=16 640x480 fmt=0 p0=0xffff0000 mid=0xffff00ff
+WAYLAND-PRESENT mode=drm 1280x800
+WAYLAND-FRAME n=1
+WAYLAND-SURFACE-ENTER client=0 surface=12 output=7
+WAYLAND-INPUT keyboard-focus client=0 surface=12
+WAYLAND-COMMIT client=0 surface=12 buffer=16 640x480 attach=0,0 pos=16,48 z=1 serial=5
+WAYLAND-MAP client=0 surface=12 x=16 y=48 w=640 h=480 scale=1
+WL-SURFACE-ENTER output=7
+WL-KEYBOARD-ENTER serial=6 surface=12 keys=0
+WL-MODIFIERS serial=6 depressed=0 latched=0 locked=0 group=0
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=5
+WAYLAND-RELEASE client=0 buffer=16 serial=5
+WL-CALLBACK id=17 serial=5
+WL-BUFFER-RELEASE name=proof count=1
+WL-CLIENT-READY name=proofWAYLAND-CLIENT-GONE id=0 reason=poll-hup
+linux-dyn /disk/bin/dmabuf-wl-client --socket /run/wayland-0
+linux: build_stack enter argc=3 envc=1 argv0_len=26
+linux: build_stack exit sp=0x7fffcc682cb0
+linux-dyn: pid 3 started (/disk/bin/dmabuf-wl-client)
+DMBUF-START
+WAYLAND-CLIENT id=0 fd=8
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=5
+WAYLAND-LINUX-DMABUF-BIND client=0 id=6 version=3 formats=2 modifiers=linear
+WAYLAND-BIND client=0 name=12 interface=zwp_linux_dmabuf_v1 version=3 id=6
+DMBUF-FORMAT format=0x34325258
+DMBUF-MODIFIER format=0x34325258 modifier=0x0
+DMBUF-FORMAT format=0x34325241
+DMBUF-MODIFIER format=0x34325241 modifier=0x0
+DMBUF-FORMATS xrgb-linear=1
+WAYLAND-TOPLEVEL client=0 id=9 surface=3 x=48 y=80
+WAYLAND-TITLE client=0 id=9 title="ferrum-dmabuf"
+WAYLAND-APPID client=0 id=9 app_id="ferrum.dmabuf"
+WAYLAND-FRAME n=2
+WAYLAND-CONFIGURE client=0 toplevel=9 xdg=8 serial=9 1280x800 states=[2]
+WAYLAND-FRAME n=3
+WAYLAND-UNMAP client=0 surface=3 was_mapped=false
+DMBUF-TOPLEVEL-CONFIGURE w=1280 h=800
+DMBUF-CONFIGURE serial=9
+DMBUF-SIZE 1280x800
+DMBUF-GBM backend=drm
+DMBUF-EGL version=1.5 vendor=Mesa Project
+DMBUF-EGL-INFO vendor=Mesa renderer=virgl (LLVMPIPE (LLVM 20.1.2, 256 bits)) version=OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5
+DMBUF-RESOURCE-1 handle=268435456 res=0x4001 1280x800 stride=5120 format=0x34325258 modifier=0x0 fd=8
+WAYLAND-ACK client=0 xdg=8 serial=9
+WAYLAND-LINUX-DMABUF-PARAMS client=0 params=7
+WAYLAND-LINUX-DMABUF-ADD client=0 params=7 plane=0 fd=9 offset=0 stride=5120 modifier=0x0
+WAYLAND-LINUX-DMABUF-BUFFER client=0 params=7 buffer=4278190080 1280x800 stride=5120 fmt=0x34325258 modifier=linear immediate=0
+WAYLAND-ATTACH client=0 surface=3 buffer=4278190080 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=3 callback=10
+WAYLAND-DMABUF-DIRECT client=0 surface=3 buffer=4278190080 fb=1073741825 handle=268435460 res=0x4001 1280x800 stride=5120 connector=48 crtc=16
+WAYLAND-FRAME n=4
+WAYLAND-INPUT keyboard-focus client=0 surface=3
+WAYLAND-COMMIT client=0 surface=3 buffer=4278190080 1280x800 attach=0,0 pos=0,0 z=2 serial=10
+WAYLAND-MAP client=0 surface=3 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=10 serial=10
+DMBUF-CALLBACK done=1
+DMBUF-FRAME-1 done=1 released=0
+DMBUF-RESOURCE-2 handle=268435461 res=0x4005 1280x800 stride=5120 format=0x34325258 modifier=0x0 fd=8
+WAYLAND-LINUX-DMABUF-PARAMS client=0 params=11
+WAYLAND-LINUX-DMABUF-ADD client=0 params=11 plane=0 fd=10 offset=0 stride=5120 modifier=0x0
+WAYLAND-LINUX-DMABUF-BUFFER client=0 params=11 buffer=4278190081 1280x800 stride=5120 fmt=0x34325258 modifier=linear immediate=0
+WAYLAND-ATTACH client=0 surface=3 buffer=4278190081 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=3 callback=10
+WAYLAND-COMMIT client=0 surface=3 buffer=4278190081 1280x800 attach=0,0 pos=0,0 z=2 serial=12
+WAYLAND-DMABUF-RELEASE client=0 surface=3 buffer=4278190080 reason=replaced restored=0
+WAYLAND-DMABUF-DROP client=0 surface=3 buffer=4278190080 fb=1073741825 reason=replaced
+WAYLAND-DMABUF-DIRECT client=0 surface=3 buffer=4278190081 fb=1073741826 handle=268435464 res=0x4005 1280x800 stride=5120 connector=48 crtc=16
+WAYLAND-FRAME n=5
+WAYLAND-CALLBACK-DONE client=0 callback=10 serial=12
+DMBUF-RELEASE buffer=0x7efea9650ca0 slot=0 total=1
+DMBUF-CALLBACK done=2
+DMBUF-FRAME-2 done=2 released=1
+DMBUF-RELEASE-OK released=1
+DMBUF-HOLD seconds=12
+WAYLAND-DMABUF-DROP client=0 surface=3 buffer=4278190081 fb=1073741826 reason=buffer-destroyed
+WAYLAND-SURFACE-DESTROY client=0 surface=3
+DMBUF-DONE failures=0
+DMBUF-PASS
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+linux-dyn: pid 3 exited (0)
+ferrum:/# 

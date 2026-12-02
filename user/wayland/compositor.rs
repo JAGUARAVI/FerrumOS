@@ -8,7 +8,10 @@
 
 #![allow(dead_code)]
 
-use crate::drm::{Scanout, FORMAT_XRGB8888};
+use crate::drm::{
+    Scanout, DRM_FOURCC_ARGB8888, DRM_FOURCC_XRGB8888, DRM_FORMAT_MOD_INVALID,
+    DRM_FORMAT_MOD_LINEAR, FORMAT_XRGB8888,
+};
 use crate::input::{
     self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
     BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_1, KEY_2, KEY_3, KEY_4,
@@ -52,6 +55,12 @@ const GLOBAL_XWAYLAND_SHELL: u32 = 10;
 /// (`Xwayland -shm`); this global is the GPU-discovery handshake, not a
 /// dmabuf scanout import.
 const GLOBAL_WL_DRM: u32 = 11;
+/// Modern dma-buf buffer factory.  v3 is the last version whose `format` /
+/// `modifier` events carry the supported format set without a
+/// `dmabuf_feedback` object; the kernel only accepts linear, single-plane
+/// XRGB8888/ARGB8888, so advertising v3 is honest and complete.
+const GLOBAL_LINUX_DMABUF: u32 = 12;
+const LINUX_DMABUF_VERSION: u32 = 3;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -320,27 +329,53 @@ struct ShmMap {
 }
 
 impl ShmMap {
-    /// Map a received dma-buf descriptor (wl_drm prime buffer).  The kernel's
-    /// `mmap_fd` on `FD_DMABUF` installs the GEM pages and the mapping keeps
-    /// its own reference, so the descriptor can be closed with the mapping.
-    fn from_dmabuf(fd: c_int, len: usize) -> Result<Arc<ShmMap>, c_int> {
-        let len = (len + 0xfff) & !0xfff;
+    /// Retain a received dma-buf descriptor without mapping it.  The direct
+    /// scanout path imports the fd through card0 and must not touch the guest
+    /// pages; the CPU fallback calls `ensure_map` and pays the transfer only
+    /// when composition really needs pixels.
+    fn from_dmabuf_lazy(fd: c_int, len: usize) -> Result<Arc<ShmMap>, c_int> {
         if len == 0 {
             return Err(22); // EINVAL
         }
-        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0)?;
         Ok(Arc::new(ShmMap {
-            ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
-            len: core::sync::atomic::AtomicUsize::new(len),
+            ptr: core::sync::atomic::AtomicUsize::new(0),
+            len: core::sync::atomic::AtomicUsize::new(0),
             fd,
             dmabuf: true,
         }))
     }
 
+    /// Map a received dma-buf descriptor for the CPU compositor.  The kernel's
+    /// `mmap_fd` on `FD_DMABUF` installs the GEM pages, transfers the latest
+    /// host rendering and keeps its own reference, so the descriptor can be
+    /// closed with the mapping.
+    fn from_dmabuf(fd: c_int, len: usize) -> Result<Arc<ShmMap>, c_int> {
+        let map = Self::from_dmabuf_lazy(fd, len)?;
+        map.ensure_map(len)?;
+        Ok(map)
+    }
+
+    /// Map on first CPU use.  Repeated calls are a no-op.
+    fn ensure_map(&self, len: usize) -> Result<(), c_int> {
+        if self.ptr.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            return Ok(());
+        }
+        let len = (len + 0xfff) & !0xfff;
+        if len == 0 {
+            return Err(22); // EINVAL
+        }
+        let ptr = crate::sys::mmap_shared(self.fd, len, PROT_READ, 0)?;
+        self.len.store(len, core::sync::atomic::Ordering::Relaxed);
+        self.ptr.store(ptr as usize, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Pull the exporter's latest host rendering into the shared pages.
-    /// `wl_shm` pools are CPU-written and must not issue this.
+    /// `wl_shm` pools are CPU-written and must not issue this.  An unmapped
+    /// buffer is never touched; that is what keeps the direct-scanout path
+    /// free of a CPU readback.
     fn sync_dmabuf(&self) {
-        if self.dmabuf {
+        if self.dmabuf && self.ptr.load(core::sync::atomic::Ordering::Relaxed) != 0 {
             if let Err(e) = crate::sys::ioctl(self.fd, FERRUM_DMABUF_SYNC, 0) {
                 logline!("WAYLAND-DMABUF-SYNC-FAIL fd={} errno={}", self.fd, e);
             }
@@ -388,7 +423,62 @@ struct Buffer {
     width: i32,
     height: i32,
     stride: i32,
+    /// wl_shm-style format (`0` ARGB8888, `1` XRGB8888) used by the CPU blit.
     format: u32,
+    /// Original DRM fourcc for a dma-buf.  Zero for an shm buffer.
+    drm_format: u32,
+    /// Explicit DRM layout modifier for a dma-buf.  Zero is LINEAR.
+    modifier: u64,
+}
+
+impl Buffer {
+    fn is_dmabuf(&self) -> bool {
+        self.map.dmabuf
+    }
+
+    fn byte_len(&self) -> usize {
+        (self.offset as usize)
+            .saturating_add((self.stride as usize).saturating_mul(self.height.max(0) as usize))
+    }
+}
+
+/// One dma-buf plane received by `zwp_linux_buffer_params_v1.add`.
+struct LinuxPlane {
+    plane_idx: u32,
+    fd: c_int,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+struct LinuxParams {
+    planes: Vec<LinuxPlane>,
+    /// A successful create already transferred the fds to the wl_buffer.
+    consumed: bool,
+}
+
+impl Drop for LinuxParams {
+    fn drop(&mut self) {
+        if !self.consumed {
+            for p in self.planes.drain(..) {
+                crate::sys::close(p.fd);
+            }
+        }
+    }
+}
+
+/// A dma-buf currently bound directly to the KMS scanout.  The compositor
+/// keeps the wl_buffer alive and does not release it until the scanout moves
+/// to another buffer (a newer commit, CPU composition or client teardown).
+/// That is a bounded "hold until replaced" fence: it prevents the client from
+/// rendering into a buffer the display may still be scanning out, without a
+/// vblank/page-flip event that this kernel does not provide.
+struct DirectLease {
+    client: usize,
+    surface: u32,
+    buffer_id: u32,
+    buffer: Buffer,
+    imported: crate::drm::ImportedFb,
 }
 
 struct XdgSurface {
@@ -652,6 +742,8 @@ enum ObjKind {
     XwaylandShell,
     XwaylandSurface,
     WlDrm,
+    LinuxDmabuf,
+    LinuxParams,
     Ignored,
 }
 
@@ -693,6 +785,8 @@ enum Obj {
         associated: bool,
     },
     WlDrm,
+    LinuxDmabuf { version: u32 },
+    LinuxParams(LinuxParams),
     Ignored,
 }
 
@@ -731,6 +825,8 @@ impl Obj {
             Obj::XwaylandShell => ObjKind::XwaylandShell,
             Obj::XwaylandSurface { .. } => ObjKind::XwaylandSurface,
             Obj::WlDrm => ObjKind::WlDrm,
+            Obj::LinuxDmabuf { .. } => ObjKind::LinuxDmabuf,
+            Obj::LinuxParams(_) => ObjKind::LinuxParams,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -919,6 +1015,13 @@ pub struct Server {
     map_count: u32,
     pointer: PointerState,
     cursor: Option<CursorState>,
+    /// No software cursor is painted.  Set by `--direct-scanout` (fullscreen
+    /// unredirect has no hardware cursor plane yet) or by
+    /// `wl_pointer.set_cursor(NULL)`.
+    cursor_hidden: bool,
+    /// Opt-in zero-copy fullscreen dmabuf scanout.
+    direct_scanout: bool,
+    direct_lease: Option<DirectLease>,
     keyboard: KeyboardState,
     inputs: Vec<InputDevice>,
     has_keyboard: bool,
@@ -1013,6 +1116,9 @@ impl Server {
                 grab: None,
             },
             cursor: None,
+            cursor_hidden: false,
+            direct_scanout: false,
+            direct_lease: None,
             keyboard: KeyboardState {
                 focus: None,
                 keys: Vec::new(),
@@ -1068,6 +1174,22 @@ impl Server {
         }
     }
 
+    /// Enable the opt-in zero-copy fullscreen dma-buf scanout.  The software
+    /// cursor is suspended because this KMS driver has no cursor/overlay
+    /// plane: any visible compositor overlay (cursor, second surface, tiling
+    /// border) correctly falls back to the CPU composite path.
+    pub fn set_direct_scanout(&mut self, on: bool) {
+        self.direct_scanout = on;
+        if on {
+            self.cursor_hidden = true;
+        }
+        logline!(
+            "WAYLAND-DMABUF-MODE direct={} software_cursor={}",
+            on as u8,
+            if self.cursor_hidden { "off" } else { "on" }
+        );
+    }
+
     fn next_serial(&mut self) -> u32 {
         let s = self.serial;
         self.serial = self.serial.wrapping_add(1).max(1);
@@ -1109,6 +1231,13 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_VIEWPORTER, "wp_viewporter", VIEWPORTER_VERSION);
         self.send_global(ci, registry, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", XWAYLAND_SHELL_VERSION);
         self.send_global(ci, registry, GLOBAL_WL_DRM, "wl_drm", 2);
+        self.send_global(
+            ci,
+            registry,
+            GLOBAL_LINUX_DMABUF,
+            "zwp_linux_dmabuf_v1",
+            LINUX_DMABUF_VERSION,
+        );
         self.send_global(
             ci,
             registry,
@@ -1173,6 +1302,12 @@ impl Server {
     }
 
     fn disconnect(&mut self, ci: usize, reason: &str, error: Option<ProtoError>) {
+        // A directly scanned-out dma-buf belongs to this client.  Move the
+        // display back to the CPU framebuffer and release the import while
+        // the wl_buffer object can still receive its release event.
+        if self.direct_lease.as_ref().map(|l| l.client) == Some(ci) {
+            self.release_direct_lease("client-gone", true, false);
+        }
         let Some(mut client) = self.clients.get_mut(ci).and_then(|c| c.take()) else {
             return;
         };
@@ -1459,6 +1594,8 @@ impl Server {
             ObjKind::XwaylandShell => self.req_xwayland_shell(ci, id, opcode, r),
             ObjKind::XwaylandSurface => self.req_xwayland_surface(ci, id, opcode, r, obj),
             ObjKind::WlDrm => self.req_wl_drm(ci, id, opcode, r, fds),
+            ObjKind::LinuxDmabuf => self.req_linux_dmabuf(ci, id, opcode, r),
+            ObjKind::LinuxParams => self.req_linux_params(ci, id, opcode, r, fds, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
@@ -3816,28 +3953,33 @@ impl Server {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer geometry"));
                 }
                 // wl_drm uses DRM fourcc names; the compositor's blit expects
-                // wl_shm-style 0=ARGB8888 / 1=XRGB8888.
-                let wl_format = match format {
-                    0x3432_5241 => WL_SHM_FORMAT_ARGB8888, // AR24
-                    0x3432_5258 => WL_SHM_FORMAT_XRGB8888, // XR24
+                // wl_shm-style 0=ARGB8888 / 1=XRGB8888.  Keep both so the
+                // direct-scanout path can reject ARGB (the kernel ADDFB2 path
+                // is XRGB only) while the CPU blitter still handles it.
+                let (wl_format, drm_format) = match format {
+                    0x3432_5241 => (WL_SHM_FORMAT_ARGB8888, DRM_FOURCC_ARGB8888), // AR24
+                    0x3432_5258 => (WL_SHM_FORMAT_XRGB8888, DRM_FOURCC_XRGB8888), // XR24
                     _ => {
                         crate::sys::close(fd);
                         return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer format"));
                     }
                 };
                 let len = (stride as usize).saturating_mul(height as usize);
-                let map = match ShmMap::from_dmabuf(fd, len) {
+                // Do not map here.  Mapping transfers the host virgl texture
+                // into guest pages; a fullscreen buffer bound directly to
+                // scanout must never pay that cost.
+                let map = match ShmMap::from_dmabuf_lazy(fd, len) {
                     Ok(map) => map,
                     Err(e) => {
                         crate::sys::close(fd);
                         logline!(
-                            "WAYLAND-WL-DRM-MMAP-FAIL client={} id={} len={} errno={}",
+                            "WAYLAND-WL-DRM-MAP-FAIL client={} id={} len={} errno={}",
                             ci,
                             new_id,
                             len,
                             e
                         );
-                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer mmap failed"));
+                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer import failed"));
                     }
                 };
                 self.add_object(
@@ -3850,21 +3992,248 @@ impl Server {
                         height,
                         stride,
                         format: wl_format,
+                        drm_format,
+                        modifier: DRM_FORMAT_MOD_LINEAR,
                     }),
                 )?;
                 logline!(
-                    "WAYLAND-WL-DRM-BUFFER client={} id={} kind=prime {}x{} stride={} format=0x{:x}",
+                    "WAYLAND-WL-DRM-BUFFER client={} id={} kind=prime {}x{} stride={} format=0x{:x} direct-eligible={}",
                     ci,
                     new_id,
                     width,
                     height,
                     stride,
-                    format
+                    format,
+                    (drm_format == DRM_FOURCC_XRGB8888) as u8
                 );
                 Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_drm request")),
         }
+    }
+
+    // ---- zwp_linux_dmabuf_v1 --------------------------------------------
+    fn req_linux_dmabuf(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux_dmabuf destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux_dmabuf create_params trailing data"));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::LinuxParams(LinuxParams {
+                        planes: Vec::new(),
+                        consumed: false,
+                    }),
+                )?;
+                logline!("WAYLAND-LINUX-DMABUF-PARAMS client={} params={}", ci, new_id);
+                Ok(true)
+            }
+            // v4+ feedback objects are not advertised (the global is v3).
+            2 | 3 => Err(ProtoError::new(
+                id,
+                DISPLAY_INVALID_METHOD,
+                "linux_dmabuf feedback requires v4",
+            )),
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown linux_dmabuf request")),
+        }
+    }
+
+    fn req_linux_params(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        fds: &mut Vec<i32>,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::LinuxParams(p) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params type mismatch"));
+        };
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                if p.consumed {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params already created"));
+                }
+                let Some(fd) = fds.first().copied() else {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params add missing fd"));
+                };
+                fds.remove(0);
+                let plane_idx = r.u32()?;
+                let offset = r.u32()?;
+                let stride = r.u32()?;
+                let mod_hi = r.u32()?;
+                let mod_lo = r.u32()?;
+                if !r.done() {
+                    crate::sys::close(fd);
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params add trailing data"));
+                }
+                let modifier = ((mod_hi as u64) << 32) | mod_lo as u64;
+                if plane_idx as usize >= 4
+                    || p.planes.len() >= 4
+                    || p.planes.iter().any(|q| q.plane_idx == plane_idx)
+                {
+                    crate::sys::close(fd);
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params plane index"));
+                }
+                p.planes.push(LinuxPlane {
+                    plane_idx,
+                    fd,
+                    offset,
+                    stride,
+                    modifier,
+                });
+                logline!(
+                    "WAYLAND-LINUX-DMABUF-ADD client={} params={} plane={} fd={} offset={} stride={} modifier=0x{:x}",
+                    ci,
+                    id,
+                    plane_idx,
+                    fd,
+                    offset,
+                    stride,
+                    modifier
+                );
+                Ok(true)
+            }
+            2 | 3 => {
+                let immediate = opcode == 3;
+                let new_id = if immediate { Some(r.u32()?) } else { None };
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let format = r.u32()?;
+                let flags = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params create trailing data"));
+                }
+                if p.consumed {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params already created"));
+                }
+                let planes = core::mem::take(&mut p.planes);
+                p.consumed = true;
+                let buf = match Self::make_linux_buffer(&planes, width, height, format, flags) {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        for pl in planes.iter() {
+                            crate::sys::close(pl.fd);
+                        }
+                        logline!(
+                            "WAYLAND-LINUX-DMABUF-FAIL client={} params={} {}x{} fmt=0x{:x} reason={}",
+                            ci,
+                            id,
+                            width,
+                            height,
+                            format,
+                            reason
+                        );
+                        if immediate {
+                            return Err(ProtoError::new(
+                                id,
+                                DISPLAY_IMPLEMENTATION,
+                                "linux_dmabuf create_immed failed",
+                            ));
+                        }
+                        let mut f = Writer::new(id, 1); // failed
+                        self.emit(ci, &mut f);
+                        return Ok(true);
+                    }
+                };
+                let buffer_id = if let Some(new_id) = new_id {
+                    self.add_object(ci, new_id, Obj::Buffer(buf))?;
+                    new_id
+                } else {
+                    let Some(new_id) = self.alloc_server_id(ci) else {
+                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "linux params id space"));
+                    };
+                    self.add_object(ci, new_id, Obj::Buffer(buf))?;
+                    let mut created = Writer::new(id, 0); // created
+                    created.u32(new_id);
+                    self.emit(ci, &mut created);
+                    new_id
+                };
+                logline!(
+                    "WAYLAND-LINUX-DMABUF-BUFFER client={} params={} buffer={} {}x{} stride={} fmt=0x{:x} modifier=linear immediate={}",
+                    ci,
+                    id,
+                    buffer_id,
+                    width,
+                    height,
+                    planes[0].stride,
+                    format,
+                    immediate as u8
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown linux params request")),
+        }
+    }
+
+    fn make_linux_buffer(
+        planes: &[LinuxPlane],
+        width: i32,
+        height: i32,
+        format: u32,
+        flags: u32,
+    ) -> Result<Buffer, &'static str> {
+        if flags != 0 {
+            return Err("flags");
+        }
+        if width <= 0 || height <= 0 || width > MAX_BUFFER_DIM || height > MAX_BUFFER_DIM {
+            return Err("geometry");
+        }
+        if planes.len() != 1 || planes[0].plane_idx != 0 {
+            return Err("planes");
+        }
+        let p = &planes[0];
+        if p.offset != 0 {
+            return Err("offset");
+        }
+        let row = (width as u32).saturating_mul(4);
+        if p.stride < row || p.stride as i64 > (MAX_BUFFER_DIM as i64) * 4 {
+            return Err("stride");
+        }
+        // The kernel imports only LINEAR (modifier 0) single-plane buffers.
+        // `DRM_FORMAT_MOD_INVALID` is the protocol's implicit-layout value;
+        // on this driver the implicit layout is linear, so normalize it.  v2
+        // clients send no modifier event at all and also get linear.
+        if p.modifier != DRM_FORMAT_MOD_LINEAR && p.modifier != DRM_FORMAT_MOD_INVALID {
+            return Err("modifier");
+        }
+        let (wl_format, drm_format) = match format {
+            DRM_FOURCC_XRGB8888 => (WL_SHM_FORMAT_XRGB8888, DRM_FOURCC_XRGB8888),
+            DRM_FOURCC_ARGB8888 => (WL_SHM_FORMAT_ARGB8888, DRM_FOURCC_ARGB8888),
+            _ => return Err("format"),
+        };
+        let len = (p.stride as usize).saturating_mul(height as usize);
+        let map = match ShmMap::from_dmabuf_lazy(p.fd, len) {
+            Ok(map) => map,
+            Err(_) => return Err("map"),
+        };
+        Ok(Buffer {
+            map,
+            offset: 0,
+            width,
+            height,
+            stride: p.stride as i32,
+            format: wl_format,
+            drm_format,
+            // Effective layout is linear for both LINEAR and INVALID.
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        })
     }
 
     // ---- xwayland_shell_v1 ----------------------------------------------
@@ -4162,6 +4531,38 @@ impl Server {
                     f.u32(fmt);
                     self.emit(ci, &mut f);
                 }
+            }
+            GLOBAL_LINUX_DMABUF if interface == "zwp_linux_dmabuf_v1" => {
+                if version > LINUX_DMABUF_VERSION {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_IMPLEMENTATION,
+                        "zwp_linux_dmabuf_v1 version too high",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::LinuxDmabuf { version })?;
+                // v3 format advertisement: one `format` event and, from v3,
+                // one `modifier` event per supported pair.  The kernel's
+                // GEM/ADDFB2 path is single-plane XRGB8888 and linear only;
+                // ARGB8888 is advertised for the CPU fallback blitter.
+                for fmt in [DRM_FOURCC_XRGB8888, DRM_FOURCC_ARGB8888] {
+                    let mut f = Writer::new(new_id, 0); // format
+                    f.u32(fmt);
+                    self.emit(ci, &mut f);
+                    if version >= 3 {
+                        let mut m = Writer::new(new_id, 1); // modifier
+                        m.u32(fmt)
+                            .u32((DRM_FORMAT_MOD_LINEAR >> 32) as u32)
+                            .u32(DRM_FORMAT_MOD_LINEAR as u32);
+                        self.emit(ci, &mut m);
+                    }
+                }
+                logline!(
+                    "WAYLAND-LINUX-DMABUF-BIND client={} id={} version={} formats=2 modifiers=linear",
+                    ci,
+                    new_id,
+                    version
+                );
             }
             GLOBAL_FRACTIONAL_SCALE if interface == "wp_fractional_scale_manager_v1" => {
                 if version > FRACTIONAL_SCALE_VERSION {
@@ -4898,6 +5299,8 @@ impl Server {
                         height,
                         stride,
                         format,
+                        drm_format: 0,
+                        modifier: 0,
                     }),
                 )?;
                 logline!(
@@ -4940,6 +5343,14 @@ impl Server {
         }
         if !r.done() {
             return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "buffer destroy trailing data"));
+        }
+        if self
+            .direct_lease
+            .as_ref()
+            .map(|l| l.client == ci && l.buffer_id == id)
+            .unwrap_or(false)
+        {
+            self.release_direct_lease("buffer-destroyed", true, false);
         }
         self.drop_buffer_references(ci, id);
         Ok(false)
@@ -5073,6 +5484,10 @@ impl Server {
                 } else {
                     Some(CursorState { client: ci, surface, hot_x: hx, hot_y: hy })
                 };
+                // A NULL cursor hides the compositor's fallback arrow too.
+                // A real cursor surface forces CPU composition; direct
+                // scanout has no hardware cursor plane to overlay it.
+                self.cursor_hidden = surface == 0;
                 self.damage.add_full();
                 Ok(true)
             }
@@ -7079,6 +7494,16 @@ impl Server {
         } else {
             return;
         };
+        // Queue the release before any redraw.  A new map composites
+        // immediately below; an ordinary commit is redrawn by
+        // `process_commits`.  The direct-scanout path removes this entry when
+        // it takes ownership of the buffer, so a direct buffer is never
+        // released while scanout 0 still references it.  A CPU composite
+        // leaves the entry for `flush_releases` after the blit.
+        let serial = self.next_serial();
+        if !self.pending_releases.iter().any(|(c, b, _)| *c == ci && *b == buffer_id) {
+            self.pending_releases.push((ci, buffer_id, serial));
+        }
         // New maps, popups and unmap-adjacent transitions keep the historical
         // ordering: composite before release/frame callbacks and before the
         // WAYLAND-MAP log, so a client or test that observes the map already
@@ -7149,10 +7574,6 @@ impl Server {
                     self.set_keyboard_focus(Focus { client: ci, surface: sid });
                 }
             }
-        }
-        let serial = self.next_serial();
-        if !self.pending_releases.iter().any(|(c, b, _)| *c == ci && *b == buffer_id) {
-            self.pending_releases.push((ci, buffer_id, serial));
         }
         logline!(
             "WAYLAND-COMMIT client={} surface={} buffer={} {}x{} attach={},{} pos={},{} z={} serial={}",
@@ -7266,6 +7687,239 @@ impl Server {
 
     /// Repaint the whole output.  Used for stacking, mapping and move
     /// transitions, where surface-local damage cannot describe the change.
+    /// Remove the deferred release for one buffer.  The direct path owns the
+    /// release of a buffer it has bound to scanout; the CPU path leaves the
+    /// entry in place for `flush_releases`.
+    fn take_pending_release(&mut self, ci: usize, buffer_id: u32) {
+        self.pending_releases
+            .retain(|(c, b, _)| !(*c == ci && *b == buffer_id));
+    }
+
+    fn direct_candidate(&self, width: i32, height: i32) -> Option<(usize, u32, u32, Buffer)> {
+        if !self.direct_scanout || !self.cursor_hidden || self.tiling.enabled {
+            return None;
+        }
+        let order = self.render_order();
+        if order.len() != 1 {
+            return None;
+        }
+        let (ci, sid) = order[0];
+        let s = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => s,
+            _ => return None,
+        };
+        if !s.mapped || s.subsurface.is_some() || s.scale != 1 || s.transform != 0 {
+            return None;
+        }
+        let buf = s.retained.clone()?;
+        // Direct scanout is the kernel's one full-display ADDFB2 path: linear
+        // XRGB8888, no offset, no scaling/crop, exactly the output geometry.
+        if !buf.is_dmabuf()
+            || buf.drm_format != DRM_FOURCC_XRGB8888
+            || buf.modifier != DRM_FORMAT_MOD_LINEAR
+            || buf.offset != 0
+            || buf.width != width
+            || buf.height != height
+            || buf.stride < width.saturating_mul(4)
+        {
+            return None;
+        }
+        let (ax, ay) = self.surface_abs_origin(ci, sid)?;
+        let (sx, sy, sw, sh, dw, dh) = surface_draw_rect(s, &buf);
+        if ax.saturating_add(s.attach_x) != 0
+            || ay.saturating_add(s.attach_y) != 0
+            || sx != 0
+            || sy != 0
+            || sw != buf.width
+            || sh != buf.height
+            || dw != width
+            || dh != height
+        {
+            return None;
+        }
+        Some((ci, sid, s.buffer.unwrap_or(0), buf))
+    }
+
+    /// Try to put the current scene on scanout 0 without a CPU copy.  Returns
+    /// true when the frame is presented; the caller must not composite.
+    fn try_direct_scanout(&mut self, width: i32, height: i32) -> bool {
+        let Some((ci, sid, buffer_id, buf)) = self.direct_candidate(width, height) else {
+            return false;
+        };
+        if let Some(lease) = self.direct_lease.as_ref() {
+            if lease.client == ci && lease.surface == sid && lease.buffer_id == buffer_id {
+                let refreshed = match self.kms.as_ref() {
+                    Some(Scanout::Kms(kms)) => kms.refresh_imported(&lease.imported),
+                    _ => Err(String::from("no KMS")),
+                };
+                match refreshed {
+                    Ok(()) => {
+                        self.take_pending_release(ci, buffer_id);
+                        self.note_present("drm");
+                        return true;
+                    }
+                    Err(e) => {
+                        logline!("WAYLAND-DMABUF-FLUSH-FAIL fb={} err={}", lease.imported.fb_id, e);
+                        return false;
+                    }
+                }
+            }
+        }
+        let imported = {
+            let Some(Scanout::Kms(kms)) = self.kms.as_mut() else {
+                return false;
+            };
+            let imported = match kms.import_dmabuf(
+                buf.map.fd,
+                buf.width as u32,
+                buf.height as u32,
+                buf.stride as u32,
+                buf.drm_format,
+            ) {
+                Ok(fb) => fb,
+                Err(e) => {
+                    logline!(
+                        "WAYLAND-DMABUF-IMPORT-FAIL client={} surface={} buffer={} {}x{} stride={} err={}",
+                        ci,
+                        sid,
+                        buffer_id,
+                        buf.width,
+                        buf.height,
+                        buf.stride,
+                        e
+                    );
+                    return false;
+                }
+            };
+            if let Err(e) = kms.bind_imported(&imported) {
+                logline!(
+                    "WAYLAND-DMABUF-SETCRTC-FAIL fb={} res=0x{:x} err={}",
+                    imported.fb_id,
+                    imported.res_id,
+                    e
+                );
+                kms.release_imported(&imported);
+                return false;
+            }
+            imported
+        };
+        if let Some(old) = self.direct_lease.take() {
+            self.release_lease_inner(old, false, "replaced", false);
+        }
+        self.take_pending_release(ci, buffer_id);
+        logline!(
+            "WAYLAND-DMABUF-DIRECT client={} surface={} buffer={} fb={} handle={} res=0x{:x} {}x{} stride={} connector={} crtc={}",
+            ci,
+            sid,
+            buffer_id,
+            imported.fb_id,
+            imported.handle,
+            imported.res_id,
+            imported.width,
+            imported.height,
+            imported.stride,
+            match self.kms.as_ref() {
+                Some(Scanout::Kms(kms)) => kms.connector_id,
+                _ => 0,
+            },
+            match self.kms.as_ref() {
+                Some(Scanout::Kms(kms)) => kms.crtc_id,
+                _ => 0,
+            }
+        );
+        self.direct_lease = Some(DirectLease {
+            client: ci,
+            surface: sid,
+            buffer_id,
+            buffer: buf,
+            imported,
+        });
+        self.note_present("drm");
+        true
+    }
+
+    fn note_present(&mut self, backend: &str) {
+        if !self.drm_presented {
+            self.drm_presented = true;
+            logline!("WAYLAND-PRESENT mode={} {}x{}", backend, self.width, self.height);
+        }
+        self.present_count = self.present_count.wrapping_add(1);
+        logline!("WAYLAND-FRAME n={}", self.present_count);
+    }
+
+    fn release_lease_inner(
+        &mut self,
+        lease: DirectLease,
+        restore: bool,
+        reason: &str,
+        defer_release: bool,
+    ) {
+        self.take_pending_release(lease.client, lease.buffer_id);
+        let mut restored = false;
+        if restore {
+            if let Some(Scanout::Kms(kms)) = self.kms.as_ref() {
+                match kms.restore_compositor() {
+                    Ok(()) => restored = true,
+                    Err(e) => logline!("WAYLAND-DMABUF-RESTORE-FAIL err={}", e),
+                }
+            }
+        }
+        if let Some(Scanout::Kms(kms)) = self.kms.as_ref() {
+            kms.release_imported(&lease.imported);
+        }
+        let exists = self.object_exists(lease.client, lease.buffer_id);
+        if exists && defer_release {
+            // CPU fallback will read this buffer for the frame it is about to
+            // composite.  Defer the release to `flush_releases` so the client
+            // cannot recycle the storage before that blit.
+            let serial = self.next_serial();
+            self.pending_releases
+                .push((lease.client, lease.buffer_id, serial));
+            logline!(
+                "WAYLAND-DMABUF-RELEASE-DEFER client={} surface={} buffer={} reason={} restored={} serial={}",
+                lease.client,
+                lease.surface,
+                lease.buffer_id,
+                reason,
+                restored as u8,
+                serial
+            );
+        } else if exists {
+            let mut rel = Writer::new(lease.buffer_id, 0); // wl_buffer.release
+            self.emit(lease.client, &mut rel);
+            logline!(
+                "WAYLAND-DMABUF-RELEASE client={} surface={} buffer={} reason={} restored={}",
+                lease.client,
+                lease.surface,
+                lease.buffer_id,
+                reason,
+                restored as u8
+            );
+        }
+        logline!(
+            "WAYLAND-DMABUF-DROP client={} surface={} buffer={} fb={} reason={}",
+            lease.client,
+            lease.surface,
+            lease.buffer_id,
+            lease.imported.fb_id,
+            reason
+        );
+    }
+
+    /// Release the active direct-scanout lease.  With `restore`, rebind the
+    /// CPU dumb buffer first so the next composite is what the display shows.
+    /// `defer_release` queues `wl_buffer.release` until after the CPU blit.
+    fn release_direct_lease(&mut self, reason: &str, restore: bool, defer_release: bool) {
+        if let Some(lease) = self.direct_lease.take() {
+            self.release_lease_inner(lease, restore, reason, defer_release);
+        }
+    }
+
     fn redraw_full(&mut self) {
         self.damage.add_full();
         self.redraw();
@@ -7281,6 +7935,19 @@ impl Server {
         // recompute before every composition so parent moves and output-bound
         // constraint adjustment are always reflected.
         self.update_popup_positions();
+        // Zero-copy path: one fullscreen linear XRGB8888 dma-buf and no
+        // compositor overlay is bound straight to scanout 0.  This happens
+        // before the item list is built, so no dma-buf is ever mapped for
+        // this frame.
+        if self.direct_scanout && self.try_direct_scanout(width, height) {
+            return;
+        }
+        if self.direct_lease.is_some() {
+            // The scene needs composition again (another surface, a visible
+            // cursor, a move/scale, or a non-fullscreen buffer).  Rebind the
+            // CPU dumb buffer and let the client recycle its buffer.
+            self.release_direct_lease("composite", true, true);
+        }
         // Build the composite list in bottom-to-top compound-window order
         // before borrowing the scanout buffer.
         let order = self.render_order();
@@ -7316,6 +7983,30 @@ impl Server {
                     b
                 }
             };
+            if buf.map.ptr() == core::ptr::null_mut() {
+                // CPU fallback for a dma-buf that could not be directly
+                // scanned out.  This is the only point where the compositor
+                // maps/transfers the buffer; the direct path returned above.
+                if let Err(e) = buf.map.ensure_map(buf.byte_len()) {
+                    logline!(
+                        "WAYLAND-DMABUF-MMAP-FAIL client={} surface={} len={} errno={}",
+                        ci,
+                        sid,
+                        buf.byte_len(),
+                        e
+                    );
+                    continue;
+                }
+                logline!(
+                    "WAYLAND-DMABUF-CPU-FALLBACK client={} surface={} buffer={} {}x{} stride={}",
+                    ci,
+                    sid,
+                    s.buffer.unwrap_or(0),
+                    buf.width,
+                    buf.height,
+                    buf.stride
+                );
+            }
             let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
                 continue;
             };
@@ -7353,6 +8044,11 @@ impl Server {
                     _ => return None,
                 },
             };
+            if buf.map.ptr() == core::ptr::null_mut() {
+                if buf.map.ensure_map(buf.byte_len()).is_err() {
+                    return None;
+                }
+            }
             let (src_x, src_y, src_w, src_h, dst_w, dst_h) = surface_draw_rect(s, &buf);
             Some(DrawItem {
                 base: buf.map.ptr() as usize,
@@ -7495,7 +8191,7 @@ impl Server {
         for d in items {
             Self::draw_item(pixels, pitch, width, height, &d, (dx0, dy0, dx1, dy1));
         }
-        if !has_cursor_item {
+        if !has_cursor_item && !self.cursor_hidden {
             draw_arrow_cursor(
                 pixels,
                 pitch,
@@ -7506,17 +8202,12 @@ impl Server {
                 (dx0, dy0, dx1, dy1),
             );
         }
-        if !self.drm_presented {
-            self.drm_presented = true;
-            logline!("WAYLAND-PRESENT mode={} {}x{}", backend, width, height);
-        }
         match kms.dirty() {
             Ok(()) => {
                 // The pixels are on the scanout now.  A per-frame marker lets
                 // a QMP test wait for the frame it just triggered instead of
                 // racing a fixed sleep against the software composite.
-                self.present_count = self.present_count.wrapping_add(1);
-                logline!("WAYLAND-FRAME n={}", self.present_count);
+                self.note_present(backend);
             }
             Err(e) => logline!("WAYLAND-PRESENT-ERROR {}", e),
         }

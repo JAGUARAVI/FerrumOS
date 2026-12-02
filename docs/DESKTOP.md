@@ -12,7 +12,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
 | D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
-| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output, `wl_shm` only, CPU composition into one DRM dumb buffer. |
+| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output; CPU `wl_shm` composition into one DRM dumb buffer, plus `zwp_linux_dmabuf_v1` v3 import and an opt-in `--direct-scanout` path for one fullscreen linear XRGB8888 dma-buf (no hardware cursor/overlay plane). |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
@@ -22,7 +22,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Sway 1.9 (nested) | **Bounded M1** | Real Ubuntu Sway 1.9 / wlroots 0.17 through the Linux ABI on the nested pixman software renderer, hosting a GTK3 session shell. `ferrum-sway` is fully package-installed (Sway, swaybg wallpaper and the static `sway-session` helper) and `make test-dm-sway` proves typed greeter -> PAM -> logind -> installed Sway -> QMP wallpaper/client pixels/input -> logout -> painted greeter -> logind poweroff. No DRM/GBM/EGL, swaybar/lock/idle, portal, Xwayland, multi-output or physical-hardware claim. |
 | KDE/Xfce/Weston | **Not implemented** | No session manager or toolkit-desktop integration; the bounded guest Mesa virgl EGL/GBM path exists, but none of these desktops is integrated. |
 | X11 via Xwayland | **Bounded M1** | Real Ubuntu 24.04 Xwayland 24.1.6 through the Linux ABI in rootless mode on the `wl_shm` compositor; `xwayland_shell_v1`, `x11-probe` and `xeyes` render; the standalone X11 lane has no XWM/GLX/Xorg server, while the GNOME nested session uses Xwayland glamor/DRI3 on the virgl render node. |
-| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: GPU render + CPU composite** | GNOME's native parent imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC`; Hyprland renders on the virgl node and reads its FBO back into `wl_shm`. The native compositor still CPU-composites and presents through `wl_shm`/the firmware framebuffer; there is no zero-copy dmabuf scanout. A Linux-ABI Mesa virgl EGL/GBM client and ADDFB2 direct-scanout kernel path exist (`make test-egl-gbm`). |
+| GPU-composited desktop, compositor EGL/dmabuf buffers | **Bounded: CPU composite default, zero-copy fullscreen opt-in** | GNOME's native parent imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC`; Hyprland renders on the virgl node and reads its FBO back into `wl_shm` in the packaged session. The native compositor's default remains CPU composition into a dumb buffer. `zwp_linux_dmabuf_v1` v3 import plus `--direct-scanout` binds one fullscreen linear XRGB8888 dma-buf through `PRIME_FD_TO_HANDLE`/`ADDFB2`/`SETCRTC` with no CPU readback (`make test-dmabuf`, `tests/gpu/dmabuf_wl_client.c`); any second surface, cursor, scale/crop or ARGB buffer falls back to CPU. A Linux-ABI Mesa virgl EGL/GBM client and direct-KMS ADDFB2 probe also exist (`make test-egl-gbm`). |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
 `test-gui-shell`, `test-desktop`, `test-browser-desktop`, `test-wayland`,
@@ -417,10 +417,14 @@ cannot silently fall back to Linux syscalls.
 | `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` 120; the output scale remains 1 |
 
 `wl_surface` supports attach offsets, `damage_buffer`, `frame`, opaque and
-input regions, buffer scale and the normal commit lifecycle. There is no
-`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane; the
-compositor draws a software arrow (or a client `set_cursor` surface) into the
-CPU scanout.
+input regions, buffer scale and the normal commit lifecycle.
+`zwp_linux_dmabuf_v1` v3 advertises XRGB8888/ARGB8888 with explicit linear
+modifiers; the default path maps a dma-buf into the CPU compositor on first
+use, while `--direct-scanout` unredirects one fullscreen linear XRGB8888
+buffer through card0. There is no explicit sync/dma-fence, hardware cursor
+plane or overlay plane; the compositor draws a software arrow (or a client
+`set_cursor` surface) into the CPU scanout, and direct mode suspends that
+arrow rather than pretending to overlay it.
 
 `xdg_popup` placement uses copied positioner rules: anchor rect, anchor,
 gravity, offset, flip and slide constraints, explicit grab, inside-press
