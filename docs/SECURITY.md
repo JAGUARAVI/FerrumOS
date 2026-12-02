@@ -293,8 +293,10 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   There is no cgroup, tracing, XDP or seccomp eBPF attachment, no BTF, no
   map-in-map/per-CPU map and no tail call.  Map freeze covers syscall
   updates and new program loads, not a program that already holds a value
-  pointer; there is no BPF spin lock.  The subsystem is not a sandbox boundary
-  against root: it is a bounded packet-filter and map facility.
+  pointer; there is no BPF spin lock.  There is also no `CAP_BPF`/`CAP_SYS_ADMIN`
+  check on `bpf(2)`: any task that can call it can create maps and load this
+  program type.  The subsystem is not a sandbox boundary against root: it is a
+  bounded packet-filter and map facility.
 
 Evidence: `tests/linux/seccomp_probe.c`, `make test-linux`;
 `kernel/src/linux.rs` (`seccomp_verify`, `seccomp_run`, `seccomp_install`).

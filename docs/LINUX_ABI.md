@@ -1059,8 +1059,10 @@ payload length truncates it to that many bytes, and a larger value accepts it un
 the same verdict shape as a Linux socket filter at the transport layer. TCP attach, cgroup/trace/
 XDP attachment, `SO_ATTACH_FILTER` (classic-BPF attach on sockets), map-in-map, per-CPU maps, BTF,
 tail calls, spin locks, user-ring buffers and `BPF_LINK_CREATE` are not implemented and return the
-Linux unsupported/`EINVAL` error instead of faking success. Evidence: `tests/linux/bpf_probe.c`
-(`BPF-*` markers), `make test-bpf` (BIOS + UEFI).
+Linux unsupported/`EINVAL` error instead of faking success.  There is no
+`CAP_BPF`/`CAP_SYS_ADMIN` gate on `bpf(2)`: any task that can issue the syscall can create maps and
+load this program type.  Evidence: `tests/linux/bpf_probe.c` (`BPF-*` markers), `make test-bpf`
+(BIOS + UEFI).
 
 ## 10. Time, timers and administrative calls
 
