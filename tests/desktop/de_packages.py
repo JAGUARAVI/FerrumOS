@@ -413,9 +413,23 @@ def main() -> int:
                     help="also build the real ferrum-gnome package (v2, ~250 MiB)")
     ap.add_argument("--gnome-force", action="store_true",
                     help="rebuild ferrum-gnome even when its manifest matches")
+    ap.add_argument("--xfce", action="store_true",
+                    help="also build the real Xfce 4.18 package closure")
+    ap.add_argument("--xfce-only", action="store_true",
+                    help="build only ferrum-session and the Xfce closure")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.stage, exist_ok=True)
+    sys.path.insert(0, os.path.join(ROOT, "tests", "desktop"))
+    if args.xfce_only:
+        import xfce_packages
+        built = xfce_packages.build(args.out, os.path.join(args.stage, "xfce"),
+                                    write_index=True)
+        for path in built:
+            if os.path.exists(path):
+                print(os.path.basename(path), os.path.getsize(path))
+        print("index", os.path.join(args.out, "index.json"))
+        return 0
     # The real ferrum-gnome package and the blocked descriptor are mutually
     # exclusive: both own usr/share/wayland-sessions/gnome.desktop.  Remove
     # the stale alternative so one repository never offers both.
@@ -477,6 +491,10 @@ def main() -> int:
             "gnome), GSettings schemas, and PAM/logind handoff are absent.  "
             "`session list` reports this descriptor unavailable.",
             depends=["ferrum-sway"]))
+    if args.xfce:
+        import xfce_packages
+        xfce_packages.build(args.out, os.path.join(args.stage, "xfce"),
+                            write_index=False)
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),

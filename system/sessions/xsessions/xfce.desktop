@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Xfce Session
+Comment=Xfce 4.18 GTK3 desktop on rootless Xwayland (FerrumOS X11 WM shim)
+Exec=/disk/bin/xfce-session
+TryExec=/disk/bin/xfce-session
+Type=Application
+DesktopNames=XFCE
+X-Ferrum-Abi=linux
+X-Ferrum-X11-Server=/disk/bin/xfce-xwayland
+X-Ferrum-X11-WM=/disk/bin/xfce-x11wm --redirect-only
+X-Ferrum-X11-Display=:0
+X-Ferrum-Session-Bus=/disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64
+X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket

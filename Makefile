@@ -163,7 +163,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo gui screenshot verify check-docs clean distclean help \ test-pam test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-x11 test-dm-xfce \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -1349,6 +1349,18 @@ test-dm-x11: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
 	@echo "== DM rootless Xwayland X11 session: greeter -> PAM/logind -> X11 WM/client -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/dm_x11_test.py
 
+# Installable Xfce 4.18 gate: the real Ubuntu 24.04 XFCE closure (xfce4-
+# session, xfwm4, xfce4-panel, xfdesktop, xfsettingsd, xfconfd and
+# xfce4-terminal) plus pinned Xwayland 24.1.6 is packaged as .fpkg, installed
+# with the guest pkg manager into a fresh FFS2 image, and reached through the
+# typed greeter/PAM/logind path as uid 1000.  QMP pixels prove the grape
+# wallpaper, panel and terminal; QMP pointer/keyboard drive the terminal and
+# its real Xfce logout returns to a repainted greeter before logind poweroff.
+test-dm-xfce: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
+              $(PAM_STAMP) $(DM_STAMP) $(USER_STAMP) $(WAYLAND_NATIVE_ELF)
+	@echo "== DM -> installed Xfce 4.18 .fpkg -> PAM/logind -> Xwayland desktop -> logout -> poweroff (BIOS, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/dm_xfce_test.py
+
 test-auth: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(AUTH_ETC_STAMP) $(USER_STAMP)
 	@echo "== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)"
 	@set -eu; tests/auth/run.sh
@@ -2188,6 +2200,7 @@ help:
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
 	@echo "  make test-dm-x11   display-manager X11 session via rootless Xwayland (BIOS, QMP)"
+	@echo "  make test-dm-xfce  DM -> installed Xfce 4.18 .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-de-hyprland  Hyprland/Aquamarine nested wl_shm session (.fpkg, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"
 	@echo "  make test-firefox-window-page real Firefox local page inside the Wayland window"

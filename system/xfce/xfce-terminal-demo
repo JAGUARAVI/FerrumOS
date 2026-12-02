@@ -1,0 +1,22 @@
+#!/disk/bin/dash
+# FerrumOS Xfce session terminal client.
+#
+# This is a real xfce4-terminal child process: VTE allocates the PTY, dash
+# reads the QMP-delivered key line, and the screen-colour change is the
+# compositor-visible proof that keyboard input reached the X11 client.
+# Typing `q` requests the real Xfce session logout (org.xfce.SessionManager),
+# which returns the display manager to the greeter.
+printf '\033[44m\033[2J'
+printf '\033[37m\033[HXFCE-TERMINAL-READY\033[0m\n'
+while read -r key; do
+    case "$key" in
+        a*)
+            printf '\033[41m\033[2J'
+            printf '\033[37m\033[HXFCE-TERMINAL-KEY-a\033[0m\n'
+            ;;
+        q*)
+            printf 'XFCE-TERMINAL-LOGOUT\n'
+            exec /disk/bin/xfce4-session-logout --logout --fast
+            ;;
+    esac
+done
