@@ -145,6 +145,11 @@ def stage_base(work, repo):
                 # The optional llvm package owns these; keeping one owner
                 # avoids a cross-package path conflict at install time.
                 continue
+            if (name.startswith(("libLLVM.so.23.1-rust-", "librustc_driver-",
+                                 "libstd-"))):
+                # Rust's driver/LLVM exceed the v1 entry byte cap and are
+                # base-image content, not part of the C/C++ package set.
+                continue
             p = os.path.join(dp, name)
             rel = os.path.relpath(p, stage).replace(os.sep, "/")
             entries.append((p, rel, 0o644))
