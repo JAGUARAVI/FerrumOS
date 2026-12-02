@@ -177,6 +177,23 @@ impl Webview {
             if let Some((w, h)) = wayland::pump_resize() {
                 self.on_resize(w, h);
             }
+            if wayland::resize_pending() {
+                let n = wayland::poll(&mut events, 2);
+                for ev in events.iter().take(n.max(0) as usize) {
+                    self.handle(ev);
+                }
+                if wayland::close_requested() {
+                    self.quit = true;
+                }
+                if let Some((w, h)) = wayland::pump_resize() {
+                    self.on_resize(w, h);
+                }
+                if self.quit {
+                    log(b"exit status=0");
+                    return 0;
+                }
+                continue;
+            }
             let mut wait = if self.dirty { 0 } else { self.next_wait_ms() };
             if wayland::present_blocked() {
                 wait = wait.min(2);

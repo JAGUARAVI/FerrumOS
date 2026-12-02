@@ -1109,6 +1109,14 @@ pub fn pump_resize() -> Option<(i32, i32)> {
     c.resized.take()
 }
 
+/// True while a configured size is waiting for both shm buffers to be
+/// released.  A busy host must stop composing frames until they drain;
+/// otherwise continuous presents can keep one buffer busy forever and the
+/// configure is never applied.
+pub fn resize_pending() -> bool {
+    active() && client().pending_size.is_some()
+}
+
 pub fn frame_needs_full() -> bool {
     active() && client().frame_full
 }
