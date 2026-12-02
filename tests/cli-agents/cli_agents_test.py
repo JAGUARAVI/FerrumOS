@@ -46,8 +46,8 @@ PROMPT = b"ferrum:/# "
 # Hosts running several TCG guests in parallel are much slower than an idle
 # workstation; every guest-side timeout is multiplied by this scale.
 SCALE = float(os.environ.get("CLI_AGENTS_TIMEOUT_SCALE") or 1)
-HTTP_PORT = 18080
-HTTPS_PORT = 18443
+HTTP_PORT = int(os.environ.get("CLI_AGENTS_HTTP_PORT") or 18080)
+HTTPS_PORT = int(os.environ.get("CLI_AGENTS_HTTPS_PORT") or 18443)
 IMAGE_MB = 1024
 NATIVE_MB = 1024
 BOOT_MB = 256
@@ -588,7 +588,8 @@ def main(argv=None):
         # a blocker when the host/slirp resolver cannot answer, so a resolver
         # outage does not hide the local TLS result.
         net_out = cmd("Node 18 DNS/HTTP/HTTPS probe",
-            "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/node_probe.mjs", 420,
+            f"linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/node_probe.mjs "
+            f"{HTTP_PORT} {HTTPS_PORT}", 420,
             ["CLI-NODE-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
              "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0], required=False)
         if "CLI-DNS-OK" in net_out:
