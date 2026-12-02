@@ -625,6 +625,18 @@ def main(argv=None):
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/shell_probe.mjs",
             180, ["CLI-SHELL-OK", "CLI-SHELL-ARGV-OK", "CLI-SHELL-RESULT PASS"], [0])
 
+        # Real forkpty relay.  A Linux session leader opens /dev/ptmx, the
+        # forkpty child becomes the slave's controlling terminal and execs
+        # dash; both its stdout and the exit status must reach the driver.
+        # This is the exact path that used to fail with EPERM from TIOCSCTTY.
+        pty_relay = cmd("PTY relay dash",
+            "linux /disk/bin/ptyrun /disk/bin/dash -c \"echo pty-ok\"", 300,
+            ["PTYRUN-EXIT 0"], [0])
+        if pty_relay:
+            cmd("PTY relay transcript", "cat /tmp/ptyrun.out", 120,
+                ["pty-ok", "PTYRUN-EXIT 0"], [0])
+
+
         # Agent attempts.  These are recorded as blocked if they do not
         # return; the previous checks are already in the manifest.
         claude_hung = False
