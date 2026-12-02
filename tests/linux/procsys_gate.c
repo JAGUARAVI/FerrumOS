@@ -2017,17 +2017,23 @@ static int check_aslr_sysctl(const char *self)
     if (write_all_file("/proc/sys/kernel/randomize_va_space", "0\n") < 0)
         return fail("aslr: disable errno=%d", errno);
     char first[256], second[256];
-    if (stack_address_once(self, first, sizeof(first)) != 0 ||
-        stack_address_once(self, second, sizeof(second)) != 0)
+    int helper_ok = stack_address_once(self, first, sizeof(first)) == 0 &&
+                    stack_address_once(self, second, sizeof(second)) == 0;
+    int same = helper_ok && strcmp(first, second) == 0;
+    /* Restore the previous value before reporting, even when a helper or the
+       comparison failed, so one failed assertion cannot leave ASLR disabled
+       for every later probe in this boot. */
+    const char *restore = initial == 0 ? "0\n" : "1\n";
+    int restore_errno = 0;
+    if (write_all_file("/proc/sys/kernel/randomize_va_space", restore) < 0)
+        restore_errno = errno;
+    if (!helper_ok)
         return fail("aslr: exec helper failed errno=%d", errno);
-    if (strcmp(first, second) != 0)
+    if (!same)
         return fail("aslr: stack base changed with randomization off: "
                     "'%s' vs '%s'", first, second);
-    if (write_all_file("/proc/sys/kernel/randomize_va_space", "1\n") < 0)
-        return fail("aslr: re-enable errno=%d", errno);
-    if (initial == 0 &&
-        write_all_file("/proc/sys/kernel/randomize_va_space", "0\n") < 0)
-        return fail("aslr: restore errno=%d", errno);
+    if (restore_errno != 0)
+        return fail("aslr: restore errno=%d", restore_errno);
     printf("PROCSYS-ASLR-OK initial=%ld stack=%s", initial, first);
     if (first[0] && first[strlen(first) - 1] != '\n')
         printf("\n");
