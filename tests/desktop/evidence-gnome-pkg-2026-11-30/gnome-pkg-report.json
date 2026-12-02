@@ -1,0 +1,73 @@
+{
+  "accel": "tcg",
+  "date": "2026-12-02T02:03:28Z",
+  "host": "ip-172-26-9-139",
+  "image": "/home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-base.img",
+  "image_sha256": "f0a0c501561743713823cfb16a00e21051141775b4403166096082f1129d3078",
+  "installed_files": 2665,
+  "kernel_sha256": "2e2fac5b6e14a80b3bab1e5ed12b83e881de61e09140f1a0d6c7cc0d98129928",
+  "kernel_size": 10474824,
+  "log": "/home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-test.log",
+  "mode": "installed",
+  "packages": {
+    "ferrum-de-runtime-1-0.1.1-x86_64.fpkg": {
+      "files": 70,
+      "installed_size": 20971037,
+      "package_format": "fpkg-v1",
+      "sha256": "e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7",
+      "size": 20973934
+    },
+    "ferrum-de-runtime-2-0.1.1-x86_64.fpkg": {
+      "files": 71,
+      "installed_size": 16320216,
+      "package_format": "fpkg-v1",
+      "sha256": "f689aa0ee170defa6ddd8945ae9f1068d33bbcce444eb33a8eda5d4016b688b5",
+      "size": 16323435
+    },
+    "ferrum-gnome-46.2-x86_64.fpkg": {
+      "files": 2665,
+      "installed_size": 243818166,
+      "package_format": "fpkg-v2",
+      "sha256": "c55c082fb06751c6703c9409f3fb4b077eba96ff14ddcdea7bf3c6c5c138e8ca",
+      "size": 243998995
+    },
+    "ferrum-gtk-session-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 27436,
+      "package_format": "fpkg-v1",
+      "sha256": "828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1",
+      "size": 27739
+    },
+    "ferrum-hyprland-0.1.1-x86_64.fpkg": {
+      "files": 2,
+      "installed_size": 612,
+      "package_format": "fpkg-v1",
+      "sha256": "4df35899de9ab5714c94a1cea6cfbeee636596116e9ffacb79270d357047284c",
+      "size": 868
+    },
+    "ferrum-session-0.1.1-x86_64.fpkg": {
+      "files": 4,
+      "installed_size": 1300673,
+      "package_format": "fpkg-v1",
+      "sha256": "2bdc1daf91e448fa7ced0fe1a3c0f23d39992b07dd17b7f763306f9d5f43018e",
+      "size": 1300957
+    },
+    "ferrum-sway-0.1.1-x86_64.fpkg": {
+      "files": 3,
+      "installed_size": 601153,
+      "package_format": "fpkg-v1",
+      "sha256": "9ce03819fcd7bafd416cac1064d8b5d39cfa7806eb94c59cfdd08763dc75b7a4",
+      "size": 601492
+    }
+  },
+  "result": "FAIL",
+  "screenshots": [],
+  "serial_log": "/home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-serial.log",
+  "timerfd_probe": [
+    "TFD-PROBE expired ready=1",
+    "TFD-PROBE rearm-future ready=0 read=-1 count=0",
+    "TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0",
+    "TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0",
+    "TFD-PROBE RESULT=PASS failures=0"
+  ]
+}

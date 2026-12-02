@@ -300,7 +300,12 @@ def probe_wallpaper(s) -> str:
     here before the compositor starts.
     """
     log("== wallpaper staging probe")
+    ver = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
+                 "/disk/bin/gjs --version", 120)
+    log("  " + ver.decode("utf-8", "replace").strip().splitlines()[-1])
     cmd(s, "write /tmp/wallpaper-probe.js " + WALLPAPER_JS, 120)
+    shown = cmd(s, "cat /tmp/wallpaper-probe.js", 120)
+    log("  probe script: " + shown.decode("utf-8", "replace").strip()[-300:])
     r = cmd(s, "linux /disk/bin/gnome-launch --display :9 "
                "/disk/bin/gjs /tmp/wallpaper-probe.js", 300)
     text = r.decode("utf-8", "replace")
@@ -485,7 +490,8 @@ def run_gate(image: str, keep: bool, evidence: str | None,
              accel: str, kernel_sha: str | None = None,
              kernel_size: int | None = None, installed: bool = False,
              verify: bool = False, session_foreground: bool = False,
-             verify_timeout: int = 7200, probe_timerfd: bool = False) -> int:
+             verify_timeout: int = 7200, probe_timerfd: bool = False,
+             probe_wallpaper: bool = False) -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
@@ -607,7 +613,11 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         log("  PASS session list: gnome available at "
             "/disk/usr/share/wayland-sessions/gnome.desktop")
 
-        report["wallpaper_probe"] = probe_wallpaper(s)
+        if probe_wallpaper:
+            report["wallpaper_probe"] = probe_wallpaper(s)
+        else:
+            log("  wallpaper GJS probe skipped (optional; QMP checks the "
+                "actual painted pixels)")
 
         log("== native host compositor")
         send_checked(s, "spawn /disk/bin/wayland-native --socket /run/wayland-0 "
@@ -875,8 +885,10 @@ def main() -> int:
     ap.add_argument("--verify-timeout", type=int, default=7200,
                     help="seconds allowed for the full pkg verify (default 7200)")
     ap.add_argument("--probe-timerfd", action="store_true",
-                    help="run /disk/bin/timerfd-probe before the session "
-                         "(diagnostic image only)")
+                    help="run /disk/bin/timerfd-probe before the session")
+    ap.add_argument("--probe-wallpaper", action="store_true",
+                    help="run the GJS/GdkPixbuf wallpaper staging probe "
+                         "(slow under TCG; the QMP frame is the gate)")
     args = ap.parse_args()
     if args.installed and not args.image:
         ap.error("--installed requires --image")
@@ -929,7 +941,8 @@ def main() -> int:
                         installed=args.installed, verify=args.verify,
                         session_foreground=args.session_foreground,
                         verify_timeout=args.verify_timeout,
-                        probe_timerfd=args.probe_timerfd)
+                        probe_timerfd=args.probe_timerfd,
+                        probe_wallpaper=args.probe_wallpaper)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1
