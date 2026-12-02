@@ -381,6 +381,23 @@ def run_session(work: str, keep: bool, transcript: bytearray) -> dict:
         transcript += bytes(s.serial.all)
         print("  PASS greeter lists the audio session as the default", flush=True)
 
+        # The greeter maps its toplevel after GREETER-READY; typing before the
+        # compositor reports keyboard focus loses the first key (observed as
+        # `user=errum`).  Wait for the focus event that follows the newest
+        # GREETER-READY, then settle before typing.
+        focus_end = time.time() + 60
+        focused = False
+        while time.time() < focus_end:
+            data = bytes(s.serial.all)
+            ready_at = data.rfind(b"GREETER-READY")
+            if ready_at >= 0 and b"WAYLAND-INPUT keyboard-focus" in data[ready_at:]:
+                focused = True
+                break
+            time.sleep(0.2)
+        if not focused:
+            print("  warning: no keyboard-focus marker; typing after settle",
+                  flush=True)
+        time.sleep(1.5)
         login = len(s.serial.all)
         type_text(s, "ferrum")
         key(s, "tab")
@@ -478,7 +495,9 @@ def run_session(work: str, keep: bool, transcript: bytearray) -> dict:
         if b"Failed to" in bytes(s.serial.all):
             result.setdefault("warnings", []).append("serial contains 'Failed to'")
     finally:
-        transcript += bytes(s.serial.all)
+        # The Wayland harness keeps the whole stream in `serial.all`; save one
+        # copy, not the boot line plus every earlier snapshot.
+        transcript[:] = bytes(s.serial.all)
         s.stop()
     return result
 
