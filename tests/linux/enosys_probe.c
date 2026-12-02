@@ -27,10 +27,12 @@
  *       - CONFIG_UPROBES=n model: numbers 335/336 are unassigned in the
  *         6.1-era table this kernel reports; with uprobes enabled Linux only
  *         accepts them from a kernel-installed trampoline.
- *   perf_event_open/userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
+ *   userfaultfd/pkey_alloc, landlock_*, memfd_secret, lsm_*
  *       - calls with a live arm that classifies the absent facility
- *         (CONFIG_PERF_EVENTS=n, CONFIG_USERFAULTFD=n, no PKU,
+ *         (CONFIG_USERFAULTFD=n, no PKU,
  *         CONFIG_SECURITY_LANDLOCK=n, CONFIG_SECRETMEM=n, no LSM).
+ *   perf_event_open is live now: bounded software counting, groups, inherit
+ *       and exact no-PMU errors are covered by tests/linux/perf_probe.c.
  *
  * Live calls that used to be in this probe are covered elsewhere:
  *   sysfs(2)             - tests/linux/kexec_probe.c (real fs-type list)
@@ -79,7 +81,6 @@
    their probes are tests/linux/kexec_probe.c and fanotify_probe.c. */
 #define SYS_finit_module 313
 #define SYS_uretprobe 335
-#define SYS_perf_event_open 298
 #define SYS_userfaultfd 323
 #define SYS_pkey_mprotect 329
 #define SYS_pkey_alloc 330
@@ -143,7 +144,7 @@ int main(void) {
     /* Calls with a live arm that classifies an absent facility.  These are
        not `sys_ni_syscall` numbers, so a generic "unknown syscall" test would
        miss them; assert the same answer directly. */
-    expect_enosys("perf_event_open", SYS_perf_event_open, 0, 0, 0, 0, 0, 0);
+    /* perf_event_open and bpf are live now; their own probes own them. */
     expect_enosys("userfaultfd", SYS_userfaultfd, 0, 0, 0, 0, 0, 0);
     expect_enosys("pkey_mprotect", SYS_pkey_mprotect, 0, 0, 0, 0, 0, 0);
     expect_enosys("pkey_alloc", SYS_pkey_alloc, 0, 0, 0, 0, 0, 0);

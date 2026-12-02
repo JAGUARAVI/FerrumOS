@@ -66,6 +66,14 @@ pub struct PerCpu {
     pub sys_ticks: AtomicU64,
     /// Completed context switches on this CPU.
     pub switches: AtomicU64,
+    /// Task migrations observed on this CPU (a task resumed on a different
+    /// CPU than the one it last ran on).  Feeds per-CPU perf events.
+    pub migrations: AtomicU64,
+    /// Resolved user page faults on this CPU, split into minor and major.
+    /// Feeds per-CPU perf page-fault events; per-task counts live in `Task`.
+    pub page_faults: AtomicU64,
+    pub minor_faults: AtomicU64,
+    pub major_faults: AtomicU64,
     /// PID of the task most recently selected on this CPU.
     pub last_pid: AtomicU32,
     /// APIC timer calibration result (ticks/ms) for this CPU.
@@ -109,6 +117,10 @@ impl PerCpu {
             user_ticks: AtomicU64::new(0),
             sys_ticks: AtomicU64::new(0),
             switches: AtomicU64::new(0),
+            migrations: AtomicU64::new(0),
+            page_faults: AtomicU64::new(0),
+            minor_faults: AtomicU64::new(0),
+            major_faults: AtomicU64::new(0),
             last_pid: AtomicU32::new(0),
             timer_per_ms: AtomicU32::new(0),
             lapic_version: AtomicU32::new(0),

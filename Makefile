@@ -172,7 +172,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-console-drm test-uptime test-linux-xproc-scm \
-        test-waitq test-procsys bench-ipc-waitq
+        test-waitq test-procsys test-perf bench-ipc-waitq
 
 # ---- primary targets -----------------------------------------------------
 
@@ -746,6 +746,12 @@ test-swap: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools hostfs
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
+
+# Bounded perf_event_open: software counters, groups, inherit, formats,
+# enable/disable/reset, exact errors and the no-PMU ENOENT answer on TCG.
+test-perf: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== perf_event_open counting gate (BIOS + UEFI, Linux ABI)"
+	@set -eu; python3 tests/linux/perf_test.py
 
 # Pinned intrusive wait queues: kernel queue selftest plus real PTY/AF_UNIX
 # wake, signal-cancel and lost-wakeup boundaries on BIOS and UEFI.

@@ -2249,6 +2249,7 @@ pub unsafe fn ipc_diag_dump_fds(t: *mut sched::Task) {
             FD_EVENTFD => "eventfd",
             FD_TIMERFD => "timerfd",
             FD_EPOLL => "epoll",
+            crate::perf::FD_PERF => "perf",
             crate::procfs::FD_PROCFS => "procfs",
             crate::sysfs::FD_SYSFS => "sysfs",
             crate::net::FD_SOCKET => "net",
@@ -4048,6 +4049,7 @@ unsafe fn write_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_TIMERFD | FD_EPOLL | crate::pipe::FD_PIDFD => EINVAL as i64,
+            crate::perf::FD_PERF => EINVAL as i64,
             crate::procfs::FD_PROCFS => write_proc_open(open, pml4, ptr, len),
             _ => EBADF as i64,
         };
@@ -4460,6 +4462,13 @@ unsafe fn read_fd_inner(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
         if (*open).flags & fdtable::O_PATH != 0 {
             fdtable::open_put(open);
             return EBADF as i64;
+        }
+        // perf_read distinguishes a short buffer (ENOSPC) from a zero-length
+        // read, so it must run before the generic `len == 0` fast path.
+        if (*open).kind == crate::perf::FD_PERF {
+            let ret = crate::perf::event_read((*open).pipe, pml4, ptr, len);
+            fdtable::open_put(open);
+            return ret;
         }
         if len == 0 {
             fdtable::open_put(open);
@@ -5852,10 +5861,14 @@ unsafe fn note_user_fault(major: bool) {
     if t.is_null() || (*t).abi != ABI_LINUX {
         return;
     }
+    let pc = crate::smp::this_cpu();
+    pc.page_faults.fetch_add(1, Ordering::Relaxed);
     if major {
         (*t).maj_flt += 1;
+        pc.major_faults.fetch_add(1, Ordering::Relaxed);
     } else {
         (*t).min_flt += 1;
+        pc.minor_faults.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -6174,6 +6187,10 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     }
                     ring_dev = Some((*open).pipe);
                 }
+                // perf sampling rings are not implemented.  A counting-only
+                // event refuses mmap instead of returning a ring that would
+                // never contain a sample record.
+                crate::perf::FD_PERF => return EOPNOTSUPP as i64,
                 _ => return EBADF as i64,
             }
             if off & 0xfff != 0 {
@@ -11900,6 +11917,7 @@ unsafe fn open_readiness(open: *mut fdtable::OpenFile) -> Option<(bool, bool, bo
                   false))
         }
         FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
+        crate::perf::FD_PERF => Some((crate::perf::event_poll_ready(id), false, false)),
         crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
         crate::fanotify::FD_FANOTIFY => {
             Some((crate::fanotify::pending(id), false, false))
@@ -19170,7 +19188,7 @@ pub unsafe fn caps_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
     }
 }
 
-unsafe fn cap_effective(t: *mut sched::Task, cap: u32) -> bool {
+pub(crate) unsafe fn cap_effective(t: *mut sched::Task, cap: u32) -> bool {
     caps_of(t).has_effective(cap)
 }
 
@@ -19233,7 +19251,7 @@ fn sys_setfsgid(r: &LinuxRegs) -> i64 {
 }
 
 /// Find a live Linux task by tid, falling back to the thread-group leader.
-unsafe fn find_linux_task(pid: u32) -> Option<*mut sched::Task> {
+pub(crate) unsafe fn find_linux_task(pid: u32) -> Option<*mut sched::Task> {
     let mut leader = None;
     for i in 0..sched::MAX_TASKS {
         if let Some(t) = sched::task_mut(i as u32) {
@@ -20696,10 +20714,13 @@ fn sys_keyctl(r: &LinuxRegs) -> i64 {
 // syscalls whose facility is absent: honest errors, never fake success
 // ---------------------------------------------------------------------------
 
-/// `perf_event_open(2)`: there is no PMU driver or perf ring buffer in this
-/// kernel, which is what a Linux built without `CONFIG_PERF_EVENTS` reports.
-fn sys_perf_event_open(_r: &LinuxRegs) -> i64 {
-    ENOSYS as i64
+/// `perf_event_open(2)`: a bounded counting-only perf subsystem.  Software
+/// events use the existing per-task/per-CPU accounting; hardware events are
+/// gated on a real architectural PMU and return `ENOENT` when CPUID 0xA says
+/// there is none (QEMU TCG).  Sampling is not implemented, so `mmap` of the
+/// descriptor returns `EOPNOTSUPP` rather than a ring buffer that never fills.
+fn sys_perf_event_open(r: &LinuxRegs) -> i64 {
+    unsafe { crate::perf::event_open(r) }
 }
 
 /// `bpf(2)`: bounded eBPF maps and socket-filter programs.  The implementation
@@ -22109,9 +22130,8 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
                 info.mode = d.mode as u16;
                 info.id = 0x2000 + id as u64;
             }
-            FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_SIGNALFD => {
-                info.mode = 0o020600
-            }
+            FD_EVENTFD | FD_TIMERFD | FD_EPOLL | crate::pipe::FD_SIGNALFD
+            | crate::perf::FD_PERF => { info.mode = 0o020600 }
             _ => info.mode = 0o020666,
         }
         fill_statx_info(&mut stx, &info, mnt_id);
@@ -23332,6 +23352,9 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
         let id = unsafe { (*open).pipe };
         let ret = unsafe {
             match kind {
+                crate::perf::FD_PERF => {
+                    crate::perf::event_ioctl(id, cmd, r.rdx, pml4)
+                }
                 crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
                     let master = kind == crate::pipe::FD_PTY_MASTER;
                     let t = sched::current();
@@ -26987,6 +27010,7 @@ unsafe fn do_fork(
         sched::inherit_exec_args(pid, (*cur).id);
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
+        crate::perf::fork_inherit(cur, c);
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
@@ -27095,6 +27119,7 @@ unsafe fn do_vfork(
         sched::inherit_exec_args(pid, (*cur).id);
         seccomp_inherit(c, cur);
         caps_inherit(c, cur);
+        crate::perf::fork_inherit(cur, c);
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
@@ -28244,6 +28269,7 @@ fn sys_clone_common(
             sched::inherit_exec_args(pid, (*cur).id);
             seccomp_inherit(child, cur);
             caps_inherit(child, cur);
+            crate::perf::fork_inherit(cur, child);
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);

@@ -251,7 +251,7 @@ NOTES = {
     "process_vm_readv": "same-mm bypass, else same-uid/gid-family incl. fsuid/fsgid or root + dumpable target; PID-namespace pid, negative EINVAL/0 ESRCH; iovcnt<=1024, 64 MiB/call, allocation-free walk, partial counts; no yama/LSM/ptrace stop",
     "process_vm_writev": "same-mm bypass, else same-uid/gid-family incl. fsuid/fsgid or root + dumpable target; PID-namespace pid, negative EINVAL/0 ESRCH; iovcnt<=1024, 64 MiB/call, allocation-free walk, partial counts; no yama/LSM/ptrace stop",
     "ptrace": "TRACEME/ATTACH/CONT/SYSCALL/KILL/DETACH, peek/poke, GETREGS/SETREGS, GETSIGINFO, TRACESYSGOOD/EXEC/EXITKILL; no SEIZE/INTERRUPT/single-step/FPU/regset/fork-autoattach",
-    "perf_event_open": "ENOSYS: no PMU driver, counters or perf ring buffer (classified)",
+    "perf_event_open": "bounded counting-only perf: software task/cpu-clock, page faults/minor/major, context switches and migrations from real task/per-CPU accounting; per-task/per-CPU targets, groups, inherit shadows, PERF_FORMAT_* and ENABLE/DISABLE/RESET/PERIOD/ID ioctls; sampling rings refused with mmap EOPNOTSUPP; architectural PMU required for hardware/raw events (CPUID 0xA + fixed-counter self-test; QEMU TCG -> ENOENT); no tracepoints/breakpoints/BPF-output/cgroup-switch, no hardware inheritance and no PMU validation on this host",
     "kcmp": "FILE/FILES/VM/SIGHAND/FS/IO/SYSVSEM/EPOLL_TFD; same-uid/root; FS/IO return 3 (no ordering)",
     "mbind": "not implemented (single NUMA node model)",
     "set_mempolicy": "not implemented",

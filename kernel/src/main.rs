@@ -68,6 +68,7 @@ mod ntfs;
 mod nvme;
 mod ahci;
 mod pci;
+mod perf;
 mod pic;
 mod pit;
 mod libc;
@@ -294,6 +295,7 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     virtio_input::init();
     unsafe { cpu::sti() };
     pit::calibrate_tsc();
+    perf::init();
     kprintln!(
         "  timer: {} Hz PIT, TSC {}.{:03} GHz",
         pit::HZ,
