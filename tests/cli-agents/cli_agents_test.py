@@ -935,6 +935,16 @@ def main(argv=None):
                     pass
 
         if result["blocked"]:
+            # Both firmware lanes re-record the same native-Bun blockers.
+            seen = set()
+            unique = []
+            for b in result["blocked"]:
+                key = (b.get("kind"), b.get("name"), b.get("path"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                unique.append(b)
+            result["blocked"] = unique
             log("cli-agents: BLOCKED (recorded, not claimed):")
             for b in result["blocked"]:
                 log(f"  - {b.get('name', b.get('kind'))}: {'; '.join(b.get('reasons', []))}")

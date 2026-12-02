@@ -15,14 +15,16 @@ image, 768 MiB runtime FFS2, 1024 MiB native FFS2 and 64 MiB writable FFS2:
 
 | Lane | Result | Checks | Wall time |
 |---|---|---|---|
-| BIOS | PASS-WITH-KNOWN-BLOCKERS | 39/39 | 605.4 s (621.6 s including image setup) |
-| UEFI | PASS-WITH-KNOWN-BLOCKERS | 39/39 | 518.7 s (528.6 s including image setup) |
+| `make test-cli-agents` (both) | PASS-WITH-KNOWN-BLOCKERS | 75/75 | 1067.3 s |
+| BIOS lane | PASS-WITH-KNOWN-BLOCKERS | 36 guest + 3 preflight | 498.8 s |
+| UEFI lane | PASS-WITH-KNOWN-BLOCKERS | 36 guest + 3 preflight | 558.6 s |
 
 The UEFI QMP screendump painted 1280x800 with 5 colours and 2.53% non-background
-pixels; the BIOS run painted 1024x768 with 5 colours and 3.29%.  The four
-recorded blockers are the two native Bun binaries (host preflight and guest
-`MAX_EXEC_IMAGE`), not failed gate checks.  `cli-agents-result-{bios,uefi}.json`
-are saved copies; the live run rewrites `cli-agents-result.json`.
+pixels; the BIOS lane painted 1024x768 with 5 colours and 3.31%.  The four
+unique recorded blockers are the two native Bun binaries (host preflight and
+guest `MAX_EXEC_IMAGE`), not failed gate checks.  `cli-agents-result-both.json`
+(integrated run), `cli-agents-result-{bios,uefi}.json` (separate lane runs) and
+`cli-agents-result.json` (live result) are saved evidence.
 
 ## What the gate proves
 
