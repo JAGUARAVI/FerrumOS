@@ -1409,9 +1409,9 @@ static int check_block_queue(void) {
                &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7],
                &s[8], &s[9], &s[10]) != 11)
         return fail("blockqueue: stat has fewer than 11 fields '%s'", buf);
-    if (s[1] != 0 || s[4] != 0)
+    if (s[1] != 0 || s[5] != 0)
         return fail("blockqueue: merge counts %llu/%llu (no queue)", s[1],
-                    s[4]);
+                    s[5]);
     if (s[9] > s[10])
         return fail("blockqueue: weighted time %llu < io time %llu", s[10],
                     s[9]);
@@ -1448,9 +1448,19 @@ static int check_block_queue(void) {
     free(ds);
     if (!found)
         return fail("blockqueue: %s missing from diskstats", name);
-    if (s[0] != dr || s[2] != dsec || s[5] != dw || s[6] != dwsec)
-        return fail("blockqueue: sysfs stat != diskstats (%llu/%llu %llu/%llu %llu/%llu %llu/%llu)",
-                    s[0], dr, s[2], dsec, s[5], dw, s[6], dwsec);
+    /* Both files expose the same 11 counters in the same order:
+       reads, read_merges, sectors_read, ms_reading, writes, write_merges,
+       sectors_written, ms_writing, in_flight, ms_io, weighted_ms_io. */
+    if (s[0] != dr || s[1] != dmerge || s[2] != dsec || s[3] != dms ||
+        s[4] != dw || s[5] != dwmerge || s[6] != dwsec || s[7] != dwms ||
+        s[8] != dinf || s[9] != dio || s[10] != dweight)
+        return fail("blockqueue: sysfs stat != diskstats "
+                    "r=%llu/%llu rm=%llu/%llu rs=%llu/%llu rt=%llu/%llu "
+                    "w=%llu/%llu wm=%llu/%llu ws=%llu/%llu wt=%llu/%llu "
+                    "if=%llu/%llu io=%llu/%llu wio=%llu/%llu",
+                    s[0], dr, s[1], dmerge, s[2], dsec, s[3], dms,
+                    s[4], dw, s[5], dwmerge, s[6], dwsec, s[7], dwms,
+                    s[8], dinf, s[9], dio, s[10], dweight);
 
     /* Attributes with no truthful backing must be absent, not zero. */
     snprintf(path, sizeof(path), "/sys/block/%s/queue/rotational", name);
@@ -1460,8 +1470,8 @@ static int check_block_queue(void) {
     snprintf(path, sizeof(path), "/sys/block/%s/queue/scheduler", name);
     if (stat(path, &st) != -1 || errno != ENOENT)
         return fail("blockqueue: scheduler should be absent errno=%d", errno);
-    printf("PROCSYS-BLOCKQUEUE-OK dev=%s logical=%llu reads=%llu writes=%llu inflight=%llu/%llu\n",
-           name, logical, s[0], s[5], ir, iw);
+    printf("PROCSYS-BLOCKQUEUE-OK dev=%s logical=%llu reads=%llu writes=%llu merges=%llu/%llu inflight=%llu/%llu\n",
+           name, logical, s[0], s[4], s[1], s[5], ir, iw);
     return 0;
 }
 
