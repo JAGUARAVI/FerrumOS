@@ -146,6 +146,7 @@ def run(disk: str, keep: bool = False) -> None:
         dt.click(s, launcher[0] + launcher[2] // 2, launcher[1] + launcher[3] // 2,
                  out_w, out_h)
         dt.expect(s, b"DESKTOP-MENU open=1", menu_start, 60)
+        time.sleep(1.0)  # let the software-composed menu reach the scanout
         item = dt.rect(s, rb"DESKTOP-MENU-ITEM name=browser x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
                        "browser launcher item")
         print(f"  launcher Browser tile {item}")
