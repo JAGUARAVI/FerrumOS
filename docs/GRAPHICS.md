@@ -36,8 +36,9 @@ create/map **Implemented, Bounded**; EGL GBM window surface through the Linux
 ABI **Implemented, Bounded**; ADDFB2 direct full-display virgl scanout
 **Implemented, Bounded**; Wayland EGL-readback -> `wl_shm`
 presentation **Implemented, Bounded**; real `eglinfo` client on virgl
-**Implemented, Bounded**; virgl clear and Mesa 3D submit/readback
-**Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
+**Implemented, Bounded**; Xwayland GLX `glxinfo`/`glxgears` and GTK3/GTK4
+GtkGLArea **Implemented, Bounded** (QMP pixels); virgl clear and Mesa 3D
+submit/readback **Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
 Vulkan compute **Partial / not verified in this tree**; fence-fd/syncobj
 execbuffer, blob/host-visible resources, GBM PRIME export, dmabuf Wayland
 presentation, llvmpipe-in-guest, atomic KMS, vblank events, scaling/plane
@@ -725,19 +726,39 @@ GL/GLES3 API level exposed by the host virglrenderer, but the renderer is
 still the host's llvmpipe (vgem has no hardware GL), not a guest GPU or a
 physical-GPU claim.
 
-### Xwayland GLX and toolkit GL (not green)
+### Xwayland GLX, glxgears and toolkit GL
 
-Real EGL clients pass: `eglinfo` through EGL surfaceless and `es2_info`
-through EGL/X11 both report `virgl (...)` on the GPU session; `es2_info` is
-the EGL X11 path, not GLX.  The Xwayland **GLX** path is blocked at this
-checkpoint: Xwayland logs `GLX: Initialized glamor GL provider for screen 0`,
-but `glxinfo -B` reports `Error: couldn't find RGB GLX visual or fbconfig`.
-The GNOME image had staged `libGLX.so.0` but not Mesa's glvnd vendor DSO
-`libGLX_mesa.so.0`; the stager now includes it and `gpu-exec` selects the
-`mesa` vendor, but a GLX/toolkit-GL pass after that fix is not recorded here.
-`glxgears` and GTK3/GTK4 GtkGLArea QMP checks are therefore not claimed.
-This is a concrete remaining gap, not a silent software fallback: the gate
-must reject a non-virgl renderer when it is enabled.
+`make test-gl-clients` boots the native `wl_shm` compositor, an outer
+Xwayland on `:9`, the X11 redirect WM and then runs unmodified Mesa clients.
+On the 2026-12-02 QEMU 8.2.2 TCG host (vgem + virglrenderer llvmpipe) it
+passes:
+
+* **`glxinfo -B`**: `direct rendering: Yes`, `OpenGL renderer string:
+  virgl (LLVMPIPE ...)`, GLX server 1.4, core profile 4.3 and GLES 3.2.
+  Xwayland reports 260 X visuals and 500 server fbconfigs; the client
+  chooses 260 RGB window fbconfigs.  `LD_DEBUG=libs` proves the glvnd vendor
+  `/disk/lib/libGLX_mesa.so.0` is loaded (`calling init: .../libGLX_mesa`).
+  `gpu-exec` sets `__GLX_VENDOR_LIBRARY_NAME=mesa` and the Mesa driver paths;
+  without that, glxinfo's GLX_MESA_query_renderer fallback tries the guest
+  llvmpipe DRI path and can stall on the symbol-only LLVM stub.  This is why
+  the vendor DSO and the launcher environment are both required.
+* **`glxgears -info`**: a real GLX client maps a 400x300 window and draws
+  9,072 lit pixels in the QMP frame (`build/gnome-glxgears.png`); its first
+  buffer is black, so the gate waits for the first non-black compositor
+  `WAYLAND-DRAW` before capturing.
+* **GTK3 and GTK4 `GtkGLArea`**: both report `renderer=virgl` and paint
+  21,570/21,600 sampled green pixels in QMP frames
+  (`build/gnome-gtk3-gl.png`, `build/gnome-gtk4-gl.png`).
+
+The earlier blocker was real and is fixed: the GNOME image staged
+`libGLX.so.0` but not Mesa's glvnd vendor `libGLX_mesa.so.0`, so
+`glxinfo` saw zero client configs while Xwayland logged
+`GLX: Initialized glamor GL provider for screen 0`.  The image now stages
+the vendor, and the gate treats a non-virgl renderer or a missing vendor
+load as a failure.  This remains GPU render plus CPU `wl_shm` composition,
+not dmabuf scanout; QEMU 8.2 still cannot QMP-capture a GL-texture scanout
+(see below), and the host renderer is llvmpipe because there is no physical
+GPU.
 
 ### Direct virgl scanout and the QMP limit
 
@@ -937,11 +958,11 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   virglrenderer/Mesa llvmpipe through the Linux ABI (`make test-virgl`, real
   EGL GBM window, `VIRTGPU_EXECBUFFER` and `TRANSFER_FROM_HOST_3D`).  The
   virgl path exposes the host driver's desktop GL 4.3 and GLES 3.2 and runs
-  the real `eglinfo` client, with `renderer=virgl` required; an EGL/X11
-  `es2_info` diagnostic run also passed but is not part of the default gate.
-  The Xwayland GLX/toolkit-GL path is a recorded blocker (no GLX
-  visual/fbconfig), not a pass; the desktop session still presents through
-  software `wl_shm`.  This is not a native EGL/GL, WebGL, hardware or
+  the real `eglinfo` client and the Xwayland GLX/toolkit lane
+  (`glxinfo`, `glxgears`, GTK3/GTK4 GtkGLArea), with `renderer=virgl`
+  required; an EGL/X11 `es2_info` diagnostic run also passed but is not part
+  of the default gate.  The desktop session still presents through software
+  `wl_shm`.  This is not a native EGL/GL, WebGL, hardware or
   physical-GPU claim, and the host renderer itself is llvmpipe because the
   test host has no GPU.
 * **Direct virgl scanout is one full-display XRGB8888 texture.** `ADDFB2` of

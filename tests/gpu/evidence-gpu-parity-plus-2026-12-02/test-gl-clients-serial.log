@@ -1,0 +1,630 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x005fedf000 type=1
+  e820 base=0x005ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1535 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1d87000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 393183 frames x 16 B = 6144 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 48 KiB @ 0x5000000
+  pmm: 1535 MiB usable, 1428 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1535 MiB usable, 1428 MiB free (0 MiB >8 GiB), 78992 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:2:0)
+  timer: 1000 Hz PIT, TSC 3.779 GHz
+  usb: no xHCI controller
+  virtio-gpu: capset[0] virgl (1) v1 308 bytes fnv=0xc128506d
+  virtio-gpu: capset[1] virgl2 (2) v2 1384 bytes fnv=0xd4b10358
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000003 virgl=on capset=2
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+pagecache: capacity 49135 pages = 196540 KiB (RAM 1535 MiB / 8, slots 65536)
+  vfs: initrd mounted, 154 nodes, /tmp writable
+  initrd: 11247936 bytes from 3749963 embedded (LZ4, crc32c 0xab5670da)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebf3000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 2621440 sectors x 512 B (1280 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (1024 MiB, 189139 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 6817 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# mkdir /run/dbus
+mkdir: created /run/dbus
+ferrum:/# spawn /disk/bin/dbusd --address /run/dbus/session_bus_socket --max-clients 64 --verbose
+spawn: pid 2
+ferrum:/# DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-READY address=/run/dbus/session_bus_socket max_clients=64 machine_id=0123456789abcdef0123456789abcdef pid=2 bus=system
+spawn /disk/bin/wayland-native --socket /run/wayland-0 --fb
+spawn: pid 3
+ferrum:/# WAYLAND-FBSCANOUT mode=1024x768 pitch=4096 source=boot-framebuffer
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=abs-pointer path=/dev/input/event2
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=3687
+WAYLAND-READY socket=/run/wayland-0 mode=1024x768 abi=native drm=0 scanout=fb keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+linux-spawn /disk/bin/gnome-launch --display :9 /disk/bin/Xwayland :9 -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins -noreset -nolisten tcp -verbose
+linux: build_stack enter argc=15 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7ffff29f5c50
+linux-spawn: pid 4 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=link
+GNOME-LAUNCH-ROOT usr-links=15
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh xkbcomp=/tmp/bin/xkbcomp
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/disk/bin/Xwayland pid=4 uid=0
+linux: build_stack enter argc=12 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7ffffcb50580
+WAYLAND-CLIENT id=0 fd=8
+linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm
+linux: build_stack enter argc=4 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffcfcd5d00
+linux-spawn: pid 6 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/bin/x11-wm pid=6 uid=0
+linux: build_stack enter argc=1 envc=37 argv0_len=11
+linux: build_stack exit sp=0x7fffc6843640
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=0 mode=1024x768
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=6
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=7
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=8
+WAYLAND-BIND client=0 name=10 interface=xwayland_shell_v1 version=1 id=9
+WAYLAND-BIND client=0 name=11 interface=wl_drm version=2 id=10
+(II) GLX: Initialized glamor GL provider for screen 0
+linux: build_stack enter argc=3 envc=37 argv0_len=2
+linux: build_stack exit sp=0x7fffe96d5570
+linux: build_stack enter argc=13 envc=38 argv0_len=16
+linux: build_stack exit sp=0x7ffffbb61520
+The XKEYBOARD keymap compiler (xkbcomp) reports:
+> Warning:          Could not resolve keysym XF86CameraAccessEnable
+> Warning:          Could not resolve keysym XF86CameraAccessDisable
+> Warning:          Could not resolve keysym XF86CameraAccessToggle
+> Warning:          Could not resolve keysym XF86NextElement
+> Warning:          Could not resolve keysym XF86PreviousElement
+> Warning:          Could not resolve keysym XF86AutopilotEngageToggle
+> Warning:          Could not resolve keysym XF86MarkWaypoint
+> Warning:          Could not resolve keysym XF86Sos
+> Warning:          Could not resolve keysym XF86NavChart
+> Warning:          Could not resolve keysym XF86FishingChart
+> Warning:          Could not resolve keysym XF86SingleRangeRadar
+> Warning:          Could not resolve keysym XF86DualRangeRadar
+> Warning:          Could not resolve keysym XF86RadarOverlay
+> Warning:          Could not resolve keysym XF86TraditionalSonar
+> Warning:          Could not resolve keysym XF86ClearvuSonar
+> Warning:          Could not resolve keysym XF86SidevuSonar
+> Warning:          Could not resolve keysym XF86NavInfo
+Errors from xkbcomp are not fatal to the X server
+WAYLAND-POOL client=0 id=11 size=1024 mmap=4096
+WAYLAND-BUFFER client=0 id=12 pool=11 offset=0 16x16 stride=64 format=0
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=3
+WAYLAND-KEYMAP client=0 format=1 size=3687 fd=7
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-PRESENT mode=fb 1024x768
+WAYLAND-FRAME n=1
+linux: build_stack enter argc=3 envc=37 argv0_len=2
+linux: build_stack exit sp=0x7fffd727e570
+linux: build_stack enter argc=13 envc=38 argv0_len=16
+linux: build_stack exit sp=0x7fffc9b85520
+X11-WM-READY display=:9 root=0x3d1 composite=0.4
+linux /disk/bin/gnome-launch --display :9 /usr/bin/timeout 300 /disk/bin/gpu-exec -- /disk/bin/glxinfo -B
+linux: build_stack enter argc=9 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffccb49ca0
+linux: pid 10 started (/disk/bin/gnome-launch)
+GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=10 uid=0
+linux: build_stack enter argc=6 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffdffa75e0
+linux: build_stack enter argc=4 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7fffd3654600
+GPU-EXEC program=/disk/bin/glxinfo uid=0
+linux: build_stack enter argc=2 envc=40 argv0_len=17
+linux: build_stack exit sp=0x7ffff355e5b0
+name of display: :9
+display: :9  screen: 0
+direct rendering: Yes
+Extended renderer info (GLX_MESA_query_renderer):
+    Vendor: Mesa (0x1af4)
+    Device: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits)) (0x1010)
+    Version: 25.2.8
+    Accelerated: yes
+    Video memory: -1762891520MB
+    Unified memory: yes
+    Preferred profile: core (0x1)
+    Max core profile version: 4.3
+    Max compat profile version: 4.3
+    Max GLES1 profile version: 1.1
+    Max GLES[23] profile version: 3.2
+Memory info (GL_ATI_meminfo):
+    VBO free memory - total: 31 MB, largest block: 31 MB
+    VBO free aux. memory - total: 10296 MB, largest block: 10296 MB
+    Texture free memory - total: 31 MB, largest block: 31 MB
+    Texture free aux. memory - total: 10292 MB, largest block: 10292 MB
+    Renderbuffer free memory - total: 31 MB, largest block: 31 MB
+    Renderbuffer free aux. memory - total: 10283 MB, largest block: 10283 MB
+Memory info (GL_NVX_gpu_memory_info):
+    Dedicated video memory: 0 MB
+    Total available memory: 4294746989 MB
+    Currently available dedicated video memory: 31 MB
+OpenGL vendor string: Mesa
+OpenGL renderer string: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+OpenGL core profile version string: 4.3 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL core profile shading language version string: 4.30
+OpenGL core profile context flags: (none)
+OpenGL core profile profile mask: core profile
+
+OpenGL version string: 4.3 (Compatibility Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL shading language version string: 4.30
+OpenGL context flags: (none)
+OpenGL profile mask: compatibility profile
+
+OpenGL ES profile version string: OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL ES profile shading language version string: OpenGL ES GLSL ES 3.20
+
+linux: pid 10 exited (0)
+ferrum:/# linux /disk/bin/gnome-launch --display :9 /usr/bin/timeout 180 /bin/bash -c "LD_DEBUG=libs /disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; echo LDRC=$?; grep -E 'calling init: .*libGLX|libgallium|libLLVM' /tmp/glxld | head -20; echo GLXDIAG-MESA-LOADS=$(grep -c 'calling init: .*libGLX_mesa' /tmp/glxld)"
+linux: build_stack enter argc=8 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffd6af3bd0
+linux: pid 10 started (/disk/bin/gnome-launch)
+GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=10 uid=0
+linux: build_stack enter argc=5 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7ffff5770510
+linux: build_stack enter argc=3 envc=37 argv0_len=9
+linux: build_stack exit sp=0x7fffee423540
+linux: build_stack enter argc=3 envc=41 argv0_len=18
+linux: build_stack exit sp=0x7fffe97c95c0
+linux: build_stack enter argc=1 envc=44 argv0_len=18
+linux: build_stack exit sp=0x7fffc931c570
+sched: zombie sweep reclaimed 1 slot(s) (used=13 max=320 swept=1 alloc-fail=0)
+X11-WM-MAP window=0x400003
+WAYLAND-XWAYLAND-SURFACE client=0 id=18 surface=16 x=64 y=80
+WAYLAND-XWAYLAND-SERIAL client=0 id=18 surface=16 serial=000000000000000000000001
+WAYLAND-UNMAP client=0 surface=16 was_mapped=false
+X11-WM-FOCUS window=0x400003
+X11-WM-FOCUS window=0x400003
+linux: mmap returned 0 (BUG) pid=4 comm=Xwayland len=0x7ffffcb4f6c0 flags=0x0 -> ENOMEM
+WAYLAND-WL-DRM-BUFFER client=0 id=19 kind=prime 320x240 stride=1280 format=0x34325258
+WAYLAND-ATTACH client=0 surface=16 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=16 callback=20
+WAYLAND-DRAW items=1 first=320x240 fmt=1 at=64,80 src0=0xff1a33e6 srcmid=0xff1a33e6
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 320x240 fmt=1 p0=0xff1a33e6 mid=0xff1a33e6
+WAYLAND-FRAME n=2
+WAYLAND-SURFACE-ENTER client=0 surface=16 output=6
+WAYLAND-INPUT keyboard-focus client=0 surface=16
+WAYLAND-COMMIT client=0 surface=16 buffer=19 320x240 attach=0,0 pos=64,80 z=1 serial=8
+WAYLAND-MAP client=0 surface=16 x=64 y=80 w=320 h=240 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=8
+WAYLAND-RELEASE client=0 buffer=19 serial=8
+WAYLAND-XWAYLAND-DESTROY client=0 id=18 surface=16
+WAYLAND-SURFACE-DESTROY client=0 surface=16
+linux: pid 10 exited (124)
+ferrum:/# linux-spawn /disk/bin/gnome-launch --display :9 /usr/bin/timeout 60 /disk/bin/gpu-exec -- /disk/bin/glxgears -info -geometry 400x300+40+40
+linux: build_stack enter argc=11 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffdbc58c80
+linux-spawn: pid 10 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=10 uid=0
+linux: build_stack enter argc=8 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffe0b275c0
+linux: build_stack enter argc=6 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7fffdb9405e0
+GPU-EXEC program=/disk/bin/glxgears uid=0
+linux: build_stack enter argc=4 envc=40 argv0_len=18
+linux: build_stack exit sp=0x7ffffd7a3580
+X11-WM-MAP window=0x400002
+WAYLAND-XWAYLAND-SURFACE client=0 id=21 surface=20 x=100 y=116
+WAYLAND-XWAYLAND-SERIAL client=0 id=21 surface=20 serial=000000000000000000000002
+WAYLAND-UNMAP client=0 surface=20 was_mapped=false
+linux: mmap returned 0 (BUG) pid=4 comm=Xwayland len=0x7ffffcb4ed20 flags=0x0 -> ENOMEM
+WAYLAND-WL-DRM-BUFFER client=0 id=22 kind=prime 400x300 stride=1600 format=0x34325258
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=23
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xff000000
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=22 400x300 fmt=1 p0=0xff000000 mid=0xff000000
+X11-WM-FOCUS window=0x400002
+X11-WM-FOCUS window=0x400002
+WAYLAND-FRAME n=3
+WAYLAND-SURFACE-ENTER client=0 surface=20 output=6
+WAYLAND-INPUT keyboard-focus client=0 surface=20
+WAYLAND-COMMIT client=0 surface=20 buffer=22 400x300 attach=0,0 pos=100,116 z=2 serial=10
+WAYLAND-MAP client=0 surface=20 x=100 y=116 w=400 h=300 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=23 serial=10
+WAYLAND-RELEASE client=0 buffer=22 serial=10
+Running synchronized to the vertical refresh.  The framerate should be
+approximately the same as the monitor refresh rate.
+GL_RENDERER   = virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+GL_VERSION    = 4.3 (Compatibility Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+GL_VENDOR     = Mesa
+GL_EXTENSIONS = GL_ARB_multisample GL_EXT_abgr GL_EXT_bgra GL_EXT_blend_color GL_EXT_blend_minmax GL_EXT_blend_subtract GL_EXT_copy_texture GL_EXT_subtexture GL_EXT_texture_object GL_EXT_vertex_array GL_EXT_compiled_vertex_array GL_EXT_texture GL_EXT_texture3D GL_IBM_rasterpos_clip GL_ARB_point_parameters GL_EXT_draw_range_elements GL_EXT_packed_pixels GL_EXT_point_parameters GL_EXT_rescale_normal GL_EXT_separate_specular_color GL_EXT_texture_edge_clamp GL_SGIS_generate_mipmap GL_SGIS_texture_border_clamp GL_SGIS_texture_edge_clamp GL_SGIS_texture_lod GL_ARB_framebuffer_sRGB GL_ARB_multitexture GL_EXT_framebuffer_sRGB GL_IBM_multimode_draw_arrays GL_IBM_texture_mirrored_repeat GL_ARB_texture_cube_map GL_ARB_texture_env_add GL_ARB_transpose_matrix GL_EXT_blend_func_separate GL_EXT_fog_coord GL_EXT_multi_draw_arrays GL_EXT_secondary_color GL_EXT_texture_env_add GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_INGR_blend_func_separate GL_NV_blend_square GL_NV_light_max_exponent GL_NV_texgen_reflection GL_NV_texture_env_combine4 GL_S3_s3tc GL_SUN_multi_draw_arrays GL_ARB_texture_border_clamp GL_ARB_texture_compression GL_EXT_framebuffer_object GL_EXT_texture_compression_s3tc GL_EXT_texture_env_combine GL_EXT_texture_env_dot3 GL_MESA_window_pos GL_NV_packed_depth_stencil GL_NV_texture_rectangle GL_ARB_depth_texture GL_ARB_occlusion_query GL_ARB_shadow GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar GL_ARB_texture_env_dot3 GL_ARB_texture_mirrored_repeat GL_ARB_window_pos GL_ATI_fragment_shader GL_EXT_stencil_two_side GL_EXT_texture_cube_map GL_NV_copy_depth_to_color GL_NV_depth_clamp GL_NV_fog_distance GL_NV_half_float GL_APPLE_packed_pixels GL_ARB_draw_buffers GL_ARB_fragment_program GL_ARB_fragment_shader GL_ARB_shader_objects GL_ARB_vertex_program GL_ARB_vertex_shader GL_ATI_draw_buffers GL_ATI_texture_env_combine3 GL_ATI_texture_float GL_EXT_shadow_funcs GL_EXT_stencil_wrap GL_MESA_pack_invert GL_NV_primitive_restart GL_ARB_depth_clamp GL_ARB_fragment_program_shadow GL_ARB_half_float_pixel GL_ARB_occlusion_query2 GL_ARB_point_sprite GL_ARB_shading_language_100 GL_ARB_sync GL_ARB_texture_non_power_of_two GL_ARB_vertex_buffer_object GL_ATI_blend_equation_separate GL_EXT_blend_equation_separate GL_OES_read_format GL_ARB_color_buffer_float GL_ARB_pixel_buffer_object GL_ARB_texture_compression_rgtc GL_ARB_texture_float GL_ARB_texture_rectangle GL_EXT_packed_float GL_EXT_pixel_buffer_object GL_EXT_texture_compression_dxt1 GL_EXT_texture_compression_rgtc GL_EXT_texture_mirror_clamp GL_EXT_texture_rectangle GL_EXT_texture_sRGB GL_EXT_texture_shared_exponent GL_ARB_framebuffer_object GL_EXT_framebuffer_blit GL_EXT_framebuffer_multisample GL_EXT_packed_depth_stencil GL_ARB_vertex_array_object GL_ATI_separate_stencil GL_ATI_texture_mirror_once GL_EXT_draw_buffers2 GL_EXT_draw_instanced GL_EXT_gpu_program_parameters GL_EXT_gpu_shader4 GL_EXT_texture_array GL_EXT_texture_integer GL_EXT_texture_sRGB_decode GL_EXT_timer_query GL_OES_EGL_image GL_EXT_texture_buffer_object GL_AMD_texture_texture4 GL_ARB_copy_buffer GL_ARB_depth_buffer_float GL_ARB_draw_instanced GL_ARB_half_float_vertex GL_ARB_instanced_arrays GL_ARB_map_buffer_range GL_ARB_texture_buffer_object GL_ARB_texture_rg GL_ARB_texture_swizzle GL_ARB_vertex_array_bgra GL_EXT_texture_swizzle GL_EXT_vertex_array_bgra GL_NV_conditional_render GL_AMD_conservative_depth GL_AMD_draw_buffers_blend GL_AMD_seamless_cubemap_per_texture GL_AMD_shader_stencil_export GL_ARB_ES2_compatibility GL_ARB_blend_func_extended GL_ARB_compatibility GL_ARB_debug_output GL_ARB_draw_buffers_blend GL_ARB_draw_elements_base_vertex GL_ARB_explicit_attrib_location GL_ARB_fragment_coord_conventions GL_ARB_provoking_vertex GL_ARB_sample_shading GL_ARB_sampler_objects GL_ARB_seamless_cube_map GL_ARB_shader_stencil_export GL_AWAYLAND-WL-DRM-BUFFER client=0 id=23 kind=prime 400x300 stride=1600 format=0x34325258
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=11
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=4
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=11
+WAYLAND-RELEASE client=0 buffer=23 serial=11
+WAYLAND-WL-DRM-BUFFER client=0 id=25 kind=prime 400x300 stride=1600 format=0x34325258
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=12
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=5
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=12
+WAYLAND-RELEASE client=0 buffer=25 serial=12
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=13
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=6
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=13
+WAYLAND-RELEASE client=0 buffer=23 serial=13
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=14
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=7
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=14
+WAYLAND-RELEASE client=0 buffer=25 serial=14
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=15
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=8
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=15
+WAYLAND-RELEASE client=0 buffer=23 serial=15
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=16
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=9
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=16
+WAYLAND-RELEASE client=0 buffer=25 serial=16
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=17
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=10
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=17
+WAYLAND-RELEASE client=0 buffer=23 serial=17
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=18
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=11
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=18
+WAYLAND-RELEASE client=0 buffer=25 serial=18
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=19
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=12
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=19
+WAYLAND-RELEASE client=0 buffer=23 serial=19
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=20
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=13
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=20
+WAYLAND-RELEASE client=0 buffer=25 serial=20
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=21
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=14
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=21
+WAYLAND-RELEASE client=0 buffer=23 serial=21
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=22
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=15
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=22
+WAYLAND-RELEASE client=0 buffer=25 serial=22
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=23
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=16
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=23
+WAYLAND-RELEASE client=0 buffer=23 serial=23
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=24
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=17
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=24
+WAYLAND-RELEASE client=0 buffer=25 serial=24
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=25
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=18
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=25
+WAYLAND-RELEASE client=0 buffer=23 serial=25
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=26
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=19
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=26
+WAYLAND-RELEASE client=0 buffer=25 serial=26
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=27
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=20
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=27
+WAYLAND-RELEASE client=0 buffer=23 serial=27
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=28
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=21
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=28
+WAYLAND-RELEASE client=0 buffer=25 serial=28
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=29
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=22
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=29
+WAYLAND-RELEASE client=0 buffer=23 serial=29
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=30
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=23
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=30
+WAYLAND-RELEASE client=0 buffer=25 serial=30
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=31
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=24
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=31
+WAYLAND-RELEASE client=0 buffer=23 serial=31
+WAYLAND-ATTACH client=0 surface=20 buffer=25 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=26
+WAYLAND-COMMIT client=0 surface=20 buffer=25 400x300 attach=0,0 pos=100,116 z=2 serial=32
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=25
+WAYLAND-CALLBACK-DONE client=0 callback=26 serial=32
+WAYLAND-RELEASE client=0 buffer=25 serial=32
+WAYLAND-ATTACH client=0 surface=20 buffer=23 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=20 callback=24
+WAYLAND-COMMIT client=0 surface=20 buffer=23 400x300 attach=0,0 pos=100,116 z=2 serial=33
+WAYLAND-DRAW items=1 first=400x300 fmt=1 at=100,116 src0=0xff000000 srcmid=0xffc11800
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-BUF client=0 id=25 400x300 fmt=1 p0=0xff000000 mid=0xffc11800
+WAYLAND-FRAME n=26
+WAYLAND-CALLBACK-DONE client=0 callback=24 serial=33
+WAYLAND-RELEASE client=0 buffer=23 serial=33
+linux-spawn /disk/bin/gnome-launch --display :9 /usr/bin/timeout 120 /disk/bin/gpu-exec GDK_BACKEND=x11 GTK_GL_HOLD=10 -- /disk/bin/gtk3-gl-probe
+linux: build_stack enter argc=10 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffc5edbc70
+linux-spawn: pid 13 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=13 uid=0
+linux: build_stack enter argc=7 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffd7dbd5b0
+linux: build_stack enter argc=5 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7fffebfa45d0
+GPU-EXEC program=/disk/bin/gtk3-gl-probe uid=0
+linux: build_stack enter argc=1 envc=42 argv0_len=23
+linux: build_stack exit sp=0x7ffffef3d590
+WAYLAND-XWAYLAND-DESTROY client=0 id=21 surface=20
+WAYLAND-SURFACE-DESTROY client=0 surface=20
+WAYLAND-XWAYLAND-SURFACE client=0 id=26 surface=24 x=136 y=152
+WAYLAND-XWAYLAND-SERIAL client=0 id=26 surface=24 serial=000000000000000000000003
+WAYLAND-UNMAP client=0 surface=24 was_mapped=false
+X11-WM-FOCUS window=0x400009
+GTK3-GL-MAPPED
+X11-WM-MAP window=0x400003
+WAYLAND-XWAYLAND-SURFACE client=0 id=28 surface=27 x=172 y=188
+WAYLAND-XWAYLAND-SERIAL client=0 id=28 surface=27 serial=000000000000000000000004
+WAYLAND-UNMAP client=0 surface=27 was_mapped=false
+X11-WM-FOCUS window=0x400003
+X11-WM-FOCUS window=0x400003
+GTK3-GL-VENDOR Mesa
+GTK3-GL-RENDERER virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+GTK3-GL-VERSION 4.3 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+GTK3-GL-DRAW 1
+WAYLAND-WL-DRM-BUFFER client=0 id=29 kind=prime 360x240 stride=1440 format=0x34325258
+WAYLAND-ATTACH client=0 surface=27 buffer=29 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=27 callback=30
+WAYLAND-DRAW items=1 first=360x240 fmt=1 at=172,188 src0=0xff1ab233 srcmid=0xff1ab233
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=29 360x240 fmt=1 p0=0xff1ab233 mid=0xff1ab233
+WAYLAND-FRAME n=27
+WAYLAND-SURFACE-ENTER client=0 surface=27 output=6
+WAYLAND-INPUT keyboard-focus client=0 surface=27
+WAYLAND-COMMIT client=0 surface=27 buffer=29 360x240 attach=0,0 pos=172,188 z=3 serial=35
+WAYLAND-MAP client=0 surface=27 x=172 y=188 w=360 h=240 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=30 serial=35
+WAYLAND-RELEASE client=0 buffer=29 serial=35
+linux-spawn /disk/bin/gnome-launch --display :9 /usr/bin/timeout 120 /disk/bin/gpu-exec GDK_BACKEND=x11 GTK_GL_HOLD=10 -- /disk/bin/gtk4-gl-probe
+linux: build_stack enter argc=10 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7ffff0b73c70
+linux-spawn: pid 12 started (/disk/bin/gnome-launch)
+ferrum:/# GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=12 uid=0
+linux: build_stack enter argc=7 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7ffffea575b0
+GTK3-GL-HOLD-DONE draws=1
+linux: build_stack enter argc=5 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7fffecbf35d0
+GPU-EXEC program=/disk/bin/gtk4-gl-probe uid=0
+linux: build_stack enter argc=1 envc=42 argv0_len=23
+linux: build_stack exit sp=0x7fffd9b30590
+WAYLAND-XWAYLAND-DESTROY client=0 id=28 surface=27
+WAYLAND-SURFACE-DESTROY client=0 surface=27
+WAYLAND-XWAYLAND-DESTROY client=0 id=26 surface=24
+WAYLAND-SURFACE-DESTROY client=0 surface=24
+DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-SEND-RETURN serial=1 reply=1 dest=:1.0 len=89 hex=6c02000109000000010000003f000000050175000100000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e44427573000000000801670001730000040000003a312e3000
+DBUSD-NAME request=os.ferrum.GtkGlProbe owner=:1.0 reply=1
+DBUSD-SEND-RETURN serial=4 reply=2 dest=:1.0 len=84 hex=6c02000104000000040000003f000000050175000200000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000080167000175000001000000
+DBUSD-SEND-RETURN serial=5 reply=3 dest=:1.0 len=72 hex=6c020001000000000500000035000000050175000300000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.portal.Documents'
+DBUSD-SEND-RETURN serial=7 reply=5 dest=:1.0 len=72 hex=6c020001000000000700000035000000050175000500000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=8 reply=6 dest=:1.0 len=72 hex=6c020001000000000800000035000000050175000600000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SessionManager'
+DBUSD-SEND-RETURN serial=10 reply=8 dest=:1.0 len=72 hex=6c020001000000000a00000035000000050175000800000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=11 reply=9 dest=:1.0 len=72 hex=6c020001000000000b00000035000000050175000900000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.xfce.SessionManager'
+DBUSD-SEND-RETURN serial=13 reply=11 dest=:1.0 len=72 hex=6c020001000000000d00000035000000050175000b00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=14 reply=12 dest=:1.0 len=72 hex=6c020001000000000e00000035000000050175000c00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.portal.Desktop'
+DBUSD-SEND-RETURN serial=16 reply=14 dest=:1.0 len=72 hex=6c020001000000001000000035000000050175000e00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/portal/desktop',arg0='org.freedesktop.portal.Inhibit'
+DBUSD-SEND-RETURN serial=17 reply=15 dest=:1.0 len=72 hex=6c020001000000001100000035000000050175000f00000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Inhibit',path='/org/freedesktop/portal/desktop'
+DBUSD-SEND-RETURN serial=20 reply=18 dest=:1.0 len=72 hex=6c020001000000001400000035000000050175001200000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=21 reply=19 dest=:1.0 len=72 hex=6c020001000000001500000035000000050175001300000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+DBUSD-SEND-RETURN serial=22 reply=20 dest=:1.0 len=72 hex=6c020001000000001600000035000000050175001400000006017300040000003a312e300000000007017300140000006f72672e667265656465736b746f702e4442757300000000
+
+(gtk4-gl-probe:10): Gtk-WARNING **: 23:24:40.245: Unable to acquire the address of the accessibility bus: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'.
+GTK4-GL-VENDOR Mesa
+GTK4-GL-RENDERER virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+GTK4-GL-VERSION OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5
+X11-WM-MAP window=0x400004
+linux: mmap returned 0 (BUG) pid=4 comm=Xwayland len=0x7ffffcb4e810 flags=0x0 -> ENOMEM
+WAYLAND-XWAYLAND-SURFACE client=0 id=31 surface=30 x=208 y=224
+WAYLAND-XWAYLAND-SERIAL client=0 id=31 surface=30 serial=000000000000000000000005
+WAYLAND-UNMAP client=0 surface=30 was_mapped=false
+X11-WM-FOCUS window=0x400004
+X11-WM-MAP window=0x400004
+X11-WM-FOCUS window=0x400004
+X11-WM-FOCUS window=0x400004
+GTK4-GL-MAPPED
+sched: zombie sweep reclaimed 1 slot(s) (used=19 max=320 swept=2 alloc-fail=0)

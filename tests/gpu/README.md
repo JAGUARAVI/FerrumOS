@@ -169,12 +169,14 @@ EGL 1.5, desktop GL 4.3, GLES 3.2 and `virgl (LLVMPIPE ...)`; the gate rejects
 a guest softpipe/llvmpipe renderer.  A diagnostic `es2_info` EGL/X11 run also
 reported `GL_RENDERER: virgl`, but is not part of the default gate.
 
-Xwayland GLX is a recorded blocker: the real-client lane saw
-`GLX: Initialized glamor GL provider` in Xwayland but
-`glxinfo`: `Error: couldn't find RGB GLX visual or fbconfig`.  The GNOME
-stager now includes Mesa's glvnd vendor `libGLX_mesa.so.0` and `gpu-exec`
-selects it, but no post-fix GLX/GTK pass is recorded.  Do not claim
-`glxinfo`/`glxgears`/GtkGLArea until that gate is green.
+Xwayland GLX is now green in `make test-gl-clients`: the GNOME image
+stages Mesa's glvnd vendor `libGLX_mesa.so.0` (previously missing, which made
+`glxinfo` report no RGB GLX visual/fbconfig even though Xwayland initialized
+its glamor GLX provider). `gpu-exec` selects `__GLX_VENDOR_LIBRARY_NAME=mesa`;
+the gate runs unmodified `glxinfo -B` (direct DRI3, renderer=virgl, the vendor
+load proven via `LD_DEBUG=libs`), `glxgears -info` with QMP pixels, and GTK3
+and GTK4 GtkGLArea with QMP green frames.  No non-virgl renderer is accepted.
+
 
 Non-claims: the test machine's host renderer is software virglrenderer +
 Mesa llvmpipe, there is no physical GPU, no compute/Venus and no dmabuf

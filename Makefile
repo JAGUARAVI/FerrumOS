@@ -171,7 +171,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm test-gl-clients \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
         test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm
@@ -1902,6 +1902,14 @@ test-egl-gbm: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa virgl EGL/GBM window -> ADDFB2 direct scanout (BIOS, TCG, virtio-gpu-gl)"
 	@set -eu; python3 tests/gpu/virgl_test.py --egl-gbm
 
+# Real Xwayland GLX gate: unmodified glxinfo (direct DRI3, renderer=virgl,
+# glvnd libGLX_mesa loaded), glxgears QMP pixels, and GTK3/GTK4 GtkGLArea
+# QMP green frames.  No software fallback is accepted when GPU is required.
+test-gl-clients: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
+	@echo "== real Xwayland GLX: glxinfo/glxgears + GTK3/4 GtkGLArea (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/gnome_stage.py
+	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode glx --gpu require
+
 test-vulkan: $(BIOS_IMG) ffs2-tools
 	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
 	@set -eu; python3 tests/vulkan/vk_test.py
@@ -2161,6 +2169,7 @@ help:
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
 	@echo "  make test-egl-gbm  Mesa virgl EGL/GBM -> ADDFB2 direct scanout + QEMU trace"
+	@echo "  make test-gl-clients  real Xwayland GLX glxinfo/glxgears + GTK3/4 GL (QMP)"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
