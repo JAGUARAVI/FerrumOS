@@ -300,7 +300,7 @@ def parse_package(raw: bytes) -> dict:
         if size > 256 * 1024 * 1024:
             raise ValueError("entry size exceeds limit")
         total += size
-        if total > 512 * 1024 * 1024:
+        if total > 2 * 1024 * 1024 * 1024:
             raise ValueError("total package payload exceeds limit")
         crc = u32read()
         data = take(size)

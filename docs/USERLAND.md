@@ -398,8 +398,8 @@ by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
 16 dependencies, 512 entries, 384 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
 or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 256 MiB
-per entry, 512 MiB total payload, 640 MiB package file (the alpha.2 bounds;
-the v1 wire grammar is unchanged).  The index (v3) and
+per entry, 2 GiB total payload, 2 GiB + 64 MiB package file (the v1 wire
+grammar is unchanged).  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a

@@ -36,8 +36,8 @@ const MAX_PATH: usize = 200;
 /// limit of 255; it is not a readdir or name-resolution limitation.
 const MAX_COMPONENT: usize = 63;
 const MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
-const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
-const MAX_PACKAGE_FILE: u64 = 640 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = MAX_TOTAL_SIZE + 64 * 1024 * 1024;
 const MANIFEST_MAX: usize = 192 * 1024;
 const PATH_BUF: usize = 512;
 const MAX_PACKAGES: usize = 256;
@@ -885,10 +885,13 @@ impl Reader {
         };
         let mut left = size;
         let mut crc_state = Crc32c::new();
-        // FFS2 commits one COW metadata transaction per write.  64 KiB
-        // staging chunks keep a 21 MiB runtime package at ~330 commits
-        // instead of ~5,200, and stay inside the 2 MiB user stack.
-        let mut buf = [0u8; 64 * 1024];
+        // FFS2 commits one COW metadata transaction per write.  A 4 MiB
+        // staging chunk keeps the 124 MiB base package at ~31 commits
+        // instead of ~2,000; the buffer lives in .bss because the user stack
+        // is 2 MiB.
+        static mut PAYLOAD_BUF: [u8; 4 * 1024 * 1024] =
+            [0u8; 4 * 1024 * 1024];
+        let buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(PAYLOAD_BUF) };
         while left > 0 {
             let take = core::cmp::min(left, buf.len() as u64) as usize;
             if !self.take(&mut buf[..take]) {

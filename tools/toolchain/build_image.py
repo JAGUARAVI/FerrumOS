@@ -258,9 +258,42 @@ def stage_native_sdk(stage):
     for name in ("c_full.c", "cxx_full.cpp", "threads.c", "cxx_threads.cpp"):
         copy(os.path.join(ROOT, "tests", "sdk", "full", name),
              os.path.join(native, "src", name), 0o644)
-    for name in ("native_hello.c", "native_tls.c"):
+    for name in ("native_hello.c", "native_tls.c", "native_hello.rs"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(native, "src", name), 0o644)
+
+    # Native Rust SDK.  `core`/`alloc` for the custom x86_64-ferrum target
+    # need cargo + rust-src, which are host-only; the SDK build has already
+    # produced the target sysroot, the `ferrum` rlib and the crt0 object.
+    # They are libraries, exactly like the musl/libc++ archives above: the
+    # guest rustc compiles the program and links the staged artifacts.
+    rust_build = os.path.join(ROOT, "tools", "ferrum-sdk", "build")
+    rust_target = os.path.join(ROOT, "tools", "ferrum-sdk", "rust")
+    for path, what in (
+            (os.path.join(rust_build, "rust-sysroot"), "native Rust target sysroot"),
+            (os.path.join(rust_build, "libferrum.rlib"), "ferrum Rust crate rlib"),
+            (os.path.join(rust_build, "crt0-rust.o"), "native Rust crt0 object"),
+            (os.path.join(ROOT, "tools", "ferrum-sdk", "sysroot", "lib",
+                          "libferrumc.a"), "native syscall C archive"),
+            (os.path.join(rust_target, "x86_64-ferrum.json"),
+             "x86_64-ferrum target spec")):
+        need(path, what)
+    nroot = os.path.join(native, "rust")
+    copy_tree_exec(os.path.join(rust_build, "rust-sysroot"),
+                   os.path.join(nroot, "sysroot"))
+    copy(os.path.join(rust_target, "x86_64-ferrum.json"),
+         os.path.join(nroot, "x86_64-ferrum.json"), 0o644)
+    copy(os.path.join(rust_build, "libferrum.rlib"),
+         os.path.join(nroot, "libferrum.rlib"), 0o644)
+    copy(os.path.join(rust_build, "crt0-rust.o"),
+         os.path.join(nroot, "crt0-rust.o"), 0o644)
+    copy(os.path.join(ROOT, "tools", "ferrum-sdk", "sysroot", "lib",
+                      "libferrumc.a"),
+         os.path.join(native, "lib", "libferrumc.a"), 0o644)
+    copy(os.path.join(ROOT, "tools", "ferrum-sdk", "samples", "rust.rs"),
+         os.path.join(native, "src", "rust_sdk.rs"), 0o644)
+    copy(os.path.join(ROOT, "tools", "toolchain", "guest_native_rust.py"),
+         os.path.join(native, "guest_native_rust.py"), 0o644)
 
 
 def copy_tree_exec(src, dst):
@@ -574,6 +607,9 @@ def stage_tree():
         ("ferrum-c++", '#!/disk/bin/dash\n'
                        'exec /disk/tc/wrap/python3 '
                        '/disk/tc/native/guest_native_cc.py --cxx "$@"\n'),
+        ("ferrum-rustc", '#!/disk/bin/dash\n'
+                         'exec /disk/tc/wrap/python3 '
+                         '/disk/tc/native/guest_native_rust.py "$@"\n'),
         # Host-PIE GCC 13.3.0.  cc1/cc1plus are ET_DYN; the driver is
         # configured for /disk/tc/gcc and finds its own libexec/lib tree.
         # -B adds the GNU assembler and BFD linker.

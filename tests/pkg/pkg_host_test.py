@@ -418,14 +418,14 @@ def test_builder_rejects(report: Report):
 
         root = os.path.join(work, "total-root")
         os.makedirs(os.path.join(root, "big"), exist_ok=True)
-        for i in range(3):
+        for i in range(12):
             with open(os.path.join(root, "big", f"f{i}.bin"), "wb") as f:
-                f.truncate(171 * 1024 * 1024)
+                f.truncate(180 * 1024 * 1024)
         manifest = os.path.join(work, "total.json")
         write_manifest(manifest, base_meta(name="bigtotal"))
         text = run([MKPKG, "--root", root, "--manifest", manifest,
                     "--out", os.path.join(work, "total.fpkg")], expect=1)
-        report.contains(text, "total limit", "reject 512 MiB total")
+        report.contains(text, "total limit", "reject 2 GiB total")
 
         root = os.path.join(work, "many-root")
         for i in range(513):
