@@ -612,12 +612,11 @@ def check_real_clients(s, out_w: int, out_h: int):
     print(f"  xclock mapped at {cm[2]},{cm[3]} {cm[4]}x{cm[5]}")
 
     # xterm: real terminal, real PTY; window is checked now, keyboard input
-    # after xev has provided the third simultaneous client.
-    spawn_client(s, "xterm", "/disk/bin/xterm",
-                 ["-title", "ferrum-xterm", "-geometry", "64x20",
-                  "-bg", "white", "-fg", "black",
-                  "-xrm", "XTerm*font:fixed", "-xrm", "XTerm*faceName:",
-                  "-xrm", "XTerm*openIm:false"])
+    # after xev has provided the third simultaneous client.  The font/face,
+    # geometry and colours live in /tmp/Xresources (loaded with xrdb above):
+    # a long -xrm list on this console lost its tail to the UART RX FIFO and
+    # made xterm reject the line.  Keep this command short.
+    spawn_client(s, "xterm", "/disk/bin/xterm", ["-title", "ferrum-xterm"])
     xm = wait_new_map_probe(s, len(maps(s)), 900)
     expect_color(s, os.path.join(s.dir, "xterm-bg.ppm"),
                  xm[2] + xm[4] - 30, xm[3] + 8, 20, 20,

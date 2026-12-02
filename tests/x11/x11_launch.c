@@ -121,9 +121,21 @@ static void setup_dirs(void)
      * gate loads this file with xrdb. */
     int xr = open("/tmp/Xresources", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (xr >= 0) {
+        /* Keep the launch line short.  Long resource options on the kernel
+         * serial console can lose their tail to the 16-byte UART RX FIFO
+         * while the compositor is logging; these settings are loaded once
+         * with xrdb instead.  An empty faceName disables the Xft path, which
+         * otherwise stalls on this rootless C-locale session before the
+         * first map. */
         static const char res[] =
             "XTerm.openIm: false\n"
-            "XTerm*openIm: false\n";
+            "XTerm*openIm: false\n"
+            "XTerm*font: fixed\n"
+            "XTerm*faceName:\n"
+            "XTerm*faceNameDoublesize:\n"
+            "XTerm*geometry: 64x20\n"
+            "XTerm*background: white\n"
+            "XTerm*foreground: black\n";
         ssize_t wr = write(xr, res, sizeof(res) - 1);
         (void)wr;
         close(xr);
