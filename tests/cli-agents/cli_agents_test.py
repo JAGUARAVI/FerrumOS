@@ -638,10 +638,12 @@ def main(argv=None):
 
         # Linux-task shell: Node's execSync uses /bin/sh -c, exactly like
         # Claude's child_process tools.  The initrd's /bin/sh is native; the
-        # Linux exec resolver must select the staged /disk/bin/sh.
+        # Linux exec resolver must select the staged /disk/bin/sh, including
+        # for a `#!/bin/sh` script interpreter.
         cmd("Linux /bin/sh child_process",
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/shell_probe.mjs",
-            180, ["CLI-SHELL-OK", "CLI-SHELL-ARGV-OK", "CLI-SHELL-RESULT PASS"], [0])
+            180, ["CLI-SHELL-OK", "CLI-SHELL-ARGV-OK", "CLI-SHEBANG-OK",
+                  "CLI-SHELL-RESULT PASS"], [0])
 
         # Real forkpty relay.  A Linux session leader opens /dev/ptmx, the
         # forkpty child becomes the slave's controlling terminal and execs

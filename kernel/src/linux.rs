@@ -28378,7 +28378,10 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         for a in argv.iter().skip(1) {
             nargv.push(a.clone());
         }
-        let Some(real) = resolve_vfs_path(iname) else { return ENOENT as i64 };
+        // The interpreter is itself an exec target: prefer the staged Linux
+        // tree so a `#!/bin/sh` script reaches /disk/bin/sh instead of the
+        // initrd's native shell.
+        let Some(real) = resolve_exec_path(iname) else { return ENOENT as i64 };
         let Ok(rpath) = core::str::from_utf8(&real) else { return ENOENT as i64 };
         match read_vfs_file(rpath) {
             Ok(v) => file = v,

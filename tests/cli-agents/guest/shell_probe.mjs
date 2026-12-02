@@ -8,4 +8,8 @@ console.log(a);
 const b = execFileSync('/bin/sh', ['-c', 'echo CLI-SHELL-ARGV-OK'],
   { encoding: 'utf8' }).trim();
 console.log(b);
+// A script with `#!/bin/sh` must resolve its interpreter the same way.
+const c = execFileSync('/disk/cli/guest/shebang_probe.sh',
+  { encoding: 'utf8' }).trim();
+console.log(c);
 console.log('CLI-SHELL-RESULT PASS');

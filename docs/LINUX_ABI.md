@@ -125,7 +125,10 @@ for static images.
 
 `execve`/`execveat` accept a `#!` script with an optional single argument, read the image through
 the VFS, build the complete new address space first, and switch to it only on success; a failed exec
-leaves the caller runnable. On success caught signal handlers reset to `SIG_DFL` (`SIG_IGN`
+leaves the caller runnable. An absolute exec path is first tried with a `/disk` prefix, so a staged
+Linux tree can supply `/disk/bin/sh` (and other Linux programs) without replacing the initrd's
+native `/bin/sh`; the same `/disk` preference is used for a `#!` interpreter. On success caught
+signal handlers reset to `SIG_DFL` (`SIG_IGN`
 survives), the pending siginfo queue is cleared, the robust-futex list and rseq registration are
 cleared, `%rdi/%rsi` become 0, and `FD_CLOEXEC` descriptors close. `exit` ends one thread and
 `exit_group` the whole group; the PML4 is freed when the last thread's reference drops.
@@ -599,7 +602,10 @@ KILL and VEOF; other termios flags are stored but not interpreted. `TCGETS`/`TCS
 `TCSETSF`, `TIOCGWINSZ`/`TIOCSWINSZ`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCSCTTY`/`TIOCNOTTY`,
 `TIOCGPTN`/`TIOCSPTLCK`, `TCFLSH` and `FIONREAD` are handled; `TCGETS` on a non-tty is `ENOTTY`.
 
-One session can own a PTY as its controlling terminal. The foreground process group is stored per
+One session can own a PTY as its controlling terminal.  Opening the master never
+auto-acquires one: only a slave open without `O_NOCTTY`, or `TIOCSCTTY` from the
+session leader, installs the session's controlling terminal.  The foreground
+process group is stored per
 PTY and initialized from the acquiring session leader. `ISIG` characters are delivered to the
 foreground group (`VINTR`→SIGINT, `VQUIT`→SIGQUIT, `VSUSP`→SIGTSTP with `IEXTEN`), `TIOCSWINSZ`
 sends SIGWINCH, background reads/writes are gated by SIGTTIN/SIGTTOU (with TOSTOP for writes), and
