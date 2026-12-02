@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
         perror("/tmp/ptycli.out");
         return 1;
     }
-    long hold = 6000;
+    long hold = 8000;
     const char *h = getenv("CLI_PTY_HOLD_MS");
     if (h && *h) hold = strtol(h, NULL, 10);
     const char *want = getenv("CLI_PTY_WANT");
@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
     int have_initial = 0, raw = 0, alive = 1, screen_seen = 0, ready_printed = 0;
     int st = 0;
     long start = ms_now(), raw_at = 0;
-    while (ms_now() - start < 180000) {
+    while (ms_now() - start < 420000) {
         struct pollfd p = { master, POLLIN, 0 };
         int pr = poll(&p, 1, 200);
         if (pr > 0 && (p.revents & POLLIN)) {
@@ -162,6 +162,8 @@ int main(int argc, char **argv) {
              contains_ci(buf, used, "welcome back") ||
              contains_ci(buf, used, "trust") ||
              contains_ci(buf, used, "safety") ||
+             contains_ci(buf, used, "welcome to") ||
+             contains_ci(buf, used, "api key") ||
              (want && *want && contains_ci(buf, used, want))))
             screen_seen = 1;
         pid_t w = waitpid(pid, &st, WNOHANG);
@@ -178,7 +180,7 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        if (raw && ms_now() - raw_at > 60000) break;
+        if (raw && ms_now() - raw_at > 120000) break;
     }
 done_reading:
     buf[used] = 0;

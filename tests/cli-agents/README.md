@@ -19,8 +19,7 @@ screenshot path is written there.  A blocker is never reported as a pass.
 | Claude Code local auth status | `claude auth status` (`loggedIn:false`, no network) | gate check |
 | Claude Code config discovery | seeded `~/.claude/agents/ferrum-probe.md` via `claude agents` | gate check |
 | Claude Code local HTTPS request | `POST /v1/messages?beta=true`, TLS 1.3/ALPN, endpoint returns HTTP 400 marker | gate check |
-| Claude Code PTY TUI | real `forkpty`, raw mode, painted screen, QMP screendump | gate check |
-| Claude Code onboarding | fresh HOME shows the workspace trust/safety screen under a PTY | gate check |
+| Claude Code PTY TUI | unauthenticated first-run welcome/login under real `forkpty`, raw mode, painted screen, QMP screendump | gate check |
 | OpenCode 2.4.3 native | `@opencode/cli-linux-x64`, 275,695,792 B Bun ET_EXEC | **BLOCKED** by kernel loader |
 | Claude Code 2.1.332 native | `@anthropic-ai/claude-code-linux-x64`, 402,325,736 B Bun ET_EXEC | **BLOCKED** by kernel loader |
 
@@ -45,8 +44,9 @@ is a kernel architecture limit, not a test-harness flag.  OpenCode is therefore
 Artifacts are cached under `build/cli-agents/cache` and never committed.
 
 * **Runtime FFS2 (768 MiB, read-only at `/disk`)**: Node 22.21.1 Fedora RPMs
-  (`nodejs`, `nodejs-libs`, `libuv` 1.51.0, c-ares 1.34.5, sqlite 3.46.1),
-  Claude Code 2.1.112 `cli.js`, git 2.43.0 + libpcre2 10.42, ripgrep 16.0.0
+  (`nodejs`, `nodejs-libs`, `nodejs-full-i18n`, `libuv` 1.51.0, c-ares 1.34.5,
+  sqlite 3.46.1), the complete Claude Code 2.1.112 npm package (`cli.js`,
+  `package.json` and `vendor/`), git 2.43.0 + libpcre2 10.42, ripgrep 16.0.0
   musl static-PIE, glibc 2.39/OpenSSL 3 userland and the Mozilla CA bundle.
 * **Native FFS2 (1 GiB, read-only at `/native`)**: the upstream standalone
   OpenCode 2.4.3 and Claude Code 2.1.332 Bun binaries.
@@ -65,7 +65,13 @@ Pinned hashes (short form; full values in `pins.json`):
 * Claude Code JS `@anthropic-ai/claude-code@2.1.112` tarball
   `84379969…de09`, `cli.js` `bc335828…163f`; this is the last npm release whose
   `bin` entry is `cli.js`.  Later 2.1.x releases install the native package.
-* Node 22.21.1 Fedora 41 RPMs, `libnode.so.127` `ae4e24e8…4e53`.
+* Node 22.21.1 Fedora 41 RPMs, `libnode.so.127` `ae4e24e8…4e53`; the
+  `nodejs-full-i18n` RPM provides `icudt77l.dat` (31,895,376 B,
+  `310d9b2c…2d7b`).  Without that data file V8's `Intl.Segmenter` path
+  dereferences a null ICU object; Claude Code then dies with `SIGSEGV` at
+  `libnode.so.127` file offset `0x26da840` (`JSSegments::Create`).  The gate
+  stages the data file and exports `NODE_ICU_DATA`, so `auth status`,
+  `agents` and the TUI exercise the real internationalized runtime.
 * git 2.43.0 Ubuntu `.deb` + libpcre2 10.42; ripgrep 16.0.0
   `a60f4ad2…2613`; Mozilla CA bundle `427c0642…7285`.
 
@@ -90,11 +96,14 @@ Bun limit.
 
 ## Claude Code: what runs, what needs a key
 
-Claude Code is run through its **real npm entry point** (`cli.js`, version
-2.1.112) under the staged Node 22 runtime.  `--version`, `--help`,
-`auth status`, `agents` (seeded user config), and the PTY TUI are local and
-need no credentials.  The TUI is started with a deliberately invalid
-`ANTHROPIC_API_KEY`; it renders the login/onboarding state, not a model answer.
+Claude Code is run through its **real npm entry point** (the complete
+`@anthropic-ai/claude-code@2.1.112` package, including `package.json` and
+`vendor/`) under the staged Node 22 runtime.  `--version`, `--help`,
+`auth status`, `agents` (seeded user config on a PTY) and the PTY TUI are local
+and need no credentials.  The TUI is started with a deliberately invalid
+`ANTHROPIC_API_KEY` whose last 20 characters are pre-approved in the seeded
+config, so it reaches the real main screen instead of the one-time API-key
+confirmation; it makes no model call.
 
 The gate also builds a real HTTPS request to its own endpoint at
 `https://10.0.2.2:18443` with a test CA.  The endpoint answers HTTP 400 with

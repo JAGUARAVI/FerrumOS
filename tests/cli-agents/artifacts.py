@@ -244,6 +244,9 @@ class Artifacts:
         self.paths["node22_libuv"] = os.path.join(root, "usr/lib64/libuv.so.1.0.0")
         self.paths["node22_cares"] = os.path.join(root, "usr/lib64/libcares.so.2.19.4")
         self.paths["node22_sqlite"] = os.path.join(root, "usr/lib64/libsqlite3.so.0.8.6")
+        self.paths["node22_icu"] = os.path.join(root, p["icu_data"])
+        if sha256_file(self.paths["node22_icu"]) != p["icu_data_sha256"]:
+            raise Fail("Node 22 ICU data SHA-256 mismatch after extraction")
         for key in ("node22_libuv", "node22_cares", "node22_sqlite"):
             if not os.path.exists(self.paths[key]):
                 raise Fail(f"Node 22 package file missing: {self.paths[key]}")
@@ -319,9 +322,23 @@ class Artifacts:
         put(self.paths["node22_libuv"], "/cli/node/lib/libuv.so.1", 0o644)
         put(self.paths["node22_cares"], "/cli/node/lib/libcares.so.2", 0o644)
         put(self.paths["node22_sqlite"], "/cli/node/lib/libsqlite3.so.0", 0o644)
+        # Fedora splits the full-ICU data out of nodejs-libs.  Without it V8's
+        # Intl.Segmenter path dereferences a null ICU object and SIGSEGVs;
+        # NODE_ICU_DATA points the runtime at this file in the wrappers.
+        put(self.paths["node22_icu"],
+            "/usr/share/node-22/icudata/icudt77l.dat", 0o644)
 
-        # Claude Code's last Node/npm entry point (cli.js).
-        put(self.paths["claude_js"], "/cli/claude/cli.js", 0o644)
+        # Claude Code's last Node/npm entry point.  Stage the whole package,
+        # not just cli.js: the npm tarball's package.json and vendor/ tree are
+        # part of the real installation and are used by the CLI (the bundled
+        # ripgrep is how `claude agents` finds user agents).
+        claude_root = os.path.dirname(self.paths["claude_js"])
+        for dirpath, _dirs, files in os.walk(claude_root):
+            for name in sorted(files):
+                host = os.path.join(dirpath, name)
+                rel = os.path.relpath(host, claude_root).replace(os.sep, "/")
+                mode = 0o755 if os.access(host, os.X_OK) else 0o644
+                put(host, f"/cli/claude/{rel}", mode)
 
         # git + ripgrep.
         put(self.paths["git"], "/cli/git/bin/git", 0o755)

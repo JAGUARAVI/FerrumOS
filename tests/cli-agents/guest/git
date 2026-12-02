@@ -2,6 +2,7 @@
 # Git 2.43.0 with its helper directory on the FerrumOS FFS2 image.
 export HOME=${HOME:-/work/home}
 export PATH=/disk/cli/bin:/disk/bin
+export SHELL=/disk/bin/dash
 export GIT_EXEC_PATH=/disk/cli/git/libexec/git-core
 export GIT_TEMPLATE_DIR=/disk/cli/git/share/git-core/templates
 export GIT_CONFIG_NOSYSTEM=1

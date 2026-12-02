@@ -58,12 +58,19 @@
         "name": "sqlite-libs-3.46.1-5.fc41",
         "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/s/sqlite-libs-3.46.1-5.fc41.x86_64.rpm",
         "sha256": "c88b9eee8b4782622ec0b39ca30f9494c7b68b811a964a32e43ff823cb10f0f5"
+      },
+      {
+        "name": "nodejs-full-i18n-22.21.1-2.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/n/nodejs-full-i18n-22.21.1-2.fc41.x86_64.rpm",
+        "sha256": "99017f1befd6524becb15944e782795146f38108150f210a32ce3b2f05c6238a"
       }
     ],
     "binary": "usr/bin/node-22",
     "binary_sha256": "7dbff911ebda4929e5cb6a4f72caddc7a01486fd8a2675c12d4cc1e618ba4877",
     "libnode": "usr/lib64/libnode.so.127",
-    "libnode_sha256": "ae4e24e8fc0febf68247fa3f6af4668845895bc428d797f63c34c17169834e53"
+    "libnode_sha256": "ae4e24e8fc0febf68247fa3f6af4668845895bc428d797f63c34c17169834e53",
+    "icu_data": "usr/share/node-22/icudata/icudt77l.dat",
+    "icu_data_sha256": "310d9b2cb42947fad7f388b09d2ae574e2adeb60ca76abf280438908f20b2d7b"
   },
   "git": {
     "version": "2.43.0-1ubuntu7.4",
