@@ -1,0 +1,13 @@
+command: make test-gnome-pkg
+underlying: python3 tests/desktop/gnome_pkg_test.py --probe-timerfd --evidence tests/desktop/evidence-gnome-pkg-2026-12-02/main-pass
+date: 2026-12-02
+result: PASS
+test command: python3 tests/desktop/gnome_pkg_test.py --accel tcg --gpu off
+host: ip-172-26-9-139
+kernel sha256: 076646e6076843151c3274d4a144741a52956ed0ff6ae00a9a7aac74b36524f0
+image: /tmp/opencode/gpu-main3/ferrum-gnome-pkg-9mc0kz57/gate-disk.img
+gpu mode: 2d
+renderer: softpipe
+gpu caps: qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True
+verify: pkg verify OK in 65.9 s (2666 installed files)
+fsck: host fsck.ffs2 + hostfs --check PASS
