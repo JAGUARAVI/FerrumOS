@@ -1448,9 +1448,9 @@ current one.  `git show 8608c6d9:tests/linux/syscall-matrix.tsv` records
   `mount_setattr` and `set_mempolicy_home_node`.
 * **17 of the 47 remain**, and Linux 6.18's `uprobe` (336) was added to the
   table as a further ENOSYS row: `47 - 30 + 1 = 18`.
-* **Seven live rows were added** (`open_tree_attr`, `file_getattr`,
-  `file_setattr`, `listns`, `rseq_slice_yield`, `fchroot` and the earlier
-  `uprobe` number), so the table grew from 379 to 386.
+* **Seven rows were added to the table**: six live calls (`open_tree_attr`,
+  `file_getattr`, `file_setattr`, `listns`, `rseq_slice_yield`, `fchroot`)
+  plus the ENOSYS `uprobe` number, so the table grew from 379 to 386.
 
 The 18 are exactly the upstream x86_64 `sys_ni_syscall`/config-out set, not
 unfinished work:
