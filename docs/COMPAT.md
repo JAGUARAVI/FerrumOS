@@ -34,6 +34,7 @@ claimed.
 | WebKitGTK / WebKit2 | Not attempted | none |
 | QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
 | Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |
+| Terminal coding agents (Node 22/18, Claude Code 2.1.112) | Guest-proven: Node versions/async/DNS/TLS, git/ripgrep, Claude `--version`/`--help` and a local HTTPS `/v1/messages` request.  PTY TUI and the native Bun OpenCode/Claude binaries are recorded blockers.  Details: `tests/cli-agents/README.md` | `make test-cli-agents` |
 | Blitz headless renderer | Prototype, test-gated reference path | `make test-blitz` / `test-blitz-uefi` |
 | X11 via Xwayland 24.1.6 (rootless) | Guest-proven with a real `libX11` probe and `xeyes` on the `wl_shm` compositor; Broadway absent; no Xorg/XWM property bridge/GLX/EGL/GBM | `make test-x11` |
 | EGL/GBM/GLES/Vulkan for Firefox or WebKit | Not present | none |

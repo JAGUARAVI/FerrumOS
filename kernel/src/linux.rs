@@ -6482,10 +6482,20 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         let prot = r.rdx as u32;
         const MAP_POPULATE: u64 = 0x8000;
+        /// Linux 4.17 `MAP_FIXED_NOREPLACE`: place the mapping at exactly
+        /// this address or fail with EEXIST.  Modern loaders and JIT engines
+        /// use it to probe a reservation without replacing a live mapping;
+        /// treating it as an address hint (the old behaviour) returned a
+        /// different address and made such callers lose track of their arena.
+        const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
         let flags = r.r10;
         let fd = r.r8 as i32;
         let off = r.r9;
-        let fixed = flags & 0x10 != 0;
+        if flags & 0x10 != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
+            return EINVAL as i64;
+        }
+        let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
+        let fixed = flags & 0x10 != 0 || no_replace;
         let anon = flags & 0x20 != 0 || fd < 0;
         let anon_shared = anon && flags & MAP_SHARED != 0;
         // A private anonymous reservation is metadata-only, so it may cover a
@@ -6654,6 +6664,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             return r;
         }
         let end = base + len;
+        if no_replace && vma_overlap((*t).pml4, base, end).is_some() {
+            // `MAP_FIXED_NOREPLACE` never replaces an existing VMA.  The
+            // caller expects EEXIST and will choose another address.
+            return EEXIST as i64;
+        }
         if fixed {
             if vma_any_sealed((*t).pml4, base, end) {
                 drop(keep_file);
@@ -8058,7 +8073,7 @@ const LINUX_ARG_TOTAL_MAX: usize = 1024 * 1024;
 /// 8 MiB bound silently returned ENOEXEC for a 38 MiB host-PIE `cc1`; the
 /// high-arena loader is bounded to 128 MiB, which leaves room for the 38-40
 /// MiB GCC front ends without letting a malformed path exhaust the PMM.
-const MAX_EXEC_IMAGE: usize = 128 * 1024 * 1024;
+pub const MAX_EXEC_IMAGE: usize = 128 * 1024 * 1024;
 
 pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match crate::vfs::lookup_result(path) {
@@ -12680,7 +12695,10 @@ fn sys_ppoll(r: &LinuxRegs) -> i64 {
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let deadline = if r.rdx == 0 {
-        crate::pit::ticks().saturating_add(600_000)
+        // A NULL ppoll timeout means wait indefinitely, like Linux.  The
+        // 2 ms recheck below still catches lost wakes; a ten-minute return
+        // would be a spurious wake to every caller.
+        u64::MAX
     } else {
         match unsafe { read_timespec_ms(pml4, r.rdx) } {
             Ok(ms) => crate::pit::ticks().saturating_add(ms),
@@ -17443,7 +17461,13 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
         return EINVAL as i64;
     }
     let deadline = if timeout_ms < 0 {
-        crate::pit::ticks().saturating_add(600_000)
+        // Linux epoll_wait/poll with a negative timeout blocks until an
+        // event or signal.  The old ten-minute safety bound returned a
+        // spurious 0, which makes libuv's uv__io_poll assert
+        // (`timeout != -1`) and abort Node/Claude after ten idle minutes.
+        // The loop still rechecks every 2 ms for mixed descriptor sets, so
+        // an infinite wait cannot wedge the sole BSP task.
+        u64::MAX
     } else {
         crate::pit::ticks().saturating_add(timeout_ms as u64)
     };
