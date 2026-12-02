@@ -133,6 +133,12 @@ pub fn print_blocks() {
             );
         }
     }
+    let (ra_calls, ra_attempted, ra_inserted, ra_contig, ra_pagewise) =
+        crate::vfs::pagecache_ra_stats();
+    crate::kprintln!(
+        "pagecache-ra: calls={} attempted={} inserted={} contig={} pagewise={}",
+        ra_calls, ra_attempted, ra_inserted, ra_contig, ra_pagewise
+    );
     crate::kprintln!("volumes:");
     for i in 0..block::volume_count() {
         if let Some(v) = block::volume(i) {

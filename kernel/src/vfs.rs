@@ -3983,6 +3983,11 @@ const PC_RA_DEFAULT_MAX: u32 = 64;
 const PC_RA_MIN: u32 = 2;
 /// Largest single batch fill.  Also bounds one contiguous PMM allocation.
 const PC_RA_BATCH_PAGES: u64 = 64;
+static PC_RA_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PC_RA_ATTEMPTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PC_RA_INSERTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PC_RA_CONTIG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PC_RA_PAGEWISE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Largest file the whole-file fallback can write back for FAT32.
 const PC_MAX_FALLBACK_WRITEBACK: u64 = 8 * 1024 * 1024;
 
@@ -4716,6 +4721,7 @@ pub unsafe fn pagecache_readahead(
     if first_page >= end {
         return (0, 0);
     }
+    PC_RA_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut page = first_page;
     let mut inserted = 0u64;
     let mut attempted = 0u64;
@@ -4749,6 +4755,7 @@ pub unsafe fn pagecache_readahead(
                 let want = (file_size - off).min(bytes as u64) as usize;
                 match mount::read_at(mount_id, file_id, off, &mut buf[..want]) {
                     Ok(n) if mount::generation(mount_id) == Some(mount_gen) => {
+                        PC_RA_CONTIG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         let filled = ((n as u64 + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE)
                             .min(run) as u64;
                         for i in 0..run {
@@ -4774,6 +4781,7 @@ pub unsafe fn pagecache_readahead(
         if done == 0 {
             // Fall back to one page at a time when a contiguous run is not
             // available or the batch read failed.
+            PC_RA_PAGEWISE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             for i in 0..run {
                 let p = page + i;
                 if let Some(pa) = pc_read_backing(mount_id, mount_gen, file_id, p, file_size) {
@@ -4787,7 +4795,21 @@ pub unsafe fn pagecache_readahead(
         }
         page += run;
     }
+    PC_RA_ATTEMPTED.fetch_add(attempted, core::sync::atomic::Ordering::Relaxed);
+    PC_RA_INSERTED.fetch_add(inserted, core::sync::atomic::Ordering::Relaxed);
     (inserted, attempted)
+}
+
+/// Diagnostics for `blk`: page-cache readahead call/batch counters.
+pub fn pagecache_ra_stats() -> (u64, u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering;
+    (
+        PC_RA_CALLS.load(Ordering::Relaxed),
+        PC_RA_ATTEMPTED.load(Ordering::Relaxed),
+        PC_RA_INSERTED.load(Ordering::Relaxed),
+        PC_RA_CONTIG.load(Ordering::Relaxed),
+        PC_RA_PAGEWISE.load(Ordering::Relaxed),
+    )
 }
 
 /// Fill up to `pages` following pages.  Compatibility wrapper for callers

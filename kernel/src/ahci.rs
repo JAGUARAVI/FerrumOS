@@ -168,6 +168,9 @@ impl Waiter {
 /// while both wait on PxCI.  `SpinLock` (not IrqSpinLock) keeps the PIT and the
 /// scheduler alive during a device timeout; no IRQ handler touches AHCI.
 static AHCI_IO_LOCK: SpinLock = SpinLock::new();
+static AHCI_CMDS: AtomicU64 = AtomicU64::new(0);
+static AHCI_CMD_BYTES: AtomicU64 = AtomicU64::new(0);
+static AHCI_LAST_BYTES: AtomicU64 = AtomicU64::new(0);
 static AHCI_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
 static AHCI_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 static AHCI_RECOVERIES: AtomicU32 = AtomicU32::new(0);
@@ -242,6 +245,9 @@ impl Port {
         if bytes > AHCI_MAX_TRANSFER || (bytes != 0 && dma == 0) {
             return Err(AhciError::BadRequest);
         }
+        AHCI_CMDS.fetch_add(1, Ordering::Relaxed);
+        AHCI_CMD_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+        AHCI_LAST_BYTES.store(bytes as u64, Ordering::Relaxed);
         // A completion from a request that timed out just before the caller's
         // deadline may still clear PxCI.  Wait briefly and reuse that state
         // instead of immediately declaring the port broken.
@@ -1410,6 +1416,12 @@ pub fn info() {
     if disks == 0 {
         crate::kprintln!("ahci: no ATA disk attached");
     }
+    crate::kprintln!(
+        "ahci: commands={} bytes={} last_bytes={}",
+        AHCI_CMDS.load(Ordering::Relaxed),
+        AHCI_CMD_BYTES.load(Ordering::Relaxed),
+        AHCI_LAST_BYTES.load(Ordering::Relaxed)
+    );
 }
 
 /// `ahci selftest`: find the scratch disk by reading LBA 1 and looking for the

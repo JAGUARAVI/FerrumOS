@@ -801,6 +801,17 @@ fn linux_run(n: usize, args: &[&str; 16]) {
             return;
         };
         let size = crate::vfs::size(idx) as usize;
+        // The shell's `linux` command pre-reads the image.  It must enforce
+        // the same exec-image bound as linux::read_vfs_file: a 275 MiB native
+        // Bun binary on a 2 GiB guest otherwise reaches the infallible
+        // allocator before spawn() can report ENOEXEC, which aborts the
+        // kernel instead of recording the loader rejection.
+        if size == 0 || size > crate::linux::MAX_EXEC_IMAGE {
+            crate::kprintln!(
+                "linux: {}: size {} exceeds MAX_EXEC_IMAGE {}",
+                path, size, crate::linux::MAX_EXEC_IMAGE);
+            return;
+        }
         let mut buf = alloc::vec![0u8; size];
         let mut got = 0usize;
         while got < size {
