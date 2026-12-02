@@ -61,16 +61,26 @@ mapfile -t programs < <(printf '%s\n' "${programs[@]}" | LC_ALL=C sort)
 # panic handler and global allocator.  The PMM keeps its metadata outside the
 # kernel image/64 MiB window, so the full image fits in the embedded initrd.
 programs+=("browser")
+# The webview is an app component on /disk/bin, not part of the embedded
+# initrd: it links the same Boa/TLS engine as the browser and would push the
+# initrd past its 16 MiB raw cap if packed twice.
+programs+=("webview")
 
 status=0
 for name in "${programs[@]}"; do
     src="$PROG_DIR/$name.rs"
     if [ "$name" = "browser" ]; then
         src="$ROOT/user/browser/main.rs"
+    elif [ "$name" = "webview" ]; then
+        src="$ROOT/user/webview/main.rs"
     fi
     elf="$OUT/$name.elf"
+    if [ "$name" = "webview" ]; then
+        # App components are staged on FFS2, not in the embedded initrd.
+        elf="$ROOT/build/diskbin/webview"
+    fi
     extra=()
-    if [ "$name" = "browser" ]; then
+    if [ "$name" = "browser" ] || [ "$name" = "webview" ]; then
         # HTTPS links the vendored no_std rustls transport and its pure-Rust
         # RustCrypto provider.  build/tls is staged by third_party/tls/build.sh
         # (the Makefile builds it before the userland).  Page JavaScript links
@@ -101,6 +111,9 @@ for name in "${programs[@]}"; do
             -C opt-level=z
             -C strip=symbols
         )
+        if [ "$name" = "webview" ]; then
+            extra+=(--cfg ferrum_webview)
+        fi
     fi
     if [ "$name" = "js" ]; then
         # The JS runtime is too large for the embedded initrd, so it lives on
@@ -142,8 +155,8 @@ for name in "${programs[@]}"; do
 
     if [ "$name" = "js" ]; then
         validate_env=(FERRUM_MAX_ELF_SIZE=$((12 * 1024 * 1024)))
-    elif [ "$name" = "browser" ]; then
-        # The Boa-linked browser is ~5.7 MiB; keep the native-image guard.
+    elif [ "$name" = "browser" ] || [ "$name" = "webview" ]; then
+        # The Boa-linked programs are ~5.7 MiB; keep the native-image guard.
         validate_env=(FERRUM_MAX_ELF_SIZE=$((6 * 1024 * 1024)))
     else
         validate_env=()

@@ -80,10 +80,10 @@ checks; `syscall-matrix.tsv` records which probe references which syscall.
 ## What is not proven
 
 - The ABI is a bounded subset. The 18 dispatch-`ENOSYS` entries are the
-  removed/config-out set; pkeys and Landlock have live arms that classify the
-  absent facility, fanotify is a bounded live notification class, and
-  perf/bpf/userfaultfd have bounded live implementations (perf counting-only).
-  See
+  removed/config-out set; map_shadow_stack and the removed module numbers
+  classify the absent facility, fanotify is a bounded live notification class,
+  and perf/bpf/userfaultfd, protection keys, Landlock, memfd_secret and the LSM
+  attribute calls have bounded live implementations (perf counting-only). See
   `docs/LINUX_ABI.md` §12.
 - No X11 or Firefox window is proven. Firefox `firefox-bin --version` runs;
   page/window/NSS-open remain open (see `docs/COMPAT.md`).

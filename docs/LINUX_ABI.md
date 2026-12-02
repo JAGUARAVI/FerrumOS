@@ -1178,16 +1178,14 @@ Current summary (386 table entries):
 | Numbers referenced directly by a probe | 289 |
 | Calls in the 100-call required-headless checklist | 100 |
 
-Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 16
+Every required-headless call has a dispatch arm. "Live" means "has an arm", not "matches Linux": 6
 arms are explicit classifications that return `ENOSYS` or `EOPNOTSUPP` after real argument
-validation (`pkey_mprotect`/`alloc`/`free`,
-`landlock_create_ruleset`/`add_rule`/`restrict_self`, `memfd_secret`, `map_shadow_stack`,
-`lsm_get_self_attr`/`set_self_attr`/`list_modules`, plus the removed module numbers
+validation (`map_shadow_stack` and the removed module numbers
 `create_module`/`get_kernel_syms`/`query_module`), and `quotactl`/`quotactl_fd` validate then
-return the Linux no-quota-superblock `ENOSYS`. `perf_event_open`, `bpf` and `userfaultfd` are no
-longer in this class: each has a bounded implementation, documented in §12.6. The TSV `notes`
-column records the narrow contract for every bounded call and is the authoritative per-call
-summary.
+return the Linux no-quota-superblock `ENOSYS`. `perf_event_open`, `bpf`, `userfaultfd`,
+protection keys, Landlock, `memfd_secret` and the LSM attribute calls are no longer in this
+class: each has a bounded implementation, documented in §12.6/§12.7. The TSV `notes` column
+records the narrow contract for every bounded call and is the authoritative per-call summary.
 
 The 18 numbers whose dispatch is `ENOSYS`, grouped:
 
@@ -1391,8 +1389,13 @@ merge-defeating overflow (distinct objects), event descriptors and every refusal
 
 ### 12.4 Why the remaining config-out calls stay `ENOSYS`
 
-The 18 numbers above are not stubs waiting for an ABI handler; each group is missing a
-kernel facility, and returning success would claim a capability the kernel cannot honour.
+The numbers below are not stubs waiting for an ABI handler; each group is
+missing a kernel facility, and returning success would claim a capability the
+kernel cannot honour.  Protection keys, Landlock, `memfd_secret` and the LSM
+attribute calls used to be in this group; they are live facilities now and are
+documented in §12.6, with the CPUID-gated `ENOSYS` answer retained only for a
+CPU without PKU and for a boot where the secret-memory pool could not be
+created.
 
 * **Uprobes (`uprobe`, `uretprobe`, `CONFIG_UPROBES=n`).**  A ring-3 `#BP` has no
   uprobe dispatch, per-address-space probe registry, int3 patching, single-step
@@ -1497,6 +1500,82 @@ parity. `kernel/src/perf.rs` keeps a bounded 256-event table plus 256 inherited-
 Evidence: `tests/linux/perf_probe.c` via `make test-perf` on BIOS and UEFI. It proves counters
 advance/freeze/reset, formats/groups/inheritance, CLOEXEC/exec lifetime, exact `EINVAL`/`ESRCH`/
 `EBADF`/`ENOENT` validation, mmap `EOPNOTSUPP`, and the TCG no-PMU `ENOENT` answer.
+### 12.7 Protection keys, Landlock, secret memory and LSM attributes (2026-12-01)
+
+**Protection keys.** `pkey_alloc`, `pkey_free` and `pkey_mprotect` are live when
+CPUID.7.0:ECX.PKU reports the feature and CR4.PKE can be set (checked on the
+boot CPU and again on each AP).  The allocation bitmap is per address space
+(`VmaSpace::pkeys`, keys 1..15; key 0 is the reserved default), so CLONE_VM
+threads share it, `fork` copies it and `exec` starts empty.  PKRU is per thread:
+`fork`/`clone` inherit the live register, `exec` installs Linux's
+`init_pkru_value` (`0x55555554`, keys 1..15 access-disabled), and the scheduler
+saves/restores the register with RDPKRU/WRPKRU on every context switch.
+`pkey_mprotect` puts the 4-bit key in the leaf PTE (bits 59..62) and stores it
+in the VMA so a demand-fault page gets the same key; `mprotect` preserves the
+key.  `pkey_alloc` applies the requested `PKEY_DISABLE_*` rights to the calling
+thread, 15 keys exhaust with `ENOSPC`, and key 0/unallocated frees are
+`EINVAL`.  A CPU without PKU keeps the `CONFIG_ARCH_HAS_PKEYS=n` `ENOSYS`
+answer instead of handing out unusable keys.  Execute-only pkeys, XSAVE-managed
+PKRU and `init_pkru` tuning are not implemented.  `make test-pkeys` proves
+allocation/free, validation, a real PKRU `#PF` and recovery, fork inheritance,
+exec reset and exhaustion on BIOS and UEFI.
+
+**Landlock.** `landlock_create_ruleset` advertises ABI version 2 (filesystem
+access through `TRUNCATE`) and returns an anonymous O_CLOEXEC ruleset
+descriptor.  `landlock_add_rule` accepts `LANDLOCK_RULE_PATH_BENEATH` with an
+O_PATH directory parent, validates that `allowed_access` is a non-empty subset
+of the ruleset's handled bits (`ENOMSG` for empty, `EINVAL` for unhandled,
+`EBADF` for a non-O_PATH/bad parent, `ENOTDIR` for a file) and pins the VFS
+node.  `landlock_restrict_self` requires `no_new_privs` (`EPERM`), snapshots
+the ruleset into an immutable layer and stacks it on the calling thread; layers
+are inherited by fork/clone, preserved by exec and ANDed.  The VFS enforces
+`EXECUTE`, `READ_FILE`/`WRITE_FILE`/`READ_DIR` at open/exec,
+`REMOVE_FILE`/`REMOVE_DIR`, `MAKE_*`, `REFER` and `TRUNCATE` (with the
+`WRITE_FILE` fallback for a layer that does not handle truncate), denying with
+`EACCES`.  Network-port/namespace/capability scoping, `LANDLOCK_ADD_RULE_QUIET`
+and device ioctls are rejected, not emulated.  `make test-landlock` proves the
+rule validation, VFS denials, fork/exec inheritance and two-layer stacking.
+
+**Secret memory.** `memfd_secret` creates a descriptor backed by an 8 MiB
+physical pool reserved at boot from below 1 GiB.  The pool's 2 MiB identity
+leaves are split and the 4 KiB leaves are cleared from the kernel direct map;
+every Linux PML4 built afterwards shares that leaf table (and therefore has no
+alias), and `fork`/`clone` reject secret leaves (`VM_DONTCOPY`).  Kernel access
+to a secret page is only through a per-CPU, supervisor-only scratch window that
+is mapped with interrupts disabled for the duration of one copy, mirroring
+Linux's temporary `kmap` access rather than a permanent alias.  `ftruncate`
+sizes the object (shrink while mapped is `EBUSY`, beyond the pool is `ENOSPC`),
+`read`/`write`/`pread`/`pwrite` copy through the scratch window, `mmap` requires
+`MAP_SHARED` and a range inside the object, `MAP_PRIVATE` is `EINVAL`, and
+pages survive the last descriptor close while a mapping exists.  `O_CLOEXEC`
+is honored.  Limits: 8 MiB pool, 64 objects, no huge pages and no
+`F_SEAL_*` semantics beyond the descriptor size.  `make test-secretmem` proves
+round-trips, mapping flags, pool exhaustion, shrink/close semantics, fork
+non-inheritance, data survival across `close` and `O_CLOEXEC` across exec.
+
+**LSM attributes.** There is no stacked-LSM framework, so the active module id
+list is empty.  `lsm_list_modules` uses Linux's size-pointer contract, writes
+back the required size (zero) and returns zero modules; a missing size pointer
+is `EFAULT`.  `lsm_get_self_attr` validates the attribute id, size pointer and
+`LSM_FLAG_SINGLE` shape, writes back a zero size, and reports `ENODATA`
+because the registry has no provider (Linux's empty-hook default is
+`EOPNOTSUPP`; this kernel documents the no-data answer).  `lsm_set_self_attr`
+validates flags, the 40-byte `lsm_ctx` header and its `len`/`ctx_size` fields,
+then reports `EOPNOTSUPP`.  `make test-lsm` covers the size/flag/attribute
+error classes and the no-provider answers.
+
+Evidence (2026-12-02): `make test-facilities` on BIOS and UEFI prints
+`PKEY-OK`, `PKEY-EXEC-OK`, `SECRETMEM-OK`, `SECRET-EXEC-OK`, `LSM-OK`,
+`LANDLOCK-OK`, `LANDLOCK-EXEC-OK` and `FACILITY-OK`; `make test` passes 36/36
+cases on BIOS and UEFI; `make test-linux` passes the Linux ABI, security and
+IPC suites with `SEC-PROBE-OK`; and `make verify` passes 21/21 image checks.  None of these is a Linux-parity claim:
+the ranges above are the whole implemented contract.  The explicit non-claims
+are: synthetic procfs/sysfs/devtmpfs descriptors are not path-rule checked (they
+are not VFS nodes); the PKRU is left as the task programmed it while in the
+kernel, exactly like Linux, so a task that disables the default key 0 breaks
+its own syscalls; secret pages are a fixed 8 MiB reserve, are never swapped and
+are not covered by `F_SEAL_*`; and there is no LSM stacking, no
+`/proc/self/attr` bridge and no network/capability Landlock scopes.
 
 ## 13. Explicit gaps
 

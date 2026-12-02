@@ -152,6 +152,7 @@ TARGETS = [
     ("browser-external", "test-browser-external", True, 2400,
      "live external HTTPS (example.com) through the native stack"),
     ("browser-desktop", "test-browser-desktop", True, 1800, "browser Wayland toplevel"),
+    ("webview", "test-webview", True, 1800, "chrome-less native webview component"),
     ("desktop", "test-desktop", True, 1800, "native desktop shell"),
     ("de", "test-de", True, 3600,
      "session chooser + .fpkg DE packages + real Sway/GTK3 session"),

@@ -148,6 +148,64 @@ maximize/restore, keyboard PageDown scrolling, Esc close and child reap.
 `tests/screenshots/evidence-2026-11-24-browser/` holds the frames.  This is
 software composition on an x86_64 test bench, not GPU or hardware evidence.
 
+## Native webview component (M1)
+
+**Design memo — is a native webview needed?**  Not for browsing.  The
+shipping native browser already covers general browsing, and Firefox 160.0.1
+on the Wayland compositor covers the modern-web target.  A second browser
+engine or a Chromium/WebKit/Electron embedding layer would duplicate the
+engine, the security surface and the test matrix without improving browsing.
+
+A webview *is* useful as an **embeddable app component**: local documentation
+and help, OAuth/login pages, Settings/About panes and native apps that need a
+trusted HTML/CSS/JS surface without shipping their own parser or opening a full
+browser window.  The right M1 is therefore a host adapter over the existing
+engine, not a browser with the chrome hidden and not a WebKitGTK Linux-ABI
+process.  A WebKitGTK backend could be a later optional
+Linux-ABI/PAM-session component; it is a design note only, is not the native
+claim, and is not implemented here.
+
+The M1 binary is `/bin/webview` (`user/webview/main.rs` + `view.rs`), staged in
+FFS2 rather than the embedded initrd.  It reuses the browser modules directly
+(`html`, `dom`, `css`, `style`, `layout`, `boajs`, `image`, `png`, `net`,
+`tls`, `fs`, `gfx`) and the same bounded native Wayland toplevel backend
+(`user/browser/wayland.rs`, initialised through `init_app` with app id
+`ferrum.webview`).  The host component owns only:
+
+* one chrome-less xdg_toplevel at 960x640, resizable by xdg configure
+  (F11 maximize/unmaximize is the tested resize path) and clean close;
+* `file://` and bounded `http://`/`https://` loads through the existing
+  loader/scheme rules; HTTPS uses the same `net::http_get` + rustls path as
+  the browser (its certificate/hostname matrix is `make test-browser-tls`);
+  plain text is wrapped as a document and unsupported schemes/missing
+  files/HTTP/TLS failures render a real error page;
+* pointer click/focus, keyboard text/Enter/Backspace, wheel and PageDown
+  scrolling, and a bounded 16-entry back history;
+* the native kernel text clipboard (`SYS_CLIPBOARD_SET`/`GET` 43/44, 4 KiB)
+  via Ctrl+A/C/V; this is the system clipboard shared by native FerrumOS
+  programs, not a Wayland `wl_data_device` selection;
+* a bounded JS<->native string bridge: page code calls
+  `ferrum.postMessage(string)` and the host calls the page's
+  `ferrumOnNative(string)` handler.  It is not an RPC, DOM proxy or a general
+  object bridge.  The bridge is compiled only with `--cfg ferrum_webview`;
+  `/bin/browser` does not link it.
+
+The view is not a browser: no tabs, address bar, bookmarks, downloads,
+extensions, profile or browser chrome.  It is also not WebKit/Chromium/Electron
+parity, a sandboxed multi-process renderer, a network/TLS audit, or a GPU
+compositor.
+
+Evidence: `make test-webview` boots BIOS + q35 + virtio-gpu, maps the real
+toplevel and drives a real HTML/CSS/JS fixture (`tests/webview/site/`) through
+QMP pixels, pointer clicks, keyboard typing, wheel scroll, F11 resize, a
+JS->native click message, native->JS delivery, a local HTTP fixture
+(`tests/webview/http/`), file navigation/back, a missing-file error page and
+Escape close.  It then exits the view and runs `/bin/clipread` to prove the
+copied text survived in the kernel clipboard.  The gate is BIOS-only, matching
+the existing native desktop/browser-desktop gates; there is no UEFI or
+physical-hardware claim.  Recorded QMP frames and hashes are in
+`tests/webview/evidence-2026-12-02/`.
+
 ## Navigation, schemes and limits
 
 | Item | Value |
@@ -568,6 +626,9 @@ a real click and flex pixels, and
 requires the Boa startup marker and runs the same 71 checks in `/bin/browser`.
 `make test-browser-desktop` drives that initrd build as a Wayland xdg_toplevel
 with QMP pixels, pointer, wheel, F11, keyboard scroll and close.  `make
+test-webview` drives the chrome-less `/bin/webview` component through file/HTTP
+pages, QMP pixels, input, the kernel clipboard, the JS bridge, navigation/back,
+an error page, resize and close.  `make
 test-browser-tls` and `make test-browser-http2` cover the TLS and HTTP/2
 matrices; `make test-browser-img` covers PNG decoding/painting; `make test-dom`
 and `make test-nativejs` cover native Boa and the DOM dump bridge;

@@ -1409,6 +1409,7 @@ static int check_block_queue(void) {
                &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7],
                &s[8], &s[9], &s[10]) != 11)
         return fail("blockqueue: stat has fewer than 11 fields '%s'", buf);
+
     if (s[1] != 0 || s[5] != 0)
         return fail("blockqueue: merge counts %llu/%llu (no queue)", s[1],
                     s[5]);

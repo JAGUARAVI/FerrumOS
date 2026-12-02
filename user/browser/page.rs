@@ -169,12 +169,29 @@ pub fn put_error(
     hint: &[u8],
     url: &[u8],
 ) -> usize {
+    put_app_error(dst, b"FERRUM BROWSER", title, heading, detail, hint, url)
+}
+
+/// The same bounded error document with an application-supplied kicker.  The
+/// native browser and the embeddable webview share the engine's error page
+/// rather than each inventing a second HTML writer.
+pub fn put_app_error(
+    dst: &mut [u8],
+    brand: &[u8],
+    title: &[u8],
+    heading: &[u8],
+    detail: &[u8],
+    hint: &[u8],
+    url: &[u8],
+) -> usize {
     let mut w = W::new(dst);
     w.bytes(b"<!doctype html><html><head><title>");
     w.esc(title);
     w.bytes(b"</title><style>");
     w.bytes(PAGE_CSS);
-    w.bytes(b"</style></head><body><div class=\"hero\"><p class=\"kicker\">FERRUM BROWSER</p><h1>");
+    w.bytes(b"</style></head><body><div class=\"hero\"><p class=\"kicker\">");
+    w.esc(brand);
+    w.bytes(b"</p><h1>");
     w.esc(heading);
     w.bytes(b"</h1><p class=\"lead\">");
     w.esc(detail);
@@ -182,7 +199,7 @@ pub fn put_error(
     w.esc(url);
     w.bytes(b"</p></div><p>");
     w.esc(hint);
-    w.bytes(b"</p><p><a class=\"btn\" href=\"about:ferrum\">Home</a> &mdash; return to the built-in about page.</p><p class=\"small\">Ctrl+L opens the address bar. Ctrl+Q returns to the shell.</p></body></html>");
+    w.bytes(b"</p><p class=\"small\">This page was rendered locally by the in-tree HTML/CSS engine. Use a link or the application's back control to continue.</p></body></html>");
     w.len()
 }
 

@@ -59,6 +59,12 @@ pub const GUARD: u64 = 1 << 55;
 /// every other non-present marker.  Linux-only; native PTE markers are
 /// `ZERO`/`GUARD`.
 pub const SWAP: u64 = 1 << 56;
+/// Software bit: this leaf belongs to a `memfd_secret` object.  The physical
+/// page has no identity-map alias, so `fork` must not copy the leaf and the
+/// generic user-copy path must reach it through the secret scratch mapping.
+pub const SECRET: u64 = 1 << 57;
+/// Protection-key field in a leaf PTE (bits 59..62).
+pub const PKEY_MASK: u64 = 0xf << 59;
 pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -97,6 +103,13 @@ pub const HUGE_2M: u64 = 2 * 1024 * 1024;
 pub const ALIAS_BASE: u64 = 0xFFFF_9000_0000_0000;
 /// The alias window is 512 GiB; the benchmark never asks for more than 256 MiB.
 pub const ALIAS_LIMIT: u64 = 512 * 1024 * 1024 * 1024;
+
+/// Per-CPU, supervisor-only scratch window used to reach `memfd_secret` pages
+/// that deliberately have no direct-map alias.  PML4[352] is unused by every
+/// other subsystem; one 2 MiB page table holds one 4 KiB slot per CPU.
+pub const SECRET_SCRATCH_BASE: u64 = 0xFFFF_B000_0000_0000;
+/// PML4 index of the scratch window.
+pub const SECRET_SCRATCH_PML4: usize = 352;
 
 #[repr(C, align(4096))]
 pub struct PageTable {
@@ -217,6 +230,9 @@ pub fn init(_bi: &BootInfo) {
         if features.smap {
             cr4 |= 1 << 21; // SMAP (kernel copies user data via the identity map)
             unsafe { crate::cpu::SMAP_ACTIVE = 1 };
+        }
+        if features.pku {
+            cr4 |= 1 << 22; // PKE; pkey::init_cpu installs the init PKRU
         }
         // PCID needs a way to invalidate one context without dropping all
         // others; require INVPCID as well so the fallback is never ambiguous.
@@ -486,6 +502,52 @@ pub unsafe fn set_identity_4k(pa: u64, flags: u64) -> bool {
     let pt = &mut *(phys_to_virt(pde & 0x000F_FFFF_FFFF_F000) as *mut PageTable);
     pt.entries[pt_index(pa)] = (pa & 0x000F_FFFF_FFFF_F000) | flags | PRESENT;
     true
+}
+
+/// Remove one 4 KiB leaf from the kernel identity map.  The covering 2 MiB
+/// block must already be split; the leaf becomes non-present and the current
+/// CPU's TLB entry is dropped.  Used only at boot to quarantine the
+/// `memfd_secret` pool before any other CPU or user task exists.
+pub unsafe fn clear_identity_4k(pa: u64) -> bool {
+    if pa >= LOW_MAP_END {
+        return false;
+    }
+    let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+    if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+        return false;
+    }
+    let pd = &mut *core::ptr::addr_of_mut!(PDS[(pa >> 30) as usize]);
+    let pde = pd.entries[pd_index(pa)];
+    if pde & PRESENT == 0 || pde & HUGE != 0 {
+        return false;
+    }
+    let pt = &mut *(phys_to_virt(pde & 0x000F_FFFF_FFFF_F000) as *mut PageTable);
+    let slot = &mut pt.entries[pt_index(pa)];
+    if *slot & PRESENT == 0 {
+        return false;
+    }
+    *slot = 0;
+    cpu::invlpg(pa & !0xfff);
+    true
+}
+
+/// Allocate the shared scratch page tables and publish PML4[352] in the kernel
+/// map.  Every Linux PML4 copies this entry, so one leaf mapping is visible in
+/// all address spaces; only the owning CPU's slot is ever used, with
+/// interrupts disabled.
+pub fn init_secret_window() -> bool {
+    unsafe {
+        let Some(pdpt) = pmm::alloc_zeroed_page() else { return false };
+        let Some(pd) = pmm::alloc_zeroed_page() else { return false };
+        let Some(pt) = pmm::alloc_zeroed_page() else { return false };
+        let p = &mut *(phys_to_virt(pdpt) as *mut PageTable);
+        p.entries[0] = pd | PRESENT | WRITE;
+        let p2 = &mut *(phys_to_virt(pd) as *mut PageTable);
+        p2.entries[0] = pt | PRESENT | WRITE;
+        let p4 = &mut *core::ptr::addr_of_mut!(PML4);
+        p4.entries[SECRET_SCRATCH_PML4] = pdpt | PRESENT | WRITE;
+        true
+    }
 }
 
 /// Map `[va, va+len)` as 4 KiB supervisor pages onto `[pa, pa+len)`.  This is

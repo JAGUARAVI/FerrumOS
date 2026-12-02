@@ -257,7 +257,7 @@ class QMP:
 
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
-                 disk_if: str = "ide"):
+                 disk_if: str = "ide", guestfwd=None):
         self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
         self.keep = keep
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
@@ -265,6 +265,7 @@ class Session:
         # writes under TCG.  The image still boots through BIOS INT13 and
         # mounts the same FFS2 partition.
         self.disk_if = disk_if
+        self.guestfwd = guestfwd
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
@@ -291,7 +292,10 @@ class Session:
             "-serial", serial_chardev,
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
-            "-nic", "none",
+            "-nic", "none" if not self.guestfwd else
+            "user,model=e1000,host=10.0.2.254," + ",".join(
+                f"guestfwd=tcp:10.0.2.2:{g}-cmd:{shutil.which('nc') or '/usr/bin/nc'} 127.0.0.2 {h}"
+                for g, h in self.guestfwd),
             "-device", "virtio-tablet-pci",
         ]
         if self.disk_if == "virtio":

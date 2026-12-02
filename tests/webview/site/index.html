@@ -1,0 +1,104 @@
+<!doctype html>
+<html>
+<head>
+<title>WEBVIEW-M1</title>
+<style>
+body { margin:0; padding:0; background-color:#ffffff; color:#172033; font-size:16px; line-height:22px; }
+#hero { background-color:#1d4ed8; color:#ffffff; padding:18px; margin:0 0 14px 0; }
+h1 { color:#ffffff; font-size:32px; margin:0; }
+h2 { color:#172033; font-size:24px; margin:14px 0 6px 0; }
+p { margin:0 0 8px 0; }
+.row { display:flex; gap:8px; margin:0 0 12px 0; }
+.block { width:270px; height:48px; padding:0; margin:0; border:0; }
+#red { background-color:#d02020; }
+#green { background-color:#20a040; }
+#blue { background-color:#2040d0; }
+#panel { background-color:#eef2f7; padding:12px; margin:0 0 12px 0; }
+.field { width:420px; height:30px; margin:0 0 8px 0; padding:2px; border:1px solid #8a97a8; background-color:#ffffff; color:#162033; }
+#bridge { width:210px; height:36px; background-color:#1d4ed8; color:#ffffff; padding:6px; border:1px solid #163a9e; }
+#state { background-color:#f59e0b; color:#ffffff; padding:8px; margin:0 0 8px 0; }
+#native { background-color:#b91c1c; color:#ffffff; padding:8px; margin:0 0 12px 0; }
+#long { background-color:#e2e8f0; padding:10px; }
+a { color:#0b57d0; text-decoration:underline; }
+</style>
+</head>
+<body>
+<div id="hero"><h1>WEBVIEW-M1</h1></div>
+
+<div class="row" id="strip">
+  <div class="block" id="red"></div>
+  <div class="block" id="green"></div>
+  <div class="block" id="blue"></div>
+</div>
+
+<div id="panel">
+  <h2>Controls</h2>
+  <p>Clipboard source</p>
+  <input id="field" class="field" value="clipboard-seed">
+  <p>Paste target</p>
+  <input id="field2" class="field" value="">
+  <button id="bridge">Send bridge message</button>
+</div>
+
+<div id="state">STATE:BOOT</div>
+<div id="native">NATIVE:PENDING</div>
+
+<div id="nav">
+  <p><a id="linknext" href="next.html">Next page</a></p>
+  <p><a id="httplink" href="__HTTP_URL__">Local HTTP fixture</a></p>
+  <p><a id="broken" href="/disk/webview/missing.html">Broken file link</a></p>
+</div>
+
+<div id="long">
+  <p>Scroll row 01: the webview shares the in-tree HTML, DOM, CSS and layout engine.</p>
+  <p>Scroll row 02: this is one chrome-less xdg_toplevel, not a browser tab.</p>
+  <p>Scroll row 03: the host owns history, input, clipboard and the JS bridge.</p>
+  <p>Scroll row 04: page text wraps in the same bounded block/inline layout.</p>
+  <p>Scroll row 05: the viewport is resized by an xdg configure/ack cycle.</p>
+  <p>Scroll row 06: wheel and PageDown/PageUp change the same scroll offset.</p>
+  <p>Scroll row 07: local files and bounded HTTP both feed this pipeline.</p>
+  <p>Scroll row 08: errors become a real rendered page, not a blank surface.</p>
+  <p>Scroll row 09: all paint is clipped rectangles and 8x16 glyphs.</p>
+  <p>Scroll row 10: no Chromium, WebKit, Blink or Electron process exists here.</p>
+  <p>Scroll row 11: the JS bridge carries one bounded string in each direction.</p>
+  <p>Scroll row 12: the system clipboard is the kernel text clipboard.</p>
+  <p>Scroll row 13: native input keeps the DOM and layout as the source of truth.</p>
+  <p>Scroll row 14: this row exists so the page is taller than the window.</p>
+  <p>Scroll row 15: scrolling must change real QMP pixels.</p>
+  <p>Scroll row 16: the compositor owns the cursor and window placement.</p>
+  <p>Scroll row 17: the view owns no titlebar and no toolbar.</p>
+  <p>Scroll row 18: Escape is the compositor's close policy for this toplevel.</p>
+  <p>Scroll row 19: Ctrl+Q closes from inside the view.</p>
+  <p>Scroll row 20: the test drives real wl_pointer and wl_keyboard events.</p>
+  <p>Scroll row 21: the fixture is normal HTML/CSS/JS, not a synthetic image.</p>
+  <p>Scroll row 22: this sentence is rendered by the native engine.</p>
+  <p>Scroll row 23: the final row proves the document is longer than the view.</p>
+  <p>Scroll row 24: end of the scroll fixture.</p>
+</div>
+
+<script>
+var state = document.getElementById("state");
+function report(text) {
+  state.textContent = "STATE:" + text;
+  ferrum.postMessage(text);
+}
+window.ferrumOnNative = function (message) {
+  document.getElementById("native").textContent = "NATIVE:" + message;
+  document.getElementById("native").style.backgroundColor = "#16a34a";
+  console.log("native:" + message);
+  report("NATIVE-READY");
+};
+document.getElementById("field").addEventListener("input", function () {
+  report("TYPE:" + this.value);
+});
+document.getElementById("field2").addEventListener("input", function () {
+  report("PASTE:" + this.value);
+});
+document.getElementById("bridge").addEventListener("click", function () {
+  report("BRIDGE-JS-TO-NATIVE");
+  document.getElementById("state").style.backgroundColor = "#16a34a";
+  console.log("bridge:clicked");
+});
+</script>
+</body>
+</html>

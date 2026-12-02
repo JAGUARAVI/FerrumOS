@@ -89,6 +89,7 @@ struct Client {
     pool_size: usize,
     buffer: [u32; 2],
     busy: [bool; 2],
+    stale: [bool; 2],
     initialized: [bool; 2],
     current: usize,
     in_frame: bool,
@@ -120,6 +121,7 @@ struct Client {
     first_commit: bool,
     commits: u32,
     title: String,
+    app_id: String,
 
     pointer_x: i32,
     pointer_y: i32,
@@ -134,15 +136,22 @@ struct Client {
 }
 
 static mut CLIENT: Option<Client> = None;
+static mut LOG_TAG: &[u8] = b"browserwl";
+static mut READY_MARKER: &[u8] = b"BROWSER-WAYLAND-READY";
 
 fn client() -> &'static mut Client {
     unsafe { (*core::ptr::addr_of_mut!(CLIENT)).as_mut().unwrap() }
 }
 
 fn log(s: &[u8]) {
-    crate::write_all(1, b"[browserwl] ");
-    crate::write_all(1, s);
-    crate::write_all(1, b"\n");
+    let tag = unsafe { *core::ptr::addr_of!(LOG_TAG) };
+    let mut out = String::new();
+    out.push('[');
+    out.push_str(core::str::from_utf8(tag).unwrap_or("browserwl"));
+    out.push_str("] ");
+    out.push_str(core::str::from_utf8(s).unwrap_or(""));
+    out.push('\n');
+    crate::write_all(1, out.as_bytes());
 }
 
 fn log_kv(k: &str, a: i32, b: i32) {
@@ -556,6 +565,12 @@ impl Client {
             (OT_BUFFER, 0) => {
                 if let Some(i) = self.buffer.iter().position(|b| *b == id) {
                     self.busy[i] = false;
+                    if self.stale[i] {
+                        self.stale[i] = false;
+                        if !self.recreate_slot(i) {
+                            self.close_requested = true;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -710,9 +725,27 @@ impl Client {
         }
     }
 
+    fn recreate_slot(&mut self, slot: usize) -> bool {
+        if slot >= 2 {
+            return false;
+        }
+        if self.buffer[slot] != 0 {
+            let _ = self.send(self.buffer[slot], 0, &[]);
+            self.remove(self.buffer[slot]);
+            self.buffer[slot] = 0;
+        }
+        self.busy[slot] = false;
+        self.stale[slot] = false;
+        self.create_buffer_at(slot)
+    }
+
     fn maybe_apply_pending(&mut self) -> bool {
         let Some((w, h)) = self.pending_size else { return false };
-        if self.busy[0] || self.busy[1] {
+        // At least one buffer must be free to receive the new size.  A busy
+        // buffer is marked stale and recreated when the compositor releases
+        // it; requiring both to be free deadlocks a continuously composing
+        // client, where the displayed buffer is always the busy one.
+        if !(0..2).any(|i| !self.busy[i] && !self.stale[i]) {
             return false;
         }
         self.pending_size = None;
@@ -721,9 +754,13 @@ impl Client {
         }
         self.width = w;
         self.height = h;
-        if !self.recreate_buffers() {
-            self.close_requested = true;
-            return false;
+        for i in 0..2 {
+            if self.busy[i] {
+                self.stale[i] = true;
+            } else if !self.recreate_slot(i) {
+                self.close_requested = true;
+                return false;
+            }
         }
         self.resized = Some((w, h));
         log(&{
@@ -819,6 +856,7 @@ impl Client {
                 self.buffer[i] = 0;
                 self.busy[i] = false;
             }
+            self.stale[i] = false;
         }
         self.create_buffer_at(0) && self.create_buffer_at(1)
     }
@@ -829,6 +867,30 @@ pub fn active() -> bool {
 }
 
 pub fn init(socket_path: &[u8]) -> bool {
+    init_app(
+        socket_path,
+        b"ferrum.browser",
+        b"Ferrum Browser",
+        b"browserwl",
+        b"BROWSER-WAYLAND-READY",
+    )
+}
+
+/// Initialise the same bounded xdg_toplevel backend for an embedding app.
+/// `log_tag` is the diagnostic prefix and `ready_marker` is the single line the
+/// harness waits for; both are fixed literals so no allocation is needed on
+/// the pre-Client path.
+pub fn init_app(
+    socket_path: &[u8],
+    app_id: &[u8],
+    title: &[u8],
+    log_tag: &'static [u8],
+    ready_marker: &'static [u8],
+) -> bool {
+    unsafe {
+        LOG_TAG = log_tag;
+        READY_MARKER = ready_marker;
+    }
     if socket_path.is_empty() || socket_path.len() > 107 {
         return false;
     }
@@ -864,6 +926,7 @@ pub fn init(socket_path: &[u8]) -> bool {
         pool_size: 0,
         buffer: [0; 2],
         busy: [false; 2],
+        stale: [false; 2],
         initialized: [false; 2],
         current: 0,
         in_frame: false,
@@ -890,7 +953,8 @@ pub fn init(socket_path: &[u8]) -> bool {
         ready_logged: false,
         first_commit: false,
         commits: 0,
-        title: String::from("Ferrum Browser"),
+        title: String::from(core::str::from_utf8(title).unwrap_or("Ferrum Browser")),
+        app_id: String::from(core::str::from_utf8(app_id).unwrap_or("ferrum.browser")),
         pointer_x: 0,
         pointer_y: 0,
         pointer_buttons: 0,
@@ -987,8 +1051,10 @@ pub fn init(socket_path: &[u8]) -> bool {
         log(b"get-toplevel-failed");
         return false;
     }
-    let _ = c.send_str(toplevel, 3, "ferrum.browser");
-    let _ = c.send_str(toplevel, 2, "Ferrum Browser");
+    let app_id = c.app_id.clone();
+    let title = c.title.clone();
+    let _ = c.send_str(toplevel, 3, &app_id);
+    let _ = c.send_str(toplevel, 2, &title);
     let _ = c.send(surface, 6, &[]);
     // Wait for the initial configure.
     waited = 0;
@@ -1023,7 +1089,9 @@ pub fn init(socket_path: &[u8]) -> bool {
         push_i32(&mut s, c.max_w);
         s.push('x');
         push_i32(&mut s, c.max_h);
-        s.push_str(" app_id=ferrum.browser abi=native shm=xrgb8888");
+        s.push_str(" app_id=");
+        s.push_str(&c.app_id);
+        s.push_str(" abi=native shm=xrgb8888");
         s
     }.into_bytes());
     true
@@ -1060,6 +1128,18 @@ pub fn take_resized() -> Option<(i32, i32)> {
     client().resized.take()
 }
 
+/// Apply a configured size when both shm buffers are free and return the new
+/// logical size.  Embedding apps that idle without a clock/caret use this to
+/// drain a pending configure; the browser's frame loop can use `take_resized`.
+pub fn pump_resize() -> Option<(i32, i32)> {
+    if !active() {
+        return None;
+    }
+    let c = client();
+    let _ = c.maybe_apply_pending();
+    c.resized.take()
+}
+
 pub fn frame_needs_full() -> bool {
     active() && client().frame_full
 }
@@ -1088,7 +1168,7 @@ pub fn begin_frame() -> bool {
     }
     let c = client();
     let _ = c.maybe_apply_pending();
-    let slot = match (0..2).find(|i| !c.busy[*i] && c.buffer[*i] != 0) {
+    let slot = match (0..2).find(|i| !c.busy[*i] && !c.stale[*i] && c.buffer[*i] != 0) {
         Some(i) => i,
         None => {
             c.blocked = true;
@@ -1139,10 +1219,14 @@ pub fn present(dmg: crate::gfx::Damage) {
             push_i32(&mut s, c.height);
             s.push_str(" surface=");
             push_u32(&mut s, c.surface);
-            s.push_str(" app_id=ferrum.browser shm=xrgb8888 abi=native");
+            s.push_str(" app_id=");
+            s.push_str(&c.app_id);
+            s.push_str(" shm=xrgb8888 abi=native");
             s
         }.into_bytes());
-        crate::write_all(1, b"BROWSER-WAYLAND-READY\n");
+        let marker = unsafe { *core::ptr::addr_of!(READY_MARKER) };
+        crate::write_all(1, marker);
+        crate::write_all(1, b"\n");
     }
 }
 
@@ -1168,6 +1252,7 @@ pub fn poll(out: &mut [crate::InputEvent], timeout_ms: u64) -> isize {
     }
     let t = if c.pending_size.is_some() { 2 } else { timeout_ms.min(1000) as i32 };
     let _ = c.pump(t);
+    let _ = c.maybe_apply_pending();
     while n < out.len() && !c.events.is_empty() {
         out[n] = c.events.remove(0);
         n += 1;

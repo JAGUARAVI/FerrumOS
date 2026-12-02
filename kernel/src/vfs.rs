@@ -765,6 +765,32 @@ pub fn check_node_access(idx: u32, want: u8) -> Result<(), Error> {
     authorize_node_view(idx, &AuthView::current(), want)
 }
 
+/// Landlock path-rule check for one VFS node and access mask.  Kept as a
+/// small helper so the enforcement points read as the operation they guard.
+#[inline]
+fn landlock_fs(idx: u32, access: u64) -> Result<(), Error> {
+    if crate::landlock::check_node(idx, access) {
+        Ok(())
+    } else {
+        Err(Error::Access)
+    }
+}
+
+/// Parent node index for the Landlock ancestor walk (root has none).
+pub fn node_parent_index(idx: u32) -> Option<u32> {
+    unsafe {
+        if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
+            return None;
+        }
+        let p = nodes_at![idx as usize].parent;
+        if p == NO_NODE || p as usize >= NODES_CAP || !nodes_at![p as usize].used {
+            None
+        } else {
+            Some(p)
+        }
+    }
+}
+
 /// Final `execve` check: `noexec` mounts are refused before DAC, followed by
 /// the usual execute-permission check.
 pub fn check_exec(idx: u32) -> Result<(), Error> {
@@ -776,6 +802,7 @@ pub fn check_exec(idx: u32) -> Result<(), Error> {
             return Err(Error::Access);
         }
     }
+    landlock_fs(idx, crate::landlock::ACCESS_FS_EXECUTE)?;
     check_node_access(idx, MAY_EXEC)
 }
 
@@ -2377,6 +2404,7 @@ unsafe fn mkdir_one(parent: u32, name: &[u8], requested: u16) -> Result<u32, Err
     }
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    landlock_fs(parent, crate::landlock::ACCESS_FS_MAKE_DIR)?;
     let (mode, uid, gid) = new_child_meta_mode(parent, true, requested)?;
     let m = nodes_at![parent as usize].mount_id;
     if m != 0 {
@@ -2431,6 +2459,7 @@ pub unsafe fn create_file_in(
     }
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    landlock_fs(parent, crate::landlock::ACCESS_FS_MAKE_REG)?;
     let (mode, uid, gid) = new_child_meta_mode(parent, false, requested)?;
     if nodes_at![parent as usize].dev != 0 {
         return Err(Error::ReadOnly);
@@ -2487,6 +2516,7 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u32,
     let name = &name[..name_len];
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    landlock_fs(parent, crate::landlock::ACCESS_FS_MAKE_REG)?;
     let (mode, uid, gid) = new_child_meta_mode(parent, false, requested)?;
     if nodes_at![parent as usize].dev != 0 {
         return Err(Error::ReadOnly);
@@ -2546,6 +2576,7 @@ pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u32, Error>
     let name = &name[..name_len];
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    landlock_fs(parent, crate::landlock::ACCESS_FS_MAKE_SYM)?;
     // Linux symlink mode is 0777 and is not filtered by umask; symlinks do
     // not inherit access/default ACLs.  The owner and group still follow the
     // caller and the parent setgid rule.
@@ -2617,6 +2648,7 @@ pub unsafe fn hard_link_result(
     let name = &name[..name_len];
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    landlock_fs(src, crate::landlock::ACCESS_FS_REFER)?;
     let sm = nodes_at![src as usize].mount_id;
     let dm = nodes_at![parent as usize].mount_id;
     if sm != dm {
@@ -2953,6 +2985,9 @@ pub unsafe fn truncate_node_open_result(idx: u32, size: u64) -> Result<(), Error
     if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    if !crate::landlock::check_truncate(idx) {
+        return Err(Error::Access);
+    }
     if crate::swap::is_busy_node(idx, nodes_at![idx as usize].generation) {
         return Err(Error::Busy);
     }
@@ -3053,6 +3088,12 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     }
     let auth = AuthView::current();
     check_dir_mutate(parent, &auth)?;
+    let ll_access = if nodes_at![idx as usize].is_dir {
+        crate::landlock::ACCESS_FS_REMOVE_DIR
+    } else {
+        crate::landlock::ACCESS_FS_REMOVE_FILE
+    };
+    landlock_fs(parent, ll_access)?;
     if !sticky_allows(parent, idx, &auth) {
         return Err(Error::Perm);
     }
@@ -3159,6 +3200,8 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
     let auth = AuthView::current();
     check_dir_mutate(sp, &auth)?;
     check_dir_mutate(dp, &auth)?;
+    landlock_fs(sp, crate::landlock::ACCESS_FS_REFER)?;
+    landlock_fs(dp, crate::landlock::ACCESS_FS_REFER)?;
     if !sticky_allows(sp, idx, &auth) {
         return Err(Error::Perm);
     }

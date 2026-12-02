@@ -374,6 +374,8 @@ pub unsafe fn release_kind(kind: u8, id: u16) {
         pipe::FD_DMABUF => {
             crate::drm::dmabuf_release(id);
         }
+        pipe::FD_SECRETMEM => crate::secretmem::release(id, 1),
+        pipe::FD_LANDLOCK => crate::landlock::release(id),
         _ => {}
     }
 }
@@ -1529,6 +1531,8 @@ pub unsafe fn open_readiness(open: *mut OpenFile) -> Option<(bool, bool, bool)> 
     let id = (*open).pipe;
     match kind {
         pipe::FD_FILE | pipe::FD_MEMFD => Some((true, true, false)),
+        pipe::FD_SECRETMEM => Some((true, true, false)),
+        pipe::FD_LANDLOCK => Some((false, false, false)),
         pipe::FD_DMABUF => Some((true, true, false)),
         pipe::FD_DEV => crate::devfs::readiness(id, (*open).offset),
         pipe::FD_PIPE_READ => Some((pipe::readable(id), false, pipe::is_eof(id))),
