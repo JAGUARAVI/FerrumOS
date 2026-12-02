@@ -515,6 +515,21 @@ impl Scanout {
         Scanout::Mem(MemScanout::new(width, height))
     }
 
+    /// Force the firmware framebuffer even when a KMS card exists.
+    ///
+    /// The GL test boots carry a `virtio-gpu-gl-pci` render node for virgl
+    /// 3D while QEMU's `egl-headless` backend cannot screendump a GL-texture
+    /// scanout.  Presenting through the firmware framebuffer keeps the
+    /// nested-session pixels capturable by QMP; the renderer is unrelated to
+    /// this presentation choice and the compositor still logs
+    /// `WAYLAND-FBSCANOUT`, never `WAYLAND-DRM`.
+    pub fn open_firmware() -> Result<(Option<Scanout>, &'static str), String> {
+        match FbScanout::open()? {
+            Some(f) => Ok((Some(Scanout::Fb(f)), "fb")),
+            None => Ok((None, "none")),
+        }
+    }
+
     pub fn width(&self) -> u32 {
         match self {
             Scanout::Kms(k) => k.width,

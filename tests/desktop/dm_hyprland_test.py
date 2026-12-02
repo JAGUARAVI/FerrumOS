@@ -212,7 +212,8 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
     ):
         hostfs_put(fs, src, dst)
 
-    out("  stage the Mesa softpipe runtime (libgallium exceeds the v1 package cap)")
+    out("  stage the Mesa runtime (virgl + softpipe fallback; libgallium "
+        "exceeds the v1 package cap)")
     for src, dst in hypr.mesa_image_files():
         hostfs_put(fs, src, dst)
 
@@ -442,6 +443,9 @@ def main() -> int:
                     help="debug: reuse a prepared disk image")
     ap.add_argument("--rebuild-packages", action="store_true",
                     help="rebuild the .fpkg closure even when it is present")
+    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="auto",
+                    help="virtio-gpu-gl + virgl when the host supports it "
+                         "(auto), require it, or force 2D + softpipe")
     args = ap.parse_args()
     open(LOG, "w").close()
     if not os.path.exists(FS_BASE):
@@ -451,12 +455,13 @@ def main() -> int:
     work = tempfile.mkdtemp(prefix="ferrum-dm-hypr-")
     s = None
     disk = args.image
+    gpu, gpu_caps = hypr.pick_gpu(args.gpu)
     try:
         if not disk:
             disk, _ = prepare_ffs2(work, args.stage)
         out(f"  work={work} disk={disk}")
         if not args.stage and not args.image:
-            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s = hypr.new_session(disk, args.keep, gpu)
             s.start()
             wait_prompt(s, 300)
             out("  booted installer shell")
@@ -468,10 +473,10 @@ def main() -> int:
             # metadata ring look like a confusing ENOENT.
             hypr.check_ffs2(disk, work)
             out("== reboot into the display manager")
-            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s = hypr.new_session(disk, args.keep, gpu)
             s.start()
         else:
-            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s = hypr.new_session(disk, args.keep, gpu)
             s.start()
         boot = s.serial.read_until(b"ferrum:/#", 600)
         if b"FerrumOS" not in boot:
@@ -544,6 +549,30 @@ def main() -> int:
         else:
             out("  (client map marker not retained; QMP pixels are authoritative)")
         out("  PASS PAM -> kernel/logind -> installed Hyprland descriptor -> client starts")
+
+        # Renderer truth for the installed session: launcher mode + Hyprland's
+        # own GL_RENDERER line.  QMP pixels below then prove the frame path.
+        transcript_bytes = bytes(s.serial.all)
+        if gpu == "gl":
+            transcript_text = transcript_bytes.decode("utf-8", "replace")
+            if "SESSION-GPU mode=virtio-gpu renderer=virgl" not in transcript_text:
+                fail("GPU boot did not select the virtio-gpu renderer:\n"
+                     + transcript_text[-12000:])
+            if "WAYLAND-FBSCANOUT" not in transcript_text:
+                fail("GPU boot did not present through the firmware "
+                     "framebuffer; QMP capture would be unavailable:\n"
+                     + transcript_text[-12000:])
+            log_text = hypr.hyprland_log_text(s, transcript_bytes)
+            m = re.search(r"Renderer:\s*(\S+)", log_text)
+            if not m or m.group(1) != "virgl":
+                fail("Hyprland renderer is not virgl: "
+                     + (m.group(0) if m else "no Renderer line"))
+            out(f"  PASS installed Hyprland GL renderer: {m.group(1)} "
+                "(EGL/GBM virgl + wl_shm FBO readback)")
+        else:
+            if b"SESSION-GPU mode=softpipe" not in transcript_bytes:
+                fail("2D boot has no softpipe fallback marker")
+            out("  PASS installed Hyprland 2D fallback (softpipe)")
         # The client can take well over a minute to construct/map inside a
         # loaded TCG guest.  Wait for Hyprland's own map-dispatch line before
         # starting the pixel budget; otherwise a slow-but-correct first map is

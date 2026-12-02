@@ -577,6 +577,55 @@ fn push_env(list: &mut Vec<String>, key: &str, value: &str) {
     list.push(s);
 }
 
+fn env_value(key: &str) -> Option<String> {
+    let mut i = 0usize;
+    while let Some(e) = env_get(i) {
+        let s = bytes_to_string(e);
+        if let Some(v) = s.strip_prefix(key) {
+            if let Some(v) = v.strip_prefix('=') {
+                return Some(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// First render node the kernel actually created.  The GL test machine has
+/// one virtio-gpu-gl function (`renderD128`); checking the next minors keeps
+/// the selector honest when another DRM device owns D128.
+fn render_node() -> Option<&'static str> {
+    for node in ["/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/renderD130"] {
+        if path_exists(node) {
+            return Some(node);
+        }
+    }
+    None
+}
+
+#[repr(C)]
+struct VirtgpuGetparam {
+    param: u64,
+    value: u64,
+}
+
+/// `DRM_IOCTL_VIRTGPU_GETPARAM` (`_IOWR('d', 0x43, struct)`).
+const DRM_IOCTL_VIRTGPU_GETPARAM: usize = 0xC010_6443;
+const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
+
+/// The 2D virtio-gpu model still exposes a render node, but reports
+/// `3D_FEATURES=0`; only a real virgl device may be selected.
+fn render_node_has_3d(node: &str) -> bool {
+    let fd = open(node.as_bytes(), O_RDWR | O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let mut p = VirtgpuGetparam { param: VIRTGPU_PARAM_3D_FEATURES, value: 0 };
+    let r = ioctl_ptr(fd as usize, DRM_IOCTL_VIRTGPU_GETPARAM, &mut p);
+    let _ = close(fd as usize);
+    r == 0 && p.value != 0
+}
+
 fn base_env(session: &Desktop) -> Vec<String> {
     let mut env: Vec<String> = Vec::new();
     let runtime = "/run";
@@ -612,11 +661,41 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "GSETTINGS_SCHEMA_DIR", "/disk/share/glib-2.0/schemas");
     push_env(&mut env, "GIO_USE_VFS", "local");
     push_env(&mut env, "GTK_THEME", "Adwaita");
-    push_env(&mut env, "LIBGL_ALWAYS_SOFTWARE", "1");
-    // FerrumOS stage_mesa.py ships Mesa's pure-C softpipe driver; llvmpipe
-    // must not be selected.  The paths are the guest /disk package layout.
-    push_env(&mut env, "GALLIUM_DRIVER", "softpipe");
-    push_env(&mut env, "MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+    // Renderer selection is fact-based.  A virtio-gpu-gl guest exposes a
+    // DRM render node and the staged Mesa virtio_gpu_dri.so; Hyprland's
+    // Aquamarine Wayland backend then runs EGL on that node and reads the
+    // output FBO back into the wl_shm buffer (the parent composer has no
+    // dmabuf import).  Without a render node the documented softpipe path
+    // remains.  FERRUM_GPU=off/softpipe forces the fallback.
+    let force_soft = matches!(env_value("FERRUM_GPU").as_deref(), Some("off") | Some("2d") | Some("softpipe"));
+    let node = if force_soft { None } else { render_node() };
+    let gpu = node.is_some()
+        && path_exists("/disk/lib/dri/virtio_gpu_dri.so")
+        && node.map(render_node_has_3d).unwrap_or(false);
+    if gpu {
+        let node = node.unwrap_or("/dev/dri/renderD128");
+        println!("SESSION-GPU mode=virtio-gpu renderer=virgl render_node={}", node);
+        push_env(&mut env, "HYPRLAND_DRM_RENDER_NODE", node);
+        push_env(&mut env, "MESA_LOADER_DRIVER_OVERRIDE", "virtio_gpu");
+        // QEMU 8.2 egl-headless cannot screendump a virtio-gpu-gl texture
+        // scanout.  A GL guest has the emulated VGA too; the native parent
+        // presents there so QMP keeps the session pixels.  The renderer and
+        // the scanout are separate facts and are logged separately.
+        push_env(&mut env, "WAYLAND_FORCE_FB", "1");
+    } else {
+        let why = if force_soft { "forced-softpipe" }
+                  else if node.is_none() { "no-render-node" }
+                  else { "no-virtio-driver" };
+        println!("SESSION-GPU mode=softpipe reason={}", why);
+        push_env(&mut env, "LIBGL_ALWAYS_SOFTWARE", "1");
+        // FerrumOS stage_mesa.py ships Mesa's pure-C softpipe driver; llvmpipe
+        // must not be selected.  The paths are the guest /disk package layout.
+        push_env(&mut env, "GALLIUM_DRIVER", "softpipe");
+        push_env(&mut env, "MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+        // Point Hyprland at a nonexistent node so it selects the surfaceless
+        // EGL platform deterministically in the fallback.
+        push_env(&mut env, "HYPRLAND_DRM_RENDER_NODE", "/dev/dri/renderD999");
+    }
     push_env(&mut env, "LIBGL_DRIVERS_PATH", "/disk/lib/dri");
     push_env(&mut env, "GBM_BACKENDS_PATH", "/disk/lib/gbm");
     push_env(&mut env, "__EGL_VENDOR_LIBRARY_DIRS", "/disk/share/glvnd/egl_vendor.d");
@@ -624,13 +703,9 @@ fn base_env(session: &Desktop) -> Vec<String> {
     // the same variable and the guest prefix is /disk, not /.
     push_env(&mut env, "__EGL_VENDOR_LIBRARY_FILENAMES",
              "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
-    // The guest's /dev/dri/renderD128 is FerrumOS's bounded DRM render node,
-    // not a Mesa GBM device; pointing Hyprland at a nonexistent node makes it
-    // select the surfaceless EGL platform deterministically.  The nested
-    // wl_shm output does not use DRM scanout or dmabuf.
-    push_env(&mut env, "HYPRLAND_DRM_RENDER_NODE", "/dev/dri/renderD999");
     // The nested Hyprland output always uses Aquamarine's Wayland/wl_shm
-    // backend; the guest's DRM node is not a scanout path for this session.
+    // backend; the guest's DRM node is the renderer, not a scanout path for
+    // this session.
     push_env(&mut env, "HYPRLAND_FORCE_WAYLAND_BACKEND", "1");
     push_env(&mut env, "GDK_BACKEND", "wayland");
     push_env(&mut env, "GDK_GL", "disable");

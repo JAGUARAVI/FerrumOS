@@ -72,6 +72,7 @@ fn errno() -> c_int {
 fn usage() -> ! {
     eprintln!("usage: wayland [--socket PATH] [--width N] [--height N]");
     eprintln!("  --headless           heap scanout for host protocol tests (no DRM)");
+    eprintln!("  --fb                 present through the firmware framebuffer even when card0 exists");
     eprintln!("  --keyboard           advertise a keyboard even without evdev (host test)");
     eprintln!("  --dump PATH          with --headless, write the latest frame as PPM");
     eprintln!("  --tiling             opt-in master/stack tiling (default off)");
@@ -116,6 +117,7 @@ fn main() {
     let mut width = 1024i32;
     let mut height = 768i32;
     let mut headless = false;
+    let mut force_fb = false;
     let mut force_keyboard = false;
     let mut dump_path: Option<String> = None;
     let mut tiling = compositor::TilingConfig::default();
@@ -125,6 +127,9 @@ fn main() {
         match args[i].as_str() {
             "--headless" => {
                 headless = true;
+            }
+            "--fb" => {
+                force_fb = true;
             }
             "--keyboard" => {
                 force_keyboard = true;
@@ -191,7 +196,12 @@ fn main() {
         logline!("WAYLAND-MEMSCANOUT mode={}x{} pitch={}", k.width(), k.height(), k.pitch());
         Some(k)
     } else {
-        match drm::Scanout::open() {
+        let opened = if force_fb {
+            drm::Scanout::open_firmware()
+        } else {
+            drm::Scanout::open()
+        };
+        match opened {
             Ok((Some(k), kind)) => {
                 width = k.width() as i32;
                 height = k.height() as i32;

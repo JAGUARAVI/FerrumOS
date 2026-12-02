@@ -51,6 +51,7 @@ from collections import Counter
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
 
 os.environ["PATH"] = (os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep
                       + os.environ.get("PATH", ""))
@@ -521,16 +522,29 @@ def run_gate(image: str, keep: bool, evidence: str | None,
              kernel_size: int | None = None, installed: bool = False,
              verify: bool = False, session_foreground: bool = False,
              verify_timeout: int = 7200, probe_timerfd: bool = False,
-             probe_wallpaper: bool = False, probe_only: bool = False) -> int:
+             probe_wallpaper: bool = False, probe_only: bool = False,
+             gpu_mode: str = "auto") -> int:
     if accel == "kvm":
         os.environ["FERRUM_QEMU_ACCEL"] = "kvm"
     elif accel == "tcg":
         os.environ.pop("FERRUM_QEMU_ACCEL", None)
-    s = w.Session(image, virtio=True, keep=keep, disk_if="virtio")
+    import virgl_host
+    try:
+        gpu, gpu_caps = virgl_host.pick(gpu_mode)
+    except RuntimeError as exc:
+        raise Fail(str(exc))
+    log(f"  GPU mode: {gpu} ({gpu_caps.summary()})")
+    if gpu == "2d":
+        log(f"  GPU fallback: {gpu_caps.reason or 'disabled'}")
+    s = w.Session(image, virtio=True, keep=keep, disk_if="virtio",
+                  gpu="gl" if gpu == "gl" else "2d")
     report: dict = {
         "host": platform.node(),
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "accel": accel,
+        "gpu_mode": gpu,
+        "gpu_caps": gpu_caps.summary(),
+        "gpu_reason": gpu_caps.reason,
         "mode": "installed" if installed else "fresh-install",
         "image": os.path.abspath(image),
         "image_sha256": sha256(image) if os.path.getsize(image) < (2 << 30) else None,
@@ -691,8 +705,9 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             return 0
 
         log("== native host compositor")
+        fb = " --fb" if gpu == "gl" else ""
         send_checked(s, "spawn /disk/bin/wayland-native --socket /run/wayland-0 "
-                        "--width 1280 --height 800")
+                        "--width 1280 --height 800" + fb)
         r = s.serial.read_until(b"WAYLAND-READY", 600)
         expect(r, b"WAYLAND-READY", "native compositor")
         time.sleep(0.5)
@@ -711,6 +726,7 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             (b"SESSION-START id=gnome", "session start", 300),
             (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
              "native session bus", 300),
+            (b"GNOME-LAUNCH-GPU mode=", "GPU renderer selection", 300),
             (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
             (b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket",
              "session bus connect", 300),
@@ -726,6 +742,30 @@ def run_gate(image: str, keep: bool, evidence: str | None,
             r = s.serial.read_until(needle, timeout)
             expect(r, needle, label)
             log(f"  PASS {label}")
+
+        # Renderer evidence comes from the launcher selection and the EGL
+        # Xlib probe Mutter's nested renderer uses.  A GPU boot must not fall
+        # back to softpipe, and a 2D boot must say so.
+        all_text = bytes(s.serial.all)
+        m = re.search(rb"EGLPROBE-GL vendor=.*? renderer=(\S+)", all_text)
+        renderer = m.group(1).decode("ascii", "replace") if m else "missing"
+        report["renderer"] = renderer
+        if gpu == "gl":
+            if b"GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl" not in all_text:
+                raise Fail("GPU boot did not select the virtio-gpu renderer:\n" +
+                           all_text[-8000:].decode("utf-8", "replace"))
+            if renderer != "virgl":
+                raise Fail(f"GPU boot EGL renderer={renderer}, want virgl:\n" +
+                           all_text[-8000:].decode("utf-8", "replace"))
+            log(f"  PASS GPU renderer evidence: launcher=virtio-gpu "
+                f"eglprobe={renderer}")
+        else:
+            if b"GNOME-LAUNCH-GPU mode=softpipe" not in all_text:
+                raise Fail("2D boot has no softpipe fallback marker:\n" +
+                           all_text[-8000:].decode("utf-8", "replace"))
+            if renderer not in ("softpipe", "swrast", "llvmpipe"):
+                raise Fail(f"2D boot renderer={renderer}, want softpipe")
+            log(f"  PASS 2D fallback renderer evidence: eglprobe={renderer}")
 
         all_text = bytes(s.serial.all)
         maps = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ "
@@ -945,10 +985,13 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                     shutil.copy2(name, os.path.join(evidence, os.path.basename(name)))
             with open(os.path.join(evidence, "RUN.txt"), "w", encoding="utf-8") as f:
                 f.write("command: python3 tests/desktop/gnome_pkg_test.py --accel "
-                        f"{accel}\n")
+                        f"{accel} --gpu {gpu_mode}\n")
                 f.write(f"host: {platform.node()}\n")
                 f.write(f"kernel sha256: {report['kernel_sha256']}\n")
                 f.write(f"image: {report['image']}\n")
+                f.write(f"gpu mode: {gpu}\n")
+                f.write(f"renderer: {report.get('renderer')}\n")
+                f.write(f"gpu caps: {gpu_caps.summary()}\n")
             log(f"  evidence {evidence}")
 
 
@@ -986,6 +1029,11 @@ def main() -> int:
                          "(slow under TCG; the QMP frame is the gate)")
     ap.add_argument("--probe-only", action="store_true",
                     help="stop after the staging probes; no session/QMP")
+    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="off",
+                    help="select virtio-gpu-gl + virgl when the host supports "
+                         "it (auto), require it, or force the 2D fallback "
+                         "(default; the nested X11 GPU pixmap path is not "
+                         "verified, see tests/gpu/README.md)")
     args = ap.parse_args()
     if args.probe_only:
         args.probe_wallpaper = True
@@ -1033,6 +1081,12 @@ def main() -> int:
             if args.prepare_only:
                 log(f"GNOME-PKG: PREPARED {image}")
                 return 0
+            # Boot a disposable copy: the package transactions and the
+            # session must not dirty the reusable pre-install base image.
+            run_image = os.path.join(work, "gate-disk.img")
+            log(f"  copy {image} -> {run_image}")
+            shutil.copyfile(image, run_image)
+            image = run_image
         log(f"== boot {image} (accel {args.accel}"
             + (", installed" if args.installed else "") + ")")
         return run_gate(image, args.keep, args.evidence, args.accel,
@@ -1042,7 +1096,7 @@ def main() -> int:
                         verify_timeout=args.verify_timeout,
                         probe_timerfd=args.probe_timerfd,
                         probe_wallpaper=args.probe_wallpaper,
-                        probe_only=args.probe_only)
+                        probe_only=args.probe_only, gpu_mode=args.gpu)
     except Fail as exc:
         log(f"GNOME-PKG: FAIL: {exc}")
         return 1

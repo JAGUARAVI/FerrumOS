@@ -391,6 +391,35 @@ int main(void)
            gbm_bo_get_fd(bo));
     check_front_map(map, stride);
     gbm_bo_unmap(bo, map_data);
+    // Independent PRIME export/mmap check: the compositor imports Xwayland
+    // buffers this way.  The mapping must contain the rendered pixels, not
+    // stale zero pages.  (Kernel export issues TRANSFER_FROM_HOST_3D first.)
+    int pfd = gbm_bo_get_fd(bo);
+    if (pfd >= 0) {
+        size_t plen = (size_t)stride * H;
+        uint8_t *pm = mmap(NULL, plen, PROT_READ, MAP_SHARED, pfd, 0);
+        if (pm == MAP_FAILED) {
+            printf("EGL-GBM-PRIME-MMAP-FAIL errno=%d\n", errno);
+            failures++;
+        } else {
+            uint32_t tl = *(uint32_t *)(pm + 0);
+            uint32_t tr = *(uint32_t *)(pm + (size_t)(W - 1) * 4);
+            uint32_t bl = *(uint32_t *)(pm + (size_t)(H - 1) * stride);
+            printf("EGL-GBM-PRIME tl=0x%08x tr=0x%08x bl=0x%08x\n",
+                   tl, tr, bl);
+            // The front map is BGRA in memory; on little-endian the u32 is
+            // 0xAARRGGBB.  Blue top-left, white top-right, red bottom-left.
+            if (tl != 0xff0000ff || tr != 0xffffffff || bl != 0xffff0000) {
+                printf("EGL-GBM-PRIME-BAD pixels\n");
+                failures++;
+            }
+            munmap(pm, plen);
+        }
+        close(pfd);
+    } else {
+        printf("EGL-GBM-PRIME-FD-FAIL errno=%d\n", errno);
+        failures++;
+    }
     if (failures) {
         printf("EGL-GBM-FAILED\n");
         return 1;

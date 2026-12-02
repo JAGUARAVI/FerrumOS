@@ -14,5 +14,5 @@ X-Ferrum-Compositor=/disk/bin/Hyprland --i-am-really-stupid -c /disk/etc/hypr/hy
 X-Ferrum-Compositor-Abi=linux
 X-Ferrum-Compositor-Socket=/run/hypr/wayland-1
 X-Ferrum-Wayland-Display=/run/hypr/wayland-1
-X-Ferrum-Graphics=Mesa-softpipe-EGL-GLES2
+X-Ferrum-Graphics=Mesa-virgl-or-softpipe-EGL-GLES2
 X-Ferrum-Wl-Shm-Output=1

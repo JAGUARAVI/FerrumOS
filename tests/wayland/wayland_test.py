@@ -268,7 +268,7 @@ class QMP:
 
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
-                 disk_if: str = "ide", guestfwd=None):
+                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d"):
         self.dir = tempfile.mkdtemp(
             prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
@@ -278,6 +278,13 @@ class Session:
         # mounts the same FFS2 partition.
         self.disk_if = disk_if
         self.guestfwd = guestfwd
+        # "2d" is the historical virtio-gpu-pci scanout.  "gl" selects
+        # virtio-gpu-gl-pci + egl-headless so the guest gets a virgl render
+        # node; "auto" uses GL only when tests/gpu/virgl_host.py proves the
+        # host can initialise it, otherwise it stays on the 2D device.  GL is
+        # never claimed for a 2D boot.
+        self.gpu = gpu
+        self.gpu_caps = None
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
@@ -319,10 +326,23 @@ class Session:
                     "-device", "virtio-blk-pci,drive=vd0"]
         else:
             cmd += ["-drive", f"file={self.image},format=raw,if=ide"]
-        if self.virtio:
-            cmd += ["-vga", "none", "-device", "virtio-gpu-pci"]
+        gpu = self.gpu
+        if gpu in ("auto", "gl"):
+            sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
+            import virgl_host  # noqa: PLC0415
+            self.gpu_caps = virgl_host.probe()
+            if gpu == "gl" and not self.gpu_caps.ok:
+                raise Fail("GPU=gl requested but " + self.gpu_caps.reason)
+            if gpu == "auto":
+                gpu = "gl" if self.gpu_caps.ok else "2d"
+        self.gpu_mode = gpu
+        if gpu == "gl":
+            cmd += self.gpu_caps.qemu_display_args()
+        elif self.virtio:
+            cmd += ["-display", "none", "-vga", "none",
+                    "-device", "virtio-gpu-pci"]
         else:
-            cmd += ["-vga", "std"]
+            cmd += ["-display", "none", "-vga", "std"]
         # Keep QEMU's stderr in the session dir: a guest reset/triple fault or
         # a host-side QEMU error otherwise looks like a bare serial EOF.
         self.stderr_file = open(self.stderr_path, "wb")

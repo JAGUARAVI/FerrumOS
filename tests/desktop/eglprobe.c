@@ -81,6 +81,27 @@ int main(void) {
          (const char *)glGetString(GL_VENDOR),
          (const char *)glGetString(GL_RENDERER),
          (const char *)glGetString(GL_VERSION));
+  /* Prove this is a rendering context when the caller asks for the GPU
+   * pixel probe.  The softpipe/2D lane must not clear through the staged
+   * LLVM stub (Xwayland may select llvmpipe and crash), so the draw/read is
+   * opt-in and only set for the virgl probe path. */
+  if (getenv("FERRUM_EGLPROBE_RENDER") != NULL) {
+    glViewport(0, 0, 320, 240);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+    GLenum glerr = glGetError();
+    unsigned char px[4] = {0, 0, 0, 0};
+    glReadPixels(160, 120, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    printf("EGLPROBE-PIXEL rgba=%u,%u,%u,%u glerr=0x%x %s\n",
+           px[0], px[1], px[2], px[3], glerr,
+           (px[0] > 200 && px[1] < 40 && px[2] < 40) ? "OK" : "BAD");
+    glReadBuffer(GL_FRONT);
+    unsigned char fp[4] = {0, 0, 0, 0};
+    glReadPixels(160, 120, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fp);
+    printf("EGLPROBE-FRONT rgba=%u,%u,%u,%u glerr=0x%x\n",
+           fp[0], fp[1], fp[2], fp[3], glGetError());
+  }
   eglMakeCurrent(ed, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   eglDestroyContext(ed, ctx);
   eglDestroySurface(ed, surf);
