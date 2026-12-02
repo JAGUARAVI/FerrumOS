@@ -57,6 +57,14 @@ expect:root:x:0:0
 cat /etc/group
 expect:root:x:0:
 
+# Devtmpfs must install the device row's declared permission bits, not the
+# generic 0644 file default.  The console is root-only; evdev stays readable
+# by the unprivileged compositor but not writable.
+run /bin/stat /dev/console
+expect:mode=0o20600
+run /bin/stat /dev/input/event0
+expect:mode=0o20644
+
 # --- kernel self checks ---------------------------------------------------
 # In-kernel selftest: exception handling, allocator, timer, panic path.
 selftest
