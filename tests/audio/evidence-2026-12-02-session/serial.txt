@@ -31,7 +31,7 @@ FerrumOS 0.1  monolithic x86_64 Rust kernel
   paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
   heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
   virtio-input: absolute tablet ready (0:1:0)
-  timer: 1000 Hz PIT, TSC 2.480 GHz
+  timer: 1000 Hz PIT, TSC 2.702 GHz
   usb: no xHCI controller
   virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000002 virgl=off capset=0
   virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
@@ -75,7 +75,7 @@ irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
   esp: type 0xEF partition is not a valid FAT32 volume; skipped
   vfs: persistent FFS2 attached at /disk
   scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
-boot complete in 2124 ms
+boot complete in 2569 ms
 
 
 Welcome to the FerrumOS shell.
@@ -104,14 +104,18 @@ DBUSD-ACCEPT client=2 slot=1
 DBUSD-ACCEPT client=3 slot=2
 DBUSD-AUTH client=1 uid=0 unix_fd=0
 DBUSD-HELLO unique=:1.0
-DBUSD-AUTH client=2 uid=0 unix_fd=1
-DBUSD-HELLO unique=:1.1
-DBUSD-NAME request=org.freedesktop.login1 owner=:1.1 reply=1
-LOGIND-READY name=org.freedesktop.login1 unique=:1.1 pid=4 sessions_max=8 inhibitors_max=8 allow_power=1
 DBUSD-DISCONNECT unique=:1.0 reason=peer closed
+DBUSD-AUTH client=2 uid=0 unix_fd=1
 DBUSD-ACCEPT client=4 slot=0
+DBUSD-HELLO unique=:1.1
 DBUSD-AUTH client=0 uid=0 unix_fd=0
 DBUSD-HELLO unique=:1.2
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.1 reply=1
+LOGIND-READY name=org.freedesktop.login1 unique=:1.1 pid=4 sessions_max=8 inhibitors_max=8 allow_power=1
+DBUSD-DISCONNECT unique=:1.2 reason=peer closed
+DBUSD-ACCEPT client=5 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.3
 DM-LOGIND-READY
 WAYLAND-NODRM /dev/dri/card0 missing; headless scanout
 WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
@@ -122,9 +126,9 @@ WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
 DM-COMPOSITOR-START pid=5 socket=/tmp/ferrum-dm-greeter/greeter.sock uid=0 tiling=0
 WAYLAND-CLIENT id=0 fd=8
 WAYLAND-CLIENT-GONE id=0 reason=poll-hup
-DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
 DM-GREETER-START pid=6 socket=/tmp/ferrum-dm-greeter/greeter.sock
 WAYLAND-CLIENT id=0 fd=8
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
 WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
 WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
 WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
@@ -162,12 +166,12 @@ WAYLAND-TITLE client=0 id=16 title="Ferrum Login"
 WAYLAND-APPID client=0 id=16 app_id="ferrum.greeter"
 WAYLAND-UNMAP client=0 surface=14 was_mapped=false
 WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=4 0x0 states=[4]
+DESKTOP-WINDOW id=0 name="Ferrum Login" surface=14 w=1280 h=800 logical=1264x784 frame=8 serial=4
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
 WAYLAND-ACK client=0 xdg=15 serial=4
 WAYLAND-ACK client=0 xdg=15 serial=4
 WAYLAND-POOL client=0 id=17 size=4096000 mmap=4096000
 WAYLAND-BUFFER client=0 id=18 pool=17 offset=0 1280x800 stride=5120 format=0
-DESKTOP-WINDOW id=0 name="Ferrum Login" surface=14 w=1280 h=800 logical=1264x784 frame=8 serial=4
-DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
 WAYLAND-HEADLESS-COMMIT scanout=absent
 WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=5 1280x800 states=[1]
 WAYLAND-ACK client=0 xdg=15 serial=5
@@ -175,21 +179,21 @@ GREETER-CANVAS w=1280 h=800 bg=ff07090f card=ff161b28 button=ff8aa9ff text=ffdde
 GREETER-THEME name=ferrum-nocturne
 GREETER-CARD x=260 y=140 w=760 h=520
 GREETER-USERNAME x=296 y=314 w=688 h=44
-WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
 GREETER-SESSION-ENTRY n=0 id=audio-session label=Audio Session desktop=FerrumAudio; type=wayland selected=1
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
 GREETER-SESSION-ENTRY n=1 id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland selected=0
 GREETER-PASSWORD x=296 y=404 w=440 h=44
 GREETER-SESSION x=760 y=404 w=224 h=44
 GREETER-BUTTON x=804 y=490 w=180 h=48
 GREETER-ERROR x=296 y=560 w=688 h=64
 GREETER-POWER-BUTTON x=770 y=182 w=104 h=30
+GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
 WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
 WAYLAND-SURFACE-ENTER client=0 surface=14 output=7
+GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
 WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
 WAYLAND-INPUT keyboard-focus client=0 surface=14
 WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=7
-GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
-GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
 WAYLAND-MAP client=0 surface=14 x=0 y=0 w=1280 h=800 scale=1
 WAYLAND-RELEASE client=0 buffer=18 serial=7
 WAYLAND-INPUT key client=0 code=33 state=1 mods=0
@@ -224,17 +228,17 @@ WAYLAND-RELEASE client=0 buffer=18 serial=21
 WAYLAND-INPUT key client=0 code=22 state=0 mods=0
 WAYLAND-INPUT key client=0 code=50 state=1 mods=0
 WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
-WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=24
-WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
-WAYLAND-RELEASE client=0 buffer=18 serial=24
 WAYLAND-INPUT key client=0 code=50 state=0 mods=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=25
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-RELEASE client=0 buffer=18 serial=25
 WAYLAND-INPUT key client=0 code=15 state=1 mods=0
 GREETER-USERNAME value=ferrum
 WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
-WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=27
-WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
-WAYLAND-RELEASE client=0 buffer=18 serial=27
 WAYLAND-INPUT key client=0 code=15 state=0 mods=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=28
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-RELEASE client=0 buffer=18 serial=28
 WAYLAND-INPUT key client=0 code=33 state=1 mods=0
 WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
 WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=30
@@ -275,7 +279,7 @@ WAYLAND-INPUT key client=0 code=28 state=1 mods=0
 GREETER-SUBMIT user=ferrum session=audio-session
 DM-AUTH-START user=ferrum session=audio-session
 WAYLAND-INPUT key client=0 code=28 state=0 mods=0
-NATIVEDYN-LD ok objs=16 libs=15 relocs=501 maps=30 map_bytes=626688 binding=eager loader_cycles=2391668622 tsc_hz=2480267840
+NATIVEDYN-LD ok objs=16 libs=15 relocs=501 maps=30 map_bytes=626688 binding=eager loader_cycles=2241288148 tsc_hz=2702471680
 DM-AUTH-PAM: umask 0022
 DM-AUTH-OK user=ferrum uid=1000 gid=1000 env=7
 GREETER-OK
@@ -291,9 +295,9 @@ FERRUM-SESSION-EXEC session=audio-session descriptor=/disk/usr/share/wayland-ses
 SESSION-GPU-STAT path=/disk/lib/dri/virtio_gpu_dri.so errno=3 uid=1000
 SESSION-GPU mode=softpipe reason=no-virtio-driver
 SESSION-START id=audio-session name="Audio Session" type=wayland display=/tmp/ferrum-dm-greeter/greeter.sock abi=native
-SESSION-CLIENT pid=7 path=/bin/audiosession
 AUDIO-SESSION-START uid=1000 gid=1000 pid=7
 AUDIO-SESSION-UID-OK uid=1000 gid=1000
+SESSION-CLIENT pid=7 path=/bin/audiosession
 AUDIO-SESSION-STAT path=audio mode=0666 uid=0 gid=0 kind=3 ino=8209
 AUDIO-SESSION-OPEN path=audio fd=3
 AUDIO-SESSION-STAT path=audioctl mode=0666 uid=0 gid=0 kind=3 ino=8210
@@ -321,19 +325,19 @@ AUDIO-SESSION-PULSE-SPAWN pid=8
 PULSE-SERVER-READY path=/tmp/pulse/native version=20 hda=yes capture=monitor uid=1000 gid=1000
 AUDIO-SESSION-PULSE-SOCKET-OK path=/tmp/pulse/native
 AUDIO-SESSION-LOGIN-WINDOW ms=8000
-PULSE-CLIENT-ACCEPT index=1 fd=5
-PULSE-CLIENT-CLOSE index=1 fd=5
 run /bin/loginctl list-sessions
 run: pid 9 started
-DBUSD-ACCEPT client=5 slot=1
+PULSE-CLIENT-ACCEPT index=1 fd=5
+PULSE-CLIENT-CLOSE index=1 fd=5
+DBUSD-ACCEPT client=6 slot=1
 DBUSD-AUTH client=1 uid=0 unix_fd=1
-DBUSD-HELLO unique=:1.3
+DBUSD-HELLO unique=:1.4
 SESSION id=1 uid=1000 user=ferrum seat=seat0 path=/org/freedesktop/login1/session/1
 LOGINCTL-SESSIONS count=1
 run: pid 9 exited (0)
-ferrum:/# DBUSD-DISCONNECT unique=:1.3 reason=peer closed
+ferrum:/# DBUSD-DISCONNECT unique=:1.4 reason=peer closed
 linux: build_stack enter argc=6 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffea983bf0
+linux: build_stack exit sp=0x7fffd731abf0
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=2 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -350,14 +354,14 @@ PULSE-DRAIN index=1
 PULSE-PLAY-DRAIN
 PULSE-STREAM-DEL index=1
 alsa: pcm release
-PULSE-ALSA-CLOSE periods=52
+PULSE-ALSA-CLOSE periods=54
 PULSE-SINK-VOLUME l=65536 r=65536
 PULSE-SINK-MUTE mute=no
 PULSE-PLAY-OK frames=57600 rate=48000 fmt=3
 PULSE-CLIENT-CLOSE index=2 fd=5
 AUDIO-SESSION-CLIENT tag=libpulse-play-1000 pid=9 exit=0
 linux: build_stack enter argc=6 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffd4dd9bf0
+linux: build_stack exit sp=0x7fffc8d4bbf0
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=3 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -374,14 +378,14 @@ PULSE-DRAIN index=2
 PULSE-PLAY-DRAIN
 PULSE-STREAM-DEL index=2
 alsa: pcm release
-PULSE-ALSA-CLOSE periods=100
+PULSE-ALSA-CLOSE periods=106
 PULSE-SINK-VOLUME l=65536 r=65536
 PULSE-SINK-MUTE mute=no
 PULSE-PLAY-OK frames=57600 rate=48000 fmt=3
 PULSE-CLIENT-CLOSE index=3 fd=5
 AUDIO-SESSION-CLIENT tag=libpulse-play-440-vol25 pid=9 exit=0
 linux: build_stack enter argc=6 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffffeabbf0
+linux: build_stack exit sp=0x7fffc1b6dbf0
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=4 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -398,14 +402,14 @@ PULSE-DRAIN index=3
 PULSE-PLAY-DRAIN
 PULSE-STREAM-DEL index=3
 alsa: pcm release
-PULSE-ALSA-CLOSE periods=147
+PULSE-ALSA-CLOSE periods=154
 PULSE-SINK-VOLUME l=65536 r=65536
 PULSE-SINK-MUTE mute=no
 PULSE-PLAY-OK frames=38400 rate=48000 fmt=3
 PULSE-CLIENT-CLOSE index=4 fd=5
 AUDIO-SESSION-CLIENT tag=libpulse-play-660-mute pid=9 exit=0
 linux: build_stack enter argc=6 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffc5ba6bf0
+linux: build_stack exit sp=0x7fffe1ddcbf0
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=5 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -417,11 +421,11 @@ PULSE-DRAIN index=4
 PULSE-SIMPLE-OK frames=38400
 PULSE-STREAM-DEL index=4
 alsa: pcm release
-PULSE-ALSA-CLOSE periods=192
+PULSE-ALSA-CLOSE periods=206
 PULSE-CLIENT-CLOSE index=5 fd=5
 AUDIO-SESSION-CLIENT tag=libpulse-simple-523 pid=9 exit=0
 linux: build_stack enter argc=2 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffd305bc20
+linux: build_stack exit sp=0x7fffdbeffc20
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=6 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -435,7 +439,7 @@ PULSE-INFO-OK sinks=1 sources=1 clients=0 sink_inputs=0
 PULSE-CLIENT-CLOSE index=6 fd=5
 AUDIO-SESSION-CLIENT tag=libpulse-info pid=11 exit=0
 linux: build_stack enter argc=2 envc=7 argv0_len=11
-linux: build_stack exit sp=0x7fffcbd13c20
+linux: build_stack exit sp=0x7fffdb69ec20
 PULSE-PROBE-UID uid=1000 gid=1000
 PULSE-CLIENT-ACCEPT index=7 fd=5
 PULSE-AUTH-OK version=20 anonymous=no
@@ -450,7 +454,7 @@ PULSE-EXIT-DAEMON-OK
 AUDIO-SESSION-CLIENT tag=libpulse-exit-daemon pid=11 exit=0
 AUDIO-SESSION-PULSE-SERVER-EXIT exit=0
 linux: build_stack enter argc=5 envc=7 argv0_len=10
-linux: build_stack exit sp=0x7fffc436bbf0
+linux: build_stack exit sp=0x7fffcce2cbf0
 ALSA-PROBE-UID uid=1000 gid=1000
 ALSA-CTL-WRITE volume=100
 ALSA-CTL-READBACK l=100 r=100
@@ -460,14 +464,14 @@ linux: mmap FAIL len=0x1000 prot=3 flags=0x1 fd=4 fsize=0x0 off=0x81000000 -> -1
 ALSA-PROBE-INFO id=FerrumHDA name=Ferrum HDA PCM
 ALSA-PROBE-OPEN-OK
 ALSA-PROBE-HW rate=48000 channels=2 format=S16_LE access=RW_INTERLEAVED period=2048 buffer=32768 volume=100
-ALSA-PROBE-POLL-OK avail=3392
+ALSA-PROBE-POLL-OK avail=3008
 ALSA-PROBE-WRITE-OK frames=57600 chunks=29 period=2048
 ALSA-PROBE-DRAIN-OK
 alsa: pcm release
 ALSA-PROBE-OK
 AUDIO-SESSION-CLIENT tag=libasound-play-880 pid=8 exit=0
 linux: build_stack enter argc=5 envc=7 argv0_len=10
-linux: build_stack exit sp=0x7fffc0cf1bf0
+linux: build_stack exit sp=0x7ffff993bbf0
 ALSA-PROBE-UID uid=1000 gid=1000
 ALSA-CTL-WRITE volume=25
 ALSA-CTL-READBACK l=25 r=25
@@ -477,14 +481,14 @@ linux: mmap FAIL len=0x1000 prot=3 flags=0x1 fd=4 fsize=0x0 off=0x81000000 -> -1
 ALSA-PROBE-INFO id=FerrumHDA name=Ferrum HDA PCM
 ALSA-PROBE-OPEN-OK
 ALSA-PROBE-HW rate=48000 channels=2 format=S16_LE access=RW_INTERLEAVED period=2048 buffer=32768 volume=25
-ALSA-PROBE-POLL-OK avail=2368
+ALSA-PROBE-POLL-OK avail=4800
 ALSA-PROBE-WRITE-OK frames=57600 chunks=29 period=2048
 ALSA-PROBE-DRAIN-OK
 alsa: pcm release
 ALSA-PROBE-OK
 AUDIO-SESSION-CLIENT tag=libasound-play-392-vol25 pid=8 exit=0
 linux: build_stack enter argc=5 envc=7 argv0_len=10
-linux: build_stack exit sp=0x7ffff7ba9bf0
+linux: build_stack exit sp=0x7fffef82ebf0
 ALSA-PROBE-UID uid=1000 gid=1000
 ALSA-CTL-WRITE volume=0
 ALSA-CTL-READBACK l=0 r=0
@@ -494,14 +498,14 @@ linux: mmap FAIL len=0x1000 prot=3 flags=0x1 fd=4 fsize=0x0 off=0x81000000 -> -1
 ALSA-PROBE-INFO id=FerrumHDA name=Ferrum HDA PCM
 ALSA-PROBE-OPEN-OK
 ALSA-PROBE-HW rate=48000 channels=2 format=S16_LE access=RW_INTERLEAVED period=2048 buffer=32768 volume=0
-ALSA-PROBE-POLL-OK avail=2944
+ALSA-PROBE-POLL-OK avail=4352
 ALSA-PROBE-WRITE-OK frames=38400 chunks=19 period=2048
 ALSA-PROBE-DRAIN-OK
 alsa: pcm release
 ALSA-PROBE-OK
 AUDIO-SESSION-CLIENT tag=libasound-play-294-mute pid=8 exit=0
 linux: build_stack enter argc=2 envc=7 argv0_len=10
-linux: build_stack exit sp=0x7fffe067ac20
+linux: build_stack exit sp=0x7fffe1bd0c20
 ALSA-PROBE-UID uid=1000 gid=1000
 ALSA-CTL-CARD id=FERRUM name=Ferrum HDA mixer=Ferrum Mixer
 ALSA-CTL-ELEM numid=1 name=Master Playback Volume count=2 min=0 max=100
@@ -511,9 +515,9 @@ ALSA-CTL-READBACK l=100 r=100
 ALSA-CTL-OK
 AUDIO-SESSION-CLIENT tag=libasound-ctl-restore pid=8 exit=0
 linux: build_stack enter argc=2 envc=7 argv0_len=10
-linux: build_stack exit sp=0x7fffedf5cc20
+linux: build_stack exit sp=0x7fffdf849c20
 ALSA-PROBE-UID uid=1000 gid=1000
-ALSA-TIMER-OK id=system name=Ferrum system timer resolution=1000000 ticks=25
+ALSA-TIMER-OK id=system name=Ferrum system timer resolution=1000000 ticks=21
 AUDIO-SESSION-CLIENT tag=libasound-timer pid=8 exit=0
 AUDIO-SESSION-DONE status=0 failures=0
 shutdown

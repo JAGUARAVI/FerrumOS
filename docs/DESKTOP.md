@@ -1480,8 +1480,8 @@ as uid 1000, where `/bin/audiosession` stats root-owned 0666 `/dev/snd/*` and
 native PulseAudio server and real libpulse + libasound clients as that uid,
 shows `loginctl` `count=1`/`uid=1000`, and passes the host WAV frequency/mute
 analysis.  The run measured `DM-AUTH-OK user=ferrum uid=1000`,
-`PULSE-SERVER-READY ... uid=1000 gid=1000`, libpulse 25% amplitude 0.096 and
-mute 0.019, libasound 25% amplitude 0.061 and mute 0.008 (the 25% control is
+`PULSE-SERVER-READY ... uid=1000 gid=1000`, libpulse 25% amplitude 0.100 and
+mute 0.016, libasound 25% amplitude 0.061 and mute 0.015 (the 25% control is
 applied as codec amp plus PCM copy gain).  Capture remains the sink monitor,
 not an ADC/microphone; this is BIOS QEMU only and makes no physical-hardware
 or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.  The installable
