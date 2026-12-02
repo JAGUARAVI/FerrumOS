@@ -584,57 +584,28 @@ def main(argv=None):
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/async_probe.js", 180,
             ["ASYNC-OK"], [0])
 
-        # Network: DNS + local HTTP/HTTPS from the real Node runtime.
-        cmd("Node 18 DNS/HTTP/HTTPS probe",
+        # Network: local HTTP/HTTPS is required; external DNS is recorded as
+        # a blocker when the host/slirp resolver cannot answer, so a resolver
+        # outage does not hide the local TLS result.
+        net_out = cmd("Node 18 DNS/HTTP/HTTPS probe",
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/node_probe.mjs", 420,
-            ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
+            ["CLI-NODE-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
              "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0], required=False)
+        if "CLI-DNS-OK" in net_out:
+            checks.check("Node 18 DNS example.com", True, "")
+        else:
+            reason = next((line for line in net_out.splitlines()
+                           if line.startswith("CLI-DNS-FAIL")), "no DNS marker")
+            result["blocked"].append({"kind": "network", "name": "DNS example.com",
+                                      "reasons": [reason]})
+            log(f"  BLOCK  DNS example.com: {reason}")
 
         # git + ripgrep, direct and through the Node toolchain.
-        cmd("ripgrep version", "linux /disk/bin/rg --version", 120, ["ripgrep 16.0.0"], [0])
+        cmd("ripgrep version", "linux /disk/cli/bin/rg --version", 120, ["ripgrep 16.0.0"], [0])
         cmd("git version", "linux /disk/bin/dash /disk/cli/bin/git --version", 120, ["git version 2.43.0"], [0])
         cmd("git + ripgrep probe",
             "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/git_probe.mjs", 420,
             ["CLI-GIT-OK", "CLI-RG-OK", "CLI-GIT-RESULT PASS"], [0], required=False)
-
-        # Upstream native binaries live on their own read-only FFS2 volume.
-        # Mounting it validates a large image; keep a long bound and record a
-        # mount failure as a blocker rather than losing the earlier results.
-        native_mounted = False
-        guest_hung = False
-        cmd("mkdir /native", "run /bin/mkdir -p /native", 120, [], required=False)
-        try:
-            ok, out = q.run("mount ffs2 ahci3:0 /native ro", 600 * SCALE)
-            if not ok:
-                guest_hung = True
-            native_mounted = ok and "ferrumfs2" in out
-            checks.check("mount native-agent FFS2", native_mounted,
-                         out.strip().splitlines()[-1] if out.strip() else "timeout")
-        except Fail as exc:
-            guest_hung = True
-            result["blocked"].append({"kind": "native", "name": "native FFS2 mount",
-                                      "reasons": [str(exc)]})
-            log(f"  BLOCK  native FFS2 mount: {exc}")
-        if native_mounted:
-            for label, path in (
-                ("OpenCode native 2.4.3", "/native/opencode"),
-                ("Claude Code native 2.1.332", "/native/claude"),
-            ):
-                ok, out = q.run(f"linux {path} --version", 180 * SCALE)
-                hit = "exceeds MAX_EXEC_IMAGE" in out
-                checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
-                             out.strip().splitlines()[-1] if out.strip() else "no output")
-                result["commands"].append({"name": label + " native", "cmd": f"linux {path} --version",
-                                           "returned": ok, "exit": parse_exit(out),
-                                           "markers": ["exceeds MAX_EXEC_IMAGE"],
-                                           "marker_hits": ["exceeds MAX_EXEC_IMAGE"] if hit else [],
-                                           "tail": out[-1200:]})
-                if not hit:
-                    result["blocked"].append({"kind": "native", "name": label,
-                                              "reasons": ["unexpected loader output"]})
-        else:
-            result["blocked"].append({"kind": "native", "name": "native agent attempts",
-                                      "reasons": ["native FFS2 did not mount; preflight records the ELF blocker"]})
 
         # Agent attempts.  These are recorded as blocked if they do not
         # return; the previous checks are already in the manifest.
@@ -686,6 +657,55 @@ def main(argv=None):
                                           "reasons": [str(exc)]})
                 log(f"  BLOCK  Claude Code PTY TUI: {exc}")
                 claude_hung = True
+
+        # Native binaries are checked last.  Preflight already records the
+        # ELF policy blocker; this attempts the real exec on its own read-only
+        # FFS2 volume without letting a slow 275/402 MiB image read hide the
+        # Claude result.
+        native_mounted = False
+        if not claude_hung:
+            cmd("mkdir /native", "run /bin/mkdir -p /native", 120, [], required=False)
+            try:
+                ok, out = q.run("mount ffs2 ahci3:0 /native ro", 600 * SCALE)
+                if not ok:
+                    claude_hung = True
+                native_mounted = ok and "ferrumfs2" in out
+                checks.check("mount native-agent FFS2", native_mounted,
+                             out.strip().splitlines()[-1] if out.strip() else "timeout")
+            except Fail as exc:
+                claude_hung = True
+                result["blocked"].append({"kind": "native", "name": "native FFS2 mount",
+                                          "reasons": [str(exc)]})
+                log(f"  BLOCK  native FFS2 mount: {exc}")
+            if native_mounted:
+                for label, path in (
+                    ("OpenCode native 2.4.3", "/native/opencode"),
+                    ("Claude Code native 2.1.332", "/native/claude"),
+                ):
+                    try:
+                        ok, out = q.run(f"linux {path} --version", 120 * SCALE)
+                    except Fail as exc:
+                        result["blocked"].append({"kind": "native", "name": label,
+                                                  "reasons": [str(exc)]})
+                        log(f"  BLOCK  {label}: {exc}")
+                        claude_hung = True
+                        break
+                    hit = "exceeds MAX_EXEC_IMAGE" in out
+                    checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
+                                 out.strip().splitlines()[-1] if out.strip() else "no output")
+                    result["commands"].append({"name": label + " native", "cmd": f"linux {path} --version",
+                                               "returned": ok, "exit": parse_exit(out),
+                                               "markers": ["exceeds MAX_EXEC_IMAGE"],
+                                               "marker_hits": ["exceeds MAX_EXEC_IMAGE"] if hit else [],
+                                               "tail": out[-1200:]})
+                    if not hit:
+                        result["blocked"].append({"kind": "native", "name": label,
+                                                  "reasons": ["unexpected loader output"]})
+                        claude_hung = True
+                        break
+            else:
+                result["blocked"].append({"kind": "native", "name": "native agent attempts",
+                                          "reasons": ["native FFS2 did not mount; preflight records the ELF blocker"]})
 
         if claude_hung:
             # A stalled Linux task can hold the guest; do not issue further
