@@ -511,17 +511,21 @@ loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 
 ### Packaging
 
-`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` layers that fit the
-format: `ferrum-toolchain-drivers` (Clang/LLVM/lld drivers, compiler-rt
-builtins, wrappers; 22 files, 8.3 MiB) and `ferrum-toolchain-meta`
-(toolchain manifest, licenses, check script; 15 files, 0.96 MiB).  The v1
-wire format caps a package at **128 entries**, one entry at 8 MiB and a
-payload at 32 MiB.  `libLLVM`, `libclang-cpp`, `libnode`, the Rust
-driver/LLVM and the Rust std sysroot exceed the size caps, and the
-glibc/libstdc++ header trees exceed the entry cap, so those layers are the
-toolchain image's base content (`/disk/lib`, `/disk/tc/sysroot`,
-`/disk/tc/rust`), not v1 packages.  Guest install commands and the
+The split v1 `.fpkg` set uses the alpha.2 resource bounds: **512 entries**,
+**256 MiB per entry**, **512 MiB total payload**, **640 MiB package file**
+and a 192 KiB manifest.  The wire grammar and package layout are unchanged;
+the bounds are mirrored by `tools/mkpkg.py`, `tests/pkg/fpkg.py` and the guest
+parser in `user/programs/pkg.rs`.  The set is 26 packages (runtime libraries,
+LLVM/lld, GNU binutils, native runtime, glibc/libstdc++ sysroot, CPython,
+Node, rustc, meta/groups, Node builtins), so the compiler toolchain is
+installable rather than base-image-only.  Guest install commands and the
 repository `SHA256SUMS` are written to `build/toolchain-repo/README.txt`.
+
+`pkg check` now audits the installed tree with a flat manifest index and
+1 MiB `O_DIRECT` reads; `O_NO_SYMLINKS` rejects symlink components in one
+atomic VFS walk.  On a 2048 MiB TCG guest the 26-package tree (5,295 files,
+1,003,025,388 bytes) completed with exit 0 in 815 s guest time; see
+`tests/toolchain/evidence-2026-12-02-bulk-check/`.
 
 ### The block-AIO poll window
 

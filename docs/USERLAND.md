@@ -394,10 +394,10 @@ used to prove rollback.
 bounded name/version/description, dependency names, entries
 `(path, mode, size, CRC-32C, payload)`, and the exact trailer `ENDP` followed
 by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
-16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
+16 dependencies, 512 entries, 384 recorded directories; relative path 1..200
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
-or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
-per entry, 32 MiB total payload, 40 MiB package file.  The index (v3) and
+or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 256 MiB
+per entry, 512 MiB total payload, 640 MiB package file.  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a

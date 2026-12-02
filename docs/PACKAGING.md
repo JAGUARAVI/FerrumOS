@@ -35,13 +35,13 @@ uncompressed and installs only local files.
 | Architecture / license / maintainer | **absent** from the wire format |
 | Dependencies | at most 16 names; names only, **no version constraints**; the installer checks that a manifest with that name exists |
 | Provides / conflicts / replaces | **absent** |
-| Entries | at most 128; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
+| Entries | at most 512; each is `path`, `u32 mode`, `u64 size`, `u32 CRC-32C`, then the raw payload bytes |
 | Paths | relative, 1..200 bytes, components 1..63 bytes, `[A-Za-z0-9._+/-]`, no empty/`.`/`..` component; anything at or below `var/lib/pkg` is reserved |
 | Modes | `0..0777`; `0` means the installer does **not** call `chmod`; no uid/gid, setuid/setgid/sticky bit, xattr or ACL |
-| Sizes | 8 MiB per entry, 32 MiB total payload, 40 MiB package file; no compression |
+| Sizes | 256 MiB per entry, 512 MiB total payload, 640 MiB package file; no compression |
 | Integrity | per-entry CRC-32C; no package-level digest and no SHA-256 on the wire |
 | Trailer | exact `ENDP`, then exact end-of-file; trailing bytes are rejected |
-| Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 64 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
+| Manifest | `FPMANIFEST 1` at `<root>/var/lib/pkg/<name>.manifest`, ASCII line-oriented, at most 192 KiB; it lists name, version, description, file count/mode/size/CRC/path, created directories and dependency names |
 | Install root | default `/disk`; `--root` must be a clean absolute path; package paths are always relative to that root |
 | Reactions | install refuses an installed name; `--upgrade` requires a strictly greater run-based version; `--reinstall` requires equality; `--downgrade` requires a strictly lower version; `--force` only permits replacing an untracked regular file and never bypasses ownership or version checks |
 | Removal | refuses while an installed database relation needs the package (including a provided virtual name and its version constraint); removes files, then the manifest and installed.db record, then directories it created (deepest first, non-empty directories left alone) |
@@ -61,7 +61,7 @@ These are the missing features this alpha does not pretend to have:
 5. version constraints exist only in the v3 index/sidecar relation objects; the v1 payload still carries names only;
 6. no install/remove scripts or hooks, and no service/user creation;
 7. no payload compression and no delta packages;
-8. no files larger than 8 MiB, no payloads over 32 MiB and no package over 40 MiB;
+8. no files larger than 256 MiB, no payloads over 512 MiB and no package over 640 MiB;
 9. no uid/gid, setuid/setgid preservation, xattrs, ACLs, file capabilities, hard links, symlinks or device nodes;
 10. no multi-version installation: one installed.db record and one manifest exist per package name;
 11. the transaction lock is a single O_EXCL file with a ten-minute/PID-liveness stale check; there is no resume or lock queue;
@@ -739,8 +739,8 @@ limit sees.
 * the Firefox image is a test artifact, not a Firefox/Zen parity claim and not
   a daily-driver browser;
 * Secure Boot must be off; images are unsigned;
-* known limits: installed.db is bounded at 128 packages / 2 MiB, 8 MiB /
-  32 MiB / 40 MiB package limits, local-directory repositories only (no
+* known limits: installed.db is bounded at 128 packages / 2 MiB, 256 MiB /
+  512 MiB / 640 MiB package limits, local-directory repositories only (no
   HTTPS/signatures), no settings daemon, no installer or recovery
   environment. The editor and Settings GUI are present; the final
   notes must state physical-hardware status (software 802.1Q is present;

@@ -1,0 +1,112 @@
+  ok    mkpkg self-check
+  ok    mkpkgindex self-check
+  ok    fpkg reference self-check
+  ok    builder reports output
+  ok    v1 name
+  ok    v1 version
+  ok    v1 dependencies
+  ok    v1 entry count
+  ok    v1 sorted path/mode/size list
+  ok    v1 per-file SHA-256 matches payload
+  ok    sidecar metadata_version 2
+  ok    sidecar records v1 payload
+  ok    sidecar package SHA-256
+  ok    sidecar package size
+  ok    sidecar installed_size
+  ok    sidecar filename
+  ok    sidecar arch
+  ok    sidecar license
+  ok    sidecar maintainer
+  ok    sidecar depends
+  ok    sidecar provides
+  ok    sidecar relation arrays
+  ok    scripts explicitly null
+  ok    signature explicitly null
+  ok    ownership not overclaimed
+  ok    sidecar implied directories
+  ok    sidecar nominal uid/gid 0
+  ok    --verify accepts a good package
+  ok    --verify cross-checks the sidecar
+  ok    same tree -> byte-identical .fpkg
+  ok    same tree -> byte-identical sidecar
+  ok    SOURCE_DATE_EPOCH does not perturb payload
+  ok    SOURCE_DATE_EPOCH reaches the sidecar
+  ok    mkpkg accepts existing fpkg.py fixture
+  ok    corrupt reference payload rejected
+  ok    reject flip
+  ok    reject truncated
+  ok    reject no-trailer
+  ok    reject trailing
+  ok    reject magic
+  ok    reject bad-name
+  ok    reject bad-version
+  ok    reject bad-desc
+  ok    reject missing-license
+  ok    reject missing-maintainer
+  ok    reject many-deps
+  ok    reject bad-dep
+  ok    reject self-conflict
+  ok    reject self-replace
+  ok    reject script
+  ok    reject signature
+  ok    reject epoch
+  ok    reject traversal-allow
+  ok    reject traversal-name
+  ok    reject reserved
+  ok    reject absolute-allow
+  ok    reject missing-allow
+  ok    reject extra-allow
+  ok    reject dup-allow
+  ok    reject symlink
+  ok    reject fifo
+  ok    reject setuid
+  ok    reject mode0
+  ok    reject empty directory
+  ok    reject 256 MiB + 1 entry
+  ok    reject 512 MiB total
+  ok    reject 513 entries
+  ok    index reports three packages
+  ok    index reports unsigned
+  ok    index_version 3
+  ok    index explicitly unsigned
+  ok    index generated timestamp
+  ok    index repo name
+  ok    index base
+  ok    index sorts by name then guest version order
+  ok    demo-1.0.0-x86_64.fpkg size
+  ok    demo-1.0.0-x86_64.fpkg sha256
+  ok    demo-1.0.0-x86_64.fpkg signature null
+  ok    demo-1.1.0-x86_64.fpkg size
+  ok    demo-1.1.0-x86_64.fpkg sha256
+  ok    demo-1.1.0-x86_64.fpkg signature null
+  ok    libdemo-1.0.0-x86_64.fpkg size
+  ok    libdemo-1.0.0-x86_64.fpkg sha256
+  ok    libdemo-1.0.0-x86_64.fpkg signature null
+  ok    index is byte-reproducible
+  ok    index independent of directory location
+  ok    index rejects duplicate identity
+  ok    index rejects appended package bytes
+  ok    index rejects sidecar size mismatch
+  ok    index rejects a fake signature
+  ok    index rejects missing sidecar
+  ok    index refuses to sign
+  ok    non-canonical warning
+  ok    --require-canonical rejects
+  ok    non-strict conflict warning
+  ok    strict conflict failure
+  ok    missing dep warning
+  ok    strict missing dep
+  ok    mkpkg accepts a constrained relation
+  ok    v1 payload keeps only the dependency name
+  ok    sidecar carries the relation object
+  ok    --verify accepts a relation object
+  ok    strict index accepts the relation
+  ok    constrained index is v3
+  ok    index carries the relation object
+  ok    mkpkg rejects badop
+  ok    mkpkg rejects badver
+  ok    mkpkg rejects missingkey
+  ok    bulk verifier host helper compiles
+  ok    bulk verifier host helper exits 0
+  ok    bulk verifier manifest index + streaming CRC checks pass
+pkg host test: 111 checks, 0 failure(s)

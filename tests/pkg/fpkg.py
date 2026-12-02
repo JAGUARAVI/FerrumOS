@@ -224,7 +224,7 @@ def parse_package(raw: bytes) -> dict:
     over-limit fields, unsafe/duplicate paths, bad modes, bad sizes/CRC,
     missing trailer and trailing bytes.
     """
-    if len(raw) < 32 or len(raw) > 40 * 1024 * 1024:
+    if len(raw) < 32 or len(raw) > 640 * 1024 * 1024:
         raise ValueError("package size out of bounds")
     off = 0
 
@@ -273,7 +273,7 @@ def parse_package(raw: bytes) -> dict:
     if any(not valid_name(d) for d in deps):
         raise ValueError("invalid dependency name")
     entry_count = u32read()
-    if entry_count > 128:
+    if entry_count > 512:
         raise ValueError("too many entries")
     files = []
     total = 0
@@ -297,10 +297,10 @@ def parse_package(raw: bytes) -> dict:
         if mode > 0o777:
             raise ValueError("mode has non-permission bits")
         size = u64read()
-        if size > 8 * 1024 * 1024:
+        if size > 256 * 1024 * 1024:
             raise ValueError("entry size exceeds limit")
         total += size
-        if total > 32 * 1024 * 1024:
+        if total > 512 * 1024 * 1024:
             raise ValueError("total package payload exceeds limit")
         crc = u32read()
         data = take(size)
