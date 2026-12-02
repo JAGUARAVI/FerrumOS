@@ -107,6 +107,28 @@ Command: `make test-dm-hyprland` on `34363307`.
   `dm-gpu/dm-test.log`, `dm-gpu/dm-session.png`, `dm-gpu/dm-toggled.png`,
   `dm-gpu/dm-greeter-first.png`, `dm-gpu/dm-greeter-return.png`.
 
+## 2D compositor `--fb` fallback: focused PASS
+
+The installable-Sway DM gate exposed a 2D-virtio-gpu regression: the kernel
+reported `virtio-gpu: KMS card0 ...` but the DM's parent compositor logged
+`WAYLAND-NODRM /dev/dri/card0 missing; headless scanout`, and QMP showed the
+kernel text console (only `(16,16,20)` and `(208,208,208)`).  DM passes
+`--fb` whenever `renderD128` exists, but a 2D `virtio-gpu-pci` guest has no
+linear firmware framebuffer.  `--fb` is now a preference: the compositor tries
+the firmware framebuffer, then falls back to KMS card0.
+
+Focused BIOS 2D virtio-gpu boot with the rebuilt compositor:
+
+```
+WAYLAND-FB-FALLBACK scanout=drm reason=no-linear-framebuffer
+WAYLAND-DRM card0 mode=1280x800 pitch=5120
+WAYLAND-READY ... abi=native drm=1 scanout=drm keyboard=1 pointer=1
+```
+
+Artifacts: `fb-fallback/RUN.txt`, `fb-fallback/focused-2d-boot.log`.  The
+full installable-Sway DM gate rerun was interrupted during a redundant
+kernel/initrd rebuild under host load, so no full-gate claim is made here.
+
 ## Merged-tree GETPARAM and package reruns (main)
 
 The merged-tree `VIRTGPU_GETPARAM` pointer fix (`1047826f`) and the

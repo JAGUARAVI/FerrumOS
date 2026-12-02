@@ -1,0 +1,8 @@
+Focused 2D virtio-gpu compositor fallback
+command: boot build/ferrum-bios.img with -device virtio-gpu-pci -vga none,
+         inject the new build/diskbin/wayland-native, then run
+         wayland-native --socket /tmp/wlfix.sock --fb --width 640 --height 480
+result: PASS (focused boot; full installable-Sway DM gate rerun pending)
+markers: WAYLAND-FB-FALLBACK scanout=drm reason=no-linear-framebuffer
+         WAYLAND-DRM card0 mode=1280x800 pitch=5120
+         WAYLAND-READY ... abi=native drm=1 scanout=drm keyboard=1 pointer=1
