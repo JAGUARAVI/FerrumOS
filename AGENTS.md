@@ -91,10 +91,13 @@ The user's explicit steering for this repository:
   `make test-pam` (native libpam.so.0 + fourteen module DSOs + a real dynamically
   linked C client, including a shadow password change), `make test-dm`
   (boot-time greeter -> PAM -> kernel/logind session -> desktop ->
-  `loginctl` -> logout, QMP pixels/keys) and `make test-dm-hyprland`
+  `loginctl` -> logout, QMP pixels/keys), `make test-dm-hyprland`
   (a real `ferrum-hyprland` `.fpkg` installed by the guest `pkg` manager into
   a fresh FFS2 image, reboot, DM -> installed descriptor -> Hyprland, logout
-  to a painted greeter, then logind poweroff).  The DM scans installed
+  to a painted greeter, then logind poweroff) and `make test-dm-sway`
+  (the same installable-session login lane for the fully package-installed
+  `ferrum-sway` closure: Sway 1.9/wlroots pixman, swaybg wallpaper and a
+  GTK3 session client, with logind poweroff).  The DM scans installed
   `wayland-sessions`/`xsessions` descriptors and revalidates the selected id;
   a descriptor whose `TryExec` is absent is correctly filtered out.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,

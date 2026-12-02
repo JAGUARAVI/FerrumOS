@@ -43,6 +43,13 @@ MESA_PREFIXES = (
     "lib/libLLVM", "lib/dri/", "lib/gbm/", "share/glvnd/",
 )
 
+SWAY_SESSION = os.path.join(BUILD, "sway-session")
+SWAY_SESSION_SRC = os.path.join(ROOT, "tests/desktop/sway_session.c")
+SWAYBG = "/usr/bin/swaybg"
+SWAYBG_WALLPAPER = "/usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1366x768.png"
+SWAYBG_COPYRIGHT = "/usr/share/doc/swaybg/copyright"
+SWAY_BACKGROUNDS_COPYRIGHT = "/usr/share/doc/sway-backgrounds/copyright"
+
 XKB_FILES = [
     "rules/evdev",
     "keycodes/evdev", "keycodes/aliases", "keycodes/xfree86",
@@ -125,6 +132,18 @@ def collect_gtk_support() -> None:
     schemas = "/usr/share/glib-2.0/schemas/gschemas.compiled"
     if os.path.exists(schemas):
         RUNTIME["share/glib-2.0/schemas/gschemas.compiled"] = schemas
+    # GIO's content-type detection needs shared-mime-info's compiled cache;
+    # without it gdk-pixbuf reports "Couldn't recognize the image file
+    # format" even for a valid PNG (swaybg's wallpaper).  The session
+    # launcher puts /disk/share on XDG_DATA_DIRS.
+    mime = "/usr/share/mime/mime.cache"
+    if not os.path.exists(mime):
+        raise SystemExit("host shared-mime-info cache is missing: " + mime)
+    RUNTIME["share/mime/mime.cache"] = mime
+    mime_copyright = "/usr/share/doc/shared-mime-info/copyright"
+    if not os.path.exists(mime_copyright):
+        raise SystemExit("shared-mime-info copyright is missing")
+    RUNTIME["share/licenses/shared-mime-info/copyright"] = mime_copyright
 
 
 def collect_hypr_runtime(path: str) -> None:
@@ -260,14 +279,42 @@ def package_session(out: str, stage_root: str) -> str:
     return emit(out, stage, "ferrum-session")
 
 
+def build_sway_session() -> str:
+    """Build the static Linux-ABI Sway session/wallpaper helper."""
+    if not os.path.exists(SWAY_SESSION_SRC):
+        raise SystemExit("missing " + SWAY_SESSION_SRC)
+    if (os.path.exists(SWAY_SESSION)
+            and os.path.getmtime(SWAY_SESSION) >= os.path.getmtime(SWAY_SESSION_SRC)):
+        return SWAY_SESSION
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+         SWAY_SESSION_SRC, "-o", SWAY_SESSION])
+    return SWAY_SESSION
+
+
 def package_sway(out: str, stage_root: str) -> str:
     stage = make_stage(stage_root, "ferrum-sway")
     add_binary(stage, "/usr/bin/sway", "bin/sway")
+    if not os.path.exists(SWAYBG):
+        raise SystemExit("missing " + SWAYBG + " (Ubuntu: swaybg)")
+    if not os.path.exists(SWAYBG_WALLPAPER):
+        raise SystemExit("missing " + SWAYBG_WALLPAPER +
+                         " (Ubuntu: sway-backgrounds)")
+    if not os.path.exists(SWAYBG_COPYRIGHT) or not os.path.exists(SWAY_BACKGROUNDS_COPYRIGHT):
+        raise SystemExit("swaybg/sway-backgrounds copyright files are missing")
+    add_binary(stage, SWAYBG, "bin/swaybg")
+    add_binary(stage, build_sway_session(), "bin/sway-session", libs=False)
+    copy_into(stage, SWAYBG_WALLPAPER,
+              "share/backgrounds/sway/" + os.path.basename(SWAYBG_WALLPAPER))
+    copy_into(stage, SWAYBG_COPYRIGHT, "share/licenses/swaybg/copyright")
+    copy_into(stage, SWAY_BACKGROUNDS_COPYRIGHT,
+              "share/licenses/sway-backgrounds/copyright")
     copy_into(stage, os.path.join(ROOT, "system/sway/config"), "etc/sway/config")
     copy_into(stage, os.path.join(ROOT, "system/sessions/wayland-sessions/sway.desktop"),
               "usr/share/wayland-sessions/sway.desktop")
     write_manifest(stage, "ferrum-sway",
-                   "Sway 1.9 + wlroots 0.17 on the Linux ABI (nested, pixman software renderer)",
+                   "Sway 1.9 + wlroots 0.17 on the Linux ABI (nested, pixman "
+                   "software renderer) with swaybg wallpaper and a GTK3 session "
+                   "client",
                    depends=["ferrum-session", "ferrum-de-runtime-1",
                             "ferrum-de-runtime-2", "ferrum-gtk-session"])
     return emit(out, stage, "ferrum-sway")

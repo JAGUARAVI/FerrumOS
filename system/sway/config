@@ -1,4 +1,9 @@
 # Minimal FerrumOS Sway session config.
 # Sway runs nested in the native Ferrum compositor with the pixman renderer;
 # there is no Xwayland binary in this image, so X11 clients are not available.
+# `sway-session` starts the swaybg wallpaper client before the GTK session
+# shell; the outer gaps keep the layer-shell background visible around a
+# single tiled window (the DM gate asserts those pixels).
 xwayland disable
+gaps inner 8
+gaps outer 8
