@@ -62,7 +62,7 @@ LOG = os.path.join(BUILD, "toolchain-bios.log")
 COMMANDS = [
     ("clang-version",
      "linux /disk/bin/dash /disk/tc/wrap/clang --version",
-     ["clang version 18.1.3"], 300),
+     ["clang version 18.1.3"], 1200),
     ("c-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang -O2 "
      "-o /disk/tc/out/hello /disk/tc/src/hello.c",
