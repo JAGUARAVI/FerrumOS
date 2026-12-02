@@ -167,7 +167,9 @@ def run(args) -> None:
             fail("boot log has no virtio-gpu lines:\n" + text[-3000:])
         print("  booted; starting --direct-scanout compositor")
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0 --direct-scanout")
-        ready = s.serial.read_until_any([b"WAYLAND-READY", v.PROMPT], 180)
+        ready = s.serial.read_until_any(
+            [b"WAYLAND-READY", b"WAYLAND-NODRM", b"WAYLAND-SOCKET-ERROR",
+             b"WAYLAND-BIND-ERROR", b"WAYLAND-LISTEN-ERROR"], 180)
         transcript.append(ready)
         if b"WAYLAND-READY" not in ready:
             fail("compositor did not become ready:\n" + clean_text(ready)[-5000:])
@@ -212,12 +214,19 @@ def run(args) -> None:
                                         b"DMBUF-FAILED", v.PROMPT], 60)
         transcript.append(tail)
         clean += clean_text(tail)
+        recent = clean_text(tail)
         if b"DMBUF-PASS" not in tail and b"DMBUF-PASS" not in out:
             # DMBUF-DONE precedes PASS; read the final line if needed.
             more = s.serial.read_until_any([b"DMBUF-PASS", b"DMBUF-FAILED",
                                             v.PROMPT], 30)
             transcript.append(more)
+            recent += clean_text(more)
             clean += clean_text(more)
+        # `linux-dyn` waits for the child and only then returns to the shell
+        # prompt.  Never inject the next command before that prompt.
+        if "ferrum:/# " not in recent:
+            back = s.serial.read_until_any([v.PROMPT], 30)
+            transcript.append(back)
         checks = [
             ("renderer", "renderer=virgl" in clean),
             ("not-softpipe", "softpipe" not in clean),
@@ -238,7 +247,9 @@ def run(args) -> None:
         # Companion wl_shm client: the ordinary CPU composite path on the same
         # compositor, with QMP pixels.  The dmabuf client has exited by now.
         print("  running wl_shm fallback/QMP companion")
-        s.serial.send("linux-dyn /disk/bin/wl_shm_client --socket /run/wayland-0 "
+        # wl_shm_client is a static glibc ELF, so it uses the `linux` spawn
+        # path; `linux-dyn` is for dynamically linked glibc clients.
+        s.serial.send("linux /disk/bin/wl_shm_client --socket /run/wayland-0 "
                       "--name proof --exit-after-ms 9000")
         shm = s.serial.read_until_any([b"WL-CLIENT-READY name=proof", v.PROMPT], 180)
         transcript.append(shm)

@@ -7494,6 +7494,16 @@ impl Server {
         } else {
             return;
         };
+        // Queue the release before any redraw.  A new map composites
+        // immediately below; an ordinary commit is redrawn by
+        // `process_commits`.  The direct-scanout path removes this entry when
+        // it takes ownership of the buffer, so a direct buffer is never
+        // released while scanout 0 still references it.  A CPU composite
+        // leaves the entry for `flush_releases` after the blit.
+        let serial = self.next_serial();
+        if !self.pending_releases.iter().any(|(c, b, _)| *c == ci && *b == buffer_id) {
+            self.pending_releases.push((ci, buffer_id, serial));
+        }
         // New maps, popups and unmap-adjacent transitions keep the historical
         // ordering: composite before release/frame callbacks and before the
         // WAYLAND-MAP log, so a client or test that observes the map already
@@ -7564,10 +7574,6 @@ impl Server {
                     self.set_keyboard_focus(Focus { client: ci, surface: sid });
                 }
             }
-        }
-        let serial = self.next_serial();
-        if !self.pending_releases.iter().any(|(c, b, _)| *c == ci && *b == buffer_id) {
-            self.pending_releases.push((ci, buffer_id, serial));
         }
         logline!(
             "WAYLAND-COMMIT client={} surface={} buffer={} {}x{} attach={},{} pos={},{} z={} serial={}",
