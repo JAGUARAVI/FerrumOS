@@ -1,0 +1,29 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.01s
+== GNOME 46 nested X11 virgl + QMP pixels (BIOS, virtio-gpu-gl)
+gnome-stage: built /home/ubuntu/my_own_os/build/diskbin/gnome-launch (812784 bytes)
+gnome-stage: patched libc.so.6 popen /bin/sh -> /tmp/sh (1 occurrence(s))
+gnome-stage: Xwayland already carries the /tmp sh/xkbc patches
+gnome-stage: patched libmutter nested X11 frame result -> IDLE
+gnome-stage: patched libshell background content-type fallback
+gnome-stage: closure 3010 files, 272 MiB; {'gnome_shell': 'GNOME Shell 46.0', 'mutter': 'mutter 46.2', 'gjs': 'gjs 1.80.2'}
+gnome-stage: DT_NEEDED closure ok (5148 ELF visits, 14046 edges)
+gnome-stage: 3010 files -> /home/ubuntu/my_own_os/build/gnome-ffs2.img
+gnome-stage: kernel at LBA 2232320 (21135 sectors, load 0x1000000)
+gnome-stage: /home/ubuntu/my_own_os/build/gnome-bios.img (1280 MiB)
+  GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+  booted
+  PASS native session D-Bus broker
+  PASS native wl_shm compositor
+  PASS Xwayland connected to the native compositor
+  PASS X11 WM connected to :9 (real X9 client)
+  PASS GNOME launcher selected render_node + renderer=virgl
+  PASS Xwayland EGL Xlib probe
+  PASS GNOME nested toplevel mapped in the native compositor
+  PASS GNOME Shell started
+  PASS org.gnome.Shell owns its session-bus name
+  wrote /home/ubuntu/my_own_os/build/gnome-nested.png
+  frame colors (r,g,b):count sample=(2, 60, 136):12684, (40, 40, 40):10691, (24, 32, 40):8936, (32, 40, 48):8936, (71, 71, 71):2760, (56, 80, 104):1280, (38, 38, 38):570, (39, 39, 39):529
+  GNOME stage window 800x600+100+116
+  PASS QMP GNOME pixels: top-bar-dark=8783 label-bright=319 wallpaper=25896
+GNOME: PASS (nested; /home/ubuntu/my_own_os/build/gnome-test.log)

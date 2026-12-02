@@ -161,6 +161,12 @@ fn path_exists(path: &str) -> bool {
     stat(path.as_bytes()) >= 0
 }
 
+/// Errno from the same lookup `path_exists` uses, for an honest fallback log.
+fn stat_errno(path: &str) -> isize {
+    let r = stat(path.as_bytes());
+    if r < 0 { -r } else { 0 }
+}
+
 fn find_in_path(name: &str) -> bool {
     if name.contains('/') {
         return path_exists(name);
@@ -615,10 +621,10 @@ const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
 
 /// The 2D virtio-gpu model still exposes a render node, but reports
 /// `3D_FEATURES=0`; only a real virgl device may be selected.
-fn render_node_has_3d(node: &str) -> bool {
+fn render_node_3d(node: &str) -> (isize, u64) {
     let fd = open(node.as_bytes(), O_RDWR | O_CLOEXEC);
     if fd < 0 {
-        return false;
+        return (fd, 0);
     }
     let mut value: u64 = 0;
     let mut p = VirtgpuGetparam {
@@ -629,7 +635,7 @@ fn render_node_has_3d(node: &str) -> bool {
     };
     let r = ioctl_ptr(fd as usize, DRM_IOCTL_VIRTGPU_GETPARAM, &mut p);
     let _ = close(fd as usize);
-    r == 0 && value != 0
+    (r, value)
 }
 
 fn base_env(session: &Desktop) -> Vec<String> {
@@ -675,9 +681,15 @@ fn base_env(session: &Desktop) -> Vec<String> {
     // remains.  FERRUM_GPU=off/softpipe forces the fallback.
     let force_soft = matches!(env_value("FERRUM_GPU").as_deref(), Some("off") | Some("2d") | Some("softpipe"));
     let node = if force_soft { None } else { render_node() };
-    let gpu = node.is_some()
-        && path_exists("/disk/lib/dri/virtio_gpu_dri.so")
-        && node.map(render_node_has_3d).unwrap_or(false);
+    let driver = path_exists("/disk/lib/dri/virtio_gpu_dri.so");
+    let (has_3d, d3d_ioctl, d3d_value) = match node {
+        Some(n) => {
+            let (r, value) = render_node_3d(n);
+            (r == 0 && value != 0, r, value)
+        }
+        None => (false, 0, 0),
+    };
+    let gpu = node.is_some() && driver && has_3d;
     if gpu {
         let node = node.unwrap_or("/dev/dri/renderD128");
         println!("SESSION-GPU mode=virtio-gpu renderer=virgl render_node={}", node);
@@ -689,6 +701,14 @@ fn base_env(session: &Desktop) -> Vec<String> {
         // the scanout are separate facts and are logged separately.
         push_env(&mut env, "WAYLAND_FORCE_FB", "1");
     } else {
+        if !force_soft && node.is_some() && !driver {
+            println!("SESSION-GPU-STAT path=/disk/lib/dri/virtio_gpu_dri.so errno={} uid={}",
+                     stat_errno("/disk/lib/dri/virtio_gpu_dri.so"), getuid());
+        }
+        if !force_soft && node.is_some() && driver && !has_3d {
+            println!("SESSION-GPU-3D node={} ioctl={} value={} uid={}",
+                     node.unwrap_or("?"), d3d_ioctl, d3d_value, getuid());
+        }
         let why = if force_soft { "forced-softpipe" }
                   else if node.is_none() { "no-render-node" }
                   else { "no-virtio-driver" };

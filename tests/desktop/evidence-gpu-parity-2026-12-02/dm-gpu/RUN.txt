@@ -1,0 +1,6 @@
+DM -> installed ferrum-hyprland -> PAM/logind -> Hyprland GPU login
+command: make test-dm-hyprland
+result: PASS (DM_EXIT=0)
+renderer: SESSION-GPU mode=virtio-gpu renderer=virgl; Hyprland Renderer: virgl
+QMP: green=(128,208) blue=(448,208), toggled red=(128,208) yellow=(448,208)
+logout, returned greeter, logind PowerOff, QEMU exit PASS

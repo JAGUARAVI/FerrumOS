@@ -164,7 +164,11 @@ Evidence: `kernel/src/drm.rs` (`parse_caps`, `map_cap_bar`, `setup`,
 
 `/dev/dri/card0` is a synthetic devtmpfs char node at major 226, minor 0,
 created only when the GPU is present. `/dev/dri/renderD128` (226:128) is the
-render node.
+render node.  Devtmpfs applies each device row's declared permission bits
+(0666 for both), so an unprivileged graphical session can open the render
+node `O_RDWR`; the 2026-12-02 DM run caught the old generic 0644 default,
+where root rendered virgl but uid 1000 received `EACCES` and fell back to
+softpipe.
 
 | Request | nr | Notes |
 |---|---|---|

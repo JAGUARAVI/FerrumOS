@@ -1311,12 +1311,18 @@ pub unsafe fn create_dev_dir(parent: u32, name: &[u8]) -> Option<u32> {
 }
 
 /// Install one device node in a devtmpfs directory.  `id` is the devfs table
-/// index (0-based); `Node::dev` stores it 1-based.
-pub unsafe fn create_dev_node(parent: u32, name: &[u8], id: u8) -> Option<u32> {
+/// index (0-based); `Node::dev` stores it 1-based.  `mode` carries the
+/// device row's permission bits (the type comes from `Node::dev`).
+pub unsafe fn create_dev_node(
+    parent: u32,
+    name: &[u8],
+    id: u8,
+    mode: u16,
+) -> Option<u32> {
     if node(parent).map(|n| n.dev == 0).unwrap_or(true) || name.is_empty() {
         return None;
     }
-    let idx = create_node(parent, name, false)?;
+    let idx = create_node_meta(parent, name, false, mode & 0o7777, 0, 0)?;
     nodes_at![idx as usize].dev = id as u16 + 1;
     nodes_at![idx as usize].writable = false;
     Some(idx)

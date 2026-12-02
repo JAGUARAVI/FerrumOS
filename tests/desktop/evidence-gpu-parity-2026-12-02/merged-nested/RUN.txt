@@ -1,0 +1,6 @@
+merged-tree nested GNOME GPU evidence
+base: main 433598e8 + session diagnostics
+command: make test-gnome-nested-gpu
+result: PASS
+serial: gnome-nested-serial.log
+qmp: gnome-nested-qmp.png

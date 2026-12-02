@@ -174,7 +174,10 @@ pub fn register_dynamic(
     };
     let dev = unsafe { vfs::lookup("/dev") }.ok_or(ENODEV)?;
     let id = FIRST_DYNAMIC_DEV + slot as u16;
-    let node = unsafe { vfs::create_dev_node(dev, name, id as u8) }.ok_or(EEXIST)?;
+    let node = unsafe {
+        vfs::create_dev_node(dev, name, id as u8, (mode & 0o7777) as u16)
+    }
+    .ok_or(EEXIST)?;
     unsafe {
         DYN_NAMES[slot][..name.len()].copy_from_slice(name);
         DYN_INFO[slot].name = core::str::from_utf8_unchecked(&DYN_NAMES[slot][..name.len()]);
@@ -418,7 +421,8 @@ pub fn populate() -> Result<(), &'static str> {
             _ => dev,
         };
         let name = d.name.as_bytes();
-        if unsafe { vfs::create_dev_node(parent, name, i as u8) }.is_none() {
+        let mode = (d.mode & 0o7777) as u16;
+        if unsafe { vfs::create_dev_node(parent, name, i as u8, mode) }.is_none() {
             return Err("out of VFS nodes for /dev");
         }
     }
