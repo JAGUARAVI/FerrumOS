@@ -85,6 +85,28 @@ Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode nested -
 Presentation remains GPU render + CPU readback/composite through the native
 `wl_shm`-style blitter; it is not dmabuf scanout or zero-copy.
 
+## DM login as uid 1000: PASS, renderer=virgl
+
+Command: `make test-dm-hyprland` on `34363307`.
+
+* The unprivileged DM run initially failed at
+  `SESSION-GPU-3D node=/dev/dri/renderD128 ioctl=-13 value=0 uid=1000`:
+  devtmpfs had installed every node with the generic 0644 file mode, so uid
+  1000 could stat the render node but not open it `O_RDWR`, while the root
+  desktop gates used virgl.  `vfs::create_dev_node` now applies the declared
+  `DevInfo` permission bits; `/dev/dri/renderD128` and `/dev/dri/card0` are
+  0666, `/dev/console` stays root-only 0600, and evdev nodes are 0644.
+* `SESSION-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128`
+  for the logged-in uid, and Hyprland logs
+  `Renderer: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))`.
+* QMP 1024x768: Hyprland background plus green `(128,208)` / blue
+  `(448,208)` before the toggle and red/yellow at the same points after it;
+  `loginctl` listed the session, logout returned to a painted greeter, and
+  the greeter's Power off reached logind and exited QEMU.
+* Artifacts: `dm-gpu/dm-gate.log`, `dm-gpu/dm-serial.log`,
+  `dm-gpu/dm-test.log`, `dm-gpu/dm-session.png`, `dm-gpu/dm-toggled.png`,
+  `dm-gpu/dm-greeter-first.png`, `dm-gpu/dm-greeter-return.png`.
+
 ## Merged-tree GETPARAM and package reruns (main)
 
 The merged-tree `VIRTGPU_GETPARAM` pointer fix (`1047826f`) and the
