@@ -817,11 +817,11 @@ run /disk/pkgcheck check
 pkg: check OK packages=12 files=5619 bytes=1176000164 ms=927239 reads=12219
 ```
 
-The guest process exited 0 in 1048 s wall clock.  QEMU's block layer reported
-1,197,809,664 bytes read over the run (`/proc/<qemu>/io read_bytes` delta), or
-**1.02x the installed payload**; the verifier issued 12,219 payload `read`
-syscalls (one `open`/`fstat`/`close` plus `ceil(size/1 MiB)` reads and one EOF
-probe per file).  A 128-file, 2,092,021-byte subset on the same 1.5 GB volume
+The guest process exited 0 in 1048 s wall clock.  The QEMU process read
+1,188,737,024 bytes at the block layer over the run (`/proc/<qemu>/io
+read_bytes` delta), or **1.01x the installed payload**; the verifier issued
+12,219 payload `read` syscalls (one `open`/`fstat`/`close` plus
+`ceil(size/1 MiB)` reads and one EOF probe per file).  A 128-file, 2,092,021-byte subset on the same 1.5 GB volume
 measured 171.4 s and 493 MB of host `rchar` before the change, and 22.3 s and
 55 MB after it (7.7x wall time, 9.0x host reads), so the improvement is not
 just the large-run timeout disappearing.
@@ -850,4 +850,7 @@ every file performs a bounded extent/checksum B-tree descent.  There is no
 volume-wide parsed metadata cache, no batched FFS2 read request larger than
 the 64 KiB window, and no kernel-side SHA-256.  The fixture was built on the
 host; a fresh guest `pkg install` of the same 1 GB tree was not re-run for
-this measurement.
+this measurement.  `O_DIRECT` audits the committed FFS2 bytes, not unflushed
+dirty page-cache/mmap data; `pkg` mutations are synchronous COW commits, so
+the installed tree has no such dirty data, but a third-party mmap writer
+must sync before the audit.
