@@ -481,8 +481,11 @@ CRC32C values in ascending bit order.
 * Every written data block of every extent must have exactly one checksum
   entry. Unwritten extent blocks have none (a checksum tree entry for one is
   accepted but not required by this implementation).
-* A 16-block window must lie within the data region (`physical >= 8`,
-  `physical + 16 <= total_blocks - 256`) in the reference image.
+* Every set bit must name a block in the data region (`physical + i >= 8` and
+  `physical + i < total_blocks - 256`). Canonical windows start at their lowest
+  set bit and never overlap, so the final window may extend past the backup
+  reserve with its trailing bits clear; this keeps the reserve-boundary block
+  covered when a dense window chain shifts left.
 
 ## 12. Root tree
 

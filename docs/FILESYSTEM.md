@@ -402,7 +402,9 @@ reservation carves contiguous runs from the largest free extent and releases a c
 batch, and unused reservation blocks enter `pending_free`; this keeps the free extent count stable across
 the fixed-point iteration at the 4 KiB leaf boundary.  The incremental checksum recompute extends and
 merges the dirty window range until the repacked tail ends before the next kept window, so a left-shifted
-window cannot absorb keys from the next published window.  A block freed by the transaction is encoded in
+window cannot absorb keys from the next published window.  Canonical windows start at their lowest set bit
+and never overlap; the final window may extend past the 1 MiB backup reserve with trailing bits clear, so
+shifting a dense window chain cannot uncover the reserve-boundary block.  A block freed by the transaction is encoded in
 the new free tree but is not allocatable until the commit barrier returns, so it cannot overwrite a block
 still reachable from the previous generation.  Each commit
 increments `generation` and `sequence`, sets `oldest_live_gen` to the oldest retained snapshot generation

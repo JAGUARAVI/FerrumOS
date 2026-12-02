@@ -1297,17 +1297,26 @@ fn check_device<D: BlockDevice>(
         let item = ChecksumItem::decode(key, value)
             .map_err(|e| CheckError(format!("checksum tree: {e}")))?;
         let (physical, _, _) = decode_checksum_key(key)?;
-        let window_end = physical
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .ok_or_else(|| CheckError("checksum window overflows".into()))?;
-        if physical < LOW_RESERVED_BLOCKS || window_end > ctx.backup_start {
+        // A window may extend past the backup reserve, but every set bit must
+        // name a real data block.  Canonical windows start at their lowest
+        // set bit; this also accepts older overlapping tail windows, where
+        // the final item starts in the data region with bit 0 clear.
+        if physical < LOW_RESERVED_BLOCKS || physical >= ctx.backup_start {
             return err(format!(
                 "checksum item at {physical} is outside the data region"
             ));
         }
         for i in 0..CHECKSUM_BLOCKS {
             if item.bitmap & (1 << i) != 0 {
-                let block = item.physical + i as u64;
+                let block = item
+                    .physical
+                    .checked_add(i as u64)
+                    .ok_or_else(|| CheckError("checksum block overflows".into()))?;
+                if block >= ctx.backup_start {
+                    return err(format!(
+                        "checksum entry for block {block} is outside the data region"
+                    ));
+                }
                 if !all_data.contains(&block) {
                     return err(format!(
                         "checksum entry for block {block}, which is not an allocated data block"

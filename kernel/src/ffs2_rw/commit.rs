@@ -678,18 +678,19 @@ where
     let mut out = Vec::new();
     let mut iter = iter.peekable();
     while let Some((&first, &first_crc)) = iter.next() {
+        // Canonical windows start at their lowest set bit and never overlap.
+        // The final window may run past the backup reserve; only *set* bits
+        // must stay inside the data region (the last block of the volume is
+        // `backup_start - 1`).  Pinning the last window to `backup_start - 16`
+        // instead would make it overlap the preceding window, and a later
+        // left shift of the dense window chain can then leave the shared
+        // boundary block uncovered.
         let start = if first < LOW_RESERVED_BLOCKS {
             LOW_RESERVED_BLOCKS
-        } else if first
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .map(|e| e > backup_start)
-            .unwrap_or(true)
-        {
-            backup_start - CHECKSUM_BLOCKS as u64
         } else {
             first
         };
-        if start < LOW_RESERVED_BLOCKS || start + CHECKSUM_BLOCKS as u64 > backup_start {
+        if start < LOW_RESERVED_BLOCKS || start >= backup_start {
             CHECKSUM_SITE.store(1, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
@@ -709,6 +710,10 @@ where
             }
             if b >= start + CHECKSUM_BLOCKS as u64 {
                 break;
+            }
+            if b >= backup_start {
+                CHECKSUM_SITE.store(5, Ordering::Relaxed);
+                return Err(WError::Corrupt);
             }
             let bit = (b - start) as usize;
             crcs[bit] = crc;
@@ -841,7 +846,9 @@ fn local_checksum_update(state: &mut Writer) -> WResult<Option<Vec<Change>>> {
         };
         // `hi`: first published window start at or after cmax+32.  A window
         // created by the dirty block ends by cmax+16, so nothing at/after
-        // `hi` can change.
+        // `hi` can change.  Canonical windows start at their lowest set bit
+        // and do not overlap, so every key below `hi` belongs to a window
+        // that this repack replaces.
         let want_hi = cmax.saturating_add(2 * CHECKSUM_BLOCKS as u64);
         let hi = match first_start_ge(&state.published_checksums, want_hi)? {
             Some(s) => s,

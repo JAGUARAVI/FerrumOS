@@ -1,14 +1,16 @@
 //! Host write-path tests: operations, model round-trip, ENOSPC, refcounts,
 //! determinism and refcount repair.
 
+use std::collections::BTreeMap;
 use std::vec::Vec;
 
+use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
 use ffs2_core::directory::DT_DIR;
 use ffs2_core::mem::MemDevice;
 use ffs2_fsck::{check_bytes, Options};
 use ffs2_mkfs::{build_image, Options as MkfsOptions};
 use ffs2_writer::api::OpenOptions;
-use ffs2_writer::{AllocPolicy, Model, WriteError, Writer};
+use ffs2_writer::{checksum_items, AllocPolicy, Model, WriteError, Writer};
 
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 
@@ -658,4 +660,59 @@ fn sparse_write_far_above_an_inline_prefix() {
     }
     let img = finish(w);
     check(&img);
+}
+
+#[test]
+fn checksum_windows_cover_a_dense_tail_without_overlap() {
+    // Regression for the backup-reserve boundary.  Canonical packing used to
+    // pin the last window to `backup_start - 16`, overlapping the preceding
+    // window by one block.  A one-block left shift of a dense window chain
+    // then moved that preceding window's end left and left the shared
+    // boundary block with no checksum entry at all.  The last window now
+    // starts at its lowest set bit and may extend past the reserve, with only
+    // set bits inside the data region.
+    let backup_start = 327_424u64;
+    for first in [327_392u64, 327_393] {
+        let mut map = BTreeMap::new();
+        for b in first..backup_start {
+            map.insert(b, (b as u32).wrapping_mul(2_654_435_761));
+        }
+        let items = checksum_items(&map, backup_start).unwrap();
+        let mut seen = BTreeMap::new();
+        let mut previous_end = 0u64;
+        for (key, value) in &items {
+            let item = ChecksumItem::decode(key, value).unwrap();
+            assert!(item.physical >= 8 && item.physical < backup_start);
+            assert!(
+                item.physical >= previous_end,
+                "window {} overlaps previous end {previous_end}",
+                item.physical
+            );
+            previous_end = item.physical + CHECKSUM_BLOCKS as u64;
+            for i in 0..CHECKSUM_BLOCKS {
+                if item.bitmap & (1 << i) != 0 {
+                    let block = item.physical + i as u64;
+                    assert!(block < backup_start, "tail bit names reserve block {block}");
+                    assert!(
+                        seen.insert(block, ()).is_none(),
+                        "block {block} has more than one checksum window"
+                    );
+                }
+            }
+        }
+        for b in map.keys() {
+            assert!(seen.contains_key(b), "block {b} has no checksum window");
+        }
+        if first == 327_393 {
+            // 31 keys leave the final window one short of the reserve; it is
+            // allowed to span past `backup_start` as long as the tail bit is
+            // clear.  This is the exact key set that used to lose block
+            // 327_408 after the chain shifted left.
+            let (last_key, last_value) = items.last().unwrap();
+            let last = ChecksumItem::decode(last_key, last_value).unwrap();
+            assert_eq!(last.physical, 327_409);
+            assert_eq!(last.bitmap, 0x7fff);
+            assert!(last.physical + CHECKSUM_BLOCKS as u64 > backup_start);
+        }
+    }
 }

@@ -74,6 +74,8 @@ DISKBIN = os.path.join(BUILD, "diskbin")
 PAM = os.path.join(BUILD, "pam")
 AUTH_ETC = os.path.join(BUILD, "auth-etc")
 FERRUM_KILL = os.path.join(BUILD, "ferrum-kill")
+PAYLOAD_PROBE = os.path.join(BUILD, "payload-probe")
+PAYLOAD_EVIDENCE: dict = {}
 DE_LAUNCH = os.path.join(BUILD, "de-launch")
 DE_CLIENT = os.path.join(BUILD, "de-session-client")
 LOG = os.path.join(BUILD, "dm-gnome-test.log")
@@ -207,6 +209,10 @@ def build_components(rebuild_packages: bool) -> None:
         run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
              os.path.join(ROOT, "tests/desktop/ferrum_kill.c"),
              "-o", FERRUM_KILL])
+    if not os.path.exists(PAYLOAD_PROBE):
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             os.path.join(ROOT, "tests/desktop/payload_probe.c"),
+             "-o", PAYLOAD_PROBE])
     if not os.path.exists(DE_LAUNCH):
         run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
              os.path.join(ROOT, "tests/desktop/de_launch.c"),
@@ -255,6 +261,7 @@ def base_ffs2(work: str) -> str:
         "--put", os.path.join(DISKBIN, "greeter"), "/bin/greeter",
         "--put", os.path.join(DISKBIN, "dm-auth"), "/bin/dm-auth",
         "--put", FERRUM_KILL, "/bin/ferrum-kill",
+        "--put", PAYLOAD_PROBE, "/bin/payload-probe",
         "--put", os.path.join(ROOT, "system/fonts/fonts.conf"),
         "/etc/fonts/fonts.conf",
         "--put-mode", os.path.join(AUTH_ETC, "etc/passwd"),
@@ -473,8 +480,7 @@ def install_packages(s) -> None:
     out("  PASS local .fpkg repository registered")
     plan = [("ferrum-session", 1200),
             ("ferrum-de-runtime-1", 5400),
-            ("ferrum-de-runtime-2", 5400),
-            ("ferrum-gnome", 10800)]
+            ("ferrum-de-runtime-2", 5400)]
     for name, timeout in plan:
         out(f"== pkg install {name}")
         r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
@@ -483,6 +489,46 @@ def install_packages(s) -> None:
             fail(f"in-guest install of {name} did not complete:\n"
                  + text[-12000:])
         out(f"  PASS {name} installed in the guest")
+    # Focused FFS2 regression: the runtime transactions have just performed
+    # many COW metadata commits.  Read the complete GNOME payload through the
+    # Linux-ABI file path and verify its bytes before the package manager's
+    # own SHA pass.  This is the exact read that exposed the missing final
+    # checksum window in the FFS2 incremental checksum update.
+    out("== full payload read/checksum regression")
+    r = cmd(s, "linux /disk/bin/payload-probe "
+               "/disk/var/lib/pkg/repo/ferrum-gnome-46.2-x86_64.fpkg", 3600)
+    text = r.decode("utf-8", "replace")
+    m = re.search(r"PAYLOAD-READ OK size=(\d+) fnv=0x([0-9a-f]{16})", text)
+    if not m:
+        fail("full payload read failed:\n" + text[-8000:])
+    want = os.path.join(PACKAGES, "ferrum-gnome-46.2-x86_64.fpkg")
+    host = subprocess.run([PAYLOAD_PROBE, want], capture_output=True,
+                          timeout=900)
+    host_text = host.stdout.decode("utf-8", "replace")
+    hm = re.search(r"PAYLOAD-READ OK size=(\d+) fnv=0x([0-9a-f]{16})",
+                   host_text)
+    if host.returncode != 0 or not hm:
+        fail("host payload probe failed:\n" + host_text[-4000:]
+             + host.stderr.decode("utf-8", "replace")[-4000:])
+    want_size = int(hm.group(1))
+    want_fnv = int(hm.group(2), 16)
+    if int(m.group(1)) != want_size or int(m.group(2), 16) != want_fnv:
+        fail(f"payload digest mismatch: guest size={m.group(1)} "
+             f"fnv={m.group(2)}, host size={want_size} "
+             f"fnv={want_fnv:016x}")
+    PAYLOAD_EVIDENCE.update({"size": want_size,
+                             "fnv": f"{want_fnv:016x}"})
+    out(f"  PASS full payload read/checksum ({want_size} bytes, "
+        f"fnv={want_fnv:016x})")
+
+    out("== pkg install ferrum-gnome")
+    r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
+    text = r.decode(errors="replace")
+    if "pkg: installed ferrum-gnome" not in text:
+        fail("in-guest install of ferrum-gnome did not complete:\n"
+             + text[-12000:])
+    out("  PASS ferrum-gnome installed in the guest")
+
     out("== installed package database and descriptor")
     r = cmd(s, "run /disk/bin/pkg list", 300)
     text = r.decode(errors="replace")
@@ -588,12 +634,14 @@ def main() -> int:
         "gpu_caps": gpu_caps.summary(),
         "packages": [],
         "screenshots": [],
+        "payload_read": {},
         "result": "FAIL",
     }
     try:
         if not disk:
             disk, packages = prepare(work, args.stage)
         report["packages"] = packages
+        report["payload_read"] = PAYLOAD_EVIDENCE
         out(f"  work={work} disk={disk}")
         if not args.stage and not args.image:
             s = hypr.new_session(disk, args.keep, gpu)
