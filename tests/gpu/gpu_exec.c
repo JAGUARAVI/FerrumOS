@@ -59,6 +59,10 @@ int main(int argc, char **argv) {
            "/disk/share/glvnd/egl_vendor.d/50_mesa.json", 1);
     setenv("MESA_LOADER_DRIVER_OVERRIDE", "virtio_gpu", 1);
     setenv("GALLIUM_DRIVER", "virgl", 1);
+    /* glvnd loads libGLX_<vendor>.so.0; the staged Mesa vendor is
+     * /disk/lib/libGLX_mesa.so.0.  Be explicit instead of relying on the
+     * library's compiled default. */
+    setenv("__GLX_VENDOR_LIBRARY_NAME", "mesa", 1);
     unsetenv("LIBGL_ALWAYS_SOFTWARE");
 
     printf("GPU-EXEC program=%s uid=%d\n", argv[i], (int)getuid());

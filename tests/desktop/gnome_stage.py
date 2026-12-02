@@ -842,9 +842,16 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     add("/lib/" + os.path.basename(gallium[0]), gallium[0], 0o755)
     # The Mesa DSOs' own closure (libdrm, libxcb, libstdc++ ...) is already
     # covered by the GNOME closure above; add anything still missing.
+    # libGLX_mesa is the glvnd GLX vendor library: glxinfo/glxgears (and
+    # Mutter when it uses GLX) load it through libGLX's
+    # libGLX_%s.so.0 lookup.  Without it the client sees zero GLX configs
+    # even though the X server logged "Initialized glamor GL provider".
     add_closure(files, [gallium[0],
                         os.path.join(m, "src/egl/libEGL_mesa.so.0"),
-                        os.path.join(m, "src/gbm/backends/dri/dri_gbm.so")])
+                        os.path.join(m, "src/gbm/backends/dri/dri_gbm.so"),
+                        os.path.join(HOSTLIB, "libGLX_mesa.so.0")])
+    add("/lib/libGLX_mesa.so.0", os.path.join(HOSTLIB, "libGLX_mesa.so.0"),
+        0o755)
     # libgallium has DT_NEEDED libLLVM.so.20.1, so the closure walk above
     # resolves the *host* 143 MiB LLVM and would silently replace the
     # symbol-only stub staged at /lib/libLLVM.so.20.1.  softpipe never calls
