@@ -268,10 +268,15 @@ class QMP:
 
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
-                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d"):
+                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d",
+                 extra_qemu=None):
         self.dir = tempfile.mkdtemp(
             prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
+        # Extra QEMU arguments (for example an intel-hda device and a WAV
+        # audiodev) appended after the standard device set.  Gates that need
+        # a non-default host backend use this instead of copying the launcher.
+        self.extra_qemu = list(extra_qemu or [])
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
         # DMA path: the polled AHCI driver is far slower for package-install
         # writes under TCG.  The image still boots through BIOS INT13 and
@@ -321,6 +326,7 @@ class Session:
                 for g, h in self.guestfwd),
             "-device", "virtio-tablet-pci",
         ]
+        cmd += self.extra_qemu
         if self.disk_if == "virtio":
             cmd += ["-drive", f"file={self.image},format=raw,if=none,id=vd0",
                     "-device", "virtio-blk-pci,drive=vd0"]
