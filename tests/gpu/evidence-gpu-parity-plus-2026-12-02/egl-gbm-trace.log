@@ -1,0 +1,168 @@
+virtio_gpu_cmd_get_display_info 
+virtio_gpu_cmd_res_create_2d res 0xc0ffee, fmt 0x2, w 1280, h 800
+virtio_gpu_cmd_res_back_attach res 0xc0ffee
+virtio_gpu_cmd_set_scanout id 0, res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 176, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 176
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 192
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 208
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 224
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 240
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 256
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 272
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 288
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 304
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 320
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 336
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 352
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 368
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 384
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 400
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 448
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 464
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 496
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 512
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 528
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 544
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 560
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 576
+virtio_gpu_cmd_ctx_create ctx 0x1, name mesa-virgl
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 592
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 608
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 624
+virtio_gpu_cmd_res_create_3d res 0x4001, fmt 0x2, w 1280, h 800, d 1
+virtio_gpu_cmd_res_back_attach res 0x4001
+virtio_gpu_cmd_ctx_res_attach ctx 0x1, res 0x4001
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 640
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 656
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 656
+virtio_gpu_cmd_res_create_3d res 0x4002, fmt 0x40, w 1048576, h 1, d 1
+virtio_gpu_cmd_res_back_attach res 0x4002
+virtio_gpu_cmd_ctx_res_attach ctx 0x1, res 0x4002
+virtio_gpu_cmd_ctx_submit ctx 0x1, size 6876
+virtio_gpu_cmd_res_create_3d res 0x4003, fmt 0x40, w 8, h 1, d 1
+virtio_gpu_cmd_res_back_attach res 0x4003
+virtio_gpu_cmd_ctx_res_attach ctx 0x1, res 0x4003
+virtio_gpu_cmd_res_xfer_fromh_3d res 0x4001
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 672
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 688
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 704
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 720
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 736
+virtio_gpu_cmd_ctx_submit ctx 0x1, size 4104
+virtio_gpu_cmd_res_create_3d res 0x4004, fmt 0x40, w 8, h 1, d 1
+virtio_gpu_cmd_res_back_attach res 0x4004
+virtio_gpu_cmd_ctx_res_attach ctx 0x1, res 0x4004
+virtio_gpu_cmd_res_xfer_fromh_3d res 0x4001
+virtio_gpu_cmd_res_xfer_fromh_3d res 0x4001
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 752
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 16, x 0, y 768
+virtio_gpu_cmd_ctx_submit ctx 0x1, size 4136
+virtio_gpu_cmd_res_xfer_fromh_3d res 0x4001
+virtio_gpu_cmd_res_xfer_fromh_3d res 0x4001
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_xfer_toh_2d res 0xc0ffee
+virtio_gpu_cmd_res_flush res 0xc0ffee, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_set_scanout id 0, res 0x4001, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_flush res 0x4001, w 1280, h 800, x 0, y 0
+virtio_gpu_cmd_res_flush res 0x4001, w 1280, h 800, x 0, y 0

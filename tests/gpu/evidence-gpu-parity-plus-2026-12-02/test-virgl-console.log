@@ -1,0 +1,12 @@
+== FerrumOS virgl 3D gate (Mesa virgl EGL/GLES2, virtio-gpu-gl)
+  host: QEMU egl-headless on /dev/dri/renderD128
+  mesa-stage: staged Mesa 25.2.8-0ubuntu0.24.04.5 + 335-symbol LLVM stub into /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/mesa-host
+mesa-stage: provenance /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/mesa-host/provenance.json
+  staged 52 files into /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/virgl-ffs2.img; backend=egl-headless node=/dev/dri/renderD128
+  booted; /disk mounted over virtio-blk
+  PASS Mesa virgl renderer, shader draw and host readback
+  submit counter 0 -> 3
+  PASS real eglinfo client: EGL 1.5 surfaceless, virgl GL/GLES renderer
+  RESULT: PASS
+  log: /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/virgl-test.log
+rc=0

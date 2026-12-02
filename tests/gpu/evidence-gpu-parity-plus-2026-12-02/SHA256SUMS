@@ -1,0 +1,6 @@
+f1de979f65e99610d56b28dc481703d91441149e55aa97edb8ca7a39b5c5e0b6  tests/gpu/evidence-gpu-parity-plus-2026-12-02/README.md
+20b1fa370e039c6a6baa7fe980601adfcd41ea9ada54bfdf0343fc6623792b4c  tests/gpu/evidence-gpu-parity-plus-2026-12-02/egl-gbm-trace.log
+8f16823aaff41d248f0986a688a13aa64fae500f68bf14ef5dcb18336c73c6c4  tests/gpu/evidence-gpu-parity-plus-2026-12-02/gnome-gl-clients-blocked.log
+d9d44c69c398b187be305676c37487b9e87ce23d73a373bb8ad6ba7c86b17187  tests/gpu/evidence-gpu-parity-plus-2026-12-02/test-egl-gbm-console.log
+3cd3bcf27575a098ae90b422d114d0f8833b0169eaef2a5b5b747986ce4fd3e8  tests/gpu/evidence-gpu-parity-plus-2026-12-02/test-virgl-console.log
+5d17e1a296b006d553424a723b25bdf2a1de0e4e93d18a20016bb7163e9d1dd6  tests/gpu/evidence-gpu-parity-plus-2026-12-02/verify.log

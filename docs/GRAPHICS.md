@@ -35,7 +35,8 @@ GEM/PRIME/syncobj **Implemented, Bounded**; render-node virtgpu UAPI
 create/map **Implemented, Bounded**; EGL GBM window surface through the Linux
 ABI **Implemented, Bounded**; ADDFB2 direct full-display virgl scanout
 **Implemented, Bounded**; Wayland EGL-readback -> `wl_shm`
-presentation **Implemented, Bounded**; virgl clear and Mesa 3D submit/readback
+presentation **Implemented, Bounded**; real `eglinfo` client on virgl
+**Implemented, Bounded**; virgl clear and Mesa 3D submit/readback
 **Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
 Vulkan compute **Partial / not verified in this tree**; fence-fd/syncobj
 execbuffer, blob/host-visible resources, GBM PRIME export, dmabuf Wayland
@@ -712,6 +713,32 @@ independent `make test-egl` softpipe gate was re-run on the same kernel and
 still passes its five offscreen, KMS and Wayland `wl_shm` pixels.  This is one
 tested GLES2 draw/readback path, not a Firefox/WebGL or hardware claim.
 
+The same gate now also runs an **unmodified host client**,
+`mesa-utils-bin`'s `eglinfo` (staged with its .deb/package provenance in
+`tests/gpu/stage_mesa_utils.py`), through the guest render node.  On the
+2026-12-02 TCG host it reports EGL 1.5 on the surfaceless platform, Mesa
+25.2.8, `OpenGL core profile version: 4.3`, `OpenGL ES profile version:
+OpenGL ES 3.2`, and `virgl (LLVMPIPE ...)` for both core and ES renderers.
+The gate requires the `virgl` prefix and fails on a guest
+softpipe/llvmpipe renderer line.  That is a real Mesa client and a desktop
+GL/GLES3 API level exposed by the host virglrenderer, but the renderer is
+still the host's llvmpipe (vgem has no hardware GL), not a guest GPU or a
+physical-GPU claim.
+
+### Xwayland GLX and toolkit GL (not green)
+
+Real EGL clients pass: `eglinfo` through EGL surfaceless and `es2_info`
+through EGL/X11 both report `virgl (...)` on the GPU session; `es2_info` is
+the EGL X11 path, not GLX.  The Xwayland **GLX** path is blocked at this
+checkpoint: Xwayland logs `GLX: Initialized glamor GL provider for screen 0`,
+but `glxinfo -B` reports `Error: couldn't find RGB GLX visual or fbconfig`.
+The GNOME image had staged `libGLX.so.0` but not Mesa's glvnd vendor DSO
+`libGLX_mesa.so.0`; the stager now includes it and `gpu-exec` selects the
+`mesa` vendor, but a GLX/toolkit-GL pass after that fix is not recorded here.
+`glxgears` and GTK3/GTK4 GtkGLArea QMP checks are therefore not claimed.
+This is a concrete remaining gap, not a silent software fallback: the gate
+must reject a non-virgl renderer when it is enabled.
+
 ### Direct virgl scanout and the QMP limit
 
 `tests/gpu/egl_gbm_kms.c` is the `make test-egl-gbm` client.  It is a normal
@@ -903,14 +930,20 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   initialisation, no BAR resizing, no IOMMU, no power management, no physical
   GPU validation. QEMU TCG with software virglrenderer/Mesa llvmpipe is the
   only tested environment.
-* **EGL/GLES2 is Linux-ABI-only and software-rendered on the host.** There is
-  no native-ABI EGL, no llvmpipe/JIT in the guest, no GLES3+ claim and no
-  desktop GL client proof.  Two paths are tested: guest Mesa softpipe through
-  the Linux ABI (`make test-egl`, no virgl traffic, no EGL GBM pbuffer and no
-  GBM PRIME export), and host virglrenderer/Mesa llvmpipe through the Linux
-  ABI (`make test-virgl`, real EGL GBM window, `VIRTGPU_EXECBUFFER` and
-  `TRANSFER_FROM_HOST_3D`).  The virgl path is software on the host, not a
-  physical GPU.
+* **GL/GLES is Linux-ABI-only and host-rendered.** There is no native-ABI
+  EGL, no LLVM/JIT in the guest and no physical GPU.  Two paths are tested:
+  guest Mesa softpipe through the Linux ABI (`make test-egl`, no virgl
+  traffic, no EGL GBM pbuffer and no GBM PRIME export), and host
+  virglrenderer/Mesa llvmpipe through the Linux ABI (`make test-virgl`, real
+  EGL GBM window, `VIRTGPU_EXECBUFFER` and `TRANSFER_FROM_HOST_3D`).  The
+  virgl path exposes the host driver's desktop GL 4.3 and GLES 3.2 and runs
+  the real `eglinfo` client, with `renderer=virgl` required; an EGL/X11
+  `es2_info` diagnostic run also passed but is not part of the default gate.
+  The Xwayland GLX/toolkit-GL path is a recorded blocker (no GLX
+  visual/fbconfig), not a pass; the desktop session still presents through
+  software `wl_shm`.  This is not a native EGL/GL, WebGL, hardware or
+  physical-GPU claim, and the host renderer itself is llvmpipe because the
+  test host has no GPU.
 * **Direct virgl scanout is one full-display XRGB8888 texture.** `ADDFB2` of
   a Mesa GBM front buffer binds the host texture to scanout 0 with no guest
   copy, but there is no atomic KMS, no scaling, no overlay/cursor plane, no
