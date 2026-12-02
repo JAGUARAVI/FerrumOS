@@ -1401,28 +1401,31 @@ partial runs remain in the parent directory for provenance.  The
    `FAIL 4 session unavailable`.  The greeter never reads
    `/disk/etc/shadow` and has no account list to enumerate users.
 2. A submit is hex-encoded on the inherited socketpair.  dm spawns
-   `/bin/dm-auth`, a short-lived dynamically linked libpam client, so the
+   `/bin/dm-auth`, a dynamically linked libpam session worker, so the
    31 MiB Argon2id work area lives in a fresh address space rather than in
-   the long-lived manager.  The `ferrum-dm` stack is
-   `pam_unix` + `pam_nologin` + `pam_limits` + `pam_env`.
-3. On success dm creates a kernel session, registers it with
-   `org.freedesktop.login1` using the descriptor's `DesktopNames` as the
-   logind desktop (`loginctl list-sessions` shows the uid/seat), forks a
-   blocked leader, writes the real `XDG_SESSION_ID`, and the child applies
-   the account uid/gid/groups/Principal before exec'ing
-   `/bin/ferrum-session`.  The launcher supplies `XDG_SESSION_TYPE`,
-   `XDG_SESSION_DESKTOP`, `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`,
-   `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` and the PAM environment, then execs
-   `/bin/session` with the selected descriptor name.  `/bin/session`
-   re-parses the installed descriptor and starts its real nested compositor
-   and client (the gates use Sway 1.9 and Hyprland 0.42 with GTK3 clients;
-   the native desktop and browser kiosk remain the first-party paths).
+   the long-lived manager.  The `ferrum-dm`/`ferrum-dm-x11` stack is
+   `pam_unix` + `pam_nologin` + `pam_systemd` (`kernel=0`) + `pam_umask` +
+   `pam_limits` + `pam_env` + honest `pam_keyinit`/`pam_gnome_keyring`
+   no-ops.  `pam_systemd` creates the real logind session in the worker and
+   the worker stays alive until logout; dm uses that session id instead of
+   creating a second one.  dm also forwards the complete PAM environment
+   (through the native `pam_ferrum_getenvlist`) and the `pam_umask` value.
+3. On success dm forks a blocked leader, writes the real
+   `XDG_SESSION_ID`, and the child applies the account
+   uid/gid/groups/Principal/umask before exec'ing `/bin/ferrum-session`.
+   The launcher supplies `XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`,
+   `XDG_CURRENT_DESKTOP`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`/
+   `WAYLAND_SOCKET` and the PAM environment, then execs `/bin/session` with
+   the selected descriptor name.  `/bin/session` re-parses the installed
+   descriptor and starts its real nested compositor and client (the gates
+   use Sway 1.9 and Hyprland 0.42 with GTK3 clients; the native desktop and
+   browser kiosk remain the first-party paths).
 4. When the installed session exits — normally or by faulting — the session
    leader exits, dm reaps it, records `DM-SESSION-END` (and
-   `DM-SESSION-CRASH` for a nonzero status), releases the logind session and
-   starts a fresh greeter.  The Sway/Hyprland gates log out with the
-   session's own `q` binding; `make test-dm` also logs in the faulting
-   `zz-crash` descriptor.
+   `DM-SESSION-CRASH` for a nonzero status), sends `RELEASE` to the PAM
+   worker (which closes the logind session), and starts a fresh greeter.
+   The Sway/Hyprland gates log out with the session's own `q` binding;
+   `make test-dm` also logs in the faulting `zz-crash` descriptor.
 5. The greeter's Power off/Reboot buttons (and F10/F11) are forwarded by dm
    to logind's `CanPowerOff`/`PowerOff` or `CanReboot`/`Reboot`; logind is
    started with `--allow-power` by the display manager.  This is an M1
@@ -1445,7 +1448,7 @@ Evidence: `user/dm/`, `user/pam/`, `tests/desktop/dm_test.py`,
 `tests/desktop/sddm_test.py`, `tests/desktop/dm_x11_test.py`,
 `tests/desktop/dm_image.py`, `tests/auth/pam_test.py`, `make test-dm`,
 `make test-dm-hyprland`, `make test-dm-sddm`, `make test-dm-sway`,
-`make test-dm-x11`, `make test-pam`.  `make test-dm`
+`make test-dm-x11`, `make test-pam`, `make test-pam-session`.  `make test-dm`
 drives the native desktop path plus the missing-TryExec/Hidden filters,
 unknown account, crashing session, poweroff and reboot controls.
 `make test-dm-hyprland` drives the installed `.fpkg` Hyprland descriptor

@@ -51,8 +51,8 @@ const MAX_RHOST: usize = 128;
 const MAX_RUSER: usize = 64;
 const MAX_PROMPT: usize = 64;
 const MAX_TOKEN: usize = 256;
-const MAX_ENV: usize = 24;
-const MAX_ENV_LEN: usize = 192;
+const MAX_ENV: usize = 64;
+const MAX_ENV_LEN: usize = 256;
 const MAX_CONFIG: usize = 16384;
 const MAX_INCLUDE_DEPTH: usize = 6;
 
@@ -90,8 +90,10 @@ const MOD_MAIL: u8 = 10;
 const MOD_UMASK: u8 = 11;
 const MOD_FAILLOCK: u8 = 12;
 const MOD_PWQUALITY: u8 = 13;
+const MOD_KEYINIT: u8 = 14;
+const MOD_GNOME_KEYRING: u8 = 15;
 const MOD_SUBSTACK: u8 = 0xfe;
-const MOD_COUNT: usize = 14;
+const MOD_COUNT: usize = 16;
 
 // ---------------------------------------------------------------------------
 // fixed-size handle
@@ -256,11 +258,19 @@ struct Handle {
     xdisplay: Str,
     conv: PamConv,
     fail_delay: c_int,
+    /// True only while a module entry point is running.  Linux-PAM keeps
+    /// PAM_AUTHTOK/PAM_OLDAUTHTOK inaccessible to application code and this
+    /// flag is the equivalent of its `__PAM_FROM_MODULE` state.
+    from_module: bool,
     rules: [Rule; MAX_RULES],
     nrules: usize,
     config_err: c_int,
     env: [EnvEntry; MAX_ENV],
     nenv: usize,
+    /// Stable pointer array returned by the FerrumOS-native
+    /// `pam_ferrum_getenvlist`; entries point into `env` and stay valid until
+    /// `pam_end`/the next environment mutation.
+    env_ptrs: [*mut c_char; MAX_ENV + 1],
 }
 
 impl Handle {
@@ -279,11 +289,13 @@ impl Handle {
             xdisplay: Str::empty(),
             conv: PamConv::empty(),
             fail_delay: 0,
+            from_module: false,
             rules: [Rule::empty(); MAX_RULES],
             nrules: 0,
             config_err: 0,
             env: [EnvEntry::empty(); MAX_ENV],
             nenv: 0,
+            env_ptrs: [core::ptr::null_mut(); MAX_ENV + 1],
         }
     }
 }
@@ -542,6 +554,8 @@ fn parse_module(tok: &[u8]) -> Option<u8> {
         b"umask" => Some(MOD_UMASK),
         b"faillock" | b"tally2" | b"tally" => Some(MOD_FAILLOCK),
         b"pwquality" | b"cracklib" => Some(MOD_PWQUALITY),
+        b"keyinit" => Some(MOD_KEYINIT),
+        b"gnome_keyring" => Some(MOD_GNOME_KEYRING),
         _ => None,
     }
 }
@@ -803,6 +817,8 @@ extern "C" {
     static FERRUM_PAM_MODULE_UMASK: PamModule;
     static FERRUM_PAM_MODULE_FAILLOCK: PamModule;
     static FERRUM_PAM_MODULE_PWQUALITY: PamModule;
+    static FERRUM_PAM_MODULE_KEYINIT: PamModule;
+    static FERRUM_PAM_MODULE_GNOME_KEYRING: PamModule;
 }
 
 fn module_ptr(id: u8) -> Option<*const PamModule> {
@@ -822,6 +838,8 @@ fn module_ptr(id: u8) -> Option<*const PamModule> {
             MOD_UMASK => core::ptr::addr_of!(FERRUM_PAM_MODULE_UMASK),
             MOD_FAILLOCK => core::ptr::addr_of!(FERRUM_PAM_MODULE_FAILLOCK),
             MOD_PWQUALITY => core::ptr::addr_of!(FERRUM_PAM_MODULE_PWQUALITY),
+            MOD_KEYINIT => core::ptr::addr_of!(FERRUM_PAM_MODULE_KEYINIT),
+            MOD_GNOME_KEYRING => core::ptr::addr_of!(FERRUM_PAM_MODULE_GNOME_KEYRING),
             _ => return None,
         }
     };
@@ -888,7 +906,10 @@ fn invoke(
         call_flags |= PAM_SILENT;
     }
     let hp = h as *mut Handle as *mut c_void;
-    unsafe { func(hp, call_flags, argv.as_mut_ptr()) }
+    h.from_module = true;
+    let rc = unsafe { func(hp, call_flags, argv.as_mut_ptr()) };
+    h.from_module = false;
+    rc
 }
 
 /// First index after the substack/module entry at `i` at `depth`.  A substack
@@ -1080,7 +1101,6 @@ fn item_str<'a>(h: &'a Handle, item_type: c_int) -> Option<&'a Str> {
 
 fn item_str_mut(h: &mut Handle, item_type: c_int) -> Option<&mut Str> {
     match item_type {
-        PAM_SERVICE => Some(&mut h.service),
         PAM_USER => Some(&mut h.user),
         PAM_TTY => Some(&mut h.tty),
         PAM_RHOST => Some(&mut h.rhost),
@@ -1091,6 +1111,14 @@ fn item_str_mut(h: &mut Handle, item_type: c_int) -> Option<&mut Str> {
         PAM_AUTHTOK_TYPE => Some(&mut h.authtok_type),
         PAM_XDISPLAY => Some(&mut h.xdisplay),
         _ => None,
+    }
+}
+
+fn lowercase_bytes(buf: &mut [u8], len: usize) {
+    for b in &mut buf[..len] {
+        if b.is_ascii_uppercase() {
+            *b = b.to_ascii_lowercase();
+        }
     }
 }
 
@@ -1127,7 +1155,7 @@ pub unsafe extern "C" fn pam_start(
     let h = &mut HANDLES[i];
     *h = Handle::empty();
     h.used = true;
-    h.user_prompt.set_bytes(b"login: ");
+    h.user_prompt.set_bytes(b"login:");
     h.service.set_bytes(c_slice(service));
     if !user.is_null() && c_len(user) > 0 {
         h.user.set_bytes(c_slice(user));
@@ -1162,6 +1190,7 @@ pub unsafe extern "C" fn pam_end(pamh: *mut c_void, status: c_int) -> c_int {
     h.authtok.clear();
     h.oldauthtok.clear();
     h.conv = PamConv::empty();
+    h.from_module = false;
     h.nrules = 0;
     h.config_err = 0;
     h.nenv = 0;
@@ -1175,7 +1204,8 @@ pub unsafe extern "C" fn pam_get_item(
     item: *mut *const c_void,
 ) -> c_int {
     if item.is_null() {
-        return PAM_SYSTEM_ERR;
+        // Linux-PAM reports a missing result pointer as permission denied.
+        return PAM_PERM_DENIED;
     }
     *item = core::ptr::null();
     let Some(h) = handle(pamh) else {
@@ -1188,6 +1218,11 @@ pub unsafe extern "C" fn pam_get_item(
     if item_type == PAM_FAIL_DELAY {
         *item = &h.fail_delay as *const c_int as *const c_void;
         return PAM_SUCCESS;
+    }
+    // The token items are module-private in Linux-PAM.  An application gets
+    // PAM_BAD_ITEM whether or not a module has stored a token.
+    if (item_type == PAM_AUTHTOK || item_type == PAM_OLDAUTHTOK) && !h.from_module {
+        return PAM_BAD_ITEM;
     }
     let Some(s) = item_str(h, item_type) else {
         return PAM_BAD_ITEM;
@@ -1209,10 +1244,10 @@ pub unsafe extern "C" fn pam_set_item(
     };
     if item_type == PAM_CONV {
         if item.is_null() {
-            h.conv = PamConv::empty();
-        } else {
-            h.conv = *(item as *const PamConv);
+            // Linux-PAM refuses to clear the conversation function.
+            return PAM_PERM_DENIED;
         }
+        h.conv = *(item as *const PamConv);
         return PAM_SUCCESS;
     }
     if item_type == PAM_FAIL_DELAY {
@@ -1221,6 +1256,27 @@ pub unsafe extern "C" fn pam_set_item(
         } else {
             h.fail_delay = *(item as *const c_int);
         }
+        return PAM_SUCCESS;
+    }
+    if (item_type == PAM_AUTHTOK || item_type == PAM_OLDAUTHTOK) && !h.from_module {
+        // Applications must supply passwords through the conversation, not
+        // by writing the module-private token items.
+        return PAM_BAD_ITEM;
+    }
+    if item_type == PAM_SERVICE {
+        if item.is_null() {
+            h.service.clear();
+        } else {
+            let bytes = c_slice(item as *const c_char);
+            h.service.set_bytes(bytes);
+            lowercase_bytes(&mut h.service.buf, h.service.len);
+        }
+        // Linux-PAM marks the handler chain stale; reload it before the next
+        // management call rather than keeping the old service's rules.
+        let mut svc = [0u8; MAX_SERVICE];
+        let sl = h.service.len.min(MAX_SERVICE);
+        svc[..sl].copy_from_slice(&h.service.buf[..sl]);
+        h.config_err = load_config(h, &svc[..sl]).err().unwrap_or(0);
         return PAM_SUCCESS;
     }
     let Some(s) = item_str_mut(h, item_type) else {
@@ -1248,6 +1304,9 @@ pub unsafe extern "C" fn pam_get_user(
     let Some(h) = handle(pamh) else {
         return PAM_SYSTEM_ERR;
     };
+    if h.conv.conv.is_none() {
+        return PAM_SYSTEM_ERR;
+    }
     if h.user.set {
         *user = h.user.cptr();
         return PAM_SUCCESS;
@@ -1263,8 +1322,8 @@ pub unsafe extern "C" fn pam_get_user(
         pbuf[..n].copy_from_slice(&h.user_prompt.buf[..n]);
         n
     } else {
-        pbuf[..7].copy_from_slice(b"login: ");
-        7
+        pbuf[..6].copy_from_slice(b"login:");
+        6
     };
     let mut out = [0u8; MAX_USER];
     match prompt_into(h, PAM_PROMPT_ECHO_ON, &pbuf[..plen], &mut out) {
@@ -1292,6 +1351,10 @@ pub unsafe extern "C" fn pam_get_authtok(
     let Some(h) = handle(pamh) else {
         return PAM_SYSTEM_ERR;
     };
+    if !h.from_module {
+        // pam_get_authtok is a module entry point in Linux-PAM.
+        return PAM_BAD_ITEM;
+    }
     let is_old = item_type == PAM_OLDAUTHTOK;
     let existing = if is_old { &h.oldauthtok } else { &h.authtok };
     if existing.set {
@@ -1375,11 +1438,8 @@ pub unsafe extern "C" fn pam_chauthtok(pamh: *mut c_void, flags: c_int) -> c_int
     }
     // The update pass must ask for a new token, not reuse the old one that a
     // preceding authentication module may have stored in PAM_AUTHTOK.
-    let _ = pam_set_item(
-        h as *mut Handle as *mut c_void,
-        PAM_AUTHTOK,
-        core::ptr::null(),
-    );
+    h.authtok.clear();
+    h.oldauthtok.clear();
     run_stack(h, KIND_PASSWORD, Op::Change, flags | PAM_UPDATE_AUTHTOK)
 }
 
@@ -1418,7 +1478,23 @@ pub unsafe extern "C" fn pam_putenv(pamh: *mut c_void, name_value: *const c_char
     };
     let bytes = c_slice(name_value);
     let Some(eqpos) = bytes.iter().position(|&c| c == b'=') else {
-        return PAM_BAD_ITEM;
+        // Linux-PAM uses "NAME" without '=' to unset the entry.
+        if bytes.is_empty() || bytes.len() >= MAX_ENV_LEN || bytes.contains(&0) {
+            return PAM_BAD_ITEM;
+        }
+        let mut i = 0usize;
+        while i < h.nenv {
+            if h.env[i].used && eq(h.env[i].name(), bytes) {
+                for j in i..h.nenv.saturating_sub(1) {
+                    h.env[j] = h.env[j + 1];
+                }
+                h.nenv -= 1;
+                h.env[h.nenv] = EnvEntry::empty();
+                return PAM_SUCCESS;
+            }
+            i += 1;
+        }
+        return PAM_SUCCESS;
     };
     if eqpos == 0 || bytes.len() >= MAX_ENV_LEN {
         return PAM_BAD_ITEM;
@@ -1461,10 +1537,37 @@ pub unsafe extern "C" fn pam_getenv(pamh: *mut c_void, name: *const c_char) -> *
 /// Linux-PAM's `pam_getenvlist` would allocate a NULL-terminated array.  The
 /// native ABI has no caller-compatible allocator contract, so this bounded
 /// implementation reports "not supported" instead of returning memory the
-/// caller cannot free.
+/// caller cannot free.  Native FerrumOS session managers use
+/// `pam_ferrum_getenvlist` below, whose ownership is explicit.
 #[no_mangle]
 pub unsafe extern "C" fn pam_getenvlist(_pamh: *mut c_void) -> *mut *mut c_char {
     core::ptr::null_mut()
+}
+
+/// FerrumOS-native environment enumeration (not a Linux-PAM symbol).
+///
+/// Returns a NULL-terminated array of `NAME=value` pointers into the PAM
+/// handle.  The array and strings are owned by the handle: the caller must
+/// not free or modify them, and they remain valid until `pam_end` or the next
+/// `pam_putenv` mutation.  This gives the native display manager the complete
+/// PAM session environment without pretending to implement Linux-PAM's
+/// malloc/free ownership contract.
+#[no_mangle]
+pub unsafe extern "C" fn pam_ferrum_getenvlist(pamh: *mut c_void) -> *mut *mut c_char {
+    let Some(h) = handle(pamh) else {
+        return core::ptr::null_mut();
+    };
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < h.nenv && k < MAX_ENV {
+        if h.env[i].used {
+            h.env_ptrs[k] = h.env[i].buf.as_mut_ptr() as *mut c_char;
+            k += 1;
+        }
+        i += 1;
+    }
+    h.env_ptrs[k] = core::ptr::null_mut();
+    h.env_ptrs.as_mut_ptr()
 }
 
 #[no_mangle]

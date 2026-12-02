@@ -99,6 +99,24 @@ fn usage() -> ! {
 
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    if let Some(v) = env_lookup(b"FERRUM_PAM_ENV") {
+        println!(
+            "FERRUM-SESSION-PAM-ENV FERRUM_PAM_ENV={}",
+            core::str::from_utf8(v).unwrap_or("?")
+        );
+    }
+    if let Some(v) = env_lookup(b"PAM_KEYINIT") {
+        println!(
+            "FERRUM-SESSION-PAM-ENV PAM_KEYINIT={}",
+            core::str::from_utf8(v).unwrap_or("?")
+        );
+    }
+    if let Some(v) = env_lookup(b"PAM_GNOME_KEYRING") {
+        println!(
+            "FERRUM-SESSION-PAM-ENV PAM_GNOME_KEYRING={}",
+            core::str::from_utf8(v).unwrap_or("?")
+        );
+    }
     let mut session: &[u8] = &b"desktop"[..];
     let mut socket = [0u8; MAX_PATH];
     let mut socket_len = 0usize;

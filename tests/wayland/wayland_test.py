@@ -268,10 +268,16 @@ class QMP:
 
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
-                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d"):
+                 disk_if: str = "ide", guestfwd=None, gpu: str = "2d",
+                 uefi: bool = False):
         self.dir = tempfile.mkdtemp(
             prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
+        # Optional OVMF boot of a hybrid image.  The image must contain a
+        # FAT32 ESP; build/ferrum-uefi.img does.  BIOS remains the default so
+        # every existing gate keeps its exact firmware path.
+        self.uefi = uefi
+        self.ovmf_vars = os.path.join(self.dir, "OVMF_VARS.4m.fd")
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
         # DMA path: the polled AHCI driver is far slower for package-install
         # writes under TCG.  The image still boots through BIOS INT13 and
@@ -326,6 +332,16 @@ class Session:
                     "-device", "virtio-blk-pci,drive=vd0"]
         else:
             cmd += ["-drive", f"file={self.image},format=raw,if=ide"]
+        if self.uefi:
+            code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+            vars_src = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+            if not (os.path.exists(code) and os.path.exists(vars_src)):
+                raise Fail("OVMF firmware is missing")
+            shutil.copyfile(vars_src, self.ovmf_vars)
+            cmd += [
+                "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,format=raw,file={self.ovmf_vars}",
+            ]
         gpu = self.gpu
         if gpu in ("auto", "gl"):
             sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))

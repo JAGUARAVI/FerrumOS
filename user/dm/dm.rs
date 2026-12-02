@@ -97,6 +97,14 @@ struct Auth {
     home: String,
     shell: String,
     env: Vec<String>,
+    /// Set when pam_systemd registered the session in the worker.  dm then
+    /// uses that real logind id instead of creating a second one.
+    session_id: Option<String>,
+    /// Session-worker pid and its request pipe.  The worker stays alive until
+    /// dm releases it, so pam_systemd's session leader does not vanish at the
+    /// end of authentication.
+    worker_pid: u32,
+    worker_in: i32,
 }
 
 /// The subset of a freedesktop session descriptor that the display manager
@@ -496,16 +504,24 @@ fn hex_encode(src: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Spawn the short-lived PAM worker.  The worker has a fresh address space,
 /// so its 31 MiB Argon2 work area is not competing with dm's D-Bus heap and
 /// module mappings.  The worker protocol is bounded and line-oriented.
-fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
+fn auth_worker(user: &[u8], password: &[u8], service: &[u8]) -> Option<Auth> {
     let mut inp = [0i32; 2];
     let mut outp = [0i32; 2];
     if pipe(&mut inp) != 0 || pipe(&mut outp) != 0 {
         dm_log!("DM-AUTH-FAIL worker=pipe");
         return None;
     }
+    let fd_text = alloc::format!("{}", inp[1]);
+    let argv: [&[u8]; 5] = [
+        b"dm-auth".as_ref(),
+        b"--service".as_ref(),
+        service,
+        b"--close-fd".as_ref(),
+        fd_text.as_bytes(),
+    ];
     let pid = spawn_ex(
         DM_AUTH,
-        &[b"dm-auth".as_ref()],
+        &argv,
         &[],
         inp[0] as isize,
         outp[1] as isize,
@@ -542,9 +558,9 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
     req[n] = b'\n';
     n += 1;
     let _ = write_all(inp[1] as usize, &req[..n]);
-    let _ = close(inp[1] as usize);
+    // Keep inp[1] open: the worker holds the PAM session until RELEASE.
 
-    let mut out = [0u8; 8192];
+    let mut out = [0u8; 32768];
     let mut on = 0usize;
     loop {
         if on >= out.len() {
@@ -555,9 +571,11 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
             break;
         }
         on += r as usize;
+        if out[..on].windows(4).any(|w| w == b"END\n") {
+            break;
+        }
     }
     let _ = close(outp[0] as usize);
-    let _ = wait(pid as u32);
 
     let mut pos = 0usize;
     let mut auth = Auth {
@@ -567,6 +585,9 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
         home: String::new(),
         shell: String::new(),
         env: Vec::new(),
+        session_id: None,
+        worker_pid: pid as u32,
+        worker_in: inp[1],
     };
     let mut ok = false;
     while pos < on {
@@ -589,6 +610,8 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
         }
         if let Some(rest) = line.strip_prefix(b"FAIL ") {
             dm_log!("DM-AUTH-FAIL worker={}", String::from_utf8_lossy(rest));
+            let _ = close(inp[1] as usize);
+            let _ = wait(pid as u32);
             return None;
         }
         if let Some(v) = line.strip_prefix(b"UID ") {
@@ -600,14 +623,33 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
         } else if let Some(v) = line.strip_prefix(b"SHELL ") {
             auth.shell = String::from_utf8_lossy(v).to_string();
         } else if let Some(v) = line.strip_prefix(b"ENV ") {
-            auth.env.push(String::from_utf8_lossy(v).to_string());
+            let s = String::from_utf8_lossy(v).to_string();
+            if let Some(id) = s.strip_prefix("XDG_SESSION_ID=") {
+                if !id.is_empty() {
+                    auth.session_id = Some(id.to_string());
+                }
+            }
+            auth.env.push(s);
         }
     }
     if !ok {
         dm_log!("DM-AUTH-FAIL worker=protocol");
+        let _ = close(inp[1] as usize);
+        let _ = wait(pid as u32);
         return None;
     }
     auth.user = String::from_utf8_lossy(user).to_string();
+    // pam_systemd (when present in the service stack) already created the
+    // real logind session.  Log the same marker dm's own CreateSession path
+    // emitted so logind/QMP gates keep a stable observable.
+    if let Some(id) = auth.session_id.as_deref() {
+        dm_log!(
+            "DM-LOGIND-SESSION id={} uid={} pid={}",
+            id,
+            Dec(auth.uid as i64),
+            Dec(auth.worker_pid as i64)
+        );
+    }
     dm_log!(
         "DM-AUTH-OK user={} uid={} gid={} env={}",
         auth.user,
@@ -616,6 +658,20 @@ fn auth_worker(user: &[u8], password: &[u8]) -> Option<Auth> {
         Dec(auth.env.len() as i64)
     );
     Some(auth)
+}
+
+/// Close the PAM session worker's handle and reap it.  The worker closes the
+/// PAM session (pam_systemd releases logind), deletes credentials and exits.
+fn release_auth(auth: &Auth) {
+    if auth.worker_pid == 0 {
+        return;
+    }
+    if auth.worker_in >= 0 {
+        let _ = write_all(auth.worker_in as usize, b"RELEASE\n");
+        let _ = close(auth.worker_in as usize);
+    }
+    let code = wait(auth.worker_pid);
+    dm_log!("DM-AUTH-RELEASE pid={} code={}", Dec(auth.worker_pid as i64), Dec(code as i64));
 }
 
 // ---------------------------------------------------------------------------
@@ -868,7 +924,8 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
             String::from_utf8_lossy(&user[..un]),
             String::from_utf8_lossy(session)
         );
-        let result = auth_worker(&user[..un], &pass[..pn]);
+        let service: &[u8] = if desc.x11 { b"ferrum-dm-x11" } else { PAM_SERVICE };
+        let result = auth_worker(&user[..un], &pass[..pn], service);
         // Wipe the password copy before doing anything else.
         for b in pass.iter_mut() {
             *b = 0;
@@ -1130,6 +1187,30 @@ fn env_set(env: &mut Vec<String>, key: &str, value: &str) {
     env.push(format!("{}{}", prefix, value));
 }
 
+fn env_value<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
+    let mut prefix = String::with_capacity(key.len() + 1);
+    prefix.push_str(key);
+    prefix.push('=');
+    env.iter()
+        .find(|s| s.starts_with(&prefix))
+        .map(|s| &s[prefix.len()..])
+}
+
+fn parse_umask(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let mut v = 0u32;
+    for b in s.bytes() {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        v = v * 8 + (b - b'0') as u32;
+    }
+    if v > 0o777 { None } else { Some(v) }
+}
+
 fn build_session_env(
     auth: &Auth,
     session_id: &str,
@@ -1164,9 +1245,11 @@ fn build_session_env(
 
 fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
     let session = desc.id.as_str();
+    let pam_session = auth.session_id.clone();
     ensure_dir(SESSION_DIR, auth.uid, auth.gid);
     if dm.comp == 0 || dm.socket_len == 0 {
         dm_log!("DM-SESSION-FAIL no-compositor");
+        release_auth(auth);
         return;
     }
     let mut socket_buf = [0u8; 108];
@@ -1176,6 +1259,7 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
     let mut go = [0i32; 2];
     if pipe(&mut go) != 0 {
         dm_log!("DM-SESSION-FAIL pipe");
+        release_auth(auth);
         return;
     }
     let pid = fork();
@@ -1183,11 +1267,13 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
         dm_log!("DM-SESSION-FAIL fork err={}", Dec(pid as i64));
         let _ = close(go[0] as usize);
         let _ = close(go[1] as usize);
+        release_auth(auth);
         return;
     }
     if pid == 0 {
         // Child: wait until the parent has registered the leader with logind
         // and told us the real session id over the same pipe.
+        let _ = close(auth.worker_in as usize);
         let _ = close(go[1] as usize);
         let mut sidbuf = [0u8; 64];
         let mut sn = 0usize;
@@ -1224,7 +1310,10 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
         };
         let mut groups = [0u32; 16];
         let ng = authflow::group_gids(account.name(), account.gid, &mut groups);
-        let rc = authflow::switch_to_login(&account, &groups[..ng]);
+        let umask = env_value(&auth.env, "PAM_UMASK")
+            .and_then(parse_umask)
+            .unwrap_or(0o022);
+        let rc = authflow::switch_to_login_umask(&account, &groups[..ng], umask);
         if rc != 0 {
             dm_log!("DM-SESSION-FAIL cred={}", Dec(rc as i64));
             exit(1);
@@ -1240,6 +1329,16 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
             "/tmp/ferrum-dm-session",
             core::str::from_utf8(socket).unwrap_or("?")
         );
+        for key in [
+            &b"FERRUM_PAM_ENV="[..],
+            &b"PAM_KEYINIT="[..],
+            &b"PAM_GNOME_KEYRING="[..],
+            &b"XDG_RUNTIME_DIR="[..],
+        ] {
+            if let Some(v) = env.iter().find(|s| s.as_bytes().starts_with(key)) {
+                dm_log!("DM-SESSION-PAM-ENV {}", v);
+            }
+        }
         let mut envs: Vec<ExecString> = Vec::new();
         for s in &env {
             envs.push(ExecString { ptr: s.as_ptr() as usize, len: s.len() });
@@ -1257,10 +1356,15 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
         dm_log!("DM-SESSION-EXEC-FAIL err={}", Dec(rc as i64));
         exit(1);
     }
-    // Parent: register the blocked leader, then release it.
+    // Parent: use pam_systemd's real session when the worker registered one;
+    // otherwise fall back to dm's own CreateSession.  The blocked leader is
+    // registered and then released either way.
     let _ = close(go[0] as usize);
-    let session_id = logind_create(dm, pid as u32, auth, desc)
-        .unwrap_or_else(|| "0".to_string());
+    let session_id = match pam_session.clone() {
+        Some(id) => id,
+        None => logind_create(dm, pid as u32, auth, desc)
+            .unwrap_or_else(|| "0".to_string()),
+    };
     let mut sid = [0u8; 64];
     let sn = session_id.len().min(sid.len() - 2);
     sid[..sn].copy_from_slice(&session_id.as_bytes()[..sn]);
@@ -1286,9 +1390,12 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
             Dec(code as i64)
         );
     }
-    if session_id != "0" {
+    if pam_session.is_none() && session_id != "0" {
         logind_release(dm, &session_id);
     }
+    // pam_systemd owns the logind session when it registered one; the worker
+    // closes it (and its kernel-independent PAM state) after RELEASE.
+    release_auth(auth);
 }
 
 // ---------------------------------------------------------------------------

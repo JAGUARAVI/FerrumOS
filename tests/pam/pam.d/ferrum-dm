@@ -1,14 +1,20 @@
 # ferrum-dm: the graphical display manager's PAM service.
 #
-# dm's short-lived dm-auth worker runs this stack; the parent dm creates the
-# actual kernel/logind session for the session leader after authentication
-# (see user/dm/dm.rs).  pam_systemd is therefore deliberately absent here.
+# dm's short-lived dm-auth worker runs this stack.  pam_systemd creates the
+# real logind session in the worker (kernel=0; dm creates the session leader's
+# kernel session itself) and the worker stays alive until dm releases it at
+# logout, so the logind session outlives authentication.  dm builds the
+# session environment from the complete PAM environment and applies
+# pam_umask's PAM_UMASK to the session credentials.
 auth     required   pam_unix.so
 account  required   pam_unix.so
 account  required   pam_nologin.so
 password requisite  pam_pwquality.so minlen=8 difok=1
 password required   pam_unix.so
 session  required   pam_loginuid.so
+session  required   pam_systemd.so kernel=0 type=wayland
 session  required   pam_umask.so
 session  required   pam_limits.so
 session  required   pam_env.so
+session  optional   pam_keyinit.so force revoke
+session  optional   pam_gnome_keyring.so auto_start
