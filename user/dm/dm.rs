@@ -118,6 +118,11 @@ struct SessionDesc {
     exec: String,
     try_exec: String,
     desktop_names: String,
+    /// `X-Ferrum-Usr-Links`: `link:target;...` pairs for a packaged
+    /// Linux-ABI desktop whose binaries compile absolute `/usr` paths while
+    /// its payload lives under `/disk`.  dm publishes them as root before it
+    /// switches to the account uid; a user session cannot create them.
+    usr_links: String,
     x11: bool,
 }
 
@@ -341,6 +346,7 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
     let mut exec: &[u8] = b"";
     let mut try_exec: &[u8] = b"";
     let mut desktop_names: &[u8] = b"";
+    let mut usr_links: &[u8] = b"";
     let mut ty: &[u8] = b"Application";
     let mut hidden = false;
     let mut no_display = false;
@@ -367,6 +373,7 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
             b"Exec" => exec = value,
             b"TryExec" => try_exec = value,
             b"DesktopNames" => desktop_names = value,
+            b"X-Ferrum-Usr-Links" => usr_links = value,
             b"Type" => ty = value,
             b"Hidden" => hidden = value.eq_ignore_ascii_case(b"true"),
             b"NoDisplay" => no_display = value.eq_ignore_ascii_case(b"true"),
@@ -386,6 +393,7 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
         exec: String::from_utf8_lossy(exec).to_string(),
         try_exec: String::from_utf8_lossy(try_exec).to_string(),
         desktop_names: String::from_utf8_lossy(desktop_names).to_string(),
+        usr_links: String::from_utf8_lossy(usr_links).to_string(),
         x11,
     })
 }
@@ -475,6 +483,7 @@ fn scan_sessions() -> Vec<SessionDesc> {
             exec: "/disk/bin/ferrum-desktop".to_string(),
             try_exec: String::new(),
             desktop_names: "Ferrum".to_string(),
+            usr_links: String::new(),
             x11: false,
         });
         dm_log!("DM-SESSION-FALLBACK id=desktop");
@@ -1246,8 +1255,91 @@ fn build_session_env(
     env
 }
 
+/// Publish the packaged session's declared `/usr` compatibility links.
+///
+/// A third-party desktop installed under `/disk/usr` often has absolute
+/// `/usr` paths compiled into its binaries.  A user session cannot create
+/// links under `/usr` (the in-memory root is root-owned), so dm performs this
+/// one installation-time step while it still has the root credential and
+/// before `run_session` forks and switches to the account.  The values come
+/// from the root-owned session descriptor installed by the package; both
+/// sides are constrained to `/usr/` and `/disk/` so a descriptor cannot
+/// redirect a system path at an arbitrary writable location.
+fn publish_usr_links(desc: &SessionDesc) {
+    if desc.usr_links.is_empty() {
+        return;
+    }
+    let mut created = 0i64;
+    let mut present = 0i64;
+    let mut failed = 0i64;
+    for pair in desc.usr_links.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((link, target)) = pair.split_once(':') else {
+            failed += 1;
+            dm_log!("DM-USR-LINK id={} bad-pair={}", desc.id, pair);
+            continue;
+        };
+        let link = link.trim();
+        let target = target.trim();
+        if !link.starts_with("/usr/")
+            || !target.starts_with("/disk/")
+            || link.contains("..")
+            || target.contains("..")
+        {
+            failed += 1;
+            dm_log!(
+                "DM-USR-LINK id={} rejected link={} target={}",
+                desc.id,
+                link,
+                target
+            );
+            continue;
+        }
+        if stat(link.as_bytes()) >= 0 {
+            present += 1;
+            continue;
+        }
+        // `stat` follows links, so a deliberately dangling compatibility
+        // link (for example /usr/libexec when the package has no libexec
+        // directory) would look absent on the next login.  `readlink`
+        // distinguishes the already-present link from a missing path.
+        let mut lbuf = [0u8; 256];
+        if readlink(link.as_bytes(), &mut lbuf) >= 0 {
+            present += 1;
+            continue;
+        }
+        let r = symlink(target.as_bytes(), link.as_bytes());
+        if r == 0 {
+            created += 1;
+            dm_log!("DM-USR-LINK id={} link={} target={}", desc.id, link, target);
+        } else {
+            failed += 1;
+            dm_log!(
+                "DM-USR-LINK id={} failed link={} target={} err={}",
+                desc.id,
+                link,
+                target,
+                Dec(r as i64)
+            );
+        }
+    }
+    dm_log!(
+        "DM-USR-LINKS id={} created={} present={} failed={}",
+        desc.id,
+        Dec(created),
+        Dec(present),
+        Dec(failed)
+    );
+}
+
 fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
     let session = desc.id.as_str();
+    // Root-only installation step: publish the session package's /usr
+    // compatibility links before the account credential switch below.
+    publish_usr_links(desc);
     let pam_session = auth.session_id.clone();
     ensure_dir(SESSION_DIR, auth.uid, auth.gid);
     if dm.comp == 0 || dm.socket_len == 0 {
