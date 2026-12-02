@@ -494,6 +494,10 @@ def stage_tree():
                        ("libpthread.so.0", "libpthread.so"),
                        ("libutil.so.1", "libutil.so")):
         copy(lib_sources[real], os.path.join(slib, link), 0o644)
+    # The CPython embedding gate links -lpython3.12; the guest has the
+    # versioned DSO in /disk/lib, so the sysroot carries the linker name.
+    copy(os.path.join(lib_dir, "libpython3.12.so.1.0"),
+         os.path.join(slib, "libpython3.12.so"), 0o644)
     for name in GLIBC_LIBS + COMMON_LIBS:
         if name in lib_sources:
             copy(lib_sources[name], os.path.join(slib, name), 0o644)
@@ -512,8 +516,14 @@ def stage_tree():
     copy(node_bin, os.path.join(noderoot, "bin", "node"), 0o755)
     copy(libnode, os.path.join(lib_dir, "libnode.so.109"), 0o644)
     stage_language_headers(STAGE, node_root)
-    # Ubuntu's libnode externalizes five builtin JS files; keep their
-    # copyright files with the other third-party licenses.
+    # Ubuntu's libnode externalizes five builtin JS files to the absolute
+    # /usr/share/nodejs path.  Carry them inside the installable Node tree so
+    # the package closure is self-contained; the guest copies them to that
+    # path (libnode has no NODE_PATH-style override for builtins).
+    for rel in NODE_BUILTINS:
+        copy(os.path.join(node_root, "usr", "share", "nodejs", rel),
+             os.path.join(noderoot, "share", "nodejs", rel), 0o644)
+    # Keep their copyright files with the other third-party licenses.
     for pkg, dst in (("node-cjs-module-lexer", "node-cjs-module-lexer.txt"),
                      ("node-undici", "node-undici.txt"),
                      ("node-acorn", "node-acorn.txt")):
@@ -636,10 +646,10 @@ def stage_tree():
         os.chmod(p, 0o755)
 
     src = os.path.join(STAGE, "tc", "src")
-    for name in ("hello.c", "cxx17.cpp", "llvm.c", "hello.py", "hello.js",
-                 "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
-                 "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
-                 "native_hello.c", "native_tls.c"):
+    for name in ("hello.c", "c11.c", "cxx17.cpp", "llvm.c", "hello.py",
+                 "hello.js", "hello.rs", "cprobe.c", "cxx_threads.cpp",
+                 "rust_std.rs", "pyprobe.py", "pyembed.c", "nodeprobe.js",
+                 "pyext.c", "nodeaddon.c", "native_hello.c", "native_tls.c"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
     outdir = os.path.join(STAGE, "tc", "out")

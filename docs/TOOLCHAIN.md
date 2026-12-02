@@ -25,7 +25,12 @@ host's libc, crt, dynamic loader or `std` is linked into the output.
 | pthreads / mutexes / futexes / condition variables | **implemented** | `THREADS OK` (4 threads, counter=4000) |
 | Rust `std` (`Vec`, `String`, `HashMap`, `thread`, `fs`, `println!`) | **implemented** | `STD OK`, `make test-sdk-rust-std` |
 | In-guest C compiler (TinyCC) | **implemented** | `make test-sdk-cc` on BIOS + UEFI |
-| In-guest C++/Rust compiler | **absent** | — |
+| In-guest GCC/G++ package closure | **implemented** | `make test-toolchain-guest` (fresh FFS2, guest `pkg`) |
+| In-guest Clang/LLVM/lld package closure | **implemented** | `make test-toolchain-guest` |
+| In-guest Rust 1.100 + std package closure | **implemented** | `make test-toolchain-guest` |
+| In-guest CPython 3.12 + headers package closure | **implemented** | `make test-toolchain-guest` (C extension + embedding) |
+| In-guest Node.js 18 + N-API headers package closure | **implemented** | `make test-toolchain-guest` (N-API addon) |
+| Native-ABI C/C++/Rust output built by in-guest drivers | **implemented** | `ferrum-cc`, `ferrum-c++`, `ferrum-rustc`; `make test-toolchain-guest` |
 | Dynamic linking / `dlopen` for the musl runtime | **absent** | — |
 
 The in-tree subset (`libferrumc.a` + `libferrumcxx.a`) remains the fast path
@@ -242,8 +247,9 @@ The build also assembles the guest sysroot a compiled program links against:
 three compile+run cases, a two-source link, and `-c` followed by an object
 link, on BIOS and UEFI.
 
-Limits: C only.  There is no in-guest C++ or Rust compiler, and no separate
-guest `as`/`ld` (tcc's own linker is used).
+Limits: TinyCC itself is C only.  The C++ and Rust paths in this document use
+the separately packaged GCC/Clang/rustc drivers; TinyCC has no in-guest
+C++/Rust front end and no separate guest `as`/`ld` (its own linker is used).
 
 ## Subset runtime (`libferrumc.a`, `libferrumcxx.a`)
 
@@ -305,14 +311,18 @@ sources and binaries for `int $0x80`, `ld-linux`, `libc.so` and `std` symbols.
 
 ## Known limits and non-claims
 
-* No in-guest C++ or Rust compiler (the in-guest compiler is C only).
+* The TinyCC/subset path is C only.  The full Linux-ABI package closure has
+  GCC `g++` and `rustc`; those are separate from the subset sysroot and are
+  covered by `make test-toolchain-guest`.
 * No dynamic linking or `dlopen` for the musl runtime.  The native ABI's
   separate `ld-ferrum`/`PT_INTERP` path is for the in-tree runtime, not for a
   musl-built DSO, and there is no `dlopen`.
 * No `std::process::Command`, async I/O, networking or locale/timezone data
   for Rust `std`; no libc++ conformance claim.
 * A POSIX function whose syscall is not in the translator returns `ENOSYS`.
-* No package-repository integration: the SDK writes a local sysroot only.
+* The SDK subset writes a local sysroot only; the separate `.fpkg` repository
+  is built by `tools/toolchain/make_pkg.py` and installed by the guest `pkg`
+  manager (see `make test-toolchain-guest`).
 * No physical-hardware validation: all guest evidence is QEMU TCG, BIOS and
   UEFI.
 * The Rust `std` build needs the cargo registry crates std depends on and the
@@ -523,39 +533,53 @@ loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 ### Packaging
 
 `tools/toolchain/make_pkg.py` builds the v1 `.fpkg` set as a self-contained
-local repository.  The v1 wire cap is **128 entries** per package; the byte
-caps are 192 MiB per entry and 2 GiB per payload.  File count, not bytes, is
-what the compiler trees exceed, so the builder splits by file count:
+local repository.  The v1 wire cap is **512 entries** per package; the byte caps are 256 MiB per
+entry and 2 GiB per payload.  File count, not bytes, is what the compiler
+trees exceed, so the builder splits by file count (400 files per package) and
+keeps the Rust driver/LLVM in a v1 package because Rust's private LLVM is
+208 MiB, below the 256 MiB entry cap.  `install-order.txt` and `SHA256SUMS`
+are written into `build/toolchain-repo/`.
+The payload never names a host path: the guest `pkg` installer extracts only
+the package bytes, and the packages above are enough to install GCC C/C++17,
+Clang C/C++17, LLVM tools, Rust std, CPython with headers and Node with N-API
+headers on an empty FFS2.
 
 | Package group | Content |
 |---|---|
-| `ferrum-toolchain-base-01` | glibc/libstdc++ runtime libraries, `/lib64` loader, `dash`, GNU binutils, wrappers |
+| `ferrum-toolchain-base-01` | glibc/libstdc++ runtime libraries, `/lib64` loader, `dash`, GNU binutils, wrappers and probe sources |
 | `ferrum-toolchain-sysroot-NN` | `/tc/sysroot`: C/C++ headers, crt objects and linker-visible libraries |
 | `ferrum-toolchain-gcc-NN` | GCC 13.3.0 driver, PIE `cc1`/`cc1plus`, libgcc, internal headers |
 | `ferrum-toolchain-clang-NN` | Clang/Clang++/lld/LLVM tools |
 | `ferrum-toolchain-clangrt-NN` | Clang builtin headers and compiler-rt builtins |
 | `ferrum-toolchain-llvm-NN` | `libLLVM` and `libclang-cpp` in `/lib` |
-| `ferrum-toolchain-meta-01` | manifest, licenses, check script |
+| `ferrum-toolchain-rust-NN` | rustc 1.100.0, `librustc_driver`, Rust's LLVM and the `x86_64-unknown-linux-gnu` std sysroot |
+| `ferrum-toolchain-python-NN` | CPython 3.12 interpreter, standard library and C API headers |
+| `ferrum-toolchain-node-NN` | Node.js 18 binary, N-API headers and the five externalized builtin scripts |
+| `ferrum-toolchain-native-NN` | native-ABI musl/libc++ headers and archives, Rust native target sysroot and the `ferrum-cc`/`ferrum-c++`/`ferrum-rustc` drivers |
+| `ferrum-toolchain-meta-01` | manifest, licenses and check script |
 
 Every compiler group declares `ferrum-toolchain-base-01` as a dependency.
-`install-order.txt` and `SHA256SUMS` are written into
-`build/toolchain-repo/`.  The payload never names a host path: the guest
-`pkg` installer extracts only the package bytes, and the packages above are
-enough to compile and run GCC C/C++17 and Clang C/C++17 on an empty FFS2.
+The payload never names a host path: the guest `pkg` installer extracts only
+the package bytes, and the packages above are enough to install and use GCC
+C/C++17, Clang C/C++17 with LLVM/lld, Rust `std`, CPython with its C API
+headers and Node.js with its N-API headers on an empty FFS2 image.
 
-`make test-toolchain-pkg` builds a fresh 2 GiB FFS2 volume and a read-only
-FFS2 package repository volume, injects the freshly built native `pkg` into
-the empty image, installs every package through the guest manager, and
-compiles and runs the four programs from `/disk/tc` installed by the
-packages.  Package payload staging uses a 4 MiB `.bss` buffer because each
-FFS2 write is a COW metadata transaction; the first 256 KiB version spent
-45 minutes on the 124 MiB base package, the 4 MiB version takes 89 seconds.  The main `make test-toolchain` gate continues to use the
-host-staged volume and covers UEFI.
+`make test-toolchain-pkg` builds a fresh FFS2 volume and a read-only FFS2
+package repository volume, injects the freshly built native `pkg` into the
+empty image, installs every package through the guest manager, and compiles
+and runs the four C/C++ programs from `/disk/tc` installed by the packages.
+Package payload staging uses a 4 MiB `.bss` buffer because each FFS2 write
+is a COW metadata transaction; the first 256 KiB version spent 45 minutes on
+the 124 MiB base package, the 4 MiB version takes 89 seconds.
 
-The Rust driver/LLVM, the Rust std sysroot, Python and Node are **not** in
-the v1 package set.  They remain base-image content (`/disk/tc/rust`,
-`/disk/tc/python`, `/disk/tc/node`); packaging them would exceed the entry
-count or add layers that the compiler test does not install.
+`make test-toolchain-guest` installs the **full closure** (the C/C++ sets,
+Rust with std, CPython, Node and the native-ABI runtime) into a fresh 4 GiB
+FFS2 image, then compiles and runs the C11/C++17/Rust/Python/Node/native
+programs described below.  UEFI boots the same installed volume and
+reinstalls the meta package through `pkg`, so both the installer and the
+installed runtimes are exercised on both firmware paths.  The main
+`make test-toolchain` gate continues to use the host-staged volume and covers
+BIOS + UEFI with a shorter command list.
 
 ### TCG validation (2026-12-02)
 
@@ -680,6 +704,7 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-full` | all of the above |
 | `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/Rust/pthread/TLS builds and runs |
 | `make test-toolchain-pkg` | BIOS: install the self-contained `.fpkg` repository into an **empty** FFS2 through the guest `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the installed `/disk/tc` paths |
+| `make test-toolchain-guest` | **BIOS + UEFI**: install the full `.fpkg` closure (GCC/G++, Clang/LLVM/lld, Rust std, CPython, Node, native SDK) into a fresh FFS2, then compile and run C11, C++17/STL/exceptions/threads, Rust std, a CPython C extension and embedding binary, a Node N-API addon and native-ABI C/C++/Rust |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.
