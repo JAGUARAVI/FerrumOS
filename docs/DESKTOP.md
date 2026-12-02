@@ -1092,6 +1092,50 @@ accessibility, multi-output or Xwayland (`xwayland disable` is set); the
 GTK session client is a test shell, not a full desktop environment.  It is
 not Sway/i3/GNOME/KDE parity.
 
+Evidence: `make test-de` and `make test-dm-sway`.  The installable gate was
+run on 2026-12-02 as `python3 tests/desktop/dm_sway_test.py --keep`
+(BIOS/QMP, exit 0; log `build/dm-sway-install-final.log`, serial
+`build/dm-sway-serial.log`, evidence `build/dm-sway-evidence.json`).  It
+installed five packages in the guest (`ferrum-session`,
+`ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-gtk-session`,
+`ferrum-sway`), passed the host FFS2 check, rebooted, and recorded
+`DM-AUTH-OK user=ferrum uid=1000`, `DM-LOGIND-SESSION id=1 uid=1000`,
+`DM-SESSION-ENV id=sway ... desktop=Sway`, `SESSION-START id=sway ...
+abi=linux`, `SESSION-COMPOSITOR-READY .../run-6/wayland-1`,
+`DE-SESSION-MAP-OK 800x500`, `DE-SESSION-KEY keyval=99` (`c`),
+`LOGINCTL-SESSIONS count=1`, `DE-SESSION-KEY keyval=113` (`q`),
+`SESSION-DONE id=sway status=0`, `DM-SESSION-END ... code=0`, a second
+painted `GREETER-READY`, `LOGINCTL-SESSIONS count=0`,
+`GREETER-POWER action=poweroff`, `DM-POWER-CAN action=PowerOff
+result=yes`, `LOGIND-POWER action=poweroff uid=0` and a QEMU exit.  QMP at
+1280x800 checks the swaybg wallpaper at (52,84) rgb(119,213,234) in the
+outer gap, the GTK green/blue at (72,168)/(688,168) and white band, then
+the toggled red (80,168)/yellow (688,168).  Captures:
+`build/dm-sway-greeter-first.png` (sha256 `8d7eac13...`),
+`build/dm-sway-session.png` (`c3c5877e...`), `build/dm-sway-toggled.png`
+(`b2b64c94...`) and `build/dm-sway-greeter-return.png` (`666c4afa...`).
+Central package SHA-256 values: `ferrum-sway` 1,971,581 bytes /
+`a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca`;
+`ferrum-de-runtime-1` 20,973,934 /
+`17eb567e3f6919c14cd7ed079c82f87f8faec54ef3ca88bc165700f9cb4ac33c`;
+`ferrum-de-runtime-2` 16,543,254 /
+`279fd02dd85a3d2fc4ed140a0c79a73ff475766b186d54d5aec28b139fa13a31`;
+`ferrum-session` 1,300,957 /
+`39c08b32a1661aa2763ce773a254900767087c5af1b377918bd83576d06447f6`;
+`ferrum-gtk-session` 27,739 /
+`828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1`.
+The post-run 512 MiB disk image SHA-256 is
+`b0d8bc66b47ee975bfdd44894cd581fa5c5604819c3f4c75afea351456ac80c5`
+(`build/dm-sway-evidence.json`).  `make test-dm-sddm` also passed on the
+same tree (typed account, wrong-password rejection, Sway/GTK QMP
+red/yellow/white, `loginctl`, logout to greeter), and `make test-dm-x11`
+passed the rootless Xwayland probe (QMP 1280x800, X11 probe 320x240 at
+100,116, QMP key, logout).  The first `swaybg` attempt exposed a missing
+runtime file: gdk-pixbuf asks GIO for the content type, so the runtime
+closure now includes shared-mime-info's `share/mime/mime.cache`; without
+it a valid PNG was rejected with `Couldn't recognize the image file
+format`.
+
 ## Coverage and limits
 
 * The desktop and compositor gates use QEMU TCG with one vCPU. No
