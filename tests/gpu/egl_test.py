@@ -612,10 +612,28 @@ def run_gate(keep: bool) -> None:
         print(f"  compositor ready {ow}x{oh} on card0")
 
         s.serial.send("linux-dyn /disk/bin/egl-wl-client")
-        wl = s.serial.read_until_any([b"EGL-WL-PRESENT", b"EGL-WL-FAIL", PROMPT], 300)
+        # The client loads the Mesa software DSO over FFS2 under TCG; the
+        # probe allows 900 s for the same closure, so do not cut the client
+        # short at the old 300 s (a loaded host made a healthy client miss
+        # that window).
+        wl = s.serial.read_until_any([b"EGL-WL-PRESENT", b"EGL-WL-FAIL", PROMPT], 900)
         transcript.append(wl)
         if b"EGL-WL-PRESENT" not in wl:
             fail("EGL Wayland client did not present:\n" +
+                 ANSI.sub(b"", wl).decode("utf-8", "replace")[-3000:])
+        if b"EGL-WL-CRASH" in wl:
+            fail("EGL Wayland client crashed:\n" +
+                 ANSI.sub(b"", wl).decode("utf-8", "replace")[-3000:])
+        # With the guest exposing the virtio-gpu PCI node, an unforced
+        # surfaceless client first tries the virgl driver (no 3D features)
+        # and only then the software screen.  The client forces software, so
+        # its first screen must succeed; a libEGL warning here means the
+        # driver selection regressed and the slow fallback came back.
+        if b"libEGL warning" in wl:
+            fail("EGL Wayland client fell back through a failing driver:\n" +
+                 ANSI.sub(b"", wl).decode("utf-8", "replace")[-3000:])
+        if b"EGL-WL-STAGE post-initialize" not in wl:
+            fail("EGL Wayland client did not log a first-try EGL screen:\n" +
                  ANSI.sub(b"", wl).decode("utf-8", "replace")[-3000:])
         # The compositor's WAYLAND-MAP may arrive before or after the client
         # marker; drain until both are present.

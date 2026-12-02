@@ -11,12 +11,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -138,10 +140,37 @@ static GLuint compile(GLenum type, const char *src) {
 }
 
 /* Unbuffered stage marker: on a stalled guest the last marker is the exact
- * EGL call that blocked, which the serial gate reports. */
+ * EGL call that blocked, which the serial gate reports.  The monotonic
+ * millisecond stamp makes a slow screen/driver probe distinguishable from a
+ * deadlock. */
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static void stage(const char *what) {
-    printf("EGL-WL-STAGE %s\n", what);
+    printf("EGL-WL-STAGE %s at=%lldms\n", what, now_ms());
     fflush(stdout);
+}
+
+static void crash_handler(int sig) {
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "EGL-WL-CRASH signal=%d\n", sig);
+    if (n > 0)
+        (void)write(2, buf, (size_t)n);
+    _exit(3);
+}
+
+static void install_crash_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
 }
 
 static void render_egl(unsigned char *rgba) {
@@ -152,8 +181,10 @@ static void render_egl(unsigned char *rgba) {
     EGLDisplay dpy = getpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLint maj = 0, min = 0;
     stage("display");
+    stage("pre-initialize");
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min))
         die("eglInitialize");
+    stage("post-initialize");
     printf("EGL-WL-EGL version=%d.%d vendor=%s apis=%s\n", maj, min,
            eglQueryString(dpy, EGL_VENDOR), eglQueryString(dpy, EGL_CLIENT_APIS));
     stage("initialize");
@@ -221,6 +252,7 @@ static void render_egl(unsigned char *rgba) {
     eglDestroyContext(dpy, ctx);
     eglDestroySurface(dpy, surf);
     eglTerminate(dpy);
+    stage("terminate");
 }
 
 static void draw_shm(struct client *c) {
@@ -256,7 +288,17 @@ static const struct wl_buffer_listener buffer_listener = {.release = buffer_rele
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    install_crash_handlers();
     setenv("GALLIUM_DRIVER", "softpipe", 1);
+    // This gate is a software EGL/GLES stack.  The guest now exposes enough
+    // PCI/sysfs information for Mesa's surfaceless probe to resolve the
+    // virtio-gpu render node to the virgl driver, which cannot create a
+    // screen on a 2D device (VIRTGPU_PARAM_3D_FEATURES=0); a naive client
+    // therefore walks a failed virgl attempt and only then reaches the
+    // software screen.  Force the software probe up front: Mesa opens the
+    // primary node, maps virtio-gpu to kms_swrast and creates the softpipe
+    // screen on the first try (no failed virgl screen, one driver load).
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     setenv("XDG_RUNTIME_DIR", "/run", 1);
     setenv("WAYLAND_DISPLAY", "wayland-0", 1);
     if (access("/disk/share/glvnd/egl_vendor.d/50_mesa.json", R_OK) == 0)

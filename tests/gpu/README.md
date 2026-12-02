@@ -29,10 +29,22 @@ KMS and Wayland `wl_shm` pixel checks.
   symbol-complete, versioned stub from libgallium's undefined `LLVM_20.1`
   symbols.  The gate forces `GALLIUM_DRIVER=softpipe` and asserts
   `renderer=softpipe`; llvmpipe/JIT would not work with the stub.
+* The Wayland client also sets `LIBGL_ALWAYS_SOFTWARE=1`.  The guest now
+  exposes complete PCI/sysfs data, so Mesa's surfaceless probe resolves
+  `renderD128` to the virgl driver; on the 2D virtio-gpu model
+  (`VIRTGPU_PARAM_3D_FEATURES=0`) that screen fails and only the
+  `kms_swrast` fallback renders.  Forcing the software probe makes the first
+  screen the `kms_swrast`/softpipe screen (one driver load, no failed
+  attempt); the gate rejects a client transcript containing `libEGL warning`
+  so this selection cannot silently regress.
 
 ## What passes
 
 * EGL 1.5 surfaceless, GLES2 context, real shader compile/link/draw.
+* The Wayland client's first surfaceless EGL screen succeeds (no failed
+  driver probe), with `EGL-WL-STAGE` markers for display, initialize,
+  config, pbuffer, context, make-current, link, draw, read-pixels and
+  terminate.
 * Five exact offscreen pixels: blue/white/red/green quadrants and magenta
   centre.
 * Same five pixels in a QMP screendump after KMS dumb-buffer presentation.
