@@ -1467,9 +1467,13 @@ fn ffs2_op_name(op: u8) -> &'static str {
                     .saturating_sub((ffs2_core::checksum::CHECKSUM_BLOCKS - 1) as u64);
                 let mut start_key = [0u8; 32];
                 let mut end_key = [0u8; 32];
+                // Checksum keys carry a non-zero count/bitmap; `cmp_keys`
+                // falls back to raw byte comparison for invalid keys, which
+                // would silently break range pruning.  A single-bit bound is
+                // a valid lower/upper key at the same physical block.
                 let start_len =
-                    make_checksum_key(first, 0, 0, &mut start_key).map_err(map_error)?;
-                let end_len = make_checksum_key(end, 0, 0, &mut end_key).map_err(map_error)?;
+                    make_checksum_key(first, 1, 1, &mut start_key).map_err(map_error)?;
+                let end_len = make_checksum_key(end, 1, 1, &mut end_key).map_err(map_error)?;
                 btree::iterate_range(
                     &mut self.dev,
                     TREE_CHECKSUM,
