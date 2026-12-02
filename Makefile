@@ -174,7 +174,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
-        test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm
+        test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm test-abi-matrix
 
 # ---- primary targets -----------------------------------------------------
 
@@ -773,6 +773,14 @@ test-swap: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools hostfs
 test-procsys: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
 	@echo "== /proc and /sys live-invariant gate (BIOS + UEFI, Linux ABI)"
 	@set -eu; python3 tests/linux/procsys_gate.py
+
+# Linux ABI matrix: regenerate/check the dispatch table and run the probe that
+# gives every live row a semantic exercise.  Asserts the exact
+# 386/368/18 counts, zero unprobed live arms, and the 18 ENOSYS rows on both
+# firmware modes.
+test-abi-matrix: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) ffs2-tools hostfs
+	@echo "== Linux ABI matrix: 386 table / 368 live / 18 ENOSYS (BIOS + UEFI)"
+	@set -eu; python3 tests/linux/abi_matrix_test.py
 
 # Bounded perf_event_open: software counters, groups, inherit, formats,
 # enable/disable/reset, exact errors and the no-PMU ENOENT answer on TCG.
@@ -2144,6 +2152,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-abi-matrix  exact 386/368/18 dispatch counts + full probe coverage"
 	@echo "  make test-linux-xproc-scm  parent->child SCM_RIGHTS socket fd (BIOS)"
 	@echo "  make test-kexec    real FerrumOS kexec handover + dcookie/sysfs gate"
 	@echo "  make test-modules  load/exercise/unload a real ET_REL /dev module (BIOS)"

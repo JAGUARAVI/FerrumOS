@@ -619,6 +619,14 @@ pub struct Task {
     /// its mask on return but still needs the signal that woke it delivered.
     /// Per thread for the same reason as `sig_blocked`.
     pub sig_force: u64,
+    /// Linux alternate signal stack (`sigaltstack(2)`), per thread.  Linux
+    /// stores only the base, size and flags; whether the thread is currently
+    /// executing on it is derived from the live user stack pointer
+    /// (`on_sig_stack`), so there is no separate active bit to go stale.
+    pub altstack_sp: u64,
+    pub altstack_size: u64,
+    pub altstack_flags: u32,
+    pub _pad_alt: u32,
     pub name: [u8; 32],
     pub next: *mut Task,
     /// Shared, refcounted descriptor table; null until the first fd operation.
@@ -743,6 +751,10 @@ impl Task {
             sig_state: 0,
             sig_blocked: 0,
             sig_force: 0,
+            altstack_sp: 0,
+            altstack_size: 0,
+            altstack_flags: 0,
+            _pad_alt: 0,
             name: [0; 32],
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
@@ -2119,6 +2131,9 @@ unsafe fn init_task(
     (*t).sig_state = 0;
     (*t).sig_blocked = 0;
     (*t).sig_force = 0;
+    (*t).altstack_sp = 0;
+    (*t).altstack_size = 0;
+    (*t).altstack_flags = 0;
     // A recycled slot must not inherit the previous owner's command line.
     set_exec_args(slot as u32, &[], &[]);
     // Task slots are recycled, so every per-task field must be reset here: a
@@ -2859,6 +2874,12 @@ pub unsafe fn create_native_fork(
         (*t).sig_state = sig_state;
         (*t).sig_blocked = (*src).sig_blocked;
         (*t).sig_force = 0;
+        // Linux copies the alternate signal-stack settings on fork/clone; the
+        // child is never already executing on them (its SP is the caller's
+        // frame, not the handler frame).
+        (*t).altstack_sp = (*src).altstack_sp;
+        (*t).altstack_size = (*src).altstack_size;
+        (*t).altstack_flags = (*src).altstack_flags;
         // The caller's TLS/FPU/register image, not the leader's.
         (*t).fs_base = (*src).fs_base;
         (*t).gs_base = (*src).gs_base;
@@ -2994,6 +3015,11 @@ pub unsafe fn create_native_thread(
         // snapshot this ABI already keeps per native thread.
         (*t).sig_blocked = (*src).sig_blocked;
         (*t).sig_force = 0;
+        // A cloned thread starts with the creating thread's alternate stack
+        // configuration, per Linux's copy_process().
+        (*t).altstack_sp = (*src).altstack_sp;
+        (*t).altstack_size = (*src).altstack_size;
+        (*t).altstack_flags = (*src).altstack_flags;
         // A new thread starts with the caller-supplied TLS base and a fresh
         // x87/SSE context; it shares the process address space and fd table.
         (*t).fs_base = tls_base;
