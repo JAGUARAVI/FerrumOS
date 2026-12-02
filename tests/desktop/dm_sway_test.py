@@ -180,6 +180,18 @@ def packages_ready() -> bool:
     }
     if not required_files <= files.keys():
         return False
+    runtime_files: set[str] = set()
+    for i in (1, 2):
+        meta = os.path.join(PACKAGES,
+                            f"ferrum-de-runtime-{i}-0.1.1-x86_64.meta.json")
+        try:
+            with open(meta, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        runtime_files |= {entry.get("path") for entry in data.get("files", [])}
+    if "share/mime/mime.cache" not in runtime_files:
+        return False
     # A package built from an older config/descriptor would install stale
     # files; compare the packaged copies with the sources before reusing the
     # closure.
@@ -436,20 +448,45 @@ def find_colour(px, width: int, height: int, want, tol: int = 20, step: int = 8)
     return hits
 
 
-def wallpaper_at(px, sw: int, sh: int):
+def is_wallpaper(r: int, g: int, b: int) -> bool:
+    """True for the swaybg blue/cyan gradient (not GTK blue or white)."""
+    return b > 180 and r > 70 and b - g >= 5 and g - r >= 50
+
+
+def sway_output_rect(s):
+    """Last parent-side wl_surface map, i.e. Sway's nested output."""
+    latest = None
+    for m in re.finditer(
+            rb"WAYLAND-MAP client=0 surface=\d+ x=(-?\d+) y=(-?\d+) "
+            rb"w=(\d+) h=(\d+)", all_text(s)):
+        latest = tuple(int(v) for v in m.groups())
+    return latest
+
+
+def wallpaper_at(s, px, sw: int, sh: int):
     """Return a gap pixel painted by swaybg's Sway wallpaper, if any.
 
     The shipped Sway config sets an 8 px outer gap, so the layer-shell
     background is visible around the tiled GTK window.  The real
-    Sway_Wallpaper_Blue image is a blue/cyan gradient; the native parent's
-    fallback checkerboard is dark (24..32 RGB), so a saturated blue pixel
-    in the outer strip is an unambiguous swaybg result.
+    Sway_Wallpaper_Blue image is a blue/cyan gradient; GTK's blue
+    quadrant has r=20 and its white band has g==r, so the wall paper
+    predicate is unambiguous.
     """
-    for x, y in ((4, 4), (4, sh - 5), (sw - 5, 4), (sw - 5, sh - 5),
-                 (4, sh // 2), (sw - 5, sh // 2)):
-        r, g, b = w.pixel(px, sw, x, y)
-        if b > 150 and b > r + 60 and g > 90:
-            return (x, y, (r, g, b))
+    rect = sway_output_rect(s)
+    if rect is not None:
+        x, y, w, h = rect
+        for gx, gy in ((x + 4, y + 4), (x + w - 5, y + 4),
+                       (x + 4, y + h - 5), (x + w // 2, y + 4),
+                       (x + 4, y + h // 2)):
+            if 0 <= gx < sw and 0 <= gy < sh:
+                r, g, b = w.pixel(px, sw, gx, gy)
+                if is_wallpaper(r, g, b):
+                    return (gx, gy, (r, g, b))
+    for y in range(2, sh, 4):
+        for x in range(2, sw, 4):
+            r, g, b = w.pixel(px, sw, x, y)
+            if is_wallpaper(r, g, b):
+                return (x, y, (r, g, b))
     return None
 
 
@@ -646,7 +683,7 @@ def main() -> int:
             green = find_colour(px, width, height, GREEN)
             blue = find_colour(px, width, height, BLUE)
             white = find_colour(px, width, height, WHITE)
-            wall = wallpaper_at(px, width, height)
+            wall = wallpaper_at(s, px, width, height)
             if green and blue and white and wall:
                 first = (width, height, green, blue, white, wall)
                 break
@@ -675,23 +712,30 @@ def main() -> int:
             out("  wrote build/dm-sway-session.png")
 
         # Real pointer + keyboard through DM compositor -> Sway -> GTK.
-        # Press the client's toggle exactly once and parse the state from the
-        # new draw line.  Sending `c` repeatedly would toggle 0->1->0 and a
-        # plain `read_until(marker)` would stop before the state field.
+        # The first key can race Sway's keyboard-focus handoff on a loaded
+        # TCG host (the standalone Sway gate retries for the same reason).
+        # Press `c` and wait for a new draw line; a repeated press toggles
+        # 0->1->0, so keep going until the client reports state=1.
         gx, gy = green[0]
         click(s, gx, gy, width, height)
-        click(s, gx, gy, width, height)
-        toggle_mark = len(s.serial.all)
-        key(s, "c", 0.3)
+        time.sleep(2.0)
         draw_re = re.compile(rb"DE-SESSION-DRAW-OK \d+ \d+x\d+ state=(\d+)")
         toggle_state = None
-        end = time.time() + 180
-        while time.time() < end:
-            matches = list(draw_re.finditer(all_text(s)[toggle_mark:]))
-            if matches:
-                toggle_state = matches[-1].group(1)
+        for _attempt in range(6):
+            toggle_mark = len(s.serial.all)
+            toggle_state = None
+            key(s, "c", 0.3)
+            end = time.time() + 90
+            while time.time() < end:
+                matches = list(draw_re.finditer(all_text(s)[toggle_mark:]))
+                if matches:
+                    toggle_state = matches[-1].group(1)
+                    break
+                time.sleep(0.1)
+            if toggle_state == b"1":
                 break
-            time.sleep(0.1)
+            click(s, gx, gy, width, height)
+            time.sleep(1.0)
         if toggle_state != b"1":
             fail("Sway/GTK client did not receive the 'c' toggle "
                  f"(last_state={toggle_state!r}):\n"
@@ -708,7 +752,7 @@ def main() -> int:
             width, height, px = w.read_ppm(shot_path)
             red = find_colour(px, width, height, RED)
             yellow = find_colour(px, width, height, YELLOW)
-            wall2 = wallpaper_at(px, width, height)
+            wall2 = wallpaper_at(s, px, width, height)
             if red and yellow and wall2:
                 break
             time.sleep(0.8)

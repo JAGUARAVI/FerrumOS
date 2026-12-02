@@ -132,6 +132,18 @@ def collect_gtk_support() -> None:
     schemas = "/usr/share/glib-2.0/schemas/gschemas.compiled"
     if os.path.exists(schemas):
         RUNTIME["share/glib-2.0/schemas/gschemas.compiled"] = schemas
+    # GIO's content-type detection needs shared-mime-info's compiled cache;
+    # without it gdk-pixbuf reports "Couldn't recognize the image file
+    # format" even for a valid PNG (swaybg's wallpaper).  The session
+    # launcher puts /disk/share on XDG_DATA_DIRS.
+    mime = "/usr/share/mime/mime.cache"
+    if not os.path.exists(mime):
+        raise SystemExit("host shared-mime-info cache is missing: " + mime)
+    RUNTIME["share/mime/mime.cache"] = mime
+    mime_copyright = "/usr/share/doc/shared-mime-info/copyright"
+    if not os.path.exists(mime_copyright):
+        raise SystemExit("shared-mime-info copyright is missing")
+    RUNTIME["share/licenses/shared-mime-info/copyright"] = mime_copyright
 
 
 def collect_hypr_runtime(path: str) -> None:
