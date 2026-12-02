@@ -5,7 +5,7 @@ runs a pinned terminal-agent matrix through the Linux ABI.  It uses three raw
 images:
 
 * a 256 MiB BIOS boot image;
-* a 768 MiB FerrumFS2 runtime volume mounted read-only at `/disk`;
+* a 1 GiB FerrumFS2 runtime volume mounted read-only at `/disk`;
 * a 1 GiB FerrumFS2 native-agent volume mounted read-only at `/native`;
 * a 16 MiB Node builtin volume mounted read-only at `/usr/share/nodejs`.
 
@@ -62,7 +62,7 @@ not return a shell prompt instead of cascading timeouts.
 
 ### Writable FFS2 state
 
-The 768 MiB runtime volume is mounted **read-only**.  A writable mount of the
+The 1 GiB runtime volume is mounted **read-only**.  A writable mount of the
 same image took 115.5 s in a manual q35 probe on a loaded host, because
 `Ffs2Writer::load` materialises the inode/extent/refcount/checksum maps for
 the whole volume.  HOME and the git probe therefore live in the kernel's

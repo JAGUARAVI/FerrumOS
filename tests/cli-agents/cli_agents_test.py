@@ -48,7 +48,7 @@ PROMPT = b"ferrum:/# "
 SCALE = float(os.environ.get("CLI_AGENTS_TIMEOUT_SCALE") or 1)
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
-IMAGE_MB = 768
+IMAGE_MB = 1024
 NATIVE_MB = 1024
 BOOT_MB = 256
 STAGE_VERSION = "cli-agents-2"
@@ -201,7 +201,7 @@ def native_image(a: artifacts.Artifacts, rebuild=False) -> str:
 def data_image(a: artifacts.Artifacts, extras, rebuild=False) -> str:
     os.makedirs(CACHE, exist_ok=True)
     manifest = a.stage_manifest(extras, include_native=False)
-    key = hashlib.sha256(STAGE_VERSION.encode())
+    key = hashlib.sha256(f"{STAGE_VERSION}:{IMAGE_MB}".encode())
     key.update(open(os.path.join(HERE, "pins.json"), "rb").read())
     for host, guest, mode in manifest:
         key.update(f"{host}\t{guest}\t{mode}\n".encode())
