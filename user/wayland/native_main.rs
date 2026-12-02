@@ -64,6 +64,7 @@ extern "C" fn on_drop_clients(_sig: i32) {
 
 fn usage() -> ! {
     println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
+    println!("  --fb                 present through the firmware framebuffer even when card0 exists");
     println!("  --tiling             opt-in master/stack tiling (default off)");
     println!("  --tiling-gap N       background gap (default 8)");
     println!("  --tiling-border N    compositor border (default 2)");
@@ -105,6 +106,22 @@ fn parse_i32(s: &[u8]) -> Option<i32> {
     Some(v as i32)
 }
 
+/// Session-launcher hand-off: present through the firmware framebuffer when
+/// a GL guest needs QMP-capturable pixels (QEMU 8.2 egl-headless cannot
+/// screendump a virtio-gpu-gl texture scanout).
+fn env_flag(name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(e) = env_get(i) {
+        if let Some(v) = e.strip_prefix(name) {
+            if v == b"=1" || v == b"=yes" || v == b"=true" {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn path_str(p: &[u8], n: usize) -> &str {
     core::str::from_utf8(&p[..n]).unwrap_or("<non-utf8>")
 }
@@ -116,6 +133,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     path[..path_len].copy_from_slice(DEFAULT_SOCKET);
     let mut width = 1024i32;
     let mut height = 768i32;
+    let mut force_fb = false;
     let mut tiling = compositor::TilingConfig::default();
     // Optional privilege drop for a compositor that only needs the evdev
     // nodes.  The display manager currently starts the DRM compositor as root
@@ -149,6 +167,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     usage();
                 };
                 width = parse_i32(v).unwrap_or(0);
+            }
+            b"--fb" => {
+                force_fb = true;
             }
             b"--height" => {
                 i += 1;
@@ -226,7 +247,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
     }
 
-    let kms = match drm::Scanout::open() {
+    let force_fb = force_fb || env_flag(b"WAYLAND_FORCE_FB");
+    let scanout = if force_fb {
+        drm::Scanout::open_firmware()
+    } else {
+        drm::Scanout::open()
+    };
+    let kms = match scanout {
         Ok((Some(k), kind)) => {
             width = k.width() as i32;
             height = k.height() as i32;

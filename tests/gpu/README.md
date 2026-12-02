@@ -4,6 +4,33 @@
 FerrumOS Linux ABI, on the in-tree virtio-gpu render node, with offscreen,
 KMS and Wayland `wl_shm` pixel checks.
 
+## Host render node (vgem) and truthful detection
+
+QEMU's `virtio-gpu-gl-pci` needs an openable DRM render node even when the
+host has no physical GPU.  `tools/gpu-virgl-host.sh` is the explicit,
+reversible setup helper:
+
+```sh
+tools/gpu-virgl-host.sh status    # facts + a real QEMU virgl init probe
+tools/gpu-virgl-host.sh enable    # modprobe vgem if absent, chmod 666 renderD*
+tools/gpu-virgl-host.sh disable   # restore modes, unload vgem if we loaded it
+```
+
+`enable` records the original node modes under
+`$XDG_STATE_HOME/ferrum/gpu-virgl-host` (default
+`~/.local/state/ferrum/`), so `disable` restores exactly what it changed.  It
+does not edit `/etc`, modules-load.d or the repository.
+
+`tests/gpu/virgl_host.py` is the shared detector used by the GPU and desktop
+gates.  It requires all of: QEMU advertises `virtio-gpu-gl-pci`, QEMU
+advertises `egl-headless`, a `/dev/dri/renderD*` node is openable, and a
+disposable GL QEMU stays alive while virglrenderer initialises.  If any fact
+is missing the gates print the exact reason and either skip (`test-virgl`) or
+fall back to 2D + softpipe (GNOME/Hyprland).  `FERRUM_GPU=require` turns a
+fallback into a hard failure.  A `SKIP` or a 2D boot is never recorded as a
+GPU pass.
+
+
 ## Files
 
 | File | Purpose |

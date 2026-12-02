@@ -82,6 +82,31 @@ def ensure_image(rebuild: bool) -> None:
             fail("gnome_stage.py failed")
 
 
+def require_gpu_evidence(s) -> str:
+    """Require the renderer marker that matches the boot's display device."""
+    text = bytes(s.serial.all).decode("utf-8", "replace")
+    if getattr(s, "gpu_mode", "2d") == "gl":
+        if "GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl" not in text:
+            fail("GPU boot has no virtio-gpu launcher marker:\n" +
+                 text[-6000:])
+        m = re.search(r"EGLPROBE-GL vendor=.*? renderer=(\S+)", text)
+        if not m:
+            fail("GPU boot has no EGLPROBE-GL renderer line:\n" + text[-6000:])
+        if m.group(1) != "virgl":
+            fail(f"GPU boot selected renderer={m.group(1)}, want virgl")
+        print(f"  PASS GNOME launcher selected render_node + renderer={m.group(1)}",
+              flush=True)
+        return m.group(1)
+    if "GNOME-LAUNCH-GPU mode=softpipe" not in text:
+        fail("2D boot did not report the softpipe fallback marker:\n" +
+             text[-6000:])
+    m = re.search(r"EGLPROBE-GL vendor=.*? renderer=(\S+)", text)
+    if m and m.group(1) not in ("softpipe", "swrast", "llvmpipe"):
+        fail(f"2D boot unexpectedly used renderer={m.group(1)}")
+    print("  PASS GNOME 2D fallback selected softpipe", flush=True)
+    return m.group(1) if m else "softpipe"
+
+
 def start_session(s) -> None:
     boot = s.serial.read_until(b"ferrum:/# ", 900)
     if b"FerrumOS" not in boot:
@@ -99,7 +124,8 @@ def start_session(s) -> None:
 
 def run_nested(s) -> None:
     start = len(s.serial.all)
-    s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
+    fb = " --fb" if getattr(s, "gpu_mode", "2d") == "gl" else ""
+    s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0" + fb)
     expect(s, b"WAYLAND-READY", start, 300)
     print("  PASS native wl_shm compositor", flush=True)
 
@@ -107,8 +133,9 @@ def run_nested(s) -> None:
     # through Mesa's software GLX into wl_shm buffers, which is the same
     # path the host proves with a pixman parent.
     start = len(s.serial.all)
+    shm = "" if getattr(s, "gpu_mode", "2d") == "gl" else " -shm"
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                  "/disk/bin/Xwayland :9 -shm -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins -noreset -nolisten tcp -verbose")
+                  "/disk/bin/Xwayland :9" + shm + " -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins -noreset -nolisten tcp -verbose")
     expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 300)
     # Wait until Xwayland has connected to the native compositor before
     # starting the X11 WM.  WAYLAND-CLIENT is emitted by the compositor, not
@@ -133,6 +160,7 @@ def run_nested(s) -> None:
     estart = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/eglprobe")
     expect(s, b"EGLPROBE-DONE", estart, 600)
+    require_gpu_evidence(s)
     print("  PASS Xwayland EGL Xlib probe", flush=True)
 
     # Mutter's own Wayland compositor starts an inner Xwayland under the
@@ -169,7 +197,10 @@ def run_nested(s) -> None:
 
     time.sleep(6)
     sw, sh, px = shot(s, "nested")
-    if sw != 1280 or sh != 800:
+    # A `-vga std` firmware framebuffer is 1024x768 under this SeaBIOS build;
+    # the GL lane presents there so QMP can capture the frame.  Never assume
+    # the mode, just require a desktop-sized scanout.
+    if sw < 800 or sh < 600:
         fail(f"unexpected scanout {sw}x{sh}")
     # Record the exact frame palette before any gate decision: the nested
     # window may not cover the whole scanout, and the report must say what
@@ -246,7 +277,7 @@ def run_headless(s) -> None:
 
 
 def run(work: str, mode: str, keep: bool) -> tuple[bool, str, bytes]:
-    s = w.Session(IMAGE, virtio=True, keep=keep)
+    s = w.Session(IMAGE, virtio=True, keep=keep, gpu="auto")
     transcript = bytearray()
     ok = False
     why = ""

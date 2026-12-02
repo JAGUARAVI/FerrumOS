@@ -42,7 +42,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+sys.path.insert(0, os.path.join(ROOT, "tests", "gpu"))
 import wayland_test as w  # noqa: E402
+import virgl_host  # noqa: E402
 
 FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -107,6 +109,22 @@ def hostfs_put(image: str, src: str, dst: str) -> None:
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise Fail(f"hostfs put {src} -> {dst}: {r.stdout}{r.stderr}")
+
+
+def pick_gpu(mode: str = "auto") -> tuple[str, virgl_host.Caps]:
+    try:
+        gpu, caps = virgl_host.pick(mode)
+    except RuntimeError as exc:
+        raise Fail(str(exc))
+    out(f"  GPU mode: {gpu} ({caps.summary()})")
+    if gpu == "2d":
+        out(f"  GPU fallback: {caps.reason or 'disabled'}")
+    return gpu, caps
+
+
+def new_session(disk: str, keep: bool, gpu: str):
+    return w.Session(disk, virtio=True, keep=keep, disk_if="virtio",
+                     gpu="gl" if gpu == "gl" else "2d")
 
 
 def build_components(skip_packages: bool) -> None:
@@ -194,6 +212,8 @@ def mesa_image_files() -> list[tuple[str, str]]:
             "/disk/lib/dri/swrast_dri.so",
         os.path.join(MESA, "src/gallium/targets/dri/kms_swrast_dri.so"):
             "/disk/lib/dri/kms_swrast_dri.so",
+        os.path.join(MESA, "src/gallium/targets/dri/virtio_gpu_dri.so"):
+            "/disk/lib/dri/virtio_gpu_dri.so",
         os.path.join(MESA, "src/gbm/backends/dri/dri_gbm.so"):
             "/disk/lib/gbm/dri_gbm.so",
         os.path.join(MESA, "src/gallium/targets/dri/libLLVM.so.20.1"):
@@ -365,6 +385,30 @@ def read_until_any(s, needles: list[bytes], timeout: float = 300) -> tuple[bytes
     return out, None
 
 
+def hyprland_log_text(s, transcript: bytes) -> str:
+    """Return Hyprland's own log, which carries its GL_RENDERER line."""
+    text = transcript.decode("utf-8", "replace")
+    if "Renderer:" in text:
+        return text
+    m = re.search(rb"SESSION-START id=hyprland[^\n]* display=(/\S+)", transcript)
+    if not m:
+        return ""
+    runtime = m.group(1).decode(errors="replace").rsplit("/", 1)[0]
+    try:
+        listing = cmd(s, f"run /bin/ls {runtime}/hypr", 120)
+    except Exception:
+        return ""
+    sigs = re.findall(r"\b[0-9a-f]{40}_\d+_\d+\b", listing.decode(errors="replace"))
+    for sig in sigs:
+        try:
+            r = cmd(s, f"run /bin/cat {runtime}/hypr/{sig}/hyprland.log", 180)
+        except Exception:
+            continue
+        if b"Renderer:" in r:
+            return r.decode("utf-8", "replace")
+    return ""
+
+
 def diagnose_guest(s, transcript: bytes) -> None:
     """Dump Hyprland's own crash/log files after the session has exited."""
     if b"SESSION-DONE" not in transcript:
@@ -451,6 +495,9 @@ def main() -> int:
                     help="debug: use packages already installed in the image")
     ap.add_argument("--image", default=None,
                     help="debug: reuse a prepared disk image (implies --skip-packages)")
+    ap.add_argument("--gpu", choices=("auto", "require", "off"), default="auto",
+                    help="virtio-gpu-gl + virgl when the host supports it "
+                         "(auto), require it, or force 2D + softpipe")
     args = ap.parse_args()
     open(LOG, "w").close()
     if not os.path.exists(FS_BASE):
@@ -461,10 +508,11 @@ def main() -> int:
     build_components(skip_packages)
     work = tempfile.mkdtemp(prefix="ferrum-hypr-")
     s = None
+    gpu, gpu_caps = pick_gpu(args.gpu)
     try:
         disk = args.image or stage_image(work, skip_packages)
         out(f"  work={work}")
-        s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+        s = new_session(disk, args.keep, gpu)
         s.start()
         wait_prompt(s, 300)
         out("  booted FerrumOS")
@@ -523,7 +571,7 @@ def main() -> int:
             check_ffs2(disk, work)
             out("== reboot: packages must persist across a real boot")
             s.stop()
-            s = w.Session(disk, virtio=True, keep=args.keep, disk_if="virtio")
+            s = new_session(disk, args.keep, gpu)
             s.start()
             wait_prompt(s, 300)
             out("  booted after reboot")
@@ -555,8 +603,9 @@ def main() -> int:
         # ferrum-session sets XDG_RUNTIME_DIR to this parent and builds
         # run-<pid> beneath it; the nested launcher's mkdir() is not recursive.
         cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
+        fb = " --fb" if gpu == "gl" else ""
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-dm "
-                      "--width 800 --height 600")
+                      "--width 800 --height 600" + fb)
         r = s.serial.read_until(b"WAYLAND-READY", 240)
         expect(r, b"WAYLAND-READY", "native compositor")
         m = re.search(rb"spawn: pid (\d+)", r)
@@ -601,6 +650,38 @@ def main() -> int:
                 "QMP pixels are authoritative)")
         out("  PASS Hyprland compositor and GTK client mapped")
         out("  PASS Hyprland reported Aquamarine WAYLAND-1 output")
+
+        # Renderer truth: the session launcher prints its selected mode, and
+        # Hyprland's own log prints GL_RENDERER after EGL init.  A GPU boot
+        # must show virgl; a 2D boot must show the softpipe fallback.
+        if gpu == "gl":
+            if "SESSION-GPU mode=virtio-gpu renderer=virgl" not in transcript:
+                raise Fail("GPU boot did not select the virtio-gpu renderer:\n"
+                           + transcript[-12000:])
+            if "WAYLAND-FBSCANOUT" not in transcript:
+                raise Fail("GPU boot did not present through the firmware "
+                           "framebuffer; QMP capture would be unavailable:\n"
+                           + transcript[-12000:])
+            log_text = hyprland_log_text(s, bytes(s.serial.all))
+            m = re.search(r"Renderer:\s*(\S+)", log_text)
+            if not m:
+                raise Fail("Hyprland log has no GL renderer line:\n"
+                           + log_text[-8000:])
+            if m.group(1) != "virgl":
+                raise Fail(f"Hyprland renderer={m.group(1)}, want virgl:\n"
+                           + log_text[-8000:])
+            out(f"  PASS Hyprland GL renderer: {m.group(1)} "
+                "(EGL/GBM on the virtio-gpu render node, FBO readback to wl_shm)")
+        else:
+            if "SESSION-GPU mode=softpipe" not in transcript:
+                raise Fail("2D boot has no softpipe fallback marker:\n"
+                           + transcript[-12000:])
+            log_text = hyprland_log_text(s, bytes(s.serial.all))
+            m = re.search(r"Renderer:\s*(\S+)", log_text)
+            if m and m.group(1) not in ("softpipe", "llvmpipe", "swrast"):
+                raise Fail(f"2D boot Hyprland renderer={m.group(1)}")
+            out(f"  PASS Hyprland 2D fallback renderer: "
+                f"{m.group(1) if m else 'softpipe'}")
 
         # The QMP cursor starts at (0,0); sample the top-right background
         # instead, outside both Hyprland's client window and the cursor.

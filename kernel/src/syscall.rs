@@ -5864,6 +5864,21 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
         return native_err(r);
     }
 
+    // dma-buf mappings (wl_drm prime buffers from Xwayland's GPU glamor)
+    // share the GEM physical pages.  The mapping holds a GEM reference, so
+    // closing the received descriptor does not invalidate the pixels.
+    if kind == crate::pipe::FD_DMABUF {
+        if !shared {
+            user::mmap_arena_release(t, base, len as u64);
+            return EINVAL;
+        }
+        let r = crate::drm::mmap_dmabuf(pml4, id as u16, base, len as u64, offset, writable);
+        if r < 0 {
+            user::mmap_arena_release(t, base, len as u64);
+        }
+        return native_err(r);
+    }
+
     let file_size = match kind {
         crate::pipe::FD_MEMFD => crate::memfd::size(id),
         crate::pipe::FD_FILE => vfs::size(node) as u64,

@@ -88,47 +88,13 @@ def need(path: str, what: str) -> str:
 # ---- host capability -------------------------------------------------------
 
 def host_capabilities() -> dict:
-    q = shutil.which("qemu-system-x86_64")
-    if not q:
-        skip("qemu-system-x86_64 is not installed")
-    dev = run([q, "-device", "help"])
-    if "virtio-gpu-gl-pci" not in dev.stdout:
-        skip("QEMU has no virtio-gpu-gl-pci device")
-    disp = run([q, "-display", "help"])
-    if "egl-headless" not in disp.stdout:
-        skip("QEMU has no egl-headless display backend")
-    nodes = sorted(glob.glob("/dev/dri/renderD*"))
-    if not nodes:
-        skip("no /dev/dri/renderD* render node")
-    opened = None
-    denied = []
-    for node in nodes:
-        try:
-            fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
-        except OSError as e:
-            denied.append(f"{node}: {e.strerror}")
-            continue
-        os.close(fd)
-        opened = node
-        break
-    if opened is None:
-        skip("no drm render node openable: " + "; ".join(denied))
-    caps = {"render_node": opened, "backend": "egl-headless"}
-    probe = [q, "-M", "q35", "-m", "256", "-display", "egl-headless",
-             "-device", "virtio-gpu-gl-pci", "-S", "-monitor", "none",
-             "-serial", "none"]
-    p = subprocess.Popen(probe, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    time.sleep(2.0)
-    if p.poll() is not None:
-        err = p.stderr.read(8192).decode("utf-8", "replace").strip()
-        first = err.splitlines()[0] if err else f"exit {p.returncode}"
-        skip("QEMU egl-headless virtio-gpu-gl init failed: " + first)
-    p.terminate()
-    try:
-        p.wait(5)
-    except subprocess.TimeoutExpired:
-        p.kill()
-    return caps
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import virgl_host
+    caps = virgl_host.probe(use_cache=False)
+    if not caps.ok:
+        skip(caps.reason)
+    return {"render_node": caps.render_node, "backend": "egl-headless",
+            "caps": caps}
 
 
 def stage_mesa_if_needed() -> None:

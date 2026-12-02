@@ -737,6 +737,7 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
         "src/gbm/backends/dri/dri_gbm.so": "/lib/gbm/dri_gbm.so",
         "src/gallium/targets/dri/swrast_dri.so": "/lib/dri/swrast_dri.so",
         "src/gallium/targets/dri/kms_swrast_dri.so": "/lib/dri/kms_swrast_dri.so",
+        "src/gallium/targets/dri/virtio_gpu_dri.so": "/lib/dri/virtio_gpu_dri.so",
         "src/gallium/targets/dri/libLLVM.so.20.1": "/lib/libLLVM.so.20.1",
         "share/glvnd/egl_vendor.d/50_mesa.json":
             "/share/glvnd/egl_vendor.d/50_mesa.json",

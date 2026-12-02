@@ -227,7 +227,8 @@ def package_hyprland(out: str, stage_root: str) -> str:
     hypr_runtime = package_hyprland_runtime(out, stage_root)
     write_manifest(stage, "ferrum-hyprland",
                    "Hyprland 0.42 + Aquamarine nested on the native wl_shm "
-                   "compositor (Mesa softpipe EGL/GLES2, software readback)",
+                   "compositor (Mesa virgl EGL/GLES2 on virtio-gpu when a "
+                   "render node exists, otherwise softpipe; wl_shm readback)",
                    depends=["ferrum-session", "ferrum-gtk-session",
                             "ferrum-de-runtime-1", "ferrum-de-runtime-2"] +
                            hypr_runtime)

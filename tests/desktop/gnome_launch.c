@@ -40,6 +40,10 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Set by configure_renderer(): 1 when the session selected the virtio-gpu
+ * render node (Xwayland must then bring up glamor/DRI3 instead of -shm). */
+static int g_render_node;
+
 static void mkdir_p(const char *path, mode_t mode) {
   char buf[512];
   size_t n = strlen(path);
@@ -417,12 +421,27 @@ static int run_nested_session(const char *display) {
   const char *wm_log = "/tmp/gnome-x11wm.log";
   unlink(wm_log);
 
-  char *xwayland_argv[] = {
-    "/disk/bin/Xwayland", (char *)display, (char *)"-shm", (char *)"-rootless",
-    (char *)"-xkbdir", "/disk/share/xkb", (char *)"-nolock",
-    (char *)"-fp", (char *)"built-ins", (char *)"-noreset",
-    (char *)"-nolisten", (char *)"tcp", NULL
-  };
+  char *xwayland_argv[20];
+  int xn = 0;
+  xwayland_argv[xn++] = "/disk/bin/Xwayland";
+  xwayland_argv[xn++] = (char *)display;
+  if (!g_render_node) {
+    /* `-shm` makes Xwayland skip glamor entirely; only request it on the
+     * softpipe fallback.  A GPU session lets Xwayland bring up GBM/DRI3 on
+     * the virtio render node; the native compositor imports its prime
+     * buffers and composites them with the CPU blit. */
+    xwayland_argv[xn++] = "-shm";
+  }
+  xwayland_argv[xn++] = "-rootless";
+  xwayland_argv[xn++] = "-xkbdir";
+  xwayland_argv[xn++] = "/disk/share/xkb";
+  xwayland_argv[xn++] = "-nolock";
+  xwayland_argv[xn++] = "-fp";
+  xwayland_argv[xn++] = "built-ins";
+  xwayland_argv[xn++] = "-noreset";
+  xwayland_argv[xn++] = "-nolisten";
+  xwayland_argv[xn++] = "tcp";
+  xwayland_argv[xn] = NULL;
   pid_t xw = spawn_child(xwayland_argv, NULL);
   if (xw < 0) return 1;
   printf("GNOME-SESSION-XWAYLAND pid=%d display=%s\n", (int)xw, display);
@@ -487,6 +506,65 @@ static int run_nested_session(const char *display) {
   return code;
 }
 
+/* Pick the renderer from facts, not a fixed software default.  A
+ * virtio-gpu-gl guest has /dev/dri/renderD128 and the staged Mesa
+ * virtio_gpu_dri.so; Mutter's nested EGL Xlib renderer then runs through
+ * Mesa's virgl driver.  When either is absent the session stays on the
+ * documented 2D + softpipe path.  The marker is printed before exec so the
+ * gate can distinguish a GPU session from a fallback without inferring it
+ * from a later renderer string. */
+static int open_render_node(char *out, size_t size) {
+  static const char *candidates[] = {
+    "/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/renderD130",
+  };
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    int fd = open(candidates[i], O_RDWR | O_CLOEXEC);
+    if (fd < 0) continue;
+    close(fd);
+    snprintf(out, size, "%s", candidates[i]);
+    return 1;
+  }
+  return 0;
+}
+
+static int g_render_node = 0;
+
+static void configure_renderer(void) {
+  const char *forced = getenv("FERRUM_GNOME_GPU");
+  int force_soft = forced && (strcmp(forced, "softpipe") == 0 ||
+                              strcmp(forced, "0") == 0);
+  char node[64];
+  int have_node = !force_soft && open_render_node(node, sizeof(node));
+  int have_driver = access("/disk/lib/dri/virtio_gpu_dri.so", R_OK) == 0;
+  if (have_node && have_driver) {
+    g_render_node = 1;
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
+    unsetenv("GALLIUM_DRIVER");
+    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+    /* Cogl logs GL_VENDOR/GL_RENDERER under COGL_DEBUG=winsys.  The shell's
+     * stderr is the serial console, so the gate can require the real
+     * renderer of Mutter's own context instead of trusting a probe. */
+    set_env("COGL_DEBUG", "winsys");
+    printf("GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=%s "
+           "driver=/disk/lib/dri/virtio_gpu_dri.so\n", node);
+  } else {
+    const char *why = force_soft ? "forced-softpipe" :
+                      !have_node ? "no-render-node" : "no-virtio-driver";
+    set_env("GALLIUM_DRIVER", "softpipe");
+    set_env("LIBGL_ALWAYS_SOFTWARE", "1");
+    set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
+    printf("GNOME-LAUNCH-GPU mode=softpipe reason=%s\n", why);
+  }
+  fflush(stdout);
+  /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
+   * does not exist in the guest; the staged drivers live in /disk/lib/dri.
+   * Keep this independent of the driver choice so a fallback still loads. */
+  set_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+  set_env("GBM_BACKENDS_PATH", "/disk/lib/gbm");
+  set_env("__EGL_VENDOR_LIBRARY_FILENAMES",
+          "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
+}
+
 int main(int argc, char **argv) {
   const char *display = NULL;
   const char *wayland_display = "/run/wayland-0";
@@ -539,26 +617,16 @@ int main(int argc, char **argv) {
   write_session_settings();
   stage_tmp_sh();
 
-  /* The staged runtime is flat under /disk/lib; Mesa's softpipe DRI driver,
-   * the glibc loader and every GNOME library live there.  /usr is published
-   * above for the absolute paths compiled into GLib and GNOME Shell. */
+  /* The staged runtime is flat under /disk/lib; the glibc loader and every
+   * GNOME library live there.  /usr is published above for the absolute
+   * paths compiled into GLib and GNOME Shell. */
   set_env("LD_LIBRARY_PATH",
           "/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu:"
           "/usr/lib/gnome-shell:/usr/lib/x86_64-linux-gnu/mutter-14");
   /* Helpers spawned by Xwayland/mutter (xkbcomp, libexec helpers) must be
    * found by name; /usr/bin resolves through the staged-root links. */
   set_env("PATH", "/disk/bin:/bin:/usr/bin");
-  /* The staged Mesa runtime links a symbol-only libLLVM.so.20.1 stub (see
-   * tests/gpu/stage_mesa.py); only the pure-C softpipe driver is safe.
-   * llvmpipe would JIT through the stub and can spin or crash.  Mutter's
-   * nested renderer reaches Mesa through EGL Xlib, Xwayland's GLX through
-   * libGL, so both need the software driver selection. */
-  set_default_env("GALLIUM_DRIVER", "softpipe");
-  set_default_env("LIBGL_ALWAYS_SOFTWARE", "1");
-  set_default_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
-  /* Mesa's compiled-in DRI search path is the host /usr/lib/.../dri, which
-   * does not exist in the guest; the staged drivers live in /disk/lib/dri. */
-  set_default_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
+  configure_renderer();
   set_generic_fallback("XDG_RUNTIME_DIR", "/tmp/xdg", "/run/gnome");
   set_default_env("WAYLAND_DISPLAY", wayland_display);
   if (display) set_env("DISPLAY", display);
@@ -595,13 +663,6 @@ int main(int argc, char **argv) {
   set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
   set_generic_fallback("LANG", "C", "C.UTF-8");
   set_generic_fallback("LC_ALL", "C", "C.UTF-8");
-  set_env("LIBGL_ALWAYS_SOFTWARE", "1");
-  set_env("GALLIUM_DRIVER", "softpipe");
-  set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");
-  set_env("LIBGL_DRIVERS_PATH", "/disk/lib/dri");
-  set_env("GBM_BACKENDS_PATH", "/disk/lib/gbm");
-  set_env("__EGL_VENDOR_LIBRARY_FILENAMES",
-          "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
   set_default_env("DBUS_SESSION_BUS_ADDRESS",
                   "unix:path=/run/dbus/session_bus_socket");
   /* GNOME Shell's EndSessionDialog constructs Gio.DBus.system proxies during

@@ -46,6 +46,12 @@ const GLOBAL_SUBCOMPOSITOR: u32 = 7;
 const GLOBAL_VIEWPORTER: u32 = 8;
 const GLOBAL_FRACTIONAL_SCALE: u32 = 9;
 const GLOBAL_XWAYLAND_SHELL: u32 = 10;
+/// Legacy `wl_drm` global.  It exists so Xwayland can discover the guest's
+/// virtio-gpu render node and enable glamor/DRI3 for GLX/EGL clients.  The
+/// compositor still presents Xwayland's rootless windows through wl_shm
+/// (`Xwayland -shm`); this global is the GPU-discovery handshake, not a
+/// dmabuf scanout import.
+const GLOBAL_WL_DRM: u32 = 11;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -308,6 +314,22 @@ struct ShmMap {
 }
 
 impl ShmMap {
+    /// Map a received dma-buf descriptor (wl_drm prime buffer).  The kernel's
+    /// `mmap_fd` on `FD_DMABUF` installs the GEM pages and the mapping keeps
+    /// its own reference, so the descriptor can be closed with the mapping.
+    fn from_dmabuf(fd: c_int, len: usize) -> Option<Arc<ShmMap>> {
+        let len = (len + 0xfff) & !0xfff;
+        if len == 0 {
+            return None;
+        }
+        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0).ok()?;
+        Some(Arc::new(ShmMap {
+            ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
+            len: core::sync::atomic::AtomicUsize::new(len),
+            fd,
+        }))
+    }
+
     fn ptr(&self) -> *mut u8 {
         self.ptr.load(core::sync::atomic::Ordering::Relaxed) as *mut u8
     }
@@ -612,6 +634,7 @@ enum ObjKind {
     FractionalScale,
     XwaylandShell,
     XwaylandSurface,
+    WlDrm,
     Ignored,
 }
 
@@ -652,6 +675,7 @@ enum Obj {
         serial_hi: u32,
         associated: bool,
     },
+    WlDrm,
     Ignored,
 }
 
@@ -689,6 +713,7 @@ impl Obj {
             Obj::FractionalScale { .. } => ObjKind::FractionalScale,
             Obj::XwaylandShell => ObjKind::XwaylandShell,
             Obj::XwaylandSurface { .. } => ObjKind::XwaylandSurface,
+            Obj::WlDrm => ObjKind::WlDrm,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -1066,6 +1091,7 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", SUBCOMPOSITOR_VERSION);
         self.send_global(ci, registry, GLOBAL_VIEWPORTER, "wp_viewporter", VIEWPORTER_VERSION);
         self.send_global(ci, registry, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", XWAYLAND_SHELL_VERSION);
+        self.send_global(ci, registry, GLOBAL_WL_DRM, "wl_drm", 2);
         self.send_global(
             ci,
             registry,
@@ -1415,6 +1441,7 @@ impl Server {
             ObjKind::FractionalScale => self.req_fractional_scale(ci, id, opcode, r, obj),
             ObjKind::XwaylandShell => self.req_xwayland_shell(ci, id, opcode, r),
             ObjKind::XwaylandSurface => self.req_xwayland_surface(ci, id, opcode, r, obj),
+            ObjKind::WlDrm => self.req_wl_drm(ci, id, opcode, r, fds),
             ObjKind::Ignored => Ok(true),
         }
     }
@@ -3694,6 +3721,120 @@ impl Server {
         Ok(false)
     }
 
+    // ---- wl_drm (GPU discovery for Xwayland glamor/DRI3) ----------------
+    fn req_wl_drm(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        fds: &mut Vec<i32>,
+    ) -> PResult<bool> {
+        match opcode {
+            0 => {
+                let _magic = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm authenticate trailing data"));
+                }
+                // The render node does not require DRM master authentication.
+                let mut w = Writer::new(id, 2); // wl_drm.authenticate
+                w.u32(1);
+                self.emit(ci, &mut w);
+                logline!("WAYLAND-WL-DRM-AUTH client={} ok=1", ci);
+                Ok(true)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let _name = r.u32()?;
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+                let _stride = r.u32()?;
+                let _format = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm create_buffer trailing data"));
+                }
+                logline!("WAYLAND-WL-DRM-BUFFER client={} id={} kind=linear", ci, new_id);
+                self.add_object(ci, new_id, Obj::Ignored)?;
+                Ok(true)
+            }
+            2 => {
+                let new_id = r.u32()?;
+                let _name = r.u32()?;
+                let _format = r.u32()?;
+                for _ in 0..6 {
+                    let _ = r.u32()?;
+                }
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm create_planar_buffer trailing data"));
+                }
+                logline!("WAYLAND-WL-DRM-BUFFER client={} id={} kind=planar", ci, new_id);
+                self.add_object(ci, new_id, Obj::Ignored)?;
+                Ok(true)
+            }
+            3 => {
+                let new_id = r.u32()?;
+                if fds.is_empty() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm create_prime_buffer missing fd"));
+                }
+                let fd = fds.remove(0);
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let format = r.u32()?;
+                let offset = r.i32()?;
+                let stride = r.i32()?;
+                if !r.done() {
+                    crate::sys::close(fd);
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm create_prime_buffer trailing data"));
+                }
+                if width <= 0 || height <= 0 || stride < width * 4 ||
+                    width > 8192 || height > 8192 || offset < 0 {
+                    crate::sys::close(fd);
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer geometry"));
+                }
+                // wl_drm uses DRM fourcc names; the compositor's blit expects
+                // wl_shm-style 0=ARGB8888 / 1=XRGB8888.
+                let wl_format = match format {
+                    0x3432_5241 => WL_SHM_FORMAT_ARGB8888, // AR24
+                    0x3432_5258 => WL_SHM_FORMAT_XRGB8888, // XR24
+                    _ => {
+                        crate::sys::close(fd);
+                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer format"));
+                    }
+                };
+                let len = (stride as usize).saturating_mul(height as usize);
+                let Some(map) = ShmMap::from_dmabuf(fd, len) else {
+                    crate::sys::close(fd);
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_drm prime buffer mmap failed"));
+                };
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::Buffer(Buffer {
+                        map,
+                        offset: offset as u64,
+                        width,
+                        height,
+                        stride,
+                        format: wl_format,
+                    }),
+                )?;
+                logline!(
+                    "WAYLAND-WL-DRM-BUFFER client={} id={} kind=prime {}x{} stride={} format=0x{:x}",
+                    ci,
+                    new_id,
+                    width,
+                    height,
+                    stride,
+                    format
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_drm request")),
+        }
+    }
+
     // ---- xwayland_shell_v1 ----------------------------------------------
     fn req_xwayland_shell(
         &mut self,
@@ -3968,6 +4109,27 @@ impl Server {
                     ));
                 }
                 self.add_object(ci, new_id, Obj::XwaylandShell)?;
+            }
+            GLOBAL_WL_DRM if interface == "wl_drm" => {
+                if version > 2 {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_IMPLEMENTATION,
+                        "wl_drm version too high",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::WlDrm)?;
+                // Xwayland opens /dev/dri/<device> to bring up its GBM/EGL
+                // glamor backend.  renderD128 is the virtio-gpu render node;
+                // no primary/master auth is needed for rendering.
+                let mut w = Writer::new(new_id, 0); // wl_drm.device
+                w.string("renderD128");
+                self.emit(ci, &mut w);
+                for fmt in [0x3432_5241u32, 0x3432_5258u32] { // AR24, XR24
+                    let mut f = Writer::new(new_id, 1); // wl_drm.format
+                    f.u32(fmt);
+                    self.emit(ci, &mut f);
+                }
             }
             GLOBAL_FRACTIONAL_SCALE if interface == "wp_fractional_scale_manager_v1" => {
                 if version > FRACTIONAL_SCALE_VERSION {
