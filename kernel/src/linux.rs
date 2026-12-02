@@ -7607,7 +7607,7 @@ const LINUX_ARG_TOTAL_MAX: usize = 1024 * 1024;
 /// 8 MiB bound silently returned ENOEXEC for a 38 MiB host-PIE `cc1`; the
 /// high-arena loader is bounded to 128 MiB, which leaves room for the 38-40
 /// MiB GCC front ends without letting a malformed path exhaust the PMM.
-const MAX_EXEC_IMAGE: usize = 128 * 1024 * 1024;
+pub const MAX_EXEC_IMAGE: usize = 128 * 1024 * 1024;
 
 pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match crate::vfs::lookup_result(path) {
