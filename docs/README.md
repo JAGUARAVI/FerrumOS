@@ -96,7 +96,7 @@ Run the matching gate for the area you change:
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo`, `make test-bash-plugins`, `make test-zsh-module` |
 | Desktop/Wayland | `make test-desktop`, `make test-settings-gui`, `make test-dm`, `make test-dm-hyprland`, `make test-dm-sddm`, `make test-dm-x11`, `make test-gnome`, `make test-de`, `make test-de-hyprland`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
 | Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-boa`, `make test-browser-img`, `make test-webview`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |
-| Drivers/graphics | `make test-usb`, `make test-usb-storage`, `make test-usb-hub`, `make test-usb3`, `make test-virtio`, `make test-audio`, `make test-audio-alsa`, `make test-pulse`, `make test-drm`, `make test-gpu`, `make test-vulkan` |
+| Drivers/graphics | `make test-usb`, `make test-usb-storage`, `make test-usb-hub`, `make test-usb3`, `make test-virtio`, `make test-audio`, `make test-audio-alsa`, `make test-audio-session`, `make test-pulse`, `make test-drm`, `make test-gpu`, `make test-vulkan` |
 | Security/performance | `make test-security`, `python3 tests/security/build_checks.py`, `make test-abi-perf`, `python3 tests/perf/run_bench.py` |
 
 A test target that exists is not evidence that it passed. Record the command

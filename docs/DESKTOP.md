@@ -1468,7 +1468,19 @@ returned to the greeter, clicked Power off (`DM-POWER-CAN action=PowerOff
 result=yes`, `LOGIND-POWER action=poweroff uid=0`) and a second boot's
 Reboot button (`DM-POWER-CAN action=Reboot result=yes`, `LOGIND-POWER
 action=reboot uid=0`) with QEMU exiting both times.  This is not a
-GDM/SDDM source port or a VT/lock-screen implementation.  The installable
+GDM/SDDM source port or a VT/lock-screen implementation.
+`make test-audio-session` uses the same greeter -> PAM -> logind path to prove
+unprivileged audio: it starts the installed `audio-session.desktop` descriptor
+as uid 1000, where `/bin/audiosession` stats root-owned 0666 `/dev/snd/*` and
+`/dev/audio*` nodes, opens them, gets a real second-PCM-open `EBUSY`, runs the
+native PulseAudio server and real libpulse + libasound clients as that uid,
+shows `loginctl` `count=1`/`uid=1000`, and passes the host WAV frequency/mute
+analysis.  The run measured `DM-AUTH-OK user=ferrum uid=1000`,
+`PULSE-SERVER-READY ... uid=1000 gid=1000`, libpulse 25% amplitude 0.096 and
+mute 0.019, libasound 25% amplitude 0.061 and mute 0.008 (the 25% control is
+applied as codec amp plus PCM copy gain).  Capture remains the sink monitor,
+not an ADC/microphone; this is BIOS QEMU only and makes no physical-hardware
+or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.  The installable
 Hyprland gate was run on 2026-11-30 as
 `python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
 installed six packages in the guest (repo closure: 8 packages, 58,046,789
