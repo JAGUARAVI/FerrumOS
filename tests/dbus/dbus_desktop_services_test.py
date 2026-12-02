@@ -489,7 +489,7 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool):
 
         print(f"  {mode}: PASS real libdbus-1 client calls")
 
-        out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 240)
+        out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 600)
         need(out, b"POLKITPROBE-PASSWORD result=ok", f"{mode} PolicyKit password")
         need(out, b"POLKITPROBE-RESPONSE result=ok", f"{mode} PolicyKit agent response")
         need(out, b"POLKITPROBE-AUTH authorized=1 challenge=0",

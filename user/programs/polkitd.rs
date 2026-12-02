@@ -77,7 +77,7 @@ const AUTH_ADMIN_KEEP: u32 = 5;
 const FLAG_ALLOW_USER_INTERACTION: u32 = 1;
 const MAX_AGENTS: usize = 8;
 const MAX_PENDING: usize = 8;
-const CHECK_TIMEOUT_MS: u64 = 120_000;
+const CHECK_TIMEOUT_MS: u64 = 300_000;
 
 struct Action {
     id: &'static str,
