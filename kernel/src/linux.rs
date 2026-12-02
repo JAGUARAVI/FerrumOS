@@ -6148,6 +6148,21 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
         {
             return false;
         }
+        // Secret memory is object-backed and deliberately has no identity
+        // map.  The generic anonymous allocation below would install a normal
+        // PMM page that the direct map can still reach, so the secret branch
+        // must run before it.
+        if v.kind == VMA_SECRET {
+            let idx = ((v.file_off + (page - v.start)) / 4096) as usize;
+            let Some(pa) = crate::secretmem::page_for(v.node as u16, idx) else {
+                return false;
+            };
+            if !install_fault_page(pml4, &v, page, pa) {
+                return false;
+            }
+            note_user_fault(false);
+            return true;
+        }
         // A private executable mapping must not share the reclaimable
         // page-cache page.  The cache's reverse-map eviction clears user PTEs
         // for clean mapped pages; when the cache is under pressure a hot text
@@ -12063,6 +12078,8 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
         2 => unsafe {
             if kind == crate::pipe::FD_MEMFD {
                 crate::memfd::size((*open).pipe) as i64
+            } else if kind == crate::pipe::FD_SECRETMEM {
+                crate::secretmem::size((*open).pipe) as i64
             } else {
                 crate::vfs::size((*open).node) as i64
             }
@@ -34835,6 +34852,36 @@ unsafe fn read_at_user(
             }
             total as i64
         }
+        crate::pipe::FD_SECRETMEM => {
+            let id = (*open).pipe;
+            let mut cur = off.unwrap_or((*open).offset);
+            let want = len.min(LINUX_MAX_RW_COUNT as usize);
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut total = 0usize;
+            while total < want {
+                let chunk = (want - total).min(raw.len());
+                let buf = stack_buf(&mut raw, chunk);
+                let n = match crate::secretmem::read(id, cur, buf) {
+                    Ok(n) => n,
+                    Err(e) => return if total > 0 { total as i64 } else { e as i64 },
+                };
+                if n == 0 {
+                    break;
+                }
+                if write_user(pml4, ptr + total as u64, &buf[..n]).is_err() {
+                    return EFAULT as i64;
+                }
+                total += n;
+                cur = cur.saturating_add(n as u64);
+                if n < chunk {
+                    break;
+                }
+            }
+            if off.is_none() {
+                (*open).offset = cur;
+            }
+            total as i64
+        }
         _ => ESPIPE as i64,
     }
 }
@@ -34930,6 +34977,42 @@ unsafe fn write_at_user(
             }
             total as i64
         }
+        crate::pipe::FD_SECRETMEM => {
+            let id = (*open).pipe;
+            let mut cur = if force_append {
+                crate::secretmem::size(id)
+            } else if let Some(o) = off {
+                o
+            } else {
+                (*open).offset
+            };
+            let want = len.min(LINUX_MAX_RW_COUNT as usize);
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut total = 0usize;
+            while total < want {
+                let chunk = (want - total).min(raw.len());
+                let data = stack_buf(&mut raw, chunk);
+                if copy_from_user(pml4, ptr + total as u64, data).is_err() {
+                    return if total > 0 { total as i64 } else { EFAULT as i64 };
+                }
+                match crate::secretmem::write(id, cur, data) {
+                    Ok(n) => {
+                        total += n;
+                        cur = cur.saturating_add(n as u64);
+                        if n < chunk {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        return if total > 0 { total as i64 } else { e as i64 };
+                    }
+                }
+            }
+            if off.is_none() {
+                (*open).offset = cur;
+            }
+            total as i64
+        }
         _ => ESPIPE as i64,
     }
 }
@@ -34961,7 +35044,7 @@ fn sys_preadv_common(r: &LinuxRegs) -> i64 {
                     return EBADF as i64;
                 }
             }
-            crate::pipe::FD_MEMFD => {}
+            crate::pipe::FD_MEMFD | crate::pipe::FD_SECRETMEM => {}
             crate::procfs::FD_PROCFS => {}
             _ => return ESPIPE as i64,
         }
@@ -35035,7 +35118,7 @@ fn sys_pwritev_common(r: &LinuxRegs) -> i64 {
                     return EBADF as i64;
                 }
             }
-            crate::pipe::FD_MEMFD => {}
+            crate::pipe::FD_MEMFD | crate::pipe::FD_SECRETMEM => {}
             _ => return ESPIPE as i64,
         }
         let append = flags & RWF_APPEND != 0;
@@ -35044,6 +35127,7 @@ fn sys_pwritev_common(r: &LinuxRegs) -> i64 {
         let mut cur = if append || pos_append {
             match (*open).kind {
                 crate::pipe::FD_MEMFD => crate::memfd::size((*open).pipe),
+                crate::pipe::FD_SECRETMEM => crate::secretmem::size((*open).pipe),
                 _ => crate::vfs::size((*open).node),
             }
         } else if explicit {
