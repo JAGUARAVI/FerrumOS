@@ -305,6 +305,20 @@ fn sv_dict(entries: Vec<(&'static str, &'static str, Value)>) -> Value {
     )
 }
 
+fn ss_dict(entries: Vec<(&'static str, &'static str)>) -> Value {
+    Value::Array(
+        entries
+            .into_iter()
+            .map(|(k, v)| {
+                Value::Struct(vec![
+                    Value::String(k.to_string()),
+                    Value::String(v.to_string()),
+                ])
+            })
+            .collect(),
+    )
+}
+
 fn variant_field<'a>(dict: &'a Value, key: &str) -> Option<(&'a str, &'a Value)> {
     let Value::Array(items) = dict else {
         return None;
@@ -409,7 +423,7 @@ impl Snap {
 
     fn fp(&self) -> String {
         format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {}",
             self.present,
             self.link,
             self.source,
@@ -417,10 +431,7 @@ impl Snap {
             self.mask,
             self.gw,
             self.dns,
-            self.lease,
             self.server,
-            self.attempts,
-            self.failures,
             self.ifname,
             self.hostname
         )
@@ -1177,21 +1188,18 @@ impl Handler for NetManager {
                     let entries = vec![
                         (
                             "org.freedesktop.NetworkManager.network-control",
-                            "s",
-                            Value::String(answer.to_string()),
+                            answer,
                         ),
                         (
                             "org.freedesktop.NetworkManager.settings.modify.system",
-                            "s",
-                            Value::String(answer.to_string()),
+                            answer,
                         ),
                         (
                             "org.freedesktop.NetworkManager.settings.modify.hostname",
-                            "s",
-                            Value::String(answer.to_string()),
+                            answer,
                         ),
                     ];
-                    Outcome::Reply("a{ss}", vec![sv_dict(entries)])
+                    Outcome::Reply("a{ss}", vec![ss_dict(entries)])
                 }
                 "Enable" => {
                     let Some(on) = vals.first().and_then(Value::as_bool) else {

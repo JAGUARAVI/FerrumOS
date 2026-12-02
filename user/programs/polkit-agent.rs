@@ -35,6 +35,8 @@ mod wire;
 mod conn;
 #[path = "../dbus/svc.rs"]
 mod svc;
+#[path = "../dbus/verify_helper.rs"]
+mod verify_helper;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -42,9 +44,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::argon2;
-use crate::auth::ct;
-use crate::authflow::*;
+use crate::authflow::read_password;
 use crate::conn::Conn;
 use crate::svc::{Handler, IfaceDef, MethodDef, ObjectDef, Outcome, Service};
 use crate::wire::{Message, Value};
@@ -119,28 +119,6 @@ struct Agent {
     verbose: bool,
 }
 
-impl Agent {
-    fn verify(&mut self, name: &[u8], password: &[u8]) -> bool {
-        let Some(account) = lookup_account(name) else {
-            return false;
-        };
-        let cfg = argon2::Config::new(argon2::GUEST_M_KIB, argon2::GUEST_T, argon2::GUEST_P);
-        let words = match cfg.work_words() {
-            Ok(w) => w,
-            Err(_) => return false,
-        };
-        let addr = mmap(words * 8, PROT_READ | PROT_WRITE);
-        if addr <= 0 {
-            return false;
-        }
-        let work = unsafe { core::slice::from_raw_parts_mut(addr as *mut u64, words) };
-        let state = verify_password(account.name(), password, work);
-        argon2::wipe_work(work);
-        munmap(addr as usize, words * 8);
-        verify_ok(state)
-    }
-}
-
 impl Handler for Agent {
     fn get_property(
         &mut self,
@@ -184,7 +162,7 @@ impl Handler for Agent {
                 format!("agent is registered for uid {}, not {}", self.uid, uid),
             );
         }
-        let Some(account) = lookup_account_by_uid(uid) else {
+        let Some(account) = svc::passwd_by_uid(uid) else {
             return Outcome::Error(ERR_FAILED, "identity has no local account".to_string());
         };
         if self.verbose {
@@ -205,8 +183,10 @@ impl Handler for Agent {
         let _ = message;
         let mut password = [0u8; MAX_PASSWORD];
         let pn = read_password(&prompt[..n], &mut password);
-        let ok = self.verify(account.name(), &password[..pn]);
-        ct::wipe_bytes(&mut password);
+        let ok = verify_helper::verify_via_helper(account.name.as_bytes(), &password[..pn]);
+        for b in password.iter_mut().take(pn) {
+            *b = 0;
+        }
         if !ok {
             println!(
                 "POLKIT-AGENT-AUTH uid={} action={} result=denied",
@@ -302,7 +282,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             usage();
         }
     }
-    if lookup_account_by_uid(uid).is_none() {
+    if svc::passwd_by_uid(uid).is_none() {
         println!("POLKIT-AGENT-FAIL reason=unknown-user uid={}", Dec(uid as i64));
         return 1;
     }

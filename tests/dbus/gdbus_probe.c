@@ -934,10 +934,13 @@ static void check_accounts(GDBusConnection *c) {
         if (err) g_error_free(err);
         return;
     }
-    const char *upath = NULL;
-    g_variant_get(r, "(&o)", &upath);
-    printf("GDBUS-ACCOUNTS-USER path=%s\n", upath ? upath : "?");
-    if (!upath || strcmp(upath, "/org/freedesktop/Accounts/User1000") != 0)
+    const char *upath_raw = NULL;
+    char upath_buf[256];
+    g_variant_get(r, "(&o)", &upath_raw);
+    snprintf(upath_buf, sizeof(upath_buf), "%s", upath_raw ? upath_raw : "");
+    const char *upath = upath_buf;
+    printf("GDBUS-ACCOUNTS-USER path=%s\n", upath);
+    if (strcmp(upath, "/org/freedesktop/Accounts/User1000") != 0)
         failf("FindUserByName returned the wrong path");
     g_variant_unref(r);
 
@@ -1037,7 +1040,7 @@ static GVariant *subject_user(guint32 uid) {
     GVariantBuilder b;
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b, "{sv}", "uid",
-                          g_variant_new_variant(g_variant_new_uint32(uid)));
+                          g_variant_new_uint32(uid));
     return g_variant_new("(s@a{sv})", "unix-user", g_variant_builder_end(&b));
 }
 
@@ -1045,7 +1048,7 @@ static GVariant *subject_process(guint32 pid) {
     GVariantBuilder b;
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b, "{sv}", "pid",
-                          g_variant_new_variant(g_variant_new_uint32(pid)));
+                          g_variant_new_uint32(pid));
     return g_variant_new("(s@a{sv})", "unix-process", g_variant_builder_end(&b));
 }
 
@@ -1062,7 +1065,7 @@ static gboolean check_auth_call(GDBusConnection *c, GVariant *subject,
                        "CheckAuthorization",
                        g_variant_new("(@(sa{sv})s@a{ss}us)", subject, action,
                                      g_variant_builder_end(&d), flags, ""),
-                       G_VARIANT_TYPE("(bba{ss})"), &err);
+                       G_VARIANT_TYPE("((bba{ss}))"), &err);
     if (!r) {
         failf("%s name=%s message=%s", label, remote_name(err),
               err ? err->message : "?");
@@ -1070,7 +1073,7 @@ static gboolean check_auth_call(GDBusConnection *c, GVariant *subject,
         return FALSE;
     }
     GVariant *details = NULL;
-    g_variant_get(r, "(bb@a{ss})", authorized, challenge, &details);
+    g_variant_get(r, "((bb@a{ss}))", authorized, challenge, &details);
     printf("GDBUS-POLKIT %s authorized=%d challenge=%d\n", label,
            *authorized ? 1 : 0, *challenge ? 1 : 0);
     g_variant_unref(details);
@@ -1382,6 +1385,15 @@ static void check_session_bus(const char *session_address,
     g_object_unref(s);
 }
 
+static void check_session_portal(const char *session_address) {
+    GDBusConnection *s = open_bus(session_address, "session");
+    if (!s)
+        return;
+    check_portal(s);
+    g_dbus_connection_flush_sync(s, NULL, NULL);
+    g_object_unref(s);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("GDBUS-START mode=%s\n", argc >= 2 ? argv[1] : "?");
@@ -1394,10 +1406,25 @@ int main(int argc, char **argv) {
         g_object_unref(c);
         return failures == 0 ? 0 : 1;
     }
+    if (argc >= 4 && strcmp(argv[1], "desktop") == 0) {
+        GDBusConnection *system = open_bus(argv[2], "system");
+        if (!system)
+            return 1;
+        check_networkmanager(system);
+        check_upower(system);
+        check_accounts(system);
+        check_polkit(system);
+        check_colord(system);
+        g_dbus_connection_flush_sync(system, NULL, NULL);
+        g_object_unref(system);
+        check_session_portal(argv[3]);
+        printf("GDBUS-DONE failures=%d\n", failures);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc < 4) {
         fprintf(stderr,
                 "usage: gdbus-probe main SYSTEM_ADDRESS SESSION_ADDRESS "
-                "[SESSION_ID]\n");
+                "[SESSION_ID] | desktop SYSTEM_ADDRESS SESSION_ADDRESS\n");
         return 2;
     }
     const char *system_address = argv[2];
@@ -1414,11 +1441,6 @@ int main(int argc, char **argv) {
     check_network(system);
     check_settings(system);
     check_login1(system, session_id);
-    check_networkmanager(system);
-    check_upower(system);
-    check_accounts(system);
-    check_polkit(system);
-    check_colord(system);
     check_can_power(system);
     check_session_bus(session_address, system);
 

@@ -236,6 +236,7 @@ impl Service {
             self.conn.unique_name(),
             Dec(getpid() as i64)
         );
+        let mut next_liveness = os::now_ms().saturating_add(2000);
         while !self.exit && !h.done() {
             if !self.drain(h) {
                 break;
@@ -246,6 +247,28 @@ impl Service {
             h.tick(&mut self.conn);
             if self.exit || h.done() {
                 break;
+            }
+            // The broker closes every client socket on shutdown.  Poll HUP is
+            // normally enough, but a missed wakeup on a multi-client AF_UNIX
+            // close would leave a service alive on a dead bus.  A bounded
+            // ownership probe detects that case and also notices a replaced
+            // name.
+            let now = os::now_ms();
+            if now >= next_liveness {
+                next_liveness = now.saturating_add(2000);
+                match self.conn.name_has_owner(&self.name) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        println!("{}-LIVENESS-LOST name={}", self.tag, self.name);
+                        self.exit = true;
+                        break;
+                    }
+                    Err(_) => {
+                        println!("{}-LIVENESS-LOST name={}", self.tag, self.name);
+                        self.exit = true;
+                        break;
+                    }
+                }
             }
             let mut pfds = [PollFd::new(self.conn.fd(), os::POLLIN)];
             let r = poll(&mut pfds, 500);

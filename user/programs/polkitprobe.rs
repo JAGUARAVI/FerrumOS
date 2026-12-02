@@ -21,11 +21,6 @@ extern crate alloc;
 
 include!("../userlib.rs");
 
-#[path = "../auth/mod.rs"]
-mod auth;
-#[path = "../authflow.rs"]
-mod authflow;
-
 #[path = "../dbus/alloc.rs"]
 mod native_alloc;
 #[path = "../dbus/os.rs"]
@@ -36,6 +31,8 @@ mod wire;
 mod conn;
 #[path = "../dbus/svc.rs"]
 mod svc;
+#[path = "../dbus/verify_helper.rs"]
+mod verify_helper;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -43,9 +40,6 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::auth::argon2;
-use crate::auth::ct;
-use crate::authflow::{lookup_account_by_uid, verify_ok, verify_password};
 use crate::conn::Conn;
 use crate::svc::{Handler, IfaceDef, MethodDef, ObjectDef, Outcome, Service};
 use crate::wire::{Message, Value};
@@ -139,32 +133,6 @@ struct Probe {
 }
 
 impl Probe {
-    fn verify(&self, name: &[u8]) -> bool {
-        let Some(account) = lookup_account_by_uid(TARGET_UID) else {
-            return false;
-        };
-        if account.name() != name {
-            return false;
-        }
-        let cfg = argon2::Config::new(argon2::GUEST_M_KIB, argon2::GUEST_T, argon2::GUEST_P);
-        let Ok(words) = cfg.work_words() else {
-            return false;
-        };
-        let addr = mmap(words * 8, PROT_READ | PROT_WRITE);
-        if addr <= 0 {
-            return false;
-        }
-        let work = unsafe { core::slice::from_raw_parts_mut(addr as *mut u64, words) };
-        let mut pw = [0u8; MAX_PASSWORD];
-        let n = self.password.len().min(MAX_PASSWORD);
-        pw[..n].copy_from_slice(&self.password.as_bytes()[..n]);
-        let st = verify_password(account.name(), &pw[..n], work);
-        argon2::wipe_work(work);
-        ct::wipe_bytes(&mut pw);
-        munmap(addr as usize, words * 8);
-        verify_ok(st)
-    }
-
     fn send_check(&mut self, conn: &mut Conn, allow_interaction: bool) -> Result<(), String> {
         let subject = Value::Struct(vec![
             Value::String("unix-user".to_string()),
@@ -245,7 +213,7 @@ impl Handler for Probe {
             self.done = true;
             return Outcome::Error(ERR_FAILED, "unexpected action/uid".to_string());
         }
-        if !self.verify(b"ferrum") {
+        if !verify_helper::verify_via_helper(b"ferrum", self.password.as_bytes()) {
             println!("POLKITPROBE-PASSWORD result=denied");
             self.exit_code = 1;
             self.done = true;

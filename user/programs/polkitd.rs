@@ -220,6 +220,20 @@ fn parse_identity(v: &Value) -> Option<u32> {
     dict_u32(&fields[1], "uid")
 }
 
+fn ss_dict<'a>(entries: Vec<(&'static str, &'a str)>) -> Value {
+    Value::Array(
+        entries
+            .into_iter()
+            .map(|(k, v)| {
+                Value::Struct(vec![
+                    Value::String(k.to_string()),
+                    Value::String(v.to_string()),
+                ])
+            })
+            .collect(),
+    )
+}
+
 fn sv_dict(entries: Vec<(&'static str, &'static str, Value)>) -> Value {
     Value::Array(
         entries
@@ -514,10 +528,11 @@ impl Authority {
         caller_pid: u32,
     ) -> Result<u32, String> {
         let agent = &self.agents[agent_idx];
-        let details = sv_dict(vec![
-            ("polkit.message", "s", Value::String(action.message.to_string())),
-            ("polkit.gettext_domain", "s", Value::String("ferrum".to_string())),
-            ("polkit.caller-pid", "s", Value::String(format!("{}", caller_pid))),
+        let caller_pid_text = format!("{}", caller_pid);
+        let details = ss_dict(vec![
+            ("polkit.message", action.message),
+            ("polkit.gettext_domain", "ferrum"),
+            ("polkit.caller-pid", caller_pid_text.as_str()),
         ]);
         let ident = Value::Struct(vec![
             Value::String("unix-user".to_string()),
