@@ -201,8 +201,11 @@ gate requires both host resource ids in QEMU's
 `virtio_gpu_cmd_set_scanout`/`res_flush` trace, no
 `TRANSFER_FROM_HOST_3D` for either resource, two
 `WAYLAND-DMABUF-DIRECT` binds and a buffer release after replacement.  It
-then runs a `wl_shm` client and checks QMP pixels, so the CPU fallback is
-still exercised on the same compositor.
+then runs a `wl_shm` client before the first GL scanout and requires its
+map/frame path to complete, so the CPU fallback is still exercised on the
+same compositor.  QEMU 8.2's egl-headless refuses QMP for every
+`virtio-gpu-gl` console (including the 2D text console), so this gate makes
+no QMP pixel claim; the Wayland/desktop gates cover wl_shm QMP pixels.
 
 The release is a bounded **hold-until-replaced** rule, not a vblank fence:
 the wl_buffer stays held while it is on scanout 0 and is released only after

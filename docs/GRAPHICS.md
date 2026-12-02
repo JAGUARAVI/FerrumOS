@@ -620,10 +620,14 @@ documented as such.
 runs `tests/gpu/dmabuf_wl_client.c` (two virgl/GBM frames, no
 `glReadPixels`/`gbm_bo_map`) against the native compositor, and requires both
 imported resource ids in the QEMU `SET_SCANOUT`/`RESOURCE_FLUSH` trace with
-zero host->guest transfers.  It then runs a wl_shm client on the same
-compositor and checks QMP pixels, proving the fallback stays intact.  QEMU
-8.2 cannot QMP-capture a GL-texture scanout; the gate records that exact
-`no surface` error and makes no QMP pixel claim for the direct frame.
+zero host->guest transfers.  It also runs a wl_shm client on the same
+compositor before the first GL scanout and requires its map/frame path to
+complete, proving the CPU fallback stays intact.  QEMU 8.2's egl-headless
+backend refuses QMP screendump for any `virtio-gpu-gl` console (the kernel
+text console as well as the GL texture), so the gate records that exact
+`no surface` error and makes no QMP pixel claim for this QEMU configuration;
+`make test-wayland-native` and `make test-desktop` remain the QMP
+wl_shm/desktop pixel gates.
 
 ### Evidence and gate
 
