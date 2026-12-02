@@ -37,8 +37,20 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Linux virtgpu UAPI subset: the 2D virtio-gpu model still creates a render
+ * node but reports 3D_FEATURES=0.  Renderer selection must require the 3D
+ * feature, not just a node path. */
+struct virtgpu_getparam {
+  unsigned long long param;
+  unsigned long long value;
+};
+#define VIRTGPU_PARAM_3D_FEATURES 1ULL
+#define DRM_IOCTL_VIRTGPU_GETPARAM \
+  _IOWR('d', 0x43, struct virtgpu_getparam)
 
 /* Set by configure_renderer(): 1 when the session selected the virtio-gpu
  * render node (Xwayland must then bring up glamor/DRI3 instead of -shm). */
@@ -547,6 +559,17 @@ static int open_render_node(char *out, size_t size) {
   return 0;
 }
 
+static int render_node_has_3d(const char *node) {
+  int fd = open(node, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return 0;
+  struct virtgpu_getparam p;
+  memset(&p, 0, sizeof(p));
+  p.param = VIRTGPU_PARAM_3D_FEATURES;
+  int ok = ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &p) == 0 && p.value != 0;
+  close(fd);
+  return ok;
+}
+
 static void configure_renderer(void) {
   const char *forced = getenv("FERRUM_GNOME_GPU");
   int force_soft = forced && (strcmp(forced, "softpipe") == 0 ||
@@ -554,7 +577,8 @@ static void configure_renderer(void) {
   char node[64];
   int have_node = !force_soft && open_render_node(node, sizeof(node));
   int have_driver = access("/disk/lib/dri/virtio_gpu_dri.so", R_OK) == 0;
-  if (have_node && have_driver) {
+  int have_3d = have_node && render_node_has_3d(node);
+  if (have_node && have_driver && have_3d) {
     g_render_node = 1;
     unsetenv("LIBGL_ALWAYS_SOFTWARE");
     unsetenv("GALLIUM_DRIVER");
@@ -567,7 +591,9 @@ static void configure_renderer(void) {
            "driver=/disk/lib/dri/virtio_gpu_dri.so\n", node);
   } else {
     const char *why = force_soft ? "forced-softpipe" :
-                      !have_node ? "no-render-node" : "no-virtio-driver";
+                      !have_node ? "no-render-node" :
+                      !have_driver ? "no-virtio-driver" :
+                      "no-3d-features";
     set_env("GALLIUM_DRIVER", "softpipe");
     set_env("LIBGL_ALWAYS_SOFTWARE", "1");
     set_env("MESA_LOADER_DRIVER_OVERRIDE", "swrast");

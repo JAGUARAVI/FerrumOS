@@ -1081,6 +1081,12 @@ def main() -> int:
             if args.prepare_only:
                 log(f"GNOME-PKG: PREPARED {image}")
                 return 0
+            # Boot a disposable copy: the package transactions and the
+            # session must not dirty the reusable pre-install base image.
+            run_image = os.path.join(work, "gate-disk.img")
+            log(f"  copy {image} -> {run_image}")
+            shutil.copyfile(image, run_image)
+            image = run_image
         log(f"== boot {image} (accel {args.accel}"
             + (", installed" if args.installed else "") + ")")
         return run_gate(image, args.keep, args.evidence, args.accel,

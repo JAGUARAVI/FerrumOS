@@ -31,7 +31,7 @@ FerrumOS 0.1  monolithic x86_64 Rust kernel
   paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
   heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
   virtio-input: absolute tablet ready (0:1:0)
-  timer: 1000 Hz PIT, TSC 2.493 GHz
+  timer: 1000 Hz PIT, TSC 2.482 GHz
   usb: no xHCI controller
   virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000002 virgl=off capset=0
   virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
@@ -58,11 +58,11 @@ irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
   ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
   ahci: controller ready, no ATA disk on implemented ports
   virtio-blk: vd0 at PCI 00:02.0 3145728 sectors x 512 B, flush=1 ro=0 probe=ok
-  disk: FerrumFS2 mounted at /disk (1280 MiB, 182065 blocks free)
+  disk: FerrumFS2 mounted at /disk (1280 MiB, 181967 blocks free)
   esp: type 0xEF partition is not a valid FAT32 volume; skipped
   vfs: persistent FFS2 attached at /disk
   scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
-boot complete in 5738 ms
+boot complete in 5670 ms
 
 
 Welcome to the FerrumOS shell.
@@ -115,27 +115,25 @@ DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/s
 DBUSD-READY address=/run/dbus/session_bus_socket max_clients=64 machine_id=0123456789abcdef0123456789abcdef pid=4 bus=system
 SESSION-BUS-READY socket=/run/dbus/session_bus_socket
 linux: build_stack enter argc=3 envc=51 argv0_len=19
-linux: build_stack exit sp=0x7ffff61e25d0
+linux: build_stack exit sp=0x7fffea84a5d0
 DBUSD-ACCEPT client=1 slot=0
 linux: build_stack enter argc=2 envc=51 argv0_len=22
-linux: build_stack exit sp=0x7fffe7e5a5f0
+linux: build_stack exit sp=0x7fffd47615f0
 SESSION-CLIENT pid=5 path=/disk/bin/de-launch
 GNOME-LAUNCH-ROOT backgrounds=link
 GNOME-LAUNCH-ROOT usr-links=15
 GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
 GNOME-LAUNCH-TMP-SH src=/disk/bin/sh dst=/tmp/sh xkbcomp=/tmp/bin/xkbcomp
-GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH-GPU mode=softpipe reason=no-3d-features
 GNOME-LAUNCH session=gnome display=:9 uid=0
 GNOME-SESSION-BUS path=/run/dbus/session_bus_socket
 GNOME-SESSION-XWAYLAND pid=6 display=:9
-DBUSD-ACCEPT client=2 slot=0
-linux: build_stack enter argc=11 envc=59 argv0_len=18
-linux: build_stack exit sp=0x7fffcd2a12d0
 GNOME-SESSION-WM pid=7 log=/tmp/gnome-x11wm.log
-linux: build_stack enter argc=2 envc=58 argv0_len=21
-linux: build_stack exit sp=0x7ffff7fdc380
-libEGL warning: egl: failed to create dri2 screen
-libEGL warning: NEEDS EXTENSION: falling back to kms_swrast
+DBUSD-ACCEPT client=2 slot=0
+linux: build_stack enter argc=12 envc=60 argv0_len=18
+linux: build_stack exit sp=0x7ffffefc5290
+linux: build_stack enter argc=2 envc=60 argv0_len=21
+linux: build_stack exit sp=0x7fffdb521330
 WAYLAND-CLIENT id=0 fd=9
 WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
 WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
@@ -144,15 +142,10 @@ WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=6
 WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=7
 WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=8
 WAYLAND-BIND client=0 name=10 interface=xwayland_shell_v1 version=1 id=9
-WAYLAND-BIND client=0 name=11 interface=wl_drm version=2 id=10
-Refusing to try glamor on softpipe
-XWAYLAND: Disabling GLAMOR support
-EGL setup failed, disabling glamor
-Failed to initialize glamor, falling back to sw
-linux: build_stack enter argc=3 envc=59 argv0_len=2
-linux: build_stack exit sp=0x7fffd61a32b0
-linux: build_stack enter argc=13 envc=60 argv0_len=16
-linux: build_stack exit sp=0x7fffe4606260
+linux: build_stack enter argc=3 envc=60 argv0_len=2
+linux: build_stack exit sp=0x7fffe0658290
+linux: build_stack enter argc=13 envc=61 argv0_len=16
+linux: build_stack exit sp=0x7ffffb5cd230
 The XKEYBOARD keymap compiler (xkbcomp) reports:
 > Warning:          Could not resolve keysym XF86CameraAccessEnable
 > Warning:          Could not resolve keysym XF86CameraAccessDisable
@@ -172,39 +165,375 @@ The XKEYBOARD keymap compiler (xkbcomp) reports:
 > Warning:          Could not resolve keysym XF86SidevuSonar
 > Warning:          Could not resolve keysym XF86NavInfo
 Errors from xkbcomp are not fatal to the X server
-WAYLAND-POOL client=0 id=11 size=1024 mmap=4096
-WAYLAND-BUFFER client=0 id=12 pool=11 offset=0 16x16 stride=64 format=0
+WAYLAND-POOL client=0 id=3 size=1024 mmap=4096
+WAYLAND-BUFFER client=0 id=11 pool=3 offset=0 16x16 stride=64 format=0
 WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
-WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=3
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=10
 WAYLAND-KEYMAP client=0 format=1 size=3687 fd=8
-WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
 WAYLAND-PRESENT mode=drm 1280x800
 WAYLAND-FRAME n=1
-linux: build_stack enter argc=3 envc=59 argv0_len=2
-linux: build_stack exit sp=0x7fffd415d2b0
-linux: build_stack enter argc=13 envc=60 argv0_len=16
-linux: build_stack exit sp=0x7fffd61c4260
+linux: build_stack enter argc=3 envc=60 argv0_len=2
+linux: build_stack exit sp=0x7ffffdb97290
+linux: build_stack enter argc=13 envc=61 argv0_len=16
+linux: build_stack exit sp=0x7fffc8fd1230
 GNOME-SESSION-WM-READY display=:9
-linux: build_stack enter argc=1 envc=59 argv0_len=24
-linux: build_stack exit sp=0x7ffff849c360
+linux: build_stack enter argc=1 envc=60 argv0_len=24
+linux: build_stack exit sp=0x7fffd1dbc340
 EGLPROBE-DISPLAY :9
 EGLPROBE-WINDOW 0x400001
-WAYLAND-POOL client=0 id=16 size=307200 mmap=307200
-WAYLAND-BUFFER client=0 id=18 pool=16 offset=0 320x240 stride=1280 format=1
-WAYLAND-XWAYLAND-SURFACE client=0 id=20 surface=19 x=64 y=80
-WAYLAND-XWAYLAND-SERIAL client=0 id=20 surface=19 serial=000000000000000000000001
-WAYLAND-UNMAP client=0 surface=19 was_mapped=false
-EGLPROBE-EGLDISPLAY 0x77aa10
+WAYLAND-POOL client=0 id=15 size=307200 mmap=307200
+WAYLAND-BUFFER client=0 id=17 pool=15 offset=0 320x240 stride=1280 format=1
+WAYLAND-XWAYLAND-SURFACE client=0 id=19 surface=18 x=64 y=80
+WAYLAND-XWAYLAND-SERIAL client=0 id=19 surface=18 serial=000000000000000000000001
+WAYLAND-UNMAP client=0 surface=18 was_mapped=false
+EGLPROBE-EGLDISPLAY 0x604a10
 EGLPROBE-INIT
-libEGL warning: DRI3 error: Could not get DRI3 device
-libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
 EGLPROBE-VERSION 1.5 vendor=Mesa Project
 EGLPROBE-CONFIG ok
 EGLPROBE-SURFACE ok
-gnome-launch: EGL probe failed status=11 errno=0
+EGLPROBE-CONTEXT ok
+EGLPROBE-MAKE-CURRENT
+EGLPROBE-GL vendor=Mesa renderer=softpipe version=3.3 (Compatibility Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+WAYLAND-XWAYLAND-DESTROY client=0 id=19 surface=18
+WAYLAND-SURFACE-DESTROY client=0 surface=18
+EGLPROBE-DONE
+GNOME-SESSION-EGLPROBE-OK
+GNOME-SESSION-SHELL pid=8
+linux: build_stack enter argc=5 envc=60 argv0_len=21
+linux: build_stack exit sp=0x7fffcb3312e0
+DBUSD-ACCEPT client=3 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-ACCEPT client=4 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.1
+libmutter-Message: 16:26:17.278: Running GNOME Shell (using mutter 46.2) as a Wayland display server
+
+(gnome-shell:8): libmutter-WARNING **: 16:26:17.405: Could not create database of Wacom devices, expect tablets to misbehave
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SessionManager'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager',arg0='org.gnome.SessionManager'
+WAYLAND-POOL client=0 id=20 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=21 pool=20 offset=0 1x1 stride=4 format=0
+WAYLAND-POOL client=0 id=22 size=4 mmap=4096
+WAYLAND-BUFFER client=0 id=23 pool=22 offset=0 1x1 stride=4 format=0
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',path='/org/freedesktop/DBus'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.DBus'
+DBUSD-NAME request=org.gnome.Shell owner=:1.0 reply=1
+libmutter-Message: 16:26:24.458: Using Wayland display name 'wayland-gnome'
+Window manager warning: Failed to set environment variable WAYLAND_DISPLAY for gnome-session: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+GNOME-SHELL-STATE t60s pid=8 State:	R (ready) wchan=ready
+ syscall=-
+GNOME-SHELL-WMLOG t60s
+X11-WM-WAIT display=:9 attempt=0
+X11-WM-READY display=:9 root=0x144 composite=0.4
+X11-WM-MAP window=0x400001
+X11-WM-FOCUS window=0x400001
+X11-WM-FOCUS window=0x400001
+
+DBUSD-NAME request=org.gnome.Mutter.DisplayConfig owner=:1.0 reply=1
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Color'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Color',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Color',arg0='org.gnome.SettingsDaemon.Color'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Color',interface='org.gnome.SettingsDaemon.Color',path='/org/gnome/SettingsDaemon/Color'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Power.Screen'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Power.Screen',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Power',arg0='org.gnome.SettingsDaemon.Power.Screen'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Power.Screen',interface='org.gnome.SettingsDaemon.Power.Screen',path='/org/gnome/SettingsDaemon/Power'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.LowMemoryMonitor'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='net.hadess.SwitcherooControl'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='net.hadess.SensorProxy'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.ColorManager'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.ColorManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/ColorManager',arg0='org.freedesktop.ColorManager'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.ColorManager',interface='org.freedesktop.ColorManager',path='/org/freedesktop/ColorManager'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.login1'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep',path='/org/freedesktop/login1'
+DBUSD-NAME request=org.gnome.Mutter.IdleMonitor owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Mutter.InputMapping owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Mutter.ScreenCast owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Mutter.RemoteDesktop owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Mutter.InputCapture owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Mutter.ServiceChannel owner=:1.0 reply=1
+
+(gnome-shell:8): libmutter-WARNING **: 16:28:15.096: There is no colord server available
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SessionManager/Presence',arg0='org.gnome.SessionManager'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SessionManager',interface='org.gnome.SessionManager',path='/org/gnome/SessionManager/Presence'
+DBUSD-NAME request=org.gnome.Shell.Wacom.PadOsd owner=:1.0 reply=1
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.SettingsDaemon.Wacom'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Wacom',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/SettingsDaemon/Wacom',arg0='org.gnome.SettingsDaemon.Wacom'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.SettingsDaemon.Wacom',interface='org.gnome.SettingsDaemon.Wacom',path='/org/gnome/SettingsDaemon/Wacom'
+
+(gnome-shell:8): IBUS-WARNING **: 16:28:36.580: Unable to load /var/lib/dbus/machine-id: Failed to open file “/var/lib/dbus/machine-id”: No such file or directory
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.gnome.Shell.Screencast'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.Shell.Screencast',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/gnome/Shell/Screencast',arg0='org.gnome.Shell.Screencast'
+DBUSD-MATCH add client=0 rule=type='signal',sender='org.gnome.Shell.Screencast',interface='org.gnome.Shell.Screencast',path='/org/gnome/Shell/Screencast'
+DBUSD-NAME request=org.gtk.Notifications owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Shell.Introspect owner=:1.0 reply=1
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.Accounts'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.Accounts',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/Accounts',arg0='org.freedesktop.Accounts'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.Accounts',interface='org.freedesktop.Accounts',path='/org/freedesktop/Accounts'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.PackageKit'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.PackageKit',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/PackageKit',arg0='org.freedesktop.PackageKit.Offline'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.PackageKit',interface='org.freedesktop.PackageKit.Offline',path='/org/freedesktop/PackageKit'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',arg0='org.freedesktop.UPower'
+DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/UPower/devices/DisplayDevice',arg0='org.freedesktop.UPower.Device'
+DBUSD-NAME request=org.gnome.Shell.Portal owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Shell.AudioDeviceSelection owner=:1.0 reply=1
+DBUSD-NAME request=org.gnome.Shell.Screenshot owner=:1.0 reply=1
+DBUSD-NAME request=org.gtk.MountOperationHandler owner=:1.0 reply=1
+GNOME Shell-Message: 16:28:43.180: Failed to launch ibus-daemon: Failed to execute child process “ibus-daemon” (No such file or directory)
+
+(gnome-shell:8): GNOME Shell-CRITICAL **: 16:28:43.754: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+Stack trace:
+  asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
+  @resource:///org/gnome/shell/ui/init.js:21:20
+
+
+(gnome-shell:8): GNOME Shell-CRITICAL **: 16:28:43.761: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+
+Stack trace:
+  asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
+  @resource:///org/gnome/shell/ui/init.js:21:20
+
+
+(gnome-shell:8): libmutter-WARNING **: 16:28:55.299: (../src/backends/meta-barrier.c:258):init_barrier_impl: runtime check failed: (priv->impl)
+
+(gnome-shell:8): libmutter-WARNING **: 16:28:55.302: (../src/backends/meta-barrier.c:258):init_barrier_impl: runtime check failed: (priv->impl)
+
+(gnome-shell:8): libmutter-WARNING **: 16:28:55.303: (../src/backends/meta-barrier.c:258):init_barrier_impl: runtime check failed: (priv->impl)
+WAYLAND-POOL client=0 id=24 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=25 pool=24 offset=0 800x600 stride=3200 format=1
+WAYLAND-XWAYLAND-SURFACE client=0 id=27 surface=26 x=100 y=116
+WAYLAND-XWAYLAND-SERIAL client=0 id=27 surface=26 serial=000000000000000000000002
+WAYLAND-UNMAP client=0 surface=26 was_mapped=false
+
+(gnome-shell:8): accountsservice-WARNING **: 16:28:56.235: ActUserManager: user (null) has no username (uid: -1)
+
+(gnome-shell:8): GLib-GIO-WARNING **: 16:28:56.500: Error creating IO channel for /proc/self/mountinfo: Invalid argument (g-io-error-quark, 13)
+DBUSD-NAME request=org.gnome.keyring.SystemPrompter owner=:1.0 reply=1
+GNOME Shell-Message: 16:29:34.976: Failed to register AuthenticationAgent
+WAYLAND-POOL client=0 id=28 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=29 pool=28 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=29 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=30
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00282828
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00282828
+WAYLAND-BUF client=0 id=29 800x600 fmt=1 p0=0x00282828 mid=0x00282828
+WAYLAND-FRAME n=2
+WAYLAND-SURFACE-ENTER client=0 surface=26 output=6
+WAYLAND-INPUT keyboard-focus client=0 surface=26
+WAYLAND-COMMIT client=0 surface=26 buffer=29 800x600 attach=0,0 pos=100,116 z=1 serial=7
+WAYLAND-MAP client=0 surface=26 x=100 y=116 w=800 h=600 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=30 serial=7
+WAYLAND-RELEASE client=0 buffer=29 serial=7
+WAYLAND-POOL client=0 id=30 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=31 pool=30 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=31 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=32
+WAYLAND-COMMIT client=0 surface=26 buffer=31 800x600 attach=0,0 pos=100,116 z=1 serial=8
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00282828
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00282828
+WAYLAND-BUF client=0 id=31 800x600 fmt=1 p0=0x00282828 mid=0x00282828
+WAYLAND-FRAME n=3
+WAYLAND-CALLBACK-DONE client=0 callback=32 serial=8
+WAYLAND-RELEASE client=0 buffer=31 serial=8
+WAYLAND-POOL client=0 id=32 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=33 pool=32 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=33 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=34
+WAYLAND-COMMIT client=0 surface=26 buffer=33 800x600 attach=0,0 pos=100,116 z=1 serial=9
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x002b282a
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x002b282a
+WAYLAND-BUF client=0 id=33 800x600 fmt=1 p0=0x00282828 mid=0x002b282a
+WAYLAND-FRAME n=4
+WAYLAND-CALLBACK-DONE client=0 callback=34 serial=9
+WAYLAND-RELEASE client=0 buffer=33 serial=9
+GNOME Shell-Message: 16:30:11.752: GNOME Shell started at Wed Dec 02 2026 16:28:42 GMT+0000 (Coordinated Universal Time)
+GNOME Shell-Message: 16:30:12.220: Registering session with GDM
+WAYLAND-POOL client=0 id=34 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=35 pool=34 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=35 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=36
+WAYLAND-COMMIT client=0 surface=26 buffer=35 800x600 attach=0,0 pos=100,116 z=1 serial=10
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00622949
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-BUF client=0 id=35 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-FRAME n=5
+WAYLAND-CALLBACK-DONE client=0 callback=36 serial=10
+WAYLAND-RELEASE client=0 buffer=35 serial=10
+GNOME Shell-Message: 16:30:19.407: Error registering session with GDM: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+WAYLAND-INPUT abs code=0 value=10247
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=399 y=399 hit_client=0 hit_surface=26
+WAYLAND-INPUT pointer-enter client=0 surface=26 x=299 y=283
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00622949
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-FRAME n=6
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00622949
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-FRAME n=7
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=26 z=2
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00622949
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-FRAME n=8
+WAYLAND-INPUT button client=0 button=272 state=1
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+WAYLAND-INPUT key client=0 code=1 state=1 mods=0
+WAYLAND-INPUT key client=0 code=1 state=0 mods=0
+WAYLAND-INPUT key client=0 code=1 state=1 mods=0
+WAYLAND-INPUT key client=0 code=1 state=0 mods=0
+WAYLAND-POOL client=0 id=36 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=37 pool=36 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=37 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=38
+WAYLAND-COMMIT client=0 surface=26 buffer=37 800x600 attach=0,0 pos=100,116 z=2 serial=18
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00282828 srcmid=0x00622949
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-BUF client=0 id=37 800x600 fmt=1 p0=0x00282828 mid=0x00622949
+WAYLAND-FRAME n=9
+WAYLAND-CALLBACK-DONE client=0 callback=38 serial=18
+WAYLAND-RELEASE client=0 buffer=37 serial=18
+WAYLAND-POOL client=0 id=38 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=39 pool=38 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=39 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=40
+WAYLAND-COMMIT client=0 surface=26 buffer=39 800x600 attach=0,0 pos=100,116 z=2 serial=19
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00000000 srcmid=0x005b2242
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-BUF client=0 id=39 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-FRAME n=10
+WAYLAND-CALLBACK-DONE client=0 callback=40 serial=19
+WAYLAND-RELEASE client=0 buffer=39 serial=19
+GNOME Shell-Message: 16:30:29.857: No permission to control network connections: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+WAYLAND-POOL client=0 id=40 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=41 pool=40 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=41 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=42
+WAYLAND-COMMIT client=0 surface=26 buffer=41 800x600 attach=0,0 pos=100,116 z=2 serial=20
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00000000 srcmid=0x005b2242
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-BUF client=0 id=41 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-FRAME n=11
+WAYLAND-CALLBACK-DONE client=0 callback=42 serial=20
+WAYLAND-RELEASE client=0 buffer=41 serial=20
+linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ListNames
+linux: build_stack enter argc=12 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffd2da9c40
+linux: pid 10 started (/disk/bin/gnome-launch)
+GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=softpipe reason=no-3d-features
+GNOME-LAUNCH exec=/disk/bin/gdbus pid=10 uid=0
+linux: build_stack enter argc=9 envc=39 argv0_len=15
+linux: build_stack exit sp=0x7ffff3ec2530
+WAYLAND-POOL client=0 id=42 size=1920000 mmap=1921024
+WAYLAND-BUFFER client=0 id=43 pool=42 offset=0 800x600 stride=3200 format=1
+WAYLAND-ATTACH client=0 surface=26 buffer=43 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=26 callback=44
+WAYLAND-COMMIT client=0 surface=26 buffer=43 800x600 attach=0,0 pos=100,116 z=2 serial=21
+WAYLAND-DRAW items=1 first=800x600 fmt=1 at=100,116 src0=0x00000000 srcmid=0x005b2242
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=23 1x1 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=25 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-BUF client=0 id=43 800x600 fmt=1 p0=0x00000000 mid=0x005b2242
+WAYLAND-FRAME n=12
+WAYLAND-CALLBACK-DONE client=0 callback=44 serial=21
+WAYLAND-RELEASE client=0 buffer=43 serial=21
+
+(gnome-shell:8): GNOME Shell-WARNING **: 16:30:37.478: Missing required core component Settings, expect trouble…
+[E] pw.loop [loop.c:67 pw_loop_new()] 0x7eff137c90d0: can't make support.system handle: No such file or directory
+** Message: 16:30:37.607: Failed to start camera monitor
+DBUSD-ACCEPT client=5 slot=2
+DBUSD-AUTH client=2 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.2
+([':1.0', ':1.1', ':1.2', 'org.freedesktop.DBus', 'org.gnome.Mutter.DisplayConfig', 'org.gnome.Mutter.IdleMonitor', 'org.gnome.Mutter.InputCapture', 'org.gnome.Mutter.InputMapping', 'org.gnome.Mutter.RemoteDesktop', 'org.gnome.Mutter.ScreenCast', 'org.gnome.Mutter.ServiceChannel', 'org.gnome.Shell', 'org.gnome.Shell.AudioDeviceSelection', 'org.gnome.Shell.Introspect', 'org.gnome.Shell.Portal', 'org.gnome.Shell.Screenshot', 'org.gnome.Shell.Wacom.PadOsd', 'org.gnome.keyring.SystemPrompter', 'org.gtk.MountOperationHandler', 'org.gtk.Notifications'],)
+DBUSD-ACCEPT client=6 slot=3
+DBUSD-DISCONNECT unique=:1.2 reason=peer closed
+linux: pid 10 exited (0)
+ferrum:/# DBUSD-AUTH client=3 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.3
+DBUSD-ACCEPT client=7 slot=2
+DBUSD-DISCONNECT unique=:1.3 reason=peer closed
+DBUSD-AUTH client=2 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.4
+DBUSD-ACCEPT client=8 slot=3
+DBUSD-DISCONNECT unique=:1.4 reason=peer closed
+DBUSD-AUTH client=3 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.5
+DBUSD-ACCEPT client=9 slot=2
+DBUSD-DISCONNECT unique=:1.5 reason=peer closed
+DBUSD-AUTH client=2 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.6
+DBUSD-ACCEPT client=10 slot=3
+DBUSD-DISCONNECT unique=:1.6 reason=peer closed
+DBUSD-AUTH client=3 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.7
+DBUSD-ACCEPT client=11 slot=2
+DBUSD-DISCONNECT unique=:1.7 reason=peer closed
+DBUSD-AUTH client=2 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.8
+DBUSD-DISCONNECT unique=:1.8 reason=peer closed
+
+(gnome-shell:8): Gvc-WARNING **: 16:30:39.371: Failed to connect context: OK
+linux /disk/bin/ferrum-kill 8 15
+linux: build_stack enter argc=3 envc=0 argv0_len=21
+linux: build_stack exit sp=0x7fffc9ee3d20
+linux: pid 10 started (/disk/bin/ferrum-kill)
+FERRUM-KILL pid=8 sig=15
+linux: pid 10 exited (0)
+ferrum:/# GNOME Shell-Message: 16:30:41.384: Failed to get PolKit permission: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
+** Message: 16:30:41.388: Shutting down GNOME Shell
+DBUSD-NAME release=org.gnome.Mutter.ServiceChannel reply=1
+DBUSD-NAME release=org.gnome.Mutter.RemoteDesktop reply=1
+DBUSD-NAME release=org.gnome.Mutter.ScreenCast reply=1
+DBUSD-NAME release=org.gnome.Mutter.InputCapture reply=1
+WAYLAND-XWAYLAND-DESTROY client=0 id=27 surface=26
+WAYLAND-SURFACE-DESTROY client=0 surface=26
+WAYLAND-ATTACH client=0 surface=14 buffer=11 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=14 callback=44
+WAYLAND-DRAW items=2 first=16x16 fmt=0 at=0,0 src0=0xffffffff srcmid=0xff000000
+WAYLAND-BUF client=0 id=11 16x16 fmt=0 p0=0xffffffff mid=0xff000000
+WAYLAND-FRAME n=13
+WAYLAND-SURFACE-ENTER client=0 surface=14 output=6
+WAYLAND-COMMIT client=0 surface=14 buffer=11 16x16 attach=0,0 pos=0,0 z=3 serial=22
+WAYLAND-MAP client=0 surface=14 x=0 y=0 w=16 h=16 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=44 serial=22
+WAYLAND-RELEASE client=0 buffer=11 serial=22
+DBUSD-NAME release=org.gnome.Mutter.IdleMonitor reply=1
+DBUSD-DISCONNECT unique=:1.0 reason=peer closed
+DBUSD-DISCONNECT unique=:1.1 reason=peer closed
 WAYLAND-CLIENT-GONE id=0 reason=poll-hup
-SESSION-CLIENT-EXIT pid=5 status=1
+GNOME-SESSION-DONE status=0
+SESSION-CLIENT-EXIT pid=5 status=0
 SESSION-TEARDOWN pid=4 signal=15
 SESSION-TEARDOWN pid=4 signal=9
-SESSION-DONE id=gnome status=1
-sched: zombie sweep reclaimed 1 slot(s) (used=4 max=320 swept=1 alloc-fail=0)
+SESSION-DONE id=gnome status=0
+sched: zombie sweep reclaimed 2 slot(s) (used=4 max=320 swept=2 alloc-fail=0)
+run /disk/bin/pkg verify ferrum-gnome
+run: pid 4 started
+pkg: verify OK name=ferrum-gnome files=2666 bytes=243939785
+run: pid 4 exited (0)
+ferrum:/# shutdown
+powering off...

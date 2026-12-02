@@ -1,12 +1,782 @@
 {
   "accel": "tcg",
-  "date": "2026-12-02T14:31:14Z",
+  "capture_attempts": [
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          4122
+        ],
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            42,
+            39,
+            41
+          ],
+          906
+        ],
+        [
+          [
+            43,
+            39,
+            41
+          ],
+          488
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            43,
+            40,
+            42
+          ],
+          282
+        ],
+        [
+          [
+            43,
+            40,
+            41
+          ],
+          248
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 32,
+      "wallpaper_band": 0,
+      "wallpaper_fraction": 0.0,
+      "wallpaper_red": 0,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          4122
+        ],
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            42,
+            39,
+            41
+          ],
+          906
+        ],
+        [
+          [
+            43,
+            39,
+            41
+          ],
+          488
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            43,
+            40,
+            42
+          ],
+          282
+        ],
+        [
+          [
+            43,
+            40,
+            41
+          ],
+          248
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 32,
+      "wallpaper_band": 0,
+      "wallpaper_fraction": 0.0,
+      "wallpaper_red": 0,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          4122
+        ],
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            42,
+            39,
+            41
+          ],
+          906
+        ],
+        [
+          [
+            43,
+            39,
+            41
+          ],
+          488
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            43,
+            40,
+            42
+          ],
+          282
+        ],
+        [
+          [
+            43,
+            40,
+            41
+          ],
+          248
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 32,
+      "wallpaper_band": 0,
+      "wallpaper_fraction": 0.0,
+      "wallpaper_red": 0,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          4122
+        ],
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            42,
+            39,
+            41
+          ],
+          906
+        ],
+        [
+          [
+            43,
+            39,
+            41
+          ],
+          488
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            43,
+            40,
+            42
+          ],
+          282
+        ],
+        [
+          [
+            43,
+            40,
+            41
+          ],
+          248
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 32,
+      "wallpaper_band": 0,
+      "wallpaper_fraction": 0.0,
+      "wallpaper_red": 0,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          2649
+        ],
+        [
+          [
+            71,
+            71,
+            71
+          ],
+          707
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            33,
+            33,
+            33
+          ],
+          157
+        ],
+        [
+          [
+            38,
+            38,
+            38
+          ],
+          146
+        ],
+        [
+          [
+            39,
+            39,
+            39
+          ],
+          137
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 59290,
+      "wallpaper_band": 18972,
+      "wallpaper_fraction": 0.4513,
+      "wallpaper_red": 51446,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          2649
+        ],
+        [
+          [
+            71,
+            71,
+            71
+          ],
+          707
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            33,
+            33,
+            33
+          ],
+          157
+        ],
+        [
+          [
+            38,
+            38,
+            38
+          ],
+          146
+        ],
+        [
+          [
+            39,
+            39,
+            39
+          ],
+          137
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 59290,
+      "wallpaper_band": 18972,
+      "wallpaper_fraction": 0.4513,
+      "wallpaper_red": 51446,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          2649
+        ],
+        [
+          [
+            71,
+            71,
+            71
+          ],
+          705
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            33,
+            33,
+            33
+          ],
+          157
+        ],
+        [
+          [
+            38,
+            38,
+            38
+          ],
+          146
+        ],
+        [
+          [
+            39,
+            39,
+            39
+          ],
+          137
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 59296,
+      "wallpaper_band": 18972,
+      "wallpaper_fraction": 0.4513,
+      "wallpaper_red": 51450,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 8783,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            40,
+            40,
+            40
+          ],
+          2649
+        ],
+        [
+          [
+            71,
+            71,
+            71
+          ],
+          705
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            33,
+            33,
+            33
+          ],
+          157
+        ],
+        [
+          [
+            38,
+            38,
+            38
+          ],
+          146
+        ],
+        [
+          [
+            39,
+            39,
+            39
+          ],
+          137
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 59296,
+      "wallpaper_band": 18972,
+      "wallpaper_fraction": 0.4513,
+      "wallpaper_red": 51450,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    },
+    {
+      "bar_dark": 9976,
+      "below_sampled": 114000,
+      "label_bright": 319,
+      "palette": [
+        [
+          [
+            24,
+            32,
+            40
+          ],
+          4011
+        ],
+        [
+          [
+            32,
+            40,
+            48
+          ],
+          4009
+        ],
+        [
+          [
+            71,
+            71,
+            71
+          ],
+          705
+        ],
+        [
+          [
+            56,
+            80,
+            104
+          ],
+          480
+        ],
+        [
+          [
+            0,
+            0,
+            0
+          ],
+          388
+        ],
+        [
+          [
+            99,
+            33,
+            69
+          ],
+          150
+        ],
+        [
+          [
+            82,
+            25,
+            57
+          ],
+          147
+        ],
+        [
+          [
+            77,
+            22,
+            53
+          ],
+          120
+        ]
+      ],
+      "scanout": [
+        1280,
+        800
+      ],
+      "wallpaper": 103420,
+      "wallpaper_band": 33186,
+      "wallpaper_fraction": 0.8757,
+      "wallpaper_red": 99830,
+      "window": [
+        100,
+        116,
+        800,
+        600
+      ]
+    }
+  ],
+  "capture_seconds": 20.2,
+  "date": "2026-12-02T16:07:43Z",
+  "fsck": "PASS",
+  "fsck_output": "fsck.ffs2: image /tmp/gnome-fsck-rp3nxtou/post-gate-ffs2.img (1342177280 bytes, 327680 blocks)\nfsck.ffs2: superblock: 8/8 slots valid, selected slot 1 (primary) sequence 15481 generation 15482\nfsck.ffs2: trees: root inode extent directory free checksum refcount xattr (1590 tree blocks)\nfsck.ffs2: inodes 3029, directories 185, extents 3573, data blocks 143859, free blocks 181967, refcounts 2454, checksums 9426, snapshots 0, xattrs 0\nfsck.ffs2: clean\nfsck.ffs2: image /tmp/gnome-fsck-rp3nxtou/post-gate-ffs2.img (1342177280 bytes, 327680 blocks)\nfsck.ffs2: superblock: 8/8 slots valid, selected slot 1 (primary) sequence 15481 generation 15482\nfsck.ffs2: trees: root inode extent directory free checksum refcount xattr (1590 tree blocks)\nfsck.ffs2: inodes 3029, directories 185, extents 3573, data blocks 143859, free blocks 181967, refcounts 2454, checksums 9426, snapshots 0, xattrs 0\nfsck.ffs2: clean\nfsck.ffs2: RESULT: PASS",
   "gpu_caps": "qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True",
   "gpu_mode": "2d",
   "gpu_reason": "",
   "host": "ip-172-26-9-139",
-  "image": "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-base.img",
-  "image_sha256": "3648f159a900b81e3360e1b3f61ac0e91527a2c45c90f468f5d052036d669a3e",
+  "image": "/tmp/ferrum-gnome-pkg-_ssxv51b/gate-disk.img",
+  "image_sha256": "dca4be6f534e70992eacfb1eac5f895e318badcbc86f7a0199f5834480d0cca6",
   "install_exit": {
     "ferrum-de-runtime-1": 0,
     "ferrum-de-runtime-2": 0,
@@ -37,7 +807,7 @@
       "files": 2666,
       "installed_size": 243939785,
       "package_format": "fpkg-v2",
-      "sha256": "f1263f0c8f2362f75aa62a6ff1c260456f48e3c8a87dc01dbe33924804bf7e97",
+      "sha256": "ac917f1649c33d0c3ca0ab5ee831f121df5ba8236f5d1766aa1947b479da1ae0",
       "size": 244120659
     },
     "ferrum-gtk-session-0.1.1-x86_64.fpkg": {
@@ -76,8 +846,100 @@
       "size": 1971581
     }
   },
-  "result": "FAIL",
-  "screenshots": [],
+  "pixels": {
+    "bar_dark": 9976,
+    "below_sampled": 114000,
+    "label_bright": 319,
+    "palette": [
+      [
+        [
+          24,
+          32,
+          40
+        ],
+        4011
+      ],
+      [
+        [
+          32,
+          40,
+          48
+        ],
+        4009
+      ],
+      [
+        [
+          71,
+          71,
+          71
+        ],
+        705
+      ],
+      [
+        [
+          56,
+          80,
+          104
+        ],
+        480
+      ],
+      [
+        [
+          0,
+          0,
+          0
+        ],
+        388
+      ],
+      [
+        [
+          99,
+          33,
+          69
+        ],
+        150
+      ],
+      [
+        [
+          82,
+          25,
+          57
+        ],
+        147
+      ],
+      [
+        [
+          77,
+          22,
+          53
+        ],
+        120
+      ]
+    ],
+    "scanout": [
+      1280,
+      800
+    ],
+    "wallpaper": 103420,
+    "wallpaper_band": 33186,
+    "wallpaper_fraction": 0.8757,
+    "wallpaper_red": 99830,
+    "window": [
+      100,
+      116,
+      800,
+      600
+    ]
+  },
+  "renderer": "softpipe",
+  "result": "PASS",
+  "screenshots": [
+    "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-session.ppm",
+    "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-session.png",
+    "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-first.ppm",
+    "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-first.png",
+    "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-window.png"
+  ],
   "serial_log": "/home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-serial.log",
   "timerfd_probe": [
     "TFD-PROBE expired ready=1",
@@ -85,5 +947,49 @@
     "TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0",
     "TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0",
     "TFD-PROBE RESULT=PASS failures=0"
+  ],
+  "verify_exit": 0,
+  "verify_seconds": 59.9,
+  "wayland_draws": [
+    {
+      "red_mid": false,
+      "src0": "#282828",
+      "srcmid": "#2b282a"
+    },
+    {
+      "red_mid": true,
+      "src0": "#282828",
+      "srcmid": "#622949"
+    },
+    {
+      "red_mid": true,
+      "src0": "#282828",
+      "srcmid": "#622949"
+    },
+    {
+      "red_mid": true,
+      "src0": "#282828",
+      "srcmid": "#622949"
+    },
+    {
+      "red_mid": true,
+      "src0": "#282828",
+      "srcmid": "#622949"
+    },
+    {
+      "red_mid": true,
+      "src0": "#282828",
+      "srcmid": "#622949"
+    },
+    {
+      "red_mid": true,
+      "src0": "#000000",
+      "srcmid": "#5b2242"
+    },
+    {
+      "red_mid": true,
+      "src0": "#000000",
+      "srcmid": "#5b2242"
+    }
   ]
 }

@@ -108,8 +108,8 @@ DBUSD-MATCH add client=1 rule=type='signal',sender='org.freedesktop.RealtimeKit1
 
 (gnome-shell:3): libmutter-WARNING **: 13:35:54.570: Failed to make thread 'KMS thread' realtime scheduled: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
 libmutter-Message: 13:35:55.837: Created surfaceless renderer without GPU
-** Message: 13:35:56.157: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id 
-** Message: 13:35:56.342: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id 
+** Message: 13:35:56.157: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id
+** Message: 13:35:56.342: [WINSYS] ../cogl/cogl/winsys/cogl-winsys-egl.c:152:   EGL Extensions: EGL_ANDROID_blob_cache EGL_EXT_config_select_group EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_EXT_surface_compression EGL_KHR_cl_event2 EGL_KHR_config_attribs EGL_KHR_context_flush_control EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_fence_sync EGL_KHR_get_all_proc_addresses EGL_KHR_gl_colorspace EGL_KHR_gl_renderbuffer_image EGL_KHR_gl_texture_2D_image EGL_KHR_gl_texture_3D_image EGL_KHR_gl_texture_cubemap_image EGL_KHR_image_base EGL_KHR_no_config_context EGL_KHR_reusable_sync EGL_KHR_surfaceless_context EGL_EXT_pixel_format_float EGL_KHR_wait_sync EGL_MESA_configless_context EGL_MESA_gl_interop EGL_MESA_image_dma_buf_export EGL_MESA_query_driver EGL_MESA_x11_native_visual_id
 ** Message: 13:35:56.453: [WINSYS] ../cogl/cogl/driver/gl/gl/cogl-driver-gl.c:453: Checking features
   GL_VENDOR: Mesa
   GL_RENDERER: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
@@ -242,14 +242,14 @@ DBUSD-SEND-RETURN serial=179 reply=117 dest=:1.0 len=638 hex=6c0200012e020000b30
 Stack trace:
   asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
   @resource:///org/gnome/shell/ui/init.js:21:20
-  
+
 
 (gnome-shell:3): GNOME Shell-CRITICAL **: 13:36:43.098: Gio.DBusError: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: the name has no owner and no .service file
 
 Stack trace:
   asyncCallback@resource:///org/gnome/gjs/modules/core/overrides/Gio.js:114:23
   @resource:///org/gnome/shell/ui/init.js:21:20
-  
+
 DBUSD-ROUTE signal :1.0 member=PropertiesChanged recipients=0
 
 (gnome-shell:3): GLib-GIO-WARNING **: 13:36:43.594: Error creating IO channel for /proc/self/mountinfo: Invalid argument (g-io-error-quark, 13)

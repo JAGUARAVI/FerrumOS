@@ -190,13 +190,20 @@ def run_nested(s) -> None:
     expect(s, b"GNOME Shell started", start, 3600)
     print("  PASS GNOME Shell started", flush=True)
 
-    # The session bus must really own org.gnome.Shell.
-    gstart = len(s.serial.all)
-    s.serial.send("linux /disk/bin/gnome-launch /disk/bin/gdbus call --session "
-                  "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
-                  "--method org.freedesktop.DBus.ListNames")
-    names = expect(s, b"ferrum:/# ", gstart, 300)
-    if b"org.gnome.Shell" not in names:
+    # The session bus must really own org.gnome.Shell.  A single TCG burst
+    # can lose the helper's output; retry the read-only ListNames call.
+    for attempt in range(3):
+        gstart = len(s.serial.all)
+        s.serial.send("linux /disk/bin/gnome-launch /disk/bin/gdbus call --session "
+                      "--dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
+                      "--method org.freedesktop.DBus.ListNames")
+        names = expect(s, b"ferrum:/# ", gstart, 300)
+        if b"org.gnome.Shell" in names:
+            break
+        print(f"  bus ListNames attempt {attempt + 1} did not list "
+              f"org.gnome.Shell; retrying", flush=True)
+        time.sleep(2)
+    else:
         fail("org.gnome.Shell is not on the session bus: "
              + names.decode("utf-8", "replace")[-3000:])
     print("  PASS org.gnome.Shell owns its session-bus name", flush=True)

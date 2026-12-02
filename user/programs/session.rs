@@ -603,6 +603,29 @@ fn render_node() -> Option<&'static str> {
     None
 }
 
+#[repr(C)]
+struct VirtgpuGetparam {
+    param: u64,
+    value: u64,
+}
+
+/// `DRM_IOCTL_VIRTGPU_GETPARAM` (`_IOWR('d', 0x43, struct)`).
+const DRM_IOCTL_VIRTGPU_GETPARAM: usize = 0xC010_6443;
+const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
+
+/// The 2D virtio-gpu model still exposes a render node, but reports
+/// `3D_FEATURES=0`; only a real virgl device may be selected.
+fn render_node_has_3d(node: &str) -> bool {
+    let fd = open(node.as_bytes(), O_RDWR | O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let mut p = VirtgpuGetparam { param: VIRTGPU_PARAM_3D_FEATURES, value: 0 };
+    let r = ioctl_ptr(fd as usize, DRM_IOCTL_VIRTGPU_GETPARAM, &mut p);
+    let _ = close(fd as usize);
+    r == 0 && p.value != 0
+}
+
 fn base_env(session: &Desktop) -> Vec<String> {
     let mut env: Vec<String> = Vec::new();
     let runtime = "/run";
@@ -646,7 +669,9 @@ fn base_env(session: &Desktop) -> Vec<String> {
     // remains.  FERRUM_GPU=off/softpipe forces the fallback.
     let force_soft = matches!(env_value("FERRUM_GPU").as_deref(), Some("off") | Some("2d") | Some("softpipe"));
     let node = if force_soft { None } else { render_node() };
-    let gpu = node.is_some() && path_exists("/disk/lib/dri/virtio_gpu_dri.so");
+    let gpu = node.is_some()
+        && path_exists("/disk/lib/dri/virtio_gpu_dri.so")
+        && node.map(render_node_has_3d).unwrap_or(false);
     if gpu {
         let node = node.unwrap_or("/dev/dri/renderD128");
         println!("SESSION-GPU mode=virtio-gpu renderer=virgl render_node={}", node);

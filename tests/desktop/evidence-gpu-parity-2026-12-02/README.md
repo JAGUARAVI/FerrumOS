@@ -29,6 +29,23 @@ Command: `FERRUM_GPU=require python3 tests/desktop/de_hyprland_test.py --gpu req
 * Artifacts: `de-hyprland-serial.log`, `de-hyprland-test.log`,
   `de-hyprland-qmp.png`.
 
+## GNOME installable package gate (2D/softpipe QMP): PASS
+
+Command: `python3 tests/desktop/gnome_pkg_test.py --gpu off --probe-timerfd --evidence tests/desktop/evidence-gnome-pkg-2026-12-02/gpu-softpipe`
+
+* Fresh FFS2 base, local `.fpkg` repo, `ferrum-de-runtime-1/2`,
+  `ferrum-session`, then `ferrum-gnome` installed by the guest `pkg`
+  manager (v2 package, 2666 files), reboot, descriptor scan, then
+  `ferrum-session --session gnome`.
+* `GNOME-LAUNCH-GPU mode=softpipe reason=no-3d-features` (2D virtio-gpu
+  model), `EGLPROBE-GL renderer=softpipe`.
+* QMP 1280x800: GNOME stage 800x600 at `(100,116)`, top-bar-dark `9976`,
+  Activities-bright `319`, wallpaper-red `99830` (`87.57%` of sampled
+  stage), 9 capture attempts.
+* `pkg verify ferrum-gnome` PASS in 59.9 s; post-gate host fsck PASS.
+* Artifacts: `gnome-pkg-report.json`, `gnome-pkg-session.png`,
+  `gnome-pkg-window.png`, `gnome-pkg-serial.log`, `gnome-pkg-test.log`.
+
 ## GNOME 46 headless: PASS, Cogl/EGL renderer=virgl
 
 Command: `FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode headless --gpu require`

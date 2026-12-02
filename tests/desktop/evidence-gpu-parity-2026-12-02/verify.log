@@ -592,7 +592,7 @@ ferrum-desktop: 397440 bytes
         |            ^^^^^^
         |
         = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-    
+
     warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:825:1
         |
@@ -604,7 +604,7 @@ ferrum-desktop: 397440 bytes
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
         = help: allow this lint if the signature is compatible
         = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
-    
+
     warning: suspicious definition of the runtime `memmove` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:843:1
         |
@@ -615,7 +615,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memset` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:878:1
         |
@@ -626,7 +626,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:900:1
         |
@@ -637,7 +637,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:925:1
         |
@@ -648,7 +648,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `strlen` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:932:1
         |
@@ -659,7 +659,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8) -> usize`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3467:39
          |
@@ -671,7 +671,7 @@ ferrum-desktop: 397440 bytes
          |
     3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
          |                                       ++++++++++++
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3779:31
          |
@@ -682,9 +682,9 @@ ferrum-desktop: 397440 bytes
          |
     3779 |             thread_trampoline as *const () as usize,
          |                               ++++++++++++
-    
+
     warning: 9 warnings emitted
-    
+
     ok static dbusd (2 LOAD, entry 0x10000400000)
   dbus         built (with warnings)
     warning: methods `as_i32` and `as_u64` are never used
@@ -700,7 +700,7 @@ ferrum-desktop: 397440 bytes
         |            ^^^^^^
         |
         = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-    
+
     warning: field `flags` is never read
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:777:9
         |
@@ -709,7 +709,7 @@ ferrum-desktop: 397440 bytes
     776 |     pub kind: u8,
     777 |     pub flags: u8,
         |         ^^^^^
-    
+
     warning: methods `take_fds` and `wants_reply` are never used
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:796:12
         |
@@ -721,7 +721,7 @@ ferrum-desktop: 397440 bytes
     ...
     799 |     pub fn wants_reply(&self) -> bool {
         |            ^^^^^^^^^^^
-    
+
     warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:825:1
         |
@@ -733,7 +733,7 @@ ferrum-desktop: 397440 bytes
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
         = help: allow this lint if the signature is compatible
         = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
-    
+
     warning: suspicious definition of the runtime `memmove` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:843:1
         |
@@ -744,7 +744,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memset` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:878:1
         |
@@ -755,7 +755,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:900:1
         |
@@ -766,7 +766,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:925:1
         |
@@ -777,7 +777,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `strlen` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:932:1
         |
@@ -788,7 +788,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8) -> usize`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3467:39
          |
@@ -800,7 +800,7 @@ ferrum-desktop: 397440 bytes
          |
     3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
          |                                       ++++++++++++
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3779:31
          |
@@ -811,9 +811,9 @@ ferrum-desktop: 397440 bytes
          |
     3779 |             thread_trampoline as *const () as usize,
          |                               ++++++++++++
-    
+
     warning: 11 warnings emitted
-    
+
     ok static dbus (2 LOAD, entry 0x10000400000)
   dbus-demo    built (with warnings)
     warning: methods `as_i32` and `as_u64` are never used
@@ -829,7 +829,7 @@ ferrum-desktop: 397440 bytes
         |            ^^^^^^
         |
         = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-    
+
     warning: field `flags` is never read
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:777:9
         |
@@ -838,7 +838,7 @@ ferrum-desktop: 397440 bytes
     776 |     pub kind: u8,
     777 |     pub flags: u8,
         |         ^^^^^
-    
+
     warning: methods `take_fds` and `wants_reply` are never used
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:796:12
         |
@@ -850,7 +850,7 @@ ferrum-desktop: 397440 bytes
     ...
     799 |     pub fn wants_reply(&self) -> bool {
         |            ^^^^^^^^^^^
-    
+
     warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:825:1
         |
@@ -862,7 +862,7 @@ ferrum-desktop: 397440 bytes
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
         = help: allow this lint if the signature is compatible
         = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
-    
+
     warning: suspicious definition of the runtime `memmove` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:843:1
         |
@@ -873,7 +873,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memset` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:878:1
         |
@@ -884,7 +884,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:900:1
         |
@@ -895,7 +895,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:925:1
         |
@@ -906,7 +906,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `strlen` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:932:1
         |
@@ -917,7 +917,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8) -> usize`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3467:39
          |
@@ -929,7 +929,7 @@ ferrum-desktop: 397440 bytes
          |
     3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
          |                                       ++++++++++++
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3779:31
          |
@@ -940,9 +940,9 @@ ferrum-desktop: 397440 bytes
          |
     3779 |             thread_trampoline as *const () as usize,
          |                               ++++++++++++
-    
+
     warning: 11 warnings emitted
-    
+
     ok static dbus-demo (2 LOAD, entry 0x10000400000)
   dbus-test-service built (with warnings)
     warning: field `verbose` is never read
@@ -955,7 +955,7 @@ ferrum-desktop: 397440 bytes
        |     ^^^^^^^
        |
        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-    
+
     warning: method `log` is never used
       --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/dbus-test-service.rs:59:8
        |
@@ -963,7 +963,7 @@ ferrum-desktop: 397440 bytes
        | -------- method in this implementation
     59 |     fn log(&self, args: core::fmt::Arguments<'_>) {
        |        ^^^
-    
+
     warning: methods `as_i32` and `as_u64` are never used
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:116:12
         |
@@ -975,7 +975,7 @@ ferrum-desktop: 397440 bytes
     ...
     122 |     pub fn as_u64(&self) -> Option<u64> {
         |            ^^^^^^
-    
+
     warning: field `flags` is never read
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:777:9
         |
@@ -984,7 +984,7 @@ ferrum-desktop: 397440 bytes
     776 |     pub kind: u8,
     777 |     pub flags: u8,
         |         ^^^^^
-    
+
     warning: methods `take_fds` and `wants_reply` are never used
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/wire.rs:796:12
         |
@@ -996,7 +996,7 @@ ferrum-desktop: 397440 bytes
     ...
     799 |     pub fn wants_reply(&self) -> bool {
         |            ^^^^^^^^^^^
-    
+
     warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:825:1
         |
@@ -1008,7 +1008,7 @@ ferrum-desktop: 397440 bytes
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
         = help: allow this lint if the signature is compatible
         = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
-    
+
     warning: suspicious definition of the runtime `memmove` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:843:1
         |
@@ -1019,7 +1019,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memset` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:878:1
         |
@@ -1030,7 +1030,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:900:1
         |
@@ -1041,7 +1041,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:925:1
         |
@@ -1052,7 +1052,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `strlen` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:932:1
         |
@@ -1063,7 +1063,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8) -> usize`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3467:39
          |
@@ -1075,7 +1075,7 @@ ferrum-desktop: 397440 bytes
          |
     3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
          |                                       ++++++++++++
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3779:31
          |
@@ -1086,9 +1086,9 @@ ferrum-desktop: 397440 bytes
          |
     3779 |             thread_trampoline as *const () as usize,
          |                               ++++++++++++
-    
+
     warning: 13 warnings emitted
-    
+
     ok static dbus-test-service (2 LOAD, entry 0x10000400000)
   dbus-selftest built (with warnings)
     warning: method `as_i32` is never used
@@ -1101,7 +1101,7 @@ ferrum-desktop: 397440 bytes
         |            ^^^^^^
         |
         = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-    
+
     warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:825:1
         |
@@ -1113,7 +1113,7 @@ ferrum-desktop: 397440 bytes
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
         = help: allow this lint if the signature is compatible
         = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
-    
+
     warning: suspicious definition of the runtime `memmove` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:843:1
         |
@@ -1124,7 +1124,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memset` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:878:1
         |
@@ -1135,7 +1135,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:900:1
         |
@@ -1146,7 +1146,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:925:1
         |
@@ -1157,7 +1157,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: suspicious definition of the runtime `strlen` symbol used by the standard library
        --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:932:1
         |
@@ -1168,7 +1168,7 @@ ferrum-desktop: 397440 bytes
                 found    `unsafe extern "C" fn(*const u8) -> usize`
         = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
         = help: allow this lint if the signature is compatible
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3467:39
          |
@@ -1180,7 +1180,7 @@ ferrum-desktop: 397440 bytes
          |
     3467 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
          |                                       ++++++++++++
-    
+
     warning: direct cast of function item into an integer
         --> /home/ubuntu/ferrum-worktrees/gpu-parity/user/dbus/../userlib.rs:3779:31
          |
@@ -1191,9 +1191,9 @@ ferrum-desktop: 397440 bytes
          |
     3779 |             thread_trampoline as *const () as usize,
          |                               ++++++++++++
-    
+
     warning: 9 warnings emitted
-    
+
     ok static dbus-selftest (2 LOAD, entry 0x10000400000)
   dm: greeter
     (warnings: /home/ubuntu/ferrum-worktrees/gpu-parity/build/diskbin/greeter.build.log)

@@ -1,7 +1,7 @@
 command: python3 tests/desktop/gnome_pkg_test.py --accel tcg --gpu off
 host: ip-172-26-9-139
 kernel sha256: 55cdbff042d11c9bda22d12ad64475b730dd8e6596a5a0ef856f7adc986ab993
-image: /home/ubuntu/ferrum-worktrees/gpu-parity/build/gnome-pkg-base.img
+image: /tmp/ferrum-gnome-pkg-_ssxv51b/gate-disk.img
 gpu mode: 2d
-renderer: None
+renderer: softpipe
 gpu caps: qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True
