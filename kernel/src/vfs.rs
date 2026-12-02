@@ -3233,7 +3233,17 @@ pub unsafe fn rename_flags(old: &str, new: &str, mode: RenameMode) -> Result<(),
         }
         if let Some(dst) = find_child(dp, dname) {
             if dst != idx {
-                return Err(Error::Exists);
+                // POSIX rename replaces a non-directory destination.  Git's
+                // lockfile commit (config.lock -> config) relies on this, as
+                // do editors and package managers.  Keep an open destination
+                // alive through its file description exactly like unlink.
+                if nodes_at![dst as usize].is_dir {
+                    return Err(Error::Exists);
+                }
+                crate::inotify::notify(dp, crate::inotify::IN_DELETE, 0, dname);
+                crate::inotify::delete_node(dst);
+                pagecache_invalidate_node(dst);
+                detach_node(dst);
             }
         }
         let cookie = crate::inotify::next_cookie();

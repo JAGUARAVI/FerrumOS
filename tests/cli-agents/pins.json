@@ -1,0 +1,146 @@
+{
+  "format": 1,
+  "note": "Every URL is pinned; the gate refuses a download whose SHA-256 differs. Artifacts are cached under build/cli-agents/cache and are never committed.",
+  "opencode": {
+    "version": "2.4.3",
+    "package": "@opencode/cli-linux-x64",
+    "license": "MIT",
+    "url": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.3.tgz",
+    "sha256": "e1fbde9c041bab547842149d09273f387aa4062fda51f9c16af7dc339abb01be",
+    "binary": "package/bin/opencode",
+    "binary_sha256": "a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184"
+  },
+  "claude_native": {
+    "version": "2.1.332",
+    "package": "@anthropic-ai/claude-code-linux-x64",
+    "license": "SEE LICENSE IN README.md (Anthropic PBC)",
+    "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.332.tgz",
+    "sha256": "1c89f2f1e0bee93742cff8de9181fc07c702ce0651f1492bb3b97487d3a84af1",
+    "binary": "package/claude",
+    "binary_sha256": "a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026"
+  },
+  "claude_js": {
+    "version": "2.1.112",
+    "package": "@anthropic-ai/claude-code",
+    "license": "SEE LICENSE IN README.md (Anthropic PBC)",
+    "url": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.112.tgz",
+    "sha256": "84379969ea53a0e5fd231a8f77debe4c7cb17dd971f4809d10d33f9aeca5de09",
+    "cli": "package/cli.js",
+    "cli_sha256": "bc3358282800e3e99daa8e71ac5b7b1566bd0d7ca7eb94f714a7859365d3163f",
+    "engines": ">=18.0.0",
+    "note": "Last published release whose bin entry is cli.js; later 2.1.x releases ship the Bun native binary."
+  },
+  "node22": {
+    "version": "22.21.1",
+    "source": "Fedora 41 updates (x86_64), PIE build against glibc 2.38",
+    "packages": [
+      {
+        "name": "nodejs-22.21.1-2.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/n/nodejs-22.21.1-2.fc41.x86_64.rpm",
+        "sha256": "28fa2e7f90178969a8b22c046dc325f031670bd7f8a835ec807bd9124efc4de1"
+      },
+      {
+        "name": "nodejs-libs-22.21.1-2.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/n/nodejs-libs-22.21.1-2.fc41.x86_64.rpm",
+        "sha256": "816289cdac2da70253c04553b0d7bb4bed94e4ffdd294426c1065f27304da1af"
+      },
+      {
+        "name": "libuv-1.51.0-1.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/l/libuv-1.51.0-1.fc41.x86_64.rpm",
+        "sha256": "57f15dcd0b845fc1962555476cc878caf74169f5b0d7d150cbb6d405a6f89f47"
+      },
+      {
+        "name": "c-ares-1.34.5-1.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/c/c-ares-1.34.5-1.fc41.x86_64.rpm",
+        "sha256": "b829bf96092e26dfa21e9504d05619da14835e41e182ce0968cfedea616eaeaf"
+      },
+      {
+        "name": "sqlite-libs-3.46.1-5.fc41",
+        "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/updates/41/Everything/x86_64/Packages/s/sqlite-libs-3.46.1-5.fc41.x86_64.rpm",
+        "sha256": "c88b9eee8b4782622ec0b39ca30f9494c7b68b811a964a32e43ff823cb10f0f5"
+      }
+    ],
+    "binary": "usr/bin/node-22",
+    "binary_sha256": "7dbff911ebda4929e5cb6a4f72caddc7a01486fd8a2675c12d4cc1e618ba4877",
+    "libnode": "usr/lib64/libnode.so.127",
+    "libnode_sha256": "ae4e24e8fc0febf68247fa3f6af4668845895bc428d797f63c34c17169834e53"
+  },
+  "node18": {
+    "version": "18.19.1",
+    "source": "Ubuntu 24.04 nodejs/libnode split, PIE build",
+    "packages": [
+      {
+        "name": "nodejs_18.19.1+dfsg-6ubuntu5",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/nodejs/nodejs_18.19.1+dfsg-6ubuntu5_amd64.deb",
+        "sha256": "d0ff36683ed65c6fed648e6783a52680e953ca4cb4d88ae1c7fb081f9d4905f1"
+      },
+      {
+        "name": "libnode109_18.19.1+dfsg-6ubuntu5",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/nodejs/libnode109_18.19.1+dfsg-6ubuntu5_amd64.deb",
+        "sha256": "77173f4376864d32f7e6484a13033573f71158b91706a1190dfe816a94238b1a"
+      },
+      {
+        "name": "libcares2_1.27.0-1.0ubuntu1.1",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/main/c/c-ares/libcares2_1.27.0-1.0ubuntu1.1_amd64.deb",
+        "sha256": "42d4ba6e4809d424832cc47ab953589d1d43d614fd5f9c803f879b207dbb0848"
+      },
+      {
+        "name": "node-cjs-module-lexer_1.2.3+dfsg-1",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/node-cjs-module-lexer/node-cjs-module-lexer_1.2.3+dfsg-1_all.deb",
+        "sha256": "ff42550bae93d173607991655268561cf4586e212a70c4f33513e7f9d4da3625"
+      },
+      {
+        "name": "node-undici_5.26.3+dfsg1+~cs23.10.12-2",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/node-undici/node-undici_5.26.3+dfsg1+~cs23.10.12-2_all.deb",
+        "sha256": "f96d86bb1513e2ebdc7dcd4ccf7e8494ddd837bd52677a2daa55a71144bd0e1e"
+      },
+      {
+        "name": "node-acorn_8.8.1+ds+~cs25.17.7-2",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/universe/a/acorn/node-acorn_8.8.1+ds+~cs25.17.7-2_all.deb",
+        "sha256": "ffb73a7c78ba03220cd5e6ccdbc764321947a19cad403d0083a913ed54db2d85"
+      }
+    ],
+    "binary": "usr/bin/node",
+    "libnode": "usr/lib/x86_64-linux-gnu/libnode.so.109",
+    "libcares": "usr/lib/x86_64-linux-gnu/libcares.so.2.12.0",
+    "builtins": [
+      "usr/share/nodejs/cjs-module-lexer/lexer.js",
+      "usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
+      "usr/share/nodejs/undici/undici-fetch.js",
+      "usr/share/nodejs/acorn/dist/acorn.js",
+      "usr/share/nodejs/acorn-walk/dist/walk.js"
+    ]
+  },
+  "git": {
+    "version": "2.43.0-1ubuntu7.4",
+    "packages": [
+      {
+        "name": "git_2.43.0-1ubuntu7.4",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/main/g/git/git_2.43.0-1ubuntu7.4_amd64.deb",
+        "sha256": "c79b7948ef9860c97ec74293a90178676e63368a0711c95c28a55af4edf1adab"
+      },
+      {
+        "name": "libpcre2-8-0_10.42-4ubuntu2.2",
+        "url": "http://archive.ubuntu.com/ubuntu/pool/main/p/pcre2/libpcre2-8-0_10.42-4ubuntu2.2_amd64.deb",
+        "sha256": "f41da7cb7e979d6b037ea92650c72ec8ec532ec3c93aa8d5b997207de56695ea"
+      }
+    ],
+    "binary": "usr/bin/git",
+    "core": "usr/lib/git-core",
+    "templates": "usr/share/git-core/templates",
+    "pcre": "usr/lib/x86_64-linux-gnu/libpcre2-8.so.0.11.2"
+  },
+  "ripgrep": {
+    "version": "16.0.0",
+    "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+    "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+    "binary": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg",
+    "binary_sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+    "license": "MIT OR Apache-2.0"
+  },
+  "ca_bundle": {
+    "url": "https://curl.se/ca/cacert-2026-11-05.pem",
+    "sha256": "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285",
+    "license": "MPL-2.0"
+  }
+}

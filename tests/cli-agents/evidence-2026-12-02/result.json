@@ -1,0 +1,924 @@
+{
+  "generated": "2026-12-02T02:56:54.347751+00:00",
+  "kind": "cli-agents",
+  "firmware": "bios",
+  "machine": "q35",
+  "artifacts": {
+    "opencode": "2.4.3",
+    "claude_native": "2.1.332",
+    "claude_js": "2.1.112",
+    "node22": "22.21.1",
+    "node18": "18.19.1",
+    "git": "2.43.0-1ubuntu7.4",
+    "ripgrep": "16.0.0",
+    "glibc": "2.39"
+  },
+  "preflight": [
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/opencode/package/bin/opencode",
+      "name": "opencode",
+      "file_size": 275695792,
+      "verdict": "BLOCKED",
+      "reasons": [
+        "file is 275695792 bytes > MAX_EXEC_IMAGE 134217728 (linux::read_vfs_file returns ENOEXEC)",
+        "ET_EXEC PT_LOAD[0] 0x200000..0x1a37ff4 is outside the 4..16 MiB low window",
+        "image span reaches 0x108e9000, overlapping the kernel identity map at 0x1000000..0x2400000"
+      ],
+      "elf_type": "ET_EXEC",
+      "entry": 27526656,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 2097152,
+      "span_end": 277778432,
+      "span": 275681280,
+      "loads": [
+        {
+          "vaddr": 2097152,
+          "end": 27492340,
+          "filesz": 25395188,
+          "memsz": 25395188,
+          "flags": 4
+        },
+        {
+          "vaddr": 27526656,
+          "end": 109269568,
+          "filesz": 81742912,
+          "memsz": 81742912,
+          "flags": 5
+        },
+        {
+          "vaddr": 109273664,
+          "end": 277778432,
+          "filesz": 168504768,
+          "memsz": 168504768,
+          "flags": 6
+        }
+      ]
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/claude-native/package/claude",
+      "name": "claude",
+      "file_size": 402325736,
+      "verdict": "BLOCKED",
+      "reasons": [
+        "file is 402325736 bytes > MAX_EXEC_IMAGE 134217728 (linux::read_vfs_file returns ENOEXEC)",
+        "ET_EXEC PT_LOAD[0] 0x200000..0x211bca4 is outside the 4..16 MiB low window",
+        "image span reaches 0x181a5000, overlapping the kernel identity map at 0x1000000..0x2400000"
+      ],
+      "elf_type": "ET_EXEC",
+      "entry": 56168144,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 2097152,
+      "span_end": 404377600,
+      "span": 402280448,
+      "loads": [
+        {
+          "vaddr": 2097152,
+          "end": 34716836,
+          "filesz": 32619684,
+          "memsz": 32619684,
+          "flags": 4
+        },
+        {
+          "vaddr": 34721024,
+          "end": 166240080,
+          "filesz": 131519056,
+          "memsz": 131519056,
+          "flags": 5
+        },
+        {
+          "vaddr": 166244176,
+          "end": 166297600,
+          "filesz": 52384,
+          "memsz": 53424,
+          "flags": 6
+        },
+        {
+          "vaddr": 166300656,
+          "end": 404377600,
+          "filesz": 238076944,
+          "memsz": 238076944,
+          "flags": 6
+        }
+      ]
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/node22/usr/bin/node-22",
+      "name": "node-22",
+      "file_size": 28256,
+      "verdict": "OK",
+      "reasons": [],
+      "elf_type": "ET_DYN",
+      "entry": 8208,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 0,
+      "span_end": 28680,
+      "span": 28680,
+      "loads": [
+        {
+          "vaddr": 0,
+          "end": 1084,
+          "filesz": 1084,
+          "memsz": 1084,
+          "flags": 4
+        },
+        {
+          "vaddr": 4096,
+          "end": 16405,
+          "filesz": 12309,
+          "memsz": 12309,
+          "flags": 5
+        },
+        {
+          "vaddr": 20480,
+          "end": 21788,
+          "filesz": 1308,
+          "memsz": 1308,
+          "flags": 4
+        },
+        {
+          "vaddr": 27992,
+          "end": 28680,
+          "filesz": 684,
+          "memsz": 688,
+          "flags": 6
+        }
+      ],
+      "placement": "low-window"
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/node22/usr/lib64/libnode.so.127",
+      "name": "libnode.so.127",
+      "file_size": 80593400,
+      "verdict": "OK",
+      "reasons": [],
+      "elf_type": "ET_DYN",
+      "entry": 0,
+      "interp": null,
+      "span_start": 0,
+      "span_end": 80260784,
+      "span": 80260784,
+      "loads": [
+        {
+          "vaddr": 0,
+          "end": 964,
+          "filesz": 964,
+          "memsz": 964,
+          "flags": 4
+        },
+        {
+          "vaddr": 4096,
+          "end": 47906525,
+          "filesz": 47902429,
+          "memsz": 47902429,
+          "flags": 5
+        },
+        {
+          "vaddr": 47906816,
+          "end": 78791896,
+          "filesz": 30885080,
+          "memsz": 30885080,
+          "flags": 4
+        },
+        {
+          "vaddr": 78795976,
+          "end": 80260784,
+          "filesz": 1255348,
+          "memsz": 1464808,
+          "flags": 6
+        }
+      ],
+      "placement": "high-arena"
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/node18/usr/bin/node",
+      "name": "node",
+      "file_size": 26704,
+      "verdict": "OK",
+      "reasons": [],
+      "elf_type": "ET_DYN",
+      "entry": 8208,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 0,
+      "span_end": 28696,
+      "span": 28696,
+      "loads": [
+        {
+          "vaddr": 0,
+          "end": 1992,
+          "filesz": 1992,
+          "memsz": 1992,
+          "flags": 4
+        },
+        {
+          "vaddr": 4096,
+          "end": 16405,
+          "filesz": 12309,
+          "memsz": 12309,
+          "flags": 5
+        },
+        {
+          "vaddr": 20480,
+          "end": 20696,
+          "filesz": 216,
+          "memsz": 216,
+          "flags": 4
+        },
+        {
+          "vaddr": 28056,
+          "end": 28696,
+          "filesz": 632,
+          "memsz": 640,
+          "flags": 6
+        }
+      ],
+      "placement": "low-window"
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/node18/usr/lib/x86_64-linux-gnu/libnode.so.109",
+      "name": "libnode.so.109",
+      "file_size": 47772280,
+      "verdict": "OK",
+      "reasons": [],
+      "elf_type": "ET_DYN",
+      "entry": 0,
+      "interp": null,
+      "span_start": 0,
+      "span_end": 47888856,
+      "span": 47888856,
+      "loads": [
+        {
+          "vaddr": 0,
+          "end": 8898632,
+          "filesz": 8898632,
+          "memsz": 8898632,
+          "flags": 4
+        },
+        {
+          "vaddr": 8900608,
+          "end": 38492497,
+          "filesz": 29591889,
+          "memsz": 29591889,
+          "flags": 5
+        },
+        {
+          "vaddr": 38494208,
+          "end": 46915040,
+          "filesz": 8420832,
+          "memsz": 8420832,
+          "flags": 4
+        },
+        {
+          "vaddr": 46919512,
+          "end": 47888856,
+          "filesz": 854768,
+          "memsz": 969344,
+          "flags": 6
+        }
+      ],
+      "placement": "high-arena"
+    },
+    {
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/ripgrep/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg",
+      "name": "rg",
+      "file_size": 5220648,
+      "verdict": "OK",
+      "reasons": [],
+      "elf_type": "ET_DYN",
+      "entry": 440288,
+      "interp": null,
+      "span_start": 0,
+      "span_end": 7626336,
+      "span": 7626336,
+      "loads": [
+        {
+          "vaddr": 0,
+          "end": 4960540,
+          "filesz": 4960540,
+          "memsz": 4960540,
+          "flags": 5
+        },
+        {
+          "vaddr": 7058096,
+          "end": 7626336,
+          "filesz": 257744,
+          "memsz": 568240,
+          "flags": 6
+        }
+      ],
+      "placement": "low-window"
+    }
+  ],
+  "commands": [
+    {
+      "name": "mkdir /disk",
+      "cmd": "run /bin/mkdir -p /disk",
+      "returned": true,
+      "exit": 0,
+      "markers": [],
+      "marker_hits": [],
+      "tail": "run: pid 3 started\r\nrun: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "mkdir /tmp/cli-home",
+      "cmd": "run /bin/mkdir -p /tmp/cli-home",
+      "returned": true,
+      "exit": 0,
+      "markers": [],
+      "marker_hits": [],
+      "tail": "run: pid 3 started\r\nrun: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "mount data",
+      "cmd": "mount ffs2 ahci1:0 /disk ro",
+      "returned": true,
+      "exit": null,
+      "markers": [
+        "ferrumfs2"
+      ],
+      "marker_hits": [
+        "ferrumfs2"
+      ],
+      "tail": "mount: ahci1:0 on /disk (ferrumfs2, ro)\r\nferrum:/# "
+    },
+    {
+      "name": "mkdir nodejs",
+      "cmd": "run /bin/mkdir -p /usr/share/nodejs",
+      "returned": true,
+      "exit": 0,
+      "markers": [],
+      "marker_hits": [],
+      "tail": "run: pid 3 started\r\nrun: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "mount builtins",
+      "cmd": "mount ffs2 ahci2:0 /usr/share/nodejs ro",
+      "returned": true,
+      "exit": null,
+      "markers": [
+        "ferrumfs2"
+      ],
+      "marker_hits": [
+        "ferrumfs2"
+      ],
+      "tail": "mount: ahci2:0 on /usr/share/nodejs (ferrumfs2, ro)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 22 version",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node22-raw --version",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "v22.21.1"
+      ],
+      "marker_hits": [
+        "v22.21.1"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffc5185cc0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=2 envc=4 argv0_len=23\r\nlinux: build_stack exit sp=0x7fffd118dc70\r\nv22.21.1\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 18 version",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node18 --version",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "v18.19.1"
+      ],
+      "marker_hits": [
+        "v18.19.1"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffd2c39cc0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=4 envc=8 argv0_len=25\r\nlinux: build_stack exit sp=0x7ffff606db90\r\nv18.19.1\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 22 version probe",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/version_probe.js",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "CLI-NODE22-OK version=v22.21.1"
+      ],
+      "marker_hits": [
+        "CLI-NODE22-OK version=v22.21.1"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffeb392cb0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=4 envc=8 argv0_len=23\r\nlinux: build_stack exit sp=0x7fffc2ecbb80\r\nCLI-NODE22-OK version=v22.21.1 glibc=preflight arch=x64\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 18 sync console probe",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node18 -e console.log(1)",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "1"
+      ],
+      "marker_hits": [
+        "1"
+      ],
+      "tail": "linux: build_stack enter argc=4 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffe9731cb0\r\nlinux: pid 4 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=5 envc=8 argv0_len=25\r\nlinux: build_stack exit sp=0x7fffe57b1b80\r\n1\r\nlinux: pid 4 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 18 async fs + event loop",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/async_probe.js",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "ASYNC-OK"
+      ],
+      "marker_hits": [
+        "ASYNC-OK"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffeda43cb0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=4 envc=8 argv0_len=25\r\nlinux: build_stack exit sp=0x7ffff9308b80\r\nASYNC-OK bytes=1615\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Node 18 DNS/HTTP/HTTPS probe",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/node_probe.mjs 28080 28443",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "CLI-NODE-OK",
+        "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
+        "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK",
+        "CLI-HOME-OK"
+      ],
+      "marker_hits": [
+        "CLI-NODE-OK",
+        "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
+        "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK",
+        "CLI-HOME-OK"
+      ],
+      "tail": "linux: build_stack enter argc=5 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffc099bc90\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=6 envc=8 argv0_len=25\r\nlinux: build_stack exit sp=0x7fffda4c0b60\r\nCLI-NODE-OK version=v18.19.1 glibc=preflight arch=x64 home=/tmp/cli-home\r\nCLI-NODE-OS Linux 6.1.0-ferrum\r\nCLI-DNS-OK example.com=104.20.23.154 family=4\r\nCLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK\r\nCLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK\r\nCLI-HOME-OK CLI-HOME-OK\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "ripgrep version",
+      "cmd": "linux /disk/cli/bin/rg --version",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "ripgrep 16.0.0"
+      ],
+      "marker_hits": [
+        "ripgrep 16.0.0"
+      ],
+      "tail": "linux: build_stack enter argc=2 envc=0 argv0_len=16\r\nlinux: build_stack exit sp=0x7fffdb9afd20\r\nlinux: pid 3 started (/disk/cli/bin/rg)\r\nripgrep 16.0.0 (rev 669cb4c755)\r\n\r\nfeatures:+pcre2\r\nsimd(compile):+SSE2,-SSSE3,-AVX2\r\nsimd(runtime):+SSE2,+SSSE3,+AVX2\r\n\r\nPCRE2 10.45 is available (JIT is available)\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "git version",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/git --version",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "git version 2.43.0"
+      ],
+      "marker_hits": [
+        "git version 2.43.0"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffc5e75cc0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=2 envc=7 argv0_len=21\r\nlinux: build_stack exit sp=0x7ffffeb92bf0\r\ngit version 2.43.0\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "git + ripgrep probe",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/node18 /disk/cli/guest/git_probe.mjs",
+      "returned": true,
+      "exit": 0,
+      "markers": [
+        "CLI-GIT-OK",
+        "CLI-RG-OK",
+        "CLI-GIT-RESULT PASS"
+      ],
+      "marker_hits": [
+        "CLI-GIT-OK",
+        "CLI-RG-OK",
+        "CLI-GIT-RESULT PASS"
+      ],
+      "tail": "linux: build_stack enter argc=3 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7ffffa7cecb0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=4 envc=8 argv0_len=25\r\nlinux: build_stack exit sp=0x7fffff5d5b80\r\nlinux: build_stack enter argc=3 envc=15 argv0_len=21\r\nlinux: build_stack exit sp=0x7fffd925aa70\r\nlinux: build_stack enter argc=3 envc=15 argv0_len=21\r\nlinux: build_stack exit sp=0x7fffe7238a70\r\nlinux: build_stack enter argc=4 envc=15 argv0_len=21\r\nlinux: build_stack exit sp=0x7fffcdde2a60\r\nlinux: build_stack enter argc=5 envc=17 argv0_len=34\r\nlinux: build_stack exit sp=0x7fffed7b89d0\r\nlinux: build_stack enter argc=4 envc=15 argv0_len=21\r\nlinux: build_stack exit sp=0x7fffd3214a60\r\nCLI-GIT-OK 8b8d932\r\nlinux: build_stack enter argc=5 envc=15 argv0_len=16\r\nlinux: build_stack exit sp=0x7ffff353da40\r\nCLI-RG-OK 1:needle\r\nlinux: build_stack enter argc=3 envc=15 argv0_len=21\r\nlinux: build_stack exit sp=0x7fffd476fa70\r\nCLI-GIT-LOG 8b8d932 cli-agents probe\r\nCLI-GIT-RESULT PASS\r\nlinux: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "Claude Code local HTTPS request",
+      "cmd": "linux /disk/bin/dash /disk/cli/bin/claude-local -p \"CLI-AGENTS-PROBE\"",
+      "returned": true,
+      "exit": 1,
+      "markers": [
+        "CLI-AGENTS-PROBE"
+      ],
+      "marker_hits": [
+        "CLI-AGENTS-PROBE"
+      ],
+      "tail": "linux: build_stack enter argc=4 envc=1 argv0_len=14\r\nlinux: build_stack exit sp=0x7fffe450bcb0\r\nlinux: pid 3 started (/disk/bin/dash)\r\nlinux: build_stack enter argc=6 envc=14 argv0_len=25\r\nlinux: build_stack exit sp=0x7fffdcf7da70\r\nlinux: build_stack enter argc=2 envc=17 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffed598a30\r\nlinux: build_stack enter argc=8 envc=17 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffd6cd39b0\r\nlinux: build_stack enter argc=8 envc=17 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffee5d29b0\r\nlinux: build_stack enter argc=8 envc=17 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffe502d9b0\r\nlinux: build_stack enter argc=8 envc=17 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffd6db29b0\r\nlinux: build_stack enter argc=4 envc=18 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffc61d69d0\r\nlinux: build_stack enter argc=8 envc=18 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffe1860960\r\nlinux: build_stack enter argc=8 envc=18 argv0_len=44\r\nlinux: build_stack exit sp=0x7ffffbb7b960\r\nlinux: build_stack enter argc=9 envc=18 argv0_len=44\r\nlinux: build_stack exit sp=0x7fffefc4f960\r\nlinux: exec image: static load_segments OutsideUserRange path=/bin/sh file_len=414280\r\nlinux: build_exec_image inner path=/bin/sh len=414280 head=[127, 69, 76, 70] err -8\r\nlinux: execve image error -8 path=/bin/sh resolved=/bin/sh len=414280\r\nlinux: exec image: static load_segments OutsideUserRange path=/bin/sh file_len=414280\r\nlinux: build_exec_image inner path=/bin/sh len=414280 head=[127, 69, 76, 70] err -8\r\nlinux: execve image error -8 path=/bin/sh resolved=/bin/sh len=414280\r\nAPI Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"CLI-AGENTS-PROBE\"}}\r\nlinux: pid 3 exited (1)\r\nferrum:/# "
+    },
+    {
+      "name": "cat ptycli result",
+      "cmd": "cat /tmp/ptycli.out",
+      "returned": true,
+      "exit": null,
+      "markers": [
+        "CLI-PTY-"
+      ],
+      "marker_hits": [
+        "CLI-PTY-"
+      ],
+      "tail": "CLI-PTY-OK CHILD pid=4\r\nCLI-PTY-FAIL OUTPUT bytes=0\r\nCLI-PTY-FAIL RAW icanon=0 echo=0 after_ms=-1\r\nCLI-PTY-OK INITIAL icanon=1 echo=1\r\nCLI-PTY-FAIL SCREEN text\r\nCLI-PTY-SCREEN \r\nCLI-PTY-OK RESTORED icanon=1 echo=1\r\nCLI-PTY-OK CHILD-EXIT status=1\r\nCLI-PTY-RESULT FAIL\r\nferrum:/# "
+    },
+    {
+      "name": "mkdir /native",
+      "cmd": "run /bin/mkdir -p /native",
+      "returned": true,
+      "exit": 0,
+      "markers": [],
+      "marker_hits": [],
+      "tail": "run: pid 3 started\r\nrun: pid 3 exited (0)\r\nferrum:/# "
+    },
+    {
+      "name": "OpenCode native 2.4.3 native",
+      "cmd": "linux /native/opencode --version",
+      "returned": true,
+      "exit": null,
+      "markers": [
+        "exceeds MAX_EXEC_IMAGE"
+      ],
+      "marker_hits": [
+        "exceeds MAX_EXEC_IMAGE"
+      ],
+      "tail": "linux: read_vfs_file /native/opencode: size 275695792 exceeds MAX_EXEC_IMAGE 134217728\r\nferrum:/# "
+    },
+    {
+      "name": "Claude Code native 2.1.332 native",
+      "cmd": "linux /native/claude --version",
+      "returned": true,
+      "exit": null,
+      "markers": [
+        "exceeds MAX_EXEC_IMAGE"
+      ],
+      "marker_hits": [
+        "exceeds MAX_EXEC_IMAGE"
+      ],
+      "tail": "linux: read_vfs_file /native/claude: size 402325736 exceeds MAX_EXEC_IMAGE 134217728\r\nferrum:/# "
+    }
+  ],
+  "server": [
+    {
+      "kind": "http",
+      "method": "GET",
+      "path": "/cli-probe",
+      "status": 200,
+      "tls_version": null,
+      "alpn": null
+    },
+    {
+      "kind": "https",
+      "method": "GET",
+      "path": "/cli-probe",
+      "status": 200,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    },
+    {
+      "kind": "https",
+      "method": "POST",
+      "path": "/v1/messages?beta=true",
+      "status": 400,
+      "tls_version": "TLSv1.3",
+      "alpn": "http/1.1"
+    }
+  ],
+  "checks": [
+    {
+      "name": "preflight node-22 loadable",
+      "ok": true,
+      "detail": "low-window"
+    },
+    {
+      "name": "preflight libnode.so.127 loadable",
+      "ok": true,
+      "detail": "high-arena"
+    },
+    {
+      "name": "preflight node loadable",
+      "ok": true,
+      "detail": "low-window"
+    },
+    {
+      "name": "preflight libnode.so.109 loadable",
+      "ok": true,
+      "detail": "high-arena"
+    },
+    {
+      "name": "preflight rg loadable",
+      "ok": true,
+      "detail": "low-window"
+    },
+    {
+      "name": "guest boot",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mkdir /disk",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "mkdir /tmp/cli-home",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "mount data",
+      "ok": true,
+      "detail": "exit=None"
+    },
+    {
+      "name": "mkdir nodejs",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "mount builtins",
+      "ok": true,
+      "detail": "exit=None"
+    },
+    {
+      "name": "Node 22 version",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 18 version",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 22 version probe",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 18 sync console probe",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 18 async fs + event loop",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 18 DNS/HTTP/HTTPS probe",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Node 18 DNS example.com",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "ripgrep version",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "git version",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "git + ripgrep probe",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "Claude Code 2.1.112 --version",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Claude Code 2.1.112 --help",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Claude Code local HTTPS request",
+      "ok": true,
+      "detail": "exit=1"
+    },
+    {
+      "name": "cat ptycli result",
+      "ok": true,
+      "detail": "exit=None"
+    },
+    {
+      "name": "mkdir /native",
+      "ok": true,
+      "detail": "exit=0"
+    },
+    {
+      "name": "mount native-agent FFS2",
+      "ok": true,
+      "detail": "ferrum:/#"
+    },
+    {
+      "name": "OpenCode native 2.4.3 rejected by MAX_EXEC_IMAGE",
+      "ok": true,
+      "detail": "ferrum:/#"
+    },
+    {
+      "name": "Claude Code native 2.1.332 rejected by MAX_EXEC_IMAGE",
+      "ok": true,
+      "detail": "ferrum:/#"
+    },
+    {
+      "name": "local HTTP /cli-probe",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "local HTTPS /cli-probe",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "local HTTPS /v1/messages?beta=true",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "local HTTPS negotiated TLS + ALPN",
+      "ok": true,
+      "detail": "11 request(s)"
+    }
+  ],
+  "blocked": [
+    {
+      "kind": "preflight",
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/opencode/package/bin/opencode",
+      "name": "opencode",
+      "file_size": 275695792,
+      "verdict": "BLOCKED",
+      "reasons": [
+        "file is 275695792 bytes > MAX_EXEC_IMAGE 134217728 (linux::read_vfs_file returns ENOEXEC)",
+        "ET_EXEC PT_LOAD[0] 0x200000..0x1a37ff4 is outside the 4..16 MiB low window",
+        "image span reaches 0x108e9000, overlapping the kernel identity map at 0x1000000..0x2400000"
+      ],
+      "elf_type": "ET_EXEC",
+      "entry": 27526656,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 2097152,
+      "span_end": 277778432,
+      "span": 275681280,
+      "loads": [
+        {
+          "vaddr": 2097152,
+          "end": 27492340,
+          "filesz": 25395188,
+          "memsz": 25395188,
+          "flags": 4
+        },
+        {
+          "vaddr": 27526656,
+          "end": 109269568,
+          "filesz": 81742912,
+          "memsz": 81742912,
+          "flags": 5
+        },
+        {
+          "vaddr": 109273664,
+          "end": 277778432,
+          "filesz": 168504768,
+          "memsz": 168504768,
+          "flags": 6
+        }
+      ]
+    },
+    {
+      "kind": "preflight",
+      "path": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/stage/claude-native/package/claude",
+      "name": "claude",
+      "file_size": 402325736,
+      "verdict": "BLOCKED",
+      "reasons": [
+        "file is 402325736 bytes > MAX_EXEC_IMAGE 134217728 (linux::read_vfs_file returns ENOEXEC)",
+        "ET_EXEC PT_LOAD[0] 0x200000..0x211bca4 is outside the 4..16 MiB low window",
+        "image span reaches 0x181a5000, overlapping the kernel identity map at 0x1000000..0x2400000"
+      ],
+      "elf_type": "ET_EXEC",
+      "entry": 56168144,
+      "interp": "/lib64/ld-linux-x86-64.so.2",
+      "span_start": 2097152,
+      "span_end": 404377600,
+      "span": 402280448,
+      "loads": [
+        {
+          "vaddr": 2097152,
+          "end": 34716836,
+          "filesz": 32619684,
+          "memsz": 32619684,
+          "flags": 4
+        },
+        {
+          "vaddr": 34721024,
+          "end": 166240080,
+          "filesz": 131519056,
+          "memsz": 131519056,
+          "flags": 5
+        },
+        {
+          "vaddr": 166244176,
+          "end": 166297600,
+          "filesz": 52384,
+          "memsz": 53424,
+          "flags": 6
+        },
+        {
+          "vaddr": 166300656,
+          "end": 404377600,
+          "filesz": 238076944,
+          "memsz": 238076944,
+          "flags": 6
+        }
+      ]
+    },
+    {
+      "kind": "agent",
+      "name": "Claude Code PTY TUI",
+      "reasons": [
+        "no raw-mode/TUI result"
+      ]
+    }
+  ],
+  "result": "PASS-WITH-BLOCKERS",
+  "images": {
+    "boot": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/cache/boot.img",
+    "ffs2": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/cache/ffs2-34684345c49e7cc8.img",
+    "support": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/cache/node-support.img",
+    "native": "/home/ubuntu/ferrum-worktrees/cli-npm/build/cli-agents/cache/native-4e1a8699cbe94181.img"
+  }
+}

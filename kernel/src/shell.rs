@@ -801,6 +801,12 @@ fn linux_run(n: usize, args: &[&str; 16]) {
             return;
         };
         let size = crate::vfs::size(idx) as usize;
+        if size == 0 || size > crate::linux::MAX_EXEC_IMAGE {
+            crate::kprintln!(
+                "linux: read_vfs_file {}: size {} exceeds MAX_EXEC_IMAGE {}",
+                path, size, crate::linux::MAX_EXEC_IMAGE);
+            return;
+        }
         let mut buf = alloc::vec![0u8; size];
         let mut got = 0usize;
         while got < size {
