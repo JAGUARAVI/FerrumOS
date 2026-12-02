@@ -1,0 +1,4 @@
+command: python3 tests/desktop/gnome_pkg_test.py --accel tcg
+host: ip-172-26-9-139
+kernel sha256: 2e2fac5b6e14a80b3bab1e5ed12b83e881de61e09140f1a0d6c7cc0d98129928
+image: /home/ubuntu/ferrum-worktrees/gnome/build/gnome-pkg-base.img

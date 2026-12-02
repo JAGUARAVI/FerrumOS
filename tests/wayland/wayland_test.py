@@ -155,6 +155,17 @@ class Serial:
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise Fail(f"serial console closed while sending {text!r}: {exc}") from exc
 
+    def drain(self):
+        """Discard data received before a new command is sent.
+
+        A caller that timed out on a huge command output can leave a stale
+        prompt or payload in the buffer; the next read_until would then match
+        that old data instead of the new command's output.
+        """
+        with self.lock:
+            self.buf = b""
+
+
 
 class Monitor:
     """QEMU HMP monitor (only for `mouse_set`)."""
@@ -258,7 +269,8 @@ class QMP:
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
                  disk_if: str = "ide", guestfwd=None):
-        self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
+        self.dir = tempfile.mkdtemp(
+            prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
         # "ide" is the historical default.  "virtio" uses the virtio-blk-pci
         # DMA path: the polled AHCI driver is far slower for package-install
@@ -286,8 +298,12 @@ class Session:
         serial_mirror = os.environ.get("FERRUM_SERIAL_LOG")
         if serial_mirror:
             serial_chardev += f",logfile={serial_mirror}"
+        # A shared build host can run several TCG guests.  Let a gate lower
+        # the guest size when memory is tight; 1536 MiB remains the tested
+        # default for the GNOME/desktop images.
+        memory = os.environ.get("FERRUM_QEMU_MEMORY", "1536")
         cmd = [
-            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1536",
+            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", memory,
             "-smp", "1", "-display", "none", "-no-reboot",
             "-serial", serial_chardev,
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",

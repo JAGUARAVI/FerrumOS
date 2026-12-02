@@ -201,6 +201,45 @@ def patch_shell_literal(src: str, dst: str, label: str,
     return n
 
 
+SHELL_BACKGROUND_OLD = b"""        } catch (e) {
+            this._setLoaded();
+            return;
+        }"""
+# Same byte length as SHELL_BACKGROUND_OLD: the JS resource is stored
+# uncompressed inside .gresource.shell_js_resources, and an in-place patch
+# preserves every other entry (recompiling the gresource moved a resource
+# boundary and made ibusCandidatePopup.js disappear at runtime).
+SHELL_BACKGROUND_NEW = b"""        } catch (e) {
+            this._loadImage(file);         return;
+        }"""
+
+
+def patch_shell_background_resource(src: str, dst: str) -> None:
+    """Make Background._loadFile() paint when the content-type query fails.
+
+    GNOME Shell awaits Gio.File.query_info() and treats any error as "no
+    picture", leaving the desktop on primary-color.  On FerrumOS that query
+    currently returns G_IO_ERROR_INVALID_ARGUMENT even though open/read and
+    GdkPixbuf decode succeed, so the error path loads the file as an image.
+    The replacement is byte-length identical; no gresource is recompiled and
+    no other shell resource moves.
+    """
+    data = bytearray(open(src, "rb").read())
+    n = data.count(SHELL_BACKGROUND_OLD)
+    if n != 1:
+        raise Fail("libshell background.js error path changed; update the "
+                   f"byte patch (found {n} matches)")
+    off = data.find(SHELL_BACKGROUND_OLD)
+    data[off:off + len(SHELL_BACKGROUND_OLD)] = SHELL_BACKGROUND_NEW
+    if len(SHELL_BACKGROUND_NEW) != len(SHELL_BACKGROUND_OLD):
+        raise Fail("libshell background byte patch changed length")
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o755)
+    check = open(dst, "rb").read()
+    if SHELL_BACKGROUND_OLD in check or SHELL_BACKGROUND_NEW not in check:
+        raise Fail("patched libshell does not carry the background fallback")
+
 # ---------------------------------------------------------------------------
 # DT_NEEDED closure verification
 #
@@ -463,8 +502,13 @@ def write_fontconfig(path: str) -> None:
         f.write(conf)
 
 
-def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
-    """Return ({guest path: (host path, mode)}, provenance info)."""
+def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]], dict]:
+    """Return ({guest path: (host path, mode)}, provenance info).
+
+    ``include_hyprland=False`` is used by the GNOME package builder: the
+    Hyprland closure is an optional desktop lane, not a GNOME dependency, and
+    a GNOME runtime package must not carry 35 MiB of unrelated compositor.
+    """
     ensure_mesa()
     build_launcher()
     files: dict[str, tuple[str, int]] = {}
@@ -558,7 +602,7 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
 
     # --- Hyprland (noble PPA build, glibc 2.38 ABI) ------------------------
     hypr = os.environ.get("FERRUM_HYPR_ROOT", "/tmp/opencode/hyprdeb/root")
-    if os.path.isdir(hypr):
+    if include_hyprland and os.path.isdir(hypr):
         add("/bin/hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
         add("/bin/hyprctl", os.path.join(hypr, "usr/bin/hyprctl"), 0o755)
         add("/usr/bin/Hyprland", os.path.join(hypr, "usr/bin/Hyprland"), 0o755)
@@ -710,6 +754,15 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     add_closure(files, [gallium[0],
                         os.path.join(m, "src/egl/libEGL_mesa.so.0"),
                         os.path.join(m, "src/gbm/backends/dri/dri_gbm.so")])
+    # libgallium has DT_NEEDED libLLVM.so.20.1, so the closure walk above
+    # resolves the *host* 143 MiB LLVM and would silently replace the
+    # symbol-only stub staged at /lib/libLLVM.so.20.1.  softpipe never calls
+    # LLVM; put the stub back after the closure walk (the documented Mesa
+    # staging contract in tests/gpu/stage_mesa.py).  Earlier images carried
+    # the real LLVM despite the evidence text; this makes the staged bytes
+    # match the claim and cuts the image/runtime by 143 MiB.
+    stub_llvm = os.path.join(m, "src/gallium/targets/dri/libLLVM.so.20.1")
+    add("/lib/libLLVM.so.20.1", stub_llvm, 0o755)
 
     # --- GNOME data files --------------------------------------------------
     walk(files, "/usr/share/gnome-shell", "/usr/share/gnome-shell")
@@ -802,9 +855,10 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
     # frame clock dispatches in a "code should not be reached" warning loop
     # and the shell never starts.  The nested finish_frame already swaps the
     # buffer synchronously, so report IDLE instead.  Byte site verified in
-    # Ubuntu 24.04 mutter 46.2 libmutter-14.so.0:
+    # Ubuntu 24.04 mutter 46.2 libmutter-14.so.0; this is the X11 stage
+    # function, not the native-KMS 0x1a6467/0x1a657c sites:
     #   mov $1,%esi (PENDING_PRESENTED) -> xor %esi,%esi (IDLE)
-    MUTTER_PATCH_OFF = 0x1a6467
+    MUTTER_PATCH_OFF = 0x108699
     MUTTER_OLD = b"\xbe\x01\x00\x00\x00"
     MUTTER_NEW = b"\x31\xf6\x90\x90\x90"
     mutter_guest = "/lib/libmutter-14.so.0"
@@ -827,6 +881,38 @@ def stage_tree() -> tuple[dict[str, tuple[str, int]], dict]:
             files[guest] = (patched_mutter, 0o755)
     print("gnome-stage: patched libmutter nested X11 frame result -> IDLE")
 
+    # GNOME Shell's Background._loadFile() first awaits Gio.File.query_info()
+    # for standard::content-type and treats any error as "no picture", which
+    # leaves the desktop on primary-color (#023c88).  On FerrumOS that query
+    # currently fails with G_IO_ERROR_INVALID_ARGUMENT even though open/read
+    # and GdkPixbuf decode of the same path succeed, so the packaged shell
+    # falls back to loading the file as an image.  The resource is a text JS
+    # entry in .gresource.shell_js_resources; recompile it and replace the
+    # section.  This is a session/runtime workaround, not a kernel change and
+    # not a claim that GIO's full query path works.
+    shell_guest = "/usr/lib/gnome-shell/libshell-14.so"
+    if shell_guest not in files:
+        raise Fail("staged closure has no libshell-14.so to patch")
+    shell_src = files[shell_guest][0]
+    patched_shell = os.path.join(BUILD, "gnome-libshell-14.so")
+    need_patch = (not os.path.exists(patched_shell)
+                  or os.path.getmtime(patched_shell) < os.path.getmtime(shell_src))
+    if not need_patch:
+        try:
+            cached = open(patched_shell, "rb").read()
+        except OSError:
+            cached = b""
+        need_patch = (SHELL_BACKGROUND_OLD in cached
+                      or SHELL_BACKGROUND_NEW not in cached)
+    if need_patch:
+        patch_shell_background_resource(shell_src, patched_shell)
+    files[shell_guest] = (patched_shell, 0o755)
+    print("gnome-stage: patched libshell background content-type fallback")
+
+    # The kernel timerfd ABI now matches Linux on re-arm and disarm, so the
+    # Clutter frame clock keeps its own timerfd.  No Mutter/Clutter binary
+    # patch is applied; tests/desktop/timerfd_probe.c and the GNOME gate
+    # assert the real kernel semantics before the session starts.
     prov["host"] = {
         "gnome_shell": run(["gnome-shell", "--version"]).stdout.strip(),
         "mutter": run(["mutter", "--version"]).stdout.strip(),
