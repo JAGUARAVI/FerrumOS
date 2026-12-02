@@ -678,18 +678,18 @@ where
     let mut out = Vec::new();
     let mut iter = iter.peekable();
     while let Some((&first, &first_crc)) = iter.next() {
+        // Canonical windows start at their lowest set bit and therefore never
+        // overlap.  The final window may extend past the backup reserve with
+        // trailing bits clear; only set bits name data blocks.  Pinning the
+        // final window to `backup_start - 16` instead overlapped the previous
+        // window, and a later left shift of a dense window chain could then
+        // leave the shared boundary block with no checksum entry at all.
         let start = if first < LOW_RESERVED_BLOCKS {
             LOW_RESERVED_BLOCKS
-        } else if first
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .map(|e| e > backup_start)
-            .unwrap_or(true)
-        {
-            backup_start - CHECKSUM_BLOCKS as u64
         } else {
             first
         };
-        if start < LOW_RESERVED_BLOCKS || start + CHECKSUM_BLOCKS as u64 > backup_start {
+        if start < LOW_RESERVED_BLOCKS || start >= backup_start {
             CHECKSUM_SITE.store(1, Ordering::Relaxed);
             return Err(WError::Corrupt);
         }
@@ -709,6 +709,10 @@ where
             }
             if b >= start + CHECKSUM_BLOCKS as u64 {
                 break;
+            }
+            if b >= backup_start {
+                CHECKSUM_SITE.store(5, Ordering::Relaxed);
+                return Err(WError::Corrupt);
             }
             let bit = (b - start) as usize;
             crcs[bit] = crc;

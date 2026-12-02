@@ -823,7 +823,13 @@ limit sees.
   live-lock contention and stale-lock recovery, exact bytes/modes and host
   fsck); the 33-package database list is a
   read-path check, not a 33-package install claim;
-* `make test-pkg-host`, `make test-pkg` and `make test-pkg-repo`;
+* `tests/pkg/large_read_test.py` / `make test-pkg-large-read`: the real
+  ~245 MiB `FERRPKG2` `ferrum-gnome` payload in a fresh FFS2 image, three
+  runtime installs followed by the full GNOME install, `pkg verify`, and an
+  independent host `fsck.ffs2 --check`; it reads/hashes the package across
+  the FFS2 checksum tail window (the formerly failing 93 MB offset) on BIOS;
+* `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo` and
+  `make test-pkg-large-read`;
 * one real `mkpkg`-built fixture is installed by the guest `make test-pkg`
   matrix;
 * the actual `ferrum-wayland` and `ferrum-desktop` package artifacts used for
@@ -856,6 +862,7 @@ limit sees.
 make test-pkg-host                  # host tests, no QEMU
 make test-pkg                       # BIOS + UEFI guest install matrix
 make test-pkg-repo                  # guest local-repository client (BIOS/ATA/TCG)
+make test-pkg-large-read            # 245 MiB FERRPKG2 read/install + fsck (BIOS)
 make test                           # base image/initrd regression (if touched)
 make verify                         # image layout
 make check-docs                     # documentation links
