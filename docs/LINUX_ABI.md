@@ -1443,8 +1443,9 @@ parity. `kernel/src/perf.rs` keeps a bounded 256-event table plus 256 inherited-
   invented. On a CPU that passes the self test, architectural cycles/instructions/ref-cycles
   use fixed counters and the bounded GP whitelist (cache references/misses, branches, bus
   cycles) uses `IA32_PERFEVTSEL`/`IA32_PMC`; per-task counters accumulate and reprogram on the
-  BSP context switch, CPU-wide counters stay armed. This path has **no hardware validation** in
-  this workspace (the host and QEMU TCG both expose no PMU), so it is not claimed as tested.
+  BSP context switch, CPU-wide counters stay armed. `HW_CACHE` and `BREAKPOINT` remain
+  `ENOENT` because their encodings are not implemented. This path has **no hardware validation**
+  in this workspace (the host and QEMU TCG both expose no PMU), so it is not claimed as tested.
 * **No sampling.** `mmap` of a perf descriptor returns `EOPNOTSUPP`; no `PERF_RECORD_SAMPLE`,
   `PERF_RECORD_LOST`, overflow interrupt, watermark, frequency mode, tracepoint, breakpoint,
   BPF-output or cgroup-filter ring exists. `perf` should treat this as a counting-only kernel.
