@@ -244,6 +244,15 @@ def inject_ca(fs: str, ca_pem: str, public_pem: str) -> None:
     run_cmd([h, "--image", fs, "--put", ca_pem, "/cli/test/test-ca.pem"])
 
 
+def inject_probe_ports(fs: str) -> None:
+    """Tell the guest wrappers which host ports this run bound."""
+    path = os.path.join(CACHE, "https-port.txt")
+    with open(path, "w") as fh:
+        fh.write(str(HTTPS_PORT) + "\n")
+    h = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+    run_cmd([h, "--image", fs, "--put", path, "/cli/test/https_port"])
+
+
 def make_test_pki():
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -525,6 +534,7 @@ def main(argv=None):
                             "native": native}
         ca_pem, cert_pem, cert_key = make_test_pki()
         inject_ca(fs, ca_pem, a.paths["ca"])
+        inject_probe_ports(fs)
         httpd, httpsd = start_servers(cert_pem, cert_key)
         q = Qemu(boot, fs, support, native)
         q.start()
@@ -636,6 +646,14 @@ def main(argv=None):
                 if not ok:
                     claude_hung = True
                     break
+
+        if not claude_hung:
+            # Real API request construction against the test HTTPS endpoint.
+            # The endpoint returns HTTP 400 with CLI-AGENTS-PROBE; exit 1 is
+            # the expected result, never a fabricated model response.
+            cmd("Claude Code local HTTPS request",
+                "linux /disk/bin/dash /disk/cli/bin/claude-local -p \"CLI-AGENTS-PROBE\"",
+                420, ["CLI-AGENTS-PROBE"], [1], required=False)
 
         if not claude_hung:
             # TUI under a real PTY (ptycli writes markers to /tmp/ptycli.out).
