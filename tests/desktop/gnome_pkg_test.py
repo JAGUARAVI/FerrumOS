@@ -202,9 +202,21 @@ def is_gnome_runtime_package(name: str) -> bool:
             and not name.startswith("ferrum-gnome-session-"))
 
 
+def index_package_names() -> set[str]:
+    """Package names advertised by build/packages/index.json."""
+    try:
+        with open(os.path.join(REPO, "index.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    return {p.get("name") for p in data.get("packages", [])
+            if isinstance(p, dict) and p.get("name")}
+
+
 def has_package(names: list[str], want: str) -> bool:
     if want == "ferrum-gnome":
-        return any(is_gnome_runtime_package(n) for n in names)
+        return (any(is_gnome_runtime_package(n) for n in names)
+                and "ferrum-gnome" in index_package_names())
     return any(n.startswith(want + "-") for n in names)
 
 
@@ -224,7 +236,12 @@ def build_packages(packages: str, rebuild: bool) -> None:
 
 def build_gnome_package(rebuild: bool) -> None:
     names = package_names(REPO) if os.path.isdir(REPO) else []
-    if rebuild or not any(is_gnome_runtime_package(n) for n in names):
+    # A Hyprland-only de_packages.py run can leave the .fpkg file in place but
+    # rewrite index.json without it.  The guest installs from the index, so
+    # require both the payload and its index entry before skipping the build.
+    have = (any(is_gnome_runtime_package(n) for n in names)
+            and "ferrum-gnome" in index_package_names())
+    if rebuild or not have:
         log("  build the .fpkg repository (including ferrum-gnome)")
         cmd = [sys.executable, DE_PACKAGES, "--out", REPO, "--gnome"]
         if rebuild:

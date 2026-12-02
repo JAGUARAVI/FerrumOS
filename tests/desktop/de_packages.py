@@ -442,7 +442,14 @@ def main() -> int:
     # second libc.so.6 just to carry that patch.  This must happen after the
     # Sway/GTK add_binary() calls, which collect (and would overwrite) libc.
     RUNTIME["lib/libc.so.6"] = patched_libc()
-    if args.hyprland:
+    # Once the Hyprland prefix exists, build the real package even when the
+    # caller only asked for --gnome.  A repository is shared by the GNOME,
+    # Hyprland and DM gates; replacing the real Hyprland payload with the
+    # blocked descriptor made a later `pkg install ferrum-hyprland` install a
+    # session that could not start.  The explicit flag remains for builders
+    # that want the real package without a GNOME build.
+    if args.hyprland or os.path.exists(
+            os.path.join(HYPR_PREFIX, "bin", "Hyprland")):
         pkgs.append(package_hyprland(args.out, args.stage))
     else:
         pkgs.append(package_blocker(
