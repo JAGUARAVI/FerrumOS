@@ -190,8 +190,9 @@ def package_names(packages: str) -> list[str]:
 
 
 def build_packages(packages: str, rebuild: bool) -> None:
-    if rebuild and os.path.isdir(packages):
-        shutil.rmtree(packages, ignore_errors=True)
+    # de_packages.py (below) owns the repository contents; deleting it here
+    # after a --rebuild would destroy the freshly built index.  --rebuild
+    # forces the GNOME package through de_packages.py instead.
     require(os.path.join(packages, "index.json"),
             "run tests/desktop/de_packages.py --gnome")
     names = package_names(packages)
@@ -204,7 +205,7 @@ def build_packages(packages: str, rebuild: bool) -> None:
 
 def build_gnome_package(rebuild: bool) -> None:
     names = package_names(REPO) if os.path.isdir(REPO) else []
-    if not any(n.startswith("ferrum-gnome-") for n in names):
+    if rebuild or not any(n.startswith("ferrum-gnome-") for n in names):
         log("  build the .fpkg repository (including ferrum-gnome)")
         cmd = [sys.executable, DE_PACKAGES, "--out", REPO, "--gnome"]
         if rebuild:
