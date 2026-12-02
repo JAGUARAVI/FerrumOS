@@ -744,6 +744,13 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                     metrics["label_bright"] >= 40 and
                     metrics["wallpaper_red"] >= 1000):
                 break
+            if attempt == 6:
+                # GNOME starts in the overview when there is no window to
+                # focus; Escape is the documented way back to the desktop.
+                # The no-idle/no-lock keyfile keeps this from becoming a
+                # lock-screen transition.
+                log("  leaving the overview with Escape")
+                s.qmp.key("esc")
             if time.time() - t0 >= 120:
                 break
             time.sleep(2)
