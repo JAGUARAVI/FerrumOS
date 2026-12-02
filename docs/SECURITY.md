@@ -220,9 +220,12 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   The greeter's Power off/Reboot controls are forwarded by root dm
   to logind `PowerOff`/`Reboot` (`--allow-power`); the unprivileged greeter
   never opens the D-Bus socket itself.  The parent DM compositor still runs
-  as root because devtmpfs DRM nodes are 0644 in this kernel; the greeter
-  and session clients are separate unprivileged clients, but this is not
-  GDM's per-session compositor isolation.
+  as root because it owns the firmware framebuffer and DRM master; devtmpfs
+  now applies the declared node modes (`/dev/dri/renderD128` and `card0`
+  0666, console 0600, evdev 0644), so the logged-in uid can open the render
+  node and select virgl.  The greeter and session clients are separate
+  unprivileged clients, but this is not GDM's per-session compositor
+  isolation.
   `pam_limits` parses `limits.conf` and publishes `PAM_LIMITS_*` in the PAM
   environment; the native ABI has no `setrlimit`, so it reports
   `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.  The greeter has
