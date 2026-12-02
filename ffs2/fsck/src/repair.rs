@@ -647,18 +647,15 @@ fn checksum_items(map: &BTreeMap<u64, u32>, backup_start: u64) -> Result<Vec<Ite
     let mut i = 0usize;
     while i < blocks.len() {
         let first = blocks[i];
+        // Canonical windows start at their lowest set bit and never overlap.
+        // The final window may run past the backup reserve; only set bits
+        // must stay inside the data region.
         let start = if first < LOW_RESERVED_BLOCKS {
             LOW_RESERVED_BLOCKS
-        } else if first
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .map(|e| e > backup_start)
-            .unwrap_or(true)
-        {
-            backup_start - CHECKSUM_BLOCKS as u64
         } else {
             first
         };
-        if start < LOW_RESERVED_BLOCKS || start + CHECKSUM_BLOCKS as u64 > backup_start {
+        if start < LOW_RESERVED_BLOCKS || start >= backup_start {
             return refused("cannot place a packed checksum window inside the data region");
         }
         let mut crcs = [0u32; CHECKSUM_BLOCKS];
@@ -667,6 +664,9 @@ fn checksum_items(map: &BTreeMap<u64, u32>, backup_start: u64) -> Result<Vec<Ite
             let b = blocks[i];
             if b < start || b >= start + CHECKSUM_BLOCKS as u64 {
                 break;
+            }
+            if b >= backup_start {
+                return refused("packed checksum window covers the backup reserve");
             }
             let bit = (b - start) as usize;
             crcs[bit] = map[&b];
@@ -688,22 +688,27 @@ fn checksum_items(map: &BTreeMap<u64, u32>, backup_start: u64) -> Result<Vec<Ite
     Ok(out)
 }
 
-fn checksum_map(items: &[Item]) -> Result<BTreeMap<u64, u32>, String> {
+fn checksum_map(items: &[Item], backup_start: u64) -> Result<BTreeMap<u64, u32>, String> {
     let mut map = BTreeMap::new();
     for (key, value) in items {
         let item = ChecksumItem::decode(key, value)
             .map_err(|e| format!("repair refused: checksum tree: {e}"))?;
         let (physical, _, _) = decode_checksum_key(key)
             .map_err(|e| format!("repair refused: checksum key: {e}"))?;
-        physical
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .ok_or_else(|| "repair refused: checksum window overflows".to_string())?;
-        if physical < LOW_RESERVED_BLOCKS {
+        // A window may extend past the backup reserve; only set bits must
+        // name data blocks.
+        if physical < LOW_RESERVED_BLOCKS || physical >= backup_start {
             return refused("checksum window is outside the data region");
         }
         for i in 0..CHECKSUM_BLOCKS {
             if item.bitmap & (1 << i) != 0 {
-                let block = item.physical + i as u64;
+                let block = item
+                    .physical
+                    .checked_add(i as u64)
+                    .ok_or_else(|| "repair refused: checksum block overflows".to_string())?;
+                if block >= backup_start {
+                    return refused("checksum block is outside the data region");
+                }
                 if map.insert(block, item.crcs[i]).is_some() {
                     return refused(format!(
                         "checksum tree has duplicate entries for block {block}"
@@ -1407,7 +1412,7 @@ fn analyze(dev: &mut FileDevice, _image: &str, _len_bytes: u64) -> Result<Repair
     };
 
     // ---- checksums ------------------------------------------------------
-    let old_crc_map = checksum_map(&tree_data(&data, TREE_CHECKSUM)?.items)?;
+    let old_crc_map = checksum_map(&tree_data(&data, TREE_CHECKSUM)?.items, backup_start)?;
     let mut desired_crc: BTreeMap<u64, u32> = BTreeMap::new();
     let mut data_buf: Block = [0u8; BLOCK_SIZE];
     let mut crc_changed = false;

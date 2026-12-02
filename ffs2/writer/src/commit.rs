@@ -354,18 +354,18 @@ pub fn checksum_items(
     let mut i = 0usize;
     while i < blocks.len() {
         let first = blocks[i];
+        // Canonical windows start at their lowest set bit and therefore never
+        // overlap.  The final window may extend past the backup reserve with
+        // trailing bits clear; only set bits name data blocks.  Pinning the
+        // final window to `backup_start - 16` overlapped the preceding window,
+        // and a later left shift of a dense window chain could leave the
+        // shared boundary block with no checksum entry at all.
         let start = if first < LOW_RESERVED_BLOCKS {
             LOW_RESERVED_BLOCKS
-        } else if first
-            .checked_add(CHECKSUM_BLOCKS as u64)
-            .map(|e| e > backup_start)
-            .unwrap_or(true)
-        {
-            backup_start - CHECKSUM_BLOCKS as u64
         } else {
             first
         };
-        if start < LOW_RESERVED_BLOCKS || start + CHECKSUM_BLOCKS as u64 > backup_start {
+        if start < LOW_RESERVED_BLOCKS || start >= backup_start {
             return Err(WriteError::Corrupt(
                 "cannot place a packed checksum window".into(),
             ));
@@ -376,6 +376,11 @@ pub fn checksum_items(
             let b = blocks[i];
             if b < start || b >= start + CHECKSUM_BLOCKS as u64 {
                 break;
+            }
+            if b >= backup_start {
+                return Err(WriteError::Corrupt(
+                    "checksum window covers the backup reserve".into(),
+                ));
             }
             let bit = (b - start) as usize;
             crcs[bit] = checksums[&b];

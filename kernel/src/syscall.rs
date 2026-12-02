@@ -1203,7 +1203,10 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
             }
             n as i64
         }
-        Err(_) => EINVAL,
+        // Report the VFS error, not EINVAL for every failure.  A data
+        // checksum or device error is EIO; collapsing it to -1 made a
+        // corrupted 245 MiB package read look like a bad argument.
+        Err(e) => crate::mount::errno(e),
     }
 }
 

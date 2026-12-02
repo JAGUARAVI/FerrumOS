@@ -338,10 +338,14 @@ impl Writer {
                 let (physical, _count, _bitmap) = decode_checksum_key(key)?;
                 let item = ChecksumItem::decode(key, value)?;
                 published_checksums.push((key.to_vec(), value.to_vec()));
-                let window_end = physical
-                    .checked_add(CHECKSUM_BLOCKS as u64)
-                    .ok_or(ffs2_core::Error::Corrupt("checksum window"))?;
-                if physical < LOW_RESERVED_BLOCKS || window_end > backup_start {
+                // Canonical windows start at their lowest set bit and may
+                // extend past the backup reserve with trailing bits clear.
+                // Older images pinned the final window to
+                // `backup_start - 16`, which could overlap the previous
+                // window; that form is still accepted here, but its first
+                // commit takes the full canonical rebuild because its item
+                // list no longer matches this packer.
+                if physical < LOW_RESERVED_BLOCKS || physical >= backup_start {
                     return Err(ffs2_core::Error::OutOfRange {
                         what: "checksum window",
                         value: physical,
@@ -350,7 +354,17 @@ impl Writer {
                 }
                 for i in 0..CHECKSUM_BLOCKS {
                     if item.bitmap & (1 << i) != 0 {
-                        let block = item.physical + i as u64;
+                        let block = item
+                            .physical
+                            .checked_add(i as u64)
+                            .ok_or(ffs2_core::Error::Corrupt("checksum block"))?;
+                        if block >= backup_start {
+                            return Err(ffs2_core::Error::OutOfRange {
+                                what: "checksum block",
+                                value: block,
+                                limit: backup_start,
+                            });
+                        }
                         if checksums.insert(block, item.crcs[i]).is_some() {
                             return Err(ffs2_core::Error::Corrupt("duplicate checksum entry"));
                         }
