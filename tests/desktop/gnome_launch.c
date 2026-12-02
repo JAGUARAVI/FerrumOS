@@ -103,12 +103,7 @@ static void write_session_settings(void) {
       "idle-activation-enabled=false\n"
       "\n"
       "[org/gnome/desktop/session]\n"
-      "idle-delay=uint32 0\n"
-      "\n"
-      "[org/gnome/desktop/background]\n"
-      "picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'\n"
-      "picture-uri-dark='file:///usr/share/backgrounds/gnome/adwaita-d.jpg'\n"
-      "picture-options='zoom'\n";
+      "idle-delay=uint32 0\n";
   size_t off = 0;
   while (off < sizeof(text) - 1) {
     ssize_t n = write(fd, text + off, sizeof(text) - 1 - off);
@@ -579,11 +574,6 @@ int main(int argc, char **argv) {
    * compiled schema default. */
   set_env("XDG_CONFIG_HOME", "/tmp/config");
   set_env("GSETTINGS_BACKEND", "keyfile");
-  /* BackgroundSource also supports this documented performance/testing
-   * override.  Keep the absolute /disk path: it bypasses GSettings URI
-   * resolution while still using the packaged JPEG and GNOME's zoom style. */
-  set_env("SHELL_BACKGROUND_IMAGE",
-          "/disk/usr/share/backgrounds/gnome/adwaita-l.jpg");
   set_env("GI_TYPELIB_PATH",
           "/disk/usr/lib/x86_64-linux-gnu/gjs/girepository-1.0:"
           "/disk/usr/lib/x86_64-linux-gnu/girepository-1.0:"

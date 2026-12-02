@@ -746,10 +746,16 @@ def run_gate(image: str, keep: bool, evidence: str | None,
                 break
             if attempt == 6:
                 # GNOME starts in the overview when there is no window to
-                # focus; Escape is the documented way back to the desktop.
+                # focus.  A key alone does not reach the nested stage if the
+                # outer X11 window never took focus, so click the wallpaper
+                # area first, then use Escape's documented overview exit.
                 # The no-idle/no-lock keyfile keeps this from becoming a
                 # lock-screen transition.
-                log("  leaving the overview with Escape")
+                log("  focusing the nested stage and leaving the overview")
+                s.tablet(400, 400, 1280, 800)
+                s.qmp.button(True)
+                s.qmp.button(False)
+                time.sleep(1)
                 s.qmp.key("esc")
             if time.time() - t0 >= 120:
                 break

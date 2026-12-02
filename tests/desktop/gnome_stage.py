@@ -201,6 +201,80 @@ def patch_shell_literal(src: str, dst: str, label: str,
     return n
 
 
+SHELL_GRESOURCE_SECTION = ".gresource.shell_js_resources"
+SHELL_BACKGROUND_JS = "/org/gnome/shell/ui/background.js"
+SHELL_BACKGROUND_OLD = b"""        } catch (e) {
+            this._setLoaded();
+            return;
+        }"""
+SHELL_BACKGROUND_NEW = b"""        } catch (e) {
+            // FerrumOS: the GIO content-type query can fail; load the image.
+            this._loadImage(file);
+            return;
+        }"""
+
+
+def patch_shell_background_resource(src: str, dst: str) -> None:
+    """Rewrite the JS gresource so a failed content-type query still paints.
+
+    Extracts every /org/gnome/shell/*.js entry from libshell-14.so, changes
+    Background._loadFile()'s error path from `_setLoaded()` to
+    `_loadImage(file)`, recompiles the resource and replaces the ELF section.
+    The shell then uses GdkPixbuf/MetaBackground directly even when
+    Gio.File.query_info() is unsupported, instead of leaving primary-color.
+    """
+    work = tempfile.mkdtemp(prefix="gnome-shell-js-", dir=BUILD)
+    try:
+        listing = run(["gresource", "list", src])
+        if listing.returncode != 0:
+            raise Fail("gresource list failed: " + listing.stderr[-2000:])
+        resources = [p for p in listing.stdout.splitlines() if p]
+        if SHELL_BACKGROUND_JS not in resources:
+            raise Fail(f"{src} has no {SHELL_BACKGROUND_JS}")
+        for res in resources:
+            out = os.path.join(work, "tree" + res)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            r = subprocess.run(["gresource", "extract", src, res],
+                               capture_output=True)
+            if r.returncode != 0:
+                raise Fail(f"gresource extract {res}: "
+                           + r.stderr.decode("utf-8", "replace")[-1000:])
+            with open(out, "wb") as f:
+                f.write(r.stdout)
+        bg = os.path.join(work, "tree" + SHELL_BACKGROUND_JS)
+        data = open(bg, "rb").read()
+        if data.count(SHELL_BACKGROUND_OLD) != 1:
+            raise Fail("libshell background.js error path changed; update "
+                       f"the patch (found {data.count(SHELL_BACKGROUND_OLD)})")
+        with open(bg, "wb") as f:
+            f.write(data.replace(SHELL_BACKGROUND_OLD, SHELL_BACKGROUND_NEW))
+        xml = os.path.join(work, "shell.xml")
+        with open(xml, "w", encoding="utf-8") as f:
+            f.write("<gresources><gresource>\n")
+            for res in resources:
+                alias = res.lstrip("/")
+                f.write(f'<file alias="{alias}">tree{res}</file>\n')
+            f.write("</gresource></gresources>\n")
+        gres = os.path.join(work, "shell.gresource")
+        r = run(["glib-compile-resources", "--target", gres, xml], cwd=work)
+        if r.returncode != 0:
+            raise Fail("glib-compile-resources failed: " + r.stderr[-2000:])
+        r = run(["objcopy",
+                 f"--update-section={SHELL_GRESOURCE_SECTION}={gres}",
+                 src, dst])
+        if r.returncode != 0:
+            raise Fail("objcopy gresource update failed: " + r.stderr[-2000:])
+        os.chmod(dst, 0o755)
+        check = subprocess.run(
+            ["gresource", "extract", dst, SHELL_BACKGROUND_JS],
+            capture_output=True)
+        if check.returncode != 0 or SHELL_BACKGROUND_NEW not in check.stdout:
+            raise Fail("patched libshell does not expose the background "
+                       "fallback")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # DT_NEEDED closure verification
 #
@@ -841,6 +915,33 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
         if guest in files:
             files[guest] = (patched_mutter, 0o755)
     print("gnome-stage: patched libmutter nested X11 frame result -> IDLE")
+
+    # GNOME Shell's Background._loadFile() first awaits Gio.File.query_info()
+    # for standard::content-type and treats any error as "no picture", which
+    # leaves the desktop on primary-color (#023c88).  On FerrumOS that query
+    # currently fails with G_IO_ERROR_INVALID_ARGUMENT even though open/read
+    # and GdkPixbuf decode of the same path succeed, so the packaged shell
+    # falls back to loading the file as an image.  The resource is a text JS
+    # entry in .gresource.shell_js_resources; recompile it and replace the
+    # section.  This is a session/runtime workaround, not a kernel change and
+    # not a claim that GIO's full query path works.
+    shell_guest = "/usr/lib/gnome-shell/libshell-14.so"
+    if shell_guest not in files:
+        raise Fail("staged closure has no libshell-14.so to patch")
+    shell_src = files[shell_guest][0]
+    patched_shell = os.path.join(BUILD, "gnome-libshell-14.so")
+    need_patch = (not os.path.exists(patched_shell)
+                  or os.path.getmtime(patched_shell) < os.path.getmtime(shell_src))
+    if not need_patch:
+        check = subprocess.run(
+            ["gresource", "extract", patched_shell, SHELL_BACKGROUND_JS],
+            capture_output=True)
+        need_patch = (check.returncode != 0
+                      or SHELL_BACKGROUND_NEW not in check.stdout)
+    if need_patch:
+        patch_shell_background_resource(shell_src, patched_shell)
+    files[shell_guest] = (patched_shell, 0o755)
+    print("gnome-stage: patched libshell background content-type fallback")
 
     # The kernel timerfd ABI now matches Linux on re-arm and disarm, so the
     # Clutter frame clock keeps its own timerfd.  No Mutter/Clutter binary
