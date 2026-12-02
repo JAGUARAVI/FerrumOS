@@ -616,8 +616,7 @@ def check_real_clients(s, out_w: int, out_h: int):
     spawn_client(s, "xterm", "/disk/bin/xterm",
                  ["-title", "ferrum-xterm", "-geometry", "64x20",
                   "-bg", "white", "-fg", "black",
-                  "-fa", "DejaVu Sans Mono", "-fs", "12",
-                  "-xrm", "XTerm.openIm:false"])
+                  "-xrm", "XTerm*font:fixed", "-xrm", "XTerm*openIm:false"])
     xm = wait_new_map_probe(s, len(maps(s)), 900)
     expect_color(s, os.path.join(s.dir, "xterm-bg.ppm"),
                  xm[2] + xm[4] - 30, xm[3] + 8, 20, 20,
