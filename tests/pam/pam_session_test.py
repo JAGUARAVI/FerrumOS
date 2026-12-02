@@ -110,6 +110,14 @@ def all_text(s) -> bytes:
 
 
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
+    # `s` is normally the live Session, but several assertions pass the
+    # already-captured command output.  Accept both shapes so a missing
+    # marker reports the real assertion failure.
+    if isinstance(s, (bytes, bytearray)):
+        data = bytes(s)
+        if marker in data[start:]:
+            return data[start:]
+        raise w.Fail(f"missing {marker!r} in captured output: {data[-4000:]!r}")
     end = time.time() + timeout
     while time.time() < end:
         data = all_text(s)
@@ -156,6 +164,28 @@ def combo(s, mods, qcode: str) -> None:
 def type_text(s, text: str) -> None:
     for ch in text:
         key(s, ch, 0.22)
+
+
+def greeter_rect(s, name: bytes, timeout: float = 60,
+                 start: int = 0) -> tuple[int, int, int, int]:
+    pattern = (rb"GREETER-" + name +
+               rb" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
+    end = time.time() + timeout
+    while time.time() < end:
+        m = re.search(pattern, all_text(s)[start:])
+        if m:
+            return tuple(int(v) for v in m.groups())
+        time.sleep(0.1)
+    raise w.Fail(f"no GREETER-{name.decode()} geometry")
+
+
+def click(s, x: int, y: int, sw: int = 1280, sh: int = 800) -> None:
+    s.qmp.abs(x * 32767 // max(1, sw - 1), y * 32767 // max(1, sh - 1))
+    time.sleep(0.3)
+    s.qmp.button(True)
+    time.sleep(0.1)
+    s.qmp.button(False)
+    time.sleep(0.3)
 
 
 def c_client_phase(s, tag: str, transcript: bytearray) -> None:
@@ -249,11 +279,11 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
               b"PAMTEST-RESULT", 1800)
     transcript += out
     expect(out, b"PAMTEST-CHAUTHTOK rc=20", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest chauthtok gdm-password ferrum ferrum Ferrum-New-9",
+    out = cmd(s, "run /disk/bin/pamtest chauthtok gdm-password ferrum ferrum newpass9",
               b"PAMTEST-RESULT", 1800)
     transcript += out
     expect(out, b"PAMTEST-CHAUTHTOK-OK user=ferrum", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest auth gdm-password ferrum Ferrum-New-9",
+    out = cmd(s, "run /disk/bin/pamtest auth gdm-password ferrum newpass9",
               b"PAMTEST-RESULT", 1200)
     transcript += out
     expect(out, b"PAMTEST-AUTH-OK", 0, 10)
@@ -261,11 +291,11 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
               b"PAMTEST-RESULT", 1200)
     transcript += out
     expect(out, b"PAMTEST-AUTH-DENIED code=7", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest chauthtok gdm-password ferrum Ferrum-New-9 ferrum",
+    out = cmd(s, "run /disk/bin/pamtest chauthtok gdm-password ferrum newpass9 oldpass9",
               b"PAMTEST-RESULT", 1800)
     transcript += out
     expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest auth gdm-password ferrum ferrum",
+    out = cmd(s, "run /disk/bin/pamtest auth gdm-password ferrum oldpass9",
               b"PAMTEST-RESULT", 1200)
     transcript += out
     expect(out, b"PAMTEST-AUTH-OK", 0, 10)
@@ -280,27 +310,36 @@ def dm_phase(s, tag: str, transcript: bytearray) -> None:
     expect(out, b"DM-LOGIND-READY", 0, 10)
     expect(out, b"WAYLAND-READY", 0, 10)
     expect(out, b"GREETER-SESSION-ENTRY id=ferrum", 0, 60)
+    expect(s, b"WAYLAND-INPUT keyboard-focus", 0, 120)
+    expect(s, b"GREETER-SESSION-LIST", 0, 60)
     print(f"  {tag}: greeter ready", flush=True)
-    time.sleep(1.0)
+    time.sleep(1.5)
 
     start = len(s.serial.all)
+    u = greeter_rect(s, b"USERNAME")
+    p = greeter_rect(s, b"PASSWORD")
+    click(s, u[0] + u[2] // 2, u[1] + u[3] // 2)
     type_text(s, "ferrum")
-    key(s, "tab")
+    click(s, p[0] + p[2] // 2, p[1] + p[3] // 2)
     type_text(s, "wrong")
     key(s, "ret", 0.3)
     expect(s, b"GREETER-SUBMIT user=ferrum", start, 120)
     expect(s, b"DM-AUTH-FAIL", start, 1200)
     expect(s, b"GREETER-FAIL code=7", start, 120)
     print(f"  {tag}: PASS DM wrong password rejected", flush=True)
+    # The greeter is restarted on failure; wait for the fresh card before
+    # typing again, then use the published field rectangles instead of
+    # assuming which field kept focus.
+    restart = len(s.serial.all)
+    u = greeter_rect(s, b"USERNAME", 300, restart)
+    p = greeter_rect(s, b"PASSWORD", 60, restart)
     time.sleep(1.0)
 
     start = len(s.serial.all)
-    combo(s, ["shift"], "tab")
-    for _ in range(len("ferrum")):
-        key(s, "backspace", 0.15)
+    click(s, u[0] + u[2] // 2, u[1] + u[3] // 2)
     type_text(s, "ferrum")
-    key(s, "tab")
-    type_text(s, "ferrum")
+    click(s, p[0] + p[2] // 2, p[1] + p[3] // 2)
+    type_text(s, "oldpass9")
     key(s, "ret", 0.3)
     expect(s, b"DM-AUTH-OK user=ferrum uid=1000", start, 1200)
     expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=ferrum", start, 180)

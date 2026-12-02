@@ -407,12 +407,13 @@ static int do_abi(pam_handle_t *pamh) {
     rc = pam_putenv(pamh, "FERRUM_ABI=two");
     if (rc != PAM_SUCCESS || !eq(pam_getenv(pamh, "FERRUM_ABI"), "two")) return 1;
     rc = pam_putenv(pamh, "FERRUM_ABI");
+    const char *uv = pam_getenv(pamh, "FERRUM_ABI");
     out("PAMTEST-ABI putenv-unset rc=");
     out_int(rc);
     out(" value=");
-    out(pam_getenv(pamh, "FERRUM_ABI"));
+    out(uv ? uv : "(null)");
     out("\n");
-    if (rc != PAM_SUCCESS || pam_getenv(pamh, "FERRUM_ABI")) return 1;
+    if (rc != PAM_SUCCESS || uv) return 1;
 
     char **std = pam_getenvlist(pamh);
     out("PAMTEST-ABI getenvlist-alloc=");
