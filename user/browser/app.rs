@@ -24,7 +24,6 @@ mod wayland {
     pub fn close_requested() -> bool { false }
     pub fn take_resized() -> Option<(i32, i32)> { None }
     pub fn pump_resize() -> Option<(i32, i32)> { None }
-    pub fn resize_pending() -> bool { false }
     pub fn begin_frame() -> bool { false }
     pub fn frame_needs_full() -> bool { false }
     pub fn present(_dmg: crate::gfx::Damage) {}
@@ -306,27 +305,6 @@ impl Browser {
             dy: 0,
         }; 48];
         loop {
-            // An xdg configure cannot recreate the two shm buffers until the
-            // compositor has released both.  Stop composing while it drains;
-            // a continuous clock/caret stream otherwise keeps one busy.
-            if wayland::active() && wayland::resize_pending() {
-                let n = wayland::poll(&mut events, 2);
-                if n > 0 {
-                    for ev in events.iter().take(n as usize) {
-                        self.handle(ev);
-                    }
-                }
-                if wayland::close_requested() {
-                    self.quit = true;
-                }
-                if let Some((w, h)) = wayland::pump_resize() {
-                    self.on_resize(w, h);
-                }
-                if self.quit {
-                    return 0;
-                }
-                continue;
-            }
             // Sleep until the next visual deadline (clock second, caret blink,
             // JS timer) instead of a fixed 40 ms poll.  Input arrivals wake
             // the syscall immediately, so this changes idle cost and timer
