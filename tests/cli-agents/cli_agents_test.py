@@ -640,7 +640,7 @@ def main(argv=None):
         if not claude_hung:
             # TUI under a real PTY (ptycli writes markers to /tmp/ptycli.out).
             try:
-                ok, _ = q.run("linux /bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui", 300 * SCALE)
+                ok, _ = q.run("linux /disk/bin/ptycli /disk/bin/dash /disk/cli/bin/claude-tui", 300 * SCALE)
                 if ok:
                     out2 = cmd("cat ptycli result", "cat /tmp/ptycli.out", 60,
                                ["CLI-PTY-"], required=False)
