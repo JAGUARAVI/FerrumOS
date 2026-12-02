@@ -16,7 +16,8 @@ pinned artifact hashes and the image size.
 ## Verified result (2026-12-02, q35/AHCI, QEMU TCG)
 
 `build/cli-agents-result.json` records **PASS-WITH-BLOCKERS, 37 checks,
-0 failed, exit 0**.  The command was:
+0 failed, exit 0** (committed copy:
+`tests/cli-agents/evidence-2026-12-02-ptyfix/result.json`).  The command was:
 
 ```
 QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/cli-agents \
