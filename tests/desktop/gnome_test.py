@@ -83,6 +83,170 @@ def ensure_image(rebuild: bool) -> None:
             fail("gnome_stage.py failed")
 
 
+def wait_linux_done(s, start: int, timeout: float) -> bytes:
+    """Wait for a blocking `linux` command to print its exit line."""
+    end = time.time() + timeout
+    while time.time() < end:
+        data = bytes(s.serial.all)[start:]
+        if b"linux: pid" in data and b"exited (" in data:
+            return data
+        time.sleep(0.25)
+    raise w.Fail("blocking Linux command did not finish; tail:\n"
+                 + bytes(s.serial.all)[start:].decode("utf-8", "replace")[-6000:])
+
+
+def run_linux_client(s, argv: str, marker: bytes, timeout: float = 900) -> str:
+    """Run a blocking Linux-ABI client through gnome-launch and verify it ended."""
+    start = len(s.serial.all)
+    s.serial.send("linux /disk/bin/gnome-launch --display :9 " + argv)
+    expect(s, marker, start, timeout)
+    data = wait_linux_done(s, start, 120)
+    return data.decode("utf-8", "replace")
+
+
+def wayland_rect(text: bytes) -> tuple[int, int, int, int]:
+    """Return the last mapped toplevel rectangle reported by the compositor."""
+    m = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ "
+                   rb"x=(\d+) y=(\d+) w=(\d+) h=(\d+)", text)
+    if not m:
+        raise w.Fail("compositor reported no WAYLAND-MAP rectangle")
+    return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2]), int(m[-1][3]))
+
+
+def count_pixels(px, sw: int, sh: int, rect, pred) -> tuple[int, int, int]:
+    """Count (matching, sampled, max channel) inside a clipped rectangle."""
+    x0, y0, w, h = rect
+    x1, y1 = min(sw, x0 + w), min(sh, y0 + h)
+    hit = total = 0
+    peak = 0
+    for y in range(max(0, y0), y1, 2):
+        for x in range(max(0, x0), x1, 2):
+            r, g, b = w.pixel(px, sw, x, y)
+            total += 1
+            peak = max(peak, r, g, b)
+            if pred(r, g, b):
+                hit += 1
+    return hit, total, peak
+
+
+def run_gl_clients(s, require: bool) -> bool:
+    """Run real GL/GLES/GLX clients on the GPU session.
+
+    The gate fails if a client explicitly requests the GPU and gets a
+    softpipe/llvmpipe renderer.  A host without the optional mesa-utils
+    package records a skip for that sub-check instead of inventing a pass.
+    """
+    text = bytes(s.serial.all).decode("utf-8", "replace")
+    start = len(s.serial.all)
+    s.serial.send("linux /disk/bin/gnome-launch --display :9 /disk/bin/sh -c "
+                  "\"test -x /disk/bin/glxinfo && test -x /disk/bin/eglinfo "
+                  "&& test -x /disk/bin/gtk3-gl-probe && test -x "
+                  "/disk/bin/gtk4-gl-probe && echo GL-CLIENTS-PRESENT || "
+                  "echo GL-CLIENTS-MISSING\"")
+    expect(s, b"GL-CLIENTS-", start, 300)
+    data = wait_linux_done(s, start, 120)
+    skip_clients = b"GL-CLIENTS-PRESENT" not in data
+    require = require or os.environ.get("FERRUM_GL_CLIENTS") == "require"
+
+    try:
+        if not skip_clients:
+            # eglinfo: EGL surfaceless, real Mesa client.
+            out = run_linux_client(
+                s, "/disk/bin/gpu-exec EGL_PLATFORM=surfaceless -- "
+                   "/disk/bin/eglinfo -B", b"OpenGL ES profile renderer:")
+            if "OpenGL ES profile renderer: virgl" not in out:
+                fail("eglinfo did not select the virgl GLES renderer:\n"
+                     + out[-6000:])
+            if "OpenGL core profile renderer: virgl" not in out:
+                fail("eglinfo did not select the virgl GL renderer:\n"
+                     + out[-6000:])
+            for bad in ("renderer: llvmpipe", "renderer: softpipe"):
+                if bad in out:
+                    fail(f"eglinfo selected a software renderer ({bad})")
+            print("  PASS real eglinfo: EGL surfaceless virgl GL/GLES", flush=True)
+
+            # es2_info: EGL/X11 through Xwayland.
+            out = run_linux_client(
+                s, "/disk/bin/gpu-exec -- /disk/bin/es2_info",
+                b"GL_RENDERER:")
+            if "GL_RENDERER: virgl" not in out:
+                fail("es2_info did not select the virgl renderer:\n"
+                     + out[-6000:])
+            if "libEGL warning" in out:
+                fail("es2_info reported an EGL fallback warning:\n"
+                     + out[-6000:])
+            print("  PASS real es2_info: EGL/X11 virgl GLES2", flush=True)
+
+            # glxinfo: the Xwayland GLX path.
+            out = run_linux_client(
+                s, "/disk/bin/gpu-exec -- /disk/bin/glxinfo -B",
+                b"OpenGL renderer string:")
+            if "direct rendering: Yes" not in out:
+                fail("glxinfo has no direct rendering:\n" + out[-6000:])
+            if "OpenGL renderer string: virgl" not in out:
+                fail("glxinfo did not select the virgl renderer:\n"
+                     + out[-6000:])
+            print("  PASS real glxinfo: Xwayland GLX renderer=virgl", flush=True)
+
+            # glxgears: a real animated GLX client, captured in QMP pixels.
+            start = len(s.serial.all)
+            s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                          "/usr/bin/timeout 10 /disk/bin/glxgears -info")
+            expect(s, b"GL_RENDERER", start, 600)
+            gtext = bytes(s.serial.all)[start:]
+            m = re.search(rb"GL_RENDERER\s*=\s*(\S+)", gtext)
+            if not m or m.group(1) != b"virgl":
+                fail("glxgears renderer is not virgl: "
+                     + gtext.decode("utf-8", "replace")[-4000:])
+            time.sleep(4)
+            sw, sh, px = shot(s, "glxgears")
+            rect = wayland_rect(bytes(s.serial.all))
+            hit, total, peak = count_pixels(
+                px, sw, sh, rect, lambda r, g, b: max(r, g, b) > 80)
+            if hit < 500:
+                fail(f"glxgears window has no rendered gears: "
+                     f"{hit}/{total} lit pixels (peak {peak}) rect={rect} "
+                     f"scanout={sw}x{sh}")
+            print(f"  PASS real glxgears QMP: {hit}/{total} lit pixels, "
+                  f"renderer=virgl", flush=True)
+            time.sleep(8)  # let the timeout'd client exit before mutter starts
+
+            # GTK3 GtkGLArea: a toolkit GL widget through Xwayland/GLX.
+            for name, marker, tag in (
+                    ("gtk3-gl-probe", b"GTK3-GL-RENDERER", "GTK3"),
+                    ("gtk4-gl-probe", b"GTK4-GL-RENDERER", "GTK4")):
+                start = len(s.serial.all)
+                s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                              "/disk/bin/gpu-exec GDK_BACKEND=x11 GTK_GL_HOLD=8 -- "
+                              f"/disk/bin/{name}")
+                expect(s, marker, start, 600)
+                data = bytes(s.serial.all)[start:]
+                mm = re.search(rb"(GTK3|GTK4)-GL-RENDERER (\S+)", data)
+                if not mm or mm.group(2) != b"virgl":
+                    fail(f"{tag} GtkGLArea renderer is not virgl: "
+                         + data.decode("utf-8", "replace")[-4000:])
+                time.sleep(2)
+                sw, sh, px = shot(s, f"{tag.lower()}-gl")
+                rect = wayland_rect(bytes(s.serial.all))
+                hit, total, peak = count_pixels(
+                    px, sw, sh, rect,
+                    lambda r, g, b: g > 100 and g > r * 2 and g > b * 2)
+                if hit < 200:
+                    fail(f"{tag} GtkGLArea window is not the green GL clear: "
+                         f"{hit}/{total} green pixels rect={rect}")
+                print(f"  PASS real {tag} GtkGLArea: renderer=virgl, "
+                      f"{hit}/{total} green QMP pixels", flush=True)
+                time.sleep(7)  # probe exits after its 8 s hold
+        else:
+            msg = "mesa-utils/GTK GL clients not staged"
+            if require:
+                fail(msg)
+            print(f"  GL-CLIENTS-SKIP reason={msg}", flush=True)
+    except w.Fail:
+        raise
+    return not skip_clients
+
+
 def require_gpu_evidence(s) -> str:
     """Require the renderer marker that matches the boot's display device."""
     text = bytes(s.serial.all).decode("utf-8", "replace")
@@ -170,6 +334,8 @@ def run_nested(s) -> None:
     expect(s, b"EGLPROBE-DONE", estart, 600)
     require_gpu_evidence(s)
     print("  PASS Xwayland EGL Xlib probe", flush=True)
+    if getattr(s, "gpu_mode", "2d") == "gl":
+        run_gl_clients(s, require=True)
 
     # Mutter's own Wayland compositor starts an inner Xwayland under the
     # default mandatory X11 policy (there is no systemd user unit here), and
