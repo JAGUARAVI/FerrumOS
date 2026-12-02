@@ -62,7 +62,7 @@ LOG = os.path.join(BUILD, "toolchain-bios.log")
 COMMANDS = [
     ("clang-version",
      "linux /disk/bin/dash /disk/tc/wrap/clang --version",
-     ["clang version 18.1.3"], 300),
+     ["clang version 18.1.3"], 1200),
     ("c-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang -O2 "
      "-o /disk/tc/out/hello /disk/tc/src/hello.c",
@@ -211,6 +211,13 @@ COMMANDS = [
     ("native-cxx-run",
      "run /disk/tc/out/native-cxx",
      ["CXX-FULL OK"], 600),
+    ("native-rust-build",
+     "linux /disk/bin/dash /disk/tc/wrap/ferrum-rustc -O "
+     "-o /disk/tc/out/native-rust /disk/tc/native/src/native_hello.rs",
+     ["static native ET_EXEC"], 1500),
+    ("native-rust-run",
+     "run /disk/tc/out/native-rust",
+     ["NATIVE-RUST native-rust len=256 sum=97920", "NATIVE-RUST OK"], 600),
     ("native-threads-build",
      "linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 "
      "-o /disk/tc/out/native-threads /disk/tc/native/src/threads.c",
@@ -319,7 +326,7 @@ def prepare_images(a):
     for name in ("hello.c", "cxx17.cpp", "llvm.c", "hello.py", "hello.js",
                  "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
                  "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
-                 "native_hello.c", "native_tls.c"):
+                 "native_hello.c", "native_tls.c", "native_hello.rs"):
         watch.append(os.path.join(HERE, name))
     present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
     stale = not present
@@ -524,6 +531,7 @@ def host_checks(disk_img: str, work: str,
                       ("gcccxx", "gcccxx"),
                       ("native-hello", "native-hello"),
                       ("native-cxx", "native-cxx"),
+                      ("native-rust", "native-rust"),
                       ("native-threads", "native-threads"),
                       ("native-tls", "native-tls"),
                       ("native_from_py", "native_from_py"),
@@ -557,8 +565,9 @@ def host_checks(disk_img: str, work: str,
     # Native-ABI artifacts: static ET_EXEC at 0x10000400000, no dynamic
     # surface.  This is the same contract the in-tree userland and the
     # kernel's native loader enforce.
-    for name in ("native-hello", "native-cxx", "native-threads", "native-tls",
-                 "native_from_py", "native_from_node"):
+    for name in ("native-hello", "native-cxx", "native-rust",
+                 "native-threads", "native-tls", "native_from_py",
+                 "native_from_node"):
         hdr = subprocess.run(["readelf", "-h", "-l", "-d", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)

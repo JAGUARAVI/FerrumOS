@@ -357,7 +357,7 @@ Linux ABI**, with no host compiler or host libc at run time:
 | Clang / LLVM / lld | 18.1.3 (Ubuntu 24.04, glibc 2.39) | `/disk/tc/bin`, `/disk/tc/lib/clang/18` |
 | glibc + libstdc++ 13 sysroot | glibc 2.39, GCC 13.3.0 | `/disk/tc/sysroot` |
 | GNU binutils (`as`/`ld.bfd`/`ar`/`objcopy`/...) | 2.42 | `/disk/tc/binutils/bin` |
-| Native-ABI runtime + driver (`ferrum-cc`/`ferrum-c++`) | musl 1.2.5 + libc++ 18.1.3 | `/disk/tc/native` |
+| Native-ABI runtime + drivers (`ferrum-cc`/`ferrum-c++`/`ferrum-rustc`) | musl 1.2.5 + libc++ 18.1.3 + x86_64-ferrum Rust core/alloc | `/disk/tc/native` |
 | CPython | 3.12.3 | `/disk/tc/python` |
 | Node.js (Ubuntu `libnode` split) | 18.19.1 | `/disk/tc/node` |
 | rustc + `x86_64-unknown-linux-gnu` std | 1.100.0 | `/disk/tc/rust` |
@@ -408,6 +408,14 @@ the SDK linker script, `crt0.S` and `ld.lld`.  Those images run on the bare
 FerrumOS syscall ABI, not through the Linux ABI.  This makes the guest
 self-hosting for native C/C++ as well as Linux-ABI programs.
 
+`ferrum-rustc` adds the native Rust SDK path.  `cargo -Z build-std` needs
+`rust-src` and a registry, so the host SDK build produces `core`, `alloc` and
+`compiler_builtins` for the custom `x86_64-ferrum` target once; the image
+stages those rlibs, the `ferrum` crate rlib and `crt0-rust.o` as libraries.
+The guest driver invokes the guest `rustc 1.100.0`, the target JSON and the
+guest `ld.lld` directly; no cargo, rust-src or host compiler is involved.
+The result is the same static `ET_EXEC` shape and runs through `run`.
+
 ### Image layout and guest commands
 
 The memory-friendly layout is three volumes and a **4 GiB** guest
@@ -453,13 +461,16 @@ linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O \
     -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
 linux /disk/tc/out/rusthello
 
-# Native-ABI C/C++ (static ET_EXEC at 0x10000400000, no Linux ABI):
+# Native-ABI C/C++/Rust (static ET_EXEC at 0x10000400000, no Linux ABI):
 linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 \
     -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
 run /disk/tc/out/native-hello
 linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 \
     -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
 run /disk/tc/out/native-cxx
+linux /disk/bin/dash /disk/tc/wrap/ferrum-rustc -O \
+    -o /disk/tc/out/native-rust /disk/tc/native/src/native_hello.rs
+run /disk/tc/out/native-rust
 
 # GNU binutils: Clang driving the real assembler/static linker.
 linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 \
@@ -511,17 +522,79 @@ loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 
 ### Packaging
 
-`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` layers that fit the
-format: `ferrum-toolchain-drivers` (Clang/LLVM/lld drivers, compiler-rt
-builtins, wrappers; 22 files, 8.3 MiB) and `ferrum-toolchain-meta`
-(toolchain manifest, licenses, check script; 15 files, 0.96 MiB).  The v1
-wire format caps a package at **128 entries**, one entry at 8 MiB and a
-payload at 32 MiB.  `libLLVM`, `libclang-cpp`, `libnode`, the Rust
-driver/LLVM and the Rust std sysroot exceed the size caps, and the
-glibc/libstdc++ header trees exceed the entry cap, so those layers are the
-toolchain image's base content (`/disk/lib`, `/disk/tc/sysroot`,
-`/disk/tc/rust`), not v1 packages.  Guest install commands and the
-repository `SHA256SUMS` are written to `build/toolchain-repo/README.txt`.
+`tools/toolchain/make_pkg.py` builds the v1 `.fpkg` set as a self-contained
+local repository.  The v1 wire cap is **128 entries** per package; the byte
+caps are 192 MiB per entry and 2 GiB per payload.  File count, not bytes, is
+what the compiler trees exceed, so the builder splits by file count:
+
+| Package group | Content |
+|---|---|
+| `ferrum-toolchain-base-01` | glibc/libstdc++ runtime libraries, `/lib64` loader, `dash`, GNU binutils, wrappers |
+| `ferrum-toolchain-sysroot-NN` | `/tc/sysroot`: C/C++ headers, crt objects and linker-visible libraries |
+| `ferrum-toolchain-gcc-NN` | GCC 13.3.0 driver, PIE `cc1`/`cc1plus`, libgcc, internal headers |
+| `ferrum-toolchain-clang-NN` | Clang/Clang++/lld/LLVM tools |
+| `ferrum-toolchain-clangrt-NN` | Clang builtin headers and compiler-rt builtins |
+| `ferrum-toolchain-llvm-NN` | `libLLVM` and `libclang-cpp` in `/lib` |
+| `ferrum-toolchain-meta-01` | manifest, licenses, check script |
+
+Every compiler group declares `ferrum-toolchain-base-01` as a dependency.
+`install-order.txt` and `SHA256SUMS` are written into
+`build/toolchain-repo/`.  The payload never names a host path: the guest
+`pkg` installer extracts only the package bytes, and the packages above are
+enough to compile and run GCC C/C++17 and Clang C/C++17 on an empty FFS2.
+
+`make test-toolchain-pkg` builds a fresh 2 GiB FFS2 volume and a read-only
+FFS2 package repository volume, injects the freshly built native `pkg` into
+the empty image, installs every package through the guest manager, and
+compiles and runs the four programs from `/disk/tc` installed by the
+packages.  Package payload staging uses a 4 MiB `.bss` buffer because each
+FFS2 write is a COW metadata transaction; the first 256 KiB version spent
+45 minutes on the 124 MiB base package, the 4 MiB version takes 89 seconds.  The main `make test-toolchain` gate continues to use the
+host-staged volume and covers UEFI.
+
+The Rust driver/LLVM, the Rust std sysroot, Python and Node are **not** in
+the v1 package set.  They remain base-image content (`/disk/tc/rust`,
+`/disk/tc/python`, `/disk/tc/node`); packaging them would exceed the entry
+count or add layers that the compiler test does not install.
+
+### TCG validation (2026-12-02)
+
+A full run on the shared 4-core x86_64 workspace (no `/dev/kvm`) produced:
+
+| Run | Command | Result |
+|---|---|---|
+| UEFI gate | `python3 tests/toolchain/guest_toolchain_test.py --image build/toolchain-boot.img --toolchain-fs build/toolchain-ffs2.img --node-fs build/toolchain-node.img --mode uefi --mem 4096` | PASS, exit 0 |
+| BIOS gate | same with `--mode bios` | PASS, exit 0 |
+| Package gate | `python3 tests/toolchain/pkg_install_test.py --mem 4096` | PASS, exit 0 |
+
+The gate ran the full command list on both firmware paths: Clang/GCC C,
+C++17 and pthreads, LLVM IR (`opt`/`llc`), GNU binutils, CPython and Node
+probes, rustc `hello` and Rust `std`, and native-ABI C/C++/Rust/pthread/TLS.
+The package run installed 32 `.fpkg` files (549,723,993 package bytes) into
+an empty FFS2 image, then compiled and ran GCC C/C++17 and Clang C/C++17
+from `/disk/tc`; the host read back all four ELFs and the guest-written
+`installed.db`.
+
+Measured wall-clock under QEMU TCG (serial time included, not a hardware
+claim): first Clang start 399.7 s (UEFI) / 229.0 s (BIOS); Clang C compile
+503.0 s / 263.5 s; GCC C compile 57.1 s / 100.4 s; Rust `hello` 430.4 s /
+347.2 s; package install 65 min 41 s total, of which the 124 MiB base
+package was 89.4 s and the four largest compiler packages 203-291 s each.
+
+Artifacts: `build/toolchain-boot.img` SHA-256
+`a7b1a9e96a508f7a589600fa152ce50f0c3beb8fa578396ba4c06aa0d54bc116`,
+`build/toolchain-ffs2.img` (post-run) `f8e679fcee97c23bb5253416e9ca94ce1f9d4f8a2ad248b39bb9a7d13f39ba75`,
+`build/toolchain-node.img` `5599325edbe306c4de170a44e0f10538b7d0b9ad685e3d6e59fa31ff7609c961`,
+`build/kernel.bin` `fdf77df3d02f8fd8e9dec9a8b88f0315d143fc6517b0d225cbc5aaf5e78b9f79`;
+package target/repository images
+`72564135cf8d584e3fd470ff25c375e5e3b56bce5d1888ca8de85e6cfec1e2bc` /
+`e4b93986a5d39329c948f2a280d14ad8fefa0ac4b5c868646de30127c859df4e`.
+
+This is QEMU TCG x86_64 evidence, not physical-hardware validation.  The
+concurrent host lanes make the timings wall-clock observations only.  The
+package set covers the C/C++ compiler path; Rust, Python and Node remain
+base-image content and are exercised by the staged-volume gate, not by
+`test-toolchain-pkg`.
 
 ### The block-AIO poll window
 
@@ -533,9 +606,9 @@ had mapped the library but touched only 3 MiB of it.  `kernel/src/block.rs::
 poll_yield` now opens a one-instruction `sti; hlt; cli` window once per 256
 polls when the scheduler is ready, giving the PIT and QEMU's main loop a
 chance to run while the caller's spinlock still protects its data (the timer
-only sets `need_resched`).  The KVM gate is the shipped evidence path; a
-TCG run of the full Clang load is still slow and is not claimed as fixed or
-as a performance result.
+only sets `need_resched`).  The full BIOS+UEFI gate now passes under TCG as well;
+the first Clang load is still slow and is not presented as a performance
+result.
 
 ### Page-cache ceiling
 
@@ -577,15 +650,14 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   `/usr/share/nodejs`; without that mount, requiring the affected builtins
   aborts in `BuiltinLoader`.  Simple scripts that never touch them can still
   start, but the gate always mounts the support volume.
-* **BIOS Clang blocker (2026-11-29):** the full UEFI gate passes, and on BIOS
-  the same volume compiles/runs GCC C and GCC C++17+threads, and Python and
-  Node start and print their versions.  The full BIOS gate
-  currently stops at the first `clang --version`: QEMU exits after the
-  Linux stack is built while loading the 188 MiB
-  `libclang-cpp`+`libLLVM` pair.  This reproduces on q35/AHCI and i440fx/ATA
-  with 1536-4096 MiB and `-cpu max`/`qemu64`; it is not a GCC or binutils
-  failure.  Do not claim a full BIOS PASS until that loading path is fixed;
-  the UEFI PASS log is the current end-to-end evidence.
+* **BIOS Clang first-load cost (resolved 2026-12-02):** the old gate ceiling
+  reported the first `clang --version` as a hang.  A focused TCG run
+  (`llvm-ar --version`, which loads the 118 MiB `libLLVM`) reaches its banner
+  in 64 s and exits 0 in 72 s; the full BIOS gate then passed with
+  `clang-version` at 229 s once the first-command ceiling was raised to
+  1200 s.  The 188 MiB `libclang-cpp`+`libLLVM` load is slow under TCG but
+  not a loader failure.  This is wall-clock evidence, not a performance
+  claim.
 * All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
   validation.  Timings are emulator wall-clock and are recorded in the
   transcript, not presented as hardware performance.
@@ -606,7 +678,8 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-cc` | BIOS+UEFI: TinyCC compiles and runs C inside the guest (3 compile+run cases, multi-file, `-c` + object link) |
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
-| `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/pthread/TLS builds and runs |
+| `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/Rust/pthread/TLS builds and runs |
+| `make test-toolchain-pkg` | BIOS: install the self-contained `.fpkg` repository into an **empty** FFS2 through the guest `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the installed `/disk/tc` paths |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.
