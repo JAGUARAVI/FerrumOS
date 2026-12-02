@@ -150,6 +150,17 @@ static int wait_stop(pid_t p, int ms)
     return 1;
 }
 
+/* paplay can return before the server/HDA has consumed the whole 900 ms
+ * tone.  Changing the source volume or mute immediately then attenuates the
+ * tail of the reference phase, which made the 25%/100% ratio depend on host
+ * scheduling (observed 0.06 and 0.36-0.47 for the same binaries).  Let the
+ * tone drain through the monitor FIFO before changing gain. */
+static void settle_playback(int phase)
+{
+    printf("MONITOR-SETTLE phase=%d ms=1500\n", phase);
+    usleep(1500 * 1000);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -184,6 +195,7 @@ int main(int argc, char **argv)
     printf("MONITOR-PHASE-1 freq=700 volume=100\n");
     if (!wait_ok(run(p1), "paplay-1"))
         return 1;
+    settle_playback(1);
 
     char *s1[] = {"/bin/pactl", "list", "source-outputs", "short", NULL};
     printf("MONITOR-PHASE-SOURCE-OUTPUTS\n");
@@ -198,6 +210,7 @@ int main(int argc, char **argv)
     char *p2[] = {"/bin/paplay", argv[3], NULL};
     if (!wait_ok(run(p2), "paplay-2"))
         return 1;
+    settle_playback(2);
 
     char *mute[] = {"/bin/pactl", "set-source-mute", "ferrum_hda.monitor",
                     "1", NULL};
@@ -207,6 +220,7 @@ int main(int argc, char **argv)
     printf("MONITOR-PHASE-3 freq=400 volume=muted\n");
     if (!wait_ok(run(p3), "paplay-3"))
         return 1;
+    settle_playback(3);
 
     char *unmute[] = {"/bin/pactl", "set-source-mute", "ferrum_hda.monitor",
                       "0", NULL};
