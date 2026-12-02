@@ -1484,9 +1484,11 @@ validates flags, the 40-byte `lsm_ctx` header and its `len`/`ctx_size` fields,
 then reports `EOPNOTSUPP`.  `make test-lsm` covers the size/flag/attribute
 error classes and the no-provider answers.
 
-Evidence: `make test-facilities` on BIOS and UEFI prints `PKEY-OK`,
-`PKEY-EXEC-OK`, `SECRETMEM-OK`, `SECRET-EXEC-OK`, `LSM-OK`, `LANDLOCK-OK`,
-`LANDLOCK-EXEC-OK` and `FACILITY-OK`.  None of these is a Linux-parity claim:
+Evidence (2026-12-02): `make test-facilities` on BIOS and UEFI prints
+`PKEY-OK`, `PKEY-EXEC-OK`, `SECRETMEM-OK`, `SECRET-EXEC-OK`, `LSM-OK`,
+`LANDLOCK-OK`, `LANDLOCK-EXEC-OK` and `FACILITY-OK`; `make test` passes 36/36
+cases on BIOS and UEFI; `make test-linux` passes the Linux ABI, security and
+IPC suites with `SEC-PROBE-OK`; and `make verify` passes 21/21 image checks.  None of these is a Linux-parity claim:
 the ranges above are the whole implemented contract.  The explicit non-claims
 are: synthetic procfs/sysfs/devtmpfs descriptors are not path-rule checked (they
 are not VFS nodes); the PKRU is left as the task programmed it while in the

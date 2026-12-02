@@ -256,12 +256,19 @@ static int pkey_test(const char *self) {
         if (fac_pkey_mprotect(p, 4096, PROT_READ | PROT_WRITE, key) != 0) {
             _exit(12);
         }
+        /* Run the child with the key denied, then exit.  The parent's next
+         * access proves the scheduler restored its own PKRU. */
+        wrpkru(rdpkru() | (1u << (2 * key)));
         _exit(0);
     }
     int status = 0;
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status)
               && WEXITSTATUS(status) == 0,
           "fork inheritance status=%x", status);
+    if (p[0] != 0x5a) {
+        FAIL("parent PKRU not restored after child switch (got %02x)", p[0]);
+        fails++;
+    }
 
     /* exec resets PKRU and the allocation bitmap. */
     char keybuf[16];
