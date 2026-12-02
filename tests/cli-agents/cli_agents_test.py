@@ -328,7 +328,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found"); self._record("GET", 404)
 
+    def _drain_body(self):
+        """Consume a request body before answering on a keep-alive connection.
+
+        BaseHTTPRequestHandler only parses headers.  If a POST body is left in
+        the socket, the next request on the same HTTP/1.1 connection is parsed
+        as garbage and the client can see EPIPE after the first response.
+        """
+        try:
+            left = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            left = 0
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                break
+            left -= len(chunk)
+
     def do_POST(self):
+        self._drain_body()
         if self.path.startswith("/v1/messages"):
             body = b'{"type":"error","error":{"type":"invalid_request_error","message":"CLI-AGENTS-PROBE"}}'
             self._send(400, body, "application/json"); self._record("POST", 400)
