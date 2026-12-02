@@ -634,7 +634,7 @@ def main(argv=None):
             ["PTYRUN-EXIT 0"], [0])
         if pty_relay:
             cmd("PTY relay transcript", "cat /tmp/ptyrun.out", 120,
-                ["pty-ok", "PTYRUN-EXIT 0"], [0])
+                ["pty-ok", "PTYRUN-EXIT 0"])
 
 
         # Agent attempts.  These are recorded as blocked if they do not

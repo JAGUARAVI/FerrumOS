@@ -1672,9 +1672,11 @@ unsafe fn native_open_pty(path: &str, flags: usize) -> Option<i64> {
         let Some(id) = crate::pty::create_master() else {
             return Some(ENOMEM);
         };
-        if flags & O_NOCTTY == 0 {
-            maybe_acquire_ctty_native(id, flags);
-        }
+        // A PTY master is not a terminal and can never become a session's
+        // controlling terminal.  Auto-acquiring here made a session-leader
+        // driver own the slave; its later forkpty child then ran setsid() and
+        // TIOCSCTTY(), which failed with EPERM before exec.  Only a slave open
+        // may auto-acquire a controlling terminal.
         return Some(install_pty_fd(crate::pipe::FD_PTY_MASTER, id, flags));
     }
     if let Some(n) = slave_num {
