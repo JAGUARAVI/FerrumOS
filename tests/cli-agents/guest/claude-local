@@ -15,4 +15,10 @@ export DISABLE_TELEMETRY=1
 export CLAUDE_CODE_DISABLE_AUTOUPDATER=1
 export API_TIMEOUT_MS=30000
 export UV_THREADPOOL_SIZE=1
+# QEMU user-net does not answer AAAA reliably and this guest has no global
+# IPv6 route; glibc AF_UNSPEC getaddrinfo then returns EAI_AGAIN even when the
+# A query succeeded.  Suppress AAAA for this test runtime (initrd resolv.conf
+# is writable at run time); the OS default is unchanged.
+echo 'options no-aaaa' >> /etc/resolv.conf
+
 exec /disk/cli/node/bin/node /disk/cli/claude/cli.js --bare -p "$@"

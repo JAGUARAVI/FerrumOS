@@ -663,7 +663,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result):
                   "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0])
 
         # git + ripgrep, direct and through the Node toolchain.
-        cmd("ripgrep version", "linux /disk/bin/rg --version", 180,
+        cmd("ripgrep version", "linux /disk/cli/bin/rg --version", 180,
             ["ripgrep 16.0.0"], [0])
         cmd("git version",
             "linux /disk/bin/dash /disk/cli/bin/git --version", 180,

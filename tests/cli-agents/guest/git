@@ -6,4 +6,10 @@ export GIT_EXEC_PATH=/disk/cli/git/libexec/git-core
 export GIT_TEMPLATE_DIR=/disk/cli/git/share/git-core/templates
 export GIT_CONFIG_NOSYSTEM=1
 export LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
+# QEMU user-net does not answer AAAA reliably and this guest has no global
+# IPv6 route; glibc AF_UNSPEC getaddrinfo then returns EAI_AGAIN even when the
+# A query succeeded.  Suppress AAAA for this test runtime (initrd resolv.conf
+# is writable at run time); the OS default is unchanged.
+echo 'options no-aaaa' >> /etc/resolv.conf
+
 exec /disk/cli/git/bin/git "$@"

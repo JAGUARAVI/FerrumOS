@@ -36,8 +36,7 @@ HOST_LIBS = [
     "libresolv.so.2", "libnss_files.so.2", "libnss_dns.so.2",
     "libgcc_s.so.1", "libstdc++.so.6", "libz.so.1",
     "libbrotlidec.so.1", "libbrotlienc.so.1", "libbrotlicommon.so.1",
-    "libssl.so.3", "libcrypto.so.3",
-    "libuv.so.1", "libpcre2-8.so.0",
+    "libssl.so.3", "libcrypto.so.3", "libpcre2-8.so.0",
 ]
 HOST_LIB_DIRS = [
     "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
@@ -336,7 +335,12 @@ class Artifacts:
         put(self.paths["ripgrep"], "/cli/bin/rg", 0o755)
 
         # CA bundle (public roots); the per-run test CA is appended later.
+        # Ubuntu OpenSSL (also used by the staged libssl) opens its default
+        # certificate directory even when SSL_CERT_FILE is set, so stage the
+        # same bundle in both layouts.  Fedora Node's interest is covered too.
         put(self.paths["ca"], "/etc/ssl/certs/ca-certificates.crt", 0o644)
+        put(self.paths["ca"], "/usr/lib/ssl/certs/ca-certificates.crt", 0o644)
+        put(self.paths["ca"], "/etc/pki/tls/certs/ca-bundle.crt", 0o644)
         keep = os.path.join(CACHE, "home-keep")
         if not os.path.exists(keep):
             os.makedirs(CACHE, exist_ok=True)
