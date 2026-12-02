@@ -1093,9 +1093,10 @@ GTK session client is a test shell, not a full desktop environment.  It is
 not Sway/i3/GNOME/KDE parity.
 
 Evidence: `make test-de` and `make test-dm-sway`.  The installable gate was
-run on 2026-12-02 as `python3 tests/desktop/dm_sway_test.py --keep`
-(BIOS/QMP, exit 0; log `build/dm-sway-install-final.log`, serial
-`build/dm-sway-serial.log`, evidence `build/dm-sway-evidence.json`).  It
+run on 2026-12-02 as `make test-dm-sway` (BIOS/QMP, exit 0; log
+`build/dm-sway-make-run.log`, serial `build/dm-sway-serial.log`, evidence
+`build/dm-sway-evidence.json`; an earlier `--keep` run of the same gate
+also passed and is logged in `build/dm-sway-install-final.log`).  It
 installed five packages in the guest (`ferrum-session`,
 `ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-gtk-session`,
 `ferrum-sway`), passed the host FFS2 check, rebooted, and recorded
@@ -1110,10 +1111,10 @@ painted `GREETER-READY`, `LOGINCTL-SESSIONS count=0`,
 result=yes`, `LOGIND-POWER action=poweroff uid=0` and a QEMU exit.  QMP at
 1280x800 checks the swaybg wallpaper at (52,84) rgb(119,213,234) in the
 outer gap, the GTK green/blue at (72,168)/(688,168) and white band, then
-the toggled red (80,168)/yellow (688,168).  Captures:
+the toggled red (72,168)/yellow (688,168).  Captures:
 `build/dm-sway-greeter-first.png` (sha256 `8d7eac13...`),
-`build/dm-sway-session.png` (`c3c5877e...`), `build/dm-sway-toggled.png`
-(`b2b64c94...`) and `build/dm-sway-greeter-return.png` (`666c4afa...`).
+`build/dm-sway-session.png` (`5bd850df...`), `build/dm-sway-toggled.png`
+(`6fe515ba...`) and `build/dm-sway-greeter-return.png` (`666c4afa...`).
 Central package SHA-256 values: `ferrum-sway` 1,971,581 bytes /
 `a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca`;
 `ferrum-de-runtime-1` 20,973,934 /
@@ -1125,8 +1126,9 @@ Central package SHA-256 values: `ferrum-sway` 1,971,581 bytes /
 `ferrum-gtk-session` 27,739 /
 `828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1`.
 The post-run 512 MiB disk image SHA-256 is
-`b0d8bc66b47ee975bfdd44894cd581fa5c5604819c3f4c75afea351456ac80c5`
-(`build/dm-sway-evidence.json`).  `make test-dm-sddm` also passed on the
+`e2950400668508cb0109f7fc694f50435f546887654ca831fcae85a77af7053e`
+(`build/dm-sway-evidence.json`; the earlier `--keep` run produced
+`b0d8bc66...` on a different generated disk).  `make test-dm-sddm` also passed on the
 same tree (typed account, wrong-password rejection, Sway/GTK QMP
 red/yellow/white, `loginctl`, logout to greeter), and `make test-dm-x11`
 passed the rootless Xwayland probe (QMP 1280x800, X11 probe 320x240 at
