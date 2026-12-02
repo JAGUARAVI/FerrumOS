@@ -169,6 +169,10 @@ unsafe extern "C" fn open_session(
     let mut logind_ok = false;
     let mut logind_id: [u8; 32] = [0; 32];
     let mut logind_len = 0usize;
+    let mut logind_path: [u8; 96] = [0; 96];
+    let mut logind_path_len = 0usize;
+    let mut logind_seat: [u8; 32] = [0; 32];
+    let mut logind_seat_len = 0usize;
     let mut opts = Options::new();
     opts.negotiate_unix_fd = false;
     opts.auth_timeout_ms = 3000;
@@ -209,6 +213,21 @@ unsafe extern "C" fn open_session(
                             logind_id[..n].copy_from_slice(id.as_bytes());
                             logind_len = n;
                             logind_ok = true;
+                        }
+                        // CreateSession returns (id, object path, runtime
+                        // path, seat, vtnr, existing).  Publish the real
+                        // session path/seat when the service supplied them;
+                        // pam_systemd exposes these as XDG_SESSION_PATH and
+                        // XDG_SEAT.
+                        if let Some(path) = v.get(1).and_then(Value::as_str) {
+                            let n = path.len().min(logind_path.len());
+                            logind_path[..n].copy_from_slice(path.as_bytes());
+                            logind_path_len = n;
+                        }
+                        if let Some(s) = v.get(3).and_then(Value::as_str) {
+                            let n = s.len().min(logind_seat.len());
+                            logind_seat[..n].copy_from_slice(s.as_bytes());
+                            logind_seat_len = n;
                         }
                     }
                     Err(_) => {}
@@ -277,6 +296,12 @@ unsafe extern "C" fn open_session(
     let _ = putenv(pamh, b"XDG_SESSION_CLASS", b"user");
     let _ = putenv(pamh, b"XDG_SEAT", seat);
     let _ = env_num(pamh, b"XDG_VTNR", vtnr as u64);
+    if logind_path_len > 0 {
+        let _ = putenv(pamh, b"XDG_SESSION_PATH", &logind_path[..logind_path_len]);
+    }
+    if logind_seat_len > 0 {
+        let _ = putenv(pamh, b"XDG_SEAT", &logind_seat[..logind_seat_len]);
+    }
     if !desktop.is_empty() {
         let _ = putenv(pamh, b"XDG_SESSION_DESKTOP", desktop);
     }

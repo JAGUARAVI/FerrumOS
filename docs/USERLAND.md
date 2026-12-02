@@ -83,7 +83,7 @@ Core utilities:
 | `passwd [user]` | setuid `/disk/bin/passwd`; old-password check for non-root, root reset, fresh CSPRNG salt, Argon2id PHC update through `shadow.tmp`+rename |
 | `authpty` | test probe: drives login/su/passwd and native+POSIX prompts on a real PTY |
 | `dm`, `greeter`, `ferrum-session`, `dm-auth` | `/disk/bin` | graphical display manager: opt-in boot service, unprivileged greeter, short-lived PAM worker, kernel/logind session, native desktop and logout-to-greeter |
-| `libpam.so.0` + fourteen modules | `/disk/lib` | native libpam-compatible API and `pam_unix`/`permit`/`deny`/`limits`/`env`/`nologin`/`systemd`/`loginuid`/`securetty`/`motd`/`mail`/`umask`/`faillock`/`pwquality` DSOs; see [SECURITY.md](SECURITY.md) |
+| `libpam.so.0` + sixteen modules | `/disk/lib` | native libpam-compatible API and `pam_unix`/`permit`/`deny`/`limits`/`env`/`nologin`/`systemd`/`loginuid`/`securetty`/`motd`/`mail`/`umask`/`faillock`/`pwquality`/`keyinit`/`gnome_keyring` DSOs; see [SECURITY.md](SECURITY.md) |
 
 Evidence: `tests/vfs_tools/run.sh` boots a disposable BIOS image, creates an
 FFS2 file, runs `chmod 600` and `chown 1000:1000`, verifies `/bin/stat` reports
@@ -100,6 +100,7 @@ Services and larger tools:
 | `svcd`, `svc` | initrd | service supervisor and control CLI |
 | `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI; the DM registers its sessions here |
 | `pulseaudio` | initrd | native PulseAudio-protocol playback server over AF_UNIX; `/dev/snd/pcmC0D0p` + `controlC0`, v20 in-band memblocks, resampling, volume/mute, drain/latency; `make test-pulse` |
+| `audiosession` | initrd | DM-session audio proof: uid-1000 node opens/EBUSY, native PulseAudio server plus real libpulse and libasound tone clients; `make test-audio-session` |
 | `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
 | `desktop` | initrd | legacy framebuffer desktop; `gui` starts `/bin/desktop` |
 | `ferrum-desktop` | `/disk/bin/ferrum-desktop` | native Wayland toolkit/shell client on the shipped compositor |

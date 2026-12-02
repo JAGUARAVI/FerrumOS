@@ -189,45 +189,72 @@ extern "C" {
         pamh: *mut core::ffi::c_void,
         name: *const core::ffi::c_char,
     ) -> *const core::ffi::c_char;
+    fn pam_ferrum_getenvlist(
+        pamh: *mut core::ffi::c_void,
+    ) -> *mut *mut core::ffi::c_char;
     fn pam_strerror(
         pamh: *mut core::ffi::c_void,
         errnum: core::ffi::c_int,
     ) -> *const core::ffi::c_char;
 }
 
+struct ConvData {
+    user: *const u8,
+    user_len: usize,
+    pass: *const u8,
+    pass_len: usize,
+}
+
+static mut RESP_BUF: [[u8; 256]; 4] = [[0; 256]; 4];
+static mut RESPS: [PamResponse; 4] = [PamResponse {
+    resp: core::ptr::null_mut(),
+    resp_retcode: 0,
+}; 4];
+
 unsafe extern "C" fn conv(
     num_msg: core::ffi::c_int,
     msg: *mut *const PamMessage,
     resp: *mut *mut PamResponse,
-    _data: *mut core::ffi::c_void,
+    data: *mut core::ffi::c_void,
 ) -> core::ffi::c_int {
-    if num_msg <= 0 || msg.is_null() {
+    if num_msg <= 0 || num_msg > 4 || msg.is_null() || resp.is_null() {
         return PAM_CONV_ERR;
     }
+    let d = &*(data as *const ConvData);
     for i in 0..num_msg as usize {
         let m = &**msg.add(i);
         if m.msg.is_null() {
-            continue;
+            return PAM_CONV_ERR;
         }
         let text = c_bytes(m.msg);
         if m.msg_style == PAM_ERROR_MSG || m.msg_style == PAM_TEXT_INFO {
             write_all(2, b"DM-AUTH-PAM: ");
             write_all(2, text);
             write_all(2, b"\n");
-        } else {
-            if !resp.is_null() {
-                *resp = core::ptr::null_mut();
-            }
-            return PAM_CONV_ERR;
+            RESPS[i].resp = core::ptr::null_mut();
+            RESPS[i].resp_retcode = 0;
+            continue;
         }
+        let (src, len) = if m.msg_style == PAM_PROMPT_ECHO_ON {
+            (d.user, d.user_len)
+        } else if m.msg_style == PAM_PROMPT_ECHO_OFF {
+            (d.pass, d.pass_len)
+        } else {
+            return PAM_CONV_ERR;
+        };
+        let n = len.min(RESP_BUF[i].len() - 1);
+        if n > 0 && !src.is_null() {
+            RESP_BUF[i][..n].copy_from_slice(core::slice::from_raw_parts(src, n));
+        }
+        RESP_BUF[i][n] = 0;
+        RESPS[i].resp = RESP_BUF[i].as_mut_ptr() as *mut core::ffi::c_char;
+        RESPS[i].resp_retcode = 0;
     }
-    if !resp.is_null() {
-        *resp = core::ptr::null_mut();
-    }
+    *resp = RESPS.as_mut_ptr();
     PAM_SUCCESS
 }
 
-unsafe fn auth_main() -> i32 {
+unsafe fn auth_main(service_name: &[u8]) -> i32 {
     let mut line = [0u8; MAX_LINE];
     let Some(n) = read_line(0, &mut line) else {
         out_line(b"FAIL 3 no request");
@@ -269,10 +296,19 @@ unsafe fn auth_main() -> i32 {
     let mut service = [0u8; 64];
     let mut u = [0u8; 128];
     let mut p = [0u8; 256];
-    cstr(&mut service, b"ferrum-dm");
+    cstr(&mut service, if service_name.is_empty() { b"ferrum-dm" } else { service_name });
     cstr(&mut u, &user[..un]);
     cstr(&mut p, &pass[..pn]);
-    let pc = PamConv { conv: Some(conv), appdata_ptr: core::ptr::null_mut() };
+    let conv_data = ConvData {
+        user: user.as_ptr(),
+        user_len: un,
+        pass: pass.as_ptr(),
+        pass_len: pn,
+    };
+    let pc = PamConv {
+        conv: Some(conv),
+        appdata_ptr: &conv_data as *const ConvData as *mut core::ffi::c_void,
+    };
     let mut pamh: *mut core::ffi::c_void = core::ptr::null_mut();
     let rc = pam_start(
         service.as_ptr() as *const core::ffi::c_char,
@@ -301,8 +337,10 @@ unsafe fn auth_main() -> i32 {
     let _ = pam_set_item(pamh, PAM_TTY, b"seat0\0".as_ptr() as *const core::ffi::c_void);
     let _ = pam_set_item(pamh, PAM_RHOST, b"local\0".as_ptr() as *const core::ffi::c_void);
     let _ = pam_set_item(pamh, PAM_RUSER, b"greeter\0".as_ptr() as *const core::ffi::c_void);
-    let _ = pam_set_item(pamh, PAM_AUTHTOK, p.as_ptr() as *const core::ffi::c_void);
 
+    // Passwords reach the modules through the conversation, exactly as a
+    // Linux-PAM client does; PAM_AUTHTOK is module-private and is not seeded
+    // by the application.
     let mut rc = pam_authenticate(pamh, 0);
     if rc == PAM_SUCCESS {
         rc = pam_acct_mgmt(pamh, 0);
@@ -373,49 +411,93 @@ unsafe fn auth_main() -> i32 {
     for &c in &shell[..sn] { b[o] = c; o += 1; }
     out_line(&b[..o]);
 
-    for key in [
-        &b"LANG"[..],
-        &b"LC_ALL"[..],
-        &b"LANGUAGE"[..],
-        &b"PATH"[..],
-        &b"EDITOR"[..],
-        &b"PAGER"[..],
-        &b"TZ"[..],
-        &b"TERM"[..],
-        &b"PAM_LIMITS_NOFILE"[..],
-        &b"PAM_LIMITS_NOFILE_HARD"[..],
-        &b"PAM_LIMITS_NPROC"[..],
-        &b"PAM_LIMITS_NPROC_HARD"[..],
-        &b"PAM_LIMITS_ENFORCE"[..],
-    ] {
-        let mut k = [0u8; 64];
-        if key.len() >= k.len() {
-            continue;
+    // Forward the complete PAM environment.  dm builds the session launcher
+    // environment from this list, so pam_env/pam_systemd/pam_limits values and
+    // any application-specific entries reach the real session instead of a
+    // hard-coded five-name whitelist.
+    let env = pam_ferrum_getenvlist(pamh);
+    if !env.is_null() {
+        let mut i = 0usize;
+        while i < 64 {
+            let p = *env.add(i);
+            if p.is_null() {
+                break;
+            }
+            let val = c_bytes(p);
+            if val.is_empty() || val.len() > 300 {
+                i += 1;
+                continue;
+            }
+            let mut eb = [0u8; 512];
+            let mut eo = 0usize;
+            for &c in b"ENV " {
+                eb[eo] = c;
+                eo += 1;
+            }
+            for &c in val {
+                if eo < eb.len() - 1 {
+                    eb[eo] = c;
+                    eo += 1;
+                }
+            }
+            out_line(&eb[..eo]);
+            i += 1;
         }
-        k[..key.len()].copy_from_slice(key);
-        let vp = pam_getenv(pamh, k.as_ptr() as *const core::ffi::c_char);
-        if vp.is_null() {
-            continue;
-        }
-        let val = c_bytes(vp);
-        let mut eb = [0u8; 512];
-        let mut eo = 0usize;
-        for &c in b"ENV " { eb[eo] = c; eo += 1; }
-        for &c in key { eb[eo] = c; eo += 1; }
-        eb[eo] = b'='; eo += 1;
-        for &c in val {
-            if eo < eb.len() - 1 { eb[eo] = c; eo += 1; }
-        }
-        out_line(&eb[..eo]);
     }
     out_line(b"END");
+
+    // Keep the PAM session open until the display manager releases it.  This
+    // is the session-worker shape: pam_systemd's logind record is tied to a
+    // live worker, not to a process that exits a millisecond after login.
+    // EOF (the old dm behaviour) releases immediately.
+    loop {
+        let mut release = [0u8; 32];
+        match read_line(0, &mut release) {
+            Some(n) => {
+                if &release[..n] == b"RELEASE" {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
     let _ = pam_close_session(pamh, 0);
     let _ = pam_setcred(pamh, PAM_DELETE_CRED);
     let _ = pam_end(pamh, PAM_SUCCESS);
+    out_line(b"CLOSED");
     0
 }
 
 #[no_mangle]
-pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
-    unsafe { auth_main() }
+pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let mut service: &[u8] = b"ferrum-dm";
+    let mut i = 1usize;
+    while i < argc {
+        if let Some(a) = unsafe { argv_get(argc, argv, i) } {
+            if a == b"--service" {
+                i += 1;
+                if let Some(v) = unsafe { argv_get(argc, argv, i) } {
+                    service = v;
+                }
+            } else if a == b"--close-fd" {
+                i += 1;
+                if let Some(v) = unsafe { argv_get(argc, argv, i) } {
+                    let mut fd = 0usize;
+                    let mut ok = !v.is_empty();
+                    for &c in v {
+                        if !c.is_ascii_digit() {
+                            ok = false;
+                            break;
+                        }
+                        fd = fd.saturating_mul(10).saturating_add((c - b'0') as usize);
+                    }
+                    if ok && fd > 2 {
+                        let _ = close(fd);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    unsafe { auth_main(service) }
 }

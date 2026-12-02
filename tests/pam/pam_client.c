@@ -294,6 +294,12 @@ static int do_auth(pam_handle_t *pamh, const char *mode) {
         print_env(pamh, "MAIL");
         print_env(pamh, "LANG");
         print_env(pamh, "PATH");
+        print_env(pamh, "FERRUM_PAM_ENV");
+        print_env(pamh, "PAM_KEYINIT");
+        print_env(pamh, "PAM_GNOME_KEYRING");
+        print_env(pamh, "XDG_SESSION_PATH");
+        print_env(pamh, "PAM_SYSTEMD_LOGIND");
+        print_env(pamh, "PAM_SYSTEMD_KERNEL");
         print_env(pamh, "PAM_LIMITS_NOFILE");
         print_env(pamh, "PAM_LIMITS_NOFILE_HARD");
         print_env(pamh, "PAM_LIMITS_ENFORCE");
@@ -331,12 +337,10 @@ static int do_auth(pam_handle_t *pamh, const char *mode) {
 }
 
 static int do_chauthtok(pam_handle_t *pamh) {
-    int rc = pam_set_item(pamh, PAM_OLDAUTHTOK, g_old);
-    out("PAMTEST-SET-OLD rc=");
-    out_int(rc);
-    out("\n");
-    if (rc != PAM_SUCCESS) return 1;
-    rc = pam_chauthtok(pamh, 0);
+    /* Linux-PAM keeps PAM_OLDAUTHTOK module-private; the conversation
+     * function below answers the Current-password prompt when pam_unix asks
+     * for it.  An application must not write the token items directly. */
+    int rc = pam_chauthtok(pamh, 0);
     out("PAMTEST-CHAUTHTOK rc=");
     out_int(rc);
     out(" str=");
@@ -349,9 +353,110 @@ static int do_chauthtok(pam_handle_t *pamh) {
     return 0;
 }
 
+static int do_abi(pam_handle_t *pamh) {
+    const void *p = (const void *)0x1;
+    int rc;
+    out("PAMTEST-ABI-BEGIN\n");
+
+    rc = pam_get_item(pamh, PAM_AUTHTOK, &p);
+    out("PAMTEST-ABI get-authtok rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_BAD_ITEM) return 1;
+
+    rc = pam_set_item(pamh, PAM_OLDAUTHTOK, "secret");
+    out("PAMTEST-ABI set-oldauthtok rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_BAD_ITEM) return 1;
+
+    rc = pam_set_item(pamh, PAM_CONV, 0);
+    out("PAMTEST-ABI set-conv-null rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_PERM_DENIED) return 1;
+
+    rc = pam_get_item(pamh, 999, &p);
+    out("PAMTEST-ABI get-invalid rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_BAD_ITEM) return 1;
+
+    rc = pam_set_item(pamh, PAM_TTY, "tty-abi");
+    out("PAMTEST-ABI set-tty rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+    p = 0;
+    rc = pam_get_item(pamh, PAM_TTY, &p);
+    out("PAMTEST-ABI get-tty rc=");
+    out_int(rc);
+    out(" value=");
+    out(p ? (const char *)p : "(null)");
+    out("\n");
+    if (rc != PAM_SUCCESS || !p || !eq((const char *)p, "tty-abi")) return 1;
+
+    rc = pam_putenv(pamh, "FERRUM_ABI=one");
+    out("PAMTEST-ABI putenv rc=");
+    out_int(rc);
+    out(" value=");
+    out(pam_getenv(pamh, "FERRUM_ABI"));
+    out("\n");
+    if (rc != PAM_SUCCESS || !eq(pam_getenv(pamh, "FERRUM_ABI"), "one")) return 1;
+
+    rc = pam_putenv(pamh, "FERRUM_ABI=two");
+    if (rc != PAM_SUCCESS || !eq(pam_getenv(pamh, "FERRUM_ABI"), "two")) return 1;
+    rc = pam_putenv(pamh, "FERRUM_ABI");
+    const char *uv = pam_getenv(pamh, "FERRUM_ABI");
+    out("PAMTEST-ABI putenv-unset rc=");
+    out_int(rc);
+    out(" value=");
+    out(uv ? uv : "(null)");
+    out("\n");
+    if (rc != PAM_SUCCESS || uv) return 1;
+
+    char **std = pam_getenvlist(pamh);
+    out("PAMTEST-ABI getenvlist-alloc=");
+    out(std ? "nonnull" : "null");
+    out("\n");
+    if (std) return 1;
+
+    rc = pam_putenv(pamh, "FERRUM_NATIVE=yes");
+    char **env = pam_ferrum_getenvlist(pamh);
+    int n = 0;
+    if (env) {
+        while (env[n]) n++;
+    }
+    out("PAMTEST-ABI native-env-count=");
+    out_int(n);
+    out("\n");
+    if (rc != PAM_SUCCESS || n < 1) return 1;
+
+    const char *s = pam_strerror(pamh, 7);
+    out("PAMTEST-ABI strerror=");
+    out(s ? s : "(null)");
+    out("\n");
+    if (!s || !eq(s, "Authentication failure")) return 1;
+
+    /* PAM_SERVICE is settable and normalized to lower case; reload the
+     * service file for the next management call. */
+    rc = pam_set_item(pamh, PAM_SERVICE, "PAMTEST");
+    p = 0;
+    pam_get_item(pamh, PAM_SERVICE, &p);
+    out("PAMTEST-ABI set-service rc=");
+    out_int(rc);
+    out(" value=");
+    out(p ? (const char *)p : "(null)");
+    out("\n");
+    if (rc != PAM_SUCCESS || !p || !eq((const char *)p, "pamtest")) return 1;
+
+    out("PAMTEST-ABI-END\n");
+    return 0;
+}
+
 int pam_main(long argc, char **argv) {
     if (argc < 4) {
-        out("usage: pamtest auth|bad|acct|session|session-hold|chauthtok SERVICE USER [PASSWORD...]\n");
+        out("usage: pamtest auth|bad|abi|acct|session|session-hold|chauthtok SERVICE USER [PASSWORD...]\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -397,6 +502,8 @@ int pam_main(long argc, char **argv) {
         code = do_auth(pamh, mode);
     } else if (eq(mode, "chauthtok")) {
         code = do_chauthtok(pamh);
+    } else if (eq(mode, "abi")) {
+        code = do_abi(pamh);
     } else if (eq(mode, "acct")) {
         rc = pam_acct_mgmt(pamh, 0);
         out("PAMTEST-ACCT rc=");

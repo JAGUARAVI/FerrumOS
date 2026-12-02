@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::alsa::{Backend, Capture};
 use crate::wire::*;
 use crate::{
-    accept, bind, close, listen, open, poll, read, signal, socket, uptime, Dec,
+    accept, bind, close, getgid, getuid, listen, open, poll, read, signal, socket, uptime, Dec,
     PollFd, SockAddrUn, AF_UNIX, POLLERR, POLLHUP, POLLIN, POLLOUT, SIGINT, SIGTERM, SOCK_STREAM,
 };
 
@@ -2321,10 +2321,12 @@ pub fn run(socket_path: &[u8], cookie_path: &[u8], anonymous: bool, sink: &[u8])
         }
     }
     println!(
-        "PULSE-SERVER-READY path={} version={} hda={} capture=monitor",
+        "PULSE-SERVER-READY path={} version={} hda={} capture=monitor uid={} gid={}",
         core::str::from_utf8(socket_path).unwrap_or("?"),
         Dec(PROTOCOL_VERSION as i64),
-        if hda { "yes" } else { "no" }
+        if hda { "yes" } else { "no" },
+        Dec(getuid() as i64),
+        Dec(getgid() as i64)
     );
 
     while !STOP.load(Ordering::Relaxed) {

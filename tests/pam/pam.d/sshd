@@ -22,3 +22,4 @@ session  optional   pam_mail.so
 session  required   pam_umask.so
 session  required   pam_limits.so
 session  required   pam_env.so
+session  optional   pam_keyinit.so force revoke

@@ -203,7 +203,9 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
         hostfs_put(fs, os.path.join(diskbin, name), "/bin/" + name)
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_umask.so", "libpam_keyinit.so",
+                 "libpam_gnome_keyring.so"):
         hostfs_put(fs, os.path.join(pam, name), "/lib/" + name)
     for src, dst in (
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"), "/etc/pam.d/ferrum-dm"),

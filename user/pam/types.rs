@@ -81,6 +81,7 @@ pub struct PamMessage {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PamResponse {
     pub resp: *mut c_char,
     pub resp_retcode: c_int,

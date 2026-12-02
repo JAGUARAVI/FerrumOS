@@ -11,9 +11,12 @@
 //! * `/sys/kernel/osrelease`
 //! * `/sys/class/net/<iface>/{address,operstate,ifindex,type,mtu,uevent}`
 //! * `/sys/class/drm/card0/{dev,uevent}` and the built-in connector status
+//! * `/sys/class/{block,misc,tty,input,power_supply,thermal,leds,hwmon}`
 //! * `/sys/block/<dev>/{size,dev,ro,uevent,stat,inflight,removable,queue/*}`
 //! * `/sys/fs/ferrumfs2` (and the `ffs2` alias) live space/label counters
-//! * `/sys/devices/virtual/{net,block,drm,char}/...`
+//! * `/sys/module/<name>/{refcnt,size,initstate,parameters/*}` from the live
+//!   loadable-module table
+//! * `/sys/devices/virtual/{net,block,drm,char,input,usb}/...`
 //! * `/sys/dev/{char,block}/MAJ:MIN` symlinks
 //!
 //! Device directories are links into `/sys/devices/virtual`.  The set of
@@ -290,6 +293,18 @@ const K_BLOCK_QUEUE_HW_SECTOR: u8 = 252;
 // 2 total_blocks, 3 label) because the kind byte is full.
 const K_FS_FFS2_DIR: u8 = 253;
 const K_FS_FFS2_ATTR: u8 = 254;
+// Device classes whose hardware is absent on the test machine.  Linux
+// registers these classes at boot even when no device is present (the class
+// exists so a driver can attach later), so an empty directory is the truthful
+// view, not a placeholder: a laptop/thermal/LED device that the kernel does
+// not drive must not be invented, and a tool must be able to distinguish
+// "class exists, no device" from "this kernel has no such subsystem".  One
+// entry class carries the class index in `arg`; the directory has no leaves.
+const K_CLASS_EMPTY: u8 = 255;
+const CLASS_EMPTY_POWER_SUPPLY: u16 = 0;
+const CLASS_EMPTY_THERMAL: u16 = 1;
+const CLASS_EMPTY_LEDS: u16 = 2;
+const CLASS_EMPTY_HWMON: u16 = 3;
 const FFS2_ATTR_BLOCK_SIZE: u16 = 0;
 const FFS2_ATTR_FREE_BLOCKS: u16 = 1;
 const FFS2_ATTR_TOTAL_BLOCKS: u16 = 2;
@@ -1351,6 +1366,14 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/sys/class/misc" => return Some(dir_entry(K_CLASS_MISC, 0)),
         "/sys/class/tty" => return Some(dir_entry(K_CLASS_TTY, 0)),
         "/sys/class/input" => return Some(dir_entry(K_CLASS_INPUT, 0)),
+        "/sys/class/power_supply" => {
+            return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_POWER_SUPPLY))
+        }
+        "/sys/class/thermal" => {
+            return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL))
+        }
+        "/sys/class/leds" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_LEDS)),
+        "/sys/class/hwmon" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_HWMON)),
         "/sys/class/sound" if sound_present() => return Some(dir_entry(K_CLASS_SOUND, 0)),
         "/sys/class/sound/card0" if sound_present() => {
             return Some(dir_entry(K_SOUND_CARD_DIR, 0))
@@ -1660,6 +1683,7 @@ pub fn is_dir(e: Entry) -> bool {
             | K_CLASS_MISC
             | K_CLASS_TTY
             | K_CLASS_INPUT
+            | K_CLASS_EMPTY
             | K_DEVICES_SYSTEM
             | K_CPU_ROOT
             | K_CPU_DIR
@@ -2866,12 +2890,20 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             if crate::drm::present() {
                 emit!(b"drm", ino_of(K_CLASS_DRM, 0), 4u8);
             }
+            emit!(b"hwmon", ino_of(K_CLASS_EMPTY, CLASS_EMPTY_HWMON), 4u8);
             emit!(b"input", ino_of(K_CLASS_INPUT, 0), 4u8);
+            emit!(b"leds", ino_of(K_CLASS_EMPTY, CLASS_EMPTY_LEDS), 4u8);
             emit!(b"misc", ino_of(K_CLASS_MISC, 0), 4u8);
             emit!(b"net", ino_of(K_CLASS_NET, 0), 4u8);
+            emit!(
+                b"power_supply",
+                ino_of(K_CLASS_EMPTY, CLASS_EMPTY_POWER_SUPPLY),
+                4u8
+            );
             if sound_present() {
                 emit!(b"sound", ino_of(K_CLASS_SOUND, 0), 4u8);
             }
+            emit!(b"thermal", ino_of(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL), 4u8);
             emit!(b"tty", ino_of(K_CLASS_TTY, 0), 4u8);
         }
         K_CLASS_NET => {

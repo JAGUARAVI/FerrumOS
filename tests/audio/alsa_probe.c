@@ -500,6 +500,8 @@ static int mode_timer(void)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("ALSA-PROBE-UID uid=%d gid=%d\n", (int)getuid(), (int)getgid());
     if (!getenv("ALSA_CONFIG_PATH"))
         setenv("ALSA_CONFIG_PATH", "/disk/etc/alsa-min.conf", 1);
     if (argc >= 2 && strcmp(argv[1], "ctl") == 0) {

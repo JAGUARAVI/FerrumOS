@@ -1,0 +1,17 @@
+# common-session: the session stack a GNOME/SDDM-class login uses.
+#
+# pam_systemd registers the live logind session (the default
+# /run/dbus/system_bus_socket); pam_keyinit and pam_gnome_keyring are present
+# because real GNOME profiles list them.  FerrumOS has neither a kernel
+# keyring nor gnome-keyring-daemon, so both return PAM_IGNORE and publish an
+# explicit "unavailable" marker instead of a fabricated keyring.
+session  required   pam_unix.so
+session  required   pam_loginuid.so
+session  required   pam_systemd.so
+session  optional   pam_keyinit.so force revoke
+session  optional   pam_motd.so
+session  optional   pam_mail.so
+session  required   pam_umask.so
+session  required   pam_limits.so
+session  required   pam_env.so
+session  optional   pam_gnome_keyring.so auto_start

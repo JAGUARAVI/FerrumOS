@@ -354,8 +354,14 @@ pub fn start_session(seat: u32) -> bool {
     session_join(&mut s, 0) == 0
 }
 
-/// `login`: replace the boot Principal with a fresh login identity.
+/// `login`: replace the boot Principal with a fresh login identity.  The
+/// umask comes from the PAM session's `pam_umask` when the display manager
+/// supplies it; 022 remains the login default.
 pub fn switch_to_login(a: &Account, groups: &[u32]) -> isize {
+    switch_to_login_umask(a, groups, 0o022)
+}
+
+pub fn switch_to_login_umask(a: &Account, groups: &[u32], umask: u32) -> isize {
     let mut req = NativeCredV1::zeroed();
     req.flags = CRED_SET_UID | CRED_SET_GID | CRED_SET_GROUPS | CRED_SET_UMASK
         | CRED_SET_PRINCIPAL;
@@ -365,7 +371,7 @@ pub fn switch_to_login(a: &Account, groups: &[u32]) -> isize {
     req.gid = a.gid;
     req.egid = a.gid;
     req.sgid = a.gid;
-    req.umask = 0o022;
+    req.umask = umask & 0o777;
     req.ngroups = groups.len().min(16) as u32;
     for (i, g) in groups.iter().take(16).enumerate() {
         req.groups[i] = *g;

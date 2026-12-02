@@ -154,40 +154,60 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   `pam_open_session`, `pam_close_session`, `pam_chauthtok`, items,
   conversation, `pam_get_user`, `pam_get_authtok`, `pam_strerror`,
   `pam_getenv`/`pam_putenv` and fixed-message `pam_error`/`pam_info`.  The
-  configuration parser accepts `type control module [args]`,
+  item layer follows Linux-PAM where it is observable: `PAM_AUTHTOK` and
+  `PAM_OLDAUTHTOK` are module-private (an application gets `PAM_BAD_ITEM`),
+  clearing `PAM_CONV` is `PAM_PERM_DENIED`, `pam_putenv("NAME")` unsets,
+  `pam_set_item(PAM_SERVICE)` lower-cases and reloads the service, and a
+  missing result pointer is `PAM_PERM_DENIED`.  The allocating
+  `pam_getenvlist` remains unimplemented (returns NULL) because the native ABI
+  has no shared `free(3)`; the native `pam_ferrum_getenvlist` returns
+  handle-owned pointers and is what `dm-auth` uses to forward the complete PAM
+  environment.  The configuration parser accepts
+  `type control module [args]`,
   `required`/`requisite`/`sufficient`/`optional`, Linux-PAM bracketed controls
   such as `[success=done new_authtok_reqd=done default=ignore]` (ignore/ok/
   done/bad/die/reset and numeric jumps), `@include`, `type include` and
   `type substack` with type filtering, module paths under `/lib`/`/disk/lib`,
   and reports an unregistered module as `PAM_MODULE_UNKNOWN` instead of
-  skipping it.  Fourteen native module DSOs are DT_NEEDED dependencies:
+  skipping it.  Sixteen native module DSOs are DT_NEEDED dependencies:
   `pam_unix`, `pam_permit`, `pam_deny`, `pam_limits`, `pam_env`,
   `pam_nologin`, `pam_systemd`, `pam_loginuid`, `pam_securetty`, `pam_motd`,
-  `pam_mail`, `pam_umask`, `pam_faillock` and `pam_pwquality`.  Realistic
-  `/etc/pam.d` stacks are seeded for `login`, `su`, `passwd`, `sshd` and
-  `ferrum-dm`; a `pamtest` service exercises include/substack/bracketed
-  controls against the real modules.  `pam_unix` uses the same Argon2id
-  shadow database and strict nine-field parser as native `login`/`su`/
-  `passwd`, handles account/password expiry and a text `/var/log/lastlog`;
-  `pam_nologin` checks the target account, so a root greeter cannot bypass the
-  maintenance lock.
+  `pam_mail`, `pam_umask`, `pam_faillock`, `pam_pwquality`, `pam_keyinit` and
+  `pam_gnome_keyring`.  The last two are honest no-ops: FerrumOS has no
+  kernel keyring and no gnome-keyring-daemon, so they return `PAM_IGNORE` and
+  publish `PAM_KEYINIT=unavailable` / `PAM_GNOME_KEYRING=unavailable` rather
+  than fabricating an unlocked keyring.  Debian/Ubuntu-shaped
+  `common-auth`/`common-account`/`common-password`/`common-session` plus
+  `gdm-password`, `sddm` and `polkit-1` stacks are seeded alongside `login`,
+  `su`, `passwd`, `sshd`, `ferrum-dm` and `ferrum-dm-x11`; a `pamtest`
+  service exercises include/substack/bracketed controls against the real
+  modules.  `pam_unix` uses the same Argon2id shadow database and strict
+  nine-field parser as native `login`/`su`/`passwd`, handles
+  account/password expiry and a text `/var/log/lastlog`; `pam_nologin` checks
+  the target account, so a root greeter cannot bypass the maintenance lock.
   `pam_systemd` creates a real `org.freedesktop.login1` session over the
   native D-Bus broker and a kernel `SYS_SESSION`, publishes
-  `XDG_SESSION_ID`/`XDG_SESSION_TYPE`/`XDG_SEAT`/`XDG_RUNTIME_DIR`, and
-  releases both at close.  `pam_loginuid` publishes the immutable kernel
-  Principal `audit_id` and appends a kernel audit record; `pam_securetty`
-  restricts root to `/etc/securetty`; `pam_umask` applies a real kernel
-  umask; `pam_faillock` keeps a bounded, persistent failure tally with
-  `deny`/`unlock_time` lockout; and `pam_pwquality` enforces length/class/
-  credit/difok/dictionary policy before any token write.  A real dynamically
-  linked C client (`/bin/pamtest`) exercises the API, including a password
-  change, failed-auth lockout, expired accounts, root-on-TTY policy, session
-  registration visible through `loginctl`, and motd/mail/umask effects.
+  `XDG_SESSION_ID`/`XDG_SESSION_PATH`/`XDG_SESSION_TYPE`/`XDG_SEAT`/
+  `XDG_RUNTIME_DIR`, and releases both at close.  The display manager's
+  `ferrum-dm`/`ferrum-dm-x11` stacks run `pam_systemd` with `kernel=0` in a
+  session worker that stays alive until logout; dm uses the worker's real
+  logind id instead of creating a second session, applies the worker's
+  `pam_umask` value to the session credentials and passes the complete PAM
+  environment to `ferrum-session`.  `pam_loginuid` publishes the immutable
+  kernel Principal `audit_id` and appends a kernel audit record;
+  `pam_securetty` restricts root to `/etc/securetty`; `pam_faillock` keeps a
+  bounded, persistent failure tally with `deny`/`unlock_time` lockout; and
+  `pam_pwquality` enforces length/class/credit/difok/dictionary policy before
+  any token write.  A real dynamically linked C client (`/bin/pamtest`)
+  exercises the API, including a password change, failed-auth lockout,
+  expired accounts, root-on-TTY policy, session registration visible through
+  `loginctl`, and motd/mail/umask/keyring-marker effects.
+  `make test-pam-session` runs that client and the real DM on BIOS and UEFI.
   There is no `dlopen`: the module set is fixed and loaded by the native
   dynamic loader, not discovered by name at runtime.  The parser/loader does
   not implement Linux PAM's `.so`/`pam_sm_*` module ABI, `pam_exec`,
-  SELinux/keyring/`pam_mkhomedir`, `pam_getenvlist` allocation or the
-  variadic `pam_prompt`/conversation `free(3)` contract.
+  SELinux/`pam_mkhomedir`, allocating `pam_getenvlist`, or the variadic
+  `pam_prompt`/conversation `free(3)` contract.
 - **Native D-Bus policy M1** (`dbusd --system|--session`): the broker derives
   caller uid/gid from `SO_PEERCRED` and supplementary groups from the live
   `/proc/<pid>/status` `Groups:` line, then applies an ordered `.busconfig`
@@ -235,17 +255,23 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
 **Absent or incomplete**
 
 - No `dlopen`, arbitrary `.so` module discovery, `pam_exec`, Linux PAM
-  binary/module compatibility, `pam_getenvlist` allocation, variadic
-  `pam_prompt`, PAM conversation-response `free(3)` contract, or
-  `/etc/pam.d` SELinux/keyring modules.  `pam_systemd` is a native
-  logind/kernel-session implementation, not systemd's setuid helper: it needs
-  a privileged caller for `CreateSession`/`SYS_SESSION` and uses
-  `/tmp/run-user-<uid>` because this image has no `/run` tmpfs.  The kernel
-  login identity is immutable, so `pam_loginuid` publishes/audits it rather
-  than writing a Linux `/proc/self/loginuid`.  `pam_faillock` uses a bounded
-  FerrumOS text record, not the Linux tally binary format.  `pam_pwquality`
-  is not libcrack/libpwquality.  A PAM conversation function must keep
-  response storage alive until `pam_end`.
+  binary/module compatibility, allocating `pam_getenvlist`, variadic
+  `pam_prompt`, PAM conversation-response `free(3)` contract, or a real
+  `/etc/pam.d` SELinux/keyring implementation.  `pam_keyinit` and
+  `pam_gnome_keyring` are explicit no-ops: no kernel keyring, no keyring
+  daemon, no secret-service collection and no key isolation are claimed.
+  `pam_systemd` is a native logind/kernel-session implementation, not
+  systemd's setuid helper: it needs a privileged caller for
+  `CreateSession`/`SYS_SESSION` and uses `/tmp/run-user-<uid>` because this
+  image has no `/run` tmpfs.  The kernel login identity is immutable, so
+  `pam_loginuid` publishes/audits it rather than writing a Linux
+  `/proc/self/loginuid`.  `pam_faillock` uses a bounded FerrumOS text record,
+  not the Linux tally binary format.  `pam_pwquality` is not
+  libcrack/libpwquality.  `pam_limits` still publishes `PAM_LIMITS_*` and
+  `PAM_LIMITS_ENFORCE=0`; the native scheduler has no per-task rlimits.
+  `gdm-password`/`sddm`/`polkit-1` are PAM policy fixtures, not GDM, SDDM or
+  PolicyKit binaries.  A PAM conversation function must keep response
+  storage alive until `pam_end`.
 - No LSM (SELinux/AppArmor/TCC), user namespaces, file capabilities,
   `security.capability` exec, TPM/keychain, quotas, audit netlink or
   tamper-proof audit.  The audit ring/log is bounded kernel and userland

@@ -98,7 +98,7 @@ contract.
 | USB / input | xHCI boot HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x ports, BOT/SCSI storage, hotplug; PS/2 and virtio-tablet | **Bounded** | `make test-usb`, `make test-usb-hub`, `make test-usb-storage`, [DRIVERS.md](docs/DRIVERS.md) |
 | Graphics / audio | Framebuffer console, virtio-gpu KMS/dumb buffers/GEM/PRIME, DRM render node, Mesa softpipe EGL/GLES2, virgl 3D UAPI/submit path, Intel HDA playback + sink-monitor capture, ALSA UAPI, native PulseAudio server/monitor | **Bounded** | `make test-drm`, `make test-egl`, `make test-virgl`, `make test-audio`, `make test-audio-alsa`, `make test-pulse`, [DRIVERS.md](docs/DRIVERS.md) |
 | Desktop | Native Nocturne toolkit/shell, Settings app, `wl_shm`/xdg-shell compositor, clipboard, D-Bus/logind, opt-in tiling M1 | **Implemented / Bounded** | `make test-desktop`, `make test-settings-gui`, `make test-wayland-tiling`, [DESKTOP.md](docs/DESKTOP.md) |
-| Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → installed session → logout; installable Hyprland `.fpkg` | **Implemented** | `make test-dm`, `make test-dm-hyprland`, `make test-pam`, [SECURITY.md](docs/SECURITY.md), [DESKTOP.md](docs/DESKTOP.md) |
+| Display manager | Typed greeter → PAM (`pam_unix`, Argon2id shadow) → kernel session + logind → installed session → logout; installable Hyprland `.fpkg` | **Implemented** | `make test-dm`, `make test-dm-hyprland`, `make test-pam`, `make test-pam-session`, [SECURITY.md](docs/SECURITY.md), [DESKTOP.md](docs/DESKTOP.md) |
 | GNOME / Sway / GTK | Real GNOME Shell 46 nested on the native compositor; Sway/GTK session package; GTK3/GTK4 windows; Xwayland rootless; opt-in X11 session from the greeter | **Partial** | `make test-gnome`, `make test-de`, `make test-x11`, `make test-dm-x11`, [DESKTOP.md](docs/DESKTOP.md) |
 | Hyprland | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested on the native `wl_shm` compositor with Mesa softpipe EGL/GLES2; installed as a `ferrum-hyprland` `.fpkg` and launched by the DM (PAM/logind) | **Bounded M1** | `make test-dm-hyprland`, [DESKTOP.md](docs/DESKTOP.md) |
 | Browser | Native-ABI browser with forgiving HTML, DOM arena, CSS, Boa 0.21.1 JavaScript, PNG, rustls TLS and HTTP/2 | **Bounded** | `make test-browser`, `make test-browser-external`, [BROWSER.md](docs/BROWSER.md) |
@@ -322,7 +322,7 @@ the selected session, and returns to a fresh greeter on logout.
 → logout → greeter. It is a frame sequence, not a video, and the desktop is
 the native Nocturne shell.*
 
-Gates: `make test-dm`, `make test-dm-sddm`, `make test-pam`, `make test-auth`.
+Gates: `make test-dm`, `make test-dm-sddm`, `make test-pam`, `make test-pam-session`, `make test-auth`.
 
 ### GNOME Shell 46 (nested, partial)
 
@@ -474,7 +474,7 @@ story:
 - Linux `execve` applies setuid/setgid bits, suppresses them under
   `no_new_privs`/`nosuid`, publishes real `AT_UID/EUID/GID/EGID/AT_SECURE`, and
   supports KEEPCAPS/securebits/ambient;
-- Argon2id shadow, a native `libpam.so.0` ABI with fourteen modules, and native
+- Argon2id shadow, a native `libpam.so.0` ABI with sixteen modules, and native
   setuid `su`/`passwd`; seccomp strict and classic-BPF filters; W^X user
   images; SMEP/SMAP; Linux ASLR M1 with `ADDR_NO_RANDOMIZE` fallback.
 

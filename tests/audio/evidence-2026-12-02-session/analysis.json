@@ -1,0 +1,28 @@
+{
+  "date": "2026-12-02",
+  "elapsed_seconds": 92.4,
+  "failures": [],
+  "gate": "test-audio-session",
+  "ok": true,
+  "qemu_stderr_tail": "qemu-system-x86_64: -serial unix:/tmp/ferrum-wayland-_fuzgs9h/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/tmp/ferrum-wayland-_fuzgs9h/serial.sock,server=on\naudio: Could not create a backend for voice `adc'\n",
+  "transcript": "serial.txt",
+  "wav": {
+    "alsa_mute_ratio": 0.007930915351408123,
+    "alsa_vol25_ratio": 0.06089770298381402,
+    "data_bytes": 1611296,
+    "p1000": 2788509704340752.0,
+    "p294": 327597276898.5156,
+    "p392": 19315034015238.0,
+    "p440": 25911390530177.0,
+    "p523": 1554217698640064.0,
+    "p660": 990038169643.9844,
+    "p880": 5208271963306496.0,
+    "path": "/home/ubuntu/ferrum-worktrees/audio-session/build/audio-session.wav",
+    "peak": 16382,
+    "pulse_mute_ratio": 0.018842559232806907,
+    "pulse_simple_ratio": 0.7465688149383742,
+    "pulse_vol25_ratio": 0.0963960592299938,
+    "rate": 44100,
+    "size": 1611340
+  }
+}
