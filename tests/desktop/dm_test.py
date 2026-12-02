@@ -503,10 +503,14 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         transcript += bytes(s.serial.all) if s.serial else b""
     finally:
         try:
-            if s.serial:
+            # The power-off check already exited this guest's QEMU.  Sending
+            # to the closed console now raises wayland_test.Fail (not OSError)
+            # after the Serial helper's peer-close handling, so only send the
+            # fallback shutdown while the guest is still alive.
+            if s.serial and s.proc is not None and s.proc.poll() is None:
                 s.serial.send("shutdown")
                 time.sleep(1)
-        except OSError:
+        except (OSError, w.Fail):
             pass
         s.stop()
         for extra in reboot_sessions:
