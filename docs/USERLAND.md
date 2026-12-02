@@ -100,6 +100,7 @@ Services and larger tools:
 | `svcd`, `svc` | initrd | service supervisor and control CLI |
 | `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI; the DM registers its sessions here |
 | `pulseaudio` | initrd | native PulseAudio-protocol playback server over AF_UNIX; `/dev/snd/pcmC0D0p` + `controlC0`, v20 in-band memblocks, resampling, volume/mute, drain/latency; `make test-pulse` |
+| `audiosession` | initrd | DM-session audio proof: uid-1000 node opens/EBUSY, native PulseAudio server plus real libpulse and libasound tone clients; `make test-audio-session` |
 | `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
 | `desktop` | initrd | legacy framebuffer desktop; `gui` starts `/bin/desktop` |
 | `ferrum-desktop` | `/disk/bin/ferrum-desktop` | native Wayland toolkit/shell client on the shipped compositor |
