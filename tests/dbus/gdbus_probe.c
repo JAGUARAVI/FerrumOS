@@ -551,6 +551,761 @@ static void check_can_power(GDBusConnection *c) {
     }
 }
 
+static GVariant *get_all(GDBusConnection *c, const char *dest,
+                         const char *path, const char *iface, GError **err) {
+    GVariant *r = call(c, dest, path, "org.freedesktop.DBus.Properties",
+                       "GetAll", g_variant_new("(s)", iface),
+                       G_VARIANT_TYPE("(a{sv})"), err);
+    if (!r)
+        return NULL;
+    GVariant *dict = NULL;
+    g_variant_get(r, "(@a{sv})", &dict);
+    g_variant_unref(r);
+    return dict;
+}
+
+static void check_networkmanager(GDBusConnection *c) {
+    const char *name = "org.freedesktop.NetworkManager";
+    const char *root = "/org/freedesktop/NetworkManager";
+    const char *iface = "org.freedesktop.NetworkManager";
+    const char *dev = "/org/freedesktop/NetworkManager/Devices/1";
+    const char *dev_iface = "org.freedesktop.NetworkManager.Device";
+    const char *conn = "/org/freedesktop/NetworkManager/Settings/1";
+    const char *conn_iface = "org.freedesktop.NetworkManager.Settings.Connection";
+    const char *ip4 = "/org/freedesktop/NetworkManager/IP4Config/1";
+    const char *ip4_iface = "org.freedesktop.NetworkManager.IP4Config";
+
+    gboolean has = TRUE;
+    if (name_has_owner(c, name, &has))
+        printf("GDBUS-NM-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(c, name, root, iface, "GetDevices", NULL,
+                       G_VARIANT_TYPE("(ao)"), &err);
+    if (!r) {
+        failf("NetworkManager.GetDevices name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *devs = NULL;
+    g_variant_get(r, "(@ao)", &devs);
+    gsize ndev = g_variant_n_children(devs);
+    printf("GDBUS-NM-DEVICES count=%zu\n", ndev);
+    if (ndev != 1)
+        failf("NetworkManager exposed %zu devices, expected 1", ndev);
+    const char *dev_path = NULL;
+    GVariant *d0 = g_variant_get_child_value(devs, 0);
+    dev_path = g_variant_get_string(d0, NULL);
+    printf("GDBUS-NM-DEVICE path=%s\n", dev_path ? dev_path : "?");
+    g_variant_unref(d0);
+    g_variant_unref(devs);
+    g_variant_unref(r);
+
+    GVariant *dict = get_all(c, name, root, iface, &err);
+    if (!dict) {
+        failf("NetworkManager Manager.GetAll name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    guint32 state = 0, connectivity = 0;
+    gboolean networking = FALSE;
+    const char *version = "", *primary = "";
+    g_variant_lookup(dict, "State", "u", &state);
+    g_variant_lookup(dict, "Connectivity", "u", &connectivity);
+    g_variant_lookup(dict, "NetworkingEnabled", "b", &networking);
+    g_variant_lookup(dict, "Version", "&s", &version);
+    g_variant_lookup(dict, "PrimaryConnection", "&o", &primary);
+    printf("GDBUS-NM state=%u connectivity=%u networking=%d version=%s primary=%s\n",
+           state, connectivity, networking ? 1 : 0, version ? version : "",
+           primary ? primary : "");
+    if (connectivity != 3 || state < 50 || !networking || !version || !version[0])
+        failf("NetworkManager live state is not a connected wired link");
+    if (strcmp(primary, "/") == 0)
+        failf("NetworkManager reported no primary connection");
+    g_variant_unref(dict);
+
+    r = call(c, name, root, iface, "GetDeviceByIpIface",
+             g_variant_new("(s)", "eth0"), G_VARIANT_TYPE("(o)"), &err);
+    if (!r) {
+        failf("GetDeviceByIpIface name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        const char *p = NULL;
+        g_variant_get(r, "(&o)", &p);
+        printf("GDBUS-NM-IPIFACE eth0=%s\n", p ? p : "?");
+        if (!p || strcmp(p, dev) != 0)
+            failf("GetDeviceByIpIface did not return the live device");
+        g_variant_unref(r);
+    }
+    expect_remote_error(c, "nm-unknown-iface", name, root, iface,
+                        "GetDeviceByIpIface", g_variant_new("(s)", "wlan0"),
+                        "org.freedesktop.NetworkManager.UnknownDevice");
+
+    dict = get_all(c, name, dev, dev_iface, &err);
+    if (!dict) {
+        failf("NetworkManager Device.GetAll name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    const char *ifname = "", *ipiface = "", *hw = "";
+    guint32 dtype = 0, dstate = 0;
+    g_variant_lookup(dict, "Interface", "&s", &ifname);
+    g_variant_lookup(dict, "IpInterface", "&s", &ipiface);
+    g_variant_lookup(dict, "HwAddress", "&s", &hw);
+    g_variant_lookup(dict, "DeviceType", "u", &dtype);
+    g_variant_lookup(dict, "State", "u", &dstate);
+    printf("GDBUS-NM-DEVPROP interface=%s ipiface=%s type=%u state=%u hw=%s\n",
+           ifname ? ifname : "", ipiface ? ipiface : "", dtype, dstate,
+           hw ? hw : "");
+    if (!ifname || strcmp(ifname, "eth0") != 0 || dtype != 1 || dstate != 100 ||
+        !hw || !hw[0])
+        failf("NetworkManager device properties are not live");
+    g_variant_unref(dict);
+
+    r = call(c, name, "/org/freedesktop/NetworkManager/Settings",
+             "org.freedesktop.NetworkManager.Settings", "ListConnections", NULL,
+             G_VARIANT_TYPE("(ao)"), &err);
+    if (!r) {
+        failf("NetworkManager ListConnections name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        GVariant *conns = NULL;
+        g_variant_get(r, "(@ao)", &conns);
+        printf("GDBUS-NM-CONNECTIONS count=%zu\n", g_variant_n_children(conns));
+        if (g_variant_n_children(conns) != 1)
+            failf("NetworkManager ListConnections is not the live profile");
+        g_variant_unref(conns);
+        g_variant_unref(r);
+    }
+
+    r = call(c, name, conn, conn_iface, "GetSettings", NULL,
+             G_VARIANT_TYPE("(a{sa{sv}})"), &err);
+    if (!r) {
+        failf("NetworkManager GetSettings name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        GVariant *settings = NULL;
+        g_variant_get(r, "(@a{sa{sv}})", &settings);
+        GVariant *connection = g_variant_lookup_value(
+            settings, "connection", G_VARIANT_TYPE("a{sv}"));
+        GVariant *ipv4 = g_variant_lookup_value(
+            settings, "ipv4", G_VARIANT_TYPE("a{sv}"));
+        const char *id = "", *uuid = "", *ctype = "", *method = "";
+        if (connection) {
+            g_variant_lookup(connection, "id", "&s", &id);
+            g_variant_lookup(connection, "uuid", "&s", &uuid);
+            g_variant_lookup(connection, "type", "&s", &ctype);
+        }
+        if (ipv4)
+            g_variant_lookup(ipv4, "method", "&s", &method);
+        printf("GDBUS-NM-CONN id=%s uuid=%s type=%s method=%s\n",
+               id ? id : "", uuid ? uuid : "", ctype ? ctype : "",
+               method ? method : "");
+        if (!id || strcmp(id, "Ferrum Wired") != 0 || !uuid || !uuid[0] ||
+            !ctype || strcmp(ctype, "802-3-ethernet") != 0 ||
+            !method || (strcmp(method, "auto") != 0 && strcmp(method, "manual") != 0))
+            failf("NetworkManager GetSettings is not the live profile");
+        if (connection) g_variant_unref(connection);
+        if (ipv4) g_variant_unref(ipv4);
+        g_variant_unref(settings);
+        g_variant_unref(r);
+    }
+
+    dict = get_all(c, name, ip4, ip4_iface, &err);
+    if (!dict) {
+        failf("NetworkManager IP4Config.GetAll name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        GVariant *addrs = g_variant_lookup_value(
+            dict, "Addresses", G_VARIANT_TYPE("aau"));
+        guint32 addr = 0, prefix = 0;
+        if (addrs && g_variant_n_children(addrs) > 0) {
+            GVariant *entry = g_variant_get_child_value(addrs, 0);
+            if (g_variant_n_children(entry) >= 2) {
+                GVariant *av = g_variant_get_child_value(entry, 0);
+                GVariant *pv = g_variant_get_child_value(entry, 1);
+                addr = g_variant_get_uint32(av);
+                prefix = g_variant_get_uint32(pv);
+                g_variant_unref(av);
+                g_variant_unref(pv);
+            }
+            g_variant_unref(entry);
+        }
+        printf("GDBUS-NM-IP4 address=%u.%u.%u.%u prefix=%u\n",
+               (addr >> 24) & 0xff, (addr >> 16) & 0xff, (addr >> 8) & 0xff,
+               addr & 0xff, prefix);
+        if (!addrs || addr == 0 || prefix == 0)
+            failf("NetworkManager IP4Config has no live address");
+        if (addrs) g_variant_unref(addrs);
+        g_variant_unref(dict);
+    }
+
+    r = call(c, name, root, iface, "CheckConnectivity", NULL,
+             G_VARIANT_TYPE("(u)"), &err);
+    if (r) {
+        guint32 conn = 0;
+        g_variant_get(r, "(u)", &conn);
+        printf("GDBUS-NM-CHECK connectivity=%u\n", conn);
+        g_variant_unref(r);
+    } else {
+        failf("CheckConnectivity name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    }
+
+    r = call(c, name, root, iface, "GetPermissions", NULL,
+             G_VARIANT_TYPE("(a{ss})"), &err);
+    if (r) {
+        GVariant *perms = NULL;
+        g_variant_get(r, "(@a{ss})", &perms);
+        const char *v = "";
+        g_variant_lookup(perms, "org.freedesktop.NetworkManager.network-control",
+                         "&s", &v);
+        printf("GDBUS-NM-PERMISSION network-control=%s\n", v ? v : "");
+        if (!v || strcmp(v, "yes") != 0)
+            failf("root network-control permission is not yes");
+        g_variant_unref(perms);
+        g_variant_unref(r);
+    } else {
+        failf("GetPermissions name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    }
+
+    // Activation performs a real bounded DHCP renew (or re-applies the live
+    // static address) and returns the same stable active-connection path.
+    r = call(c, name, root, iface, "ActivateConnection",
+             g_variant_new("(ooo)", conn, dev, "/"), G_VARIANT_TYPE("(o)"),
+             &err);
+    if (!r) {
+        failf("ActivateConnection name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        const char *active = NULL;
+        g_variant_get(r, "(&o)", &active);
+        printf("GDBUS-NM-ACTIVATE active=%s\n", active ? active : "?");
+        if (!active || strcmp(active, "/org/freedesktop/NetworkManager/ActiveConnection/1") != 0)
+            failf("ActivateConnection returned a different active path");
+        expect_remote_error(c, "nm-deactivate", name, root, iface,
+                            "DeactivateConnection",
+                            g_variant_new("(o)", active),
+                            "org.freedesktop.DBus.Error.NotSupported");
+        g_variant_unref(r);
+    }
+    printf("GDBUS-NM-DONE\n");
+}
+
+static void check_upower(GDBusConnection *c) {
+    const char *name = "org.freedesktop.UPower";
+    const char *root = "/org/freedesktop/UPower";
+    const char *iface = "org.freedesktop.UPower";
+    const char *disp = "/org/freedesktop/UPower/devices/DisplayDevice";
+    const char *dev_iface = "org.freedesktop.UPower.Device";
+    gboolean has = TRUE;
+    if (name_has_owner(c, name, &has))
+        printf("GDBUS-UPOWER-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(c, name, root, iface, "EnumerateDevices", NULL,
+                       G_VARIANT_TYPE("(ao)"), &err);
+    if (!r) {
+        failf("UPower.EnumerateDevices name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *devs = NULL;
+    g_variant_get(r, "(@ao)", &devs);
+    printf("GDBUS-UPOWER devices=%zu\n", g_variant_n_children(devs));
+    if (g_variant_n_children(devs) != 0)
+        failf("UPower invented power devices");
+    g_variant_unref(devs);
+    g_variant_unref(r);
+
+    r = call(c, name, root, iface, "GetDisplayDevice", NULL,
+             G_VARIANT_TYPE("(o)"), &err);
+    if (!r) {
+        failf("UPower.GetDisplayDevice name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    const char *dp = NULL;
+    g_variant_get(r, "(&o)", &dp);
+    printf("GDBUS-UPOWER-DISPLAY path=%s\n", dp ? dp : "?");
+    if (!dp || strcmp(dp, disp) != 0)
+        failf("UPower display device path is wrong");
+    g_variant_unref(r);
+
+    GVariant *dict = get_all(c, name, disp, dev_iface, &err);
+    if (!dict) {
+        failf("UPower DisplayDevice.GetAll name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        gboolean present = TRUE;
+        guint32 type = 99, state = 99, warn = 99, level = 99;
+        double pct = -1.0;
+        g_variant_lookup(dict, "IsPresent", "b", &present);
+        g_variant_lookup(dict, "Type", "u", &type);
+        g_variant_lookup(dict, "State", "u", &state);
+        g_variant_lookup(dict, "WarningLevel", "u", &warn);
+        g_variant_lookup(dict, "BatteryLevel", "u", &level);
+        g_variant_lookup(dict, "Percentage", "d", &pct);
+        printf("GDBUS-UPOWER-DISPLAY present=%d type=%u state=%u percentage=%.1f warning=%u level=%u\n",
+               present ? 1 : 0, type, state, pct, warn, level);
+        if (present || pct != 0.0 || type != 0 || state != 0)
+            failf("UPower DisplayDevice fabricated battery state");
+        g_variant_unref(dict);
+    }
+
+    dict = get_all(c, name, root, iface, &err);
+    if (!dict) {
+        failf("UPower.GetAll name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        gboolean on_battery = TRUE, lid = TRUE;
+        const char *ver = "";
+        g_variant_lookup(dict, "OnBattery", "b", &on_battery);
+        g_variant_lookup(dict, "LidIsPresent", "b", &lid);
+        g_variant_lookup(dict, "DaemonVersion", "&s", &ver);
+        printf("GDBUS-UPOWER-PROPS version=%s on_battery=%d lid=%d\n",
+               ver ? ver : "", on_battery ? 1 : 0, lid ? 1 : 0);
+        if (on_battery || lid || !ver || !ver[0])
+            failf("UPower manager properties are not the honest desktop state");
+        g_variant_unref(dict);
+    }
+
+    r = call(c, name, root, iface, "GetCriticalAction", NULL,
+             G_VARIANT_TYPE("(s)"), &err);
+    if (r) {
+        const char *a = NULL;
+        g_variant_get(r, "(&s)", &a);
+        printf("GDBUS-UPOWER-CRITICAL action=%s\n", a ? a : "?");
+        g_variant_unref(r);
+    } else {
+        failf("UPower.GetCriticalAction name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    }
+
+    expect_remote_error(c, "upower-refresh", name, disp, dev_iface, "Refresh",
+                        NULL, "org.freedesktop.UPower.Device.GeneralError");
+    printf("GDBUS-UPOWER-DONE\n");
+}
+
+static void check_accounts(GDBusConnection *c) {
+    const char *name = "org.freedesktop.Accounts";
+    const char *root = "/org/freedesktop/Accounts";
+    const char *iface = "org.freedesktop.Accounts";
+    const char *user_iface = "org.freedesktop.Accounts.User";
+    gboolean has = TRUE;
+    if (name_has_owner(c, name, &has))
+        printf("GDBUS-ACCOUNTS-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(c, name, root, iface, "ListCachedUsers", NULL,
+                       G_VARIANT_TYPE("(ao)"), &err);
+    if (!r) {
+        failf("Accounts.ListCachedUsers name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *users = NULL;
+    g_variant_get(r, "(@ao)", &users);
+    printf("GDBUS-ACCOUNTS cached=%zu\n", g_variant_n_children(users));
+    if (g_variant_n_children(users) < 2)
+        failf("Accounts did not list the real passwd users");
+    g_variant_unref(users);
+    g_variant_unref(r);
+
+    r = call(c, name, root, iface, "FindUserByName",
+             g_variant_new("(s)", "ferrum"), G_VARIANT_TYPE("(o)"), &err);
+    if (!r) {
+        failf("FindUserByName name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    const char *upath = NULL;
+    g_variant_get(r, "(&o)", &upath);
+    printf("GDBUS-ACCOUNTS-USER path=%s\n", upath ? upath : "?");
+    if (!upath || strcmp(upath, "/org/freedesktop/Accounts/User1000") != 0)
+        failf("FindUserByName returned the wrong path");
+    g_variant_unref(r);
+
+    GVariant *dict = get_all(c, name, upath, user_iface, &err);
+    if (!dict) {
+        failf("Accounts User.GetAll name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    guint64 uid = 0;
+    gboolean system = TRUE, locked = TRUE;
+    const char *uname = "", *real = "", *home = "", *shell = "", *icon = "";
+    g_variant_lookup(dict, "Uid", "t", &uid);
+    g_variant_lookup(dict, "UserName", "&s", &uname);
+    g_variant_lookup(dict, "RealName", "&s", &real);
+    g_variant_lookup(dict, "HomeDirectory", "&s", &home);
+    g_variant_lookup(dict, "Shell", "&s", &shell);
+    g_variant_lookup(dict, "IconFile", "&s", &icon);
+    g_variant_lookup(dict, "SystemAccount", "b", &system);
+    g_variant_lookup(dict, "Locked", "b", &locked);
+    printf("GDBUS-ACCOUNTS-PROPS uid=%llu user=%s real=%s home=%s shell=%s icon=%s system=%d locked=%d\n",
+           (unsigned long long)uid, uname ? uname : "", real ? real : "",
+           home ? home : "", shell ? shell : "", icon ? icon : "",
+           system ? 1 : 0, locked ? 1 : 0);
+    if (uid != 1000 || !uname || strcmp(uname, "ferrum") != 0 || system ||
+        !home || strcmp(home, "/home/ferrum") != 0 || !shell ||
+        strcmp(shell, "/bin/sh") != 0 || !icon || icon[0] != 0)
+        failf("Accounts user properties are not the real passwd entry");
+    g_variant_unref(dict);
+
+    // A writable FFS2 preference store: write, read back, then clear.
+    r = call(c, name, upath, user_iface, "SetEmail",
+             g_variant_new("(s)", "ferrum@ferrum.invalid"), NULL, &err);
+    if (!r) {
+        failf("SetEmail name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        g_variant_unref(r);
+        dict = get_all(c, name, upath, user_iface, &err);
+        const char *email = "";
+        if (dict)
+            g_variant_lookup(dict, "Email", "&s", &email);
+        printf("GDBUS-ACCOUNTS-EMAIL value=%s\n", email ? email : "");
+        if (!dict || !email || strcmp(email, "ferrum@ferrum.invalid") != 0)
+            failf("accountsservice state write did not persist");
+        if (dict) g_variant_unref(dict);
+        r = call(c, name, upath, user_iface, "SetEmail",
+                 g_variant_new("(s)", ""), NULL, &err);
+        if (r) g_variant_unref(r);
+        else if (err) g_error_free(err);
+    }
+
+    // Rewrite the real passwd GECOS, read it back, and restore the seed.
+    r = call(c, name, upath, user_iface, "SetRealName",
+             g_variant_new("(s)", "Ferrum Probe"), NULL, &err);
+    if (!r) {
+        failf("SetRealName name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        g_variant_unref(r);
+        dict = get_all(c, name, upath, user_iface, &err);
+        const char *rn = "";
+        if (dict)
+            g_variant_lookup(dict, "RealName", "&s", &rn);
+        printf("GDBUS-ACCOUNTS-REALNAME value=%s\n", rn ? rn : "");
+        if (!dict || !rn || strcmp(rn, "Ferrum Probe") != 0)
+            failf("SetRealName did not rewrite the FFS2 passwd");
+        if (dict) g_variant_unref(dict);
+        r = call(c, name, upath, user_iface, "SetRealName",
+                 g_variant_new("(s)", "FerrumOS user"), NULL, &err);
+        if (r) g_variant_unref(r);
+        else if (err) g_error_free(err);
+    }
+
+    expect_remote_error(c, "accounts-password", name, upath, user_iface,
+                        "SetPassword", g_variant_new("(ss)", "old", "new"),
+                        "org.freedesktop.DBus.Error.NotSupported");
+    expect_remote_error(c, "accounts-icon", name, upath, user_iface,
+                        "SetIconFile", g_variant_new("(s)", "/no/such/avatar"),
+                        "org.freedesktop.DBus.Error.InvalidArgs");
+    expect_remote_error(c, "accounts-unknown", name, root, iface,
+                        "FindUserByName", g_variant_new("(s)", "nobody-xyz"),
+                        "org.freedesktop.Accounts.Error.Failed");
+    printf("GDBUS-ACCOUNTS-DONE\n");
+}
+
+static GVariant *empty_dict(const GVariantType *type) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, type);
+    return g_variant_builder_end(&b);
+}
+
+static GVariant *subject_user(guint32 uid) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "uid",
+                          g_variant_new_variant(g_variant_new_uint32(uid)));
+    return g_variant_new("(s@a{sv})", "unix-user", g_variant_builder_end(&b));
+}
+
+static GVariant *subject_process(guint32 pid) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "pid",
+                          g_variant_new_variant(g_variant_new_uint32(pid)));
+    return g_variant_new("(s@a{sv})", "unix-process", g_variant_builder_end(&b));
+}
+
+static gboolean check_auth_call(GDBusConnection *c, GVariant *subject,
+                                const char *action, guint32 flags,
+                                gboolean *authorized, gboolean *challenge,
+                                const char *label) {
+    GVariantBuilder d;
+    g_variant_builder_init(&d, G_VARIANT_TYPE("a{ss}"));
+    GError *err = NULL;
+    GVariant *r = call(c, "org.freedesktop.PolicyKit1",
+                       "/org/freedesktop/PolicyKit1/Authority",
+                       "org.freedesktop.PolicyKit1.Authority",
+                       "CheckAuthorization",
+                       g_variant_new("(@(sa{sv})s@a{ss}us)", subject, action,
+                                     g_variant_builder_end(&d), flags, ""),
+                       G_VARIANT_TYPE("(bba{ss})"), &err);
+    if (!r) {
+        failf("%s name=%s message=%s", label, remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return FALSE;
+    }
+    GVariant *details = NULL;
+    g_variant_get(r, "(bb@a{ss})", authorized, challenge, &details);
+    printf("GDBUS-POLKIT %s authorized=%d challenge=%d\n", label,
+           *authorized ? 1 : 0, *challenge ? 1 : 0);
+    g_variant_unref(details);
+    g_variant_unref(r);
+    return TRUE;
+}
+
+static void check_polkit(GDBusConnection *c) {
+    gboolean has = TRUE;
+    if (name_has_owner(c, "org.freedesktop.PolicyKit1", &has))
+        printf("GDBUS-POLKIT-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(c, "org.freedesktop.PolicyKit1",
+                       "/org/freedesktop/PolicyKit1/Authority",
+                       "org.freedesktop.PolicyKit1.Authority",
+                       "EnumerateActions", g_variant_new("(s)", "C"),
+                       G_VARIANT_TYPE("(a(ssssssuuua{ss}))"), &err);
+    if (!r) {
+        failf("EnumerateActions name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *actions = NULL;
+    g_variant_get(r, "(@a(ssssssuuua{ss}))", &actions);
+    gsize na = g_variant_n_children(actions);
+    printf("GDBUS-POLKIT-ACTIONS count=%zu\n", na);
+    if (na < 10)
+        failf("PolicyKit action catalog is too small");
+    gboolean saw_login = FALSE, saw_nm = FALSE, saw_accounts = FALSE;
+    for (gsize i = 0; i < na; i++) {
+        GVariant *item = g_variant_get_child_value(actions, i);
+        const char *id = NULL;
+        g_variant_get_child(item, 0, "&s", &id);
+        if (id && strcmp(id, "org.freedesktop.login1.power-off") == 0)
+            saw_login = TRUE;
+        if (id && strcmp(id, "org.freedesktop.NetworkManager.network-control") == 0)
+            saw_nm = TRUE;
+        if (id && strcmp(id, "org.freedesktop.accounts.user-administration") == 0)
+            saw_accounts = TRUE;
+        g_variant_unref(item);
+    }
+    if (!saw_login || !saw_nm || !saw_accounts)
+        failf("PolicyKit catalog omitted a desktop action");
+    g_variant_unref(actions);
+    g_variant_unref(r);
+
+    gboolean auth = FALSE, chal = TRUE;
+    if (check_auth_call(c, subject_process((guint32)getpid()),
+                        "org.freedesktop.NetworkManager.network-control", 0,
+                        &auth, &chal, "process-root"))
+        if (!auth || chal)
+            failf("root process was not authorized for network-control");
+
+    auth = TRUE;
+    chal = FALSE;
+    if (check_auth_call(c, subject_user(1000),
+                        "org.freedesktop.accounts.change-own-user-data", 0,
+                        &auth, &chal, "no-agent-self"))
+        if (auth || !chal)
+            failf("auth_self without an agent did not report a challenge");
+
+    expect_remote_error(c, "polkit-unknown-action", "org.freedesktop.PolicyKit1",
+                        "/org/freedesktop/PolicyKit1/Authority",
+                        "org.freedesktop.PolicyKit1.Authority",
+                        "CheckAuthorization",
+                        g_variant_new("(@(sa{sv})s@a{ss}us)",
+                                      subject_user(0),
+                                      "org.freedesktop.NoSuchAction",
+                                      empty_dict(G_VARIANT_TYPE("a{ss}")),
+                                      0, ""),
+                        "org.freedesktop.PolicyKit1.Error.Failed");
+    printf("GDBUS-POLKIT-DONE\n");
+}
+
+static void check_colord(GDBusConnection *c) {
+    gboolean has = TRUE;
+    if (name_has_owner(c, "org.freedesktop.ColorManager", &has))
+        printf("GDBUS-COLORD-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(c, "org.freedesktop.ColorManager",
+                       "/org/freedesktop/ColorManager",
+                       "org.freedesktop.ColorManager", "GetDevices", NULL,
+                       G_VARIANT_TYPE("(ao)"), &err);
+    if (!r) {
+        failf("ColorManager.GetDevices name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *devs = NULL;
+    g_variant_get(r, "(@ao)", &devs);
+    printf("GDBUS-COLORD devices=%zu\n", g_variant_n_children(devs));
+    if (g_variant_n_children(devs) != 0)
+        failf("ColorManager invented a colour device");
+    g_variant_unref(devs);
+    g_variant_unref(r);
+
+    GVariant *dict = get_all(c, "org.freedesktop.ColorManager",
+                             "/org/freedesktop/ColorManager",
+                             "org.freedesktop.ColorManager", &err);
+    if (!dict) {
+        failf("ColorManager.GetAll name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        const char *ver = "";
+        g_variant_lookup(dict, "DaemonVersion", "&s", &ver);
+        printf("GDBUS-COLORD-PROPS version=%s\n", ver ? ver : "");
+        if (!ver || !ver[0])
+            failf("ColorManager has no version");
+        g_variant_unref(dict);
+    }
+    expect_remote_error(c, "colord-find", "org.freedesktop.ColorManager",
+                        "/org/freedesktop/ColorManager",
+                        "org.freedesktop.ColorManager", "FindDeviceById",
+                        g_variant_new("(s)", "no-such-device"),
+                        "org.freedesktop.ColorManager.NotFound");
+    printf("GDBUS-COLORD-DONE\n");
+}
+
+static void check_portal(GDBusConnection *s) {
+    const char *name = "org.freedesktop.portal.Desktop";
+    const char *path = "/org/freedesktop/portal/desktop";
+    gboolean has = TRUE;
+    if (name_has_owner(s, name, &has))
+        printf("GDBUS-PORTAL-ACTIVATABLE before=%d\n", has ? 1 : 0);
+    GError *err = NULL;
+    GVariant *r = call(s, name, path, "org.freedesktop.portal.Settings",
+                       "Read", g_variant_new("(ss)", "org.freedesktop.appearance",
+                                             "color-scheme"),
+                       G_VARIANT_TYPE("(v)"), &err);
+    if (!r) {
+        failf("Portal.Settings.Read name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+        return;
+    }
+    GVariant *v1 = NULL, *v2 = NULL;
+    g_variant_get(r, "(v)", &v1);
+    g_variant_get(v1, "v", &v2);
+    guint32 scheme = g_variant_get_uint32(v2);
+    printf("GDBUS-PORTAL color-scheme=%u\n", scheme);
+    if (scheme != 1 && scheme != 2 && scheme != 0)
+        failf("Portal color-scheme is outside the documented values");
+    g_variant_unref(v2);
+    g_variant_unref(v1);
+    g_variant_unref(r);
+
+    r = call(s, name, path, "org.freedesktop.portal.Settings", "ReadOne",
+             g_variant_new("(ss)", "org.gnome.desktop.interface", "gtk-theme"),
+             G_VARIANT_TYPE("(v)"), &err);
+    if (!r) {
+        failf("Portal.Settings.ReadOne name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        GVariant *v = NULL;
+        g_variant_get(r, "(v)", &v);
+        const char *theme = g_variant_get_string(v, NULL);
+        printf("GDBUS-PORTAL-GTK theme=%s\n", theme ? theme : "");
+        if (!theme || !theme[0])
+            failf("Portal gtk-theme is empty");
+        g_variant_unref(v);
+        g_variant_unref(r);
+    }
+
+    const char *namespaces[1] = {""};
+    GVariant *na = g_variant_new_strv(namespaces, 1);
+    r = call(s, name, path, "org.freedesktop.portal.Settings", "ReadAll",
+             g_variant_new("(@as)", na), G_VARIANT_TYPE("(a{sa{sv}})"), &err);
+    if (!r) {
+        failf("Portal.Settings.ReadAll name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        GVariant *all = NULL;
+        g_variant_get(r, "(@a{sa{sv}})", &all);
+        printf("GDBUS-PORTAL-READALL namespaces=%zu\n",
+               g_variant_n_children(all));
+        if (g_variant_n_children(all) != 2)
+            failf("Portal ReadAll did not return both implemented namespaces");
+        g_variant_unref(all);
+        g_variant_unref(r);
+    }
+
+    expect_remote_error(s, "portal-unknown-key", name, path,
+                        "org.freedesktop.portal.Settings", "ReadOne",
+                        g_variant_new("(ss)", "org.example.unknown", "key"),
+                        "org.freedesktop.portal.Error.NotFound");
+
+    r = call(s, name, path, "org.freedesktop.portal.NetworkMonitor",
+             "GetAvailable", NULL, G_VARIANT_TYPE("(b)"), &err);
+    if (!r) {
+        failf("Portal.GetAvailable name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        gboolean avail = FALSE;
+        g_variant_get(r, "(b)", &avail);
+        printf("GDBUS-PORTAL-AVAILABLE available=%d\n", avail ? 1 : 0);
+        if (!avail)
+            failf("Portal NetworkMonitor says no network with a live lease");
+        g_variant_unref(r);
+    }
+    r = call(s, name, path, "org.freedesktop.portal.NetworkMonitor",
+             "GetConnectivity", NULL, G_VARIANT_TYPE("(u)"), &err);
+    if (!r) {
+        failf("Portal.GetConnectivity name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err) g_error_free(err);
+    } else {
+        guint32 conn = 0;
+        g_variant_get(r, "(u)", &conn);
+        printf("GDBUS-PORTAL-CONNECTIVITY value=%u\n", conn);
+        if (conn != 2)
+            failf("Portal connectivity is not the documented limited value");
+        g_variant_unref(r);
+    }
+
+    // Interfaces that need a compositor screencopy/file-dialog backend are
+    // not advertised; the call must fail honestly rather than succeed.
+    expect_remote_error(s, "portal-screenshot", name, path,
+                        "org.freedesktop.portal.Screenshot", "Screenshot",
+                        g_variant_new("(s@a{sv})", "",
+                                      empty_dict(G_VARIANT_TYPE("a{sv}"))),
+                        "org.freedesktop.DBus.Error.UnknownInterface");
+    expect_remote_error(s, "portal-filechooser", name, path,
+                        "org.freedesktop.portal.FileChooser", "OpenFile",
+                        g_variant_new("(ss@a{sv})", "", "",
+                                      empty_dict(G_VARIANT_TYPE("a{sv}"))),
+                        "org.freedesktop.DBus.Error.UnknownInterface");
+    printf("GDBUS-PORTAL-DONE\n");
+}
+
 static void check_session_bus(const char *session_address,
                               GDBusConnection *system) {
     GDBusConnection *s = open_bus(session_address, "session");
@@ -584,6 +1339,8 @@ static void check_session_bus(const char *session_address,
     }
     if (!has_bus)
         failf("session bus ListNames omitted org.freedesktop.DBus");
+
+    check_portal(s);
 
     request_name_ok(s, "org.ferrum.GdbusSession");
     gboolean on_session = FALSE, on_system = FALSE;
@@ -657,6 +1414,11 @@ int main(int argc, char **argv) {
     check_network(system);
     check_settings(system);
     check_login1(system, session_id);
+    check_networkmanager(system);
+    check_upower(system);
+    check_accounts(system);
+    check_polkit(system);
+    check_colord(system);
     check_can_power(system);
     check_session_bus(session_address, system);
 
