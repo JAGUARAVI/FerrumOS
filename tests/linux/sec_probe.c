@@ -731,43 +731,53 @@ static void test_absent(void) {
     void *pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(pg != MAP_FAILED, "anonymous page for the pkey call");
+    /* Protection keys are live where the CPU has PKU.  If the CPU has no
+     * PKU the calls keep the CONFIG_ARCH_HAS_PKEYS=n answer, ENOSYS. */
     errno = 0;
-    check(syscall(SYS_pkey_alloc, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "pkey_alloc is ENOSYS (no PKRU state)");
+    long pk = syscall(SYS_pkey_alloc, 0, 0, 0, 0, 0);
+    if (pk < 0) {
+        check(errno == ENOSYS, "pkey_alloc is live or ENOSYS");
+    } else {
+        check(syscall(SYS_pkey_mprotect, pg, 4096, PROT_READ,
+                      (int)pk, 0) == 0,
+              "pkey_mprotect tags a page with an allocated key");
+        check(syscall(SYS_pkey_free, (int)pk, 0, 0, 0, 0) == 0,
+              "pkey_free releases an allocated key");
+        check(syscall(SYS_pkey_mprotect, pg, 4096, PROT_READ, 0, 0) == 0,
+              "pkey_mprotect returns the page to key 0");
+    }
+    long llv = syscall(SYS_landlock_create_ruleset, 0, 0, 1 /* VERSION */, 0, 0);
+    check(llv >= 1, "landlock version query answers an ABI version");
     errno = 0;
-    check(syscall(SYS_pkey_mprotect, pg, 4096, PROT_READ, 1, 0) == -1 &&
-              errno == ENOSYS,
-          "pkey_mprotect is ENOSYS");
+    check(syscall(SYS_landlock_add_rule, 9999, 0, 0, 0, 0) == -1
+              && errno == EBADF,
+          "landlock_add_rule rejects an unknown ruleset fd");
     errno = 0;
-    check(syscall(SYS_pkey_free, 1, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "pkey_free is ENOSYS");
-    errno = 0;
-    check(syscall(SYS_landlock_create_ruleset, 0, 0, 1 /* VERSION */, 0, 0) == -1 &&
-              errno == ENOSYS,
-          "landlock version query is ENOSYS (no LSM)");
-    errno = 0;
-    check(syscall(SYS_landlock_add_rule, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "landlock_add_rule is ENOSYS");
-    errno = 0;
-    check(syscall(SYS_landlock_restrict_self, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "landlock_restrict_self is ENOSYS");
-    errno = 0;
-    check(syscall(SYS_memfd_secret, 0, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "memfd_secret is ENOSYS");
+    check(syscall(SYS_landlock_restrict_self, 9999, 0, 0, 0, 0) == -1
+              && errno == EBADF,
+          "landlock_restrict_self rejects an unknown ruleset fd");
+    long msfd = syscall(SYS_memfd_secret, 0, 0, 0, 0, 0);
+    if (msfd >= 0) {
+        check(close((int)msfd) == 0, "memfd_secret descriptor closes");
+    } else {
+        check(errno == ENOSYS, "memfd_secret is live or ENOSYS");
+    }
     errno = 0;
     check(syscall(SYS_map_shadow_stack, 0, 4096, 0, 0, 0) == -1 &&
               errno == EOPNOTSUPP,
           "map_shadow_stack is EOPNOTSUPP (no CET)");
     uint32_t lsm_size = 0;
     errno = 0;
-    check(syscall(SYS_lsm_get_self_attr, 1, 0, &lsm_size, 0) == -1 && errno == ENOSYS,
-          "lsm_get_self_attr is ENOSYS");
+    check(syscall(SYS_lsm_get_self_attr, 1, 0, &lsm_size, 0) == -1
+              && (errno == ENODATA || errno == EOPNOTSUPP),
+          "lsm_get_self_attr reports no provider data");
     errno = 0;
-    check(syscall(SYS_lsm_set_self_attr, 1, 0, 0, 0) == -1 && errno == ENOSYS,
-          "lsm_set_self_attr is ENOSYS");
-    errno = 0;
-    check(syscall(SYS_lsm_list_modules, 0, &lsm_size, 0, 0) == -1 && errno == ENOSYS,
-          "lsm_list_modules is ENOSYS");
+    check(syscall(SYS_lsm_set_self_attr, 1, 0, 0, 0) == -1
+              && (errno == EINVAL || errno == EOPNOTSUPP),
+          "lsm_set_self_attr rejects an invalid record");
+    uint32_t lsm_sz2 = 0;
+    check(syscall(SYS_lsm_list_modules, 0, &lsm_sz2, 0, 0) == 0 && lsm_sz2 == 0,
+          "lsm_list_modules answers an empty module list");
     errno = 0;
     check(syscall(SYS_mseal, pg, 4096, 0, 0, 0) == 0,
           "mseal seals an anonymous page");

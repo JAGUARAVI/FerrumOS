@@ -1409,9 +1409,12 @@ static int check_block_queue(void) {
                &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7],
                &s[8], &s[9], &s[10]) != 11)
         return fail("blockqueue: stat has fewer than 11 fields '%s'", buf);
-    if (s[1] != 0 || s[4] != 0)
+    /* sysfs stat order: reads, read merges, read sectors, read ms, writes,
+     * write merges, ...  The merge fields are index 1 and index 5; index 4
+     * is the completed-write count. */
+    if (s[1] != 0 || s[5] != 0)
         return fail("blockqueue: merge counts %llu/%llu (no queue)", s[1],
-                    s[4]);
+                    s[5]);
     if (s[9] > s[10])
         return fail("blockqueue: weighted time %llu < io time %llu", s[10],
                     s[9]);
