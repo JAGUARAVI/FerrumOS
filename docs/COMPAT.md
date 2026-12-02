@@ -1028,8 +1028,8 @@ The 91 MiB image and 64 `DT_NEEDED` entries are host facts, not a FerrumOS
 result.
 
 Evidence: host `readelf -d`/`stat` of the installed library; absence of a
-WebKit test under `tests/`; `kernel/src/linux.rs` (`bpf` ENOSYS, namespace
-support); `kernel/src/drm.rs` (no GBM/EGL/GLES/Vulkan); `docs/GRAPHICS.md`.
+WebKit test under `tests/`; `kernel/src/linux.rs` (namespace support and the
+bounded `bpf(2)` subset in `kernel/src/bpf.rs`); `kernel/src/drm.rs` (no GBM/EGL/GLES/Vulkan); `docs/GRAPHICS.md`.
 
 ## QuickJS through the Linux ABI
 

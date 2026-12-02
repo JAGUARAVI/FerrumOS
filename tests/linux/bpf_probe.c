@@ -718,6 +718,16 @@ int main(void)
                          bpf_call(BPF_PROG_LOAD, &attr), EINVAL))
             return 1;
 
+        /* An undersized attribute is rejected, not silently accepted. */
+        {
+            uint8_t tiny[64];
+            memset(tiny, 0, sizeof(tiny));
+            errno = 0;
+            if (syscall(__NR_bpf, BPF_MAP_CREATE, tiny, sizeof(tiny)) != -1 ||
+                errno != EINVAL)
+                FAIL("undersized map-create attr errno=%d", errno);
+        }
+
         /* Unsupported map type and an inner-map request. */
         if (expect_errno("unsupported map type",
                          map_create(3 /* LPM_TRIE */, 4, 8, 4, "bad"), EINVAL))
