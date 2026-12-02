@@ -97,6 +97,30 @@ const TIMERS_JS: &str = r#"
 })();
 "#;
 
+/// Native-webview bridge surface.  This is deliberately small: page code can
+/// send one bounded string to its host, and the host can deliver one bounded
+/// string to `window.ferrumOnNative`.  It is not a general RPC or DOM proxy.
+#[cfg(ferrum_webview)]
+const WEBVIEW_JS: &str = r#"
+(function () {
+  const ferrum = globalThis.ferrum || {};
+  ferrum.postMessage = function (message) {
+    __ferrumHostMessage(String(message));
+  };
+  ferrum.version = "0.1";
+  globalThis.ferrum = ferrum;
+  globalThis.__ferrumNativeMessage = function (message) {
+    const text = String(message);
+    if (typeof globalThis.ferrumOnNative === "function") {
+      globalThis.ferrumOnNative(text);
+      return true;
+    }
+    globalThis.dispatchEvent(new CustomEvent("ferrummessage", { detail: text }));
+    return false;
+  };
+})();
+"#;
+
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub scripts: usize,
@@ -110,6 +134,8 @@ static mut DOM_PTR: *mut Dom = core::ptr::null_mut();
 static mut DIRTY: bool = false;
 static mut TITLE_OVERRIDE: bool = false;
 static mut STATS: Stats = Stats { scripts: 0, writes: 0, mutations: 0, errors: 0 };
+#[cfg(ferrum_webview)]
+static mut HOST_INBOX: Option<Vec<String>> = None;
 
 fn dom<'a>() -> &'a mut Dom {
     let p = unsafe { DOM_PTR };
@@ -139,6 +165,26 @@ fn arg_str(args: &[JsValue], i: usize, ctx: &mut Context) -> String {
                 .unwrap_or_default()
         })
         .unwrap_or_default()
+}
+
+/// The DOM wrapper exposes `el.style.backgroundColor = ...` as a synthetic
+/// `style-backgroundColor` attribute.  Translate it to the DOM's real inline
+/// style declaration so scripts can change layout/paint, not just an inert
+/// attribute.
+fn style_prop_name(synthetic: &str) -> String {
+    let raw = synthetic.strip_prefix("style-").unwrap_or(synthetic);
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn str_value(v: String) -> JsValue {
@@ -315,7 +361,10 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
         if let Some(id) = arg_id(args, 0) {
             let name = arg_str(args, 1, ctx);
             let value = arg_str(args, 2, ctx);
-            if dom().set_attr(id, &name, &value) {
+            if name.starts_with("style-") {
+                dom().set_style_prop(id, &style_prop_name(&name), &value);
+                note_mutation();
+            } else if dom().set_attr(id, &name, &value) {
                 note_mutation();
             }
         }
@@ -324,6 +373,9 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
     let get_attr = NativeFunction::from_fn_ptr(|_, args, ctx| {
         let Some(id) = arg_id(args, 0) else { return Ok(JsValue::null()) };
         let name = arg_str(args, 1, ctx);
+        if name.starts_with("style-") {
+            return Ok(str_value(dom().style_prop(id, &style_prop_name(&name))));
+        }
         match dom().attr(id, &name) {
             Some(v) => Ok(str_value(v.to_string())),
             None => Ok(JsValue::null()),
@@ -332,7 +384,10 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
     let remove_attr = NativeFunction::from_fn_ptr(|_, args, ctx| {
         if let Some(id) = arg_id(args, 0) {
             let name = arg_str(args, 1, ctx);
-            if dom().remove_attr(id, &name) {
+            if name.starts_with("style-") {
+                dom().remove_style_prop(id, &style_prop_name(&name));
+                note_mutation();
+            } else if dom().remove_attr(id, &name) {
                 note_mutation();
             }
         }
@@ -492,6 +547,34 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
         let _ = context.register_global_builtin_callable(js_string!(name), n, f);
     }
     let _ = context.register_global_property(js_string!("__domDoc"), 0, Attribute::all());
+    #[cfg(ferrum_webview)]
+    {
+        let post = NativeFunction::from_fn_ptr(|_, args, ctx| {
+            if let Some(msgs) = unsafe { (*core::ptr::addr_of_mut!(HOST_INBOX)).as_mut() } {
+                if msgs.len() < 16 {
+                    let mut text = arg_str(args, 0, ctx);
+                    if text.len() > 4096 {
+                        text.truncate(4096);
+                    }
+                    msgs.push(text);
+                }
+            } else {
+                let mut text = arg_str(args, 0, ctx);
+                if text.len() > 4096 {
+                    text.truncate(4096);
+                }
+                unsafe {
+                    *core::ptr::addr_of_mut!(HOST_INBOX) = Some(alloc::vec![text]);
+                }
+            }
+            Ok(JsValue::undefined())
+        });
+        let _ = context.register_global_builtin_callable(
+            js_string!("__ferrumHostMessage"),
+            1,
+            post,
+        );
+    }
     let navigator = {
         let mut o = boa_engine::object::ObjectInitializer::new(context);
         o.property(
@@ -518,6 +601,8 @@ fn new_context(url: &[u8]) -> JsResult<Context> {
     context.eval(Source::from_bytes(TIMERS_JS))?;
     // The shared DOM wrapper layer used by /disk/bin/js.
     context.eval(Source::from_bytes(DOM_JS))?;
+    #[cfg(ferrum_webview)]
+    context.eval(Source::from_bytes(WEBVIEW_JS))?;
     Ok(context)
 }
 
@@ -573,6 +658,10 @@ pub fn reset() {
         DIRTY = false;
         TITLE_OVERRIDE = false;
         STATS = Stats::default();
+        #[cfg(ferrum_webview)]
+        {
+            *core::ptr::addr_of_mut!(HOST_INBOX) = None;
+        }
     }
 }
 
@@ -671,6 +760,44 @@ pub fn take_dirty() -> bool {
         DIRTY = false;
         d
     }
+}
+
+/// Pop the oldest message a webview page sent with `ferrum.postMessage()`.
+/// The queue is bounded in the native bridge (16 messages, 4 KiB each).
+#[cfg(ferrum_webview)]
+pub fn take_host_message() -> Option<String> {
+    unsafe {
+        let inbox = (*core::ptr::addr_of_mut!(HOST_INBOX)).as_mut()?;
+        if inbox.is_empty() {
+            None
+        } else {
+            Some(inbox.remove(0))
+        }
+    }
+}
+
+/// Deliver a host string to `window.ferrumOnNative` in the live page.  Returns
+/// false when the page installed no handler or no script context exists.
+#[cfg(ferrum_webview)]
+pub fn deliver_native_message(dom: &mut Dom, message: &str) -> bool {
+    unsafe {
+        if (*core::ptr::addr_of!(CTX)).is_none() {
+            return false;
+        }
+    }
+    unsafe { DOM_PTR = dom as *mut Dom };
+    let ctx = context();
+    let delivered = call_global(
+        "__ferrumNativeMessage",
+        &[JsValue::from(js_string!(message))],
+        ctx,
+    )
+    .ok()
+    .and_then(|v| v.as_boolean())
+    .unwrap_or(false);
+    let _ = ctx.run_jobs();
+    unsafe { DOM_PTR = core::ptr::null_mut() };
+    delivered
 }
 
 pub fn next_due() -> Option<u64> {

@@ -23,6 +23,7 @@ mod wayland {
     pub fn poll(_out: &mut [crate::InputEvent], _timeout_ms: u64) -> isize { 0 }
     pub fn close_requested() -> bool { false }
     pub fn take_resized() -> Option<(i32, i32)> { None }
+    pub fn pump_resize() -> Option<(i32, i32)> { None }
     pub fn begin_frame() -> bool { false }
     pub fn frame_needs_full() -> bool { false }
     pub fn present(_dmg: crate::gfx::Damage) {}
@@ -337,7 +338,7 @@ impl Browser {
             if wayland::close_requested() {
                 self.quit = true;
             }
-            if let Some((w, h)) = wayland::take_resized() {
+            if let Some((w, h)) = wayland::pump_resize() {
                 self.on_resize(w, h);
             }
             if self.quit {

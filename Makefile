@@ -78,6 +78,7 @@ WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
 WAYLAND_NATIVE_ELF := $(BUILD)/diskbin/wayland-native
 WL_NATIVE_CLIENT_ELF := $(BUILD)/diskbin/wlclient-native
 WL_DESKTOP_ELF := $(BUILD)/diskbin/ferrum-desktop
+WEBVIEW_ELF := $(BUILD)/diskbin/webview
 WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
                 user/user.ld user/userlib.rs user/validate.sh \
                 tests/wayland/wl_shm_client.c
@@ -137,7 +138,7 @@ KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 # Source sets that drive each build step.
 USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/*.rs) $(wildcard user/gui/*.rs) user/tui.rs \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
-               $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
+               $(wildcard user/browser/*.rs) $(wildcard user/webview/*.rs) $(wildcard user/userlib.rs) \
                $(wildcard user/auth/*.rs) user/authflow.rs user/settings_core.rs \
                $(wildcard user/dbus/*.rs) \
                $(wildcard user/pulse/*.rs) \
@@ -168,7 +169,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk sdk-musl sdk-tcc test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-x11 x11-artifacts test-de \
-        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
+        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi test-webview \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
@@ -357,7 +358,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
              system/fonts/fonts.conf system/fonts/README.md \
              $(wildcard system/sessions/*/*.desktop) \
-             $(USER_STAMP) $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP)
+             $(USER_STAMP) $(WEBVIEW_ELF) $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP)
 	@mkdir -p $(BUILD)
 	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts + auth seed"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
@@ -394,6 +395,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/var/log/lastlog /var/log/lastlog 0644 \
 	    --put $(BUILD)/diskbin/wayland-native /bin/wayland-native \
 	    --put $(BUILD)/diskbin/ferrum-desktop /bin/ferrum-desktop \
+	    --put $(BUILD)/diskbin/webview /bin/webview \
 	    --put $(BUILD)/diskbin/greeter /bin/greeter \
 	    --put $(BUILD)/diskbin/ferrum-session /bin/ferrum-session \
 	    --put $(BUILD)/user/session.elf /bin/session \
@@ -1550,6 +1552,17 @@ test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
 	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/browser/native_test.py
 
+# One chrome-less native Wayland xdg_toplevel backed by the in-tree engine:
+# file:// and local HTTP, QMP pixels, pointer/keyboard/scroll, the kernel text
+# clipboard, the bounded JS<->native bridge, back/history, an error page and
+# clean close.  Not a second browser and not WebKit/Chromium parity.
+test-webview: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(USER_STAMP) $(WEBVIEW_ELF) $(HOSTFS_BIN)
+	@echo "== native webview component (BIOS, q35, virtio-gpu, QMP)"
+	@set -eu; TEST_TMPDIR=$(TEST_TMPDIR) QEMU_SLOTS=1 python3 tests/webview/webview_test.py
+
+$(WEBVIEW_ELF): $(USER_STAMP)
+	@test -f $@ || { echo "missing $@; remove $(USER_STAMP) and rerun make" >&2; false; }
+
 # The shipping /bin/browser links the no_std Boa engine and its native DOM
 # bridge.  This gate runs the same 71-check page as test-browser-native and
 # requires the Boa startup marker, DOM mutations, timers, events and pixels.
@@ -2155,6 +2168,7 @@ help:
 	@echo "  make test-browser-css  external <link rel=stylesheet> fetch + cascade"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-native  native DOM/CSS/JS engine + flex/events/timers (BIOS)"
+	@echo "  make test-webview  native webview component: file/HTTP, input, clipboard, JS bridge (BIOS)"
 	@echo "  make test-browser-native-abi  static native ELF, no Blitz/GTK/Linux deps"
 	@echo "  make test-browser-http2 HTTP/2 ALPN, HPACK, redirects, fallback, malformed frames"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
