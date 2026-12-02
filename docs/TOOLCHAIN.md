@@ -606,9 +606,9 @@ had mapped the library but touched only 3 MiB of it.  `kernel/src/block.rs::
 poll_yield` now opens a one-instruction `sti; hlt; cli` window once per 256
 polls when the scheduler is ready, giving the PIT and QEMU's main loop a
 chance to run while the caller's spinlock still protects its data (the timer
-only sets `need_resched`).  The KVM gate is the shipped evidence path; a
-TCG run of the full Clang load is still slow and is not claimed as fixed or
-as a performance result.
+only sets `need_resched`).  The full BIOS+UEFI gate now passes under TCG as well;
+the first Clang load is still slow and is not presented as a performance
+result.
 
 ### Page-cache ceiling
 
@@ -650,15 +650,14 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
   `/usr/share/nodejs`; without that mount, requiring the affected builtins
   aborts in `BuiltinLoader`.  Simple scripts that never touch them can still
   start, but the gate always mounts the support volume.
-* **BIOS Clang blocker (2026-11-29):** the full UEFI gate passes, and on BIOS
-  the same volume compiles/runs GCC C and GCC C++17+threads, and Python and
-  Node start and print their versions.  The full BIOS gate
-  currently stops at the first `clang --version`: QEMU exits after the
-  Linux stack is built while loading the 188 MiB
-  `libclang-cpp`+`libLLVM` pair.  This reproduces on q35/AHCI and i440fx/ATA
-  with 1536-4096 MiB and `-cpu max`/`qemu64`; it is not a GCC or binutils
-  failure.  Do not claim a full BIOS PASS until that loading path is fixed;
-  the UEFI PASS log is the current end-to-end evidence.
+* **BIOS Clang first-load cost (resolved 2026-12-02):** the old gate ceiling
+  reported the first `clang --version` as a hang.  A focused TCG run
+  (`llvm-ar --version`, which loads the 118 MiB `libLLVM`) reaches its banner
+  in 64 s and exits 0 in 72 s; the full BIOS gate then passed with
+  `clang-version` at 229 s once the first-command ceiling was raised to
+  1200 s.  The 188 MiB `libclang-cpp`+`libLLVM` load is slow under TCG but
+  not a loader failure.  This is wall-clock evidence, not a performance
+  claim.
 * All guest evidence is QEMU (KVM or TCG) on x86_64; no physical-hardware
   validation.  Timings are emulator wall-clock and are recorded in the
   transcript, not presented as hardware performance.
