@@ -799,3 +799,50 @@ Source of truth: `tools/mkpkg.py`, `tools/mkpkgindex.py`,
 `user/programs/pkg.rs`, `docs/FILESYSTEM.md` and the `Makefile` targets named
 above.  Sizes in section 6 are measurements, not format guarantees; re-run the
 commands for a release.
+
+### 8.1 Whole-tree audit measurements (2026-12-02, QEMU TCG)
+
+The whole-tree verifier was measured on a real staged in-guest toolchain
+volume (Clang/LLVM, GCC, CPython, Node, rustc and their headers and shared
+libraries), not on synthetic payload bytes.  The raw FFS2 volume contains
+5,619 regular files totalling **1,176,000,164 bytes** (1.176 GB); 12
+`FPMANIFEST 1` files of at most 512 entries each and a matching `installed.db`
+were generated from the host CRC-32C of every file and written with
+`hostfs --put-list`.  This is a whole-tree audit fixture; it is not an
+install-transaction transcript for that volume.
+
+```sh
+# boot a no-data BIOS image with the toolchain FFS2 volume attached as vd0
+run /disk/pkgcheck check
+pkg: check OK packages=12 files=5619 bytes=1176000164 ms=927239 reads=12219
+```
+
+The guest process exited 0 in 1048 s wall clock.  QEMU's block layer reported
+1,197,809,664 bytes read over the run (`/proc/<qemu>/io read_bytes` delta), or
+**1.02x the installed payload**; the verifier issued 12,219 payload `read`
+syscalls (one `open`/`fstat`/`close` plus `ceil(size/1 MiB)` reads and one EOF
+probe per file).  A 128-file, 2,092,021-byte subset on the same 1.5 GB volume
+measured 171.4 s and 493 MB of host `rchar` before the change, and 22.3 s and
+55 MB after it (7.7x wall time, 9.0x host reads), so the improvement is not
+just the large-run timeout disappearing.
+
+Corruption: `ffs2write /disk/hello.txt 0 X` rewrites one byte in place (FFS2
+recomputes its block checksum), then `pkg check` exits 5 with
+`crc32c mismatch (expected 0xea933886)` and `pkg verify hello.txt` also exits
+5.  An unchanged file still passes.  This distinguishes the package CRC from
+the FFS2 block checksum.
+
+Gates run on the same kernel: `tests/fs/ffs2_rw_test.py` 18 PASS,
+`tests/fs/ffs2_mount_test.py` PASS (ATA/AHCI/NVMe, 8 MiB read), and
+`tests/fs/ffs2_snapshot_test.py` 53 PASS.  `PKG_MATRIX=ffs2:bios
+tests/pkg/pkg_test.py` PASS includes the check/verify corruption case;
+`tests/pkg/pkg_host_test.py` is 111 checks, 0 failures.
+
+Remaining limits: the audit is linear in installed bytes but QEMU TCG still
+takes about 15.5 minutes for 1.18 GB (1.27 MB/s) because each 4 KiB data block
+is CRC-checked and copied twice (kernel FFS2 checksum, then package CRC) and
+every file performs a bounded extent/checksum B-tree descent.  There is no
+volume-wide parsed metadata cache, no batched FFS2 read request larger than
+the 64 KiB window, and no kernel-side SHA-256.  The fixture was built on the
+host; a fresh guest `pkg install` of the same 1 GB tree was not re-run for
+this measurement.
