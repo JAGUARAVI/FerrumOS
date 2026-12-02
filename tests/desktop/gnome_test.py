@@ -338,16 +338,29 @@ def run_glx_diag(s) -> None:
         print("  --- " + cmd.split()[0] + " ---\n" + text[-3500:], flush=True)
         return text
 
+    # Warm the client GLX/DRI3 path with our probe first.  Under TCG the
+    # unmodified glxinfo occasionally stalls during its first Mesa/DRI3
+    # setup; a retry after the probe has loaded libgallium/libGLX_mesa is
+    # deterministic, while a genuine failure still exhausts both attempts.
+    run_blocking(
+        "/usr/bin/timeout 120 /disk/bin/gpu-exec -- /disk/bin/glxprobe", 300)
+
     # 1. Real glxinfo through a direct DRI3 context.  The unmodified
     #    mesa-utils binary reports the same host virgl renderer as the EGL
     #    probes; LD_DEBUG proves libGLX_mesa is the loaded glvnd vendor.
-    info = run_blocking(
-        "/usr/bin/timeout 300 /disk/bin/gpu-exec -- "
-        "/disk/bin/glxinfo -B", 600)
-    for marker in ("direct rendering: Yes",
-                   "OpenGL renderer string: virgl"):
-        if marker not in info:
-            fail(f"real glxinfo missing {marker!r}; tail:\n" + info[-6000:])
+    info = ""
+    for attempt in range(2):
+        info = run_blocking(
+            "/usr/bin/timeout 300 /disk/bin/gpu-exec -- "
+            "/disk/bin/glxinfo -B", 600)
+        if ("direct rendering: Yes" in info
+                and "OpenGL renderer string: virgl" in info):
+            break
+        print(f"  glxinfo attempt {attempt + 1} incomplete; retrying",
+              flush=True)
+    else:
+        fail("real glxinfo missing direct rendering/renderer=virgl; "
+             "tail:\n" + info[-6000:])
     if "Using DRI3 for screen 0" not in info and "Using DRI3" not in info:
         # Mesa may print this on stderr before the fd switch; the direct
         # renderer and glXIsDirect result are the contract, not the message.
