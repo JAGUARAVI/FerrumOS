@@ -1316,7 +1316,9 @@ test-gnome-gpu: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
 # run); the gate records the exact accel it used.
 test-gnome-pkg: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(USER_STAMP) $(DM_STAMP) $(WAYLAND_NATIVE_ELF)
 	@echo "== installable ferrum-gnome .fpkg + ferrum-session login (BIOS, virtio-gpu, QMP)"
-	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/gnome_pkg_test.py --probe-timerfd --evidence tests/desktop/evidence-gnome-pkg-2026-11-30/final-2026-12-02
+	# Publish under build/: the evidence copier runs even on a failed gate and
+	# must never overwrite a previously committed PASS directory.
+	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/gnome_pkg_test.py --probe-timerfd --evidence build/gnome-pkg-evidence
 
 test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
               $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
