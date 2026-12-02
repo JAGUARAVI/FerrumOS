@@ -340,7 +340,15 @@ class Artifacts:
         put(self.paths["node18_cares"], "/cli/node18/lib/libcares.so.2", 0o644)
 
         # Claude Code JS and native builds (native is attempted, not hidden).
-        put(self.paths["claude_js"], "/cli/claude/cli.js", 0o644)
+        # cli.js is an ES module; Node finds "type": "module" only when the
+        # package.json sits next to it.  Stage the whole npm package, not just
+        # the script, or Node treats cli.js as CommonJS and fails on `import`.
+        pkg_root = os.path.dirname(self.paths["claude_js"])
+        for dirpath, _dirs, files in os.walk(pkg_root):
+            for name in files:
+                host = os.path.join(dirpath, name)
+                rel = os.path.relpath(host, pkg_root).replace(os.sep, "/")
+                put(host, f"/cli/claude/{rel}", 0o644)
         if include_native:
             put(self.paths["claude_native"], "/cli/native/claude", 0o755)
             put(self.paths["opencode"], "/cli/native/opencode", 0o755)
