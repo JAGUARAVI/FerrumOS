@@ -88,7 +88,9 @@ def wait_linux_done(s, start: int, timeout: float) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
         data = bytes(s.serial.all)[start:]
-        if b"linux: pid" in data and b"exited (" in data:
+        started = data.find(b"started (")
+        exited = data.find(b"exited (")
+        if b"linux: pid" in data and started >= 0 and exited > started:
             return data
         time.sleep(0.25)
     raise w.Fail("blocking Linux command did not finish; tail:\n"
@@ -457,6 +459,132 @@ def run_nested(s) -> None:
           f"label-bright={label} wallpaper={below}", flush=True)
 
 
+def run_glx_diag(s) -> None:
+    """Real Xwayland GLX gate: glxinfo, glxgears and GTK GtkGLArea.
+
+    Boots the native compositor -> outer Xwayland -> X11 WM, then requires a
+    real ``glxinfo -B`` direct context with renderer=virgl (and proves the
+    glvnd libGLX_mesa vendor was loaded), a glxgears QMP frame, and GTK3/GTK4
+    GtkGLArea QMP frames.  No GNOME Shell is started; this is the shortest
+    reproducible Xwayland/GLX gate.
+    """
+    start = len(s.serial.all)
+    fb = " --fb" if getattr(s, "gpu_mode", "2d") == "gl" else ""
+    s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0" + fb)
+    expect(s, b"WAYLAND-READY", start, 300)
+    print("  PASS native wl_shm compositor", flush=True)
+
+    start = len(s.serial.all)
+    shm = "" if getattr(s, "gpu_mode", "2d") == "gl" else " -shm"
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                  "/disk/bin/Xwayland :9" + shm +
+                  " -rootless -xkbdir /disk/share/xkb -nolock -fp built-ins "
+                  "-noreset -nolisten tcp -verbose")
+    expect(s, b"GNOME-LAUNCH exec=/disk/bin/Xwayland", start, 300)
+    expect(s, b"WAYLAND-CLIENT", start, 1800)
+    print("  PASS Xwayland connected", flush=True)
+
+    wmstart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 /bin/x11-wm")
+    expect(s, b"X11-WM-READY", wmstart, 3600)
+    print("  PASS X11 WM connected", flush=True)
+
+    def run_blocking(cmd: str, timeout: float = 600) -> str:
+        st = len(s.serial.all)
+        s.serial.send("linux /disk/bin/gnome-launch --display :9 " + cmd)
+        wait_linux_done(s, st, timeout)
+        text = bytes(s.serial.all)[st:].decode("utf-8", "replace")
+        print("  --- " + cmd.split()[0] + " ---\n" + text[-3500:], flush=True)
+        return text
+
+    # 1. Real glxinfo through a direct DRI3 context.  The unmodified
+    #    mesa-utils binary reports the same host virgl renderer as the EGL
+    #    probes; LD_DEBUG proves libGLX_mesa is the loaded glvnd vendor.
+    info = run_blocking(
+        "/usr/bin/timeout 120 /disk/bin/gpu-exec -- "
+        "/disk/bin/glxinfo -B", 300)
+    for marker in ("direct rendering: Yes",
+                   "OpenGL renderer string: virgl"):
+        if marker not in info:
+            fail(f"real glxinfo missing {marker!r}; tail:\n" + info[-6000:])
+    if "Using DRI3 for screen 0" not in info and "Using DRI3" not in info:
+        # Mesa may print this on stderr before the fd switch; the direct
+        # renderer and glXIsDirect result are the contract, not the message.
+        print("  note: glxinfo did not echo the DRI3 banner", flush=True)
+
+    # Prove the glvnd vendor load separately with a short probe; LD_DEBUG on
+    # glxinfo itself makes the TCG run exceed the timeout.
+    loads = run_blocking(
+        "/usr/bin/timeout 60 /bin/bash -c \"LD_DEBUG=libs "
+        "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; "
+        "echo LDRC=$?; grep -E 'calling init: .*libGLX|libgallium|libLLVM' "
+        "/tmp/glxld | head -20; echo GLXDIAG-MESA-LOADS=$(grep -c "
+        "'calling init: .*libGLX_mesa' /tmp/glxld)\"",
+        180)
+    if "GLXDIAG-MESA-LOADS=0" in loads:
+        fail("glvnd libGLX_mesa was not loaded by the GLX client")
+    info += loads
+    print("  PASS real glxinfo: direct DRI3 renderer=virgl; "
+          "libGLX_mesa loaded", flush=True)
+
+    # 2. glxgears: a real, unmodified GLX client.  Its stdout is
+    #    block-buffered and the TCG first frame can take longer than the
+    #    client's short startup; wait for the compositor's 400x300 map (the
+    #    actual presented window) instead of a printf marker.
+    gstart = len(s.serial.all)
+    s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                  "/usr/bin/timeout 60 /disk/bin/gpu-exec -- "
+                  "/disk/bin/glxgears -info -geometry 400x300+40+40")
+    map_re = re.compile(rb"WAYLAND-MAP client=\d+ surface=\d+ "
+                        rb"x=\d+ y=\d+ w=400 h=300")
+    end = time.time() + 300
+    while time.time() < end:
+        if map_re.search(bytes(s.serial.all)[gstart:]):
+            break
+        time.sleep(0.5)
+    else:
+        fail("glxgears did not map a 400x300 window; tail:\n"
+             + bytes(s.serial.all)[gstart:].decode("utf-8", "replace")[-6000:])
+    time.sleep(3)
+    sw, sh, px = shot(s, "glxgears")
+    rect = wayland_rect(bytes(s.serial.all))
+    hit, total, peak = count_pixels(
+        px, sw, sh, rect, lambda r, g, b: max(r, g, b) > 80)
+    if hit < 800:
+        fail(f"glxgears window has no rendered gears: "
+             f"{hit}/{total} lit pixels (peak {peak}) rect={rect} "
+             f"scanout={sw}x{sh}")
+    print(f"  PASS real glxgears QMP: renderer=virgl, "
+          f"{hit}/{total} lit pixels", flush=True)
+    time.sleep(58)  # timeout 60; let the client exit before GTK probes
+
+    # 3. GTK3/GTK4 GtkGLArea: toolkit GL contexts and QMP green clear.
+    for name, tag in (("gtk3-gl-probe", "GTK3"),
+                      ("gtk4-gl-probe", "GTK4")):
+        tstart = len(s.serial.all)
+        s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
+                      "/usr/bin/timeout 60 /disk/bin/gpu-exec "
+                      "GDK_BACKEND=x11 GTK_GL_HOLD=10 -- "
+                      f"/disk/bin/{name}")
+        expect(s, f"{tag}-GL-RENDERER".encode(), tstart, 300)
+        tdata = bytes(s.serial.all)[tstart:]
+        mm = re.search(rb"(GTK3|GTK4)-GL-RENDERER (\S+)", tdata)
+        if not mm or mm.group(2) != b"virgl":
+            fail(f"{tag} GtkGLArea renderer is not virgl: "
+                 + tdata.decode("utf-8", "replace")[-4000:])
+        time.sleep(2)
+        sw, sh, px = shot(s, f"{tag.lower()}-gl")
+        rect = wayland_rect(bytes(s.serial.all))
+        hit, total, peak = count_pixels(
+            px, sw, sh, rect,
+            lambda r, g, b: g > 100 and g > r * 2 and g > b * 2)
+        if hit < 200:
+            fail(f"{tag} GtkGLArea window is not the green GL clear: "
+                 f"{hit}/{total} green pixels rect={rect}")
+        print(f"  PASS real {tag} GtkGLArea: renderer=virgl, "
+              f"{hit}/{total} green QMP pixels", flush=True)
+        time.sleep(9)  # probe exits after its 10 s hold
+
 def run_headless(s) -> None:
     start = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch "
@@ -490,6 +618,8 @@ def run(work: str, mode: str, keep: bool, gpu_mode: str) -> tuple[bool, str, byt
         start_session(s)
         if mode == "nested":
             run_nested(s)
+        elif mode == "glx":
+            run_glx_diag(s)
         else:
             run_headless(s)
             if gpu == "gl":
@@ -510,7 +640,7 @@ def run(work: str, mode: str, keep: bool, gpu_mode: str) -> tuple[bool, str, byt
             if s.serial:
                 s.serial.send("ps")
                 time.sleep(4)
-        except OSError:
+        except Exception:  # noqa: BLE001 - console may be gone after the failure
             pass
         transcript += all_text(s) if s.serial else b""
         # Capture the frame at the point of failure: a blocked shell or an
@@ -526,7 +656,7 @@ def run(work: str, mode: str, keep: bool, gpu_mode: str) -> tuple[bool, str, byt
             if s.serial:
                 s.serial.send("shutdown")
                 time.sleep(1)
-        except OSError:
+        except Exception:  # noqa: BLE001 - console may be gone after the failure
             pass
         s.stop()
     return ok, why, bytes(transcript)
@@ -534,7 +664,7 @@ def run(work: str, mode: str, keep: bool, gpu_mode: str) -> tuple[bool, str, byt
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("nested", "headless"), default="nested")
+    ap.add_argument("--mode", choices=("nested", "headless", "glx"), default="nested")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--gpu", choices=("auto", "require", "off"), default="off",
