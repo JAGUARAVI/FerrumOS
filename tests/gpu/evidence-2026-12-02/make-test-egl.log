@@ -1,0 +1,25 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.39s
+== Mesa softpipe EGL/GLES2 + GBM + render node + Wayland shm (BIOS, TCG)
+== FerrumOS EGL/GLES/GBM render-node gate (BIOS, TCG, virtio-gpu)
+  booted, /disk mounted over virtio-blk
+  PASS EGL/GLES2 offscreen render and GBM/KMS markers
+  QMP screendump 1280x800, KMS surface 1280x800 at 480,280
+  PASS KMS TL blue (500,300) = (0, 0, 255)
+  PASS KMS TR white (780,300) = (255, 255, 255)
+  PASS KMS BL red (500,500) = (255, 0, 0)
+  PASS KMS BR green (780,500) = (0, 255, 0)
+  PASS KMS centre magenta (640,400) = (255, 0, 255)
+  wrote /home/ubuntu/ferrum-worktrees/egl/build/egl-qmp.png
+  compositor ready 1280x800 on card0
+  EGL Wayland surface 16,48 320x240
+  PASS WL TL blue (36,68) = (0, 0, 255)
+  PASS WL TR white (316,68) = (255, 255, 255)
+  PASS WL BL red (36,268) = (255, 0, 0)
+  PASS WL BR green (316,268) = (0, 255, 0)
+  PASS WL centre magenta (176,168) = (255, 0, 255)
+  wrote /home/ubuntu/ferrum-worktrees/egl/build/egl-wl.png
+  PASS EGL readback -> wl_shm -> compositor scanout
+  RESULT: PASS
+  log: /home/ubuntu/ferrum-worktrees/egl/build/egl-test.log
+RC:0

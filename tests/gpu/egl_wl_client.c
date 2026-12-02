@@ -11,12 +11,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -137,6 +139,40 @@ static GLuint compile(GLenum type, const char *src) {
     return s;
 }
 
+/* Unbuffered stage marker: on a stalled guest the last marker is the exact
+ * EGL call that blocked, which the serial gate reports.  The monotonic
+ * millisecond stamp makes a slow screen/driver probe distinguishable from a
+ * deadlock. */
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void stage(const char *what) {
+    printf("EGL-WL-STAGE %s at=%lldms\n", what, now_ms());
+    fflush(stdout);
+}
+
+static void crash_handler(int sig) {
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "EGL-WL-CRASH signal=%d\n", sig);
+    if (n > 0)
+        (void)write(2, buf, (size_t)n);
+    _exit(3);
+}
+
+static void install_crash_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
 static void render_egl(unsigned char *rgba) {
     PFNEGLGETPLATFORMDISPLAYEXTPROC getpd =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
@@ -144,8 +180,14 @@ static void render_egl(unsigned char *rgba) {
         die("eglGetPlatformDisplayEXT");
     EGLDisplay dpy = getpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLint maj = 0, min = 0;
+    stage("display");
+    stage("pre-initialize");
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min))
         die("eglInitialize");
+    stage("post-initialize");
+    printf("EGL-WL-EGL version=%d.%d vendor=%s apis=%s\n", maj, min,
+           eglQueryString(dpy, EGL_VENDOR), eglQueryString(dpy, EGL_CLIENT_APIS));
+    stage("initialize");
     const EGLint cfga[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                            EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                            EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
@@ -153,17 +195,21 @@ static void render_egl(unsigned char *rgba) {
     EGLint n = 0;
     if (!eglChooseConfig(dpy, cfga, &cfg, 1, &n) || n < 1)
         die("eglChooseConfig");
+    stage("choose-config");
     const EGLint pb[] = {EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE};
     EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, pb);
     if (surf == EGL_NO_SURFACE)
         die("eglCreatePbufferSurface");
+    stage("pbuffer");
     eglBindAPI(EGL_OPENGL_ES_API);
     const EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
     if (ctx == EGL_NO_CONTEXT)
         die("eglCreateContext");
+    stage("context");
     if (!eglMakeCurrent(dpy, surf, surf, ctx))
         die("eglMakeCurrent");
+    stage("make-current");
     const char *vs =
         "attribute vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}";
     const char *fs =
@@ -186,6 +232,7 @@ static void render_egl(unsigned char *rgba) {
     glGetProgramiv(p, GL_LINK_STATUS, &good);
     if (!good)
         die("glLinkProgram");
+    stage("link");
     glUseProgram(p);
     glUniform2f(glGetUniformLocation(p, "res"), W, H);
     static const GLfloat verts[] = {-1, -1, 1, -1, -1, 1, 1, 1};
@@ -196,13 +243,16 @@ static void render_egl(unsigned char *rgba) {
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glFinish();
+    stage("draw");
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    stage("read-pixels");
     printf("EGL-WL-GL vendor=%s renderer=%s version=%s\n", glGetString(GL_VENDOR),
            glGetString(GL_RENDERER), glGetString(GL_VERSION));
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
     eglDestroySurface(dpy, surf);
     eglTerminate(dpy);
+    stage("terminate");
 }
 
 static void draw_shm(struct client *c) {
@@ -238,7 +288,17 @@ static const struct wl_buffer_listener buffer_listener = {.release = buffer_rele
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    install_crash_handlers();
     setenv("GALLIUM_DRIVER", "softpipe", 1);
+    // This gate is a software EGL/GLES stack.  The guest now exposes enough
+    // PCI/sysfs information for Mesa's surfaceless probe to resolve the
+    // virtio-gpu render node to the virgl driver, which cannot create a
+    // screen on a 2D device (VIRTGPU_PARAM_3D_FEATURES=0); a naive client
+    // therefore walks a failed virgl attempt and only then reaches the
+    // software screen.  Force the software probe up front: Mesa opens the
+    // primary node, maps virtio-gpu to kms_swrast and creates the softpipe
+    // screen on the first try (no failed virgl screen, one driver load).
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     setenv("XDG_RUNTIME_DIR", "/run", 1);
     setenv("WAYLAND_DISPLAY", "wayland-0", 1);
     if (access("/disk/share/glvnd/egl_vendor.d/50_mesa.json", R_OK) == 0)
