@@ -61,6 +61,7 @@ XFCE_BINS = [
     ("xfconf-query", "/usr/bin/xfconf-query"),
     ("xfce4-terminal", "/usr/bin/xfce4-terminal"),
     ("thunar", "/usr/bin/thunar"),
+    ("iceauth", "/usr/bin/iceauth"),
 ]
 XFCONFD = "/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd"
 PANEL_PLUGINS = "/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins"
@@ -193,6 +194,34 @@ def patched_xfce4_panel() -> str:
         if off < 0 or data.find(old, off + 1) >= 0:
             raise SystemExit(f"xfce4-panel path anchor missing/ambiguous: {old!r}")
         data[off:off + len(old)] = new + b"\x00" * (len(old) - len(new))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o755)
+    return dst
+
+
+def patched_xfce4_session() -> str:
+    """Relocate xfce4-session's ICE helper path into the writable /tmp.
+
+    xfce4-session runs the real iceauth to create its XSMP MIT-MAGIC-COOKIE.
+    The guest root is the read-only initrd, so /usr/bin/iceauth does not
+    exist; the session runner copies the packaged /disk/bin/iceauth to
+    /tmp/iceauth and this one-site literal is NUL-padded to that path.
+    """
+    src = "/usr/bin/xfce4-session"
+    dst = os.path.join(DISKBIN, "xfce4-session-ferrum")
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        cached = open(dst, "rb").read()
+        if b"/tmp/iceauth\x00" in cached and b"/usr/bin/iceauth" not in cached:
+            return dst
+    data = bytearray(open(src, "rb").read())
+    old = b"/usr/bin/iceauth"
+    new = b"/tmp/iceauth"
+    off = data.find(old)
+    if off < 0 or data.find(old, off + 1) >= 0:
+        raise SystemExit("xfce4-session iceauth anchor is missing or ambiguous")
+    data[off:off + len(old)] = new + b"\x00" * (len(old) - len(new))
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     with open(dst, "wb") as f:
         f.write(data)
@@ -445,6 +474,8 @@ def core_package(out: str, stage_root: str, runtime: list[str]) -> str:
             src = patched_xfwm4()
         elif name == "xfce4-panel":
             src = patched_xfce4_panel()
+        elif name == "xfce4-session":
+            src = patched_xfce4_session()
         copy_file(stage, src, "bin/" + name, 0o755)
     copy_file(stage, XFCONFD, "lib/xfce4/xfconf/xfconfd", 0o755)
     for name in sorted(os.listdir(PANEL_PLUGINS)):

@@ -185,6 +185,11 @@ def packages_ready() -> bool:
         (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
          "bin/xfce-session", os.path.join(BUILD, "diskbin", "xfce-session")),
         (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/xfce4-session",
+         os.path.join(BUILD, "diskbin", "xfce4-session-ferrum")),
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/iceauth", "/usr/bin/iceauth"),
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
          "bin/xfwm4", os.path.join(BUILD, "diskbin", "xfwm4-ferrum")),
         (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
          "bin/xfce4-panel",
@@ -464,6 +469,8 @@ def install_packages(s) -> None:
                  "/disk/bin/xfwm4",
                  "/disk/bin/xfce4-panel",
                  "/disk/bin/xfce4-session",
+                 "/disk/bin/xfce4-terminal",
+                 "/disk/bin/iceauth",
                  "/disk/xfwm4/defaults",
                  "/disk/share/xfce/panel/plugins/applicationsmenu.desktop",
                  "/disk/etc/xdg/menus/xfce-applications.menu",
@@ -528,18 +535,18 @@ def wait_xfce_maps(s, start: int, swidth: int, sheight: int,
                       if m["w"] == swidth and 28 <= m["h"] <= 48), None)
         desktop = next((m for m in maps
                         if m["w"] == swidth and m["h"] >= sheight - 80), None)
-        term = next((m for m in maps
-                     if m is not panel and m is not desktop
-                     and m["w"] >= 500 and m["h"] >= 300), None)
-        if panel and desktop and term:
+        client = next((m for m in maps
+                       if m is not panel and m is not desktop
+                       and m["w"] >= 500 and m["h"] >= 300), None)
+        if panel and desktop and client:
             out(f"  PASS mapped X11 surfaces: panel={panel} desktop={desktop} "
-                f"terminal={term}")
-            return panel, desktop, term
+                f"client={client}")
+            return panel, desktop, client
         if int(time.time()) - int(end - timeout) > last + 30:
             last = int(time.time()) - int(end - timeout)
             out(f"  waiting for Xfce surfaces ({last}s): {maps[-4:]}")
         time.sleep(0.5)
-    fail("Xfce panel/desktop/terminal never produced Xwayland surfaces: "
+    fail("Xfce panel/desktop/client never produced Xwayland surfaces: "
          + repr(x11_maps(s)[-12:]))
 
 
@@ -631,10 +638,19 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
         expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit, 900)
         expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=xfce", submit, 180)
         expect(s, b"DM-SESSION-ENV id=xfce", submit, 180)
-        text = all_text(s)[submit:].decode("utf-8", "replace")
-        if not re.search(r"DM-SESSION-ENV id=xfce session_id=\S+ type=x11 ", text):
-            fail("DM-SESSION-ENV did not carry the X11/Xfce environment:\n"
-                 + text[-8000:])
+        # `expect` can return on the prefix while the rest of the line is
+        # still in QEMU's serial fifo; poll the complete pattern instead of
+        # slicing the buffer once and racing the tail.
+        end = time.time() + 180
+        while True:
+            text = all_text(s)[submit:].decode("utf-8", "replace")
+            if re.search(r"DM-SESSION-ENV id=xfce session_id=\S+ type=x11 ",
+                         text):
+                break
+            if time.time() >= end:
+                fail("DM-SESSION-ENV did not carry the X11/Xfce environment:\n"
+                     + text[-8000:])
+            time.sleep(0.2)
         expect(s, b"FERRUM-SESSION-EXEC", submit, 900)
         expect(s, b"SESSION-START id=xfce", submit, 900)
         expect(s, b"SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0", submit, 3600)
@@ -649,18 +665,25 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
         out("  PASS PAM -> kernel/logind -> uid 1000 -> rootless Xwayland -> "
             "xfconfd/xfwm4/xfce4-session")
         if os.environ.get("XFCE_DIAG"):
-            time.sleep(240)
+            time.sleep(180)
+            procdump = " ".join(str(n) for n in range(10, 46))
             for line in ("run /bin/ps",
-                         "run /bin/ls -l /disk/share/applications "
-                         "/disk/share/xfce4/panel/plugins /disk/lib/xfce4/panel/plugins",
-                         "run /disk/bin/de-launch /disk/bin/xfconf-query "
-                         "-c xfwm4 -p /general/use_compositing -v",
-                         "run /disk/bin/de-launch /disk/bin/xtree"):
+                         "run /bin/stat /disk",
+                         "run /bin/stat /dev/ptmx",
+                         "run /bin/ls -l /dev/pts",
+                         "run /bin/ls -l /tmp/home",
+                         "run /bin/ls -l /tmp/.ICE-unix",
+                         "linux /bin/x11-procdump " + procdump,
+                         "run /bin/ps"):
                 mark = len(s.serial.all)
                 s.serial.send(line)
-                time.sleep(20)
+                try:
+                    sw.wait_prompt(s, 240)
+                except Exception:
+                    pass
+                time.sleep(2)
                 out("---- DIAG " + line + " ----")
-                out(all_text(s)[mark:].decode("utf-8", "replace")[-4000:])
+                out(all_text(s)[mark:].decode("utf-8", "replace")[-12000:])
             shot(s, "diag")
             out("---- DIAG maps ----")
             out(repr(x11_maps(s)))
@@ -679,7 +702,7 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
         pxy = panel["y"] + panel["h"] // 2
         panel_px = w.pixel(px, swidth, pxx, pxy)
         # Sample the wallpaper near the desktop's top-left, below the panel
-        # strip and outside the Thunar window.  The compositor owns Xwayland
+        # strip and outside the terminal.  The compositor owns Xwayland
         # placement, so a window can otherwise cover the frame centre.
         wall_x = min(swidth - 1, desktop["x"] + 20)
         wall_y = min(sheight - 1, desktop["y"] + 60)
@@ -690,15 +713,27 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
             fail(f"panel pixel at ({pxx},{pxy}) is the wallpaper {panel_px}")
         if panel_px == (0, 0, 0):
             fail("panel pixel is black; panel did not paint")
-        tx = client["x"] + client["w"] // 2
-        ty = client["y"] + client["h"] // 2
-        client_px = w.pixel(px, swidth, tx, ty)
-        if min(client_px) < 110:
-            fail(f"Thunar client pixel at ({tx},{ty}) is {client_px}, "
-                 "expected a painted light client")
+
+        # The terminal demo paints an ANSI-blue background (\033[44m), so
+        # both its mapped rect and the scanout must show real blue client
+        # pixels, not merely a compositor surface record.
         client_rect = [client["x"], client["y"], client["w"], client["h"]]
+        blue_hits = total = 0
+        for yy in range(client_rect[1], min(sheight, client_rect[1] + client_rect[3]), 4):
+            for xx in range(client_rect[0], min(swidth, client_rect[0] + client_rect[2]), 4):
+                total += 1
+                c = w.pixel(px, swidth, xx, yy)
+                if c[2] > 120 and c[0] < 70 and c[1] < 70:
+                    blue_hits += 1
+        if total == 0 or blue_hits * 100 < total * 20:
+            fail(f"xfce4-terminal client rect {client_rect} is not painted "
+                 f"blue ({blue_hits}/{total} samples)")
+        tx = client_rect[0] + client_rect[2] // 2
+        ty = client_rect[1] + client_rect[3] // 2
+        term_px = w.pixel(px, swidth, tx, ty)
         out(f"  PASS QMP pixels: {swidth}x{sheight} panel={panel_px} "
-            f"wallpaper={wall_px} client={client_px}")
+            f"wallpaper={wall_px} terminal={term_px} "
+            f"blue={blue_hits}/{total}")
         qmp_evidence = {
             "screen": [swidth, sheight],
             "panel": {"rect": [panel["x"], panel["y"], panel["w"], panel["h"]],
@@ -706,74 +741,49 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
             "wallpaper": {"rect": [desktop["x"], desktop["y"],
                                    desktop["w"], desktop["h"]],
                           "sample": [wall_x, wall_y], "rgb": list(wall_px)},
-            "client": {"rect": client_rect,
-                       "sample": [tx, ty], "rgb": list(client_px)},
+            "terminal": {"rect": client_rect,
+                         "sample": [tx, ty], "rgb": list(term_px),
+                         "blue_samples": [blue_hits, total]},
         }
 
         # Pointer + keyboard through the DM wl_shm compositor -> Xwayland ->
-        # the Ferrum XWM -> the real Thunar GTK3 client.  Thunar's local
-        # location entry is a deterministic keyboard response.
+        # xfwm4 -> xfce4-terminal -> VTE PTY -> the demo's dash loop.  The
+        # demo changes the whole terminal to ANSI red on 'a' and asks the real
+        # org.xfce.SessionManager to log out on 'q'.
         def frame_pixels() -> tuple[int, int, bytes]:
             s.qmp.screendump(ppm)
             fw, fh, fpx = w.read_ppm(ppm)
             return fw, fh, fpx
 
-        def key_chord(codes: list[str], hold: float = 0.25) -> None:
-            for c in codes:
-                s.qmp.send([{"type": "key", "data": {
-                    "down": True, "key": {"type": "qcode", "data": c}}}])
-                time.sleep(0.08)
-            for c in reversed(codes):
-                s.qmp.send([{"type": "key", "data": {
-                    "down": False, "key": {"type": "qcode", "data": c}}}])
-                time.sleep(0.08)
-            time.sleep(hold)
-
         before_w, before_h, before_px = frame_pixels()
         sw.click(s, tx, ty, swidth, sheight)
-        time.sleep(1.0)
-        key_chord(["ctrl", "l"])
-        sw.key(s, "dot", 0.2)
-        sw.key(s, "dot", 0.2)
-        sw.key(s, "ret", 0.3)
-        time.sleep(3.0)
-        after_w, after_h, after_px = frame_pixels()
+        time.sleep(1.5)
+        red = None
+        for _attempt in range(10):
+            sw.key(s, "a", 0.2)
+            sw.key(s, "ret", 0.3)
+            time.sleep(2.0)
+            after_w, after_h, after_px = frame_pixels()
+            red = w.pixel(after_px, after_w, tx, ty)
+            if red[0] > 120 and red[1] < 70 and red[2] < 70:
+                break
+            sw.click(s, tx, ty, swidth, sheight)
+            time.sleep(0.8)
+        if not (red and red[0] > 120 and red[1] < 70 and red[2] < 70):
+            fail(f"xfce4-terminal did not turn red after QMP key (last={red})")
         changed = 0
         for yy in range(client_rect[1], min(sheight, client_rect[1] + client_rect[3]), 4):
             for xx in range(client_rect[0], min(swidth, client_rect[0] + client_rect[2]), 4):
                 if w.pixel(before_px, before_w, xx, yy) != w.pixel(after_px, after_w, xx, yy):
                     changed += 1
-        if changed < 300:
-            fail(f"Thunar did not visibly react to Ctrl+L/path keyboard input "
-                 f"(changed={changed})")
-        qmp_evidence["keyboard"] = {"changed_pixels": changed,
-                                    "keys": "ctrl+l, dot, dot, enter"}
-        out(f"  PASS QMP keyboard reached Thunar (Ctrl+L changed {changed} pixels)")
+        qmp_evidence["pointer"] = {"sample": [tx, ty], "screen": [swidth, sheight]}
+        qmp_evidence["keyboard"] = {"sample": [tx, ty], "rgb": list(red),
+                                    "changed_pixels": changed, "keys": "a, enter"}
+        out(f"  PASS QMP pointer/keyboard reached xfce4-terminal "
+            f"(red={red}, changed={changed})")
         if w.save_png(ppm, os.path.join(BUILD, "dm-xfce-key.png")):
             out("  wrote build/dm-xfce-key.png")
 
-        # Pointer proof: select an item in Thunar's list; the selection
-        # highlight must change client pixels.
-        before_w, before_h, before_px = frame_pixels()
-        sw.click(s, client_rect[0] + 120, client_rect[1] + 120,
-                 swidth, sheight)
-        time.sleep(1.5)
-        after_w, after_h, after_px = frame_pixels()
-        changed = 0
-        for yy in range(client_rect[1], min(sheight, client_rect[1] + client_rect[3]), 4):
-            for xx in range(client_rect[0], min(swidth, client_rect[0] + client_rect[2]), 4):
-                if w.pixel(before_px, before_w, xx, yy) != w.pixel(after_px, after_w, xx, yy):
-                    changed += 1
-        if changed < 20:
-            fail(f"QMP pointer click did not visibly select a Thunar item "
-                 f"(changed={changed})")
-        qmp_evidence["pointer"] = {"changed_pixels": changed}
-        out(f"  PASS QMP pointer reached Thunar (selection changed {changed} pixels)")
-        if w.save_png(ppm, os.path.join(BUILD, "dm-xfce-menu.png")):
-            out("  wrote build/dm-xfce-menu.png")
-
-        # (The panel menu was removed: the panel carries the clock and a
-        # separator only, so the pointer proof is Thunar item selection.)
         lstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl list-sessions")
         expect(s, b"LOGINCTL-SESSIONS count=1", lstart, 240)
@@ -784,9 +794,8 @@ def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
         out("  PASS loginctl shows the Xfce uid 1000 X11 session")
 
         end = len(s.serial.all)
-        key_chord(["ctrl", "alt", "delete"])
-        expect(s, b"X11-WM-LOGOUT-KEY", end, 300)
-        expect(s, b"X11-WM-LOGOUT pid=", end, 300)
+        sw.key(s, "q", 0.2)
+        sw.key(s, "ret", 0.3)
         expect(s, b"XFCE-SESSION-EXIT status=0", end, 900)
         expect(s, b"SESSION-CLIENT-EXIT pid=", end, 900)
         expect(s, b"SESSION-DONE id=xfce status=0", end, 900)

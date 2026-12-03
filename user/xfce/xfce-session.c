@@ -501,6 +501,46 @@ static void stage_wallpaper(void)
     marker("XFCE-WALLPAPER-READY bytes=%lu path=/tmp/ferrum-xfce.png", total);
 }
 
+/* xfce4-session runs the real iceauth to create its XSMP cookie.  The
+ * packaged xfce4-session is patched to /tmp/iceauth because the initrd root
+ * is read-only; stage the packaged helper before the session manager starts. */
+static void stage_iceauth(void)
+{
+    char buf[65536];
+    ssize_t n;
+    unsigned long total = 0;
+    int in = open("/disk/bin/iceauth", O_RDONLY);
+    int out;
+
+    if (in < 0) {
+        marker("XFCE-ICEAUTH-FAIL open src errno=%d", errno);
+        return;
+    }
+    out = open("/tmp/iceauth", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out < 0) {
+        marker("XFCE-ICEAUTH-FAIL create dst errno=%d", errno);
+        close(in);
+        return;
+    }
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                marker("XFCE-ICEAUTH-FAIL write errno=%d", errno);
+                close(in);
+                close(out);
+                return;
+            }
+            off += w;
+        }
+        total += (unsigned long)n;
+    }
+    close(in);
+    close(out);
+    marker("XFCE-ICEAUTH-READY path=/tmp/iceauth bytes=%lu", total);
+}
+
 int main(void)
 {
     Display *dpy;
@@ -555,6 +595,7 @@ int main(void)
         }
     }
 
+    stage_iceauth();
     stage_wallpaper();
 
     log_root_state(dpy, "before-wm");
@@ -667,17 +708,21 @@ int main(void)
 
     /* xfce4-session's Failsafe startup waits for each priority group to
      * register over ICE.  The panel/desktop deliberately skip that handshake
-     * (see xfce4-session.xml), so start the file manager client directly:
-     * it is the real Thunar GTK3 binary and the session logout key is handled
-     * by xfce-x11wm through org.xfce.SessionManager.  SESSION_MANAGER is not
-     * in our env, so Thunar takes its fast no-session-manager path. */
+     * (see xfce4-session.xml), so start the real terminal client directly:
+     * VTE owns the PTY and xfce-terminal-demo drives the visible keyboard
+     * proof and the org.xfce.SessionManager logout.  SESSION_MANAGER is not
+     * in our env, so the terminal takes its fast no-session-manager path. */
     {
         char *argv[] = {
-            "/disk/bin/thunar", "--display=:0",
-            "/disk/share/backgrounds/xfce", NULL
+            "/disk/bin/xfce4-terminal", "--disable-server",
+            "--title=Ferrum XFCE Terminal",
+            "--geometry=100x30+40+90",
+            "--color-bg=#103050", "--color-text=#e8e8e8",
+            "--command=/disk/bin/xfce-terminal-demo", NULL
         };
         term_pid = start_program(argv[0], argv);
-        marker("XFCE-CLIENT-START name=thunar pid=%ld", (long)term_pid);
+        marker("XFCE-CLIENT-START name=xfce4-terminal pid=%ld",
+               (long)term_pid);
     }
 
     while (!stopping) {
