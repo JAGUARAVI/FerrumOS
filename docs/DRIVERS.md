@@ -587,16 +587,16 @@ user can use the audio nodes.  `make test-audio-session` closes that gap:
    WAV audiodev capture is analysed on the host for frequency, relative
    volume, mute silence and peak.
 
-Measured 2026-12-02 (BIOS q35, `intel-hda`, QEMU WAV, TCG; exit 0, 92 s):
+Measured 2026-12-02 (BIOS q35, `intel-hda`, QEMU WAV, TCG; exit 0, 118 s):
 `DM-AUTH-OK user=ferrum uid=1000`, `DM-LOGIND-SESSION id=1 uid=1000`,
 `LOGINCTL-SESSIONS count=1`; all six nodes reported `mode=0666 uid=0 gid=0`
 and opened; `pcmC0D0p`/`pcmC0D0c` second opens were `EBUSY` -16;
 `PULSE-SERVER-READY ... uid=1000 gid=1000`; both Linux probes reported
-`uid=1000 gid=1000`.  The 1,611,340-byte WAV (44.1 kHz stereo S16, peak
+`uid=1000 gid=1000`.  The 1,751,980-byte WAV (44.1 kHz stereo S16, peak
 16382) contained libpulse 1 kHz / 440 Hz at 25% / 660 Hz muted / 523 Hz
 `pa_simple` and libasound 880 Hz / 392 Hz at 25% / 294 Hz muted.  Amplitude
-ratios: libpulse 0.096 at 25%, mute 0.019; libasound 0.061 at 25%, mute
-0.008.  The 25% control is applied in both the codec amp and the PCM copy
+ratios: libpulse 0.100 at 25%, mute 0.016; libasound 0.061 at 25%, mute
+0.015.  The 25% control is applied in both the codec amp and the PCM copy
 gain, so the amplitude is ~6-10% rather than a linear 25%; the gate asserts
 "measurably quieter" like the existing audio gates.
 

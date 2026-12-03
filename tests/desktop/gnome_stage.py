@@ -48,9 +48,17 @@ HOSTLIB64 = "/lib64"
 HOSTDRI = os.path.join(HOSTLIB, "dri")
 MESA = os.path.join(BUILD, "mesa-host")
 STAGE_MESA = os.path.join(ROOT, "tests", "gpu", "stage_mesa.py")
+MESA_UTILS = os.path.join(BUILD, "mesa-utils")
+STAGE_MESA_UTILS = os.path.join(ROOT, "tests", "gpu", "stage_mesa_utils.py")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 DISKBIN = os.path.join(BUILD, "diskbin")
+GPU_EXEC_SRC = os.path.join(ROOT, "tests", "gpu", "gpu_exec.c")
+GPU_EXEC = os.path.join(DISKBIN, "gpu_exec")
+GTK3_GL_SRC = os.path.join(ROOT, "tests", "desktop", "gtk3_gl_probe.c")
+GTK3_GL = os.path.join(DISKBIN, "gtk3_gl_probe")
+GTK4_GL_SRC = os.path.join(ROOT, "tests", "desktop", "gtk4_gl_probe.c")
+GTK4_GL = os.path.join(DISKBIN, "gtk4_gl_probe")
 XOPEN_SRC = os.path.join(ROOT, "tests", "desktop", "xopen.c")
 XOPEN = os.path.join(DISKBIN, "xopen")
 GLXPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "glxprobe.c")
@@ -478,6 +486,52 @@ def ensure_mesa() -> None:
             raise Fail("Mesa softpipe staging failed:\n" + r.stdout + r.stderr)
 
 
+def ensure_mesa_utils() -> bool:
+    """Stage the real mesa-utils clients; False means this host cannot."""
+    names = ("eglinfo", "es2_info", "glxinfo", "glxgears", "es2gears_x11")
+    if all(os.path.exists(os.path.join(MESA_UTILS, "bin", n)) for n in names):
+        return True
+    r = run([sys.executable, STAGE_MESA_UTILS])
+    if r.returncode != 0:
+        print("gnome-stage: real GL clients unavailable: "
+              + (r.stdout.strip().splitlines() or ["?"])[-1])
+        return False
+    print("gnome-stage: " + r.stdout.strip())
+    return True
+
+
+def build_gpu_clients() -> dict[str, str]:
+    """Build the dynamic Linux-ABI GL launcher and GTK GL probes."""
+    os.makedirs(DISKBIN, exist_ok=True)
+    built: dict[str, str] = {}
+    require(GPU_EXEC_SRC)
+    if (not os.path.exists(GPU_EXEC)
+            or os.path.getmtime(GPU_EXEC) < os.path.getmtime(GPU_EXEC_SRC)):
+        r = run(["gcc", "-O2", "-Wall", "-Wextra", GPU_EXEC_SRC, "-o", GPU_EXEC])
+        if r.returncode != 0:
+            raise Fail("gpu_exec build failed:\n" + r.stderr[-4000:])
+    built["gpu-exec"] = GPU_EXEC
+    for name, src, out, pkg, extra in (
+            ("gtk3-gl-probe", GTK3_GL_SRC, GTK3_GL, "gtk+-3.0", ["-lGL"]),
+            ("gtk4-gl-probe", GTK4_GL_SRC, GTK4_GL, "gtk4", ["-lGLESv2"])):
+        require(src)
+        if (os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src)):
+            built[name] = out
+            continue
+        pc = run(["pkg-config", "--cflags", "--libs", pkg])
+        if pc.returncode != 0:
+            print(f"gnome-stage: {pkg} headers missing; skip {name}")
+            continue
+        cmd = ["gcc", "-O2", "-Wall", src, "-o", out] \
+            + pc.stdout.split() + extra
+        r = run(cmd)
+        if r.returncode != 0:
+            print(f"gnome-stage: {name} build failed; skip:\n" + r.stderr[-2000:])
+            continue
+        built[name] = out
+    return built
+
+
 def generate_c_locale(out: str) -> None:
     if os.path.isdir(os.path.join(out, "C.utf8")):
         return
@@ -513,6 +567,8 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     """
     ensure_mesa()
     build_launcher()
+    have_utils = ensure_mesa_utils()
+    gpu_clients = build_gpu_clients()
     files: dict[str, tuple[str, int]] = {}
     prov: dict = {"host": {}, "mesa": {}, "closure": {}}
 
@@ -573,6 +629,31 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
         raise Fail("eglprobe build failed:\n" + r.stderr[-3000:])
     add("/bin/eglprobe", EGLPROBE, 0o755)
     add_closure(files, [EGLPROBE])
+
+    # --- real GL/GLES/GLX clients (mesa-utils) and toolkit GL widgets ------
+    # These are unmodified host programs: eglinfo/es2_info/glxinfo/glxgears
+    # from Ubuntu mesa-utils-bin plus GTK3/GTK4 GtkGLArea probes.  The GPU
+    # gates run them through Xwayland and EGL to prove the renderer with real
+    # clients, not only the repository's C probes.  Missing host package or
+    # GTK headers is recorded and simply omits the client, never faked.
+    add("/bin/gpu-exec", GPU_EXEC, 0o755)
+    add_closure(files, [GPU_EXEC])
+    if have_utils:
+        util_paths = []
+        for p in sorted(glob.glob(os.path.join(MESA_UTILS, "bin", "*"))):
+            add("/bin/" + os.path.basename(p), p, 0o755)
+            util_paths.append(p)
+        provjson = os.path.join(MESA_UTILS, "provenance.json")
+        if os.path.exists(provjson):
+            add("/share/mesa-utils-provenance.json", provjson, 0o644)
+        add_closure(files, util_paths)
+    add("/usr/bin/timeout", "/usr/bin/timeout", 0o755)
+    add_closure(files, ["/usr/bin/timeout"])
+    for name, path in gpu_clients.items():
+        if name == "gpu-exec":
+            continue
+        add("/bin/" + name, path, 0o755)
+        add_closure(files, [path])
     # X window inspector: lists mutter's X11 stage window attributes and
     # samples its pixels to separate a client-side paint failure from an
     # Xwayland forwarding failure.
@@ -761,9 +842,16 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     add("/lib/" + os.path.basename(gallium[0]), gallium[0], 0o755)
     # The Mesa DSOs' own closure (libdrm, libxcb, libstdc++ ...) is already
     # covered by the GNOME closure above; add anything still missing.
+    # libGLX_mesa is the glvnd GLX vendor library: glxinfo/glxgears (and
+    # Mutter when it uses GLX) load it through libGLX's
+    # libGLX_%s.so.0 lookup.  Without it the client sees zero GLX configs
+    # even though the X server logged "Initialized glamor GL provider".
     add_closure(files, [gallium[0],
                         os.path.join(m, "src/egl/libEGL_mesa.so.0"),
-                        os.path.join(m, "src/gbm/backends/dri/dri_gbm.so")])
+                        os.path.join(m, "src/gbm/backends/dri/dri_gbm.so"),
+                        os.path.join(HOSTLIB, "libGLX_mesa.so.0")])
+    add("/lib/libGLX_mesa.so.0", os.path.join(HOSTLIB, "libGLX_mesa.so.0"),
+        0o755)
     # libgallium has DT_NEEDED libLLVM.so.20.1, so the closure walk above
     # resolves the *host* 143 MiB LLVM and would silently replace the
     # symbol-only stub staged at /lib/libLLVM.so.20.1.  softpipe never calls

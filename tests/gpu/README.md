@@ -165,6 +165,22 @@ virglrenderer, the gate prints one `VIRGL-SKIP reason=...` line and exits 0.
 It does not fake a pass; `make test-egl` remains the independent softpipe
 gate.
 
+The same gate also stages Ubuntu's unmodified `mesa-utils-bin`
+`eglinfo` (`stage_mesa_utils.py`, with package/deb/binary SHA-256 provenance)
+and runs it through EGL surfaceless.  On the 2026-12-02 TCG host it reports
+EGL 1.5, desktop GL 4.3, GLES 3.2 and `virgl (LLVMPIPE ...)`; the gate rejects
+a guest softpipe/llvmpipe renderer.  A diagnostic `es2_info` EGL/X11 run also
+reported `GL_RENDERER: virgl`, but is not part of the default gate.
+
+Xwayland GLX is now green in `make test-gl-clients`: the GNOME image
+stages Mesa's glvnd vendor `libGLX_mesa.so.0` (previously missing, which made
+`glxinfo` report no RGB GLX visual/fbconfig even though Xwayland initialized
+its glamor GLX provider). `gpu-exec` selects `__GLX_VENDOR_LIBRARY_NAME=mesa`;
+the gate runs unmodified `glxinfo -B` (direct DRI3, renderer=virgl, the vendor
+load proven via `LD_DEBUG=libs`), `glxgears -info` with QMP pixels, and GTK3
+and GTK4 GtkGLArea with QMP green frames.  No non-virgl renderer is accepted.
+
+
 Non-claims: the test machine's host renderer is software virglrenderer +
 Mesa llvmpipe, there is no physical GPU, no compute/Venus and no dmabuf
 presentation path.

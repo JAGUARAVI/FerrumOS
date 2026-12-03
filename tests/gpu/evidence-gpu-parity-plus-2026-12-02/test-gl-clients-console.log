@@ -1,0 +1,117 @@
+  GPU mode: gl (qemu=qemu-system-x86_64 device=True egl-headless=True render_node=/dev/dri/renderD128 virgl_init=True)
+  booted
+  PASS native session D-Bus broker
+  PASS native wl_shm compositor
+  PASS Xwayland connected
+  PASS X11 WM connected
+  --- /usr/bin/timeout ---
+linux /disk/bin/gnome-launch --display :9 /usr/bin/timeout 300 /disk/bin/gpu-exec -- /disk/bin/glxinfo -B
+linux: build_stack enter argc=9 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffccb49ca0
+linux: pid 10 started (/disk/bin/gnome-launch)
+GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=10 uid=0
+linux: build_stack enter argc=6 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7fffdffa75e0
+linux: build_stack enter argc=4 envc=37 argv0_len=18
+linux: build_stack exit sp=0x7fffd3654600
+GPU-EXEC program=/disk/bin/glxinfo uid=0
+linux: build_stack enter argc=2 envc=40 argv0_len=17
+linux: build_stack exit sp=0x7ffff355e5b0
+name of display: :9
+display: :9  screen: 0
+direct rendering: Yes
+Extended renderer info (GLX_MESA_query_renderer):
+    Vendor: Mesa (0x1af4)
+    Device: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits)) (0x1010)
+    Version: 25.2.8
+    Accelerated: yes
+    Video memory: -1762891520MB
+    Unified memory: yes
+    Preferred profile: core (0x1)
+    Max core profile version: 4.3
+    Max compat profile version: 4.3
+    Max GLES1 profile version: 1.1
+    Max GLES[23] profile version: 3.2
+Memory info (GL_ATI_meminfo):
+    VBO free memory - total: 31 MB, largest block: 31 MB
+    VBO free aux. memory - total: 10296 MB, largest block: 10296 MB
+    Texture free memory - total: 31 MB, largest block: 31 MB
+    Texture free aux. memory - total: 10292 MB, largest block: 10292 MB
+    Renderbuffer free memory - total: 31 MB, largest block: 31 MB
+    Renderbuffer free aux. memory - total: 10283 MB, largest block: 10283 MB
+Memory info (GL_NVX_gpu_memory_info):
+    Dedicated video memory: 0 MB
+    Total available memory: 4294746989 MB
+    Currently available dedicated video memory: 31 MB
+OpenGL vendor string: Mesa
+OpenGL renderer string: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+OpenGL core profile version string: 4.3 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL core profile shading language version string: 4.30
+OpenGL core profile context flags: (none)
+OpenGL core profile profile mask: core profile
+
+OpenGL version string: 4.3 (Compatibility Profile) Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL shading language version string: 4.30
+OpenGL context flags: (none)
+OpenGL profile mask: compatibility profile
+
+OpenGL ES profile version string: OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5
+OpenGL ES profile shading language version string: OpenGL ES GLSL ES 3.20
+
+linux: pid 10 exited (0)
+ferrum:/# 
+  note: glxinfo did not echo the DRI3 banner
+  --- /usr/bin/timeout ---
+linux /disk/bin/gnome-launch --display :9 /usr/bin/timeout 180 /bin/bash -c "LD_DEBUG=libs /disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; echo LDRC=$?; grep -E 'calling init: .*libGLX|libgallium|libLLVM' /tmp/glxld | head -20; echo GLXDIAG-MESA-LOADS=$(grep -c 'calling init: .*libGLX_mesa' /tmp/glxld)"
+linux: build_stack enter argc=8 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffd6af3bd0
+linux: pid 10 started (/disk/bin/gnome-launch)
+GNOME-LAUNCH-ROOT backgrounds=present
+GNOME-LAUNCH-SETTINGS keyfile=/tmp/config/glib-2.0/settings/keyfile bytes=130
+GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl render_node=/dev/dri/renderD128 driver=/disk/lib/dri/virtio_gpu_dri.so
+GNOME-LAUNCH exec=/usr/bin/timeout pid=10 uid=0
+linux: build_stack enter argc=5 envc=37 argv0_len=16
+linux: build_stack exit sp=0x7ffff5770510
+linux: build_stack enter argc=3 envc=37 argv0_len=9
+linux: build_stack exit sp=0x7fffee423540
+linux: build_stack enter argc=3 envc=41 argv0_len=18
+linux: build_stack exit sp=0x7fffe97c95c0
+linux: build_stack enter argc=1 envc=44 argv0_len=18
+linux: build_stack exit sp=0x7fffc931c570
+sched: zombie sweep reclaimed 1 slot(s) (used=13 max=320 swept=1 alloc-fail=0)
+X11-WM-MAP window=0x400003
+WAYLAND-XWAYLAND-SURFACE client=0 id=18 surface=16 x=64 y=80
+WAYLAND-XWAYLAND-SERIAL client=0 id=18 surface=16 serial=000000000000000000000001
+WAYLAND-UNMAP client=0 surface=16 was_mapped=false
+X11-WM-FOCUS window=0x400003
+X11-WM-FOCUS window=0x400003
+linux: mmap returned 0 (BUG) pid=4 comm=Xwayland len=0x7ffffcb4f6c0 flags=0x0 -> ENOMEM
+WAYLAND-WL-DRM-BUFFER client=0 id=19 kind=prime 320x240 stride=1280 format=0x34325258
+WAYLAND-ATTACH client=0 surface=16 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=16 callback=20
+WAYLAND-DRAW items=1 first=320x240 fmt=1 at=64,80 src0=0xff1a33e6 srcmid=0xff1a33e6
+WAYLAND-BUF client=0 id=12 16x16 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 320x240 fmt=1 p0=0xff1a33e6 mid=0xff1a33e6
+WAYLAND-FRAME n=2
+WAYLAND-SURFACE-ENTER client=0 surface=16 output=6
+WAYLAND-INPUT keyboard-focus client=0 surface=16
+WAYLAND-COMMIT client=0 surface=16 buffer=19 320x240 attach=0,0 pos=64,80 z=1 serial=8
+WAYLAND-MAP client=0 surface=16 x=64 y=80 w=320 h=240 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=8
+WAYLAND-RELEASE client=0 buffer=19 serial=8
+WAYLAND-XWAYLAND-DESTROY client=0 id=18 surface=16
+WAYLAND-SURFACE-DESTROY client=0 surface=16
+linux: pid 10 exited (124)
+ferrum:/# 
+  PASS real glxinfo: direct DRI3 renderer=virgl; libGLX_mesa loaded
+  wrote /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/gnome-glxgears.png
+  PASS real glxgears QMP: renderer=virgl, 9072/30000 lit pixels
+  wrote /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/gnome-gtk3-gl.png
+  PASS real GTK3 GtkGLArea: renderer=virgl, 21570/21600 green QMP pixels
+  wrote /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/gnome-gtk4-gl.png
+  PASS real GTK4 GtkGLArea: renderer=virgl, 21570/21600 green QMP pixels
+GNOME: PASS (glx; /home/ubuntu/ferrum-worktrees/gpu-parity-plus/build/gnome-test.log)
+rc=0

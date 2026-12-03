@@ -172,7 +172,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm test-dmabuf \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-firefox-window-net test-firefox-log-evidence test-vulkan test-vulkan-compute test-egl test-virgl test-egl-gbm test-dmabuf test-gl-clients \
         test-de-hyprland hyprland-stage \
         test-pmm test-pmm-ab test-mmap-arena test-launcher-cycles test-linux-fault-signal test-uffd test-console-drm test-uptime test-linux-xproc-scm \
         test-waitq test-procsys test-perf bench-ipc-waitq test-facilities test-pkeys test-landlock test-secretmem test-lsm test-abi-matrix
@@ -1266,6 +1266,13 @@ test-dbus-services: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
 	@echo "== desktop D-Bus services (BIOS, q35, TCG)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_services_test.py
 
+# GNOME/Hyprland system-service closure: NetworkManager, UPower, Accounts,
+# PolicyKit1, ColorManager and the session Settings/NetworkMonitor portal.
+test-dbus-desktop: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
+                    $(USER_STAMP) $(HOSTFS_BIN)
+	@echo "== desktop D-Bus system services (BIOS + UEFI, q35, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_desktop_services_test.py
+
 $(DBUS_STAMP): $(DBUS_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/dbus/build.sh
@@ -1973,6 +1980,14 @@ test-egl-gbm: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa virgl EGL/GBM window -> ADDFB2 direct scanout (BIOS, TCG, virtio-gpu-gl)"
 	@set -eu; python3 tests/gpu/virgl_test.py --egl-gbm
 
+# Real Xwayland GLX gate: unmodified glxinfo (direct DRI3, renderer=virgl,
+# glvnd libGLX_mesa loaded), glxgears QMP pixels, and GTK3/GTK4 GtkGLArea
+# QMP green frames.  No software fallback is accepted when GPU is required.
+test-gl-clients: $(BIOS_IMG) $(HOSTFS_BIN) ffs2-tools $(DM_STAMP)
+	@echo "== real Xwayland GLX: glxinfo/glxgears + GTK3/4 GtkGLArea (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/gnome_stage.py
+	@set -eu; FERRUM_GPU=require python3 tests/desktop/gnome_test.py --mode glx --gpu require
+
 # Compositor-level zero-copy dma-buf scanout: a real GBM/EGL virgl client
 # commits two exported buffers through zwp_linux_dmabuf_v1 v3; the native
 # compositor imports them via PRIME_FD_TO_HANDLE, binds them with ADDFB2 and
@@ -2247,6 +2262,7 @@ help:
 	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
 	@echo "  make test-egl-gbm  Mesa virgl EGL/GBM -> ADDFB2 direct scanout + QEMU trace"
 	@echo "  make test-dmabuf   GBM/EGL -> linux-dmabuf -> compositor PRIME import -> scanout"
+	@echo "  make test-gl-clients  real Xwayland GLX glxinfo/glxgears + GTK3/4 GL (QMP)"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
 	@echo "  make test-audio-session  DM -> PAM/logind uid 1000, libpulse+libasound, WAV"
@@ -2254,6 +2270,7 @@ help:
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-dbus-services  session/system buses, policy, GDBus, desktop services (BIOS)"
+	@echo "  make test-dbus-desktop   NetworkManager/UPower/Accounts/PolicyKit/portal (BIOS+UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-waitq    pinned wait queues: PTY/AF_UNIX wake/cancel (BIOS+UEFI)"

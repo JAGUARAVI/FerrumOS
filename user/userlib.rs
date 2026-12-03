@@ -1384,6 +1384,12 @@ pub struct SpawnReq {
     pub flags: u32,
 }
 
+/// `spawn_ex_flags` flag: install only the requested stdio descriptors plus
+/// the caller's 0/1/2 for unrequested slots, rather than inheriting every
+/// descriptor.  A pipe child that keeps the inherited write end never sees
+/// EOF; pipe-based helpers must use this flag.
+pub const SPAWN_F_EXPLICIT_STDIO: u32 = 1;
+
 /// Spawn with up to [`EXEC_MAX_STRINGS`] argv/envp strings and explicit child
 /// stdio.  The old wrapper silently truncated at 32 strings even though the
 /// kernel has always accepted 64; a wrapper must not truncate a list the
@@ -1395,6 +1401,19 @@ pub fn spawn_ex(
     stdin_fd: isize,
     stdout_fd: isize,
     stderr_fd: isize,
+) -> isize {
+    spawn_ex_flags(path, argv, envp, stdin_fd, stdout_fd, stderr_fd, 0)
+}
+
+/// As [`spawn_ex`], with explicit spawn flags (see [`SPAWN_F_EXPLICIT_STDIO`]).
+pub fn spawn_ex_flags(
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    stdin_fd: isize,
+    stdout_fd: isize,
+    stderr_fd: isize,
+    flags: u32,
 ) -> isize {
     let mut args = [SpawnString { ptr: 0, len: 0 }; EXEC_MAX_STRINGS];
     let mut envs = [SpawnString { ptr: 0, len: 0 }; EXEC_MAX_STRINGS];
@@ -1418,7 +1437,7 @@ pub fn spawn_ex(
         stdin_fd: stdin_fd as i32,
         stdout_fd: stdout_fd as i32,
         stderr_fd: stderr_fd as i32,
-        flags: 0,
+        flags,
     };
     unsafe { syscall1(SYS_SPAWN_EX, &mut req as *mut SpawnReq as usize) }
 }
