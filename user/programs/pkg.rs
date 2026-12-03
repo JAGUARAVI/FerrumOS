@@ -15,6 +15,10 @@ include!("../userlib.rs");
 mod repo;
 use repo::*;
 
+#[path = "pkg_impl/bulk.rs"]
+mod bulk;
+use bulk::{verify_stream, ChunkReader, Crc32c, FileRec, Index, InsertError, VerifyError};
+
 // ---------------------------------------------------------------------------
 // bounds (mirrored by docs/USERLAND.md and tests/pkg/fpkg.py)
 // ---------------------------------------------------------------------------
@@ -85,7 +89,6 @@ const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
 const PKG_MAGIC2: &[u8; 8] = b"FERRPKG2";
 const PKG_TRAILER: &[u8; 4] = b"ENDP";
 const MANIFEST_MAGIC: &[u8] = b"FPMANIFEST 1";
-const CRC32C_POLY: u32 = 0x82F6_3B78;
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 1;
@@ -715,82 +718,6 @@ impl Pkg {
 
     fn dir_path(&self, i: usize) -> &[u8] {
         &self.dirs[i].path[..self.dirs[i].path_len]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CRC-32C (Castagnoli), slicing-by-8 and streaming
-// ---------------------------------------------------------------------------
-
-/// Eight 256-entry reflected tables for slicing-by-8.  The kernel and host
-/// tools use the same polynomial; the tables are generated at compile time so
-/// the userland stays dependency-free.  A whole-tree audit hashes ~1 GiB and
-/// the old bit-at-a-time loop dominated that path under TCG.
-const fn crc32c_tables() -> [[u32; 256]; 8] {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                (c >> 1) ^ CRC32C_POLY
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut s = 1usize;
-    while s < 8 {
-        let mut i = 0usize;
-        while i < 256 {
-            let prev = t[s - 1][i];
-            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
-            i += 1;
-        }
-        s += 1;
-    }
-    t
-}
-
-static CRC32C_TABLES: [[u32; 256]; 8] = crc32c_tables();
-
-struct Crc32c {
-    state: u32,
-}
-
-impl Crc32c {
-    fn new() -> Self {
-        Crc32c { state: 0xffff_ffff }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let t = &CRC32C_TABLES;
-        let mut c = self.state;
-        let mut chunks = data.chunks_exact(8);
-        for b in &mut chunks {
-            let one = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ c;
-            let two = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-            c = t[7][(one & 0xff) as usize]
-                ^ t[6][((one >> 8) & 0xff) as usize]
-                ^ t[5][((one >> 16) & 0xff) as usize]
-                ^ t[4][((one >> 24) & 0xff) as usize]
-                ^ t[3][(two & 0xff) as usize]
-                ^ t[2][((two >> 8) & 0xff) as usize]
-                ^ t[1][((two >> 16) & 0xff) as usize]
-                ^ t[0][((two >> 24) & 0xff) as usize];
-        }
-        for &b in chunks.remainder() {
-            c = t[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-        }
-        self.state = c;
-    }
-
-    fn finish(&self) -> u32 {
-        !self.state
     }
 }
 
@@ -3330,37 +3257,13 @@ fn remove_package(
 const CHECK_CHUNK: usize = 1024 * 1024;
 /// Initial capacity of the flat file index.  It grows by doubling, so a
 /// typical 26-package tree allocates ~2 MiB instead of reserving the
-/// theoretical 512-entry-per-package maximum.
+/// theoretical per-package maximum.
 const CHECK_INDEX_INIT: usize = 1024;
 
-/// One installed file in the flat check index.  Paths are inline (the format
-/// limit is 200 bytes) and the package id is retained only for the duplicate
-/// ownership diagnostic.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CheckRec {
-    path: [u8; MAX_PATH],
-    path_len: u16,
-    pkg: u16,
-    size: u64,
-    crc: u32,
-    _pad: u32,
-}
-
-const CHECK_REC_EMPTY: CheckRec = CheckRec {
-    path: [0; MAX_PATH],
-    path_len: 0,
-    pkg: 0,
-    size: 0,
-    crc: 0,
-    _pad: 0,
-};
-
-impl CheckRec {
-    fn path_bytes(&self) -> &[u8] {
-        &self.path[..self.path_len as usize]
-    }
-}
+/// One installed file in the flat check index.  The record shape and path
+/// limit come from the shared `pkg_impl/bulk.rs` primitive; the package id is
+/// retained for the duplicate-ownership diagnostic.
+type CheckRec = FileRec;
 
 /// Flat manifest index allocated in the native mmap arena.  Keeping it off
 /// the 2 MiB user stack lets `pkg check` hold every installed file record at
@@ -3423,7 +3326,7 @@ impl CheckIndex {
             return false;
         }
         let r = unsafe { &mut *self.ptr.add(self.count) };
-        *r = CHECK_REC_EMPTY;
+        *r = bulk::FILE_EMPTY;
         r.path[..path.len()].copy_from_slice(path);
         r.path_len = path.len() as u16;
         r.pkg = pkg as u16;
@@ -3433,9 +3336,12 @@ impl CheckIndex {
         true
     }
 
-    /// Find the first duplicate path with a collision-verified open-addressed
-    /// table.  `None` means every path is owned at most once.
+    /// Find the first duplicate path with the shared collision-verified
+    /// open-addressed index.  `None` means every path is owned at most once.
     fn duplicate(&self) -> Result<Option<(usize, usize)>, ()> {
+        if self.count == 0 {
+            return Ok(None);
+        }
         let slots = match self
             .count
             .saturating_mul(2)
@@ -3452,27 +3358,26 @@ impl CheckIndex {
         if p < 0 {
             return Err(());
         }
-        let table = unsafe { core::slice::from_raw_parts_mut(p as *mut u32, slots) };
-        let mask = slots - 1;
+        let hash = unsafe { core::slice::from_raw_parts_mut(p as *mut u32, slots) };
+        let entries = unsafe { core::slice::from_raw_parts_mut(self.ptr, self.count) };
+        let mut index = Index::new(entries, hash);
         let mut found = None;
+        let mut path = [0u8; MAX_PATH];
         for i in 0..self.count {
-            let path = self.rec(i).path_bytes();
-            let mut slot = (path_hash(path) as usize) & mask;
-            loop {
-                let v = table[slot];
-                if v == 0 {
-                    table[slot] = (i + 1) as u32;
-                    break;
-                }
-                let j = (v - 1) as usize;
-                if self.rec(j).path_bytes() == path {
+            let rec = unsafe { &*self.ptr.add(i) };
+            let n = rec.path_len as usize;
+            path[..n].copy_from_slice(&rec.path[..n]);
+            let (size, crc, pkg) = (rec.size, rec.crc, rec.pkg);
+            match index.insert(&path[..n], size, crc, pkg) {
+                Ok(_) => {}
+                Err(InsertError::Duplicate(j)) => {
                     found = Some((j, i));
                     break;
                 }
-                slot = (slot + 1) & mask;
-            }
-            if found.is_some() {
-                break;
+                Err(_) => {
+                    unsafe { munmap(p as usize, bytes) };
+                    return Err(());
+                }
             }
         }
         unsafe {
@@ -3482,15 +3387,6 @@ impl CheckIndex {
     }
 }
 
-fn path_hash(path: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in path {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VerifyFailure {
     Read,
@@ -3498,9 +3394,35 @@ enum VerifyFailure {
     Crc,
 }
 
-/// Stream one file through CRC-32C.  The descriptor is expected to carry
-/// `O_DIRECT` and `O_NO_SYMLINKS`; `fstat` bounds the read and a one-byte EOF
-/// probe rejects a file that grew after the manifest was written.
+/// One `O_DIRECT` descriptor as a chunk source.  Counting reads keeps the
+/// whole-tree summary useful without leaking the syscall into the shared
+/// verifier.
+struct FdReader {
+    fd: usize,
+    reads: usize,
+}
+
+impl ChunkReader for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        loop {
+            let r = read(self.fd, buf);
+            if r == EINTR {
+                continue;
+            }
+            if r < 0 {
+                return Err(());
+            }
+            self.reads += 1;
+            return Ok(r as usize);
+        }
+    }
+}
+
+/// Stream one file through the shared exact-size/CRC-32C verifier.  The
+/// descriptor is expected to carry `O_DIRECT` and `O_NO_SYMLINKS`; `fstat`
+/// bounds the read before the stream is consumed, and the stream verifier
+/// reads to EOF so a file that grew after the manifest was written fails the
+/// exact-size check.
 fn verify_file(
     fd: usize,
     expected_size: u64,
@@ -3518,44 +3440,13 @@ fn verify_file(
     if st.size != expected_size {
         return Err(VerifyFailure::Size);
     }
-    let mut crc_state = Crc32c::new();
-    let mut actual = 0u64;
-    let mut reads = 0usize;
-    while actual < expected_size {
-        let want = core::cmp::min(buf.len() as u64, expected_size - actual) as usize;
-        reads += 1;
-        let r = read(fd, &mut buf[..want]);
-        if r == EINTR {
-            continue;
-        }
-        if r < 0 {
-            return Err(VerifyFailure::Read);
-        }
-        if r == 0 {
-            return Err(VerifyFailure::Size);
-        }
-        let n = r as usize;
-        crc_state.update(&buf[..n]);
-        actual += n as u64;
-        if actual > expected_size {
-            return Err(VerifyFailure::Size);
-        }
+    let mut reader = FdReader { fd, reads: 0 };
+    match verify_stream(&mut reader, expected_size, expected_crc, buf) {
+        Ok(n) => Ok((n, reader.reads)),
+        Err(VerifyError::Read) => Err(VerifyFailure::Read),
+        Err(VerifyError::Size) => Err(VerifyFailure::Size),
+        Err(VerifyError::Crc) => Err(VerifyFailure::Crc),
     }
-    // A concurrent append or a replaced file must not slip past an exact-size
-    // manifest.  The probe is one syscall per file and reads at most 1 byte.
-    let mut probe = [0u8; 1];
-    reads += 1;
-    let r = read(fd, &mut probe);
-    if r > 0 {
-        return Err(VerifyFailure::Size);
-    }
-    if r < 0 && r != EINTR {
-        return Err(VerifyFailure::Read);
-    }
-    if crc_state.finish() != expected_crc {
-        return Err(VerifyFailure::Crc);
-    }
-    Ok((actual, reads))
 }
 
 /// Audit the whole package database against the filesystem.  This is the
@@ -3578,7 +3469,7 @@ fn check_package(root: &Path) -> i32 {
         }
     };
     if names.truncated {
-        eprintln!("pkg: check FAIL: package database is truncated at 32 entries");
+        eprintln!("pkg: check FAIL: package database is truncated");
         return EXIT_DB;
     }
 
@@ -3617,7 +3508,7 @@ fn check_package(root: &Path) -> i32 {
         for d in 0..pkg.dir_count {
             let mut full = Path::new();
             if !join_path(root, pkg.dir_path(d), &mut full) {
-                eprintln!("pkg: check FAIL: manifest path too long");
+                eprintln!("pkg: check FAIL {}: path too long", as_str(pkg.dir_path(d)));
                 return EXIT_DB;
             }
             if !path_is_dir(full.as_bytes()) {
@@ -3637,7 +3528,7 @@ fn check_package(root: &Path) -> i32 {
             let rb = index.rec(b);
             eprintln!(
                 "pkg: check FAIL: {} is owned by both {} and {}",
-                as_str(ra.path_bytes()),
+                as_str(ra.path()),
                 as_str(names.name(ra.pkg as usize)),
                 as_str(names.name(rb.pkg as usize))
             );
@@ -3664,7 +3555,7 @@ fn check_package(root: &Path) -> i32 {
     for i in 0..index.count {
         let rec = index.rec(i);
         let mut full = Path::new();
-        if !join_path(root, rec.path_bytes(), &mut full) {
+        if !join_path(root, rec.path(), &mut full) {
             eprintln!("pkg: check FAIL: manifest path too long");
             return EXIT_DB;
         }
@@ -3673,12 +3564,12 @@ fn check_package(root: &Path) -> i32 {
             if fd == ELOOP {
                 eprintln!(
                     "pkg: check FAIL {}: symbolic link in path",
-                    as_str(rec.path_bytes())
+                    as_str(rec.path())
                 );
             } else {
                 eprintln!(
                     "pkg: check FAIL {}: {}",
-                    as_str(rec.path_bytes()),
+                    as_str(rec.path()),
                     err_text(fd)
                 );
             }
@@ -3695,7 +3586,7 @@ fn check_package(root: &Path) -> i32 {
             Err(VerifyFailure::Size) => {
                 eprintln!(
                     "pkg: check FAIL {}: size mismatch (expected {})",
-                    as_str(rec.path_bytes()),
+                    as_str(rec.path()),
                     Dec(rec.size as i64)
                 );
                 return EXIT_DB;
@@ -3703,7 +3594,7 @@ fn check_package(root: &Path) -> i32 {
             Err(VerifyFailure::Crc) => {
                 eprintln!(
                     "pkg: check FAIL {}: crc32c mismatch (expected {})",
-                    as_str(rec.path_bytes()),
+                    as_str(rec.path()),
                     Hex(rec.crc as u64)
                 );
                 return EXIT_DB;
@@ -3711,7 +3602,7 @@ fn check_package(root: &Path) -> i32 {
             Err(VerifyFailure::Read) => {
                 eprintln!(
                     "pkg: check FAIL {}: read failed",
-                    as_str(rec.path_bytes())
+                    as_str(rec.path())
                 );
                 return EXIT_DB;
             }
@@ -3726,28 +3617,19 @@ fn check_package(root: &Path) -> i32 {
         let mut entries = [Dirent::zeroed(); MANIFEST_ENTRIES];
         let r = readdir(db.as_bytes(), &mut entries);
         if r as usize >= MANIFEST_ENTRIES {
-            eprintln!(
-                "pkg: check FAIL: package database larger than the readdir window"
-            );
+            eprintln!("pkg: check FAIL: package database larger than the readdir window");
             return EXIT_DB;
         }
         if r > 0 {
             for i in 0..r as usize {
                 let n = entries[i].name_bytes();
-                if n.starts_with(b".txn-")
-                    || n.starts_with(b".stage-")
-                    || n.starts_with(b".tmp-")
-                {
-                    eprintln!(
-                        "pkg: check FAIL: stale transaction entry {}",
-                        as_str(n)
-                    );
+                if n.starts_with(b".txn-") || n.starts_with(b".stage-") || n.starts_with(b".tmp-") {
+                    eprintln!("pkg: check FAIL: stale transaction entry {}", as_str(n));
                     return EXIT_DB;
                 }
             }
         }
     }
-
     if let Err(e) = db_check_manifests(root) {
         eprintln!("pkg: check FAIL: {}", e);
         return EXIT_DB;

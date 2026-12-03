@@ -523,8 +523,9 @@ loads 188 MiB of `libclang-cpp`+`libLLVM`, and 1536 MiB can fail under TCG.
 ### Packaging
 
 `tools/toolchain/make_pkg.py` builds the v1 `.fpkg` set as a self-contained
-local repository.  The v1 wire cap is **128 entries** per package; the byte
-caps are 192 MiB per entry and 2 GiB per payload.  File count, not bytes, is
+local repository.  The v1 wire cap is **512 entries** per package; the byte
+caps are 256 MiB per entry, 2 GiB per payload, 2 GiB + 64 MiB for the
+package file and 192 KiB for the manifest.  File count, not bytes, is
 what the compiler trees exceed, so the builder splits by file count:
 
 | Package group | Content |
@@ -595,6 +596,12 @@ concurrent host lanes make the timings wall-clock observations only.  The
 package set covers the C/C++ compiler path; Rust, Python and Node remain
 base-image content and are exercised by the staged-volume gate, not by
 `test-toolchain-pkg`.
+
+`pkg check` now audits the installed tree with a flat manifest index and
+1 MiB `O_DIRECT` reads; `O_NO_SYMLINKS` rejects symlink components in one
+atomic VFS walk.  On a 2048 MiB TCG guest the 26-package tree (5,295 files,
+1,003,025,388 bytes) completed with exit 0 in 815 s guest time; see
+`tests/toolchain/evidence-2026-12-02-bulk-check/`.
 
 ### The block-AIO poll window
 

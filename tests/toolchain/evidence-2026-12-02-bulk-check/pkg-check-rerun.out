@@ -1,0 +1,20 @@
+boot: True
+mount
+MOUNT            SOURCE               TYPE       MODE REFS   FREE/TOTAL
+/                -                    memfs      rw   0      -
+/dev             devtmpfs             devtmpfs   rw   0      -
+/disk            vd0:1                ferrumfs2  rw   0      1586M/2560M
+/esp             ahci0:1              fat32      ro   0      52M/62M
+4 mount(s), 2 block device(s), 2 volume(s)
+ferrum:/# 
+before-check: {'rchar': 22806037, 'wchar': 52967, 'syscr': 9291, 'syscw': 10082, 'VmPeak': '2882140 kB', 'VmHWM': '154200 kB', 'VmRSS': '154200 kB'}
+run /bin/pkg check
+run: pid 2 started
+pkg: check OK packages=26 files=5295 bytes=1003025388 ms=332363
+run: pid 2 exited (0)
+ferrum:/# 
+check_elapsed_s=330.3 qemu_poll=None
+PASS
+qemu_at_finally=None
+at-end: {'rchar': 2368480213, 'wchar': 5595865, 'syscr': 1039883, 'syscw': 703065, 'VmPeak': '2882140 kB', 'VmHWM': '187572 kB', 'VmRSS': '187572 kB'}
+total_s=352.3
