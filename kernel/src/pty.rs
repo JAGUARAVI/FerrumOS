@@ -1052,6 +1052,12 @@ pub unsafe fn read(
     va: u64,
     nonblock: bool,
 ) -> i64 {
+    // POSIX: a zero-byte read returns 0 without blocking.  Master reads in
+    // packet mode write a status byte, so an empty buffer must be rejected
+    // here rather than indexing `out` later.
+    if out.is_empty() {
+        return 0;
+    }
     let deadline = crate::pit::ticks() + 60_000;
     let slot = crate::sched::current_pid();
     let use_wq = waitq_enabled();
