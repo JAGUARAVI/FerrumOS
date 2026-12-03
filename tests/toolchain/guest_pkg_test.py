@@ -591,15 +591,33 @@ def host_checks(work: str) -> list[str]:
         return p.stdout
 
     for name in dynamic:
-        out = readelf(files[name], "-h", "-l")
-        # GCC may emit a dynamic ET_EXEC or a PIE ET_DYN depending on the
-        # driver's configured default; both are Linux-ABI executables as long
-        # as a PT_INTERP names the FerrumOS glibc loader.
-        if not re.search(r"Type:\s+(DYN|EXEC)", out):
+        hdr = readelf(files[name], "-h")
+        prog = readelf(files[name], "-l")
+        dyn = readelf(files[name], "-d")
+        if not re.search(r"Class:\s+ELF64", hdr) or \
+                not re.search(r"Machine:\s+Advanced Micro Devices X86-64",
+                              hdr):
+            raise Fail(f"guest {name} is not an ELF64 x86-64 executable")
+        kind = re.search(r"Type:\s+(DYN|EXEC)", hdr)
+        if not kind:
             raise Fail(f"guest {name} is not a Linux-ABI executable")
-        if "/lib64/ld-linux-x86-64.so.2" not in out:
+        # GCC's configured default here is non-PIE, so its output is a dynamic
+        # ET_EXEC; Clang and rustc emit PIE ET_DYN.  Both are Linux-ABI
+        # executables when a PT_INTERP names the FerrumOS glibc loader; a
+        # native image has neither an interpreter nor libc.so.6.
+        if ("[Requesting program interpreter: "
+                "/lib64/ld-linux-x86-64.so.2]") not in prog:
             raise Fail(f"guest {name} has no FerrumOS glibc interpreter path")
-        checks.append(f"{name}: dynamic ELF with the FerrumOS loader path")
+        if not re.search(r"\(NEEDED\).*Shared library: \[libc\.so\.6\]", dyn):
+            raise Fail(f"guest {name} does not need libc.so.6")
+        if kind.group(1) == "EXEC":
+            entry = int(re.search(
+                r"Entry point address:\s+(0x[0-9a-fA-F]+)", hdr).group(1), 16)
+            if not 0x400000 <= entry < 0x1000000:
+                raise Fail(f"guest {name} ET_EXEC entry {entry:#x} is outside "
+                           "the 4..16 MiB Linux window")
+        checks.append(f"{name}: {kind.group(1)} Linux-ABI ELF with the "
+                      "FerrumOS loader path")
 
     comments = readelf(files["c11-gcc"], "-p", ".comment")
     if "GCC:" not in comments or "13.3.0" not in comments:
@@ -618,17 +636,31 @@ def host_checks(work: str) -> list[str]:
     checks.append("C++17 links libstdc++ and the embedder links libpython")
 
     for name in ("pyext.so", "nodeaddon.node"):
-        if not re.search(r"Type:\s+DYN", readelf(files[name], "-h")):
+        hdr = readelf(files[name], "-h")
+        prog = readelf(files[name], "-l")
+        dyn = readelf(files[name], "-d")
+        if not re.search(r"Type:\s+DYN", hdr):
             raise Fail(f"{name} is not a shared object")
+        if "Requesting program interpreter" in prog:
+            raise Fail(f"{name} has a PT_INTERP and is not a plain DSO")
+        if not re.search(r"\(NEEDED\).*Shared library: \[libc\.so\.6\]", dyn):
+            raise Fail(f"{name} does not need libc.so.6")
     checks.append("Python C extension and Node N-API addon are real DSOs")
 
     for name in ("native-hello", "native_from_py", "native_from_node"):
-        out = readelf(files[name], "-h", "-l", "-d")
-        if not re.search(r"Type:\s+EXEC", out):
+        hdr = readelf(files[name], "-h")
+        prog = readelf(files[name], "-l")
+        dyn = readelf(files[name], "-d")
+        if not re.search(r"Class:\s+ELF64", hdr) or \
+                not re.search(r"Machine:\s+Advanced Micro Devices X86-64",
+                              hdr):
+            raise Fail(f"native {name} is not an ELF64 x86-64 image")
+        if not re.search(r"Type:\s+EXEC", hdr):
             raise Fail(f"native {name} is not a static ET_EXEC")
-        if not re.search(r"Entry point address:\s+0x10000400000", out):
+        if not re.search(r"Entry point address:\s+0x10000400000", hdr):
             raise Fail(f"native {name} entry is not 0x10000400000")
-        if "INTERP" in out or "DYNAMIC" in out:
+        if "INTERP" in prog or "DYNAMIC" in prog or \
+                re.search(r"Dynamic section", dyn):
             raise Fail(f"native {name} has a dynamic loader surface")
     checks.append("native C images are static ET_EXEC at 0x10000400000")
 
