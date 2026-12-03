@@ -1999,6 +1999,17 @@ test-egl-gbm: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa virgl EGL/GBM window -> ADDFB2 direct scanout (BIOS, TCG, virtio-gpu-gl)"
 	@set -eu; python3 tests/gpu/virgl_test.py --egl-gbm
 
+# EGLImage + dma-buf interop: EGL_MESA_image_dma_buf_export of a render
+# target, EGL_EXT_image_dma_buf_import of the exported fd (with the real
+# modifier/stride/offset), glEGLImageTargetTexture2DOES sampling, a CPU map
+# of the same dma-buf (compositor freshness), two contexts switched across
+# two surfaces, and eglSwapBuffersWithDamageKHR + swap interval on the GBM
+# window.  The gate prints the guest renderer and only calls itself a virgl
+# pass when the renderer string is virgl.
+test-egl-image: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
+	@echo "== Mesa EGLImage <-> dma-buf export/import + multi-context (BIOS, TCG, virtio-gpu-gl)"
+	@set -eu; python3 tests/gpu/virgl_test.py --egl-image
+
 # Real Xwayland GLX gate: unmodified glxinfo (direct DRI3, renderer=virgl,
 # glvnd libGLX_mesa loaded), glxgears QMP pixels, and GTK3/GTK4 GtkGLArea
 # QMP green frames.  No software fallback is accepted when GPU is required.

@@ -51,6 +51,8 @@ STAGE_MESA_UTILS = os.path.join(ROOT, "tests", "gpu", "stage_mesa_utils.py")
 MESA_UTILS = os.path.join(BUILD, "mesa-utils")
 EGL_GBM_SRC = os.path.join(ROOT, "tests", "gpu", "egl_gbm_kms.c")
 EGL_GBM = os.path.join(BUILD, "diskbin", "egl_gbm")
+EGL_IMAGE_SRC = os.path.join(ROOT, "tests", "gpu", "egl_image_probe.c")
+EGL_IMAGE = os.path.join(BUILD, "diskbin", "egl_image_probe")
 EGL_GBM_PPM = os.path.join(BUILD, "egl-gbm-qmp.ppm")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
@@ -160,6 +162,7 @@ def ldd_closure(paths: list[str]) -> list[tuple[str, str]]:
 def build_probe() -> None:
     need(PROBE_SRC, "virgl_probe.c")
     need(EGL_GBM_SRC, "egl_gbm_kms.c")
+    need(EGL_IMAGE_SRC, "egl_image_probe.c")
     need(GPU_EXEC_SRC, "gpu_exec.c")
     os.makedirs(os.path.dirname(PROBE), exist_ok=True)
     libdirs = [os.path.join(MESA, d) for d in ("src/egl", "src/gles", "src/gbm",
@@ -170,7 +173,8 @@ def build_probe() -> None:
     r = run(["gcc", "-O2", "-Wall", "-Wextra", "-o", GPU_EXEC, GPU_EXEC_SRC])
     if r.returncode != 0:
         fail("gpu_exec build failed:\n" + r.stderr[-5000:])
-    for src, out in ((PROBE_SRC, PROBE), (EGL_GBM_SRC, EGL_GBM)):
+    for src, out in ((PROBE_SRC, PROBE), (EGL_GBM_SRC, EGL_GBM),
+                     (EGL_IMAGE_SRC, EGL_IMAGE)):
         cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-o", out, src,
                "-I/usr/include/libdrm"] + ld + [
             "-lEGL", "-lGLESv2", "-lgbm", "-ldrm", "-lm", "-lpthread",
@@ -234,6 +238,7 @@ def stage_tree(m: dict[str, str]) -> list[tuple[str, str, int]]:
         files[guest] = (os.path.realpath(host), mode)
 
     add("/bin/virgl_probe", PROBE, 0o755)
+    add("/bin/egl_image_probe", EGL_IMAGE, 0o755)
     add("/bin/egl_gbm", EGL_GBM, 0o755)
     add("/bin/gpu_exec", GPU_EXEC, 0o755)
     add_utils_to_stage(files)
@@ -744,6 +749,125 @@ def run_gate(args, caps: dict) -> None:
             pass
 
 
+def run_egl_image_gate(args, caps: dict) -> None:
+    """EGLImage <-> dma-buf export/import, multiple contexts, swap damage.
+
+    This is the EGL surface a real GTK/WebKit client depends on:
+    EGL_MESA_image_dma_buf_export of a render target, EGL_EXT_image_dma_buf_import
+    of the exported fd, glEGLImageTargetTexture2DOES, a CPU map of the same
+    dma-buf (freshness), two contexts switched across two surfaces, and
+    eglSwapBuffersWithDamageKHR on the GBM window.
+    """
+    stage_mesa_if_needed()
+    stage_mesa_utils_if_needed()
+    m = mesa_paths()
+    build_probe()
+    files = stage_tree(m)
+    build_ffs2(files, force=args.force_image)
+    build_disks()
+    print(f"  staged {len(files)} files into {FFS2_IMG}; backend={caps['backend']} node={caps['render_node']}")
+    s = None
+    transcript: list[bytes] = []
+    try:
+        s = Session(keep=args.keep)
+        s.start()
+        boot = s.serial.read_until_any([PROMPT], 600)
+        transcript.append(boot)
+        text = ANSI.sub(b"", boot).decode("utf-8", "replace")
+        if "FerrumOS" not in text:
+            fail("kernel did not boot; tail:\n" + text[-3000:])
+        if "virtio-gpu" not in text:
+            fail("boot log has no virtio-gpu lines:\n" + text[-3000:])
+        print("  booted; /disk mounted over virtio-blk")
+        s.serial.send("linux-dyn /disk/bin/egl_image_probe --gbm")
+        out = s.serial.read_until_any([b"EGLIMG-PASS", b"EGLIMG-FAIL",
+                                       PROMPT], 1800)
+        if PROMPT not in out:
+            out += s.serial.read_until_any([PROMPT], 30)
+        transcript.append(out)
+        clean = ANSI.sub(b"", out).decode("utf-8", "replace")
+        if "EGLIMG-PASS" not in clean and "EGLIMG-FAIL" not in clean:
+            fail("egl_image_probe produced no result marker; tail:\n" +
+                 clean[-12000:])
+        checks = [
+            ("start", "EGLIMG-START" in clean),
+            ("surfaceless-init", "EGLIMG-SURFACELESS version=" in clean),
+            ("ext-image-base", "EGLIMG-EXT EGL_KHR_image_base present" in clean),
+            ("ext-texture-2d",
+             "EGLIMG-EXT EGL_KHR_gl_texture_2D_image present" in clean),
+            ("ext-export",
+             "EGLIMG-EXT EGL_MESA_image_dma_buf_export present" in clean),
+            ("ext-import",
+             "EGLIMG-EXT EGL_EXT_image_dma_buf_import present" in clean),
+            ("create-from-texture", "EGLIMG-CREATE-FROM-TEXTURE OK" in clean),
+            ("export-dmabuf", "EGLIMG-EXPORT-DMABUF OK" in clean),
+            ("import-dmabuf", "EGLIMG-IMPORT-DMABUF OK" in clean),
+            ("dmabuf-fresh", ("EGLIMG-DMABUF-MMAP-FRESH-RGBA OK" in clean or
+                              "EGLIMG-DMABUF-MMAP-FRESH-BGRA OK" in clean)),
+            ("image-target-texture",
+             "EGLIMG-IMAGE-TARGET-TEXTURE OK" in clean),
+            ("multi-context", "EGLIMG-MULTI-CONTEXT-MAKECURRENT OK" in clean),
+            ("context-isolation", "EGLIMG-CONTEXT-ISOLATION OK" in clean),
+            ("fbo-pixels", all(f"EGLIMG-PIXEL FBO x={x} y={y}" in l and
+                               " OK" in l
+                               for x, y, l in [
+                                   (20, 20, next((l for l in clean.splitlines()
+                                                  if "EGLIMG-PIXEL FBO x=20 y=20"
+                                                  in l), "")),
+                                   (236, 20, next((l for l in clean.splitlines()
+                                                   if "EGLIMG-PIXEL FBO x=236 y=20"
+                                                   in l), "")),
+                                   (20, 236, next((l for l in clean.splitlines()
+                                                   if "EGLIMG-PIXEL FBO x=20 y=236"
+                                                   in l), "")),
+                                   (236, 236, next((l for l in clean.splitlines()
+                                                    if "EGLIMG-PIXEL FBO x=236 y=236"
+                                                    in l), "")),
+                                   (128, 128, next((l for l in clean.splitlines()
+                                                    if "EGLIMG-PIXEL FBO x=128 y=128"
+                                                    in l), "")),
+                               ])),
+            ("sampled-pixels",
+             "EGLIMG-PIXEL SAMPLED x=20 y=20" in clean and
+             "EGLIMG-SAMPLE-READBACK done=1" in clean),
+            ("after-context-switch",
+             "EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=128 y=128" in clean),
+            ("result", "EGLIMG-PASS" in clean),
+        ]
+        missing = [name for name, ok in checks if not ok]
+        if missing:
+            fail("missing/incorrect markers: " + ", ".join(missing) +
+                 "\n--- guest tail ---\n" + clean[-14000:])
+        # Renderer transparency: this gate must never hide a guest software
+        # fallback.  It reports whichever renderer actually ran.
+        mr = re.search(r"EGLIMG-GL vendor=(\S+) renderer=([^\n]*) version=",
+                       clean)
+        if not mr:
+            fail("no EGL-GL renderer line")
+        renderer = mr.group(2).strip()
+        print(f"  guest EGL renderer: {renderer}")
+        if "virgl" in renderer:
+            print("  PASS EGLImage/dma-buf round trip on the virgl renderer")
+        elif "softpipe" in renderer:
+            print("  PASS EGLImage/dma-buf round trip on softpipe "
+                  "(software guest renderer; NOT a virgl pass)")
+        else:
+            print(f"  PASS EGLImage/dma-buf round trip (renderer={renderer})")
+        if args.require_virgl and "virgl" not in renderer:
+            fail(f"--require-virgl but the guest renderer is {renderer!r}")
+    finally:
+        if s is not None:
+            if s.serial:
+                s.serial.close()
+            s.stop()
+        try:
+            with open(LOG, "wb") as f:
+                for part in transcript:
+                    f.write(part)
+        except OSError:
+            pass
+
+
 def run_egl_gbm_gate(args, caps: dict) -> None:
     stage_mesa_if_needed()
     m = mesa_paths()
@@ -1019,6 +1143,12 @@ def main() -> int:
     ap.add_argument("--force-image", action="store_true")
     ap.add_argument("--egl-gbm", action="store_true",
                     help="run the EGL/GBM window -> ADDFB2 -> KMS gate")
+    ap.add_argument("--egl-image", action="store_true",
+                    help="run the EGLImage <-> dma-buf import/export, "
+                         "multi-context and swap-damage gate")
+    ap.add_argument("--require-virgl", action="store_true",
+                    help="with --egl-image, fail unless the guest renderer "
+                         "is virgl (never accept a softpipe fallback)")
     ap.add_argument("--egl-gbm-x11", action="store_true",
                     help="run the EGL/GBM direct scanout under QEMU gtk,gl=on "
                          "and capture the QEMU UI window through Xvfb")
@@ -1043,6 +1173,8 @@ def main() -> int:
             run_egl_gbm_gate(args, caps)
         elif args.egl_gbm_x11:
             run_egl_gbm_x11_gate(args, caps)
+        elif args.egl_image:
+            run_egl_image_gate(args, caps)
         else:
             run_gate(args, caps)
     except Skip as e:
