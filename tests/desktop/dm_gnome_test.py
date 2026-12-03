@@ -708,6 +708,23 @@ def main() -> int:
         expect(s, b"GREETER-SESSION-ENTRY id=gnome", start, 300)
         out("  PASS dm, logind, greeter and installed GNOME descriptor")
         sw, sh, power = greeter_pixels(s, "first")
+        # The timed package verification needs the kernel shell as the
+        # active console.  Once the DM owns the display the greeter reads the
+        # keyboard, so run it here, before the GUI submit.
+        if not args.stage and not args.no_verify:
+            out("== pkg verify ferrum-gnome (timed, shell console)")
+            t0 = time.time()
+            r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 7200)
+            report["verify_seconds"] = round(time.time() - t0, 1)
+            if b"pkg: verify OK" not in r:
+                fail("pkg verify ferrum-gnome failed:\n"
+                     + r.decode(errors="replace")[-6000:])
+            m = re.search(rb"pkg: verify OK name=ferrum-gnome files=(\d+) bytes=(\d+)", r)
+            if m:
+                report["verify_files"] = int(m.group(1))
+                report["verify_bytes"] = int(m.group(2))
+            out(f"  PASS pkg verify OK in {report['verify_seconds']} s "
+                f"(every installed payload CRC-32C)")
 
         submit = len(s.serial.all)
         type_text(s, "ferrum")
@@ -994,21 +1011,6 @@ def main() -> int:
         s.serial.send("run /bin/loginctl list-sessions")
         expect(s, b"LOGINCTL-SESSIONS count=0", lstart, 300)
         out("  PASS logind session count is 0 after logout")
-
-        if not args.stage and not args.no_verify:
-            out("== pkg verify ferrum-gnome (timed, after the session)")
-            t0 = time.time()
-            r = cmd(s, "run /disk/bin/pkg verify ferrum-gnome", 7200)
-            report["verify_seconds"] = round(time.time() - t0, 1)
-            if b"pkg: verify OK" not in r:
-                fail("pkg verify ferrum-gnome failed:\n"
-                     + r.decode(errors="replace")[-6000:])
-            m = re.search(rb"pkg: verify OK name=ferrum-gnome files=(\d+) bytes=(\d+)", r)
-            if m:
-                report["verify_files"] = int(m.group(1))
-                report["verify_bytes"] = int(m.group(2))
-            out(f"  PASS pkg verify OK in {report['verify_seconds']} s "
-                f"(every installed payload CRC-32C)")
 
         pstart = len(s.serial.all)
         click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
