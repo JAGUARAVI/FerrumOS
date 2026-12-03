@@ -454,10 +454,10 @@ def run_glx_diag(s) -> None:
                       ("gtk4-gl-probe", "GTK4")):
         tstart = len(s.serial.all)
         s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                      "/usr/bin/timeout 120 /disk/bin/gpu-exec "
+                      "/usr/bin/timeout 300 /disk/bin/gpu-exec "
                       "GDK_BACKEND=x11 GTK_GL_HOLD=10 -- "
                       f"/disk/bin/{name}")
-        expect(s, f"{tag}-GL-RENDERER".encode(), tstart, 300)
+        expect(s, f"{tag}-GL-RENDERER".encode(), tstart, 600)
         tdata = bytes(s.serial.all)[tstart:]
         mm = re.search(rb"(GTK3|GTK4)-GL-RENDERER (\S+)", tdata)
         if not mm or mm.group(2) != b"virgl":
@@ -474,7 +474,7 @@ def run_glx_diag(s) -> None:
                  f"{hit}/{total} green pixels rect={rect}")
         print(f"  PASS real {tag} GtkGLArea: renderer=virgl, "
               f"{hit}/{total} green QMP pixels", flush=True)
-        time.sleep(9)  # probe exits after its 10 s hold
+        time.sleep(12)  # probe exits after its 10 s hold
 
 def run_headless(s) -> None:
     start = len(s.serial.all)

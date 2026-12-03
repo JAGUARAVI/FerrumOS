@@ -1,3 +1,6 @@
+[7/7] UEFI disk image
+wrote build/ferrum-uefi.img: 512 MiB, kernel 10861896 bytes / 21215 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+21215 sectors), ESP LBA 2048
 verify: build/ferrum-bios.img
   ok    size 512 MiB
   ok    MBR signature 0x55AA
@@ -10,16 +13,16 @@ verify: build/ferrum-bios.img
   ok    FerrumFS2 superblock magic at LBA 135168
   ok    stage2 header magic 'KERN'
   ok    stage2 load address 0x1000000
-  ok    kernel extent LBA 921600 +21127 sectors fits
+  ok    kernel extent LBA 921600 +21215 sectors fits
   ok    kernel does not overlap the ESP
   ok    kernel does not overlap FFS2
-  ok    kernel sector count matches build/kernel.bin (10816840 bytes)
+  ok    kernel sector count matches build/kernel.bin (10861896 bytes)
   ok    kernel bytes at LBA 921600 match build/kernel.bin
   ok    FAT32 boot sector at LBA 2048 (OEM 'mkfs.fat')
   ok    ESP contains /EFI
   ok    ESP contains /EFI/BOOT/BOOTX64.EFI
   ok    ESP contains /kernel.bin
-  ok    ESP kernel.bin matches build/efi-fat.img (10816840 bytes)
+  ok    ESP kernel.bin matches build/efi-fat.img (10861896 bytes)
 verify: 21 passed, 0 failed
 verify: build/ferrum-uefi.img
   ok    size 512 MiB
@@ -33,14 +36,14 @@ verify: build/ferrum-uefi.img
   ok    FerrumFS2 superblock magic at LBA 135168
   ok    stage2 header magic 'KERN'
   ok    stage2 load address 0x1000000
-  ok    kernel extent LBA 921600 +21127 sectors fits
+  ok    kernel extent LBA 921600 +21215 sectors fits
   ok    kernel does not overlap the ESP
   ok    kernel does not overlap FFS2
-  ok    kernel sector count matches build/kernel.bin (10816840 bytes)
+  ok    kernel sector count matches build/kernel.bin (10861896 bytes)
   ok    kernel bytes at LBA 921600 match build/kernel.bin
   ok    FAT32 boot sector at LBA 2048 (OEM 'mkfs.fat')
   ok    ESP contains /EFI
   ok    ESP contains /EFI/BOOT/BOOTX64.EFI
   ok    ESP contains /kernel.bin
-  ok    ESP kernel.bin matches build/efi-fat.img (10816840 bytes)
+  ok    ESP kernel.bin matches build/efi-fat.img (10861896 bytes)
 verify: 21 passed, 0 failed
