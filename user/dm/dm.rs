@@ -1046,6 +1046,57 @@ fn start_logind(dm: &mut Dm) {
     dm_log!("DM-LOGIND-UNAVAILABLE");
 }
 
+/// Eagerly activate the system-bus services a graphical desktop probes at
+/// login.  The broker still owns activation on first call; doing it here makes
+/// the service processes exist before the session starts, with the DM's root
+/// credentials and the standard object paths.  A failure is logged and does
+/// not abort the session: the desktop can still run without an optional
+/// service.
+fn start_system_services(dm: &mut Dm) {
+    const SERVICES: [&str; 5] = [
+        "org.freedesktop.NetworkManager",
+        "org.freedesktop.UPower",
+        "org.freedesktop.Accounts",
+        "org.freedesktop.PolicyKit1",
+        "org.freedesktop.ColorManager",
+    ];
+    let Some(c) = dm.logind.as_mut() else {
+        dm_log!("DM-DBUS-SERVICES-SKIP reason=no-bus");
+        return;
+    };
+    for name in SERVICES {
+        let reply = c.call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "StartServiceByName",
+            "su",
+            &[Value::String(name.to_string()), Value::U32(0)],
+        );
+        match reply {
+            Ok(m) if m.kind != wire::TYPE_ERROR => {
+                let result = m
+                    .values()
+                    .ok()
+                    .and_then(|v| v.first().and_then(Value::as_u32))
+                    .unwrap_or(0);
+                dm_log!(
+                    "DM-DBUS-SERVICE name={} result={}",
+                    name,
+                    Dec(result as i64)
+                );
+            }
+            Ok(m) => dm_log!(
+                "DM-DBUS-SERVICE-FAIL name={} error={}",
+                name,
+                m.error_name.as_deref().unwrap_or("?")
+            ),
+            Err(e) => dm_log!("DM-DBUS-SERVICE-FAIL name={} transport={}", name, e),
+        }
+    }
+    dm_log!("DM-DBUS-SERVICES-DONE count={}", Dec(SERVICES.len() as i64));
+}
+
 /// Ask the live logind service to power the machine off/reboot.  dm is root
 /// and logind was started with `--allow-power`; the unprivileged greeter only
 /// sends the request over its inherited control socket.  Powering off from
@@ -1436,6 +1487,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     };
     dm_log!("DM-READY pid={} uid={}", Dec(getpid() as i64), Dec(getuid() as i64));
     start_logind(&mut dm);
+    start_system_services(&mut dm);
     ensure_dir(GREETER_DIR, GREETER_UID, GREETER_GID);
     if let Some(comp) = spawn_compositor(&dm.socket[..dm.socket_len], 0, 0, false) {
         dm.comp = comp;

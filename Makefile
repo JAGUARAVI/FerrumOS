@@ -1249,6 +1249,13 @@ test-dbus-services: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
 	@echo "== desktop D-Bus services (BIOS, q35, TCG)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_services_test.py
 
+# GNOME/Hyprland system-service closure: NetworkManager, UPower, Accounts,
+# PolicyKit1, ColorManager and the session Settings/NetworkMonitor portal.
+test-dbus-desktop: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
+                    $(USER_STAMP) $(HOSTFS_BIN)
+	@echo "== desktop D-Bus system services (BIOS + UEFI, q35, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_desktop_services_test.py
+
 $(DBUS_STAMP): $(DBUS_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/dbus/build.sh
@@ -2232,6 +2239,7 @@ help:
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
 	@echo "  make test-dbus-services  session/system buses, policy, GDBus, desktop services (BIOS)"
+	@echo "  make test-dbus-desktop   NetworkManager/UPower/Accounts/PolicyKit/portal (BIOS+UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-waitq    pinned wait queues: PTY/AF_UNIX wake/cancel (BIOS+UEFI)"

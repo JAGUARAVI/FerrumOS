@@ -471,7 +471,9 @@ The broker is not a security boundary and is not built by the default `make`;
 | `notifyd`, `notify-send` | `org.freedesktop.Notifications` service and client | initrd |
 | `netstatus` | `org.ferrum.Network1` read-only network status service | initrd |
 | `settingsd` | `org.ferrum.Settings1` settings-store service | initrd |
-| `org.freedesktop.{login1,Notifications}.service`, `org.ferrum.{Network1,Settings1}.service` | activation metadata | `/usr/share/dbus-1/services` in initrd |
+| `netmanagerd`, `upowerd`, `accountsd`, `polkitd`, `portald`, `colord` | NetworkManager, UPower, AccountsService, PolicyKit1, desktop portal (Settings/NetworkMonitor) and ColorManager | initrd |
+| `polkit-agent`, `polkit-verify` | console PolicyKit agent and its out-of-process Argon2id verifier | initrd |
+| `org.freedesktop.{login1,Notifications}.service`, `org.ferrum.{Network1,Settings1}.service`, `network-manager`, `upower`, `accounts`, `policykit1`, `portal-desktop`, `colord` | activation metadata | `/usr/share/dbus-1/services` in initrd |
 | `system.conf` | bounded system-bus allow/deny policy | `/usr/share/dbus-1/system.conf` in initrd |
 
 Transport: AF_UNIX `SOCK_STREAM`, non-blocking accepted sockets, backlog 16,
@@ -573,6 +575,37 @@ and `PropertiesChanged`; a poll catches writes made by the CLI/GUI. It does
 not apply network settings live, own hostname policy or provide per-user
 stores.
 
+`netmanagerd` owns `org.freedesktop.NetworkManager` on the system bus and
+builds its object tree from `SYS_NETCTL`/`SYS_NETINFO`/`SYS_HOSTNAME`: one
+wired `eth0` Device, Manager State/Connectivity, Settings.Connection
+GetSettings, IP4Config/DHCP4Config values and a stable ActiveConnection.
+`ActivateConnection` performs a real bounded DHCP renew (or re-applies the
+live static address); `AddAndActivateConnection` accepts a bounded manual
+IPv4 profile.  There is no persistent system-connections store, so profile
+add/update/delete and `DeactivateConnection` return real errors, not success.
+`upowerd` reports an empty device list because `kernel/src/acpi.rs` does not
+enumerate ACPI power supplies; the mandatory DisplayDevice has
+`IsPresent=false` and zero values.  `accountsd` reads `/disk/etc/passwd`
+first, writes preference state to
+`/disk/etc/accountsservice/users/<uid>.conf`, rewrites the FFS2 passwd
+GECOS/shell fields and locks/unlocks the real shadow `!` marker; password,
+account-type and rename operations are refused.  `polkitd` implements the
+bounded `org.freedesktop.PolicyKit1` authority with the upstream implicit
+values for the login1/NetworkManager/accounts/colord actions, verifies
+unix-process subjects against the live caller/`/proc`, and delegates
+interactive checks to a uid-0 agent over the real
+BeginAuthentication/AuthenticationAgentResponse protocol.  `portald` serves
+`org.freedesktop.portal.Settings` and `.NetworkMonitor` on the session bus
+from the shared settings store and live netctl state; Screenshot, FileChooser,
+ScreenCast, Notification and OpenURI are deliberately absent rather than fake.
+`colord` reports zero colour devices/profiles.  `polkit-agent`/`polkit-verify` are the intended
+console-agent and out-of-process Argon2 path, but the password round-trip is
+an explicit non-claim and is not part of `test-dbus-desktop`: the helper does
+not complete in the current TCG run, and the 31 MiB work mapping competes with
+the 32 MiB native mmap arena in a process that also owns a D-Bus heap.  That
+gate covers the authority, root/challenge decisions and the real client
+surface, and does not claim a GUI agent.
+
 `loginctl` provides session/user/seat/inhibitor listing, `create-session`,
 `get-session`, `show-*`, `session-status`, lock/unlock, `activate`,
 `terminate-session`, `kill-session`, `can-*`, `poweroff`/`reboot`/`suspend`,
@@ -591,7 +624,9 @@ delivery) for the core two-process proof, the same libdbus built statically
 for the bounded activation/Properties/ObjectManager/notification helper
 calls, and native clients on BIOS. The static link uses only two unreachable
 libsystemd socket-activation stubs (`tests/dbus/libdbus_stubs.c`); the dynamic
-`.so` path is the compatibility claim. `make test-dbus-services` boots BIOS
+`.so` path is the compatibility claim. `make test-dbus-desktop` runs the NetworkManager/UPower/Accounts/PolicyKit/
+ColorManager/portal surface on BIOS and UEFI with GDBus and static libdbus
+clients; `make test-dbus-services` boots BIOS
 with a NIC, runs independent system/session brokers, a `.busconfig` policy
 with user/group own/send/receive denials, a real GLib/GDBus C client,
 bidirectional UNIX_FD passing, failed-Exec/ChildExited activation errors,
