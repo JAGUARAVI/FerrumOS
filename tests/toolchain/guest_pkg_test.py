@@ -381,6 +381,8 @@ def setup_volumes(s: Session) -> None:
 def node_builtins(s: Session) -> None:
     """libnode externalizes five builtin scripts to absolute paths."""
     s.shell("run /bin/mkdir -p /usr/share/nodejs", 180)
+    # Use the explicit destination path: the native cp's DEST-directory form
+    # can report success while leaving the memfs directory empty.
     for d in ("cjs-module-lexer", "undici", "acorn", "acorn-walk"):
         s.shell(f"run /bin/cp -r /disk/tc/node/share/nodejs/{d} "
                 f"/usr/share/nodejs/{d}", 300)
@@ -407,6 +409,10 @@ def install_packages(s: Session, pkgs: list[str], timeout: float) -> None:
 
 def program_steps(s: Session, timeout: float) -> None:
     out = "/disk/tc/out"
+    # The base/toolchain packages do not own a writable scratch directory;
+    # a reinstall can remove /tc/out.  Create it after all package mutations
+    # and before the compile matrix (the guest runs this as root).
+    s.step("toolchain-out", "run /bin/mkdir -p /disk/tc/out", [], 120)
     C11 = ["C11 generic=1 align=64 atomic=4000 threads=4 quotient=1234567",
            "C11 OK"]
     CXX = ["CXX17 vector=alpha,beta,gamma map=3 sum=6 caught=cxx17-boom "
