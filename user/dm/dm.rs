@@ -797,6 +797,15 @@ fn send_line(fd: i32, line: &[u8]) {
     let _ = write_all(fd as usize, &buf[..n + 1]);
 }
 
+/// Kill a greeter and reap it before creating the replacement.  A native
+/// SIGKILL marks the task zombie directly, but the descriptor table is
+/// released by reap; without the wait every failed login leaks a task slot
+/// and a compositor client connection.
+fn stop_greeter(pid: u32) {
+    let _ = kill(pid, 9);
+    let _ = wait(pid);
+}
+
 fn run_greeter(dm: &mut Dm) -> GreeterResult {
     ensure_dir(GREETER_DIR, GREETER_UID, GREETER_GID);
     if dm.comp == 0 || dm.socket_len == 0 {
@@ -837,13 +846,13 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
     let Some(n) = ctl_line(ctl, &mut line) else {
         dm_log!("DM-GREETER-EOF");
         close(ctl as usize);
-        let _ = kill(pid as u32, 9);
+        stop_greeter(pid as u32);
         return GreeterResult::Retry;
     };
     if &line[..n] != b"READY" {
         dm_log!("DM-GREETER-BAD-READY {}", String::from_utf8_lossy(&line[..n]));
         close(ctl as usize);
-        let _ = kill(pid as u32, 9);
+        stop_greeter(pid as u32);
         return GreeterResult::Retry;
     }
 
@@ -851,14 +860,14 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
         let Some(n) = ctl_line(ctl, &mut line) else {
             dm_log!("DM-GREETER-EOF");
             close(ctl as usize);
-            let _ = kill(pid as u32, 9);
+            stop_greeter(pid as u32);
             return GreeterResult::Retry;
         };
         let l = &line[..n];
         if l == b"QUIT" {
             dm_log!("DM-GREETER-QUIT");
             close(ctl as usize);
-            let _ = kill(pid as u32, 9);
+            stop_greeter(pid as u32);
             return GreeterResult::Exit;
         }
         if l == b"POWEROFF" || l == b"REBOOT" {

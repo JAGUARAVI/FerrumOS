@@ -287,10 +287,16 @@ def base_ffs2(work: str) -> str:
         "--put-mode", os.path.join(AUTH_ETC, "etc/pam.d/su"),
         "/etc/pam.d/su", "0644",
     ]
+    # libpam.so.0 carries DT_NEEDED entries for the whole module closure, so
+    # staging a subset makes every dynamically linked PAM client fail in the
+    # native loader (dm-auth: NATIVEDYN-FAIL LOAD code=61) rather than at
+    # authentication time.  Keep this list identical to the Makefile image.
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so", "libpam_loginuid.so", "libpam_umask.so",
-                 "libpam_pwquality.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_securetty.so", "libpam_motd.so", "libpam_mail.so",
+                 "libpam_umask.so", "libpam_faillock.so", "libpam_pwquality.so",
+                 "libpam_keyinit.so", "libpam_gnome_keyring.so"):
         src = os.path.join(PAM, name)
         require(src, "run make test-pam")
         cmd += ["--put", src, "/lib/" + name]

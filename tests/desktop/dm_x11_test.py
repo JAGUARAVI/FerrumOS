@@ -95,11 +95,14 @@ def make_image(work: str) -> str:
     # The session launcher starts every Linux-ABI component through the
     # static native exec shim, including the static x11-launch helper.
     files.append((os.path.join(BUILD, "de-launch"), "/bin/de-launch"))
+    # Keep the whole DT_NEEDED closure of libpam.so.0; a subset fails in the
+    # native loader before PAM is ever entered.
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
                  "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
-                 "libpam_umask.so", "libpam_keyinit.so",
-                 "libpam_gnome_keyring.so"):
+                 "libpam_securetty.so", "libpam_motd.so", "libpam_mail.so",
+                 "libpam_umask.so", "libpam_faillock.so", "libpam_pwquality.so",
+                 "libpam_keyinit.so", "libpam_gnome_keyring.so"):
         files.append((os.path.join(pam, name), "/lib/" + name))
     files += [
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"),
