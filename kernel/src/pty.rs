@@ -69,6 +69,17 @@ pub const FIONREAD: u32 = 0x541B;
 pub const TIOCNOTTY: u32 = 0x5422;
 pub const TIOCGPTN: u32 = 0x8004_5430;
 pub const TIOCSPTLCK: u32 = 0x4004_5431;
+pub const TIOCPKT: u32 = 0x5420;
+
+/// `TIOCPKT` status bytes: the first byte of every master read in packet
+/// mode.  0 means ordinary data follows; the other bits are asynchronous
+/// terminal events (VTE and xterm read these to track ^S/^Q and flushes).
+const TIOCPKT_DATA: u8 = 0;
+const TIOCPKT_FLUSHREAD: u8 = 1;
+const TIOCPKT_FLUSHWRITE: u8 = 2;
+const TIOCPKT_STOP: u8 = 4;
+const TIOCPKT_START: u8 = 8;
+const TIOCPKT_IOCTL: u8 = 64;
 
 const EAGAIN: i32 = -11;
 const EIO: i32 = -5;
@@ -161,6 +172,13 @@ struct Pty {
     /// Set by a master close or session-leader exit; slave reads then fail
     /// with EIO once queued input is drained.
     hung_up: bool,
+    /// `TIOCPKT` packet mode.  While set, every master read is prefixed with
+    /// a status byte: 0 (`TIOCPKT_DATA`) for normal output, or one of the
+    /// `TIOCPKT_FLUSH*`/`STOP`/`START`/`IOCTL` event bits.  Terminal
+    /// emulators (VTE, xterm, tmux) set this to observe ^S/^Q and flushes.
+    packets: bool,
+    /// Pending packet-mode event bytes, delivered before queued output.
+    pkt_events: Vec<u8>,
     /// Legacy single-waiter slots, used only when the runtime A/B switch is
     /// in `legacy` mode.  The queue path leaves these zero.
     rwait_master: u32,
@@ -226,6 +244,8 @@ fn new_pty() -> Box<Pty> {
         sid: 0,
         fg_pgrp: 0,
         hung_up: false,
+        packets: false,
+        pkt_events: Vec::new(),
         rwait_master: 0,
         rwait_slave: 0,
         wwait: 0,
@@ -774,7 +794,7 @@ pub fn readiness(id: u16, master: bool) -> Option<Readiness> {
 
 fn read_ready(p: &Pty, master: bool) -> bool {
     if master {
-        !p.out.is_empty() || p.slave_refs == 0 || p.hung_up
+        !p.pkt_events.is_empty() || !p.out.is_empty() || p.slave_refs == 0 || p.hung_up
     } else {
         !p.ready.is_empty() || p.eof_pending || p.master_refs == 0 || p.hung_up
     }
@@ -1045,7 +1065,38 @@ pub unsafe fn read(
             if let Some(Some(p)) = PTYS.get_mut(id as usize) {
                 if p.used {
                     if master {
-                        if p.out.is_empty() {
+                        if p.packets {
+                            if !p.pkt_events.is_empty() {
+                                // A status event is a read on its own; the
+                                // emulator treats it as terminal state, not
+                                // data.
+                                out[0] = p.pkt_events.remove(0);
+                                n = Some(1);
+                            } else if !p.out.is_empty() {
+                                // Packet mode prefixes every data read with
+                                // TIOCPKT_DATA (0).  VTE, xterm and tmux rely
+                                // on this to distinguish control events from
+                                // output bytes.
+                                let mut count = 1usize;
+                                out[0] = TIOCPKT_DATA;
+                                if out.len() > 1 {
+                                    let room = out.len() - 1;
+                                    let take = room.min(p.out.len());
+                                    out[1..1 + take].copy_from_slice(&p.out[..take]);
+                                    p.out.drain(..take);
+                                    count += take;
+                                }
+                                n = Some(count);
+                                p.write_slave.drain_into(&mut wakes);
+                                if p.wwait != 0 {
+                                    wakes.push(p.wwait);
+                                    p.wwait = 0;
+                                }
+                            } else {
+                                gone = p.slave_refs == 0;
+                                hung = p.hung_up;
+                            }
+                        } else if p.out.is_empty() {
                             gone = p.slave_refs == 0;
                             hung = p.hung_up;
                         } else {
@@ -1189,7 +1240,12 @@ pub unsafe fn readable_count(id: u16, master: bool) -> usize {
     match PTYS.get(id as usize) {
         Some(Some(p)) if p.used => {
             if master {
-                p.out.len()
+                if p.packets {
+                    // Every pending read is at least one status byte.
+                    p.pkt_events.len() + if p.out.is_empty() { 0 } else { p.out.len() + 1 }
+                } else {
+                    p.out.len()
+                }
             } else {
                 p.ready.len()
             }
@@ -1238,14 +1294,56 @@ pub unsafe fn ioctl(
                 Ok(0)
             }
             TCFLSH => {
+                let flush_in = matches!(arg as i32, 0 | 2);
+                let flush_out = matches!(arg as i32, 1 | 2);
                 match arg as i32 {
-                    0 => p.line.clear(),
+                    0 => {
+                        p.line.clear();
+                        p.ready.clear();
+                    }
                     1 => p.out.clear(),
                     2 => {
                         p.line.clear();
+                        p.ready.clear();
                         p.out.clear();
                     }
                     _ => return Err(EINVAL),
+                }
+                // In packet mode the master sees flushes as status events so
+                // the terminal emulator can update its display state.
+                if p.packets {
+                    let mut ev = 0u8;
+                    if flush_in {
+                        ev |= TIOCPKT_FLUSHREAD;
+                    }
+                    if flush_out {
+                        ev |= TIOCPKT_FLUSHWRITE;
+                    }
+                    if ev != 0 && p.pkt_events.len() < QUEUE {
+                        p.pkt_events.push(ev);
+                    }
+                }
+                Ok(0)
+            }
+            TIOCPKT => {
+                if !master {
+                    return Err(ENOTTY);
+                }
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let mut b = [0u8; 4];
+                linux::copy_from_user(pml4, arg, &mut b).map_err(|_| EFAULT)?;
+                let on = i32::from_le_bytes(b) != 0;
+                if p.packets != on {
+                    p.packets = on;
+                    p.pkt_events.clear();
+                    if on {
+                        // A newly enabled packet stream starts with a
+                        // TIOCPKT_IOCTL event so the emulator re-reads the
+                        // terminal state, as Linux's pty layer does.
+                        p.pkt_events.push(TIOCPKT_IOCTL);
+                    }
                 }
                 Ok(0)
             }
