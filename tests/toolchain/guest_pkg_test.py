@@ -472,17 +472,21 @@ def program_steps(s: Session, timeout: float) -> None:
          ["RUSTSTD x86_64 beta=2 squares=10 total=385 text=rust-std-3 "
           "threads=1000", "RUSTSTD OK"], 900),
         ("python-hello",
-         "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py",
+         "linux /disk/bin/dash /disk/tc/wrap/python3 -B "
+         "/disk/tc/src/hello.py",
          ["PYTHON 3.12.3 ", "PYTHON-OK True"], 900),
         ("python-probe",
-         "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py",
+         "linux /disk/bin/dash /disk/tc/wrap/python3 -B "
+         "/disk/tc/src/pyprobe.py",
          ["PYTHON 3.12.3 linux", "PYTHON-EXT ", "PYTHON-NATIVE-BUILD ",
           "PYTHON-OK True total=45 threads=2000"], max(timeout, 1800)),
         ("python-embed-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang -O2 "
          f"-I/disk/tc/python/include/python3.12 -L/disk/lib "
          f"-o {out}/pyembed /disk/tc/src/pyembed.c -lpython3.12", [], timeout),
-        ("python-embed-run", f"linux {out}/pyembed",
+        ("python-embed-run",
+         f"linux /disk/bin/dash -c "
+         f"'PYTHONDONTWRITEBYTECODE=1 exec {out}/pyembed'",
          ["PYEMBED-CODE 3.12.3 ", "PYEMBED OK"], 900),
         ("node-hello",
          "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js",
@@ -588,8 +592,11 @@ def host_checks(work: str) -> list[str]:
 
     for name in dynamic:
         out = readelf(files[name], "-h", "-l")
-        if not re.search(r"Type:\s+DYN", out):
-            raise Fail(f"guest {name} is not a Linux-ABI ET_DYN executable")
+        # GCC may emit a dynamic ET_EXEC or a PIE ET_DYN depending on the
+        # driver's configured default; both are Linux-ABI executables as long
+        # as a PT_INTERP names the FerrumOS glibc loader.
+        if not re.search(r"Type:\s+(DYN|EXEC)", out):
+            raise Fail(f"guest {name} is not a Linux-ABI executable")
         if "/lib64/ld-linux-x86-64.so.2" not in out:
             raise Fail(f"guest {name} has no FerrumOS glibc interpreter path")
         checks.append(f"{name}: dynamic ELF with the FerrumOS loader path")
