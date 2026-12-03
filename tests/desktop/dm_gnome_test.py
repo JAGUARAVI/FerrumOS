@@ -260,6 +260,7 @@ def base_ffs2(work: str) -> str:
         "--put", os.path.join(DISKBIN, "dm"), "/bin/dm",
         "--put", os.path.join(DISKBIN, "greeter"), "/bin/greeter",
         "--put", os.path.join(DISKBIN, "dm-auth"), "/bin/dm-auth",
+        "--put", os.path.join(DISKBIN, "ferrum-session"), "/bin/ferrum-session",
         "--put", FERRUM_KILL, "/bin/ferrum-kill",
         "--put", PAYLOAD_PROBE, "/bin/payload-probe",
         "--put", os.path.join(ROOT, "system/fonts/fonts.conf"),
@@ -334,6 +335,16 @@ def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
         data = bytes(s.serial.all)
+        # Keep a live transcript for debugging a blocked guest.  The final
+        # SERIAL_LOG is only written after a successful poweroff, so a hang
+        # in PAM/session startup otherwise leaves no serial evidence.
+        if len(data) != getattr(s, "_live_serial_len", -1):
+            try:
+                with open(os.path.join(BUILD, "dm-gnome-serial.live"), "wb") as f:
+                    f.write(data)
+            except OSError:
+                pass
+            s._live_serial_len = len(data)
         idx = data.find(marker, start)
         if idx >= 0:
             return data[idx:]
@@ -710,10 +721,13 @@ def main() -> int:
         if b"session=gnome" not in text:
             fail("session launcher did not report the gnome descriptor")
         expect(s, b"SESSION-START id=gnome", submit, 600)
-        expect(s, b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket", submit, 600)
+        # The session bus is per-login and must live in the writable
+        # XDG_RUNTIME_DIR passed by dm; /run/dbus is root-owned for the
+        # system bus.  Require the runtime-dir form in both markers.
+        expect(s, b"SESSION-BUS-READY socket=/tmp/ferrum-dm-session/run-", submit, 600)
         expect(s, b"GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl", submit, 900)
         expect(s, b"GNOME-LAUNCH session=gnome", submit, 300)
-        expect(s, b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket", submit, 300)
+        expect(s, b"GNOME-SESSION-BUS path=/tmp/ferrum-dm-session/run-", submit, 300)
         expect(s, b"GNOME-SESSION-XWAYLAND", submit, 300)
         expect(s, b"GNOME-SESSION-WM-READY", submit, 2400)
         expect(s, b"GNOME-SESSION-EGLPROBE-OK", submit, 2400)

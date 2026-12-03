@@ -767,12 +767,25 @@ int main(int argc, char **argv) {
   set_generic_fallback("LC_ALL", "C", "C.UTF-8");
   set_default_env("DBUS_SESSION_BUS_ADDRESS",
                   "unix:path=/run/dbus/session_bus_socket");
-  /* GNOME Shell's EndSessionDialog constructs Gio.DBus.system proxies during
-   * UI initialisation, and a missing system bus throws out of main.js.
-   * FerrumOS has no system bus yet; point system-bus consumers at the test
-   * session broker so the connection succeeds (services have no owner). */
-  set_env("DBUS_SYSTEM_BUS_ADDRESS",
-          "unix:path=/run/dbus/session_bus_socket");
+  /* The display manager starts a real system bus with the system services
+   * before the session.  Use it when it is reachable: GNOME Shell's system
+   * proxies (UPower, Accounts, PolicyKit, ColorManager, NetworkManager) must
+   * see those owners.  A standalone launcher without a system bus keeps the
+   * old session-broker fallback so it still starts. */
+  {
+    const char *sys = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    if (!sys || !*sys) {
+      if (connect_path("/run/dbus/system_bus_socket") == 0) {
+        set_env("DBUS_SYSTEM_BUS_ADDRESS",
+                "unix:path=/run/dbus/system_bus_socket");
+      } else {
+        const char *sess = getenv("DBUS_SESSION_BUS_ADDRESS");
+        set_env("DBUS_SYSTEM_BUS_ADDRESS",
+                (sess && *sess) ? sess
+                                : "unix:path=/run/dbus/session_bus_socket");
+      }
+    }
+  }
   set_env("NO_AT_BRIDGE", "1");
   set_env("GSK_RENDERER", "cairo");
   /* TCG makes SpiderMonkey's baseline/Ion warm-up more expensive than the
