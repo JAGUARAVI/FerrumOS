@@ -99,7 +99,10 @@ The user's explicit steering for this repository:
   to a painted greeter, then logind poweroff) and `make test-dm-sway`
   (the same installable-session login lane for the fully package-installed
   `ferrum-sway` closure: Sway 1.9/wlroots pixman, swaybg wallpaper and a
-  GTK3 session client, with logind poweroff).  The DM scans installed
+  GTK3 session client, with logind poweroff), `make test-dm-gnome`
+  (the same installable-session login lane for the `ferrum-gnome-46.2` v2
+  package: GNOME Shell/Mutter/GJS on virgl, QMP top bar/wallpaper, input,
+  clean logout, `pkg verify`, logind poweroff and fsck), and the DM scans installed
   `wayland-sessions`/`xsessions` descriptors and revalidates the selected id;
   a descriptor whose `TryExec` is absent is correctly filtered out.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,

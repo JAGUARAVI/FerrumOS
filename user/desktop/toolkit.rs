@@ -1334,6 +1334,12 @@ impl Window {
     pub fn content_rect(&self) -> Rect {
         let body = self.body_rect();
         let inner = body.inset(1);
+        if self.maximized {
+            // No title bar is drawn for a maximized window, so the client
+            // owns the full body (this is what lets GNOME Shell's own panel
+            // receive pointer input at the top edge).
+            return inner;
+        }
         Rect::new(
             inner.x,
             inner.y + TITLE_H,
@@ -1495,7 +1501,12 @@ impl Window {
         let pixels = buf.pixels();
         let mut canvas = Canvas::new_argb(pixels, w, h, stride);
         canvas.clear(0);
-        Window::draw_chrome(&mut canvas, &title, w, h, focused, accent, maximized);
+        // A maximized client owns the whole surface.  The toolkit's 32 px
+        // title bar would cover the client's own top bar (GNOME Shell's
+        // Activities/panel strip), so draw no chrome and no title there.
+        if !maximized {
+            Window::draw_chrome(&mut canvas, &title, w, h, focused, accent, maximized);
+        }
         canvas.set_clip(content);
         f(&mut canvas);
         if !maximized {

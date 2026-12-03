@@ -57,6 +57,17 @@ struct virtgpu_getparam {
  * render node (Xwayland must then bring up glamor/DRI3 instead of -shm). */
 static int g_render_node;
 
+/* Set by the optional SIGTERM handler.  A graphical login manager stops the
+ * session by asking the packaged session supervisor to exit; without a
+ * gnome-session daemon (see THIRD-PARTY-NOTICES) that request arrives as
+ * SIGTERM on this supervisor rather than through GNOME's own logout UI. */
+static volatile sig_atomic_t g_stop;
+
+static void request_stop(int sig) {
+  (void)sig;
+  g_stop = 1;
+}
+
 /* Xwayland and Mutter each own a DRM open description, so the kernel creates
  * one virgl context per client (client slot + 1).  Do not force Xwayland onto
  * softpipe: its glamor/DRI3 buffers must be real virgl resources shared with
@@ -509,15 +520,56 @@ static int run_nested_session(const char *display) {
   if (shell < 0) { stop_child(wm); stop_child(xw); return 1; }
   printf("GNOME-SESSION-SHELL pid=%d\n", (int)shell);
   fflush(stdout);
+  struct sigaction stop_sa;
+  memset(&stop_sa, 0, sizeof(stop_sa));
+  stop_sa.sa_handler = request_stop;
+  sigemptyset(&stop_sa.sa_mask);
+  sigaction(SIGTERM, &stop_sa, NULL);
+  sigaction(SIGINT, &stop_sa, NULL);
   pid_t diag = fork();
   if (diag == 0) {
     shell_diag_loop(shell);
   }
   int st = 0;
-  while (waitpid(shell, &st, 0) < 0) {
-    if (errno != EINTR) break;
+  int code = 1;
+  for (;;) {
+    pid_t r = waitpid(shell, &st, WNOHANG);
+    if (r == shell) {
+      code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+      break;
+    }
+    if (r < 0 && errno != EINTR) {
+      code = 1;
+      break;
+    }
+    if (g_stop) {
+      /* Managed stop: reap the shell here so its Xwayland/WM helpers do not
+       * outlive the session.  The supervisor reports success to ferrum-session
+       * and dm, which then releases the logind session and returns to the
+       * greeter. */
+      printf("GNOME-SESSION-STOP reason=signal request=supervisor\n");
+      fflush(stdout);
+      kill(shell, SIGTERM);
+      int reaped = 0;
+      for (int i = 0; i < 200; i++) {
+        r = waitpid(shell, &st, WNOHANG);
+        if (r == shell || (r < 0 && errno == ECHILD)) {
+          reaped = 1;
+          break;
+        }
+        struct timespec wait_ts = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
+        nanosleep(&wait_ts, NULL);
+      }
+      if (!reaped) {
+        kill(shell, SIGKILL);
+        waitpid(shell, &st, 0);
+      }
+      code = 0;
+      break;
+    }
+    struct timespec poll_ts = {.tv_sec = 0, .tv_nsec = 200 * 1000 * 1000};
+    nanosleep(&poll_ts, NULL);
   }
-  int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
   if (diag > 0) kill(diag, SIGKILL);
   stop_child(wm);
   stop_child(xw);
@@ -671,6 +723,19 @@ int main(int argc, char **argv) {
   set_default_env("XDG_CURRENT_DESKTOP", "GNOME");
   set_default_env("XDG_SESSION_DESKTOP", "gnome");
   set_default_env("DESKTOP_SESSION", "gnome");
+  /* A display-manager login supplies the account's passwd home.  The test
+   * image has no user-owned home directory (the writable FFS2 seed owns
+   * /home/ferrum as root), so an unprivileged session would otherwise run
+   * with an unwritable HOME.  Keep a writable account home; only fall back to
+   * the session scratch directory when it is not writable. */
+  {
+    const char *cur_home = getenv("HOME");
+    if (!cur_home || !*cur_home || access(cur_home, W_OK) != 0) {
+      printf("GNOME-LAUNCH-HOME src=%s fallback=/tmp/home uid=%d\n",
+             (cur_home && *cur_home) ? cur_home : "(unset)", (int)getuid());
+      set_env("HOME", "/tmp/home");
+    }
+  }
   set_generic_fallback("HOME", "/tmp/home", "/disk/home/ferrum");
   set_default_env("USER", "ferrum");
   set_default_env("LOGNAME", "ferrum");
@@ -702,12 +767,25 @@ int main(int argc, char **argv) {
   set_generic_fallback("LC_ALL", "C", "C.UTF-8");
   set_default_env("DBUS_SESSION_BUS_ADDRESS",
                   "unix:path=/run/dbus/session_bus_socket");
-  /* GNOME Shell's EndSessionDialog constructs Gio.DBus.system proxies during
-   * UI initialisation, and a missing system bus throws out of main.js.
-   * FerrumOS has no system bus yet; point system-bus consumers at the test
-   * session broker so the connection succeeds (services have no owner). */
-  set_env("DBUS_SYSTEM_BUS_ADDRESS",
-          "unix:path=/run/dbus/session_bus_socket");
+  /* The display manager starts a real system bus with the system services
+   * before the session.  Use it when it is reachable: GNOME Shell's system
+   * proxies (UPower, Accounts, PolicyKit, ColorManager, NetworkManager) must
+   * see those owners.  A standalone launcher without a system bus keeps the
+   * old session-broker fallback so it still starts. */
+  {
+    const char *sys = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    if (!sys || !*sys) {
+      if (connect_path("/run/dbus/system_bus_socket") == 0) {
+        set_env("DBUS_SYSTEM_BUS_ADDRESS",
+                "unix:path=/run/dbus/system_bus_socket");
+      } else {
+        const char *sess = getenv("DBUS_SESSION_BUS_ADDRESS");
+        set_env("DBUS_SYSTEM_BUS_ADDRESS",
+                (sess && *sess) ? sess
+                                : "unix:path=/run/dbus/session_bus_socket");
+      }
+    }
+  }
   set_env("NO_AT_BRIDGE", "1");
   set_env("GSK_RENDERER", "cairo");
   /* TCG makes SpiderMonkey's baseline/Ion warm-up more expensive than the
@@ -716,6 +794,13 @@ int main(int argc, char **argv) {
   if (wayland_debug) set_env("WAYLAND_DEBUG", "1");
 
   if (gnome_session) {
+    /* The packaged GNOME runtime has no gnome-session and therefore no
+     * org.gnome.SessionManager owner.  dm legitimately supplies
+     * XDG_SESSION_ID from pam_systemd; GNOME Shell 46 then builds its
+     * session-manager proxy and sleeps before owning org.gnome.Shell.
+     * The logind session is already established by PAM, so hide the id from
+     * this standalone shell and use its no-session-manager startup path. */
+    unsetenv("XDG_SESSION_ID");
     printf("GNOME-LAUNCH session=gnome display=%s uid=%d\n", display,
            (int)getuid());
     fflush(stdout);

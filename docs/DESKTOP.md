@@ -1315,10 +1315,11 @@ the X11 redirect WM and polls its log for `X11-WM-READY` (not a fixed
 sleep), runs the EGL probe, then forks the real
 `gnome-shell --nested --wayland --no-x11 --wayland-display=wayland-gnome`.
 On shell exit it kills both helpers and returns the shell status, so the
-session launcher observes a normal client exit and logout.  The same
-descriptor is enumerable by the SDDM-class greeter because it reads the same
-directory; the gate below starts it through `ferrum-session` directly, not
-through a PAM-authenticated login.
+session launcher observes a normal client exit and logout.  The updated
+descriptor carries `X-Ferrum-Usr-Links`: `/disk`-backed compatibility
+links under `/usr` that the display manager publishes as root before it
+switches to the account uid (see the DM login gate below).  The greeter
+enumerates the same installed descriptor from the FFS2 data partition.
 
 ### Gate and evidence
 

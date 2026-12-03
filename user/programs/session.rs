@@ -1080,11 +1080,27 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     // component so org.freedesktop.DBus is reachable when the client starts.
     let mut bus_pid = 0u32;
     if !session.bus.is_empty() {
-        let sock = if session.bus_socket.is_empty() {
+        let declared = if session.bus_socket.is_empty() {
             "/run/dbus/session_bus_socket".to_string()
         } else {
             session.bus_socket.clone()
         };
+        // /run/dbus is root-owned for the system bus, and the DM's system
+        // broker already owns /run/dbus/system_bus_socket.  A display-manager
+        // login passes a per-login writable runtime directory; a session bus
+        // belongs there.  The descriptors still name the standard session
+        // path, so relay the broker to that well-known path only when this is
+        // a user session (the DM's root system bus is never replaced).
+        let mut sock = declared.clone();
+        if !session.runtime_dir.is_empty() && declared.starts_with("/run/dbus/") {
+            let mut p = session.runtime_dir.clone();
+            p.push_str("/bus");
+            sock = p;
+        }
+        let mut bus_cmd = session.bus.clone();
+        if sock != declared {
+            bus_cmd = bus_cmd.replace(&declared, &sock);
+        }
         let mut addr = String::new();
         addr.push_str("unix:path=");
         addr.push_str(&sock);
@@ -1094,7 +1110,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         if !wait_socket(&sock, 0) {
             let Some(pid) = spawn_component(
                 "BUS",
-                &session.bus,
+                &bus_cmd,
                 "native",
                 &env,
                 -1,

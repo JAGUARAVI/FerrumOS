@@ -1071,9 +1071,14 @@ def seed_pairs() -> list[tuple[str, str]]:
         src = os.path.join(DISKBIN, name)
         if os.path.exists(src):
             pairs.append((src, "/bin/" + name))
+    # Keep the whole DT_NEEDED closure of libpam.so.0; a subset fails in the
+    # native loader before PAM is ever entered.
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so"):
+                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
+                 "libpam_securetty.so", "libpam_motd.so", "libpam_mail.so",
+                 "libpam_umask.so", "libpam_faillock.so", "libpam_pwquality.so",
+                 "libpam_keyinit.so", "libpam_gnome_keyring.so"):
         src = os.path.join(pam, name)
         if os.path.exists(src):
             pairs.append((src, "/lib/" + name))

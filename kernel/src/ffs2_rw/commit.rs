@@ -70,7 +70,31 @@ pub struct CommitStats {
 }
 
 pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<CommitStats> {
+    commit_with(dev, state, true)
+}
+
+/// Group commit: write the transaction's metadata nodes and update the
+/// in-memory roots without flushing or publishing a superblock.
+///
+/// A sequence of these is followed by one [`commit`], which flushes the data
+/// and metadata written by every group commit and publishes the final
+/// generation.  A crash before that durable commit leaves the previous
+/// superblock intact; new data/metadata blocks may leak, but no published
+/// pointer refers to them and freed blocks stay in `pending_free`, so the
+/// allocator cannot hand them out.
+pub fn commit_group<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<CommitStats> {
+    commit_with(dev, state, false)
+}
+
+fn commit_with<D: BlockDevice>(
+    dev: &mut D,
+    state: &mut Writer,
+    durable: bool,
+) -> WResult<CommitStats> {
     if state.dirty_count() == 0 && state.pending_free.is_empty() {
+        if durable && state.needs_publish {
+            return publish_pending(dev, state);
+        }
         return Ok(CommitStats {
             generation: state.sb.generation,
             sequence: state.sb.sequence,
@@ -79,6 +103,7 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
             ..Default::default()
         });
     }
+
     let started = crate::pit::tsc();
     COMMIT_STEP.store(1, Ordering::Relaxed);
     if let Err(e) = state.validate_light() { return Err(e); }
@@ -102,11 +127,16 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         ..Default::default()
     };
 
-    // 1. Data barrier.
+    // 1. Data barrier.  A group commit keeps the data in the device queue and
+    //    relies on the final durable commit's flush; the COW ordering rule
+    //    only requires that data is durable before the superblock that names
+    //    it, not before every intermediate metadata node.
     COMMIT_STEP.store(3, Ordering::Relaxed);
     crash_point(CrashStage::PreData, generation, state.sb.sequence);
-    dev.flush().map_err(|_| WError::Io)?;
-    crash_point(CrashStage::PostDataFlush, generation, state.sb.sequence);
+    if durable {
+        dev.flush().map_err(|_| WError::Io)?;
+        crash_point(CrashStage::PostDataFlush, generation, state.sb.sequence);
+    }
 
     // 2. Path-copy the three top trees.
     let inode_changes = state.inode_changes()?;
@@ -501,13 +531,11 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         seed,
     )?;
 
-    // 8. Metadata barrier, then publish the next superblock generation.
+    // 8. Metadata barrier, then publish the next superblock generation (or,
+    //    for a group commit, retain the new generation in memory only).
     COMMIT_STEP.store(13, Ordering::Relaxed);
-    dev.flush().map_err(|_| WError::Io)?;
-    crash_point(CrashStage::PostMetaFlush, generation, state.sb.sequence);
     let mut sb = state.sb;
     sb.generation = generation;
-    sb.sequence = sb.sequence.wrapping_add(1);
     // The oldest generation a retained snapshot can still name.  Reclamation
     // uses the exact pin walk, but publishing an honest floor keeps the
     // superblock compatible with the format's generation-pinning contract.
@@ -519,15 +547,28 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         .unwrap_or(generation);
     sb.root_tree = new_root.block;
     sb.flags = FLAG_CLEAN;
-    let slot = ring::commit_superblock(dev, &sb)?;
-    stats.sequence = sb.sequence;
-    stats.slot = slot;
+    if durable {
+        dev.flush().map_err(|_| WError::Io)?;
+        crash_point(CrashStage::PostMetaFlush, generation, state.sb.sequence);
+        sb.sequence = sb.sequence.wrapping_add(1);
+        let slot = ring::commit_superblock(dev, &sb)?;
+        stats.sequence = sb.sequence;
+        stats.slot = slot;
+    } else {
+        stats.sequence = sb.sequence;
+        stats.slot = (sb.sequence % 4) as usize;
+    }
 
-    // 9. The commit is durable.  Discard is a hint and never fatal.
-    let freed_ranges: Vec<(u64, u64)> = state.pending_free.iter().collect();
-    for (start, len) in &freed_ranges {
-        let _ = dev.discard(*start, *len);
-        stats.freed_blocks += *len;
+    // 9. A durable commit may discard the blocks it just freed.  A group
+    //    commit must not: the old superblock still names them and could be
+    //    the recovery target after a crash.  They stay in `pending_free` and
+    //    are not allocatable until the durable merge below.
+    if durable {
+        let freed_ranges: Vec<(u64, u64)> = state.pending_free.iter().collect();
+        for (start, len) in &freed_ranges {
+            let _ = dev.discard(*start, *len);
+            stats.freed_blocks += *len;
+        }
     }
 
     // 10. Publish the in-memory state.
@@ -539,8 +580,17 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     state.tree_blocks.insert(TREE_FREE, free_blocks_vec);
     state.tree_blocks.insert(TREE_REFCOUNT, ref_blocks);
     state.tree_blocks.insert(TREE_ROOT, alloc::vec![new_root.block]);
-    state.free.merge(&state.pending_free);
-    state.pending_free = FreeSpaceMap::new();
+    if durable {
+        state.free.merge(&state.pending_free);
+        state.pending_free = FreeSpaceMap::new();
+        state.needs_publish = false;
+    } else {
+        // Blocks freed by a group commit stay unavailable until the durable
+        // superblock is published.  `pending_free` already participates in
+        // the free-tree item list above, so the on-disk (unpublished) tree is
+        // accurate without letting the allocator reuse live old blocks.
+        state.needs_publish = true;
+    }
     state.clear_dirty();
     COMMIT_STEP.store(14, Ordering::Relaxed);
     if let Err(e) = state.validate_light() { return Err(e); }
@@ -571,6 +621,80 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
                 stats.generation,
                 stats.sequence,
                 stats.meta_allocated,
+                stats.freed_blocks,
+                stats.free_blocks,
+                stats.latency_ms,
+                n
+            );
+        }
+    }
+    Ok(stats)
+}
+
+/// Publish a generation that was built entirely by group commits.
+///
+/// No tree changes remain, so this only has to flush the data and metadata
+/// nodes written since the last durable superblock, write the next primary
+/// and backup slots, and merge the deferred free set into the allocator.
+fn publish_pending<D: BlockDevice>(
+    dev: &mut D,
+    state: &mut Writer,
+) -> WResult<CommitStats> {
+    let started = crate::pit::tsc();
+    COMMIT_STEP.store(13, Ordering::Relaxed);
+    dev.flush().map_err(|_| WError::Io)?;
+    let mut sb = state.sb;
+    sb.sequence = sb.sequence.wrapping_add(1);
+    sb.oldest_live_gen = state
+        .snapshots
+        .values()
+        .map(|r| r.generation)
+        .min()
+        .unwrap_or(sb.generation);
+    sb.root_tree = state.root.block;
+    sb.flags = FLAG_CLEAN;
+    let slot = ring::commit_superblock(dev, &sb)?;
+    let mut stats = CommitStats {
+        generation: sb.generation,
+        sequence: sb.sequence,
+        slot,
+        free_blocks: 0,
+        ..Default::default()
+    };
+    let freed_ranges: Vec<(u64, u64)> = state.pending_free.iter().collect();
+    for (start, len) in &freed_ranges {
+        let _ = dev.discard(*start, *len);
+        stats.freed_blocks += *len;
+    }
+    state.sb = sb;
+    state.free.merge(&state.pending_free);
+    state.pending_free = FreeSpaceMap::new();
+    state.needs_publish = false;
+    state.clear_dirty();
+    COMMIT_STEP.store(14, Ordering::Relaxed);
+    state.validate_light()?;
+    stats.free_blocks = state.live_free();
+    stats.latency_ms = if crate::pit::tsc_hz() > 0 {
+        crate::pit::tsc()
+            .wrapping_sub(started)
+            .saturating_mul(1000)
+            / crate::pit::tsc_hz()
+    } else {
+        0
+    };
+    COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    COMMIT_TOTAL_MS.fetch_add(stats.latency_ms, Ordering::Relaxed);
+    COMMIT_MAX_MS.fetch_max(stats.latency_ms, Ordering::Relaxed);
+    LAST_META_ALLOCATED.store(0, Ordering::Relaxed);
+    LAST_FREED_BLOCKS.store(stats.freed_blocks, Ordering::Relaxed);
+    LAST_GENERATION.store(stats.generation, Ordering::Relaxed);
+    if stats.latency_ms >= SLOW_COMMIT_MS {
+        let n = SLOW_COMMIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 3 || n % 64 == 0 {
+            crate::kprintln!(
+                "ffs2: slow publish gen={} seq={} -freed={} free={} ms={} n={}",
+                stats.generation,
+                stats.sequence,
                 stats.freed_blocks,
                 stats.free_blocks,
                 stats.latency_ms,

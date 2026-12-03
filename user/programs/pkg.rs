@@ -1871,10 +1871,6 @@ fn manifest_failure_code(root: &Path, name: &[u8]) -> i32 {
     }
 }
 
-fn find_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
-    db_owner(root, rel, out)
-}
-
 fn dependent_of(root: &Path, target: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
     let _mark = ArenaMark::new();
     let pkg = new_pkg();
@@ -2152,6 +2148,7 @@ fn dir_needed_by(pkg: &Pkg, rel: &[u8]) -> bool {
 }
 
 fn preflight_entry(
+    db: &DbCache,
     root: &Path,
     rel: &[u8],
     force: bool,
@@ -2174,7 +2171,7 @@ fn preflight_entry(
     }
 
     let mut owner = [0u8; 64];
-    let owner_len = match find_owner(root, rel, &mut owner) {
+    let owner_len = match db.owner(rel, &mut owner) {
         Ok(v) => v,
         Err(_) => {
             eprintln!("pkg: installed package database is corrupt");
@@ -2322,6 +2319,39 @@ fn restore_old_manifest(root: &Path, txn: &Path, mpath: &Path) -> Result<(), ()>
         return Err(());
     }
     Ok(())
+}
+
+/// One package mutation as a single grouped-commit FFS2 transaction.
+///
+/// `pkg` performs many small file creates, writes, renames, backups and
+/// rollback unlinks.  Without a batch each one published its own COW
+/// superblock; a 5 MiB package with 15 files took minutes under TCG.
+/// `begin` asks the kernel for a batch on the writable FFS2 mount; if the
+/// root is not FFS2 (tests install into a memfs root) the helper returns a
+/// negative errno and every operation keeps its normal durable behavior.
+struct TxnBatch {
+    active: bool,
+}
+
+impl TxnBatch {
+    fn begin(root: &Path) -> Self {
+        let r = root.as_bytes();
+        // The kernel selects the writable FerrumFS2 mount, which is /disk on
+        // the shipped image.  Do not bracket a different root (or a path that
+        // merely starts with the same letters) against that mount.
+        let batchable = r == b"/disk" || r.starts_with(b"/disk/");
+        TxnBatch {
+            active: batchable && fs_txn_begin() == 0,
+        }
+    }
+}
+
+impl Drop for TxnBatch {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs_txn_end();
+        }
+    }
 }
 
 fn install_package(
@@ -2514,12 +2544,22 @@ fn install_package(
     }
 
     // All path/conflict checks happen before the root or any files are
-    // touched, so a rejected package leaves no partial install.
+    // touched, so a rejected package leaves no partial install.  Load the
+    // installed database once: scanning it per entry made a 400-file package
+    // read a growing multi-hundred-KiB file 800 times.
+    let db_cache = match DbCache::load(root) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("pkg: installed package database is corrupt");
+            return EXIT_DB;
+        }
+    };
     for i in 0..pkg.entry_count {
         let mut rel = [0u8; MAX_PATH];
         let rel_len = pkg.entries[i].path_len;
         rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
         if let Err(code) = preflight_entry(
+            &db_cache,
             root,
             &rel[..rel_len],
             force,
@@ -2543,7 +2583,7 @@ fn install_package(
             return EXIT_DB;
         }
         let mut owner = [0u8; 64];
-        match find_owner(root, old.entry_path(j), &mut owner) {
+        match db_cache.owner(old.entry_path(j), &mut owner) {
             Ok(Some(n)) if &owner[..n] == name_bytes => {}
             Ok(Some(_)) => {
                 eprintln!(
@@ -2659,11 +2699,19 @@ fn install_package(
     }
     // Re-run the ownership preflight under the lock: another installer may
     // have committed between the unlocked preflight and this transaction.
+    let db_cache = match DbCache::load(root) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("pkg: installed package database is corrupt");
+            return EXIT_DB;
+        }
+    };
     for i in 0..pkg.entry_count {
         let mut rel = [0u8; MAX_PATH];
         let rel_len = pkg.entries[i].path_len;
         rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
         if let Err(code) = preflight_entry(
+            &db_cache,
             root,
             &rel[..rel_len],
             force,
@@ -2679,6 +2727,11 @@ fn install_package(
         eprintln!("pkg: transaction path too long");
         return EXIT_BAD_PKG;
     }
+    // From here to the function's final return, every staged write, rename,
+    // backup restore and rollback unlink belongs to one FFS2 transaction.
+    // The guard's Drop publishes it once; dropping it on an error path also
+    // commits the rollback, so the visible filesystem is the clean old state.
+    let _batch = TxnBatch::begin(root);
     if path_is_dir(txn.as_bytes()) {
         cleanup_txn(&txn, pkg.entry_count, old.entry_count);
     }
@@ -2844,7 +2897,16 @@ fn install_package(
             return EXIT_BAD_PKG;
         }
         if pkg.entries[i].mode != 0 {
-            let c = chmod(dst.as_bytes(), pkg.entries[i].mode);
+            // Creation leaves a regular file at 0644 & ~umask.  Most package
+            // entries (headers, sources, libraries) need exactly 0644, and an
+            // unconditional chmod is a separate FFS2 COW metadata commit per
+            // file.  Read the current mode and only chmod when it differs;
+            // this preserves policy under a non-default umask while removing
+            // thousands of redundant commits from a toolchain install.
+            let mut meta = FsMeta::zeroed();
+            let already = stat_meta(dst.as_bytes(), &mut meta) >= 0
+                && (meta.mode & 0o777) == pkg.entries[i].mode;
+            let c = if already { 0 } else { chmod(dst.as_bytes(), pkg.entries[i].mode) };
             if c < 0 {
                 eprintln!(
                     "pkg: cannot set mode on {}: {}",
@@ -3123,6 +3185,7 @@ fn remove_package(
         eprintln!("pkg: transaction path too long");
         return EXIT_DB;
     }
+    let _batch = TxnBatch::begin(root);
     cleanup_txn(&txn, pkg.entry_count, 0);
     if mkdir(txn.as_bytes()) < 0 {
         eprintln!("pkg: cannot create transaction directory");

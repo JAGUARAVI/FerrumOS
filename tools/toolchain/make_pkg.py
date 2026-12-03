@@ -7,13 +7,18 @@ not the byte ceiling.  The packages therefore split by file count while
 keeping each payload self-contained:
 
   ferrum-toolchain-base-01       loaders, C/C++ runtime libraries, dash,
-                                 GNU binutils and the guest wrappers
+                                 GNU binutils, wrappers and probe sources
   ferrum-toolchain-sysroot-NN    `/disk/tc/sysroot` (C/C++ headers, crt,
                                  linker-visible libraries)
   ferrum-toolchain-gcc-NN        `/disk/tc/gcc` (GCC 13.3.0, PIE cc1/cc1plus)
   ferrum-toolchain-clang-NN      Clang/LLVM/lld drivers
   ferrum-toolchain-clangrt-NN    Clang builtin headers and compiler-rt
   ferrum-toolchain-llvm-NN       `libLLVM`/`libclang-cpp` in `/lib`
+  ferrum-toolchain-rust-NN       rustc + host LLVM/driver + std sysroot
+  ferrum-toolchain-python-NN     CPython 3.12 interpreter, stdlib and headers
+  ferrum-toolchain-node-NN       Node.js 18 binary, N-API headers and builtins
+  ferrum-toolchain-native-NN     native-ABI musl/libc++ headers, archives and
+                                 the ferrum-cc/ferrum-c++/ferrum-rustc runtime
   ferrum-toolchain-meta-01       manifest, licenses and the check script
 
 Every package except `base` and `meta` depends on `ferrum-toolchain-base`.
@@ -45,7 +50,7 @@ VERSION = "1.0.0"
 BASE = "ferrum-toolchain-base-01"
 LICENSE = ("MIT AND Apache-2.0 AND LGPL-2.1-or-later AND "
            "GPL-3.0-or-later WITH GCC-exception-3.1 AND PSF-2.0")
-MAX_FILES = 100  # entry cap is 128; keep headroom for directories/metadata
+MAX_FILES = 400  # v1 entry cap is 512; keep headroom for directories/metadata
 
 
 def run(cmd):
@@ -163,13 +168,16 @@ def stage_base(work, repo):
             p = os.path.join(dp, name)
             rel = os.path.relpath(p, stage).replace(os.sep, "/")
             entries.append((p, rel, os.stat(p).st_mode & 0o7777))
-    for name in ("hello.c", "cxx17.cpp", "cxx_threads.cpp", "llvm.c"):
+    for name in ("hello.c", "c11.c", "cxx17.cpp", "cxx_threads.cpp", "llvm.c",
+                 "hello.py", "hello.js", "hello.rs", "rust_std.rs",
+                 "pyprobe.py", "pyembed.c", "nodeprobe.js", "pyext.c",
+                 "nodeaddon.c", "native_hello.c", "native_tls.c"):
         p = os.path.join(stage, "tc", "src", name)
         entries.append((p, f"tc/src/{name}", 0o644))
     entries.sort(key=lambda e: e[1])
-    if len(entries) > 128:
+    if len(entries) > 500:
         raise SystemExit(f"toolchain: base package has {len(entries)} files "
-                         "(v1 entry cap is 128)")
+                         "(v1 entry cap is 512)")
     root = os.path.join(work, "base")
     shutil.rmtree(root, ignore_errors=True)
     for host, rel, mode in entries:
@@ -195,10 +203,13 @@ def stage_meta(work, repo):
     with open(os.path.join(root, "tc", "pkg", "check.sh"), "w") as fh:
         fh.write(
             "#!/disk/bin/dash\n"
-            "echo 'ferrum-toolchain 1.0.0 (Linux ABI, in-guest)'\n"
+            "echo 'ferrum-toolchain 1.0.0 (Linux ABI + native ABI, in-guest)'\n"
             "/disk/tc/bin/clang --version\n"
             "/disk/tc/bin/ld.lld --version\n"
-            "/disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0 --version\n")
+            "/disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0 --version\n"
+            "/disk/tc/rust/bin/rustc --version\n"
+            "PYTHONHOME=/disk/tc/python /disk/tc/python/bin/python3.12 -V\n"
+            "/disk/tc/node/bin/node --version\n")
     os.chmod(os.path.join(root, "tc", "pkg", "check.sh"), 0o755)
     return [package(root, "ferrum-toolchain-meta-01",
                     "FerrumOS in-guest toolchain manifest, licenses and "
@@ -232,7 +243,13 @@ def main(argv):
             ("gcc", ("tc", "gcc"), "GCC 13.3.0 with PIE cc1/cc1plus"),
             ("clang", ("tc", "bin"), "Clang/LLVM/lld drivers"),
             ("clangrt", ("tc", "lib", "clang"), "Clang builtin headers and "
-                                                "compiler-rt builtins")):
+                                                "compiler-rt builtins"),
+            ("python", ("tc", "python"), "CPython 3.12 interpreter, stdlib "
+                                         "and C API headers"),
+            ("node", ("tc", "node"), "Node.js 18 binary, N-API headers and "
+                                     "externalized builtin scripts"),
+            ("native", ("tc", "native"), "native-ABI musl/libc++ headers, "
+                                         "archives and driver runtime")):
         src = os.path.join(STAGE, *tree)
         if not os.path.isdir(src):
             raise SystemExit(f"toolchain: missing {src}")
@@ -248,6 +265,21 @@ def main(argv):
         llvm_libs.append((p, f"lib/{name}", 0o644))
     pkgs += emit_group(work, "llvm", llvm_libs,
                        "LLVM shared libraries for Clang", depends=[BASE])
+    # Rust carries the driver (a 164 MiB DSO), its private LLVM (208 MiB) and
+    # the x86_64-unknown-linux-gnu std sysroot.  Those libraries live in
+    # /disk/lib next to the C/C++ runtime, exactly where the guest rustc and
+    # the dynamic loader find DT_NEEDED names.  The v1 256 MiB per-entry cap
+    # is why this stays a v1 package: the Rust LLVM is 208 MiB.
+    rust_entries = collect_tree(os.path.join(STAGE, "tc", "rust"), "tc/rust")
+    for name in sorted(os.listdir(os.path.join(STAGE, "lib"))):
+        if name.startswith(("librustc_driver-", "libLLVM.so.23.1-rust-",
+                            "libstd-")):
+            p = os.path.join(STAGE, "lib", name)
+            if os.path.isfile(p):
+                rust_entries.append((p, f"lib/{name}", 0o644))
+    rust_entries.sort(key=lambda e: e[1])
+    pkgs += emit_group(work, "rust", rust_entries,
+                       "rustc 1.100 with std, driver and LLVM", depends=[BASE])
     pkgs += stage_meta(work, a.repo)
 
     with open(os.path.join(a.repo, "SHA256SUMS"), "w") as fh:

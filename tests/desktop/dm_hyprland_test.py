@@ -201,11 +201,14 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
     pam = os.path.join(BUILD, "pam")
     for name in ("dm", "greeter", "dm-auth", "ferrum-session", "dbusd"):
         hostfs_put(fs, os.path.join(diskbin, name), "/bin/" + name)
+    # Keep the whole DT_NEEDED closure of libpam.so.0; a subset fails in the
+    # native loader before PAM is ever entered.
     for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
                  "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
                  "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
-                 "libpam_umask.so", "libpam_keyinit.so",
-                 "libpam_gnome_keyring.so"):
+                 "libpam_securetty.so", "libpam_motd.so", "libpam_mail.so",
+                 "libpam_umask.so", "libpam_faillock.so", "libpam_pwquality.so",
+                 "libpam_keyinit.so", "libpam_gnome_keyring.so"):
         hostfs_put(fs, os.path.join(pam, name), "/lib/" + name)
     for src, dst in (
         (os.path.join(ROOT, "tests", "pam", "pam.d", "ferrum-dm"), "/etc/pam.d/ferrum-dm"),
