@@ -135,16 +135,17 @@ class Serial:
             self.buf = b""
         return out
 
-    def send(self, text: str, pace: float = 0.0):
+    def send(self, text: str, pace: float = 0.0, newline: bool = True):
         """Send one shell line.
 
         The COM1 RX path is polled/IRQ-fed and a burst longer than the UART
         FIFO can lose characters while the guest is busy.  Tests that drive
         the shell during a long client stall pass a small per-byte pace; a
         closed peer is reported as a test failure with the QEMU status, not
-        as a raw BrokenPipe traceback.
+        as a raw BrokenPipe traceback.  ``newline=False`` lets a caller build
+        a FIFO-safe chunked line and send the terminator separately.
         """
-        data = text.encode() + b"\n"
+        data = text.encode() + (b"\n" if newline else b"")
         try:
             if pace <= 0:
                 self.sock.sendall(data)

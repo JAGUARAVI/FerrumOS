@@ -285,16 +285,28 @@ def wait_shell_prompt(s, timeout: float = 60) -> None:
         s.serial.read_until(b"ferrum:/# ", timeout)
 
 
+def send_console(s, text: str) -> None:
+    """Send one shell line in FIFO-sized chunks with a settling gap.
+
+    The 16550 RX FIFO is 16 bytes.  A one-byte/millisecond send is not flow
+    control: a TCG scheduling stall longer than ~1.4 ms lets the FIFO overrun
+    and silently loses the tail (the old 200-byte xterm line arrived as argc
+    15).  Send eight bytes, then leave 50 ms for the guest to drain them
+    before loading the next chunk.  The line terminator is sent separately.
+    """
+    data = text.encode()
+    for i in range(0, len(data), 8):
+        s.serial.send(data[i:i + 8].decode(), newline=False)
+        time.sleep(0.05)
+    s.serial.send("", newline=True)
+
+
 def send_line(s, line: str, expect: bytes, timeout: float = 30,
               attempts: int = 3) -> None:
-    """Send a shell line, pacing bytes and retrying if the UART drops it.
-
-    The COM1 RX FIFO can lose a burst while the guest is busy; a lost
-    `linux-spawn` line otherwise looks like a client that never starts.
-    """
+    """Send a shell line with FIFO-safe chunking and retry if it is lost."""
     for attempt in range(attempts):
         start = len(s.serial.all)
-        s.serial.send(line, pace=0.001)
+        send_console(s, line)
         end = time.time() + timeout
         while time.time() < end:
             if expect in bytes(s.serial.all)[start:]:
@@ -309,7 +321,7 @@ def send_line(s, line: str, expect: bytes, timeout: float = 30,
 def shell_cmd(s, line: str, marker: bytes, timeout: float = 120) -> str:
     start = len(s.serial.all)
     s.serial.read_until(b"ferrum:/# ", 3)
-    s.serial.send(line, pace=0.001)
+    send_console(s, line)
     wait_all(s, marker, timeout, line)
     text = all_text(s)[start:]
     s.serial.read_until(b"ferrum:/# ", 10)
@@ -396,7 +408,7 @@ def wait_new_map(s, before: int, timeout: float = 600):
 
 def procdump_all(s) -> None:
     pids = " ".join(str(i) for i in range(2, 22))
-    s.serial.send("linux-spawn /disk/bin/x11-procdump " + pids, pace=0.001)
+    send_console(s, "linux-spawn /disk/bin/x11-procdump " + pids)
     try:
         wait_all(s, b"PROCDUMP done", 90, "procdump")
     except Fail:
@@ -616,8 +628,9 @@ def check_real_clients(s, out_w: int, out_h: int):
     # geometry and colours live in /tmp/Xresources (loaded with xrdb above):
     # a long -xrm list on this console lost its tail to the UART RX FIFO and
     # made xterm reject the line.  Keep this command short.
+    before = len(maps(s))
     spawn_client(s, "xterm", "/disk/bin/xterm", ["-title", "ferrum-xterm"])
-    xm = wait_new_map_probe(s, len(maps(s)), 900)
+    xm = wait_new_map_probe(s, before, 900)
     expect_color(s, os.path.join(s.dir, "xterm-bg.ppm"),
                  xm[2] + xm[4] - 30, xm[3] + 8, 20, 20,
                  (255, 255, 255), 80, "xterm background")
@@ -864,7 +877,7 @@ def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
                   "popup", "glxgears"] if gpu else
               ["xclock", "xev", "probe", "popup"])
     # The XI2 raw-event client owns no window; a stop file ends it cleanly.
-    s.serial.send("run /bin/touch /tmp/xi2-stop", pace=0.001)
+    send_console(s, "run /bin/touch /tmp/xi2-stop")
     time.sleep(1.0)
     if client_exit(s, "xi2", 60) != 0:
         raise Fail("XI2 raw-event client did not exit 0")
@@ -944,12 +957,9 @@ def main() -> int:
         print("  RESULT: PASS")
         return 0
     except (Fail, w.Fail) as e:
+        # The inner finally has already written the serial transcript; never
+        # truncate it on failure, or the failure has no reproducible evidence.
         print(f"  FAIL {e}")
-        try:
-            with open(LOG, "w") as f:
-                pass
-        except OSError:
-            pass
         return 1
 
 
