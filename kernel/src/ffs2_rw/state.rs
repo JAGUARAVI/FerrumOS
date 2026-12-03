@@ -145,6 +145,11 @@ pub struct Writer {
     /// commit does not walk the same map several times per loop iteration.
     pub refs_rev: u64,
     pub free_rev: u64,
+    /// True after a grouped (soft) commit has written metadata nodes and
+    /// updated the in-memory roots but has not yet published a superblock.
+    /// A later durable commit must flush and publish even when there are no
+    /// dirty items left.
+    pub needs_publish: bool,
 }
 
 fn cap(count: usize, max: usize) -> WResult<()> {
@@ -527,6 +532,7 @@ impl Writer {
             checksum_canonical,
             refs_rev: 1,
             free_rev: 1,
+            needs_publish: false,
         };
         w.validate_semantics(backup_start)?;
         Ok(w)
@@ -1078,6 +1084,20 @@ impl Writer {
         self.dirty_xattrs.clear();
         self.dirty_snapshots.clear();
         self.dirty_checksums.clear();
+    }
+
+    /// Visit one directory's entries in on-disk hash/name order.  This is the
+    /// same order the directory B-tree yields, but it reads the in-memory
+    /// writable state so a grouped-commit batch can see its own staged
+    /// entries before any metadata is written.
+    pub fn readdir_from<F: FnMut(&[u8], DirEntry)>(&self, dir: u64, cb: &mut F) {
+        let start = DirKey::new(dir, 0, &[]);
+        for (key, ent) in self.dirs.range(start..) {
+            if key.dir != dir {
+                break;
+            }
+            cb(&key.name, *ent);
+        }
     }
 
     pub fn extents_for(&self, ino: u64) -> Vec<(u64, Extent)> {

@@ -73,8 +73,14 @@ These are the missing features this alpha does not pretend to have:
 12. no automatic FFS2 snapshot creation, rollback or crash recovery in `pkg`;
 13. the free-space precheck uses the mount table's `free_bytes` plus a 10% margin; it is an estimate, not an allocation reservation;
 14. installed.db is bounded at 128 packages / 2 MiB; the manifest fallback still uses the 256-entry readdir window;
-15. no `fsync` call (FFS2's synchronous COW commit is the current durability story);
-16. no settings daemon; the Settings CLI is base, the Settings GUI ships in the optional desktop test image and the native editor/file tools are base.
+15. the repository index may be up to 4 MiB (the 26-package toolchain index
+    is about 1.6 MiB);
+16. no `fsync` call; a `/disk` install brackets its file operations with
+    native `SYS_FS_TXN` (110), so FFS2 defers all COW metadata to one
+    in-memory dirty overlay and publishes one superblock per package instead
+    of one per operation (FFS2's COW commit remains the durability story);
+17. no settings daemon; the Settings CLI is base, the Settings GUI ships in
+    the optional desktop test image and the native editor/file tools are base.
 
 The practical consequence is that v1 is a **local, trusted, root-run package
 format**.  It is suitable for a demo package and for optional `/disk`

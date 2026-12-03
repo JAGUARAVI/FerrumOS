@@ -425,9 +425,14 @@ commands take `var/lib/pkg/.lock` with `O_CREAT|O_EXCL`; an owner whose PID is
 gone, whose recorded uptime is older than ten minutes, or whose lock is
 malformed is stale and is replaced.  A free-space precheck compares the mount
 table's `free_bytes` with the new payload, old backup bytes, metadata and 10%
-headroom before the transaction.  There is no `fsync` or automatic crash
-replay; FFS2's COW commit is the durability story and `check` reports
-inconsistencies.
+headroom before the transaction; a memfs root with no reported quota skips
+the estimate.  A `/disk` install brackets the whole staging/commit/rollback
+sequence with native `SYS_FS_TXN` (110), so FFS2 keeps the package's COW
+metadata in one in-memory dirty overlay and publishes one superblock for the
+package instead of one per file operation; reads inside the batch see their
+own writes, and a task exit or kill publishes what was written.  There is no
+general `fsync` or automatic crash replay; FFS2's COW commit is the durability
+story and `check` reports inconsistencies.
 
 Version ordering is a total order over digit and non-digit runs: numeric runs
 compare numerically, non-numeric runs bytewise, a numeric run sorts above a

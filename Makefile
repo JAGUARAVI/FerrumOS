@@ -700,6 +700,23 @@ test-toolchain-pkg: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) t
 	@echo "== install the toolchain packages into an empty FFS2 (BIOS)"
 	@set -eu; python3 tests/toolchain/pkg_install_test.py
 
+# Full closure gate: install GCC/G++, Clang/LLVM/lld, Rust std, CPython and
+# Node from the self-contained `.fpkg` repository into a fresh FFS2 volume,
+# then compile and run C11, C++17/STL/exceptions, Rust std, a CPython C
+# extension and embedder, a Node N-API addon and native-ABI C/C++/Rust on
+# BIOS and UEFI.  UEFI reuses the installed volume and reinstalls the meta
+# package through the guest manager.
+test-toolchain-guest: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) toolchain-pkg
+	@echo "== full .fpkg toolchain closure (BIOS + UEFI)"
+	@set -eu; python3 tests/toolchain/guest_pkg_test.py --mode both
+
+# Focused crash/kill proof for SYS_FS_TXN group commit: a hard QEMU kill in
+# the middle of a batch must leave the previous superblock selectable and
+# strict-fsck clean; task exit and SIGKILL must publish and clear the batch.
+test-toolchain-txn: $(HOSTFS_BIN) $(USER_STAMP) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) ffs2-tools
+	@echo "== grouped-commit FFS2 transaction crash/kill gate (BIOS)"
+	@set -eu; python3 tests/toolchain/ffs2_txn_crash_test.py
+
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
 	@set -eu; python3 tools/test_qemu.py --selftest
@@ -2299,6 +2316,7 @@ help:
 	@echo "  make test-cli-agents pinned OpenCode/Claude/Node 22/18, PTY and TLS gate"
 	@echo "  make toolchain-pkg   build the self-contained .fpkg layers"
 	@echo "  make test-toolchain-pkg install them into an empty FFS2 and compile"
+	@echo "  make test-toolchain-guest full .fpkg closure on BIOS + UEFI (C11/C++17/Rust/Python/Node)"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

@@ -2321,6 +2321,39 @@ fn restore_old_manifest(root: &Path, txn: &Path, mpath: &Path) -> Result<(), ()>
     Ok(())
 }
 
+/// One package mutation as a single grouped-commit FFS2 transaction.
+///
+/// `pkg` performs many small file creates, writes, renames, backups and
+/// rollback unlinks.  Without a batch each one published its own COW
+/// superblock; a 5 MiB package with 15 files took minutes under TCG.
+/// `begin` asks the kernel for a batch on the writable FFS2 mount; if the
+/// root is not FFS2 (tests install into a memfs root) the helper returns a
+/// negative errno and every operation keeps its normal durable behavior.
+struct TxnBatch {
+    active: bool,
+}
+
+impl TxnBatch {
+    fn begin(root: &Path) -> Self {
+        let r = root.as_bytes();
+        // The kernel selects the writable FerrumFS2 mount, which is /disk on
+        // the shipped image.  Do not bracket a different root (or a path that
+        // merely starts with the same letters) against that mount.
+        let batchable = r == b"/disk" || r.starts_with(b"/disk/");
+        TxnBatch {
+            active: batchable && fs_txn_begin() == 0,
+        }
+    }
+}
+
+impl Drop for TxnBatch {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs_txn_end();
+        }
+    }
+}
+
 fn install_package(
     root: &Path,
     file: &[u8],
@@ -2694,6 +2727,11 @@ fn install_package(
         eprintln!("pkg: transaction path too long");
         return EXIT_BAD_PKG;
     }
+    // From here to the function's final return, every staged write, rename,
+    // backup restore and rollback unlink belongs to one FFS2 transaction.
+    // The guard's Drop publishes it once; dropping it on an error path also
+    // commits the rollback, so the visible filesystem is the clean old state.
+    let _batch = TxnBatch::begin(root);
     if path_is_dir(txn.as_bytes()) {
         cleanup_txn(&txn, pkg.entry_count, old.entry_count);
     }
@@ -3147,6 +3185,7 @@ fn remove_package(
         eprintln!("pkg: transaction path too long");
         return EXIT_DB;
     }
+    let _batch = TxnBatch::begin(root);
     cleanup_txn(&txn, pkg.entry_count, 0);
     if mkdir(txn.as_bytes()) < 0 {
         eprintln!("pkg: cannot create transaction directory");

@@ -632,7 +632,10 @@ def make_sidecar(
 
 def parse_package_bytes(raw: bytes) -> dict:
     """Strict v1/v2 parser mirroring the guest's reader."""
-    if len(raw) < 32 or len(raw) > FORMATS[2]["package_file"]:
+    # The magic decides the real bound; this pre-check must admit the larger
+    # v1 package file (the Rust driver + LLVM + std closure is >512 MiB) so a
+    # v1 package is not rejected as if it were a v2 one.
+    if len(raw) < 32 or len(raw) > FORMATS[1]["package_file"]:
         raise BuildError("package size is outside the format bounds")
     off = 0
 
@@ -833,7 +836,7 @@ def build(args) -> int:
 def verify(args) -> int:
     try:
         with open(args.verify, "rb") as f:
-            raw = f.read(FORMATS[2]["package_file"] + 1)
+            raw = f.read(FORMATS[1]["package_file"] + 1)
     except OSError as exc:
         print(f"mkpkg: cannot read {args.verify}: {exc}", file=sys.stderr)
         return 2
