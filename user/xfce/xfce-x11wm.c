@@ -136,65 +136,6 @@ static void client_list_add(Window w)
                     (unsigned char *)clients, client_count);
 }
 
-static void set_cardinals(const char *name, const long *vals, int n)
-{
-    Atom atom = XInternAtom(dpy, name, False);
-    XChangeProperty(dpy, root, atom, XA_CARDINAL, 32, PropModeReplace,
-                    (const unsigned char *)vals, n);
-}
-
-static void set_wm_props(void)
-{
-    Window check = XCreateSimpleWindow(dpy, root, -1000, -1000, 5, 5, 0, 0, 0);
-    Atom check_atom = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
-    Atom name_atom = XInternAtom(dpy, "_NET_WM_NAME", False);
-    Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
-    Atom supported = XInternAtom(dpy, "_NET_SUPPORTED", False);
-    const char name[] = "Ferrum X11 WM";
-    Atom atoms[] = {
-        XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False),
-        XInternAtom(dpy, "_NET_SUPPORTED", False),
-        XInternAtom(dpy, "_NET_CLIENT_LIST", False),
-        XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False),
-        XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False),
-        XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False),
-        XInternAtom(dpy, "_NET_DESKTOP_GEOMETRY", False),
-        XInternAtom(dpy, "_NET_WORKAREA", False),
-        XInternAtom(dpy, "_NET_WM_NAME", False),
-        XInternAtom(dpy, "_NET_WM_STATE", False),
-        XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False),
-        XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False),
-        XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False),
-    };
-    long one = 1;
-    long geom[2] = { DisplayWidth(dpy, DefaultScreen(dpy)),
-                     DisplayHeight(dpy, DefaultScreen(dpy)) };
-    long work[4] = { 0, 34, DisplayWidth(dpy, DefaultScreen(dpy)),
-                     DisplayHeight(dpy, DefaultScreen(dpy)) - 34 };
-    long cur = 0;
-
-    /* Owning the WM_S0 selection is what xfce4-panel, xfsettingsd and
-     * xfdesktop actually test.  A _NET_SUPPORTING_WM_CHECK property alone is
-     * not enough: without this selection the panel prints "No window manager
-     * registered" and never positions itself as a dock. */
-    XSetSelectionOwner(dpy, XInternAtom(dpy, "WM_S0", False), check,
-                       CurrentTime);
-    XChangeProperty(dpy, root, check_atom, XA_WINDOW, 32, PropModeReplace,
-                    (unsigned char *)&check, 1);
-    XChangeProperty(dpy, check, check_atom, XA_WINDOW, 32, PropModeReplace,
-                    (unsigned char *)&check, 1);
-    XChangeProperty(dpy, check, name_atom, utf8, 8, PropModeReplace,
-                    (const unsigned char *)name, (int)strlen(name));
-    XChangeProperty(dpy, root, supported, XA_ATOM, 32, PropModeReplace,
-                    (unsigned char *)atoms, (int)(sizeof(atoms) / sizeof(atoms[0])));
-    set_cardinals("_NET_NUMBER_OF_DESKTOPS", &one, 1);
-    set_cardinals("_NET_CURRENT_DESKTOP", &cur, 1);
-    set_cardinals("_NET_DESKTOP_GEOMETRY", geom, 2);
-    set_cardinals("_NET_WORKAREA", work, 4);
-    XMapWindow(dpy, check);
-    XSync(dpy, False);
-}
-
 static void logout_now(void)
 {
     pid_t pid = fork();
@@ -271,7 +212,8 @@ int main(int argc, char **argv)
     int i;
     long mask;
 
-    marker("X11-WM-BOOT argc=%d display=%s", argc,
+    marker("X11-WM-BOOT argc=%d arg=%s display=%s", argc,
+           argc > 1 ? argv[1] : "(none)",
            getenv("DISPLAY") ? getenv("DISPLAY") : "(default)");
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--redirect-only") == 0)
@@ -281,6 +223,9 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    /* Always redirect-only: xfwm4 is the only WM_S0/SubstructureRedirect
+     * owner in an XFCE session.  Never install a competing EWMH surface. */
+    redirect_only = 1;
     for (i = 0; i < 18000; i++) {
         dpy = XOpenDisplay(NULL);
         if (dpy != NULL)
@@ -313,7 +258,6 @@ int main(int argc, char **argv)
     XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
     XSync(dpy, False);
     if (!redirect_only) {
-        set_wm_props();
         marker("X11-WM-READY display=%s root=0x%lx composite=%d.%d",
                DisplayString(dpy), (unsigned long)root, maj, min);
     } else {

@@ -61,9 +61,17 @@ static void set_path_env(void)
     setenv("GSETTINGS_BACKEND", "memory", 1);
     setenv("GIO_USE_VFS", "local", 1);
     setenv("SHELL", "/disk/bin/dash", 1);
+    /* XFCE is an X11 session.  The display manager exports the greeter's
+     * Wayland socket to the session; remove it (and Wayland-only backend
+     * selection) from every child so GTK/Xfce clients cannot connect to the
+     * greeter compositor instead of DISPLAY=:0.  Xwayland was already
+     * started by the DM and keeps its own environment. */
+    setenv("XDG_SESSION_TYPE", "x11", 1);
     setenv("XDG_CURRENT_DESKTOP", "XFCE", 1);
     setenv("XDG_SESSION_DESKTOP", "xfce", 1);
     setenv("DESKTOP_SESSION", "xfce", 1);
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("WAYLAND_SOCKET");
     if (getenv("PATH") == NULL)
         setenv("PATH", "/bin:/disk/bin", 1);
     if (getenv("HOME") == NULL)
@@ -415,61 +423,41 @@ static void terminate(pid_t pid, const char *what)
     waitpid(pid, NULL, WNOHANG);
 }
 
-/* Probe one Xfconf channel with a hard deadline.  A daemon that accepts a
- * connection but never answers a channel read is exactly the state that
- * leaves xfwm4 sleeping with a frozen CPU time; a plain waitpid() would hang
- * the runner and the gate would only see its own timeout. */
-static int probe_xfconf_channel(const char *channel, int timeout_ms)
+/* Wait for the real xfconfd to finish its startup window alive.
+ * Do not open a stream of short-lived xfconf-query connections here: the
+ * bounded D-Bus broker reuses client slots, and a probe storm can make the
+ * daemon lose org.xfce.Xfconf before xfce4-session, the panel and xfdesktop
+ * connect.  A short bounded settle plus a real process liveness check is
+ * enough; the panel itself will wait for the name if it is still arriving. */
+static int wait_xfconfd(pid_t pid)
 {
-    pid_t pid = fork();
-    long start;
-    int status = 0;
+    long start = now_ms();
+    int i;
 
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) {
-            dup2(nullfd, 1);
-            dup2(nullfd, 2);
-        }
-        execl("/disk/bin/xfconf-query", "xfconf-query",
-              "-c", channel, "-l", (char *)NULL);
-        _exit(127);
-    }
-    start = now_ms();
-    for (;;) {
+    for (i = 0; i < 100; i++) {
+        int status = 0;
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) {
-            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                marker("XFCE-XFCONF-CHANNEL channel=%s result=ok ms=%ld",
-                       channel, now_ms() - start);
-                return 0;
-            }
-            marker("XFCE-XFCONF-CHANNEL channel=%s result=exit status=%d "
-                   "ms=%ld", channel,
-                   WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-                   now_ms() - start);
+            if (WIFEXITED(status))
+                marker("XFCE-XFCONFD-EXIT pid=%ld status=%d", (long)pid,
+                       WEXITSTATUS(status));
+            else if (WIFSIGNALED(status))
+                marker("XFCE-XFCONFD-EXIT pid=%ld signal=%d", (long)pid,
+                       WTERMSIG(status));
+            else
+                marker("XFCE-XFCONFD-EXIT pid=%ld status=unknown", (long)pid);
             return -1;
         }
-        if (now_ms() - start >= timeout_ms) {
-            marker("XFCE-XFCONF-CHANNEL channel=%s result=timeout ms=%ld",
-                   channel, now_ms() - start);
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-            return -1;
+        if (i == 50) {
+            marker("XFCE-XFCONFD-READY pid=%ld wait_ms=%ld", (long)pid,
+                   now_ms() - start);
+            return 0;
         }
         usleep(100000);
     }
-}
-
-static int wait_xfconfd(void)
-{
-    if (probe_xfconf_channel("xfce4-session", 60000) != 0)
-        return -1;
-    if (probe_xfconf_channel("xfwm4", 60000) != 0)
-        return -1;
-    return probe_xfconf_channel("xfce4-panel", 60000);
+    marker("XFCE-XFCONFD-READY pid=%ld wait_ms=%ld", (long)pid,
+           now_ms() - start);
+    return 0;
 }
 
 int main(void)
@@ -494,6 +482,12 @@ int main(void)
     marker("XFCE-SESSION-START display=%s wayland=%s",
            getenv("DISPLAY") ? getenv("DISPLAY") : "(default)",
            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(none)");
+    marker("XFCE-SESSION-X11-ENV display=%s gdk=%s session_type=%s "
+           "wayland=%s",
+           getenv("DISPLAY") ? getenv("DISPLAY") : "(default)",
+           getenv("GDK_BACKEND") ? getenv("GDK_BACKEND") : "(unset)",
+           getenv("XDG_SESSION_TYPE") ? getenv("XDG_SESSION_TYPE") : "(unset)",
+           getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(unset)");
     marker("XFCE-SESSION-ENV dbus=%s runtime=%s",
            getenv("DBUS_SESSION_BUS_ADDRESS") ? getenv("DBUS_SESSION_BUS_ADDRESS") : "(none)",
            getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "(none)");
@@ -514,10 +508,7 @@ int main(void)
         conf_pid = start_program(argv[0], argv);
         if (conf_pid > 0) {
             marker("XFCE-XFCONFD pid=%ld", (long)conf_pid);
-            if (wait_xfconfd() == 0)
-                marker("XFCE-XFCONFD-READY pid=%ld", (long)conf_pid);
-            else
-                marker("XFCE-XFCONFD-TIMEOUT pid=%ld", (long)conf_pid);
+            wait_xfconfd(conf_pid);
         } else {
             marker("XFCE-XFCONFD-MISSING path=/disk/lib/xfce4/xfconf/xfconfd");
         }
@@ -530,20 +521,41 @@ int main(void)
             dpy, XInternAtom(dpy, "WM_S0", False));
         char name[256];
 
+        int existing = (check != None || wm_s0 != None);
+        int existing_xfwm4;
+
         wm_name(dpy, check, name, sizeof(name));
+        existing_xfwm4 = existing && strcmp(name, "Xfwm4") == 0;
         marker("XFCE-WM-CHECK check=0x%lx wm_s0=0x%lx present=%s "
-               "name=\"%s\"", (unsigned long)check, (unsigned long)wm_s0,
-               (check != None || wm_s0 != None) ? "yes" : "no", name);
-        if (check != None || wm_s0 != None) {
-            /* Never start a second WM next to an existing selection owner.
-             * In particular the XFCE descriptor must start xfce-x11wm in
-             * --redirect-only mode, so this path stays xfwm4. */
+               "name=\"%s\" xfwm4=%s", (unsigned long)check,
+               (unsigned long)wm_s0, existing ? "yes" : "no", name,
+               existing_xfwm4 ? "yes" : "no");
+        if (existing_xfwm4) {
+            /* A real xfwm4 already owns the display (session re-entry).
+             * Keep it rather than starting a second window manager. */
             marker("XFCE-WM mode=existing check=0x%lx wm_s0=0x%lx",
                    (unsigned long)check, (unsigned long)wm_s0);
             marker("XFCE-WM-READY mode=existing");
         } else {
-            char *argv[] = { "/disk/bin/xfwm4", "--compositor=off",
-                             "--vblank=off", NULL };
+            char *argv[5] = { "/disk/bin/xfwm4", "--compositor=off",
+                              "--vblank=off", NULL, NULL };
+            if (existing) {
+                /* Never trust an arbitrary check/selection owner.  The XFCE
+                 * helper is redirect-only now; a stale owner gets replaced by
+                 * the real xfwm4 instead of silently skipping it. */
+                marker("XFCE-WM-CONFLICT check=0x%lx wm_s0=0x%lx "
+                       "name=\"%s\" action=replace", (unsigned long)check,
+                       (unsigned long)wm_s0, name);
+                argv[3] = "--replace";
+            }
+            marker("XFCE-WM-ENV display=%s gdk=%s session_type=%s "
+                   "wayland=%s",
+                   getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)",
+                   getenv("GDK_BACKEND") ? getenv("GDK_BACKEND") : "(unset)",
+                   getenv("XDG_SESSION_TYPE") ? getenv("XDG_SESSION_TYPE")
+                                              : "(unset)",
+                   getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY")
+                                             : "(unset)");
             wm_pid = start_program_stderr(argv[0], argv,
                                           "/tmp/xfce-xfwm4.stderr",
                                           &wm_err_fd);

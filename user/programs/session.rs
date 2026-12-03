@@ -869,6 +869,13 @@ fn set_env(list: &mut Vec<String>, key: &str, value: &str) {
     list.insert(0, s);
 }
 
+fn unset_env(list: &mut Vec<String>, key: &str) {
+    let mut prefix = String::new();
+    prefix.push_str(key);
+    prefix.push('=');
+    list.retain(|e| !e.starts_with(&prefix));
+}
+
 fn x11_socket_path(display: &str) -> String {
     // Rootless Xwayland uses the abstract/local socket /tmp/.X11-unix/XN.
     let mut digits = String::new();
@@ -946,6 +953,9 @@ fn start_x11_session(
         wenv.push(e.clone());
     }
     set_env(&mut wenv, "DISPLAY", &session.x11_display);
+    set_env(&mut wenv, "GDK_BACKEND", "x11");
+    unset_env(&mut wenv, "WAYLAND_DISPLAY");
+    unset_env(&mut wenv, "WAYLAND_SOCKET");
     let wm_pid = spawn_component("X11-WM", &wm, "linux", &wenv,
                                  stdin_fd, out_fd, err_fd).unwrap_or(0);
     // The WM must install its SubstructureRedirect before the session client
@@ -958,6 +968,9 @@ fn start_x11_session(
     set_env(&mut cenv, "DISPLAY", &session.x11_display);
     set_env(&mut cenv, "GDK_BACKEND", "x11");
     set_env(&mut cenv, "QT_QPA_PLATFORM", "xcb");
+    set_env(&mut cenv, "XDG_SESSION_TYPE", "x11");
+    unset_env(&mut cenv, "WAYLAND_DISPLAY");
+    unset_env(&mut cenv, "WAYLAND_SOCKET");
     let Some(client_pid) = spawn_component(
         "CLIENT",
         &session.exec,
