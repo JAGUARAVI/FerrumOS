@@ -94,7 +94,7 @@ int main(void) {
 #define AT_STATX_DONT_SYNC 0x4000
 #endif
     struct statx gstx;
-    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/bin",
                 AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT,
                 STATX_BASIC_STATS, &gstx) != 0) {
         perror("statx GLib mask");
@@ -104,13 +104,13 @@ int main(void) {
         printf("STATX-GLIB-FAIL directory mode=%o\n", gstx.stx_mode);
         return 14;
     }
-    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/bin",
                 AT_NO_AUTOMOUNT | AT_STATX_FORCE_SYNC, STATX_BASIC_STATS,
                 &gstx) != 0) {
         perror("statx FORCE_SYNC");
         return 15;
     }
-    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/bin",
                 AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC, STATX_BASIC_STATS,
                 &gstx) != 0) {
         perror("statx DONT_SYNC");
@@ -118,7 +118,7 @@ int main(void) {
     }
     /* An unknown flag bit must still be EINVAL, not silently accepted. */
     errno = 0;
-    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/bin",
                 0x20000000u, STATX_BASIC_STATS, &gstx) != -1 ||
         errno != EINVAL) {
         printf("STATX-UNKNOWN-FLAG-FAIL errno=%d\n", errno);
