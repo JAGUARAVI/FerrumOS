@@ -958,7 +958,9 @@ def main() -> int:
         # stop path, not a GDM/gnome-session UI logout.
         end = len(s.serial.all)
         out("== stop the packaged GNOME session through its supervisor")
-        cmd(s, f"run /disk/bin/ferrum-kill {client_pid} 15", 60)
+        # ferrum-kill is a Linux-ABI ELF; the native `run` path returns
+        # ENOEXEC (-8).  Use the shell's Linux spawn command.
+        cmd(s, f"linux /disk/bin/ferrum-kill {client_pid} 15", 120)
         expect(s, b"GNOME-SESSION-STOP reason=signal request=supervisor", end, 300)
         expect(s, b"GNOME-SESSION-DONE status=0", end, 600)
         expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
