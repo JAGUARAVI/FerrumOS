@@ -12032,7 +12032,10 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
         return EINVAL as i64;
     };
-    if r.r10 & !AT_SYMLINK_NOFOLLOW != 0 {
+    // `newfstatat` has no automount nodes to avoid, but Linux still accepts
+    // AT_NO_AUTOMOUNT here (it is ignored since 4.11) because tools pass the
+    // same flag word they use for statx.
+    if r.r10 & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
         return EINVAL as i64;
     }
     if crate::procfs::is_proc_path(path) {
@@ -18319,6 +18322,12 @@ fn sys_swapoff(r: &LinuxRegs) -> i64 {
 const OPEN_TREE_CLONE: u64 = 1;
 const OPEN_TREE_CLOEXEC: u64 = 0o2000000;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
+/// `AT_STATX_SYNC_TYPE` covers `AT_STATX_SYNC_AS_STAT` (0), `FORCE_SYNC`
+/// (0x2000) and `DONT_SYNC` (0x4000).  Linux's `vfs_statx` accepts all three
+/// bits for `statx`/`fstatat` and ignores them; GLib's GIO passes
+/// `AT_NO_AUTOMOUNT|AT_SYMLINK_NOFOLLOW|AT_STATX_SYNC_AS_STAT` on every file
+/// query, so rejecting the mask breaks every GTK stat with EINVAL.
+const AT_STATX_SYNC_TYPE: u64 = 0x6000;
 const AT_RECURSIVE: u64 = 0x8000;
 const FSPICK_CLOEXEC: u64 = 0o2000000;
 const FSPICK_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -22830,7 +22839,14 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
 
 fn sys_statx(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
-    if r.rdx & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+    // Linux's `vfs_statx` accepts AT_NO_AUTOMOUNT and every
+    // AT_STATX_SYNC_* value and ignores them; only genuinely unknown bits are
+    // EINVAL.  GLib's GIO passes AT_NO_AUTOMOUNT|AT_SYMLINK_NOFOLLOW|
+    // AT_STATX_SYNC_AS_STAT on every query, so this mask decides whether GTK
+    // applications can stat anything at all.
+    if r.rdx & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT
+        | AT_STATX_SYNC_TYPE) != 0
+    {
         return EINVAL as i64;
     }
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];

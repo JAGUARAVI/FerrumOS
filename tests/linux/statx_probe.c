@@ -77,6 +77,55 @@ int main(void) {
     close(fd);
     printf("STATX-EMPTY-PROBE-OK\n");
 
+    /* GLib's GIO (and therefore every GTK application) queries files with
+     * AT_NO_AUTOMOUNT|AT_SYMLINK_NOFOLLOW|AT_STATX_SYNC_AS_STAT.  Linux
+     * accepts and ignores those bits; rejecting them broke every GTK stat
+     * with EINVAL, including xfdesktop's wallpaper lookup. */
+#ifndef AT_NO_AUTOMOUNT
+#define AT_NO_AUTOMOUNT 0x800
+#endif
+#ifndef AT_STATX_SYNC_AS_STAT
+#define AT_STATX_SYNC_AS_STAT 0x0000
+#endif
+#ifndef AT_STATX_FORCE_SYNC
+#define AT_STATX_FORCE_SYNC 0x2000
+#endif
+#ifndef AT_STATX_DONT_SYNC
+#define AT_STATX_DONT_SYNC 0x4000
+#endif
+    struct statx gstx;
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+                AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT,
+                STATX_BASIC_STATS, &gstx) != 0) {
+        perror("statx GLib mask");
+        return 13;
+    }
+    if (!S_ISDIR(gstx.stx_mode)) {
+        printf("STATX-GLIB-FAIL directory mode=%o\n", gstx.stx_mode);
+        return 14;
+    }
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+                AT_NO_AUTOMOUNT | AT_STATX_FORCE_SYNC, STATX_BASIC_STATS,
+                &gstx) != 0) {
+        perror("statx FORCE_SYNC");
+        return 15;
+    }
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+                AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC, STATX_BASIC_STATS,
+                &gstx) != 0) {
+        perror("statx DONT_SYNC");
+        return 16;
+    }
+    /* An unknown flag bit must still be EINVAL, not silently accepted. */
+    errno = 0;
+    if (syscall(SYS_statx, AT_FDCWD, "/disk/share/backgrounds/xfce",
+                0x20000000u, STATX_BASIC_STATS, &gstx) != -1 ||
+        errno != EINVAL) {
+        printf("STATX-UNKNOWN-FLAG-FAIL errno=%d\n", errno);
+        return 17;
+    }
+    printf("STATX-GLIB-MASK-OK dir_mode=%o\n", gstx.stx_mode);
+
     unsigned cpu = 99, node = 99;
     if (syscall(SYS_getcpu, &cpu, &node, 0) != 0) {
         perror("getcpu");
