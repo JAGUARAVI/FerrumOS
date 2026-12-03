@@ -1086,6 +1086,20 @@ impl Writer {
         self.dirty_checksums.clear();
     }
 
+    /// Visit one directory's entries in on-disk hash/name order.  This is the
+    /// same order the directory B-tree yields, but it reads the in-memory
+    /// writable state so a grouped-commit batch can see its own staged
+    /// entries before any metadata is written.
+    pub fn readdir_from<F: FnMut(&[u8], DirEntry)>(&self, dir: u64, cb: &mut F) {
+        let start = DirKey::new(dir, 0, &[]);
+        for (key, ent) in self.dirs.range(start..) {
+            if key.dir != dir {
+                break;
+            }
+            cb(&key.name, *ent);
+        }
+    }
+
     pub fn extents_for(&self, ino: u64) -> Vec<(u64, Extent)> {
         self.extents
             .range((ino, 0)..=(ino, u64::MAX))

@@ -76,9 +76,9 @@ These are the missing features this alpha does not pretend to have:
 15. the repository index may be up to 4 MiB (the 26-package toolchain index
     is about 1.6 MiB);
 16. no `fsync` call; a `/disk` install brackets its file operations with
-    native `SYS_FS_TXN` (110), so FFS2 publishes one COW superblock per
-    package instead of one per operation (FFS2's COW commit remains the
-    durability story);
+    native `SYS_FS_TXN` (110), so FFS2 defers all COW metadata to one
+    in-memory dirty overlay and publishes one superblock per package instead
+    of one per operation (FFS2's COW commit remains the durability story);
 17. no settings daemon; the Settings CLI is base, the Settings GUI ships in
     the optional desktop test image and the native editor/file tools are base.
 

@@ -530,19 +530,31 @@ FerrumFS2 superblock publication.  `op = 0` starts the batch (0 on success,
 next superblock (0 on success, a negative errno on I/O failure).  Any other
 `op` is `EINVAL`, and only a native single-threaded task may call it.
 
-Between the two calls every FFS2 mutation writes COW metadata and updates the
-in-memory roots without flushing or publishing: reads in the same task see
-their own writes, and a crash instead leaves the previous superblock valid
-(blocks allocated by the batch leak; blocks freed by it stay in the deferred
-free set and are never reallocated).  The task owns the batch: an exit or
+Between the two calls FFS2 keeps every mutation in the writable mount's
+in-memory dirty overlay.  Data blocks are written to the device as the writes
+arrive, but the COW inode/extent/directory/checksum/free/refcount metadata and
+the superblock are not: reads see the in-memory inodes, extents, directory
+entries and checksums, so they observe their own writes.  The final commit
+path-copies every changed tree once, flushes the data and metadata, and
+publishes one generation.
+
+A crash before that final commit leaves the previous superblock and its
+complete metadata trees authoritative.  Data blocks allocated by the batch
+were free in that published free tree, so they are reusable after the remount;
+the staged metadata is lost, not leaked.  The task owns the batch: an exit or
 `SIGKILL` publishes what it wrote before the descriptor table is torn down, so
 a mount never remains in group-commit mode.
 
+The overlay is mount-wide, not per-task: another task writing to the selected
+mount while the batch is open joins the same overlay and does not get a
+per-write durable commit until the owner finishes.  `pkg` serializes installs
+with its database lock, and the syscall is not a general user transaction API:
+there is no rollback, no nesting, no cross-mount batch and no fsync-style
+error report beyond the final return.
+
 `pkg` uses this to make one package install one transaction.  Without it a
 512-entry package issued thousands of separate FFS2 commits (each with three
-durability barriers), which dominated install time under TCG.  The syscall is
-not a general user transaction API: there is no rollback, no nesting, no
-cross-mount batch and no fsync-style error report beyond the final return.
+durability barriers), which dominated install time under TCG.
 
 ## Extended VFS metadata (105)
 

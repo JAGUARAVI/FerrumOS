@@ -38,7 +38,7 @@ sys.path.insert(0, HERE)
 
 import guest_pkg_test as g  # noqa: E402
 
-FFS2_BIN = os.path.join(ROOT, "ffs2", "target", "release")
+FFS2_BIN = os.path.join(ROOT, "ffs2", "bin")
 FSCK = os.path.join(FFS2_BIN, "fsck.ffs2")
 READ = os.path.join(FFS2_BIN, "ffs2-read")
 GEN = re.compile(r"superblock: selected slot \d+ \((?:primary|backup)\) "
@@ -93,6 +93,15 @@ def generation(image: str) -> int:
 
 def reader(image: str, *args: str) -> str:
     p = run([READ, "--image", image, *args], f"ffs2-read {' '.join(args)}")
+    return p.stdout
+
+
+def reader_bytes(image: str, *args: str) -> bytes:
+    p = subprocess.run([READ, "--image", image, *args],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise Fail(f"ffs2-read {' '.join(args)} failed ({p.returncode}):\n"
+                   f"{p.stderr.decode('utf-8', 'replace')[-4000:]}")
     return p.stdout
 
 
@@ -241,14 +250,11 @@ def main(argv: list[str]) -> int:
         if gen_post != gen_pre:
             raise Fail(f"power cut selected generation {gen_post}, expected "
                        f"the previous durable generation {gen_pre}")
-        reader(post, "cat", "/txn/baseline.txt")
+        baseline = reader_bytes(post, "cat", "/txn/baseline.txt")
+        if len(baseline) != 512 or baseline[0] != 0x5A:
+            raise Fail(f"baseline content changed after the power cut: "
+                       f"{len(baseline)} bytes, first={baseline[:1]!r}")
         check_absent(post, [f"staged-{i}.bin" for i in range(40)])
-        leaked = st_ready["free"] - st_remount["free"]
-        results.append(
-            f"power cut: generation {gen_post} selected, strict fsck clean, "
-            f"baseline visible, 40 staged files absent, free blocks "
-            f"{st_ready['free']}->{st_remount['free']} "
-            f"(delta {leaked})")
 
         # ---- 2. remount; normal exit and SIGKILL both publish ----
         s, _ = boot("bios", work, a.mem)
@@ -256,13 +262,22 @@ def main(argv: list[str]) -> int:
         if st_remount["gen"] != gen_pre or st_remount["pending"] != 0:
             raise Fail(f"remount did not select the durable generation: "
                        f"{st_remount}, expected gen={gen_pre}")
+        leaked = st_ready["free"] - st_remount["free"]
+        results.append(
+            f"power cut: generation {gen_post} selected, strict fsck clean, "
+            f"baseline visible, 40 staged files absent, free blocks "
+            f"{st_ready['free']}->{st_remount['free']} "
+            f"(delta {leaked})")
         shell(s, "run /bin/txnprobe begin", 120,
               ["TXNPROBE begin=0", "TXNPROBE end=0"])
         shell(s, "run /bin/txnprobe exit /disk/txn 3", 300,
               ["TXNPROBE EXIT wrote=3"])
         shell(s, "run /bin/txnprobe begin", 120, ["TXNPROBE begin=0"])
 
-        s.serial.send("run /bin/txnprobe hold /disk/txn 4 &")
+        # The kernel monitor's `spawn` starts a native task without waiting;
+        # `kill` then exercises the external sched::kill path, which must
+        # release the task's batch before the slot is reaped.
+        s.serial.send("spawn /bin/txnprobe hold /disk/txn 4")
         hold = s.serial.read_until(b"TXNPROBE HOLD pid=", 300)
         s.transcript.extend(hold)
         pid_tail = s.serial.read_until(b"wrote=4", 60)
@@ -270,12 +285,16 @@ def main(argv: list[str]) -> int:
         text = (hold + pid_tail).decode("utf-8", "replace")
         m = re.search(r"TXNPROBE HOLD pid=(\d+) wrote=4", text)
         if not m:
-            raise Fail(f"background hold probe did not report a pid:\n"
+            raise Fail(f"spawned hold probe did not report a pid:\n"
                        f"{text[-3000:]}")
         pid = int(m.group(1))
-        builtin(s, f"kill -9 {pid}", 120)
-        # The shell may print the job status after the kill; drain it.
-        builtin(s, "", 60)
+        s.serial.send(f"kill {pid}")
+        kill_out = s.serial.read_until(b"kill: signaled", 300)
+        s.transcript.extend(kill_out)
+        if b"kill: signaled" not in kill_out:
+            raise Fail(f"kill did not signal the hold probe:\n"
+                       f"{kill_out[-2000:]!r}")
+        s.serial.read_until(g.PROMPT, 60)
         shell(s, "run /bin/txnprobe begin", 120, ["TXNPROBE begin=0"])
         shell(s, "run /bin/txnprobe exit /disk/txn 2", 300,
               ["TXNPROBE EXIT wrote=2"])

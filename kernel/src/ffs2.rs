@@ -356,12 +356,13 @@ pub struct Fs2 {
     /// using the last published roots, but further writes are refused until the
     /// volume is remounted and re-validated.
     write_failed: bool,
-    /// True between `batch_begin` and `batch_end`: mutations use group commits
-    /// that write metadata but defer the superblock publication.
+    /// True between `batch_begin` and `batch_end`: mutations stay in the
+    /// writable writer's in-memory dirty overlay and no metadata or superblock
+    /// is written until the final durable sync.
     batching: bool,
     /// Generation that was durable when the batch began.  A reload after a
-    /// failed mutation uses it to remember whether unpublished group commits
-    /// have landed and therefore still need a publish.
+    /// failed mutation uses it to remember whether a mid-batch sync published
+    /// a generation.
     batch_base_gen: u64,
 }
 
@@ -523,15 +524,15 @@ impl Fs2 {
 
     /// `(generation, sequence, total_blocks, free_blocks, dirty, pending_free)`.
     pub fn statfs(&self) -> (u64, u64, u64, u64, u64, u64) {
-        let (dirty, pending) = match &self.writer {
-            Some(w) => (w.dirty_count() as u64, w.pending_free()),
-            None => (0, 0),
+        let (dirty, pending, free_blocks) = match self.read_state() {
+            Some(w) => (w.dirty_count() as u64, w.pending_free(), w.live_free()),
+            None => (0, 0, self.free_blocks),
         };
         (
             self.sb.generation,
             self.sb.sequence,
             self.sb.total_blocks,
-            self.free_blocks,
+            free_blocks,
             dirty,
             pending,
         )
@@ -555,7 +556,8 @@ fn ffs2_op_name(op: u8) -> &'static str {
         14 => "snapshot_create",
         15 => "snapshot_delete",
         16 => "swap_prepare",
-        _ => "sync",
+        17 => "sync",
+        _ => "unknown",
     }
 }
 
@@ -576,12 +578,19 @@ fn ffs2_op_name(op: u8) -> &'static str {
         self.cache = None;
         match f(&mut w, &mut self.dev) {
             Ok(value) => {
-                let committed = if self.batching && op != 16 {
-                    ffs2_rw::commit::commit_group(&mut self.dev, &mut w)
-                } else {
-                    ffs2_rw::commit::commit(&mut self.dev, &mut w)
-                };
-                match committed {
+                if self.batching && op != 17 {
+                    // Inside SYS_FS_TXN the whole batch is one in-memory
+                    // dirty overlay.  Do not write COW metadata or a
+                    // superblock per operation: the final durable commit
+                    // (op 17) path-copies every changed tree once and
+                    // publishes one generation.  Data blocks are already on
+                    // the device; a crash leaves the previous superblock and
+                    // its free/refcount trees authoritative.
+                    self.cache = None;
+                    self.writer = Some(w);
+                    return Ok(value);
+                }
+                match ffs2_rw::commit::commit(&mut self.dev, &mut w) {
                 Ok(_stats) => {
                     self.sb = w.sb;
                     self.roots = w.roots;
@@ -642,9 +651,10 @@ fn ffs2_op_name(op: u8) -> &'static str {
         }
     }
 
-    /// Start a grouped-commit transaction.  Mutations write metadata and
-    /// update the in-memory roots but do not publish a superblock until
-    /// [`Fs2::finish_batch`].  Only one batch may be active per volume.
+    /// Start a grouped-commit transaction.  Mutations are kept in the
+    /// writer's in-memory dirty overlay; reads consult it, and no metadata or
+    /// superblock is written until [`Fs2::finish_batch`].  Only one batch may
+    /// be active per volume.
     pub fn batch_begin(&mut self) -> Result<(), Error> {
         if self.writer.is_none() {
             return Err(Error::ReadOnly);
@@ -1022,7 +1032,9 @@ fn ffs2_op_name(op: u8) -> &'static str {
     /// Push any pending dirty state.  Operations already commit one
     /// transaction each; this exists for the mount-table sync path.
     pub fn sync(&mut self) -> Result<(), Error> {
-        self.with_writer(16, |_w, _dev| Ok(()))
+        // 17 is the durable sync operation; 16 remains `swap_prepare` and is
+        // a normal mutation that a batch defers like any other.
+        self.with_writer(17, |_w, _dev| Ok(()))
     }
 
     pub fn total_blocks(&self) -> u64 {
@@ -1062,9 +1074,26 @@ fn ffs2_op_name(op: u8) -> &'static str {
         }
     }
 
+    /// The writable in-memory state, when this mount is writable and healthy.
+    /// A grouped-commit batch keeps all metadata changes here until its final
+    /// durable commit, so reads must consult it instead of the published
+    /// on-disk roots.
+    fn read_state(&self) -> Option<&Ffs2Writer> {
+        if self.write_failed {
+            None
+        } else {
+            self.writer.as_ref()
+        }
+    }
+
     fn get_inode(&mut self, ino: u64) -> Result<Inode, Error> {
         if ino == 0 {
             return Err(Error::Corrupt);
+        }
+        if let Some(w) = self.read_state() {
+            let inode = w.inode(ino).map_err(map_werror)?;
+            inode.validate_local().map_err(map_error)?;
+            return Ok(inode);
         }
         let mut inode = Inode::empty();
         let found = self.volume().get_inode(ino, &mut inode).map_err(map_error)?;
@@ -1328,7 +1357,11 @@ fn ffs2_op_name(op: u8) -> &'static str {
         if !parent.is_dir() {
             return Err(Error::NotDirectory);
         }
-        let ent = self.volume().lookup(dir, name).map_err(map_error)?;
+        let ent = if let Some(w) = self.read_state() {
+            w.lookup_name(dir, name).map_err(map_werror)?
+        } else {
+            self.volume().lookup(dir, name).map_err(map_error)?
+        };
         let Some(ent) = ent else { return Ok(None) };
         if ent.ino == 0 {
             return Err(Error::Corrupt);
@@ -1363,6 +1396,16 @@ fn ffs2_op_name(op: u8) -> &'static str {
         if !inode.is_dir() {
             return Err(Error::NotDirectory);
         }
+        if let Some(w) = self.read_state() {
+            let mut n = 0usize;
+            w.readdir_from(dir, &mut |name, ent| {
+                if ent.ino != 0 {
+                    cb(ent.ino, name, ent.file_type);
+                    n += 1;
+                }
+            });
+            return Ok(n);
+        }
         let mut volume = self.volume();
         let n = volume
             .readdir_from(dir, None, &mut |_hash, name, ent| {
@@ -1380,6 +1423,9 @@ fn ffs2_op_name(op: u8) -> &'static str {
         let inode = self.get_inode(dir)?;
         if !inode.is_dir() {
             return Err(Error::NotDirectory);
+        }
+        if let Some(w) = self.read_state() {
+            return Ok(!w.has_dir_children(dir));
         }
         let mut any = false;
         let mut volume = self.volume();
@@ -1433,9 +1479,66 @@ fn ffs2_op_name(op: u8) -> &'static str {
         Ok(n)
     }
 
+    /// Build the per-file read cache from the writable in-memory state.  A
+    /// batch keeps staged inodes/extents/checksums there, and the maps are
+    /// already loaded for a writable mount, so this also avoids B-tree walks
+    /// for ordinary reads.
+    fn build_cache_from_writer(
+        w: &Ffs2Writer,
+        ino: u64,
+        inode: &Inode,
+        limit: u64,
+    ) -> Result<Cache, Error> {
+        let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        let extents = w.extents_for(ino);
+        for pair in extents.windows(2) {
+            let (prev_start, prev) = pair[0];
+            let (logical, _) = pair[1];
+            if logical < prev_start.saturating_add(prev.length as u64) {
+                return Err(map_error(FfsError::DuplicateKey));
+            }
+        }
+        let mut checksums: Vec<(u64, u32)> = Vec::new();
+        for &(logical, ext) in &extents {
+            let end = Extent::logical_end(logical, ext.length).map_err(map_error)?;
+            let phys_end = ext.end().map_err(map_error)?;
+            if ext.physical < LOW_RESERVED_BLOCKS || phys_end > limit {
+                return Err(map_error(FfsError::OutOfRange {
+                    what: "extent physical range",
+                    value: ext.physical,
+                    limit,
+                }));
+            }
+            if logical >= nblocks || end > nblocks {
+                return Err(map_error(FfsError::Corrupt("extent beyond file size")));
+            }
+            for physical in ext.physical..ext.physical + ext.length as u64 {
+                if let Some(&crc) = w.checksums.get(&physical) {
+                    checksums.push((physical, crc));
+                }
+            }
+        }
+        checksums.sort_unstable_by_key(|x| x.0);
+        for pair in checksums.windows(2) {
+            if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+                return Err(map_error(FfsError::Corrupt("conflicting block checksums")));
+            }
+        }
+        checksums.dedup_by_key(|x| x.0);
+        Ok(Cache {
+            ino,
+            inode: *inode,
+            extents,
+            checksums,
+        })
+    }
+
     fn build_cache(&mut self, ino: u64, inode: &Inode) -> Result<Cache, Error> {
         let seed = self.sb.checksum_seed;
         let limit = self.data_limit()?;
+        if let Some(w) = self.read_state() {
+            return Self::build_cache_from_writer(w, ino, inode, limit);
+        }
         let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
         let mut extents: Vec<(u64, Extent)> = Vec::new();
         {
