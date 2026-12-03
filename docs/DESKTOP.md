@@ -1167,50 +1167,67 @@ GTK session client is a test shell, not a full desktop environment.  It is
 not Sway/i3/GNOME/KDE parity.
 
 Evidence: `make test-de` and `make test-dm-sway`.  The installable gate was
-run on 2026-12-02 as `make test-dm-sway` (BIOS/QMP, exit 0; log
-`build/dm-sway-make-run.log`, serial `build/dm-sway-serial.log`, evidence
-`build/dm-sway-evidence.json`; an earlier `--keep` run of the same gate
-also passed and is logged in `build/dm-sway-install-final.log`).  It
-installed five packages in the guest (`ferrum-session`,
-`ferrum-de-runtime-1`, `ferrum-de-runtime-2`, `ferrum-gtk-session`,
-`ferrum-sway`), passed the host FFS2 check, rebooted, and recorded
-`DM-AUTH-OK user=ferrum uid=1000`, `DM-LOGIND-SESSION id=1 uid=1000`,
-`DM-SESSION-ENV id=sway ... desktop=Sway`, `SESSION-START id=sway ...
-abi=linux`, `SESSION-COMPOSITOR-READY .../run-6/wayland-1`,
+rerun on the merged tree on 2026-12-02 as
+`QEMU_SLOTS=1 TEST_TMPDIR=/tmp/opencode/dm-sway make test-dm-sway`
+(BIOS/QMP, exit 0) from merge commit `99b4ece6` (main `f6cda25e` plus
+the lane's closure/uid proof commit `0be3f605`), with the `.fpkg`
+repository rebuilt from that tree.  Committed evidence is under
+`tests/desktop/evidence-dm-sway-2026-12-02/` (`RUN.txt`, gate log, serial
+log, `dm-sway-evidence.json` and four QMP captures); the same run also
+left `build/dm-sway-test.log`, `build/dm-sway-serial.log` and
+`build/dm-sway-evidence.json`.  The guest transaction installed exactly
+five packages - `pkg list` is asserted to be the set
+(`ferrum-session`, `ferrum-de-runtime-1`, `ferrum-de-runtime-2`,
+`ferrum-gtk-session`, `ferrum-sway`), not merely to contain them - and
+`linux-dyn /disk/bin/sway --version` / `swaybg --version` returned
+`sway version 1.9` / `swaybg version 1.2.0`.  The host FFS2 check passed
+on the post-install generation before the reboot.
+
+The merged PAM-session path was exercised end to end: pam_systemd in the
+persistent auth worker logged `DM-LOGIND-SESSION id=1 uid=1000 pid=7`,
+followed by `DM-AUTH-OK user=ferrum uid=1000 gid=1000 env=27`,
+`DM-SESSION-START user=ferrum uid=1000 session=sway`,
+`DM-SESSION-ENV id=sway session_id=1 type=wayland desktop=Sway
+runtime=/tmp/ferrum-dm-session ...`, `SESSION-START id=sway ...
+abi=linux`, `SESSION-COMPOSITOR-READY .../run-6/wayland-1`, a
+`wlroots - WL-1` toplevel title, `DE-SESSION-INIT-OK backend=wayland`,
+the client's own `DE-SESSION-ENV ... uid=1000 gid=1000`,
 `DE-SESSION-MAP-OK 800x500`, `DE-SESSION-KEY keyval=99` (`c`),
 `LOGINCTL-SESSIONS count=1`, `DE-SESSION-KEY keyval=113` (`q`),
-`SESSION-DONE id=sway status=0`, `DM-SESSION-END ... code=0`, a second
-painted `GREETER-READY`, `LOGINCTL-SESSIONS count=0`,
-`GREETER-POWER action=poweroff`, `DM-POWER-CAN action=PowerOff
-result=yes`, `LOGIND-POWER action=poweroff uid=0` and a QEMU exit.  QMP at
-1280x800 checks the swaybg wallpaper at (52,84) rgb(119,213,234) in the
-outer gap, the GTK green/blue at (72,168)/(688,168) and white band, then
-the toggled red (72,168)/yellow (688,168).  Captures:
-`build/dm-sway-greeter-first.png` (sha256 `8d7eac13...`),
-`build/dm-sway-session.png` (`5bd850df...`), `build/dm-sway-toggled.png`
-(`6fe515ba...`) and `build/dm-sway-greeter-return.png` (`666c4afa...`).
+`SESSION-DONE id=sway status=0`, `DM-SESSION-END ... code=0`,
+`DM-AUTH-RELEASE pid=7 code=0`, a second painted `GREETER-READY`,
+`LOGINCTL-SESSIONS count=0`, `GREETER-POWER action=poweroff`,
+`DM-POWER-CAN action=PowerOff result=yes`, `LOGIND-POWER
+action=poweroff uid=0` and a QEMU exit.  QMP at 1280x800 checks the
+swaybg wallpaper at (52,84) rgb(119,213,234) in the outer gap, the GTK
+state-0 green/blue at (72,168)/(688,168) and a 64-sample white band,
+then the toggled red (80,168)/yellow (688,168).  Captures:
+`dm-sway-greeter-first.png` (sha256 `8d7eac13...`),
+`dm-sway-session.png` (`7f9552ad...`), `dm-sway-toggled.png`
+(`f6077a64...`) and `dm-sway-greeter-return.png` (`666c4afa...`).
 Central package SHA-256 values: `ferrum-sway` 1,971,581 bytes /
 `a0d6feb6a38fd52f55e0b3851cbc2a151399a5eddf860b78b01c70e1ad859cca`;
 `ferrum-de-runtime-1` 20,973,934 /
-`17eb567e3f6919c14cd7ed079c82f87f8faec54ef3ca88bc165700f9cb4ac33c`;
-`ferrum-de-runtime-2` 16,543,254 /
-`279fd02dd85a3d2fc4ed140a0c79a73ff475766b186d54d5aec28b139fa13a31`;
-`ferrum-session` 1,300,957 /
-`39c08b32a1661aa2763ce773a254900767087c5af1b377918bd83576d06447f6`;
-`ferrum-gtk-session` 27,739 /
-`828f765e1b15429c7690bd7b837f56cdbf7f6a16f10a2f62c4eda28e191c8bd1`.
+`e8fb9909d7ac8b79d3a3777a9f02b13922c615f55c4515429b23cb804a7605f7`;
+`ferrum-de-runtime-2` 16,482,185 /
+`2b88337dd4ed886a47f28c594ddc95d548e68117277293952c997638f28473bd`;
+`ferrum-session` 1,313,485 /
+`786044bb4234ec3cbc08068a18c73662b97b4b6a120c450fc3f81113132c8269`;
+`ferrum-gtk-session` 27,819 /
+`643755100c30edf2db129f27d0c109f702a097cb8d8f9314fa98b2d2717cc527`.
 The post-run 512 MiB disk image SHA-256 is
-`e2950400668508cb0109f7fc694f50435f546887654ca831fcae85a77af7053e`
-(`build/dm-sway-evidence.json`; the earlier `--keep` run produced
-`b0d8bc66...` on a different generated disk).  `make test-dm-sddm` also passed on the
-same tree (typed account, wrong-password rejection, Sway/GTK QMP
-red/yellow/white, `loginctl`, logout to greeter), and `make test-dm-x11`
-passed the rootless Xwayland probe (QMP 1280x800, X11 probe 320x240 at
-100,116, QMP key, logout).  The first `swaybg` attempt exposed a missing
-runtime file: gdk-pixbuf asks GIO for the content type, so the runtime
-closure now includes shared-mime-info's `share/mime/mime.cache`; without
-it a valid PNG was rejected with `Couldn't recognize the image file
-format`.
+`03f7bffb377ddf8929a9d1c7165188caaf150cfef72be59ba60234709619ab06`.
+`make verify` passed 21/21 checks on each hybrid image.  A focused
+closure-staging regression against a repository that also contains the
+235 MiB `ferrum-gnome` package copied exactly the five Sway packages
+(40,764,748 bytes) and no GNOME package; the real six-package Hyprland
+closure is 57,550,407 bytes, both far below the 381,181,952 free FFS2
+bytes at staging time.  The pre-merge sibling gates `make test-dm-sddm`
+and `make test-dm-x11` passed on `a1c34fc6` and were not rerun on this
+merge.  The first `swaybg` attempt exposed a missing runtime file:
+gdk-pixbuf asks GIO for the content type, so the runtime closure now
+includes shared-mime-info's `share/mime/mime.cache`; without it a valid
+PNG was rejected with `Couldn't recognize the image file format`.
 
 ## Installable GNOME Shell 46 package (M1)
 

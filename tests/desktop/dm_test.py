@@ -505,9 +505,11 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         # The power-off/reboot checks intentionally end the VM.  Do not send
         # the cleanup `shutdown` into an already-closed serial console: the
         # close is the expected success state there, and treating it as a
-        # harness failure hid a fully green DM run.
+        # harness failure hid a fully green DM run.  Sending to the closed
+        # console raises wayland_test.Fail (not OSError) after the Serial
+        # peer-close handling, so only send while the guest is still alive.
         try:
-            if s.serial and s.proc.poll() is None:
+            if s.serial and s.proc is not None and s.proc.poll() is None:
                 s.serial.send("shutdown")
                 time.sleep(1)
         except (OSError, w.Fail):

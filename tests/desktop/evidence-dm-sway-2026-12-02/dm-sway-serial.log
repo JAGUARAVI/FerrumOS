@@ -1,0 +1,909 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x005fedc000 type=1
+  e820 base=0x005ffdc000 len=0x0000024000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1535 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1d90000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 393180 frames x 16 B = 6144 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 48 KiB @ 0x5000000
+  pmm: 1535 MiB usable, 1428 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 1535 MiB usable, 1428 MiB free (0 MiB >8 GiB), 78992 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:1:0)
+  timer: 1000 Hz PIT, TSC 2.726 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:3:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 49135 pages = 196540 KiB (RAM 1535 MiB / 8, slots 65536)
+  vfs: initrd mounted, 155 nodes, /tmp writable
+  initrd: 11280064 bytes from 3755040 embedded (LZ4, crc32c 0xdf4391b0)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: controller ready, no ATA disk on implemented ports
+  virtio-blk: vd0 at PCI 00:02.0 1048576 sectors x 512 B, flush=1 ro=0 probe=ok
+  disk: FerrumFS2 mounted at /disk (384 MiB, 72912 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 3289 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+dm: autostart enabled by /disk/etc/ferrum/dm.enabled
+dm: pid 2 (greeter owns the display)
+ferrum:/# DM-SESSION-DESC id=ferrum-gtk name="Ferrum GTK Session" type=wayland exec="/disk/bin/de-session-client" tryexec="" desktop="Ferrum;GTK;" available=yes reason=ok
+DM-SESSION-DESC id=weston name="Weston (pixman, nested)" type=wayland exec="/disk/bin/de-session-client" tryexec="" desktop="Weston" available=yes reason=ok
+DM-SESSION-DESC id=sway name="Sway" type=wayland exec="/disk/bin/sway-session" tryexec="" desktop="Sway" available=yes reason=ok
+DM-SESSION-DESC id=ferrum name="Ferrum Desktop" type=wayland exec="/bin/ferrum-desktop" tryexec="" desktop="Ferrum" available=yes reason=ok
+DM-SESSION-DESC id=ferrum-x11 name="Ferrum X11 (Xwayland)" type=x11 exec="/disk/bin/x11-launch probe" tryexec="" desktop="Ferrum-X11;" available=no reason=exec-missing
+DM-SESSIONS count=5
+DM-READY pid=2 uid=0
+DM-DBUSD-START pid=3
+DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DM-LOGIND-START pid=4 allow-power=1
+DBUSD-READY address=/run/dbus/system_bus_socket max_clients=16 machine_id=0123456789abcdef0123456789abcdef pid=3 bus=system
+DBUSD-ACCEPT client=1 slot=0
+DBUSD-ACCEPT client=2 slot=1
+DBUSD-ACCEPT client=3 slot=2
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.0
+DBUSD-AUTH client=2 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.1
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.1 reply=1
+LOGIND-READY name=org.freedesktop.login1 unique=:1.1 pid=4 sessions_max=8 inhibitors_max=8 allow_power=1
+DM-LOGIND-READY
+WAYLAND-FB-FALLBACK scanout=drm reason=no-linear-framebuffer
+WAYLAND-DRM card0 mode=1280x800 pitch=5120
+WAYLAND-DRM ids connector=48 encoder=32 crtc=16
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=abs-pointer path=/dev/input/event2
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=3687
+DM-COMPOSITOR-START pid=5 socket=/tmp/ferrum-dm-greeter/greeter.sock uid=0 tiling=0
+WAYLAND-READY socket=/tmp/ferrum-dm-greeter/greeter.sock mode=1280x800 abi=native drm=1 scanout=drm keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+WAYLAND-CLIENT id=0 fd=9
+DM-GREETER-START pid=6 socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-CLIENT id=1 fd=10
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-BIND client=1 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=1 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=1 mode=1280x800
+WAYLAND-BIND client=1 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=8
+WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=9
+WAYLAND-DATA-DEVICE client=1 id=10 seat=6 version=3
+WAYLAND-KEYMAP client=1 format=1 size=3687 fd=8
+DESKTOP-REGISTRY globals=11 pointer=11 keyboard=12
+DESKTOP-OUTPUT 1280x800
+DESKTOP-ARENA tag=startup used=256 free=7935 total=8191 granule=4096
+GREETER-BEFORE-SCAN
+GREETER-SCAN-START
+GREETER-SCAN-DIR n=4 idx=0
+GREETER-SCAN-FILE len=604
+GREETER-SESSION-ENTRY id=ferrum-gtk label=Ferrum GTK Session desktop=Ferrum;GTK; type=wayland
+GREETER-SCAN-FILE len=686
+GREETER-SESSION-ENTRY id=weston label=Weston (pixman, nested) desktop=Weston type=wayland
+GREETER-SCAN-FILE len=583
+GREETER-SESSION-ENTRY id=sway label=Sway desktop=Sway type=wayland
+GREETER-SCAN-FILE len=393
+GREETER-SESSION-ENTRY id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland
+GREETER-SCAN-DIR n=-3 idx=1
+GREETER-SCAN-DIR n=1 idx=2
+GREETER-SCAN-FILE len=386
+GREETER-SCAN-DIR n=-3 idx=3
+GREETER-SCAN-END n=4
+GREETER-SESSIONS count=4
+GREETER-BEFORE-DROP
+GREETER-AFTER-DROP
+GREETER-READY socket=/tmp/ferrum-dm-greeter/greeter.sock sessions=4 uid=999 drop_rc=0
+WAYLAND-TOPLEVEL client=1 id=16 surface=14 x=16 y=48
+WAYLAND-TITLE client=1 id=16 title="Ferrum Login"
+WAYLAND-APPID client=1 id=16 app_id="ferrum.greeter"
+WAYLAND-UNMAP client=1 surface=14 was_mapped=false
+WAYLAND-CONFIGURE client=1 toplevel=16 xdg=15 serial=4 0x0 states=[4]
+DESKTOP-WINDOW id=0 name="Ferrum Login" surface=14 w=1280 h=800 logical=1264x784 frame=8 serial=4
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
+WAYLAND-ACK client=1 xdg=15 serial=4
+WAYLAND-ACK client=1 xdg=15 serial=4
+WAYLAND-POOL client=1 id=17 size=4096000 mmap=4096000
+WAYLAND-BUFFER client=1 id=18 pool=17 offset=0 1280x800 stride=5120 format=0
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-PRESENT mode=drm 1280x800
+WAYLAND-FRAME n=1
+WAYLAND-CONFIGURE client=1 toplevel=16 xdg=15 serial=5 1280x800 states=[1]
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-FRAME n=2
+WAYLAND-ACK client=1 xdg=15 serial=5
+GREETER-CANVAS w=1280 h=800 bg=ff07090f card=ff161b28 button=ff8aa9ff text=ffdde5f7
+GREETER-THEME name=ferrum-nocturne
+GREETER-CARD x=260 y=140 w=760 h=520
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+GREETER-USERNAME x=296 y=314 w=688 h=44
+GREETER-SESSION-ENTRY n=0 id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland selected=1
+GREETER-SESSION-ENTRY n=1 id=ferrum-gtk label=Ferrum GTK Session desktop=Ferrum;GTK; type=wayland selected=0
+GREETER-SESSION-ENTRY n=2 id=sway label=Sway desktop=Sway type=wayland selected=0
+GREETER-SESSION-ENTRY n=3 id=weston label=Weston (pixman, nested) desktop=Weston type=wayland selected=0
+GREETER-PASSWORD x=296 y=404 w=440 h=44
+GREETER-SESSION x=760 y=404 w=224 h=44
+GREETER-BUTTON x=804 y=490 w=180 h=48
+GREETER-ERROR x=296 y=560 w=688 h=64
+GREETER-POWER-BUTTON x=770 y=182 w=104 h=30
+GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
+GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
+WAYLAND-FRAME n=3
+WAYLAND-SURFACE-ENTER client=1 surface=14 output=7
+WAYLAND-SELECTION-DEVICE client=1 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=1 surface=14
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=7
+WAYLAND-MAP client=1 surface=14 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-RELEASE client=1 buffer=18 serial=7
+WAYLAND-INPUT key client=1 code=33 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=9
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=4
+WAYLAND-RELEASE client=1 buffer=18 serial=9
+WAYLAND-INPUT key client=1 code=33 state=0 mods=0
+WAYLAND-INPUT key client=1 code=18 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=12
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=5
+WAYLAND-RELEASE client=1 buffer=18 serial=12
+WAYLAND-INPUT key client=1 code=18 state=0 mods=0
+WAYLAND-INPUT key client=1 code=19 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=15
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=6
+WAYLAND-RELEASE client=1 buffer=18 serial=15
+WAYLAND-INPUT key client=1 code=19 state=0 mods=0
+WAYLAND-INPUT key client=1 code=19 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=18
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=7
+WAYLAND-RELEASE client=1 buffer=18 serial=18
+WAYLAND-INPUT key client=1 code=19 state=0 mods=0
+WAYLAND-INPUT key client=1 code=22 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=21
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=8
+WAYLAND-RELEASE client=1 buffer=18 serial=21
+WAYLAND-INPUT key client=1 code=22 state=0 mods=0
+WAYLAND-INPUT key client=1 code=50 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=24
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=9
+WAYLAND-RELEASE client=1 buffer=18 serial=24
+WAYLAND-INPUT key client=1 code=50 state=0 mods=0
+WAYLAND-INPUT key client=1 code=15 state=1 mods=0
+GREETER-USERNAME value=ferrum
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=27
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=10
+WAYLAND-RELEASE client=1 buffer=18 serial=27
+WAYLAND-INPUT key client=1 code=15 state=0 mods=0
+WAYLAND-INPUT key client=1 code=33 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=30
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=11
+WAYLAND-RELEASE client=1 buffer=18 serial=30
+WAYLAND-INPUT key client=1 code=33 state=0 mods=0
+WAYLAND-INPUT key client=1 code=18 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=33
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=12
+WAYLAND-RELEASE client=1 buffer=18 serial=33
+WAYLAND-INPUT key client=1 code=18 state=0 mods=0
+WAYLAND-INPUT key client=1 code=19 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=36
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=13
+WAYLAND-RELEASE client=1 buffer=18 serial=36
+WAYLAND-INPUT key client=1 code=19 state=0 mods=0
+WAYLAND-INPUT key client=1 code=19 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=39
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=14
+WAYLAND-RELEASE client=1 buffer=18 serial=39
+WAYLAND-INPUT key client=1 code=19 state=0 mods=0
+WAYLAND-INPUT key client=1 code=22 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=42
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=15
+WAYLAND-RELEASE client=1 buffer=18 serial=42
+WAYLAND-INPUT key client=1 code=22 state=0 mods=0
+WAYLAND-INPUT key client=1 code=50 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=45
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=16
+WAYLAND-RELEASE client=1 buffer=18 serial=45
+WAYLAND-INPUT key client=1 code=50 state=0 mods=0
+WAYLAND-INPUT key client=1 code=15 state=1 mods=0
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=48
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=17
+WAYLAND-RELEASE client=1 buffer=18 serial=48
+WAYLAND-INPUT key client=1 code=15 state=0 mods=0
+WAYLAND-INPUT key client=1 code=108 state=1 mods=0
+GREETER-SESSION-SELECT id=ferrum-gtk label=Ferrum GTK Session desktop=Ferrum;GTK; n=1
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=51
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=18
+WAYLAND-RELEASE client=1 buffer=18 serial=51
+WAYLAND-INPUT key client=1 code=108 state=0 mods=0
+WAYLAND-INPUT key client=1 code=108 state=1 mods=0
+GREETER-SESSION-SELECT id=sway label=Sway desktop=Sway n=2
+WAYLAND-ATTACH client=1 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=1 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=54
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=1 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=19
+WAYLAND-RELEASE client=1 buffer=18 serial=54
+WAYLAND-INPUT key client=1 code=108 state=0 mods=0
+WAYLAND-INPUT key client=1 code=28 state=1 mods=0
+GREETER-SUBMIT user=ferrum session=sway
+DM-AUTH-START user=ferrum session=sway
+WAYLAND-INPUT key client=1 code=28 state=0 mods=0
+NATIVEDYN-LD ok objs=18 libs=17 relocs=532 maps=34 map_bytes=692224 binding=eager loader_cycles=2835985446 tsc_hz=2726789400
+DBUSD-ACCEPT client=4 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.2
+LOGIND-SESSION-NEW id=1 uid=1000 pid=7 seat=seat0 type=wayland
+DBUSD-DISCONNECT unique=:1.2 reason=peer closed
+DM-AUTH-PAM: umask 0022
+DM-LOGIND-SESSION id=1 uid=1000 pid=7
+DM-AUTH-OK user=ferrum uid=1000 gid=1000 env=27
+GREETER-OK
+WAYLAND-CLIENT-GONE id=1 reason=poll-hup
+DM-GREETER-OK-SENT pid=6
+DM-SESSION-START user=ferrum uid=1000 session=sway
+DM-SESSION-ENV id=sway session_id=1 type=wayland desktop=Sway runtime=/tmp/ferrum-dm-session wayland=/tmp/ferrum-dm-greeter/greeter.sock
+DM-SESSION-PAM-ENV FERRUM_PAM_ENV=1
+DM-SESSION-PAM-ENV PAM_KEYINIT=unavailable
+DM-SESSION-PAM-ENV PAM_GNOME_KEYRING=unavailable
+DM-SESSION-PAM-ENV XDG_RUNTIME_DIR=/tmp/ferrum-dm-session
+FERRUM-SESSION-PAM-ENV FERRUM_PAM_ENV=1
+FERRUM-SESSION-PAM-ENV PAM_KEYINIT=unavailable
+FERRUM-SESSION-PAM-ENV PAM_GNOME_KEYRING=unavailable
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+FERRUM-SESSION-EXEC session=sway descriptor=/disk/usr/share/wayland-sessions/sway.desktop socket=/tmp/ferrum-dm-greeter/greeter.sock env=17
+SESSION-GPU-STAT path=/disk/lib/dri/virtio_gpu_dri.so errno=3 uid=1000
+SESSION-GPU mode=softpipe reason=no-virtio-driver
+SESSION-START id=sway name="Sway" type=wayland display=/tmp/ferrum-dm-session/run-6/wayland-1 abi=linux
+linux: build_stack enter argc=4 envc=52 argv0_len=19
+linux: build_stack exit sp=0x7fffeae105b0
+SESSION-COMPOSITOR pid=8 path=/disk/bin/de-launch
+linux: build_stack enter argc=3 envc=52 argv0_len=14
+linux: build_stack exit sp=0x7fffc1af15e0
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=7
+WAYLAND-BIND client=0 name=7 interface=wl_subcompositor version=1 id=8
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=9
+WAYLAND-BIND client=0 name=11 interface=wl_drm version=1 id=10
+WAYLAND-KEYMAP client=0 format=1 size=3687 fd=8
+SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-6/wayland-1
+linux: build_stack enter argc=2 envc=52 argv0_len=19
+linux: build_stack exit sp=0x7ffffae3a5d0
+SESSION-CLIENT pid=9 path=/disk/bin/de-launch
+linux: build_stack enter argc=1 envc=52 argv0_len=22
+linux: build_stack exit sp=0x7fffef4195f0
+linux: build_stack enter argc=5 envc=52 argv0_len=6
+linux: build_stack exit sp=0x7fffe182d5a0
+linux: build_stack enter argc=1 envc=52 argv0_len=27
+linux: build_stack exit sp=0x7fffd98045e0
+DE-SESSION-BEFORE-INIT argc=1
+WAYLAND-TOPLEVEL client=0 id=15 surface=13 x=48 y=80
+WAYLAND-TITLE client=0 id=15 title="wlroots - WL-1"
+WAYLAND-APPID client=0 id=15 app_id="wlroots"
+WAYLAND-UNMAP client=0 surface=13 was_mapped=false
+WAYLAND-CONFIGURE client=0 toplevel=15 xdg=14 serial=61 0x0 states=[4]
+WAYLAND-ACK client=0 xdg=14 serial=61
+WAYLAND-POOL client=0 id=11 size=3686400 mmap=3686400
+WAYLAND-BUFFER client=0 id=16 pool=11 offset=0 1280x720 stride=5120 format=1
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0x00000000 srcmid=0x00000000
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-FRAME n=20
+WAYLAND-INPUT keyboard-focus client=0 surface=13
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=2 serial=63
+WAYLAND-MAP client=0 surface=13 x=48 y=80 w=1280 h=720 scale=1
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=63
+WAYLAND-RELEASE client=0 buffer=16 serial=63
+WAYLAND-POOL client=0 id=18 size=3686400 mmap=3686400
+WAYLAND-BUFFER client=0 id=19 pool=18 offset=0 1280x720 stride=5120 format=1
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=64
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff3f3f3f srcmid=0xff3f3f3f
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff3f3f3f mid=0xff3f3f3f
+WAYLAND-FRAME n=21
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=64
+WAYLAND-RELEASE client=0 buffer=19 serial=64
+2026-12-02 22:41:26 - [main.c:293] Found config * for output WL-1 ((null))
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=65
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=22
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=65
+WAYLAND-RELEASE client=0 buffer=19 serial=65
+DE-SESSION-INIT-OK backend=wayland
+DE-SESSION-ENV XDG_SESSION_TYPE=wayland XDG_SESSION_ID=1 XDG_SESSION_DESKTOP=sway XDG_CURRENT_DESKTOP=Sway XDG_RUNTIME_DIR=/tmp/ferrum-dm-session/run-6 WAYLAND_DISPLAY=/tmp/ferrum-dm-session/run-6/wayland-1 uid=1000 gid=1000
+DE-SESSION-MAP-OK 800x500
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-INPUT pointer-enter client=0 surface=13 x=271 y=319
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=23
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=24
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=67
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=25
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=67
+WAYLAND-RELEASE client=0 buffer=19 serial=67
+DE-SESSION-DRAW-OK 1 800x456 state=0
+DE-SESSION-DRAW-OK 2 800x456 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=68
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=26
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=68
+WAYLAND-RELEASE client=0 buffer=19 serial=68
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+DE-SESSION-DRAW-OK 3 800x456 state=0
+DE-SESSION-DRAW-OK 4 800x456 state=0
+WAYLAND-FRAME n=27
+DE-SESSION-DRAW-OK 5 1244x617 state=0
+DE-SESSION-DRAW-OK 6 1244x617 state=0
+DE-SESSION-DRAW-OK 7 1244x617 state=0
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfffafcfd
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0x00000000 mid=0x00000000
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=28
+DE-SESSION-DRAW-OK 8 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=2 serial=69
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-FRAME n=29
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=69
+WAYLAND-RELEASE client=0 buffer=16 serial=69
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=70
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=30
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=70
+WAYLAND-RELEASE client=0 buffer=19 serial=70
+DE-SESSION-DRAW-OK 9 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 10 1244x617 state=0
+WAYLAND-FRAME n=31
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=2 serial=71
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=32
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=71
+WAYLAND-RELEASE client=0 buffer=16 serial=71
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=72
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 11 1244x617 state=0
+WAYLAND-FRAME n=33
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=72
+WAYLAND-RELEASE client=0 buffer=19 serial=72
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=2 serial=73
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=34
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=73
+WAYLAND-RELEASE client=0 buffer=16 serial=73
+DE-SESSION-DRAW-OK 12 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=74
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=35
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=74
+WAYLAND-RELEASE client=0 buffer=19 serial=74
+DE-SESSION-DRAW-OK 13 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=75
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=36
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=75
+WAYLAND-RELEASE client=0 buffer=19 serial=75
+DE-SESSION-DRAW-OK 14 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=76
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=37
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=76
+WAYLAND-RELEASE client=0 buffer=19 serial=76
+DE-SESSION-DRAW-OK 15 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=77
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=38
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=77
+WAYLAND-RELEASE client=0 buffer=19 serial=77
+DE-SESSION-DRAW-OK 16 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=78
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=39
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=78
+WAYLAND-RELEASE client=0 buffer=19 serial=78
+DE-SESSION-DRAW-OK 17 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=79
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=40
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=79
+WAYLAND-RELEASE client=0 buffer=19 serial=79
+DE-SESSION-DRAW-OK 18 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=80
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=41
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=80
+WAYLAND-RELEASE client=0 buffer=19 serial=80
+DE-SESSION-DRAW-OK 19 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=81
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=42
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=81
+WAYLAND-RELEASE client=0 buffer=19 serial=81
+DE-SESSION-DRAW-OK 20 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=82
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=43
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=82
+WAYLAND-RELEASE client=0 buffer=19 serial=82
+DE-SESSION-DRAW-OK 21 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=83
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=44
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=83
+WAYLAND-RELEASE client=0 buffer=19 serial=83
+DE-SESSION-DRAW-OK 22 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=84
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 23 1244x617 state=0
+WAYLAND-FRAME n=45
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=84
+WAYLAND-RELEASE client=0 buffer=19 serial=84
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=2 serial=85
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=46
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=85
+WAYLAND-RELEASE client=0 buffer=16 serial=85
+DE-SESSION-DRAW-OK 24 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=86
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=47
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=86
+WAYLAND-RELEASE client=0 buffer=19 serial=86
+DE-SESSION-DRAW-OK 25 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=87
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=48
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=87
+WAYLAND-RELEASE client=0 buffer=19 serial=87
+DE-SESSION-DRAW-OK 26 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=88
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=49
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=88
+WAYLAND-RELEASE client=0 buffer=19 serial=88
+DE-SESSION-DRAW-OK 27 1244x617 state=0
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=89
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=50
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=89
+WAYLAND-RELEASE client=0 buffer=19 serial=89
+WAYLAND-INPUT abs code=0 value=1844
+WAYLAND-INPUT abs code=1 value=6889
+WAYLAND-POINTER x=71 y=167 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=51
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=2 serial=90
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=52
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=90
+WAYLAND-RELEASE client=0 buffer=19 serial=90
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=13 z=3
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-FRAME n=53
+WAYLAND-INPUT button client=0 button=272 state=1
+DE-SESSION-BUTTON button=1 x=5 y=46
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+DE-SESSION-BUTTON button=1 x=5 y=46
+WAYLAND-INPUT key client=0 code=46 state=1 mods=0
+WAYLAND-INPUT key client=0 code=46 state=0 mods=0
+DE-SESSION-KEY keyval=99 name=c
+DE-SESSION-DRAW-OK 28 1244x617 state=1
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=3 serial=95
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 29 1244x617 state=1
+WAYLAND-FRAME n=54
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=95
+WAYLAND-RELEASE client=0 buffer=19 serial=95
+WAYLAND-INPUT abs code=0 value=8198
+WAYLAND-INPUT abs code=1 value=16404
+WAYLAND-POINTER x=319 y=399 hit_client=0 hit_surface=13
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfffafcfd
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 30 1244x617 state=1
+WAYLAND-FRAME n=55
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+DE-SESSION-DRAW-OK 31 1244x617 state=1
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=3 serial=96
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+run /bin/loginctl list-sessions
+run: pid 16 started
+DBUSD-ACCEPT client=5 slot=0
+DE-SESSION-DRAW-OK 32 1244x617 state=1
+WAYLAND-FRAME n=56
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=96
+WAYLAND-RELEASE client=0 buffer=16 serial=96
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.3
+WAYLAND-ATTACH client=0 surface=13 buffer=19 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=20
+WAYLAND-COMMIT client=0 surface=13 buffer=19 1280x720 attach=0,0 pos=48,80 z=3 serial=97
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-DRAW-OK 33 1244x617 state=1
+SESSION id=1 uid=1000 user=ferrum seat=seat0 path=/org/freedesktop/login1/session/1
+LOGINCTL-SESSIONS count=1
+DBUSD-DISCONNECT unique=:1.3 reason=peer closed
+run: pid 16 exited (0)
+ferrum:/# WAYLAND-FRAME n=57
+WAYLAND-CALLBACK-DONE client=0 callback=20 serial=97
+WAYLAND-RELEASE client=0 buffer=19 serial=97
+WAYLAND-INPUT key client=0 code=16 state=1 mods=0
+DE-SESSION-DRAW-OK 34 1244x617 state=1
+DE-SESSION-KEY keyval=113 name=q
+WAYLAND-ATTACH client=0 surface=13 buffer=16 x=0 y=0
+WAYLAND-FRAME-REQ client=0 surface=13 callback=17
+WAYLAND-COMMIT client=0 surface=13 buffer=16 1280x720 attach=0,0 pos=48,80 z=3 serial=99
+WAYLAND-DRAW items=1 first=1280x720 fmt=1 at=48,80 src0=0xff75d3e8 srcmid=0xfff3f3f3
+WAYLAND-BUF client=0 id=16 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+WAYLAND-BUF client=0 id=19 1280x720 fmt=1 p0=0xff75d3e8 mid=0xfff3f3f3
+DE-SESSION-EXIT draws=34
+WAYLAND-FRAME n=58
+WAYLAND-CALLBACK-DONE client=0 callback=17 serial=99
+WAYLAND-RELEASE client=0 buffer=16 serial=99
+WAYLAND-INPUT key client=0 code=16 state=0 mods=0
+SESSION-CLIENT-EXIT pid=9 status=0
+SESSION-TEARDOWN pid=8 signal=15
+SESSION-TEARDOWN pid=8 signal=9
+SESSION-DONE id=sway status=0
+DM-SESSION-END pid=6 user=ferrum id=sway code=0
+DBUSD-ACCEPT client=6 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.4
+DBUSD-DISCONNECT unique=:1.4 reason=peer closed
+DM-AUTH-RELEASE pid=7 code=0
+DM-COMPOSITOR-DROP-CLIENTS pid=5
+WAYLAND-CLIENT-GONE id=0 reason=display-manager-logout
+WAYLAND-FRAME n=59
+WAYLAND-CLIENTS-DROPPED slots=2
+DM-GREETER-RESTART
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
+DM-GREETER-START pid=6 socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=8
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=9
+WAYLAND-DATA-DEVICE client=0 id=10 seat=6 version=3
+WAYLAND-KEYMAP client=0 format=1 size=3687 fd=8
+DESKTOP-REGISTRY globals=11 pointer=11 keyboard=12
+DESKTOP-OUTPUT 1280x800
+DESKTOP-ARENA tag=startup used=256 free=7935 total=8191 granule=4096
+GREETER-BEFORE-SCAN
+GREETER-SCAN-START
+GREETER-SCAN-DIR n=4 idx=0
+GREETER-SCAN-FILE len=604
+GREETER-SESSION-ENTRY id=ferrum-gtk label=Ferrum GTK Session desktop=Ferrum;GTK; type=wayland
+GREETER-SCAN-FILE len=686
+GREETER-SESSION-ENTRY id=weston label=Weston (pixman, nested) desktop=Weston type=wayland
+GREETER-SCAN-FILE len=583
+GREETER-SESSION-ENTRY id=sway label=Sway desktop=Sway type=wayland
+GREETER-SCAN-FILE len=393
+GREETER-SESSION-ENTRY id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland
+GREETER-SCAN-DIR n=-3 idx=1
+GREETER-SCAN-DIR n=1 idx=2
+GREETER-SCAN-FILE len=386
+GREETER-SCAN-DIR n=-3 idx=3
+GREETER-SCAN-END n=4
+GREETER-SESSIONS count=4
+GREETER-BEFORE-DROP
+GREETER-AFTER-DROP
+GREETER-READY socket=/tmp/ferrum-dm-greeter/greeter.sock sessions=4 uid=999 drop_rc=0
+WAYLAND-TOPLEVEL client=0 id=16 surface=14 x=80 y=112
+WAYLAND-TITLE client=0 id=16 title="Ferrum Login"
+WAYLAND-APPID client=0 id=16 app_id="ferrum.greeter"
+WAYLAND-UNMAP client=0 surface=14 was_mapped=false
+WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=104 0x0 states=[4]
+DESKTOP-WINDOW id=0 name="Ferrum Login" surface=14 w=1280 h=800 logical=1264x784 frame=8 serial=104
+WAYLAND-ACK client=0 xdg=15 serial=104
+WAYLAND-ACK client=0 xdg=15 serial=104
+WAYLAND-POOL client=0 id=17 size=4096000 mmap=4096000
+WAYLAND-BUFFER client=0 id=18 pool=17 offset=0 1280x800 stride=5120 format=0
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-FRAME n=60
+WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=105 1280x800 states=[1]
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-FRAME n=61
+WAYLAND-ACK client=0 xdg=15 serial=105
+GREETER-CANVAS w=1280 h=800 bg=ff07090f card=ff161b28 button=ff8aa9ff text=ffdde5f7
+GREETER-THEME name=ferrum-nocturne
+GREETER-CARD x=260 y=140 w=760 h=520
+GREETER-USERNAME x=296 y=314 w=688 h=44
+GREETER-SESSION-ENTRY n=0 id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland selected=1
+GREETER-SESSION-ENTRY n=1 id=ferrum-gtk label=Ferrum GTK Session desktop=Ferrum;GTK; type=wayland selected=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+GREETER-SESSION-ENTRY n=2 id=sway label=Sway desktop=Sway type=wayland selected=0
+GREETER-SESSION-ENTRY n=3 id=weston label=Weston (pixman, nested) desktop=Weston type=wayland selected=0
+GREETER-PASSWORD x=296 y=404 w=440 h=44
+GREETER-SESSION x=760 y=404 w=224 h=44
+GREETER-BUTTON x=804 y=490 w=180 h=48
+GREETER-ERROR x=296 y=560 w=688 h=64
+GREETER-POWER-BUTTON x=770 y=182 w=104 h=30
+GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
+GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
+WAYLAND-FRAME n=62
+WAYLAND-SURFACE-ENTER client=0 surface=14 output=7
+WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=14
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=4 serial=107
+WAYLAND-MAP client=0 surface=14 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-RELEASE client=0 buffer=18 serial=107
+run /bin/loginctl list-sessions
+run: pid 7 started
+DBUSD-ACCEPT client=7 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.5
+LOGINCTL-SESSIONS count=0
+run: pid 7 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.5 reason=peer closed
+WAYLAND-INPUT abs code=0 value=21059
+WAYLAND-INPUT abs code=1 value=8078
+WAYLAND-POINTER x=821 y=196 hit_client=0 hit_surface=14
+WAYLAND-INPUT pointer-enter client=0 surface=14 x=821 y=196
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=63
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=14 z=5
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=64
+WAYLAND-INPUT button client=0 button=272 state=1
+GREETER-POWER action=poweroff
+DM-POWER-REQUEST action=poweroff
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=110
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+DM-POWER-CAN action=PowerOff result=yes
+LOGIND-POWER action=poweroff uid=0
+DM-POWER action=PowerOff
+WAYLAND-FRAME n=65
+WAYLAND-RELEASE client=0 buffer=18 serial=110
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+GREETER-POWER-OK
