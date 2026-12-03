@@ -2335,7 +2335,11 @@ struct TxnBatch {
 
 impl TxnBatch {
     fn begin(root: &Path) -> Self {
-        let batchable = root.as_bytes().starts_with(b"/disk");
+        let r = root.as_bytes();
+        // The kernel selects the writable FerrumFS2 mount, which is /disk on
+        // the shipped image.  Do not bracket a different root (or a path that
+        // merely starts with the same letters) against that mount.
+        let batchable = r == b"/disk" || r.starts_with(b"/disk/");
         TxnBatch {
             active: batchable && fs_txn_begin() == 0,
         }

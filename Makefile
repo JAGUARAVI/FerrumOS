@@ -695,6 +695,13 @@ test-toolchain-guest: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
 	@echo "== full .fpkg toolchain closure (BIOS + UEFI)"
 	@set -eu; python3 tests/toolchain/guest_pkg_test.py --mode both
 
+# Focused crash/kill proof for SYS_FS_TXN group commit: a hard QEMU kill in
+# the middle of a batch must leave the previous superblock selectable and
+# strict-fsck clean; task exit and SIGKILL must publish and clear the batch.
+test-toolchain-txn: $(HOSTFS_BIN) $(USER_STAMP) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) ffs2-tools
+	@echo "== grouped-commit FFS2 transaction crash/kill gate (BIOS)"
+	@set -eu; python3 tests/toolchain/ffs2_txn_crash_test.py
+
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
 	@set -eu; python3 tools/test_qemu.py --selftest

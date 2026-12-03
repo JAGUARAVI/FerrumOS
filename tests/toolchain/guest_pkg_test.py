@@ -655,7 +655,8 @@ def run_mode(mode: str, pkgs: list[str], work: str, mem: int,
                 raise Fail(f"{mode}: installed closure is missing {missing}")
             print(f"guest-pkg: {mode} reuses the installed closure "
                   f"({len(pkgs)} packages)", flush=True)
-        node_builtins(s)
+        if any("ferrum-toolchain-node-01" in n for n in pkgs):
+            node_builtins(s)
         if mode == "uefi" and not install_each:
             install_uefi_meta(s, pkgs)
         if not install_only:
@@ -693,6 +694,9 @@ def main(argv: list[str]) -> int:
                          "target (implies --reuse-target semantics)")
     ap.add_argument("--skip-host-checks", action="store_true",
                     help="do not extract and inspect guest ELF artifacts")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="install only the first N packages of the closure "
+                         "(focused timing; implies --skip-host-checks)")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args(argv[1:])
     if a.skip_install:
@@ -704,8 +708,16 @@ def main(argv: list[str]) -> int:
     counts = {}
     try:
         pkgs = package_order()
-        if not repo_is_current(pkgs):
-            build_repo(pkgs)
+        full_pkgs = pkgs
+        if a.limit:
+            if a.limit < 1 or a.limit > len(pkgs):
+                raise Fail(f"--limit must be 1..{len(pkgs)}")
+            pkgs = pkgs[: a.limit]
+            a.skip_host_checks = True
+            print(f"guest-pkg: focused install of the first {len(pkgs)} "
+                  f"packages", flush=True)
+        if not repo_is_current(full_pkgs):
+            build_repo(full_pkgs)
         else:
             print(f"guest-pkg: reusing {REPO_IMG}", flush=True)
         if not a.reuse_target:
@@ -747,9 +759,15 @@ def main(argv: list[str]) -> int:
     if passed:
         detail = ", ".join(f"{m.upper()} {n}/{t} commands"
                            for m, (n, t) in counts.items())
-        print(f"TOOLCHAIN-GUEST: PASS ({detail}; {len(pkgs)}/{len(pkgs)} "
-              "packages installed through the guest pkg manager; host ELF "
-              "checks passed)", flush=True)
+        if a.limit:
+            print(f"TOOLCHAIN-GUEST: PASS (focused: {len(pkgs)}/"
+                  f"{len(full_pkgs)} packages installed through the guest pkg "
+                  "manager; compile/run and host ELF checks skipped)",
+                  flush=True)
+        else:
+            print(f"TOOLCHAIN-GUEST: PASS ({detail}; {len(pkgs)}/{len(pkgs)} "
+                  "packages installed through the guest pkg manager; host ELF "
+                  "checks passed)", flush=True)
         return 0
     print("TOOLCHAIN-GUEST: FAIL", flush=True)
     return 1

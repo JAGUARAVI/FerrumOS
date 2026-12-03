@@ -153,7 +153,8 @@ const SYS_STAT_META: u64 = 105;
 /// `106` = `chdir(path, len)`; `107` = `getcwd(buf, len)`.  Native paths were
 /// absolute-only until these existed, so every tool had to re-join a logical
 /// `PWD` string; the kernel now owns the cwd and `vfs::resolve_walk` accepts
-/// relative paths.  108-127 remain reserved.
+/// relative paths.  `109` is the kernel-mediated ping probe and `110` is the
+/// native grouped-commit filesystem transaction; 111-127 remain reserved.
 const SYS_CHDIR: u64 = 106;
 const SYS_GETCWD: u64 = 107;
 /// `mmap_info(MmapArenaInfo*)` -> 0: native anonymous-arena occupancy in
