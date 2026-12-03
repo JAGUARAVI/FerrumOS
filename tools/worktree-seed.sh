@@ -40,9 +40,19 @@ copy_tree() {
 # Expensive, branch-shaped-but-reusable dependencies.
 copy_tree build/boa
 copy_tree build/tls
-copy_tree build/diskbin
+# build/diskbin is branch-shaped userland staging (pkg, browser, js, ...).
+# Copying it and touching it after the checkout makes Make treat another
+# branch's programs as current; the package manager then misses its own
+# batching or the browser misses a fix.  user/build.sh rebuilds it from this
+# worktree's sources.
 copy_tree ffs2/target
 copy_tree hostfs/target
+# The copied host tools may predate this worktree's FFS2/fsck sources.  Touch
+# the sources after the artifacts so cargo revalidates them; a stale fsck
+# binary once reported a clean canonical image as corrupt after a 90-minute
+# GNOME install.
+[ -d "$DEST/ffs2" ] && find "$DEST/ffs2" -path '*/src/*.rs' -exec touch {} + 2>/dev/null || true
+[ -d "$DEST/hostfs" ] && find "$DEST/hostfs/src" -name '*.rs' -exec touch {} + 2>/dev/null || true
 # `make` builds the native SDK samples into the userland stage, so a fresh
 # worktree without the SDK sysroot dies at [2/7] with
 # "sdk-samples: sysroot missing".  The sysroot is small; the build tree holds
