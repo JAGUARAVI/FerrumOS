@@ -794,6 +794,13 @@ int main(int argc, char **argv) {
   if (wayland_debug) set_env("WAYLAND_DEBUG", "1");
 
   if (gnome_session) {
+    /* The packaged GNOME runtime has no gnome-session and therefore no
+     * org.gnome.SessionManager owner.  dm legitimately supplies
+     * XDG_SESSION_ID from pam_systemd; GNOME Shell 46 then builds its
+     * session-manager proxy and sleeps before owning org.gnome.Shell.
+     * The logind session is already established by PAM, so hide the id from
+     * this standalone shell and use its no-session-manager startup path. */
+    unsetenv("XDG_SESSION_ID");
     printf("GNOME-LAUNCH session=gnome display=%s uid=%d\n", display,
            (int)getuid());
     fflush(stdout);
