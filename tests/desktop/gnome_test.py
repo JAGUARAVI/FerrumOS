@@ -97,6 +97,31 @@ def wait_linux_done(s, start: int, timeout: float) -> bytes:
                  + bytes(s.serial.all)[start:].decode("utf-8", "replace")[-6000:])
 
 
+def wayland_rect(text: bytes) -> tuple[int, int, int, int]:
+    """Return the last mapped toplevel rectangle reported by the compositor."""
+    m = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ "
+                   rb"x=(\d+) y=(\d+) w=(\d+) h=(\d+)", text)
+    if not m:
+        raise w.Fail("compositor reported no WAYLAND-MAP rectangle")
+    return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2]), int(m[-1][3]))
+
+
+def count_pixels(px, sw: int, sh: int, rect, pred) -> tuple[int, int, int]:
+    """Count (matching, sampled, max channel) inside a clipped rectangle."""
+    x0, y0, rw, rh = rect
+    x1, y1 = min(sw, x0 + rw), min(sh, y0 + rh)
+    hit = total = 0
+    peak = 0
+    for y in range(max(0, y0), y1, 2):
+        for x in range(max(0, x0), x1, 2):
+            r, g, b = w.pixel(px, sw, x, y)
+            total += 1
+            peak = max(peak, r, g, b)
+            if pred(r, g, b):
+                hit += 1
+    return hit, total, peak
+
+
 def require_gpu_evidence(s) -> str:
     """Require the renderer marker that matches the boot's display device."""
     text = bytes(s.serial.all).decode("utf-8", "replace")
