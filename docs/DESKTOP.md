@@ -958,11 +958,39 @@ The AF_UNIX listener `accept_waiters`/`EPOLLET` refill fix is load-bearing for
 Xwayland's second client (xeyes after the probe) and is regressed by
 `make test-waitq` on BIOS+UEFI and `make test-linux-ipc-et`.
 
-This is not Xorg/Xvfb/Xephyr, not an X11 desktop, and not GLX/EGL/GBM/DRI3,
-XTEST, XKB extension parity, multi-screen, selection transfer between X and
-Wayland clients, or physical-hardware validation.  The X11 socket is a local
-AF_UNIX socket with no additional peer-credential policy beyond the kernel's
-existing AF_UNIX/`SO_PEERCRED` support.
+The `test-x11-apps` lane (BIOS, packaged Ubuntu clients) extends the M1
+evidence: EWMH root properties and `_NET_ACTIVE_WINDOW`, a
+`ConfigureRequest` resize observed by `xwininfo`, XI2 raw key/motion events,
+MIT-SHM attach/put/detach/remove, PRIMARY+CLIPBOARD selection transfer,
+XTEST injection, an override-redirect popup, and three simultaneous packaged
+client processes (`xev` x3) with QMP pixels.  The required set is deliberately
+fontless: `xterm`, `xclock`, `xeyes`, `xcalc`, `xlogo` and `xgc` are staged,
+but their Xt/openIm or fontset startup can stall before the first MapWindow
+in this rootless TCG session; `make test-x11` separately proves the in-tree
+libX11 probe and `xeyes`.  The lane fixes two real startup bugs: Xwayland's
+second keymap compile now consumes a self-contained expanded `us.xkb` (the
+previous `include "complete"` keymap produced an unloadable XKM and a slow
+default fallback), and the client supervisor can redirect a chatty client's
+stdio to `/dev/null` so it cannot fill the guest serial and stall the X
+server.  Rootless Xwayland gives a Wayland surface only to a manually
+redirected root child, so the XWM polls managed client child trees and
+re-parents override-redirect children to the root; the popup then maps as a
+compositor-placed 140x90 surface (not parent-anchored).
+
+The full BIOS gate is **not green yet**: after the three clients map, the
+X11-side WM aborts with libxcb's
+`poll_for_event: Assertion '!xcb_xlib_threads_sequence_lost' failed`, so it
+can no longer answer the pending `ConfigureRequest` or service the popup.
+`XInitThreads()` and a kernel lost-READY requeue experiment were tried
+without clearing the assertion.  The steps before it pass on BIOS
+(`xdpyinfo`, XKB, MIT-SHM, PRIMARY+CLIPBOARD, three QMP-pixel client
+windows, XI2 raw key/motion and XTEST); the resize/popup/close gate remains
+blocked on the WM abort.  This is not Xorg/Xvfb/Xephyr, not an X11 desktop,
+and not GLX/EGL/GBM/DRI3 in the `-shm` lane, XKB extension parity,
+multi-screen, XIM/compose, selection transfer between X and Wayland clients,
+UEFI X11, or physical-hardware validation.  The X11 socket is a local AF_UNIX
+socket with no additional peer-credential policy beyond the kernel's existing
+AF_UNIX/`SO_PEERCRED` support.
 
 ## GNOME Shell 46 nested (bounded M1)
 

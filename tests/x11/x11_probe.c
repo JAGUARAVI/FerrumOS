@@ -67,6 +67,16 @@ static void key_pressed(XKeyEvent *ev)
         XCloseDisplay(dpy);
         exit(0);
     }
+    if (ks == XK_b) {
+        /* XTEST deliverable: a second client can inject this key with
+         * XTestFakeKeyEvent and observe a deterministic repaint. */
+        XSetForeground(dpy, gc, 0xff00ff);
+        XFillRectangle(dpy, win, gc, 2, height / 2, width / 2 - 2,
+                       height / 2 - 2);
+        XSync(dpy, False);
+        printf("X11-PROBE-XTEST-PAINT colour=ff00ff\n");
+        fflush(stdout);
+    }
 }
 
 int main(void)
@@ -134,6 +144,17 @@ int main(void)
             case KeyPress:
                 key_pressed(&ev.xkey);
                 break;
+            case ConfigureNotify:
+                if (ev.xconfigure.width != width ||
+                    ev.xconfigure.height != height) {
+                    width = ev.xconfigure.width;
+                    height = ev.xconfigure.height;
+                    paint();
+                    XSync(dpy, False);
+                    printf("X11-PROBE-CONFIGURE w=%d h=%d\n", width, height);
+                    fflush(stdout);
+                }
+                break;
             case ButtonPress:
                 printf("X11-PROBE-BUTTON button=%u x=%d y=%d\n",
                        ev.xbutton.button, ev.xbutton.x, ev.xbutton.y);
@@ -173,6 +194,17 @@ int main(void)
                 break;
             case KeyPress:
                 key_pressed(&ev.xkey);
+                break;
+            case ConfigureNotify:
+                if (ev.xconfigure.width != width ||
+                    ev.xconfigure.height != height) {
+                    width = ev.xconfigure.width;
+                    height = ev.xconfigure.height;
+                    paint();
+                    XSync(dpy, False);
+                    printf("X11-PROBE-CONFIGURE w=%d h=%d\n", width, height);
+                    fflush(stdout);
+                }
                 break;
             case ButtonPress:
                 printf("X11-PROBE-BUTTON button=%u x=%d y=%d\n",

@@ -77,9 +77,9 @@ int main(int argc, char **argv)
             /* state (3), minflt (10), majflt (12), utime (14), stime (15),
              * vsize (23), rss (24). */
             char *p = buf;
-            char *fields[25] = {0};
+            char *fields[48] = {0};
             int n = 0;
-            while (n < 25) {
+            while (n < 48) {
                 fields[n++] = p;
                 p = strchr(p, ' ');
                 if (!p) break;
@@ -87,13 +87,19 @@ int main(int argc, char **argv)
             }
             if (n >= 24)
                 printf("PROCDUMP pid=%s state=%s utime=%s stime=%s "
-                       "minflt=%s majflt=%s vsize=%s rss=%s\n",
+                       "minflt=%s majflt=%s vsize=%s rss=%s prio=%s "
+                       "nice=%s processor=%s policy=%s\n",
                        pid, fields[2], fields[13], fields[14],
-                       fields[9], fields[11], fields[22], fields[23]);
+                       fields[9], fields[11], fields[22], fields[23],
+                       n > 17 ? fields[17] : "?",
+                       n > 18 ? fields[18] : "?",
+                       n > 38 ? fields[38] : "?",
+                       n > 40 ? fields[40] : "?");
         }
         fclose(f);
         line(pid, "wchan");
         line(pid, "status");
+        line(pid, "sched");
         line(pid, "maps");
     }
     dump_net_unix();
