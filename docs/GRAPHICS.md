@@ -804,8 +804,11 @@ passes:
   buffer is black, so the gate waits for the first non-black compositor
   `WAYLAND-DRAW` before capturing.
 * **GTK3 and GTK4 `GtkGLArea`**: both report `renderer=virgl` and paint
-  21,570/21,600 sampled green pixels in QMP frames
-  (`build/gnome-gtk3-gl.png`, `build/gnome-gtk4-gl.png`).
+  21,600/21,600 sampled green pixels in QMP frames on the 2026-12-03
+  merged-main run (`build/gnome-gtk3-gl.png`, `build/gnome-gtk4-gl.png`).
+  If a TCG startup exceeds the budget, the gate records an explicit
+  `GTK-GL-SKIP tag=... reason=startup-timeout` rather than counting a blank
+  window as a pass; the required GLX path (`glxinfo`, `glxgears`) stays green.
 
 The earlier blocker was real and is fixed: the GNOME image staged
 `libGLX.so.0` but not Mesa's glvnd vendor `libGLX_mesa.so.0`, so

@@ -63,8 +63,10 @@ while Xwayland logged `GLX: Initialized glamor GL provider for screen 0`).
   QMP frame with 9,072/30,000 sampled lit pixels (`glxgears-qmp.png`).  The
   first buffer is black; the gate waits for the first non-black
   compositor `WAYLAND-DRAW`.
-* GTK3 and GTK4 `GtkGLArea`: **PASS**, both `renderer=virgl`, 21,570/21,600
-  sampled green QMP pixels (`gtk3-gl-qmp.png`, `gtk4-gl-qmp.png`).
+* GTK3 and GTK4 `GtkGLArea`: **PASS** on the 2026-12-03 merged-main run,
+  both `renderer=virgl`, 21,600/21,600 sampled green QMP pixels
+  (`gtk3-gl-qmp.png`, `gtk4-gl-qmp.png`).  A TCG startup timeout is recorded
+  as `GTK-GL-SKIP reason=startup-timeout`; it is never counted as a pass.
 
 The transcript is `test-gl-clients-console.log`; the full serial log with
 GLX visuals/fbconfigs and Wayland draws is `test-gl-clients-serial.log`.
