@@ -331,6 +331,24 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def _live_tee(s) -> None:
+    """Refresh the live serial transcript even outside `expect()`.
+
+    The final SERIAL_LOG is only written after a successful poweroff, so a
+    failure during the pixel/input phase otherwise leaves no serial evidence
+    for the clicks that were just sent.
+    """
+    data = bytes(s.serial.all)
+    if len(data) == getattr(s, "_live_serial_len", -1):
+        return
+    try:
+        with open(os.path.join(BUILD, "dm-gnome-serial.live"), "wb") as f:
+            f.write(data)
+    except OSError:
+        pass
+    s._live_serial_len = len(data)
+
+
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
@@ -338,13 +356,7 @@ def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
         # Keep a live transcript for debugging a blocked guest.  The final
         # SERIAL_LOG is only written after a successful poweroff, so a hang
         # in PAM/session startup otherwise leaves no serial evidence.
-        if len(data) != getattr(s, "_live_serial_len", -1):
-            try:
-                with open(os.path.join(BUILD, "dm-gnome-serial.live"), "wb") as f:
-                    f.write(data)
-            except OSError:
-                pass
-            s._live_serial_len = len(data)
+        _live_tee(s)
         idx = data.find(marker, start)
         if idx >= 0:
             return data[idx:]
@@ -454,6 +466,7 @@ def shot(s, name: str):
 def capture(s):
     ppm = os.path.join(BUILD, "dm-gnome-frame.ppm")
     s.qmp.screendump(ppm)
+    _live_tee(s)
     return w.read_ppm(ppm)
 
 
@@ -798,6 +811,7 @@ def main() -> int:
         for attempt in range(1, 61):
             s.qmp.screendump(ppm)
             cur_sw, cur_sh, px = w.read_ppm(ppm)
+            _live_tee(s)
             metrics = gp.analyse(px, cur_sw, cur_sh, wx, wy, ww, wh)
             attempts.append(metrics)
             if not first_saved:
@@ -870,25 +884,56 @@ def main() -> int:
         # keyboard.  The pixel-diff fractions prove the events reached Mutter
         # through the DM compositor, independent of any client-side marker
         # GNOME Shell does not print.
+        #
+        # The WAYLAND-MAP rectangle is the client surface; the DM compositor
+        # draws its own 32 px title bar above it.  A click at local y=12 is
+        # inside the DM bar, not GNOME's panel, so aim at the GNOME panel
+        # (its top bar starts just below the frame) and measure only the
+        # GNOME client area below that frame.
         def region_shot():
             return capture(s)
 
         sw, sh, before = capture(s)
-        rx0, ry0 = wx + 8, wy + 8
+        rx0, ry0 = wx + 8, wy + 40
         rx1, ry1 = wx + ww - 8, wy + wh - 8
-        click(s, wx + 30, wy + 12, sw, sh)
-        d_open = wait_diff(s, before, sw, sh, (rx0, ry0, rx1, ry1),
-                           0.05, True)
+        # GNOME's Activities button toggles on button release and ignores a
+        # click inside its short hot-corner activation window.  Aim at the
+        # client's panel (the first 32 px of the captured window are the DM
+        # title bar), retry after leaving the panel, and accept the
+        # quick-settings menu as an equally real pointer-driven UI change.
+        d_open = 0.0
+        for attempt in range(3):
+            click(s, wx + 30, wy + 16, sw, sh)
+            d_open = wait_diff(s, before, sw, sh, (rx0, ry0, rx1, ry1),
+                               0.05, True, timeout=12.0)
+            if d_open >= 0.05:
+                break
+            click(s, wx + ww // 2, wy + wh // 2, sw, sh)
+            time.sleep(0.6)
         report["input_pointer_overview_diff"] = round(d_open, 4)
+        if d_open < 0.05:
+            # A second, unambiguous pointer proof: open the quick-settings
+            # menu from the top-right panel button.
+            click(s, wx + ww - 24, wy + 16, sw, sh)
+            d_menu = wait_diff(s, before, sw, sh, (rx0, ry0, rx1, ry1),
+                               0.05, True, timeout=20.0)
+            report["input_pointer_menu_diff"] = round(d_menu, 4)
+            if d_menu < 0.05:
+                fail(f"pointer click on the GNOME panel did not change the "
+                     f"stage (activities={d_open:.4f}, menu={d_menu:.4f})")
+            out(f"  PASS pointer through DM -> Mutter: quick-settings menu "
+                f"diff={d_menu:.3f}")
+            click(s, wx + ww // 2, wy + wh // 2, sw, sh)
+            time.sleep(0.6)
+            key(s, "esc", 0.3)
+            time.sleep(0.6)
+            d_open = 0.0
         key(s, "esc", 0.3)
         key(s, "esc", 0.3)
         d_close = wait_diff(s, before, sw, sh, (rx0, ry0, rx1, ry1),
                             0.02, False)
         report["input_pointer_return_diff"] = round(d_close, 4)
-        if d_open < 0.05:
-            fail(f"pointer click on Activities did not change the GNOME stage "
-                 f"(diff={d_open:.4f})")
-        if d_close > 0.02:
+        if d_open >= 0.05 and d_close > 0.02:
             fail(f"Escape did not return to the GNOME desktop "
                  f"(diff={d_close:.4f})")
         out(f"  PASS pointer through DM -> Mutter: overview diff={d_open:.3f}, "

@@ -1085,11 +1085,12 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         } else {
             session.bus_socket.clone()
         };
-        // /run/dbus is root-owned for the system bus.  A display-manager
+        // /run/dbus is root-owned for the system bus, and the DM's system
+        // broker already owns /run/dbus/system_bus_socket.  A display-manager
         // login passes a per-login writable runtime directory; a session bus
-        // belongs there, not in the system-bus directory.  Relocate only the
-        // well-known system path so a descriptor that already names a private
-        // socket keeps it.
+        // belongs there.  The descriptors still name the standard session
+        // path, so relay the broker to that well-known path only when this is
+        // a user session (the DM's root system bus is never replaced).
         let mut sock = declared.clone();
         if !session.runtime_dir.is_empty() && declared.starts_with("/run/dbus/") {
             let mut p = session.runtime_dir.clone();

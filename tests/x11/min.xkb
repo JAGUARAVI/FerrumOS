@@ -72,6 +72,9 @@ xkb_keycodes "ferrum-min" {
     <INS> = 118;
     <DELE> = 119;
     <PAUS> = 127;
+    <LWIN> = 133;
+    <RWIN> = 134;
+    <MENU> = 135;
 };
 
 xkb_types "ferrum-min" {
@@ -153,5 +156,13 @@ xkb_symbols "ferrum-min" {
     key <INS>  { [ Insert ] };
     key <DELE> { [ Delete ] };
     key <PAUS> { [ Pause ] };
+    key <LWIN> { [ Super_L ] };
+    key <RWIN> { [ Super_R ] };
+    key <MENU> { [ Menu ] };
+    modifier_map Mod4 { <LWIN>, <RWIN> };
+    modifier_map Mod1 { <LALT>, <RALT> };
+    modifier_map Control { <LCTL>, <RCTL> };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Lock { <CAPS> };
 };
 };

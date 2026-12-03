@@ -6020,6 +6020,11 @@ impl Server {
                     if top.fullscreen {
                         st.push(XDG_STATE_FULLSCREEN);
                     }
+                    // A maximized/fullscreen toplevel is also the focused one.
+                    // Mutter treats a nested toplevel without ACTIVATED as
+                    // inactive and does not route panel input to the Shell,
+                    // so GNOME's Activities button would ignore clicks.
+                    st.push(XDG_STATE_ACTIVATED);
                     (self.width, self.height, st)
                 } else {
                     // A managed tiled toplevel is retiled by
