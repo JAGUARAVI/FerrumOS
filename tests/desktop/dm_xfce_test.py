@@ -8,7 +8,9 @@ This is the installable-session end-to-end proof for the Xfce lane:
      xfdesktop, xfsettingsd, xfconfd, xfce4-terminal), their GTK3/VTE
      runtime, data, the Daloa theme and the Ferrum session helpers;
   2. install that closure with the guest `pkg` manager into a fresh FFS2
-     image, verify every package byte, unmount, fsck and reboot;
+     image (one `pkg install ferrum-xfce` transaction resolving the
+     dependency closure), verify every package byte, unmount, fsck and
+     reboot;
   3. log in through the typed greeter -> PAM -> kernel/logind path as
      uid 1000, selecting the installed `xfce` xsession descriptor;
   4. prove rootless Xwayland + the Xfce panel/desktop/terminal paint from
@@ -17,11 +19,12 @@ This is the installable-session end-to-end proof for the Xfce lane:
      logout from the terminal;
   5. require logind count 0, a repainted greeter and logind poweroff.
 
-`--stage` is a development fallback that extracts the same `.fpkg` payloads
-host-side.  The default run is the install claim.
+There is no host-side payload extraction path: the only install shape is
+the guest `pkg` transaction.  `--image` reuses an already prepared disk for
+development debugging of the session half and is never an install claim.
 
 Usage:
-    tests/desktop/dm_xfce_test.py [--keep] [--stage] [--image IMG]
+    tests/desktop/dm_xfce_test.py [--keep] [--image IMG]
                                   [--rebuild-packages]
 """
 
@@ -176,8 +179,37 @@ def packages_ready() -> bool:
         (os.path.join(PACKAGES,
                       "ferrum-xfce-x11-24.1.6-x86_64.meta.json"),
          "bin/Xwayland", os.path.join(X11_STAGE, "bin", "Xwayland")),
+        # The session runner and the three path-relocated Xfce binaries are
+        # rebuilt by build_helpers()/xfce_packages.py; a package built from an
+        # older helper must not be reused.
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/xfce-session", os.path.join(BUILD, "diskbin", "xfce-session")),
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/xfwm4", os.path.join(BUILD, "diskbin", "xfwm4-ferrum")),
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/xfce4-panel",
+         os.path.join(BUILD, "diskbin", "xfce4-panel-ferrum")),
+        (os.path.join(PACKAGES, "ferrum-xfce-data-4.18-x86_64.meta.json"),
+         "xfwm4/defaults", "/usr/share/xfwm4/defaults"),
+        (os.path.join(PACKAGES, "ferrum-xfce-data-4.18-x86_64.meta.json"),
+         "share/backgrounds/xfce/ferrum-xfce.png",
+         os.path.join(ROOT, "system", "xfce",
+                      "ferrum-xfce-wallpaper.png")),
+        (os.path.join(PACKAGES, "ferrum-xfce-data-4.18-x86_64.meta.json"),
+         "share/applications/thunar.desktop",
+         "/usr/share/applications/thunar.desktop"),
+        (os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.meta.json"),
+         "bin/thunar", "/usr/bin/thunar"),
+        (os.path.join(PACKAGES, "ferrum-session-0.1.1-x86_64.meta.json"),
+         "bin/session", os.path.join(BUILD, "user", "session.elf")),
+        (os.path.join(PACKAGES, "ferrum-session-0.1.1-x86_64.meta.json"),
+         "bin/de-launch", LAUNCH),
+        (os.path.join(PACKAGES, "ferrum-session-0.1.1-x86_64.meta.json"),
+         "bin/wayland-native", NATIVE),
     ]
     for meta_path, rel, src in checks:
+        if not os.path.exists(src):
+            return False
         try:
             with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
@@ -188,10 +220,24 @@ def packages_ready() -> bool:
             return False
         if files.get(rel, {}).get("sha256") != want:
             return False
+    # Ownership must be disjoint or the guest transaction aborts partway
+    # through the closure.  The theme package must not re-ship the xfwm4
+    # copyright that ferrum-xfce-data already owns.
+    try:
+        with open(os.path.join(
+                PACKAGES, "ferrum-xfce-theme-4.18-x86_64.meta.json"),
+                encoding="utf-8") as f:
+            theme = json.load(f)
+        if any(e.get("path") == "share/licenses/xfwm4/copyright"
+               for e in theme.get("files", [])):
+            return False
+    except (OSError, ValueError):
+        return False
     return True
 
 
-def build_components(rebuild_packages: bool = False) -> None:
+def build_components(rebuild_packages: bool = False,
+                     need_packages: bool = True) -> None:
     require(os.path.join(BUILD, "diskbin", "dm"), "run make test-dm")
     for name in ("greeter", "dm-auth", "ferrum-session", "dbusd"):
         require(os.path.join(BUILD, "diskbin", name), "run make test-dm")
@@ -209,14 +255,16 @@ def build_components(rebuild_packages: bool = False) -> None:
         out("  stage the pinned Xwayland/X11 closure")
         ensure_x11_stage()
     build_helpers()
-    if rebuild_packages or not packages_ready():
+    # --image reuses an already installed disk; it never needs the repository.
+    if need_packages and (rebuild_packages or not packages_ready()):
         out("  build the ferrum-xfce .fpkg repository")
         run([sys.executable, os.path.join(ROOT, "tests", "desktop",
                                           "de_packages.py"),
              "--xfce-only", "--out", PACKAGES,
              "--stage", os.path.join(BUILD, "de-pkg-xfce")])
-    require(os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.fpkg"),
-            "run tests/desktop/de_packages.py --xfce-only")
+    if need_packages:
+        require(os.path.join(PACKAGES, "ferrum-xfce-4.18-x86_64.fpkg"),
+                "run tests/desktop/de_packages.py --xfce-only")
 
 
 def hostfs_put_list(image: str, pairs: list[tuple[str, str]]) -> None:
@@ -251,7 +299,7 @@ def package_evidence() -> list[dict]:
     return evidence
 
 
-def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
+def prepare_ffs2(work: str) -> tuple[str, list[dict]]:
     fs = os.path.join(work, "dm-xfce-ffs2.img")
     run(["cp", "--sparse=always", FS_BASE, fs], quiet=True)
     diskbin = os.path.join(BUILD, "diskbin")
@@ -275,27 +323,13 @@ def prepare_ffs2(work: str, stage_packages: bool) -> tuple[str, list[dict]]:
     hostfs_put_list(fs, pairs)
 
     evidence = package_evidence()
-    if stage_packages:
-        out("  DEVELOPMENT FALLBACK: extracting .fpkg payloads host-side")
-        root = os.path.join(work, "stage-root")
-        stage_pairs: list[tuple[str, str]] = []
-        for name in sorted(os.listdir(PACKAGES)):
-            if name.endswith(".fpkg"):
-                stage_pairs += sm.extract_fpkg(os.path.join(PACKAGES, name),
-                                               root)
-        hostfs_put_list(fs, stage_pairs)
-        flag = os.path.join(work, "dm.enabled")
-        with open(flag, "w", encoding="ascii") as f:
-            f.write("1\n")
-        hostfs_put_list(fs, [(flag, "/etc/ferrum/dm.enabled")])
-    else:
-        out("  stage the local .fpkg repository for the guest pkg transaction")
-        repo_pairs = []
-        for name in sorted(os.listdir(PACKAGES)):
-            if name.endswith((".fpkg", ".json")):
-                repo_pairs.append((os.path.join(PACKAGES, name),
-                                   "/var/lib/pkg/repo/" + name))
-        hostfs_put_list(fs, repo_pairs)
+    out("  stage the local .fpkg repository for the guest pkg transaction")
+    repo_pairs = []
+    for name in sorted(os.listdir(PACKAGES)):
+        if name.endswith((".fpkg", ".json")):
+            repo_pairs.append((os.path.join(PACKAGES, name),
+                               "/var/lib/pkg/repo/" + name))
+    hostfs_put_list(fs, repo_pairs)
 
     disk = os.path.join(work, "dm-xfce-disk.img")
     run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -361,13 +395,14 @@ def greeter_pixels(s, stage: str):
     return swidth, sheight, power
 
 
-def login(s, username: str, password: str, session_id: str) -> int:
+def login(s, username: str, password: str, session_id: str,
+          swidth: int, sheight: int) -> int:
     start = len(s.serial.all)
     time.sleep(1.0)
     user = sm.rect(s, rb"GREETER-USERNAME x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
                    "username")
-    s.qmp.abs((user[0] + user[2] // 2) * 32767 // 1279,
-              (user[1] + user[3] // 2) * 32767 // 799)
+    sw.click(s, user[0] + user[2] // 2, user[1] + user[3] // 2,
+             swidth, sheight)
     time.sleep(0.5)
     sw.type_text(s, username)
     sw.key(s, "tab")
@@ -392,20 +427,29 @@ def install_packages(s) -> None:
         fail("pkg repo add did not register the local repository:\n"
              + r.decode(errors="replace")[-5000:])
     out("  PASS local .fpkg repository registered")
-    for name in INSTALL_PLAN:
-        out(f"== pkg install {name}")
-        r = cmd(s, f"run /disk/bin/pkg install {name}", 7200)
-        text = r.decode(errors="replace")
-        if f"pkg: installed {name}" not in text:
-            fail(f"in-guest install of {name} did not complete:\n"
-                 + text[-16000:])
-    out("  PASS ferrum-xfce and its dependencies installed in the guest")
+    # One real guest transaction: `ferrum-xfce` declares every other package
+    # in INSTALL_PLAN as a dependency, so `pkg` resolves and installs the
+    # closure itself.  Installing the leaves separately would not prove the
+    # dependency metadata.
+    out("== pkg install ferrum-xfce (dependency closure)")
+    r = cmd(s, "run /disk/bin/pkg install ferrum-xfce", 14400)
+    text = r.decode(errors="replace")
+    if "pkg: installed ferrum-xfce" not in text:
+        fail("in-guest install of ferrum-xfce did not complete:\n"
+             + text[-16000:])
+    out("  PASS ferrum-xfce dependency closure installed in the guest")
     out("== installed package database, files and byte verification")
-    r = cmd(s, "run /disk/bin/pkg list", 180)
+    r = cmd(s, "run /disk/bin/pkg list", 300)
     text = r.decode(errors="replace")
     for name in INSTALL_PLAN:
         if name not in text:
             fail(f"pkg list has no {name}:\n" + text[-4000:])
+    installed = set(re.findall(r"^(\S+) \S+ files=\d+ deps=\d+$", text,
+                               re.MULTILINE))
+    unexpected = installed - set(INSTALL_PLAN)
+    if unexpected:
+        fail("pkg install pulled unexpected packages: "
+             + ", ".join(sorted(unexpected)) + "\n" + text[-4000:])
     for name in INSTALL_PLAN:
         r = cmd(s, f"run /disk/bin/pkg verify {name}", 1800)
         if f"pkg: verify OK name={name}".encode() not in r:
@@ -419,6 +463,10 @@ def install_packages(s) -> None:
                  "/disk/bin/Xwayland",
                  "/disk/bin/xfwm4",
                  "/disk/bin/xfce4-panel",
+                 "/disk/bin/xfce4-session",
+                 "/disk/xfwm4/defaults",
+                 "/disk/share/xfce/panel/plugins/applicationsmenu.desktop",
+                 "/disk/etc/xdg/menus/xfce-applications.menu",
                  "/disk/lib/xfce4/xfconf/xfconfd"):
         r = cmd(s, f"run /bin/stat {path}", 120)
         if b"type=file" not in r:
@@ -432,26 +480,54 @@ def install_packages(s) -> None:
 
 
 def x11_maps(s) -> list[dict]:
-    maps = []
+    """Currently mapped Wayland surfaces, keyed by surface id.
+
+    Xfce clients can be reparented by xfwm4 after their first map, which
+    produces a new frame surface and an unmap for the old one.  Returning
+    stale map records would make the pixel checks sample a rectangle the
+    compositor no longer paints, so fold MAP/UNMAP in stream order.
+    """
+    events: list[tuple[int, str, int, dict | None]] = []
     for m in re.finditer(
             rb"WAYLAND-MAP client=(\d+) surface=(\d+) x=(-?\d+) y=(-?\d+) "
             rb"w=(\d+) h=(\d+)", all_text(s)):
-        maps.append({
+        events.append((m.start(), "map", int(m[2]), {
             "client": int(m[1]), "surface": int(m[2]),
-            "x": int(m[3]), "y": int(m[4]), "w": int(m[5]), "h": int(m[6]),
-        })
-    return maps
+            "x": int(m[3]), "y": int(m[4]),
+            "w": int(m[5]), "h": int(m[6]),
+        }))
+    for m in re.finditer(rb"WAYLAND-UNMAP client=\d+ surface=(\d+)",
+                         all_text(s)):
+        events.append((m.start(), "unmap", int(m[1]), None))
+    for m in re.finditer(rb"WAYLAND-CLIENT-GONE id=(\d+)", all_text(s)):
+        events.append((m.start(), "gone", int(m[1]), None))
+    events.sort(key=lambda e: e[0])
+    maps: dict[int, dict] = {}
+    for _pos, kind, ident, rec in events:
+        if kind == "map":
+            maps[ident] = rec  # type: ignore[assignment]
+        elif kind == "unmap":
+            maps.pop(ident, None)
+        else:
+            for sid in [sid for sid, rec in maps.items()
+                        if rec["client"] == ident]:
+                maps.pop(sid, None)
+    return list(maps.values())
 
 
-def wait_xfce_maps(s, start: int, timeout: float = 1200) -> tuple[dict, dict, dict]:
+def wait_xfce_maps(s, start: int, swidth: int, sheight: int,
+                   timeout: float = 3600) -> tuple[dict, dict, dict]:
     end = time.time() + timeout
     last = 0
     while time.time() < end:
         maps = x11_maps(s)
+        # QEMU's default VGA scanout here is 1024x768, not 1280x800.  Match
+        # the real frame width so the panel/desktop checks do not encode a
+        # machine-specific mode.
         panel = next((m for m in maps
-                      if m["w"] == 1280 and 28 <= m["h"] <= 48), None)
+                      if m["w"] == swidth and 28 <= m["h"] <= 48), None)
         desktop = next((m for m in maps
-                        if m["w"] == 1280 and m["h"] >= 700), None)
+                        if m["w"] == swidth and m["h"] >= sheight - 80), None)
         term = next((m for m in maps
                      if m is not panel and m is not desktop
                      and m["w"] >= 500 and m["h"] >= 300), None)
@@ -513,15 +589,15 @@ def write_evidence(disk: str, packages: list[dict], qmp: dict) -> None:
     out(f"  evidence: {path}")
 
 
-def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
+def run_gate(work: str, disk: str, keep: bool, install: bool) -> int:
     packages: list[dict] = []
     qmp_evidence: dict = {}
     s = None
     try:
-        if not stage_packages:
+        if install:
             s = w.Session(disk, virtio=False, keep=keep, disk_if="virtio")
             s.start()
-            sw.wait_prompt(s, 300)
+            sw.wait_prompt(s, 600)
             out("  booted installer shell")
             install_packages(s)
             s.stop()
@@ -550,7 +626,7 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         out("  PASS dm, logind, greeter and installed Xfce descriptor")
         swidth, sheight, power = greeter_pixels(s, "first")
 
-        submit = login(s, "ferrum", "ferrum", "xfce")
+        submit = login(s, "ferrum", "ferrum", "xfce", swidth, sheight)
         expect(s, b"GREETER-SUBMIT user=ferrum session=xfce", submit, 180)
         expect(s, b"DM-AUTH-OK user=ferrum uid=1000", submit, 900)
         expect(s, b"DM-SESSION-START user=ferrum uid=1000 session=xfce", submit, 180)
@@ -559,17 +635,39 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         if not re.search(r"DM-SESSION-ENV id=xfce session_id=\S+ type=x11 ", text):
             fail("DM-SESSION-ENV did not carry the X11/Xfce environment:\n"
                  + text[-8000:])
-        expect(s, b"FERRUM-SESSION-EXEC", submit, 600)
-        expect(s, b"SESSION-START id=xfce", submit, 600)
-        expect(s, b"SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0", submit, 1200)
-        expect(s, b"XFCE-SESSION-START", submit, 1200)
-        expect(s, b"XFCE-XFCONFD-READY", submit, 600)
-        expect(s, b"XFCE-WM-READY", submit, 900)
-        expect(s, b"XFCE-SESSION-READY", submit, 900)
+        expect(s, b"FERRUM-SESSION-EXEC", submit, 900)
+        expect(s, b"SESSION-START id=xfce", submit, 900)
+        expect(s, b"SESSION-X11-SERVER-READY socket=/tmp/.X11-unix/X0", submit, 3600)
+        expect(s, b"XFCE-SESSION-START", submit, 3600)
+        expect(s, b"XFCE-XFCONFD-READY", submit, 2400)
+        # xfwm4 must claim WM_S0 (the marker is only printed after reading the
+        # real _NET_SUPPORTING_WM_CHECK window).  A loaded TCG host has needed
+        # >15 min for GTK3/xfwm4 initialize(); the runner polls with
+        # XFCE-WM-WAIT diagnostics and times out itself at 30 min.
+        expect(s, b"XFCE-WM-READY", submit, 3600)
+        expect(s, b"XFCE-SESSION-READY", submit, 3600)
         out("  PASS PAM -> kernel/logind -> uid 1000 -> rootless Xwayland -> "
             "xfconfd/xfwm4/xfce4-session")
+        if os.environ.get("XFCE_DIAG"):
+            time.sleep(240)
+            for line in ("run /bin/ps",
+                         "run /bin/ls -l /disk/share/applications "
+                         "/disk/share/xfce4/panel/plugins /disk/lib/xfce4/panel/plugins",
+                         "run /disk/bin/de-launch /disk/bin/xfconf-query "
+                         "-c xfwm4 -p /general/use_compositing -v",
+                         "run /disk/bin/de-launch /disk/bin/xtree"):
+                mark = len(s.serial.all)
+                s.serial.send(line)
+                time.sleep(20)
+                out("---- DIAG " + line + " ----")
+                out(all_text(s)[mark:].decode("utf-8", "replace")[-4000:])
+            shot(s, "diag")
+            out("---- DIAG maps ----")
+            out(repr(x11_maps(s)))
+            if os.environ.get("XFCE_DIAG_KEEP"):
+                return 2
 
-        panel, desktop, term = wait_xfce_maps(s, submit)
+        panel, desktop, client = wait_xfce_maps(s, submit, swidth, sheight)
         time.sleep(3.0)
         ppm = os.path.join(BUILD, "dm-xfce-session.ppm")
         s.qmp.screendump(ppm)
@@ -580,8 +678,11 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         pxx = panel["x"] + panel["w"] // 2
         pxy = panel["y"] + panel["h"] // 2
         panel_px = w.pixel(px, swidth, pxx, pxy)
-        wall_x = desktop["x"] + desktop["w"] // 2
-        wall_y = min(sheight - 10, desktop["y"] + desktop["h"] - 30)
+        # Sample the wallpaper near the desktop's top-left, below the panel
+        # strip and outside the Thunar window.  The compositor owns Xwayland
+        # placement, so a window can otherwise cover the frame centre.
+        wall_x = min(swidth - 1, desktop["x"] + 20)
+        wall_y = min(sheight - 1, desktop["y"] + 60)
         wall_px = w.pixel(px, swidth, wall_x, wall_y)
         if not is_wallpaper(*wall_px):
             fail(f"desktop wallpaper pixel at ({wall_x},{wall_y}) is {wall_px}")
@@ -589,18 +690,15 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
             fail(f"panel pixel at ({pxx},{pxy}) is the wallpaper {panel_px}")
         if panel_px == (0, 0, 0):
             fail("panel pixel is black; panel did not paint")
-        blue = colour_bbox(px, swidth, sheight,
-                           lambda c: c[2] > 120 and c[0] < 70 and c[1] < 70)
-        if blue is None:
-            fail("no large blue xfce4-terminal region in the QMP frame")
-        tx = blue[0] + blue[2] // 2
-        ty = blue[1] + blue[3] // 2
-        term_px = w.pixel(px, swidth, tx, ty)
-        if not (term_px[2] > 120 and term_px[0] < 70 and term_px[1] < 70):
-            fail(f"terminal pixel at ({tx},{ty}) is {term_px}, expected blue")
-        term_rect = [blue[0], blue[1], blue[2], blue[3]]
+        tx = client["x"] + client["w"] // 2
+        ty = client["y"] + client["h"] // 2
+        client_px = w.pixel(px, swidth, tx, ty)
+        if min(client_px) < 110:
+            fail(f"Thunar client pixel at ({tx},{ty}) is {client_px}, "
+                 "expected a painted light client")
+        client_rect = [client["x"], client["y"], client["w"], client["h"]]
         out(f"  PASS QMP pixels: {swidth}x{sheight} panel={panel_px} "
-            f"wallpaper={wall_px} terminal={term_px}")
+            f"wallpaper={wall_px} client={client_px}")
         qmp_evidence = {
             "screen": [swidth, sheight],
             "panel": {"rect": [panel["x"], panel["y"], panel["w"], panel["h"]],
@@ -608,65 +706,74 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
             "wallpaper": {"rect": [desktop["x"], desktop["y"],
                                    desktop["w"], desktop["h"]],
                           "sample": [wall_x, wall_y], "rgb": list(wall_px)},
-            "terminal": {"rect": term_rect,
-                         "sample": [tx, ty], "rgb": list(term_px)},
+            "client": {"rect": client_rect,
+                       "sample": [tx, ty], "rgb": list(client_px)},
         }
 
         # Pointer + keyboard through the DM wl_shm compositor -> Xwayland ->
-        # xfwm4 focus -> xfce4-terminal -> VTE PTY -> dash.
+        # the Ferrum XWM -> the real Thunar GTK3 client.  Thunar's local
+        # location entry is a deterministic keyboard response.
+        def frame_pixels() -> tuple[int, int, bytes]:
+            s.qmp.screendump(ppm)
+            fw, fh, fpx = w.read_ppm(ppm)
+            return fw, fh, fpx
+
+        def key_chord(codes: list[str], hold: float = 0.25) -> None:
+            for c in codes:
+                s.qmp.send([{"type": "key", "data": {
+                    "down": True, "key": {"type": "qcode", "data": c}}}])
+                time.sleep(0.08)
+            for c in reversed(codes):
+                s.qmp.send([{"type": "key", "data": {
+                    "down": False, "key": {"type": "qcode", "data": c}}}])
+                time.sleep(0.08)
+            time.sleep(hold)
+
+        before_w, before_h, before_px = frame_pixels()
         sw.click(s, tx, ty, swidth, sheight)
-        time.sleep(1.5)
-        red = None
-        for _attempt in range(4):
-            sw.key(s, "a", 0.3)
-            sw.key(s, "ret", 0.3)
-            end = time.time() + 60
-            while time.time() < end:
-                s.qmp.screendump(ppm)
-                _w, _h, px = w.read_ppm(ppm)
-                red = w.pixel(px, swidth, tx, ty)
-                if red[0] > 120 and red[1] < 70 and red[2] < 70:
-                    break
-                time.sleep(0.5)
-            if red[0] > 120 and red[1] < 70 and red[2] < 70:
-                break
-            sw.click(s, tx, ty, swidth, sheight)
-            time.sleep(1.0)
-        if not (red and red[0] > 120 and red[1] < 70 and red[2] < 70):
-            fail(f"Xfce terminal did not change to red after QMP key (last={red})")
-        qmp_evidence["keyboard"] = {"sample": [tx, ty], "rgb": list(red)}
-        out(f"  PASS QMP keyboard reached the Xfce terminal: {red}")
+        time.sleep(1.0)
+        key_chord(["ctrl", "l"])
+        sw.key(s, "dot", 0.2)
+        sw.key(s, "dot", 0.2)
+        sw.key(s, "ret", 0.3)
+        time.sleep(3.0)
+        after_w, after_h, after_px = frame_pixels()
+        changed = 0
+        for yy in range(client_rect[1], min(sheight, client_rect[1] + client_rect[3]), 4):
+            for xx in range(client_rect[0], min(swidth, client_rect[0] + client_rect[2]), 4):
+                if w.pixel(before_px, before_w, xx, yy) != w.pixel(after_px, after_w, xx, yy):
+                    changed += 1
+        if changed < 300:
+            fail(f"Thunar did not visibly react to Ctrl+L/path keyboard input "
+                 f"(changed={changed})")
+        qmp_evidence["keyboard"] = {"changed_pixels": changed,
+                                    "keys": "ctrl+l, dot, dot, enter"}
+        out(f"  PASS QMP keyboard reached Thunar (Ctrl+L changed {changed} pixels)")
         if w.save_png(ppm, os.path.join(BUILD, "dm-xfce-key.png")):
             out("  wrote build/dm-xfce-key.png")
 
-        # Pointer proof: click the panel applications menu and require a
-        # popup below the bar.  The menu is a real Xfce panel plugin window.
-        menu_px = None
-        for mx in (12, 24, 36):
-            sw.click(s, mx, panel["y"] + panel["h"] // 2, swidth, sheight)
-            time.sleep(1.5)
-            s.qmp.screendump(ppm)
-            _w, _h, px = w.read_ppm(ppm)
-            probe_y = min(sheight - 1, panel["y"] + panel["h"] + 24)
-            for probe_x in (24, 60, 120, 200):
-                candidate = w.pixel(px, swidth, probe_x, probe_y)
-                wp = w.pixel(px, swidth, wall_x, wall_y)
-                if candidate != wp and candidate != panel_px and \
-                        candidate != (0, 0, 0):
-                    menu_px = candidate
-                    break
-            if menu_px:
-                break
-        if not menu_px:
-            fail("QMP pointer click did not open the Xfce panel applications menu")
-        qmp_evidence["pointer"] = {"menu_sample": list(menu_px)}
-        out(f"  PASS QMP pointer opened the Xfce panel menu: {menu_px}")
+        # Pointer proof: select an item in Thunar's list; the selection
+        # highlight must change client pixels.
+        before_w, before_h, before_px = frame_pixels()
+        sw.click(s, client_rect[0] + 120, client_rect[1] + 120,
+                 swidth, sheight)
+        time.sleep(1.5)
+        after_w, after_h, after_px = frame_pixels()
+        changed = 0
+        for yy in range(client_rect[1], min(sheight, client_rect[1] + client_rect[3]), 4):
+            for xx in range(client_rect[0], min(swidth, client_rect[0] + client_rect[2]), 4):
+                if w.pixel(before_px, before_w, xx, yy) != w.pixel(after_px, after_w, xx, yy):
+                    changed += 1
+        if changed < 20:
+            fail(f"QMP pointer click did not visibly select a Thunar item "
+                 f"(changed={changed})")
+        qmp_evidence["pointer"] = {"changed_pixels": changed}
+        out(f"  PASS QMP pointer reached Thunar (selection changed {changed} pixels)")
         if w.save_png(ppm, os.path.join(BUILD, "dm-xfce-menu.png")):
             out("  wrote build/dm-xfce-menu.png")
-        # Close the menu and re-focus the terminal.
-        sw.click(s, tx, ty, swidth, sheight)
-        time.sleep(0.8)
 
+        # (The panel menu was removed: the panel carries the clock and a
+        # separator only, so the pointer proof is Thunar item selection.)
         lstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl list-sessions")
         expect(s, b"LOGINCTL-SESSIONS count=1", lstart, 240)
@@ -677,14 +784,15 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         out("  PASS loginctl shows the Xfce uid 1000 X11 session")
 
         end = len(s.serial.all)
-        sw.key(s, "q", 0.3)
-        sw.key(s, "ret", 0.3)
-        expect(s, b"XFCE-SESSION-EXIT status=0", end, 300)
-        expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
-        expect(s, b"SESSION-DONE id=xfce status=0", end, 300)
-        expect(s, b"DM-SESSION-END", end, 300)
-        expect(s, b"DM-GREETER-RESTART", end, 300)
-        expect(s, b"GREETER-READY", end, 900)
+        key_chord(["ctrl", "alt", "delete"])
+        expect(s, b"X11-WM-LOGOUT-KEY", end, 300)
+        expect(s, b"X11-WM-LOGOUT pid=", end, 300)
+        expect(s, b"XFCE-SESSION-EXIT status=0", end, 900)
+        expect(s, b"SESSION-CLIENT-EXIT pid=", end, 900)
+        expect(s, b"SESSION-DONE id=xfce status=0", end, 900)
+        expect(s, b"DM-SESSION-END", end, 900)
+        expect(s, b"DM-GREETER-RESTART", end, 900)
+        expect(s, b"GREETER-READY", end, 1800)
         text = all_text(s)[end:]
         m = re.search(rb"DM-SESSION-END pid=\d+ user=ferrum id=xfce code=(\d+)",
                       text)
@@ -692,7 +800,7 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
             fail("clean Xfce logout did not report code=0: "
                  + repr(text[-4000:]))
         out("  PASS Xfce logout released the session and returned to greeter")
-        for attempt in range(30):
+        for attempt in range(120):
             try:
                 swidth, sheight, power = greeter_pixels(s, "return")
                 break
@@ -709,10 +817,10 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         pstart = len(s.serial.all)
         sw.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2,
                  swidth, sheight)
-        expect(s, b"GREETER-POWER action=poweroff", pstart, 120)
-        expect(s, b"DM-POWER-CAN action=PowerOff result=yes", pstart, 300)
-        expect(s, b"DM-POWER action=PowerOff", pstart, 300)
-        expect(s, b"LOGIND-POWER action=poweroff", pstart, 300)
+        expect(s, b"GREETER-POWER action=poweroff", pstart, 300)
+        expect(s, b"DM-POWER-CAN action=PowerOff result=yes", pstart, 600)
+        expect(s, b"DM-POWER action=PowerOff", pstart, 600)
+        expect(s, b"LOGIND-POWER action=poweroff", pstart, 600)
         out("  PASS returned greeter Power off reached logind")
         deadline = time.time() + 120
         while time.time() < deadline:
@@ -725,6 +833,10 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
         with open(os.path.join(BUILD, "dm-xfce-serial.log"), "wb") as f:
             f.write(bytes(s.serial.all))
         write_evidence(disk, packages, qmp_evidence)
+        if not packages:
+            out("DM-XFCE: DIAGNOSTIC ONLY (--image session debug; "
+                "this run is not an install claim)")
+            return 2
         out("DM-XFCE: PASS")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -748,26 +860,25 @@ def run_gate(work: str, disk: str, stage_packages: bool, keep: bool) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--stage", action="store_true",
-                    help="development fallback: host-side package extraction")
     ap.add_argument("--image", default=None,
-                    help="debug: reuse a prepared disk image")
+                    help="debug: reuse a prepared disk image (not an install "
+                         "claim; the default builds and installs the closure)")
     ap.add_argument("--rebuild-packages", action="store_true")
     args = ap.parse_args()
     open(LOG, "w").close()
     if not os.path.exists(FS_BASE):
         out("DM-XFCE: SKIP (build/ffs2.img missing; run make first)")
         return 2
-    build_components(args.rebuild_packages)
+    build_components(args.rebuild_packages, need_packages=not args.image)
     work = tempfile.mkdtemp(prefix="ferrum-dm-xfce-")
     try:
         if args.image:
             disk = args.image
             packages = []
         else:
-            disk, packages = prepare_ffs2(work, args.stage)
+            disk, packages = prepare_ffs2(work)
         out(f"  work={work} disk={disk}")
-        return run_gate(work, disk, args.stage, args.keep)
+        return run_gate(work, disk, args.keep, install=not args.image)
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)

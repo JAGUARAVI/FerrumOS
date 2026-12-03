@@ -7043,24 +7043,56 @@ impl Server {
         // waiting until export (or until the buffer is first mapped) would
         // present the first frame forever.
         buf.map.sync_dmabuf();
+        let scale = surface.scale.max(1);
+        let (new_width, new_height) = surface_logical_size(&surface, &buf);
+        // Rootless Xwayland does not carry an X window position over the
+        // Wayland surface, so the compositor owns placement.  A window whose
+        // first buffer spans the output width and is either a short dock strip
+        // or full-height belongs at the origin; otherwise keep the cascade.
+        // This is what puts a real Xfce panel at the top and the xfdesktop
+        // wallpaper under it instead of leaving both at an arbitrary cascade
+        // offset.  Mixed per-window stacking still follows map order.
+        let mut pos_x = surface.pos_x;
+        let mut pos_y = surface.pos_y;
+        if surface.xwayland && !surface.mapped {
+            let out_w = self.width.max(1);
+            let out_h = self.height.max(1);
+            if new_width >= out_w * 9 / 10
+                && (new_height <= 64 || new_height >= out_h * 98 / 100)
+            {
+                pos_x = 0;
+                pos_y = 0;
+            }
+        }
         let abs = match surface.subsurface.as_ref() {
             Some(sub) => self
                 .surface_abs_origin(ci, sub.parent)
                 .map(|(px, py)| (px.saturating_add(sub.x), py.saturating_add(sub.y)))
-                .unwrap_or((surface.pos_x, surface.pos_y)),
-            None => (surface.pos_x, surface.pos_y),
+                .unwrap_or((pos_x, pos_y)),
+            None => (pos_x, pos_y),
         };
-        let scale = surface.scale.max(1);
-        let (new_width, new_height) = surface_logical_size(&surface, &buf);
         let was_mapped = surface.mapped;
         // z is stable across ordinary commits: a clock tick or panel redraw
         // must not raise a surface above application windows.  New maps and
-        // explicit click-to-raise assign a fresh z.
+        // explicit click-to-raise assign a fresh z.  An Xwayland full-screen
+        // surface is the desktop and belongs under every window; a full-width
+        // short surface is the panel/dock and belongs above them.  Map order
+        // alone would put the late xfdesktop surface over the panel and the
+        // terminal, which is not a usable desktop.
         let z = if was_mapped {
             surface.z
         } else {
-            let z = self.next_z;
+            let mut z = self.next_z;
             self.next_z = self.next_z.wrapping_add(1);
+            if surface.xwayland {
+                let out_w = self.width.max(1);
+                let out_h = self.height.max(1);
+                if new_width >= out_w * 9 / 10 && new_height >= out_h * 98 / 100 {
+                    z = 1;
+                } else if new_width >= out_w * 9 / 10 && new_height <= 64 {
+                    z = 1u64 << 60;
+                }
+            }
             z
         };
         let callbacks = if let Some(Obj::Surface(s)) = self
@@ -7071,6 +7103,8 @@ impl Server {
         {
             s.width = new_width;
             s.height = new_height;
+            s.pos_x = pos_x;
+            s.pos_y = pos_y;
             s.mapped = true;
             s.z = z;
             s.damaged = false;

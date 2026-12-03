@@ -60,6 +60,7 @@ XFCE_BINS = [
     ("xfsettingsd", "/usr/bin/xfsettingsd"),
     ("xfconf-query", "/usr/bin/xfconf-query"),
     ("xfce4-terminal", "/usr/bin/xfce4-terminal"),
+    ("thunar", "/usr/bin/thunar"),
 ]
 XFCONFD = "/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd"
 PANEL_PLUGINS = "/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins"
@@ -67,12 +68,16 @@ PANEL_PLUGINS = "/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins"
 DATA_PACKAGES = [
     "xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop4",
     "xfdesktop4-data", "xfce4-settings", "xfconf", "xfce4-terminal",
+    "thunar", "thunar-data", "libgarcon-common",
 ]
 DATA_PREFIXES = (
     "/usr/share/applications/",
     "/usr/share/icons/",
     "/usr/share/backgrounds/",
+    "/usr/share/desktop-directories/",
     "/usr/share/xfce4/",
+    "/usr/share/xfwm4/",
+    "/usr/share/Thunar/",
 )
 THEME_DIR = "/usr/share/themes/Daloa"
 
@@ -82,9 +87,10 @@ THEME_DIR = "/usr/share/themes/Daloa"
 LICENSE_PACKAGES = DATA_PACKAGES + [
     "libxfce4ui-2-0", "libxfce4util7", "libxfconf-0-3",
     "libxfce4panel-2.0-4", "libexo-2-0", "libgarcon-1-0",
-    "libgarcon-gtk3-1-0", "libwnck-3-0", "libdbusmenu-gtk3-4",
+    "libgarcon-common", "libgarcon-gtk3-1-0", "libwnck-3-0",
+    "libdbusmenu-gtk3-4",
     "libstartup-notification0", "libxpresent1", "libxres1", "libnotify4",
-    "libvte-2.91-0", "libgtk-3-0t64", "libglib2.0-0t64", "libgio-2.0-0t64",
+    "libvte-2.91-0", "libthunarx-3-0", "libgtk-3-0t64", "libglib2.0-0t64", "libgio-2.0-0t64",
     "libgobject-2.0-0t64", "libpango-1.0-0", "libcairo2",
     "libgdk-pixbuf-2.0-0", "libharfbuzz0b", "libfreetype6",
     "libfontconfig1", "libx11-6", "libxcb1", "libxcomposite1", "libxdamage1",
@@ -123,6 +129,75 @@ def make_stage(root: str, name: str) -> str:
         shutil.rmtree(stage)
     os.makedirs(stage)
     return stage
+
+
+def patched_xfwm4() -> str:
+    """Relocate xfwm4's compile-time PACKAGE_DATADIR into /disk.
+
+    xfwm4's loadRcData() opens PACKAGE_DATADIR/defaults directly with fopen;
+    the guest root is the read-only initrd and has no /usr/share/xfwm4.  The
+    one-site literal is replaced with /disk/xfwm4 (same-or-shorter length,
+    NUL padded); the data package carries defaults there.  This is the same
+    class of path relocation the pinned Xwayland stage applies.
+    """
+    src = "/usr/bin/xfwm4"
+    dst = os.path.join(DISKBIN, "xfwm4-ferrum")
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        return dst
+    data = bytearray(open(src, "rb").read())
+    old = b"/usr/share/xfwm4"
+    anchor = old + b"\x00defaults\x00"
+    off = data.find(anchor)
+    if off < 0 or data.find(anchor, off + 1) >= 0:
+        raise SystemExit("xfwm4 PACKAGE_DATADIR anchor is missing or ambiguous")
+    new = b"/disk/xfwm4"
+    data[off:off + len(old)] = new + b"\x00" * (len(old) - len(new))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o755)
+    return dst
+
+
+def patched_xfce4_panel() -> str:
+    """Relocate xfce4-panel's compiled plugin directories into /disk.
+
+    xfce4-panel uses LIBDIR/DATADIR literals for the module directory and
+    plugin desktop files, not XDG lookups.  The guest has no writable
+    /usr/lib/x86_64-linux-gnu; replace the compiled paths with the packaged
+    /disk/lib and /disk/share/xfce locations (NUL padded in place).
+    """
+    src = "/usr/bin/xfce4-panel"
+    dst = os.path.join(DISKBIN, "xfce4-panel-ferrum")
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        return dst
+    data = bytearray(open(src, "rb").read())
+    paths = [
+        (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins",
+         b"/disk/lib/xfce4/panel/plugins"),
+        (b"/usr/lib/x86_64-linux-gnu/xfce4/panel-plugins",
+         b"/disk/lib/xfce4/panel-plugins"),
+        (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper",
+         b"/disk/lib/xfce4/panel/wrapper"),
+        (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/migrate",
+         b"/disk/lib/xfce4/panel/migrate"),
+        (b"/usr/share/xfce4/panel/plugins",
+         b"/disk/share/xfce/panel/plugins"),
+        (b"/usr/share/xfce4/panel-plugins",
+         b"/disk/share/xfce/panel-plugins"),
+    ]
+    for old, new in paths:
+        if len(new) > len(old):
+            raise SystemExit(f"xfce4-panel path does not fit: {old!r} -> {new!r}")
+        off = data.find(old)
+        if off < 0 or data.find(old, off + 1) >= 0:
+            raise SystemExit(f"xfce4-panel path anchor missing/ambiguous: {old!r}")
+        data[off:off + len(old)] = new + b"\x00" * (len(old) - len(new))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(data)
+    os.chmod(dst, 0o755)
+    return dst
 
 
 def copy_file(stage: str, src: str, rel: str, mode: int | None = None) -> None:
@@ -304,13 +379,35 @@ def data_package(out: str, stage_root: str) -> str:
                 continue
             files[path] = path
     for path in sorted(files):
-        copy_file(stage, path, path.lstrip("/"))
+        # XDG_DATA_DIRS is /disk/share in the session environment; the host
+        # installs this data under /usr/share, so map it to the packaged
+        # share/ prefix (the Sway and GNOME lanes use the same layout).
+        rel = path[len("/usr/share/"):]
+        copy_file(stage, path, "share/" + rel)
+    # XDG_CONFIG_DIRS is /disk/etc/xdg; garcon's applications menu is a
+    # config file, and its category directories live under /usr/share.
+    copy_file(stage, "/etc/xdg/menus/xfce-applications.menu",
+              "etc/xdg/menus/xfce-applications.menu")
+    # xfwm4's patched PACKAGE_DATADIR opens /disk/xfwm4/defaults directly.
+    copy_file(stage, "/usr/share/xfwm4/defaults", "xfwm4/defaults")
+    # xfce4-panel's patched DATADIR resolves plugin desktop files here.
+    plugin_data = "/usr/share/xfce4/panel/plugins"
+    for name in sorted(os.listdir(plugin_data)):
+        src = os.path.join(plugin_data, name)
+        if os.path.isfile(src) and not os.path.islink(src):
+            copy_file(stage, src, "share/xfce/panel/plugins/" + name)
     # GIO content-type detection and the Ferrum wallpaper.
     copy_file(stage, "/usr/share/mime/mime.cache", "share/mime/mime.cache")
     copy_file(stage,
-              os.path.join(ROOT, "system", "wallpapers",
-                           "ferrum-gnome-wallpaper.jpg"),
-              "share/backgrounds/xfce/ferrum-xfce.jpg")
+              os.path.join(ROOT, "system", "xfce",
+                           "ferrum-xfce-wallpaper.png"),
+              "share/backgrounds/xfce/ferrum-xfce.png")
+    # A recognised hicolor theme makes the panel/Thunar icon lookups resolve.
+    copy_file(stage, "/usr/share/icons/hicolor/index.theme",
+              "share/icons/hicolor/index.theme")
+    if os.path.isfile("/usr/share/icons/hicolor/icon-theme.cache"):
+        copy_file(stage, "/usr/share/icons/hicolor/icon-theme.cache",
+                  "share/icons/hicolor/icon-theme.cache")
     count = len(files) + 2
     for pkg in LICENSE_PACKAGES:
         for suffix in ("", ".gz"):
@@ -331,8 +428,9 @@ def data_package(out: str, stage_root: str) -> str:
 def theme_package(out: str, stage_root: str) -> str:
     stage = make_stage(stage_root, "ferrum-xfce-theme")
     n = copy_tree(stage, THEME_DIR, "share/themes/Daloa")
-    copy_file(stage, "/usr/share/doc/xfwm4/copyright",
-              "share/licenses/xfwm4/copyright")
+    # The xfwm4 copyright is shipped by ferrum-xfce-data (the same package
+    # owns the rest of the /usr/share/xfwm4 data).  Two packages must never
+    # own the same path: the guest pkg transaction rejects it.
     write_manifest(stage, "ferrum-xfce-theme", VERSION,
                    "Daloa xfwm4 4.18 window-decoration theme")
     emit(out, stage, "ferrum-xfce-theme", VERSION)
@@ -343,6 +441,10 @@ def theme_package(out: str, stage_root: str) -> str:
 def core_package(out: str, stage_root: str, runtime: list[str]) -> str:
     stage = make_stage(stage_root, "ferrum-xfce")
     for name, src in XFCE_BINS:
+        if name == "xfwm4":
+            src = patched_xfwm4()
+        elif name == "xfce4-panel":
+            src = patched_xfce4_panel()
         copy_file(stage, src, "bin/" + name, 0o755)
     copy_file(stage, XFCONFD, "lib/xfce4/xfconf/xfconfd", 0o755)
     for name in sorted(os.listdir(PANEL_PLUGINS)):
@@ -369,7 +471,8 @@ def core_package(out: str, stage_root: str, runtime: list[str]) -> str:
                "ferrum-xfce-theme"] + runtime
     write_manifest(stage, "ferrum-xfce", VERSION,
                    "Xfce 4.18 session: xfce4-session/xfwm4/panel/xfdesktop/"
-                   "xfsettingsd/terminal on rootless Xwayland",
+                   "xfsettingsd/terminal on rootless Xwayland (xfwm4, panel "
+                   "and session compiled paths relocated to /disk)",
                    depends=depends)
     emit(out, stage, "ferrum-xfce", VERSION)
     return "ferrum-xfce"

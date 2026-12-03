@@ -10,6 +10,7 @@
       <property name="size" type="uint" value="34"/>
       <property name="background-style" type="uint" value="1"/>
       <property name="background-color" type="string" value="#243447"/>
+      <property name="background-alpha" type="uint" value="100"/>
       <property name="plugin-ids" type="array">
         <value type="int" value="1"/>
         <value type="int" value="2"/>

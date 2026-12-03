@@ -21,6 +21,8 @@ int main(int argc, char **argv)
     }
     /* Session compositors log to stderr; the serial console is stdout. */
     dup2(STDOUT_FILENO, STDERR_FILENO);
+    fprintf(stderr, "DE-LAUNCH exec %s argc=%d\n", argv[1], argc - 1);
+    fflush(stderr);
     execv(argv[1], &argv[1]);
     fprintf(stderr, "de-launch: execv %s: %s\n", argv[1], strerror(errno));
     return 127;

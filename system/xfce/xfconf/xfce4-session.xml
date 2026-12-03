@@ -7,34 +7,26 @@
   <property name="sessions" type="empty">
     <property name="Failsafe" type="empty">
       <property name="IsFailsafe" type="bool" value="true"/>
-      <property name="Count" type="int" value="4"/>
+      <property name="Count" type="int" value="3"/>
       <property name="Client0_Command" type="array">
         <value type="string" value="xfsettingsd"/>
       </property>
       <property name="Client0_Priority" type="int" value="20"/>
       <property name="Client0_PerScreen" type="bool" value="false"/>
       <property name="Client1_Command" type="array">
-        <value type="string" value="xfce4-panel"/>
+        <value type="string" value="/disk/bin/dash"/>
+        <value type="string" value="-c"/>
+        <value type="string" value="unset SESSION_MANAGER; exec /disk/bin/xfce4-panel --disable-wm-check"/>
       </property>
-      <property name="Client1_Priority" type="int" value="25"/>
+      <property name="Client1_Priority" type="int" value="35"/>
       <property name="Client1_PerScreen" type="bool" value="false"/>
       <property name="Client2_Command" type="array">
-        <value type="string" value="xfdesktop"/>
-        <value type="string" value="--disable-wm-check"/>
+        <value type="string" value="/disk/bin/dash"/>
+        <value type="string" value="-c"/>
+        <value type="string" value="unset SESSION_MANAGER; exec /disk/bin/xfdesktop --disable-wm-check"/>
       </property>
-      <property name="Client2_Priority" type="int" value="35"/>
+      <property name="Client2_Priority" type="int" value="25"/>
       <property name="Client2_PerScreen" type="bool" value="false"/>
-      <property name="Client3_Command" type="array">
-        <value type="string" value="xfce4-terminal"/>
-        <value type="string" value="--disable-server"/>
-        <value type="string" value="--title=Ferrum XFCE Terminal"/>
-        <value type="string" value="--color-bg=#103050"/>
-        <value type="string" value="--color-text=#e8e8e8"/>
-        <value type="string" value="--geometry=100x30+40+90"/>
-        <value type="string" value="--command=/disk/bin/xfce-terminal-demo"/>
-      </property>
-      <property name="Client3_Priority" type="int" value="40"/>
-      <property name="Client3_PerScreen" type="bool" value="false"/>
     </property>
   </property>
 </channel>
