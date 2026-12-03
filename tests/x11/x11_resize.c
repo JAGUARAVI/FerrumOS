@@ -17,7 +17,7 @@ static Window find_named(Display *d, Window w, const char *name, int depth,
 {
     char *wm_name = NULL;
     if (XFetchName(d, w, &wm_name) && wm_name) {
-        if (strstr(wm_name, name)) {
+        if (strcmp(wm_name, name) == 0) {
             snprintf(found_name, cap, "%s", wm_name);
             XFree(wm_name);
             return w;
@@ -32,7 +32,7 @@ static Window find_named(Display *d, Window w, const char *name, int depth,
     unsigned char *data = NULL;
     if (XGetWindowProperty(d, w, net, 0, 256, False, utf8, &type, &fmt,
                            &n, &after, &data) == Success && data) {
-        if (strstr((char *)data, name)) {
+        if (strcmp((char *)data, name) == 0) {
             snprintf(found_name, cap, "%s", (char *)data);
             XFree(data);
             return w;

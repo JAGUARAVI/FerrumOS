@@ -190,7 +190,8 @@ int main(int argc, char **argv)
         "/disk/share/glvnd/egl_vendor.d/50_mesa.json");
     put("__EGL_VENDOR_LIBRARY_DIRS", "/disk/share/glvnd/egl_vendor.d");
 
-    int gpu = strcmp(mode, "xwayland-gpu") == 0;
+    int gpu = strcmp(mode, "xwayland-gpu") == 0 ||
+              strcmp(mode, "client-gpu") == 0;
     if (gpu) {
         unsetenv("XWAYLAND_NO_GLAMOR");
         unsetenv("LIBGL_ALWAYS_SOFTWARE");
@@ -212,6 +213,7 @@ int main(int argc, char **argv)
     } else if (strcmp(mode, "run") == 0 && argc >= 3) {
         execv(argv[2], &argv[2]);
     } else if ((strcmp(mode, "client") == 0 ||
+                strcmp(mode, "client-gpu") == 0 ||
                 strcmp(mode, "client-quiet") == 0) && argc >= 4) {
         /* Supervisor for a real client: exec it, wait, and print a stable
          * exit marker.  linux-spawn itself does not report a background

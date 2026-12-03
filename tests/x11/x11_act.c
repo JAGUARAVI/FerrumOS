@@ -15,7 +15,7 @@ static Window find_named(Display *d, Window w, const char *name, int depth,
 {
     char *wm_name = NULL;
     if (XFetchName(d, w, &wm_name) && wm_name) {
-        if (strstr(wm_name, name)) {
+        if (strcmp(wm_name, name) == 0) {
             snprintf(found_name, cap, "%s", wm_name);
             XFree(wm_name);
             return w;
@@ -30,7 +30,7 @@ static Window find_named(Display *d, Window w, const char *name, int depth,
     unsigned char *data = NULL;
     if (XGetWindowProperty(d, w, net, 0, 256, False, utf8, &type, &fmt,
                            &n, &after, &data) == Success && data) {
-        if (strstr((char *)data, name)) {
+        if (strcmp((char *)data, name) == 0) {
             snprintf(found_name, cap, "%s", (char *)data);
             XFree(data);
             return w;
@@ -69,10 +69,13 @@ int main(int argc, char **argv)
     XEvent ev;
     memset(&ev, 0, sizeof ev);
     ev.xclient.type = ClientMessage;
-    ev.xclient.window = w;
+    /* EWMH: the event window is the root; the target is data.l[0].  Sending
+     * the target in xclient.window and 2 in data.l[0] (as this probe did)
+     * made the WM focus the bogus window 0x2 instead of the requested one. */
+    ev.xclient.window = DefaultRootWindow(d);
     ev.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
     ev.xclient.format = 32;
-    ev.xclient.data.l[0] = 2;              /* source: pager */
+    ev.xclient.data.l[0] = w;              /* target window */
     ev.xclient.data.l[1] = CurrentTime;
     ev.xclient.data.l[2] = 0;
     XSendEvent(d, DefaultRootWindow(d), False,

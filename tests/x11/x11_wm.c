@@ -260,6 +260,9 @@ static void set_wm_check(void)
 static void configure_request(XConfigureRequestEvent *e)
 {
     XWindowAttributes a;
+    printf("X11-WM-CONFIGURE-REQ window=0x%lx mask=0x%lx\n",
+           (unsigned long)e->window, (unsigned long)e->value_mask);
+    fflush(stdout);
     XWindowChanges wc;
     if (!XGetWindowAttributes(dpy, e->window, &a))
         return;
@@ -396,18 +399,28 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     for (;;) {
-        /* Scan every iteration, not only on an idle select timeout: a
-         * client that keeps the X connection readable would otherwise starve
-         * the override-redirect child-tree check. */
-        scan_override_redirect();
-        while (!XPending(dpy)) {
+        /* Drain queued events before any Xlib round trip.  scan_override_
+         * redirect() calls XQueryTree/XGetWindowAttributes; running it ahead
+         * of an event burst can block _XReply while the server is waiting for
+         * the client to consume events.  Scan only on an idle select timeout. */
+        if (XEventsQueued(dpy, QueuedAlready) == 0) {
             fd_set rf;
             struct timeval tv = { 0, 100000 };
             int fd = ConnectionNumber(dpy);
             FD_ZERO(&rf);
             FD_SET(fd, &rf);
-            if (select(fd + 1, &rf, NULL, NULL, &tv) == 0)
+            int sr = select(fd + 1, &rf, NULL, NULL, &tv);
+            if (sr == 0) {
                 scan_override_redirect();
+                continue;
+            }
+            if (sr < 0) {
+                if (errno == EINTR)
+                    continue;
+                printf("X11-WM-SELECT-FAIL errno=%d\n", errno);
+                fflush(stdout);
+                continue;
+            }
         }
         XEvent e;
         XNextEvent(dpy, &e);

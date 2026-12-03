@@ -349,10 +349,18 @@ def client_exit(s, name: str, timeout: float = 300) -> int:
     return code
 
 
+# Set by run_gate: a GPU boot must give real clients the virtio_gpu driver
+# environment, exactly like Xwayland's glamor server path.  In a softpipe
+# boot (or the earlier host-only probes) it stays false.
+GPU_CLIENTS = False
+
+
 def spawn_client(s, name: str, program: str, args: list[str],
                  quiet: bool = False) -> None:
     argv = [program] + args
     mode = "client-quiet" if quiet else "client"
+    if GPU_CLIENTS and mode == "client":
+        mode = "client-gpu"
     line = ("linux-spawn /disk/bin/x11-launch " + mode + " " + name + " " +
             " ".join(argv))
     send_line(s, line, b"linux-spawn: pid ", 60)
@@ -517,9 +525,13 @@ def start_compositor(s, gpu: bool) -> tuple[int, int]:
     out_w, out_h = int(m.group(1)), int(m.group(2))
     if gpu:
         end = time.time() + 30
-        while time.time() < end and "scanout=firmware" not in all_text(s):
+        # wayland-native reports `scanout=fb` for the firmware framebuffer
+        # (the same marker every other desktop gate asserts) and also logs a
+        # WAYLAND-FBSCANOUT geometry line.  The old literal was a stale field
+        # name that never matched the compositor.
+        while time.time() < end and "scanout=fb" not in all_text(s):
             time.sleep(0.05)
-        if "scanout=firmware" not in all_text(s):
+        if "scanout=fb" not in all_text(s):
             raise Fail("GPU compositor is not presenting through the "
                        "firmware framebuffer")
         print(f"  compositor: native --fb {out_w}x{out_h}, firmware scanout")
@@ -560,7 +572,11 @@ def check_xkb(s) -> None:
 
 def check_xi2_start(s) -> None:
     spawn_client(s, "xi2", "/disk/bin/x11-xi2", ["900", "/tmp/xi2-stop"])
-    wait_all(s, b"X11-XI2-READY", 120, "XI2 ready")
+    # XOpenDisplay + XIQueryVersion under a shared TCG host can take minutes;
+    # 120 s expired while four other guests were running and the client was
+    # still healthy.  Keep this in the same order of magnitude as the other
+    # client waits.
+    wait_all(s, b"X11-XI2-READY", 300, "XI2 ready")
     print("  XI2 raw-event client ready")
 
 
@@ -703,6 +719,10 @@ def check_real_clients(s, out_w: int, out_h: int):
             break
         time.sleep(0.5)
     if code != 0 or "Width: 260" not in info or "Height: 300" not in info:
+        # Capture the WM and client task states before aborting: a WM that is
+        # ready-but-unscheduled looks identical to a lost ConfigureRequest in
+        # the transcript otherwise.
+        procdump_all(s)
         raise Fail("xwininfo did not observe the 260x300 resize:\n"
                    + info[-3000:])
     if b"X11-WM-CONFIGURE window=" in bytes(s.serial.all):
@@ -821,6 +841,8 @@ def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
         raise Fail("kernel did not boot")
     print(f"  booted [{tag}]")
     out_w, out_h = start_compositor(s, gpu)
+    global GPU_CLIENTS
+    GPU_CLIENTS = gpu
     mode = "xwayland-gpu" if gpu else "xwayland"
     send_line(s, f"linux-spawn /disk/bin/x11-launch {mode}",
               b"linux-spawn: pid ", 60)
