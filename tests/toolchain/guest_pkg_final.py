@@ -494,6 +494,29 @@ def program_steps(s: Session, timeout: float) -> None:
          "/disk/tc/src/pyprobe.py",
          ["PYTHON 3.12.3 linux", "PYTHON-EXT ", "PYTHON-NATIVE-BUILD ",
           "PYTHON-OK True total=45 threads=2000"], max(timeout, 1800)),
+        ("python-repl",
+         "linux /disk/bin/dash /disk/tc/src/repl.sh",
+         ["Python 3.12.3", ">>> 42", "'ferrum'", ">>> 12",
+          "[0, 1, 4, 9, 16]"], 900),
+        ("python-modules",
+         "linux /disk/bin/dash /disk/tc/wrap/python3 -B "
+         "/disk/tc/src/pyrepl.py --modules",
+         ["PYMOD python 3.12.3 ",
+          "PYMOD-SSL context=client verify=required",
+          "PYMOD-SQLITE file=1 sum=42", "PYMOD-CODERS ",
+          "PYMOD-HTTP port=", "PYMOD-OK true",
+          "PYMOD-SOCKET-OK loopback=1"], max(timeout, 1800)),
+        ("static-cxx-compile",
+         f"linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 "
+         f"-pthread -static -o {out}/staticprobe "
+         f"/disk/tc/src/staticprobe.cpp", [], max(timeout, 2400)),
+        ("static-cxx-run", f"linux {out}/staticprobe",
+         ["STATIC counts=3 sorted=13579 doubled=abab twice=42 "
+          "caught=static-boom rtti=yes balance=4200 thread=5050 total=5050",
+          "STATIC OK"], 900),
+        ("static-cxx-nodyn",
+         f"linux /disk/tc/binutils/bin/readelf -d {out}/staticprobe",
+         ["There is no dynamic section in this file"], 600),
         ("python-embed-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang -O2 "
          f"-I/disk/tc/python/include/python3.12 -L/disk/lib "
@@ -509,6 +532,11 @@ def program_steps(s: Session, timeout: float) -> None:
          "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js",
          ["NODE v18.19.1 linux", "NODE-ADDON ", "NODE-NATIVE-BUILD ",
           "NODE-OK true"], max(timeout, 1800)),
+        ("node-http",
+         "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodehttp.js",
+         ["NODEHTTP v18.19.1 linux", "NODETIMER order=",
+          "NODEHTTP port=", "NODEHTTP-SERVER requests=2",
+          "NODEHTTP-FS ok=1", "NODEHTTP-OK true"], max(timeout, 1800)),
         ("native-c-build",
          f"linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 "
          f"-o {out}/native-hello /disk/tc/native/src/native_hello.c", [], timeout),
@@ -529,6 +557,9 @@ def program_steps(s: Session, timeout: float) -> None:
         ("readelf-node-addon",
          f"linux /disk/tc/binutils/bin/readelf -h {out}/ferrumaddon.node",
          ["Type:", "DYN"], 300),
+        ("static-probe-nodyn",
+         f"linux /disk/tc/binutils/bin/readelf -d {out}/staticprobe",
+         ["There is no dynamic section in this file"], 300),
         ("readelf-native-entry",
          f"linux /disk/tc/binutils/bin/readelf -h {out}/native-hello",
          ["Entry point address:", "0x10000400000"], 300),

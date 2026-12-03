@@ -18,14 +18,15 @@ host's libc, crt, dynamic loader or `std` is linked into the output.
 
 ## Status
 
-> **Branch status (`toolchain-guest`).** The `.fpkg` closure for Rust,
-> CPython, Node and the native SDK plus the `make test-toolchain-guest` gate
-> are implemented and package construction was exercised on this branch, but
-> the full BIOS + UEFI package-install run did not complete in the authoring
-> worktree.  No PASS is claimed for `make test-toolchain-guest` yet; the
-> measured guest results in this document remain the main-branch staged-volume
-> results.  The package table and command descriptions below are code facts,
-> not evidence that the new gate is green.
+> **Branch status (`toolchain-full`, 2026-12-03).**  Both earlier lanes
+> (`toolchain-guest`, `toolchain-merge`) are merged into `main`; this branch
+> starts from that state.  It adds three capabilities and a stronger gate:
+> fully static Linux-ABI deployment (`-static` C++17 with exceptions, RTTI,
+> STL and `std::thread`, no `PT_INTERP`/dynamic section), a real CPython
+> REPL plus `ssl`/`sqlite3`/`http.server`/`urllib` over guest loopback, and a
+> Node.js timers + `http` server/client + `fs` probe.  The status rows cite
+> the gate that carries each marker; a row is only a PASS where the matching
+> `make` target below records one.
 
 | Capability | State | Evidence |
 |---|---|---|
@@ -40,6 +41,10 @@ host's libc, crt, dynamic loader or `std` is linked into the output.
 | In-guest CPython 3.12 + headers package closure | **implemented** | `make test-toolchain-guest` (C extension + embedding) |
 | In-guest Node.js 18 + N-API headers package closure | **implemented** | `make test-toolchain-guest` (N-API addon) |
 | Native-ABI C/C++/Rust output built by in-guest drivers | **implemented** | `ferrum-cc`, `ferrum-c++`, `ferrum-rustc`; `make test-toolchain-guest` |
+| Fully static Linux-ABI output (`-static`, no `PT_INTERP`) | **implemented** | `STATIC OK` in `make test-toolchain` / `test-toolchain-guest` |
+| CPython interactive REPL | **implemented** | `>>> 42`/`'ferrum'` transcript in the same gates |
+| CPython `ssl`/`sqlite3`/`http.server`/`urllib`/loopback socket | **implemented** | `PYMOD-*` markers; certificate *verification against a real CA* is not claimed |
+| Node.js timers/`http` server+client/`fs` | **implemented** | `NODEHTTP-*` markers; TLS/`npm` are not claimed |
 | Dynamic linking / `dlopen` for the musl runtime | **absent** | — |
 
 The in-tree subset (`libferrumc.a` + `libferrumcxx.a`) remains the fast path
@@ -557,7 +562,7 @@ headers on an empty FFS2.
 | Package group | Content |
 |---|---|
 | `ferrum-toolchain-base-01` | glibc/libstdc++ runtime libraries, `/lib64` loader, `dash`, GNU binutils, wrappers and probe sources |
-| `ferrum-toolchain-sysroot-NN` | `/tc/sysroot`: C/C++ headers, crt objects and linker-visible libraries |
+| `ferrum-toolchain-sysroot-NN` | `/tc/sysroot`: C/C++ headers, crt objects, linker-visible libraries and the static archives (`libc.a`, `libm.a`, `libstdc++.a`, `libgcc.a`, `libpthread.a`, …) for `-static` |
 | `ferrum-toolchain-gcc-NN` | GCC 13.3.0 driver, PIE `cc1`/`cc1plus`, libgcc, internal headers |
 | `ferrum-toolchain-clang-NN` | Clang/Clang++/lld/LLVM tools |
 | `ferrum-toolchain-clangrt-NN` | Clang builtin headers and compiler-rt builtins |
@@ -731,6 +736,71 @@ dirty can still exhaust it.  The memfs `MAP_SHARED` path is separate and only
 writes back files up to 2 MiB, so guest compiler output must target FFS2
 (`/disk`), which the wrappers and gate do.
 
+### Fully static deployment (`-static`, 2026-12-03)
+
+The default wrappers produce dynamic Linux-ABI ELF: small images that share
+`/disk/lib`.  That is the wrong shape for deploying a program to another
+FerrumOS system, because the target needs the exact glibc/libstdc++ set.  The
+volume therefore also carries every archive a `-static` link consumes:
+`libc.a`, `libm.a`, `libpthread.a`, `libdl.a`, `librt.a`, `libutil.a`,
+`libc_nonshared.a`, `libresolv.a`, `libmvec.a`, `libcrypt.a` from glibc,
+`libstdc++.a`/`libsupc++.a` from GCC and `crtbeginT.o` (the static
+start/end object, which is distinct from `crtbeginS.o`).  `libgcc.a`,
+`libgcc_eh.a` and `crt1.o`/`crti.o`/`crtn.o` were already staged.
+
+`tests/toolchain/staticprobe.cpp` is the gate: templates (full and
+specialised), `std::map`, `std::vector`, `std::sort`, `std::accumulate`,
+`std::unique_ptr`, a virtual hierarchy with `dynamic_cast`/`typeid`, a thrown
+and caught `std::runtime_error`, `std::function` over a function and a lambda,
+and `std::thread`.  It is compiled with
+`wrap/clang++ -std=c++17 -pthread -static` inside the guest.  The gate
+requires:
+
+* the program prints `STATIC OK` and exits 0;
+* `readelf -d` prints `There is no dynamic section in this file`;
+* the host re-reads the image bytes and rejects any `PT_INTERP`/`INTERP` or
+  dynamic section.
+
+That is the deployment shape: the binary runs on a FerrumOS system with no
+`/disk/lib` and no `/lib64` loader at all.  It is Linux-ABI static glibc, not
+a native-ABI image; the native path is the separate `ferrum-cc`/`ferrum-c++`
+driver.  Static linking is not a performance or security claim, and the
+archives are still built by the host's GCC 13.3/glibc 2.39 (guest Clang
+compiles the program and the guest `ld.lld` links the archives).
+
+### Python REPL, `ssl`, `sqlite3` and HTTP over guest loopback (2026-12-03)
+
+Two probes close the "CPython only ran a script" gap:
+
+* `tests/toolchain/repl.sh` pipes lines to `python3 -i`.  The gate requires
+  CPython's own interactive echo (`>>> 42`, `'ferrum'`, `>>> 12`,
+  `[0, 1, 4, 9, 16]`), so a broken stdin path or a non-interactive fallback
+  fails.
+* `tests/toolchain/pyrepl.py --modules` proves `ssl.SSLContext`
+  (`PROTOCOL_TLS_CLIENT`, `CERT_REQUIRED`, a non-empty cipher list),
+  `sqlite3` on a real file with commit/select/unlink, `struct`/`hashlib`/
+  `json`, and `http.server` + `urllib.request` + a raw `socket` connection
+  over `127.0.0.1` on an ephemeral port.  No host network is used.
+
+Non-claims: `ssl` is proved as a usable module and context, not as a TLS
+handshake against a public CA; there is no PIP/venv/network install, no
+`_ssl` certificate-store test, and `sqlite3` is the CPython extension module,
+not a separate guest library.  The HTTP server binds the guest loopback only.
+
+### Node.js timers, HTTP and filesystem (2026-12-03)
+
+`tests/toolchain/nodehttp.js` runs on the in-guest Node 18.  It requires the
+event loop to interleave `setTimeout`/`setImmediate`/`queueMicrotask`/
+`Promise`, starts an `http.createServer` on `127.0.0.1:0`, performs two
+sequential `http.get` requests with a custom header, checks the JSON body and
+the returned `req.url`, closes the server, and round-trips a file through
+`fs.promises`.  Markers: `NODETIMER order=`, `NODEHTTP port=`,
+`NODEHTTP-SERVER requests=2`, `NODEHTTP-FS ok=1`, `NODEHTTP-OK true`.
+
+Non-claims: no TLS/HTTPS, no `npm`/registry, no `node:test` suite, no
+cluster/worker threads, and no external network.  The guest libnode still
+needs the five externalized builtin scripts at `/usr/share/nodejs`.
+
 ### Non-claims
 
 * By default the produced binaries are **Linux ABI** dynamic ELF, not native
@@ -787,9 +857,9 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 | `make test-sdk-cc` | BIOS+UEFI: TinyCC compiles and runs C inside the guest (3 compile+run cases, multi-file, `-c` + object link) |
 | `make test-sdk-rust-std` | BIOS+UEFI: Rust `std` program (Vec/String/HashMap/thread/fs/println!) |
 | `make test-sdk-full` | all of the above |
-| `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/Rust/pthread/TLS builds and runs |
+| `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/Rust/pthread/TLS builds and runs; `-static` C++17 (no interpreter/dynamic section), a CPython REPL and `ssl`/`sqlite3`/HTTP modules, and Node timers/HTTP/fs |
 | `make test-toolchain-pkg` | BIOS: install the self-contained `.fpkg` repository into an **empty** FFS2 through the guest `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the installed `/disk/tc` paths |
-| `make test-toolchain-guest` | **BIOS + UEFI**: install the full `.fpkg` closure (GCC/G++, Clang/LLVM/lld, Rust std, CPython, Node, native SDK) into a fresh FFS2, then compile and run C11, C++17/STL/exceptions/threads, Rust std, a CPython C extension and embedding binary, a Node N-API addon and native-ABI C/C++/Rust |
+| `make test-toolchain-guest` | **BIOS + UEFI**: install the full `.fpkg` closure (GCC/G++, Clang/LLVM/lld, Rust std, CPython, Node, native SDK) into a fresh FFS2, then compile and run C11, C++17/STL/exceptions/threads, Rust std, a CPython C extension and embedding binary, a Node N-API addon and native-ABI C/C++/Rust; plus `-static` C++17, the CPython REPL/ssl/sqlite3/HTTP probe and the Node timers/HTTP/fs probe |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;
 `tests/sdk/sdk_guest.py --mode bios` runs one firmware only.
