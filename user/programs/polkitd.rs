@@ -78,8 +78,9 @@ const FLAG_ALLOW_USER_INTERACTION: u32 = 1;
 const MAX_AGENTS: usize = 8;
 const MAX_PENDING: usize = 8;
 // The decision runs a real Argon2id verification in a separate process.
-// Under QEMU TCG the 31 MiB m=31MiB/t=3 hash can exceed 300 s on a loaded
-// host, so keep a longer but still bounded pending-check window.
+// The desktop gate measures roughly 2.3-3.0 s for the 31 MiB m=31MiB/t=3
+// profile under QEMU TCG, but the helper is scheduled beside D-Bus traffic on
+// a loaded host; keep a deliberately generous but still bounded window.
 const CHECK_TIMEOUT_MS: u64 = 900_000;
 
 struct Action {
