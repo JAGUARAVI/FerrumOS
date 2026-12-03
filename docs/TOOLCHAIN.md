@@ -590,6 +590,71 @@ installed runtimes are exercised on both firmware paths.  The main
 `make test-toolchain` gate continues to use the host-staged volume and covers
 BIOS + UEFI with a shorter command list.
 
+### Final package gate and the ELF shape contract (2026-12-03)
+
+`tests/toolchain/guest_pkg_final.py` is the bounded final-evidence entry
+point.  It runs the same 22-package closure and compile/run matrix as
+`make test-toolchain-guest`, but uses its own target image
+(`build/toolchain-guest-target-final.img`) and omits the whole-tree
+`pkg check` audit; the standard gate keeps that audit, while the final gate
+still runs `pkg verify` and the UEFI meta/Node reinstalls.
+
+The host artifact check does not demand one ELF type.  Every probe started
+with `linux` must be an ELF64 x86-64 executable with
+`PT_INTERP=/lib64/ld-linux-x86-64.so.2` and a `libc.so.6` dependency; an
+`ET_EXEC` must place its entry in the 4..16 MiB Linux window.  This matters
+because the in-volume GCC driver is not configured with
+`--enable-default-pie`: `gcc`/`g++` produce dynamic `ET_EXEC` at about
+`0x401000`, while Clang and rustc produce PIE `ET_DYN`.  Both shapes are
+loaded by the FerrumOS Linux ABI (`docs/LINUX_ABI.md`).  A native image is a
+static `ET_EXEC` at `0x10000400000` with no interpreter or dynamic segment,
+which is exactly what the same check requires for the `ferrum-cc` probes.
+The check therefore tests the probe's ABI contract (interpreter, libc and
+window), not an incidental driver default; accepting both shapes is not a
+weakened pass.
+
+### Grouped-commit package install (2026-12-03)
+
+`pkg` brackets a `/disk` install with native `SYS_FS_TXN` (110).  The first
+implementation wrote COW metadata per mutation but deferred only the
+superblock; on the shared TCG host that cut the focused base+sysroot-01 pair
+from 144.4 s / 454.8 s to 116.2 s / 355.3 s.  Rebuilding the free, refcount
+and root trees for every file operation still dominated.
+
+The final implementation keeps the whole batch in the writable `Writer`'s
+in-memory dirty overlay.  Data blocks are written as the writes arrive,
+metadata is not; reads consult the writer's inode, extent, directory and
+checksum maps (including mounted-directory `readdir`), and `finish_batch`
+path-copies every changed tree once, flushes and publishes one generation.
+A crash before that commit leaves the previous superblock and its complete
+metadata trees authoritative; data blocks were allocated from its free tree
+and remain free after remount.  Task exit and `SIGKILL` publish and clear the
+batch, so no mount remains in group-commit mode.
+
+Focused TCG install (same worktree; host load and other guests were not
+controlled, so these are wall-clock observations, not a hardware claim):
+
+| package | per-operation | group commit | dirty overlay |
+|---|---|---|---|
+| `ferrum-toolchain-base-01` | 144.4 s | 116.2 s | 34.1 s |
+| `ferrum-toolchain-sysroot-01` | 454.8 s | 355.3 s | 16.2 s |
+
+The focused crash gate hard-killed QEMU after 40 staged writes: the previous
+generation (8) was selected, strict `fsck.ffs2 --check` was clean, the
+pre-batch baseline file was readable, all 40 staged files were absent, and
+the free-block count was unchanged (delta 0).  A normal exit and an external
+`spawn`+`kill` then published their writes, advanced the durable generation
+8 -> 11, left `dirty=0 pending=0`, and the next `SYS_FS_TXN` begin returned 0.
+
+The derived package install test also exposed a VFS readdir cache gap: a
+directory node created before its files could list no entries even though path
+lookup found them, so `cp -r` of the Node `acorn` tree copied an empty `dist`.
+`SYS_READDIR` now parses mounted directories from `mount::list` directly and
+creates the same VFS child nodes lookup uses; memfs/initrd directories keep
+the existing node-list walk.  The installed Node tree's
+`tc/node/share/nodejs/acorn/dist/acorn.js` is now visible and copyable in the
+install boot, not only after a reboot.
+
 ### TCG validation (2026-12-02)
 
 A full run on the shared 4-core x86_64 workspace (no `/dev/kvm`) produced:
@@ -662,8 +727,12 @@ writes back files up to 2 MiB, so guest compiler output must target FFS2
 ### Non-claims
 
 * By default the produced binaries are **Linux ABI** dynamic ELF, not native
-  FerrumOS `ET_EXEC`.  The `ferrum-cc`/`ferrum-c++` path produces static
-  native `ET_EXEC` and runs them on the bare syscall ABI; neither path is a
+  FerrumOS executables.  The GCC driver in this volume was built without
+  `--enable-default-pie`, so its default output is a dynamic `ET_EXEC` at
+  `0x400000`; Clang and rustc emit PIE `ET_DYN`.  Both carry
+  `PT_INTERP=/lib64/ld-linux-x86-64.so.2` and `libc.so.6`.  The
+  `ferrum-cc`/`ferrum-c++` path produces static native `ET_EXEC` at
+  `0x10000400000` and runs them on the bare syscall ABI; neither path is a
   native port of LLVM itself.
 * The GCC in this volume is **GCC 13.3.0 with PIE host front ends**, built
   with `--disable-bootstrap`; it is not a distro `cc1`.  `cc1`/`cc1plus`

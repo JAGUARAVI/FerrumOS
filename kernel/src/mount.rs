@@ -2760,25 +2760,35 @@ where
                 .map_err(Error::from)
             }
             FsImpl::Ffs2(fs) => {
+                let mut items: alloc::vec::Vec<(u64, [u8; NAME_BUF], u16, u8)> =
+                    alloc::vec::Vec::new();
                 fs.readdir(dir, &mut |ino, name, file_type| {
                     if name == b"." || name == b".." {
                         return;
                     }
                     let n = name.len().min(NAME_BUF);
+                    let mut arr = [0u8; NAME_BUF];
+                    arr[..n].copy_from_slice(&name[..n]);
+                    items.push((ino, arr, n as u16, file_type));
+                })?;
+                for (ino, arr, n, file_type) in items {
+                    // A direct readdir consumer wants the size too; the
+                    // writer owns the inode, so this is a map lookup rather
+                    // than a second device read.
+                    let size = fs.stat(ino).map(|st| st.size).unwrap_or(0);
                     let mut info = EntryInfo {
                         id: ino,
-                        name: [0; NAME_BUF],
-                        name_len: n as u16,
+                        name: arr,
+                        name_len: n,
                         is_dir: file_type == crate::ffs2::DT_DIR,
-                        size: 0,
+                        size,
                         mtime: 0,
                         mode: entry_type_mode(file_type),
                         uid: 0,
                         gid: 0,
                     };
-                    info.name[..n].copy_from_slice(&name[..n]);
                     cb(&info);
-                })?;
+                }
                 Ok(())
             }
             FsImpl::Ext(fs) => fs

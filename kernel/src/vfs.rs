@@ -3881,6 +3881,38 @@ pub fn node_name(idx: u32) -> &'static [u8] {
     node(idx).map(name_of).unwrap_or(b"?")
 }
 
+/// If `idx` is a directory backed by a mounted filesystem, return its
+/// `(mount_id, file_id)`.  Used by `SYS_READDIR` to list the filesystem
+/// itself instead of the VFS node cache, which can contain nodes created
+/// before a package transaction changed the directory.
+pub fn mount_dir(idx: u32) -> Option<(u8, u64)> {
+    let n = node(idx)?;
+    if !n.is_dir || n.mount_id == 0 {
+        return None;
+    }
+    Some((n.mount_id, n.file_id))
+}
+
+/// Create or refresh one VFS child node for a mounted directory entry and
+/// return its node index.  This is the same node the path lookup will use;
+/// readdir uses it so `Dirent.node` stays a real VFS index.
+pub fn ensure_child(parent: u32, mount_id: u8, info: &mount::EntryInfo) -> Option<u32> {
+    unsafe {
+        create_fs_node(
+            parent,
+            mount_id,
+            info.id,
+            info.name_bytes(),
+            info.is_dir,
+            info.size,
+            !mount::is_read_only(mount_id),
+            info.mode,
+            info.uid,
+            info.gid,
+        )
+    }
+}
+
 pub fn first_child(dir: u32) -> u32 {
     unsafe {
         let Some(n) = node(dir) else { return NO_NODE };

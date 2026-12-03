@@ -2786,6 +2786,84 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
     } else {
         core::mem::size_of::<DirentV1>()
     };
+    if let Some((mount_id, file_id)) = vfs::mount_dir(dir) {
+        // List the mounted filesystem itself.  The VFS child list is a cache
+        // populated lazily by lookup; a package transaction can create a
+        // directory node before its entries exist, and then readdir of that
+        // cached node would miss newly installed files.  `crate::mount::list` is
+        // authoritative (and Fs2 serves it from the live writer overlay).
+        let mut infos: alloc::vec::Vec<crate::mount::EntryInfo> = alloc::vec::Vec::new();
+        let listed = crate::mount::list(
+            mount_id,
+            file_id,
+            &mut |info: &crate::mount::EntryInfo| {
+                if infos.len() < max {
+                    infos.push(*info);
+                }
+            },
+        );
+        if let Err(e) = listed {
+            return crate::mount::errno(e);
+        }
+        let mut entries: alloc::vec::Vec<Dirent> = alloc::vec::Vec::new();
+        for info in infos {
+            let name = info.name_bytes();
+            if (v2 && name.len() >= vfs::NAME_MAX) || (!v2 && name.len() >= 64) {
+                return ENAMETOOLONG;
+            }
+            let mut d = Dirent {
+                name: [0; 256],
+                kind: if info.is_dir { 1 } else { 0 },
+                version: DIRENT_VERSION,
+                _pad: [0; 2],
+                node: vfs::ensure_child(dir, mount_id, &info).unwrap_or(0),
+                size: info.size,
+            };
+            d.name[..name.len()].copy_from_slice(name);
+            entries.push(d);
+        }
+        let mut done = 0usize;
+        while done < entries.len() {
+            let b = core::cmp::min(8, entries.len() - done);
+            let Some(dst) = buf.checked_add((done * stride) as u64) else {
+                return EFAULT;
+            };
+            if v2 {
+                let bytes = core::slice::from_raw_parts(
+                    entries[done..].as_ptr() as *const u8,
+                    b * core::mem::size_of::<Dirent>(),
+                );
+                if user::copy_to_user(pml4, dst, bytes).is_err() {
+                    return EFAULT;
+                }
+            } else {
+                for (i, d) in entries[done..done + b].iter().enumerate() {
+                    let nlen = d.name.iter().position(|&x| x == 0).unwrap_or(0);
+                    let mut rec = DirentV1 {
+                        name: [0; 64],
+                        kind: d.kind,
+                        version: DIRENT_V1_VERSION,
+                        _pad: [0; 2],
+                        node: d.node,
+                        size: d.size,
+                    };
+                    rec.name[..nlen].copy_from_slice(&d.name[..nlen]);
+                    let bytes = core::slice::from_raw_parts(
+                        &rec as *const DirentV1 as *const u8,
+                        core::mem::size_of::<DirentV1>(),
+                    );
+                    let Some(at) = dst.checked_add((i * stride) as u64) else {
+                        return EFAULT;
+                    };
+                    if user::copy_to_user(pml4, at, bytes).is_err() {
+                        return EFAULT;
+                    }
+                }
+            }
+            done += b;
+        }
+        return done as i64;
+    }
     // The kernel serializes one bounded batch at a time, so the syscall frame
     // is a constant.  Arithmetic: the batch below is 8 × 272 = 2,176 bytes
     // for v2 and 8 × 80 = 640 bytes for v1, regardless of the caller's

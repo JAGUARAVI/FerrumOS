@@ -22,6 +22,9 @@ int main(void)
 {
     PyConfig config;
     PyConfig_InitPythonConfig(&config);
+    /* The installed stdlib carries its package-owned .pyc files; a gate run
+     * must not rewrite them under /disk/tc/python. */
+    config.write_bytecode = 0;
     PyStatus status =
         PyConfig_SetString(&config, &config.home, L"/disk/tc/python");
     if (!PyStatus_Exception(status))

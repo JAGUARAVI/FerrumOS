@@ -103,7 +103,12 @@ def package(root, name, description, depends=None, out_dir=DEFAULT_REPO):
 def collect_tree(src, prefix, mode=None):
     """Return (host_path, guest_rel, mode) for every regular file."""
     entries = []
-    for dp, _dirs, files in os.walk(src):
+    for dp, dirs, files in os.walk(src):
+        # CPython's host bytecode cache is not portable: the .pyc records the
+        # host source path/mtime and a guest import can rewrite it, turning a
+        # valid package into a `pkg check` size mismatch.  The guest can
+        # regenerate bytecode as needed, so no package owns __pycache__.
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for name in sorted(files):
             p = os.path.join(dp, name)
             if not os.path.isfile(p):

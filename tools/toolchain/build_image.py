@@ -571,7 +571,14 @@ def stage_tree():
     # ---- wrappers, sources, licenses -------------------------------------
     wrap = os.path.join(STAGE, "tc", "wrap")
     os.makedirs(wrap, exist_ok=True)
-    common = (
+    common_c = (
+        'S=/disk/tc/sysroot\n'
+        'exec /disk/tc/bin/{bin} --sysroot="$S" \\\n'
+        '  -B/disk/tc/binutils/bin \\\n'
+        '  -Wno-unused-command-line-argument \\\n'
+        '  -fuse-ld=lld --ld-path=/disk/tc/bin/ld.lld "$@"\n'
+    )
+    common_cxx = (
         'S=/disk/tc/sysroot\n'
         'exec /disk/tc/bin/{bin} --sysroot="$S" \\\n'
         '  -isystem "$S/usr/include/c++/13" \\\n'
@@ -585,7 +592,9 @@ def stage_tree():
                        ("cc", "clang")):
         p = os.path.join(wrap, name)
         with open(p, "w") as fh:
-            fh.write("#!/disk/bin/dash\n" + common.format(bin=real))
+            fh.write("#!/disk/bin/dash\n" +
+                     (common_cxx if name.endswith("++") else common_c)
+                     .format(bin=real))
         os.chmod(p, 0o755)
     for name, body in (
         ("rustc", '#!/disk/bin/dash\n'
@@ -606,9 +615,6 @@ def stage_tree():
         ("clang-gnu", '#!/disk/bin/dash\n'
                       'S=/disk/tc/sysroot\n'
                       'exec /disk/tc/bin/clang --sysroot="$S" \\\n'
-                      '  -isystem "$S/usr/include/c++/13" \\\n'
-                      '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
-                      '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
                       '  -B/disk/tc/binutils/bin -fuse-ld=bfd \\\n'
                       '  -no-integrated-as "$@"\n'),
         ("ferrum-cc", '#!/disk/bin/dash\n'
@@ -627,9 +633,6 @@ def stage_tree():
                 'S=/disk/tc/sysroot\n'
                 'exec /disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0 '
                 '--sysroot="$S" \\\n'
-                '  -isystem "$S/usr/include/c++/13" \\\n'
-                '  -isystem "$S/usr/include/x86_64-linux-gnu/c++/13" \\\n'
-                '  -isystem "$S/usr/include/x86_64-linux-gnu" \\\n'
                 '  -B/disk/tc/binutils/bin -fuse-ld=bfd "$@"\n'),
         ("g++", '#!/disk/bin/dash\n'
                 'S=/disk/tc/sysroot\n'
