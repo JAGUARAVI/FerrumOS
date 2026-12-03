@@ -697,6 +697,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--limit", type=int, default=0,
                     help="install only the first N packages of the closure "
                          "(focused timing; implies --skip-host-checks)")
+    ap.add_argument("--start", type=int, default=1,
+                    help="start at package N (1-based) when resuming an "
+                         "install into an existing --reuse-target image")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args(argv[1:])
     if a.skip_install:
@@ -716,6 +719,15 @@ def main(argv: list[str]) -> int:
             a.skip_host_checks = True
             print(f"guest-pkg: focused install of the first {len(pkgs)} "
                   f"packages", flush=True)
+        if a.start < 1 or a.start > len(pkgs):
+            raise Fail(f"--start must be 1..{len(pkgs)}")
+        if a.start > 1:
+            if not a.reuse_target:
+                raise Fail("--start requires --reuse-target")
+            pkgs = pkgs[a.start - 1:]
+            a.skip_host_checks = True
+            print(f"guest-pkg: resuming at package {a.start}/{len(full_pkgs)} "
+                  f"({len(pkgs)} to install)", flush=True)
         if not repo_is_current(full_pkgs):
             build_repo(full_pkgs)
         else:
