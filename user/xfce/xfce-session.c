@@ -460,6 +460,47 @@ static int wait_xfconfd(pid_t pid)
     return 0;
 }
 
+/* Thunar and xfdesktop call stat-like queries on the FFS2 mount root that
+ * currently return EINVAL for /disk itself.  Copy the wallpaper into the
+ * writable memfs and point xfdesktop at that file; subpaths below /disk are
+ * readable, so the copy uses ordinary open/read/write. */
+static void stage_wallpaper(void)
+{
+    char buf[65536];
+    ssize_t n;
+    unsigned long total = 0;
+    int in = open("/disk/share/backgrounds/xfce/ferrum-xfce.png", O_RDONLY);
+    int out;
+
+    if (in < 0) {
+        marker("XFCE-WALLPAPER-FAIL open src errno=%d", errno);
+        return;
+    }
+    out = open("/tmp/ferrum-xfce.png", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        marker("XFCE-WALLPAPER-FAIL create dst errno=%d", errno);
+        close(in);
+        return;
+    }
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                marker("XFCE-WALLPAPER-FAIL write errno=%d", errno);
+                close(in);
+                close(out);
+                return;
+            }
+            off += w;
+        }
+        total += (unsigned long)n;
+    }
+    close(in);
+    close(out);
+    marker("XFCE-WALLPAPER-READY bytes=%lu path=/tmp/ferrum-xfce.png", total);
+}
+
 int main(void)
 {
     Display *dpy;
@@ -513,6 +554,8 @@ int main(void)
             marker("XFCE-XFCONFD-MISSING path=/disk/lib/xfce4/xfconf/xfconfd");
         }
     }
+
+    stage_wallpaper();
 
     log_root_state(dpy, "before-wm");
     {
@@ -630,7 +673,8 @@ int main(void)
      * in our env, so Thunar takes its fast no-session-manager path. */
     {
         char *argv[] = {
-            "/disk/bin/thunar", "--display=:0", "/disk", NULL
+            "/disk/bin/thunar", "--display=:0",
+            "/disk/share/backgrounds/xfce", NULL
         };
         term_pid = start_program(argv[0], argv);
         marker("XFCE-CLIENT-START name=thunar pid=%ld", (long)term_pid);
