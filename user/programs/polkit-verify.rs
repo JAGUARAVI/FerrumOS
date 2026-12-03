@@ -38,12 +38,16 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     }
     let mut user = [0u8; MAX_ACCOUNT];
     user[..raw.len()].copy_from_slice(raw);
+    println!("POLKIT-VERIFY-START user={}",
+             core::str::from_utf8(&user[..raw.len()]).unwrap_or("?"));
     let Some(account) = lookup_account(&user[..raw.len()]) else {
         println!("POLKIT-VERIFY result=no-account");
         return 1;
     };
+    println!("POLKIT-VERIFY-ACCOUNT ok");
     let mut password = [0u8; MAX_PASSWORD];
     let mut n = 0usize;
+    println!("POLKIT-VERIFY-READ-BEGIN");
     while n < password.len() {
         let r = read(0, &mut password[n..]);
         if r < 0 {
@@ -55,6 +59,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
         n += r as usize;
     }
+    println!("POLKIT-VERIFY-READ-DONE n={}", n);
     if n == 0 {
         println!("POLKIT-VERIFY result=empty");
         return 1;
@@ -68,17 +73,24 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             return 1;
         }
     };
-    // Demand-zero mapping: Argon2 touches every page anyway, and a 31 MiB
-    // eager allocation can fail as a contiguous buddy request on a busy
-    // guest.  The native arena sizes the VA; frames arrive on first touch.
-    let addr = mmap_lazy(words * 8, PROT_READ | PROT_WRITE);
+    println!("POLKIT-VERIFY-MMAP-BEGIN bytes={} t_ms={}", words * 8, uptime());
+    let mut mode = "eager";
+    let mut addr = mmap(words * 8, PROT_READ | PROT_WRITE);
+    if addr <= 0 {
+        println!("POLKIT-VERIFY-MMAP-EAGER-FAIL err={}", addr);
+        mode = "lazy";
+        addr = mmap_lazy(words * 8, PROT_READ | PROT_WRITE);
+    }
     if addr <= 0 {
         ct::wipe_bytes(&mut password);
-        println!("POLKIT-VERIFY result=nomem");
+        println!("POLKIT-VERIFY result=nomem mode={} err={}", mode, addr);
         return 1;
     }
+    println!("POLKIT-VERIFY-MMAP ok mode={} bytes={} addr={}", mode, words * 8, addr);
     let work = unsafe { core::slice::from_raw_parts_mut(addr as *mut u64, words) };
+    println!("POLKIT-VERIFY-ARGON-BEGIN t_ms={}", uptime());
     let state = verify_password(account.name(), &password[..n], work);
+    println!("POLKIT-VERIFY-ARGON-DONE t_ms={}", uptime());
     argon2::wipe_work(work);
     ct::wipe_bytes(&mut password);
     munmap(addr as usize, words * 8);

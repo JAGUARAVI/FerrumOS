@@ -77,7 +77,10 @@ const AUTH_ADMIN_KEEP: u32 = 5;
 const FLAG_ALLOW_USER_INTERACTION: u32 = 1;
 const MAX_AGENTS: usize = 8;
 const MAX_PENDING: usize = 8;
-const CHECK_TIMEOUT_MS: u64 = 300_000;
+// The decision runs a real Argon2id verification in a separate process.
+// Under QEMU TCG the 31 MiB m=31MiB/t=3 hash can exceed 300 s on a loaded
+// host, so keep a longer but still bounded pending-check window.
+const CHECK_TIMEOUT_MS: u64 = 900_000;
 
 struct Action {
     id: &'static str,

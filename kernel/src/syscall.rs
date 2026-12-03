@@ -2324,6 +2324,12 @@ struct SpawnString {
     len: u64,
 }
 
+/// `SpawnReq.flags` bit 0: install only the requested stdio descriptors (plus
+/// the caller's 0/1/2 for unrequested slots) instead of inheriting the whole
+/// descriptor table.  Required by pipe-based helpers: inheriting both ends of
+/// the stdin pipe keeps a writer alive forever, so the child never sees EOF.
+const SPAWN_FLAG_EXPLICIT_STDIO: u32 = 1;
+
 /// `SYS_SPAWN_EX` request (54/55 shell ABI).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2338,6 +2344,36 @@ struct SpawnReq {
     stdout_fd: i32,
     stderr_fd: i32,
     flags: u32,
+}
+
+/// Install one of the caller's descriptors as a child standard descriptor
+/// for an explicit-stdio spawn.  Unlike [`install_child_std`] the child has no
+/// inherited copy, so the source is read from the parent's table.
+unsafe fn install_parent_std(pid: u32, src_fd: i32, dst_fd: i32) -> Result<(), i64> {
+    if src_fd < 0 {
+        return Ok(());
+    }
+    let child = match sched::task_mut(pid) {
+        Some(c) => c,
+        None => return Err(ENOENT),
+    };
+    let ct = sched::task_fdtable(child);
+    if ct.is_null() {
+        return Err(ENOMEM);
+    }
+    let pt = sched::task_fdtable(sched::current());
+    let open = sched::fdtable::acquire(pt, src_fd);
+    if open.is_null() {
+        return Err(EBADF);
+    }
+    match sched::fdtable::install(ct, dst_fd, open, 0) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // `install` returns the reference to the caller on failure.
+            sched::fdtable::open_put(open);
+            Err(fd_err(e))
+        }
+    }
 }
 
 /// Map a caller descriptor into a child standard descriptor.  The child has
@@ -2413,7 +2449,7 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         return EFAULT;
     }
     let req: SpawnReq = core::ptr::read_unaligned(raw.as_ptr() as *const SpawnReq);
-    if req.flags != 0 {
+    if req.flags & !SPAWN_FLAG_EXPLICIT_STDIO != 0 {
         return EINVAL;
     }
     let pathbuf = match user::read_user_path(pml4, req.path_ptr, req.path_len as usize) {
@@ -2441,6 +2477,7 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         Err(e) => return e as i64,
     };
     let parent = sched::current_tgid();
+    let explicit_stdio = req.flags & SPAWN_FLAG_EXPLICIT_STDIO != 0;
     // Create the child and install its stdio as one non-preemptible step.
     // `create_user` enqueues a READY task immediately; without this gate the
     // child can run before `install_child_std` and see the parent's serial
@@ -2463,7 +2500,26 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
     {
         let parent_task = sched::current();
         if let Some(child) = sched::task_mut(pid) {
-            sched::inherit_fd_table(parent_task, child);
+            if explicit_stdio {
+                // Explicit-stdio spawn: do not inherit the caller's whole
+                // descriptor table.  A pipe child that keeps a copy of the
+                // write end can never observe EOF (the PolicyKit helper read
+                // its password and then blocked forever).  Start from the
+                // default console trio, then copy the caller's own 0/1/2 so
+                // a -1 slot keeps its documented "inherit" meaning.
+                match sched::fdtable::create() {
+                    Some(t) => (*child).fdtable = t,
+                    None => {
+                        if ints {
+                            crate::cpu::sti();
+                        }
+                        sched::kill(pid, 125);
+                        return ENOMEM;
+                    }
+                }
+            } else {
+                sched::inherit_fd_table(parent_task, child);
+            }
             // A spawned child inherits the parent's working directory.
             if !parent_task.is_null() {
                 (*child).cwd = (*parent_task).cwd;
@@ -2477,12 +2533,30 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         (req.stderr_fd, 2),
     ] {
         if src >= 0 {
-            if let Err(e) = install_child_std(pid, src, dst) {
+            let r = if explicit_stdio {
+                install_parent_std(pid, src, dst)
+            } else {
+                install_child_std(pid, src, dst)
+            };
+            if let Err(e) = r {
                 if ints {
                     crate::cpu::sti();
                 }
                 sched::kill(pid, 125);
                 return e;
+            }
+        }
+    }
+    if explicit_stdio {
+        // Fill unrequested stdio slots from the caller's corresponding fds.
+        for dst in 0..3i32 {
+            let requested = match dst {
+                0 => req.stdin_fd,
+                1 => req.stdout_fd,
+                _ => req.stderr_fd,
+            };
+            if requested < 0 {
+                let _ = install_parent_std(pid, dst, dst);
             }
         }
     }

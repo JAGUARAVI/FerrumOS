@@ -718,7 +718,7 @@ struct SpawnReq {              /* SYS_SPAWN_EX */
     u64 argv_ptr, argc;
     u64 envp_ptr, envc;
     i32 stdin_fd, stdout_fd, stderr_fd;  /* -1 = inherited */
-    u32 flags;                            /* must be 0 */
+    u32 flags;                            /* bit0 = explicit stdio */
 };
 
 struct ExecReq {               /* SYS_EXEC, 56 bytes with padding */
@@ -736,7 +736,13 @@ struct SpawnLinuxReq {         /* SYS_SPAWN_LINUX, 64 bytes */
 The kernel accepts up to 64 argv/envp strings of 4096 bytes each; the
 `userlib` helper builds at most 32. The child inherits the caller's
 non-`CLOEXEC` descriptors; the three stdio slots are then replaced with the
-named caller descriptors. `spawn` and `spawn_ex` load only native static
+named caller descriptors. With `SpawnReq.flags` bit 0
+(`SPAWN_F_EXPLICIT_STDIO`) the child inherits no other descriptors at all:
+unrequested stdio slots are filled from the caller's corresponding 0/1/2 and
+the named slots from the caller's table. A pipe helper that keeps the
+inherited write end can never see EOF, so password/IPC helpers that read stdin
+to EOF must use this flag. Other flag bits are `EINVAL`. `spawn` and `spawn_ex`
+load only native static
 `ET_EXEC` images. `SYS_EXEC` replaces the calling native task in place
 (preserving pid/tgid/parent/pgrp/session/credentials/CPU) and closes
 `FD_CLOEXEC` descriptors before returning to the new image. `spawn_linux`

@@ -80,6 +80,7 @@ BINS = {
     "polkitd": os.path.join(BUILD, "user", "polkitd.elf"),
     "polkitprobe": os.path.join(BUILD, "user", "polkitprobe.elf"),
     "polkit-verify": os.path.join(BUILD, "user", "polkit-verify.elf"),
+    "pipeprobe": os.path.join(BUILD, "user", "pipeprobe.elf"),
     "portald": os.path.join(BUILD, "user", "portald.elf"),
     "colord": os.path.join(BUILD, "user", "colord.elf"),
 }
@@ -124,6 +125,7 @@ SCRIPTS = {
     "polkit-agent.sh": (
         f"/disk/bin/polkitprobe --address {SYSTEM} --password ferrum\n"
     ),
+    "pipeprobe.sh": "/disk/bin/pipeprobe\n",
     "shutdown-system.sh": f"/disk/bin/dbus --address {SYSTEM} shutdown\n",
     "shutdown-session.sh": f"/disk/bin/dbus --address {SESSION} shutdown\n",
 }
@@ -244,12 +246,34 @@ class Serial:
             time.sleep(0.05)
         self.sock.sendall(b"\n")
 
+    def pump(self, seconds: float = 0.2) -> bool:
+        """Drain whatever has arrived, keeping partial lines.
+
+        `all` is the transcript used by marker searches; buffered bytes move
+        there too so a marker split across reads is still visible.
+        """
+        end = time.time() + seconds
+        got = False
+        while time.time() < end:
+            r, _, _ = select.select([self.sock], [], [],
+                                    max(0.0, min(0.05, end - time.time())))
+            if r:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    return got
+                self.buf += chunk
+                got = True
+        if self.buf:
+            self.all += self.buf
+            self.buf = b""
+        return got
+
     def wait_contains(self, needle: bytes, timeout: float) -> bool:
         end = time.time() + timeout
         while time.time() < end:
             if needle in self.all:
                 return True
-            self.read_until(b"", 0.2)
+            self.pump(0.2)
         return needle in self.all
 
 
@@ -421,16 +445,15 @@ def run_script_live(s: Session, name: str, marker: bytes,
     end = time.time() + timeout
     last = start
     while time.time() < end:
+        s.serial.pump(0.2)
         data = bytes(s.serial.all)
-        if marker in data[start:]:
-            break
         if len(data) > last:
             sys.stdout.write(data[last:].decode("latin-1", "replace"))
             sys.stdout.flush()
             last = len(data)
-        time.sleep(0.1)
+        if marker in data[start:]:
+            break
     out = bytes(s.serial.all)[start:]
-    wait_prompt(s, 10)
     return out
 
 
@@ -466,8 +489,17 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool,
         need(out, b"bus=session", f"{mode} session bus")
         print(f"  {mode}: session bus ready")
 
+        # Native spawn_ex descriptor contract: explicit stdio sees EOF; the
+        # legacy inheritance case keeps the write end and blocks.  Run before
+        # the PolicyKit flow because the password helper depends on the fix.
+        out = run_script(s, "pipeprobe.sh", b"PIPEPROBE-DONE", 180)
+        need(out, b"PIPEPROBE-EXPLICIT result=ok", f"{mode} explicit-stdio pipe")
+        need(out, b"PIPEPROBE-LEGACY blocked=1", f"{mode} legacy fd inheritance")
+        need(out, b"PIPEPROBE-DONE result=ok", f"{mode} pipe probe completion")
+        print(f"  {mode}: PASS explicit-stdio pipe EOF / legacy inheritance")
+
         if only_polkit:
-            out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 1800)
+            out = run_script_live(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 1800)
             need(out, b"POLKITPROBE-PASSWORD result=ok",
                  f"{mode} PolicyKit password")
             need(out, b"POLKITPROBE-RESPONSE result=ok",
