@@ -211,10 +211,14 @@ int main(int argc, char **argv)
         return 0;
     } else if (strcmp(mode, "run") == 0 && argc >= 3) {
         execv(argv[2], &argv[2]);
-    } else if (strcmp(mode, "client") == 0 && argc >= 4) {
+    } else if ((strcmp(mode, "client") == 0 ||
+                strcmp(mode, "client-quiet") == 0) && argc >= 4) {
         /* Supervisor for a real client: exec it, wait, and print a stable
          * exit marker.  linux-spawn itself does not report a background
-         * child's status. */
+         * child's status.  client-quiet sends the child's stdout/stderr to
+         * /dev/null: a chatty X client must not fill the guest serial and
+         * stall the X server while the WM has a ConfigureRequest pending. */
+        int quiet = strcmp(mode, "client-quiet") == 0;
         const char *name = argv[2];
         pid_t pid = fork();
         if (pid < 0) {
@@ -222,6 +226,15 @@ int main(int argc, char **argv)
             return 126;
         }
         if (pid == 0) {
+            if (quiet) {
+                int null = open("/dev/null", O_WRONLY);
+                if (null >= 0) {
+                    dup2(null, STDOUT_FILENO);
+                    dup2(null, STDERR_FILENO);
+                    if (null > STDERR_FILENO)
+                        close(null);
+                }
+            }
             execv(argv[3], &argv[3]);
             fprintf(stderr, "X11-LAUNCH-EXEC %s: %s\n", argv[3],
                     strerror(errno));
@@ -241,7 +254,8 @@ int main(int argc, char **argv)
             "/disk/bin/Xwayland", ":0", "-rootless", "-shm",
             "-xkbdir", "/disk/share/xkb",
             "-nolisten", "tcp", "-nolock", "-noreset",
-            "-verbose", "3", "-fp", "built-ins", NULL
+            "-verbose", "3", "-fp",
+            "built-ins,/disk/share/fonts/X11/misc", NULL
         };
         execv(args[0], args);
     } else if (strcmp(mode, "xwayland-gpu") == 0) {
@@ -252,7 +266,8 @@ int main(int argc, char **argv)
             "/disk/bin/Xwayland", ":0", "-rootless",
             "-xkbdir", "/disk/share/xkb",
             "-nolisten", "tcp", "-nolock", "-noreset",
-            "-verbose", "3", "-fp", "built-ins", NULL
+            "-verbose", "3", "-fp",
+            "built-ins,/disk/share/fonts/X11/misc", NULL
         };
         execv(args[0], args);
     } else if (strcmp(mode, "wm") == 0) {

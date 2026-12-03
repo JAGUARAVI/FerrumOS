@@ -509,6 +509,15 @@ def main() -> int:
                     if r.returncode != 0:
                         raise SystemExit("stage: mkfontdir failed: " +
                                          r.stderr[-2000:])
+                    # Xt's default fontset asks for the 'fixed' alias; the
+                    # Ubuntu xfonts-base aliases live in /etc/X11/fonts/misc,
+                    # not in the font directory mkfontdir writes.  Without
+                    # fonts.alias the server cannot resolve 'fixed' and Xt
+                    # clients stall before their first map.
+                    alias = os.path.join(PKGROOT, "etc", "X11", "fonts",
+                                         "misc", "xfonts-base.alias")
+                    if os.path.isfile(alias):
+                        shutil.copy2(alias, os.path.join(fdir, "fonts.alias"))
                     fx_files += 1
             print(f"stage: share/fonts/X11 {fx_files} files")
 

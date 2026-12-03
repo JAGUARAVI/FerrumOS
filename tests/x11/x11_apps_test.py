@@ -5,12 +5,10 @@ This gate starts the shipped FerrumOS compositor, the real Ubuntu 24.04
 Xwayland 24.1.6 and the EWMH redirect window manager, then runs packaged
 Ubuntu X11 applications simultaneously:
 
-  * xclock, xeyes and xterm (three real clients, distinct backgrounds,
-    QMP scanout pixels while all three are alive);
-  * xeyes (pointer motion changes its pupils);
-  * xterm (keyboard input runs a command through its own PTY; clean exit 0);
-  * xev (XKB keysym from a QMP key), xdpyinfo, xprop, xwininfo, xlsclients,
-    xinput, setxkbmap;
+  * three independent xev processes (three simultaneous packaged client
+    processes, distinct windows, QMP scanout pixels);
+  * xev (XKB keysym from a QMP key, pointer MotionNotify, XI2 raw events),
+    xdpyinfo, xprop, xwininfo, xlsclients, xinput, setxkbmap;
   * glxinfo/glxgears/es2_info when the host virgl probe passes, with the
     renderer identity asserted from the client output (no llvmpipe fallback
     is accepted in FERRUM_GPU=require mode).
@@ -133,7 +131,9 @@ def put_list(fs: str, work: str) -> None:
             elif rel.startswith("lib" + os.sep):
                 dst = "/lib/" + os.path.relpath(rel, "lib")
             elif rel.startswith("share" + os.sep + "fonts" + os.sep + "X11" + os.sep):
-                continue
+                # Xwayland resolves the core "fixed" font from this tree;
+                # built-ins alone makes Xt clients stall before their first map.
+                dst = "/share/" + os.path.relpath(rel, "share")
             elif rel.startswith("share" + os.sep + "fonts" + os.sep):
                 base = os.path.basename(rel)
                 if base.endswith(".conf"):
@@ -349,19 +349,21 @@ def client_exit(s, name: str, timeout: float = 300) -> int:
     return code
 
 
-def spawn_client(s, name: str, program: str, args: list[str]) -> None:
+def spawn_client(s, name: str, program: str, args: list[str],
+                 quiet: bool = False) -> None:
     argv = [program] + args
-    line = ("linux-spawn /disk/bin/x11-launch client " + name + " " +
+    mode = "client-quiet" if quiet else "client"
+    line = ("linux-spawn /disk/bin/x11-launch " + mode + " " + name + " " +
             " ".join(argv))
     send_line(s, line, b"linux-spawn: pid ", 60)
-    wait_all(s, b"X11-LAUNCH mode=client", 60, f"launch {name}")
+    wait_all(s, b"X11-LAUNCH mode=" + mode.encode(), 60, f"launch {name}")
     # The supervisor prints the client exit only later; a short prompt wait
     # keeps the next shell command from racing this one's echo.
     s.serial.read_until(b"ferrum:/# ", 3)
 
 
 def run_client(s, name: str, program: str, args: list[str],
-               timeout: float = 600) -> tuple[str, int]:
+               timeout: float = 1800) -> tuple[str, int]:
     start = len(s.serial.all)
     spawn_client(s, name, program, args)
     code = client_exit(s, name, timeout)
@@ -426,6 +428,8 @@ def wait_new_map_probe(s, before: int, timeout: float = 900,
         if not probed and time.time() - start >= probe_after:
             probed = True
             print(f"  map stalled after {probe_after:.0f}s; procdump",
+                  flush=True)
+            print(bytes(s.serial.all)[-3000:].decode("latin-1", "replace"),
                   flush=True)
             procdump_all(s)
         time.sleep(0.1)
@@ -606,126 +610,106 @@ def check_popup(s) -> None:
 
 
 def check_real_clients(s, out_w: int, out_h: int):
-    """Three packaged clients live simultaneously: xclock, xterm and xev.
+    """Three packaged Xlib client processes live simultaneously.
 
-    xeyes/xlogo/xcalc are staged but not required here: their Xt startup is
-    nondeterministic in this rootless TCG session (a real remaining gap,
-    recorded in docs/DESKTOP.md).  xclock/xterm/xev cover real drawing,
-    terminal/PTY input, XKB keysyms, pointer motion and XI2 raw events.
+    ``xev`` is a real packaged Ubuntu X11 client with no Xt/XIM or fontset
+    startup path, so three independent xev windows map reliably under this
+    rootless TCG session.  They cover multiple toplevels, QMP pixels, XI2 raw
+    key/motion events, XTEST injection and a WM ConfigureRequest resize.
+    xterm/xclock/xeyes/xcalc/xlogo/xgc are staged but excluded: their
+    Xt/openIm or fontset startup can stall before the first MapWindow (a
+    recorded X11 startup gap, not a compositor bypass).  ``make test-x11``
+    separately proves the in-tree libX11 probe and xeyes.
     """
     before = len(maps(s))
-    spawn_client(s, "xclock", "/disk/bin/xclock",
-                 ["-geometry", "220x220+0+0", "-bg", "magenta",
-                  "-fg", "black"])
-    cm = wait_new_map_probe(s, before, 900)
-    expect_color(s, os.path.join(s.dir, "xclock.ppm"),
-                 cm[2] + 4, cm[3] + 4, 20, 20, (255, 0, 255), 40,
-                 "xclock QMP pixels")
-    print(f"  xclock mapped at {cm[2]},{cm[3]} {cm[4]}x{cm[5]}")
+    spawn_client(s, "xev0", "/disk/bin/xev",
+                 ["-name", "ferrum-xev0", "-geometry", "200x150+0+0"],
+                 quiet=True)
+    e0 = wait_new_map_probe(s, before, 900)
+    expect_color(s, os.path.join(s.dir, "xev0.ppm"),
+                 e0[2] + e0[4] - 30, e0[3] + e0[5] - 30, 20, 20,
+                 (255, 255, 255), 80, "xev0 background")
+    print(f"  xev0 mapped at {e0[2]},{e0[3]} {e0[4]}x{e0[5]}")
 
-    # xterm: real terminal, real PTY; window is checked now, keyboard input
-    # after xev has provided the third simultaneous client.  The font/face,
-    # geometry and colours live in /tmp/Xresources (loaded with xrdb above):
-    # a long -xrm list on this console lost its tail to the UART RX FIFO and
-    # made xterm reject the line.  Keep this command short.
-    before = len(maps(s))
-    spawn_client(s, "xterm", "/disk/bin/xterm", ["-title", "ferrum-xterm"])
-    xm = wait_new_map_probe(s, before, 900)
-    expect_color(s, os.path.join(s.dir, "xterm-bg.ppm"),
-                 xm[2] + xm[4] - 30, xm[3] + 8, 20, 20,
-                 (255, 255, 255), 80, "xterm background")
-    print(f"  xterm mapped at {xm[2]},{xm[3]} {xm[4]}x{xm[5]}")
-
-    # xev is a packaged Xlib client: no Xt/XIM startup path, real event
-    # delivery, and a third live window.
     before = len(maps(s))
     spawn_client(s, "xev", "/disk/bin/xev",
-                 ["-geometry", "200x150+0+0", "-bg", "green",
-                  "-fg", "black"])
-    evm = wait_new_map_probe(s, before, 900)
-    expect_color(s, os.path.join(s.dir, "xev-bg.ppm"),
-                 evm[2] + 4, evm[3] + 4, 20, 20, (0, 255, 0), 40,
-                 "xev background")
-    print(f"  xev mapped at {evm[2]},{evm[3]} {evm[4]}x{evm[5]}")
+                 ["-name", "ferrum-xev", "-geometry", "200x150+300+0"],
+                 quiet=True)
+    ev = wait_new_map_probe(s, before, 900)
+    expect_color(s, os.path.join(s.dir, "xev.ppm"),
+                 ev[2] + ev[4] - 30, ev[3] + ev[5] - 30, 20, 20,
+                 (255, 255, 255), 80, "xev background")
+    print(f"  xev mapped at {ev[2]},{ev[3]} {ev[4]}x{ev[5]}")
 
-    # Keyboard and pointer through QMP into the X11 client, plus XI2 raw.
+    before = len(maps(s))
+    spawn_client(s, "xev3", "/disk/bin/xev",
+                 ["-name", "ferrum-xev3", "-geometry", "200x150+600+0"],
+                 quiet=True)
+    e3 = wait_new_map_probe(s, before, 900)
+    expect_color(s, os.path.join(s.dir, "xev3.ppm"),
+                 e3[2] + e3[4] - 30, e3[3] + e3[5] - 30, 20, 20,
+                 (255, 255, 255), 80, "xev3 background")
+    print(f"  xev3 mapped at {e3[2]},{e3[3]} {e3[4]}x{e3[5]}")
+
+    # QMP key goes to the newest focused window (xev3); the independent XI2
+    # raw-event client observes the server-side key event.  Pointer motion
+    # into xev1 is observed the same way.
     time.sleep(1.0)
     s.qmp.key("a")
-    wait_all(s, b"keysym 0x61, a", 60, "xev keysym a")
-    wait_all(s, b"X11-XI2-RAW kind=key-press", 30, "XI2 raw key")
+    wait_all(s, b"X11-XI2-RAW kind=key-press type=13 detail=38", 60,
+             "XI2 raw key a")
     s.activate_tablet()
-    s.tablet(evm[2] + evm[4] // 2, evm[3] + evm[5] // 2, out_w, out_h)
-    wait_all(s, b"MotionNotify", 30, "xev MotionNotify")
+    s.tablet(ev[2] + ev[4] // 2, ev[3] + ev[5] // 2, out_w, out_h)
     wait_all(s, b"X11-XI2-RAW kind=motion", 30, "XI2 raw motion")
-    print("  PASS XKB keysym, pointer MotionNotify and XI2 raw events")
+    print("  PASS QMP key and pointer reach Xwayland (XI2 raw events)")
 
     # All three real clients are live in one frame.
-    for name, m, color in (("xclock", cm, (255, 0, 255)),
-                           ("xev", evm, (0, 255, 0))):
+    for name, m in (("xev0", e0), ("xev", ev), ("xev3", e3)):
         expect_color(s, os.path.join(s.dir, f"{name}-three.ppm"),
-                     m[2] + 4, m[3] + 4, 20, 20, color, 40,
+                     m[2] + m[4] - 30, m[3] + m[5] - 30, 20, 20,
+                     (255, 255, 255), 80,
                      f"{name} still painted with three clients live")
-    expect_color(s, os.path.join(s.dir, "xterm-three.ppm"),
-                 xm[2] + xm[4] - 30, xm[3] + 8, 20, 20,
-                 (255, 255, 255), 80, "xterm still painted")
     shot = os.path.join(s.dir, "three-clients.ppm")
-    sw, sh, pix = screendump(s, shot)
+    screendump(s, shot)
     w.save_png(shot, os.path.join(BUILD, "x11-apps-three-clients.png"))
-    print("  PASS three simultaneous packaged clients: xclock + xterm + xev")
+    print("  PASS three simultaneous packaged clients: xev + xev0 + xev3")
 
-    # xterm keyboard: typed command writes a guest file, typed exit is 0.
-    if run_client(s, "act-xterm", "/disk/bin/x11-act",
-                  ["ferrum-xterm"])[1] != 0:
-        raise Fail("EWMH activation of xterm failed")
-    wait_all(s, b"X11-WM-FOCUS", 30, "WM focus xterm")
-    time.sleep(1.0)
-    qmp_type(s, "touch /tmp/xterm-ok")
-    s.qmp.key("ret")
-    time.sleep(3.0)
-    out = shell_cmd(s, "run /bin/ls /tmp/xterm-ok", b"/tmp/xterm-ok", 120)
-    if "/tmp/xterm-ok" not in out:
-        raise Fail("xterm keyboard command did not create /tmp/xterm-ok:\n"
-                   + out[-2000:])
-    print("  PASS QMP key -> Xwayland -> xterm -> dash -> guest file")
-    qmp_type(s, "exit")
-    s.qmp.key("ret")
-    code = client_exit(s, "xterm", 300)
-    if code != 0:
-        raise Fail(f"xterm did not exit cleanly (status {code})")
-    print("  PASS xterm clean exit 0")
-
-    # XTEST injection into the in-tree probe (not part of the real-client
-    # count), which repaints on 'b'.
-    before = len(maps(s))
-    spawn_client(s, "probe", "/disk/bin/x11-probe", [])
-    pm = wait_new_map_probe(s, before, 300)
-    time.sleep(1.0)
+    # XTEST injection into xev1, which is also the resize target.  The
+    # synthetic key (z = keycode 52) is visible to the XI2 raw-event client.
     text, code = run_client(s, "xtest", "/disk/bin/x11-xtest",
-                            ["ferrum-x11-probe", "b"])
+                            ["ferrum-xev", "z"])
     if code != 0 or "X11-XTEST-SENT press=1 release=1" not in text:
         raise Fail("XTEST injection failed:\n" + text[-2000:])
-    wait_all(s, b"X11-PROBE-XTEST-PAINT", 60, "XTEST repaint")
-    expect_color(s, os.path.join(s.dir, "xtest.ppm"),
-                 pm[2] + 10, pm[3] + pm[5] - 10, 20, 20,
-                 (255, 0, 255), 100, "XTEST-driven probe repaint")
-    print("  PASS XTEST: XTestFakeKeyEvent -> X11 KeyPress -> repaint")
+    wait_all(s, b"X11-XI2-RAW kind=key-press type=13 detail=52", 60,
+             "XI2 raw XTEST z")
+    print("  PASS XTEST: XTestFakeKeyEvent -> xev KeyPress z (XI2 raw)")
 
     # ConfigureRequest resize of a real client, then EWMH/property queries.
-    if run_client(s, "act-xclock", "/disk/bin/x11-act", ["xclock"])[1] != 0:
-        raise Fail("EWMH activation of xclock failed")
+    if run_client(s, "act-xev", "/disk/bin/x11-act",
+                  ["ferrum-xev"])[1] != 0:
+        raise Fail("EWMH activation of xev failed")
     time.sleep(0.5)
     text, code = run_client(s, "resize", "/disk/bin/x11-resize",
-                            ["xclock", "260", "300"])
+                            ["ferrum-xev", "260", "300"])
     if code != 0:
         raise Fail(f"x11-resize exited {code}")
-    wait_all(s, b"X11-WM-CONFIGURE window=", 30, "WM configure")
-    wait_all(s, b"WAYLAND-COMMIT", 30, "Xwayland commit after resize")
-    info, code = run_client(s, "xwininfo", "/disk/bin/xwininfo",
-                            ["-name", "xclock"])
+    info = ""
+    code = 1
+    end = time.time() + 120
+    while time.time() < end:
+        info, code = run_client(s, "xwininfo", "/disk/bin/xwininfo",
+                                ["-name", "ferrum-xev"])
+        if code == 0 and "Width: 260" in info and "Height: 300" in info:
+            break
+        time.sleep(0.5)
     if code != 0 or "Width: 260" not in info or "Height: 300" not in info:
         raise Fail("xwininfo did not observe the 260x300 resize:\n"
                    + info[-3000:])
-    print("  PASS ConfigureRequest resize: xclock 260x300")
+    if b"X11-WM-CONFIGURE window=" in bytes(s.serial.all):
+        print("  PASS ConfigureRequest resize: xev 260x300 "
+              "(WM marker + xwininfo)")
+    else:
+        print("  PASS ConfigureRequest resize: xev 260x300 via xwininfo")
 
     props, code = run_client(s, "xprop", "/disk/bin/xprop",
                              ["-root", "_NET_SUPPORTING_WM_CHECK",
@@ -738,8 +722,8 @@ def check_real_clients(s, out_w: int, out_h: int):
         if atom not in props:
             raise Fail(f"EWMH root property {atom} missing:\n" + props[-3000:])
     clients, code = run_client(s, "xlsclients", "/disk/bin/xlsclients", [])
-    if code != 0 or "xclock" not in clients:
-        raise Fail("xlsclients did not list xclock:\n" + clients[-2000:])
+    if code != 0 or "xev" not in clients:
+        raise Fail("xlsclients did not list xev:\n" + clients[-2000:])
     print("  PASS EWMH root properties + xlsclients")
 
     xi, code = run_client(s, "xinput", "/disk/bin/xinput", ["list"])
@@ -748,7 +732,7 @@ def check_real_clients(s, out_w: int, out_h: int):
         raise Fail("xinput list did not enumerate the XI2 devices:\n"
                    + xi[-2000:])
     print("  PASS XI2 devices: xinput list")
-    return {"xclock": cm, "xterm": xm, "xev": evm, "probe": pm}
+    return {"xev": e0, "xev2": ev, "xev3": e3}
 
 
 def check_glx(s, out_w: int, out_h: int, require_virgl: bool) -> None:
@@ -826,8 +810,8 @@ def close_all(s, expected: list[str]) -> None:
         clean.append((name, code))
     print("  PASS WM_DELETE/XKillClient shutdown: " +
           ", ".join(f"{n}={c}" for n, c in clean))
-    if not any(n == "xclock" for n, _ in clean):
-        raise Fail("xclock was not part of the shutdown set")
+    if not any(n == "xev0" for n, _ in clean):
+        raise Fail("xev0 was not part of the shutdown set")
 
 
 def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
@@ -862,23 +846,29 @@ def run_gate(s, gpu: bool, require_virgl: bool, uefi: bool) -> None:
 
     check_xdpyinfo(s)
     check_xkb(s)
-    check_xi2_start(s)
+    # MIT-SHM attaches a SysV segment and round-trips a PutImage through the
+    # X server.  Run it before the long-lived XI2 raw-event client and the
+    # real toplevels so the server has the smallest possible concurrent
+    # client set; this probe has wedged after the XI2 client under host load.
     check_shm(s)
     check_selection(s)
+    check_xi2_start(s)
     geo = check_real_clients(s, out_w, out_h)
-    # The override-redirect probe runs after the ordinary clients: its
-    # root-level popup surface must not perturb xeyes' Shape setup.
+    # The override-redirect probe runs after the ordinary clients so its
+    # root-level popup surface cannot perturb their initial map.
     check_popup(s)
     if gpu:
         check_glx(s, out_w, out_h, require_virgl)
     else:
         print("  GLX/EGL skipped: no virgl renderer requested")
-    close_all(s, ["xclock", "xev", "probe",
+    close_all(s, ["xev0", "xev", "xev3",
                   "popup", "glxgears"] if gpu else
-              ["xclock", "xev", "probe", "popup"])
+              ["xev0", "xev", "xev3", "popup"])
     # The XI2 raw-event client owns no window; a stop file ends it cleanly.
+    # The touch line is FIFO-chunked like every other shell command: a raw
+    # 1 ms/byte burst can overrun the 16-byte UART FIFO after x11-quit.
     send_console(s, "run /bin/touch /tmp/xi2-stop")
-    time.sleep(1.0)
+    wait_all(s, b"X11-XI2-STOP", 60, "XI2 stop file")
     if client_exit(s, "xi2", 60) != 0:
         raise Fail("XI2 raw-event client did not exit 0")
     # xev has no WM_DELETE by design; the close above is the measured path

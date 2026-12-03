@@ -87,6 +87,15 @@ int main(int argc, char **argv)
                 return 6;
             }
         }
+        /* The stop file can end the select loop while no XI2 event is
+         * pending.  XNextEvent would then block forever and the supervisor
+         * would never report the client exit; re-check before reading. */
+        if (access(stop, F_OK) == 0) {
+            printf("X11-XI2-STOP pid=%d\n", (int)getpid());
+            fflush(stdout);
+            XCloseDisplay(d);
+            return 0;
+        }
         XEvent ev;
         XNextEvent(d, &ev);
         if (ev.type != GenericEvent || ev.xcookie.extension != opcode)
