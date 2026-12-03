@@ -229,7 +229,20 @@ class Serial:
         return out
 
     def send(self, text: str):
-        self.sock.sendall(text.encode() + b"\n")
+        """Send one shell line through the 16-byte COM1 RX FIFO.
+
+        A single sendall() is not flow control: when the guest is busy a TCG
+        scheduling stall lets the FIFO overrun and the command loses its
+        tail (the focused PolicyKit probe then appears to hang because its
+        script was never started).  Eight-byte chunks with a 50 ms drain gap
+        are safe; the newline is sent separately so a chunk boundary cannot
+        split the terminator.
+        """
+        data = text.encode()
+        for i in range(0, len(data), 8):
+            self.sock.sendall(data[i:i + 8])
+            time.sleep(0.05)
+        self.sock.sendall(b"\n")
 
     def wait_contains(self, needle: bytes, timeout: float) -> bool:
         end = time.time() + timeout
@@ -394,6 +407,33 @@ def run_script(s: Session, name: str, marker: bytes, timeout=120) -> bytes:
     return run_cmd(s, f"run /bin/sh /disk/scripts/{name}", marker, timeout)
 
 
+def run_script_live(s: Session, name: str, marker: bytes,
+                    timeout=120) -> bytes:
+    """Run a guest script while streaming new serial bytes to stdout.
+
+    The PolicyKit decision runs a real Argon2id verification in a separate
+    process.  On TCG the difference between "still hashing" and "hung" must
+    be visible without waiting for the final marker.  The helper prints only
+    the account and result, never the password.
+    """
+    start = len(s.serial.all)
+    s.serial.send(f"run /bin/sh /disk/scripts/{name}")
+    end = time.time() + timeout
+    last = start
+    while time.time() < end:
+        data = bytes(s.serial.all)
+        if marker in data[start:]:
+            break
+        if len(data) > last:
+            sys.stdout.write(data[last:].decode("latin-1", "replace"))
+            sys.stdout.flush()
+            last = len(data)
+        time.sleep(0.1)
+    out = bytes(s.serial.all)[start:]
+    wait_prompt(s, 10)
+    return out
+
+
 def need(out: bytes, needle: bytes, where: str):
     if needle not in out:
         fail(f"{where}: missing {needle!r}: {out[-3500:]!r}")
@@ -407,7 +447,8 @@ def check_no_panic(text: bytes, where: str):
         fail(f"{where}: GDBus probe did not report a clean completion")
 
 
-def run_mode(disk: str, mode: str, timeout: int, keep: bool):
+def run_mode(disk: str, mode: str, timeout: int, keep: bool,
+             only_polkit: bool = False):
     s = Session(disk, mode, keep=keep)
     try:
         s.start()
@@ -424,6 +465,19 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool):
             b"DBUSD-READY", 120)
         need(out, b"bus=session", f"{mode} session bus")
         print(f"  {mode}: session bus ready")
+
+        if only_polkit:
+            out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 1800)
+            need(out, b"POLKITPROBE-PASSWORD result=ok",
+                 f"{mode} PolicyKit password")
+            need(out, b"POLKITPROBE-RESPONSE result=ok",
+                 f"{mode} PolicyKit agent response")
+            need(out, b"POLKITPROBE-AUTH authorized=1 challenge=0",
+                 f"{mode} PolicyKit authorized")
+            need(out, b"POLKITPROBE-DONE begin=1 authorized=1",
+                 f"{mode} PolicyKit completion")
+            print(f"  {mode}: PASS PolicyKit-only password/agent authentication")
+            return
 
         out = run_script(s, "gdbus.sh", b"GDBUS-DONE", max(300, timeout))
         need(out, b"GDBUS-DONE failures=0", f"{mode} GDBus probe")
@@ -489,7 +543,7 @@ def run_mode(disk: str, mode: str, timeout: int, keep: bool):
 
         print(f"  {mode}: PASS real libdbus-1 client calls")
 
-        out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 600)
+        out = run_script(s, "polkit-agent.sh", b"POLKITPROBE-DONE", 1800)
         need(out, b"POLKITPROBE-PASSWORD result=ok", f"{mode} PolicyKit password")
         need(out, b"POLKITPROBE-RESPONSE result=ok", f"{mode} PolicyKit agent response")
         need(out, b"POLKITPROBE-AUTH authorized=1 challenge=0",
@@ -544,6 +598,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--no-uefi", action="store_true")
+    ap.add_argument("--only-polkit", action="store_true",
+                    help="debug: system bus + PolicyKit authentication only")
     ap.add_argument("--timeout", type=int, default=300)
     args = ap.parse_args()
     libs = build_probes()
@@ -553,7 +609,7 @@ def main() -> int:
         for mode in modes:
             print(f"== {mode} ==")
             disk = make_disk(work, mode, libs)
-            run_mode(disk, mode, args.timeout, args.keep)
+            run_mode(disk, mode, args.timeout, args.keep, args.only_polkit)
         print("DBUS-DESKTOP-GATE PASS")
         return 0
     finally:
